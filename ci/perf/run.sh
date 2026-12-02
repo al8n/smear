@@ -310,6 +310,10 @@ icount_j1_rows+=,execute_leaves_str,execute_deep_str,execute_fragments_str,execu
 icount_j1_rows+=,execute_events_str,execute_introspection_str,execute_arguments_str
 icount_j1_rows+=,execute_duplicate_keys_str,execute_abstract_str,execute_reverse_str
 icount_j1_rows+=,execute_null_error_str,execute_lends_str
+icount_j1_rows+=,execute_leaves_bytes,execute_deep_bytes,execute_fragments_bytes
+icount_j1_rows+=,execute_lists_bytes,execute_events_bytes,execute_introspection_bytes
+icount_j1_rows+=,execute_arguments_bytes,execute_duplicate_keys_bytes,execute_abstract_bytes
+icount_j1_rows+=,execute_reverse_bytes,execute_null_error_bytes,execute_lends_bytes
 
 # ── A reading's spread, and how much of it a line can bear ──────────────────────────────────
 #
