@@ -497,10 +497,14 @@ All notable changes to Smear are documented in this file.
   produce-event budget sees all of it. At the default limits a document of `n` lexical items can
   now buy `16n + 8192` produce-events, plus the recovery call and the look-ahead in flight, where
   it could buy `8n + 4096`; a document that makes no look-ahead still buys `8n + 4096` and the
-  recovery call in flight, and `LosslessLimits::max_tokens` and `max_produce_events` say so. A list
-  inside a definition's braces reads as it did, and so does every valid document, under a
-  produce-event budget as well: what the list reads ahead of a valid member stays within the lexer's
-  cache, so no valid document costs an event more than before. In a broken document, a window that
+  recovery call in flight, and `LosslessLimits::max_tokens` and `max_produce_events` say so. The
+  work in flight is not in those figures and has no constant bound: the 256-token cap counts the
+  tokens the parser is handed, so one look-ahead can cross a run of lexer errors as long as the
+  input. Where the produce-event count saturates, which only an unlimited budget on a 32-bit
+  target reaches, no recovery scan and no look-ahead is made from there on. A list inside a
+  definition's braces reads as it did, and so does every valid document, under a produce-event
+  budget as well: what the list reads ahead of a valid member stays within the lexer's cache, so no
+  valid document costs an event more than before. In a broken document, a window that
   meets the end of input across a run of lexer errors has that run lexed a second time and charged
   twice, a ruled exception that al8n/tokora#380 tracks: the run is the document's tail and its
   first lexer error is the first error either way, so no definition is lost, and only under a
