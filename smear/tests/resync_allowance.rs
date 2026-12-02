@@ -10,8 +10,8 @@
 //! `recover::unexpected`, `recover::resync_to` and `recover::resync_to_closing` each scan through
 //! `sync_balanced`, whose no-match exit rewinds the whole scan; the caller then advances one token
 //! and asks again, so a tail with no restart point is walked once per token in it.
-//! `lossless/recover.rs`'s `scan_allowance_exhausted` bounds the waste. This file is that guard's
-//! gate.
+//! `lossless/recover.rs`'s `scan_allowance_exhausted`, which every recovery call reads through
+//! `allowances`, bounds the waste. This file is that guard's gate.
 //!
 //! # Why the linearity assertions are on `spent` and not on the clock
 //!
@@ -1144,9 +1144,13 @@ fn the_with_limits_doors_reach_the_same_guard() {
 ///
 /// # What bounds the durable count instead
 ///
-/// This guard and nothing else: no scan starts once `spent > FACTOR * committed + floor`, and
-/// `committed` is that same rewindable tally, so a configured ceiling enters the durable bound as
-/// `FACTOR * max_tokens + floor`. The cells below set `max_tokens` to the document's **own**
+/// This guard, and the look-ahead meter beside it: no scan starts once
+/// `spent - look_ahead_spent > FACTOR * committed + floor`, no look-ahead once `look_ahead_spent`
+/// passes the same figure, and `committed` is that same rewindable tally, so a configured ceiling
+/// enters the durable bound as `2 * (FACTOR * max_tokens + floor)`. The shapes below make no
+/// look-ahead, since none has a definition header, so `look_ahead_spent` is zero on them and the
+/// guard alone bounds them at `FACTOR * max_tokens + floor`. The cells below set `max_tokens` to
+/// the document's **own**
 /// lexical size — the most generous ceiling that is still a ceiling, and the one under which the
 /// parse completes rather than truncating — and read 99 963 produce-events against a configured
 /// 12 000.
@@ -1164,17 +1168,18 @@ fn the_with_limits_doors_reach_the_same_guard() {
 ///
 /// So this pin stands unedited rather than being re-aimed or retired. What it measures —
 /// *`max_tokens` is not a work bound, and the scan allowance is what bounds one* — is still true,
-/// still the only bound an **unbudgeted** parse has, and still the default every consumer gets.
+/// still the only bound an **unbudgeted** parse has, with the look-ahead meter beside it where a
+/// definition header makes look-aheads, and still the default every consumer gets.
 /// `smear/tests/durable_token_budget.rs` is the gate on the knob that *is* a work bound.
 ///
 /// # The assertion is two-sided, and each half pins a different thing
 ///
 /// The lower half, `FACTOR * max_tokens < spent`, is the finding: it reds if the durable count
 /// ever comes back inside the configured number, which is what that knob's documentation claimed
-/// before this cell existed. The upper half, `spent <= FACTOR * max_tokens + floor`, is the bound:
-/// it reds if the multiplier grows. Neither is a photograph — both are derived from the two
-/// constants, so a change to either in `smear-parser/src/lossless/recover.rs` reds this with a
-/// message naming it.
+/// before this cell existed. The upper half, `spent <= FACTOR * max_tokens + floor`, is the bound
+/// on a document that makes no look-ahead: it reds if the multiplier grows. Neither is a
+/// photograph — both are derived from the two constants, so a change to either in
+/// `smear-parser/src/lossless/recover.rs` reds this with a message naming it.
 ///
 /// # The ratio is the constants', not the document's
 ///
@@ -1222,7 +1227,7 @@ fn the_with_limits_doors_reach_the_same_guard() {
 /// takes its `Scan::Tripped` exit — which commits the scanned prefix at the durable frontier. No
 /// later recovery call re-samples, so the reading stays at 5 while about 12 000 lexemes were
 /// durably produced. `control.spent != 0` is itself the contradiction: only `record()` inside
-/// `scan_allowance_exhausted` writes it. It is not shape-generic either — the `! ` cells read 1.
+/// `allowances` writes it. It is not shape-generic either — the `! ` cells read 1.
 ///
 /// What survives from that paragraph is `control.refusals == 0`: a ceiling the parse trips bounds
 /// the work outright, where the cells above measure a parse whose ceiling never trips. Without
@@ -1236,7 +1241,8 @@ fn max_tokens_does_not_bound_the_work_the_scan_allowance_does() {
   // `SCAN_ALLOWANCE_FACTOR` and `SCAN_ALLOWANCE_FLOOR`, which are `pub(crate)` in
   // `smear-parser/src/lossless/recover.rs` and cannot be imported from here. Copied rather than
   // approximated, because `LosslessLimits::max_tokens` now tells a caller to size a defence at
-  // `8n + 4096` and a change to either constant has to red something that quotes it.
+  // `8n + 4096` on a document that makes no look-ahead, and at twice that on one that does, and a
+  // change to either constant has to red something that quotes it.
   const FACTOR: usize = 8;
   const FLOOR: usize = 4_096;
   // How far short of the document's last lexeme the final recovery call may sit — the slack that
@@ -1325,7 +1331,8 @@ fn max_tokens_does_not_bound_the_work_the_scan_allowance_does() {
         got.spent <= FACTOR * items + FLOOR,
         "{dialect} {atom:?} x{reps}: max_tokens({items}) let the durable count reach {}, past the \
          `FACTOR * committed + floor` this guard promises ({}). `LosslessLimits::max_tokens` tells \
-         a caller to size a defence at 8n + 4096, and that sentence is now wrong.",
+         a caller to size a defence at 8n + 4096 on a document that makes no look-ahead, and that \
+         sentence is now wrong.",
         got.spent,
         FACTOR * items + FLOOR
       );
