@@ -2064,11 +2064,15 @@ fn readings<T>(parse: impl FnOnce() -> T) -> (T, Readings) {
   (answer, readings)
 }
 
+/// A dialect's document root and the label its messages name it by.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+type LabelledRoot = (&'static str, fn(&str) -> (usize, usize));
+
 /// The type-system root of each dialect this build has, by label.
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 #[allow(clippy::vec_init_then_push)]
-fn type_system_roots() -> Vec<(&'static str, fn(&str) -> (usize, usize))> {
-  let mut roots: Vec<(&'static str, fn(&str) -> (usize, usize))> = Vec::new();
+fn type_system_roots() -> Vec<LabelledRoot> {
+  let mut roots: Vec<LabelledRoot> = Vec::new();
   #[cfg(feature = "graphql")]
   roots.push(("gql", gql_type_system));
   #[cfg(feature = "graphqlx")]
@@ -2198,6 +2202,10 @@ fn gqlx_scalars(src: &str) -> Vec<String> {
     .collect()
 }
 
+/// A dialect's reader of the scalars a text holds, and the label its messages name it by.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+type LabelledScalars = (&'static str, fn(&str) -> Vec<String>);
+
 /// A type's header whose list makes two look-aheads, `errors` lexer errors in front of what the
 /// second would find. The first, at the `{`, reads the body and the string behind it, then the
 /// run, and runs out of its 256 tokens in the blanks behind the run. The second, at the string,
@@ -2234,7 +2242,7 @@ fn the_look_ahead_meter_shuts_and_the_list_reads_its_head_as_main_does() {
   const FACTOR: usize = 8;
   const FLOOR: usize = 4_096;
 
-  let mut dialects: Vec<(&str, fn(&str) -> Vec<String>)> = Vec::new();
+  let mut dialects: Vec<LabelledScalars> = Vec::new();
   #[cfg(feature = "graphql")]
   dialects.push(("gql", gql_scalars));
   #[cfg(feature = "graphqlx")]
