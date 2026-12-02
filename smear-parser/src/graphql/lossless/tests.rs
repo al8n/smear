@@ -2575,3 +2575,51 @@ fn the_doors_own_refusals_answer_their_own_codes() {
     "smear::syntax::nesting-limit"
   );
 }
+
+/// The scan allowance and the look-ahead meter at `spent`'s sentinel, where the count has stopped:
+/// both close, `(true, false)`, whatever the readings compare as. The cell is here rather than in
+/// `smear/tests/` because `allowances_from` is crate-private, and it drives that twin rather than
+/// `allowances` because no `TokenBudgetTally` a test can build holds a saturated `spent`.
+///
+/// The readings put both comparisons' left sides within the allowance at either spend, which is
+/// the case the comparisons alone would leave open: `look_ahead_spent` is half of `usize::MAX`, so
+/// the difference is about half as well, and `committed` makes the allowance a little over half.
+/// One item below the sentinel is the control, and both stay open there. Every number is a fraction
+/// of `usize::MAX`, so the cell reads the same at either pointer width.
+#[test]
+fn a_saturated_spend_closes_the_scan_allowance_and_the_look_ahead_meter() {
+  use crate::lossless::recover::{SCAN_ALLOWANCE_FACTOR, SCAN_ALLOWANCE_FLOOR, allowances_from};
+
+  let committed = usize::MAX / 16;
+  let look_ahead_spent = usize::MAX / 2;
+  let allowance = SCAN_ALLOWANCE_FACTOR
+    .saturating_mul(committed)
+    .saturating_add(SCAN_ALLOWANCE_FLOOR);
+  assert!(
+    allowance < usize::MAX,
+    "the allowance itself saturated, which is the other limit and not this one: {allowance}"
+  );
+  assert!(
+    look_ahead_spent <= allowance && usize::MAX - look_ahead_spent <= allowance,
+    "both readings must fit within the allowance at the sentinel, or the comparisons close on \
+     their own and the cell measures nothing"
+  );
+
+  assert_eq!(
+    allowances_from(usize::MAX - 1, look_ahead_spent, committed),
+    (false, true),
+    "one item below the sentinel `spent` still counts, and both readings fit"
+  );
+  assert_eq!(
+    allowances_from(usize::MAX, look_ahead_spent, committed),
+    (true, false),
+    "at the sentinel `spent` has stopped counting, so no reading may hold either allowance open"
+  );
+  // `look_ahead_spent` reaches the sentinel only with `spent` there, and the sentinel answers
+  // before the allowance does, saturated or not.
+  assert_eq!(
+    allowances_from(usize::MAX, usize::MAX, committed),
+    (true, false)
+  );
+  assert_eq!(allowances_from(usize::MAX, 0, usize::MAX), (true, false));
+}
