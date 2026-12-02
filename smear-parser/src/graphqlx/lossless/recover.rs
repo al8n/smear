@@ -910,7 +910,9 @@ const fn fits(depth: usize, limitation: usize, stack: usize) -> bool {
 /// however long a run of trivia or of crossed tokens stands there. A run of lexer errors is no
 /// token: tokora lexes it whole inside the one read that meets it and hands the parser none of
 /// it, so the cap does not count it, and a look-ahead lexes such a run in full where it reaches
-/// one.
+/// one. What it lexes there, with everything else it lexes, is left out of the recovery scan
+/// allowance and counted by the look-ahead meter instead, which bounds the runs the cap cannot:
+/// `crate::lossless::recover::allowances` reads both.
 const LOOK_AHEAD_CAP: usize = 256;
 
 /// What a look-ahead may still take of [`LOOK_AHEAD_CAP`], and whether it has met the cap, behind
@@ -1175,9 +1177,9 @@ lossless_production! {
     // that crate — `lossless_isolation.rs` enforces it. **Both numbers are produce-events**, and
     // the byte count that reads so naturally in this position is the unsound version: one comment
     // token carries arbitrarily many bytes, so bytes grow without the meter growing and the guard
-    // stays open. See `scan_allowance_exhausted`.
-    let exhausted = crate::lossless::recover::scan_allowance_exhausted(
-      inp.token_budget().spent(),
+    // stays open. See `allowances`.
+    let (exhausted, _) = crate::lossless::recover::allowances(
+      inp.token_budget(),
       inp.state().token().tokens(),
     );
     crate::lossless::recover::unexpected(
@@ -1201,9 +1203,9 @@ lossless_production! {
     // that crate — `lossless_isolation.rs` enforces it. **Both numbers are produce-events**, and
     // the byte count that reads so naturally in this position is the unsound version: one comment
     // token carries arbitrarily many bytes, so bytes grow without the meter growing and the guard
-    // stays open. See `scan_allowance_exhausted`.
-    let exhausted = crate::lossless::recover::scan_allowance_exhausted(
-      inp.token_budget().spent(),
+    // stays open. See `allowances`.
+    let (exhausted, _) = crate::lossless::recover::allowances(
+      inp.token_budget(),
       inp.state().token().tokens(),
     );
     crate::lossless::recover::resync_to(
@@ -1243,8 +1245,8 @@ lossless_production! {
     // `smear-lexer`'s, and `crate::lossless::recover` may not name that crate. It is the state at
     // the committed position, so a head that is only peeked is in neither number.
     let state: super::LexerState = inp.state();
-    let exhausted: bool = crate::lossless::recover::scan_allowance_exhausted(
-      inp.token_budget().spent(),
+    let (exhausted, _) = crate::lossless::recover::allowances(
+      inp.token_budget(),
       state.token().tokens(),
     );
     crate::lossless::recover::resync_to_closing(
@@ -1478,32 +1480,35 @@ lossless_production! {
   /// look-ahead, given back, takes the name and finds behind it, across any trivia, a token that
   /// starts a definition with it by [`starts_with`]'s test. Everywhere else they go on, and the
   /// name is a location misspelled, as main reads it: at a name spelled like no such keyword, at
-  /// the end of input behind the name, where the allowance is spent, and where the look-ahead
-  /// meets a stop or an error, or would take more than [`LOOK_AHEAD_CAP`] tokens.
+  /// the end of input behind the name, where the allowance is spent or the look-ahead meter is
+  /// shut, and where the look-ahead meets a stop or an error, or would take more than
+  /// [`LOOK_AHEAD_CAP`] tokens.
   ///
   /// No valid location is spelled like such a keyword, so no valid document makes the look-ahead.
-  /// What it lexes and gives back, at most [`LOOK_AHEAD_CAP`] tokens and any run of lexer errors
-  /// among them, the durable produce-event budget sees, and so does the allowance.
+  /// What it lexes, at most [`LOOK_AHEAD_CAP`] tokens and any run of lexer errors among them, the
+  /// durable produce-event budget sees. The allowance does not: the look-ahead is tokora's
+  /// `InputRef::look_ahead`, which counts what it lexed apart and puts back the tokens the cache
+  /// held, and the look-ahead meter counts it instead. `crate::lossless::recover::allowances` says
+  /// what each is.
   fn location_ends<'inp, Src, Ctx>(inp, keyword: Option<Keyword>, ends: &mut bool) {
     if !restarts_a_root(keyword) {
       return Ok(());
     }
-    // `unexpected`'s guard; `scan_allowance_exhausted` says what it is.
-    let exhausted = crate::lossless::recover::scan_allowance_exhausted(
-      inp.token_budget().spent(),
+    // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
+    let (_, look_ahead_open) = crate::lossless::recover::allowances(
+      inp.token_budget(),
       inp.state().token().tokens(),
     );
     let mut starts = false;
-    if !exhausted {
-      // Declined always, so every token the look-ahead reads, every report a lexer makes inside it
-      // and any stop it meets are taken back with it.
-      let mut reach = Reach::new();
-      inp.attempt(|inp| {
+    if look_ahead_open {
+      // Taken back always: every token the look-ahead reads, every report a lexer makes inside it
+      // and any stop it meets go with it, and what it lexed is left out of the allowance.
+      starts = inp.look_ahead(|inp| {
+        let mut reach = Reach::new();
         let mut read = false;
-        if location_ahead::<Src, Ctx>(inp, keyword, &mut reach, &mut read).is_ok() {
-          starts = read && !reach.spent();
-        }
-        None::<()>
+        location_ahead::<Src, Ctx>(inp, keyword, &mut reach, &mut read).is_ok()
+          && read
+          && !reach.spent()
       });
     }
     *ends = starts;
@@ -1535,14 +1540,17 @@ lossless_production! {
   ///
   /// The report goes first so that nothing the look-ahead spends of a durable budget can stop the
   /// parse in front of it, and the head is reported once whichever way the look-ahead goes. The
-  /// allowance is read where [`unexpected`] reads it, in front of the report, and governs the
-  /// look-ahead and the skip alike: where it is spent no look-ahead is made, and the skip takes
-  /// what [`unexpected`]'s would.
+  /// allowance and the look-ahead meter are read where [`unexpected`] reads its allowance, in
+  /// front of the report. Where the allowance is spent no look-ahead is made, and the skip takes
+  /// what [`unexpected`]'s would; where the meter alone is shut no look-ahead is made either, and
+  /// the head reads as [`unexpected`] reads it.
   ///
-  /// What the look-ahead costs is what it lexes, which it gives back to be lexed again: at most
-  /// [`LOOK_AHEAD_CAP`] tokens, trivia among them, the one it stops at and any run of lexer errors
-  /// among them, which the cap cannot count, once at this head. The durable produce-event budget
-  /// sees all of it, as the real cost it is, and so does the allowance, which reads that budget.
+  /// What the look-ahead costs is what it lexes: at most [`LOOK_AHEAD_CAP`] tokens, trivia among
+  /// them, the one it stops at and any run of lexer errors among them, which the cap cannot count,
+  /// once at this head. The durable produce-event budget sees all of it, as the real cost it is.
+  /// The allowance does not: the look-ahead is tokora's `InputRef::look_ahead`, which counts what
+  /// it lexed apart and puts back the tokens the cache held, so the skip behind it lexes none of
+  /// them again. The look-ahead meter counts it instead.
   fn unexpected_or_ends<'inp, Src, Ctx>(
     inp,
     expected: &'static [Kind],
@@ -1553,24 +1561,23 @@ lossless_production! {
     if inp.state().in_const_block() {
       return unexpected::<Src, Ctx>(inp, expected);
     }
-    // `unexpected`'s guard, read where it reads it; `scan_allowance_exhausted` says what it is.
-    let exhausted = crate::lossless::recover::scan_allowance_exhausted(
-      inp.token_budget().spent(),
+    // `unexpected`'s guard, read where it reads it, and the look-ahead meter; `allowances` says
+    // what each is.
+    let (exhausted, look_ahead_open) = crate::lossless::recover::allowances(
+      inp.token_budget(),
       inp.state().token().tokens(),
     );
     crate::lossless::recover::report_unexpected(inp, expected)?;
-    if !exhausted {
-      // Declined always, so every token the look-ahead reads, every report a lexer makes inside it
-      // and any stop it meets are taken back with it. A stop or an error is no evidence, and the
-      // skip below then meets it for real.
-      let mut found = false;
-      let mut reach = Reach::new();
-      inp.attempt(|inp| {
+    if look_ahead_open {
+      // Taken back always: every token the look-ahead reads, every report a lexer makes inside it
+      // and any stop it meets go with it, and what it lexed is left out of the allowance. A stop
+      // or an error is no evidence, and the skip below then meets it for real.
+      let found = inp.look_ahead(|inp| {
+        let mut reach = Reach::new();
         let mut read = false;
-        if ahead::<Src, Ctx>(inp, open_at, owner, &mut reach, &mut read).is_ok() {
-          found = read && !reach.spent();
-        }
-        None::<()>
+        ahead::<Src, Ctx>(inp, open_at, owner, &mut reach, &mut read).is_ok()
+          && read
+          && !reach.spent()
       });
       if found {
         *ends = true;
