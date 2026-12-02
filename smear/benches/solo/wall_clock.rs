@@ -46,14 +46,26 @@
 //! could not build: `ci/perf/run.sh` declines to compare two revisions whose instruments differ in
 //! their targets.
 //!
+//! # The executor's rows, which only this binary reads
+//!
+//! Beside `perf`'s workloads this binary reads the execute family: draft §6 execution through
+//! `smear::proto`, in `perf/execute.rs`. That is why this target requires `proto` and `peak_alloc`
+//! does not. The rows are this binary's for the reason the count mode is: they exist to be
+//! counted, and a criterion target beside them would never be.
+//!
 //! # Usage
 //!
-//!     cargo bench -p smear --features validator --bench wall_clock
-//!     cargo bench -p smear --features validator --bench wall_clock -- --rounds 7 --json out.json
+//!     cargo bench -p smear --features proto --bench wall_clock
+//!     cargo bench -p smear --features proto --bench wall_clock -- --rounds 7 --json out.json
 //!     <binary> --list
 //!     <binary> --only parse_executable --size hi --iterations 10
 
 mod perf;
+
+// Not `perf::execute`: `perf` is `peak_alloc`'s module too, and that target does not require
+// `proto`. `ci/perf/sides.py` follows this `#[path]` like any other module.
+#[path = "perf/execute.rs"]
+mod execute;
 
 use std::{
   hint::black_box,
@@ -72,9 +84,11 @@ const MAX_ITERS: u64 = 100_000;
 
 fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
-  match perf::request(&args, true) {
-    Request::Measure { json, rounds } => clock(json, rounds.unwrap_or(5)),
-    Request::List => perf::list(),
+  // `perf`'s workloads, then the executor's: the order `--list` prints and the tables keep.
+  let rows: Vec<&'static Workload> = WORKLOADS.iter().chain(execute::WORKLOADS).collect();
+  match perf::request(&args, Some(rows.as_slice())) {
+    Request::Measure { json, rounds } => clock(&rows, json, rounds.unwrap_or(5)),
+    Request::List => perf::list(&rows),
     Request::Count {
       workload,
       size,
@@ -99,13 +113,13 @@ fn count(workload: &Workload, size: Size, iterations: u64) {
   println!("{} {} {iterations}", workload.name, size.as_str());
 }
 
-/// The measuring mode: every workload at both sizes, by wall clock.
-fn clock(destination: Option<String>, rounds: usize) {
+/// The measuring mode: every one of `rows` at both sizes, by wall clock.
+fn clock(rows: &[&'static Workload], destination: Option<String>, rounds: usize) {
   perf::warm_up();
 
-  let readings: Vec<Reading> = WORKLOADS
+  let readings: Vec<Reading> = rows
     .iter()
-    .map(|workload| {
+    .map(|&workload| {
       perf::assert_doubling(workload);
       Reading {
         name: workload.name,

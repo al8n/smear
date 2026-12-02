@@ -390,11 +390,13 @@ icount_j1_rows=lex_graphqlx_syntactic,parse_graphqlx_type_system,parse_graphqlx_
 
 # ── THE INSTRUMENT, AS CARGO KNOWS IT ───────────────────────────────────────────────────────
 #
-# Two bench targets of one package, built with the features their `required-features` names. The
-# merge-base must declare both, at the same paths; every file they read is derived from their
-# sources (see the header), so nothing in this script names one.
+# Two bench targets of one package, built with every feature their `required-features` name:
+# `graphqlx` and `validator` for both, and `proto` for `wall_clock` alone, whose execute family
+# runs the executor and is not read by `peak_alloc`. The merge-base must declare both, at the same
+# paths; every file they read is derived from their sources (see the header), so nothing in this
+# script names one.
 perf_package=smear
-perf_features=graphqlx,validator
+perf_features=graphqlx,validator,proto
 perf_targets=(peak_alloc wall_clock)
 
 # ── THE BUILD PROFILE, PINNED FOR BOTH SIDES ────────────────────────────────────────────────
@@ -641,7 +643,7 @@ resolve_locks() {
 # binaries whose allocation of a panic message would differ for a reason nothing here changed. Both
 # map to the same name.
 #
-# `--features graphqlx,validator` and both `--bench` names are spelled out. Naming a target is LOUD
+# `--features "$perf_features"` and both `--bench` names are spelled out. Naming a target is LOUD
 # when its `required-features` are unmet (`exit 101, "requires the features: ..."`) where a filter
 # that matches nothing warns and exits 0; `smear/Cargo.toml`'s bench header carries the four
 # measured cases.
