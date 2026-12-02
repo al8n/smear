@@ -12,14 +12,14 @@
 //! So the split follows the same line as everything else here: `proto` runs the control flow and
 //! raises the three field errors §6.4.1 specifies, and the arguments that survive arrive as an
 //! [`ArgumentSource`] — a statement of *which* of the sources supplies this argument, with the
-//! literal the document already holds. The driver reads it; the document is not copied and no
+//! literal the document or the schema already holds. The driver reads it; neither is copied and no
 //! value is built.
 //!
 //! A bare variable is the one source that carries a value rather than a reference into the
-//! document, because there is no document text to point at: the value is the driver's own, read
-//! once by step 5.d and moved through. That is not a copy the split introduced — it replaces the
-//! second [`Values::variable`](super::Values::variable) call a name-only source would have forced,
-//! and it is what makes the value the driver resolves with the value §6.4.1 checked.
+//! document or the schema, because there is no text to point at: the value is the driver's own,
+//! read once by step 5.d and moved through. That is not a copy the split introduced — it replaces
+//! the second [`Values::variable`](super::Values::variable) call a name-only source would have
+//! forced, and it is what makes the value the driver resolves with the value §6.4.1 checked.
 //!
 //! # Where that line falls, exactly
 //!
@@ -39,18 +39,18 @@
 //! caught, and [`handle_field_error`](super::Executor::handle_field_error) with
 //! [`FieldRequest::path`] is how it is reported.
 //!
-//! [`ArgumentSource::SchemaDefault`] carries a known limit of the schema representation.
-//! [`DefaultKind`](smear_compiler::schema::DefaultKind) reduces a declared default to two bits —
-//! present, and null — because that is all the validator ever needed. So `proto` can say *that*
-//! draft §6.4.1 step 5.h.i applies and cannot say what the default's content is, and the driver,
-//! which owns the SDL, supplies it. Teaching the schema to retain default literals would let
-//! `proto` supply the content directly; the variant is where that would land, and a driver's
-//! `match` would not have to change.
+//! [`ArgumentSource::SchemaDefault`] carries the default itself. The schema keeps each declared
+//! default twice: as [`DefaultKind`](smear_compiler::schema::DefaultKind)'s two bits — present,
+//! and null — which are all the validator and draft §6.4.1's decision read, and as the literal the
+//! default was declared with, a [`DefaultValue`]. `proto` decides on the first and hands the driver
+//! the second, and building the driver's value from it is the driver's, as it is for a written
+//! literal. The literal owns its text, so the driver reads it without the schema, which a
+//! [`FieldRequest`] does not lend.
 
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::SimpleSpan;
 
-use smear_compiler::schema::{PackedType, Schema, Sym, TypeId};
+use smear_compiler::schema::{DefaultValue, PackedType, Schema, Sym, TypeId};
 use smear_parser::graphql::ast::{Field, InputValue, SelectionSet};
 
 use super::response::{FlatRun, Path, Slot};
@@ -252,10 +252,11 @@ pub enum ArgumentSource<'a, S, V> {
   /// borrow already requires of anything read out of a [`FieldRequest`].
   Variable(NamedVariable<'a, V>),
   /// No value reached the argument and the schema declares a default, so draft §6.4.1 step 5.b
-  /// or 5.d says the default applies.
-  #[unwrap(ignore)]
-  #[try_unwrap(ignore)]
-  SchemaDefault,
+  /// or 5.d says the default applies: this one, the literal the schema declared it with.
+  ///
+  /// It is the literal as written, as [`Literal`](Self::Literal)'s is, so coercing it to the
+  /// argument's type is the driver's too. It borrows from the schema, not from the document.
+  SchemaDefault(&'a DefaultValue),
 }
 
 /// One argument of a field request.

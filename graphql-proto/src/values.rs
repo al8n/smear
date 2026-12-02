@@ -153,8 +153,9 @@ impl core::fmt::Display for Leaf<'_> {
 /// [`Node`](crate::Node) and not one constructor here. Argument values reach the driver as
 /// [`ArgumentSource`](crate::ArgumentSource), which is a decision and not a value `proto`
 /// built: it resolves draft §6.4.1's control flow, says *which* of the sources supplies each
-/// argument, and hands back either the literal the document already holds or the driver's own
-/// value for a variable — read once by §6.4.1 and moved through, never minted.
+/// argument, and hands back the literal the document already holds, the default the schema
+/// already holds, or the driver's own value for a variable — read once by §6.4.1 and moved
+/// through, never minted.
 pub trait Values {
   /// A resolved value: whatever the driver's representation is.
   ///

@@ -11,6 +11,10 @@ All notable changes to Smear are documented in this file.
   `Enum` as spelled, a string's value with its escapes resolved, or a list's or an object's
   canonical text; `children()` iterates a list's items or an object's fields, as
   `DefaultChildren`, and `name()` is a field's name.
+- `graphql-proto`!: `ArgumentSource::SchemaDefault` carries the argument's `&DefaultValue`, where
+  it carried nothing, so a `match` that names the variant binds it: `SchemaDefault(_)`. Like the
+  other variants with data, it derives `unwrap_schema_default` and `try_unwrap_schema_default`, by
+  value, by reference and by mutable reference.
 - `smear-compiler`! and `smear`: `smear-schema`, `smear-semantics` and `smear-analysis` are folded
   into `smear-compiler`, and the set is five crates from this release. Under `smear` no path and no
   feature changes: `smear::diagnostic`, `smear::validator`, `smear::validator::schema` and

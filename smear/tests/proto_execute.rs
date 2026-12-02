@@ -34,7 +34,7 @@ use smear::{
     RequestErrorCeiling, RequestErrorEntry, RequestErrorResult, Resource, Response, ResponseStream,
     SetExtensionsError, SourceEventError, StartError, Values,
   },
-  validator::{Budget, Collect, First, Schema, Scratch, validate_executable},
+  validator::{Budget, Collect, First, Schema, Scratch, schema::ConstKind, validate_executable},
 };
 
 // ------------------------------------------------------------------------------------------
@@ -1095,6 +1095,65 @@ fn a_variable_argument_delivers_the_value_that_passed_the_check() {
     space.variables.is_empty(),
     "the executor read the variable, so the consuming table is empty"
   );
+}
+
+/// An argument that takes its default delivers the literal the schema declared it with.
+///
+/// Draft §6.4.1 step 5.h.i applies a declared default when no value reaches the argument: when the
+/// document leaves the argument out, and when the variable it wrote is one the request does not
+/// supply. Both reach the driver as [`ArgumentSource::SchemaDefault`] carrying the default as the
+/// schema wrote it, with a string's value decoded. A nullable argument with no default is left out.
+#[test]
+fn an_argument_that_takes_its_default_delivers_the_declared_literal() {
+  const SDL: &str = r#"
+    type Query {
+      pick(first: Int = 10, order: Order = DESC, tags: [String] = ["a\nb"], plain: Int): Int
+    }
+    enum Order { ASC DESC }
+  "#;
+  let query = "query ($n: Int) { pick(first: $n) }";
+  assert_valid(SDL, query);
+  let (schema, document) = compile(SDL, query);
+  let mut space = Space::default();
+  let mut executor = Executor::new(&schema, &document);
+  executor
+    .start(&mut space, None, obj(Vec::new()))
+    .expect("the operation resolves");
+
+  let request = executor.poll_resolve(&mut space).expect("pick is offered");
+  let id = request.id();
+  let mut delivered: Vec<_> = request
+    .arguments()
+    .iter()
+    .map(|argument| match argument.source() {
+      ArgumentSource::SchemaDefault(default) => {
+        // The literal is the schema's, so what is read out of it outlives the request.
+        let default = *default;
+        let root = default.root();
+        let items: Vec<&str> = root.children().map(|item| item.text()).collect();
+        (argument.name(), root.kind(), root.text(), items)
+      }
+      other => panic!(
+        "`{}` takes its default and arrived as {other:?}",
+        argument.name()
+      ),
+    })
+    .collect();
+  delivered.sort_unstable_by_key(|(name, ..)| *name);
+  assert_eq!(
+    delivered,
+    [
+      ("first", ConstKind::Int, "10", vec![]),
+      ("order", ConstKind::Enum, "DESC", vec![]),
+      ("tags", ConstKind::List, r#"["a\nb"]"#, vec!["a\nb"]),
+    ]
+  );
+
+  executor.handle_resolved(&mut space, id, J::Int(1));
+  assert!(executor.poll_resolve(&mut space).is_none());
+  let response = executor.poll_response().expect("nothing is outstanding");
+  assert!(response.is_ok(), "{:?}", response.errors().next());
+  assert_eq!(render(&response.data()), r#"{"pick":1}"#);
 }
 
 /// Draft §6.4 `MergeSelectionSets`: one response key, both sub-selections, in document order.
