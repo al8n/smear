@@ -3759,6 +3759,21 @@ mod lossless {
     }
   }
 
+  /// What a look-ahead lexes is no part of the scan allowance. A run of lexer errors inside the
+  /// body it crosses is lexed whole and is no token, so the cap does not count it, and a
+  /// look-ahead that lexed five thousand of them and was charged for them spent the allowance: the
+  /// list's next scan took one token, and `T` was lost. The look-ahead's lexing is counted apart,
+  /// so the scan behind it runs as main's, and `T` keeps its field.
+  #[test]
+  fn a_look_ahead_leaves_the_scan_allowance_to_the_scans() {
+    let text = ["type T @d({(x y)", &"?".repeat(5000), "}) { f: Int }"].concat();
+    assert_eq!(
+      written(&read(&text).tree, K::FieldDefinition),
+      ["f: Int"],
+      "{text}"
+    );
+  }
+
   /// The reading that would take a look-ahead's evidence requests a parser frame at a group's own
   /// opener, and at `set!` or `map!` in front of the `{` it asks for next, and the look-ahead asks
   /// for both. Codex's witness, under a nesting ceiling of one: `@e`'s arguments would take the

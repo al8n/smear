@@ -2029,3 +2029,242 @@ fn the_falsifier_is_a_known_difference() {
      two-sided test.)"
   );
 }
+
+/// The allowance's three readings at a parse's last recovery call, and the scans it refused.
+///
+/// Each reading only climbs through a parse, so each peak the instrument keeps is the last call's,
+/// and `spent - look_ahead_spent` is the difference the guard read there.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+#[derive(Debug)]
+struct Readings {
+  spent: usize,
+  look_ahead_spent: usize,
+  committed: usize,
+  refusals: usize,
+}
+
+/// `parse`'s answer, and what it left in the allowance's instrument.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn readings<T>(parse: impl FnOnce() -> T) -> (T, Readings) {
+  scan_allowance::reset();
+  let answer = parse();
+  let readings = Readings {
+    spent: scan_allowance::peak_spent(),
+    look_ahead_spent: scan_allowance::peak_look_ahead_spent(),
+    committed: scan_allowance::peak_committed(),
+    refusals: scan_allowance::refusals(),
+  };
+  (answer, readings)
+}
+
+/// The type-system root of each dialect this build has, by label.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+#[allow(clippy::vec_init_then_push)]
+fn type_system_roots() -> Vec<(&'static str, fn(&str) -> (usize, usize))> {
+  let mut roots: Vec<(&'static str, fn(&str) -> (usize, usize))> = Vec::new();
+  #[cfg(feature = "graphql")]
+  roots.push(("gql", gql_type_system));
+  #[cfg(feature = "graphqlx")]
+  roots.push(("gqlx", gqlx_type_system));
+  assert!(
+    !roots.is_empty(),
+    "no dialect is enabled, so a test over these roots would pass without checking anything"
+  );
+  roots
+}
+
+/// A look-ahead that finds nothing leaves the guard's two inputs where it found them: the
+/// difference it reads, `spent - look_ahead_spent`, and `committed`. `spent` keeps what the
+/// look-ahead lexed, which is what `look_ahead_spent` adds.
+///
+/// A directive definition makes a look-ahead at a location spelled like a keyword a root restarts
+/// at, and nowhere else: the control spells the location `tipe`, which is reported and read the
+/// same, a location misspelled, with no look-ahead. Behind the name stand a run of lexer errors and
+/// a `:`, so the look-ahead lexes the run and finds no definition starting there. The rest of each
+/// text is junk at the root, and the last recovery calls stand at the same place in both. The
+/// look-ahead puts back the name the cache held, so the read after it lexes nothing again.
+///
+/// Made as an `attempt`, the look-ahead left all it lexed in the difference, and the name too,
+/// which the rollback dropped from the cache and the next read lexed again.
+#[test]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn a_look_ahead_that_finds_nothing_leaves_the_guards_inputs_where_it_found_them() {
+  let run = "?".repeat(1_000);
+  for (dialect, root) in type_system_roots() {
+    let looked = format!("directive @d on FIELD | type {run} : x");
+    let control = format!("directive @d on FIELD | tipe {run} : x");
+    let (_, at) = readings(|| root(&looked));
+    let (_, without) = readings(|| root(&control));
+    assert_eq!(
+      without.look_ahead_spent, 0,
+      "{dialect}: the control made a look-ahead, so it is no control: {without:?}"
+    );
+    assert!(
+      at.look_ahead_spent >= 1_000,
+      "{dialect}: the look-ahead did not lex the run behind the name, so nothing here is \
+       measured: {at:?}"
+    );
+    assert_eq!(
+      at.committed, without.committed,
+      "{dialect}: the look-ahead moved `committed`: {at:?} against {without:?}"
+    );
+    assert_eq!(
+      at.spent - at.look_ahead_spent,
+      without.spent,
+      "{dialect}: the look-ahead moved the difference the guard reads: {at:?} against \
+       {without:?}. What it lexed belongs to `look_ahead_spent`, and the read after it lexes \
+       nothing the look-ahead found in the cache"
+    );
+  }
+}
+
+/// The class E shape with its run of lexer errors in front of the head: the look-ahead leaves the
+/// guard's inputs where it found them here too, which it can only do by putting back the token
+/// the cache held.
+///
+/// A list on a type's header makes a look-ahead at a `{` and one on a scalar's does not, so the
+/// scalar is the control: the same report at the same `{`, the same skip, and the same reading
+/// after it. The peek that found the `{` lexed the run in front of it. A look-ahead that dropped
+/// the `{` from the cache would have the skip lex the run and the `{` again, outside every
+/// look-ahead, and the difference would read a thousand items high.
+///
+/// It loses no definition either way: the run's errors enter `committed` when the `{` is taken,
+/// so lexing it twice cannot outrun the allowance. This pins the exactness.
+#[test]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn a_look_ahead_behind_a_run_of_lexer_errors_lexes_neither_again() {
+  let run = "?".repeat(1_000);
+  for (dialect, root) in type_system_roots() {
+    let looked = format!("type T @d({run}{{(x y)}} )");
+    let control = format!("scalar T @d({run}{{(x y)}} )");
+    let (_, at) = readings(|| root(&looked));
+    let (_, without) = readings(|| root(&control));
+    assert_eq!(
+      without.look_ahead_spent, 0,
+      "{dialect}: a scalar's header made a look-ahead, so it is no control: {without:?}"
+    );
+    assert!(
+      at.look_ahead_spent > 0,
+      "{dialect}: the type's header made no look-ahead at its `{{`, so nothing here is measured: \
+       {at:?}"
+    );
+    assert_eq!(
+      at.committed, without.committed,
+      "{dialect}: the look-ahead moved `committed`: {at:?} against {without:?}"
+    );
+    assert_eq!(
+      at.spent - at.look_ahead_spent,
+      without.spent,
+      "{dialect}: the look-ahead moved the difference the guard reads: {at:?} against \
+       {without:?}. A difference a thousand items high is the run in front of the `{{` lexed \
+       again, after a look-ahead that did not put back the cache"
+    );
+    assert_eq!(
+      at.refusals + without.refusals,
+      0,
+      "{dialect}: {at:?} {without:?}"
+    );
+  }
+}
+
+/// The scalars a dialect's type-system root reads in `src`, each as it is written.
+#[cfg(feature = "graphql")]
+fn gql_scalars(src: &str) -> Vec<String> {
+  use smear::parser::graphql::kinds::SyntaxKind as K;
+  smear::parser::graphql::lossless::parse_type_system_document(src)
+    .syntax()
+    .descendants()
+    .filter(|node| node.kind() == K::ScalarTypeDefinition)
+    .map(|node| node.text().to_string().trim().to_string())
+    .collect()
+}
+
+/// `gql_scalars`' GraphQLx twin.
+#[cfg(feature = "graphqlx")]
+fn gqlx_scalars(src: &str) -> Vec<String> {
+  use smear::parser::graphqlx::kinds::SyntaxKind as K;
+  smear::parser::graphqlx::lossless::parse_type_system_document(src)
+    .syntax()
+    .descendants()
+    .filter(|node| node.kind() == K::ScalarTypeDefinition)
+    .map(|node| node.text().to_string().trim().to_string())
+    .collect()
+}
+
+/// A type's header whose list makes two look-aheads, `errors` lexer errors in front of what the
+/// second would find. The first, at the `{`, reads the body and the string behind it, then the
+/// run, and runs out of its 256 tokens in the blanks behind the run. The second, at the string,
+/// is a hundred and three tokens nearer the scalar and reaches it.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn two_look_aheads(errors: usize) -> String {
+  [
+    "type T @d({",
+    &" ".repeat(100),
+    "} \"s\" ",
+    &"?".repeat(errors),
+    &" ".repeat(200),
+    "scalar S",
+  ]
+  .concat()
+}
+
+/// Where what the look-aheads have lexed passes `8 * committed + 4096`, the meter is shut and no
+/// look-ahead is made: the list reads its head as main reads it.
+///
+/// The first look-ahead lexes the run and finds nothing. With a run of one error the meter stays
+/// open, the second look-ahead finds `scalar S` behind the string, and the list ends in front of
+/// it, so the string is the scalar's description. With a run of eight thousand, the first
+/// look-ahead's share passes the meter's figure while the parse has committed about a hundred and
+/// ten items: the guard is open, since the share is left out of it, and the meter is shut. So the
+/// string is reported and skipped as main skips it, the list ends at `scalar` by the window's test
+/// of the name, and the scalar has no description.
+#[test]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+#[allow(clippy::vec_init_then_push)]
+fn the_look_ahead_meter_shuts_and_the_list_reads_its_head_as_main_does() {
+  // `SCAN_ALLOWANCE_FACTOR` and `SCAN_ALLOWANCE_FLOOR`, which the meter shares; see
+  // `max_tokens_does_not_bound_the_work_the_scan_allowance_does` for why they are copied.
+  const FACTOR: usize = 8;
+  const FLOOR: usize = 4_096;
+
+  let mut dialects: Vec<(&str, fn(&str) -> Vec<String>)> = Vec::new();
+  #[cfg(feature = "graphql")]
+  dialects.push(("gql", gql_scalars));
+  #[cfg(feature = "graphqlx")]
+  dialects.push(("gqlx", gqlx_scalars));
+  assert!(
+    !dialects.is_empty(),
+    "no dialect is enabled, so this test would pass without checking anything"
+  );
+
+  for (dialect, scalars) in dialects {
+    let (written, at) = readings(|| scalars(&two_look_aheads(1)));
+    assert!(
+      at.look_ahead_spent <= FACTOR * at.committed + FLOOR,
+      "{dialect}: the meter is shut on one error, so this is no control: {at:?}"
+    );
+    assert!(
+      matches!(written.as_slice(), [scalar] if scalar.starts_with("\"s\"")),
+      "{dialect}: with the meter open the second look-ahead finds `scalar S` and the string is its \
+       description: {written:?}"
+    );
+
+    let (written, at) = readings(|| scalars(&two_look_aheads(8_000)));
+    assert!(
+      at.look_ahead_spent > FACTOR * at.committed + FLOOR,
+      "{dialect}: what the first look-ahead lexed did not pass the meter's figure at the string, \
+       so the meter was never asked to shut: {at:?}"
+    );
+    assert_eq!(
+      at.refusals, 0,
+      "{dialect}: the guard refused, so it is the guard and not the meter that kept the second \
+       look-ahead from being made: {at:?}"
+    );
+    assert_eq!(
+      written,
+      ["scalar S"],
+      "{dialect}: with the meter shut the string is the list's junk, as main reads it, and the \
+       scalar has no description"
+    );
+  }
+}
