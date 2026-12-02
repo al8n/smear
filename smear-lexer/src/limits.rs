@@ -822,7 +822,8 @@ impl LosslessLimits {
   /// `8 * committed + 4096`, bounds the recovery scans, and the look-ahead meter beside it bounds
   /// the look-aheads a broken definition header makes by the same figure, so the multiplier to size
   /// it with is `16 * committed + 8192`, plus the calls in flight, or `8 * committed + 4096` for a
-  /// document that makes no look-ahead.
+  /// document that makes no look-ahead. The calls in flight are bounded by the document rather
+  /// than by a constant; [`max_tokens`](Self::max_tokens) says why.
   ///
   /// # A refusal is terminal and it is one diagnostic
   ///
@@ -946,9 +947,11 @@ impl LosslessLimits {
   /// figure bounds it apart. **A `with_max_tokens(n)` budget therefore permits on the order of
   /// `16n + 8192` produce-events rather than `n`**, plus the recovery call and the look-ahead in
   /// flight, and `8n + 4096` on a document that makes no look-ahead; that module's docs are where
-  /// the two constants and their derivation live. A caller who wants that number bounded
-  /// outright, rather than bounded by a multiple, sets
-  /// [`max_produce_events`](Self::max_produce_events) beside this one.
+  /// the two constants and their derivation live. The work in flight is not in that figure and has
+  /// no constant bound: a look-ahead's 256-token cap counts the tokens the parser is handed, and a
+  /// run of lexer errors hands it none, so one admitted look-ahead can cross a run as long as the
+  /// input. A caller who wants that number bounded outright, rather than bounded by a multiple,
+  /// sets [`max_produce_events`](Self::max_produce_events) beside this one.
   ///
   /// Measured, because the multiplier is the whole of the difference, on a document that makes no
   /// look-ahead: `[ type ] ` repeated 2 000 times is 12 000 lexical items;

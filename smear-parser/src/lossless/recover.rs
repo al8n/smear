@@ -269,6 +269,13 @@
 //! re-lexing neither comparison meters, the single-token probes and the peek windows a header's
 //! list opens, comes on top of both.
 //!
+//! `16 * T + 8192` leaves out the work in flight, and that work is bounded by the document rather
+//! than by a constant. The calls in flight are admitted while the comparisons are open and cost
+//! what they cross: a scan, the tail it crosses, and a look-ahead, the runs of lexer errors it
+//! crosses as well as its tokens. A look-ahead's cap counts the tokens the parser is handed, and a
+//! run of lexer errors hands it none, so one admitted look-ahead can cross a run as long as the
+//! input.
+//!
 //! On a 32-bit target `spent` saturates at `u32::MAX` produce-events, which this total reaches at
 //! a document of about 226 million items, where it reached it at about 429 million while the
 //! look-aheads were charged to the guard. Past that `spent` stops counting, and a count that has
