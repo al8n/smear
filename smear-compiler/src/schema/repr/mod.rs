@@ -21,6 +21,10 @@
 //! `Send + Sync` by construction, which is what forbids lazy interning and per-query memoisation
 //! inside it.
 
+// Crate-visible rather than private so that the builder, the one place a `DefaultValue` is made,
+// can write its nodes: the type has no public constructor. A plain comment rather than a doc
+// comment, so that the module's own header is its one doc fragment.
+pub(crate) mod default;
 mod location;
 mod meta;
 /// Crate-visible rather than private so that the module's hash is reachable from the one other
@@ -31,6 +35,7 @@ pub(crate) mod name;
 mod table;
 mod ty;
 
+pub use default::{ConstKind, DefaultChildren, DefaultNode, DefaultValue};
 pub use location::{DirectiveLocation, DirectiveLocations};
 pub use meta::{
   Deprecation, DirectiveMeta, EnumValueMeta, FieldMeta, InputValueMeta, Text, TypeMeta,
@@ -47,16 +52,22 @@ use std::boxed::Box;
 /// The sentinel [`Schema::type_of_sym`] stores for a symbol that names no type.
 const NOT_A_TYPE: u32 = u32::MAX;
 
+/// The sentinel [`Schema::default_of`] stores for an input value that declares no default.
+///
+/// Crate-visible because the builder writes the table. The schema holds fewer than `u32::MAX`
+/// input values, so no default is at this position.
+pub(crate) const NO_DEFAULT: u32 = u32::MAX;
+
 /// A built, immutable GraphQL schema.
 ///
 /// One owned value with no borrows of the SDL it came from: names are interned into a byte arena,
 /// every child list is a range into a flat table, and schema-side default values are reduced to
-/// [`DefaultKind`] for validation. What draft §4 introspection returns beyond the shape —
-/// descriptions, deprecation, `specifiedByURL` and each default's canonical text — is decoded into
-/// a text arena the schema owns and addressed by [`Text`]. That is what lets a `Schema` be built
-/// from a `TypeSystemDocument<S>` for *any* source slice type and then outlive it — `'static`-able,
-/// `Send + Sync`, and safe to hand across an FFI boundary without keeping the request buffer
-/// alive.
+/// [`DefaultKind`] for validation and kept whole, each as a [`DefaultValue`], for execution. What
+/// draft §4 introspection returns beyond the shape — descriptions, deprecation, `specifiedByURL`
+/// and each default's canonical text — is decoded into a text arena the schema owns and addressed
+/// by [`Text`]. That is what lets a `Schema` be built from a `TypeSystemDocument<S>` for *any*
+/// source slice type and then outlive it — `'static`-able, `Send + Sync`, and safe to hand across
+/// an FFI boundary without keeping the request buffer alive.
 ///
 /// All the cost is in the build. Everything a validation rule would otherwise derive per query is
 /// precomputed here: field lookup tables sorted for binary search, interface implementors as
@@ -130,6 +141,16 @@ pub struct Schema {
   /// Aligned with [`Schema::directives`]: the document's directives in the order it defined them,
   /// then the specified ones it did not spell out.
   pub(crate) directive_order: Box<[u32]>,
+  /// Every declared default, as the literal it wrote. [`Schema::default_of`] says whose each one
+  /// is.
+  ///
+  /// A side table of the defaults alone, rather than a literal on every input row: most input
+  /// values declare none, and a [`DefaultValue`] owns its nodes and its text, because a resolver
+  /// is handed one with no schema to read a shared table through.
+  pub(crate) defaults: Box<[DefaultValue]>,
+  /// Aligned with [`Schema::inputs`]: each row's position in [`Schema::defaults`], or
+  /// [`NO_DEFAULT`] where the input value declares none.
+  pub(crate) default_of: Box<[u32]>,
 }
 
 impl Schema {
@@ -304,6 +325,48 @@ impl Schema {
   #[inline]
   pub fn members_of(&self, id: TypeId) -> &[TypeId] {
     self.type_def(id).members().slice(&self.members)
+  }
+
+  // -- declared defaults --------------------------------------------------------------------
+
+  /// Returns the default an argument declares, as the literal it wrote, or `None` when it declares
+  /// none.
+  ///
+  /// `args` is a [`FieldDef`]'s or a [`DirectiveDef`]'s argument range and `at` a position in
+  /// [`Schema::inputs`] of it, so the answer belongs to the row whose [`DefaultKind`] says whether
+  /// a default is declared. It is the value draft §6.4.1 gives an argument the request does not
+  /// supply.
+  #[inline]
+  pub fn input_default(&self, args: Range32, at: usize) -> Option<&DefaultValue> {
+    self.default_at(*args.slice(&self.default_of).get(at)?)
+  }
+
+  /// Returns the default an input object's field declares, as the literal it wrote, or `None`
+  /// when it declares none and for every kind but an input object.
+  ///
+  /// `at` is a position in [`Schema::input_fields_of`]. It is the value draft §3.10's input
+  /// coercion gives a field that the value being coerced leaves out.
+  ///
+  /// # Panics
+  ///
+  /// As [`Schema::type_meta`].
+  #[inline]
+  pub fn input_field_default(&self, id: TypeId, at: usize) -> Option<&DefaultValue> {
+    let def = self.type_def(id);
+    match def.kind() {
+      TypeKind::InputObject => self.default_at(*def.fields().slice(&self.default_of).get(at)?),
+      _ => None,
+    }
+  }
+
+  /// The default at a position [`Schema::default_of`] holds: `None` for [`NO_DEFAULT`], and for a
+  /// position past the table, which only a handle another schema issued can lead to.
+  #[inline]
+  fn default_at(&self, index: u32) -> Option<&DefaultValue> {
+    match index {
+      NO_DEFAULT => None,
+      index => self.defaults.get(index as usize),
+    }
   }
 
   // -- directives ---------------------------------------------------------------------------
@@ -628,11 +691,13 @@ fn ordered<'a, T, M>(
     .filter_map(move |&at| Some((rows.get(at as usize)?, meta.get(at as usize)?)))
 }
 
-// The three static facts the whole design rests on, checked by the compiler rather than argued.
-// A `Cell`, an `Rc` or a raw pointer anywhere in the tables would fail this.
+// The static facts the whole design rests on, checked by the compiler rather than argued. A
+// `Cell`, an `Rc` or a raw pointer anywhere in the tables would fail this. `DefaultValue` is named
+// on its own, though `Schema` holds it, because a resolver is handed one with no schema around it.
 const _: () = {
   const fn assert_send_sync<T: Send + Sync>() {}
   let _ = assert_send_sync::<Schema>;
   let _ = assert_send_sync::<TypeDef>;
   let _ = assert_send_sync::<PackedType>;
+  let _ = assert_send_sync::<DefaultValue>;
 };

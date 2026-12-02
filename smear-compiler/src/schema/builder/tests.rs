@@ -740,3 +740,149 @@ fn every_order_table_is_a_permutation_of_its_groups() {
   assert_eq!(schema.directive_meta.len(), schema.directives.len());
   assert_eq!(schema.directive_order.len(), schema.directives.len());
 }
+
+/// Every declared default is kept as the literal it wrote, found by its row's position in the
+/// sym-sorted group whatever order the document declared the group in: a field's arguments, an
+/// input object's fields and a directive's arguments.
+#[test]
+fn every_declared_default_is_kept_beside_its_row() {
+  const SDL: &str =
+    "type Query { f(z: Int = 3, a: String = \"x\u{5c}ty\", m: Size, n: [Int] = [1, 2]): Int }
+     enum Size { S M L }
+     input Range { lo: Int, hi: Int }
+     input Filter { z: Size = M, y: Int, x: Range = {lo: 1} }
+     directive @tag(b: Boolean = true, a: Int) on FIELD";
+  let schema = Schema::build(&parse(SDL)).expect("an ordinary schema");
+
+  /// Each row of a group by name, beside the kind and text of the literal its position finds,
+  /// which is there exactly when the row's `DefaultKind` says a default is.
+  fn by_name<'s>(
+    schema: &'s Schema,
+    rows: &[InputValueDef],
+    at: impl Fn(usize) -> Option<&'s DefaultValue>,
+  ) -> Vec<(&'s str, Option<(ConstKind, &'s str)>)> {
+    let mut read: Vec<_> = rows
+      .iter()
+      .enumerate()
+      .map(|(position, row)| {
+        let name = schema.name(row.name());
+        let literal = at(position).map(|default| (default.root().kind(), default.root().text()));
+        assert_eq!(
+          literal.is_some(),
+          row.default_kind().is_present(),
+          "{name}: a literal exactly where the row declares a default"
+        );
+        (name, literal)
+      })
+      .collect();
+    read.sort_unstable_by_key(|(name, _)| *name);
+    read
+  }
+
+  let (query, _) = schema.type_by_name(b"Query").expect("Query");
+  let args = schema
+    .field(query, schema.sym(b"f").expect("f is interned"))
+    .expect("f")
+    .args();
+  assert_eq!(
+    by_name(&schema, schema.inputs(args), |at| schema
+      .input_default(args, at)),
+    [
+      ("a", Some((ConstKind::String, "x\ty"))),
+      ("m", None),
+      ("n", Some((ConstKind::List, "[1, 2]"))),
+      ("z", Some((ConstKind::Int, "3"))),
+    ]
+  );
+
+  let (filter, _) = schema.type_by_name(b"Filter").expect("Filter");
+  assert_eq!(
+    by_name(&schema, schema.input_fields_of(filter), |at| {
+      schema.input_field_default(filter, at)
+    }),
+    [
+      ("x", Some((ConstKind::Object, "{lo: 1}"))),
+      ("y", None),
+      ("z", Some((ConstKind::Enum, "M"))),
+    ]
+  );
+
+  let tag = schema.directive_by_name(b"tag").expect("@tag").args();
+  assert_eq!(
+    by_name(&schema, schema.inputs(tag), |at| schema
+      .input_default(tag, at)),
+    [("a", None), ("b", Some((ConstKind::Boolean, "true")))]
+  );
+
+  // The built-ins keep theirs too: `@deprecated`'s reason and every `includeDeprecated`.
+  let deprecated = schema
+    .directive_by_name(b"deprecated")
+    .expect("@deprecated")
+    .args();
+  assert_eq!(
+    by_name(&schema, schema.inputs(deprecated), |at| {
+      schema.input_default(deprecated, at)
+    }),
+    [("reason", Some((ConstKind::String, "No longer supported")))]
+  );
+  let (ty, _) = schema.type_by_name(b"__Type").expect("__Type");
+  let fields = schema
+    .field(ty, schema.sym(b"fields").expect("fields is interned"))
+    .expect("__Type.fields")
+    .args();
+  assert_eq!(
+    by_name(&schema, schema.inputs(fields), |at| schema
+      .input_default(fields, at)),
+    [("includeDeprecated", Some((ConstKind::Boolean, "false")))]
+  );
+
+  // Nothing past a group, and nothing on a type that is not an input object.
+  assert!(
+    schema
+      .input_default(args, schema.inputs(args).len())
+      .is_none()
+  );
+  assert!(schema.input_field_default(query, 0).is_none());
+
+  // The side table holds the declared defaults and nothing else, each one once.
+  assert_eq!(schema.default_of.len(), schema.inputs.len());
+  assert_eq!(
+    schema.defaults.len(),
+    schema
+      .inputs
+      .iter()
+      .filter(|input| input.default_kind().is_present())
+      .count()
+  );
+  let mut positions: Vec<u32> = schema
+    .default_of
+    .iter()
+    .copied()
+    .filter(|&position| position != NO_DEFAULT)
+    .collect();
+  positions.sort_unstable();
+  assert!(
+    positions
+      .iter()
+      .enumerate()
+      .all(|(at, &position)| position as usize == at),
+    "{positions:?}"
+  );
+}
+
+/// A bare `@deprecated` takes its definition's default decoded, which the default's literal holds.
+#[test]
+fn a_bare_reason_is_its_definitions_default_decoded() {
+  let schema = Schema::build(&parse(
+    "directive @deprecated(reason: String = \"one\u{5c}ttwo \u{5c}u00e9\") on FIELD_DEFINITION
+     type Query { a: Int @deprecated }",
+  ))
+  .expect("a schema");
+  let (query, _) = schema.type_by_name(b"Query").expect("Query");
+  let reason = schema
+    .fields_in_order(query)
+    .find(|(field, _)| schema.name(field.name()) == "a")
+    .map(|(_, meta)| meta.deprecation().reason())
+    .expect("a");
+  assert_eq!(schema.text(reason), Some("one\ttwo \u{e9}"));
+}

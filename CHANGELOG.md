@@ -4,6 +4,13 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: the schema keeps each declared default as the literal it wrote, beside the
+  two-bit `DefaultKind`. `Schema::input_default` and `Schema::input_field_default` return it, by
+  the row's position in its group, as a `DefaultValue`: a tree of `DefaultNode`s, each of a
+  `ConstKind`, that reads without the schema. A node's `text()` is an `Int`, a `Float` or an
+  `Enum` as spelled, a string's value with its escapes resolved, or a list's or an object's
+  canonical text; `children()` iterates a list's items or an object's fields, as
+  `DefaultChildren`, and `name()` is a field's name.
 - `smear-compiler`! and `smear`: `smear-schema`, `smear-semantics` and `smear-analysis` are folded
   into `smear-compiler`, and the set is five crates from this release. Under `smear` no path and no
   feature changes: `smear::diagnostic`, `smear::validator`, `smear::validator::schema` and

@@ -1,7 +1,9 @@
 //! The flat table rows: type definitions, fields, input values and directive definitions.
 //!
-//! Every row is `Copy` and every "child list" is a [`Range32`] into a sibling table, so the whole
-//! schema is a handful of `Box<[T]>`s with no interior pointers and no per-node allocation.
+//! Every row is `Copy` and every "child list" is a [`Range32`] into a sibling table, so these
+//! tables are a handful of `Box<[T]>`s with no interior pointers and no per-node allocation. The
+//! schema's one table of owned values is its declared defaults, each a
+//! [`DefaultValue`](super::DefaultValue) holding its own nodes and text.
 
 use super::{
   location::DirectiveLocations,

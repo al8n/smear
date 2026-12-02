@@ -55,10 +55,11 @@ use super::{
   },
   literal::{BuiltInScalar, FloatShape, IntShape, LiteralShape, fits_i32, is_finite},
   repr::{
-    DefaultKind, Deprecation, DirectiveDef, DirectiveLocation, DirectiveLocations, DirectiveMeta,
-    EnumValueMeta, FieldDef, FieldMeta, InputValueDef, InputValueMeta, MAX_DIRECTIVE_ARGUMENTS,
-    MAX_FIELD_ARGUMENTS, MAX_SYMBOLS, MAX_WRAPPERS, NameIndex, PackedType, Range32, RootOperation,
-    Schema, Sym, Text, TypeDef, TypeFlags, TypeId, TypeKind, TypeMeta, is_name, is_reserved,
+    ConstKind, DefaultKind, DefaultValue, Deprecation, DirectiveDef, DirectiveLocation,
+    DirectiveLocations, DirectiveMeta, EnumValueMeta, FieldDef, FieldMeta, InputValueDef,
+    InputValueMeta, MAX_DIRECTIVE_ARGUMENTS, MAX_FIELD_ARGUMENTS, MAX_SYMBOLS, MAX_WRAPPERS,
+    NO_DEFAULT, NameIndex, PackedType, Range32, RootOperation, Schema, Sym, Text, TypeDef,
+    TypeFlags, TypeId, TypeKind, TypeMeta, is_name, is_reserved,
   },
 };
 
@@ -177,8 +178,9 @@ const MAX_TEXT_BYTES: u32 = u32::MAX - 1;
 #[derive(Default)]
 struct TextArena {
   text: String,
-  /// Set when a string would have carried the arena past [`MAX_TEXT_BYTES`], and read by
-  /// [`SchemaBuilder::finish`] as the build's refusal.
+  /// Set when a string would have carried the arena past [`MAX_TEXT_BYTES`], or a default's
+  /// literal would hold a text longer than that, and read by [`SchemaBuilder::finish`] as the
+  /// build's refusal.
   refused: bool,
 }
 
@@ -265,21 +267,34 @@ impl TextArena {
     Ok(text)
   }
 
-  /// Appends a constant value's canonical text, measured before it is written.
+  /// Appends a string that is already a value, such as a string's value a default's literal
+  /// decoded.
   ///
   /// [`Text::NONE`] when the arena is full, as [`TextArena::string`].
-  fn print<S>(&mut self, value: &ConstInputValue<S>) -> Result<Text, Unprinted>
+  fn copy(&mut self, value: &str) -> Text {
+    let Some(text) = self.admit(value.len()) else {
+      return Text::NONE;
+    };
+    self.text.push_str(value);
+    text
+  }
+
+  /// Appends a constant value's canonical text, measured before it is written, and answers the
+  /// measure beside it, which sizes the literal a default is kept as.
+  ///
+  /// [`Text::NONE`] when the arena is full, as [`TextArena::string`].
+  fn print<S>(&mut self, value: &ConstInputValue<S>) -> Result<(Text, Measure), Unprinted>
   where
     S: AsRef<[u8]>,
   {
     let mut measure = Measure::default();
     print::canonical(value, &mut measure)?;
-    let Some(text) = self.admit(measure.0) else {
-      return Ok(Text::NONE);
+    let Some(text) = self.admit(measure.bytes) else {
+      return Ok((Text::NONE, measure));
     };
     // Cannot refuse: the measure above printed the same literal.
     print::canonical(value, &mut self.text)?;
-    Ok(text)
+    Ok((text, measure))
   }
 }
 
@@ -1540,7 +1555,8 @@ struct RawInput {
   /// retained here and dropped by [`SchemaBuilder::flatten`] rather than reaching the schema.
   ///
   /// What does reach it is [`RawInput::default_text`], the literal printed — draft §4's
-  /// `defaultValue`, which no validation rule reads either.
+  /// `defaultValue`, which no validation rule reads either — and [`RawInput::default_literal`],
+  /// the literal itself, which execution reads.
   default_value: Option<RawValue>,
   directives: Vec<RawDirectiveUse>,
   /// The description, decoded into the text arena.
@@ -1550,6 +1566,9 @@ struct RawInput {
   deprecation: Deprecation,
   /// The default's canonical text, printed into the text arena where the literal was read.
   default_text: Text,
+  /// The default as the literal the finished [`Schema`] keeps, built from the same print as
+  /// [`RawInput::default_text`]. [`SchemaBuilder::flatten`] moves it into the schema's table.
+  default_literal: Option<DefaultValue>,
 }
 
 impl RawInput {
@@ -1662,9 +1681,10 @@ mod declared {
     Refused,
   }
 
-  /// [`Args`] for the two passes that rewrite the arguments in place:
-  /// [`resolve_type_refs`](super::SchemaBuilder::resolve_type_refs) and
-  /// [`resolve_bare_deprecations`](super::SchemaBuilder::resolve_bare_deprecations).
+  /// [`Args`] for the passes that rewrite the arguments in place:
+  /// [`resolve_type_refs`](super::SchemaBuilder::resolve_type_refs),
+  /// [`resolve_bare_deprecations`](super::SchemaBuilder::resolve_bare_deprecations), and
+  /// [`flatten`](super::SchemaBuilder::flatten), which moves each default's literal out.
   pub(super) enum ArgsMut<'a> {
     /// At or below the ceiling.
     Bounded(&'a mut [RawInput]),
@@ -1944,7 +1964,7 @@ fn built_in_text_bytes(document: &TypeSystemDocument<&'static str>) -> usize {
       .map(|value| {
         let printed = value.default_value().map_or(0, |default| {
           let mut measure = Measure::default();
-          print::canonical(default.value(), &mut measure).map_or(0, |()| measure.0)
+          print::canonical(default.value(), &mut measure).map_or(0, |()| measure.bytes)
         });
         described(value.description()) + printed
       })
@@ -2605,19 +2625,32 @@ impl SchemaBuilder {
     }
   }
 
-  /// Prints a default's canonical text into the text arena, refusing one with a string it cannot
-  /// read.
-  fn default_text<S>(&mut self, value: &ConstInputValue<S>, subject: Sym) -> Text
+  /// Prints a default's canonical text into the text arena and builds the literal the schema keeps
+  /// beside it, refusing one with a string it cannot read.
+  fn print_default<S>(
+    &mut self,
+    value: &ConstInputValue<S>,
+    subject: Sym,
+  ) -> (Text, Option<DefaultValue>)
   where
     S: AsRef<[u8]>,
   {
     match self.texts.print(value) {
-      Ok(text) => text,
+      // A full arena is the build's refusal already, and keeps no literal.
+      Ok((text, _)) if text.is_none() => (text, None),
+      Ok((text, measure)) => {
+        let literal = print::literal(value, &measure);
+        // A literal whose text no `u32` range addresses is refused as a full arena is.
+        if literal.is_none() {
+          self.texts.refused = true;
+        }
+        (text, literal)
+      }
       // `const_value` refused this literal for its depth a moment ago, and one defect reports once.
-      Err(Unprinted::TooDeep) => Text::NONE,
+      Err(Unprinted::TooDeep) => (Text::NONE, None),
       Err(Unprinted::Unreadable(span)) => {
         self.unreadable(Head::Named(subject), span);
-        Text::NONE
+        (Text::NONE, None)
       }
     }
   }
@@ -2692,10 +2725,10 @@ impl SchemaBuilder {
   ///
   /// # What it costs
   ///
-  /// Nothing for a build that read no bare `@deprecated`. For one that did, a walk over the tables,
-  /// a copy of the default's printed text, and one string in the text arena, written once and
-  /// shared by every usage, under the arena's own ceiling: a refusal there is the
-  /// `TooManyInternedBytes` [`SchemaBuilder::finish`] asks for next.
+  /// Nothing for a build that read no bare `@deprecated`. For one that did, a walk over the tables
+  /// and one string in the text arena, written once and shared by every usage, under the arena's
+  /// own ceiling: a refusal there is the `TooManyInternedBytes` [`SchemaBuilder::finish`] asks for
+  /// next.
   ///
   /// [`apply_extensions`]: SchemaBuilder::apply_extensions
   fn resolve_bare_deprecations(&mut self) {
@@ -2743,11 +2776,8 @@ impl SchemaBuilder {
   /// a usage the build refuses as `MissingRequiredDirectiveArgument`; a definition with no
   /// `reason` at all; and a default of another shape, as a written reason of that shape answers.
   ///
-  /// The default's literal is not kept — [`RawShape::String`] is a shape, not a value — so the
-  /// value is decoded from the default's canonical text instead: the string quoted as graphql-js's
-  /// `printString` writes it, every quote, backslash and control character escaped, which is a
-  /// `StringValue` spelling that decodes back to the value it was printed from. The spelling is
-  /// copied out first, because the value is written into the arena it is read from.
+  /// The value is the default's literal's: its string node holds the value decoded, in the
+  /// literal's own text, so it is copied into the arena as it is.
   fn bare_deprecation_reason(&mut self) -> Text {
     // Injection put the specified definition in unless a document had defined its own, so this is
     // found on every build that reaches here; `Text::NONE` is the answer that invents nothing.
@@ -2762,24 +2792,15 @@ impl SchemaBuilder {
     let Args::Bounded(args) = self.directives[index].args.read() else {
       return Text::NONE;
     };
-    let printed = args
+    let reason = args
       .iter()
-      .find(|arg| self.text(arg.name.sym) == "reason")
-      .filter(|reason| {
-        matches!(
-          reason.default_value,
-          Some(RawValue {
-            shape: RawShape::String,
-            ..
-          })
-        )
-      })
-      .and_then(|reason| reason.default_text.slice(&self.texts.text))
-      .map(str::to_owned);
-    match printed {
-      // The `Err` is unreachable: the printer wrote this spelling from a value it decoded. A full
-      // arena is `Ok(Text::NONE)`, and the arena's own refusal.
-      Some(printed) => self.texts.string(printed.as_bytes()).unwrap_or(Text::NONE),
+      .find(|arg| self.interner.text(arg.name.sym) == "reason")
+      .and_then(|reason| reason.default_literal.as_ref())
+      .map(DefaultValue::root)
+      .filter(|root| root.kind() == ConstKind::String)
+      .map(|root| root.text());
+    match reason {
+      Some(reason) => self.texts.copy(reason),
       None => Text::NONE,
     }
   }
@@ -3500,9 +3521,9 @@ impl SchemaBuilder {
         let default_value = value
           .default_value()
           .map(|default| self.const_value(value.name(), default.value()));
-        let default_text = match value.default_value() {
-          Some(default) => self.default_text(default.value(), name.sym),
-          None => Text::NONE,
+        let (default_text, default_literal) = match value.default_value() {
+          Some(default) => self.print_default(default.value(), name.sym),
+          None => (Text::NONE, None),
         };
         let default = match &default_value {
           None => DefaultKind::Absent,
@@ -3520,6 +3541,7 @@ impl SchemaBuilder {
           description,
           deprecation,
           default_text,
+          default_literal,
         }
       })
       .collect()
@@ -7205,9 +7227,9 @@ impl SchemaBuilder {
     let mut _retired = None;
     let Self {
       interner,
-      types: raw_types,
+      types: mut raw_types,
       type_of_sym: raw_type_of_sym,
-      directives: raw_directives,
+      directives: mut raw_directives,
       roots: raw_roots,
       texts,
       schema_description,
@@ -7600,27 +7622,41 @@ impl SchemaBuilder {
     let mut interface_order = vec![0u32; interfaces.len()];
     let mut directive_meta = vec![DirectiveMeta::EMPTY; directives.len()];
     let mut directive_order = vec![0u32; directives.len()];
+    // Each declared default's literal, moved out of its input value as the value is placed. A
+    // build that reached here kept a literal for every row whose `DefaultKind` is present, so that
+    // count is the table's final length.
+    let mut defaults: Vec<DefaultValue> = Vec::with_capacity(
+      inputs
+        .iter()
+        .filter(|input| input.default_kind().is_present())
+        .count(),
+    );
+    let mut default_of = vec![NO_DEFAULT; inputs.len()];
 
     // The meta-fields come after a group's declared fields, in the order the loop above appended
     // them, which is also the order their names were interned in.
     let meta_fields = [typename_sym, schema_field_sym, type_field_sym];
-    for (raw, def) in raw_types.iter().zip(&types) {
+    for (raw, def) in raw_types.iter_mut().zip(&types) {
       match raw.kind {
         TypeKind::Object | TypeKind::Interface | TypeKind::Union => {
           let group = def.fields();
           let rows = group.slice(&fields);
           let mut positions = DeclaredOrder::new(group_mut(&mut field_order, group));
-          for field in &raw.fields {
+          for field in &mut raw.fields {
             let Some(at) = position_of_field(rows, field.name.sym) else {
               continue;
             };
             positions.push(at);
             field_meta[group.start() as usize + at] =
               FieldMeta::new(field.description, field.deprecation);
-            if let Args::Bounded(declared) = field.args.read() {
+            if let ArgsMut::Bounded(declared) = field.args.read_mut() {
               place_inputs(
-                &mut input_meta,
-                &mut input_order,
+                Placed {
+                  meta: &mut input_meta,
+                  order: &mut input_order,
+                  defaults: &mut defaults,
+                  default_of: &mut default_of,
+                },
                 &inputs,
                 rows[at].args(),
                 declared,
@@ -7635,11 +7671,15 @@ impl SchemaBuilder {
           positions.finish();
         }
         TypeKind::InputObject => place_inputs(
-          &mut input_meta,
-          &mut input_order,
+          Placed {
+            meta: &mut input_meta,
+            order: &mut input_order,
+            defaults: &mut defaults,
+            default_of: &mut default_of,
+          },
           &inputs,
           def.fields(),
-          &raw.input_fields,
+          &mut raw.input_fields,
         ),
         TypeKind::Enum => {
           let group = def.enum_values();
@@ -7672,15 +7712,19 @@ impl SchemaBuilder {
       );
     }
 
-    for raw in &raw_directives {
+    for raw in &mut raw_directives {
       let Some(at) = position_of_directive(&directives, raw.name.sym) else {
         continue;
       };
       directive_meta[at] = DirectiveMeta::new(raw.description, raw.deprecation);
-      if let Args::Bounded(declared) = raw.args.read() {
+      if let ArgsMut::Bounded(declared) = raw.args.read_mut() {
         place_inputs(
-          &mut input_meta,
-          &mut input_order,
+          Placed {
+            meta: &mut input_meta,
+            order: &mut input_order,
+            defaults: &mut defaults,
+            default_of: &mut default_of,
+          },
           &inputs,
           directives[at].args(),
           declared,
@@ -7765,6 +7809,8 @@ impl SchemaBuilder {
       enum_value_order: enum_value_order.into_boxed_slice(),
       interface_order: interface_order.into_boxed_slice(),
       directive_order: directive_order.into_boxed_slice(),
+      defaults: defaults.into_boxed_slice(),
+      default_of: default_of.into_boxed_slice(),
     })
   }
 }
@@ -7797,15 +7843,29 @@ fn group_mut<T>(table: &mut [T], group: Range32) -> &mut [T] {
   &mut table[start..end]
 }
 
-/// One argument or input-field group's metadata and declaration order, from the list the document
-/// wrote.
+/// The tables [`place_inputs`] writes: three row for row with the input-value table, and the
+/// declared defaults, which grow by one literal for each row that declares a default.
+struct Placed<'a> {
+  meta: &'a mut [InputValueMeta],
+  order: &'a mut [u32],
+  defaults: &'a mut Vec<DefaultValue>,
+  default_of: &'a mut [u32],
+}
+
+/// One argument or input-field group's metadata, declaration order and declared defaults, from the
+/// list the document wrote. Each default's literal is moved out of its [`RawInput`].
 fn place_inputs(
-  meta: &mut [InputValueMeta],
-  order: &mut [u32],
+  tables: Placed<'_>,
   inputs: &[InputValueDef],
   group: Range32,
-  declared: &[RawInput],
+  declared: &mut [RawInput],
 ) {
+  let Placed {
+    meta,
+    order,
+    defaults,
+    default_of,
+  } = tables;
   let rows = group.slice(inputs);
   let mut positions = DeclaredOrder::new(group_mut(order, group));
   for value in declared {
@@ -7813,8 +7873,12 @@ fn place_inputs(
       continue;
     };
     positions.push(at);
-    meta[group.start() as usize + at] =
-      InputValueMeta::new(value.description, value.deprecation, value.default_text);
+    let row = group.start() as usize + at;
+    meta[row] = InputValueMeta::new(value.description, value.deprecation, value.default_text);
+    if let Some(literal) = value.default_literal.take() {
+      default_of[row] = defaults.len() as u32;
+      defaults.push(literal);
+    }
   }
   positions.finish();
 }

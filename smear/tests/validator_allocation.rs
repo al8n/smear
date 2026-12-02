@@ -244,8 +244,18 @@ const MINIMAL: &str = "type Query { ok: Int }";
 /// built-ins implements an interface, so it is empty and an empty boxed slice allocates nothing.
 /// Decoding the built-in descriptions and printing their defaults allocates nothing either — both
 /// walk the spelling or the literal and write into the reserved arena.
+///
+/// # Seventeen more, for the defaults kept as literals
+///
+/// Moved from 250 by seventeen, counted from what the build keeps rather than measured. Each of the
+/// seven built-in defaults — `false` six times and `"No longer supported"` once — is kept as a
+/// literal beside its printed text, and a literal allocates its node table and its text once each,
+/// at their final sizes, while the walk that fills them pushes no frame for a scalar. The string's
+/// value is decoded into a scratch string before the text takes it, which is one more: fifteen.
+/// The schema gains two tables at their final lengths, the defaults and each input row's index into
+/// them: two.
 #[cfg(feature = "std")]
-const BUILD_CEILING: u64 = 250;
+const BUILD_CEILING: u64 = 267;
 
 /// The same reading where there is no `OnceLock` to cache the built-in parse in.
 ///
@@ -253,7 +263,8 @@ const BUILD_CEILING: u64 = 250;
 /// constant SDL documents, which is 48 allocations the cached path does not pay. Measured at 263.
 ///
 /// Moved from 288 by the same ten, for the same ten tables: sizing the built-ins' text share runs
-/// with the parse on this arm, every build, and allocates nothing.
+/// with the parse on this arm, every build, and allocates nothing. Moved from 298 by the same
+/// seventeen, for the same literals and tables.
 ///
 /// Pinned rather than skipped, because a gate that disappears under a feature selection is a gate
 /// that stops noticing — and because this is the arm no `cargo test` currently reaches: `smear`'s
@@ -261,7 +272,7 @@ const BUILD_CEILING: u64 = 250;
 /// `std` on whatever the command line asks for. Reading this number needs the `cfg` inverted by
 /// hand, or that manifest edge narrowed.
 #[cfg(not(feature = "std"))]
-const BUILD_CEILING: u64 = 298;
+const BUILD_CEILING: u64 = 315;
 
 /// A warm `Schema::build` allocates for the schema it returns, not for diagnostics it does not
 /// emit.

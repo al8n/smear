@@ -154,7 +154,8 @@ pub enum SchemaErrorKind {
   /// in terms of names: one interner type holds both, and a literal's spelling is not a name. And
   /// for the text arena — descriptions, deprecation reasons, `specifiedByURL`s and printed defaults
   /// — which is addressed by the same width of offset and refused at the same bar for the same
-  /// reason, though it interns nothing.
+  /// reason, though it interns nothing; and for the text a default's literal keeps of its own, its
+  /// canonical text and its strings' values, which its nodes address the same way.
   ///
   /// **No document this workspace parses reaches it.** A parsed document's leaves hold disjoint
   /// token spans, so the arena it fills is at most its own source. What reaches it is a tree a
