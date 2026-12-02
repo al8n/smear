@@ -41,9 +41,9 @@
 //! change to the dialect cannot move the control.
 //!
 //! The execute family is not in [`WORKLOADS`]. Its rows run draft §6 execution through
-//! `smear::proto`, which needs the `proto` feature, and only `wall_clock` requires it and reads
-//! them: they are in `execute.rs`, beside this file, which `wall_clock.rs` declares and
-//! `peak_alloc.rs` does not.
+//! `smear::proto`, over a `&str` and over a `bytes::Bytes` source, which needs the `proto` and
+//! `bytes_1` features. Only `wall_clock` requires them and reads the rows: they are in
+//! `execute.rs`, beside this file, which `wall_clock.rs` declares and `peak_alloc.rs` does not.
 //!
 //! # Where the ceilings come in
 //!

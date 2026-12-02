@@ -49,21 +49,22 @@
 //! # The executor's rows, which only this binary reads
 //!
 //! Beside `perf`'s workloads this binary reads the execute family: draft §6 execution through
-//! `smear::proto`, in `perf/execute.rs`. That is why this target requires `proto` and `peak_alloc`
-//! does not. The rows are this binary's for the reason the count mode is: they exist to be
-//! counted, and a criterion target beside them would never be.
+//! `smear::proto`, in `perf/execute.rs`, each workload over a `&str` and over a `bytes::Bytes`
+//! source. That is why this target requires `proto` and `bytes_1` and `peak_alloc` does not. The
+//! rows are this binary's for the reason the count mode is: they exist to be counted, and a
+//! criterion target beside them would never be.
 //!
 //! # Usage
 //!
-//!     cargo bench -p smear --features proto --bench wall_clock
-//!     cargo bench -p smear --features proto --bench wall_clock -- --rounds 7 --json out.json
+//!     cargo bench -p smear --features proto,bytes_1 --bench wall_clock
+//!     cargo bench -p smear --features proto,bytes_1 --bench wall_clock -- --rounds 7 --json o.json
 //!     <binary> --list
 //!     <binary> --only parse_executable --size hi --iterations 10
 
 mod perf;
 
 // Not `perf::execute`: `perf` is `peak_alloc`'s module too, and that target does not require
-// `proto`. `ci/perf/sides.py` follows this `#[path]` like any other module.
+// `proto` or `bytes_1`. `ci/perf/sides.py` follows this `#[path]` like any other module.
 #[path = "perf/execute.rs"]
 mod execute;
 

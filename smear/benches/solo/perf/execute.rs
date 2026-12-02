@@ -20,8 +20,16 @@
 //! | `execute_null_error` | a null-propagating error under each object | `poll_abandoned` |
 //! | `execute_lends` | a resolver that reads every lend | the public lends |
 //!
-//! Each name ends in the source type the document was parsed from, so that the same workload over
-//! another source is another row and not a rename.
+//! Each workload is two rows, one for each source type the document is parsed from, and the name
+//! ends in it:
+//!
+//! - `_str` parses a `&str` and keeps `&str` slices;
+//! - `_bytes` parses a `bytes::Bytes` that owns the text, through GraphQL's syntactic layer, so
+//!   every slice the document keeps is a `Bytes` handle on it. That is `S = Bytes`, the source an
+//!   owned body arrives as.
+//!
+//! The two share every line of the workload, generic over the source; only the parse differs, and
+//! it is outside the region.
 //!
 //! Each workload declares two sizes, as every row of the lane does, and the axis it doubles is the
 //! one its workload can double. Nesting cannot: the syntactic parser refuses past 24 levels of
@@ -63,8 +71,12 @@
 
 use std::{fmt::Write as _, hint::black_box};
 
+use bytes_1::Bytes;
 use smear::{
-  parser::graphql::ast::ExecutableDocument,
+  parser::{
+    graphql::{Syntactic, ast::ExecutableDocument},
+    layer::Parsed,
+  },
   proto::{Executor, Leaf, Values},
   validator::{Budget, First, Schema, Scratch, validate_executable},
 };
@@ -80,11 +92,25 @@ pub const WORKLOADS: &[Workload] = &[
     run: leaves_str,
   },
   Workload {
+    name: "execute_leaves_bytes",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: leaves_bytes,
+  },
+  Workload {
     name: "execute_deep_str",
     family: Family::Execute,
     lo: 128,
     hi: 256,
     run: deep_str,
+  },
+  Workload {
+    name: "execute_deep_bytes",
+    family: Family::Execute,
+    lo: 128,
+    hi: 256,
+    run: deep_bytes,
   },
   Workload {
     name: "execute_fragments_str",
@@ -94,11 +120,25 @@ pub const WORKLOADS: &[Workload] = &[
     run: fragments_str,
   },
   Workload {
+    name: "execute_fragments_bytes",
+    family: Family::Execute,
+    lo: 256,
+    hi: 512,
+    run: fragments_bytes,
+  },
+  Workload {
     name: "execute_lists_str",
     family: Family::Execute,
     lo: 2,
     hi: 4,
     run: lists_str,
+  },
+  Workload {
+    name: "execute_lists_bytes",
+    family: Family::Execute,
+    lo: 2,
+    hi: 4,
+    run: lists_bytes,
   },
   Workload {
     name: "execute_events_str",
@@ -108,11 +148,25 @@ pub const WORKLOADS: &[Workload] = &[
     run: events_str,
   },
   Workload {
+    name: "execute_events_bytes",
+    family: Family::Execute,
+    lo: 1_000,
+    hi: 2_000,
+    run: events_bytes,
+  },
+  Workload {
     name: "execute_introspection_str",
     family: Family::Execute,
     lo: 64,
     hi: 128,
     run: introspection_str,
+  },
+  Workload {
+    name: "execute_introspection_bytes",
+    family: Family::Execute,
+    lo: 64,
+    hi: 128,
+    run: introspection_bytes,
   },
   Workload {
     name: "execute_arguments_str",
@@ -122,11 +176,25 @@ pub const WORKLOADS: &[Workload] = &[
     run: arguments_str,
   },
   Workload {
+    name: "execute_arguments_bytes",
+    family: Family::Execute,
+    lo: 512,
+    hi: 1_024,
+    run: arguments_bytes,
+  },
+  Workload {
     name: "execute_duplicate_keys_str",
     family: Family::Execute,
     lo: 256,
     hi: 512,
     run: duplicate_keys_str,
+  },
+  Workload {
+    name: "execute_duplicate_keys_bytes",
+    family: Family::Execute,
+    lo: 256,
+    hi: 512,
+    run: duplicate_keys_bytes,
   },
   Workload {
     name: "execute_abstract_str",
@@ -136,11 +204,25 @@ pub const WORKLOADS: &[Workload] = &[
     run: abstract_str,
   },
   Workload {
+    name: "execute_abstract_bytes",
+    family: Family::Execute,
+    lo: 512,
+    hi: 1_024,
+    run: abstract_bytes,
+  },
+  Workload {
     name: "execute_reverse_str",
     family: Family::Execute,
     lo: 1_024,
     hi: 2_048,
     run: reverse_str,
+  },
+  Workload {
+    name: "execute_reverse_bytes",
+    family: Family::Execute,
+    lo: 1_024,
+    hi: 2_048,
+    run: reverse_bytes,
   },
   Workload {
     name: "execute_null_error_str",
@@ -150,11 +232,25 @@ pub const WORKLOADS: &[Workload] = &[
     run: null_error_str,
   },
   Workload {
+    name: "execute_null_error_bytes",
+    family: Family::Execute,
+    lo: 128,
+    hi: 256,
+    run: null_error_bytes,
+  },
+  Workload {
     name: "execute_lends_str",
     family: Family::Execute,
     lo: 256,
     hi: 512,
     run: lends_str,
+  },
+  Workload {
+    name: "execute_lends_bytes",
+    family: Family::Execute,
+    lo: 256,
+    hi: 512,
+    run: lends_bytes,
   },
 ];
 
@@ -267,6 +363,16 @@ fn build_schema(sdl: &str) -> Schema {
   Schema::build(&parse_sdl(sdl)).expect("an execute row's SDL is a schema")
 }
 
+/// Parses `source` through GraphQL's syntactic layer, outside every region.
+///
+/// `source` owns the text, so every slice the document keeps is a `Bytes` handle on it: the
+/// document is an `ExecutableDocument<Bytes>`, and a row over it runs the executor at `S = Bytes`.
+fn parse_bytes(source: &Bytes) -> Parsed<ExecutableDocument<Bytes>, ()> {
+  Syntactic::new()
+    .executable_document(source, &mut ())
+    .expect("an execute row's document parses over `Bytes`")
+}
+
 /// Panics unless `document` is valid against `schema`, which is what the executor assumes of it.
 fn valid<S>(row: &str, schema: &Schema, document: &ExecutableDocument<S>)
 where
@@ -352,6 +458,16 @@ fn leaves_str(n: usize, region: &mut Region<'_>) {
   );
 }
 
+fn leaves_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(leaves_source(n));
+  leaves(
+    "execute_leaves_bytes",
+    parse_bytes(&source).document(),
+    n,
+    region,
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // nesting twenty deep: each position's metadata, descent
 // ---------------------------------------------------------------------------------------------
@@ -420,6 +536,16 @@ fn deep_str(n: usize, region: &mut Region<'_>) {
   deep(
     "execute_deep_str",
     &parse_executable_document(&source),
+    n,
+    region,
+  );
+}
+
+fn deep_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(deep_source(n));
+  deep(
+    "execute_deep_bytes",
+    parse_bytes(&source).document(),
     n,
     region,
   );
@@ -502,6 +628,16 @@ fn fragments_str(n: usize, region: &mut Region<'_>) {
   );
 }
 
+fn fragments_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(fragments_source(n));
+  fragments(
+    "execute_fragments_bytes",
+    parse_bytes(&source).document(),
+    n,
+    region,
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // thousand-element object lists: list completion
 // ---------------------------------------------------------------------------------------------
@@ -575,6 +711,16 @@ fn lists_str(n: usize, region: &mut Region<'_>) {
   );
 }
 
+fn lists_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(lists_source(n));
+  lists(
+    "execute_lists_bytes",
+    parse_bytes(&source).document(),
+    n,
+    region,
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // a thousand subscription events through one executor: the operation's phase
 // ---------------------------------------------------------------------------------------------
@@ -633,6 +779,16 @@ fn events_str(n: usize, region: &mut Region<'_>) {
   events(
     "execute_events_str",
     &parse_executable_document(EVENT_DOCUMENT),
+    n,
+    region,
+  );
+}
+
+fn events_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from_static(EVENT_DOCUMENT.as_bytes());
+  events(
+    "execute_events_bytes",
+    parse_bytes(&source).document(),
     n,
     region,
   );
@@ -697,6 +853,16 @@ fn introspection_str(n: usize, region: &mut Region<'_>) {
   introspection(
     "execute_introspection_str",
     &parse_executable_document(INTROSPECTION_QUERY),
+    n,
+    region,
+  );
+}
+
+fn introspection_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from_static(INTROSPECTION_QUERY.as_bytes());
+  introspection(
+    "execute_introspection_bytes",
+    parse_bytes(&source).document(),
     n,
     region,
   );
@@ -773,6 +939,16 @@ fn arguments_str(n: usize, region: &mut Region<'_>) {
   );
 }
 
+fn arguments_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(arguments_source(n));
+  arguments(
+    "execute_arguments_bytes",
+    parse_bytes(&source).document(),
+    n,
+    region,
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // duplicate response keys: merged fields, `MergeSelectionSets`
 // ---------------------------------------------------------------------------------------------
@@ -835,6 +1011,16 @@ fn duplicate_keys_str(n: usize, region: &mut Region<'_>) {
   duplicate_keys(
     "execute_duplicate_keys_str",
     &parse_executable_document(&source),
+    n,
+    region,
+  );
+}
+
+fn duplicate_keys_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(duplicate_keys_source(n));
+  duplicate_keys(
+    "execute_duplicate_keys_bytes",
+    parse_bytes(&source).document(),
     n,
     region,
   );
@@ -916,6 +1102,16 @@ fn abstract_str(n: usize, region: &mut Region<'_>) {
   );
 }
 
+fn abstract_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from_static(ABSTRACT_DOCUMENT.as_bytes());
+  abstract_spread(
+    "execute_abstract_bytes",
+    parse_bytes(&source).document(),
+    n,
+    region,
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // async answers in reverse order: the in-flight table
 // ---------------------------------------------------------------------------------------------
@@ -974,6 +1170,16 @@ fn reverse_str(n: usize, region: &mut Region<'_>) {
   reverse(
     "execute_reverse_str",
     &parse_executable_document(&source),
+    n,
+    region,
+  );
+}
+
+fn reverse_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(leaves_source(n));
+  reverse(
+    "execute_reverse_bytes",
+    parse_bytes(&source).document(),
     n,
     region,
   );
@@ -1084,6 +1290,16 @@ fn null_error_str(n: usize, region: &mut Region<'_>) {
   );
 }
 
+fn null_error_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(null_error_source(n));
+  null_error(
+    "execute_null_error_bytes",
+    parse_bytes(&source).document(),
+    n,
+    region,
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // a resolver that reads every lend: `arguments`, `selection_set`, `merged`, `path`
 // ---------------------------------------------------------------------------------------------
@@ -1166,6 +1382,16 @@ fn lends_str(n: usize, region: &mut Region<'_>) {
   lends(
     "execute_lends_str",
     &parse_executable_document(&source),
+    n,
+    region,
+  );
+}
+
+fn lends_bytes(n: usize, region: &mut Region<'_>) {
+  let source = Bytes::from(lends_source(n));
+  lends(
+    "execute_lends_bytes",
+    parse_bytes(&source).document(),
     n,
     region,
   );
