@@ -271,8 +271,10 @@
 //!
 //! On a 32-bit target `spent` saturates at `u32::MAX` produce-events, which this total reaches at
 //! a document of about 226 million items, where it reached it at about 429 million while the
-//! look-aheads were charged to the guard. Past that `spent` stops counting, the difference the
-//! guard reads stops with it, and the guard stays open.
+//! look-aheads were charged to the guard. Past that `spent` stops counting, and a count that has
+//! stopped cannot tell what a scan or a look-ahead costs, so the guard closes there for good, and
+//! the meter with it: `scan_allowance_exhausted` answers the sentinel before it compares
+//! anything.
 //!
 //! `T` is where a configured `LosslessLimits::max_tokens` enters, and it is the only way that knob
 //! reaches the durable count at all: the tally stops the lex one lexeme past its ceiling, so
@@ -808,7 +810,9 @@ pub(crate) const SCAN_ALLOWANCE_FLOOR: usize = 4_096;
 ///
 /// A look-ahead moves neither `spent - look_ahead_spent` nor `committed`, and a scan does not move
 /// `look_ahead_spent`, so the look-aheads cannot starve the scans. The coupling the other way is
-/// intended: where the guard is spent, the meter is shut too.
+/// intended: where the guard is spent, the meter is shut too. So at `spent`'s sentinel, where the
+/// guard refuses whatever the rest reads, the answer is `(true, false)`;
+/// [`scan_allowance_exhausted`] gives each counter's sentinel.
 ///
 /// # Every allowance read goes through here
 ///
@@ -842,7 +846,21 @@ pub(crate) fn allowances(
   let look_ahead_spent = tally.look_ahead_spent();
   #[cfg(all(feature = "test-support", feature = "std"))]
   scan_allowance::record(spent, look_ahead_spent, committed);
-  let exhausted = scan_allowance_exhausted(spent.saturating_sub(look_ahead_spent), committed);
+  allowances_from(spent, look_ahead_spent, committed)
+}
+
+/// [`allowances`] over its three readings rather than over the tally that holds two of them, so
+/// that a test can hand it readings no parse reaches: a `spent` at its sentinel, and readings
+/// near it.
+#[inline]
+#[must_use]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+pub(crate) fn allowances_from(
+  spent: usize,
+  look_ahead_spent: usize,
+  committed: usize,
+) -> (bool, bool) {
+  let exhausted = scan_allowance_exhausted(spent, look_ahead_spent, committed);
   let meter_open = look_ahead_spent
     <= SCAN_ALLOWANCE_FACTOR
       .saturating_mul(committed)
@@ -853,10 +871,31 @@ pub(crate) fn allowances(
 /// Whether this parse has produced more lexer items, outside its look-aheads, than the ones it
 /// kept can pay for.
 ///
-/// `kept` is every item the lexer produced less those a look-ahead lexed and gave back, the
-/// difference [`allowances`] reads; `committed` is the subset a rewind did not take back. **They
-/// must be the same unit.** Dividing events by bytes is what the first version of this did, and
-/// the module docs carry the measurement that killed it.
+/// `spent - look_ahead_spent` is every item the lexer produced less those a look-ahead lexed and
+/// gave back, the difference [`allowances`] reads; `committed` is the subset a rewind did not take
+/// back. **They must be the same unit.** Dividing events by bytes is what the first version of
+/// this did, and the module docs carry the measurement that killed it.
+///
+/// # Each counter at its sentinel
+///
+/// - **`spent == usize::MAX` refuses, whatever the rest reads.** `spent` saturates there, which
+///   only an unlimited produce-event budget reaches, and on a 64-bit target no parse does. From
+///   then on it stops counting: a scan adds nothing to it, and a look-ahead adds nothing to
+///   `look_ahead_spent`, since tokora settles the count from `spent`. The difference is then
+///   frozen, and where both it and `look_ahead_spent` fit within the allowance, a guard that
+///   compared them would stay open while failed scans crossed the same tail again and again. So the
+///   sentinel answers first: no scan is made, and since the meter is shut wherever the guard is, no
+///   look-ahead either. Recovery takes one token at a time from there, which is linear.
+/// - **`look_ahead_spent == usize::MAX`** is never more than `spent`, so it holds only with `spent`
+///   at the sentinel too, and the first rule answers.
+/// - **`committed` large enough that `SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR`
+///   saturates** makes the allowance `usize::MAX`, which no reading can exceed: below the `spent`
+///   sentinel, neither the guard nor the meter closes again. The guard before the look-aheads
+///   behaved the same, since `spent > usize::MAX` never holds, so this is the guard's own limit and
+///   is left as it was. The lexer's tally saturates rather than wraps. A door starts it from the
+///   lexer state its caller hands over, and `LosslessLimits::increase_token` is public, so a caller
+///   can reach this with a short document on any target; a document alone reaches it only near
+///   `usize::MAX / 8` lexemes, about 537 million on a 32-bit target.
 ///
 /// # This is the parse's durable work bound, and `max_tokens` is not
 ///
@@ -911,18 +950,19 @@ pub(crate) fn allowances(
 /// attempt or a look-ahead — the lossless tree's only `attempt`/`try_parse_input` bodies are
 /// single-token probes and the skip [`unexpected`] runs, which holds no recovery call and is
 /// declined back to its own start, and the look-aheads a list on a definition's header and a
-/// directive definition's location make hold none either and leave `kept` where they found it:
-/// none goes below a reading taken before it. Should that stop being true, a rollback lowers
+/// directive definition's location make hold none either and leave the difference where they found
+/// it: none goes below a reading taken before it. Should that stop being true, a rollback lowers
 /// `committed` and never lowers `spent`, and a reading taken inside a look-ahead is the higher one,
 /// since `look_ahead_spent` moves only when the look-ahead settles. So the guard engages
 /// *earlier*: recovery coarsens, the bound holds, and nothing becomes unsound.
 #[inline]
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
-fn scan_allowance_exhausted(kept: usize, committed: usize) -> bool {
-  let exhausted = kept
-    > SCAN_ALLOWANCE_FACTOR
-      .saturating_mul(committed)
-      .saturating_add(SCAN_ALLOWANCE_FLOOR);
+fn scan_allowance_exhausted(spent: usize, look_ahead_spent: usize, committed: usize) -> bool {
+  let exhausted = spent == usize::MAX
+    || spent.saturating_sub(look_ahead_spent)
+      > SCAN_ALLOWANCE_FACTOR
+        .saturating_mul(committed)
+        .saturating_add(SCAN_ALLOWANCE_FLOOR);
   #[cfg(all(feature = "test-support", feature = "std"))]
   if exhausted {
     scan_allowance::record_refusal(committed);
