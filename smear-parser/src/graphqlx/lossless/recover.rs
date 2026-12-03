@@ -904,7 +904,9 @@ const CROSS_CAP: usize = 32;
 
 /// The brackets a look-ahead's crossing holds open, innermost last, each as the closer that
 /// answers it: one stack over every pair this dialect has, `()`, `[]` and `<>`, with the opener
-/// of what it crosses at its bottom: a body's own `{`, or a group's own `(` or `<`.
+/// of what it crosses at its bottom: a body's own `{`, or a group's own `(` or `<`. Where the
+/// location rule crosses a header's argument list, an object value's `{` is held on it too, and
+/// its `}` answers it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Crossing {
   closers: [Kind; CROSS_CAP],
@@ -1743,7 +1745,9 @@ lossless_production! {
           take_ahead::<Src, Ctx>(inp, reach)?;
           return behind_ahead::<Src, Ctx>(inp, open_at, end_counts, reach, found);
         }
-        Some(_) => cross::<Src, Ctx>(inp, owner, &mut crossing, false, reach, &mut refused)?,
+        Some(_) => {
+          cross::<Src, Ctx>(inp, owner, &mut crossing, false, false, reach, &mut refused)?
+        }
       }
     }
     Ok(())
@@ -1755,13 +1759,15 @@ lossless_production! {
   /// taken: a directive's arguments, `(` to `)`, or a path's type arguments, `<` to `>`. With
   /// nothing open inside, only `closer` ends it, and any other closer refuses. `words` asks
   /// [`cross`] for the owner's words where nothing but the group's opener is open, which a
-  /// directive's arguments do. `written` says whether the whole group is, with nothing in it
+  /// directive's arguments do. `objects` admits an object value's `{` inside, held open until its
+  /// `}`, as [`cross`] says. `written` says whether the whole group is, with nothing in it
   /// refused.
   fn group_ahead<'inp, Src, Ctx>(
     inp,
     owner: impl Header,
     closer: Kind,
     words: bool,
+    objects: bool,
     reach: &mut Reach,
     written: &mut bool,
   ) {
@@ -1778,7 +1784,9 @@ lossless_production! {
           *written = true;
           return Ok(());
         }
-        Some(_) => cross::<Src, Ctx>(inp, owner, &mut crossing, words, reach, &mut refused)?,
+        Some(_) => {
+          cross::<Src, Ctx>(inp, owner, &mut crossing, words, objects, reach, &mut refused)?
+        }
       }
     }
     Ok(())
@@ -1810,7 +1818,12 @@ lossless_production! {
   /// own report, rebuild a definition from any token at any depth. That is so at
   ///
   /// - a name [`may_start`] finds the keyword of a definition;
-  /// - a `{`, since only the owner's body opens one, and that one its reader takes itself;
+  /// - a `{`, since only the owner's body opens one, and that one its reader takes itself, unless
+  ///   `objects` admits it: the location rule crosses a header's argument list, where a `{` is an
+  ///   object value, a typed object's body or a collection's, and holds it open on `crossing`
+  ///   until the `}` that answers it;
+  /// - where `objects` admits a `{`, `const` with a `{` behind it, which opens a block the parse
+  ///   lexes in the block's own mode;
   /// - where `words` asks it, with nothing but the group's own opener open: a word the owner's
   ///   list stops at, by [`ends_at_word`], with a token behind it [`word_goes_on`] accepts, since
   ///   a directive's arguments end there in the reading that would take the evidence;
@@ -1827,19 +1840,24 @@ lossless_production! {
     owner: impl Header,
     crossing: &mut Crossing,
     words: bool,
+    objects: bool,
     reach: &mut Reach,
     refused: &mut bool,
   ) {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
     match head {
+      Some(Kind::LBrace) if objects => {
+        opener::<Src, Ctx>(inp, crossing, Kind::RBrace, reach, refused)?
+      }
       None | Some(Kind::LBrace) => *refused = true,
       Some(Kind::Identifier) => {
         let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
         take_ahead::<Src, Ctx>(inp, reach)?;
         let word = words && crossing.depth() == 1 && ends_at_word(owner, keyword);
         let collection = matches!(keyword, Some(Keyword::Set | Keyword::Map));
-        if restarts_a_root(keyword) || word || collection {
+        let block = objects && matches!(keyword, Some(Keyword::Const));
+        if restarts_a_root(keyword) || word || collection || block {
           let mut behind = None;
           kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
           let word_ends = match behind {
@@ -1850,7 +1868,10 @@ lossless_production! {
           let frame = collection
             && behind == Some(Kind::Bang)
             && !fits(depth, limitation, crossing.depth().saturating_add(1));
-          *refused = may_start(keyword, behind) || word_ends || frame;
+          *refused = may_start(keyword, behind)
+            || word_ends
+            || frame
+            || (block && behind == Some(Kind::LBrace));
         }
       }
       Some(Kind::LParen) => opener::<Src, Ctx>(inp, crossing, Kind::RParen, reach, refused)?,
@@ -1959,7 +1980,7 @@ lossless_production! {
         kind_ahead::<Src, Ctx>(inp, reach, &mut next)?;
         if next == Some(Kind::LParen) {
           written = false;
-          group_ahead::<Src, Ctx>(inp, owner, Kind::RParen, true, reach, &mut written)?;
+          group_ahead::<Src, Ctx>(inp, owner, Kind::RParen, true, false, reach, &mut written)?;
         }
       }
       if !written {
@@ -2085,7 +2106,7 @@ lossless_production! {
       if head != Some(Kind::Identifier) {
         return Ok(());
       }
-      cross::<Src, Ctx>(inp, owner, &mut crossing, false, reach, &mut refused)?;
+      cross::<Src, Ctx>(inp, owner, &mut crossing, false, false, reach, &mut refused)?;
       if refused {
         return Ok(());
       }
@@ -2096,7 +2117,7 @@ lossless_production! {
       take_ahead::<Src, Ctx>(inp, reach)?;
     }
     if head == Some(Kind::LAngle) {
-      return group_ahead::<Src, Ctx>(inp, owner, Kind::RAngle, false, reach, written);
+      return group_ahead::<Src, Ctx>(inp, owner, Kind::RAngle, false, false, reach, written);
     }
     *written = true;
     Ok(())

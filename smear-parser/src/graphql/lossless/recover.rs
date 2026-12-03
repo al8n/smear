@@ -515,7 +515,9 @@ const CROSS_CAP: usize = 32;
 
 /// The brackets a look-ahead's crossing holds open, innermost last, each as the closer that
 /// answers it: one stack over both pairs this dialect has, `()` and `[]`, with the opener of what
-/// it crosses at its bottom: a body's own `{`, or a directive's arguments' own `(`.
+/// it crosses at its bottom: a body's own `{`, or a directive's arguments' own `(`. Where the
+/// location rule crosses a header's argument list, an object value's `{` is held on it too, and
+/// its `}` answers it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Crossing {
   closers: [Kind; CROSS_CAP],
@@ -1227,7 +1229,9 @@ lossless_production! {
           take_ahead::<Src, Ctx>(inp, reach)?;
           return behind_ahead::<Src, Ctx>(inp, open_at, end_counts, reach, found);
         }
-        Some(_) => cross::<Src, Ctx>(inp, owner, &mut crossing, false, reach, &mut refused)?,
+        Some(_) => {
+          cross::<Src, Ctx>(inp, owner, &mut crossing, false, false, reach, &mut refused)?
+        }
       }
     }
     Ok(())
@@ -1237,9 +1241,16 @@ lossless_production! {
   /// open at the bottom of the crossing and asked for the nesting the parse has left as every
   /// bracket inside it is, every token behind it crossed by [`cross`] with the owner's words
   /// asked where nothing but that `(` is open, and the `)` that ends them taken. With nothing open
-  /// inside, only the `)` ends them, and any other closer refuses. `written` says whether the
+  /// inside, only the `)` ends them, and any other closer refuses. `objects` admits an object
+  /// value's `{` inside, held open until its `}`, as [`cross`] says. `written` says whether the
   /// whole of them is, with nothing in them refused.
-  fn group_ahead<'inp, Src, Ctx>(inp, owner: impl Header, reach: &mut Reach, written: &mut bool) {
+  fn group_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    objects: bool,
+    reach: &mut Reach,
+    written: &mut bool,
+  ) {
     let mut crossing = Crossing::new();
     let mut refused = false;
     opener::<Src, Ctx>(inp, &mut crossing, Kind::RParen, reach, &mut refused)?;
@@ -1253,7 +1264,9 @@ lossless_production! {
           *written = true;
           return Ok(());
         }
-        Some(_) => cross::<Src, Ctx>(inp, owner, &mut crossing, true, reach, &mut refused)?,
+        Some(_) => {
+          cross::<Src, Ctx>(inp, owner, &mut crossing, true, objects, reach, &mut refused)?
+        }
       }
     }
     Ok(())
@@ -1285,7 +1298,9 @@ lossless_production! {
   /// own report, rebuild a definition from any token at any depth. That is so at
   ///
   /// - a name [`may_start`] finds the keyword of a definition;
-  /// - a `{`, since only the owner's body opens one, and that one its reader takes itself;
+  /// - a `{`, since only the owner's body opens one, and that one its reader takes itself, unless
+  ///   `objects` admits it: the location rule crosses a header's argument list, where a `{` is an
+  ///   object value, and holds it open on `crossing` until the `}` that answers it;
   /// - where `words` asks it, with nothing but a directive's arguments' own `(` open: a word the
   ///   owner's list stops at, by [`ends_at_word`], with a token behind it [`word_goes_on`]
   ///   accepts, since those arguments end there in the reading that would take the evidence;
@@ -1299,12 +1314,16 @@ lossless_production! {
     owner: impl Header,
     crossing: &mut Crossing,
     words: bool,
+    objects: bool,
     reach: &mut Reach,
     refused: &mut bool,
   ) {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
     match head {
+      Some(Kind::LBrace) if objects => {
+        opener::<Src, Ctx>(inp, crossing, Kind::RBrace, reach, refused)?
+      }
       None | Some(Kind::LBrace) => *refused = true,
       Some(Kind::Identifier) => {
         let keyword = peek_as::<Src, Ctx, ContextualKeyword>(inp)?;
@@ -1427,7 +1446,7 @@ lossless_production! {
         kind_ahead::<Src, Ctx>(inp, reach, &mut next)?;
         if next == Some(Kind::LParen) {
           written = false;
-          group_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+          group_ahead::<Src, Ctx>(inp, owner, false, reach, &mut written)?;
         }
       }
       if !written {
@@ -1520,7 +1539,7 @@ lossless_production! {
     }
     let mut crossing = Crossing::new();
     let mut refused = false;
-    cross::<Src, Ctx>(inp, owner, &mut crossing, false, reach, &mut refused)?;
+    cross::<Src, Ctx>(inp, owner, &mut crossing, false, false, reach, &mut refused)?;
     *written = !refused;
     Ok(())
   }
