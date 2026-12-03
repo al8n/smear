@@ -10,7 +10,9 @@ All notable changes to Smear are documented in this file.
   `ConstKind`, that reads without the schema. A node's `text()` is an `Int`, a `Float` or an
   `Enum` as spelled, a string's value with its escapes resolved, or a list's or an object's
   canonical text; `children()` iterates a list's items or an object's fields, as
-  `DefaultChildren`, and `name()` is a field's name.
+  `DefaultChildren`, and `name()` is a field's name. A default whose literal would be longer than
+  a `u32` offset addresses, or than one allocation can hold, refuses the build as
+  `TooManyInternedBytes`.
 - `graphql-proto`!: `ArgumentSource::SchemaDefault` carries the argument's `&DefaultValue`, where
   it carried nothing, so a `match` that names the variant binds it: `SchemaDefault(_)`. Like the
   other variants with data, it derives `unwrap_schema_default` and `try_unwrap_schema_default`, by

@@ -154,16 +154,20 @@ pub enum SchemaErrorKind {
   /// in terms of names: one interner type holds both, and a literal's spelling is not a name. And
   /// for the text arena — descriptions, deprecation reasons, `specifiedByURL`s and printed defaults
   /// — which is addressed by the same width of offset and refused at the same bar for the same
-  /// reason, though it interns nothing; and for the text a default's literal keeps of its own, its
-  /// canonical text and its strings' values, which its nodes address the same way.
+  /// reason, though it interns nothing; and for the text a default's literal keeps of its own,
+  /// which its nodes address the same way. Those two are refused as well past what one allocation
+  /// can hold, which on a 32-bit target, at `isize::MAX`, is the lower bar.
   ///
-  /// **No document this workspace parses reaches it.** A parsed document's leaves hold disjoint
-  /// token spans, so the arena it fills is at most its own source. What reaches it is a tree a
-  /// caller assembles: `Name::new` is public, and so are the three leaves' associated parsers, so
-  /// `N` leaves may be `N` overlapping suffixes of one `B`-byte buffer — `B(B+1)/2` interned bytes
-  /// from `B` of input, which crosses the ceiling at `B ≈ 92 682`, a 92 KB input. Refusing is what
-  /// the offsets are worth: wrapping one handed a *different* spelling's bytes back through
-  /// `Schema::name`, or inverted the range and panicked.
+  /// **A parsed document reaches it only through a default.** A parsed document's leaves hold
+  /// disjoint token spans, so the arenas it fills are at most its own source. A default's literal
+  /// holds its canonical text and every string's value after it, so a parsed string default of a
+  /// little over 2 GiB is a literal past the bar, and of a little over 1 GiB one past what an
+  /// allocation holds on a 32-bit target. What reaches it otherwise is a tree a caller assembles:
+  /// `Name::new` is public, and so are the three leaves' associated parsers, so `N` leaves may be
+  /// `N` overlapping suffixes of one `B`-byte buffer — `B(B+1)/2` interned bytes from `B` of input,
+  /// which crosses the ceiling at `B ≈ 92 682`, a 92 KB input. Refusing is what the offsets are
+  /// worth: wrapping one handed a *different* spelling's bytes back through `Schema::name`, or
+  /// inverted the range and panicked.
   TooManyInternedBytes,
 
   /// The possible-object table does not fit: past `u32::MAX` words, or the host refused it.
@@ -899,7 +903,7 @@ impl SchemaErrorKind {
         "introspection returns this text as a `String`, which is UTF-8; re-encode the document, or the literal, as UTF-8.",
       ),
       Self::TooManyInternedBytes => Some(
-        "a spelling is addressed by 32-bit byte offsets into one arena, so the arena is bounded; no document reaches the bound, and an assembled AST that does is refused rather than truncated.",
+        "a spelling is addressed by 32-bit byte offsets, so each arena, and each default's literal with its canonical text and its strings' values together, is bounded; a default past the bound, or an assembled AST that reaches it, is refused rather than truncated.",
       ),
       Self::PossibleTypeTableTooLarge => Some(
         "one bitset per interface and union, one bit per object type, is what makes a fragment spread's applicability a word comparison; reduce the abstract types or the object types.",
