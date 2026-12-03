@@ -222,7 +222,14 @@ const fn first_capacity<T>() -> usize {
 
 /// Makes room for `additional` more elements of a table whose stated limit is `limit`, as
 /// [`grown_capacity`] sizes it.
+///
+/// A table whose spare capacity already covers the request, which is most requests, answers at
+/// once.
+#[inline]
 pub(crate) fn reserve_within<T>(table: &mut Vec<T>, additional: usize, limit: usize) {
+  if table.capacity() - table.len() >= additional {
+    return;
+  }
   let target = grown_capacity(
     table.len(),
     table.capacity(),

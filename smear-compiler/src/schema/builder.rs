@@ -232,10 +232,13 @@ impl TextArena {
       self.refused = true;
       return None;
     };
-    let limit = (max_bytes as usize).min(semantics::interner::MAX_ALLOCATION_BYTES);
-    let target =
-      semantics::interner::grown_capacity(self.text.len(), self.text.capacity(), len, 8, limit);
-    self.text.reserve_exact(target - self.text.len());
+    // A piece that fits the room already held, which is most of them, grows nothing.
+    if self.text.capacity() - self.text.len() < len {
+      let limit = (max_bytes as usize).min(semantics::interner::MAX_ALLOCATION_BYTES);
+      let target =
+        semantics::interner::grown_capacity(self.text.len(), self.text.capacity(), len, 8, limit);
+      self.text.reserve_exact(target - self.text.len());
+    }
     Some(text)
   }
 
@@ -2694,6 +2697,7 @@ impl SchemaBuilder {
   /// The one predicate every arena answers to, and it allocates nothing. Each site about to write
   /// to an arena asks it first, so once one arena refuses, none grows again, which is what makes
   /// it terminal; [`SchemaBuilder::finish`] reads it as the build's refusal.
+  #[inline]
   fn refused(&self) -> bool {
     self.interner.refused().is_some() || self.literals.refused().is_some() || self.texts.refused
   }
