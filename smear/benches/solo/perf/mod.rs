@@ -40,6 +40,11 @@
 //! parse family's fixtures, one row for each of its two roots, kept out of that family so that a
 //! change to the dialect cannot move the control.
 //!
+//! The execute family is not in [`WORKLOADS`]. Its rows run draft §6 execution through
+//! `smear::proto`, over a `&str` and over a `bytes::Bytes` source, which needs the `proto` and
+//! `bytes_1` features. Only `wall_clock` requires them and reads the rows: they are in
+//! `execute.rs`, beside this file, which `wall_clock.rs` declares and `peak_alloc.rs` does not.
+//!
 //! # Where the ceilings come in
 //!
 //! Two of the schema workloads are deliberately sized **past** a budget the builder enforces —
@@ -115,6 +120,10 @@ pub enum Family {
   Lex,
   /// Inside the region: GraphQLx's syntactic parser, with its lexer under it. Not a control.
   Graphqlx,
+  /// Inside the region: one operation, or one stream of source events, through an executor built
+  /// once and started again on every iteration. Outside: the schema build, the parse and the
+  /// validation. `wall_clock` alone reads these rows; see `execute.rs`.
+  Execute,
 }
 
 impl Family {
@@ -125,6 +134,7 @@ impl Family {
       Self::Parse => "parse",
       Self::Lex => "lex",
       Self::Graphqlx => "graphqlx",
+      Self::Execute => "execute",
     }
   }
 }
@@ -805,7 +815,7 @@ pub enum Request {
     rounds: Option<usize>,
   },
   /// `--list`: every workload, one a line, as `<name> <family> <lo> <hi>`. `ci/perf/icount.py`
-  /// takes its rows from here and keeps no list of its own, so a row added to [`WORKLOADS`] is
+  /// takes its rows from here and keeps no list of its own, so a row added to a binary's rows is
   /// counted from the run that adds it.
   List,
   /// `--only <name> --size lo|hi --iterations <n>`: one workload's measured region, run `n` times
@@ -821,18 +831,20 @@ pub enum Request {
 
 /// Reads a perf binary's arguments.
 ///
-/// `counting` says whether the binary offers the count mode, `--list` and `--only`. `wall_clock`
-/// does and `peak_alloc` does not: that binary's counting allocator would add its own bookkeeping
-/// to every count. Where the mode is not offered, its flags are refused like any other unknown
-/// one.
+/// `rows` is the rows the binary offers the count mode over, `--list` and `--only`, or `None`
+/// where it offers no count mode. `wall_clock` offers it, over [`WORKLOADS`] and the execute
+/// family's rows; `peak_alloc` does not, because its counting allocator would add its own
+/// bookkeeping to every count. Where the mode is not offered, its flags are refused like any other
+/// unknown one.
 ///
 /// `--bench` is accepted and ignored: `cargo bench` passes it to every `harness = false` target,
 /// and a binary that rejected it would fail the moment somebody ran `cargo bench` rather than the
 /// gate. Anything else unrecognised is an error, because a mistyped flag that is silently dropped
 /// is a run that measured something other than what was asked for. For the same reason a row name
-/// [`WORKLOADS`] does not hold is refused, and so is a count flag without `--only`, or `--only`
-/// beside a flag of the measuring mode.
-pub fn request(args: &[String], counting: bool) -> Request {
+/// the rows do not hold is refused, and so is a count flag without `--only`, or `--only` beside a
+/// flag of the measuring mode.
+pub fn request(args: &[String], rows: Option<&[&'static Workload]>) -> Request {
+  let counting = rows.is_some();
   let mut json = None;
   let mut rounds = None;
   let mut list = false;
@@ -894,8 +906,10 @@ pub fn request(args: &[String], counting: bool) -> Request {
     !measuring,
     "--only counts one workload; --json and --rounds belong to the measuring mode"
   );
-  let workload = WORKLOADS
-    .iter()
+  let workload = rows
+    .into_iter()
+    .flatten()
+    .copied()
     .find(|workload| workload.name == name)
     .unwrap_or_else(|| panic!("--only: no workload is named `{name}`; --list names them"));
   Request::Count {
@@ -917,7 +931,7 @@ fn value<'a>(args: &'a [String], index: &mut usize, flag: &str) -> &'a str {
 
 /// Where to write the JSON, read out of `--json <path>`, for a binary with no count mode.
 pub fn json_destination(args: &[String]) -> Option<String> {
-  match request(args, false) {
+  match request(args, None) {
     Request::Measure { json, .. } => json,
     Request::List | Request::Count { .. } => {
       unreachable!("`request` refuses the count mode's flags where the mode is not offered")
@@ -937,9 +951,9 @@ pub fn assert_doubling(workload: &Workload) {
   );
 }
 
-/// Prints every workload for `--list`, one a line: `<name> <family> <lo> <hi>`.
-pub fn list() {
-  for workload in WORKLOADS {
+/// Prints every one of `rows` for `--list`, one a line: `<name> <family> <lo> <hi>`.
+pub fn list(rows: &[&'static Workload]) {
+  for &workload in rows {
     assert_doubling(workload);
     println!(
       "{} {} {} {}",

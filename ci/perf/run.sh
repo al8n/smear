@@ -297,8 +297,23 @@ set -euo pipefail
 # parse rows' half per cent until they do. `lex_graphql_syntactic` is not here: it is GraphQL's own
 # row, and belongs with the drift sample, not with J1. No verdict of any kind reads reads and
 # writes: their 95th-percentile step in the sample above was 0.47% and 0.65%.
+#
+# THE EXECUTOR'S ROWS CARRY THE SAME LEG, by the owner's ruling for the executor: every row of the
+# execute family (`smear/benches/solo/perf/execute.rs`), each a workload over one source type. They
+# have no drift sample of their own, and drift reached 0.92% at the step above that changed shared
+# code, so this leg may warn on a pull request that never touched the executor. The leg's spread
+# bound is what binds them: a quarter of 0.5%, so each of them keeps its buffers across iterations,
+# as the validate rows do, and reads a spread of nothing.
 : "${PERF_ICOUNT_J1:=0.5}"
 icount_j1_rows=lex_graphqlx_syntactic,parse_graphqlx_type_system,parse_graphqlx_executable
+icount_j1_rows+=,execute_leaves_str,execute_deep_str,execute_fragments_str,execute_lists_str
+icount_j1_rows+=,execute_events_str,execute_introspection_str,execute_arguments_str
+icount_j1_rows+=,execute_duplicate_keys_str,execute_abstract_str,execute_reverse_str
+icount_j1_rows+=,execute_null_error_str,execute_lends_str
+icount_j1_rows+=,execute_leaves_bytes,execute_deep_bytes,execute_fragments_bytes
+icount_j1_rows+=,execute_lists_bytes,execute_events_bytes,execute_introspection_bytes
+icount_j1_rows+=,execute_arguments_bytes,execute_duplicate_keys_bytes,execute_abstract_bytes
+icount_j1_rows+=,execute_reverse_bytes,execute_null_error_bytes,execute_lends_bytes
 
 # ── A reading's spread, and how much of it a line can bear ──────────────────────────────────
 #
@@ -390,11 +405,13 @@ icount_j1_rows=lex_graphqlx_syntactic,parse_graphqlx_type_system,parse_graphqlx_
 
 # ── THE INSTRUMENT, AS CARGO KNOWS IT ───────────────────────────────────────────────────────
 #
-# Two bench targets of one package, built with the features their `required-features` names. The
-# merge-base must declare both, at the same paths; every file they read is derived from their
-# sources (see the header), so nothing in this script names one.
+# Two bench targets of one package, built with every feature their `required-features` name:
+# `graphqlx` and `validator` for both, and `proto` and `bytes_1` for `wall_clock` alone, whose
+# execute family runs the executor over a `&str` and over a `bytes::Bytes` source and is not read
+# by `peak_alloc`. The merge-base must declare both, at the same paths; every file they read is
+# derived from their sources (see the header), so nothing in this script names one.
 perf_package=smear
-perf_features=graphqlx,validator
+perf_features=graphqlx,validator,proto,bytes_1
 perf_targets=(peak_alloc wall_clock)
 
 # ── THE BUILD PROFILE, PINNED FOR BOTH SIDES ────────────────────────────────────────────────
@@ -641,7 +658,7 @@ resolve_locks() {
 # binaries whose allocation of a panic message would differ for a reason nothing here changed. Both
 # map to the same name.
 #
-# `--features graphqlx,validator` and both `--bench` names are spelled out. Naming a target is LOUD
+# `--features "$perf_features"` and both `--bench` names are spelled out. Naming a target is LOUD
 # when its `required-features` are unmet (`exit 101, "requires the features: ..."`) where a filter
 # that matches nothing warns and exits 0; `smear/Cargo.toml`'s bench header carries the four
 # measured cases.
