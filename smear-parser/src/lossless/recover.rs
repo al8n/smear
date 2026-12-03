@@ -839,9 +839,14 @@ pub(crate) const SCAN_ALLOWANCE_FLOOR: usize = 4_096;
 /// third `fn` pointer on [`unexpected`], over the threshold this module's header states for
 /// lifting a helper into the substrate at all. The tally is tokora's, which this module names.
 ///
-/// Each dialect reads both immediately before the call. Nothing between there and the scan
-/// commits a token, so the readings differ from the scan's by at most the peek
-/// [`report_unexpected`] takes — a couple of events against a floor of four thousand.
+/// Each dialect reads both immediately before the call, and the call decides on what it read.
+/// Nothing between the reading and the scan commits a token. What may run between them is the
+/// peek [`report_unexpected`] takes, a couple of events against a floor of four thousand, and, at
+/// a head on a definition's header, a whole look-ahead: the list makes the report, then the
+/// look-ahead, then the skip, on the decision read before both. The look-ahead settles before the
+/// skip and leaves `spent - look_ahead_spent` where it found it, so the decision is still the one
+/// the guard would take at the skip but for that peek; `look_ahead_spent` has moved, and no scan
+/// reads it.
 #[inline]
 #[must_use]
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
