@@ -10,7 +10,7 @@
 //! The literal a default is kept as is checked here too, against the same print: its text, its
 //! nodes and the measure that sizes them.
 
-use std::{format, string::String, vec, vec::Vec};
+use std::{borrow::Cow, format, string::String, vec, vec::Vec};
 
 use smear_parser::{
   graphql::{
@@ -29,9 +29,9 @@ use super::{
     GraphQL, GraphqlErrors, GraphqlLexer, MAX_CONST_VALUE_DEPTH, MAX_TEXT_BYTES,
     type_system_document,
   },
-  Measure, Unprinted, canonical, escape, literal,
+  Measure, Unprinted, canonical, escape, literal, literal_fits,
 };
-use crate::schema::{ConstKind, DefaultNode, DefaultValue};
+use crate::schema::{ConstKind, DefaultNode, DefaultValue, Range32};
 
 /// The default of `input I { f: T = <literal> }`, printed, after checking the measure agrees.
 fn printed(literal: &str) -> String {
@@ -268,9 +268,9 @@ fn kept(written: &str) -> DefaultValue {
   canonical(default, &mut measure).expect("the literal prints");
   let tree = literal(default, &measure).expect("the literal is kept");
   assert_eq!(
-    tree.nodes.len(),
+    tree.nodes.len() + 1,
     measure.nodes,
-    "`{written}`: one node per value the measure counted"
+    "`{written}`: one node per value the measure counted, the root inline"
   );
   assert_eq!(
     tree.text.len(),
@@ -392,29 +392,56 @@ fn a_string_node_holds_its_value() {
   );
 }
 
-/// The table is flat: the root first, each list's or object's children one run after it, and every
-/// node but the root the child of exactly one container, so a walk over the children only moves
-/// forward and reaches each node once.
+/// The table is flat: the root inline, each list's or object's children one run of the table
+/// after it, and every node of the table the child of exactly one container, so a walk over the
+/// children only moves forward and reaches each node once.
 #[test]
-fn every_node_but_the_root_is_one_container_s_child() {
+fn every_node_is_one_container_s_child() {
   let tree = kept("[[1, 2], {a: [3], b: {}}, 4, []]");
   let mut parents = vec![0usize; tree.nodes.len()];
-  for (index, node) in tree.nodes.iter().enumerate() {
-    let children = node.children;
-    if children.is_empty() {
-      continue;
-    }
-    assert!(
-      children.start() as usize > index,
-      "node {index}'s children come after it"
-    );
+  let mut claim = |children: Range32| {
     assert!(children.end() as usize <= tree.nodes.len());
     for parent in &mut parents[children.start() as usize..children.end() as usize] {
       *parent += 1;
     }
+  };
+  claim(tree.children);
+  for (index, node) in tree.nodes.iter().enumerate() {
+    if !node.children.is_empty() {
+      assert!(
+        node.children.start() as usize > index,
+        "node {index}'s children come after it"
+      );
+    }
+    claim(node.children);
   }
-  assert_eq!(parents[0], 0, "the root is no node's child");
-  assert!(parents[1..].iter().all(|&count| count == 1), "{parents:?}");
+  assert!(parents.iter().all(|&count| count == 1), "{parents:?}");
+}
+
+/// `null`, `true`, `false`, `[]` and `{}` keep a static text and no node table, so the commonest
+/// defaults, six of the seven built-in ones among them, allocate nothing; every other scalar keeps
+/// one allocation, its text, and no table; a list or an object with anything in it keeps a table.
+#[test]
+fn a_scalar_default_keeps_no_table_and_a_fixed_one_no_allocation() {
+  for written in ["null", "true", "false", "[]", "{}"] {
+    let tree = kept(written);
+    assert!(
+      matches!(tree.text, Cow::Borrowed(_)),
+      "`{written}` keeps a static text"
+    );
+    assert!(tree.nodes.is_empty(), "`{written}` keeps no table");
+  }
+  for written in ["-3", "1.5e3", "RED", "\"plain\"", "\"a\u{5c}nb\""] {
+    let tree = kept(written);
+    assert!(
+      matches!(tree.text, Cow::Owned(_)),
+      "`{written}` keeps its own text"
+    );
+    assert!(tree.nodes.is_empty(), "`{written}` keeps no table");
+  }
+  for written in ["[1]", "{a: null}"] {
+    assert_eq!(kept(written).nodes.len(), 1, "`{written}`");
+  }
 }
 
 /// A literal at the depth ceiling is kept, one node a level, by a walk with no native frame per
@@ -425,7 +452,7 @@ fn a_literal_at_the_ceiling_is_kept_one_node_a_level() {
   let mut measure = Measure::default();
   canonical(&deep, &mut measure).expect("the ceiling itself prints");
   let tree = literal(&deep, &measure).expect("and is kept");
-  assert_eq!(tree.nodes.len(), MAX_CONST_VALUE_DEPTH);
+  assert_eq!(tree.nodes.len() + 1, MAX_CONST_VALUE_DEPTH);
 
   let mut node = tree.root();
   let mut levels = 1;
@@ -437,43 +464,59 @@ fn a_literal_at_the_ceiling_is_kept_one_node_a_level() {
   assert_eq!(node.text(), "[]");
 }
 
-/// A literal whose text would be longer than a `u32` range addresses is not kept, and neither is
-/// one handed a measure that is not its own, which would put every range in the wrong place.
+/// A measure is refused when the literal's text would be longer than the ceiling, or than one
+/// allocation can hold on this target, or when its node table would be: before anything is
+/// reserved.
 #[test]
-fn a_literal_its_measure_does_not_fit_is_not_kept() {
-  let value = nested(1);
-  let mut measure = Measure::default();
-  canonical(&value, &mut measure).expect("`[]` prints");
+fn a_literal_that_does_not_fit_is_refused_by_its_measure() {
+  let fits = |bytes, nodes, values| {
+    literal_fits(
+      &Measure {
+        bytes,
+        nodes,
+        values,
+      },
+      MAX_TEXT_BYTES,
+    )
+  };
+  // The text ceiling binds where one allocation can hold more than a `u32` addresses, and one
+  // allocation binds where it stops sooner: at `isize::MAX`, on a 32-bit target.
+  let bound = (MAX_TEXT_BYTES as usize).min(isize::MAX as usize);
+  assert!(fits(bound, 1, 0), "exactly at the bound");
+  assert!(!fits(bound, 1, 1), "one byte past it");
+  assert!(!fits(usize::MAX, 1, 1), "a length past what `usize` holds");
   assert!(
-    literal(&value, &measure).is_some(),
-    "the control: its own measure keeps it"
+    !fits(1, usize::MAX / 2, 0),
+    "a node table past what one allocation holds"
   );
 
-  let past = Measure {
-    bytes: MAX_TEXT_BYTES as usize,
-    nodes: 1,
-    values: 1,
-  };
-  assert!(
-    literal(&value, &past).is_none(),
-    "one byte past the text ceiling"
-  );
-  let wrapped = Measure {
-    bytes: usize::MAX,
-    nodes: 1,
-    values: 1,
-  };
-  assert!(
-    literal(&value, &wrapped).is_none(),
-    "a length past what `usize` holds"
-  );
-  let short = Measure {
-    bytes: 1,
-    nodes: 1,
-    values: 0,
-  };
-  assert!(
-    literal(&value, &short).is_none(),
-    "a measure shorter than the canonical text"
-  );
+  // A string default of a little over 1 GiB: its canonical text and its value are each well
+  // inside the ceiling, and together inside it too, but past what one allocation holds on a 32-bit
+  // target, where that stops at `isize::MAX`.
+  let half = (1 << 30) + 1;
+  assert_eq!(fits(half + 2, 1, half), cfg!(target_pointer_width = "64"));
+}
+
+/// A literal handed a measure that is not its own is not kept, on every path: the ranges it would
+/// hold are where the measure says, not where the print put the text.
+#[test]
+fn a_literal_its_measure_does_not_describe_is_not_kept() {
+  for value in [nested(1), nested(2)] {
+    let mut measure = Measure::default();
+    canonical(&value, &mut measure).expect("it prints");
+    assert!(
+      literal(&value, &measure).is_some(),
+      "the control: its own measure keeps it"
+    );
+    let short = Measure {
+      bytes: measure.bytes - 1,
+      nodes: measure.nodes,
+      values: measure.values,
+    };
+    assert!(
+      literal(&value, &short).is_none(),
+      "a measure shorter than the canonical text, at depth {}",
+      measure.nodes
+    );
+  }
 }

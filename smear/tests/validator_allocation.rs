@@ -242,20 +242,20 @@ const MINIMAL: &str = "type Query { ok: Int }";
 ///
 /// `interface_order` is the eleventh and costs nothing here: nothing in [`MINIMAL`] or the
 /// built-ins implements an interface, so it is empty and an empty boxed slice allocates nothing.
-/// Decoding the built-in descriptions and printing their defaults allocates nothing either — both
-/// walk the spelling or the literal and write into the reserved arena.
+/// Decoding the built-in descriptions and copying their defaults' canonical text allocates nothing
+/// either — both write into the reserved arena.
 ///
-/// # Seventeen more, for the defaults kept as literals
+/// # Three more, for the defaults kept as literals
 ///
-/// Moved from 250 by seventeen, counted from what the build keeps rather than measured. Each of the
-/// seven built-in defaults — `false` six times and `"No longer supported"` once — is kept as a
-/// literal beside its printed text, and a literal allocates its node table and its text once each,
-/// at their final sizes, while the walk that fills them pushes no frame for a scalar. The string's
-/// value is decoded into a scratch string before the text takes it, which is one more: fifteen.
-/// The schema gains two tables at their final lengths, the defaults and each input row's index into
-/// them: two.
+/// Moved from 250 by three, counted from what the build keeps rather than measured. Each of the
+/// seven built-in defaults is kept as a literal beside its printed text, and the arena copies the
+/// literal's canonical text into its reservation. Six of them are `false`, whose literal keeps a
+/// static text and no node table, and allocates nothing. `"No longer supported"` is a scalar too,
+/// so it has no node table either, and its text, the canonical text with the value after it, is one
+/// allocation at its final size: one. The schema gains two tables at their final lengths, the
+/// defaults and each input row's index into them: two.
 #[cfg(feature = "std")]
-const BUILD_CEILING: u64 = 267;
+const BUILD_CEILING: u64 = 253;
 
 /// The same reading where there is no `OnceLock` to cache the built-in parse in.
 ///
@@ -264,7 +264,7 @@ const BUILD_CEILING: u64 = 267;
 ///
 /// Moved from 288 by the same ten, for the same ten tables: sizing the built-ins' text share runs
 /// with the parse on this arm, every build, and allocates nothing. Moved from 298 by the same
-/// seventeen, for the same literals and tables.
+/// three, for the same literal and tables.
 ///
 /// Pinned rather than skipped, because a gate that disappears under a feature selection is a gate
 /// that stops noticing — and because this is the arm no `cargo test` currently reaches: `smear`'s
@@ -272,7 +272,7 @@ const BUILD_CEILING: u64 = 267;
 /// `std` on whatever the command line asks for. Reading this number needs the `cfg` inverted by
 /// hand, or that manifest edge narrowed.
 #[cfg(not(feature = "std"))]
-const BUILD_CEILING: u64 = 315;
+const BUILD_CEILING: u64 = 301;
 
 /// A warm `Schema::build` allocates for the schema it returns, not for diagnostics it does not
 /// emit.

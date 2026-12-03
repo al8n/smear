@@ -207,6 +207,10 @@ impl TextArena {
 
   /// [`TextArena::admit`] with the ceiling supplied, for the reason [`Interner::intern_within`]
   /// takes its two: a test can stand at a ceiling it can afford, and this is the whole mechanism.
+  ///
+  /// The room is reserved fallibly, and a reservation the allocator refuses is the arena's refusal
+  /// too: on a 32-bit target one allocation stops at `isize::MAX`, inside what a `u32` offset
+  /// addresses, so an infallible one could panic on an arena the ceiling admits.
   fn admit_within(&mut self, len: usize, max_bytes: u32) -> Option<Text> {
     let start = self.text.len();
     let bounds = match (
@@ -219,10 +223,12 @@ impl TextArena {
       _ => None,
     };
     match bounds {
-      Some(_) => self.text.reserve(len),
-      None => self.refused = true,
+      Some(_) if self.text.try_reserve(len).is_ok() => bounds,
+      _ => {
+        self.refused = true;
+        None
+      }
     }
-    bounds
   }
 
   /// Appends the value a `StringValue` spelling denotes.
@@ -267,34 +273,21 @@ impl TextArena {
     Ok(text)
   }
 
-  /// Appends a string that is already a value, such as a string's value a default's literal
-  /// decoded.
+  /// Appends text that is already what the arena keeps: a default's canonical text, or a string's
+  /// value, as the default's literal holds them.
   ///
   /// [`Text::NONE`] when the arena is full, as [`TextArena::string`].
-  fn copy(&mut self, value: &str) -> Text {
-    let Some(text) = self.admit(value.len()) else {
-      return Text::NONE;
-    };
-    self.text.push_str(value);
-    text
+  fn copy(&mut self, text: &str) -> Text {
+    self.copy_within(text, MAX_TEXT_BYTES)
   }
 
-  /// Appends a constant value's canonical text, measured before it is written, and answers the
-  /// measure beside it, which sizes the literal a default is kept as.
-  ///
-  /// [`Text::NONE`] when the arena is full, as [`TextArena::string`].
-  fn print<S>(&mut self, value: &ConstInputValue<S>) -> Result<(Text, Measure), Unprinted>
-  where
-    S: AsRef<[u8]>,
-  {
-    let mut measure = Measure::default();
-    print::canonical(value, &mut measure)?;
-    let Some(text) = self.admit(measure.bytes) else {
-      return Ok((Text::NONE, measure));
+  /// [`TextArena::copy`] with the ceiling supplied, as [`TextArena::admit_within`] takes it.
+  fn copy_within(&mut self, text: &str, max_bytes: u32) -> Text {
+    let Some(handle) = self.admit_within(text.len(), max_bytes) else {
+      return Text::NONE;
     };
-    // Cannot refuse: the measure above printed the same literal.
-    print::canonical(value, &mut self.text)?;
-    Ok((text, measure))
+    self.text.push_str(text);
+    handle
   }
 }
 
@@ -2625,8 +2618,8 @@ impl SchemaBuilder {
     }
   }
 
-  /// Prints a default's canonical text into the text arena and builds the literal the schema keeps
-  /// beside it, refusing one with a string it cannot read.
+  /// Builds the literal the schema keeps for a default, and copies its canonical text into the
+  /// text arena, refusing one with a string it cannot read.
   fn print_default<S>(
     &mut self,
     value: &ConstInputValue<S>,
@@ -2635,23 +2628,52 @@ impl SchemaBuilder {
   where
     S: AsRef<[u8]>,
   {
-    match self.texts.print(value) {
-      // A full arena is the build's refusal already, and keeps no literal.
-      Ok((text, _)) if text.is_none() => (text, None),
-      Ok((text, measure)) => {
-        let literal = print::literal(value, &measure);
-        // A literal whose text no `u32` range addresses is refused as a full arena is.
-        if literal.is_none() {
-          self.texts.refused = true;
-        }
-        (text, literal)
-      }
+    self.print_default_within(value, subject, MAX_TEXT_BYTES)
+  }
+
+  /// [`SchemaBuilder::print_default`] with the text ceiling supplied, as
+  /// [`TextArena::admit_within`] takes it: a test can stand at a ceiling it can afford.
+  ///
+  /// # Measured, then refused or kept, before anything is written
+  ///
+  /// The literal holds the canonical text and every string's value after it, so it is checked
+  /// against the ceiling as a whole the moment it is measured, and refused, as a full arena is,
+  /// before the literal or the arena reserves a byte. The arena then copies the literal's
+  /// canonical text rather than printing it a second time.
+  fn print_default_within<S>(
+    &mut self,
+    value: &ConstInputValue<S>,
+    subject: Sym,
+    max_bytes: u32,
+  ) -> (Text, Option<DefaultValue>)
+  where
+    S: AsRef<[u8]>,
+  {
+    let mut measure = Measure::default();
+    match print::canonical(value, &mut measure) {
+      Ok(()) => {}
       // `const_value` refused this literal for its depth a moment ago, and one defect reports once.
-      Err(Unprinted::TooDeep) => (Text::NONE, None),
+      Err(Unprinted::TooDeep) => return (Text::NONE, None),
       Err(Unprinted::Unreadable(span)) => {
         self.unreadable(Head::Named(subject), span);
-        (Text::NONE, None)
+        return (Text::NONE, None);
       }
+    }
+    let literal = if print::literal_fits(&measure, max_bytes) {
+      print::literal(value, &measure)
+    } else {
+      None
+    };
+    let Some(literal) = literal else {
+      self.texts.refused = true;
+      return (Text::NONE, None);
+    };
+    // `literal` checked that its text starts with a canonical text of the measured length.
+    let canonical = literal.text.get(..measure.bytes).unwrap_or_default();
+    match self.texts.copy_within(canonical, max_bytes) {
+      // A full arena is the build's refusal already, and keeps no literal.
+      text if text.is_none() => (text, None),
+      text => (text, Some(literal)),
     }
   }
 

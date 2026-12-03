@@ -29,20 +29,22 @@
 //!
 //! # Measured, then written
 //!
-//! Every print runs twice: into a [`Measure`] that only counts, and then into the arena, which is
-//! reserved from the count in between. The first pass is also where an unreadable string is
-//! found, so the arena never holds half a value.
+//! Every print runs twice: into a [`Measure`] that only counts, and then into the text it is for,
+//! which is reserved from the count in between. The first pass is also where an unreadable string
+//! is found, so no text ever holds half a value.
 //!
-//! # One walk, three sinks
+//! # One print, two owners
 //!
-//! A declared default is printed a third time, into a [`Tree`], which builds the [`DefaultValue`]
-//! the schema keeps beside the text. It is the same walk, so the literal's canonical text is the
-//! arena's byte for byte, and each node's range is where the walk put that value's text. The walk
-//! tells a sink where each value opens and closes, and hands it each piece of a string's value as
-//! the piece is decoded; the arena ignores both. The [`Measure`] counts the values and the decoded
-//! bytes too, so the tree is allocated once, at its final size.
+//! A declared default is printed into the [`DefaultValue`] the schema keeps for it, by
+//! [`literal`], and the text arena copies that literal's canonical text rather than printing it
+//! again, so the two cannot disagree. A list or an object is printed through a [`Tree`], which
+//! the walk tells where each value opens and closes and hands each piece of a string's value as the
+//! piece is decoded, so that each node's range is where the walk put that value's text. The
+//! [`Measure`] counts the values and the decoded bytes too, so the literal is allocated once, at
+//! its final size, and refused before anything is reserved when it would not fit.
 
-use std::{string::String, vec::Vec};
+use core::alloc::Layout;
+use std::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
 use smear_parser::{
   graphql::ast::{ConstInputValue, ConstObjectField},
@@ -52,6 +54,17 @@ use tokora::{SimpleSpan, span::AsSpan};
 
 use super::{MAX_CONST_VALUE_DEPTH, MAX_TEXT_BYTES};
 use crate::schema::repr::{ConstKind, DefaultValue, Range32, default::Node};
+
+/// What the `null` literal prints as.
+const NULL: &str = "null";
+/// What `true` prints as.
+const TRUE: &str = "true";
+/// What `false` prints as.
+const FALSE: &str = "false";
+/// What an empty list prints as.
+const EMPTY_LIST: &str = "[]";
+/// What an empty object prints as.
+const EMPTY_OBJECT: &str = "{}";
 
 /// Where printed text goes: the text arena, a count of what would have gone there, or a [`Tree`].
 ///
@@ -201,12 +214,12 @@ where
     match value {
       ConstInputValue::Null(_) => {
         sink.open(ConstKind::Null, 0);
-        sink.put("null");
+        sink.put(NULL);
         sink.close();
       }
       ConstInputValue::Boolean(boolean) => {
         sink.open(ConstKind::Boolean, 0);
-        sink.put(if boolean.value() { "true" } else { "false" });
+        sink.put(if boolean.value() { TRUE } else { FALSE });
         sink.close();
       }
       ConstInputValue::Int(int) => {
@@ -240,7 +253,7 @@ where
         match list.values() {
           [] => {
             sink.open(ConstKind::List, 0);
-            sink.put("[]");
+            sink.put(EMPTY_LIST);
             sink.close();
           }
           values => {
@@ -260,7 +273,7 @@ where
         match object.fields() {
           [] => {
             sink.open(ConstKind::Object, 0);
-            sink.put("{}");
+            sink.put(EMPTY_OBJECT);
             sink.close();
           }
           fields => {
@@ -340,30 +353,121 @@ pub(crate) fn escape<K: Sink>(text: &str, sink: &mut K) {
   sink.put(&text[clean..]);
 }
 
-/// Builds the literal a declared default is kept as: [`canonical`]'s walk into a [`Tree`].
+/// Whether a literal of this measure can be kept: its text — the canonical text and the strings'
+/// values after it — no longer than `max_bytes`, so that a `u32` range addresses every byte of it,
+/// and its text and its node table each no larger than one allocation can be on this target.
 ///
-/// `measure` is that walk's [`Measure`] of the same value, which sizes the tree's node table and
-/// text exactly. `None` when the text — the canonical text and the strings' values after it —
-/// would be longer than a `u32` range addresses, which the build refuses as it refuses a full text
-/// arena; and when the walk and the measure disagree, which no literal the measure accepted can
-/// make them do.
+/// Asked before anything is reserved or written, the text arena's copy of the canonical text
+/// included, so a literal it refuses costs the build its measure and nothing else. The second half
+/// is not implied by the first on a 32-bit target, where one allocation stops at `isize::MAX`,
+/// about 2 GiB, inside the 4 GiB a `u32` addresses: a string default of 1 GiB holds 2 GiB of text.
+pub(super) fn literal_fits(measure: &Measure, max_bytes: u32) -> bool {
+  measure
+    .bytes
+    .checked_add(measure.values)
+    .is_some_and(|len| {
+      len <= max_bytes as usize
+        && Layout::array::<u8>(len).is_ok()
+        && Layout::array::<Node>(measure.nodes.saturating_sub(1)).is_ok()
+    })
+}
+
+/// Builds the literal a declared default is kept as, from the value and its [`Measure`].
 ///
-/// The canonical text is the one the text arena has just admitted, and each string's value is
-/// shorter than its quoted spelling in it, so the literals together hold less than twice the text
-/// the arena does, which [`MAX_TEXT_BYTES`] already bounds. The node table is one node per value
-/// of the literal the caller handed in.
+/// - `null`, `true`, `false`, `[]` and `{}` keep their canonical text as a static string and
+///   allocate nothing.
+/// - Every other scalar is its canonical text, printed into the one allocation its literal makes,
+///   with a string's value decoded again after it.
+/// - A list or an object with anything in it is printed through a [`Tree`].
+///
+/// `None` when [`literal_fits`] refuses the measure at [`MAX_TEXT_BYTES`], when an allocation is
+/// refused, and when the print and the measure disagree, which no literal the measure was taken of
+/// can make them do. The build refuses each as it refuses a full text arena.
+///
+/// The canonical text is the one the text arena keeps, and each string's value is shorter than its
+/// quoted spelling in it, so the literals together hold less than twice the text the arena does,
+/// which [`MAX_TEXT_BYTES`] already bounds. A list's or an object's node table is one node per
+/// value of the literal the caller handed in.
 pub(super) fn literal<S>(value: &ConstInputValue<S>, measure: &Measure) -> Option<DefaultValue>
 where
   S: AsRef<[u8]>,
 {
-  let len = measure.bytes.checked_add(measure.values)?;
-  if len > MAX_TEXT_BYTES as usize {
+  if !literal_fits(measure, MAX_TEXT_BYTES) {
     return None;
   }
+  let len = measure.bytes.checked_add(measure.values)?;
+  let (kind, fixed) = match value {
+    ConstInputValue::Null(_) => (ConstKind::Null, Some(NULL)),
+    ConstInputValue::Boolean(boolean) => (
+      ConstKind::Boolean,
+      Some(if boolean.value() { TRUE } else { FALSE }),
+    ),
+    ConstInputValue::List(list) if list.values().is_empty() => (ConstKind::List, Some(EMPTY_LIST)),
+    ConstInputValue::Object(object) if object.fields().is_empty() => {
+      (ConstKind::Object, Some(EMPTY_OBJECT))
+    }
+    ConstInputValue::List(_) | ConstInputValue::Object(_) => return tree(value, measure),
+    ConstInputValue::Int(_) => (ConstKind::Int, None),
+    ConstInputValue::Float(_) => (ConstKind::Float, None),
+    ConstInputValue::Enum(_) => (ConstKind::Enum, None),
+    ConstInputValue::String(_) => (ConstKind::String, None),
+  };
+  let (text, canonical_len) = match fixed {
+    Some(fixed) => (Cow::Borrowed(fixed), fixed.len()),
+    None => {
+      let mut text = String::new();
+      text.try_reserve_exact(len).ok()?;
+      canonical(value, &mut text).ok()?;
+      let canonical_len = text.len();
+      if let ConstInputValue::String(string) = value {
+        // Decoded a second time rather than held apart while the canonical text is printed, so
+        // that the text stays the literal's one allocation.
+        string_value_pieces(string.source().as_ref(), |piece| {
+          text.push_str(piece);
+          Ok(())
+        })
+        .ok()?;
+      }
+      (Cow::Owned(text), canonical_len)
+    }
+  };
+  // One node, its root, whose canonical text the measure counted, with a string's value after it.
+  if measure.nodes != 1 || canonical_len != measure.bytes || text.len() != len {
+    return None;
+  }
+  let span = match kind {
+    ConstKind::String => Range32::new(canonical_len as u32, len as u32),
+    _ => Range32::new(0, len as u32),
+  };
+  Some(DefaultValue {
+    kind,
+    span,
+    children: Range32::EMPTY,
+    nodes: Box::default(),
+    text,
+  })
+}
+
+/// A list or an object with anything in it, printed through a [`Tree`] sized by its measure.
+fn tree<S>(value: &ConstInputValue<S>, measure: &Measure) -> Option<DefaultValue>
+where
+  S: AsRef<[u8]>,
+{
+  let len = measure.bytes.checked_add(measure.values)?;
+  let mut nodes = Vec::new();
+  nodes
+    .try_reserve_exact(measure.nodes.checked_sub(1)?)
+    .ok()?;
+  let mut text = String::new();
+  text.try_reserve_exact(len).ok()?;
+  let mut values = String::new();
+  values.try_reserve_exact(measure.values).ok()?;
   let mut tree = Tree {
-    nodes: Vec::with_capacity(measure.nodes),
-    text: String::with_capacity(len),
-    values: String::with_capacity(measure.values),
+    root: SLOT,
+    rooted: false,
+    nodes,
+    text,
+    values,
     values_at: measure.bytes,
     containers: Vec::new(),
     leaf: None,
@@ -374,15 +478,30 @@ where
   tree.finish()
 }
 
-/// The sink that builds a [`DefaultValue`]: the canonical text as it is printed, each string's
-/// value as it is decoded, and one node per value, written into the slot its list or object
-/// reserved.
+/// The index the walk writes the root at: the literal keeps its root inline, not in its table.
+const ROOT: u32 = u32::MAX;
+
+/// What a list or an object writes into each slot it reserves, until that child is printed.
+const SLOT: Node = Node {
+  kind: ConstKind::Null,
+  name: Range32::EMPTY,
+  span: Range32::EMPTY,
+  children: Range32::EMPTY,
+};
+
+/// The sink that builds a list's or an object's [`DefaultValue`]: the canonical text as it is
+/// printed, each string's value as it is decoded, and one node per value, the root inline and every
+/// other value written into the slot its list or object reserved.
 ///
-/// Every offset fits a `u32`: [`literal`] admits a text no longer than [`MAX_TEXT_BYTES`], and
-/// every value prints at least one byte of it, so the node count is smaller still.
+/// Every offset fits a `u32`: [`literal_fits`] admits a text no longer than [`MAX_TEXT_BYTES`],
+/// and every value prints at least one byte of it, so the node count is smaller still.
 struct Tree {
-  /// The node table. A list or an object reserves its children's slots, after every slot already
-  /// taken, when it opens.
+  /// The root, once it has opened.
+  root: Node,
+  /// Whether the root has opened: a second root is a walk the table cannot follow.
+  rooted: bool,
+  /// Every node but the root. A list or an object reserves its children's slots, after every slot
+  /// already taken, when it opens.
   nodes: Vec<Node>,
   /// The canonical text. The strings' values are appended to it once the walk ends.
   text: String,
@@ -412,21 +531,40 @@ impl Tree {
     at as u32
   }
 
-  /// The tree, with the strings' values appended after the canonical text: `None` when the walk
+  /// The node at `index`: the root at [`ROOT`], and a slot of the table everywhere else.
+  fn node(&self, index: u32) -> Option<&Node> {
+    match index {
+      ROOT => Some(&self.root),
+      index => self.nodes.get(index as usize),
+    }
+  }
+
+  /// [`Tree::node`], to write.
+  fn node_mut(&mut self, index: u32) -> Option<&mut Node> {
+    match index {
+      ROOT => Some(&mut self.root),
+      index => self.nodes.get_mut(index as usize),
+    }
+  }
+
+  /// The literal, with the strings' values appended after the canonical text: `None` when the walk
   /// left anything open or wrote a canonical text the measure did not count.
   fn finish(mut self) -> Option<DefaultValue> {
     if self.broken
+      || !self.rooted
       || self.leaf.is_some()
       || !self.containers.is_empty()
-      || self.nodes.is_empty()
       || self.text.len() != self.values_at
     {
       return None;
     }
     self.text.push_str(&self.values);
     Some(DefaultValue {
+      kind: self.root.kind,
+      span: self.root.span,
+      children: self.root.children,
       nodes: self.nodes.into_boxed_slice(),
-      text: self.text.into_boxed_str(),
+      text: Cow::Owned(self.text),
     })
   }
 }
@@ -455,9 +593,9 @@ impl Sink for Tree {
         *next += 1;
         index
       }
-      None if self.nodes.is_empty() => {
-        self.nodes.push(Node::NULL);
-        0
+      None if !self.rooted => {
+        self.rooted = true;
+        ROOT
       }
       None => {
         // A second root.
@@ -476,12 +614,12 @@ impl Sink for Tree {
       0 => self.leaf = Some(index),
       entries => {
         let first = self.nodes.len();
-        self.nodes.resize(first + entries, Node::NULL);
+        self.nodes.resize(first + entries, SLOT);
         node.children = Range32::new(first as u32, self.nodes.len() as u32);
         self.containers.push((index, first as u32));
       }
     }
-    match self.nodes.get_mut(index as usize) {
+    match self.node_mut(index) {
       Some(slot) => *slot = node,
       None => self.broken = true,
     }
@@ -494,8 +632,7 @@ impl Sink for Tree {
         Some((index, next)) => {
           // Every slot the container reserved has been written.
           let filled = self
-            .nodes
-            .get(index as usize)
+            .node(index)
             .is_some_and(|node| node.children.end() == next);
           if !filled {
             self.broken = true;
@@ -508,12 +645,12 @@ impl Sink for Tree {
         }
       },
     };
-    let Some(kind) = self.nodes.get(index as usize).map(|node| node.kind) else {
+    let Some(kind) = self.node(index).map(|node| node.kind) else {
       self.broken = true;
       return;
     };
     let end = self.cursor(kind);
-    if let Some(node) = self.nodes.get_mut(index as usize) {
+    if let Some(node) = self.node_mut(index) {
       node.span = Range32::new(node.span.start(), end);
     }
   }

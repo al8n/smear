@@ -886,3 +886,88 @@ fn a_bare_reason_is_its_definitions_default_decoded() {
     .expect("a");
   assert_eq!(schema.text(reason), Some("one\ttwo \u{e9}"));
 }
+
+/// A default whose literal would pass the text ceiling is refused before the literal or the arena
+/// reserves a byte, though its canonical text alone would fit.
+///
+/// `"abc"` prints as five bytes, and its literal holds eight: the canonical text, and the value
+/// after it. At a ceiling of seven the canonical text fits and the literal does not, which is the
+/// order the arena used to be written in: the text first, and the literal's size found after.
+#[test]
+fn an_oversized_literal_is_refused_before_the_arena_is_touched() {
+  let document = parse("input I { f: T = \"abc\" }");
+  let [TypeSystemDefinitionOrExtension::Definition(described)] = document.definitions() else {
+    panic!("one definition")
+  };
+  let TypeSystemDefinition::Type(TypeDefinition::InputObject(input)) = described.node() else {
+    panic!("an input object")
+  };
+  let [field] = input
+    .fields_definition()
+    .expect("a field list")
+    .input_value_definitions()
+  else {
+    panic!("one field")
+  };
+  let value = field.default_value().expect("a default").value();
+
+  let mut builder = SchemaBuilder::new();
+  let subject = builder.interner.intern(b"f");
+  let before = (builder.texts.text.len(), builder.texts.text.capacity());
+  assert_eq!(
+    builder.print_default_within(value, subject, 7),
+    (Text::NONE, None)
+  );
+  assert!(
+    builder.texts.refused,
+    "the build is refused, as for a full arena"
+  );
+  assert_eq!(
+    (builder.texts.text.len(), builder.texts.text.capacity()),
+    before,
+    "and the arena was neither written nor grown"
+  );
+
+  // The control: at its exact size the same default is kept, and the arena holds its canonical
+  // text, copied from the literal.
+  let mut builder = SchemaBuilder::new();
+  let subject = builder.interner.intern(b"f");
+  let (text, literal) = builder.print_default_within(value, subject, 8);
+  assert!(!builder.texts.refused);
+  assert_eq!(builder.texts.text, "\"abc\"");
+  assert_eq!(text, Text::new(0, 5));
+  assert_eq!(
+    literal.as_ref().map(|literal| literal.root().text()),
+    Some("abc")
+  );
+}
+
+/// A builder holding a wide declared default formats the literal's shape, and not its contents.
+///
+/// `SchemaBuilder`'s `Debug` reaches each default's literal, and a `Debug` derived on it printed
+/// every node and the whole text, so a default four thousand items wide rendered every item. The
+/// shape — the root's kind, the node count and the text's length — renders in a few bytes whatever
+/// the width.
+#[test]
+fn a_wide_default_formats_as_its_shape() {
+  fn rendered(width: usize) -> String {
+    let items = std::vec!["7"; width].join(", ");
+    let sdl = std::format!("type Query {{ ok: Int }}\ninput I {{ f: [Int] = [{items}] }}");
+    let mut builder = SchemaBuilder::new();
+    builder.document(&parse(&sdl));
+    std::format!("{builder:?}")
+  }
+
+  let narrow = rendered(1);
+  let wide = rendered(4_096);
+  assert!(
+    wide.len() < narrow.len() + 64,
+    "a default four thousand items wide rendered {} bytes more than one an item wide, so the \
+     builder printed the literal's contents",
+    wide.len().abs_diff(narrow.len())
+  );
+  assert!(
+    wide.contains("DefaultValue { kind: List, nodes: 4097, bytes: 12288 }"),
+    "the literal still says what it is and how large: {wide}"
+  );
+}
