@@ -2925,10 +2925,12 @@ lossless_production! {
             return Ok(());
           }
           take_ahead::<Src, Ctx>(inp, reach)?;
+          // Behind a first `.. ::` the production reads only more of them before the name; a
+          // `~ ::` or a `^ ::` is a first root alone.
           let mut rooted = true;
           if sigil == Kind::DotDot {
             rooted = false;
-            root_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
+            parents_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
           }
           if !rooted {
             return Ok(());
@@ -3244,18 +3246,27 @@ lossless_production! {
           return Ok(());
         }
         take_ahead::<Src, Ctx>(inp, reach)?;
+        *read = true;
+        Ok(())
       }
-      _ => {
-        while head == Some(Kind::DotDot) {
-          take_ahead::<Src, Ctx>(inp, reach)?;
-          kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
-          if head != Some(Kind::PathSeparator) {
-            return Ok(());
-          }
-          take_ahead::<Src, Ctx>(inp, reach)?;
-          kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
-        }
+      _ => parents_ahead::<Src, Ctx>(inp, reach, read),
+    }
+  }
+
+  /// `.. ::` ahead any number of times, or none: a root of parents, as `ty.rs`'s `path_root` reads
+  /// it from its first `..`, and all it reads behind a first `.. ::`, where a `~ ::` or a `^ ::`
+  /// stands in no path. `read` says whether every `..` has its `::`.
+  fn parents_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, read: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    while head == Some(Kind::DotDot) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::PathSeparator) {
+        return Ok(());
       }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
     }
     *read = true;
     Ok(())

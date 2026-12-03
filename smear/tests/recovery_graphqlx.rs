@@ -4784,6 +4784,45 @@ mod lossless {
         &["type"],
         Some(("type", 0)),
       ),
+      // Codex R10: behind a first `..::` a path reads only more of them before its name, so a
+      // `~::` or a `^::` there is no path, and main keeps the operation and the scalar; the valid
+      // `..::..::P` reads as the rule decides it.
+      (
+        "directive @d on type T where A: B ..::~::P: Q { f: Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f: Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T where A: B ..::^::P: Q { f: Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f: Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T where A: B ..::..::P: Q { f: Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (
+            K::ObjectTypeDefinition,
+            "type T where A: B ..::..::P: Q { f: Int }",
+          ),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("type", 0)),
+      ),
       // Codex R9, F8: a module's header is its body's `{` and the first item's must step.
       (
         "directive @d on mod M scalar S",
@@ -5170,6 +5209,23 @@ mod lossless {
         true,
       ),
       ("type-system", "type T where U: V 1", "", false, true, true),
+      // Behind a first `..::` a further predicate's path reads only more of them (Codex R10).
+      (
+        "type-system",
+        "type T where A: B ..::~::P: Q {",
+        " f: Int }",
+        false,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "type T where A: B ..::..::P: Q {",
+        " f: Int }",
+        true,
+        true,
+        true,
+      ),
       // The clause's window declines at a name or a sigil, where the production stops and the
       // body must stand (Codex R9, F7).
       (
