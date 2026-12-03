@@ -477,9 +477,8 @@ All notable changes to Smear are documented in this file.
   closing a block around the list or the start of a definition stands behind it; its next directive
   and a union's members, on the same evidence but for the end of input behind a body reached through
   a directive, and on none where anything the evidence crosses may begin a definition, a `{`
-  included, where a word the owner's list stops at stands in a member's place at the top of a
-  directive's arguments, where a bracket inside a directive's arguments or a path's type arguments
-  closes out of order, or
+  included, where a word the owner's list stops at stands at the top of a directive's arguments,
+  where a bracket inside a directive's arguments or a path's type arguments closes out of order, or
   where what it crosses, a group's own opener and GraphQLx's `set!` and `map!` among it, would take
   the reading deeper than the nesting the parse has left; GraphQLx's `where`, and a directive
   definition's `repeatable` and `on`, with neither a `:` nor a definition's keyword behind the word;

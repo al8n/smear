@@ -777,10 +777,10 @@ fn braces(kind: &Kind) -> Balance<u8> {
 //
 // A look-ahead finds its evidence only where every token it crosses on the way passes one step,
 // `cross`: no name a root restarts at with anything but a `:` behind it, no `{` but the owner's
-// body's, no word the owner's list stops at in a member's place directly inside a directive's
-// arguments, and no bracket that closes out of order or nests deeper than the parse has left.
-// Behind their own report, main's skip and root rebuild a definition from any part of the text that
-// nobody asked, so the step asks every part.
+// body's, no word the owner's list stops at directly inside a directive's arguments, and no
+// bracket that closes out of order or nests deeper than the parse has left. Behind their own
+// report, main's skip and root rebuild a definition from any part of the text that nobody asked,
+// so the step asks every part.
 // ---------------------------------------------------------------------------------------------
 
 /// Whether `keyword` names what an `extend` extends: the eight `extension.rs`'s
@@ -860,9 +860,6 @@ const CROSS_CAP: usize = 32;
 pub(crate) struct Crossing {
   closers: [Kind; CROSS_CAP],
   depth: usize,
-  /// Whether the last token crossed puts the next one in no member's place: see
-  /// [`Crossing::valued`].
-  valued: bool,
 }
 
 impl Crossing {
@@ -871,24 +868,7 @@ impl Crossing {
     Self {
       closers: [Kind::RParen; CROSS_CAP],
       depth: 0,
-      valued: false,
     }
-  }
-
-  /// Whether the last token crossed puts the next one where no member of a list stands: behind an
-  /// argument's or an input value's `:`, a default's `=`, a directive's `@`, a variable's `$` or a
-  /// path's `::`. A list's production asks its owner's words only where a member stands, so a
-  /// crossing asks them nowhere this answers `true`.
-  const fn valued(&self) -> bool {
-    self.valued
-  }
-
-  /// Records a token crossed that neither opens nor closes a bracket, of `kind`.
-  const fn passed(&mut self, kind: Kind) {
-    self.valued = matches!(
-      kind,
-      Kind::Colon | Kind::Equal | Kind::At | Kind::Dollar | Kind::PathSeparator
-    );
   }
 
   /// How many brackets it holds open.
@@ -912,14 +892,12 @@ impl Crossing {
     }
     self.closers[self.depth] = closer;
     self.depth += 1;
-    self.valued = false;
     true
   }
 
   /// Closes the innermost bracket it holds open.
   const fn leave(&mut self) {
     self.depth = self.depth.saturating_sub(1);
-    self.valued = false;
   }
 }
 
@@ -1789,9 +1767,9 @@ lossless_production! {
   /// Every token it crosses on the way to what it asks about passes [`cross`], and where that
   /// refuses one it finds nothing. So it finds nothing where a definition may begin in what it
   /// crosses, at any depth, where a `{` but the owner's body's stands there, where a directive's
-  /// arguments hold a word the owner's list stops at in a member's place, and where a bracket
-  /// closes out of order or nests deeper than the parse has left. Where it meets the end of input
-  /// in place of what it asks about, it finds nothing either.
+  /// arguments hold a word the owner's list stops at, and where a bracket closes out of order or
+  /// nests deeper than the parse has left. Where it meets the end of input in place of what it
+  /// asks about, it finds nothing either.
   ///
   /// Every token it takes, trivia among them, it takes within `reach`, through [`kind_ahead`] and
   /// [`take_ahead`], so it takes no more than [`LOOK_AHEAD_CAP`]: where it would, `reach` is spent
@@ -1954,12 +1932,9 @@ lossless_production! {
   ///   until the `}` that answers it;
   /// - where `objects` admits a `{`, `const` with a `{` behind it, which opens a block the parse
   ///   lexes in the block's own mode;
-  /// - where `words` asks it, with nothing but the group's own opener open, at a member's place,
-  ///   which [`Crossing::valued`] tells from a value's, a default's, a directive's name's, a
-  ///   variable's and a path segment's: a word the owner's list stops at, by [`ends_at_word`],
-  ///   with a token behind it [`word_goes_on`] accepts, since a directive's arguments end there in
-  ///   the reading that would take the evidence, as the list's production asks it there and
-  ///   nowhere else;
+  /// - where `words` asks it, with nothing but the group's own opener open: a word the owner's
+  ///   list stops at, by [`ends_at_word`], with a token behind it [`word_goes_on`] accepts, since
+  ///   a directive's arguments end there in the reading that would take the evidence;
   /// - `set` or `map` with a `!` behind it, where [`fits`] finds no room for one frame more than
   ///   the crossing holds: the reading that would take the evidence requests a frame for the
   ///   collection there, in front of the `{` it then asks for;
@@ -1986,10 +1961,8 @@ lossless_production! {
       None | Some(Kind::LBrace) => *refused = true,
       Some(Kind::Identifier) => {
         let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
-        let member = !crossing.valued();
         take_ahead::<Src, Ctx>(inp, reach)?;
-        crossing.passed(Kind::Identifier);
-        let word = words && member && crossing.depth() == 1 && ends_at_word(owner, keyword);
+        let word = words && crossing.depth() == 1 && ends_at_word(owner, keyword);
         let collection = matches!(keyword, Some(Keyword::Set | Keyword::Map));
         let block = objects && matches!(keyword, Some(Keyword::Const));
         if restarts_a_root(keyword) || word || collection || block {
@@ -2020,10 +1993,7 @@ lossless_production! {
           *refused = true;
         }
       }
-      Some(kind) => {
-        take_ahead::<Src, Ctx>(inp, reach)?;
-        crossing.passed(kind);
-      }
+      Some(_) => take_ahead::<Src, Ctx>(inp, reach)?,
     }
     Ok(())
   }

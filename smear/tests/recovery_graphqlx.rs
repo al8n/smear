@@ -4755,19 +4755,14 @@ mod lossless {
         &["use"],
         Some(("use", 0)),
       ),
-      // Codex R9, F2(b): the owner's words are asked at a member's place in a directive's
-      // arguments, as the production asks them, and not at a value behind its `:`.
+      // The owner's words are asked at every name at the top of a directive's arguments, a value
+      // behind its `:` among them, which is stricter than the production and reads as main: an
+      // accepted case (Codex R9, F2(b), withdrawn by design rev 3.2).
       (
         "directive @d on FIELD | directive @e @tag(mode: on) on FIELD",
         BOTH,
-        &[
-          (K::DirectiveDefinition, "directive @d on FIELD |"),
-          (
-            K::DirectiveDefinition,
-            "directive @e @tag(mode: on) on FIELD",
-          ),
-        ],
-        &["FIELD |", "FIELD"],
+        &[(K::DirectiveDefinition, "directive @d on FIELD | directive")],
+        &["FIELD | directive"],
         Some(("directive", 1)),
       ),
       // Codex R9, F7: the clause's window declines another predicate at `junk`, so the production
@@ -5241,30 +5236,32 @@ mod lossless {
       ("type-system", "use a:: 1", "", false, true, true),
       ("type-system", "use a as 1", "", false, true, true),
       ("type-system", "use a::* as b", "", false, true, true),
-      // The owner's words, asked at a member's place and nowhere else (Codex R9, F2(b)).
+      // The owner's words, asked at every name at the top of the group, a value, a default and a
+      // path segment among them: stricter than the production, which reads these with no report,
+      // so they read as main and assert the decision alone (Codex R9, F2(b), accepted).
       (
         "type-system",
         "directive @e @tag(mode: on) on FIELD",
         "",
+        false,
         true,
-        true,
-        true,
+        false,
       ),
       (
         "type-system",
         "directive @e(a: Mode = on) on FIELD",
         "",
+        false,
         true,
-        true,
-        true,
+        false,
       ),
       (
         "type-system",
         "directive @e @tag(mode: Mode::on) on FIELD",
         "",
+        false,
         true,
-        true,
-        true,
+        false,
       ),
       // A name `may_start` refuses, and a `const` block, read as main; the production reads them
       // with no report.
