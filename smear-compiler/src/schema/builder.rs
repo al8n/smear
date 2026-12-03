@@ -2431,6 +2431,15 @@ impl SchemaBuilder {
   /// Definitions are recorded immediately; extensions are deferred to [`SchemaBuilder::finish`].
   /// Errors are accumulated rather than returned, so a caller sees every problem in every
   /// document at the end rather than one at a time.
+  ///
+  /// # A leaf reads the same every time
+  ///
+  /// Every leaf of `doc`, a name, a string, a number or an enum value, must give the same bytes on
+  /// every call to `as_ref`: the build reads a leaf more than once, and checks a default from one
+  /// read and keeps it from another. A source whose bytes change between reads is a logic error,
+  /// as a `HashMap` key whose hash changes is. The build's outcome is then unspecified: it may
+  /// refuse, keep a default other than the one it validated, or panic in a debug build. It is never
+  /// undefined behaviour.
   pub fn document<S>(&mut self, doc: &TypeSystemDocument<S>) -> &mut Self
   where
     S: AsRef<[u8]>,
@@ -2726,10 +2735,12 @@ impl SchemaBuilder {
     {
       self.literals_printed += 1;
     }
-    // Not expected: `literal` answers `None` only for a measure past `MAX_TEXT_BYTES`, which the
-    // check above refused at a ceiling no higher, and for one that does not describe the value,
-    // and this one was taken of the value a moment ago. Should the two walks ever disagree, the
-    // default is refused rather than the build panicking.
+    // Reachable only through a caller's logic error: `literal` answers `None` for a measure past
+    // `MAX_TEXT_BYTES`, which the check above refused at a ceiling no higher, and for one that does
+    // not describe the value, and this one was taken of the value a moment ago, so only a source
+    // whose bytes changed between the two reads gets here (see [`SchemaBuilder::document`]). A
+    // debug build panics on it, as `std`'s sort may on an order that is not total; a release build
+    // refuses the default.
     let Some(literal) = print::literal(value, &measure) else {
       debug_assert!(false, "a default's own measure describes it");
       self.texts.refused = true;
