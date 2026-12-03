@@ -484,32 +484,34 @@ All notable changes to Smear are documented in this file.
   main reads as a definition: at a mixed root `type T @d(x: 1 type U { f: Int }` builds the type `U`
   where main builds the operation `{ f: Int }`. A directive definition reads no location where a
   definition starts: a location spelled like a definition's keyword is reported at once, and a
-  look-ahead behind that report decides whether a definition starts there, across any trivia; where
-  that look-ahead cannot be made, the name is a location, as before. Each look-ahead takes at most
-  256 tokens, trivia among them, and finds no evidence where it would take more, and it runs only
-  at a head or a location just reported, once at each. It is made through tokora's
-  `InputRef::look_ahead`, so what it lexes is left out of the recovery scan allowance and the
-  tokens the cache held come back after it: a look-ahead that finds nothing leaves the allowance
-  where it found it, and the recovery behind it reads as main's. A look-ahead meter bounds the
-  look-aheads instead, the runs of lexer errors they cross included, which the cap cannot count: a
-  look-ahead is made only while what they have lexed is within the allowance's own
+  look-ahead behind that report decides whether a definition starts there, across any trivia, by
+  whether the token behind is what that definition reads first behind its keyword. Where it is
+  not, as at a `|`, a description's string or GraphQLx's `where`, and where that look-ahead cannot
+  be made, the name is a location, as before, and the locations behind a `|` stay the directive's.
+  Each look-ahead takes at most 256 tokens, trivia among them, and finds no evidence where it would
+  take more, and it runs only at a head or a location just reported, once at each. It is made
+  through tokora's `InputRef::look_ahead`, so what it lexes is left out of the recovery scan
+  allowance and the tokens the cache held come back after it: a look-ahead that finds nothing
+  leaves the allowance where it found it, and the recovery behind it reads as main's. A look-ahead
+  meter bounds the look-aheads instead, the runs of lexer errors they cross included, which the cap
+  cannot count: a look-ahead is made only while what they have lexed is within the allowance's own
   `8 * committed + 4096`, and where the meter is shut the list reads its head as main does. The
-  produce-event budget sees all of it. At the default limits a document of `n` lexical items can
-  now buy `16n + 8192` produce-events, plus the recovery call and the look-ahead in flight, where
-  it could buy `8n + 4096`; a document that makes no look-ahead still buys `8n + 4096` and the
-  recovery call in flight, and `LosslessLimits::max_tokens` and `max_produce_events` say so. The
-  work in flight is not in those figures and has no constant bound: the 256-token cap counts the
-  tokens the parser is handed, so one look-ahead can cross a run of lexer errors as long as the
-  input. Where the produce-event count saturates, which only an unlimited budget on a 32-bit
-  target reaches, no recovery scan and no look-ahead is made from there on. A list inside a
-  definition's braces reads as it did, and so does every valid document, under a produce-event
-  budget as well: what the list reads ahead of a valid member stays within the lexer's cache, so no
-  valid document costs an event more than before. In a broken document, a window that
-  meets the end of input across a run of lexer errors has that run lexed a second time and charged
-  twice, a ruled exception that al8n/tokora#380 tracks: the run is the document's tail and its
-  first lexer error is the first error either way, so no definition is lost, and only under a
-  produce-event ceiling within the run's length can the reports behind that error differ. The
-  trees and the diagnostics of broken documents change accordingly.
+  produce-event budget sees all of it. At the default limits a document of `n` lexical items can now
+  buy `16n + 8192` produce-events, plus the recovery call and the look-ahead in flight, where it
+  could buy `8n + 4096`; a document that makes no look-ahead still buys `8n + 4096` and the recovery
+  call in flight, and `LosslessLimits::max_tokens` and `max_produce_events` say so. The work in
+  flight is not in those figures and has no constant bound: the 256-token cap counts the tokens the
+  parser is handed, so one look-ahead can cross a run of lexer errors as long as the input. Where
+  the produce-event count saturates, which only an unlimited budget on a 32-bit target reaches, no
+  recovery scan and no look-ahead is made from there on. A list inside a definition's braces reads
+  as it did, and so does every valid document, under a produce-event budget as well: what the list
+  reads ahead of a valid member stays within the lexer's cache, so no valid document costs an event
+  more than before. In a broken document, a window that meets the end of input across a run of lexer
+  errors has that run lexed a second time and charged twice, a ruled exception that al8n/tokora#380
+  tracks: the run is the document's tail and its first lexer error is the first error either way, so
+  no definition is lost, and only under a produce-event ceiling within the run's length can the
+  reports behind that error differ. The trees and the diagnostics of broken documents change
+  accordingly.
 - `smear-parser`: `lossless::recover::skip_unexpected`, `unexpected` behind its report, for a
   caller that reads ahead between the two, and `lossless::trivia::expected_at`, the failure
   `expect` reports, built from a token a production has read through the peek window.
