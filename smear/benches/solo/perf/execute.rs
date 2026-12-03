@@ -373,7 +373,34 @@ fn parse_bytes(source: &Bytes) -> Parsed<ExecutableDocument<Bytes>, ()> {
     .expect("an execute row's document parses over `Bytes`")
 }
 
-/// Panics unless `document` is valid against `schema`, which is what the executor assumes of it.
+/// The budget [`valid`] checks a row's document under: the default in every knob but draft 5.3.2's
+/// merge work.
+///
+/// A row checks that its document is valid, which is the executor's precondition, and not that a
+/// server's validation budget would admit it. The executor takes the document as given. So the one
+/// knob these documents exhaust is raised to what they need, and the others stay at their defaults.
+///
+/// That knob is [`Budget::DEFAULT_MERGE_WORK`], 65,536 units, and two rows exceed it:
+///
+/// - **`execute_leaves`.** The merge engine charges each field of a flat selection set about
+///   seventeen units:
+///   - one to record it;
+///   - eight or nine to intern its name and its alias, which pay a byte unit for each lookup and
+///     insert, a unit for each bucket entry walked, and the table's relinks;
+///   - one to expand it, and one when the memo compares the operation's rows again;
+///   - five in the two passes: open and compare in the shape pass, and open, partition and
+///     compare in the common-parent pass.
+///
+///   That is about 164,000 units at 10,000 fields, and about 339,000 at 20,000.
+/// - **`execute_deep`.** A chain's sets sit 1 to 19 levels down, and the engine charges a set its
+///   depth plus one to locate it: 209 units a chain for that alone. With each level's work in the
+///   two passes, a chain costs about 545 units, so 128 chains spend about 70,000.
+///
+/// 2^19 admits the largest of them, `execute_leaves` at 20,000 fields, at about two thirds of it.
+const VALID_BUDGET: Budget = Budget::new(Budget::DEFAULT_MERGE_DEPTH, 1 << 19);
+
+/// Panics unless `document` is valid against `schema`, which is what the executor assumes of it,
+/// and names the first rule it breaks.
 fn valid<S>(row: &str, schema: &Schema, document: &ExecutableDocument<S>)
 where
   S: AsRef<[u8]> + Clone,
@@ -383,13 +410,22 @@ where
     schema,
     document,
     &mut Scratch::new(),
-    &Budget::default(),
+    &VALID_BUDGET,
     &mut first,
   );
-  assert!(
-    outcome.is_ok(),
-    "`{row}`'s document is not valid against its schema"
-  );
+  if outcome.is_ok() {
+    return;
+  }
+  match first.get() {
+    Some(diagnostic) => panic!(
+      "`{row}`'s document is not valid against its schema: {:?}, {}",
+      diagnostic.rule(),
+      diagnostic.display(schema)
+    ),
+    None => {
+      panic!("`{row}`'s document is not valid against its schema, and no diagnostic says why")
+    }
+  }
 }
 
 /// Panics unless the first operation did what `row` is written to make it do.
