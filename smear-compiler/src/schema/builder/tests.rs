@@ -866,29 +866,43 @@ fn every_declared_default_is_kept_beside_its_row() {
   );
   assert!(schema.input_field_default(query, 0).is_none());
 
-  // The side table holds the declared defaults and nothing else, each one once.
+  // The side table holds the declared defaults and nothing else, each one once: a root per row
+  // that declares a default, and each default one contiguous run, its root first, so the runs
+  // tile the table with the values under each root between it and the next.
+  fn run(nodes: &[Node], index: usize) -> usize {
+    let children = nodes[index].children;
+    1 + (children.start()..children.end())
+      .map(|child| run(nodes, child as usize))
+      .sum::<usize>()
+  }
   assert_eq!(schema.default_of.len(), schema.inputs.len());
+  let mut roots: Vec<u32> = schema
+    .default_of
+    .iter()
+    .copied()
+    .filter(|&root| root != NO_DEFAULT)
+    .collect();
   assert_eq!(
-    schema.defaults.len(),
+    roots.len(),
     schema
       .inputs
       .iter()
       .filter(|input| input.default_kind().is_present())
       .count()
   );
-  let mut positions: Vec<u32> = schema
-    .default_of
-    .iter()
-    .copied()
-    .filter(|&position| position != NO_DEFAULT)
-    .collect();
-  positions.sort_unstable();
-  assert!(
-    positions
-      .iter()
-      .enumerate()
-      .all(|(at, &position)| position as usize == at),
-    "{positions:?}"
+  roots.sort_unstable();
+  let mut at = 0;
+  for &root in &roots {
+    assert_eq!(
+      root as usize, at,
+      "a run starts where the last one ended: {roots:?}"
+    );
+    at += run(&schema.default_nodes, root as usize);
+  }
+  assert_eq!(
+    at,
+    schema.default_nodes.len(),
+    "and the runs are every node"
   );
 }
 
