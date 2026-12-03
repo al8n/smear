@@ -277,7 +277,8 @@ impl<S: Symbol> Interner<S> {
     };
     // Each limit is the ceiling and what one allocation of the table can hold, the lower bar on a
     // 32-bit target, so that no growth below a limit can overflow capacity. The span table keeps
-    // one slot under its bar for the placeholder a later refusal mints.
+    // one slot under its bar for the placeholder a later refusal mints, and it reserves that slot
+    // too, so that the refusal pushes into room already held and never reallocates the table.
     let byte_limit = (max_bytes as usize).min(MAX_ALLOCATION_BYTES);
     let Some(end) = start
       .checked_add(width)
@@ -289,7 +290,7 @@ impl<S: Symbol> Interner<S> {
       return self.refuse();
     }
     reserve_within(&mut self.strings, bytes.len(), byte_limit);
-    reserve_within(&mut self.spans, 1, MAX_SPANS);
+    reserve_within(&mut self.spans, 2, MAX_SPANS);
     self.strings.extend_from_slice(bytes);
     self.spans.push(ByteRange::new(start, end));
     self.map.insert(bytes.to_owned().into_boxed_slice(), sym);
@@ -306,6 +307,10 @@ impl<S: Symbol> Interner<S> {
   ///
   /// Public so that a caller whose build another arena has refused can stop this one too, without
   /// asking it to intern anything.
+  ///
+  /// It grows nothing: every spelling [`Interner::intern_within`] admits leaves a slot spare in the
+  /// span table, and the placeholder takes it. The one exception is a table that has allocated
+  /// nothing yet, where the placeholder makes the table's first, smallest allocation.
   pub fn refuse(&mut self) -> S {
     if let Some(sym) = self.refused {
       return sym;

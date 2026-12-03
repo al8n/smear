@@ -247,3 +247,30 @@ fn a_table_grows_to_the_capacity_the_rule_names() {
     "a refusal at the limit grows nothing"
   );
 }
+
+/// Minting the placeholder never grows a span table that has allocated: every admitted spelling
+/// leaves a slot spare, and the placeholder takes it. Four spellings are where a table that kept no
+/// spare slot would be full, and doubled by the placeholder.
+#[test]
+fn minting_the_placeholder_never_grows_an_allocated_span_table() {
+  let mut interner = Interner::default();
+  for spelling in [&b"a"[..], b"b", b"c", b"d"] {
+    interner.intern(spelling);
+    assert!(
+      interner.spans.capacity() > interner.spans.len(),
+      "a slot stays spare"
+    );
+  }
+  let capacity = interner.spans.capacity();
+  interner.refuse();
+  assert_eq!(
+    interner.spans.capacity(),
+    capacity,
+    "the placeholder took the spare slot"
+  );
+
+  // The one exception: a table that has allocated nothing makes its first, smallest allocation.
+  let mut empty = Interner::default();
+  empty.refuse();
+  assert_eq!(empty.spans.capacity(), first_capacity::<ByteRange>());
+}
