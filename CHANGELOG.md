@@ -489,11 +489,18 @@ All notable changes to Smear are documented in this file.
   at a root, so a definition, or GraphQLx's where clause, that begins in the junk may take in what
   main reads as a definition: at a mixed root `type T @d(x: 1 type U { f: Int }` builds the type `U`
   where main builds the operation `{ f: Int }`. A directive definition reads no location where a
-  definition starts: a location spelled like a definition's keyword is reported at once, and a
-  look-ahead behind that report decides whether a definition starts there, across any trivia, by
-  whether the token behind is what that definition reads first behind its keyword. Where it is
-  not, as at a `|`, a description's string or GraphQLx's `where`, and where that look-ahead cannot
-  be made, the name is a location, as before, and the locations behind a `|` stay the directive's.
+  definition starts: a location spelled like a definition's keyword is reported at once, and one
+  look-ahead behind that report ends the locations in front of it only where the definition that
+  keyword begins reads its head with no report by its own production's steps, and then either main's
+  reading of the token behind the name builds nothing there and the definition's header, through a
+  body's first member's must step, reads clean too, or the head is an operation's with no name and
+  a `{` behind its keyword at a mixed root, or a whole extension of one plain name whose tail is its
+  definition's, whose node holds main's. At a type-system root and in a module's body an operation's
+  or a fragment's keyword is always a location. Everywhere else, as at a `|`, a description's
+  string, a tie with main's reading or a part the readers do not read, and where that look-ahead
+  cannot be made, the name is a location, as before, and the locations behind a `|` stay the
+  directive's. To read a header, its directives' arguments are crossed with an object value's `{`
+  held open until its `}`, where #295's readers refuse a `{`; GraphQLx's `const {` is still refused.
   Each look-ahead takes at most 256 tokens, trivia among them, and finds no evidence where it would
   take more, and it runs only at a head or a location just reported, once at each. It is made
   through tokora's `InputRef::look_ahead`, so what it lexes is left out of the recovery scan
