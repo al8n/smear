@@ -2725,11 +2725,14 @@ impl SchemaBuilder {
     {
       self.literals_printed += 1;
     }
-    // `literal` answers `None` only for a measure past `MAX_TEXT_BYTES`, which the check above
-    // refused at a ceiling no higher, and for a measure that does not describe the value, which
-    // this one, taken of it a moment ago, does.
+    // Not expected: `literal` answers `None` only for a measure past `MAX_TEXT_BYTES`, which the
+    // check above refused at a ceiling no higher, and for one that does not describe the value,
+    // and this one was taken of the value a moment ago. Should the two walks ever disagree, the
+    // default is refused rather than the build panicking.
     let Some(literal) = print::literal(value, &measure) else {
-      unreachable!("a default's own measure describes it")
+      debug_assert!(false, "a default's own measure describes it");
+      self.texts.refused = true;
+      return (Text::NONE, None);
     };
     // `literal` checked that its text starts with a canonical text of the measured length.
     let canonical = literal.text.get(..measure.bytes).unwrap_or_default();
