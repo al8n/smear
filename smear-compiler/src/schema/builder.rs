@@ -320,9 +320,10 @@ impl TextArena {
   }
 }
 
-/// The most nodes the default tables hold: within `u32`, so that every root's index is below
-/// [`NO_DEFAULT`] and every child range ends within the width, and within what one allocation of
-/// nodes can hold, the lower bar on a 32-bit target.
+/// The most nodes the default tables hold: within `u32`, so that every child range ends within the
+/// width, and within what one allocation of nodes can hold, the lower bar on a 32-bit target. The
+/// count may reach `u32::MAX` while every root's index stays below it, and so below
+/// [`NO_DEFAULT`].
 const MAX_DEFAULT_NODES: usize = {
   let nodes = semantics::interner::MAX_ALLOCATION_BYTES / core::mem::size_of::<Node>();
   if nodes < u32::MAX as usize {

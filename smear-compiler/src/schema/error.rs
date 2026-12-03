@@ -185,12 +185,13 @@ pub enum SchemaErrorKind {
   /// one row per interface and union, `interfaces × ceil(objects / 64)` words, and neither
   /// dimension is bounded by anything but this.
   ///
-  /// **Reachable from ordinary parsed SDL**, unlike the two ceilings above. A wrapped offset would
-  /// hand a composite *another* type's bitset back through `Schema::possible_objects`, so the table
-  /// is refused past the width that addresses it, and past what one allocation of words can hold —
-  /// on a 32-bit target, at `isize::MAX` bytes, the lower bar — before anything is reserved. Those
-  /// are the only limits: an allocator that refuses memory below them aborts the build, as `std`'s
-  /// collections do.
+  /// **Reachable from ordinary parsed SDL**, as `TooManyNames` is not, and with far less of it than
+  /// `TooManyInternedBytes`, which a document reaches only through gigabytes of its defaults'
+  /// canonical text. A wrapped offset would hand a composite *another* type's bitset back through
+  /// `Schema::possible_objects`, so the table is refused past the width that addresses it, and past
+  /// what one allocation of words can hold — on a 32-bit target, at `isize::MAX` bytes, the lower
+  /// bar — before anything is reserved. Those are the only limits: an allocator that refuses memory
+  /// below them aborts the build, as `std`'s collections do.
   PossibleTypeTableTooLarge,
 
   // -- §3.6 Objects, §3.7 Interfaces --------------------------------------------------------
