@@ -155,8 +155,11 @@ pub enum SchemaErrorKind {
   /// for the text arena — descriptions, deprecation reasons, `specifiedByURL`s and printed defaults
   /// — which is addressed by the same width of offset and refused at the same bar for the same
   /// reason, though it interns nothing; and for the text a default's literal keeps of its own,
-  /// which its nodes address the same way. Those two are refused as well past what one allocation
-  /// can hold, which on a 32-bit target, at `isize::MAX`, is the lower bar.
+  /// which its nodes address the same way. Each is refused as well past what one allocation of it
+  /// can hold, which on a 32-bit target, at `isize::MAX` bytes, is the lower bar.
+  ///
+  /// Those are the only limits: the build refuses at them, before the write each bounds, and an
+  /// allocator that refuses memory below them aborts the build, as `std`'s collections do.
   ///
   /// **A parsed document reaches it only through a default.** A parsed document's leaves hold
   /// disjoint token spans, so the arenas it fills are at most its own source. A default's literal
@@ -903,7 +906,7 @@ impl SchemaErrorKind {
         "introspection returns this text as a `String`, which is UTF-8; re-encode the document, or the literal, as UTF-8.",
       ),
       Self::TooManyInternedBytes => Some(
-        "a spelling is addressed by 32-bit byte offsets, so each arena, and each default's literal with its canonical text and its strings' values together, is bounded; a default past the bound, or an assembled AST that reaches it, is refused rather than truncated.",
+        "a spelling is addressed by 32-bit byte offsets, so each arena, and each default's literal with its canonical text and its strings' values together, is bounded, and on a 32-bit target also by what one allocation holds; a default past the bound, or an assembled AST that reaches it, is refused rather than truncated. An allocator refusal below the bound aborts, as in std.",
       ),
       Self::PossibleTypeTableTooLarge => Some(
         "one bitset per interface and union, one bit per object type, is what makes a fragment spread's applicability a word comparison; reduce the abstract types or the object types.",

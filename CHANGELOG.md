@@ -13,6 +13,11 @@ All notable changes to Smear are documented in this file.
   `DefaultChildren`, and `name()` is a field's name. A default whose literal would be longer than
   a `u32` offset addresses, or than one allocation can hold, refuses the build as
   `TooManyInternedBytes`.
+- `smear-compiler`: the schema build's arenas, the name and enum-spelling interners among them, are
+  limited by the `u32` range and, on a 32-bit target, by what one allocation can hold, and refuse
+  as `TooManyInternedBytes` at that limit, where the interners panicked on a capacity overflow
+  past a gigabyte. Those are the only limits: an allocator refusal below them aborts, as in
+  `std`.
 - `graphql-proto`!: `ArgumentSource::SchemaDefault` carries the argument's `&DefaultValue`, where
   it carried nothing, so a `match` that names the variant binds it: `SchemaDefault(_)`. Like the
   other variants with data, it derives `unwrap_schema_default` and `try_unwrap_schema_default`, by
