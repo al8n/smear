@@ -122,9 +122,10 @@ const UNFIREABLE: &[(SchemaErrorKind, &str)] = &[
   (
     SchemaErrorKind::PossibleTypeTableTooLarge,
     "the table addresses its words with a 32-bit offset, so the ceiling is four billion `u64` \
-     words — 34 GB — and below it the refusal is the host's allocator saying no. The schema \
-     builder's `builder::tests` fires it through `possible_table`, which is the same mechanism \
-     with the ceiling as a parameter, and pins the accepting side beside it.",
+     words — 34 GB — or, on a 32-bit target, what one allocation holds, and below either an \
+     allocator refusal aborts. The schema builder's `builder::tests` fires it through \
+     `possible_table`, which is the same mechanism with the ceiling as a parameter, and pins the \
+     accepting side beside it.",
   ),
   (
     SchemaErrorKind::ConstantValueTooDeep,

@@ -173,7 +173,8 @@ pub enum SchemaErrorKind {
   /// inverted the range and panicked.
   TooManyInternedBytes,
 
-  /// The possible-object table does not fit: past `u32::MAX` words, or the host refused it.
+  /// The possible-object table does not fit: past `u32::MAX` words, or past what one allocation of
+  /// words can hold.
   ///
   /// A composite type's possible runtime objects are a bitset, `ceil(objects / 64)` words wide, and
   /// the table addresses each one with a 32-bit word offset. Object rows share one identity block —
@@ -181,10 +182,12 @@ pub enum SchemaErrorKind {
   /// one row per interface and union, `interfaces × ceil(objects / 64)` words, and neither
   /// dimension is bounded by anything but this.
   ///
-  /// **Reachable from ordinary parsed SDL**, unlike the two ceilings above, which is why the
-  /// allocation is fallible rather than assumed: an infallible `resize` past what the host has
-  /// aborts the process, and a wrapped offset would hand a composite *another* type's bitset back
-  /// through `Schema::possible_objects`. Both are refusals here.
+  /// **Reachable from ordinary parsed SDL**, unlike the two ceilings above. A wrapped offset would
+  /// hand a composite *another* type's bitset back through `Schema::possible_objects`, so the table
+  /// is refused past the width that addresses it, and past what one allocation of words can hold —
+  /// on a 32-bit target, at `isize::MAX` bytes, the lower bar — before anything is reserved. Those
+  /// are the only limits: an allocator that refuses memory below them aborts the build, as `std`'s
+  /// collections do.
   PossibleTypeTableTooLarge,
 
   // -- §3.6 Objects, §3.7 Interfaces --------------------------------------------------------

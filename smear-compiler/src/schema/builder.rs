@@ -106,8 +106,9 @@ const BARE_DEPRECATION: Deprecation = Deprecation::Deprecated(Text::new(u32::MAX
 ///
 /// `TypeDef::possible_start` is a `u32` **word** offset into one table, so past this a composite's
 /// offset wraps and `Schema::possible_objects` hands back another type's bitset. Derived from that
-/// width and from nothing else; the resource question below it is asked of the allocator rather
-/// than of a constant, because 34 GB is not a number a caller can plan around either.
+/// width and from nothing else. The table is held as well to what one allocation of words can
+/// hold, the lower bar on a 32-bit target; an allocator that refuses memory below both aborts the
+/// build, as `std`'s collections do.
 const MAX_POSSIBLE_WORDS: u32 = u32::MAX;
 
 /// The growable half of the name arena.
@@ -8043,7 +8044,7 @@ fn write_order(order: &mut [u32], declared: impl Iterator<Item = Option<usize>>)
 }
 
 /// The possible-object table, sized and reserved before a bit of it is written, or `None` when it
-/// does not fit.
+/// does not fit: past `max_words`, or past what one allocation of words can hold on this target.
 ///
 /// Returns the table holding only its **identity blocks** — the shared storage every object type's
 /// bitset is a window into, described in [`SchemaBuilder::flatten`]. One row per interface and
@@ -8068,10 +8069,13 @@ fn possible_table(
   if len > max_words as u64 {
     return None;
   }
-  let mut table: Vec<u64> = Vec::new();
-  // Fallible, because this one is reachable from ordinary parsed SDL: an infallible `resize` past
-  // what the host has aborts the process, and there is a `Result` here to answer with instead.
-  table.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+  // What one allocation of words can hold is the table's other limit, the lower bar on a 32-bit
+  // target, and it too is asked before anything is reserved. The reservation is then `std`'s, and
+  // an allocator refusal aborts.
+  let len = usize::try_from(len)
+    .ok()
+    .filter(|len| Layout::array::<u64>(*len).is_ok())?;
+  let mut table: Vec<u64> = Vec::with_capacity(len);
   for bit in 0..blocks {
     table.resize(table.len() + words as usize - 1, 0);
     table.push(1u64 << bit);
