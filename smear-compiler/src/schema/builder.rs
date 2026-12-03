@@ -2766,6 +2766,7 @@ impl SchemaBuilder {
 
   /// Interns a name, or once the build has refused, answers the name arena's placeholder and
   /// writes nothing. See [`SchemaBuilder::refused`].
+  #[inline]
   fn intern_name(&mut self, bytes: &[u8]) -> Sym {
     if self.refused() {
       return self.interner.refuse();
@@ -2774,6 +2775,7 @@ impl SchemaBuilder {
   }
 
   /// Interns an enum member's spelling, as [`SchemaBuilder::intern_name`] interns a name.
+  #[inline]
   fn intern_spelling(&mut self, bytes: &[u8]) -> Sym {
     if self.refused() {
       return self.literals.refuse();
@@ -7476,9 +7478,9 @@ impl SchemaBuilder {
     let mut _retired = None;
     let Self {
       interner,
-      types: mut raw_types,
+      types: raw_types,
       type_of_sym: raw_type_of_sym,
-      directives: mut raw_directives,
+      directives: raw_directives,
       roots: raw_roots,
       texts,
       schema_description,
@@ -7879,13 +7881,13 @@ impl SchemaBuilder {
     // The meta-fields come after a group's declared fields, in the order the loop above appended
     // them, which is also the order their names were interned in.
     let meta_fields = [typename_sym, schema_field_sym, type_field_sym];
-    for (raw, def) in raw_types.iter_mut().zip(&types) {
+    for (raw, def) in raw_types.iter().zip(&types) {
       match raw.kind {
         TypeKind::Object | TypeKind::Interface | TypeKind::Union => {
           let group = def.fields();
           let rows = group.slice(&fields);
           let mut positions = DeclaredOrder::new(group_mut(&mut field_order, group));
-          for field in &mut raw.fields {
+          for field in &raw.fields {
             let Some(at) = position_of_field(rows, field.name.sym) else {
               continue;
             };
@@ -7953,7 +7955,7 @@ impl SchemaBuilder {
       );
     }
 
-    for raw in &mut raw_directives {
+    for raw in &raw_directives {
       let Some(at) = position_of_directive(&directives, raw.name.sym) else {
         continue;
       };
