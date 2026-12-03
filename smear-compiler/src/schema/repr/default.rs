@@ -1,38 +1,33 @@
-//! A declared default value, kept as the literal it wrote.
+//! A declared default value, read where the schema keeps it.
 //!
 //! Validation reads a default as [`DefaultKind`](super::DefaultKind)'s two bits, present and null,
 //! and never its content. Execution needs the content: draft §6.4.1 gives an argument the request
 //! did not supply its definition's default, and draft §3.10's input coercion does the same for an
-//! input object's field. [`DefaultValue`] is that content, built once by the schema builder from
-//! the declaration it prints as canonical text, and owned by the schema beside the row it belongs
-//! to.
+//! input object's field. [`DefaultValue`] is a view of that content, which the schema keeps for
+//! every declared default in two tables beside the row it belongs to.
 //!
 //! # Flat nodes
 //!
-//! A literal is a tree whose depth the document chooses, so it is kept as a table rather than as
-//! nested allocations: the root inline, and every other value a node of the table, the children of
-//! a list or an object one contiguous run placed after the node that holds them. A walk over the
-//! children therefore always moves forward, reaches each node once, and needs no native frame per
-//! level. A scalar default, which most defaults are, has no node but its root and so no table.
+//! A literal is a tree whose depth the document chooses, so it is kept as nodes in one table
+//! rather than as nested allocations: each default is one contiguous run, its root first, and the
+//! children of a list or an object are one run placed after the node that holds them. A walk over
+//! the children therefore always moves forward, reaches each node once, and needs no native frame
+//! per level.
 //!
-//! # A text of its own
+//! # No text of its own
 //!
-//! Each node names its text by a byte range into the value's own text: the default's canonical
-//! text — the text [`InputValueMeta::default_value`](super::InputValueMeta::default_value) names in
-//! the schema's arena — followed by the value of every string in it. It is a copy rather than a
-//! range of that arena because a `&DefaultValue` is handed to a resolver, and a resolver holds no
-//! schema to read an arena through. The literals `null`, `true`, `false`, `[]` and `{}` are the
-//! whole of their canonical text, which is static, so they keep it without an allocation.
+//! Every node but a string's names its text by a byte range into the schema's text arena: the
+//! default's canonical text, the text
+//! [`InputValueMeta::default_value`](super::InputValueMeta::default_value) names, which the build
+//! writes once and the node ranges into. An object field's name is a range of the same text.
 //!
-//! A string's node names its value, decoded once at build, and not its spelling. The canonical
-//! text spells every string quoted, with its escapes normalised and a block string rewritten as a
-//! quoted one, so a range over that spelling would make every reader unescape it on every read: a
-//! small parse at execution, of a value the build has already decoded to print it. Every other
-//! node names its canonical spelling.
+//! A string's node names its value, decoded once at build into a table of string values, and not
+//! its spelling. The canonical text spells every string quoted, with its escapes normalised and a
+//! block string rewritten as a quoted one, so a range over that spelling would make every reader
+//! unescape it on every read: a small parse at execution, of a value the build has already decoded
+//! to print it.
 
-use std::{borrow::Cow, boxed::Box};
-
-use super::name::Range32;
+use super::{Schema, name::Range32};
 
 /// Which of the eight kinds a constant GraphQL value is: draft §2.9's `Value[Const]`, every kind
 /// of value but a variable.
@@ -57,64 +52,52 @@ pub enum ConstKind {
 }
 
 /// A declared default value: the constant literal an argument's or an input object field's
-/// `= value` wrote, as a tree the schema owns.
+/// `= value` wrote, read where the [`Schema`] keeps it.
 ///
 /// Read it from its [`root`](Self::root). It is the literal as written and not a value coerced to
 /// the declared type: `[Int] = 1` keeps the integer `1`, which draft §3.11's input coercion reads
-/// as `[1]`. It reads without the [`Schema`](super::Schema) that owns it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct DefaultValue {
-  /// The root's kind. The root is kept inline as its kind and two ranges: it is no field's value,
-  /// so it has no name.
-  pub(crate) kind: ConstKind,
-  /// The root's text, as [`DefaultNode::text`] describes it.
-  pub(crate) span: Range32,
-  /// The root's children, as a run of [`DefaultValue::nodes`].
-  pub(crate) children: Range32,
-  /// Every value but the root; see the module header for the layout. Empty for a scalar root.
-  pub(crate) nodes: Box<[Node]>,
-  /// The canonical text, then each string's value, decoded, in the order the canonical text spells
-  /// the strings. Static where the canonical text is one of the five fixed spellings.
-  pub(crate) text: Cow<'static, str>,
+/// as `[1]`. It borrows the schema, so a driver that keeps what it reads past that borrow copies
+/// it, as it copies a variable's value out of a request.
+///
+/// Two defaults are equal when their roots are of the same kind and have the same text: for a
+/// list or an object that text is its whole canonical text, for a string its decoded value, and
+/// for every other kind its spelling. Equal texts mean equal trees because every leaf spells its
+/// own kind's lexeme: the parsers check each one, and the build refuses a field name that is not a
+/// name.
+#[derive(Clone, Copy)]
+pub struct DefaultValue<'a> {
+  pub(crate) schema: &'a Schema,
+  pub(crate) root: &'a Node,
 }
 
-impl DefaultValue {
+impl<'a> DefaultValue<'a> {
   /// Returns the value the `=` clause wrote: the root of the tree.
   #[inline]
-  pub fn root(&self) -> DefaultNode<'_> {
+  pub const fn root(&self) -> DefaultNode<'a> {
     DefaultNode {
-      value: self,
-      node: Node {
-        kind: self.kind,
-        name: Range32::EMPTY,
-        span: self.span,
-        children: self.children,
-      },
+      schema: self.schema,
+      node: self.root,
     }
-  }
-
-  /// The text a node's range names, or `""` for a range that does not name a whole string of it,
-  /// which only a node of another value can hold.
-  #[inline]
-  fn read(&self, range: Range32) -> &str {
-    self
-      .text
-      .get(range.start() as usize..range.end() as usize)
-      .unwrap_or("")
   }
 }
 
-impl core::fmt::Debug for DefaultValue {
-  /// The literal's shape — its root's kind, its node count and its text's length — and not its
-  /// contents, which are as wide and as long as the document chose.
-  ///
-  /// A derived `Debug` printed every node and the whole text, and `SchemaBuilder`'s own `Debug`
-  /// reaches each default's literal, so formatting a builder printed every default it held in full.
+impl PartialEq for DefaultValue<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.root.kind == other.root.kind && self.root().text() == other.root().text()
+  }
+}
+
+impl Eq for DefaultValue<'_> {}
+
+impl core::fmt::Debug for DefaultValue<'_> {
+  /// The literal's shape — its root's kind, how many values the root holds directly and its text's
+  /// length — and not its contents, which are as wide and as long as the document chose.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let root = self.root();
     f.debug_struct("DefaultValue")
-      .field("kind", &self.kind)
-      .field("nodes", &(self.nodes.len() + 1))
-      .field("bytes", &self.text.len())
+      .field("kind", &root.kind())
+      .field("children", &root.children().len())
+      .field("bytes", &root.text().len())
       .finish()
   }
 }
@@ -123,8 +106,8 @@ impl core::fmt::Debug for DefaultValue {
 /// depth.
 #[derive(Clone, Copy)]
 pub struct DefaultNode<'a> {
-  value: &'a DefaultValue,
-  node: Node,
+  schema: &'a Schema,
+  node: &'a Node,
 }
 
 impl<'a> DefaultNode<'a> {
@@ -138,38 +121,47 @@ impl<'a> DefaultNode<'a> {
   ///
   /// - A `String`'s value, as draft §2.9.4 decodes its spelling: every escape resolved, and a block
   ///   string read as its `BlockStringValue`.
-  /// - An `Int`, a `Float` or an `Enum` as the default spelled it: `1.0` stays `1.0`.
-  /// - `true` or `false`, and `null`.
-  /// - A `List`'s or an `Object`'s canonical text, in graphql-js 16's `print` form, such as
-  ///   `[1, 2]` or `{a: "x"}`, whatever spacing the default used and with each string in it quoted
-  ///   and escaped.
+  /// - An `Int`'s, a `Float`'s or an `Enum`'s spelling, as written.
+  /// - `true`, `false` or `null`.
+  /// - A list's or an object's canonical text, whole.
   #[inline]
   pub fn text(&self) -> &'a str {
-    self.value.read(self.node.span)
+    let range = self.node.span;
+    let text = match self.node.kind {
+      ConstKind::String => &*self.schema.default_strings,
+      _ => &*self.schema.text,
+    };
+    text
+      .get(range.start() as usize..range.end() as usize)
+      .unwrap_or("")
   }
 
-  /// Returns the name of the object field this value is the value of, and `None` for the root and
-  /// for a list's item.
+  /// Returns the field's name when the value is an object field's, and `None` for the root and for
+  /// a list's item.
   #[inline]
   pub fn name(&self) -> Option<&'a str> {
-    // A field's name is a GraphQL `Name`, which is never empty, so an empty range is no name.
-    (!self.node.name.is_empty()).then(|| self.value.read(self.node.name))
+    let range = self.node.name;
+    (!range.is_empty()).then(|| {
+      self
+        .schema
+        .text
+        .get(range.start() as usize..range.end() as usize)
+        .unwrap_or("")
+    })
   }
 
-  /// Returns a list's items or an object's fields, in the order the default wrote them, and none
-  /// for every other kind. An object's field is its value, with the field's [`name`](Self::name).
+  /// Returns a list's items or an object's fields' values, in the order the literal wrote them, and
+  /// nothing for a scalar.
   #[inline]
   pub fn children(&self) -> DefaultChildren<'a> {
     DefaultChildren {
-      value: self.value,
-      rest: self.node.children.slice(&self.value.nodes).iter(),
+      schema: self.schema,
+      rest: self.node.children.slice(&self.schema.default_nodes).iter(),
     }
   }
 }
 
 impl core::fmt::Debug for DefaultNode<'_> {
-  /// The value's kind, name and text, and not the [`DefaultValue`] it is read from, which every
-  /// node of it would otherwise print again.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("DefaultNode")
       .field("kind", &self.kind())
@@ -179,11 +171,11 @@ impl core::fmt::Debug for DefaultNode<'_> {
   }
 }
 
-/// A list's items or an object's fields in a [`DefaultValue`], in the order the default wrote
-/// them: what [`DefaultNode::children`] returns.
+/// The children of a [`DefaultNode`]: a list's items, or an object's fields' values, each with its
+/// field's [`name`](DefaultNode::name).
 #[derive(Clone)]
 pub struct DefaultChildren<'a> {
-  value: &'a DefaultValue,
+  schema: &'a Schema,
   rest: core::slice::Iter<'a, Node>,
 }
 
@@ -192,9 +184,9 @@ impl<'a> Iterator for DefaultChildren<'a> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let node = *self.rest.next()?;
+    let node = self.rest.next()?;
     Some(DefaultNode {
-      value: self.value,
+      schema: self.schema,
       node,
     })
   }
@@ -208,9 +200,9 @@ impl<'a> Iterator for DefaultChildren<'a> {
 impl DoubleEndedIterator for DefaultChildren<'_> {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
-    let node = *self.rest.next_back()?;
+    let node = self.rest.next_back()?;
     Some(DefaultNode {
-      value: self.value,
+      schema: self.schema,
       node,
     })
   }
@@ -221,8 +213,6 @@ impl ExactSizeIterator for DefaultChildren<'_> {}
 impl core::iter::FusedIterator for DefaultChildren<'_> {}
 
 impl core::fmt::Debug for DefaultChildren<'_> {
-  /// How many children are left, and not the children: each is a [`DefaultNode`] to format on its
-  /// own.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("DefaultChildren")
       .field("remaining", &self.rest.len())
@@ -230,21 +220,16 @@ impl core::fmt::Debug for DefaultChildren<'_> {
   }
 }
 
-/// One value of a [`DefaultValue`] below its root, as its table stores it. [`DefaultNode`] is how
-/// it is read.
+/// One value of a declared default, as the schema's default table holds it: its kind and three
+/// absolute ranges.
 ///
-/// Crate-visible so that the builder, the one place a [`DefaultValue`] is made, can write it.
+/// A string's `span` ranges into the schema's string values, and every other kind's into its text
+/// arena; `name`, an object field's name, ranges into the text arena and is empty for every other
+/// value; and `children` ranges into the default table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Node {
-  /// What the value is.
   pub(crate) kind: ConstKind,
-  /// The range of the field's name in the canonical text, for an object field's value, and empty
-  /// for every other value.
   pub(crate) name: Range32,
-  /// The range of the value's text, as [`DefaultNode::text`] describes it: a string's value, in
-  /// the tail after the canonical text, and every other kind's canonical spelling.
   pub(crate) span: Range32,
-  /// A list's or an object's children, as a run of the table after this node; empty for every
-  /// other kind.
   pub(crate) children: Range32,
 }

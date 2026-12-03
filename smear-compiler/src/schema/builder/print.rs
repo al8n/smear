@@ -27,33 +27,30 @@
 //! past [`MAX_CONST_VALUE_DEPTH`] open containers. That literal is already refused by then, so
 //! stopping prints nothing and reports nothing.
 //!
-//! # Measured, then written
+//! # One walk, three destinations
 //!
-//! Every print runs twice: into a [`Measure`] that only counts, and then into the text it is for,
-//! which is reserved from the count in between. The first pass is also where an unreadable string
-//! is found, so no text ever holds half a value.
+//! A declared default is kept by one walk, [`keep`], straight into the schema-wide tables: its
+//! canonical text into the text arena, one node per value into the default tables, and each
+//! string's decoded value into their strings. The walk tells its sink where each value opens and
+//! closes, puts an object field's name before its value, and hands the sink each piece of a
+//! string's value as the piece is decoded, so each node's range is where the walk put that value's
+//! text. Each write is checked against its destination's limit before it is made. The first one
+//! past a limit refuses the walk, which stops there, and what the default wrote is truncated.
 //!
-//! # One print, two owners
-//!
-//! A declared default is printed into the [`DefaultValue`] the schema keeps for it, by
-//! [`literal`], and the text arena copies that literal's canonical text rather than printing it
-//! again, so the two cannot disagree. A list or an object is printed through a [`Tree`], which
-//! the walk tells where each value opens and closes and hands each piece of a string's value as the
-//! piece is decoded, so that each node's range is where the walk put that value's text. The
-//! [`Measure`] counts the values and the decoded bytes too, so the literal is allocated once, at
-//! its final size, and refused before anything is reserved when it would not fit.
+//! A [`Measure`] counts what a walk would write, for the built-ins' share of the tables, and a
+//! `String` takes the text alone, for the introspection door. Neither refuses.
 
-use core::alloc::Layout;
-use std::{borrow::Cow, boxed::Box, string::String, vec::Vec};
+use core::convert::Infallible;
+use std::{string::String, vec::Vec};
 
 use smear_parser::{
   graphql::ast::{ConstInputValue, ConstObjectField},
-  lexer::{error::StringValueError, string_value_pieces},
+  lexer::string_value_pieces,
 };
 use tokora::{SimpleSpan, span::AsSpan};
 
-use super::{MAX_CONST_VALUE_DEPTH, MAX_TEXT_BYTES};
-use crate::schema::repr::{ConstKind, DefaultValue, Range32, default::Node};
+use super::{DefaultTables, MAX_CONST_VALUE_DEPTH, Text, TextArena};
+use crate::schema::repr::{ConstKind, Range32, default::Node};
 
 /// What the `null` literal prints as.
 const NULL: &str = "null";
@@ -66,48 +63,65 @@ const EMPTY_LIST: &str = "[]";
 /// What an empty object prints as.
 const EMPTY_OBJECT: &str = "{}";
 
-/// Where printed text goes: the text arena, a count of what would have gone there, or a [`Tree`].
+/// Where printed text goes: a `String`, a count of what would have gone there, or the tables a
+/// declared default is kept in.
 ///
 /// The walk calls [`open`](Sink::open) before a value's first piece and [`close`](Sink::close)
 /// after its last, puts an object field's name through [`name`](Sink::name), and hands each piece
 /// of a string's value to [`decoded`](Sink::decoded) before it escapes the piece. Every method but
-/// `put` has a default, which the arena keeps.
+/// `put` has a default, which a `String` keeps.
+///
+/// Each method answers whether the sink took the piece. The walk stops at the first refusal, so
+/// nothing is written after it; a sink that never refuses names an uninhabited
+/// [`Refused`](Sink::Refused), and the walk's answer costs it nothing.
 pub(crate) trait Sink {
+  /// Why the sink took no more.
+  type Refused;
+
   /// Takes the next piece of text.
-  fn put(&mut self, text: &str);
+  fn put(&mut self, text: &str) -> Result<(), Self::Refused>;
 
   /// Takes an object field's name, the next piece of text.
   #[inline]
-  fn name(&mut self, name: &str) {
-    self.put(name);
+  fn name(&mut self, name: &str) -> Result<(), Self::Refused> {
+    self.put(name)
   }
 
   /// A value opens: its kind and, for a list or an object, how many items or fields it holds.
   #[inline]
-  fn open(&mut self, _kind: ConstKind, _entries: usize) {}
+  fn open(&mut self, _kind: ConstKind, _entries: usize) -> Result<(), Self::Refused> {
+    Ok(())
+  }
 
   /// The value opened last, and not yet closed, closes.
   #[inline]
-  fn close(&mut self) {}
+  fn close(&mut self) -> Result<(), Self::Refused> {
+    Ok(())
+  }
 
   /// The next piece of the string being printed, decoded, before it is escaped and put.
   #[inline]
-  fn decoded(&mut self, _piece: &str) {}
-}
-
-impl Sink for String {
-  #[inline]
-  fn put(&mut self, text: &str) {
-    self.push_str(text);
+  fn decoded(&mut self, _piece: &str) -> Result<(), Self::Refused> {
+    Ok(())
   }
 }
 
-/// What a print would write, counted so that it can be reserved before anything is written: the
-/// canonical text's bytes, for the arena, and for a [`Tree`] of the same value its nodes and its
-/// strings' decoded bytes.
+impl Sink for String {
+  type Refused = Infallible;
+
+  #[inline]
+  fn put(&mut self, text: &str) -> Result<(), Infallible> {
+    self.push_str(text);
+    Ok(())
+  }
+}
+
+/// What keeping a value would write, counted: its canonical text's bytes, its nodes, and its
+/// strings' decoded bytes. The build counts the built-ins' share of the text arena and of the
+/// default tables with it, which [`SchemaBuilder::inject`](super::SchemaBuilder::inject)
+/// reserves before anything is injected.
 ///
-/// Each count saturates, so a literal whose count would wrap reads as too large to admit rather
-/// than as a small one.
+/// Each count saturates, so a count that would wrap reads as too large rather than as a small one.
 #[derive(Debug, Default)]
 pub(super) struct Measure {
   /// The canonical text's bytes.
@@ -119,19 +133,24 @@ pub(super) struct Measure {
 }
 
 impl Sink for Measure {
+  type Refused = Infallible;
+
   #[inline]
-  fn put(&mut self, text: &str) {
+  fn put(&mut self, text: &str) -> Result<(), Infallible> {
     self.bytes = self.bytes.saturating_add(text.len());
+    Ok(())
   }
 
   #[inline]
-  fn open(&mut self, _kind: ConstKind, _entries: usize) {
+  fn open(&mut self, _kind: ConstKind, _entries: usize) -> Result<(), Infallible> {
     self.nodes = self.nodes.saturating_add(1);
+    Ok(())
   }
 
   #[inline]
-  fn decoded(&mut self, piece: &str) {
+  fn decoded(&mut self, piece: &str) -> Result<(), Infallible> {
     self.values = self.values.saturating_add(piece.len());
+    Ok(())
   }
 }
 
@@ -147,6 +166,15 @@ pub(crate) enum Unprinted {
   /// string literal that is not (smear#246), and every other lexeme it prints is ASCII by grammar.
   /// It is the text arena's admission rule.
   Unreadable(SimpleSpan),
+  /// The sink took no more: a destination past its limit, or a walk it cannot follow. Only the
+  /// sink a default is kept through refuses.
+  Refused,
+}
+
+/// A sink's refusal, as the walk reports it.
+#[inline]
+fn refused<R>(_: R) -> Unprinted {
+  Unprinted::Refused
 }
 
 /// Prints a constant value in graphql-js 16's `print` form. See the module header for the form.
@@ -181,29 +209,31 @@ where
         Some(Frame::List(PrintFrame { rest, first })) => match rest.next() {
           Some(item) => {
             if !core::mem::replace(first, false) {
-              sink.put(", ");
+              sink.put(", ").map_err(refused)?;
             }
             current = Some(item);
           }
           None => {
-            sink.put("]");
-            sink.close();
+            sink.put("]").map_err(refused)?;
+            sink.close().map_err(refused)?;
             frames.pop();
           }
         },
         Some(Frame::Object(PrintFrame { rest, first })) => match rest.next() {
           Some(field) => {
             if !core::mem::replace(first, false) {
-              sink.put(", ");
+              sink.put(", ").map_err(refused)?;
             }
             let name = field.name();
-            sink.name(readable(name.source().as_ref(), *name.as_span())?);
-            sink.put(": ");
+            sink
+              .name(readable(name.source().as_ref(), *name.as_span())?)
+              .map_err(refused)?;
+            sink.put(": ").map_err(refused)?;
             current = Some(field.value());
           }
           None => {
-            sink.put("}");
-            sink.close();
+            sink.put("}").map_err(refused)?;
+            sink.close().map_err(refused)?;
             frames.pop();
           }
         },
@@ -213,35 +243,45 @@ where
 
     match value {
       ConstInputValue::Null(_) => {
-        sink.open(ConstKind::Null, 0);
-        sink.put(NULL);
-        sink.close();
+        sink.open(ConstKind::Null, 0).map_err(refused)?;
+        sink.put(NULL).map_err(refused)?;
+        sink.close().map_err(refused)?;
       }
       ConstInputValue::Boolean(boolean) => {
-        sink.open(ConstKind::Boolean, 0);
-        sink.put(if boolean.value() { TRUE } else { FALSE });
-        sink.close();
+        sink.open(ConstKind::Boolean, 0).map_err(refused)?;
+        sink
+          .put(if boolean.value() { TRUE } else { FALSE })
+          .map_err(refused)?;
+        sink.close().map_err(refused)?;
       }
       ConstInputValue::Int(int) => {
-        sink.open(ConstKind::Int, 0);
-        sink.put(readable(int.source().as_ref(), *int.span())?);
-        sink.close();
+        sink.open(ConstKind::Int, 0).map_err(refused)?;
+        sink
+          .put(readable(int.source().as_ref(), *int.span())?)
+          .map_err(refused)?;
+        sink.close().map_err(refused)?;
       }
       ConstInputValue::Float(float) => {
-        sink.open(ConstKind::Float, 0);
-        sink.put(readable(float.source().as_ref(), *float.span())?);
-        sink.close();
+        sink.open(ConstKind::Float, 0).map_err(refused)?;
+        sink
+          .put(readable(float.source().as_ref(), *float.span())?)
+          .map_err(refused)?;
+        sink.close().map_err(refused)?;
       }
       ConstInputValue::Enum(member) => {
-        sink.open(ConstKind::Enum, 0);
-        sink.put(readable(member.source().as_ref(), *member.span())?);
-        sink.close();
+        sink.open(ConstKind::Enum, 0).map_err(refused)?;
+        sink
+          .put(readable(member.source().as_ref(), *member.span())?)
+          .map_err(refused)?;
+        sink.close().map_err(refused)?;
       }
       ConstInputValue::String(string) => {
-        sink.open(ConstKind::String, 0);
-        quote_spelling(string.source().as_ref(), sink)
-          .map_err(|_| Unprinted::Unreadable(*string.span()))?;
-        sink.close();
+        sink.open(ConstKind::String, 0).map_err(refused)?;
+        quote_spelling(string.source().as_ref(), sink).map_err(|unquoted| match unquoted {
+          Unquoted::Unreadable => Unprinted::Unreadable(*string.span()),
+          Unquoted::Refused => Unprinted::Refused,
+        })?;
+        sink.close().map_err(refused)?;
       }
       // The ceiling is read before the frame is pushed, as `const_value` reads it, so the two stop
       // at the same container. An empty container needs no frame — `[]` and `{}` are the commonest
@@ -252,13 +292,13 @@ where
         }
         match list.values() {
           [] => {
-            sink.open(ConstKind::List, 0);
-            sink.put(EMPTY_LIST);
-            sink.close();
+            sink.open(ConstKind::List, 0).map_err(refused)?;
+            sink.put(EMPTY_LIST).map_err(refused)?;
+            sink.close().map_err(refused)?;
           }
           values => {
-            sink.open(ConstKind::List, values.len());
-            sink.put("[");
+            sink.open(ConstKind::List, values.len()).map_err(refused)?;
+            sink.put("[").map_err(refused)?;
             frames.push(Frame::List(PrintFrame {
               rest: values.iter(),
               first: true,
@@ -272,13 +312,15 @@ where
         }
         match object.fields() {
           [] => {
-            sink.open(ConstKind::Object, 0);
-            sink.put(EMPTY_OBJECT);
-            sink.close();
+            sink.open(ConstKind::Object, 0).map_err(refused)?;
+            sink.put(EMPTY_OBJECT).map_err(refused)?;
+            sink.close().map_err(refused)?;
           }
           fields => {
-            sink.open(ConstKind::Object, fields.len());
-            sink.put("{");
+            sink
+              .open(ConstKind::Object, fields.len())
+              .map_err(refused)?;
+            sink.put("{").map_err(refused)?;
             frames.push(Frame::Object(PrintFrame {
               rest: fields.iter(),
               first: true,
@@ -300,15 +342,27 @@ fn readable(bytes: &[u8], span: SimpleSpan) -> Result<&str, Unprinted> {
 }
 
 /// Writes a `StringValue` spelling as the quoted string graphql-js prints for its value.
-fn quote_spelling<K: Sink>(spelling: &[u8], sink: &mut K) -> Result<(), StringValueError> {
-  sink.put("\"");
-  string_value_pieces(spelling, |piece| {
-    sink.decoded(piece);
-    escape(piece, sink);
+fn quote_spelling<K: Sink>(spelling: &[u8], sink: &mut K) -> Result<(), Unquoted> {
+  sink.put("\"").map_err(|_| Unquoted::Refused)?;
+  let mut refused = false;
+  let decoded = string_value_pieces(spelling, |piece| {
+    if sink.decoded(piece).is_err() || escape(piece, sink).is_err() {
+      refused = true;
+      return Err(core::fmt::Error);
+    }
     Ok(())
-  })?;
-  sink.put("\"");
-  Ok(())
+  });
+  match decoded {
+    Ok(()) => sink.put("\"").map_err(|_| Unquoted::Refused),
+    Err(_) if refused => Err(Unquoted::Refused),
+    Err(_) => Err(Unquoted::Unreadable),
+  }
+}
+
+/// Why a string's spelling was not quoted: it is not text, or the sink took no more of it.
+enum Unquoted {
+  Unreadable,
+  Refused,
 }
 
 /// The hex digits graphql-js's `\u00XX` escapes spell, upper case.
@@ -323,7 +377,7 @@ const HEX: [&str; 16] = [
 /// The introspection door writes a response's descriptions and reasons through this too, between
 /// two quotes, which is what makes its SDL safe to hand the parser: a quote or a line terminator in
 /// the text comes out escaped, so no text can close the literal it sits in.
-pub(crate) fn escape<K: Sink>(text: &str, sink: &mut K) {
+pub(crate) fn escape<K: Sink>(text: &str, sink: &mut K) -> Result<(), K::Refused> {
   let mut clean = 0;
   for (at, ch) in text.char_indices() {
     let short = match ch {
@@ -337,266 +391,156 @@ pub(crate) fn escape<K: Sink>(text: &str, sink: &mut K) {
       _ if ch <= '\u{1f}' || ('\u{7f}'..='\u{9f}').contains(&ch) => None,
       _ => continue,
     };
-    sink.put(&text[clean..at]);
+    sink.put(&text[clean..at])?;
     match short {
-      Some(short) => sink.put(short),
+      Some(short) => sink.put(short)?,
       None => {
         // At most U+009F, so the high digit is at most 9.
         let code = u32::from(ch) as usize;
-        sink.put("\\u00");
-        sink.put(HEX[code >> 4]);
-        sink.put(HEX[code & 0xf]);
+        sink.put("\\u00")?;
+        sink.put(HEX[code >> 4])?;
+        sink.put(HEX[code & 0xf])?;
       }
     }
     clean = at + ch.len_utf8();
   }
-  sink.put(&text[clean..]);
+  sink.put(&text[clean..])
 }
 
-/// Whether a literal of this measure can be kept: its text — the canonical text and the strings'
-/// values after it — no longer than `max_bytes`, so that a `u32` range addresses every byte of it,
-/// and its text and its node table each no larger than one allocation can be on this target.
-///
-/// Asked before anything is reserved or written, the text arena's copy of the canonical text
-/// included, so a literal it refuses costs the build its measure and nothing else. The second half
-/// is not implied by the first on a 32-bit target, where one allocation stops at `isize::MAX`,
-/// about 2 GiB, inside the 4 GiB a `u32` addresses: a string default of 1 GiB holds 2 GiB of text.
-pub(super) fn literal_fits(measure: &Measure, max_bytes: u32) -> bool {
-  measure
-    .bytes
-    .checked_add(measure.values)
-    .is_some_and(|len| {
-      len <= max_bytes as usize
-        && Layout::array::<u8>(len).is_ok()
-        && Layout::array::<Node>(measure.nodes.saturating_sub(1)).is_ok()
-    })
-}
+// ---------------------------------------------------------------------------------------------
+// keeping a declared default
+// ---------------------------------------------------------------------------------------------
 
-/// Builds the literal a declared default is kept as, from the value and its [`Measure`].
-///
-/// - `null`, `true`, `false`, `[]` and `{}` keep their canonical text as a static string and
-///   allocate nothing.
-/// - Every other scalar is its canonical text, printed into the one allocation its literal makes,
-///   with a string's value decoded again after it.
-/// - A list or an object with anything in it is printed through a [`Tree`].
-///
-/// `None` when [`literal_fits`] refuses the measure at [`MAX_TEXT_BYTES`], and when the print and
-/// the measure disagree, which no literal the measure was taken of can make them do. Each buffer is
-/// reserved once, exactly, after [`literal_fits`] has held it to what one allocation can be; the
-/// reservation is `std`'s, and an allocator refusal aborts.
-///
-/// The canonical text is the one the text arena keeps, and each string's value is shorter than its
-/// quoted spelling in it, so the literals together hold less than twice the text the arena does,
-/// which [`MAX_TEXT_BYTES`] already bounds. A list's or an object's node table is one node per
-/// value of the literal the caller handed in.
-pub(super) fn literal<S>(value: &ConstInputValue<S>, measure: &Measure) -> Option<DefaultValue>
-where
-  S: AsRef<[u8]>,
-{
-  if !literal_fits(measure, MAX_TEXT_BYTES) {
-    return None;
-  }
-  let len = measure.bytes.checked_add(measure.values)?;
-  let (kind, fixed) = match value {
-    ConstInputValue::Null(_) => (ConstKind::Null, Some(NULL)),
-    ConstInputValue::Boolean(boolean) => (
-      ConstKind::Boolean,
-      Some(if boolean.value() { TRUE } else { FALSE }),
-    ),
-    ConstInputValue::List(list) if list.values().is_empty() => (ConstKind::List, Some(EMPTY_LIST)),
-    ConstInputValue::Object(object) if object.fields().is_empty() => {
-      (ConstKind::Object, Some(EMPTY_OBJECT))
-    }
-    ConstInputValue::List(_) | ConstInputValue::Object(_) => return tree(value, measure),
-    ConstInputValue::Int(_) => (ConstKind::Int, None),
-    ConstInputValue::Float(_) => (ConstKind::Float, None),
-    ConstInputValue::Enum(_) => (ConstKind::Enum, None),
-    ConstInputValue::String(_) => (ConstKind::String, None),
-  };
-  let (text, canonical_len) = match fixed {
-    Some(fixed) => (Cow::Borrowed(fixed), fixed.len()),
-    None => {
-      let mut text = String::with_capacity(len);
-      canonical(value, &mut text).ok()?;
-      let canonical_len = text.len();
-      if let ConstInputValue::String(string) = value {
-        // Decoded a second time rather than held apart while the canonical text is printed, so
-        // that the text stays the literal's one allocation.
-        string_value_pieces(string.source().as_ref(), |piece| {
-          text.push_str(piece);
-          Ok(())
-        })
-        .ok()?;
-      }
-      (Cow::Owned(text), canonical_len)
-    }
-  };
-  // One node, its root, whose canonical text the measure counted, with a string's value after it.
-  if measure.nodes != 1 || canonical_len != measure.bytes || text.len() != len {
-    return None;
-  }
-  let span = match kind {
-    ConstKind::String => Range32::new(canonical_len as u32, len as u32),
-    _ => Range32::new(0, len as u32),
-  };
-  Some(DefaultValue {
-    kind,
-    span,
-    children: Range32::EMPTY,
-    nodes: Box::default(),
-    text,
-  })
-}
-
-/// A list or an object with anything in it, printed through a [`Tree`] sized by its measure.
-fn tree<S>(value: &ConstInputValue<S>, measure: &Measure) -> Option<DefaultValue>
-where
-  S: AsRef<[u8]>,
-{
-  let len = measure.bytes.checked_add(measure.values)?;
-  let nodes = Vec::with_capacity(measure.nodes.checked_sub(1)?);
-  let text = String::with_capacity(len);
-  let values = String::with_capacity(measure.values);
-  let mut tree = Tree {
-    root: SLOT,
-    rooted: false,
-    nodes,
-    text,
-    values,
-    values_at: measure.bytes,
-    containers: Vec::new(),
-    leaf: None,
-    name: Range32::EMPTY,
-    broken: false,
-  };
-  canonical(value, &mut tree).ok()?;
-  tree.finish()
-}
-
-/// The index the walk writes the root at: the literal keeps its root inline, not in its table.
-const ROOT: u32 = u32::MAX;
-
-/// What a list or an object writes into each slot it reserves, until that child is printed.
-const SLOT: Node = Node {
+/// A slot a value's node fills when the value opens.
+pub(super) const SLOT: Node = Node {
   kind: ConstKind::Null,
   name: Range32::EMPTY,
   span: Range32::EMPTY,
   children: Range32::EMPTY,
 };
 
-/// The sink that builds a list's or an object's [`DefaultValue`]: the canonical text as it is
-/// printed, each string's value as it is decoded, and one node per value, the root inline and every
-/// other value written into the slot its list or object reserved.
+/// Keeps a declared default in one walk, and answers its root's slot in the default tables and its
+/// canonical text in the arena.
 ///
-/// Every offset fits a `u32`: [`literal_fits`] admits a text no longer than [`MAX_TEXT_BYTES`],
-/// and every value prints at least one byte of it, so the node count is smaller still.
-struct Tree {
-  /// The root, once it has opened.
-  root: Node,
-  /// Whether the root has opened: a second root is a walk the table cannot follow.
-  rooted: bool,
-  /// Every node but the root. A list or an object reserves its children's slots, after every slot
-  /// already taken, when it opens.
-  nodes: Vec<Node>,
-  /// The canonical text. The strings' values are appended to it once the walk ends.
-  text: String,
-  /// The strings' values, decoded, in the order the canonical text spells the strings.
-  values: String,
-  /// The canonical text's length, from the [`Measure`]: where the values will start.
-  values_at: usize,
-  /// The open lists and objects, innermost last: each one's node, and the slot its next child
-  /// takes.
-  containers: Vec<(u32, u32)>,
-  /// The value opened last, while it is a leaf: a scalar, or an empty list or object.
+/// The canonical text goes straight into the text arena; one slot per value into the tables'
+/// nodes, the root's first and then each list's or object's children as one run after it; and each
+/// string's decoded pieces into the tables' strings. Each write is checked against its
+/// destination's limit before it is made, and the first one past a limit refuses the walk, as a
+/// walk the tables cannot follow does. On that refusal, and on any other [`Unprinted`], the three
+/// destinations are truncated to where this default began: nothing it wrote stays, though the
+/// capacity it grew does.
+pub(super) fn keep<S>(
+  value: &ConstInputValue<S>,
+  texts: &mut TextArena,
+  tables: &mut DefaultTables,
+) -> Result<(u32, Text), Unprinted>
+where
+  S: AsRef<[u8]>,
+{
+  let text_at = texts.text.len();
+  let nodes_at = tables.nodes.len();
+  let strings_at = tables.strings.len();
+  let mut sink = Keep {
+    texts,
+    tables,
+    containers: Vec::new(),
+    leaf: None,
+    root: None,
+    name: Range32::EMPTY,
+  };
+  match canonical(value, &mut sink).and_then(|()| sink.finish()) {
+    // Both ends fit a `u32`: the arena holds no byte past its ceiling.
+    Ok(root) => Ok((
+      root,
+      Text::new(text_at as u32, (sink.texts.text.len() - text_at) as u32),
+    )),
+    Err(unprinted) => {
+      sink.texts.text.truncate(text_at);
+      sink.tables.nodes.truncate(nodes_at);
+      sink.tables.strings.truncate(strings_at);
+      Err(unprinted)
+    }
+  }
+}
+
+/// Why [`keep`]'s sink took no more: a destination past its limit, or a walk its tables cannot
+/// follow.
+#[derive(Debug)]
+pub(crate) struct Refused;
+
+/// The sink [`keep`] walks a default through.
+struct Keep<'a> {
+  texts: &'a mut TextArena,
+  tables: &'a mut DefaultTables,
+  /// The open containers: each one's slot, the slot its next child fills, and the end of its
+  /// children's run.
+  containers: Vec<(u32, u32, u32)>,
+  /// The scalar open now, by slot.
   leaf: Option<u32>,
-  /// The range of the name the next value opens under, when it is an object field's value.
+  /// The root's slot, once the walk has opened it.
+  root: Option<u32>,
+  /// The name the next value to open is given, an object field's: a range of the arena.
   name: Range32,
-  /// Set when the walk calls in an order the table cannot follow, which [`canonical`] never does.
-  broken: bool,
 }
 
-impl Tree {
-  /// Where the value about to be written starts, or ends: in the values for a string, and in the
-  /// canonical text for everything else.
+impl Keep<'_> {
+  /// Where a value of `kind` starts or ends: a string's in the tables' strings, every other's in
+  /// the arena. Each length fits a `u32`, since each is held under its limit.
+  #[inline]
   fn cursor(&self, kind: ConstKind) -> u32 {
-    let at = match kind {
-      ConstKind::String => self.values_at + self.values.len(),
-      _ => self.text.len(),
-    };
-    at as u32
-  }
-
-  /// The node at `index`: the root at [`ROOT`], and a slot of the table everywhere else.
-  fn node(&self, index: u32) -> Option<&Node> {
-    match index {
-      ROOT => Some(&self.root),
-      index => self.nodes.get(index as usize),
+    match kind {
+      ConstKind::String => self.tables.strings.len() as u32,
+      _ => self.texts.text.len() as u32,
     }
   }
 
-  /// [`Tree::node`], to write.
-  fn node_mut(&mut self, index: u32) -> Option<&mut Node> {
-    match index {
-      ROOT => Some(&mut self.root),
-      index => self.nodes.get_mut(index as usize),
+  /// The root's slot, when the walk opened one value and closed every value it opened.
+  fn finish(&self) -> Result<u32, Unprinted> {
+    match self.root {
+      Some(root) if self.leaf.is_none() && self.containers.is_empty() => Ok(root),
+      _ => Err(Unprinted::Refused),
     }
-  }
-
-  /// The literal, with the strings' values appended after the canonical text: `None` when the walk
-  /// left anything open or wrote a canonical text the measure did not count.
-  fn finish(mut self) -> Option<DefaultValue> {
-    if self.broken
-      || !self.rooted
-      || self.leaf.is_some()
-      || !self.containers.is_empty()
-      || self.text.len() != self.values_at
-    {
-      return None;
-    }
-    self.text.push_str(&self.values);
-    Some(DefaultValue {
-      kind: self.root.kind,
-      span: self.root.span,
-      children: self.root.children,
-      nodes: self.nodes.into_boxed_slice(),
-      text: Cow::Owned(self.text),
-    })
   }
 }
 
-impl Sink for Tree {
-  #[inline]
-  fn put(&mut self, text: &str) {
-    self.text.push_str(text);
-  }
+impl Sink for Keep<'_> {
+  type Refused = Refused;
 
   #[inline]
-  fn name(&mut self, name: &str) {
-    let start = self.text.len() as u32;
-    self.text.push_str(name);
-    self.name = Range32::new(start, self.text.len() as u32);
-  }
-
-  fn open(&mut self, kind: ConstKind, entries: usize) {
-    if self.leaf.is_some() {
-      self.broken = true;
-      return;
+  fn put(&mut self, text: &str) -> Result<(), Refused> {
+    match self.texts.copy(text) {
+      text if text.is_none() => Err(Refused),
+      _ => Ok(()),
     }
-    let index = match self.containers.last_mut() {
-      Some((_, next)) => {
-        let index = *next;
+  }
+
+  fn name(&mut self, name: &str) -> Result<(), Refused> {
+    let start = self.texts.text.len() as u32;
+    self.put(name)?;
+    self.name = Range32::new(start, self.texts.text.len() as u32);
+    Ok(())
+  }
+
+  fn open(&mut self, kind: ConstKind, entries: usize) -> Result<(), Refused> {
+    if self.leaf.is_some() {
+      return Err(Refused);
+    }
+    let slot = match self.containers.last_mut() {
+      Some((_, next, end)) if *next < *end => {
+        let slot = *next;
         *next += 1;
-        index
+        slot
       }
-      None if !self.rooted => {
-        self.rooted = true;
-        ROOT
+      // A child past the run its container reserved.
+      Some(_) => return Err(Refused),
+      // The root: the first slot the walk reserves, so that nothing is written after the walk.
+      None if self.root.is_none() => {
+        let slot = self.tables.reserve(1).ok_or(Refused)?;
+        self.root = Some(slot);
+        slot
       }
-      None => {
-        // A second root.
-        self.broken = true;
-        return;
-      }
+      // A second root.
+      None => return Err(Refused),
     };
     let start = self.cursor(kind);
     let mut node = Node {
@@ -606,55 +550,43 @@ impl Sink for Tree {
       children: Range32::EMPTY,
     };
     match entries {
-      0 => self.leaf = Some(index),
+      0 => self.leaf = Some(slot),
       entries => {
-        let first = self.nodes.len();
-        self.nodes.resize(first + entries, SLOT);
-        node.children = Range32::new(first as u32, self.nodes.len() as u32);
-        self.containers.push((index, first as u32));
+        let first = self.tables.reserve(entries).ok_or(Refused)?;
+        // Within `u32`: the run ends at or below the node limit.
+        let end = first + entries as u32;
+        node.children = Range32::new(first, end);
+        self.containers.push((slot, first, end));
       }
     }
-    match self.node_mut(index) {
-      Some(slot) => *slot = node,
-      None => self.broken = true,
-    }
+    *self.tables.nodes.get_mut(slot as usize).ok_or(Refused)? = node;
+    Ok(())
   }
 
-  fn close(&mut self) {
-    let index = match self.leaf.take() {
-      Some(index) => index,
+  fn close(&mut self) -> Result<(), Refused> {
+    let slot = match self.leaf.take() {
+      Some(slot) => slot,
       None => match self.containers.pop() {
-        Some((index, next)) => {
-          // Every slot the container reserved has been written.
-          let filled = self
-            .node(index)
-            .is_some_and(|node| node.children.end() == next);
-          if !filled {
-            self.broken = true;
-          }
-          index
-        }
-        None => {
-          self.broken = true;
-          return;
-        }
+        Some((slot, next, end)) if next == end => slot,
+        // No value open, or a container closed before its run was filled.
+        _ => return Err(Refused),
       },
     };
-    let Some(kind) = self.node(index).map(|node| node.kind) else {
-      self.broken = true;
-      return;
-    };
+    let kind = self.tables.nodes.get(slot as usize).ok_or(Refused)?.kind;
     let end = self.cursor(kind);
-    if let Some(node) = self.node_mut(index) {
-      node.span = Range32::new(node.span.start(), end);
-    }
+    let node = self.tables.nodes.get_mut(slot as usize).ok_or(Refused)?;
+    node.span = Range32::new(node.span.start(), end);
+    Ok(())
   }
 
   #[inline]
-  fn decoded(&mut self, piece: &str) {
-    self.values.push_str(piece);
+  fn decoded(&mut self, piece: &str) -> Result<(), Refused> {
+    if self.tables.push_str(piece) {
+      Ok(())
+    } else {
+      Err(Refused)
+    }
   }
 }
-
 #[cfg(test)]
 mod tests;

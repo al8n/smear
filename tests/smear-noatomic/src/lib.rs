@@ -78,17 +78,18 @@ const _: () = {
   let _ = send_sync::<InputValueMeta>;
   let _ = send_sync::<EnumValueMeta>;
   let _ = send_sync::<DirectiveMeta>;
-  // A declared default's literal, and the two views a resolver reads it through with no schema in
-  // hand.
-  let _ = send_sync::<DefaultValue>;
+  // A declared default, and the two views a resolver reads it through: each borrows the schema.
+  let _ = send_sync::<DefaultValue<'static>>;
   let _ = send_sync::<DefaultNode<'static>>;
   let _ = send_sync::<DefaultChildren<'static>>;
 
   // Every row is a plain integer record, so the tables are `Box<[T]>` of `Copy` values with no
-  // interior pointers. `Copy` is the property that says so. The declared defaults are the one table
-  // that is not: a `DefaultValue` owns its nodes and its text, so that it reads with no schema
-  // around it, and it is asserted `Send + Sync` above instead.
+  // interior pointers. `Copy` is the property that says so, the declared defaults' nodes and the
+  // two views a resolver reads them through included.
   const fn plain<T: Copy>() {}
+  let _ = plain::<repr::default::Node>;
+  let _ = plain::<DefaultValue<'static>>;
+  let _ = plain::<DefaultNode<'static>>;
   let _ = plain::<Sym>;
   let _ = plain::<TypeId>;
   let _ = plain::<Range32>;

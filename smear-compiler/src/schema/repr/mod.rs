@@ -21,8 +21,8 @@
 //! `Send + Sync` by construction, which is what forbids lazy interning and per-query memoisation
 //! inside it.
 
-// Crate-visible rather than private so that the builder, the one place a `DefaultValue` is made,
-// can write its nodes: the type has no public constructor. A plain comment rather than a doc
+// Crate-visible rather than private so that the builder, the one place a default's nodes are
+// written, can name the node type: it has no public constructor. A plain comment rather than a doc
 // comment, so that the module's own header is its one doc fragment.
 pub(crate) mod default;
 mod location;
@@ -54,15 +54,16 @@ const NOT_A_TYPE: u32 = u32::MAX;
 
 /// The sentinel [`Schema::default_of`] stores for an input value that declares no default.
 ///
-/// Crate-visible because the builder writes the table. The schema holds fewer than `u32::MAX`
-/// input values, so no default is at this position.
+/// Crate-visible because the builder writes the table. The default table holds fewer than
+/// `u32::MAX` nodes, so no default's root is at this position.
 pub(crate) const NO_DEFAULT: u32 = u32::MAX;
 
 /// A built, immutable GraphQL schema.
 ///
 /// One owned value with no borrows of the SDL it came from: names are interned into a byte arena,
 /// every child list is a range into a flat table, and schema-side default values are reduced to
-/// [`DefaultKind`] for validation and kept whole, each as a [`DefaultValue`], for execution. What
+/// [`DefaultKind`] for validation and kept whole, in two tables a [`DefaultValue`] reads, for
+/// execution. What
 /// draft §4 introspection returns beyond the shape — descriptions, deprecation, `specifiedByURL`
 /// and each default's canonical text — is decoded into a text arena the schema owns and addressed
 /// by [`Text`]. That is what lets a `Schema` be built from a `TypeSystemDocument<S>` for *any*
@@ -141,14 +142,16 @@ pub struct Schema {
   /// Aligned with [`Schema::directives`]: the document's directives in the order it defined them,
   /// then the specified ones it did not spell out.
   pub(crate) directive_order: Box<[u32]>,
-  /// Every declared default, as the literal it wrote. [`Schema::default_of`] says whose each one
-  /// is.
+  /// Every declared default's values, each literal one contiguous run: its root, then its values,
+  /// children after their parent. [`Schema::default_of`] names each root's position.
   ///
   /// A side table of the defaults alone, rather than a literal on every input row: most input
-  /// values declare none, and a [`DefaultValue`] owns its nodes and its text, because a resolver
-  /// is handed one with no schema to read a shared table through.
-  pub(crate) defaults: Box<[DefaultValue]>,
-  /// Aligned with [`Schema::inputs`]: each row's position in [`Schema::defaults`], or
+  /// values declare none. A node's text is a range of the schema's text arena, the canonical text
+  /// the row's metadata already names, or for a string a range of [`Schema::default_strings`].
+  pub(crate) default_nodes: Box<[default::Node]>,
+  /// Each string default's value, decoded, in the order the literals spell them.
+  pub(crate) default_strings: Box<str>,
+  /// Aligned with [`Schema::inputs`]: each row's default's root in [`Schema::default_nodes`], or
   /// [`NO_DEFAULT`] where the input value declares none.
   pub(crate) default_of: Box<[u32]>,
 }
@@ -337,7 +340,7 @@ impl Schema {
   /// a default is declared. It is the value draft §6.4.1 gives an argument the request does not
   /// supply.
   #[inline]
-  pub fn input_default(&self, args: Range32, at: usize) -> Option<&DefaultValue> {
+  pub fn input_default(&self, args: Range32, at: usize) -> Option<DefaultValue<'_>> {
     self.default_at(*args.slice(&self.default_of).get(at)?)
   }
 
@@ -351,7 +354,7 @@ impl Schema {
   ///
   /// As [`Schema::type_meta`].
   #[inline]
-  pub fn input_field_default(&self, id: TypeId, at: usize) -> Option<&DefaultValue> {
+  pub fn input_field_default(&self, id: TypeId, at: usize) -> Option<DefaultValue<'_>> {
     let def = self.type_def(id);
     match def.kind() {
       TypeKind::InputObject => self.default_at(*def.fields().slice(&self.default_of).get(at)?),
@@ -362,10 +365,13 @@ impl Schema {
   /// The default at a position [`Schema::default_of`] holds: `None` for [`NO_DEFAULT`], and for a
   /// position past the table, which only a handle another schema issued can lead to.
   #[inline]
-  fn default_at(&self, index: u32) -> Option<&DefaultValue> {
+  fn default_at(&self, index: u32) -> Option<DefaultValue<'_>> {
     match index {
       NO_DEFAULT => None,
-      index => self.defaults.get(index as usize),
+      index => Some(DefaultValue {
+        schema: self,
+        root: self.default_nodes.get(index as usize)?,
+      }),
     }
   }
 
@@ -693,11 +699,12 @@ fn ordered<'a, T, M>(
 
 // The static facts the whole design rests on, checked by the compiler rather than argued. A
 // `Cell`, an `Rc` or a raw pointer anywhere in the tables would fail this. `DefaultValue` is named
-// on its own, though `Schema` holds it, because a resolver is handed one with no schema around it.
+// on its own because a resolver is handed one: a view that borrows the schema, so it is
+// `Send + Sync` as the schema is.
 const _: () = {
   const fn assert_send_sync<T: Send + Sync>() {}
   let _ = assert_send_sync::<Schema>;
   let _ = assert_send_sync::<TypeDef>;
   let _ = assert_send_sync::<PackedType>;
-  let _ = assert_send_sync::<DefaultValue>;
+  let _ = assert_send_sync::<DefaultValue<'static>>;
 };

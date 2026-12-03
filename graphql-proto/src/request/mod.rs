@@ -42,10 +42,10 @@
 //! [`ArgumentSource::SchemaDefault`] carries the default itself. The schema keeps each declared
 //! default twice: as [`DefaultKind`](smear_compiler::schema::DefaultKind)'s two bits — present,
 //! and null — which are all the validator and draft §6.4.1's decision read, and as the literal the
-//! default was declared with, a [`DefaultValue`]. `proto` decides on the first and hands the driver
-//! the second, and building the driver's value from it is the driver's, as it is for a written
-//! literal. The literal owns its text, so the driver reads it without the schema, which a
-//! [`FieldRequest`] does not lend.
+//! default was declared with, which a [`DefaultValue`] reads. `proto` decides on the first and
+//! hands the driver the second, and building the driver's value from it is the driver's, as it is
+//! for a written literal. The view borrows the schema for as long as the request does, so a driver
+//! that keeps what it reads past that copies it, as it copies a variable's value.
 
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::SimpleSpan;
@@ -256,7 +256,7 @@ pub enum ArgumentSource<'a, S, V> {
   ///
   /// It is the literal as written, as [`Literal`](Self::Literal)'s is, so coercing it to the
   /// argument's type is the driver's too. It borrows from the schema, not from the document.
-  SchemaDefault(&'a DefaultValue),
+  SchemaDefault(DefaultValue<'a>),
 }
 
 /// One argument of a field request.

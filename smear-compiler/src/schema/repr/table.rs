@@ -2,8 +2,8 @@
 //!
 //! Every row is `Copy` and every "child list" is a [`Range32`] into a sibling table, so these
 //! tables are a handful of `Box<[T]>`s with no interior pointers and no per-node allocation. The
-//! schema's one table of owned values is its declared defaults, each a
-//! [`DefaultValue`](super::DefaultValue) holding its own nodes and text.
+//! declared defaults are kept the same way: their nodes are one more table of `Copy` rows, and their
+//! strings' values one string, which a [`DefaultValue`](super::DefaultValue) reads.
 
 use super::{
   location::DirectiveLocations,

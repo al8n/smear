@@ -101,8 +101,8 @@ impl core::fmt::Display for TypeKind {
 /// Executable-document validation never needs a default's *content* — only whether one exists and
 /// whether it is `null` (draft 5.4.3, 5.6.4, 5.8.5). Content is checked once, at build, against
 /// the declared type; coercing an actual runtime value is execution's job. Execution reads the
-/// content from the [`DefaultValue`](super::DefaultValue) the schema keeps beside this, which owns
-/// a copy of the literal rather than borrowing it, so no literal keeps the SDL alive.
+/// content through the [`DefaultValue`](super::DefaultValue) the schema keeps beside this, in its
+/// own tables rather than borrowed from the SDL, so no literal keeps the SDL alive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
 pub enum DefaultKind {
