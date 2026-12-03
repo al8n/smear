@@ -1134,6 +1134,60 @@ mod lossless {
     );
   }
 
+  /// A location spelled like a keyword is a location misspelled wherever what stands behind it does
+  /// not make the two a definition's head, as main reads it: the name is reported, and it stays in
+  /// the locations with every location behind it. A `|` behind it lost the locations behind the
+  /// `|`, since no definition reads one behind its keyword. Nor does `scalar` read a description's
+  /// string, `schema` a name, `extend` a name that is no keyword of what it extends, or `directive`
+  /// a `|`. A name behind `scalar` and `type` does make a head: the cells above.
+  #[test]
+  fn a_location_spelled_like_a_keyword_is_one_where_no_definition_heads_there() {
+    for (text, location, locations) in [
+      ("directive @d on scalar | FIELD", "scalar", "scalar | FIELD"),
+      (
+        "directive @d on FIELD | scalar | OBJECT",
+        "scalar",
+        "FIELD | scalar | OBJECT",
+      ),
+      (
+        "directive @d on scalar \"doc\" type U { g: Int }",
+        "scalar",
+        "scalar",
+      ),
+      ("directive @d on schema FIELD", "schema", "schema"),
+      ("directive @d on extend FIELD", "extend", "extend"),
+      (
+        "directive @d on directive | FIELD",
+        "directive",
+        "directive | FIELD",
+      ),
+    ] {
+      assert_eq!(
+        written(&read(text).tree, K::DirectiveLocations),
+        [locations],
+        "{text}"
+      );
+      let at = text.rfind(location).expect("the location");
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(
+          String::from("smear::syntax::unexpected-token"),
+          at..at + location.len()
+        )),
+        "{text}"
+      );
+    }
+
+    let text = "directive @d on scalar \"doc\" type U { g: Int }";
+    let kept = definitions(&read(text).tree);
+    assert!(
+      kept
+        .iter()
+        .any(|definition| definition == "\"doc\" type U { g: Int }"),
+      "{text}: {kept:?}"
+    );
+  }
+
   /// The report at a head no valid list holds is made before the look-ahead behind it, so no
   /// produce-event budget can stop the parse in front of it: under every budget the parse either
   /// stops before it reaches the `{`, with the budget's refusal its one error, or lends the
