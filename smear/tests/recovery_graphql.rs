@@ -1650,11 +1650,15 @@ mod lossless {
         &["type"],
         Some(("type", 0)),
       ),
+      // Main's root recovery, inherited: `T`, `{` and `}` are each a sync point at the skip's
+      // head, which `unexpected`'s fallback takes alone, so the turn at the string reads it as a
+      // description, meets `}` where its definition's keyword goes, and leaves it bare at the root.
       (
         "directive @d on type T { \"doc\" } scalar S",
         SCHEMA,
         &[
           (K::DirectiveDefinition, "directive @d on type"),
+          (K::Description, "\"doc\""),
           (K::ScalarTypeDefinition, "scalar S"),
         ],
         &["type"],
