@@ -54,8 +54,9 @@ const NOT_A_TYPE: u32 = u32::MAX;
 
 /// The sentinel [`Schema::default_of`] stores for an input value that declares no default.
 ///
-/// Crate-visible because the builder writes the table. The default table holds fewer than
-/// `u32::MAX` nodes, so no default's root is at this position.
+/// Crate-visible because the builder writes the table. The default table holds at most
+/// `u32::MAX` nodes, so every root's index is below `u32::MAX`, and no default's root is at this
+/// position.
 pub(crate) const NO_DEFAULT: u32 = u32::MAX;
 
 /// A built, immutable GraphQL schema.

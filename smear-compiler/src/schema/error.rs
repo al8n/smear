@@ -163,11 +163,13 @@ pub enum SchemaErrorKind {
   /// allocator that refuses memory below them aborts the build, as `std`'s collections do. A
   /// default is refused at its first piece past a limit, and what it wrote is truncated.
   ///
-  /// **A parsed document reaches it only through its defaults.** A parsed document's leaves hold
+  /// **A parsed document reaches it only with gigabytes of text.** A parsed document's leaves hold
   /// disjoint token spans, so its names and descriptions are at most its own source, and so is each
-  /// string's value. A default's canonical text adds a space after each separator and an escape for
-  /// each control character, so gigabytes of defaults can carry the arena past the bar, and on a
-  /// 32-bit target, where one allocation stops near 2 GiB, fewer. What reaches it otherwise is a
+  /// string's value; but its descriptions share the text arena with the built-ins' and with every
+  /// default's canonical text, so gigabytes of descriptions can carry the arena past the bar with no
+  /// default declared at all. A default's canonical text adds a space after each separator and an
+  /// escape for each control character, so gigabytes of defaults can too, and on a 32-bit target,
+  /// where one allocation stops near 2 GiB, less of either. What reaches it otherwise is a
   /// tree a caller assembles:
   /// `Name::new` is public, and so are the three leaves' associated parsers, so `N` leaves may be
   /// `N` overlapping suffixes of one `B`-byte buffer — `B(B+1)/2` interned bytes from `B` of input,
@@ -186,8 +188,8 @@ pub enum SchemaErrorKind {
   /// dimension is bounded by anything but this.
   ///
   /// **Reachable from ordinary parsed SDL**, as `TooManyNames` is not, and with far less of it than
-  /// `TooManyInternedBytes`, which a document reaches only through gigabytes of its defaults'
-  /// canonical text. A wrapped offset would hand a composite *another* type's bitset back through
+  /// `TooManyInternedBytes`, which a document reaches only with gigabytes of descriptions or of its
+  /// defaults' canonical text. A wrapped offset would hand a composite *another* type's bitset back through
   /// `Schema::possible_objects`, so the table is refused past the width that addresses it, and past
   /// what one allocation of words can hold — on a 32-bit target, at `isize::MAX` bytes, the lower
   /// bar — before anything is reserved. Those are the only limits: an allocator that refuses memory
