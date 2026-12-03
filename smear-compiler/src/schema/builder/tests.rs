@@ -986,14 +986,12 @@ fn an_arena_that_has_refused_prints_no_default() {
   assert_eq!(builder.literals_printed, 0, "the literal was never printed");
 }
 
-/// The built-ins' reservation is best-effort: one that cannot be made, past the ceiling as
-/// `usize::MAX` is or refused by the allocator, reserves nothing and refuses nothing, and each
-/// built-in the build injects is then admitted on its own. `smear/tests/schema_growth.rs` drives
-/// the allocator's refusal.
+/// A built-ins' share past the arena's limit is not reserved and refuses nothing: each built-in the
+/// build injects is then admitted on its own.
 ///
 /// `usize::MAX` stands for the built-ins' share added to an arena already near what one allocation
-/// holds on a 32-bit target, where the infallible reservation this replaces panicked before any
-/// built-in was read.
+/// holds on a 32-bit target, where the unconditional reservation this replaces panicked on a
+/// capacity overflow before any built-in was read.
 #[test]
 fn a_built_in_reservation_that_cannot_be_made_refuses_nothing() {
   let built_ins = BuiltIns {

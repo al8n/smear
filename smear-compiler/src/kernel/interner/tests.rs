@@ -146,3 +146,76 @@ fn the_symbol_ceiling_refuses_rather_than_wrapping_the_index() {
     "the refusal is asked before anything grows, so the bytes are not spent either"
   );
 }
+
+/// The growth rule under an injected limit: below the limit a table's capacity doubles, from
+/// `std`'s first capacity, as `std`'s does; where doubling would pass the limit it grows by exactly
+/// what it needs; and it never passes the limit, so no growth below a limit overflows capacity.
+#[test]
+fn growth_doubles_below_the_limit_and_takes_the_need_at_it() {
+  const LIMIT: usize = 40;
+  assert_eq!(grown_capacity(0, 0, 3, 8, LIMIT), 8, "std's first capacity");
+  assert_eq!(
+    grown_capacity(0, 0, 20, 8, LIMIT),
+    20,
+    "or the need, past it"
+  );
+  assert_eq!(grown_capacity(8, 8, 1, 8, LIMIT), 16, "the doubling");
+  assert_eq!(
+    grown_capacity(20, 20, 1, 8, LIMIT),
+    40,
+    "a doubling that ends at the limit is still the doubling"
+  );
+  assert_eq!(
+    grown_capacity(10, 10, 25, 8, LIMIT),
+    35,
+    "the need, past the doubling"
+  );
+  assert_eq!(
+    grown_capacity(30, 30, 1, 8, LIMIT),
+    31,
+    "exactly the need where doubling would pass the limit"
+  );
+  assert_eq!(grown_capacity(39, 39, 1, 8, LIMIT), 40);
+  assert_eq!(
+    grown_capacity(10, 20, 5, 8, LIMIT),
+    20,
+    "no growth while the room is there"
+  );
+
+  // Every table under the limit, asked for every amount the limit admits.
+  for capacity in 0..=LIMIT {
+    for len in 0..=capacity {
+      for additional in 0..=LIMIT - len {
+        let target = grown_capacity(len, capacity, additional, 8, LIMIT);
+        assert!(
+          target <= LIMIT,
+          "({len}, {capacity}) + {additional} -> {target}"
+        );
+        assert!(
+          target >= len + additional,
+          "({len}, {capacity}) + {additional} -> {target}"
+        );
+      }
+    }
+  }
+}
+
+/// A table grows to the capacity the rule names, and the rule's first step is `std`'s, so a build
+/// below its limits grows exactly as `std` grew it.
+#[test]
+fn a_table_grows_to_the_capacity_the_rule_names() {
+  assert_eq!(first_capacity::<u8>(), 8);
+  assert_eq!(first_capacity::<ByteRange>(), 4);
+
+  let mut table = Vec::with_capacity(30);
+  table.extend_from_slice(&[0u8; 30]);
+  reserve_within(&mut table, 1, 40);
+  assert_eq!(
+    table.capacity(),
+    31,
+    "the need, where doubling would pass the limit"
+  );
+  table.extend_from_slice(&[0u8; 1]);
+  reserve_within(&mut table, 1, 1_000);
+  assert_eq!(table.capacity(), 62, "the doubling, below the limit");
+}

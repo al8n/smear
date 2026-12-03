@@ -119,8 +119,9 @@ const MAX_POSSIBLE_WORDS: u32 = u32::MAX;
 ///
 /// [`SchemaBuilder::finish`] reads [`Interner::refused`] as the build's refusal, and
 /// [`SchemaErrorKind::TooManyInternedBytes`] is what a build past
-/// [`MAX_ARENA_BYTES`](semantics::interner::MAX_ARENA_BYTES) sees: the ceilings turn both rows of
-/// the [`semantics::interner::Interner`] header into it.
+/// [`MAX_ARENA_BYTES`](semantics::interner::MAX_ARENA_BYTES) sees, or on a 32-bit target past what
+/// one allocation of the arena's tables can hold: the ceilings turn both rows of the
+/// [`semantics::interner::Interner`] header into it.
 ///
 /// The build is over by the time anything reads the placeholder a refused intern answers with:
 /// [`SchemaBuilder::finish`] turns a refusal into [`SchemaErrorKind::TooManyInternedBytes`] before
@@ -221,27 +222,20 @@ impl TextArena {
   /// [`TextArena::admit`] with the ceiling supplied, for the reason [`Interner::intern_within`]
   /// takes its two: a test can stand at a ceiling it can afford, and this is the whole mechanism.
   ///
-  /// The room is reserved fallibly, as [`TextArena::grow`] reserves it, and a reservation the
-  /// allocator refuses is the arena's refusal too: on a 32-bit target one allocation stops at
-  /// `isize::MAX`, inside what a `u32` offset addresses, so an infallible one could panic on an
-  /// arena the ceiling admits.
+  /// The arena's limit is the ceiling and what one allocation can hold, the lower bar on a 32-bit
+  /// target, where one allocation stops at `isize::MAX`, inside what a `u32` offset addresses. The
+  /// room is reserved as [`grown_capacity`](semantics::interner::grown_capacity) sizes it, so that
+  /// no growth below the limit can overflow capacity.
   fn admit_within(&mut self, len: usize, max_bytes: u32) -> Option<Text> {
-    match self.bound(len, max_bytes) {
-      Some(text) if self.grow(len) => Some(text),
-      _ => {
-        self.refused = true;
-        None
-      }
-    }
-  }
-
-  /// Reserves `len` more bytes the ceiling has admitted: amortized growth first, and exact growth
-  /// when that fails, so that the arena refuses only a length the allocator cannot hold at all.
-  ///
-  /// Doubling is what fails first on a 32-bit target: past a gigabyte the arena cannot double
-  /// inside `isize::MAX`, though it can still grow by the length asked for.
-  fn grow(&mut self, len: usize) -> bool {
-    self.text.try_reserve(len).is_ok() || self.text.try_reserve_exact(len).is_ok()
+    let Some(text) = self.bound(len, max_bytes) else {
+      self.refused = true;
+      return None;
+    };
+    let limit = (max_bytes as usize).min(semantics::interner::MAX_ALLOCATION_BYTES);
+    let target =
+      semantics::interner::grown_capacity(self.text.len(), self.text.capacity(), len, 8, limit);
+    self.text.reserve_exact(target - self.text.len());
+    Some(text)
   }
 
   /// Whether `len` more bytes would be admitted: [`TextArena::admit`]'s check, asked without
@@ -1943,7 +1937,7 @@ struct BuiltIns {
   directives: TypeSystemDocument<&'static str>,
   /// The bytes the three add to the text arena when every one of their definitions is injected.
   ///
-  /// [`SchemaBuilder::inject`] reserves this, best-effort, before it injects anything, so the
+  /// [`SchemaBuilder::inject`] reserves this, when it fits, before it injects anything, so the
   /// built-ins' descriptions and defaults — a constant few kilobytes every build decodes again into
   /// a schema of its own — cost the arena one growth rather than one per doubling. Derived from the
   /// documents where they are parsed, so it is computed once per process wherever the parse is
@@ -2727,15 +2721,16 @@ impl SchemaBuilder {
     {
       self.literals_printed += 1;
     }
+    // `literal` answers `None` only for a measure past `MAX_TEXT_BYTES`, which the check above
+    // refused at a ceiling no higher, and for a measure that does not describe the value, which
+    // this one, taken of it a moment ago, does.
     let Some(literal) = print::literal(value, &measure) else {
-      self.texts.refused = true;
-      return (Text::NONE, None);
+      unreachable!("a default's own measure describes it")
     };
     // `literal` checked that its text starts with a canonical text of the measured length.
     let canonical = literal.text.get(..measure.bytes).unwrap_or_default();
     match self.texts.copy(canonical) {
-      // The room was asked for above, so only the allocator can refuse here, and its refusal is the
-      // arena's, which keeps no literal.
+      // Unreachable: the room was asked for above, and only the arena's limit refuses.
       text if text.is_none() => (text, None),
       text => (text, Some(literal)),
     }
@@ -4031,13 +4026,12 @@ impl SchemaBuilder {
     // when every built-in is injected; a document that spells one out leaves the difference unused,
     // and `flatten`'s `into_boxed_str` gives it back.
     //
-    // Best-effort, and asked of the ceiling first: the share is added to an arena that may already
-    // be large, so it may not fit under the ceiling, and on a 32-bit target the sum can pass what
-    // one allocation holds. A share past the ceiling is not reserved, and a reservation the
-    // allocator refuses reserves nothing; either way each built-in the build injects is then
-    // admitted on its own, which is where the arena refuses, if it does.
+    // Reserved only when the share fits under the arena's limit: it is added to an arena that may
+    // already be large, and on a 32-bit target the sum can pass what one allocation holds. A share
+    // that does not fit is not reserved, and each built-in the build injects is then admitted on
+    // its own, which is where the arena refuses, if it does.
     if self.texts.has_room(built_ins.text_bytes) {
-      let _ = self.texts.text.try_reserve_exact(built_ins.text_bytes);
+      self.texts.text.reserve_exact(built_ins.text_bytes);
     }
 
     // The introspection meta-schema is unconditional: an introspection query must validate

@@ -1,7 +1,7 @@
 //! Byte spellings interned into dense symbols, refused rather than wrapped at the arena's two
 //! ceilings.
 
-use std::{boxed::Box, collections::BTreeMap, vec::Vec};
+use std::{borrow::ToOwned, boxed::Box, collections::BTreeMap, vec::Vec};
 
 /// A dense symbol: an index into one interner's arena.
 pub trait Symbol: Copy {
@@ -178,14 +178,62 @@ pub struct InternerParts {
   pub retired: Retired,
 }
 
-/// Reserves room for `additional` more elements a ceiling has admitted: amortized growth first,
-/// and exact growth when that fails, so that a table refuses only a length the allocator cannot
-/// hold at all.
+/// The most bytes one allocation can hold on this target: `isize::MAX`, which on a 32-bit target
+/// is below what a `u32` offset addresses.
+pub(crate) const MAX_ALLOCATION_BYTES: usize = isize::MAX as usize;
+
+/// The most spans one allocation can hold on this target.
+const MAX_SPANS: usize = MAX_ALLOCATION_BYTES / core::mem::size_of::<ByteRange>();
+
+/// The capacity a table grows to when it needs room for `additional` more elements and its
+/// stated limit is `limit`: doubled below the limit, as `std` grows a vector, and exactly the need
+/// where doubling would pass it.
 ///
-/// Doubling is what fails first on a 32-bit target: past a gigabyte a table cannot double inside
-/// `isize::MAX`, though it can still grow by what was asked for.
-fn grow<T>(table: &mut Vec<T>, additional: usize) -> bool {
-  table.try_reserve(additional).is_ok() || table.try_reserve_exact(additional).is_ok()
+/// `first` is `std`'s first capacity for the element, so that a table below its limit grows
+/// exactly as `std` grows one. The caller has checked `len + additional` against `limit`, so the
+/// capacity never passes the limit, and a growth below it cannot overflow capacity, as `std`'s
+/// doubling does on a 32-bit target past a gigabyte. The reservation is `std`'s and infallible: an
+/// allocator refusal aborts.
+pub(crate) fn grown_capacity(
+  len: usize,
+  capacity: usize,
+  additional: usize,
+  first: usize,
+  limit: usize,
+) -> usize {
+  let needed = len.saturating_add(additional);
+  if needed <= capacity {
+    return capacity;
+  }
+  let doubled = capacity.saturating_mul(2).max(first);
+  if doubled <= limit {
+    doubled.max(needed)
+  } else {
+    needed
+  }
+}
+
+/// `std`'s first capacity for a vector of `T`: 8 for bytes, 4 for an element up to a kilobyte, and
+/// 1 past that.
+const fn first_capacity<T>() -> usize {
+  match core::mem::size_of::<T>() {
+    1 => 8,
+    size if size <= 1024 => 4,
+    _ => 1,
+  }
+}
+
+/// Makes room for `additional` more elements of a table whose stated limit is `limit`, as
+/// [`grown_capacity`] sizes it.
+fn reserve_within<T>(table: &mut Vec<T>, additional: usize, limit: usize) {
+  let target = grown_capacity(
+    table.len(),
+    table.capacity(),
+    additional,
+    first_capacity::<T>(),
+    limit,
+  );
+  table.reserve_exact(target - table.len());
 }
 
 /// The map of an [`Interner`] that [`Interner::into_parts`] took apart.
@@ -198,7 +246,8 @@ pub struct Retired {
 
 impl<S: Symbol> Interner<S> {
   /// The symbol `bytes` was interned with, or a new one; a new spelling that would pass either
-  /// arena ceiling is not stored and gets the placeholder [`Interner::refused`] reports.
+  /// arena ceiling, or what one allocation of its table can hold, is not stored and gets the
+  /// placeholder [`Interner::refused`] reports.
   pub fn intern(&mut self, bytes: &[u8]) -> S {
     self.intern_within(bytes, MAX_ARENA_BYTES, MAX_ARENA_SYMBOLS)
   }
@@ -222,27 +271,24 @@ impl<S: Symbol> Interner<S> {
     ) else {
       return self.refuse();
     };
-    let Some(end) = start.checked_add(width).filter(|end| *end <= max_bytes) else {
+    // Each limit is the ceiling and what one allocation of the table can hold, the lower bar on a
+    // 32-bit target, so that no growth below a limit can overflow capacity. The span table keeps
+    // one slot under its bar for the placeholder a later refusal mints.
+    let byte_limit = (max_bytes as usize).min(MAX_ALLOCATION_BYTES);
+    let Some(end) = start
+      .checked_add(width)
+      .filter(|end| *end as usize <= byte_limit)
+    else {
       return self.refuse();
     };
-    if sym >= max_symbols {
+    if sym >= max_symbols || sym as usize >= MAX_SPANS - 1 {
       return self.refuse();
     }
-    // Every allocation a new spelling makes is asked for before any of them is written, and
-    // fallibly, as [`grow`] asks: a spelling the ceilings admit is refused only when the allocator
-    // cannot hold it, and that refusal leaves every table as it was. The map's node is the one
-    // allocation left infallible, and it is a few hundred bytes whatever the spelling.
-    let mut key = Vec::new();
-    if !grow(&mut self.strings, bytes.len())
-      || !grow(&mut self.spans, 1)
-      || key.try_reserve_exact(bytes.len()).is_err()
-    {
-      return self.refuse();
-    }
-    key.extend_from_slice(bytes);
+    reserve_within(&mut self.strings, bytes.len(), byte_limit);
+    reserve_within(&mut self.spans, 1, MAX_SPANS);
     self.strings.extend_from_slice(bytes);
     self.spans.push(ByteRange::new(start, end));
-    self.map.insert(key.into_boxed_slice(), sym);
+    self.map.insert(bytes.to_owned().into_boxed_slice(), sym);
     S::from_index(sym)
   }
 
@@ -262,15 +308,15 @@ impl<S: Symbol> Interner<S> {
     }
     let sym = match u32::try_from(self.spans.len()) {
       // One slot short of the width, so that pushing the placeholder cannot be the thing that
-      // overflows `len`. Grown as a spelling's span is; the first span is a few bytes, and that
-      // allocation aborts on a refusal as any small one does.
-      Ok(sym) if sym < u32::MAX && (self.spans.is_empty() || grow(&mut self.spans, 1)) => {
+      // overflows `len`; and `intern_within` keeps one slot under what one allocation of spans
+      // can hold, so that it cannot be the thing that overflows capacity either.
+      Ok(sym) if sym < u32::MAX => {
+        reserve_within(&mut self.spans, 1, MAX_SPANS);
         self.spans.push(ByteRange::new(0, 0));
         sym
       }
-      // The symbol space is full, or the span table cannot grow by the one slot. Symbol zero
-      // exists either way, since filling the space took `2^32` accepted interns and a table that
-      // cannot grow holds a span, and it stands in.
+      // The symbol space is full as well. Symbol zero exists, because filling it took `2^32`
+      // accepted interns.
       _ => 0,
     };
     let sym = S::from_index(sym);

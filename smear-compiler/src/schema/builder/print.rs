@@ -380,9 +380,10 @@ pub(super) fn literal_fits(measure: &Measure, max_bytes: u32) -> bool {
 ///   with a string's value decoded again after it.
 /// - A list or an object with anything in it is printed through a [`Tree`].
 ///
-/// `None` when [`literal_fits`] refuses the measure at [`MAX_TEXT_BYTES`], when an allocation is
-/// refused, and when the print and the measure disagree, which no literal the measure was taken of
-/// can make them do. The build refuses each as it refuses a full text arena.
+/// `None` when [`literal_fits`] refuses the measure at [`MAX_TEXT_BYTES`], and when the print and
+/// the measure disagree, which no literal the measure was taken of can make them do. Each buffer is
+/// reserved once, exactly, after [`literal_fits`] has held it to what one allocation can be; the
+/// reservation is `std`'s, and an allocator refusal aborts.
 ///
 /// The canonical text is the one the text arena keeps, and each string's value is shorter than its
 /// quoted spelling in it, so the literals together hold less than twice the text the arena does,
@@ -415,8 +416,7 @@ where
   let (text, canonical_len) = match fixed {
     Some(fixed) => (Cow::Borrowed(fixed), fixed.len()),
     None => {
-      let mut text = String::new();
-      text.try_reserve_exact(len).ok()?;
+      let mut text = String::with_capacity(len);
       canonical(value, &mut text).ok()?;
       let canonical_len = text.len();
       if let ConstInputValue::String(string) = value {
@@ -454,14 +454,9 @@ where
   S: AsRef<[u8]>,
 {
   let len = measure.bytes.checked_add(measure.values)?;
-  let mut nodes = Vec::new();
-  nodes
-    .try_reserve_exact(measure.nodes.checked_sub(1)?)
-    .ok()?;
-  let mut text = String::new();
-  text.try_reserve_exact(len).ok()?;
-  let mut values = String::new();
-  values.try_reserve_exact(measure.values).ok()?;
+  let nodes = Vec::with_capacity(measure.nodes.checked_sub(1)?);
+  let text = String::with_capacity(len);
+  let values = String::with_capacity(measure.values);
   let mut tree = Tree {
     root: SLOT,
     rooted: false,
