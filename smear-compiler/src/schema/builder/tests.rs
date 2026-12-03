@@ -887,59 +887,103 @@ fn a_bare_reason_is_its_definitions_default_decoded() {
   assert_eq!(schema.text(reason), Some("one\ttwo \u{e9}"));
 }
 
-/// A default whose literal would pass the text ceiling is refused before the literal or the arena
-/// reserves a byte, though its canonical text alone would fit.
-///
-/// `"abc"` prints as five bytes, and its literal holds eight: the canonical text, and the value
-/// after it. At a ceiling of seven the canonical text fits and the literal does not, which is the
-/// order the arena used to be written in: the text first, and the literal's size found after.
-#[test]
-fn an_oversized_literal_is_refused_before_the_arena_is_touched() {
-  let document = parse("input I { f: T = \"abc\" }");
-  let [TypeSystemDefinitionOrExtension::Definition(described)] = document.definitions() else {
-    panic!("one definition")
-  };
-  let TypeSystemDefinition::Type(TypeDefinition::InputObject(input)) = described.node() else {
-    panic!("an input object")
-  };
-  let [field] = input
-    .fields_definition()
-    .expect("a field list")
-    .input_value_definitions()
-  else {
-    panic!("one field")
-  };
-  let value = field.default_value().expect("a default").value();
+/// `input I { f: T = "abc" }`: one default, whose canonical text is five bytes and whose literal
+/// holds eight, the canonical text and the value after it.
+const ABC: &str = "input I { f: T = \"abc\" }";
 
+/// A document whose one description fills four bytes of the arena.
+const HELD: &str = "\"held\" scalar S";
+
+/// The arena's length and capacity: what a refused default must leave as it found them.
+fn footprint(builder: &SchemaBuilder) -> (usize, usize) {
+  (builder.texts.text.len(), builder.texts.text.capacity())
+}
+
+/// Read through [`SchemaBuilder::document`], a default whose literal would pass the ceiling is
+/// refused before either destination reserves a byte or the literal is printed, though its
+/// canonical text alone fits: at a ceiling of seven, `ABC`'s canonical text fits and its literal
+/// does not.
+#[test]
+fn a_default_past_the_ceiling_is_refused_before_it_is_printed() {
+  let document = parse(ABC);
   let mut builder = SchemaBuilder::new();
-  let subject = builder.interner.intern(b"f");
-  let before = (builder.texts.text.len(), builder.texts.text.capacity());
-  assert_eq!(
-    builder.print_default_within(value, subject, 7),
-    (Text::NONE, None)
-  );
+  builder.texts.ceiling = 7;
+  let before = footprint(&builder);
+  builder.document(&document);
   assert!(
     builder.texts.refused,
     "the build is refused, as for a full arena"
   );
   assert_eq!(
-    (builder.texts.text.len(), builder.texts.text.capacity()),
+    footprint(&builder),
     before,
-    "and the arena was neither written nor grown"
+    "the arena was neither written nor grown"
   );
+  assert_eq!(builder.literals_printed, 0, "the literal was never printed");
 
   // The control: at its exact size the same default is kept, and the arena holds its canonical
   // text, copied from the literal.
   let mut builder = SchemaBuilder::new();
-  let subject = builder.interner.intern(b"f");
-  let (text, literal) = builder.print_default_within(value, subject, 8);
+  builder.texts.ceiling = 8;
+  builder.document(&document);
   assert!(!builder.texts.refused);
   assert_eq!(builder.texts.text, "\"abc\"");
-  assert_eq!(text, Text::new(0, 5));
-  assert_eq!(
-    literal.as_ref().map(|literal| literal.root().text()),
-    Some("abc")
+  assert_eq!(builder.literals_printed, 1);
+}
+
+/// A default whose canonical text would carry an arena that already holds text past the ceiling
+/// is refused before either destination reserves a byte or the literal is printed, though the
+/// literal alone fits: `HELD`'s four bytes under a ceiling of eight leave room for four, and
+/// `ABC`'s canonical text is five.
+#[test]
+fn a_default_past_a_filled_arenas_room_is_refused_before_it_is_printed() {
+  let held = parse(HELD);
+  let document = parse(ABC);
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 8;
+  builder.document(&held);
+  assert_eq!(builder.texts.text, "held");
+  let before = footprint(&builder);
+  builder.document(&document);
+  assert!(
+    builder.texts.refused,
+    "the build is refused, as for a full arena"
   );
+  assert_eq!(
+    footprint(&builder),
+    before,
+    "the arena was neither written nor grown"
+  );
+  assert_eq!(builder.literals_printed, 0, "the literal was never printed");
+
+  // The control: with room for five more, the same default is kept after what the arena held.
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 9;
+  builder.document(&held);
+  builder.document(&document);
+  assert!(!builder.texts.refused);
+  assert_eq!(builder.texts.text, "held\"abc\"");
+  assert_eq!(builder.literals_printed, 1);
+}
+
+/// An arena that has already refused has refused the build, which reports that refusal alone, so a
+/// default read after it costs neither destination a byte and is never printed.
+#[test]
+fn an_arena_that_has_refused_prints_no_default() {
+  let mut builder = SchemaBuilder::new();
+  assert_eq!(
+    builder.texts.admit_within(1, 0),
+    None,
+    "no room at all, which is the arena four gigabytes in"
+  );
+  let before = footprint(&builder);
+  builder.document(&parse(ABC));
+  assert_eq!(
+    footprint(&builder),
+    before,
+    "the arena was neither written nor grown"
+  );
+  assert_eq!(builder.literals_printed, 0, "the literal was never printed");
 }
 
 /// The built-ins' reservation is best-effort: one that cannot be made reserves nothing and refuses

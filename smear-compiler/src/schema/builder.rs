@@ -23,6 +23,8 @@ use std::{
   vec::Vec,
 };
 
+use core::alloc::Layout;
+
 use tokora::{Parse as _, Parser, SimpleSpan, span::AsSpan};
 
 use crate::kernel::{self as semantics, duplicates::NARROW_LIST};
@@ -175,13 +177,24 @@ const MAX_TEXT_BYTES: u32 = u32::MAX - 1;
 /// bound — a cloned leaf costs its bytes again in every default it sits in, the shape [`RawShape`]
 /// measures for the literal arena — and [`MAX_TEXT_BYTES`] is what bounds that, refusing rather
 /// than wrapping, as [`Interner`] does.
-#[derive(Default)]
 struct TextArena {
   text: String,
-  /// Set when a string would have carried the arena past [`MAX_TEXT_BYTES`], or a default's
-  /// literal would hold a text longer than that, and read by [`SchemaBuilder::finish`] as the
-  /// build's refusal.
+  /// Set when a string would have carried the arena past its ceiling, or a default's literal would
+  /// hold a text longer than that, and read by [`SchemaBuilder::finish`] as the build's refusal.
   refused: bool,
+  /// The most bytes the arena, and any one default's literal, may hold: [`MAX_TEXT_BYTES`], which
+  /// only a test lowers, to stand at a ceiling it can afford through the builder's own doors.
+  ceiling: u32,
+}
+
+impl Default for TextArena {
+  fn default() -> Self {
+    Self {
+      text: String::new(),
+      refused: false,
+      ceiling: MAX_TEXT_BYTES,
+    }
+  }
 }
 
 impl core::fmt::Debug for TextArena {
@@ -196,13 +209,13 @@ impl core::fmt::Debug for TextArena {
 
 impl TextArena {
   /// Makes room for `len` more bytes and answers the [`Text`] that will name them — where they
-  /// start and how long they are — or refuses at [`MAX_TEXT_BYTES`].
+  /// start and how long they are — or refuses at the ceiling.
   ///
   /// Asked before anything is written, so a refusal leaves the arena as it was, and the room is
   /// reserved from the length about to be written — one growth at most per string, and none when
   /// [`SchemaBuilder::inject`] has already reserved the built-ins' share.
   fn admit(&mut self, len: usize) -> Option<Text> {
-    self.admit_within(len, MAX_TEXT_BYTES)
+    self.admit_within(len, self.ceiling)
   }
 
   /// [`TextArena::admit`] with the ceiling supplied, for the reason [`Interner::intern_within`]
@@ -212,22 +225,34 @@ impl TextArena {
   /// too: on a 32-bit target one allocation stops at `isize::MAX`, inside what a `u32` offset
   /// addresses, so an infallible one could panic on an arena the ceiling admits.
   fn admit_within(&mut self, len: usize, max_bytes: u32) -> Option<Text> {
-    let start = self.text.len();
-    let bounds = match (
-      u32::try_from(start),
-      start.checked_add(len).map(u32::try_from),
-    ) {
-      (Ok(start), Some(Ok(end))) if !self.refused && end <= max_bytes => {
-        Some(Text::new(start, end - start))
-      }
-      _ => None,
-    };
-    match bounds {
-      Some(_) if self.text.try_reserve(len).is_ok() => bounds,
+    match self.bound(len, max_bytes) {
+      Some(text) if self.text.try_reserve(len).is_ok() => Some(text),
       _ => {
         self.refused = true;
         None
       }
+    }
+  }
+
+  /// Whether `len` more bytes would be admitted: [`TextArena::admit`]'s check, asked without
+  /// reserving anything, so that a caller writing to two destinations can ask both before either
+  /// grows.
+  fn has_room(&self, len: usize) -> bool {
+    self.bound(len, self.ceiling).is_some()
+  }
+
+  /// The [`Text`] `len` more bytes would take: `None` once the arena has refused, past `max_bytes`,
+  /// and past what one allocation can hold on this target.
+  fn bound(&self, len: usize, max_bytes: u32) -> Option<Text> {
+    let start = self.text.len();
+    let end = start.checked_add(len)?;
+    match (u32::try_from(start), u32::try_from(end)) {
+      (Ok(first), Ok(last))
+        if !self.refused && last <= max_bytes && Layout::array::<u8>(end).is_ok() =>
+      {
+        Some(Text::new(first, last - first))
+      }
+      _ => None,
     }
   }
 
@@ -249,7 +274,7 @@ impl TextArena {
     // The capacity test first: it bounds the sum below, so neither side can overflow.
     if !self.refused
       && self.text.capacity() - start >= spelling.len()
-      && start + spelling.len() <= MAX_TEXT_BYTES as usize
+      && start + spelling.len() <= self.ceiling as usize
     {
       if let Err(error) = string_value_pieces(spelling, |piece| {
         self.text.push_str(piece);
@@ -258,7 +283,7 @@ impl TextArena {
         self.text.truncate(start);
         return Err(error);
       }
-      // Both fit a `u32`: the value ends at or before `MAX_TEXT_BYTES`.
+      // Both fit a `u32`: the value ends at or before the ceiling.
       return Ok(Text::new(start as u32, (self.text.len() - start) as u32));
     }
     let len = string_value_len(spelling)?;
@@ -278,12 +303,7 @@ impl TextArena {
   ///
   /// [`Text::NONE`] when the arena is full, as [`TextArena::string`].
   fn copy(&mut self, text: &str) -> Text {
-    self.copy_within(text, MAX_TEXT_BYTES)
-  }
-
-  /// [`TextArena::copy`] with the ceiling supplied, as [`TextArena::admit_within`] takes it.
-  fn copy_within(&mut self, text: &str, max_bytes: u32) -> Text {
-    let Some(handle) = self.admit_within(text.len(), max_bytes) else {
+    let Some(handle) = self.admit(text.len()) else {
       return Text::NONE;
     };
     self.text.push_str(text);
@@ -2388,6 +2408,10 @@ pub struct SchemaBuilder {
   bare_deprecations: bool,
   /// The `schema` definition's description, decoded into [`SchemaBuilder::texts`].
   schema_description: Text,
+  /// How many defaults' literals the build has printed: the tests read it to pin that a refused
+  /// default prints none.
+  #[cfg(test)]
+  literals_printed: usize,
 }
 
 impl SchemaBuilder {
@@ -2620,6 +2644,16 @@ impl SchemaBuilder {
 
   /// Builds the literal the schema keeps for a default, and copies its canonical text into the
   /// text arena, refusing one with a string it cannot read.
+  ///
+  /// # Measured, then refused or kept, before anything is reserved
+  ///
+  /// The literal holds the canonical text and every string's value after it, and the arena takes
+  /// the canonical text after what it already holds, so both are asked the moment the default is
+  /// measured: the arena for room, without reserving it, and the literal for its own limits. A
+  /// refusal from either is the build's, as a full arena is, and comes before either destination
+  /// reserves a byte or the literal is printed. An arena that has already refused has refused the
+  /// build, which reports that refusal alone, so its default is not even measured. The arena then
+  /// copies the literal's canonical text rather than printing it a second time.
   fn print_default<S>(
     &mut self,
     value: &ConstInputValue<S>,
@@ -2628,27 +2662,9 @@ impl SchemaBuilder {
   where
     S: AsRef<[u8]>,
   {
-    self.print_default_within(value, subject, MAX_TEXT_BYTES)
-  }
-
-  /// [`SchemaBuilder::print_default`] with the text ceiling supplied, as
-  /// [`TextArena::admit_within`] takes it: a test can stand at a ceiling it can afford.
-  ///
-  /// # Measured, then refused or kept, before anything is written
-  ///
-  /// The literal holds the canonical text and every string's value after it, so it is checked
-  /// against the ceiling as a whole the moment it is measured, and refused, as a full arena is,
-  /// before the literal or the arena reserves a byte. The arena then copies the literal's
-  /// canonical text rather than printing it a second time.
-  fn print_default_within<S>(
-    &mut self,
-    value: &ConstInputValue<S>,
-    subject: Sym,
-    max_bytes: u32,
-  ) -> (Text, Option<DefaultValue>)
-  where
-    S: AsRef<[u8]>,
-  {
+    if self.texts.refused {
+      return (Text::NONE, None);
+    }
     let mut measure = Measure::default();
     match print::canonical(value, &mut measure) {
       Ok(()) => {}
@@ -2659,19 +2675,23 @@ impl SchemaBuilder {
         return (Text::NONE, None);
       }
     }
-    let literal = if print::literal_fits(&measure, max_bytes) {
-      print::literal(value, &measure)
-    } else {
-      None
-    };
-    let Some(literal) = literal else {
+    if !self.texts.has_room(measure.bytes) || !print::literal_fits(&measure, self.texts.ceiling) {
+      self.texts.refused = true;
+      return (Text::NONE, None);
+    }
+    #[cfg(test)]
+    {
+      self.literals_printed += 1;
+    }
+    let Some(literal) = print::literal(value, &measure) else {
       self.texts.refused = true;
       return (Text::NONE, None);
     };
     // `literal` checked that its text starts with a canonical text of the measured length.
     let canonical = literal.text.get(..measure.bytes).unwrap_or_default();
-    match self.texts.copy_within(canonical, max_bytes) {
-      // A full arena is the build's refusal already, and keeps no literal.
+    match self.texts.copy(canonical) {
+      // The room was asked for above, so only the allocator can refuse here, and its refusal is the
+      // arena's, which keeps no literal.
       text if text.is_none() => (text, None),
       text => (text, Some(literal)),
     }
