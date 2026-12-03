@@ -589,13 +589,13 @@ const TRIED: &[((&str, &str), usize)] = &[
 const TRIED_TOTAL: usize = 46_645;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 40_211;
+const UNFAITHFUL: usize = 40_169;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
 const EQUAL: usize = 4469;
 
 /// Skeleton-faithful, nothing lenient missing, and both refusing.
-const BOTH_REFUSE: usize = 1686;
+const BOTH_REFUSE: usize = 1728;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
 const LENIENT_EQUAL: usize = 214;
