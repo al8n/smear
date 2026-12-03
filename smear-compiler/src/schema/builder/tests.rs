@@ -942,6 +942,32 @@ fn an_oversized_literal_is_refused_before_the_arena_is_touched() {
   );
 }
 
+/// The built-ins' reservation is best-effort: one that cannot be made reserves nothing and refuses
+/// nothing, and each built-in the build injects is then admitted on its own.
+///
+/// `usize::MAX` stands for the built-ins' share added to an arena already near what one allocation
+/// holds on a 32-bit target, where the infallible reservation this replaces panicked before any
+/// built-in was read.
+#[test]
+fn a_built_in_reservation_that_cannot_be_made_refuses_nothing() {
+  let built_ins = BuiltIns {
+    text_bytes: usize::MAX,
+    ..BuiltIns::parse()
+  };
+  let mut builder = SchemaBuilder::new();
+  builder.document(&parse("type Query { ok: Int }"));
+  builder.inject(&built_ins);
+  assert!(
+    !builder.texts.refused,
+    "a reservation not made is not the arena's refusal"
+  );
+  assert_eq!(
+    builder.texts.text.len(),
+    BuiltIns::parse().text_bytes,
+    "every built-in admitted its own text"
+  );
+}
+
 /// A builder holding a wide declared default formats the literal's shape, and not its contents.
 ///
 /// `SchemaBuilder`'s `Debug` reaches each default's literal, and a `Debug` derived on it printed

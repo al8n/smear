@@ -1913,9 +1913,9 @@ struct BuiltIns {
   directives: TypeSystemDocument<&'static str>,
   /// The bytes the three add to the text arena when every one of their definitions is injected.
   ///
-  /// [`SchemaBuilder::inject`] reserves this before it injects anything, so the built-ins'
-  /// descriptions and defaults — a constant few kilobytes every build decodes again into a schema
-  /// of its own — cost the arena one growth rather than one per doubling. Derived from the
+  /// [`SchemaBuilder::inject`] reserves this, best-effort, before it injects anything, so the
+  /// built-ins' descriptions and defaults — a constant few kilobytes every build decodes again into
+  /// a schema of its own — cost the arena one growth rather than one per doubling. Derived from the
   /// documents where they are parsed, so it is computed once per process wherever the parse is
   /// cached and cannot drift from what injection writes.
   text_bytes: usize,
@@ -3963,8 +3963,13 @@ impl SchemaBuilder {
     // The built-ins' descriptions and defaults, reserved as one growth before any is decoded. Exact
     // when every built-in is injected; a document that spells one out leaves the difference unused,
     // and `flatten`'s `into_boxed_str` gives it back.
+    //
+    // Best-effort: the share is added to an arena that may already be large, and on a 32-bit target
+    // the sum can pass what one allocation holds, or the allocator can refuse it. A reservation not
+    // made reserves nothing, and each built-in the build injects is then admitted on its own, which
+    // is where the arena refuses, if it does.
     if !self.texts.refused {
-      self.texts.text.reserve_exact(built_ins.text_bytes);
+      let _ = self.texts.text.try_reserve_exact(built_ins.text_bytes);
     }
 
     // The introspection meta-schema is unconditional: an introspection query must validate
