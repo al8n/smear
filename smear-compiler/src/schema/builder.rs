@@ -4031,11 +4031,12 @@ impl SchemaBuilder {
     // when every built-in is injected; a document that spells one out leaves the difference unused,
     // and `flatten`'s `into_boxed_str` gives it back.
     //
-    // Best-effort: the share is added to an arena that may already be large, and on a 32-bit target
-    // the sum can pass what one allocation holds, or the allocator can refuse it. A reservation not
-    // made reserves nothing, and each built-in the build injects is then admitted on its own, which
-    // is where the arena refuses, if it does.
-    if !self.texts.refused {
+    // Best-effort, and asked of the ceiling first: the share is added to an arena that may already
+    // be large, so it may not fit under the ceiling, and on a 32-bit target the sum can pass what
+    // one allocation holds. A share past the ceiling is not reserved, and a reservation the
+    // allocator refuses reserves nothing; either way each built-in the build injects is then
+    // admitted on its own, which is where the arena refuses, if it does.
+    if self.texts.has_room(built_ins.text_bytes) {
       let _ = self.texts.text.try_reserve_exact(built_ins.text_bytes);
     }
 

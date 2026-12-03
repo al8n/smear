@@ -986,8 +986,10 @@ fn an_arena_that_has_refused_prints_no_default() {
   assert_eq!(builder.literals_printed, 0, "the literal was never printed");
 }
 
-/// The built-ins' reservation is best-effort: one that cannot be made reserves nothing and refuses
-/// nothing, and each built-in the build injects is then admitted on its own.
+/// The built-ins' reservation is best-effort: one that cannot be made, past the ceiling as
+/// `usize::MAX` is or refused by the allocator, reserves nothing and refuses nothing, and each
+/// built-in the build injects is then admitted on its own. `smear/tests/schema_growth.rs` drives
+/// the allocator's refusal.
 ///
 /// `usize::MAX` stands for the built-ins' share added to an arena already near what one allocation
 /// holds on a 32-bit target, where the infallible reservation this replaces panicked before any
@@ -1009,6 +1011,26 @@ fn a_built_in_reservation_that_cannot_be_made_refuses_nothing() {
     builder.texts.text.len(),
     BuiltIns::parse().text_bytes,
     "every built-in admitted its own text"
+  );
+}
+
+/// A built-ins' share past the ceiling is not reserved: the reservation is asked of the ceiling
+/// before it is made, and each built-in is then admitted, or refused, on its own.
+#[test]
+fn a_built_in_share_past_the_ceiling_is_not_reserved() {
+  let built_ins = BuiltIns::parse();
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 100;
+  builder.document(&parse("type Query { ok: Int }"));
+  builder.inject(&built_ins);
+  assert!(
+    builder.texts.refused,
+    "the built-ins' text does not fit under a hundred bytes"
+  );
+  assert!(
+    builder.texts.text.capacity() < built_ins.text_bytes,
+    "the share was reserved anyway: {} bytes of capacity",
+    builder.texts.text.capacity()
   );
 }
 
