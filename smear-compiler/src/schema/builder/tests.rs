@@ -15,7 +15,7 @@
 //! lifetime, so the test frees everything it allocates before Miri's leak check at exit. The other
 //! twelve took 35.9 s together.
 
-use crate::kernel::interner::MAX_ARENA_SYMBOLS;
+use crate::{kernel::interner::MAX_ARENA_SYMBOLS, schema::DefaultValue};
 use smear_parser::graphql::ast::{
   ConstArgument, ConstArguments, ConstDirective, ConstDirectives, ConstList, Described, EnumValue,
   FloatValue, IntValue, Nested,
@@ -565,6 +565,28 @@ fn the_built_in_text_reservation_is_exact() {
     reserved,
     "and the arena was reserved for exactly that"
   );
+
+  // The seven built-in defaults, six `false` and the one string, are seven nodes and nineteen
+  // bytes of value, each reserved exactly as well.
+  let built_ins = BuiltIns::parse();
+  assert_eq!(
+    (built_ins.default_nodes, built_ins.default_strings),
+    (7, "No longer supported".len())
+  );
+  assert_eq!(
+    (
+      builder.defaults.nodes.len(),
+      builder.defaults.nodes.capacity()
+    ),
+    (7, 7)
+  );
+  assert_eq!(
+    (
+      builder.defaults.strings.len(),
+      builder.defaults.strings.capacity()
+    ),
+    (19, 19)
+  );
 }
 
 /// Exactly at the text ceiling a string is admitted; one byte past it the arena refuses, and goes
@@ -759,7 +781,7 @@ fn every_declared_default_is_kept_beside_its_row() {
   fn by_name<'s>(
     schema: &'s Schema,
     rows: &[InputValueDef],
-    at: impl Fn(usize) -> Option<&'s DefaultValue>,
+    at: impl Fn(usize) -> Option<DefaultValue<'s>>,
   ) -> Vec<(&'s str, Option<(ConstKind, &'s str)>)> {
     let mut read: Vec<_> = rows
       .iter()
@@ -887,74 +909,73 @@ fn a_bare_reason_is_its_definitions_default_decoded() {
   assert_eq!(schema.text(reason), Some("one\ttwo \u{e9}"));
 }
 
-/// `input I { f: T = "abc" }`: one default, whose canonical text is five bytes and whose literal
-/// holds eight, the canonical text and the value after it.
+/// `input I { f: T = "abc" }`: one default, whose canonical text is five bytes and whose value,
+/// kept in the default tables' strings, is three.
 const ABC: &str = "input I { f: T = \"abc\" }";
 
 /// A document whose one description fills four bytes of the arena.
 const HELD: &str = "\"held\" scalar S";
 
-/// The arena's length and capacity: what a refused default must leave as it found them.
+/// The arena's length and capacity: what a default that is never walked leaves as it found them.
 fn footprint(builder: &SchemaBuilder) -> (usize, usize) {
   (builder.texts.text.len(), builder.texts.text.capacity())
 }
 
-/// Read through [`SchemaBuilder::document`], a default whose literal would pass the ceiling is
-/// refused before either destination reserves a byte or the literal is printed, though its
-/// canonical text alone fits: at a ceiling of seven, `ABC`'s canonical text fits and its literal
-/// does not.
+/// The default tables' lengths: their nodes, and their strings' bytes.
+fn kept(builder: &SchemaBuilder) -> (usize, usize) {
+  (builder.defaults.nodes.len(), builder.defaults.strings.len())
+}
+
+/// Read through [`SchemaBuilder::document`], a default whose canonical text would carry the arena
+/// past its ceiling is refused at that piece, and what it wrote is truncated: the arena's length is
+/// as it was, and the tables keep nothing. At a ceiling of four, `ABC`'s five bytes of canonical
+/// text do not fit; its value goes to the tables, and is none of the arena's count.
 #[test]
-fn a_default_past_the_ceiling_is_refused_before_it_is_printed() {
+fn a_default_past_the_ceiling_is_refused_and_truncated() {
   let document = parse(ABC);
   let mut builder = SchemaBuilder::new();
-  builder.texts.ceiling = 7;
-  let before = footprint(&builder);
+  builder.texts.ceiling = 4;
   builder.document(&document);
   assert!(
     builder.texts.refused,
     "the build is refused, as for a full arena"
   );
   assert_eq!(
-    footprint(&builder),
-    before,
-    "the arena was neither written nor grown"
+    builder.texts.text.len(),
+    0,
+    "what the default wrote is gone"
   );
-  assert_eq!(builder.literals_printed, 0, "the literal was never printed");
+  assert_eq!(kept(&builder), (0, 0), "and the tables keep nothing");
 
-  // The control: at its exact size the same default is kept, and the arena holds its canonical
-  // text, copied from the literal.
+  // The control: at its canonical text's exact size the same default is kept, and the arena holds
+  // that text alone.
   let mut builder = SchemaBuilder::new();
-  builder.texts.ceiling = 8;
+  builder.texts.ceiling = 5;
   builder.document(&document);
   assert!(!builder.texts.refused);
   assert_eq!(builder.texts.text, "\"abc\"");
-  assert_eq!(builder.literals_printed, 1);
+  assert_eq!(builder.defaults.strings, "abc");
+  assert_eq!(kept(&builder), (1, 3));
 }
 
 /// A default whose canonical text would carry an arena that already holds text past the ceiling
-/// is refused before either destination reserves a byte or the literal is printed, though the
-/// literal alone fits: `HELD`'s four bytes under a ceiling of eight leave room for four, and
-/// `ABC`'s canonical text is five.
+/// is refused at that piece, and the arena is truncated to what it held: `HELD`'s four bytes under
+/// a ceiling of eight leave room for four, and `ABC`'s canonical text is five.
 #[test]
-fn a_default_past_a_filled_arenas_room_is_refused_before_it_is_printed() {
+fn a_default_past_a_filled_arenas_room_is_refused_and_truncated() {
   let held = parse(HELD);
   let document = parse(ABC);
   let mut builder = SchemaBuilder::new();
   builder.texts.ceiling = 8;
   builder.document(&held);
   assert_eq!(builder.texts.text, "held");
-  let before = footprint(&builder);
   builder.document(&document);
   assert!(
     builder.texts.refused,
     "the build is refused, as for a full arena"
   );
-  assert_eq!(
-    footprint(&builder),
-    before,
-    "the arena was neither written nor grown"
-  );
-  assert_eq!(builder.literals_printed, 0, "the literal was never printed");
+  assert_eq!(builder.texts.text, "held", "what the default wrote is gone");
+  assert_eq!(kept(&builder), (0, 0), "and the tables keep nothing");
 
   // The control: with room for five more, the same default is kept after what the arena held.
   let mut builder = SchemaBuilder::new();
@@ -963,11 +984,74 @@ fn a_default_past_a_filled_arenas_room_is_refused_before_it_is_printed() {
   builder.document(&document);
   assert!(!builder.texts.refused);
   assert_eq!(builder.texts.text, "held\"abc\"");
-  assert_eq!(builder.literals_printed, 1);
+  assert_eq!(kept(&builder), (1, 3));
+}
+
+/// The default tables' node limit is asked before a value reserves its slot and its children's.
+/// `[1, 2]` is three nodes, its root and two items: past a limit of two it is refused and
+/// truncated, and at three it is kept.
+#[test]
+fn the_node_limit_is_a_price_at_it_and_a_refusal_one_past_it() {
+  let document = parse("input I { f: [T] = [1, 2] }");
+  let mut builder = SchemaBuilder::new();
+  builder.defaults.node_limit = 2;
+  builder.document(&document);
+  assert!(builder.texts.refused);
+  assert_eq!(builder.texts.text.len(), 0);
+  assert_eq!(kept(&builder), (0, 0));
+
+  let mut builder = SchemaBuilder::new();
+  builder.defaults.node_limit = 3;
+  builder.document(&document);
+  assert!(!builder.texts.refused);
+  assert_eq!(builder.texts.text, "[1, 2]");
+  assert_eq!(kept(&builder), (3, 0));
+}
+
+/// The string limit is asked before each decoded piece: `ABC`'s value is three bytes, refused
+/// past a limit of two, after its root and its opening quote were written, and kept at three.
+#[test]
+fn the_string_limit_is_a_price_at_it_and_a_refusal_one_past_it() {
+  let document = parse(ABC);
+  let mut builder = SchemaBuilder::new();
+  builder.defaults.string_limit = 2;
+  builder.document(&document);
+  assert!(builder.texts.refused);
+  assert_eq!(builder.texts.text.len(), 0);
+  assert_eq!(kept(&builder), (0, 0));
+
+  let mut builder = SchemaBuilder::new();
+  builder.defaults.string_limit = 3;
+  builder.document(&document);
+  assert!(!builder.texts.refused);
+  assert_eq!(builder.defaults.strings, "abc");
+  assert_eq!(kept(&builder), (1, 3));
+}
+
+/// The default tables' two limits are the widths their offsets are written in and what one
+/// allocation can hold, whichever is lower: on a 64-bit target the width.
+#[test]
+fn the_default_limits_are_the_widths_and_the_allocations_they_name() {
+  let one_allocation = isize::MAX as usize;
+  assert_eq!(
+    MAX_DEFAULT_NODES,
+    (u32::MAX as usize).min(one_allocation / core::mem::size_of::<Node>())
+  );
+  assert_eq!(
+    MAX_DEFAULT_STRING_BYTES,
+    (u32::MAX as usize).min(one_allocation)
+  );
+  if cfg!(target_pointer_width = "64") {
+    assert_eq!(
+      (MAX_DEFAULT_NODES, MAX_DEFAULT_STRING_BYTES),
+      (u32::MAX as usize, u32::MAX as usize)
+    );
+  }
 }
 
 /// An arena that has already refused has refused the build, which reports that refusal alone, so a
-/// default read after it costs neither destination a byte and is never printed.
+/// default read after it is never walked: the arena's length and capacity are as they were, and
+/// the tables are untouched.
 #[test]
 fn an_arena_that_has_refused_prints_no_default() {
   let mut builder = SchemaBuilder::new();
@@ -983,7 +1067,7 @@ fn an_arena_that_has_refused_prints_no_default() {
     before,
     "the arena was neither written nor grown"
   );
-  assert_eq!(builder.literals_printed, 0, "the literal was never printed");
+  assert_eq!(kept(&builder), (0, 0), "the default was never walked");
 }
 
 /// A built-ins' share past the arena's limit is not reserved and refuses nothing: each built-in the
@@ -1076,21 +1160,24 @@ fn a_build_another_arena_refused_prints_no_default() {
     let subject = builder.interner.intern(b"f");
     refuse(&mut builder);
     assert!(builder.refused());
-    assert_eq!(builder.print_default(value, subject), (Text::NONE, None));
+    assert_eq!(
+      builder.print_default(value, subject),
+      (Text::NONE, NO_DEFAULT)
+    );
     assert_eq!(
       footprint(&builder),
       (0, 0),
       "the arena was neither written nor grown"
     );
-    assert_eq!(builder.literals_printed, 0, "the literal was never printed");
+    assert_eq!(kept(&builder), (0, 0), "the default was never walked");
   }
 
   // The control: the same default, in a build nothing has refused, is kept.
   let mut builder = SchemaBuilder::new();
   let subject = builder.interner.intern(b"f");
-  let (text, literal) = builder.print_default(value, subject);
-  assert!(text.is_some() && literal.is_some());
-  assert_eq!(builder.literals_printed, 1);
+  let (text, root) = builder.print_default(value, subject);
+  assert!(text.is_some() && root != NO_DEFAULT);
+  assert_eq!(kept(&builder), (1, 3));
 }
 
 /// A build another arena has refused keeps no text: a description read after the refusal costs
@@ -1153,7 +1240,7 @@ fn a_refused_build_reads_no_more_definitions() {
   assert!(builder.types.is_empty(), "no definition was read");
   assert_eq!(builder.interner.len(), symbols, "no name was interned");
   assert_eq!(footprint(&builder), (0, 0), "no text was kept");
-  assert_eq!(builder.literals_printed, 0, "no default was printed");
+  assert_eq!(kept(&builder), (0, 0), "no default was kept");
 }
 
 /// The reason every bare `@deprecated` shares is not copied into a build another arena has
@@ -1175,12 +1262,12 @@ fn a_refused_build_copies_no_bare_reason() {
   assert_eq!(copied(true), 0, "a refused build copies nothing");
 }
 
-/// A builder holding a wide declared default formats the literal's shape, and not its contents.
+/// A builder holding a wide declared default formats the default tables' shape, and not their
+/// contents.
 ///
-/// `SchemaBuilder`'s `Debug` reaches each default's literal, and a `Debug` derived on it printed
-/// every node and the whole text, so a default four thousand items wide rendered every item. The
-/// shape — the root's kind, the node count and the text's length — renders in a few bytes whatever
-/// the width.
+/// `SchemaBuilder`'s `Debug` reaches the default tables, and a `Debug` derived on them would print
+/// every node and every string, so a default four thousand items wide would render every item. The
+/// shape — the node count and the strings' length — renders in a few bytes whatever the width.
 #[test]
 fn a_wide_default_formats_as_its_shape() {
   fn rendered(width: usize) -> String {
@@ -1200,7 +1287,7 @@ fn a_wide_default_formats_as_its_shape() {
     wide.len().abs_diff(narrow.len())
   );
   assert!(
-    wide.contains("DefaultValue { kind: List, nodes: 4097, bytes: 12288 }"),
-    "the literal still says what it is and how large: {wide}"
+    wide.contains("DefaultTables { nodes: 4097, strings: 0 }"),
+    "the tables still say how large they are: {wide}"
   );
 }

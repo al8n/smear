@@ -245,15 +245,13 @@ const MINIMAL: &str = "type Query { ok: Int }";
 /// Decoding the built-in descriptions and copying their defaults' canonical text allocates nothing
 /// either — both write into the reserved arena.
 ///
-/// # Three more, for the defaults kept as literals
+/// # Three more, for the declared defaults
 ///
-/// Moved from 250 by three, counted from what the build keeps rather than measured. Each of the
-/// seven built-in defaults is kept as a literal beside its printed text, and the arena copies the
-/// literal's canonical text into its reservation. Six of them are `false`, whose literal keeps a
-/// static text and no node table, and allocates nothing. `"No longer supported"` is a scalar too,
-/// so it has no node table either, and its text, the canonical text with the value after it, is one
-/// allocation at its final size: one. The schema gains two tables at their final lengths, the
-/// defaults and each input row's index into them: two.
+/// Moved from 250 by three, counted from what the build keeps rather than measured. No default
+/// allocates anything of its own: the seven built-in defaults are written into the default tables,
+/// whose share `inject` reserves exactly, one allocation for the nodes and one for the strings'
+/// values, and their canonical text goes into the arena's reservation. The schema takes both tables
+/// at their final lengths, and one more, each input row's root in them: three.
 #[cfg(feature = "std")]
 const BUILD_CEILING: u64 = 253;
 
@@ -264,7 +262,7 @@ const BUILD_CEILING: u64 = 253;
 ///
 /// Moved from 288 by the same ten, for the same ten tables: sizing the built-ins' text share runs
 /// with the parse on this arm, every build, and allocates nothing. Moved from 298 by the same
-/// three, for the same literal and tables.
+/// three, for the same three tables.
 ///
 /// Pinned rather than skipped, because a gate that disappears under a feature selection is a gate
 /// that stops noticing — and because this is the arm no `cargo test` currently reaches: `smear`'s
