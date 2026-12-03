@@ -33,7 +33,7 @@ use tokora::{
 
 use crate::graphql::{GraphQL, kinds::SyntaxKind as K};
 
-crate::lossless::directive_location_predicate!(ContextualKeyword);
+crate::lossless::directive_location_predicate!(smear_lexer::graphql::ContextualKeyword);
 
 use super::{
   GraphqlLosslessLexer, GraphqlLosslessToken,

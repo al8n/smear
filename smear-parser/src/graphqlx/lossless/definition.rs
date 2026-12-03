@@ -81,9 +81,10 @@ use super::{
   recover,
   recover::{
     BodyHeader, DESCRIBED_MEMBER_HEADS, DirectiveHeader, FIELDS_BLOCK_HEADS, FieldsHeader, Header,
-    NAME_HEADS, OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, PATH_HEADS, ROOT_OPERATION_TYPES_HEADS,
-    ScalarHeader, TYPE_SYSTEM_DEFINITION_HEADS, UNION_MEMBERS_HEADS, UnionHeader,
-    closes_enclosing_block, continues_an_expression, is_number, opener_span, starts_description,
+    Items, NAME_HEADS, OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, PATH_HEADS,
+    ROOT_OPERATION_TYPES_HEADS, ScalarHeader, TYPE_SYSTEM_DEFINITION_HEADS, UNION_MEMBERS_HEADS,
+    UnionHeader, closes_enclosing_block, continues_an_expression, is_number, opener_span,
+    starts_description,
   },
   trivia::{eat_if, expect, peek_as, peek_kind, peek_signed_number},
   ty::{type_path, type_ref},
@@ -395,18 +396,18 @@ lossless_production! {
 
   /// At a name where a directive definition reads a location: its report, made at once where its
   /// spelling is no location's and so in front of anything read ahead, and whether the locations
-  /// end in front of it, which [`recover::location_ends`] decides of such a name. Nothing is
-  /// consumed.
+  /// end in front of it, which [`recover::location_ends`] decides of such a name by the location
+  /// rule, `items` saying what the root around the definition reads. Nothing is consumed.
   ///
   /// **Precondition: the head is an `Identifier`.** A location is spelled in upper case and every
   /// keyword a root restarts at in lower, so a valid location costs one test of its spelling.
-  fn location_name<'inp, Src, Ctx>(inp, ends: &mut bool) {
+  fn location_name<'inp, Src, Ctx>(inp, items: impl Items, ends: &mut bool) {
     let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
     if keyword.is_some_and(is_directive_location) {
       return Ok(());
     }
     recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS)?;
-    recover::location_ends::<Src, Ctx>(inp, keyword, ends)
+    recover::location_ends::<Src, Ctx>(inp, keyword, items, ends)
   }
 
   /// One directive location — **no node**, the kind space having no image for one.
@@ -431,8 +432,8 @@ lossless_production! {
   /// after it.
   ///
   /// Behind a `|` each name is asked the same, and where the locations end in front of one, the
-  /// node ends holding the `|` it read.
-  fn directive_locations<'inp, Src, Ctx>(inp) {
+  /// node ends holding the `|` it read. `items` is [`location_name`]'s.
+  fn directive_locations<'inp, Src, Ctx>(inp, items: impl Items) {
     node(
       K::DirectiveLocations.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
@@ -443,7 +444,7 @@ lossless_production! {
               return recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS);
             }
             let mut ends = false;
-            location_name::<Src, Ctx>(inp, &mut ends)?;
+            location_name::<Src, Ctx>(inp, items, &mut ends)?;
             if ends {
               return Ok(());
             }
@@ -775,7 +776,14 @@ lossless_production! {
   /// It is also the position that makes the `where` continuation's *second* lookahead token
   /// load-bearing — see [`super::generic`]'s module docs. Nothing follows the clause inside this
   /// definition, so the next top-level keyword is what the continuation test must decline on.
-  fn directive_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness) {
+  ///
+  /// `items` says what the root around it reads, which the location rule asks.
+  fn directive_definition<'inp, Src, Ctx>(
+    inp,
+    mark: EventMark,
+    konst: Constness,
+    items: impl Items,
+  ) {
     node_at(
       mark,
       K::DirectiveDefinition.raw(),
@@ -807,12 +815,12 @@ lossless_production! {
         // locations end in front of it nothing is consumed and the item loop reads the definition
         // that starts there.
         match peek_kind::<Src, Ctx>(inp)? {
-          Some(Kind::Pipe) => directive_locations::<Src, Ctx>(inp)?,
+          Some(Kind::Pipe) => directive_locations::<Src, Ctx>(inp, items)?,
           Some(Kind::Identifier) => {
             let mut ends = false;
-            location_name::<Src, Ctx>(inp, &mut ends)?;
+            location_name::<Src, Ctx>(inp, items, &mut ends)?;
             if !ends {
-              directive_locations::<Src, Ctx>(inp)?;
+              directive_locations::<Src, Ctx>(inp, items)?;
             }
           }
           _ => recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS)?,
@@ -851,7 +859,7 @@ lossless_production! {
   // minted; this description-reading wrapper is reached only from a driver — see
   // `lossless_drivers!` on why the allow is narrowed to the gate rather than written bare.
   #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
-  fn type_system_definition<'inp, Src, Ctx>(inp, konst: Constness) {
+  fn type_system_definition<'inp, Src, Ctx>(inp, konst: Constness, items: impl Items) {
     // The head peek first, so the leading trivia it crosses is committed before the mark is minted
     // and therefore lands outside whatever the mark eventually wraps.
     let head = peek_kind::<Src, Ctx>(inp)?;
@@ -859,7 +867,7 @@ lossless_production! {
     if starts_description(head) {
       description::<Src, Ctx>(inp)?;
     }
-    type_system_definition_at::<Src, Ctx>(inp, mark, konst)
+    type_system_definition_at::<Src, Ctx>(inp, mark, konst, items)
   }
 
   /// [`type_system_definition`]'s keyword dispatch, with the description already committed and its
@@ -872,8 +880,14 @@ lossless_production! {
   /// `konst` is the grammar every definition here hands down to its constant positions and its
   /// types: [`Schema`](Constness::Schema) wherever a definition stands in its own document, and
   /// [`Const`](Constness::Const) in a module an executable document refuses, which reads as that
-  /// document's own constant positions read. See `document.rs`'s `mod_definition`.
-  fn type_system_definition_at<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness) {
+  /// document's own constant positions read. See `document.rs`'s `mod_definition`. `items` is what
+  /// the root around the definition reads, which the location rule asks.
+  fn type_system_definition_at<'inp, Src, Ctx>(
+    inp,
+    mark: EventMark,
+    konst: Constness,
+    items: impl Items,
+  ) {
     match peek_as::<Src, Ctx, Keyword>(inp)? {
       Some(Keyword::Scalar) => scalar_type_definition::<Src, Ctx>(inp, mark, konst),
       Some(Keyword::Type) => object_type_definition::<Src, Ctx>(inp, mark, konst),
@@ -882,7 +896,7 @@ lossless_production! {
       Some(Keyword::Enum) => enum_type_definition::<Src, Ctx>(inp, mark, konst),
       Some(Keyword::Input) => input_object_type_definition::<Src, Ctx>(inp, mark, konst),
       Some(Keyword::Schema) => schema_definition::<Src, Ctx>(inp, mark, konst),
-      Some(Keyword::Directive) => directive_definition::<Src, Ctx>(inp, mark, konst),
+      Some(Keyword::Directive) => directive_definition::<Src, Ctx>(inp, mark, konst, items),
       // A name that is none of the eight, or no name at all. Reported and skipped — `unexpected`
       // consumes at least one token whenever input remains, which is the document loops' only
       // termination argument. The mark is left unspent, and an unspent mark materializes into
@@ -926,8 +940,8 @@ lossless_drivers! {
 
   /// `super::directive_locations` over `src` — the only door to `directive_location`. A name at
   /// the head of `src` is the caller's to ask, as `directive_definition` asks it, so a `src` that
-  /// leads with no `|` leads with a valid location.
-  fn parse_directive_locations => directive_locations;
+  /// leads with no `|` leads with a valid location. Behind a `|`, at a type-system root's items.
+  fn parse_directive_locations => directive_locations [super::super::recover::SchemaItems];
 
   /// `super::enum_values_definition` over `src` — the only door to `enum_value_definition`.
   fn parse_enum_values_definition => enum_values_definition [Constness::Schema];
@@ -940,9 +954,15 @@ lossless_drivers! {
   fn parse_schema_definition => schema_definition (mark) [Constness::Schema];
 
   /// `super::directive_definition` over `src`.
-  fn parse_directive_definition => directive_definition (mark) [Constness::Schema];
+  fn parse_directive_definition => directive_definition (mark) [
+    Constness::Schema,
+    super::super::recover::SchemaItems,
+  ];
 
   /// `super::type_system_definition` over `src` — the entry every SDL definition position uses,
   /// and the only door to the six `*_type_definition` productions.
-  fn parse_type_system_definition => type_system_definition [Constness::Schema];
+  fn parse_type_system_definition => type_system_definition [
+    Constness::Schema,
+    super::super::recover::SchemaItems,
+  ];
 }
