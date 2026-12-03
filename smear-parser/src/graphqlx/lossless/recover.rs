@@ -814,6 +814,63 @@ const fn starts_with(keyword: Option<Keyword>, kind: Kind, spelled: Option<Keywo
   }
 }
 
+/// Whether a name spelled `keyword` with a token of `kind`, spelled `spelled`, behind it is the head
+/// of a definition: the token is what that definition's production reads first behind its keyword.
+///
+/// - `scalar`, `type`, `interface`, `union`, `enum`, `input`, `fragment` and `mod` read a name;
+/// - `query`, `mutation` and `subscription` read a name, a `(`, an `@` or a `{`;
+/// - `schema` reads an `@` or a `{`, and `directive` an `@`;
+/// - `extend` reads the keyword of what it extends;
+/// - `use` reads its tree's head: a name, a `~`, a `..`, a `^` or a string.
+///
+/// A name spelled like a keyword a root restarts at is no definition's name here, as
+/// [`starts_with`] has it: a root restarts at that keyword instead. Nor is `where`, which a
+/// directive definition reads behind its locations.
+///
+/// A directive definition's location asks this, and not [`starts_with`]. What stands behind a
+/// location in a valid directive definition is a `|`, the end of input, its `where`, a
+/// description's string, the `}` of a module around it, or the head of the next definition: a
+/// keyword, or at a mixed root a `{`. Behind a name spelled like a keyword, the only ones of those
+/// that make the two a definition's head are a `{` behind `schema` or an operation's keyword, an
+/// extendable keyword behind `extend`, and a string behind `use`. Behind every other, the name is
+/// a location misspelled, as main reads it.
+#[inline]
+const fn heads_a_definition(
+  keyword: Option<Keyword>,
+  kind: Kind,
+  spelled: Option<Keyword>,
+) -> bool {
+  let named = matches!(kind, Kind::Identifier)
+    && !restarts_a_root(spelled)
+    && !matches!(spelled, Some(Keyword::Where));
+  match keyword {
+    Some(
+      Keyword::Scalar
+      | Keyword::Type
+      | Keyword::Interface
+      | Keyword::Union
+      | Keyword::Enum
+      | Keyword::Input
+      | Keyword::Fragment
+      | Keyword::Mod,
+    ) => named,
+    Some(Keyword::Query | Keyword::Mutation | Keyword::Subscription) => {
+      named || matches!(kind, Kind::LParen | Kind::At | Kind::LBrace)
+    }
+    Some(Keyword::Schema) => matches!(kind, Kind::At | Kind::LBrace),
+    Some(Keyword::Directive) => matches!(kind, Kind::At),
+    Some(Keyword::Extend) => matches!(kind, Kind::Identifier) && is_extendable(spelled),
+    Some(Keyword::Use) => {
+      named
+        || matches!(
+          kind,
+          Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::InlineString | Kind::BlockString
+        )
+    }
+    _ => false,
+  }
+}
+
 /// Whether `where`, `repeatable` or `on` is the word its owner reads next where a token of `kind`,
 /// spelled `spelled`, stands behind it: [`starts_with`]'s test of what stands behind, a `:` making
 /// the word a member's name and a keyword a root restarts at the start of a definition.
@@ -1478,11 +1535,12 @@ lossless_production! {
   /// spelling is no location's: whether the locations end in front of it, which leaves it to the
   /// item loop. They end only at a name spelled like a keyword a root restarts at, and only where a
   /// look-ahead, given back, takes the name and finds behind it, across any trivia, a token that
-  /// starts a definition with it by [`starts_with`]'s test. Everywhere else they go on, and the
-  /// name is a location misspelled, as main reads it: at a name spelled like no such keyword, at
-  /// the end of input behind the name, where the allowance is spent or the look-ahead meter is
-  /// shut, and where the look-ahead meets a stop or an error, or would take more than
-  /// [`LOOK_AHEAD_CAP`] tokens.
+  /// makes the two the head of a definition by [`heads_a_definition`]'s test. Everywhere else they
+  /// go on, and the name is a location misspelled, as main reads it: at a name spelled like no such
+  /// keyword; behind it, at a `|`, the definition's `where`, a description's string, a module's
+  /// `}`, the end of input or any other token that heads no definition there; where the allowance
+  /// is spent or the look-ahead meter is shut; and where the look-ahead meets a stop or an error,
+  /// or would take more than [`LOOK_AHEAD_CAP`] tokens.
   ///
   /// No valid location is spelled like such a keyword, so no valid document makes the look-ahead.
   /// What it lexes, at most [`LOOK_AHEAD_CAP`] tokens and any run of lexer errors among them, the
@@ -1859,8 +1917,8 @@ lossless_production! {
   }
 
   /// A location ahead, at a name spelled `keyword`: the name taken, and whether the token behind
-  /// it, read across any trivia, starts a definition with it by [`starts_with`]'s test. The end of
-  /// input behind it starts none.
+  /// it, read across any trivia, makes the two the head of a definition by
+  /// [`heads_a_definition`]'s test. The end of input behind it heads none.
   fn location_ahead<'inp, Src, Ctx>(
     inp,
     keyword: Option<Keyword>,
@@ -1871,7 +1929,7 @@ lossless_production! {
     let mut behind = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
     if let Some(kind) = behind {
-      *starts = starts_with(keyword, kind, peek_as::<Src, Ctx, Keyword>(inp)?);
+      *starts = heads_a_definition(keyword, kind, peek_as::<Src, Ctx, Keyword>(inp)?);
     }
     Ok(())
   }
