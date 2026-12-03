@@ -4755,6 +4755,61 @@ mod lossless {
         &["use"],
         Some(("use", 0)),
       ),
+      // Codex R9, F2(b): the owner's words are asked at a member's place in a directive's
+      // arguments, as the production asks them, and not at a value behind its `:`.
+      (
+        "directive @d on FIELD | directive @e @tag(mode: on) on FIELD",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (
+            K::DirectiveDefinition,
+            "directive @e @tag(mode: on) on FIELD",
+          ),
+        ],
+        &["FIELD |", "FIELD"],
+        Some(("directive", 1)),
+      ),
+      // Codex R9, F7: the clause's window declines another predicate at `junk`, so the production
+      // stops there, where the body must stand, and the header is not clean.
+      (
+        "directive @d on type T where A: B junk { f: Int }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f: Int }"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T where A: B junk { f: Int }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on type")],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      // Codex R9, F8: a module's header is its body's `{` and the first item's must step.
+      (
+        "directive @d on mod M scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on mod"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["mod"],
+        Some(("mod", 0)),
+      ),
+      (
+        "directive @d on mod M { viewer }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on mod"),
+          (K::OperationDefinition, "{ viewer }"),
+        ],
+        &["mod"],
+        Some(("mod", 0)),
+      ),
       // H6's GraphQLx `where` trade, as ruled: main's own clause raises at `scalar`, so main keeps
       // `scalar S` alone, and the stop keeps the directive definition, `scalar where` and
       // `type scalar`.
@@ -4898,8 +4953,12 @@ mod lossless {
       ("type-system", "enum E", "", true, true, true),
       ("type-system", "input I", "", true, true, true),
       ("type-system", "input 1", "", false, true, true),
-      ("type-system", "mod m", " { scalar S }", true, true, true),
+      ("type-system", "mod m { scalar", " S }", true, true, true),
+      ("type-system", "mod m { }", "", true, true, true),
       ("type-system", "mod 1", " { scalar S }", false, true, true),
+      // A module's header (Codex R9, F8): its body's `{` and the first item's must step.
+      ("type-system", "mod m scalar", " S", false, true, true),
+      ("type-system", "mod m { viewer", " }", false, true, true),
       // A directive definition's head.
       ("type-system", "directive @e on FIELD", "", true, true, true),
       ("type-system", "directive e on FIELD", "", false, true, true),
@@ -5116,6 +5175,24 @@ mod lossless {
         true,
       ),
       ("type-system", "type T where U: V 1", "", false, true, true),
+      // The clause's window declines at a name or a sigil, where the production stops and the
+      // body must stand (Codex R9, F7).
+      (
+        "type-system",
+        "type T where U: V junk {",
+        " f: Int }",
+        false,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "type T where U: V ~ {",
+        " f: Int }",
+        false,
+        true,
+        true,
+      ),
       ("type-system", "type T { f 1", " }", false, true, true),
       ("type-system", "type T { \"doc\" 1", " }", false, true, true),
       (
@@ -5164,6 +5241,31 @@ mod lossless {
       ("type-system", "use a:: 1", "", false, true, true),
       ("type-system", "use a as 1", "", false, true, true),
       ("type-system", "use a::* as b", "", false, true, true),
+      // The owner's words, asked at a member's place and nowhere else (Codex R9, F2(b)).
+      (
+        "type-system",
+        "directive @e @tag(mode: on) on FIELD",
+        "",
+        true,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "directive @e(a: Mode = on) on FIELD",
+        "",
+        true,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "directive @e @tag(mode: Mode::on) on FIELD",
+        "",
+        true,
+        true,
+        true,
+      ),
       // A name `may_start` refuses, and a `const` block, read as main; the production reads them
       // with no report.
       ("type-system", "use a::scalar S", "", false, true, false),

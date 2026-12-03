@@ -2129,6 +2129,30 @@ fn a_look_ahead_that_finds_nothing_leaves_the_guards_inputs_where_it_found_them(
   }
 }
 
+/// A location's look-ahead reads no further than its cap where a run of trivia spends the reach
+/// (Codex R9, F1): each reader projects a keyword only behind a name `kind_ahead` read within the
+/// reach. Here the competing directive definition's `repeatable` stands in front of a run of
+/// commas longer than the cap, so the reach is spent inside the run, and the look-ahead lexes the
+/// cap's worth of it. A projection behind the spent reach skipped the rest of the run through no
+/// meter, and `look_ahead_spent` read the whole run.
+#[test]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn a_spent_location_look_ahead_lexes_no_further_than_its_cap() {
+  let run = ",".repeat(5_000);
+  for (dialect, root) in type_system_roots() {
+    let text = format!("directive @d on FIELD | directive @e repeatable{run} on FIELD");
+    let (_, at) = readings(|| root(&text));
+    assert!(
+      at.look_ahead_spent > 0,
+      "{dialect}: no look-ahead was made, so nothing here is measured: {at:?}"
+    );
+    assert!(
+      at.look_ahead_spent < 1_000,
+      "{dialect}: the look-ahead lexed past its cap behind a spent reach: {at:?}"
+    );
+  }
+}
+
 /// The class E shape with its run of lexer errors in front of the head: the look-ahead leaves the
 /// guard's inputs where it found them here too, which it can only do by putting back the token
 /// the cache held.

@@ -1708,6 +1708,21 @@ mod lossless {
         &[],
         Some(("enum", 0)),
       ),
+      // Codex R9, F2(b): the owner's words are asked at a member's place in a directive's
+      // arguments, as the production asks them, and not at a value behind its `:`.
+      (
+        "directive @d on FIELD | directive @e @tag(mode: on) on FIELD",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (
+            K::DirectiveDefinition,
+            "directive @e @tag(mode: on) on FIELD",
+          ),
+        ],
+        &["FIELD |", "FIELD"],
+        Some(("directive", 1)),
+      ),
     ]);
   }
 
@@ -1932,6 +1947,21 @@ mod lossless {
         "directive @e(a: Int on FIELD",
         "",
         false,
+        true,
+      ),
+      // The owner's words, asked at a member's place and nowhere else (Codex R9, F2(b)).
+      (
+        "type-system",
+        "directive @e @tag(mode: on) on FIELD",
+        "",
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "directive @e(a: Mode = on) on FIELD",
+        "",
+        true,
         true,
       ),
       // A name `may_start` refuses reads as main; the production reads it with no report.
