@@ -2455,12 +2455,13 @@ impl SchemaBuilder {
 
   /// Consumes the builder and produces a schema, or every reason it is not one.
   pub fn finish(mut self) -> Result<Schema, SchemaErrors> {
-    // The arenas are asked twice, around the two steps after ingest that write to them: ingest
-    // reads the document's own names and literals, injection reads the built-ins', resolving the
-    // bare `@deprecated`s writes the one reason they share, and applying an extension only
-    // resolves symbols already in. The first ask is what keeps injection from running over a
-    // refused arena at all — every built-in name would come back as the same placeholder, and
-    // `type_definition` would file each one as a redefinition of the last.
+    // The arenas are asked after each of the steps that write to them: ingest reads the document's
+    // own names and literals, injection reads the built-ins', resolving the bare `@deprecated`s
+    // writes the one reason they share, and applying an extension only resolves symbols already
+    // in. The first ask is what keeps injection from running over a refused arena at all — every
+    // built-in name would come back as the same placeholder, and `type_definition` would file each
+    // one as a redefinition of the last — and the second keeps the extensions from being applied
+    // to a build injection refused.
     if let Some(refusal) = self.arena_refusal() {
       return Err(refusal);
     }
@@ -2470,6 +2471,9 @@ impl SchemaBuilder {
     // an undefined target. Whether a built-in is injected at all is decided by the *definitions*,
     // all of which are already in, so the order does not change what gets replaced.
     self.inject_built_ins();
+    if let Some(refusal) = self.arena_refusal() {
+      return Err(refusal);
+    }
     // The presumed roots precede extension too: an `extend schema` beside no `schema` definition
     // extends the schema that omitting one defines, so that schema's roots are in place first.
     self.presume_default_roots();
