@@ -397,10 +397,10 @@ fn delimiters(kind: &Kind) -> Balance<u8> {
 //
 // A look-ahead finds its evidence only where every token it crosses on the way passes one step,
 // `cross`: no name a root restarts at with anything but a `:` behind it, no `{` but the owner's
-// body's, no word the owner's list stops at directly inside a directive's arguments, and no
-// bracket that closes out of order or nests deeper than the parse has left. Behind their own
-// report, main's skip and root rebuild a definition from any part of the text that nobody asked,
-// so the step asks every part.
+// body's, no word the owner's list stops at in a member's place directly inside a directive's
+// arguments, and no bracket that closes out of order or nests deeper than the parse has left.
+// Behind their own report, main's skip and root rebuild a definition from any part of the text that
+// nobody asked, so the step asks every part.
 // ---------------------------------------------------------------------------------------------
 
 /// Whether `keyword` names what an `extend` extends: the eight `document.rs`'s
@@ -484,6 +484,9 @@ const CROSS_CAP: usize = 32;
 pub(crate) struct Crossing {
   closers: [Kind; CROSS_CAP],
   depth: usize,
+  /// Whether the last token crossed puts the next one in no member's place: see
+  /// [`Crossing::valued`].
+  valued: bool,
 }
 
 impl Crossing {
@@ -492,7 +495,21 @@ impl Crossing {
     Self {
       closers: [Kind::RParen; CROSS_CAP],
       depth: 0,
+      valued: false,
     }
+  }
+
+  /// Whether the last token crossed puts the next one where no member of a list stands: behind an
+  /// argument's or an input value's `:`, a default's `=`, a directive's `@` or a variable's `$`. A
+  /// list's production asks its owner's words only where a member stands, so a crossing asks them
+  /// nowhere this answers `true`.
+  const fn valued(&self) -> bool {
+    self.valued
+  }
+
+  /// Records a token crossed that neither opens nor closes a bracket, of `kind`.
+  const fn passed(&mut self, kind: Kind) {
+    self.valued = matches!(kind, Kind::Colon | Kind::Equal | Kind::At | Kind::Dollar);
   }
 
   /// How many brackets it holds open.
@@ -516,12 +533,14 @@ impl Crossing {
     }
     self.closers[self.depth] = closer;
     self.depth += 1;
+    self.valued = false;
     true
   }
 
   /// Closes the innermost bracket it holds open.
   const fn leave(&mut self) {
     self.depth = self.depth.saturating_sub(1);
+    self.valued = false;
   }
 }
 
@@ -1221,9 +1240,9 @@ lossless_production! {
   /// Every token it crosses on the way to what it asks about passes [`cross`], and where that
   /// refuses one it finds nothing. So it finds nothing where a definition may begin in what it
   /// crosses, at any depth, where a `{` but the owner's body's stands there, where a directive's
-  /// arguments hold a word the owner's list stops at, and where a bracket closes out of order or
-  /// nests deeper than the parse has left. Where it meets the end of input in place of what it
-  /// asks about, it finds nothing either.
+  /// arguments hold a word the owner's list stops at in a member's place, and where a bracket
+  /// closes out of order or nests deeper than the parse has left. Where it meets the end of input
+  /// in place of what it asks about, it finds nothing either.
   ///
   /// Every token it takes, trivia among them, it takes within `reach`, through [`kind_ahead`] and
   /// [`take_ahead`], so it takes no more than [`LOOK_AHEAD_CAP`]: where it would, `reach` is spent
@@ -1252,6 +1271,10 @@ lossless_production! {
   /// The kind of the next token that is no trivia, ahead, the trivia in front of it taken within
   /// `reach`. `None` at the end of input, and where `reach` is spent: where it is already, and
   /// where the trivia would take the look-ahead past [`LOOK_AHEAD_CAP`], which spends it there.
+  ///
+  /// A reader projects a keyword, by `peek_as`, only behind a `Some` this answered: behind `None`
+  /// a spent reach can leave a run of trivia ahead, which the projection would skip through no
+  /// meter and the look-ahead would pay for past its cap.
   fn kind_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, out: &mut Option<Kind>) {
     *out = None;
     if reach.spent() {
@@ -1375,9 +1398,11 @@ lossless_production! {
   /// - a `{`, since only the owner's body opens one, and that one its reader takes itself, unless
   ///   `objects` admits it: the location rule crosses a header's argument list, where a `{` is an
   ///   object value, and holds it open on `crossing` until the `}` that answers it;
-  /// - where `words` asks it, with nothing but a directive's arguments' own `(` open: a word the
-  ///   owner's list stops at, by [`ends_at_word`], with a token behind it [`word_goes_on`]
-  ///   accepts, since those arguments end there in the reading that would take the evidence;
+  /// - where `words` asks it, with nothing but a directive's arguments' own `(` open, at a member's
+  ///   place, which [`Crossing::valued`] tells from a value's, a default's, a directive's name's
+  ///   and a variable's: a word the owner's list stops at, by [`ends_at_word`], with a token
+  ///   behind it [`word_goes_on`] accepts, since those arguments end there in the reading that
+  ///   would take the evidence, as the list's production asks it there and nowhere else;
   /// - a closer that does not answer the innermost bracket `crossing` holds open;
   /// - an opener [`opener`] refuses;
   /// - the end of input.
@@ -1401,8 +1426,10 @@ lossless_production! {
       None | Some(Kind::LBrace) => *refused = true,
       Some(Kind::Identifier) => {
         let keyword = peek_as::<Src, Ctx, ContextualKeyword>(inp)?;
+        let member = !crossing.valued();
         take_ahead::<Src, Ctx>(inp, reach)?;
-        let word = words && crossing.depth() == 1 && ends_at_word(owner, keyword);
+        crossing.passed(Kind::Identifier);
+        let word = words && member && crossing.depth() == 1 && ends_at_word(owner, keyword);
         if restarts_a_root(keyword) || word {
           let mut behind = None;
           kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
@@ -1425,7 +1452,10 @@ lossless_production! {
           *refused = true;
         }
       }
-      Some(_) => take_ahead::<Src, Ctx>(inp, reach)?,
+      Some(kind) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        crossing.passed(kind);
+      }
     }
     Ok(())
   }
@@ -1717,11 +1747,13 @@ lossless_production! {
   fn extension_head_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, clean: &mut bool) {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    // Every keyword is projected only behind a `Some` that `kind_ahead` read within the reach:
+    // a projection skips trivia through no meter.
+    if head != Some(Kind::Identifier) {
+      return Ok(());
+    }
     let kind = peek_as::<Src, Ctx, ContextualKeyword>(inp)?;
-    if head != Some(Kind::Identifier)
-      || !is_extendable(kind)
-      || kind == Some(ContextualKeyword::Directive)
-    {
+    if !is_extendable(kind) || kind == Some(ContextualKeyword::Directive) {
       return Ok(());
     }
     take_ahead::<Src, Ctx>(inp, reach)?;
@@ -1947,13 +1979,21 @@ lossless_production! {
   fn locations_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, clean: &mut bool) {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    // Each word is projected only behind a name `kind_ahead` read within the reach: a projection
+    // skips trivia through no meter, and a spent reach reads `None` with trivia still ahead.
+    if head != Some(Kind::Identifier) {
+      return Ok(());
+    }
     let mut word = peek_as::<Src, Ctx, ContextualKeyword>(inp)?;
-    if head == Some(Kind::Identifier) && word == Some(ContextualKeyword::Repeatable) {
+    if word == Some(ContextualKeyword::Repeatable) {
       take_ahead::<Src, Ctx>(inp, reach)?;
       kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::Identifier) {
+        return Ok(());
+      }
       word = peek_as::<Src, Ctx, ContextualKeyword>(inp)?;
     }
-    if head != Some(Kind::Identifier) || word != Some(ContextualKeyword::On) {
+    if word != Some(ContextualKeyword::On) {
       return Ok(());
     }
     take_ahead::<Src, Ctx>(inp, reach)?;

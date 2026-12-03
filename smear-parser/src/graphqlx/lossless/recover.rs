@@ -777,10 +777,10 @@ fn braces(kind: &Kind) -> Balance<u8> {
 //
 // A look-ahead finds its evidence only where every token it crosses on the way passes one step,
 // `cross`: no name a root restarts at with anything but a `:` behind it, no `{` but the owner's
-// body's, no word the owner's list stops at directly inside a directive's arguments, and no
-// bracket that closes out of order or nests deeper than the parse has left. Behind their own
-// report, main's skip and root rebuild a definition from any part of the text that nobody asked,
-// so the step asks every part.
+// body's, no word the owner's list stops at in a member's place directly inside a directive's
+// arguments, and no bracket that closes out of order or nests deeper than the parse has left.
+// Behind their own report, main's skip and root rebuild a definition from any part of the text that
+// nobody asked, so the step asks every part.
 // ---------------------------------------------------------------------------------------------
 
 /// Whether `keyword` names what an `extend` extends: the eight `extension.rs`'s
@@ -860,6 +860,9 @@ const CROSS_CAP: usize = 32;
 pub(crate) struct Crossing {
   closers: [Kind; CROSS_CAP],
   depth: usize,
+  /// Whether the last token crossed puts the next one in no member's place: see
+  /// [`Crossing::valued`].
+  valued: bool,
 }
 
 impl Crossing {
@@ -868,7 +871,24 @@ impl Crossing {
     Self {
       closers: [Kind::RParen; CROSS_CAP],
       depth: 0,
+      valued: false,
     }
+  }
+
+  /// Whether the last token crossed puts the next one where no member of a list stands: behind an
+  /// argument's or an input value's `:`, a default's `=`, a directive's `@`, a variable's `$` or a
+  /// path's `::`. A list's production asks its owner's words only where a member stands, so a
+  /// crossing asks them nowhere this answers `true`.
+  const fn valued(&self) -> bool {
+    self.valued
+  }
+
+  /// Records a token crossed that neither opens nor closes a bracket, of `kind`.
+  const fn passed(&mut self, kind: Kind) {
+    self.valued = matches!(
+      kind,
+      Kind::Colon | Kind::Equal | Kind::At | Kind::Dollar | Kind::PathSeparator
+    );
   }
 
   /// How many brackets it holds open.
@@ -892,12 +912,14 @@ impl Crossing {
     }
     self.closers[self.depth] = closer;
     self.depth += 1;
+    self.valued = false;
     true
   }
 
   /// Closes the innermost bracket it holds open.
   const fn leave(&mut self) {
     self.depth = self.depth.saturating_sub(1);
+    self.valued = false;
   }
 }
 
@@ -1767,9 +1789,9 @@ lossless_production! {
   /// Every token it crosses on the way to what it asks about passes [`cross`], and where that
   /// refuses one it finds nothing. So it finds nothing where a definition may begin in what it
   /// crosses, at any depth, where a `{` but the owner's body's stands there, where a directive's
-  /// arguments hold a word the owner's list stops at, and where a bracket closes out of order or
-  /// nests deeper than the parse has left. Where it meets the end of input in place of what it
-  /// asks about, it finds nothing either.
+  /// arguments hold a word the owner's list stops at in a member's place, and where a bracket
+  /// closes out of order or nests deeper than the parse has left. Where it meets the end of input
+  /// in place of what it asks about, it finds nothing either.
   ///
   /// Every token it takes, trivia among them, it takes within `reach`, through [`kind_ahead`] and
   /// [`take_ahead`], so it takes no more than [`LOOK_AHEAD_CAP`]: where it would, `reach` is spent
@@ -1798,6 +1820,10 @@ lossless_production! {
   /// The kind of the next token that is no trivia, ahead, the trivia in front of it taken within
   /// `reach`. `None` at the end of input, and where `reach` is spent: where it is already, and
   /// where the trivia would take the look-ahead past [`LOOK_AHEAD_CAP`], which spends it there.
+  ///
+  /// A reader projects a keyword, by `peek_as`, only behind a `Some` this answered: behind `None`
+  /// a spent reach can leave a run of trivia ahead, which the projection would skip through no
+  /// meter and the look-ahead would pay for past its cap.
   fn kind_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, out: &mut Option<Kind>) {
     *out = None;
     if reach.spent() {
@@ -1928,9 +1954,12 @@ lossless_production! {
   ///   until the `}` that answers it;
   /// - where `objects` admits a `{`, `const` with a `{` behind it, which opens a block the parse
   ///   lexes in the block's own mode;
-  /// - where `words` asks it, with nothing but the group's own opener open: a word the owner's
-  ///   list stops at, by [`ends_at_word`], with a token behind it [`word_goes_on`] accepts, since
-  ///   a directive's arguments end there in the reading that would take the evidence;
+  /// - where `words` asks it, with nothing but the group's own opener open, at a member's place,
+  ///   which [`Crossing::valued`] tells from a value's, a default's, a directive's name's, a
+  ///   variable's and a path segment's: a word the owner's list stops at, by [`ends_at_word`],
+  ///   with a token behind it [`word_goes_on`] accepts, since a directive's arguments end there in
+  ///   the reading that would take the evidence, as the list's production asks it there and
+  ///   nowhere else;
   /// - `set` or `map` with a `!` behind it, where [`fits`] finds no room for one frame more than
   ///   the crossing holds: the reading that would take the evidence requests a frame for the
   ///   collection there, in front of the `{` it then asks for;
@@ -1957,8 +1986,10 @@ lossless_production! {
       None | Some(Kind::LBrace) => *refused = true,
       Some(Kind::Identifier) => {
         let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+        let member = !crossing.valued();
         take_ahead::<Src, Ctx>(inp, reach)?;
-        let word = words && crossing.depth() == 1 && ends_at_word(owner, keyword);
+        crossing.passed(Kind::Identifier);
+        let word = words && member && crossing.depth() == 1 && ends_at_word(owner, keyword);
         let collection = matches!(keyword, Some(Keyword::Set | Keyword::Map));
         let block = objects && matches!(keyword, Some(Keyword::Const));
         if restarts_a_root(keyword) || word || collection || block {
@@ -1989,7 +2020,10 @@ lossless_production! {
           *refused = true;
         }
       }
-      Some(_) => take_ahead::<Src, Ctx>(inp, reach)?,
+      Some(kind) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        crossing.passed(kind);
+      }
     }
     Ok(())
   }
@@ -2057,8 +2091,8 @@ lossless_production! {
   ///    where `T` is a word the header reads first, by [`opens_header`], the header decides alone;
   ///    at any other path head the header is whole in front of `T`, but for a union's, and main's
   ///    clause, read by [`where_fails_ahead`], decides.
-  /// 4. Where `K` is a type kind's, `directive` or `use`, the header, [`header_ahead`], answers;
-  ///    every other `K` answers yes.
+  /// 4. Where `K` is a type kind's, `directive`, `use` or `mod`, the header, [`header_ahead`],
+  ///    answers; every other `K` answers yes.
   fn competing_ahead<'inp, Src, Ctx>(
     inp,
     keyword: Option<Keyword>,
@@ -2099,8 +2133,11 @@ lossless_production! {
           None
         };
         if is_path_head(behind) && !opens_header(keyword, word) {
-          // The header is whole in front of `T`, but a union's, whose `where` needs its members.
-          if keyword == Some(Keyword::Union) && word == Some(Keyword::Where) {
+          // The header is whole in front of `T`, but a union's, whose `where` needs its members,
+          // and a module's, whose body's `{` is a must step `T` is not.
+          if keyword == Some(Keyword::Mod)
+            || (keyword == Some(Keyword::Union) && word == Some(Keyword::Where))
+          {
             return Ok(());
           }
           return where_fails_ahead::<Src, Ctx>(inp, reach, ends);
@@ -2125,7 +2162,8 @@ lossless_production! {
         | Keyword::Enum
         | Keyword::Input
         | Keyword::Directive
-        | Keyword::Use,
+        | Keyword::Use
+        | Keyword::Mod,
       ) => header_ahead::<Src, Ctx>(inp, keyword, last, reach, ends),
       _ => {
         *ends = true;
@@ -2451,11 +2489,13 @@ lossless_production! {
   fn extension_head_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, clean: &mut bool) {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    // Every keyword is projected only behind a `Some` that `kind_ahead` read within the reach:
+    // a projection skips trivia through no meter.
+    if head != Some(Kind::Identifier) {
+      return Ok(());
+    }
     let kind = peek_as::<Src, Ctx, Keyword>(inp)?;
-    if head != Some(Kind::Identifier)
-      || !is_extendable(kind)
-      || matches!(kind, Some(Keyword::Scalar | Keyword::Directive))
-    {
+    if !is_extendable(kind) || matches!(kind, Some(Keyword::Scalar | Keyword::Directive)) {
       return Ok(());
     }
     take_ahead::<Src, Ctx>(inp, reach)?;
@@ -2557,6 +2597,7 @@ lossless_production! {
   ///   directives, `repeatable` where it stands, `on`, its locations, each spelled as one, and a
   ///   `where` clause.
   /// - A `use` item's is the rest of its tree, by [`use_header_ahead`].
+  /// - A module's is its body's `{` and the first item's must step, by [`mod_header_ahead`].
   fn header_ahead<'inp, Src, Ctx>(
     inp,
     keyword: Option<Keyword>,
@@ -2584,12 +2625,11 @@ lossless_production! {
           && peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Where)
         {
           read = false;
-          where_header_ahead::<Src, Ctx>(inp, FieldsHeader, reach, &mut read)?;
-          if !read {
-            return Ok(());
-          }
-          kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
-          if head != Some(Kind::LBrace) {
+          let mut stop = None;
+          where_header_ahead::<Src, Ctx>(inp, FieldsHeader, reach, &mut read, &mut stop)?;
+          // Behind a `where` the body must stand where the production's clause stops, which may be
+          // a token the reader's window has already taken.
+          if !read || stop != Some(Kind::LBrace) {
             return Ok(());
           }
         }
@@ -2655,8 +2695,34 @@ lossless_production! {
         optional_where_ahead::<Src, Ctx>(inp, DirectiveHeader, reach, clean)
       }
       Some(Keyword::Use) => use_header_ahead::<Src, Ctx>(inp, last, reach, clean),
+      Some(Keyword::Mod) => mod_header_ahead::<Src, Ctx>(inp, reach, clean),
       _ => Ok(()),
     }
+  }
+
+  /// A module's header ahead, behind its name: its body's `{`, a must step, taken through
+  /// [`opener`] within [`fits`], since `document.rs`'s `mod_body` requests a frame there, and the
+  /// body's first item's must step: a `}`, a description's string, or a keyword a module's body
+  /// dispatches, by [`starts_mod_item`]. Anything else there the body reports as junk.
+  fn mod_header_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, clean: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head != Some(Kind::LBrace) {
+      return Ok(());
+    }
+    let mut crossing = Crossing::new();
+    let mut refused = false;
+    opener::<Src, Ctx>(inp, &mut crossing, Kind::RBrace, reach, &mut refused)?;
+    if refused {
+      return Ok(());
+    }
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    *clean = match head {
+      Some(Kind::RBrace | Kind::InlineString | Kind::BlockString) => true,
+      Some(Kind::Identifier) => starts_mod_item(peek_as::<Src, Ctx, Keyword>(inp)?),
+      _ => false,
+    };
+    Ok(())
   }
 
   /// A header's generics, interfaces and directives ahead: an angle list crossed by
@@ -2804,7 +2870,9 @@ lossless_production! {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
     if head == Some(Kind::Identifier) && peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Where) {
-      return where_header_ahead::<Src, Ctx>(inp, owner, reach, clean);
+      // The clause ends the header, so where it stops does not matter here.
+      let mut stop = None;
+      return where_header_ahead::<Src, Ctx>(inp, owner, reach, clean, &mut stop);
     }
     *clean = true;
     Ok(())
@@ -2816,11 +2884,17 @@ lossless_production! {
   /// production's two-token window reads one, a name with a `:`, a `::` or a `<` behind it, or a
   /// root's sigil with a `::`. The first name of a predicate the window reads is asked as
   /// [`cross`] asks one. `read` says whether every step is there, with nothing in it refused.
+  ///
+  /// `stop` is the kind of the token the production's clause stops in front of. Where the window
+  /// declines another predicate, that is the name or the sigil it probed, which this reader has
+  /// taken to read the token behind it, so a caller that reads on behind the clause asks `stop`,
+  /// and not the token at hand.
   fn where_header_ahead<'inp, Src, Ctx>(
     inp,
     owner: impl Header,
     reach: &mut Reach,
     read: &mut bool,
+    stop: &mut Option<Kind>,
   ) {
     take_ahead::<Src, Ctx>(inp, reach)?;
     let mut head = None;
@@ -2863,6 +2937,7 @@ lossless_production! {
           let mut behind = None;
           kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
           if !matches!(behind, Some(Kind::Colon | Kind::PathSeparator | Kind::LAngle)) {
+            *stop = Some(Kind::Identifier);
             *read = true;
             return Ok(());
           }
@@ -2875,6 +2950,7 @@ lossless_production! {
           take_ahead::<Src, Ctx>(inp, reach)?;
           kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
           if head != Some(Kind::PathSeparator) {
+            *stop = Some(sigil);
             *read = true;
             return Ok(());
           }
@@ -2895,6 +2971,7 @@ lossless_production! {
           type_arguments_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
         }
         _ => {
+          *stop = head;
           *read = true;
           return Ok(());
         }
@@ -2908,13 +2985,21 @@ lossless_production! {
   fn locations_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, read: &mut bool) {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    // Each word is projected only behind a name `kind_ahead` read within the reach: a projection
+    // skips trivia through no meter, and a spent reach reads `None` with trivia still ahead.
+    if head != Some(Kind::Identifier) {
+      return Ok(());
+    }
     let mut word = peek_as::<Src, Ctx, Keyword>(inp)?;
-    if head == Some(Kind::Identifier) && word == Some(Keyword::Repeatable) {
+    if word == Some(Keyword::Repeatable) {
       take_ahead::<Src, Ctx>(inp, reach)?;
       kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::Identifier) {
+        return Ok(());
+      }
       word = peek_as::<Src, Ctx, Keyword>(inp)?;
     }
-    if head != Some(Kind::Identifier) || word != Some(Keyword::On) {
+    if word != Some(Keyword::On) {
       return Ok(());
     }
     take_ahead::<Src, Ctx>(inp, reach)?;
