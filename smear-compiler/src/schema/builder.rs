@@ -2441,6 +2441,11 @@ impl SchemaBuilder {
     S: AsRef<[u8]>,
   {
     for entry in doc.definitions() {
+      // A refused build reads nothing more: no arena grows again, and every row a definition adds
+      // would be dropped with the build. See [`SchemaBuilder::refused`].
+      if self.refused() {
+        break;
+      }
       match entry {
         TypeSystemDefinitionOrExtension::Definition(described) => {
           self.definition(described.node(), described.description(), false);
@@ -2513,14 +2518,23 @@ impl SchemaBuilder {
   /// arena is full, not the spelling that found it full, and the next spelling of any length would
   /// have been refused just the same.
   fn arena_refusal(&self) -> Option<SchemaErrors> {
-    (self.interner.refused().is_some() || self.literals.refused().is_some() || self.texts.refused)
-      .then(|| {
-        SchemaErrors::new(vec![SchemaError::new(
-          SchemaErrorKind::TooManyInternedBytes,
-          "schema",
-          SimpleSpan::default(),
-        )])
-      })
+    self.refused().then(|| {
+      SchemaErrors::new(vec![SchemaError::new(
+        SchemaErrorKind::TooManyInternedBytes,
+        "schema",
+        SimpleSpan::default(),
+      )])
+    })
+  }
+
+  /// Whether the build has refused: one of its three arenas — the names, the enum spellings and
+  /// the text — has stopped growing.
+  ///
+  /// The one predicate every arena answers to, and it allocates nothing. Each site about to write
+  /// to an arena asks it first, so once one arena refuses, none grows again, which is what makes
+  /// it terminal; [`SchemaBuilder::finish`] reads it as the build's refusal.
+  fn refused(&self) -> bool {
+    self.interner.refused().is_some() || self.literals.refused().is_some() || self.texts.refused
   }
 
   // -- error helpers --------------------------------------------------------------------------
@@ -2584,6 +2598,23 @@ impl SchemaBuilder {
 
   // -- interning ------------------------------------------------------------------------------
 
+  /// Interns a name, or once the build has refused, answers the name arena's placeholder and
+  /// writes nothing. See [`SchemaBuilder::refused`].
+  fn intern_name(&mut self, bytes: &[u8]) -> Sym {
+    if self.refused() {
+      return self.interner.refuse();
+    }
+    self.interner.intern(bytes)
+  }
+
+  /// Interns an enum member's spelling, as [`SchemaBuilder::intern_name`] interns a name.
+  fn intern_spelling(&mut self, bytes: &[u8]) -> Sym {
+    if self.refused() {
+      return self.literals.refuse();
+    }
+    self.literals.intern(bytes)
+  }
+
   fn located<S>(&mut self, name: &Name<S>) -> Located
   where
     S: AsRef<[u8]>,
@@ -2598,14 +2629,14 @@ impl SchemaBuilder {
       self.errors.push(
         SchemaError::new(SchemaErrorKind::InvalidName, &rendered, span).in_document(document),
       );
-      let sym = self.interner.intern(b"__invalid");
+      let sym = self.intern_name(b"__invalid");
       return Located {
         sym,
         span,
         document,
       };
     }
-    let sym = self.interner.intern(bytes);
+    let sym = self.intern_name(bytes);
     Located {
       sym,
       span,
@@ -2643,6 +2674,9 @@ impl SchemaBuilder {
   where
     S: AsRef<[u8]>,
   {
+    if self.refused() {
+      return Text::NONE;
+    }
     match self.texts.string(value.source().as_ref()) {
       Ok(text) => text,
       Err(_) => {
@@ -2661,8 +2695,8 @@ impl SchemaBuilder {
   /// the canonical text after what it already holds, so both are asked the moment the default is
   /// measured: the arena for room, without reserving it, and the literal for its own limits. A
   /// refusal from either is the build's, as a full arena is, and comes before either destination
-  /// reserves a byte or the literal is printed. An arena that has already refused has refused the
-  /// build, which reports that refusal alone, so its default is not even measured. The arena then
+  /// reserves a byte or the literal is printed. A build that has already refused, through any of
+  /// its arenas, reports that refusal alone, so its default is not even measured. The arena then
   /// copies the literal's canonical text rather than printing it a second time.
   fn print_default<S>(
     &mut self,
@@ -2672,7 +2706,7 @@ impl SchemaBuilder {
   where
     S: AsRef<[u8]>,
   {
-    if self.texts.refused {
+    if self.refused() {
       return (Text::NONE, None);
     }
     let mut measure = Measure::default();
@@ -2831,6 +2865,9 @@ impl SchemaBuilder {
   /// The value is the default's literal's: its string node holds the value decoded, in the
   /// literal's own text, so it is copied into the arena as it is.
   fn bare_deprecation_reason(&mut self) -> Text {
+    if self.refused() {
+      return Text::NONE;
+    }
     // Injection put the specified definition in unless a document had defined its own, so this is
     // found on every build that reaches here; `Text::NONE` is the answer that invents nothing.
     let Some(index) = self
@@ -3141,7 +3178,7 @@ impl SchemaBuilder {
           // keeps anyway. The borrow is the argument's and not `self`'s, so nothing needed it.
           let span = *name.as_span();
           let document = self.document;
-          let sym = self.interner.intern(name.source().as_ref());
+          let sym = self.intern_name(name.source().as_ref());
           Located {
             sym,
             span,
@@ -3166,7 +3203,7 @@ impl SchemaBuilder {
           // The same removal as [`SchemaBuilder::implements`]'s, for the same reason.
           let span = *name.as_span();
           let document = self.document;
-          let sym = self.interner.intern(name.source().as_ref());
+          let sym = self.intern_name(name.source().as_ref());
           Located {
             sym,
             span,
@@ -3432,7 +3469,7 @@ impl SchemaBuilder {
         // members, and a member declared later in this document — or in a later one — is not a
         // symbol yet. Interned rather than copied, one copy per distinct spelling.
         ConstInputValue::Enum(member) => {
-          RawShape::Enum(self.literals.intern(member.source().as_ref()))
+          RawShape::Enum(self.intern_spelling(member.source().as_ref()))
         }
         // The ceiling is read BEFORE either allocation the arm would make — the frame and the
         // output vector it reserves — so the refusal costs nothing the abort it replaces would
@@ -4064,12 +4101,10 @@ impl SchemaBuilder {
     }
 
     // The three meta-field names, interned now so flattening never has to grow the arena.
-    self.interner.intern(builtin::TYPENAME_FIELD.as_bytes());
-    self.interner.intern(builtin::SCHEMA_FIELD.as_bytes());
-    self.interner.intern(builtin::TYPE_FIELD.as_bytes());
-    self
-      .interner
-      .intern(builtin::TYPE_FIELD_ARGUMENT.as_bytes());
+    self.intern_name(builtin::TYPENAME_FIELD.as_bytes());
+    self.intern_name(builtin::SCHEMA_FIELD.as_bytes());
+    self.intern_name(builtin::TYPE_FIELD.as_bytes());
+    self.intern_name(builtin::TYPE_FIELD_ARGUMENT.as_bytes());
   }
 
   // -- validation (draft §3) --------------------------------------------------------------------

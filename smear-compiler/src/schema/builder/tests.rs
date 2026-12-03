@@ -1012,6 +1012,149 @@ fn a_built_in_reservation_that_cannot_be_made_refuses_nothing() {
   );
 }
 
+/// The default of `ABC`'s one field, read from the parsed document.
+fn the_default<'d, 's>(document: &'d TypeSystemDocument<&'s str>) -> &'d ConstInputValue<&'s str> {
+  let [TypeSystemDefinitionOrExtension::Definition(described)] = document.definitions() else {
+    panic!("one definition")
+  };
+  let TypeSystemDefinition::Type(TypeDefinition::InputObject(input)) = described.node() else {
+    panic!("an input object")
+  };
+  let [field] = input
+    .fields_definition()
+    .expect("a field list")
+    .input_value_definitions()
+  else {
+    panic!("one field")
+  };
+  field.default_value().expect("a default").value()
+}
+
+/// Refuses the build through its name arena, as a name past that arena's ceiling does.
+fn refuse_names(builder: &mut SchemaBuilder) {
+  builder
+    .interner
+    .intern_within(b"\x01", 0, MAX_ARENA_SYMBOLS);
+}
+
+/// Refuses the build through its enum-spelling arena, as a spelling past that arena's ceiling does.
+fn refuse_spellings(builder: &mut SchemaBuilder) {
+  builder
+    .literals
+    .intern_within(b"\x01", 0, MAX_ARENA_SYMBOLS);
+}
+
+/// A build another arena has refused prints no default: the names' refusal and the enum
+/// spellings' are the build's as the text arena's is, and a default asks for all three before it
+/// is measured.
+#[test]
+fn a_build_another_arena_refused_prints_no_default() {
+  let document = parse(ABC);
+  let value = the_default(&document);
+  for refuse in [refuse_names as fn(&mut SchemaBuilder), refuse_spellings] {
+    let mut builder = SchemaBuilder::new();
+    let subject = builder.interner.intern(b"f");
+    refuse(&mut builder);
+    assert!(builder.refused());
+    assert_eq!(builder.print_default(value, subject), (Text::NONE, None));
+    assert_eq!(
+      footprint(&builder),
+      (0, 0),
+      "the arena was neither written nor grown"
+    );
+    assert_eq!(builder.literals_printed, 0, "the literal was never printed");
+  }
+
+  // The control: the same default, in a build nothing has refused, is kept.
+  let mut builder = SchemaBuilder::new();
+  let subject = builder.interner.intern(b"f");
+  let (text, literal) = builder.print_default(value, subject);
+  assert!(text.is_some() && literal.is_some());
+  assert_eq!(builder.literals_printed, 1);
+}
+
+/// A build another arena has refused keeps no text: a description read after the refusal costs
+/// the text arena nothing.
+#[test]
+fn a_build_another_arena_refused_keeps_no_text() {
+  let document = parse("\"described\" scalar S");
+  let [TypeSystemDefinitionOrExtension::Definition(described)] = document.definitions() else {
+    panic!("one definition")
+  };
+  for refuse in [refuse_names as fn(&mut SchemaBuilder), refuse_spellings] {
+    let mut builder = SchemaBuilder::new();
+    refuse(&mut builder);
+    assert_eq!(
+      builder.describe(described.description(), Head::Schema),
+      Text::NONE
+    );
+    assert_eq!(
+      footprint(&builder),
+      (0, 0),
+      "the arena was neither written nor grown"
+    );
+  }
+
+  // The control: a build nothing has refused keeps it.
+  let mut builder = SchemaBuilder::new();
+  assert!(
+    builder
+      .describe(described.description(), Head::Schema)
+      .is_some()
+  );
+}
+
+/// A build the text arena has refused interns no more names: the field written before the
+/// description that refused is in the name arena, and the field after it is not.
+#[test]
+fn a_build_the_text_arena_refused_interns_no_more_names() {
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 2;
+  builder.document(&parse("type T { \"long\" a: Int b: Int }"));
+  assert!(builder.texts.refused);
+  assert!(
+    builder.interner.lookup(b"a").is_some(),
+    "the name before the refusal was interned"
+  );
+  assert!(
+    builder.interner.lookup(b"b").is_none(),
+    "the name after it was not"
+  );
+}
+
+/// A refused build reads no more definitions: a document read after the refusal adds no type, no
+/// name, no text and no default.
+#[test]
+fn a_refused_build_reads_no_more_definitions() {
+  let mut builder = SchemaBuilder::new();
+  refuse_names(&mut builder);
+  let symbols = builder.interner.len();
+  builder.document(&parse("\"described\" type Query { ok(a: Int = 1): Int }"));
+  assert!(builder.types.is_empty(), "no definition was read");
+  assert_eq!(builder.interner.len(), symbols, "no name was interned");
+  assert_eq!(footprint(&builder), (0, 0), "no text was kept");
+  assert_eq!(builder.literals_printed, 0, "no default was printed");
+}
+
+/// The reason every bare `@deprecated` shares is not copied into a build another arena has
+/// refused. The control is the same build with nothing refused, which copies it.
+#[test]
+fn a_refused_build_copies_no_bare_reason() {
+  let copied = |refuse: bool| {
+    let mut builder = SchemaBuilder::new();
+    builder.document(&parse("type Query { ok: Int @deprecated }"));
+    builder.inject_built_ins();
+    if refuse {
+      refuse_names(&mut builder);
+    }
+    let before = builder.texts.text.len();
+    builder.resolve_bare_deprecations();
+    builder.texts.text.len() - before
+  };
+  assert_eq!(copied(false), "No longer supported".len());
+  assert_eq!(copied(true), 0, "a refused build copies nothing");
+}
+
 /// A builder holding a wide declared default formats the literal's shape, and not its contents.
 ///
 /// `SchemaBuilder`'s `Debug` reaches each default's literal, and a `Debug` derived on it printed
