@@ -2438,8 +2438,8 @@ impl SchemaBuilder {
   /// every call to `as_ref`: the build reads a leaf more than once, and checks a default from one
   /// read and keeps it from another. A source whose bytes change between reads is a logic error,
   /// as a `HashMap` key whose hash changes is. The build's outcome is then unspecified: it may
-  /// refuse, keep a default other than the one it validated, or panic in a debug build. It is never
-  /// undefined behaviour.
+  /// refuse, keep a default other than the one it validated, or panic. It is never undefined
+  /// behaviour.
   pub fn document<S>(&mut self, doc: &TypeSystemDocument<S>) -> &mut Self
   where
     S: AsRef<[u8]>,
