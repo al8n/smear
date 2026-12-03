@@ -186,14 +186,16 @@ pub(crate) const MAX_ALLOCATION_BYTES: usize = isize::MAX as usize;
 const MAX_SPANS: usize = MAX_ALLOCATION_BYTES / core::mem::size_of::<ByteRange>();
 
 /// The capacity a table grows to when it needs room for `additional` more elements and its
-/// stated limit is `limit`: doubled below the limit, as `std` grows a vector, and exactly the need
-/// where doubling would pass it.
+/// stated limit is `limit`: doubled below the limit, as `std` grows a vector, and the limit itself
+/// where doubling would pass it. That last growth is one reallocation, and the table grows no more
+/// until the limit refuses; growing by the need there instead would copy the whole table on every
+/// growth between half the limit and the limit.
 ///
 /// `first` is `std`'s first capacity for the element, so that a table below its limit grows
 /// exactly as `std` grows one. The caller has checked `len + additional` against `limit`, so the
-/// capacity never passes the limit, and a growth below it cannot overflow capacity, as `std`'s
-/// doubling does on a 32-bit target past a gigabyte. The reservation is `std`'s and infallible: an
-/// allocator refusal aborts.
+/// capacity never passes the limit, a table already at its limit is never asked to grow, and no
+/// growth can overflow capacity, as `std`'s doubling does on a 32-bit target past a gigabyte. The
+/// reservation is `std`'s and infallible: an allocator refusal aborts.
 pub(crate) fn grown_capacity(
   len: usize,
   capacity: usize,
@@ -205,12 +207,7 @@ pub(crate) fn grown_capacity(
   if needed <= capacity {
     return capacity;
   }
-  let doubled = capacity.saturating_mul(2).max(first);
-  if doubled <= limit {
-    doubled.max(needed)
-  } else {
-    needed
-  }
+  needed.max(capacity.saturating_mul(2).max(first).min(limit))
 }
 
 /// `std`'s first capacity for a vector of `T`: 8 for bytes, 4 for an element up to a kilobyte, and
