@@ -221,17 +221,27 @@ impl TextArena {
   /// [`TextArena::admit`] with the ceiling supplied, for the reason [`Interner::intern_within`]
   /// takes its two: a test can stand at a ceiling it can afford, and this is the whole mechanism.
   ///
-  /// The room is reserved fallibly, and a reservation the allocator refuses is the arena's refusal
-  /// too: on a 32-bit target one allocation stops at `isize::MAX`, inside what a `u32` offset
-  /// addresses, so an infallible one could panic on an arena the ceiling admits.
+  /// The room is reserved fallibly, as [`TextArena::grow`] reserves it, and a reservation the
+  /// allocator refuses is the arena's refusal too: on a 32-bit target one allocation stops at
+  /// `isize::MAX`, inside what a `u32` offset addresses, so an infallible one could panic on an
+  /// arena the ceiling admits.
   fn admit_within(&mut self, len: usize, max_bytes: u32) -> Option<Text> {
     match self.bound(len, max_bytes) {
-      Some(text) if self.text.try_reserve(len).is_ok() => Some(text),
+      Some(text) if self.grow(len) => Some(text),
       _ => {
         self.refused = true;
         None
       }
     }
+  }
+
+  /// Reserves `len` more bytes the ceiling has admitted: amortized growth first, and exact growth
+  /// when that fails, so that the arena refuses only a length the allocator cannot hold at all.
+  ///
+  /// Doubling is what fails first on a 32-bit target: past a gigabyte the arena cannot double
+  /// inside `isize::MAX`, though it can still grow by the length asked for.
+  fn grow(&mut self, len: usize) -> bool {
+    self.text.try_reserve(len).is_ok() || self.text.try_reserve_exact(len).is_ok()
   }
 
   /// Whether `len` more bytes would be admitted: [`TextArena::admit`]'s check, asked without

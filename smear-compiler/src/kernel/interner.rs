@@ -1,7 +1,7 @@
 //! Byte spellings interned into dense symbols, refused rather than wrapped at the arena's two
 //! ceilings.
 
-use std::{borrow::ToOwned, boxed::Box, collections::BTreeMap, vec::Vec};
+use std::{boxed::Box, collections::BTreeMap, vec::Vec};
 
 /// A dense symbol: an index into one interner's arena.
 pub trait Symbol: Copy {
@@ -178,6 +178,16 @@ pub struct InternerParts {
   pub retired: Retired,
 }
 
+/// Reserves room for `additional` more elements a ceiling has admitted: amortized growth first,
+/// and exact growth when that fails, so that a table refuses only a length the allocator cannot
+/// hold at all.
+///
+/// Doubling is what fails first on a 32-bit target: past a gigabyte a table cannot double inside
+/// `isize::MAX`, though it can still grow by what was asked for.
+fn grow<T>(table: &mut Vec<T>, additional: usize) -> bool {
+  table.try_reserve(additional).is_ok() || table.try_reserve_exact(additional).is_ok()
+}
+
 /// The map of an [`Interner`] that [`Interner::into_parts`] took apart.
 ///
 /// Nothing reads it again. It is handed back rather than dropped inside `into_parts`, so that
@@ -218,9 +228,21 @@ impl<S: Symbol> Interner<S> {
     if sym >= max_symbols {
       return self.refuse();
     }
+    // Every allocation a new spelling makes is asked for before any of them is written, and
+    // fallibly, as [`grow`] asks: a spelling the ceilings admit is refused only when the allocator
+    // cannot hold it, and that refusal leaves every table as it was. The map's node is the one
+    // allocation left infallible, and it is a few hundred bytes whatever the spelling.
+    let mut key = Vec::new();
+    if !grow(&mut self.strings, bytes.len())
+      || !grow(&mut self.spans, 1)
+      || key.try_reserve_exact(bytes.len()).is_err()
+    {
+      return self.refuse();
+    }
+    key.extend_from_slice(bytes);
     self.strings.extend_from_slice(bytes);
     self.spans.push(ByteRange::new(start, end));
-    self.map.insert(bytes.to_owned().into_boxed_slice(), sym);
+    self.map.insert(key.into_boxed_slice(), sym);
     S::from_index(sym)
   }
 
@@ -231,19 +253,24 @@ impl<S: Symbol> Interner<S> {
   /// symbol outside the arena is an out-of-bounds read or a four-billion-slot `resize`, which is a
   /// worse failure than the one being repaired. The empty range is in bounds for every arena,
   /// including one that holds nothing.
-  fn refuse(&mut self) -> S {
+  ///
+  /// Public so that a caller whose build another arena has refused can stop this one too, without
+  /// asking it to intern anything.
+  pub fn refuse(&mut self) -> S {
     if let Some(sym) = self.refused {
       return sym;
     }
     let sym = match u32::try_from(self.spans.len()) {
       // One slot short of the width, so that pushing the placeholder cannot be the thing that
-      // overflows `len`.
-      Ok(sym) if sym < u32::MAX => {
+      // overflows `len`. Grown as a spelling's span is; the first span is a few bytes, and that
+      // allocation aborts on a refusal as any small one does.
+      Ok(sym) if sym < u32::MAX && (self.spans.is_empty() || grow(&mut self.spans, 1)) => {
         self.spans.push(ByteRange::new(0, 0));
         sym
       }
-      // The symbol space is full as well. Symbol zero exists, because filling it took `2^32`
-      // accepted interns.
+      // The symbol space is full, or the span table cannot grow by the one slot. Symbol zero
+      // exists either way, since filling the space took `2^32` accepted interns and a table that
+      // cannot grow holds a span, and it stands in.
       _ => 0,
     };
     let sym = S::from_index(sym);
