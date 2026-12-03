@@ -86,9 +86,9 @@ use super::{
   recover,
   recover::{
     BLOCK_EXTENSION_TAIL_HEADS, BareHeader, BodyHeader, DEFINITION_HEADS,
-    DESCRIBED_DEFINITION_HEADS, DIRECTIVE_EXTENSION_TAIL_HEADS, OBJECT_EXTENSION_TAIL_HEADS,
-    SCALAR_EXTENSION_TAIL_HEADS, TYPE_EXTENSION_HEADS, TYPE_SYSTEM_DEFINITION_HEADS,
-    UNION_EXTENSION_TAIL_HEADS, UnionHeader,
+    DESCRIBED_DEFINITION_HEADS, DIRECTIVE_EXTENSION_TAIL_HEADS, MixedItems,
+    OBJECT_EXTENSION_TAIL_HEADS, SCALAR_EXTENSION_TAIL_HEADS, SchemaItems, TYPE_EXTENSION_HEADS,
+    TYPE_SYSTEM_DEFINITION_HEADS, UNION_EXTENSION_TAIL_HEADS, UnionHeader,
   },
   trivia::{expect, peek_as, peek_kind},
   value::Constness,
@@ -380,7 +380,7 @@ lossless_production! {
           }
           type_system_extension::<Src, Ctx>(inp, mark)
         }
-        _ => type_system_definition::<Src, Ctx>(inp, mark),
+        _ => type_system_definition::<Src, Ctx>(inp, mark, MixedItems),
       },
       _ => recover::unexpected::<Src, Ctx>(inp, DEFINITION_HEADS),
     }
@@ -405,7 +405,7 @@ lossless_production! {
           }
           type_system_extension::<Src, Ctx>(inp, mark)
         } else {
-          type_system_definition::<Src, Ctx>(inp, mark)
+          type_system_definition::<Src, Ctx>(inp, mark, SchemaItems)
         }
       }
       _ => recover::unexpected::<Src, Ctx>(inp, TYPE_SYSTEM_DEFINITION_HEADS),

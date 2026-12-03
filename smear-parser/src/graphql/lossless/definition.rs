@@ -70,7 +70,7 @@ use super::{
   directive::{directives, header_directives},
   recover,
   recover::{
-    BareHeader, BodyHeader, DESCRIBED_MEMBER_HEADS, DirectiveHeader, Header, NAME_HEADS,
+    BareHeader, BodyHeader, DESCRIBED_MEMBER_HEADS, DirectiveHeader, Header, Items, NAME_HEADS,
     OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, ROOT_OPERATION_TYPES_HEADS,
     TYPE_SYSTEM_DEFINITION_HEADS, UnionHeader, closes_enclosing_block, opener_span,
   },
@@ -384,18 +384,18 @@ lossless_production! {
 
   /// At a name where a directive definition reads a location: its report, made at once where its
   /// spelling is no location's and so in front of anything read ahead, and whether the locations
-  /// end in front of it, which [`recover::location_ends`] decides of such a name. Nothing is
-  /// consumed.
+  /// end in front of it, which [`recover::location_ends`] decides of such a name by the location
+  /// rule, `items` saying what the root around the definition reads. Nothing is consumed.
   ///
   /// **Precondition: the head is an `Identifier`.** A location is spelled in upper case and every
   /// keyword a root restarts at in lower, so a valid location costs one test of its spelling.
-  fn location_name<'inp, Src, Ctx>(inp, ends: &mut bool) {
+  fn location_name<'inp, Src, Ctx>(inp, items: impl Items, ends: &mut bool) {
     let keyword = peek_as::<Src, Ctx, ContextualKeyword>(inp)?;
     if keyword.is_some_and(is_directive_location) {
       return Ok(());
     }
     recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS)?;
-    recover::location_ends::<Src, Ctx>(inp, keyword, ends)
+    recover::location_ends::<Src, Ctx>(inp, keyword, items, ends)
   }
 
   /// One `DirectiveLocation` — **no node**, the kind space having no image for one.
@@ -422,8 +422,8 @@ lossless_production! {
   /// A leading `|` is accepted: `syntactic/`'s `directive_locations` calls `allow_leading()`.
   ///
   /// Behind a `|` each name is asked the same, and where the locations end in front of one, the
-  /// node ends holding the `|` it read.
-  fn directive_locations<'inp, Src, Ctx>(inp) {
+  /// node ends holding the `|` it read. `items` is [`location_name`]'s.
+  fn directive_locations<'inp, Src, Ctx>(inp, items: impl Items) {
     node(
       K::DirectiveLocations.raw(),
       |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
@@ -432,7 +432,7 @@ lossless_production! {
             return recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS);
           }
           let mut ends = false;
-          location_name::<Src, Ctx>(inp, &mut ends)?;
+          location_name::<Src, Ctx>(inp, items, &mut ends)?;
           if ends {
             return Ok(());
           }
@@ -443,7 +443,7 @@ lossless_production! {
             return recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS);
           }
           let mut ends = false;
-          location_name::<Src, Ctx>(inp, &mut ends)?;
+          location_name::<Src, Ctx>(inp, items, &mut ends)?;
           if ends {
             return Ok(());
           }
@@ -711,8 +711,9 @@ lossless_production! {
   /// DirectiveLocations`
   ///
   /// The one definition whose tail is mandatory in two places: the `@` before its name, and the
-  /// `on` before its locations. `syntactic/` requires both, so both are reported here.
-  fn directive_definition<'inp, Src, Ctx>(inp, mark: EventMark) {
+  /// `on` before its locations. `syntactic/` requires both, so both are reported here. `items` says
+  /// what the root around it reads, which the location rule asks.
+  fn directive_definition<'inp, Src, Ctx>(inp, mark: EventMark, items: impl Items) {
     node_at(
       mark,
       K::DirectiveDefinition.raw(),
@@ -744,14 +745,14 @@ lossless_production! {
         // where the locations end in front of it nothing is consumed and the item loop reads the
         // definition that starts there.
         match peek_kind::<Src, Ctx>(inp)? {
-          Some(Kind::Pipe) => directive_locations::<Src, Ctx>(inp),
+          Some(Kind::Pipe) => directive_locations::<Src, Ctx>(inp, items),
           Some(Kind::Identifier) => {
             let mut ends = false;
-            location_name::<Src, Ctx>(inp, &mut ends)?;
+            location_name::<Src, Ctx>(inp, items, &mut ends)?;
             if ends {
               Ok(())
             } else {
-              directive_locations::<Src, Ctx>(inp)
+              directive_locations::<Src, Ctx>(inp, items)
             }
           }
           _ => recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS),
@@ -788,8 +789,8 @@ lossless_production! {
   ///
   /// **Precondition: `mark` was minted after the caller's head peek and any description has
   /// already been committed.** The caller is [`described_type_system_definition`] or the
-  /// document-level dispatcher in `document.rs`.
-  fn type_system_definition<'inp, Src, Ctx>(inp, mark: EventMark) {
+  /// document-level dispatcher in `document.rs`, which hands in `items`, what its root reads.
+  fn type_system_definition<'inp, Src, Ctx>(inp, mark: EventMark, items: impl Items) {
     match peek_as::<Src, Ctx, ContextualKeyword>(inp)? {
       Some(ContextualKeyword::Scalar) => scalar_type_definition::<Src, Ctx>(inp, mark),
       Some(ContextualKeyword::Type) => object_type_definition::<Src, Ctx>(inp, mark),
@@ -798,7 +799,7 @@ lossless_production! {
       Some(ContextualKeyword::Enum) => enum_type_definition::<Src, Ctx>(inp, mark),
       Some(ContextualKeyword::Input) => input_object_type_definition::<Src, Ctx>(inp, mark),
       Some(ContextualKeyword::Schema) => schema_definition::<Src, Ctx>(inp, mark),
-      Some(ContextualKeyword::Directive) => directive_definition::<Src, Ctx>(inp, mark),
+      Some(ContextualKeyword::Directive) => directive_definition::<Src, Ctx>(inp, mark, items),
       // A name that is none of the eight, or no name at all. Reported and skipped —
       // `unexpected` consumes at least one token whenever input remains, which is the document
       // loops' only termination argument. The mark is left unspent, and an unspent mark
