@@ -364,6 +364,52 @@ jobs:
       env:
         PERF_BASE: ${{ inputs.base }}
       run: ci/perf/run.sh --against "$PERF_BASE"
+    # PERF EXPERIMENT ONLY, never merged: per-instruction callgrind profiles of both sides, and the
+    # two binaries, for a diagnosis. Collected at 10 and at 20 iterations, so that the difference of
+    # two files is ten iterations of the measured region and nothing else.
+    - name: perf experiment, per-instruction profiles of both sides
+      if: always() && github.event_name == 'pull_request'
+      run: |
+        set +e
+        work="${RUNNER_TEMP}/smear-perf"
+        out="$work/profile"
+        mkdir -p "$out"
+        hint=""
+        if [ "$(uname -m)" = aarch64 ]; then hint="--sim-hints=fallback-llsc"; fi
+        rows="lex_graphql_syntactic lex_graphqlx_syntactic execute_fragments_str execute_abstract_str execute_abstract_bytes validate_abstract parse_graphqlx_type_system"
+        for side in head base; do
+          bin="$(python3 ci/perf/exe_path.py "$work/$side.build.json" wall_clock)"
+          if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+            echo "profile: no $side binary"
+            continue
+          fi
+          cp "$bin" "$out/wall_clock-$side"
+          for row in $rows; do
+            for n in 10 20; do
+              (
+                valgrind --tool=callgrind --callgrind-out-file="$out/$side.$row.$n.out" \
+                  --cache-sim=yes --branch-sim=no --collect-systime=no --dump-instr=yes $hint \
+                  "$bin" --only "$row" --size lo --iterations "$n" > "$out/$side.$row.$n.log" 2>&1
+                echo "profile: $side $row n=$n exit $?"
+              ) &
+            done
+            wait
+            callgrind_annotate --threshold=100 "$out/$side.$row.20.out" \
+              > "$out/$side.$row.20.annotate.txt" 2>&1
+          done
+        done
+        gzip -9 "$out"/wall_clock-head "$out"/wall_clock-base
+        gzip -6 "$out"/*.out
+        ls -la "$out"
+        du -sh "$out"
+        exit 0
+    - name: perf experiment, keep the profiles
+      if: always() && github.event_name == 'pull_request'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: profile-${{ matrix.image }}
+        path: ${{ runner.temp }}/smear-perf/profile/
+        if-no-files-found: warn
     - name: Keep both sides' readings
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
