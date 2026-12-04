@@ -68,6 +68,22 @@
 /// ceiling lives — through `inp.state()`. Without the equality the projection has nothing to
 /// normalize against over a generic `Src`, exactly as `Kind =` does not for the token.
 ///
+/// # The `expressions;` line
+///
+/// A dialect that reads an expression through tokora's flat driver writes `expressions;` after
+/// its `dialect =` header, and each production it declares carries one bound more,
+/// [`FromExpressionRefusals`](crate::combinator::FromExpressionRefusals) over the dialect's
+/// `Brand`: the driver's `parse_into` bounds the error by a conversion from each of its four
+/// refusals, and a production that can reach an expression carries them as it carries every other
+/// conversion of the bundle. A dialect that writes no such line expands exactly as it did before
+/// the line existed, and its container converts none of the four.
+///
+/// The line is matched by two public arms that hand the productions, one at a time, to one
+/// internal arm, with the extra bound as tokens or as none. `macro_rules!` transcribes a fragment
+/// only at the depth of repetition it was matched at, so an optional header written beside the
+/// repetition over the productions could not be transcribed inside it. The recursion is as deep as
+/// one invocation has productions, well under the default limit.
+///
 /// # Why the bundle is one block, and why it is here rather than per dialect
 ///
 /// The bundle is **eight where-predicates carrying seventeen trait bounds**. Six of them are
@@ -163,13 +179,32 @@
 macro_rules! lossless_production {
   (
     dialect = $dm:ident::$dl:ident;
-    $(
-      $(#[$meta:meta])*
-      fn $name:ident<$lt:lifetime, $src:ident, $ctx:ident>(
-        $inp:ident $(, $arg:ident : $argty:ty)* $(,)?
-      ) $body:block
-    )*
-  ) => {$(
+    expressions;
+    $($production:tt)*
+  ) => {
+    $crate::lossless::lossless_production! {
+      @each [$dm $dl] [+ $crate::combinator::FromExpressionRefusals<$crate::$dm::$dl::Brand>]
+      $($production)*
+    }
+  };
+  (
+    dialect = $dm:ident::$dl:ident;
+    $($production:tt)*
+  ) => {
+    $crate::lossless::lossless_production! {
+      @each [$dm $dl] []
+      $($production)*
+    }
+  };
+  (@each [$dm:ident $dl:ident] [$($expressions:tt)*]) => {};
+  (
+    @each [$dm:ident $dl:ident] [$($expressions:tt)*]
+    $(#[$meta:meta])*
+    fn $name:ident<$lt:lifetime, $src:ident, $ctx:ident>(
+      $inp:ident $(, $arg:ident : $argty:ty)* $(,)?
+    ) $body:block
+    $($rest:tt)*
+  ) => {
     $(#[$meta])*
     pub(crate) fn $name<$lt, $src, $ctx>(
       $inp: &mut $crate::$dm::$dl::Input<$lt, '_, $src, $ctx>,
@@ -226,9 +261,15 @@ macro_rules! lossless_production {
           >
           + $crate::lossless::depth::FromNestingLimit
           + $crate::lossless::depth::FromTokenBudget
-          + ::tokora::error::MaybeTerminal,
+          + ::tokora::error::MaybeTerminal
+          $($expressions)*,
     $body
-  )*};
+
+    $crate::lossless::lossless_production! {
+      @each [$dm $dl] [$($expressions)*]
+      $($rest)*
+    }
+  };
 }
 
 /// Declares a production module's `test_support` drivers: `fn(&str) -> Parse`, one per named

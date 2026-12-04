@@ -35,6 +35,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   match keyword {
     ContextualKeyword::Schema => {
@@ -75,6 +76,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let start = description.span().start();
   type_system_definition(inp).map(|definition| {
@@ -104,6 +106,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   // `peek_head_map`, not a raw `peek`: a scanner stop must not read as "no `mod` here" and send a
   // module down the definition path — smear issue #177.
@@ -142,6 +145,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| type_system_item(inp))
     .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
@@ -178,6 +182,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let name = take_name(inp)?;
   // The `{` is confirmed here, before the body is entered, and refused with the report the brace
@@ -206,7 +211,7 @@ definition_parser!(
   pub mod_definition,
   inp,
   ModDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let description = description(inp)?;
     let keyword = take_contextual_keyword(inp, ContextualKeyword::Mod)?;
@@ -227,7 +232,7 @@ definition_parser!(
   pub type_system_definition,
   inp,
   TypeSystemDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let identifier_head =
       |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
@@ -275,7 +280,7 @@ definition_parser!(
   pub described_type_system_definition,
   inp,
   DescribedTypeSystemDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     description
       .then(type_system_definition)
@@ -297,7 +302,7 @@ definition_parser!(
   pub type_system_definition_or_extension,
   inp,
   TypeSystemDefinitionOrExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let inline_string_head =
       |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
@@ -396,6 +401,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let inline_string_head =
     |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
@@ -510,7 +516,7 @@ definition_parser!(
   pub type_system_document,
   inp,
   TypeSystemDocument<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let Spanned { span, data: entries } = type_system_item
       .repeated_while::<_, U1>(decide_document_head::<Src, Ctx>)
@@ -533,7 +539,7 @@ impl_definition_api!(
   S,
   TypeSystemDefinition<S>,
   type_system_definition,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx type-system definition with an optional description.
@@ -542,7 +548,7 @@ impl_definition_api!(
   S,
   DescribedTypeSystemDefinition<S>,
   described_type_system_definition,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx type-system definition or extension.
@@ -552,7 +558,7 @@ impl_definition_api!(
   S,
   TypeSystemDefinitionOrExtension<S>,
   type_system_definition_or_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a nonempty GraphQLx type-system document.
@@ -564,7 +570,7 @@ impl_definition_api!(
   S,
   TypeSystemDocument<S>,
   type_system_document,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses one GraphQLx type-system document entry: a `use` item, an inline module, a type-system
@@ -576,7 +582,7 @@ impl_definition_api!(
   S,
   TypeSystemItem<S>,
   type_system_item,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx inline module, `Description? mod Name { ModItem* }`.
@@ -585,5 +591,5 @@ impl_definition_api!(
   S,
   ModDefinition<S>,
   mod_definition,
-  [contextual]
+  [contextual, expressions]
 );

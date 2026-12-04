@@ -64,6 +64,24 @@ All notable changes to Smear are documented in this file.
     the lossless layer's `ListValue`, `SetValue` and `MapEntry` gain `expressions`, `ObjectField`
     and `TypedValue` gain `expression`, and `Expression` gains a getter for each of the six forms.
   - **The atoms.** `smear_parser::combinator` gains `comma` and `try_comma`.
+- `smear-parser`!: every GraphQLx syntactic production that can reach a `const { … }` block
+  bounds its error by the new `combinator::FromExpressionRefusals<GraphQLx>`: a conversion from
+  each of the four refusals tokora's flat expression driver names, an operand missing at a term or
+  after an infix operator, a repeated non-associative operator and a full operator stack. The
+  dialect's `GraphqlxErrors` and the lossless layer's `GraphqlxLosslessErrors` implement them; a
+  context whose error is a type of the caller's implements the four. No parse raises one.
+  - **Where the bound stands.** The block's productions and every production over a constant
+    value: `const_value`, `schema_value` and their lists, sets, maps, objects and defaults,
+    `const_argument(s)`, `schema_argument(s)`, `const_directive(s)`, `schema_directive(s)`, every
+    type-system definition and extension with the members, fields and arguments they hold,
+    `type_system_document` and `type_system_item`, `mod_definition`, and the methods named
+    `graphqlx`, `try_graphqlx`, `graphqlx_schema` and `try_graphqlx_schema` over them.
+  - **The executable productions that read a constant.** An executable document's constant
+    grammar and a schema position's are checked as one body, so `variable_definition`,
+    `variables_definition`, `operation_definition`, `executable_definition`,
+    `use_or_executable_definition`, `executable_document`, `document_item` and `document`, and
+    their methods, carry it too. Selection sets, fields, fragments, values with variables, types,
+    `use` trees and generics do not.
 - `smear-parser`: a GraphQLx schema position offers a `const { … }` block where its value would be
   an expression, in both layers: at an operator's token or a `(` at a value's head, and after a
   value where no second value may follow at an operator's token, a `>`, a `^`, a `(` or a number

@@ -11,7 +11,7 @@ definition_parser!(
   pub field_definition,
   inp,
   FieldDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let node_start = inp.cursor_trimmed()?;
     let description = description(inp)?;
@@ -37,7 +37,7 @@ definition_parser!(
   pub fields_definition,
   inp,
   FieldsDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     field_definition
       .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
@@ -57,7 +57,7 @@ definition_parser!(
   pub try_fields_definition,
   inp,
   ParseAttempt<FieldsDefinition<GraphqlxSlice<'inp, Src>>>,
-  [contextual],
+  [contextual, expressions],
   {
     fields_definition
       .peek_then_try::<_, U1>(decide_lbrace_opener::<Src, Ctx>)
@@ -74,7 +74,7 @@ impl_definition_api!(
   S,
   FieldDefinition<S>,
   field_definition,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a nonempty GraphQLx SDL fields definition.
@@ -83,5 +83,5 @@ impl_definition_api!(
   S,
   FieldsDefinition<S>,
   fields_definition,
-  [contextual]
+  [contextual, expressions]
 );

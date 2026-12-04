@@ -48,7 +48,7 @@ definition_parser!(
   pub enum_value_definition,
   inp,
   EnumValueDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let node_start = inp.cursor_trimmed()?;
     let description = description(inp)?;
@@ -70,7 +70,7 @@ definition_parser!(
   pub enum_values_definition,
   inp,
   EnumValuesDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     enum_value_definition
       .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
@@ -90,7 +90,7 @@ definition_parser!(
   pub try_enum_values_definition,
   inp,
   ParseAttempt<EnumValuesDefinition<GraphqlxSlice<'inp, Src>>>,
-  [contextual],
+  [contextual, expressions],
   {
     enum_values_definition
       .peek_then_try::<_, U1>(decide_lbrace_opener::<Src, Ctx>)
@@ -117,6 +117,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let name = definition_name(inp)?;
   let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
@@ -142,7 +143,7 @@ definition_parser!(
   pub enum_type_definition,
   inp,
   EnumTypeDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Enum)?.start();
     enum_after_keyword(inp, start)
@@ -156,7 +157,7 @@ impl_definition_api!(
   S,
   EnumValueDefinition<S>,
   enum_value_definition,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a nonempty GraphQLx SDL enum-values definition.
@@ -165,7 +166,7 @@ impl_definition_api!(
   S,
   EnumValuesDefinition<S>,
   enum_values_definition,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx enum type definition.
@@ -176,5 +177,5 @@ impl_definition_api!(
   S,
   EnumTypeDefinition<S>,
   enum_type_definition,
-  [contextual]
+  [contextual, expressions]
 );

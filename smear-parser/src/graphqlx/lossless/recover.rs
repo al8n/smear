@@ -1265,6 +1265,7 @@ use crate::lossless::lossless_production;
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// A list ran to end of input before its `]` arrived. [`crate::lossless::recover::unclosed`]
   /// with this pair's marker.
@@ -1455,6 +1456,7 @@ lossless_production! {
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// The token at `at` of the peek window, the head at 0, read through the narrowest window that
   /// holds it, and only where the active cache retains that window: [`Seen::Short`] where it does
