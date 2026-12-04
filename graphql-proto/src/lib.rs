@@ -93,8 +93,9 @@
 //! its own — is §7.1.7. Citations in the rest of this crate still read against October 2021, so a
 //! `§7.1.2` met in `error.rs` is today's §7.1.6.
 //!
-//! What this crate does **not** do is write any of the three out. §7.2's serialization format is
-//! the driver's, for the reason a leaf is.
+//! [`json`] writes an execution result and a request error result out as draft §7.2.1 JSON, and a
+//! response stream's results one at a time. A leaf inside them is still the driver's to write,
+//! through a closure the driver passes, for the reason a leaf is the driver's.
 //!
 //! # Scope
 //!
@@ -481,6 +482,10 @@ mod response;
 mod subscribe;
 #[cfg(any(feature = "std", feature = "alloc"))]
 mod values;
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub mod json;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]

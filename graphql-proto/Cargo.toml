@@ -32,10 +32,16 @@ default = ["std"]
 # standard library seeds; under `std` the map hashes with `std::hash::RandomState`. `dep:` creates
 # no feature of its own, so neither dependency is a switch to witness.
 #
+# Both tiers also turn on the three crates `json` uses — `smear-lexer` for a GraphQL string
+# literal's cooking, and the two number formatters below — because `json` is heap code and is
+# compiled exactly when a tier is on. None of the three links `alloc` by itself, so a required
+# edge would build; it would also put them in a build with no tier, which compiles nothing that
+# names them.
+#
 # Each tier forwards to `serde` weakly, so the feature below takes the tier the build has and
 # turning a tier on never turns `serde` on.
-alloc = ["smear-parser/alloc", "smear-compiler/alloc", "tokora/alloc", "dep:indexmap", "dep:foldhash", "serde?/alloc"]
-std = ["smear-parser/std", "smear-compiler/std", "tokora/std", "dep:indexmap", "indexmap?/std", "foldhash?/std", "serde?/std"]
+alloc = ["smear-parser/alloc", "smear-compiler/alloc", "tokora/alloc", "dep:indexmap", "dep:foldhash", "dep:smear-lexer", "smear-lexer?/alloc", "dep:itoa", "dep:zmij", "serde?/alloc"]
+std = ["smear-parser/std", "smear-compiler/std", "tokora/std", "dep:indexmap", "indexmap?/std", "foldhash?/std", "dep:smear-lexer", "smear-lexer?/std", "dep:itoa", "dep:zmij", "serde?/std"]
 
 # `Serialize` and `Deserialize` for `Limits`, so a deployment can read its ceilings from its own
 # configuration; a field the input leaves out takes its default. `Extensions` has neither:
@@ -55,6 +61,35 @@ indexmap = { version = "2.14", default-features = false, optional = true }
 foldhash = { version = "0.2", default-features = false, optional = true }
 
 serde = { workspace = true, optional = true }
+
+# `json`'s cooking of a GraphQL string literal — `string_value_pieces_from_str` — is the lexer's
+# reading of a `StringValue`, the one in this workspace. The crate is in the graph through
+# `smear-parser` already; this edge names it.
+smear-lexer = { workspace = true, optional = true }
+
+# ── THE TWO NUMBER FORMATTERS, BEHIND THE TIERS WITH THE MODULE THAT USES THEM ──────────────
+#
+# `json` renders an integer with `itoa` and a double with `zmij`. Turning a number into text is the
+# one part of a JSON writer that is genuinely hard to beat and is already solved twice over, and
+# these two are checkable facts rather than reputation:
+#
+#   * `itoa` is ALREADY IN THIS WORKSPACE'S GRAPH — `serde_json`, the JSON writer's oracle among
+#     `smear`'s dev-dependencies, pulls it — so it is a new edge and not a new crate in the tree.
+#   * `zmij` is the same author's Schubfach + yy double-to-string, and is the only new crate.
+#
+# Both are `#![no_std]` with ZERO dependencies, which is what makes them coherent with the point of
+# the module they arrived for. That module exists so this workspace can stop depending on serde,
+# whose two crates are `std`-only in a stack carrying a no-std tier; replacing them with anything
+# heavier would undo the reason for doing it. They came here from `smear` with the module, which
+# moved below the facade so the server's machine could use it (`smear` mounts the machine, and
+# Cargo refuses a package cycle).
+#
+# `ryu` IS THE STALE ANSWER, recorded so the next reader does not "correct" this. serde_json
+# 1.0.151's own dependency list is `itoa, memchr, serde, serde_core, zmij` — no `ryu` — and `ryu`
+# is not in this workspace's lock file at all. `zmij` is its successor and ships a
+# `ryu_comparison` benchmark of its own.
+itoa = { version = "1", default-features = false, optional = true }
+zmij = { version = "1", default-features = false, optional = true }
 
 [dev-dependencies]
 # The unit tests build a `Schema` from SDL, which is `smear-compiler/graphql`. A dev-dependency

@@ -698,8 +698,12 @@ pub const EXEMPTIONS: &[Exemption] = &[
   // its output-side `&str`s are bytes on the way OUT rather than a caller's document on the way
   // in. The five that really are a document — a literal's source spelling, and the request's text
   // at four doors — are recorded as debt with an issue.
+  //
+  // The module is `graphql-proto`'s, which `smear` re-exports whole as `smear::json`, so the census
+  // reads it where it is declared: under `smear::proto`, the path this table mounts that crate at.
+  // The two doors that take a `WriteJson` are `smear`'s own and are read in `smear::json`.
   Exemption {
-    module: "smear::json",
+    module: "smear::proto::json",
     entry: "Json::string",
     param: "value",
     kind: Kind::NotSource,
@@ -707,7 +711,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: JSON_OUTPUT,
   },
   Exemption {
-    module: "smear::json",
+    module: "smear::proto::json",
     entry: "Object::key",
     param: "key",
     kind: Kind::NotSource,
@@ -715,7 +719,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: JSON_OUTPUT,
   },
   Exemption {
-    module: "smear::json",
+    module: "smear::proto::json",
     entry: "Json::graphql_string",
     param: "literal",
     kind: Kind::Tracked,
@@ -734,7 +738,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
              is the whole of what it has to widen here.",
   },
   Exemption {
-    module: "smear::json::response",
+    module: "smear::json",
     entry: "write_response",
     param: "document",
     kind: Kind::Tracked,
@@ -742,7 +746,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: WRITER_DOCUMENT,
   },
   Exemption {
-    module: "smear::json::response",
+    module: "smear::proto::json::response",
     entry: "write_response_with",
     param: "document",
     kind: Kind::Tracked,
@@ -750,7 +754,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: WRITER_DOCUMENT,
   },
   Exemption {
-    module: "smear::json::response",
+    module: "smear::json",
     entry: "write_request_error_result",
     param: "document",
     kind: Kind::Tracked,
@@ -758,12 +762,28 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: WRITER_DOCUMENT,
   },
   Exemption {
-    module: "smear::json::response",
+    module: "smear::proto::json::response",
     entry: "write_request_error_result_with",
     param: "document",
     kind: Kind::Tracked,
     issue: Some(122),
     reason: WRITER_DOCUMENT,
+  },
+  // ── The RFC 8259 reader, the writer's other half ─────────────────────────────────────────────
+  Exemption {
+    module: "smear::proto::json::reader",
+    entry: "read",
+    param: "input",
+    kind: Kind::Structural,
+    issue: None,
+    reason: "A JSON text, which RFC 8259 §8.1 requires to be UTF-8 between systems, so the narrow \
+             type is the format's and not this crate's: a caller holding the body as bytes runs \
+             `core::str::from_utf8` over it once, which is the pass a byte door would have to make \
+             before it could hand out a `&str` of anything it read. Nothing the reader returns \
+             borrows the input — every string is decoded into the tape's own arena — so widening \
+             the parameter would change what is checked where and not what is held. The design \
+             takes `&str` (smear I/O design §9.1) and the machine is its caller. Test 3 does not \
+             acquit it because a free function with a `usize` beside it has no source type to hold.",
   },
 ];
 

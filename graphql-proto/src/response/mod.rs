@@ -426,7 +426,7 @@ impl fmt::Display for Segment<'_> {
 ///
 /// Thirty-two [`Segment`]s is 512 bytes of automatic storage, held for the length of one
 /// `write!` and by a function that cannot recurse — a fixed frame cost of the kind
-/// [`itoa`](https://docs.rs/itoa)'s and `zmij`'s number buffers already are, one crate up.
+/// [`itoa`](https://docs.rs/itoa)'s and `zmij`'s number buffers already are in the JSON writer.
 ///
 /// Chosen against what a response path *is* rather than as a round number. A segment is a field a
 /// query asked for or an index into a list the driver returned, so a path is as deep as the
@@ -533,10 +533,10 @@ struct Window<'w, 'r> {
 ///
 /// **This was found as a dismissal and not as a defect**, which is worth recording where the next
 /// reader will meet it: the allocation below was enumerated, and then crossed off because the JSON
-/// writer one crate up reaches paths through `collect_into`. It is off *that* caller's path and it
-/// is public, and `Debug`/`Display` are how anything else reaches a path — so the criterion was
-/// about the wrong caller, and a `log::warn!` carrying a request-shaped path was enough to abort
-/// the process. A dismissal by entry point has to name the *widest* entry point.
+/// writer, then in `smear`, reaches paths through `collect_into`. It is off *that* caller's path
+/// and it is public, and `Debug`/`Display` are how anything else reaches a path — so the criterion
+/// was about the wrong caller, and a `log::warn!` carrying a request-shaped path was enough to
+/// abort the process. A dismissal by entry point has to name the *widest* entry point.
 ///
 /// **There is deliberately no random accessor.** `get(i)` over upward links costs the depth per
 /// call, so the `0..len()` loop every caller eventually writes over it is exactly the quadratic
@@ -883,8 +883,8 @@ impl core::iter::FusedIterator for PathIter<'_> {}
 // the links themselves can. A slot reached twice counts twice, because that is precisely the
 // defect.
 //
-// `smear`'s JSON writer counts document bytes for the same reason and by the same rule; this is
-// that instrument, one crate down, where the traversal actually happens.
+// The JSON writer counts document bytes for the same reason and by the same rule; this is that
+// instrument, in the module where the traversal actually happens.
 //
 // ── AND WHY ALLOCATIONS, BESIDE IT RATHER THAN INSTEAD OF IT ──────────────────────────────────
 //
@@ -1037,14 +1037,17 @@ fn refused(size: usize) -> bool {
 ///
 /// A size threshold rather than a switch, because the window has to be wide enough to include the
 /// buffer under test and narrow enough to exclude the harness's own housekeeping.
+///
+/// Crate-visible for the reason [`allocations`] is: the JSON writer's door gates arm this one
+/// allocator too.
 #[cfg(all(test, feature = "std"))]
-fn refuse_allocations_of_at_least(size: usize) {
+pub(crate) fn refuse_allocations_of_at_least(size: usize) {
   REFUSE_AT_LEAST.with(|threshold| threshold.set(size));
 }
 
 /// Puts this thread's allocator back.
 #[cfg(all(test, feature = "std"))]
-fn allow_allocations() {
+pub(crate) fn allow_allocations() {
   REFUSE_AT_LEAST.with(|threshold| threshold.set(usize::MAX));
 }
 
@@ -1107,8 +1110,8 @@ impl<V> fmt::Debug for Node<'_, V> {
   /// Because it recursed to do it, one frame per level of a response whose depth is the client's:
   /// measured at **1 088 bytes per level** on this host, and `{:?}` on a 4 000-deep response
   /// overflowed a test thread's stack and took the process with it. It is the same defect
-  /// [`Path`]'s formatters had, met on the other fatal axis — the writer's `data` walk one crate up
-  /// was moved onto an explicit stack for exactly this reason, and a `Debug` that recurses through
+  /// [`Path`]'s formatters had, met on the other fatal axis — the JSON writer's `data` walk was
+  /// moved onto an explicit stack for exactly this reason, and a `Debug` that recurses through
   /// the same tree hands the depth straight back to whoever logs a response.
   ///
   /// So the shape is the fix rather than a stack: a formatter that descends needs somewhere to keep
@@ -1118,8 +1121,8 @@ impl<V> fmt::Debug for Node<'_, V> {
   /// **And nothing is lost that this impl was ever able to give.** It already refuses to render a
   /// value — [`Node::Leaf`] prints as `<leaf>`, because `V` carries no [`Debug`](fmt::Debug) bound
   /// anywhere a driver value is reached — so it was never a rendering of the response. Whatever
-  /// wants that wants `smear`'s draft §7.2.1 JSON writer, which is written for it, runs on an
-  /// explicit stack and can refuse.
+  /// wants that wants the draft §7.2.1 JSON writer in this crate's `json` module, which is written
+  /// for it, runs on an explicit stack and can refuse.
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Null => f.write_str("null"),

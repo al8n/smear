@@ -1,11 +1,11 @@
-//! Unit gates over the parts of the writer that are not reachable from `tests/json_writer.rs`:
-//! the escaping map, the two string-cooking walks, the line/column arithmetic, and the three costs
-//! a remote client chooses.
+//! Unit gates over the parts of the writer that are not reachable from `smear`'s
+//! `tests/json_writer.rs`: the escaping map, the two string-cooking walks, the line/column
+//! arithmetic, and the three costs a remote client chooses.
 //!
 //! **The cost gates are here rather than in the integration target for one reason**: the
-//! instrument is the library's own. `response::visited` and `response::allocations` are
+//! instrument is the library's own. `response::visited` and the crate's `allocations` counter are
 //! `#[cfg(test)]` and so are invisible across a crate boundary, and the gate has to drive
-//! `write_response` itself — one that called the resolver directly could not see a writer that
+//! `write_response_with` itself — one that called the resolver directly could not see a writer that
 //! built a fresh index per error, which is the defect one edit away from the one being fixed.
 //!
 //! The round-trip gate is the integration target, because its whole point is to read the output
@@ -22,8 +22,20 @@
 //! so a walk that recurses aborts the whole test binary, and no build profile, inlining decision
 //! or frame layout can render an abort as a pass. Surviving `N` levels on `S` bytes proves the walk
 //! spends fewer than `S / N` bytes per level, and each gate states that bound for its own `S` and
-//! `N`: `on_a_small_stack` has the argument, `value_depth` the value walk's numbers and
-//! `the_response_depth_does_not_reach_the_native_stack` the response walk's.
+//! `N`: `on_a_small_stack` has the argument and
+//! `the_response_depth_does_not_reach_the_native_stack` the response walk's numbers. The value
+//! walk's gates are `smear`'s, beside `smear::json::materialized`, which is where the walk is.
+//!
+//! # Under Miri
+//!
+//! Six tests here carry `#[cfg_attr(miri, ignore)]`, each for its kind, which its reason names: the
+//! two byte gates and the two allocation gates assert the shape of the work, the native-stack gate
+//! witnesses a stack an interpreter does not have, and the allocator's door is read on fixtures of
+//! a megabyte of document and a thousand levels of response. None of them is a question of
+//! undefined behaviour. Their two controls, `the_byte_gate_counts` and
+//! `the_allocation_gate_counts`, run the same instruments on small fixtures and are interpreted,
+//! and so is every behavioural test. This module moved here from `smear`, which no Miri cell
+//! selects, so it was not interpreted at all before.
 
 use super::{
   Error, Json,
@@ -570,7 +582,6 @@ fn the_index_agrees_with_the_prefix_walk_it_replaced() {
 
 use core::fmt;
 
-use graphql_proto::{Executor, Leaf, Response, Values};
 use smear_compiler::schema::Schema;
 use smear_lexer::{
   limits::SyntacticLimits,
@@ -583,9 +594,10 @@ use smear_parser::graphql::{
   syntactic::{GraphqlLexer, executable_document, type_system_document},
 };
 
-use super::{
-  response::{allocations, allow_allocations, refuse_allocations_of_at_least, visited},
-  write_response_with,
+use super::{response::visited, write_response_with};
+use crate::{
+  Executor, Leaf, Response, Values,
+  response::{allocations, allow_allocations, refuse_allocations_of_at_least},
 };
 
 /// The smallest value space an execution can have: one object, and one integer.
@@ -758,6 +770,14 @@ fn visits(query: &str) -> u64 {
 const BYTES_PER_LOCATION: u64 = 512;
 
 /// Each additional error costs the writer a bounded look at the document, not a walk of it.
+#[cfg_attr(
+  miri,
+  ignore = "A COST GATE, AND MIRI PRICES A DIFFERENT THING. What is asserted below is document \
+            bytes per resolved location, up to 2 048 failed fields, which is the shape of the \
+            work and not a question of undefined behaviour. `the_byte_gate_counts` runs the same \
+            instrument on 64 failed fields and IS interpreted. Declared in `ci/miri_scope.py`'s \
+            ignore table, which is what stops this from being a coverage cut nobody chose."
+)]
 #[test]
 fn each_location_costs_a_constant_number_of_bytes() {
   let mut previous = (8usize, visits(&aliased(8, 0)));
@@ -778,6 +798,15 @@ fn each_location_costs_a_constant_number_of_bytes() {
 /// The sharper half of the same property, and the one an index rebuilt inside the loop would fail
 /// while still passing the marginal gate above: with the error count held fixed, growing the
 /// document must cost what reading it once costs, and nothing per error.
+#[cfg_attr(
+  miri,
+  ignore = "A COST GATE, AND MIRI PRICES A DIFFERENT THING. What is asserted below is document \
+            bytes across 512 failed fields over sixteen kilobytes of padding, which is the shape \
+            of the work and not a question of undefined behaviour. `the_byte_gate_counts` runs \
+            the same instrument on a small fixture and IS interpreted. Declared in \
+            `ci/miri_scope.py`'s ignore table, which is what stops this from being a coverage cut \
+            nobody chose."
+)]
 #[test]
 fn the_document_is_read_once_however_many_locations_are_resolved() {
   const K: usize = 512;
@@ -926,7 +955,7 @@ const RESPONSE_STACK: usize = 64 * 1024;
 // to rule a recursion out.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(
-  RESPONSE_STACK < (DEEPEST + 1) * core::mem::size_of::<graphql_proto::Children<'static, Cell>>(),
+  RESPONSE_STACK < (DEEPEST + 1) * core::mem::size_of::<crate::Children<'static, Cell>>(),
   "the response stack is no longer smaller than one cursor per level of the deepest response, so \
    surviving it does not rule a recursion out"
 );
@@ -988,6 +1017,15 @@ fn response_on_a_small_stack(depth: usize) -> String {
 ///
 /// The stack is not smaller because the walk itself has to fit in every configuration the suite
 /// runs in: measured, it survives 16 KiB in debug, a quarter of this.
+#[cfg_attr(
+  miri,
+  ignore = "A NATIVE-STACK WITNESS, AND AN INTERPRETER HAS NO NATIVE STACK. What is read below is \
+            that a 2 047-level response is written on a 64 KiB thread, which an interpreter \
+            neither enforces nor overflows, so surviving it there proves nothing; and the fixture \
+            is parsed, executed and written at that depth. The walk itself is interpreted on the \
+            shallow fixtures beside it. Declared in `ci/miri_scope.py`'s ignore table, which is \
+            what stops this from being a coverage cut nobody chose."
+)]
 #[test]
 fn the_response_depth_does_not_reach_the_native_stack() {
   let written = with_room(|| response_on_a_small_stack(DEEPEST));
@@ -1124,6 +1162,15 @@ const ALLOCATIONS_PER_WRITE: u64 = 1;
 /// the only instrument that can still see it. The byte gates never look at the frames at all. So
 /// the reading below is the third axis, and the plant for it was checked against both of the
 /// others: they do not move.
+#[cfg_attr(
+  miri,
+  ignore = "AN ALLOCATION GATE, AND NOT A MIRI SUBJECT. What is asserted below is how many times \
+            writing a 1 024-level response goes to the allocator, which is the shape of an \
+            allocation and not a question of undefined behaviour. `the_allocation_gate_counts` \
+            runs the same instrument on a small fixture and IS interpreted. Declared in \
+            `ci/miri_scope.py`'s ignore table, which is what stops this from being a coverage cut \
+            nobody chose."
+)]
 #[test]
 fn the_frame_stack_is_one_allocation_however_deep_the_response() {
   let (shallow, deep) = with_room(|| (written(SHALLOW), written(DEEP)));
@@ -1185,6 +1232,15 @@ const ALLOCATIONS_PER_RESPONSE: u64 = 3;
 /// path in a deeply nested `data` — the reading that moves if a buffer is grown **per level**, on
 /// either of the two that are sized by a depth. Neither fixture subsumes the other, which is the
 /// same lesson as the three counters and is why both are here.
+#[cfg_attr(
+  miri,
+  ignore = "AN ALLOCATION GATE, AND NOT A MIRI SUBJECT. What is asserted below is one allocation \
+            per buffer across 2 048 failed fields and a 1 024-level chain, which is the shape of \
+            an allocation and not a question of undefined behaviour. `the_allocation_gate_counts` \
+            runs the same instrument on a small fixture and IS interpreted. Declared in \
+            `ci/miri_scope.py`'s ignore table, which is what stops this from being a coverage cut \
+            nobody chose."
+)]
 #[test]
 fn a_whole_response_is_one_allocation_per_buffer() {
   for k in [8usize, 2048] {
@@ -1312,260 +1368,6 @@ fn into_a_string(depth: usize) -> u64 {
   )
 }
 
-// ---------------------------------------------------------------------------------------------
-// axis four: a VALUE's depth, which no ceiling in this stack has ever counted
-// ---------------------------------------------------------------------------------------------
-//
-// ── WHY A FOURTH SECTION, WHEN THE THIRD SAID THE LIST WAS CLOSED ─────────────────────────────
-//
-// It was closed over the wrong extent. The table in `json::response`'s header enumerated every
-// buffer THAT FILE grows and called the enumeration exhaustive; the defect that survived it grew
-// the NATIVE STACK, in a SIBLING MODULE, on a subject the response's own depth does not describe.
-// An axis list is only as good as the set of functions it is crossed with, and the census was
-// {heap} × {json::response} while the defect was at {native stack} × {json::materialized}.
-//
-// So the enumeration this file's gates now stand for is the product, and it is in `super`'s header
-// where both modules can be named. What is added here is the pair of gates the product's fourth
-// cell needs: a value's depth on the native stack, which is survived, and a value's depth on the
-// heap, which is counted.
-//
-// ── AND WHY THE ALLOCATION READING IS NOT THE ONE THAT SEES THE DEFECT ────────────────────────
-//
-// Said plainly so that nobody reads it as the gate for the recursion: the recursion allocated
-// NOTHING. Its whole cost was native frames. The allocation reading below is a gate on the
-// structure that REPLACED it — the frames must grow geometrically and not once per level — which is
-// the same relationship the third axis has to the second, one subject over. The gate that fails on
-// the recursion is the small-stack one below, and it fails LOUDLY: it does not assert anything at
-// all — it aborts, the way the defect did.
-#[cfg(feature = "materialized-numbers")]
-mod value_depth {
-  use smear_lexer::tokora::{Parse as _, Parser, span::AsSpan};
-  use smear_parser::graphql::{
-    GraphQL,
-    ast::materialized as tree,
-    error::GraphqlErrors,
-    syntactic::{GraphqlLexer, value::materialized::const_value},
-  };
-
-  use super::{
-    super::{
-      Error, Json, WriteJson,
-      response::{allocations, allow_allocations, refuse_allocations_of_at_least},
-    },
-    Void, on_a_small_stack,
-  };
-
-  /// The value tree these fixtures are built at.
-  ///
-  /// **The width is arbitrary here and named once so that it reads that way.** What this module
-  /// measures is the *walk* — native frames, heap frames, what happens when the allocator says no
-  /// — and a walk over a list of lists never reaches an `Int` leaf at all. Either width would give
-  /// the same numbers; `i64` is the one the response writer's string branch is reachable at, so it
-  /// is the less trivial of the two to have chosen.
-  type ConstInputValue<S> = tree::ConstInputValue<S, i64>;
-  type ConstList<S> = tree::ConstList<S, i64>;
-
-  /// One value, parsed from the GraphQL literal that spells it.
-  fn leaf(literal: &'static str) -> ConstInputValue<&'static str> {
-    Parser::with_parser::<
-      GraphqlLexer<'_, str>,
-      ConstInputValue<&'static str>,
-      GraphqlErrors<&'static str>,
-      _,
-      GraphQL,
-    >(const_value::<_, _, i64>)
-    .parse_str(literal)
-    .expect("the fixture is a constant GraphQL value")
-  }
-
-  /// A value `depth` lists deep with a `null` at the bottom.
-  ///
-  /// **Built by wrapping and not by parsing**, and that is the finding rather than a convenience:
-  /// the parser has a nesting ceiling and is itself a recursive descent, so a literal this deep
-  /// would be refused before it could be built. `ConstList::new` is public, the variant is public,
-  /// and a driver's value does not come from this crate's parser at all — it comes from whatever
-  /// the driver resolved. Nothing between that constructor and the sink has ever looked at how
-  /// deep the result is.
-  pub(super) fn deep(depth: usize) -> ConstInputValue<&'static str> {
-    let mut value = leaf("null");
-    let span = *value.as_span();
-    for _ in 0..depth {
-      value = ConstInputValue::List(ConstList::new(span, std::vec![value].into()));
-    }
-    value
-  }
-
-  /// Releases a fixture, which is now the ordinary thing to do with one.
-  ///
-  /// # It used to take the value apart a level at a time, and that is the finding
-  ///
-  /// `ConstInputValue`'s **derived** `Drop` glue recursed, so letting one of these fixtures fall
-  /// out of scope aborted the process at a depth well below the ones measured here — whether or
-  /// not the writer was ever called. Every fixture in this module therefore had to dismantle what
-  /// it built, and the comment that said so named the repair it was waiting for.
-  ///
-  /// That repair landed: the tree carries a hand-written `Drop` that moves its children onto a
-  /// heap worklist, so releasing a value nested the way the grammar nests one spends a constant
-  /// native stack at any depth — which is what these fixtures are. (A value nested through a
-  /// caller-instantiated source type is a different shape and still aborts; `al8n/smear#176`, and
-  /// nothing here builds one.) **This function dropping its argument on the floor is the gate**,
-  /// and it is kept rather than inlined at the three call sites because a `dismantle` that went
-  /// back to being needed is the thing to notice.
-  pub(super) fn dismantle(value: ConstInputValue<&'static str>) {
-    drop(value);
-  }
-
-  /// The shallower of the two depths the allocation counts are taken at.
-  const SHALLOW: usize = 64;
-
-  /// The deeper one, sixteen times further down — `super`'s pair, kept the same so the two
-  /// subjects' numbers can be read side by side.
-  const DEEP: usize = 1024;
-
-  /// Allocating events one write of a `depth`-deep value costs.
-  fn allocated(depth: usize) -> u64 {
-    let value = deep(depth);
-    let mut sink = Void::default();
-    let before = allocations();
-    value
-      .write_json(&mut Json::new(&mut sink))
-      .expect("a value the allocator has room for is writable");
-    let cost = allocations() - before;
-    dismantle(value);
-    cost
-  }
-
-  /// The frames a value walk grows are its only allocation, and they double rather than crawl.
-  ///
-  /// # What this can and cannot see
-  ///
-  /// It cannot see the defect it was written beside — a recursive walk allocates **zero** and
-  /// passes every bound below. What it pins is the structure that replaced the recursion, on the
-  /// axis the replacement moved the cost onto, which is exactly the relationship
-  /// `the_frame_stack_is_one_allocation_however_deep_the_response` has to the response walk.
-  ///
-  /// The bound is logarithmic and not the constant the response walk gets, because the reservation
-  /// here cannot be exact: nothing recorded a value's depth and measuring one costs a walk with the
-  /// same stack. `json::materialized`'s header argues that at length. Measured on this tree: **5**
-  /// at depth 64 and **9** at depth 1 024. Measured with `try_reserve` replaced by
-  /// `try_reserve_exact(1)` — the reservation that is exact and therefore per level: **64** and
-  /// **1 024**.
-  #[test]
-  fn a_value_walks_frames_are_the_only_thing_it_allocates() {
-    // A scalar opens no container, and `Vec::new` does not allocate — so the overwhelmingly common
-    // leaf, the one a schema without a composite custom scalar has, costs nothing at all. Without
-    // this the bound below could be met by a walk that allocated once for every value.
-    for scalar in ["null", "true", r#""text""#, "1", "1.5", "ENUM"] {
-      let value = leaf(scalar);
-      let mut sink = Void::default();
-      let before = allocations();
-      value
-        .write_json(&mut Json::new(&mut sink))
-        .expect("writable");
-      assert_eq!(
-        allocations() - before,
-        0,
-        "writing the scalar {scalar} went to the allocator"
-      );
-    }
-
-    for depth in [SHALLOW, DEEP] {
-      // A doubling sequence from an empty `Vec`, plus room for the first request being for more
-      // than one frame. Linear growth is `depth`, which no slack on a logarithm reaches.
-      let bound = u64::from(depth.ilog2()) + 2;
-      let cost = allocated(depth);
-      assert!(
-        cost <= bound,
-        "writing a value {depth} lists deep cost {cost} allocating events against a bound of \
-         {bound}; the frames are being grown once per level rather than doubled"
-      );
-    }
-  }
-
-  /// The stack the value walk is written on: 512 KiB.
-  ///
-  /// What it is sized from is on [`a_value_deeper_than_the_old_abort_writes_on_a_small_stack`].
-  const SMALL_STACK: usize = 512 * 1024;
-
-  /// How deep the survival gate's fixture is.
-  ///
-  /// Deep enough that [`SMALL_STACK`] leaves less than a return address per level — more than
-  /// 131 072 levels for a four-byte pointer, 65 536 for an eight-byte one — and no deeper than the
-  /// fixture stays cheap to build, write and release on every run: measured, 200 000 levels take
-  /// about 70 ms in debug.
-  const PAST_THE_OLD_ABORT: usize = 200_000;
-
-  // A call saves its return address, which is a pointer wide, so no recursion spends less than
-  // that per level. The stack has to leave less than that per level of the fixture for surviving
-  // it to rule a recursion out, whatever the pointer width.
-  const _: () = assert!(
-    SMALL_STACK < PAST_THE_OLD_ABORT * core::mem::size_of::<usize>(),
-    "the fixture is no longer deep enough for its stack to rule a recursion out: the stack leaves \
-     at least a return address per level"
-  );
-
-  /// A value far past the depth the recursion died at is built, written and released on a stack too
-  /// small for any recursion.
-  ///
-  /// **The gate that fails the way the defect did**, and the only one this module has for the
-  /// native stack. A walk that recursed does not fail it — it aborts the whole test binary with
-  /// `SIGABRT`, which is the same signal the finding is about and is not a failure any assertion
-  /// can be written to be kinder about.
-  ///
-  /// # What surviving proves
-  ///
-  /// The fixture is [`PAST_THE_OLD_ABORT`] = 200 000 levels, built, written and released on
-  /// [`SMALL_STACK`] = 524 288 bytes, so a walk that survives spent fewer than 524 288 / 200 000 =
-  /// 2.62 bytes of native stack per level, whatever its frame layout. **No recursion spends that
-  /// little**: a call saves its return address, which is a pointer wide, and the assertion above
-  /// holds this arithmetic to that. Measured, the recursion this was checked against — `write_json`
-  /// planted as a recursive function over the same tree — spends 288 bytes per level in debug and
-  /// 128 in release, which is 110 and 49 times the bound, and aborts here in both. Building and
-  /// releasing the fixture are inside the same window, so a release that recursed fails it the
-  /// same way.
-  #[test]
-  fn a_value_deeper_than_the_old_abort_writes_on_a_small_stack() {
-    let written = on_a_small_stack(SMALL_STACK, || {
-      let value = deep(PAST_THE_OLD_ABORT);
-      let mut out = String::new();
-      value
-        .write_json(&mut Json::new(&mut out))
-        .expect("writable");
-      dismantle(value);
-      out
-    });
-
-    // And it is the right response and not merely a response: the surviving process is the
-    // finding, but a walk that survived by stopping early would be a different defect at the same
-    // signal.
-    assert_eq!(written.len(), 2 * PAST_THE_OLD_ABORT + 4);
-    let (open, rest) = written.split_at(PAST_THE_OLD_ABORT);
-    let (leaf, close) = rest.split_at(4);
-    assert!(open.bytes().all(|byte| byte == b'['), "{}", &open[..8]);
-    assert_eq!(leaf, "null");
-    assert!(close.bytes().all(|byte| byte == b']'), "{}", &close[..8]);
-  }
-
-  /// Writes a 4 096-deep value with the allocator refusing any single request of `refuse_at` bytes
-  /// or more.
-  ///
-  /// The value walk's own row of
-  /// `super::every_buffer_the_writer_grows_refuses_rather_than_aborts`, which is where the argument
-  /// for the instrument is. Here because `deep` is. Straight through the trait, so the frames are
-  /// the only request there is, and the refusal is not a coincidence of one platform's layout: a
-  /// frame holds a slice cursor, so it cannot be under two words, and 4 096 of them are at least
-  /// sixteen times the threshold. Nothing else in the window asks the allocator for anything.
-  pub(super) fn a_value_the_allocator_may_refuse(refuse_at: usize) -> Result<(), Error> {
-    let value = deep(4096);
-    let mut sink = Void::default();
-    refuse_allocations_of_at_least(refuse_at);
-    let outcome = value.write_json(&mut Json::new(&mut sink));
-    allow_allocations();
-    dismantle(value);
-    outcome
-  }
-}
-
 // ── the door itself: what happens when the allocator says no ─────────────────────────────────
 
 /// The size, in bytes, above which the armed allocator answers no.
@@ -1591,14 +1393,14 @@ const NEVER: usize = usize::MAX;
 /// allocation-error handler and aborts. So the instrument is an allocator that says no, and the
 /// reading is that the call *returned at all*.
 ///
-/// # Four fixtures, because a refusal has to be attributable
+/// # Three fixtures, because a refusal has to be attributable
 ///
-/// One armed threshold and four shapes, each arranged so that exactly one of the writer's four
-/// buffers is a request above it. A single fixture with all four live would report "one of them
-/// refused" and would pass with the other three nailed shut, which is this file's recurring
-/// failure in miniature.
+/// One armed threshold and three shapes, each arranged so that exactly one of the writer's three
+/// buffers in this crate is a request above it. A single fixture with all three live would report
+/// "one of them refused" and would pass with the other two nailed shut, which is this file's
+/// recurring failure in miniature. The fourth buffer, the value walk's frames, is `smear`'s, and
+/// its fixture is there, beside the walk.
 ///
-/// - **the value walk's frames** — the trait method alone, so nothing else is even asked for;
 /// - **`data`'s frame stack** — a 1 024-level response with no errors, so neither the index nor the
 ///   path buffer is built;
 /// - **the checkpoint index** — one error in a document padded to a megabyte, where the response is
@@ -1606,14 +1408,18 @@ const NEVER: usize = usize::MAX;
 /// - **the path buffer** — one error at the bottom of a 1 024-level chain, whose document is small
 ///   enough that the index is well under the threshold and whose frames are never reached, because
 ///   §7.1 writes `errors` before `data`.
+#[cfg_attr(
+  miri,
+  ignore = "THE ALLOCATOR'S DOOR, READ ON FIXTURES AN INTERPRETER CANNOT AFFORD. What is asserted \
+            below is that a write returns `Error::Allocation` when the counting allocator answers \
+            null, which is a property of three `try_reserve` calls and not a question of undefined \
+            behaviour; its fixtures are a megabyte of document and two 1 024-level chains, parsed, \
+            executed and written twice each. The allocator itself is interpreted in the shallow \
+            gates beside it. Declared in `ci/miri_scope.py`'s ignore table, which is what stops \
+            this from being a coverage cut nobody chose."
+)]
 #[test]
 fn every_buffer_the_writer_grows_refuses_rather_than_aborts() {
-  #[cfg(feature = "materialized-numbers")]
-  door(
-    "the value walk's frames",
-    value_depth::a_value_the_allocator_may_refuse,
-  );
-
   let (frames, path) = with_room(|| {
     (
       (refused_frame_stack(REFUSE_AT), refused_frame_stack(NEVER)),
