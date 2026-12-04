@@ -3,7 +3,7 @@
 //!
 //! # Why the gate is here and not in the serialiser that met the defect
 //!
-//! `smear`'s JSON writer is where the cost was *observed* — it is the only caller that consumes a
+//! The JSON writer is where the cost was *observed* — it is the only caller that consumes a
 //! whole path for every error in a response — but the walk is this module's, and a gate placed on
 //! one consumer says nothing about the next one. So the instruments are on the derivation itself:
 //! [`super::traversals`] counts every slot a path derivation reaches, through the one private
@@ -545,7 +545,7 @@ fn the_root_is_the_empty_path() {
 // response, one allocation per path. They were complete about that door and they were read as
 // though they were complete about `Path`. They were not, and the row that fell through the gap had
 // been *enumerated* — an infallible `Vec::with_capacity` in the iterator, crossed off a census on
-// the grounds that the JSON writer one crate up does not reach it.
+// the grounds that the JSON writer, then in `smear`, does not reach it.
 //
 // It does not. `Debug` and `Display` do, `Error`'s own `Debug` renders a path through them, and the
 // depth is the client's — so one `log::warn!` about a deep field error was an abort. A dismissal by

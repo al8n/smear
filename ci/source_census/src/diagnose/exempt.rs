@@ -350,7 +350,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
              al8n/smear#126's own first correction asks for. Recorded, not accepted.",
   },
   Exemption {
-    path: "smear::json::Error",
+    path: "smear::proto::json::Error",
     kind: Kind::Tracked,
     element: None,
     issue: Some(126),

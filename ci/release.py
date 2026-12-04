@@ -65,7 +65,7 @@ INTERNAL_EDGES = {
     "smear-lexer": frozenset(),
     "smear-parser": frozenset(("smear-lexer",)),
     "smear-compiler": frozenset(("smear-lexer", "smear-parser")),
-    "graphql-proto": frozenset(("smear-compiler", "smear-parser")),
+    "graphql-proto": frozenset(("smear-compiler", "smear-lexer", "smear-parser")),
     "smear": frozenset((
         "graphql-proto", "smear-compiler", "smear-lexer", "smear-parser",
     )),

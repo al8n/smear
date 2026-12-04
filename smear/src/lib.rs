@@ -4,27 +4,30 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 
-// THE ALIAS IS BACK, AND `json` IS WHY. It left when this crate lost its last module — every
-// member carries its own, and an umbrella that forwards a `no_std` stack must not itself link
-// `std` — and the note that replaced it said `json` did not bring it back "because it writes into
-// a caller's `core::fmt::Write` and allocates nothing at all". That sentence was true of the
-// module as first written and is no longer true of it: both of the writer's walks over
-// attacker-shaped input now run on the heap rather than on the native stack or on a rescan, which
-// is two `Vec`s and the reason for each is in `json::response`. The claim it replaces is in
-// `json`'s own header, restated as what the two allocations cost rather than deleted.
+// THE ALIAS IS HERE FOR `json::materialized`, the one module of this crate's own code. Every
+// member carries its own alias, and an umbrella that forwards a `no_std` stack must not itself
+// link `std`. The JSON writer brought the alias back while it was this crate's module, because its
+// walks over attacker-shaped input run on the heap; the writer is `graphql-proto`'s now, and what
+// is left here that allocates is the value walk's frame stack, a `Vec` whose reason is in
+// `json::materialized`'s header.
 //
-// Gated on `alloc` and `proto` without `std`: with `std` the module's `std::` paths are the
-// standard library's, and without `proto` there is no module to need it. `#[cfg]`d rather than
-// unconditional so that a lexer-only or parser-only build — neither of which has anything to
-// allocate — still links neither `alloc` nor `std` through this file. Every member spells the
-// alias the same way and for the same reason, and the `#[allow]` is the workspace-wide exception
-// `unused_extern_crates = "deny"` requires: the users are feature-gated, so a configuration that
-// compiles none of them would otherwise fail on the item itself.
-#[cfg(all(not(feature = "std"), feature = "alloc", feature = "proto"))]
+// Gated on `alloc`, `proto` and `materialized-numbers` without `std`: with `std` the module's
+// `std::` paths are the standard library's, and without the two features there is no module to
+// need it. `#[cfg]`d rather than unconditional so that a lexer-only or parser-only build — neither
+// of which has anything to allocate — still links neither `alloc` nor `std` through this file.
+// Every member spells the alias the same way and for the same reason, and the `#[allow]` is the
+// workspace-wide exception `unused_extern_crates = "deny"` requires: the users are feature-gated,
+// so a configuration that compiles none of them would otherwise fail on the item itself.
+#[cfg(all(
+  not(feature = "std"),
+  feature = "alloc",
+  feature = "proto",
+  feature = "materialized-numbers"
+))]
 #[allow(unused_extern_crates)]
 extern crate alloc as std;
 
-#[cfg(all(feature = "proto", feature = "std"))]
+#[cfg(all(feature = "proto", feature = "materialized-numbers", feature = "std"))]
 #[allow(unused_extern_crates)]
 extern crate std;
 
@@ -244,21 +247,19 @@ pub mod analysis {
   pub use smear_compiler::graphqlx;
 }
 
-// THE ONE MODULE OF THIS CRATE'S OWN CODE (`analysis` above only holds a re-export), and it is
-// here rather than one layer down for a stated reason.
+// `json` IS `graphql-proto`'s, RE-EXPORTED WHOLE, AND ONE MODULE OF THIS CRATE'S OWN CODE IS IN
+// IT (`analysis` above only holds a re-export).
 //
-// `graphql-proto` refuses to write a response out because writing one means writing the driver's
-// `V`, and `Values` asks eight structural questions of which none is "write this". The
-// materialised value layer is what closed that: with a concrete value tree there is something to
-// write, and the writer belongs ABOVE both — over `proto` for the response and over `parser` for
-// the values — which is this crate and no other. Neither layer grows a question it should not
-// have.
+// The writer was this crate's module, above both the response and the materialised value tree. It
+// moved into `graphql-proto` when the server's machine needed it below this facade, which mounts
+// the machine: Cargo refuses a package cycle. The glob keeps every `smear::json::…` path a consumer
+// writes.
 //
-// Gated on `proto` and a tier, `std` or `alloc`, alone. The materialised implementations inside it
-// need `materialized-numbers` too and carry their own `#[cfg]`, so the module and the number
-// formatters are in every `proto` build with a tier whether or not the value trees are, and
-// `cargo hack --each-feature --features alloc` compiles it in the `proto` cell rather than only
-// under `--all-features`. NO NEW FEATURE: a `json` feature would be one more cell in each of
+// What stays here is `materialized`, the `WriteJson` implementation for the materialised value
+// tree: `materialized-numbers` is this crate's feature, and `graphql-proto` has none to gate it on.
+//
+// Gated on `proto` and a tier, `std` or `alloc`, alone, which is exactly when `graphql-proto`
+// compiles the module. NO NEW FEATURE: a `json` feature would be one more cell in each of
 // `ci/hack.sh`'s passes and a pair `ci/feature_reachability.py` would have to be told about, to
 // gate a module that is already exactly as reachable as the crate it writes.
 #[cfg(all(any(feature = "std", feature = "alloc"), feature = "proto"))]
@@ -266,7 +267,20 @@ pub mod analysis {
   docsrs,
   doc(cfg(all(any(feature = "std", feature = "alloc"), feature = "proto")))
 )]
-pub mod json;
+pub mod json {
+  //! Draft §7.2.1 JSON: the writer for the draft §7.1 response the executor builds.
+  //!
+  //! The module is `graphql-proto`'s `json`, re-exported here whole, so every path in it is the
+  //! one a consumer of this crate already writes. `materialized`, behind `materialized-numbers`,
+  //! is this crate's own: the writer's implementation for the materialised value tree.
+
+  #[doc(inline)]
+  pub use graphql_proto::json::*;
+
+  #[cfg(feature = "materialized-numbers")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "materialized-numbers")))]
+  pub mod materialized;
+}
 
 #[doc(hidden)]
 pub mod __private {

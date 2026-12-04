@@ -1,16 +1,17 @@
-//! Draft §7.2.1 JSON serialisation, for the draft §7.1 response `graphql-proto` builds.
+//! Draft §7.2.1 JSON serialisation, for the draft §7.1 response this crate builds.
 //!
-//! # Why this is here and not one layer down
+//! # Why this is here, and the one part that is not
 //!
-//! `graphql-proto`'s header says it does not write a response out, and that refusal was never
-//! arbitrary: writing one means writing the driver's `V`, and
-//! [`Values`](crate::proto::Values) asks eight structural questions of which none is
-//! *write this*. A crate that cannot render a leaf cannot render the tree the leaves are in.
+//! The writer was a module of `smear`, above both the response and the materialised value tree. It
+//! moved into this crate when the server's machine needed it below the facade: `smear` mounts the
+//! machine, the machine depends on this crate, and Cargo refuses a package cycle. `smear`
+//! re-exports this module whole as `smear::json`, so no path a consumer writes changed.
 //!
-//! What unblocked it is the materialised value layer — with
-//! [`parser::graphql::ast::materialized`](crate::parser::graphql::ast::materialized) there is a
-//! concrete tree to write, so the writer lives *above* both and neither layer has to grow a
-//! *write this* question. [`materialized`] holds the implementation, one for every width.
+//! It still does not write a driver's leaf. [`Values`](crate::Values) asks eight structural
+//! questions and none of them is *write this*, so a leaf reaches the writer through [`WriteJson`] or
+//! through the closure [`write_response_with`] takes, and the driver supplies either. The one
+//! [`WriteJson`] this workspace ships, for the materialised value tree at every width, stays in
+//! `smear` as `smear::json::materialized`, behind that crate's `materialized-numbers`.
 //!
 //! # What the writer refuses to guess
 //!
@@ -57,9 +58,9 @@
 //!   per error.
 //! - A **materialised value** is walked on an explicit stack of its own, for the same reason `data`
 //!   is and against a depth that is bounded by even less: a value lives *inside* one response
-//!   position, so nothing in this stack — not [`Response::depth`](crate::proto::Response::depth),
-//!   not `graphql-proto`'s ceilings, not the parser's nesting limit — has ever looked at how deep
-//!   one is. [`materialized`] has that argument and the numbers.
+//!   position, so nothing in this stack — not [`Response::depth`](crate::Response::depth), not
+//!   this crate's ceilings, not the parser's nesting limit — has ever looked at how deep one is.
+//!   `smear::json::materialized` has that argument and the numbers.
 //!
 //! # What can grow without bound, and the argument that this list is all of it
 //!
@@ -117,8 +118,8 @@
 //! | `response::write_node`'s frame stack | heap | the response's depth, recorded by the executor | one `try_reserve_exact`, [`Error::Allocation`] |
 //! | `write_response_with`'s `segments` | heap | the deepest error path in the response | one `try_reserve` per path, [`Error::Allocation`] |
 //! | `response::Locations`'s checkpoints | heap | the document's length | one `try_reserve_exact`, [`Error::Allocation`] |
-//! | [`materialized`]'s value stack | heap | the value's own nesting, which nothing recorded | `try_reserve` per level, amortised, [`Error::Allocation`] |
-//! | every walk in this module | native stack | **nothing recurses**: `write_node`, the value walk, the string-cooking walk `smear-lexer` runs for it, the location arithmetic and the escape scan are loops, and the only frame locals that are not words are [`itoa`]'s and [`zmij`]'s fixed buffers | — |
+//! | `smear::json::materialized`'s value stack | heap | the value's own nesting, which nothing recorded | `try_reserve` per level, amortised, [`Error::Allocation`] |
+//! | every walk in this module, and the value walk | native stack | **nothing recurses**: `write_node`, the value walk, the string-cooking walk `smear-lexer` runs for it, the location arithmetic and the escape scan are loops, and the only frame locals that are not words are [`itoa`]'s and [`zmij`]'s fixed buffers | — |
 //! | the caller's `write_leaf`, `WriteJson` and `Display` | both | the caller's | the caller's |
 //!
 //! **And which rows are measured, said exactly, because "measured" is what the last enumeration
@@ -127,7 +128,7 @@
 //! apart for the frames, two error counts for the index and the path, two value depths for the
 //! value stack. Then an allocator that says no — again one fixture per buffer, so that the refusal
 //! is attributable — against which the write **returns** [`Error::Allocation`] rather than
-//! aborting. The
+//! aborting. The value stack's two readings are `smear`'s tests, beside the walk. The
 //! native-stack row is witnessed rather than measured, for the two walks that could plausibly grow,
 //! `write_node` and the value walk: each is run at a depth that a recursion could not survive, on a
 //! stack too small for one, so a walk that recursed would abort the test binary instead of reading
@@ -139,14 +140,14 @@
 //! The last row is the boundary and not an omission. `write_leaf` is a closure, a driver's
 //! [`WriteJson`] is a driver's, and [`Json::display`] renders whatever `Display` it was handed; a
 //! recursive one spends native frames this module cannot count. What this module owes is that
-//! *it* adds no unbounded term, and `graphql-proto`'s own `Display` adds none.
+//! *it* adds no unbounded term, and this crate's own `Display` adds none.
 //!
 //! # The third thing an enumeration can get wrong: its dismissals
 //!
 //! The axis list closed which resources exist and the extent closed which functions they are
 //! crossed with. Neither says anything about the rows that were *reached and then crossed off*, and
 //! that is where the round after this table found its defect. The census behind it had a row for
-//! `graphql-proto`'s path iterator — an infallible allocation sized by the client — dismissed with
+//! this crate's path iterator — an infallible allocation sized by the client — dismissed with
 //! **"not on the writer's path"**. It was not on the writer's path. It was public, it backed
 //! `Debug` and `Display`, and logging a deep path aborted the process. The criterion was sound and
 //! the caller it was applied to was the wrong one.
@@ -176,13 +177,9 @@ pub use response::{
 
 mod response;
 
-#[cfg(feature = "materialized-numbers")]
-#[cfg_attr(docsrs, doc(cfg(feature = "materialized-numbers")))]
-pub mod materialized;
-
-// `std` as well as `test`: the module drives threads, a counting `System` allocator and
+// `std` as well as `test`: the module drives threads, the crate's counting `System` allocator and
 // `thread_local!` counters, all of which are `std`'s, and `format!`/`String` unqualified besides, so
-// it does not compile as the `no_std` row `--no-default-features --features proto` builds it.
+// it does not compile as the `no_std` row `--no-default-features --features alloc` builds it.
 #[cfg(all(test, feature = "std"))]
 mod tests;
 
@@ -230,24 +227,25 @@ pub enum Error {
   /// native stack survived.
   ///
   /// - `data`'s **frame stack**, one frame per open container, reserved from
-  ///   [`Response::depth`](crate::proto::Response::depth).
-  /// - An error's **response path**, reserved from [`Path::len`](crate::proto::Path::len) through
-  ///   [`Path::collect_into`](crate::proto::Path::collect_into).
+  ///   [`Response::depth`](crate::Response::depth).
+  /// - An error's **response path**, reserved from [`Path::len`](crate::Path::len) through
+  ///   [`Path::collect_into`](crate::Path::collect_into).
   /// - The **checkpoint index** over the document, reserved from the document's length.
   /// - A materialised **value's own frames**, grown amortised because nothing recorded a value's
-  ///   depth and measuring one costs a walk with the same stack — see [`materialized`].
+  ///   depth and measuring one costs a walk with the same stack — see `smear::json::materialized`.
   ///
   /// The first three are reserved once from a quantity known before the fill and the fourth is not,
-  /// which is a difference in exactness and not in the door: all four are `try_reserve`, and
-  /// `tests::every_buffer_the_writer_grows_refuses_rather_than_aborts` puts each of them on its own
-  /// fixture under an allocator that says no and reads back this variant from a call that returned.
+  /// which is a difference in exactness and not in the door: all four are `try_reserve`. This
+  /// module's `tests::every_buffer_the_writer_grows_refuses_rather_than_aborts` puts each of the
+  /// first three on its own fixture under an allocator that says no and reads back this variant
+  /// from a call that returned, and `smear`'s tests do the same for the fourth, beside its walk.
   ///
   /// # Why a refusal is an answer here rather than a reason to die
   ///
   /// The first two are as large as the response is deep, and how deep a response is depends on the
   /// query and on how many list elements the driver returned; the third is a fixed fraction of a
   /// document a client sent; the fourth is as deep as a value the driver built, which no ceiling
-  /// anywhere in this stack bounds at all. `graphql-proto`'s ceilings bound the first three and the
+  /// anywhere in this stack bounds at all. This crate's ceilings bound the first three and the
   /// ceilings are configurable, so the largest admissible response is a deployment's decision —
   /// which makes "the allocator said no" something a server should be able to *say*, mid-response,
   /// rather than something it dies of. `Vec::push` and `Vec::with_capacity` would both have called
@@ -292,16 +290,14 @@ impl From<fmt::Error> for Error {
 
 /// A value that can write itself as one JSON value.
 ///
-/// Implemented here for the materialised constant value tree at every width (see
-/// [`materialized`]); a driver whose
-/// values are self-describing implements it for its own type and gets
-/// [`write_response`] for free.
+/// Implemented in `smear` for the materialised constant value tree at every width
+/// (`smear::json::materialized`); a driver whose values are self-describing implements it for its
+/// own type and gets [`write_response`] for free.
 ///
 /// **A handle is not self-describing**, and that is why [`write_response_with`] exists: a driver
 /// whose `V` is an index into a table it owns cannot answer from `&self` alone, so it passes a
-/// closure that has the table in scope. This is the same division
-/// [`Values`](crate::proto::Values) draws by taking `&self` alongside every value it is
-/// asked about, arrived at from the writing side.
+/// closure that has the table in scope. This is the same division [`Values`](crate::Values) draws
+/// by taking `&self` alongside every value it is asked about, arrived at from the writing side.
 pub trait WriteJson {
   /// Writes `self` as exactly one JSON value.
   ///
@@ -451,7 +447,7 @@ impl<W: fmt::Write> Json<W> {
   ///
   /// Escaped as it streams: the rendering is never assembled in a buffer, so a response with four
   /// hundred field errors allocates four hundred times nothing here too, which is the property
-  /// `graphql-proto`'s error table exists to keep.
+  /// this crate's error table exists to keep.
   pub fn display(&mut self, value: &dyn fmt::Display) -> Result<(), Error> {
     use fmt::Write as _;
 
@@ -501,21 +497,23 @@ impl<W: fmt::Write> Json<W> {
 
   /// Writes one of JSON's structural characters.
   ///
-  /// **Not public, and not a general escape hatch.** [`Array`] and [`Object`] are how structure is
+  /// **Not API, and not a general escape hatch.** [`Array`] and [`Object`] are how structure is
   /// written, and the whole point of them is that the separators are not the caller's to remember.
   /// The walks that cannot use them are the ones that run on an explicit stack so the native one
-  /// does not grow — `response::write_node` over the response, and [`materialized`]'s over a
-  /// value — because a scoped writer cannot be *kept* on such a stack: each one borrows the
+  /// does not grow — `response::write_node` over the response, and `smear::json::materialized`'s
+  /// over a value — because a scoped writer cannot be *kept* on such a stack: each one borrows the
   /// [`Json`] the enclosing one already borrows. Those walks place their own separators, and this
   /// is the door they do it through.
   ///
   /// **Two callers and not one, which is the same exception rather than a widened one.** It was one
   /// when only the response was walked iteratively; the second arrived when the value walk stopped
-  /// recursing, for the identical reason and with the identical borrow in the way. Being private is
-  /// what keeps the exception to callers that have made that argument — a third one is a
-  /// conversation, not an import.
+  /// recursing, for the identical reason and with the identical borrow in the way. It was private
+  /// while both callers were in one crate. The value walk stayed in `smear` when this module moved
+  /// here, because `materialized-numbers` is that crate's feature, so the door is `pub` for it and
+  /// `#[doc(hidden)]` for everyone else: a third caller is still a conversation, not an import.
+  #[doc(hidden)]
   #[inline]
-  fn punct(&mut self, ch: char) -> Result<(), Error> {
+  pub fn punct(&mut self, ch: char) -> Result<(), Error> {
     self.out.write_char(ch)?;
     Ok(())
   }

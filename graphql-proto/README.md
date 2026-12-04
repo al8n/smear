@@ -24,7 +24,7 @@ schema at execution time does not put the front end in the graph.
 
 | Feature | Description | Default |
 |---------|-------------|---------|
-| `alloc` | The executor, the response tree, the request errors and the `Values` trait, without the standard library. `std` gives the same API; with neither, the crate is `no_std` and exports nothing. Implied by no feature | |
+| `alloc` | The executor, the response tree, the request errors, the `Values` trait and the `json` writer, without the standard library. `std` gives the same API; with neither, the crate is `no_std` and exports nothing. Implied by no feature | |
 | `std` | Standard library support, and with it the executor; it does not turn `alloc` on. Off, the crate is `no_std` | ✓ |
 | `serde` | `Serialize` and `Deserialize` for `Limits`, so a deployment can read the executor's ceilings from its own configuration; a field the input leaves out takes its default. Implies no tier | |
 

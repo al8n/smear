@@ -698,8 +698,11 @@ pub const EXEMPTIONS: &[Exemption] = &[
   // its output-side `&str`s are bytes on the way OUT rather than a caller's document on the way
   // in. The five that really are a document — a literal's source spelling, and the request's text
   // at four doors — are recorded as debt with an issue.
+  //
+  // The module is `graphql-proto`'s, which `smear` re-exports whole as `smear::json`, so the census
+  // reads it where it is declared: under `smear::proto`, the path this table mounts that crate at.
   Exemption {
-    module: "smear::json",
+    module: "smear::proto::json",
     entry: "Json::string",
     param: "value",
     kind: Kind::NotSource,
@@ -707,7 +710,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: JSON_OUTPUT,
   },
   Exemption {
-    module: "smear::json",
+    module: "smear::proto::json",
     entry: "Object::key",
     param: "key",
     kind: Kind::NotSource,
@@ -715,7 +718,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: JSON_OUTPUT,
   },
   Exemption {
-    module: "smear::json",
+    module: "smear::proto::json",
     entry: "Json::graphql_string",
     param: "literal",
     kind: Kind::Tracked,
@@ -734,7 +737,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
              is the whole of what it has to widen here.",
   },
   Exemption {
-    module: "smear::json::response",
+    module: "smear::proto::json::response",
     entry: "write_response",
     param: "document",
     kind: Kind::Tracked,
@@ -742,7 +745,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: WRITER_DOCUMENT,
   },
   Exemption {
-    module: "smear::json::response",
+    module: "smear::proto::json::response",
     entry: "write_response_with",
     param: "document",
     kind: Kind::Tracked,
@@ -750,7 +753,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: WRITER_DOCUMENT,
   },
   Exemption {
-    module: "smear::json::response",
+    module: "smear::proto::json::response",
     entry: "write_request_error_result",
     param: "document",
     kind: Kind::Tracked,
@@ -758,7 +761,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: WRITER_DOCUMENT,
   },
   Exemption {
-    module: "smear::json::response",
+    module: "smear::proto::json::response",
     entry: "write_request_error_result_with",
     param: "document",
     kind: Kind::Tracked,
