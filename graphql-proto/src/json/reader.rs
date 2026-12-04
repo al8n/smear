@@ -53,10 +53,16 @@
 //! - **Time.** One pass over the input, plus a sort of each object's names when it closes, for the
 //!   duplicate check: O(k log k) comparisons for an object of k members, and never a comparison of
 //!   every pair, which a client could make quadratic with one wide object.
+//! - **One allocation each.** The arena is reserved at the input's length before the first byte is
+//!   read, so by the bound above it never grows. The entries, the stack of open arrays and objects
+//!   and the open objects' names grow as `std` grows a vector until doubling would pass what one
+//!   allocation of them can hold, `isize::MAX` bytes; then to that ceiling, once, and one element
+//!   more is [`ReadErrorKind::TapeTooLarge`]. Doubling past it, as `Vec::push` does, would panic on
+//!   a 32-bit target instead.
 //!
-//! An allocator that refuses aborts the process, as `Vec` and `String` do. The bounds above are
-//! stated on the input, and the caller bounds the input: the machine refuses an `operations` field
-//! or a plain body past its configured size before the reader sees it.
+//! Below those ceilings an allocator that refuses aborts the process, as `Vec` and `String` do.
+//! The bounds above are stated on the input, and the caller bounds the input: the machine refuses
+//! an `operations` field or a plain body past its configured size before the reader sees it.
 //!
 //! # What it does not decide
 //!
@@ -115,17 +121,7 @@ pub const DEFAULT_MAX_DEPTH: usize = 64;
 /// assert_eq!(refused.offset(), 9);
 /// ```
 pub fn read(input: &str, max_depth: usize) -> Result<Tape, ReadError> {
-  Reader {
-    input,
-    bytes: input.as_bytes(),
-    at: 0,
-    max_depth,
-    entries: Vec::new(),
-    arena: String::with_capacity(input.len()),
-    stack: Vec::new(),
-    names: Vec::new(),
-  }
-  .document()
+  Reader::new(input, max_depth).document()
 }
 
 /// One JSON text, read: every value and name in it, owned.
@@ -373,8 +369,10 @@ impl ReadError {
   ///
   /// The offending byte for most kinds. For [`ReadErrorKind::UnexpectedEnd`] it is the input's
   /// length; for an escape it is the escape's backslash; for [`ReadErrorKind::DuplicateKey`] it is
-  /// the opening quote of the first name that repeats an earlier one; and for
-  /// [`ReadErrorKind::TooDeep`] it is the bracket that would have opened one level too many.
+  /// the opening quote of the first name that repeats an earlier one; for
+  /// [`ReadErrorKind::TooDeep`] it is the bracket that would have opened one level too many; and
+  /// for [`ReadErrorKind::TapeTooLarge`] it is the first byte of the value or name that did not
+  /// fit.
   #[inline]
   pub const fn offset(&self) -> usize {
     self.offset
@@ -417,6 +415,15 @@ pub enum ReadErrorKind {
   DuplicateKey,
   /// More arrays and objects open at once than `max_depth` admits.
   TooDeep,
+  /// More than one allocation can hold on this target: the tape's entries, the stack of open arrays
+  /// and objects, or the names of the open objects would pass `isize::MAX` bytes.
+  ///
+  /// A limit of the representation, not of RFC 8259 and not one a caller sets. Each of the three
+  /// is refused at its own ceiling, before the push that would pass it, and nowhere below it: an
+  /// allocator that refuses memory below a ceiling aborts the process, as `std`'s collections do.
+  /// On a 32-bit target, where one allocation stops near 2 GiB, a text of more than a hundred
+  /// megabytes can reach one.
+  TapeTooLarge,
 }
 
 impl fmt::Display for ReadErrorKind {
@@ -431,6 +438,7 @@ impl fmt::Display for ReadErrorKind {
       Self::LoneSurrogate => "a \\u escape naming half of a surrogate pair alone",
       Self::DuplicateKey => "a name repeated in one object",
       Self::TooDeep => "more arrays and objects open at once than the reader admits",
+      Self::TapeTooLarge => "more than one allocation on this target can hold",
     })
   }
 }
@@ -449,7 +457,27 @@ struct Reader<'i> {
   /// The names of every object still open, outermost first, so a closing object's own names are
   /// the stack's top run.
   names: Vec<Name>,
+  /// The most entries the tape may hold: [`MAX_ENTRIES`], which only a test lowers.
+  entry_limit: usize,
+  /// The most frames the stack may hold: [`MAX_FRAMES`], which only a test lowers.
+  frame_limit: usize,
+  /// The most names [`names`](Self::names) may hold: [`MAX_NAMES`], which only a test lowers.
+  name_limit: usize,
 }
+
+/// The most bytes one allocation can hold on this target: `isize::MAX`, about 2 GiB on a 32-bit
+/// target.
+const MAX_ALLOCATION_BYTES: usize = isize::MAX as usize;
+
+/// The most entries one allocation of them can hold on this target.
+const MAX_ENTRIES: usize = MAX_ALLOCATION_BYTES / core::mem::size_of::<Entry>();
+
+/// The most frames one allocation of them can hold on this target, which only a `max_depth` above
+/// it lets a text reach.
+const MAX_FRAMES: usize = MAX_ALLOCATION_BYTES / core::mem::size_of::<Frame>();
+
+/// The most names one allocation of them can hold on this target.
+const MAX_NAMES: usize = MAX_ALLOCATION_BYTES / core::mem::size_of::<Name>();
 
 /// An array or object [`Reader`] has opened and not yet closed.
 struct Frame {
@@ -470,7 +498,25 @@ struct Name {
   at: usize,
 }
 
-impl Reader<'_> {
+impl<'i> Reader<'i> {
+  /// A reader at the start of `input`, its tables empty and their ceilings the target's.
+  fn new(input: &'i str, max_depth: usize) -> Self {
+    Self {
+      input,
+      bytes: input.as_bytes(),
+      at: 0,
+      max_depth,
+      entries: Vec::new(),
+      // The arena is never longer than the input, so this is its one allocation.
+      arena: String::with_capacity(input.len()),
+      stack: Vec::new(),
+      names: Vec::new(),
+      entry_limit: MAX_ENTRIES,
+      frame_limit: MAX_FRAMES,
+      name_limit: MAX_NAMES,
+    }
+  }
+
   /// Reads the text's one value, and refuses anything but whitespace after it.
   ///
   /// One loop and no recursion: the outer loop reads a value's first token, and a container's
@@ -507,7 +553,7 @@ impl Reader<'_> {
         Some(b'"') => {
           self.at = at + 1;
           let text = self.string()?;
-          self.entries.push(Entry::String(text));
+          self.push_entry(Entry::String(text), at)?;
         }
         Some(b't') => self.literal(b"true", Entry::Bool(true))?,
         Some(b'f') => self.literal(b"false", Entry::Bool(false))?,
@@ -566,18 +612,27 @@ impl Reader<'_> {
     self.at = at + 1;
     let entry = self.entries.len();
     let open = Extent { end: 0, len: 0 };
-    self.entries.push(if object {
-      Entry::Object(open)
-    } else {
-      Entry::Array(open)
-    });
-    self.stack.push(Frame {
+    self.push_entry(
+      if object {
+        Entry::Object(open)
+      } else {
+        Entry::Array(open)
+      },
+      at,
+    )?;
+    let frame = Frame {
       entry,
       len: 0,
       object,
       names: self.names.len(),
-    });
-    Ok(())
+    };
+    push_within(&mut self.stack, frame, self.frame_limit, at)
+  }
+
+  /// Appends the entry of the value or name whose first byte is at `at`, or refuses it there when
+  /// the tape is at its ceiling.
+  fn push_entry(&mut self, entry: Entry, at: usize) -> Result<(), ReadError> {
+    push_within(&mut self.entries, entry, self.entry_limit, at)
   }
 
   /// Closes the innermost open array or object, whose closing bracket has been read: its entry
@@ -639,8 +694,8 @@ impl Reader<'_> {
     }
     self.at = at + 1;
     let text = self.string()?;
-    self.entries.push(Entry::String(text));
-    self.names.push(Name { text, at });
+    self.push_entry(Entry::String(text), at)?;
+    push_within(&mut self.names, Name { text, at }, self.name_limit, at)?;
 
     self.skip_whitespace();
     let colon = self.at;
@@ -773,8 +828,7 @@ impl Reader<'_> {
       }
     }
     self.at = at + word.len();
-    self.entries.push(entry);
-    Ok(())
+    self.push_entry(entry, at)
   }
 
   /// Reads a number, whose first byte (`-` or a digit) is at the cursor, and keeps its spelling.
@@ -817,7 +871,7 @@ impl Reader<'_> {
       end: self.arena.len() + (at - start),
     };
     self.arena.push_str(&input[start..at]);
-    self.entries.push(Entry::Number(text));
+    self.push_entry(Entry::Number(text), start)?;
     self.at = at;
     Ok(())
   }
@@ -854,4 +908,79 @@ fn digits(bytes: &[u8], mut at: usize) -> usize {
     at += 1;
   }
   at
+}
+
+/// Appends `element` to `table`, whose ceiling is `limit` elements, growing it as
+/// [`reserve_within`] does; or, when the table is at its ceiling, refuses with
+/// [`ReadErrorKind::TapeTooLarge`] at `at` before anything grows.
+fn push_within<T>(
+  table: &mut Vec<T>,
+  element: T,
+  limit: usize,
+  at: usize,
+) -> Result<(), ReadError> {
+  if table.len() >= limit {
+    return Err(ReadError::new(ReadErrorKind::TapeTooLarge, at));
+  }
+  reserve_within(table, 1, limit);
+  table.push(element);
+  Ok(())
+}
+
+// The growth rule below is the schema build's (`smear-compiler`'s interner), which is private to
+// that crate.
+
+/// The capacity a table grows to when it needs room for `additional` more elements and its
+/// stated limit is `limit`: doubled below the limit, as `std` grows a vector, and the limit itself
+/// where doubling would pass it. That last growth is one reallocation, and the table grows no more
+/// until the limit refuses; growing by the need there instead would copy the whole table on every
+/// growth between half the limit and the limit.
+///
+/// `first` is `std`'s first capacity for the element, so that a table below its limit grows
+/// exactly as `std` grows one. The caller has checked `len + additional` against `limit`, so the
+/// capacity never passes the limit, a table already at its limit is never asked to grow, and no
+/// growth can overflow capacity, as `std`'s doubling does on a 32-bit target past a gigabyte. The
+/// reservation is `std`'s and infallible: an allocator refusal aborts.
+fn grown_capacity(
+  len: usize,
+  capacity: usize,
+  additional: usize,
+  first: usize,
+  limit: usize,
+) -> usize {
+  let needed = len.saturating_add(additional);
+  if needed <= capacity {
+    return capacity;
+  }
+  needed.max(capacity.saturating_mul(2).max(first).min(limit))
+}
+
+/// `std`'s first capacity for a vector of `T`: 8 for bytes, 4 for an element up to a kilobyte, and
+/// 1 past that.
+const fn first_capacity<T>() -> usize {
+  match core::mem::size_of::<T>() {
+    1 => 8,
+    size if size <= 1024 => 4,
+    _ => 1,
+  }
+}
+
+/// Makes room for `additional` more elements of a table whose stated limit is `limit`, as
+/// [`grown_capacity`] sizes it.
+///
+/// A table whose spare capacity already covers the request, which is most requests, answers at
+/// once.
+#[inline]
+fn reserve_within<T>(table: &mut Vec<T>, additional: usize, limit: usize) {
+  if table.capacity() - table.len() >= additional {
+    return;
+  }
+  let target = grown_capacity(
+    table.len(),
+    table.capacity(),
+    additional,
+    first_capacity::<T>(),
+    limit,
+  );
+  table.reserve_exact(target - table.len());
 }

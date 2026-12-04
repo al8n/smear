@@ -11,7 +11,7 @@
 //! Serde's reader is the differential oracle, in `smear`'s `tests/json_reader.rs`: it is a
 //! dev-dependency there and not here.
 
-use super::{DEFAULT_MAX_DEPTH, ReadErrorKind, Tape, Value, read};
+use super::{DEFAULT_MAX_DEPTH, ReadError, ReadErrorKind, Reader, Tape, Value, read};
 
 /// JSONTestSuite's `y_` rows: RFC 8259 texts every parser must accept.
 const ACCEPTED: &[(&str, &str)] = &[
@@ -711,6 +711,76 @@ fn the_entry_bound_holds_at_its_densest() {
   let tape = accepted("escapes", &escapes);
   assert_eq!(tape.arena.len(), 100);
   assert_bounded("escapes", &escapes, &tape);
+}
+
+/// Reads `input` at the default depth, as [`read`] does, once `lower` has lowered the reader's
+/// ceilings, which only a test does.
+fn read_lowered(input: &str, lower: impl FnOnce(&mut Reader<'_>)) -> Result<Tape, ReadError> {
+  let mut reader = Reader::new(input, DEFAULT_MAX_DEPTH);
+  lower(&mut reader);
+  reader.document()
+}
+
+/// [`read_lowered`], expected to refuse; answers what and where.
+fn refused_lowered(input: &str, lower: impl FnOnce(&mut Reader<'_>)) -> (ReadErrorKind, usize) {
+  match read_lowered(input, lower) {
+    Ok(_) => panic!("{input:?} was accepted"),
+    Err(error) => (error.kind(), error.offset()),
+  }
+}
+
+/// Each of the reader's three vectors grows to its ceiling, once, and refuses one element more at
+/// the byte where it begins. The ceilings are lowered, as only a test does, so that the last growth
+/// and the refusal run on a few bytes rather than on gigabytes.
+#[test]
+fn each_table_grows_to_its_ceiling_and_refuses_past_it() {
+  // The tape. `std` grows from four entries to eight; under a ceiling of five the second growth is
+  // to five, and a sixth entry is refused at its first byte.
+  let tape = read_lowered("[0,0,0,0]", |reader| reader.entry_limit = 5).expect("five entries");
+  assert_eq!((tape.entries.len(), tape.entries.capacity()), (5, 5));
+  assert_eq!(
+    refused_lowered("[0,0,0,0,0]", |reader| reader.entry_limit = 5),
+    (ReadErrorKind::TapeTooLarge, 9)
+  );
+  // A ceiling below `std`'s first capacity holds the first growth to it.
+  let tape = read_lowered("[0]", |reader| reader.entry_limit = 2).expect("two entries");
+  assert_eq!((tape.entries.len(), tape.entries.capacity()), (2, 2));
+  // Every kind of entry is held to the ceiling and refused at its first byte: a container at its
+  // bracket, a string and a name at the opening quote, a literal and a number at their first
+  // character.
+  for (input, limit, offset) in [
+    ("[0,[]]", 2, 3),
+    ("[0,{}]", 2, 3),
+    (r#"[0,"a"]"#, 2, 3),
+    ("[0,true]", 2, 3),
+    ("[0,null]", 2, 3),
+    ("[0,-1]", 2, 3),
+    (r#"{"a":0}"#, 1, 1),
+    (r#"{"a":0}"#, 2, 5),
+    ("0", 0, 0),
+  ] {
+    assert_eq!(
+      refused_lowered(input, |reader| reader.entry_limit = limit),
+      (ReadErrorKind::TapeTooLarge, offset),
+      "{input:?} under a ceiling of {limit}"
+    );
+  }
+
+  // The stack, under a depth limit that would admit more: two frames fit, and a third is refused
+  // at its bracket by the ceiling, not as `TooDeep`.
+  assert!(read_lowered("[{}]", |reader| reader.frame_limit = 2).is_ok());
+  assert_eq!(
+    refused_lowered(r#"[{"a":[]}]"#, |reader| reader.frame_limit = 2),
+    (ReadErrorKind::TapeTooLarge, 6)
+  );
+
+  // The open objects' names: an inner object's names leave with it, so two at a time fit here,
+  // and a third open at once is refused at its quote.
+  assert!(read_lowered(r#"{"a":{"b":0},"c":0}"#, |reader| reader.name_limit = 2).is_ok());
+  assert_eq!(
+    refused_lowered(r#"{"a":{"b":0,"c":0}}"#, |reader| reader.name_limit = 2),
+    (ReadErrorKind::TapeTooLarge, 12)
+  );
 }
 
 /// The views: lengths known before the walk, children in document order, and a `Debug` that does

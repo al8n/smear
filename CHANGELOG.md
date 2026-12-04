@@ -20,7 +20,9 @@ All notable changes to Smear are documented in this file.
   so whether it is an `Int` or a `Float` is decided elsewhere. It refuses a name repeated in one
   object and a lone surrogate escape, and nesting past its `max_depth`, `DEFAULT_MAX_DEPTH` being
   64, as a `ReadError` with a `ReadErrorKind` and a byte offset. A tape has no more entries, and no
-  more arena bytes, than the text has bytes, and the reader is a loop with no recursion.
+  more arena bytes, than the text has bytes, and the reader is a loop with no recursion. Its
+  vectors grow to what one allocation can hold on the target and no further, and a text that needs
+  more is refused as `TapeTooLarge`; an allocator refusal below that aborts, as in `std`.
 - `smear-compiler`: the schema keeps each declared default as the literal it wrote, beside the
   two-bit `DefaultKind`, in two schema-wide tables: every default's values, and every string
   default's value, decoded. `Schema::input_default` and `Schema::input_field_default` return it, by

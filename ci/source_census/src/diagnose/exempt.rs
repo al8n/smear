@@ -378,8 +378,9 @@ pub const EXEMPTIONS: &[Exemption] = &[
     issue: Some(126),
     reason: "How the RFC 8259 reader refuses a request's JSON: the text ended early, a byte the \
              grammar does not allow, content after the value, a malformed number or escape, an \
-             unescaped control character, a lone surrogate, a repeated name, or nesting past the \
-             caller's depth. It carries a kind and a byte offset, and the offset is into the JSON \
+             unescaped control character, a lone surrogate, a repeated name, nesting past the \
+             caller's depth, or a text whose tape would pass what one allocation holds on the \
+             target. It carries a kind and a byte offset, and the offset is into the JSON \
              text, not into a GraphQL document, so the contract's `primary()` has no `Location` to \
              give that means what every other row's means: a span of the document the diagnostic \
              is about. It is the writer's sibling in phase D of al8n/smear#126 — the §7 boundary, \
