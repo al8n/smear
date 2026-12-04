@@ -766,23 +766,24 @@ fn each_table_grows_to_its_ceiling_and_refuses_past_it() {
   assert_eq!((tape.entries.len(), tape.entries.capacity()), (5, 5));
   assert_eq!(
     refused_lowered("[0,0,0,0,0]", |reader| reader.entry_limit = 5),
-    (ReadErrorKind::TapeTooLarge, 9)
+    (ReadErrorKind::TapeTooLarge, 8)
   );
   // A ceiling below `std`'s first capacity holds the first growth to it.
   let tape = read_lowered("[0]", |reader| reader.entry_limit = 2).expect("two entries");
   assert_eq!((tape.entries.len(), tape.entries.capacity()), (2, 2));
-  // Every kind of entry is held to the ceiling and refused at its first byte: a container at its
-  // bracket, a string and a name at the opening quote, a literal and a number at their first
-  // character.
+  // Every kind of entry is held to the ceiling and refused where the text commits to it: a
+  // container, a string, a literal and a number at the comma that asks for one, a name at the
+  // opening quote of its member.
   for (input, limit, offset) in [
-    ("[0,[]]", 2, 3),
-    ("[0,{}]", 2, 3),
-    (r#"[0,"a"]"#, 2, 3),
-    ("[0,true]", 2, 3),
-    ("[0,null]", 2, 3),
-    ("[0,-1]", 2, 3),
+    ("[0,[]]", 2, 2),
+    ("[0,{}]", 2, 2),
+    (r#"[0,"a"]"#, 2, 2),
+    ("[0,true]", 2, 2),
+    ("[0,null]", 2, 2),
+    ("[0,-1]", 2, 2),
     (r#"{"a":0}"#, 1, 1),
-    (r#"{"a":0}"#, 2, 5),
+    (r#"{"a":0}"#, 2, 1),
+    (r#"{"a":0,"b":0}"#, 4, 6),
     ("0", 0, 0),
   ] {
     assert_eq!(
@@ -856,7 +857,55 @@ fn each_table_grows_to_its_ceiling_and_refuses_past_it() {
   assert!(read_lowered(r#"{"a":{"b":0},"c":0}"#, |reader| reader.name_limit = 2).is_ok());
   assert_eq!(
     refused_lowered(r#"{"a":{"b":0,"c":0}}"#, |reader| reader.name_limit = 2),
-    (ReadErrorKind::TapeTooLarge, 12)
+    (ReadErrorKind::TapeTooLarge, 11)
+  );
+
+  // A comma commits the text to another element: with no room for the smallest completion it is
+  // refused at the comma, and an input that ends after it is not an end that more input could mend.
+  // An array needs one entry for the next value; an object needs two, its name and its value, and
+  // one name.
+  for (input, limit) in [
+    ("[0,", 2),
+    ("[0, ", 2),
+    ("[0,]", 2),
+    (r#"{"a":0,"#, 4),
+    (r#"{"a":0,"b"#, 4),
+    (r#"{"a":0,"b":"#, 4),
+    (r#"{"a":0, "#, 4),
+    (r#"{"a":0,"#, 3),
+  ] {
+    let (kind, offset) = refused_lowered(input, |reader| reader.entry_limit = limit);
+    assert_eq!(
+      kind,
+      ReadErrorKind::TapeTooLarge,
+      "{input:?} under a ceiling of {limit}"
+    );
+    assert_eq!(input.as_bytes()[offset], b',', "{input:?}");
+  }
+  // The first member is committed to at its quote, which wants two entries beyond the object's.
+  for input in [r#"{"a"#, r#"{"a":"#] {
+    assert_eq!(
+      refused_lowered(input, |reader| reader.entry_limit = 2),
+      (ReadErrorKind::TapeTooLarge, 1),
+      "{input:?}"
+    );
+  }
+  // The same for the names of the open objects: a second member's comma wants one more.
+  assert_eq!(
+    refused_lowered(r#"{"a":0,"#, |reader| reader.name_limit = 1),
+    (ReadErrorKind::TapeTooLarge, 6)
+  );
+  // And a text that fits to the slot still reads, one that ends short of its completion still ends.
+  let tape = read_lowered(r#"{"a":0,"b":0}"#, |reader| reader.entry_limit = 5).expect("five slots");
+  assert_eq!((tape.entries.len(), tape.entries.capacity()), (5, 5));
+  assert!(read_lowered("[0,0]", |reader| reader.entry_limit = 3).is_ok());
+  assert_eq!(
+    refused_lowered("[0,", |reader| reader.entry_limit = 3),
+    (ReadErrorKind::UnexpectedEnd, 3)
+  );
+  assert_eq!(
+    refused_lowered(r#"{"a":0,"b"#, |reader| reader.entry_limit = 5),
+    (ReadErrorKind::UnexpectedEnd, 9)
   );
 
   // A value or name the tape has no room for is refused at its first byte, before any of it is

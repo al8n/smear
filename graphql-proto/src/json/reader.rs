@@ -58,8 +58,12 @@
 //!   and the open objects' names grow as `std` grows a vector until doubling would pass what one
 //!   allocation of them can hold, `isize::MAX` bytes; then to that ceiling, once, and a value or name
 //!   that would need one element more is [`ReadErrorKind::TapeTooLarge`] at its first byte, before
-//!   any of it is read. Doubling past it, as `Vec::push` does, would panic on a 32-bit target
-//!   instead.
+//!   any of it is read. So is a text that has committed to more than the tape can hold: a `,`
+//!   after an element is refused at the comma when the next element's smallest completion does not
+//!   fit (one entry in an array, a name and a value in an object), and so is an object's first
+//!   member at its opening quote. [`ReadErrorKind::UnexpectedEnd`] is kept for a text that more
+//!   input could still complete within the ceilings. Doubling past it, as `Vec::push` does, would
+//!   panic on a 32-bit target instead.
 //!
 //! Below those ceilings an allocator that refuses aborts the process, as `Vec` and `String` do.
 //! The bounds above are stated on the input, and the caller bounds the input: the machine refuses
@@ -96,8 +100,10 @@ pub const DEFAULT_MAX_DEPTH: usize = 64;
 ///
 /// The first [`ReadError`] in the reader's order, which is the input's order except for a
 /// repeated name: an object's names are compared when the object closes, so a text with a repeated
-/// name early and a syntax error later inside the same object answers the syntax error. The
-/// module header lists what is refused.
+/// name early and a syntax error later inside the same object answers the syntax error. That is the
+/// one exception: a `,` or a member the tape has no room to complete is refused where it begins,
+/// as [`ReadErrorKind::TapeTooLarge`], and not at the input's end. The module header lists what is
+/// refused.
 ///
 /// # Examples
 ///
@@ -373,7 +379,7 @@ impl ReadError {
   /// the opening quote of the first name that repeats an earlier one; for
   /// [`ReadErrorKind::TooDeep`] it is the bracket that would have opened one level too many; and
   /// for [`ReadErrorKind::TapeTooLarge`] it is the first byte of the value or name that did not
-  /// fit.
+  /// fit, or the `,` after which the next element could not.
   #[inline]
   pub const fn offset(&self) -> usize {
     self.offset
@@ -583,6 +589,13 @@ impl<'i> Reader<'i> {
         let at = self.at;
         match self.bytes.get(at).copied() {
           Some(b',') => {
+            // A comma commits the text to another element, so it is refused here when the
+            // smallest completion cannot fit: a value in an array, a name and a value in an object.
+            if object {
+              self.member_room(at)?;
+            } else {
+              self.entry_room(at)?;
+            }
             self.at = at + 1;
             if object {
               self.skip_whitespace();
@@ -643,9 +656,19 @@ impl<'i> Reader<'i> {
   /// Refuses the value or name whose first byte is at `at` when the tape is at its ceiling: there,
   /// before any of it is read, as a container is refused at its bracket, so that an input ending
   /// inside it is not taken for one that more input could complete. The push after the read asks
-  /// again, and is what holds the ceiling.
+  /// again, and is what holds the ceiling. An array's comma asks it too, at the comma, for the
+  /// value it commits to.
   fn entry_room(&self, at: usize) -> Result<(), ReadError> {
     room(&self.entries, self.entry_limit, at)
+  }
+
+  /// Refuses an object member whose first byte is at `at`, an opening quote or the comma before
+  /// it, when the tape has no room for its smallest completion: the name and its value, two
+  /// entries, and one name on the stack. The member is committed to there, so an input ending
+  /// inside it is not an end that more input could mend.
+  fn member_room(&self, at: usize) -> Result<(), ReadError> {
+    room_for(&self.entries, 2, self.entry_limit, at)?;
+    room(&self.names, self.name_limit, at)
   }
 
   /// Closes the innermost open array or object, whose closing bracket has been read: its entry
@@ -705,13 +728,12 @@ impl<'i> Reader<'i> {
       Some(_) => return Err(ReadError::new(ReadErrorKind::UnexpectedByte, at)),
       None => return Err(self.end()),
     }
-    self.entry_room(at)?;
-    room(&self.names, self.name_limit, at)?;
+    self.member_room(at)?;
     self.at = at + 1;
     let text = self.string()?;
 
-    // The colon is read before either vector grows, so that no refusal follows a growth: the two
-    // rooms were checked at the quote, and nothing after the colon can refuse.
+    // The colon is read before either vector grows, so that no refusal follows a growth: the rooms
+    // for the name and its value were checked at the quote, and nothing after the colon can refuse.
     self.skip_whitespace();
     let colon = self.at;
     match self.bytes.get(colon).copied() {
@@ -944,6 +966,15 @@ fn digits(bytes: &[u8], mut at: usize) -> usize {
 /// elements, its ceiling.
 fn room<T>(table: &[T], limit: usize, at: usize) -> Result<(), ReadError> {
   if table.len() >= limit {
+    return Err(ReadError::new(ReadErrorKind::TapeTooLarge, at));
+  }
+  Ok(())
+}
+
+/// Refuses with [`ReadErrorKind::TapeTooLarge`] at `at` when `table`, whose ceiling is `limit`
+/// elements, has room for fewer than `additional` more.
+fn room_for<T>(table: &[T], additional: usize, limit: usize, at: usize) -> Result<(), ReadError> {
+  if limit.saturating_sub(table.len()) < additional {
     return Err(ReadError::new(ReadErrorKind::TapeTooLarge, at));
   }
   Ok(())
