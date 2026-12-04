@@ -661,7 +661,7 @@ fn is_the_specified_argument(
 /// quote, backslash and control inside escaped. See the module header for why that is the check.
 fn quote(text: &str, out: &mut String) {
   out.push('"');
-  escape(text, out);
+  let Ok(()) = escape(text, out);
   out.push('"');
 }
 

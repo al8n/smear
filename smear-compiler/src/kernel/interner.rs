@@ -178,6 +178,68 @@ pub struct InternerParts {
   pub retired: Retired,
 }
 
+/// The most bytes one allocation can hold on this target: `isize::MAX`, which on a 32-bit target
+/// is below what a `u32` offset addresses.
+pub(crate) const MAX_ALLOCATION_BYTES: usize = isize::MAX as usize;
+
+/// The most spans one allocation can hold on this target.
+const MAX_SPANS: usize = MAX_ALLOCATION_BYTES / core::mem::size_of::<ByteRange>();
+
+/// The capacity a table grows to when it needs room for `additional` more elements and its
+/// stated limit is `limit`: doubled below the limit, as `std` grows a vector, and the limit itself
+/// where doubling would pass it. That last growth is one reallocation, and the table grows no more
+/// until the limit refuses; growing by the need there instead would copy the whole table on every
+/// growth between half the limit and the limit.
+///
+/// `first` is `std`'s first capacity for the element, so that a table below its limit grows
+/// exactly as `std` grows one. The caller has checked `len + additional` against `limit`, so the
+/// capacity never passes the limit, a table already at its limit is never asked to grow, and no
+/// growth can overflow capacity, as `std`'s doubling does on a 32-bit target past a gigabyte. The
+/// reservation is `std`'s and infallible: an allocator refusal aborts.
+pub(crate) fn grown_capacity(
+  len: usize,
+  capacity: usize,
+  additional: usize,
+  first: usize,
+  limit: usize,
+) -> usize {
+  let needed = len.saturating_add(additional);
+  if needed <= capacity {
+    return capacity;
+  }
+  needed.max(capacity.saturating_mul(2).max(first).min(limit))
+}
+
+/// `std`'s first capacity for a vector of `T`: 8 for bytes, 4 for an element up to a kilobyte, and
+/// 1 past that.
+const fn first_capacity<T>() -> usize {
+  match core::mem::size_of::<T>() {
+    1 => 8,
+    size if size <= 1024 => 4,
+    _ => 1,
+  }
+}
+
+/// Makes room for `additional` more elements of a table whose stated limit is `limit`, as
+/// [`grown_capacity`] sizes it.
+///
+/// A table whose spare capacity already covers the request, which is most requests, answers at
+/// once.
+#[inline]
+pub(crate) fn reserve_within<T>(table: &mut Vec<T>, additional: usize, limit: usize) {
+  if table.capacity() - table.len() >= additional {
+    return;
+  }
+  let target = grown_capacity(
+    table.len(),
+    table.capacity(),
+    additional,
+    first_capacity::<T>(),
+    limit,
+  );
+  table.reserve_exact(target - table.len());
+}
+
 /// The map of an [`Interner`] that [`Interner::into_parts`] took apart.
 ///
 /// Nothing reads it again. It is handed back rather than dropped inside `into_parts`, so that
@@ -188,7 +250,8 @@ pub struct Retired {
 
 impl<S: Symbol> Interner<S> {
   /// The symbol `bytes` was interned with, or a new one; a new spelling that would pass either
-  /// arena ceiling is not stored and gets the placeholder [`Interner::refused`] reports.
+  /// arena ceiling, or what one allocation of its table can hold, is not stored and gets the
+  /// placeholder [`Interner::refused`] reports.
   pub fn intern(&mut self, bytes: &[u8]) -> S {
     self.intern_within(bytes, MAX_ARENA_BYTES, MAX_ARENA_SYMBOLS)
   }
@@ -212,12 +275,22 @@ impl<S: Symbol> Interner<S> {
     ) else {
       return self.refuse();
     };
-    let Some(end) = start.checked_add(width).filter(|end| *end <= max_bytes) else {
+    // Each limit is the ceiling and what one allocation of the table can hold, the lower bar on a
+    // 32-bit target, so that no growth below a limit can overflow capacity. The span table keeps
+    // one slot under its bar for the placeholder a later refusal mints, and it reserves that slot
+    // too, so that the refusal pushes into room already held and never reallocates the table.
+    let byte_limit = (max_bytes as usize).min(MAX_ALLOCATION_BYTES);
+    let Some(end) = start
+      .checked_add(width)
+      .filter(|end| *end as usize <= byte_limit)
+    else {
       return self.refuse();
     };
-    if sym >= max_symbols {
+    if sym >= max_symbols || sym as usize >= MAX_SPANS - 1 {
       return self.refuse();
     }
+    reserve_within(&mut self.strings, bytes.len(), byte_limit);
+    reserve_within(&mut self.spans, 2, MAX_SPANS);
     self.strings.extend_from_slice(bytes);
     self.spans.push(ByteRange::new(start, end));
     self.map.insert(bytes.to_owned().into_boxed_slice(), sym);
@@ -231,14 +304,23 @@ impl<S: Symbol> Interner<S> {
   /// symbol outside the arena is an out-of-bounds read or a four-billion-slot `resize`, which is a
   /// worse failure than the one being repaired. The empty range is in bounds for every arena,
   /// including one that holds nothing.
-  fn refuse(&mut self) -> S {
+  ///
+  /// Public so that a caller whose build another arena has refused can stop this one too, without
+  /// asking it to intern anything.
+  ///
+  /// It grows nothing: every spelling [`Interner::intern_within`] admits leaves a slot spare in the
+  /// span table, and the placeholder takes it. The one exception is a table that has allocated
+  /// nothing yet, where the placeholder makes the table's first, smallest allocation.
+  pub fn refuse(&mut self) -> S {
     if let Some(sym) = self.refused {
       return sym;
     }
     let sym = match u32::try_from(self.spans.len()) {
       // One slot short of the width, so that pushing the placeholder cannot be the thing that
-      // overflows `len`.
+      // overflows `len`; and `intern_within` keeps one slot under what one allocation of spans
+      // can hold, so that it cannot be the thing that overflows capacity either.
       Ok(sym) if sym < u32::MAX => {
+        reserve_within(&mut self.spans, 1, MAX_SPANS);
         self.spans.push(ByteRange::new(0, 0));
         sym
       }

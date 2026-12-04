@@ -242,10 +242,18 @@ const MINIMAL: &str = "type Query { ok: Int }";
 ///
 /// `interface_order` is the eleventh and costs nothing here: nothing in [`MINIMAL`] or the
 /// built-ins implements an interface, so it is empty and an empty boxed slice allocates nothing.
-/// Decoding the built-in descriptions and printing their defaults allocates nothing either — both
-/// walk the spelling or the literal and write into the reserved arena.
+/// Decoding the built-in descriptions and copying their defaults' canonical text allocates nothing
+/// either — both write into the reserved arena.
+///
+/// # Three more, for the declared defaults
+///
+/// Moved from 250 by three, counted from what the build keeps rather than measured. No default
+/// allocates anything of its own: the seven built-in defaults are written into the default tables,
+/// whose share `inject` reserves exactly, one allocation for the nodes and one for the strings'
+/// values, and their canonical text goes into the arena's reservation. The schema takes both tables
+/// at their final lengths, and one more, each input row's root in them: three.
 #[cfg(feature = "std")]
-const BUILD_CEILING: u64 = 250;
+const BUILD_CEILING: u64 = 253;
 
 /// The same reading where there is no `OnceLock` to cache the built-in parse in.
 ///
@@ -253,7 +261,8 @@ const BUILD_CEILING: u64 = 250;
 /// constant SDL documents, which is 48 allocations the cached path does not pay. Measured at 263.
 ///
 /// Moved from 288 by the same ten, for the same ten tables: sizing the built-ins' text share runs
-/// with the parse on this arm, every build, and allocates nothing.
+/// with the parse on this arm, every build, and allocates nothing. Moved from 298 by the same
+/// three, for the same three tables.
 ///
 /// Pinned rather than skipped, because a gate that disappears under a feature selection is a gate
 /// that stops noticing — and because this is the arm no `cargo test` currently reaches: `smear`'s
@@ -261,7 +270,7 @@ const BUILD_CEILING: u64 = 250;
 /// `std` on whatever the command line asks for. Reading this number needs the `cfg` inverted by
 /// hand, or that manifest edge narrowed.
 #[cfg(not(feature = "std"))]
-const BUILD_CEILING: u64 = 298;
+const BUILD_CEILING: u64 = 301;
 
 /// A warm `Schema::build` allocates for the schema it returns, not for diagnostics it does not
 /// emit.

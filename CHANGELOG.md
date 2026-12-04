@@ -4,6 +4,26 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: the schema keeps each declared default as the literal it wrote, beside the
+  two-bit `DefaultKind`, in two schema-wide tables: every default's values, and every string
+  default's value, decoded. `Schema::input_default` and `Schema::input_field_default` return it, by
+  the row's position in its group, as a `DefaultValue<'_>`: a `Copy` view that borrows the schema,
+  of a tree of `DefaultNode`s, each of a `ConstKind`. A node's `text()` is an `Int`, a `Float` or an
+  `Enum` as spelled, a string's value with its escapes resolved, or a list's or an object's
+  canonical text, a range of the text the schema already keeps for `defaultValue`; `children()`
+  iterates a list's items or an object's fields, as `DefaultChildren`, and `name()` is a field's
+  name. Two defaults are equal when their roots' kinds and texts are. A default that would carry
+  the text arena or the default tables past their limits refuses the build as
+  `TooManyInternedBytes`; there is no limit on one default of its own.
+- `smear-compiler`: the schema build's arenas, the name and enum-spelling interners among them, are
+  limited by the `u32` range and, on a 32-bit target, by what one allocation can hold, and refuse
+  as `TooManyInternedBytes` at that limit, where the interners panicked on a capacity overflow
+  past a gigabyte. Those are the only limits: an allocator refusal below them aborts, as in
+  `std`.
+- `graphql-proto`!: `ArgumentSource::SchemaDefault` carries the argument's `DefaultValue<'a>`, where
+  it carried nothing, so a `match` that names the variant binds it: `SchemaDefault(_)`. Like the
+  other variants with data, it derives `unwrap_schema_default` and `try_unwrap_schema_default`, by
+  value, by reference and by mutable reference.
 - `smear-compiler`! and `smear`: `smear-schema`, `smear-semantics` and `smear-analysis` are folded
   into `smear-compiler`, and the set is five crates from this release. Under `smear` no path and no
   feature changes: `smear::diagnostic`, `smear::validator`, `smear::validator::schema` and

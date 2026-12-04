@@ -146,3 +146,131 @@ fn the_symbol_ceiling_refuses_rather_than_wrapping_the_index() {
     "the refusal is asked before anything grows, so the bytes are not spent either"
   );
 }
+
+/// The growth rule under an injected limit: below the limit a table's capacity doubles, from
+/// `std`'s first capacity, as `std`'s does; where doubling would pass the limit it grows to the
+/// limit, once; and it never passes the limit, so no growth overflows capacity.
+#[test]
+fn growth_doubles_below_the_limit_and_stops_at_it() {
+  const LIMIT: usize = 40;
+  assert_eq!(grown_capacity(0, 0, 3, 8, LIMIT), 8, "std's first capacity");
+  assert_eq!(
+    grown_capacity(0, 0, 20, 8, LIMIT),
+    20,
+    "or the need, past it"
+  );
+  assert_eq!(grown_capacity(8, 8, 1, 8, LIMIT), 16, "the doubling");
+  assert_eq!(
+    grown_capacity(20, 20, 1, 8, LIMIT),
+    40,
+    "a doubling that ends at the limit is still the doubling"
+  );
+  assert_eq!(
+    grown_capacity(10, 10, 25, 8, LIMIT),
+    35,
+    "the need, past the doubling"
+  );
+  assert_eq!(
+    grown_capacity(30, 30, 1, 8, LIMIT),
+    40,
+    "the limit, where doubling would pass it"
+  );
+  assert_eq!(grown_capacity(39, 39, 1, 8, LIMIT), 40);
+  assert_eq!(
+    grown_capacity(0, 0, 3, 8, 5),
+    5,
+    "std's first capacity, held to a limit below it"
+  );
+  assert_eq!(
+    grown_capacity(10, 20, 5, 8, LIMIT),
+    20,
+    "no growth while the room is there"
+  );
+
+  // Every table under the limit, asked for every amount the limit admits.
+  for capacity in 0..=LIMIT {
+    for len in 0..=capacity {
+      for additional in 0..=LIMIT - len {
+        let target = grown_capacity(len, capacity, additional, 8, LIMIT);
+        assert!(
+          target <= LIMIT,
+          "({len}, {capacity}) + {additional} -> {target}"
+        );
+        assert!(
+          target >= len + additional,
+          "({len}, {capacity}) + {additional} -> {target}"
+        );
+      }
+    }
+  }
+}
+
+/// A table grows to the capacity the rule names, and the rule's first step is `std`'s, so a build
+/// below its limits grows exactly as `std` grew it. A table at its limit is never asked to grow:
+/// the limit refuses first.
+#[test]
+fn a_table_grows_to_the_capacity_the_rule_names() {
+  assert_eq!(first_capacity::<u8>(), 8);
+  assert_eq!(first_capacity::<ByteRange>(), 4);
+
+  let mut table = Vec::with_capacity(30);
+  table.extend_from_slice(&[0u8; 30]);
+  reserve_within(&mut table, 1, 1_000);
+  assert_eq!(table.capacity(), 60, "the doubling, below the limit");
+
+  let mut table = Vec::with_capacity(30);
+  table.extend_from_slice(&[0u8; 30]);
+  reserve_within(&mut table, 1, 40);
+  assert_eq!(
+    table.capacity(),
+    40,
+    "the limit, where doubling would pass it"
+  );
+  table.extend_from_slice(&[0u8; 10]);
+  reserve_within(&mut table, 0, 40);
+  assert_eq!(table.capacity(), 40, "full at the limit, and not grown");
+
+  // Through the arena: the first spelling fills it to its ceiling, and the next one is refused
+  // before the arena is asked to grow.
+  let mut interner = Interner::default();
+  interner.intern_within(b"alpha", 5, MAX_ARENA_SYMBOLS);
+  assert_eq!(
+    interner.strings.capacity(),
+    5,
+    "std's first capacity, held to the ceiling"
+  );
+  interner.intern_within(b"b", 5, MAX_ARENA_SYMBOLS);
+  assert!(interner.refused.is_some());
+  assert_eq!(
+    interner.strings.capacity(),
+    5,
+    "a refusal at the limit grows nothing"
+  );
+}
+
+/// Minting the placeholder never grows a span table that has allocated: every admitted spelling
+/// leaves a slot spare, and the placeholder takes it. Four spellings are where a table that kept no
+/// spare slot would be full, and doubled by the placeholder.
+#[test]
+fn minting_the_placeholder_never_grows_an_allocated_span_table() {
+  let mut interner = Interner::default();
+  for spelling in [&b"a"[..], b"b", b"c", b"d"] {
+    interner.intern(spelling);
+    assert!(
+      interner.spans.capacity() > interner.spans.len(),
+      "a slot stays spare"
+    );
+  }
+  let capacity = interner.spans.capacity();
+  interner.refuse();
+  assert_eq!(
+    interner.spans.capacity(),
+    capacity,
+    "the placeholder took the spare slot"
+  );
+
+  // The one exception: a table that has allocated nothing makes its first, smallest allocation.
+  let mut empty = Interner::default();
+  empty.refuse();
+  assert_eq!(empty.spans.capacity(), first_capacity::<ByteRange>());
+}

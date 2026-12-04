@@ -616,11 +616,12 @@ where
   /// the field is already nulled.
   ///
   /// The meta-schema declares it `Boolean! = false` (draft §4.2). An absent argument, or a variable
-  /// the request did not supply, is the default, read as `false` here rather than off the default's
-  /// text. An explicit `null` — written, or a variable's value — is draft §6.4.1 step 5.i.i's
-  /// field error, which [`coerce_arguments`](Executor::coerce_arguments) has raised before this
-  /// reads anything, so no `null` reaches the match below. A variable is read through
-  /// [`Values::as_bool`], as `@skip`'s is.
+  /// the request did not supply, is the default, read as `false` here rather than off the literal
+  /// [`ArgumentSource::SchemaDefault`] carries. An explicit `null` — written, or a variable's value
+  /// — is draft §6.4.1 step 5.i.i's field error, which
+  /// [`coerce_arguments`](Executor::coerce_arguments) has raised before this reads anything, so no
+  /// `null` reaches the match below. A variable is read through [`Values::as_bool`], as `@skip`'s
+  /// is.
   ///
   /// Every site that declares the argument asks for it before it chooses an answer, and not only
   /// when the answer will be a list: `answer_type` asks for the three `__Type` lists on every type,
@@ -630,7 +631,7 @@ where
       return None;
     }
     let read = match self.scratch_args.first().map(|argument| &argument.source) {
-      None | Some(ArgumentSource::SchemaDefault) => Some(false),
+      None | Some(ArgumentSource::SchemaDefault(_)) => Some(false),
       Some(ArgumentSource::Literal(InputValue::Boolean(literal))) => Some(literal.value()),
       Some(ArgumentSource::Variable(v)) => ctx.as_bool(v.value()),
       Some(ArgumentSource::Literal(_)) => None,

@@ -145,9 +145,9 @@ pub use error::{SchemaError, SchemaErrorKind, SchemaErrors};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use repr::{
-  DefaultKind, Deprecation, DirectiveDef, DirectiveLocation, DirectiveLocations, DirectiveMeta,
-  EnumValueMeta, FieldDef, FieldMeta, InputValueDef, InputValueMeta, MAX_DIRECTIVE_ARGUMENTS,
-  MAX_FIELD_ARGUMENTS, MAX_SYMBOLS, MAX_WRAPPERS, NameIndex, PackedType, Range32, RootOperation,
-  Schema, Sym, Text, TypeDef, TypeFlags, TypeId, TypeKind, TypeMeta, TypeRef, is_name,
-  is_name_tail, is_reserved,
+  ConstKind, DefaultChildren, DefaultKind, DefaultNode, DefaultValue, Deprecation, DirectiveDef,
+  DirectiveLocation, DirectiveLocations, DirectiveMeta, EnumValueMeta, FieldDef, FieldMeta,
+  InputValueDef, InputValueMeta, MAX_DIRECTIVE_ARGUMENTS, MAX_FIELD_ARGUMENTS, MAX_SYMBOLS,
+  MAX_WRAPPERS, NameIndex, PackedType, Range32, RootOperation, Schema, Sym, Text, TypeDef,
+  TypeFlags, TypeId, TypeKind, TypeMeta, TypeRef, is_name, is_name_tail, is_reserved,
 };

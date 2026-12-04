@@ -52,9 +52,9 @@ extern crate alloc as std;
 pub mod repr;
 
 use repr::{
-  Deprecation, DirectiveDef, DirectiveLocations, DirectiveMeta, EnumValueMeta, FieldDef, FieldMeta,
-  InputValueDef, InputValueMeta, NameIndex, PackedType, Range32, Schema, Sym, Text, TypeDef,
-  TypeId, TypeMeta,
+  ConstKind, DefaultChildren, DefaultNode, DefaultValue, Deprecation, DirectiveDef,
+  DirectiveLocations, DirectiveMeta, EnumValueMeta, FieldDef, FieldMeta, InputValueDef,
+  InputValueMeta, NameIndex, PackedType, Range32, Schema, Sym, Text, TypeDef, TypeId, TypeMeta,
 };
 
 /// The claims, as compile-time assertions.
@@ -78,10 +78,18 @@ const _: () = {
   let _ = send_sync::<InputValueMeta>;
   let _ = send_sync::<EnumValueMeta>;
   let _ = send_sync::<DirectiveMeta>;
+  // A declared default, and the two views a resolver reads it through: each borrows the schema.
+  let _ = send_sync::<DefaultValue<'static>>;
+  let _ = send_sync::<DefaultNode<'static>>;
+  let _ = send_sync::<DefaultChildren<'static>>;
 
   // Every row is a plain integer record, so the tables are `Box<[T]>` of `Copy` values with no
-  // interior pointers. `Copy` is the property that says so.
+  // interior pointers. `Copy` is the property that says so, the declared defaults' nodes and the
+  // two views a resolver reads them through included.
   const fn plain<T: Copy>() {}
+  let _ = plain::<repr::default::Node>;
+  let _ = plain::<DefaultValue<'static>>;
+  let _ = plain::<DefaultNode<'static>>;
   let _ = plain::<Sym>;
   let _ = plain::<TypeId>;
   let _ = plain::<Range32>;
@@ -98,6 +106,7 @@ const _: () = {
   let _ = plain::<InputValueMeta>;
   let _ = plain::<EnumValueMeta>;
   let _ = plain::<DirectiveMeta>;
+  let _ = plain::<ConstKind>;
 };
 
 /// The text handle's two states, exercised without an arena to issue one.
