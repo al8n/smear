@@ -797,6 +797,20 @@ fn each_table_grows_to_its_ceiling_and_refuses_past_it() {
     refused_lowered(r#"[{"a":[]}]"#, |reader| reader.frame_limit = 2),
     (ReadErrorKind::TapeTooLarge, 6)
   );
+  // An opener the stack refuses leaves the tape as it was: its vector is full here, and growing it
+  // for an entry that is then refused would be a reservation the refusal could have spared.
+  let mut reader = Reader::new("[[", DEFAULT_MAX_DEPTH);
+  reader.frame_limit = 1;
+  reader.entries = Vec::with_capacity(1);
+  reader.open(0, false).expect("the first frame fits");
+  let full = (reader.entries.len(), reader.entries.capacity());
+  assert_eq!(full.0, full.1);
+  let refused = reader.open(1, false).expect_err("the stack is full");
+  assert_eq!(
+    (refused.kind(), refused.offset()),
+    (ReadErrorKind::TapeTooLarge, 1)
+  );
+  assert_eq!((reader.entries.len(), reader.entries.capacity()), full);
 
   // The open objects' names: an inner object's names leave with it, so two at a time fit here,
   // and a third open at once is refused at its quote.

@@ -611,6 +611,9 @@ impl<'i> Reader<'i> {
     if self.stack.len() >= self.max_depth {
       return Err(ReadError::new(ReadErrorKind::TooDeep, at));
     }
+    // Every refusal comes before any growth: the stack's, too, so that a full stack does not cost
+    // the tape a reservation the refusal then discards.
+    room(&self.stack, self.frame_limit, at)?;
     self.at = at + 1;
     let entry = self.entries.len();
     let open = Extent { end: 0, len: 0 };
