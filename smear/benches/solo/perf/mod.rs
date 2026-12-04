@@ -613,6 +613,11 @@ type GraphqlxItem<'a> =
 /// A run before the region counts the items, and the region reserves a `Vec` for exactly that
 /// many. So the peak is one item's size times the count, and it moves exactly when an item's size
 /// does. The clock reads the lexing and one write for each item.
+///
+/// The items are kept as `ManuallyDrop`, so that the vector is freed without a walk over its
+/// items: that walk is neither lexing nor a write, and what it costs depends on whether the build
+/// inlines each item's drop glue. The fixtures lex to no error, so no item owns anything and
+/// nothing leaks.
 fn lex_graphql_syntactic(n: usize, region: &mut Region<'_>) {
   let sources: Vec<&str> = REAL_SCHEMAS[..n]
     .iter()
@@ -626,11 +631,11 @@ fn lex_graphql_syntactic(n: usize, region: &mut Region<'_>) {
     }
   }
   region(&mut || {
-    let mut items: Vec<GraphqlItem<'_>> = Vec::with_capacity(count);
+    let mut items: Vec<std::mem::ManuallyDrop<GraphqlItem<'_>>> = Vec::with_capacity(count);
     for &source in &sources {
       let mut lexer = graphql_lexer::SyntacticLexer::<str>::new(source);
       while let Some(item) = lexer.lex() {
-        items.push(item);
+        items.push(std::mem::ManuallyDrop::new(item));
       }
     }
     black_box(&items);
@@ -653,11 +658,11 @@ fn lex_graphqlx_syntactic(n: usize, region: &mut Region<'_>) {
     }
   }
   region(&mut || {
-    let mut items: Vec<GraphqlxItem<'_>> = Vec::with_capacity(count);
+    let mut items: Vec<std::mem::ManuallyDrop<GraphqlxItem<'_>>> = Vec::with_capacity(count);
     for &source in &sources {
       let mut lexer = graphqlx_lexer::SyntacticLexer::<str>::new(source);
       while let Some(item) = lexer.lex() {
-        items.push(item);
+        items.push(std::mem::ManuallyDrop::new(item));
       }
     }
     black_box(&items);
