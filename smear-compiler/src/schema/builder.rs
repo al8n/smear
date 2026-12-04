@@ -23,6 +23,8 @@ use std::{
   vec::Vec,
 };
 
+use core::alloc::Layout;
+
 use tokora::{Parse as _, Parser, SimpleSpan, span::AsSpan};
 
 use crate::kernel::{self as semantics, duplicates::NARROW_LIST};
@@ -46,7 +48,7 @@ use smear_parser::{
 
 use self::{
   declared::{Args, ArgsMut, Declared},
-  print::{Measure, Unprinted},
+  print::{Measure, SLOT, Unprinted},
 };
 use super::{
   builtin,
@@ -55,10 +57,11 @@ use super::{
   },
   literal::{BuiltInScalar, FloatShape, IntShape, LiteralShape, fits_i32, is_finite},
   repr::{
-    DefaultKind, Deprecation, DirectiveDef, DirectiveLocation, DirectiveLocations, DirectiveMeta,
-    EnumValueMeta, FieldDef, FieldMeta, InputValueDef, InputValueMeta, MAX_DIRECTIVE_ARGUMENTS,
-    MAX_FIELD_ARGUMENTS, MAX_SYMBOLS, MAX_WRAPPERS, NameIndex, PackedType, Range32, RootOperation,
-    Schema, Sym, Text, TypeDef, TypeFlags, TypeId, TypeKind, TypeMeta, is_name, is_reserved,
+    ConstKind, DefaultKind, Deprecation, DirectiveDef, DirectiveLocation, DirectiveLocations,
+    DirectiveMeta, EnumValueMeta, FieldDef, FieldMeta, InputValueDef, InputValueMeta,
+    MAX_DIRECTIVE_ARGUMENTS, MAX_FIELD_ARGUMENTS, MAX_SYMBOLS, MAX_WRAPPERS, NO_DEFAULT, NameIndex,
+    PackedType, Range32, RootOperation, Schema, Sym, Text, TypeDef, TypeFlags, TypeId, TypeKind,
+    TypeMeta, default::Node, is_name, is_reserved,
   },
 };
 
@@ -103,8 +106,9 @@ const BARE_DEPRECATION: Deprecation = Deprecation::Deprecated(Text::new(u32::MAX
 ///
 /// `TypeDef::possible_start` is a `u32` **word** offset into one table, so past this a composite's
 /// offset wraps and `Schema::possible_objects` hands back another type's bitset. Derived from that
-/// width and from nothing else; the resource question below it is asked of the allocator rather
-/// than of a constant, because 34 GB is not a number a caller can plan around either.
+/// width and from nothing else. The table is held as well to what one allocation of words can
+/// hold, the lower bar on a 32-bit target; an allocator that refuses memory below both aborts the
+/// build, as `std`'s collections do.
 const MAX_POSSIBLE_WORDS: u32 = u32::MAX;
 
 /// The growable half of the name arena.
@@ -116,8 +120,9 @@ const MAX_POSSIBLE_WORDS: u32 = u32::MAX;
 ///
 /// [`SchemaBuilder::finish`] reads [`Interner::refused`] as the build's refusal, and
 /// [`SchemaErrorKind::TooManyInternedBytes`] is what a build past
-/// [`MAX_ARENA_BYTES`](semantics::interner::MAX_ARENA_BYTES) sees: the ceilings turn both rows of
-/// the [`semantics::interner::Interner`] header into it.
+/// [`MAX_ARENA_BYTES`](semantics::interner::MAX_ARENA_BYTES) sees, or on a 32-bit target past what
+/// one allocation of the arena's tables can hold: the ceilings turn both rows of the
+/// [`semantics::interner::Interner`] header into it.
 ///
 /// The build is over by the time anything reads the placeholder a refused intern answers with:
 /// [`SchemaBuilder::finish`] turns a refusal into [`SchemaErrorKind::TooManyInternedBytes`] before
@@ -174,12 +179,24 @@ const MAX_TEXT_BYTES: u32 = u32::MAX - 1;
 /// bound — a cloned leaf costs its bytes again in every default it sits in, the shape [`RawShape`]
 /// measures for the literal arena — and [`MAX_TEXT_BYTES`] is what bounds that, refusing rather
 /// than wrapping, as [`Interner`] does.
-#[derive(Default)]
 struct TextArena {
   text: String,
-  /// Set when a string would have carried the arena past [`MAX_TEXT_BYTES`], and read by
-  /// [`SchemaBuilder::finish`] as the build's refusal.
+  /// Set when a string would have carried the arena past its ceiling, or the walk that keeps a
+  /// default was refused at a limit, and read by [`SchemaBuilder::finish`] as the build's refusal.
   refused: bool,
+  /// The most bytes the arena may hold: [`MAX_TEXT_BYTES`], which only a test lowers, to stand at a
+  /// ceiling it can afford through the builder's own doors.
+  ceiling: u32,
+}
+
+impl Default for TextArena {
+  fn default() -> Self {
+    Self {
+      text: String::new(),
+      refused: false,
+      ceiling: MAX_TEXT_BYTES,
+    }
+  }
 }
 
 impl core::fmt::Debug for TextArena {
@@ -194,33 +211,57 @@ impl core::fmt::Debug for TextArena {
 
 impl TextArena {
   /// Makes room for `len` more bytes and answers the [`Text`] that will name them — where they
-  /// start and how long they are — or refuses at [`MAX_TEXT_BYTES`].
+  /// start and how long they are — or refuses at the ceiling.
   ///
   /// Asked before anything is written, so a refusal leaves the arena as it was, and the room is
   /// reserved from the length about to be written — one growth at most per string, and none when
   /// [`SchemaBuilder::inject`] has already reserved the built-ins' share.
   fn admit(&mut self, len: usize) -> Option<Text> {
-    self.admit_within(len, MAX_TEXT_BYTES)
+    self.admit_within(len, self.ceiling)
   }
 
   /// [`TextArena::admit`] with the ceiling supplied, for the reason [`Interner::intern_within`]
   /// takes its two: a test can stand at a ceiling it can afford, and this is the whole mechanism.
+  ///
+  /// The arena's limit is the ceiling and what one allocation can hold, the lower bar on a 32-bit
+  /// target, where one allocation stops at `isize::MAX`, inside what a `u32` offset addresses. The
+  /// room is reserved as [`grown_capacity`](semantics::interner::grown_capacity) sizes it, so that
+  /// no growth below the limit can overflow capacity.
   fn admit_within(&mut self, len: usize, max_bytes: u32) -> Option<Text> {
+    let Some(text) = self.bound(len, max_bytes) else {
+      self.refused = true;
+      return None;
+    };
+    // A piece that fits the room already held, which is most of them, grows nothing.
+    if self.text.capacity() - self.text.len() < len {
+      let limit = (max_bytes as usize).min(semantics::interner::MAX_ALLOCATION_BYTES);
+      let target =
+        semantics::interner::grown_capacity(self.text.len(), self.text.capacity(), len, 8, limit);
+      self.text.reserve_exact(target - self.text.len());
+    }
+    Some(text)
+  }
+
+  /// Whether `len` more bytes would be admitted: [`TextArena::admit`]'s check, asked without
+  /// reserving anything, so that a caller writing to two destinations can ask both before either
+  /// grows.
+  fn has_room(&self, len: usize) -> bool {
+    self.bound(len, self.ceiling).is_some()
+  }
+
+  /// The [`Text`] `len` more bytes would take: `None` once the arena has refused, past `max_bytes`,
+  /// and past what one allocation can hold on this target.
+  fn bound(&self, len: usize, max_bytes: u32) -> Option<Text> {
     let start = self.text.len();
-    let bounds = match (
-      u32::try_from(start),
-      start.checked_add(len).map(u32::try_from),
-    ) {
-      (Ok(start), Some(Ok(end))) if !self.refused && end <= max_bytes => {
-        Some(Text::new(start, end - start))
+    let end = start.checked_add(len)?;
+    match (u32::try_from(start), u32::try_from(end)) {
+      (Ok(first), Ok(last))
+        if !self.refused && last <= max_bytes && Layout::array::<u8>(end).is_ok() =>
+      {
+        Some(Text::new(first, last - first))
       }
       _ => None,
-    };
-    match bounds {
-      Some(_) => self.text.reserve(len),
-      None => self.refused = true,
     }
-    bounds
   }
 
   /// Appends the value a `StringValue` spelling denotes.
@@ -241,7 +282,7 @@ impl TextArena {
     // The capacity test first: it bounds the sum below, so neither side can overflow.
     if !self.refused
       && self.text.capacity() - start >= spelling.len()
-      && start + spelling.len() <= MAX_TEXT_BYTES as usize
+      && start + spelling.len() <= self.ceiling as usize
     {
       if let Err(error) = string_value_pieces(spelling, |piece| {
         self.text.push_str(piece);
@@ -250,7 +291,7 @@ impl TextArena {
         self.text.truncate(start);
         return Err(error);
       }
-      // Both fit a `u32`: the value ends at or before `MAX_TEXT_BYTES`.
+      // Both fit a `u32`: the value ends at or before the ceiling.
       return Ok(Text::new(start as u32, (self.text.len() - start) as u32));
     }
     let len = string_value_len(spelling)?;
@@ -265,21 +306,150 @@ impl TextArena {
     Ok(text)
   }
 
-  /// Appends a constant value's canonical text, measured before it is written.
+  /// Appends text that is already what the arena keeps: a piece of a default's canonical text, as
+  /// the walk that keeps the default puts it, or the reason a bare `@deprecated` shares, copied
+  /// from the default tables.
   ///
   /// [`Text::NONE`] when the arena is full, as [`TextArena::string`].
-  fn print<S>(&mut self, value: &ConstInputValue<S>) -> Result<Text, Unprinted>
-  where
-    S: AsRef<[u8]>,
-  {
-    let mut measure = Measure::default();
-    print::canonical(value, &mut measure)?;
-    let Some(text) = self.admit(measure.0) else {
-      return Ok(Text::NONE);
+  fn copy(&mut self, text: &str) -> Text {
+    let Some(handle) = self.admit(text.len()) else {
+      return Text::NONE;
     };
-    // Cannot refuse: the measure above printed the same literal.
-    print::canonical(value, &mut self.text)?;
-    Ok(text)
+    self.text.push_str(text);
+    handle
+  }
+}
+
+/// The most nodes the default tables hold: within `u32`, so that every child range ends within the
+/// width, and within what one allocation of nodes can hold, the lower bar on a 32-bit target. The
+/// count may reach `u32::MAX` while every root's index stays below it, and so below
+/// [`NO_DEFAULT`].
+const MAX_DEFAULT_NODES: usize = {
+  let nodes = semantics::interner::MAX_ALLOCATION_BYTES / core::mem::size_of::<Node>();
+  if nodes < u32::MAX as usize {
+    nodes
+  } else {
+    u32::MAX as usize
+  }
+};
+
+/// The most bytes of string values the default tables hold: within `u32`, which addresses them,
+/// and within what one allocation can hold.
+const MAX_DEFAULT_STRING_BYTES: usize = {
+  let bytes = semantics::interner::MAX_ALLOCATION_BYTES;
+  if bytes < u32::MAX as usize {
+    bytes
+  } else {
+    u32::MAX as usize
+  }
+};
+
+/// The growable half of the schema's default tables: every declared default's values, and each
+/// string's value, decoded.
+///
+/// Each default is one contiguous run of [`Node`]s, its root first and then each list's or object's
+/// children as one run after their parent. A string's node ranges into `strings`; every other
+/// node's range, and each object field's name, is the canonical text the text arena already
+/// holds, so nothing is copied. [`print::keep`] writes all three in one walk, and the finished
+/// [`Schema`] takes the two tables whole.
+///
+/// A dropped definition's defaults stay, as its text stays in the arena: every build that drops a
+/// definition is refused, so no finished schema holds one.
+struct DefaultTables {
+  nodes: Vec<Node>,
+  strings: String,
+  /// The most nodes the tables may hold: [`MAX_DEFAULT_NODES`], which only a test lowers.
+  node_limit: usize,
+  /// The most string bytes they may hold: [`MAX_DEFAULT_STRING_BYTES`], which only a test lowers.
+  string_limit: usize,
+}
+
+impl Default for DefaultTables {
+  fn default() -> Self {
+    Self {
+      nodes: Vec::new(),
+      strings: String::new(),
+      node_limit: MAX_DEFAULT_NODES,
+      string_limit: MAX_DEFAULT_STRING_BYTES,
+    }
+  }
+}
+
+impl core::fmt::Debug for DefaultTables {
+  /// The tables' shape, never their contents, for the reason [`Interner`]'s `Debug` gives:
+  /// `SchemaBuilder`'s `Debug` reaches them, and a default's width is the caller's.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("DefaultTables")
+      .field("nodes", &self.nodes.len())
+      .field("strings", &self.strings.len())
+      .finish()
+  }
+}
+
+impl DefaultTables {
+  /// Whether `nodes` more nodes and `strings` more string bytes would fit under the limits, asked
+  /// without reserving anything.
+  fn has_room(&self, nodes: usize, strings: usize) -> bool {
+    self
+      .nodes
+      .len()
+      .checked_add(nodes)
+      .is_some_and(|len| len <= self.node_limit)
+      && self
+        .strings
+        .len()
+        .checked_add(strings)
+        .is_some_and(|len| len <= self.string_limit)
+  }
+
+  /// Reserves a run of `count` slots and answers where it starts, or `None` past the node limit,
+  /// which is asked before anything grows.
+  fn reserve(&mut self, count: usize) -> Option<u32> {
+    let first = self.nodes.len();
+    let end = first
+      .checked_add(count)
+      .filter(|end| *end <= self.node_limit)?;
+    semantics::interner::reserve_within(&mut self.nodes, count, self.node_limit);
+    self.nodes.resize(end, SLOT);
+    // Below the node limit, which is within `u32`.
+    Some(first as u32)
+  }
+
+  /// Appends a piece of a string's value, or answers `false` past the string limit, which is asked
+  /// before anything grows.
+  fn push_str(&mut self, piece: &str) -> bool {
+    let len = self.strings.len();
+    if !len
+      .checked_add(piece.len())
+      .is_some_and(|end| end <= self.string_limit)
+    {
+      return false;
+    }
+    if self.strings.capacity() - len < piece.len() {
+      let target = semantics::interner::grown_capacity(
+        len,
+        self.strings.capacity(),
+        piece.len(),
+        8,
+        self.string_limit,
+      );
+      self.strings.reserve_exact(target - len);
+    }
+    self.strings.push_str(piece);
+    true
+  }
+
+  /// The value of the string default whose root is at `root`, decoded: the one read the build
+  /// makes of a default before any [`Schema`] exists, for the reason a bare `@deprecated` shares.
+  /// `None` for a root of another kind, and for [`NO_DEFAULT`].
+  fn string_value(&self, root: u32) -> Option<&str> {
+    let node = self
+      .nodes
+      .get(root as usize)
+      .filter(|node| node.kind == ConstKind::String)?;
+    self
+      .strings
+      .get(node.span.start() as usize..node.span.end() as usize)
   }
 }
 
@@ -1540,7 +1710,8 @@ struct RawInput {
   /// retained here and dropped by [`SchemaBuilder::flatten`] rather than reaching the schema.
   ///
   /// What does reach it is [`RawInput::default_text`], the literal printed — draft §4's
-  /// `defaultValue`, which no validation rule reads either.
+  /// `defaultValue`, which no validation rule reads either — and [`RawInput::default_root`], the
+  /// literal's values in the default tables, which execution reads.
   default_value: Option<RawValue>,
   directives: Vec<RawDirectiveUse>,
   /// The description, decoded into the text arena.
@@ -1548,8 +1719,11 @@ struct RawInput {
   /// The `@deprecated` written on the input value, its reason decoded into the text arena, or
   /// [`BARE_DEPRECATION`] for a bare one until its definition's default is known.
   deprecation: Deprecation,
-  /// The default's canonical text, printed into the text arena where the literal was read.
+  /// The default's canonical text, written into the text arena by the walk that kept it.
   default_text: Text,
+  /// The default's root in the default tables, written by the same walk, or [`NO_DEFAULT`].
+  /// [`place_inputs`] copies it into the schema's `default_of`.
+  default_root: u32,
 }
 
 impl RawInput {
@@ -1662,7 +1836,7 @@ mod declared {
     Refused,
   }
 
-  /// [`Args`] for the two passes that rewrite the arguments in place:
+  /// [`Args`] for the passes that rewrite the arguments in place:
   /// [`resolve_type_refs`](super::SchemaBuilder::resolve_type_refs) and
   /// [`resolve_bare_deprecations`](super::SchemaBuilder::resolve_bare_deprecations).
   pub(super) enum ArgsMut<'a> {
@@ -1900,12 +2074,18 @@ struct BuiltIns {
   directives: TypeSystemDocument<&'static str>,
   /// The bytes the three add to the text arena when every one of their definitions is injected.
   ///
-  /// [`SchemaBuilder::inject`] reserves this before it injects anything, so the built-ins'
-  /// descriptions and defaults — a constant few kilobytes every build decodes again into a schema
-  /// of its own — cost the arena one growth rather than one per doubling. Derived from the
+  /// [`SchemaBuilder::inject`] reserves this, when it fits, before it injects anything, so the
+  /// built-ins' descriptions and defaults — a constant few kilobytes every build decodes again into
+  /// a schema of its own — cost the arena one growth rather than one per doubling. Derived from the
   /// documents where they are parsed, so it is computed once per process wherever the parse is
   /// cached and cannot drift from what injection writes.
   text_bytes: usize,
+  /// The nodes the three add to the default tables, one per value of every default they declare,
+  /// counted where [`BuiltIns::text_bytes`] is and reserved with it.
+  default_nodes: usize,
+  /// The bytes of string values the three add to the default tables, counted and reserved the same
+  /// way.
+  default_strings: usize,
 }
 
 impl BuiltIns {
@@ -1913,15 +2093,18 @@ impl BuiltIns {
     let introspection = SchemaBuilder::parse_builtin(builtin::INTROSPECTION_SDL);
     let scalars = SchemaBuilder::parse_builtin(builtin::BUILT_IN_SCALARS_SDL);
     let directives = SchemaBuilder::parse_builtin(builtin::BUILT_IN_DIRECTIVES_SDL);
+    let mut defaults = Measure::default();
     let text_bytes = [&introspection, &scalars, &directives]
       .into_iter()
-      .map(built_in_text_bytes)
+      .map(|document| built_in_text_bytes(document, &mut defaults))
       .sum();
     Self {
       introspection,
       scalars,
       directives,
       text_bytes,
+      default_nodes: defaults.nodes,
+      default_strings: defaults.values,
     }
   }
 }
@@ -1932,33 +2115,43 @@ impl BuiltIns {
 /// The built-in SDL applies no directive, so it writes no deprecation reason and no
 /// `specifiedByURL`; `the_built_in_text_reservation_is_exact` is what notices if that stops being
 /// true.
-fn built_in_text_bytes(document: &TypeSystemDocument<&'static str>) -> usize {
+fn built_in_text_bytes(
+  document: &TypeSystemDocument<&'static str>,
+  defaults: &mut Measure,
+) -> usize {
   fn described(description: Option<&StringValue<&'static str>>) -> usize {
     description.map_or(0, |description| {
       string_value_len(description.source().as_bytes()).unwrap_or(0)
     })
   }
-  fn inputs(values: &[InputValueDefinition<&'static str>]) -> usize {
+  fn inputs(values: &[InputValueDefinition<&'static str>], defaults: &mut Measure) -> usize {
     values
       .iter()
       .map(|value| {
         let printed = value.default_value().map_or(0, |default| {
           let mut measure = Measure::default();
-          print::canonical(default.value(), &mut measure).map_or(0, |()| measure.0)
+          match print::canonical(default.value(), &mut measure) {
+            Ok(()) => {
+              defaults.nodes += measure.nodes;
+              defaults.values += measure.values;
+              measure.bytes
+            }
+            Err(_) => 0,
+          }
         });
         described(value.description()) + printed
       })
       .sum::<usize>()
   }
-  fn fields(fields: Option<&FieldsDefinition<&'static str>>) -> usize {
+  fn fields(fields: Option<&FieldsDefinition<&'static str>>, defaults: &mut Measure) -> usize {
     fields.map_or(0, |fields| {
       fields
         .field_definitions()
         .iter()
         .map(|field| {
-          let args = field
-            .arguments_definition()
-            .map_or(0, |arguments| inputs(arguments.input_value_definitions()));
+          let args = field.arguments_definition().map_or(0, |arguments| {
+            inputs(arguments.input_value_definitions(), defaults)
+          });
           described(field.description()) + args
         })
         .sum::<usize>()
@@ -1973,9 +2166,11 @@ fn built_in_text_bytes(document: &TypeSystemDocument<&'static str>) -> usize {
         return 0;
       };
       let members = match definition.node() {
-        TypeSystemDefinition::Type(TypeDefinition::Object(def)) => fields(def.fields_definition()),
+        TypeSystemDefinition::Type(TypeDefinition::Object(def)) => {
+          fields(def.fields_definition(), defaults)
+        }
         TypeSystemDefinition::Type(TypeDefinition::Interface(def)) => {
-          fields(def.fields_definition())
+          fields(def.fields_definition(), defaults)
         }
         TypeSystemDefinition::Type(TypeDefinition::Enum(def)) => {
           def.enum_values_definition().map_or(0, |values| {
@@ -1986,12 +2181,14 @@ fn built_in_text_bytes(document: &TypeSystemDocument<&'static str>) -> usize {
               .sum::<usize>()
           })
         }
-        TypeSystemDefinition::Type(TypeDefinition::InputObject(def)) => def
-          .fields_definition()
-          .map_or(0, |fields| inputs(fields.input_value_definitions())),
-        TypeSystemDefinition::Directive(def) => def
-          .arguments_definition()
-          .map_or(0, |arguments| inputs(arguments.input_value_definitions())),
+        TypeSystemDefinition::Type(TypeDefinition::InputObject(def)) => {
+          def.fields_definition().map_or(0, |fields| {
+            inputs(fields.input_value_definitions(), defaults)
+          })
+        }
+        TypeSystemDefinition::Directive(def) => def.arguments_definition().map_or(0, |arguments| {
+          inputs(arguments.input_value_definitions(), defaults)
+        }),
         TypeSystemDefinition::Type(TypeDefinition::Scalar(_) | TypeDefinition::Union(_))
         | TypeSystemDefinition::Schema(_) => 0,
       };
@@ -2375,6 +2572,8 @@ pub struct SchemaBuilder {
   bare_deprecations: bool,
   /// The `schema` definition's description, decoded into [`SchemaBuilder::texts`].
   schema_description: Text,
+  /// Every declared default's values. See [`DefaultTables`].
+  defaults: DefaultTables,
 }
 
 impl SchemaBuilder {
@@ -2389,11 +2588,25 @@ impl SchemaBuilder {
   /// Definitions are recorded immediately; extensions are deferred to [`SchemaBuilder::finish`].
   /// Errors are accumulated rather than returned, so a caller sees every problem in every
   /// document at the end rather than one at a time.
+  ///
+  /// # A leaf reads the same every time
+  ///
+  /// Every leaf of `doc`, a name, a string, a number or an enum value, must give the same bytes on
+  /// every call to `as_ref`: the build reads a leaf more than once, and checks a default from one
+  /// read and keeps it from another. A source whose bytes change between reads is a logic error,
+  /// as a `HashMap` key whose hash changes is. The build's outcome is then unspecified: it may
+  /// refuse, keep a default other than the one it validated, or panic. It is never undefined
+  /// behaviour.
   pub fn document<S>(&mut self, doc: &TypeSystemDocument<S>) -> &mut Self
   where
     S: AsRef<[u8]>,
   {
     for entry in doc.definitions() {
+      // A refused build reads nothing more: no arena grows again, and every row a definition adds
+      // would be dropped with the build. See [`SchemaBuilder::refused`].
+      if self.refused() {
+        break;
+      }
       match entry {
         TypeSystemDefinitionOrExtension::Definition(described) => {
           self.definition(described.node(), described.description(), false);
@@ -2409,12 +2622,13 @@ impl SchemaBuilder {
 
   /// Consumes the builder and produces a schema, or every reason it is not one.
   pub fn finish(mut self) -> Result<Schema, SchemaErrors> {
-    // The arenas are asked twice, around the two steps after ingest that write to them: ingest
-    // reads the document's own names and literals, injection reads the built-ins', resolving the
-    // bare `@deprecated`s writes the one reason they share, and applying an extension only
-    // resolves symbols already in. The first ask is what keeps injection from running over a
-    // refused arena at all — every built-in name would come back as the same placeholder, and
-    // `type_definition` would file each one as a redefinition of the last.
+    // The arenas are asked after each of the steps that write to them: ingest reads the document's
+    // own names and literals, injection reads the built-ins', resolving the bare `@deprecated`s
+    // writes the one reason they share, and applying an extension only resolves symbols already
+    // in. The first ask is what keeps injection from running over a refused arena at all — every
+    // built-in name would come back as the same placeholder, and `type_definition` would file each
+    // one as a redefinition of the last — and the second keeps the extensions from being applied
+    // to a build injection refused.
     if let Some(refusal) = self.arena_refusal() {
       return Err(refusal);
     }
@@ -2424,6 +2638,9 @@ impl SchemaBuilder {
     // an undefined target. Whether a built-in is injected at all is decided by the *definitions*,
     // all of which are already in, so the order does not change what gets replaced.
     self.inject_built_ins();
+    if let Some(refusal) = self.arena_refusal() {
+      return Err(refusal);
+    }
     // The presumed roots precede extension too: an `extend schema` beside no `schema` definition
     // extends the schema that omitting one defines, so that schema's roots are in place first.
     self.presume_default_roots();
@@ -2466,14 +2683,24 @@ impl SchemaBuilder {
   /// arena is full, not the spelling that found it full, and the next spelling of any length would
   /// have been refused just the same.
   fn arena_refusal(&self) -> Option<SchemaErrors> {
-    (self.interner.refused().is_some() || self.literals.refused().is_some() || self.texts.refused)
-      .then(|| {
-        SchemaErrors::new(vec![SchemaError::new(
-          SchemaErrorKind::TooManyInternedBytes,
-          "schema",
-          SimpleSpan::default(),
-        )])
-      })
+    self.refused().then(|| {
+      SchemaErrors::new(vec![SchemaError::new(
+        SchemaErrorKind::TooManyInternedBytes,
+        "schema",
+        SimpleSpan::default(),
+      )])
+    })
+  }
+
+  /// Whether the build has refused: one of its three arenas — the names, the enum spellings and
+  /// the text — has stopped growing.
+  ///
+  /// The one predicate every arena answers to, and it allocates nothing. Each site about to write
+  /// to an arena asks it first, so once one arena refuses, none grows again, which is what makes
+  /// it terminal; [`SchemaBuilder::finish`] reads it as the build's refusal.
+  #[inline]
+  fn refused(&self) -> bool {
+    self.interner.refused().is_some() || self.literals.refused().is_some() || self.texts.refused
   }
 
   // -- error helpers --------------------------------------------------------------------------
@@ -2537,6 +2764,25 @@ impl SchemaBuilder {
 
   // -- interning ------------------------------------------------------------------------------
 
+  /// Interns a name, or once the build has refused, answers the name arena's placeholder and
+  /// writes nothing. See [`SchemaBuilder::refused`].
+  #[inline]
+  fn intern_name(&mut self, bytes: &[u8]) -> Sym {
+    if self.refused() {
+      return self.interner.refuse();
+    }
+    self.interner.intern(bytes)
+  }
+
+  /// Interns an enum member's spelling, as [`SchemaBuilder::intern_name`] interns a name.
+  #[inline]
+  fn intern_spelling(&mut self, bytes: &[u8]) -> Sym {
+    if self.refused() {
+      return self.literals.refuse();
+    }
+    self.literals.intern(bytes)
+  }
+
   fn located<S>(&mut self, name: &Name<S>) -> Located
   where
     S: AsRef<[u8]>,
@@ -2551,14 +2797,14 @@ impl SchemaBuilder {
       self.errors.push(
         SchemaError::new(SchemaErrorKind::InvalidName, &rendered, span).in_document(document),
       );
-      let sym = self.interner.intern(b"__invalid");
+      let sym = self.intern_name(b"__invalid");
       return Located {
         sym,
         span,
         document,
       };
     }
-    let sym = self.interner.intern(bytes);
+    let sym = self.intern_name(bytes);
     Located {
       sym,
       span,
@@ -2596,6 +2842,9 @@ impl SchemaBuilder {
   where
     S: AsRef<[u8]>,
   {
+    if self.refused() {
+      return Text::NONE;
+    }
     match self.texts.string(value.source().as_ref()) {
       Ok(text) => text,
       Err(_) => {
@@ -2605,19 +2854,36 @@ impl SchemaBuilder {
     }
   }
 
-  /// Prints a default's canonical text into the text arena, refusing one with a string it cannot
-  /// read.
-  fn default_text<S>(&mut self, value: &ConstInputValue<S>, subject: Sym) -> Text
+  /// Keeps a declared default: one walk writes its canonical text into the text arena and its
+  /// values into the default tables, and answers the canonical text and the root's slot, or
+  /// [`NO_DEFAULT`] for a default it does not keep.
+  ///
+  /// # Refused at the first piece past a limit
+  ///
+  /// Each write is checked against its destination's limit before it is made. A default past one
+  /// is refused at that piece, what it wrote is truncated, and the refusal is the build's, as a
+  /// full arena is; the capacity it grew stays. A string the walk cannot read is reported, and a
+  /// literal past the depth `const_value` refused a moment ago is not reported again. A build that
+  /// has already refused, through any of its arenas, reports that refusal alone, so its default is
+  /// not walked at all.
+  fn print_default<S>(&mut self, value: &ConstInputValue<S>, subject: Sym) -> (Text, u32)
   where
     S: AsRef<[u8]>,
   {
-    match self.texts.print(value) {
-      Ok(text) => text,
+    if self.refused() {
+      return (Text::NONE, NO_DEFAULT);
+    }
+    match print::keep(value, &mut self.texts, &mut self.defaults) {
+      Ok((root, text)) => (text, root),
+      Err(Unprinted::Refused) => {
+        self.texts.refused = true;
+        (Text::NONE, NO_DEFAULT)
+      }
       // `const_value` refused this literal for its depth a moment ago, and one defect reports once.
-      Err(Unprinted::TooDeep) => Text::NONE,
+      Err(Unprinted::TooDeep) => (Text::NONE, NO_DEFAULT),
       Err(Unprinted::Unreadable(span)) => {
         self.unreadable(Head::Named(subject), span);
-        Text::NONE
+        (Text::NONE, NO_DEFAULT)
       }
     }
   }
@@ -2692,10 +2958,10 @@ impl SchemaBuilder {
   ///
   /// # What it costs
   ///
-  /// Nothing for a build that read no bare `@deprecated`. For one that did, a walk over the tables,
-  /// a copy of the default's printed text, and one string in the text arena, written once and
-  /// shared by every usage, under the arena's own ceiling: a refusal there is the
-  /// `TooManyInternedBytes` [`SchemaBuilder::finish`] asks for next.
+  /// Nothing for a build that read no bare `@deprecated`. For one that did, a walk over the tables
+  /// and one string in the text arena, written once and shared by every usage, under the arena's
+  /// own ceiling: a refusal there is the `TooManyInternedBytes` [`SchemaBuilder::finish`] asks for
+  /// next.
   ///
   /// [`apply_extensions`]: SchemaBuilder::apply_extensions
   fn resolve_bare_deprecations(&mut self) {
@@ -2743,12 +3009,12 @@ impl SchemaBuilder {
   /// a usage the build refuses as `MissingRequiredDirectiveArgument`; a definition with no
   /// `reason` at all; and a default of another shape, as a written reason of that shape answers.
   ///
-  /// The default's literal is not kept — [`RawShape::String`] is a shape, not a value — so the
-  /// value is decoded from the default's canonical text instead: the string quoted as graphql-js's
-  /// `printString` writes it, every quote, backslash and control character escaped, which is a
-  /// `StringValue` spelling that decodes back to the value it was printed from. The spelling is
-  /// copied out first, because the value is written into the arena it is read from.
+  /// The value is read from the default tables, where the walk that kept the default decoded it,
+  /// and copied into the arena as it is.
   fn bare_deprecation_reason(&mut self) -> Text {
+    if self.refused() {
+      return Text::NONE;
+    }
     // Injection put the specified definition in unless a document had defined its own, so this is
     // found on every build that reaches here; `Text::NONE` is the answer that invents nothing.
     let Some(index) = self
@@ -2762,24 +3028,16 @@ impl SchemaBuilder {
     let Args::Bounded(args) = self.directives[index].args.read() else {
       return Text::NONE;
     };
-    let printed = args
+    let Some(root) = args
       .iter()
-      .find(|arg| self.text(arg.name.sym) == "reason")
-      .filter(|reason| {
-        matches!(
-          reason.default_value,
-          Some(RawValue {
-            shape: RawShape::String,
-            ..
-          })
-        )
-      })
-      .and_then(|reason| reason.default_text.slice(&self.texts.text))
-      .map(str::to_owned);
-    match printed {
-      // The `Err` is unreachable: the printer wrote this spelling from a value it decoded. A full
-      // arena is `Ok(Text::NONE)`, and the arena's own refusal.
-      Some(printed) => self.texts.string(printed.as_bytes()).unwrap_or(Text::NONE),
+      .find(|arg| self.interner.text(arg.name.sym) == "reason")
+      .map(|reason| reason.default_root)
+    else {
+      return Text::NONE;
+    };
+    // Read from the builder's own tables: no `Schema` exists yet to lend the public view.
+    match self.defaults.string_value(root) {
+      Some(reason) => self.texts.copy(reason),
       None => Text::NONE,
     }
   }
@@ -3068,7 +3326,7 @@ impl SchemaBuilder {
           // keeps anyway. The borrow is the argument's and not `self`'s, so nothing needed it.
           let span = *name.as_span();
           let document = self.document;
-          let sym = self.interner.intern(name.source().as_ref());
+          let sym = self.intern_name(name.source().as_ref());
           Located {
             sym,
             span,
@@ -3093,7 +3351,7 @@ impl SchemaBuilder {
           // The same removal as [`SchemaBuilder::implements`]'s, for the same reason.
           let span = *name.as_span();
           let document = self.document;
-          let sym = self.interner.intern(name.source().as_ref());
+          let sym = self.intern_name(name.source().as_ref());
           Located {
             sym,
             span,
@@ -3359,7 +3617,7 @@ impl SchemaBuilder {
         // members, and a member declared later in this document — or in a later one — is not a
         // symbol yet. Interned rather than copied, one copy per distinct spelling.
         ConstInputValue::Enum(member) => {
-          RawShape::Enum(self.literals.intern(member.source().as_ref()))
+          RawShape::Enum(self.intern_spelling(member.source().as_ref()))
         }
         // The ceiling is read BEFORE either allocation the arm would make — the frame and the
         // output vector it reserves — so the refusal costs nothing the abort it replaces would
@@ -3500,9 +3758,9 @@ impl SchemaBuilder {
         let default_value = value
           .default_value()
           .map(|default| self.const_value(value.name(), default.value()));
-        let default_text = match value.default_value() {
-          Some(default) => self.default_text(default.value(), name.sym),
-          None => Text::NONE,
+        let (default_text, default_root) = match value.default_value() {
+          Some(default) => self.print_default(default.value(), name.sym),
+          None => (Text::NONE, NO_DEFAULT),
         };
         let default = match &default_value {
           None => DefaultKind::Absent,
@@ -3520,6 +3778,7 @@ impl SchemaBuilder {
           description,
           deprecation,
           default_text,
+          default_root,
         }
       })
       .collect()
@@ -3919,8 +4178,24 @@ impl SchemaBuilder {
     // The built-ins' descriptions and defaults, reserved as one growth before any is decoded. Exact
     // when every built-in is injected; a document that spells one out leaves the difference unused,
     // and `flatten`'s `into_boxed_str` gives it back.
-    if !self.texts.refused {
+    //
+    // Reserved only when the share fits under the arena's limit: it is added to an arena that may
+    // already be large, and on a 32-bit target the sum can pass what one allocation holds. A share
+    // that does not fit is not reserved, and each built-in the build injects is then admitted on
+    // its own, which is where the arena refuses, if it does.
+    if self.texts.has_room(built_ins.text_bytes) {
       self.texts.text.reserve_exact(built_ins.text_bytes);
+    }
+    // The default tables' share, the same way: exact, and only when it fits.
+    if self
+      .defaults
+      .has_room(built_ins.default_nodes, built_ins.default_strings)
+    {
+      self.defaults.nodes.reserve_exact(built_ins.default_nodes);
+      self
+        .defaults
+        .strings
+        .reserve_exact(built_ins.default_strings);
     }
 
     // The introspection meta-schema is unconditional: an introspection query must validate
@@ -3985,12 +4260,10 @@ impl SchemaBuilder {
     }
 
     // The three meta-field names, interned now so flattening never has to grow the arena.
-    self.interner.intern(builtin::TYPENAME_FIELD.as_bytes());
-    self.interner.intern(builtin::SCHEMA_FIELD.as_bytes());
-    self.interner.intern(builtin::TYPE_FIELD.as_bytes());
-    self
-      .interner
-      .intern(builtin::TYPE_FIELD_ARGUMENT.as_bytes());
+    self.intern_name(builtin::TYPENAME_FIELD.as_bytes());
+    self.intern_name(builtin::SCHEMA_FIELD.as_bytes());
+    self.intern_name(builtin::TYPE_FIELD.as_bytes());
+    self.intern_name(builtin::TYPE_FIELD_ARGUMENT.as_bytes());
   }
 
   // -- validation (draft §3) --------------------------------------------------------------------
@@ -7211,6 +7484,7 @@ impl SchemaBuilder {
       roots: raw_roots,
       texts,
       schema_description,
+      defaults,
       ..
     } = self;
 
@@ -7600,6 +7874,9 @@ impl SchemaBuilder {
     let mut interface_order = vec![0u32; interfaces.len()];
     let mut directive_meta = vec![DirectiveMeta::EMPTY; directives.len()];
     let mut directive_order = vec![0u32; directives.len()];
+    // Each declared default's root in the default tables, copied from its input value as the
+    // value is placed.
+    let mut default_of = vec![NO_DEFAULT; inputs.len()];
 
     // The meta-fields come after a group's declared fields, in the order the loop above appended
     // them, which is also the order their names were interned in.
@@ -7619,8 +7896,11 @@ impl SchemaBuilder {
               FieldMeta::new(field.description, field.deprecation);
             if let Args::Bounded(declared) = field.args.read() {
               place_inputs(
-                &mut input_meta,
-                &mut input_order,
+                Placed {
+                  meta: &mut input_meta,
+                  order: &mut input_order,
+                  default_of: &mut default_of,
+                },
                 &inputs,
                 rows[at].args(),
                 declared,
@@ -7635,8 +7915,11 @@ impl SchemaBuilder {
           positions.finish();
         }
         TypeKind::InputObject => place_inputs(
-          &mut input_meta,
-          &mut input_order,
+          Placed {
+            meta: &mut input_meta,
+            order: &mut input_order,
+            default_of: &mut default_of,
+          },
           &inputs,
           def.fields(),
           &raw.input_fields,
@@ -7679,8 +7962,11 @@ impl SchemaBuilder {
       directive_meta[at] = DirectiveMeta::new(raw.description, raw.deprecation);
       if let Args::Bounded(declared) = raw.args.read() {
         place_inputs(
-          &mut input_meta,
-          &mut input_order,
+          Placed {
+            meta: &mut input_meta,
+            order: &mut input_order,
+            default_of: &mut default_of,
+          },
           &inputs,
           directives[at].args(),
           declared,
@@ -7765,6 +8051,9 @@ impl SchemaBuilder {
       enum_value_order: enum_value_order.into_boxed_slice(),
       interface_order: interface_order.into_boxed_slice(),
       directive_order: directive_order.into_boxed_slice(),
+      default_nodes: defaults.nodes.into_boxed_slice(),
+      default_strings: defaults.strings.into_boxed_str(),
+      default_of: default_of.into_boxed_slice(),
     })
   }
 }
@@ -7797,15 +8086,26 @@ fn group_mut<T>(table: &mut [T], group: Range32) -> &mut [T] {
   &mut table[start..end]
 }
 
-/// One argument or input-field group's metadata and declaration order, from the list the document
-/// wrote.
+/// The tables [`place_inputs`] writes, three row for row with the input-value table.
+struct Placed<'a> {
+  meta: &'a mut [InputValueMeta],
+  order: &'a mut [u32],
+  default_of: &'a mut [u32],
+}
+
+/// One argument or input-field group's metadata, declaration order and declared defaults, from the
+/// list the document wrote. Each default's root is copied from its [`RawInput`].
 fn place_inputs(
-  meta: &mut [InputValueMeta],
-  order: &mut [u32],
+  tables: Placed<'_>,
   inputs: &[InputValueDef],
   group: Range32,
   declared: &[RawInput],
 ) {
+  let Placed {
+    meta,
+    order,
+    default_of,
+  } = tables;
   let rows = group.slice(inputs);
   let mut positions = DeclaredOrder::new(group_mut(order, group));
   for value in declared {
@@ -7813,8 +8113,9 @@ fn place_inputs(
       continue;
     };
     positions.push(at);
-    meta[group.start() as usize + at] =
-      InputValueMeta::new(value.description, value.deprecation, value.default_text);
+    let row = group.start() as usize + at;
+    meta[row] = InputValueMeta::new(value.description, value.deprecation, value.default_text);
+    default_of[row] = value.default_root;
   }
   positions.finish();
 }
@@ -7885,7 +8186,7 @@ fn write_order(order: &mut [u32], declared: impl Iterator<Item = Option<usize>>)
 }
 
 /// The possible-object table, sized and reserved before a bit of it is written, or `None` when it
-/// does not fit.
+/// does not fit: past `max_words`, or past what one allocation of words can hold on this target.
 ///
 /// Returns the table holding only its **identity blocks** — the shared storage every object type's
 /// bitset is a window into, described in [`SchemaBuilder::flatten`]. One row per interface and
@@ -7910,10 +8211,13 @@ fn possible_table(
   if len > max_words as u64 {
     return None;
   }
-  let mut table: Vec<u64> = Vec::new();
-  // Fallible, because this one is reachable from ordinary parsed SDL: an infallible `resize` past
-  // what the host has aborts the process, and there is a `Result` here to answer with instead.
-  table.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+  // What one allocation of words can hold is the table's other limit, the lower bar on a 32-bit
+  // target, and it too is asked before anything is reserved. The reservation is then `std`'s, and
+  // an allocator refusal aborts.
+  let len = usize::try_from(len)
+    .ok()
+    .filter(|len| Layout::array::<u64>(*len).is_ok())?;
+  let mut table: Vec<u64> = Vec::with_capacity(len);
   for bit in 0..blocks {
     table.resize(table.len() + words as usize - 1, 0);
     table.push(1u64 << bit);

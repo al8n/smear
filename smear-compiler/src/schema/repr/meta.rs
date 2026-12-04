@@ -225,7 +225,8 @@ impl InputValueMeta {
   /// `{a: 1, b: 2}`, every string re-encoded as a quoted string with its escapes normalised — a
   /// block string included — and numbers, enum values, booleans and `null` as the source spelled
   /// them. [`DefaultKind`](super::DefaultKind), on the input value's own row, is the two-bit
-  /// reduction of the same declaration that validation reads.
+  /// reduction of the same declaration that validation reads, and
+  /// [`DefaultValue`](super::DefaultValue) the literal itself, which execution reads.
   #[inline]
   pub const fn default_value(&self) -> Text {
     self.default_value

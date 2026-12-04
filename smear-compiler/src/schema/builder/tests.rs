@@ -15,7 +15,7 @@
 //! lifetime, so the test frees everything it allocates before Miri's leak check at exit. The other
 //! twelve took 35.9 s together.
 
-use crate::kernel::interner::MAX_ARENA_SYMBOLS;
+use crate::{kernel::interner::MAX_ARENA_SYMBOLS, schema::DefaultValue};
 use smear_parser::graphql::ast::{
   ConstArgument, ConstArguments, ConstDirective, ConstDirectives, ConstList, Described, EnumValue,
   FloatValue, IntValue, Nested,
@@ -565,6 +565,28 @@ fn the_built_in_text_reservation_is_exact() {
     reserved,
     "and the arena was reserved for exactly that"
   );
+
+  // The seven built-in defaults, six `false` and the one string, are seven nodes and nineteen
+  // bytes of value, each reserved exactly as well.
+  let built_ins = BuiltIns::parse();
+  assert_eq!(
+    (built_ins.default_nodes, built_ins.default_strings),
+    (7, "No longer supported".len())
+  );
+  assert_eq!(
+    (
+      builder.defaults.nodes.len(),
+      builder.defaults.nodes.capacity()
+    ),
+    (7, 7)
+  );
+  assert_eq!(
+    (
+      builder.defaults.strings.len(),
+      builder.defaults.strings.capacity()
+    ),
+    (19, 19)
+  );
 }
 
 /// Exactly at the text ceiling a string is admitted; one byte past it the arena refuses, and goes
@@ -739,4 +761,547 @@ fn every_order_table_is_a_permutation_of_its_groups() {
   assert_eq!(schema.interface_order.len(), schema.interfaces.len());
   assert_eq!(schema.directive_meta.len(), schema.directives.len());
   assert_eq!(schema.directive_order.len(), schema.directives.len());
+}
+
+/// Every declared default is kept as the literal it wrote, found by its row's position in the
+/// sym-sorted group whatever order the document declared the group in: a field's arguments, an
+/// input object's fields and a directive's arguments.
+#[test]
+fn every_declared_default_is_kept_beside_its_row() {
+  const SDL: &str =
+    "type Query { f(z: Int = 3, a: String = \"x\u{5c}ty\", m: Size, n: [Int] = [1, 2]): Int }
+     enum Size { S M L }
+     input Range { lo: Int, hi: Int }
+     input Filter { z: Size = M, y: Int, x: Range = {lo: 1} }
+     directive @tag(b: Boolean = true, a: Int) on FIELD";
+  let schema = Schema::build(&parse(SDL)).expect("an ordinary schema");
+
+  /// Each row of a group by name, beside the kind and text of the literal its position finds,
+  /// which is there exactly when the row's `DefaultKind` says a default is.
+  fn by_name<'s>(
+    schema: &'s Schema,
+    rows: &[InputValueDef],
+    at: impl Fn(usize) -> Option<DefaultValue<'s>>,
+  ) -> Vec<(&'s str, Option<(ConstKind, &'s str)>)> {
+    let mut read: Vec<_> = rows
+      .iter()
+      .enumerate()
+      .map(|(position, row)| {
+        let name = schema.name(row.name());
+        let literal = at(position).map(|default| (default.root().kind(), default.root().text()));
+        assert_eq!(
+          literal.is_some(),
+          row.default_kind().is_present(),
+          "{name}: a literal exactly where the row declares a default"
+        );
+        (name, literal)
+      })
+      .collect();
+    read.sort_unstable_by_key(|(name, _)| *name);
+    read
+  }
+
+  let (query, _) = schema.type_by_name(b"Query").expect("Query");
+  let args = schema
+    .field(query, schema.sym(b"f").expect("f is interned"))
+    .expect("f")
+    .args();
+  assert_eq!(
+    by_name(&schema, schema.inputs(args), |at| schema
+      .input_default(args, at)),
+    [
+      ("a", Some((ConstKind::String, "x\ty"))),
+      ("m", None),
+      ("n", Some((ConstKind::List, "[1, 2]"))),
+      ("z", Some((ConstKind::Int, "3"))),
+    ]
+  );
+
+  let (filter, _) = schema.type_by_name(b"Filter").expect("Filter");
+  assert_eq!(
+    by_name(&schema, schema.input_fields_of(filter), |at| {
+      schema.input_field_default(filter, at)
+    }),
+    [
+      ("x", Some((ConstKind::Object, "{lo: 1}"))),
+      ("y", None),
+      ("z", Some((ConstKind::Enum, "M"))),
+    ]
+  );
+
+  let tag = schema.directive_by_name(b"tag").expect("@tag").args();
+  assert_eq!(
+    by_name(&schema, schema.inputs(tag), |at| schema
+      .input_default(tag, at)),
+    [("a", None), ("b", Some((ConstKind::Boolean, "true")))]
+  );
+
+  // The built-ins keep theirs too: `@deprecated`'s reason and every `includeDeprecated`.
+  let deprecated = schema
+    .directive_by_name(b"deprecated")
+    .expect("@deprecated")
+    .args();
+  assert_eq!(
+    by_name(&schema, schema.inputs(deprecated), |at| {
+      schema.input_default(deprecated, at)
+    }),
+    [("reason", Some((ConstKind::String, "No longer supported")))]
+  );
+  let (ty, _) = schema.type_by_name(b"__Type").expect("__Type");
+  let fields = schema
+    .field(ty, schema.sym(b"fields").expect("fields is interned"))
+    .expect("__Type.fields")
+    .args();
+  assert_eq!(
+    by_name(&schema, schema.inputs(fields), |at| schema
+      .input_default(fields, at)),
+    [("includeDeprecated", Some((ConstKind::Boolean, "false")))]
+  );
+
+  // Nothing past a group, and nothing on a type that is not an input object.
+  assert!(
+    schema
+      .input_default(args, schema.inputs(args).len())
+      .is_none()
+  );
+  assert!(schema.input_field_default(query, 0).is_none());
+
+  // The side table holds the declared defaults and nothing else, each one once: a root per row
+  // that declares a default, and each default one contiguous run, its root first, so the runs
+  // tile the table with the values under each root between it and the next.
+  fn run(nodes: &[Node], index: usize) -> usize {
+    let children = nodes[index].children;
+    1 + (children.start()..children.end())
+      .map(|child| run(nodes, child as usize))
+      .sum::<usize>()
+  }
+  assert_eq!(schema.default_of.len(), schema.inputs.len());
+  let mut roots: Vec<u32> = schema
+    .default_of
+    .iter()
+    .copied()
+    .filter(|&root| root != NO_DEFAULT)
+    .collect();
+  assert_eq!(
+    roots.len(),
+    schema
+      .inputs
+      .iter()
+      .filter(|input| input.default_kind().is_present())
+      .count()
+  );
+  roots.sort_unstable();
+  let mut at = 0;
+  for &root in &roots {
+    assert_eq!(
+      root as usize, at,
+      "a run starts where the last one ended: {roots:?}"
+    );
+    at += run(&schema.default_nodes, root as usize);
+  }
+  assert_eq!(
+    at,
+    schema.default_nodes.len(),
+    "and the runs are every node"
+  );
+}
+
+/// A bare `@deprecated` takes its definition's default decoded, which the default's literal holds.
+#[test]
+fn a_bare_reason_is_its_definitions_default_decoded() {
+  let schema = Schema::build(&parse(
+    "directive @deprecated(reason: String = \"one\u{5c}ttwo \u{5c}u00e9\") on FIELD_DEFINITION
+     type Query { a: Int @deprecated }",
+  ))
+  .expect("a schema");
+  let (query, _) = schema.type_by_name(b"Query").expect("Query");
+  let reason = schema
+    .fields_in_order(query)
+    .find(|(field, _)| schema.name(field.name()) == "a")
+    .map(|(_, meta)| meta.deprecation().reason())
+    .expect("a");
+  assert_eq!(schema.text(reason), Some("one\ttwo \u{e9}"));
+}
+
+/// `input I { f: T = "abc" }`: one default, whose canonical text is five bytes and whose value,
+/// kept in the default tables' strings, is three.
+const ABC: &str = "input I { f: T = \"abc\" }";
+
+/// A document whose one description fills four bytes of the arena.
+const HELD: &str = "\"held\" scalar S";
+
+/// The arena's length and capacity: what a default that is never walked leaves as it found them.
+fn footprint(builder: &SchemaBuilder) -> (usize, usize) {
+  (builder.texts.text.len(), builder.texts.text.capacity())
+}
+
+/// The default tables' lengths: their nodes, and their strings' bytes.
+fn kept(builder: &SchemaBuilder) -> (usize, usize) {
+  (builder.defaults.nodes.len(), builder.defaults.strings.len())
+}
+
+/// Read through [`SchemaBuilder::document`], a default whose canonical text would carry the arena
+/// past its ceiling is refused at that piece, and what it wrote is truncated: the arena's length is
+/// as it was, and the tables keep nothing. At a ceiling of four, `ABC`'s five bytes of canonical
+/// text do not fit; its value goes to the tables, and is none of the arena's count.
+#[test]
+fn a_default_past_the_ceiling_is_refused_and_truncated() {
+  let document = parse(ABC);
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 4;
+  builder.document(&document);
+  assert!(
+    builder.texts.refused,
+    "the build is refused, as for a full arena"
+  );
+  assert_eq!(
+    builder.texts.text.len(),
+    0,
+    "what the default wrote is gone"
+  );
+  assert_eq!(kept(&builder), (0, 0), "and the tables keep nothing");
+
+  // The control: at its canonical text's exact size the same default is kept, and the arena holds
+  // that text alone.
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 5;
+  builder.document(&document);
+  assert!(!builder.texts.refused);
+  assert_eq!(builder.texts.text, "\"abc\"");
+  assert_eq!(builder.defaults.strings, "abc");
+  assert_eq!(kept(&builder), (1, 3));
+}
+
+/// A default whose canonical text would carry an arena that already holds text past the ceiling
+/// is refused at that piece, and the arena is truncated to what it held: `HELD`'s four bytes under
+/// a ceiling of eight leave room for four, and `ABC`'s canonical text is five.
+#[test]
+fn a_default_past_a_filled_arenas_room_is_refused_and_truncated() {
+  let held = parse(HELD);
+  let document = parse(ABC);
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 8;
+  builder.document(&held);
+  assert_eq!(builder.texts.text, "held");
+  builder.document(&document);
+  assert!(
+    builder.texts.refused,
+    "the build is refused, as for a full arena"
+  );
+  assert_eq!(builder.texts.text, "held", "what the default wrote is gone");
+  assert_eq!(kept(&builder), (0, 0), "and the tables keep nothing");
+
+  // The control: with room for five more, the same default is kept after what the arena held.
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 9;
+  builder.document(&held);
+  builder.document(&document);
+  assert!(!builder.texts.refused);
+  assert_eq!(builder.texts.text, "held\"abc\"");
+  assert_eq!(kept(&builder), (1, 3));
+}
+
+/// The default tables' node limit is asked before a value reserves its slot and its children's.
+/// `[1, 2]` is three nodes, its root and two items: past a limit of two it is refused and
+/// truncated, and at three it is kept.
+#[test]
+fn the_node_limit_is_a_price_at_it_and_a_refusal_one_past_it() {
+  let document = parse("input I { f: [T] = [1, 2] }");
+  let mut builder = SchemaBuilder::new();
+  builder.defaults.node_limit = 2;
+  builder.document(&document);
+  assert!(builder.texts.refused);
+  assert_eq!(builder.texts.text.len(), 0);
+  assert_eq!(kept(&builder), (0, 0));
+
+  let mut builder = SchemaBuilder::new();
+  builder.defaults.node_limit = 3;
+  builder.document(&document);
+  assert!(!builder.texts.refused);
+  assert_eq!(builder.texts.text, "[1, 2]");
+  assert_eq!(kept(&builder), (3, 0));
+}
+
+/// The string limit is asked before each decoded piece: `ABC`'s value is three bytes, refused
+/// past a limit of two, after its root and its opening quote were written, and kept at three.
+#[test]
+fn the_string_limit_is_a_price_at_it_and_a_refusal_one_past_it() {
+  let document = parse(ABC);
+  let mut builder = SchemaBuilder::new();
+  builder.defaults.string_limit = 2;
+  builder.document(&document);
+  assert!(builder.texts.refused);
+  assert_eq!(builder.texts.text.len(), 0);
+  assert_eq!(kept(&builder), (0, 0));
+
+  let mut builder = SchemaBuilder::new();
+  builder.defaults.string_limit = 3;
+  builder.document(&document);
+  assert!(!builder.texts.refused);
+  assert_eq!(builder.defaults.strings, "abc");
+  assert_eq!(kept(&builder), (1, 3));
+}
+
+/// The default tables' two limits are the widths their offsets are written in and what one
+/// allocation can hold, whichever is lower: on a 64-bit target the width.
+#[test]
+fn the_default_limits_are_the_widths_and_the_allocations_they_name() {
+  let one_allocation = isize::MAX as usize;
+  assert_eq!(
+    MAX_DEFAULT_NODES,
+    (u32::MAX as usize).min(one_allocation / core::mem::size_of::<Node>())
+  );
+  assert_eq!(
+    MAX_DEFAULT_STRING_BYTES,
+    (u32::MAX as usize).min(one_allocation)
+  );
+  if cfg!(target_pointer_width = "64") {
+    assert_eq!(
+      (MAX_DEFAULT_NODES, MAX_DEFAULT_STRING_BYTES),
+      (u32::MAX as usize, u32::MAX as usize)
+    );
+  }
+}
+
+/// An arena that has already refused has refused the build, which reports that refusal alone, so a
+/// default read after it is never walked: the arena's length and capacity are as they were, and
+/// the tables are untouched.
+#[test]
+fn an_arena_that_has_refused_prints_no_default() {
+  let mut builder = SchemaBuilder::new();
+  assert_eq!(
+    builder.texts.admit_within(1, 0),
+    None,
+    "no room at all, which is the arena four gigabytes in"
+  );
+  let before = footprint(&builder);
+  builder.document(&parse(ABC));
+  assert_eq!(
+    footprint(&builder),
+    before,
+    "the arena was neither written nor grown"
+  );
+  assert_eq!(kept(&builder), (0, 0), "the default was never walked");
+}
+
+/// A built-ins' share past the arena's limit is not reserved and refuses nothing: each built-in the
+/// build injects is then admitted on its own.
+///
+/// `usize::MAX` stands for the built-ins' share added to an arena already near what one allocation
+/// holds on a 32-bit target, where the unconditional reservation this replaces panicked on a
+/// capacity overflow before any built-in was read.
+#[test]
+fn a_built_in_reservation_that_cannot_be_made_refuses_nothing() {
+  let built_ins = BuiltIns {
+    text_bytes: usize::MAX,
+    ..BuiltIns::parse()
+  };
+  let mut builder = SchemaBuilder::new();
+  builder.document(&parse("type Query { ok: Int }"));
+  builder.inject(&built_ins);
+  assert!(
+    !builder.texts.refused,
+    "a reservation not made is not the arena's refusal"
+  );
+  assert_eq!(
+    builder.texts.text.len(),
+    BuiltIns::parse().text_bytes,
+    "every built-in admitted its own text"
+  );
+}
+
+/// A built-ins' share past the ceiling is not reserved: the reservation is asked of the ceiling
+/// before it is made, and each built-in is then admitted, or refused, on its own.
+#[test]
+fn a_built_in_share_past_the_ceiling_is_not_reserved() {
+  let built_ins = BuiltIns::parse();
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 100;
+  builder.document(&parse("type Query { ok: Int }"));
+  builder.inject(&built_ins);
+  assert!(
+    builder.texts.refused,
+    "the built-ins' text does not fit under a hundred bytes"
+  );
+  assert!(
+    builder.texts.text.capacity() < built_ins.text_bytes,
+    "the share was reserved anyway: {} bytes of capacity",
+    builder.texts.text.capacity()
+  );
+}
+
+/// The default of `ABC`'s one field, read from the parsed document.
+fn the_default<'d, 's>(document: &'d TypeSystemDocument<&'s str>) -> &'d ConstInputValue<&'s str> {
+  let [TypeSystemDefinitionOrExtension::Definition(described)] = document.definitions() else {
+    panic!("one definition")
+  };
+  let TypeSystemDefinition::Type(TypeDefinition::InputObject(input)) = described.node() else {
+    panic!("an input object")
+  };
+  let [field] = input
+    .fields_definition()
+    .expect("a field list")
+    .input_value_definitions()
+  else {
+    panic!("one field")
+  };
+  field.default_value().expect("a default").value()
+}
+
+/// Refuses the build through its name arena, as a name past that arena's ceiling does.
+fn refuse_names(builder: &mut SchemaBuilder) {
+  builder
+    .interner
+    .intern_within(b"\x01", 0, MAX_ARENA_SYMBOLS);
+}
+
+/// Refuses the build through its enum-spelling arena, as a spelling past that arena's ceiling does.
+fn refuse_spellings(builder: &mut SchemaBuilder) {
+  builder
+    .literals
+    .intern_within(b"\x01", 0, MAX_ARENA_SYMBOLS);
+}
+
+/// A build another arena has refused prints no default: the names' refusal and the enum
+/// spellings' are the build's as the text arena's is, and a default asks for all three before it
+/// is measured.
+#[test]
+fn a_build_another_arena_refused_prints_no_default() {
+  let document = parse(ABC);
+  let value = the_default(&document);
+  for refuse in [refuse_names as fn(&mut SchemaBuilder), refuse_spellings] {
+    let mut builder = SchemaBuilder::new();
+    let subject = builder.interner.intern(b"f");
+    refuse(&mut builder);
+    assert!(builder.refused());
+    assert_eq!(
+      builder.print_default(value, subject),
+      (Text::NONE, NO_DEFAULT)
+    );
+    assert_eq!(
+      footprint(&builder),
+      (0, 0),
+      "the arena was neither written nor grown"
+    );
+    assert_eq!(kept(&builder), (0, 0), "the default was never walked");
+  }
+
+  // The control: the same default, in a build nothing has refused, is kept.
+  let mut builder = SchemaBuilder::new();
+  let subject = builder.interner.intern(b"f");
+  let (text, root) = builder.print_default(value, subject);
+  assert!(text.is_some() && root != NO_DEFAULT);
+  assert_eq!(kept(&builder), (1, 3));
+}
+
+/// A build another arena has refused keeps no text: a description read after the refusal costs
+/// the text arena nothing.
+#[test]
+fn a_build_another_arena_refused_keeps_no_text() {
+  let document = parse("\"described\" scalar S");
+  let [TypeSystemDefinitionOrExtension::Definition(described)] = document.definitions() else {
+    panic!("one definition")
+  };
+  for refuse in [refuse_names as fn(&mut SchemaBuilder), refuse_spellings] {
+    let mut builder = SchemaBuilder::new();
+    refuse(&mut builder);
+    assert_eq!(
+      builder.describe(described.description(), Head::Schema),
+      Text::NONE
+    );
+    assert_eq!(
+      footprint(&builder),
+      (0, 0),
+      "the arena was neither written nor grown"
+    );
+  }
+
+  // The control: a build nothing has refused keeps it.
+  let mut builder = SchemaBuilder::new();
+  assert!(
+    builder
+      .describe(described.description(), Head::Schema)
+      .is_some()
+  );
+}
+
+/// A build the text arena has refused interns no more names: the field written before the
+/// description that refused is in the name arena, and the field after it is not.
+#[test]
+fn a_build_the_text_arena_refused_interns_no_more_names() {
+  let mut builder = SchemaBuilder::new();
+  builder.texts.ceiling = 2;
+  builder.document(&parse("type T { \"long\" a: Int b: Int }"));
+  assert!(builder.texts.refused);
+  assert!(
+    builder.interner.lookup(b"a").is_some(),
+    "the name before the refusal was interned"
+  );
+  assert!(
+    builder.interner.lookup(b"b").is_none(),
+    "the name after it was not"
+  );
+}
+
+/// A refused build reads no more definitions: a document read after the refusal adds no type, no
+/// name, no text and no default.
+#[test]
+fn a_refused_build_reads_no_more_definitions() {
+  let mut builder = SchemaBuilder::new();
+  refuse_names(&mut builder);
+  let symbols = builder.interner.len();
+  builder.document(&parse("\"described\" type Query { ok(a: Int = 1): Int }"));
+  assert!(builder.types.is_empty(), "no definition was read");
+  assert_eq!(builder.interner.len(), symbols, "no name was interned");
+  assert_eq!(footprint(&builder), (0, 0), "no text was kept");
+  assert_eq!(kept(&builder), (0, 0), "no default was kept");
+}
+
+/// The reason every bare `@deprecated` shares is not copied into a build another arena has
+/// refused. The control is the same build with nothing refused, which copies it.
+#[test]
+fn a_refused_build_copies_no_bare_reason() {
+  let copied = |refuse: bool| {
+    let mut builder = SchemaBuilder::new();
+    builder.document(&parse("type Query { ok: Int @deprecated }"));
+    builder.inject_built_ins();
+    if refuse {
+      refuse_names(&mut builder);
+    }
+    let before = builder.texts.text.len();
+    builder.resolve_bare_deprecations();
+    builder.texts.text.len() - before
+  };
+  assert_eq!(copied(false), "No longer supported".len());
+  assert_eq!(copied(true), 0, "a refused build copies nothing");
+}
+
+/// A builder holding a wide declared default formats the default tables' shape, and not their
+/// contents.
+///
+/// `SchemaBuilder`'s `Debug` reaches the default tables, and a `Debug` derived on them would print
+/// every node and every string, so a default four thousand items wide would render every item. The
+/// shape — the node count and the strings' length — renders in a few bytes whatever the width.
+#[test]
+fn a_wide_default_formats_as_its_shape() {
+  fn rendered(width: usize) -> String {
+    let items = std::vec!["7"; width].join(", ");
+    let sdl = std::format!("type Query {{ ok: Int }}\ninput I {{ f: [Int] = [{items}] }}");
+    let mut builder = SchemaBuilder::new();
+    builder.document(&parse(&sdl));
+    std::format!("{builder:?}")
+  }
+
+  let narrow = rendered(1);
+  let wide = rendered(4_096);
+  assert!(
+    wide.len() < narrow.len() + 64,
+    "a default four thousand items wide rendered {} bytes more than one an item wide, so the \
+     builder printed the literal's contents",
+    wide.len().abs_diff(narrow.len())
+  );
+  assert!(
+    wide.contains("DefaultTables { nodes: 4097, strings: 0 }"),
+    "the tables still say how large they are: {wide}"
+  );
 }

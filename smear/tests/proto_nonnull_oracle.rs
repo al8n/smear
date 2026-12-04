@@ -873,7 +873,7 @@ fn answer(
           Val::Null => "null".to_owned(),
           Val::Data => "undefined".to_owned(),
         },
-        Some(ArgumentSource::SchemaDefault) | None => "undefined".to_owned(),
+        Some(ArgumentSource::SchemaDefault(_)) | None => "undefined".to_owned(),
         Some(_) => "undefined".to_owned(),
       };
       Ok(Val::Str(format!("Passed: {rendered}")))

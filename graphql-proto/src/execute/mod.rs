@@ -4516,12 +4516,14 @@ where
 
       if !has_value {
         // Step 5.h.i: a declared default applies whatever the type is, so it precedes the non-null
-        // check rather than following it.
-        if default {
+        // check rather than following it. The driver is handed the literal from the row `default`
+        // was read off, which the build keeps for every default it reduces to a present
+        // `DefaultKind`; a row without one would read as declaring no default.
+        if default && let Some(literal) = self.schema.input_default(args, index) {
           self.scratch_args.push(Argument {
             name: self.schema.name(argument.name()),
             ty,
-            source: ArgumentSource::SchemaDefault,
+            source: ArgumentSource::SchemaDefault(literal),
           });
           continue;
         }

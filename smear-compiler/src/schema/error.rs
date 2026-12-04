@@ -154,18 +154,32 @@ pub enum SchemaErrorKind {
   /// in terms of names: one interner type holds both, and a literal's spelling is not a name. And
   /// for the text arena — descriptions, deprecation reasons, `specifiedByURL`s and printed defaults
   /// — which is addressed by the same width of offset and refused at the same bar for the same
-  /// reason, though it interns nothing.
+  /// reason, though it interns nothing; and for the default tables beside it, every default's
+  /// values and every string default's value, whose offsets are written in the same width. Each is
+  /// refused as well past what one allocation of it can hold, which on a 32-bit target, at
+  /// `isize::MAX` bytes, is the lower bar.
   ///
-  /// **No document this workspace parses reaches it.** A parsed document's leaves hold disjoint
-  /// token spans, so the arena it fills is at most its own source. What reaches it is a tree a
-  /// caller assembles: `Name::new` is public, and so are the three leaves' associated parsers, so
-  /// `N` leaves may be `N` overlapping suffixes of one `B`-byte buffer — `B(B+1)/2` interned bytes
-  /// from `B` of input, which crosses the ceiling at `B ≈ 92 682`, a 92 KB input. Refusing is what
-  /// the offsets are worth: wrapping one handed a *different* spelling's bytes back through
-  /// `Schema::name`, or inverted the range and panicked.
+  /// Those are the only limits: the build refuses at them, before the write each bounds, and an
+  /// allocator that refuses memory below them aborts the build, as `std`'s collections do. A
+  /// default is refused at its first piece past a limit, and what it wrote is truncated.
+  ///
+  /// **A parsed document reaches it only with gigabytes of text.** A parsed document's leaves hold
+  /// disjoint token spans, so its names and descriptions are at most its own source, and so is each
+  /// string's value; but its descriptions share the text arena with the built-ins' and with every
+  /// default's canonical text, so gigabytes of descriptions can carry the arena past the bar with no
+  /// default declared at all. A default's canonical text adds a space after each separator and an
+  /// escape for each control character, so gigabytes of defaults can too, and on a 32-bit target,
+  /// where one allocation stops near 2 GiB, less of either. What reaches it otherwise is a
+  /// tree a caller assembles:
+  /// `Name::new` is public, and so are the three leaves' associated parsers, so `N` leaves may be
+  /// `N` overlapping suffixes of one `B`-byte buffer — `B(B+1)/2` interned bytes from `B` of input,
+  /// which crosses the ceiling at `B ≈ 92 682`, a 92 KB input. Refusing is what the offsets are
+  /// worth: wrapping one handed a *different* spelling's bytes back through `Schema::name`, or
+  /// inverted the range and panicked.
   TooManyInternedBytes,
 
-  /// The possible-object table does not fit: past `u32::MAX` words, or the host refused it.
+  /// The possible-object table does not fit: past `u32::MAX` words, or past what one allocation of
+  /// words can hold.
   ///
   /// A composite type's possible runtime objects are a bitset, `ceil(objects / 64)` words wide, and
   /// the table addresses each one with a 32-bit word offset. Object rows share one identity block —
@@ -173,10 +187,13 @@ pub enum SchemaErrorKind {
   /// one row per interface and union, `interfaces × ceil(objects / 64)` words, and neither
   /// dimension is bounded by anything but this.
   ///
-  /// **Reachable from ordinary parsed SDL**, unlike the two ceilings above, which is why the
-  /// allocation is fallible rather than assumed: an infallible `resize` past what the host has
-  /// aborts the process, and a wrapped offset would hand a composite *another* type's bitset back
-  /// through `Schema::possible_objects`. Both are refusals here.
+  /// **Reachable from ordinary parsed SDL**, as `TooManyNames` is not, and with far less of it than
+  /// `TooManyInternedBytes`, which a document reaches only with gigabytes of descriptions or of its
+  /// defaults' canonical text. A wrapped offset would hand a composite *another* type's bitset back through
+  /// `Schema::possible_objects`, so the table is refused past the width that addresses it, and past
+  /// what one allocation of words can hold — on a 32-bit target, at `isize::MAX` bytes, the lower
+  /// bar — before anything is reserved. Those are the only limits: an allocator that refuses memory
+  /// below them aborts the build, as `std`'s collections do.
   PossibleTypeTableTooLarge,
 
   // -- §3.6 Objects, §3.7 Interfaces --------------------------------------------------------
@@ -898,7 +915,7 @@ impl SchemaErrorKind {
         "introspection returns this text as a `String`, which is UTF-8; re-encode the document, or the literal, as UTF-8.",
       ),
       Self::TooManyInternedBytes => Some(
-        "a spelling is addressed by 32-bit byte offsets into one arena, so the arena is bounded; no document reaches the bound, and an assembled AST that does is refused rather than truncated.",
+        "a spelling is addressed by 32-bit byte offsets, so each arena and the default tables beside them are bounded, and on a 32-bit target also by what one allocation holds; a document or an assembled AST that reaches the bound is refused rather than truncated. An allocator refusal below the bound aborts, as in std.",
       ),
       Self::PossibleTypeTableTooLarge => Some(
         "one bitset per interface and union, one bit per object type, is what makes a fragment spread's applicability a word comparison; reduce the abstract types or the object types.",
