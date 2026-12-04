@@ -1,5 +1,6 @@
 //! GraphQLx value nodes of the dialect's own: the forms whose payload is a literal this dialect's
-//! lexer makes, or this dialect's type path, which the value carriers GraphQL shares cannot name.
+//! lexer makes, or this dialect's type path, which the value carriers GraphQL shares cannot name,
+//! and the expression a `const { … }` block reads, with its operators.
 
 use std::boxed::Box;
 
@@ -13,7 +14,7 @@ use tokora::{
   utils::IntoComponents,
 };
 
-use super::{ConstInputValue, ConstObjectField, Leaf, Nest, Nested, TypePath};
+use super::{ConstInputValue, ConstObjectField, DefaultVec, Leaf, Nest, Nested, TypePath};
 
 /// A `char` value: `'a'`, one character or one escape between single quotes.
 ///
@@ -569,6 +570,413 @@ impl<S, Span> IntoComponents for IdValue<S, Span> {
     IdValueComponents {
       span: self.span,
       value: self.value,
+    }
+  }
+}
+
+/// The kind of a binary operator inside a `const { … }` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, derive_more::IsVariant)]
+#[non_exhaustive]
+pub enum BinaryOperatorKind {
+  /// `*`, multiplication.
+  Mul,
+  /// `/`, division.
+  Div,
+  /// `%`, the remainder.
+  Rem,
+  /// `+`, addition.
+  Add,
+  /// `-` after an operand, subtraction.
+  Sub,
+  /// `<<`, a shift to the left.
+  Shl,
+  /// `>>`, a shift to the right.
+  Shr,
+  /// `&`, bitwise and.
+  BitAnd,
+  /// `^` after an operand, bitwise exclusive or.
+  BitXor,
+  /// `|`, bitwise or.
+  BitOr,
+}
+
+impl BinaryOperatorKind {
+  /// How tightly the operator binds, a higher power tighter: `*`, `/` and `%` 6, `+` and `-` 5,
+  /// `<<` and `>>` 4, `&` 3, `^` 2 and `|` 1, which is Rust's order. Every binary operator
+  /// associates to the left.
+  ///
+  /// The parsers record the operators in written order and apply none of this: a tree and an AST
+  /// hold an expression flat, and whoever evaluates it applies the powers.
+  #[inline]
+  pub const fn binding_power(&self) -> u8 {
+    match self {
+      Self::Mul | Self::Div | Self::Rem => 6,
+      Self::Add | Self::Sub => 5,
+      Self::Shl | Self::Shr => 4,
+      Self::BitAnd => 3,
+      Self::BitXor => 2,
+      Self::BitOr => 1,
+    }
+  }
+}
+
+/// The kind of a prefix operator inside a `const { … }` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, derive_more::IsVariant)]
+#[non_exhaustive]
+pub enum PrefixOperatorKind {
+  /// `-` at a term's head, negation. A number carries no sign inside a block, so `-1` is this
+  /// operator and the number `1`.
+  Neg,
+  /// `!`, not.
+  Not,
+}
+
+impl PrefixOperatorKind {
+  /// How tightly the operator binds: 7, tighter than every binary operator.
+  #[inline]
+  pub const fn binding_power(&self) -> u8 {
+    match self {
+      Self::Neg | Self::Not => 7,
+    }
+  }
+}
+
+/// A binary operator inside a `const { … }` block: its token's span and its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BinaryOperator<Span = SimpleSpan> {
+  span: Span,
+  kind: BinaryOperatorKind,
+}
+
+impl<Span> BinaryOperator<Span> {
+  /// Creates a binary operator from its token's span and its kind.
+  #[inline]
+  pub const fn new(span: Span, kind: BinaryOperatorKind) -> Self
+  where
+    Span: Leaf,
+  {
+    Self { span, kind }
+  }
+
+  /// Returns the span of the operator's token.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the operator's kind.
+  #[inline]
+  pub const fn kind(&self) -> BinaryOperatorKind {
+    self.kind
+  }
+}
+
+impl<Span> AsSpan<Span> for BinaryOperator<Span> {
+  #[inline]
+  fn as_span(&self) -> &Span {
+    self.span()
+  }
+}
+
+impl<Span> IntoSpan<Span> for BinaryOperator<Span> {
+  #[inline]
+  fn into_span(self) -> Span {
+    self.span
+  }
+}
+
+/// `BinaryOperator` taken apart: every field, in the order it is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BinaryOperatorComponents<Span> {
+  /// The span of the operator's token.
+  pub span: Span,
+  /// The operator's kind.
+  pub kind: BinaryOperatorKind,
+}
+
+impl<Span> IntoComponents for BinaryOperator<Span> {
+  type Components = BinaryOperatorComponents<Span>;
+
+  #[inline]
+  fn into_components(self) -> Self::Components {
+    BinaryOperatorComponents {
+      span: self.span,
+      kind: self.kind,
+    }
+  }
+}
+
+/// A prefix operator inside a `const { … }` block: its token's span and its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PrefixOperator<Span = SimpleSpan> {
+  span: Span,
+  kind: PrefixOperatorKind,
+}
+
+impl<Span> PrefixOperator<Span> {
+  /// Creates a prefix operator from its token's span and its kind.
+  #[inline]
+  pub const fn new(span: Span, kind: PrefixOperatorKind) -> Self
+  where
+    Span: Leaf,
+  {
+    Self { span, kind }
+  }
+
+  /// Returns the span of the operator's token.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the operator's kind.
+  #[inline]
+  pub const fn kind(&self) -> PrefixOperatorKind {
+    self.kind
+  }
+}
+
+impl<Span> AsSpan<Span> for PrefixOperator<Span> {
+  #[inline]
+  fn as_span(&self) -> &Span {
+    self.span()
+  }
+}
+
+impl<Span> IntoSpan<Span> for PrefixOperator<Span> {
+  #[inline]
+  fn into_span(self) -> Span {
+    self.span
+  }
+}
+
+/// `PrefixOperator` taken apart: every field, in the order it is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PrefixOperatorComponents<Span> {
+  /// The span of the operator's token.
+  pub span: Span,
+  /// The operator's kind.
+  pub kind: PrefixOperatorKind,
+}
+
+impl<Span> IntoComponents for PrefixOperator<Span> {
+  type Components = PrefixOperatorComponents<Span>;
+
+  #[inline]
+  fn into_components(self) -> Self::Components {
+    PrefixOperatorComponents {
+      span: self.span,
+      kind: self.kind,
+    }
+  }
+}
+
+/// The operators written before one operand of an [`Expression`]: the binary operator that joins it
+/// to the operand before it, which the first operand has none of, and its prefix operators, in
+/// written order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TermOperators<Span = SimpleSpan> {
+  binary: Option<BinaryOperator<Span>>,
+  prefixes: DefaultVec<PrefixOperator<Span>>,
+}
+
+impl<Span> TermOperators<Span> {
+  /// Creates the operators of one term from the binary operator before it, if any, and its prefix
+  /// operators in written order.
+  #[inline]
+  pub const fn new(
+    binary: Option<BinaryOperator<Span>>,
+    prefixes: DefaultVec<PrefixOperator<Span>>,
+  ) -> Self
+  where
+    Span: Leaf,
+  {
+    Self { binary, prefixes }
+  }
+
+  /// No operator: what a term gathers its operators into while they are read.
+  #[inline]
+  pub(crate) const fn none() -> Self {
+    Self {
+      binary: None,
+      prefixes: DefaultVec::new(),
+    }
+  }
+
+  /// The binary operator before the term, read once its token is.
+  #[inline]
+  pub(crate) const fn set_binary(&mut self, binary: BinaryOperator<Span>) {
+    self.binary = Some(binary);
+  }
+
+  /// One prefix operator more, after the ones already read.
+  #[inline]
+  pub(crate) fn push_prefix(&mut self, prefix: PrefixOperator<Span>) {
+    self.prefixes.push(prefix);
+  }
+
+  /// Returns the binary operator that joins the term to the one before it, which the first term has
+  /// none of.
+  #[inline]
+  pub const fn binary(&self) -> Option<&BinaryOperator<Span>> {
+    self.binary.as_ref()
+  }
+
+  /// Returns the term's prefix operators, in written order.
+  #[inline]
+  pub fn prefixes(&self) -> &[PrefixOperator<Span>] {
+    &self.prefixes
+  }
+}
+
+/// `TermOperators` taken apart: every field, in the order it is written.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TermOperatorsComponents<Span> {
+  /// The binary operator before the term, which the first term has none of.
+  pub binary: Option<BinaryOperator<Span>>,
+  /// The term's prefix operators, in written order.
+  pub prefixes: DefaultVec<PrefixOperator<Span>>,
+}
+
+impl<Span> IntoComponents for TermOperators<Span> {
+  type Components = TermOperatorsComponents<Span>;
+
+  #[inline]
+  fn into_components(self) -> Self::Components {
+    TermOperatorsComponents {
+      binary: self.binary,
+      prefixes: self.prefixes,
+    }
+  }
+}
+
+/// An expression with an operator, inside a `const { … }` block: its operands, and before each the
+/// operators written there, in written order. `1 + 2 * -3` is three operands, with no operator
+/// before the first, `+` before the second, and `*` and a prefix `-` before the third.
+///
+/// The expression is flat: the tree holds what was written, and whoever evaluates it applies
+/// precedence, by [`BinaryOperatorKind::binding_power`] and [`PrefixOperatorKind::binding_power`]. A
+/// parenthesis is the one grouping written in the tree, as the [`Paren`](ConstInputValue::Paren)
+/// operand it is. An operand alone, with no operator, is no expression: it is the value itself.
+///
+/// # The terms' contract
+///
+/// An expression holds at least one term, the first term has no binary operator, and every later
+/// term has one. The parsers and the projection build no other, and a value built otherwise
+/// through [`new`](Self::new) is a logic error: nothing in this crate panics on one, and what reads
+/// it answers unspecified results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expression<S, Span = SimpleSpan> {
+  span: Span,
+  operands: Nested<ConstInputValue<S, Span>>,
+  operators: DefaultVec<TermOperators<Span>>,
+}
+
+impl<S, Span> Expression<S, Span> {
+  /// Creates an expression from its span and its terms, each the operators written before an
+  /// operand and the operand, in written order. See the type's [contract](Self#the-terms-contract)
+  /// for the terms.
+  #[inline]
+  pub fn new(
+    span: Span,
+    terms: impl IntoIterator<Item = (TermOperators<Span>, ConstInputValue<S, Span>)>,
+  ) -> Self
+  where
+    Span: Leaf,
+  {
+    let (operators, operands): (DefaultVec<TermOperators<Span>>, DefaultVec<_>) =
+      terms.into_iter().unzip();
+    Self {
+      span,
+      operands: Nested::new(operands),
+      operators,
+    }
+  }
+
+  /// An expression from its span and its terms already split in two, the operators of the term at
+  /// each index beside the operand at the same index.
+  #[inline]
+  pub(crate) const fn from_parts(
+    span: Span,
+    operands: Nested<ConstInputValue<S, Span>>,
+    operators: DefaultVec<TermOperators<Span>>,
+  ) -> Self {
+    Self {
+      span,
+      operands,
+      operators,
+    }
+  }
+
+  /// Returns the span from the expression's first item, an operator or an operand, to its last
+  /// operand.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the operands, in written order.
+  #[inline]
+  pub fn operands(&self) -> &[ConstInputValue<S, Span>] {
+    self.operands.as_slice()
+  }
+
+  /// Returns the operators written before each operand, in written order: the entry at an index is
+  /// the operand's at the same index.
+  #[inline]
+  pub fn operators(&self) -> &[TermOperators<Span>] {
+    &self.operators
+  }
+
+  /// Returns each term, the operators written before an operand and the operand, in written order.
+  #[inline]
+  pub fn terms(
+    &self,
+  ) -> impl ExactSizeIterator<Item = (&TermOperators<Span>, &ConstInputValue<S, Span>)> {
+    self.operators.iter().zip(self.operands.as_slice())
+  }
+
+  /// Consumes this expression and returns its operands.
+  #[inline]
+  pub fn into_operands(self) -> Nested<ConstInputValue<S, Span>> {
+    self.operands
+  }
+}
+
+impl<S, Span> AsSpan<Span> for Expression<S, Span> {
+  #[inline]
+  fn as_span(&self) -> &Span {
+    self.span()
+  }
+}
+
+impl<S, Span> IntoSpan<Span> for Expression<S, Span> {
+  #[inline]
+  fn into_span(self) -> Span {
+    self.span
+  }
+}
+
+/// `Expression` taken apart: every field, in the order it is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpressionComponents<S, Span> {
+  /// The span from the expression's first item to its last operand.
+  pub span: Span,
+  /// The operands, in written order.
+  pub operands: Nested<ConstInputValue<S, Span>>,
+  /// The operators written before each operand, in written order.
+  pub operators: DefaultVec<TermOperators<Span>>,
+}
+
+impl<S, Span> IntoComponents for Expression<S, Span> {
+  type Components = ExpressionComponents<S, Span>;
+
+  #[inline]
+  fn into_components(self) -> Self::Components {
+    ExpressionComponents {
+      span: self.span,
+      operands: self.operands,
+      operators: self.operators,
     }
   }
 }
