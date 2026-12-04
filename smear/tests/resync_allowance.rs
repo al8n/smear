@@ -10,8 +10,8 @@
 //! `recover::unexpected`, `recover::resync_to` and `recover::resync_to_closing` each scan through
 //! `sync_balanced`, whose no-match exit rewinds the whole scan; the caller then advances one token
 //! and asks again, so a tail with no restart point is walked once per token in it.
-//! `lossless/recover.rs`'s `scan_allowance_exhausted` bounds the waste. This file is that guard's
-//! gate.
+//! `lossless/recover.rs`'s `scan_allowance_exhausted`, which every recovery call reads through
+//! `allowances`, bounds the waste. This file is that guard's gate.
 //!
 //! # Why the linearity assertions are on `spent` and not on the clock
 //!
@@ -1144,9 +1144,13 @@ fn the_with_limits_doors_reach_the_same_guard() {
 ///
 /// # What bounds the durable count instead
 ///
-/// This guard and nothing else: no scan starts once `spent > FACTOR * committed + floor`, and
-/// `committed` is that same rewindable tally, so a configured ceiling enters the durable bound as
-/// `FACTOR * max_tokens + floor`. The cells below set `max_tokens` to the document's **own**
+/// This guard, and the look-ahead meter beside it: no scan starts once
+/// `spent - look_ahead_spent > FACTOR * committed + floor`, no look-ahead once `look_ahead_spent`
+/// passes the same figure, and `committed` is that same rewindable tally, so a configured ceiling
+/// enters the durable bound as `2 * (FACTOR * max_tokens + floor)`. The shapes below make no
+/// look-ahead, since none has a definition header, so `look_ahead_spent` is zero on them and the
+/// guard alone bounds them at `FACTOR * max_tokens + floor`. The cells below set `max_tokens` to
+/// the document's **own**
 /// lexical size — the most generous ceiling that is still a ceiling, and the one under which the
 /// parse completes rather than truncating — and read 99 963 produce-events against a configured
 /// 12 000.
@@ -1164,17 +1168,18 @@ fn the_with_limits_doors_reach_the_same_guard() {
 ///
 /// So this pin stands unedited rather than being re-aimed or retired. What it measures —
 /// *`max_tokens` is not a work bound, and the scan allowance is what bounds one* — is still true,
-/// still the only bound an **unbudgeted** parse has, and still the default every consumer gets.
+/// still the only bound an **unbudgeted** parse has, with the look-ahead meter beside it where a
+/// definition header makes look-aheads, and still the default every consumer gets.
 /// `smear/tests/durable_token_budget.rs` is the gate on the knob that *is* a work bound.
 ///
 /// # The assertion is two-sided, and each half pins a different thing
 ///
 /// The lower half, `FACTOR * max_tokens < spent`, is the finding: it reds if the durable count
 /// ever comes back inside the configured number, which is what that knob's documentation claimed
-/// before this cell existed. The upper half, `spent <= FACTOR * max_tokens + floor`, is the bound:
-/// it reds if the multiplier grows. Neither is a photograph — both are derived from the two
-/// constants, so a change to either in `smear-parser/src/lossless/recover.rs` reds this with a
-/// message naming it.
+/// before this cell existed. The upper half, `spent <= FACTOR * max_tokens + floor`, is the bound
+/// on a document that makes no look-ahead: it reds if the multiplier grows. Neither is a
+/// photograph — both are derived from the two constants, so a change to either in
+/// `smear-parser/src/lossless/recover.rs` reds this with a message naming it.
 ///
 /// # The ratio is the constants', not the document's
 ///
@@ -1222,7 +1227,7 @@ fn the_with_limits_doors_reach_the_same_guard() {
 /// takes its `Scan::Tripped` exit — which commits the scanned prefix at the durable frontier. No
 /// later recovery call re-samples, so the reading stays at 5 while about 12 000 lexemes were
 /// durably produced. `control.spent != 0` is itself the contradiction: only `record()` inside
-/// `scan_allowance_exhausted` writes it. It is not shape-generic either — the `! ` cells read 1.
+/// `allowances` writes it. It is not shape-generic either — the `! ` cells read 1.
 ///
 /// What survives from that paragraph is `control.refusals == 0`: a ceiling the parse trips bounds
 /// the work outright, where the cells above measure a parse whose ceiling never trips. Without
@@ -1236,7 +1241,8 @@ fn max_tokens_does_not_bound_the_work_the_scan_allowance_does() {
   // `SCAN_ALLOWANCE_FACTOR` and `SCAN_ALLOWANCE_FLOOR`, which are `pub(crate)` in
   // `smear-parser/src/lossless/recover.rs` and cannot be imported from here. Copied rather than
   // approximated, because `LosslessLimits::max_tokens` now tells a caller to size a defence at
-  // `8n + 4096` and a change to either constant has to red something that quotes it.
+  // `8n + 4096` on a document that makes no look-ahead, and at twice that on one that does, and a
+  // change to either constant has to red something that quotes it.
   const FACTOR: usize = 8;
   const FLOOR: usize = 4_096;
   // How far short of the document's last lexeme the final recovery call may sit — the slack that
@@ -1325,7 +1331,8 @@ fn max_tokens_does_not_bound_the_work_the_scan_allowance_does() {
         got.spent <= FACTOR * items + FLOOR,
         "{dialect} {atom:?} x{reps}: max_tokens({items}) let the durable count reach {}, past the \
          `FACTOR * committed + floor` this guard promises ({}). `LosslessLimits::max_tokens` tells \
-         a caller to size a defence at 8n + 4096, and that sentence is now wrong.",
+         a caller to size a defence at 8n + 4096 on a document that makes no look-ahead, and that \
+         sentence is now wrong.",
         got.spent,
         FACTOR * items + FLOOR
       );
@@ -2028,4 +2035,275 @@ fn the_falsifier_is_a_known_difference() {
      latched. (An unqualified `>= unfused` used to stand here and was wrong in general: see the \
      two-sided test.)"
   );
+}
+
+/// The allowance's three readings at a parse's last recovery call, and the scans it refused.
+///
+/// Each reading only climbs through a parse, so each peak the instrument keeps is the last call's,
+/// and `spent - look_ahead_spent` is the difference the guard read there.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+#[derive(Debug)]
+struct Readings {
+  spent: usize,
+  look_ahead_spent: usize,
+  committed: usize,
+  refusals: usize,
+}
+
+/// `parse`'s answer, and what it left in the allowance's instrument.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn readings<T>(parse: impl FnOnce() -> T) -> (T, Readings) {
+  scan_allowance::reset();
+  let answer = parse();
+  let readings = Readings {
+    spent: scan_allowance::peak_spent(),
+    look_ahead_spent: scan_allowance::peak_look_ahead_spent(),
+    committed: scan_allowance::peak_committed(),
+    refusals: scan_allowance::refusals(),
+  };
+  (answer, readings)
+}
+
+/// A dialect's document root and the label its messages name it by.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+type LabelledRoot = (&'static str, fn(&str) -> (usize, usize));
+
+/// The type-system root of each dialect this build has, by label.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+#[allow(clippy::vec_init_then_push)]
+fn type_system_roots() -> Vec<LabelledRoot> {
+  let mut roots: Vec<LabelledRoot> = Vec::new();
+  #[cfg(feature = "graphql")]
+  roots.push(("gql", gql_type_system));
+  #[cfg(feature = "graphqlx")]
+  roots.push(("gqlx", gqlx_type_system));
+  assert!(
+    !roots.is_empty(),
+    "no dialect is enabled, so a test over these roots would pass without checking anything"
+  );
+  roots
+}
+
+/// A look-ahead that finds nothing leaves the guard's two inputs where it found them: the
+/// difference it reads, `spent - look_ahead_spent`, and `committed`. `spent` keeps what the
+/// look-ahead lexed, which is what `look_ahead_spent` adds.
+///
+/// A directive definition makes a look-ahead at a location spelled like a keyword a root restarts
+/// at, and nowhere else: the control spells the location `tipe`, which is reported and read the
+/// same, a location misspelled, with no look-ahead. Behind the name stand a run of lexer errors and
+/// a `:`, so the look-ahead lexes the run and finds no definition starting there. The rest of each
+/// text is junk at the root, and the last recovery calls stand at the same place in both. The
+/// look-ahead puts back the name the cache held, so the read after it lexes nothing again.
+///
+/// Made as an `attempt`, the look-ahead left all it lexed in the difference, and the name too,
+/// which the rollback dropped from the cache and the next read lexed again.
+#[test]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn a_look_ahead_that_finds_nothing_leaves_the_guards_inputs_where_it_found_them() {
+  let run = "?".repeat(1_000);
+  for (dialect, root) in type_system_roots() {
+    let looked = format!("directive @d on FIELD | type {run} : x");
+    let control = format!("directive @d on FIELD | tipe {run} : x");
+    let (_, at) = readings(|| root(&looked));
+    let (_, without) = readings(|| root(&control));
+    assert_eq!(
+      without.look_ahead_spent, 0,
+      "{dialect}: the control made a look-ahead, so it is no control: {without:?}"
+    );
+    assert!(
+      at.look_ahead_spent >= 1_000,
+      "{dialect}: the look-ahead did not lex the run behind the name, so nothing here is \
+       measured: {at:?}"
+    );
+    assert_eq!(
+      at.committed, without.committed,
+      "{dialect}: the look-ahead moved `committed`: {at:?} against {without:?}"
+    );
+    assert_eq!(
+      at.spent - at.look_ahead_spent,
+      without.spent,
+      "{dialect}: the look-ahead moved the difference the guard reads: {at:?} against \
+       {without:?}. What it lexed belongs to `look_ahead_spent`, and the read after it lexes \
+       nothing the look-ahead found in the cache"
+    );
+  }
+}
+
+/// A location's look-ahead reads no further than its cap where a run of trivia spends the reach
+/// (Codex R9, F1): each reader projects a keyword only behind a name `kind_ahead` read within the
+/// reach. Here the competing directive definition's `repeatable` stands in front of a run of
+/// commas longer than the cap, so the reach is spent inside the run, and the look-ahead lexes the
+/// cap's worth of it. A projection behind the spent reach skipped the rest of the run through no
+/// meter, and `look_ahead_spent` read the whole run.
+#[test]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn a_spent_location_look_ahead_lexes_no_further_than_its_cap() {
+  let run = ",".repeat(5_000);
+  for (dialect, root) in type_system_roots() {
+    let text = format!("directive @d on FIELD | directive @e repeatable{run} on FIELD");
+    let (_, at) = readings(|| root(&text));
+    assert!(
+      at.look_ahead_spent > 0,
+      "{dialect}: no look-ahead was made, so nothing here is measured: {at:?}"
+    );
+    assert!(
+      at.look_ahead_spent < 1_000,
+      "{dialect}: the look-ahead lexed past its cap behind a spent reach: {at:?}"
+    );
+  }
+}
+
+/// The class E shape with its run of lexer errors in front of the head: the look-ahead leaves the
+/// guard's inputs where it found them here too, which it can only do by putting back the token
+/// the cache held.
+///
+/// A list on a type's header makes a look-ahead at a `{` and one on a scalar's does not, so the
+/// scalar is the control: the same report at the same `{`, the same skip, and the same reading
+/// after it. The peek that found the `{` lexed the run in front of it. A look-ahead that dropped
+/// the `{` from the cache would have the skip lex the run and the `{` again, outside every
+/// look-ahead, and the difference would read a thousand items high.
+///
+/// It loses no definition either way: the run's errors enter `committed` when the `{` is taken,
+/// so lexing it twice cannot outrun the allowance. This pins the exactness.
+#[test]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn a_look_ahead_behind_a_run_of_lexer_errors_lexes_neither_again() {
+  let run = "?".repeat(1_000);
+  for (dialect, root) in type_system_roots() {
+    let looked = format!("type T @d({run}{{(x y)}} )");
+    let control = format!("scalar T @d({run}{{(x y)}} )");
+    let (_, at) = readings(|| root(&looked));
+    let (_, without) = readings(|| root(&control));
+    assert_eq!(
+      without.look_ahead_spent, 0,
+      "{dialect}: a scalar's header made a look-ahead, so it is no control: {without:?}"
+    );
+    assert!(
+      at.look_ahead_spent > 0,
+      "{dialect}: the type's header made no look-ahead at its `{{`, so nothing here is measured: \
+       {at:?}"
+    );
+    assert_eq!(
+      at.committed, without.committed,
+      "{dialect}: the look-ahead moved `committed`: {at:?} against {without:?}"
+    );
+    assert_eq!(
+      at.spent - at.look_ahead_spent,
+      without.spent,
+      "{dialect}: the look-ahead moved the difference the guard reads: {at:?} against \
+       {without:?}. A difference a thousand items high is the run in front of the `{{` lexed \
+       again, after a look-ahead that did not put back the cache"
+    );
+    assert_eq!(
+      at.refusals + without.refusals,
+      0,
+      "{dialect}: {at:?} {without:?}"
+    );
+  }
+}
+
+/// The scalars a dialect's type-system root reads in `src`, each as it is written.
+#[cfg(feature = "graphql")]
+fn gql_scalars(src: &str) -> Vec<String> {
+  use smear::parser::graphql::kinds::SyntaxKind as K;
+  smear::parser::graphql::lossless::parse_type_system_document(src)
+    .syntax()
+    .descendants()
+    .filter(|node| node.kind() == K::ScalarTypeDefinition)
+    .map(|node| node.text().to_string().trim().to_string())
+    .collect()
+}
+
+/// `gql_scalars`' GraphQLx twin.
+#[cfg(feature = "graphqlx")]
+fn gqlx_scalars(src: &str) -> Vec<String> {
+  use smear::parser::graphqlx::kinds::SyntaxKind as K;
+  smear::parser::graphqlx::lossless::parse_type_system_document(src)
+    .syntax()
+    .descendants()
+    .filter(|node| node.kind() == K::ScalarTypeDefinition)
+    .map(|node| node.text().to_string().trim().to_string())
+    .collect()
+}
+
+/// A dialect's reader of the scalars a text holds, and the label its messages name it by.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+type LabelledScalars = (&'static str, fn(&str) -> Vec<String>);
+
+/// A type's header whose list makes two look-aheads, `errors` lexer errors in front of what the
+/// second would find. The first, at the `{`, reads the body and the string behind it, then the
+/// run, and runs out of its 256 tokens in the blanks behind the run. The second, at the string,
+/// is a hundred and three tokens nearer the scalar and reaches it.
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+fn two_look_aheads(errors: usize) -> String {
+  [
+    "type T @d({",
+    &" ".repeat(100),
+    "} \"s\" ",
+    &"?".repeat(errors),
+    &" ".repeat(200),
+    "scalar S",
+  ]
+  .concat()
+}
+
+/// Where what the look-aheads have lexed passes `8 * committed + 4096`, the meter is shut and no
+/// look-ahead is made: the list reads its head as main reads it.
+///
+/// The first look-ahead lexes the run and finds nothing. With a run of one error the meter stays
+/// open, the second look-ahead finds `scalar S` behind the string, and the list ends in front of
+/// it, so the string is the scalar's description. With a run of eight thousand, the first
+/// look-ahead's share passes the meter's figure while the parse has committed about a hundred and
+/// ten items: the guard is open, since the share is left out of it, and the meter is shut. So the
+/// string is reported and skipped as main skips it, the list ends at `scalar` by the window's test
+/// of the name, and the scalar has no description.
+#[test]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+#[allow(clippy::vec_init_then_push)]
+fn the_look_ahead_meter_shuts_and_the_list_reads_its_head_as_main_does() {
+  // `SCAN_ALLOWANCE_FACTOR` and `SCAN_ALLOWANCE_FLOOR`, which the meter shares; see
+  // `max_tokens_does_not_bound_the_work_the_scan_allowance_does` for why they are copied.
+  const FACTOR: usize = 8;
+  const FLOOR: usize = 4_096;
+
+  let mut dialects: Vec<LabelledScalars> = Vec::new();
+  #[cfg(feature = "graphql")]
+  dialects.push(("gql", gql_scalars));
+  #[cfg(feature = "graphqlx")]
+  dialects.push(("gqlx", gqlx_scalars));
+  assert!(
+    !dialects.is_empty(),
+    "no dialect is enabled, so this test would pass without checking anything"
+  );
+
+  for (dialect, scalars) in dialects {
+    let (written, at) = readings(|| scalars(&two_look_aheads(1)));
+    assert!(
+      at.look_ahead_spent <= FACTOR * at.committed + FLOOR,
+      "{dialect}: the meter is shut on one error, so this is no control: {at:?}"
+    );
+    assert!(
+      matches!(written.as_slice(), [scalar] if scalar.starts_with("\"s\"")),
+      "{dialect}: with the meter open the second look-ahead finds `scalar S` and the string is its \
+       description: {written:?}"
+    );
+
+    let (written, at) = readings(|| scalars(&two_look_aheads(8_000)));
+    assert!(
+      at.look_ahead_spent > FACTOR * at.committed + FLOOR,
+      "{dialect}: what the first look-ahead lexed did not pass the meter's figure at the string, \
+       so the meter was never asked to shut: {at:?}"
+    );
+    assert_eq!(
+      at.refusals, 0,
+      "{dialect}: the guard refused, so it is the guard and not the meter that kept the second \
+       look-ahead from being made: {at:?}"
+    );
+    assert_eq!(
+      written,
+      ["scalar S"],
+      "{dialect}: with the meter shut the string is the list's junk, as main reads it, and the \
+       scalar has no description"
+    );
+  }
 }

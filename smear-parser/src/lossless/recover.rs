@@ -80,11 +80,14 @@
 //! guard is a rate limiter on the parse's own amplification:
 //!
 //! ```text
-//! spent > SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR   ⇒   do not scan
+//! spent - look_ahead_spent > SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR
+//!   ⇒   do not scan
 //! ```
 //!
 //! and a refused scan takes the `None` arm each helper already has — one token into an `Error`
-//! node — so nothing new reaches the tree, the diagnostics or the caller.
+//! node — so nothing new reaches the tree, the diagnostics or the caller. `look_ahead_spent` is the
+//! share of `spent` a header's look-aheads lexed and gave back, which Exception 1 below leaves out
+//! of the guard and gives a meter of its own.
 //!
 //! ## Where the two numbers come from, and why they are the same unit
 //!
@@ -94,6 +97,9 @@
 //! rollback refunds is not a budget"*), which is what makes it the only reading here that
 //! `sync_balanced`'s own internal rewind cannot refund. It is charged even when no ceiling is
 //! configured, so reading it costs nothing and configures nothing.
+//! [`TokenBudgetTally::look_ahead_spent`](tokora::input::TokenBudgetTally::look_ahead_spent) rides
+//! in the same cell and is durable for the same reasons, so a look-ahead's exclusion survives every
+//! rewind after it, as its charge does.
 //!
 //! `committed` is the lexer state's own token tally, which each dialect passes in. It counts the
 //! same events `spent` counts and is incremented at the same moment — but it lives in `L::State`,
@@ -132,15 +138,42 @@
 //! expression catches every error its operand raises that the parse may survive, so under the
 //! emitter every door installs, which records a report and goes on, no such error leaves a block,
 //! and `spent == committed` holds for a parse in which a block fails too. Only an emitter that
-//! refuses a report sends an error out of a block, and the leave in that step's place, with at
-//! most one token staged, costs the allowance at most one item. `set_state`, `restore` and
-//! `rollback_*` appear nowhere, and the lexer crate's own `state_mut` calls are a lexer touching
-//! its own bracket counter. The lossless
-//! tree's only speculation is four single-token probes and the attempt [`unexpected`] runs its skip
-//! in, and the remainder is the failed scan this guard exists to bound. That attempt is declined only
-//! where what the skip committed holds a `}` the skip did not open, and a declined one is a failed
-//! scan in all but name: it gives back what the skip crossed, to be lexed again, and the guard
-//! charges it as one. This exception is the mechanism, not a leak in it.
+//! refuses a report sends an error out of a block, and the leave in that step's place, with at most
+//! one token staged, costs the allowance at most one item. `set_state`, `restore` and `rollback_*`
+//! appear nowhere, and the lexer crate's own `state_mut` calls are a lexer touching its own bracket
+//! counter. The lossless tree's only speculation is four single-token probes, the attempt
+//! [`unexpected`] runs its skip in, and two look-aheads behind a report: the one a list on a
+//! definition's header makes at a head no valid list holds, and the one a directive definition
+//! makes at a location spelled like a definition's keyword, which reads the head and the header of
+//! the definition that keyword begins by that production's steps, and the token behind the name as
+//! main would read it. The remainder is the failed scan this guard exists to bound. That attempt is
+//! declined only where what the skip committed holds a `}` the skip did not open, and a declined
+//! one is a failed scan in all but name: it gives back what the skip crossed, to be lexed again,
+//! and the guard charges it as one. This exception is the mechanism, not a leak in it.
+//!
+//! The look-aheads are not charged to the guard. Each runs through tokora's
+//! `InputRef::look_ahead`, which takes back everything the look-ahead did, puts back the tokens
+//! the cache held when it began, so that the read after it lexes none of them again, and counts
+//! what it lexed in `TokenBudgetTally::look_ahead_spent`. The guard reads `spent`
+//! less that count, so a look-ahead leaves the guard where it found it, and a look-ahead that finds
+//! nothing costs the recovery behind it nothing. A second comparison of the guard's shape, the
+//! look-ahead meter, bounds the look-aheads instead: one is made only where the guard is open and
+//! what the look-aheads have lexed is within `FACTOR * committed + floor` too. `allowances` reads
+//! both. Each look-ahead takes at most its dialect's `LOOK_AHEAD_CAP` tokens, trivia among
+//! them, and the one it stops at, and runs only at a head or a location the parse has just
+//! reported, once at each; the runs of lexer errors it crosses, which tokora lexes whole inside
+//! one read and the cap cannot count, the meter counts. The durable produce-event budget sees all
+//! of it, as the real cost it is.
+//!
+//! The one leak is in the peek windows a header's list opens: they read no further than the cache
+//! retains, but a window that meets the end of input across a run of lexer errors leaves the run
+//! behind the newest token tokora retains, and the parse lexes the run a second time, charged
+//! twice to `spent`, once a parse. Without a durable ceiling only the test-support counters see
+//! it; under a produce-event ceiling within the run's length of what the parse needs, the
+//! budget's refusal is lent in front of the report the parse would make at the end of input. It
+//! is a ruled exception, which al8n/tokora#380 tracks: the run is the document's tail and its
+//! first lexer error is the first error on both readings, so no definition is lost, and only the
+//! reports behind that error can differ.
 //!
 //! **Exception 2 — lexer errors. Closed, and named here because the arithmetic it drove is still
 //! quoted below.** tokora charges `spent` for *every* item the lexer hands back, errors included
@@ -224,17 +257,39 @@
 //!
 //! Everything above prices one *episode*. The bound that matters is the total, and it falls out of
 //! the denominator rather than out of any shape: the guard permits scanning only while
-//! `spent <= FACTOR * committed + floor`, and `committed` can never exceed `T`, the number of items
-//! the document actually contains. So the total lexing a parse can be made to do is
-//! `FACTOR * T + floor` plus the one call in flight when the guard closes, which scans once, or in
-//! [`unexpected`] at most twice, the second no longer than the first — **linear in the document,
-//! whatever order the shape puts its progress and its scans in**.
+//! `spent - look_ahead_spent <= FACTOR * committed + floor`, the look-ahead meter permits a
+//! look-ahead only while `look_ahead_spent <= FACTOR * committed + floor` as well, and `committed`
+//! can never exceed `T`, the number of items the document actually contains. So the total lexing a
+//! parse can be made to do is `2 * (FACTOR * T + floor)`, which is `16 * T + 8192`, plus the calls
+//! in flight when each closes: one recovery call, which scans once, or in [`unexpected`] at most
+//! twice, the second no longer than the first, and one look-ahead, its cap's tokens and the runs
+//! of lexer errors it crosses — **linear in the document, whatever order the shape puts its
+//! progress, its scans and its look-aheads in**. A document that makes no look-ahead has
+//! `look_ahead_spent == 0`, and its total is `FACTOR * T + floor` and the one call in flight. The
+//! re-lexing neither comparison meters, the single-token probes and the peek windows a header's
+//! list opens, comes on top of both.
+//!
+//! `16 * T + 8192` leaves out the work in flight, and that work is bounded by the document rather
+//! than by a constant. The calls in flight are admitted while the comparisons are open and cost
+//! what they cross: a scan, the tail it crosses, and a look-ahead, the runs of lexer errors it
+//! crosses as well as its tokens. A look-ahead's cap counts the tokens the parser is handed, and a
+//! run of lexer errors hands it none, so one admitted look-ahead can cross a run as long as the
+//! input.
+//!
+//! On a 32-bit target `spent` saturates at `u32::MAX` produce-events, which this total reaches at
+//! a document of about 226 million items, where it reached it at about 429 million while the
+//! look-aheads were charged to the guard. Past that `spent` stops counting, and a count that has
+//! stopped cannot tell what a scan or a look-ahead costs, so the guard closes there for good, and
+//! the meter with it: `scan_allowance_exhausted` answers the sentinel before it compares
+//! anything.
 //!
 //! `T` is where a configured `LosslessLimits::max_tokens` enters, and it is the only way that knob
 //! reaches the durable count at all: the tally stops the lex one lexeme past its ceiling, so
-//! `committed <= min(T, max_tokens + 1)` and the total becomes `FACTOR * max_tokens + floor`.
-//! **That is the number a caller sizing a defence needs, and it is eight times the one they
-//! configured.** Measured: `[ type ] ` repeated 2 000 times is 12 000 lexical items, and
+//! `committed <= min(T, max_tokens + 1)` and the total becomes `2 * (FACTOR * max_tokens + floor)`,
+//! or `FACTOR * max_tokens + floor` on a document that makes no look-ahead. **That is the number a
+//! caller sizing a defence needs, and it is sixteen times the one they configured, or eight
+//! without look-aheads.** Measured on a document that makes none: `[ type ] ` repeated 2 000 times
+//! is 12 000 lexical items, and
 //! `with_max_tokens(12_000)` — a ceiling equal to the whole document, so it never trips — records
 //! **99 963** produce-events against `FACTOR * 12 000 + floor = 100 096`. The ratio is
 //! `FACTOR + floor / T` rather than anything about the document.
@@ -273,9 +328,9 @@
 //! size is blind to superlinearity milder than about `n^1.38` — the gap between the 2.6
 //! threshold and the 2.0 a linear shape reads — and blind to a defect whose onset lies past the
 //! sizes it runs. Neither is a hole in the bound, because the bound is structural
-//! (`spent <= FACTOR * committed + floor`, with `committed <= T`) and the gate is a tripwire on
-//! it rather than its proof. Covering the milder band means a third size, not a tighter
-//! threshold.
+//! (`spent - look_ahead_spent <= FACTOR * committed + floor`, the same for `look_ahead_spent`, and
+//! `committed <= T`) and the gate is a tripwire on it rather than its proof. Covering the milder
+//! band means a third size, not a tighter threshold.
 //!
 //! Its five constructions are also not five witnesses of the same thing: **two run at zero
 //! refusals at both sizes**, so they pin alternation with *successful* scans and say nothing
@@ -456,8 +511,10 @@ where
 
 /// Nothing that could start one of `expected` is here, and there is still input.
 ///
-/// Reports once through [`report_unexpected`], then makes progress — in that order, because the
-/// diagnostic names the token that is about to be skipped.
+/// Reports once through [`report_unexpected`], then makes progress through [`skip_unexpected`] — in
+/// that order, because the diagnostic names the token that is about to be skipped. The two halves
+/// are functions of their own for a caller that reads ahead between them: see
+/// [`skip_unexpected`].
 ///
 /// # Why this cannot be `sync_balanced` alone
 ///
@@ -569,12 +626,50 @@ where
     + From<UnexpectedToken<'inp, L::Token, <L::Token as Token<'inp>>::Kind, SimpleSpan, Lang>>,
 {
   report_unexpected(inp, expected)?;
+  skip_unexpected(
+    inp,
+    delimiters,
+    is_sync_point,
+    error_kind,
+    allowance_exhausted,
+  )
+}
 
-  // #168's guard, computed by the dialect wrapper — see `scan_allowance_exhausted` for why the
-  // number arrives rather than being read here. `None` is safe to substitute *at this site* —
-  // unlike in [`resync_to`], which needs a peek in its place — because the test below folds `None`
-  // and a zero-skip `Some` into the same arm: this helper's caller has already ruled the token at
-  // hand junk, so consuming one is right either way. Progress, which is this helper's whole
+/// [`unexpected`] behind its report: the skip, its second scan and its one-token fallback, as
+/// [`unexpected`]'s docs give them, with the same progress whenever input remains.
+///
+/// # Why the skip is a function of its own
+///
+/// A caller that must read ahead before it knows whether the head is junk makes the report first,
+/// through [`report_unexpected`], so that nothing its read-ahead spends of a budget can stop the
+/// parse in front of that report; it then reads ahead, and where the head is junk after all it
+/// calls this, so the head is reported once whichever way the read-ahead went. A list on a
+/// definition's header is that caller, in each dialect's lossless layer.
+///
+/// `allowance_exhausted` is read where [`unexpected`]'s caller reads it: in front of the report,
+/// and so in front of anything read ahead behind it, so the skip is allowed what [`unexpected`]'s
+/// would be at the same head, whatever the read-ahead lexed.
+pub fn skip_unexpected<'inp, L, Ctx, Lang>(
+  inp: &mut InputRef<'inp, '_, L, Ctx, Lang>,
+  delimiters: fn(&<L::Token as Token<'inp>>::Kind) -> Balance<u8>,
+  is_sync_point: fn(&L::Token) -> bool,
+  error_kind: u16,
+  allowance_exhausted: bool,
+) -> Result<(), ErrorOf<'inp, L, Ctx, Lang>>
+where
+  Lang: ?Sized,
+  L: Lexer<'inp, Span = SimpleSpan, Offset = usize>,
+  L::Token: FromLogos<'inp> + Clone,
+  Ctx: ParseContext<'inp, L, Lang>,
+  Ctx::Emitter: CstEmitter<'inp, L, Lang>,
+  ErrorOf<'inp, L, Ctx, Lang>: From<UnexpectedEot<usize, Lang>>
+    + From<UnexpectedToken<'inp, L::Token, <L::Token as Token<'inp>>::Kind, SimpleSpan, Lang>>,
+{
+  // #168's guard, computed by the dialect wrapper — see `allowances` for why the number arrives
+  // rather than being read here. `None` is safe to substitute *at this site* — unlike in
+  // [`resync_to`], which needs a peek in its place — because the test below folds `None` and a
+  // zero-skip `Some` into the same arm: this helper's caller has already ruled the token at hand
+  // junk, so consuming one is right either way. Progress, which is this helper's whole
   // contract, is therefore unaffected. The flag is read once, here, and governs both scans below.
   let hole = if allowance_exhausted {
     None
@@ -667,8 +762,8 @@ where
 
 /// Gated on there being a dialect to consume it, exactly as `lossless/mod.rs` gates `mod macros`
 /// and for the same reason: `rowan` alone — which is what `cargo hack --each-feature` builds — puts
-/// this substrate in the crate with no dialect beside it, and the four call sites live in the two
-/// dialects' `recover.rs` wrappers. Without the gate all three items are dead there, and
+/// this substrate in the crate with no dialect beside it, and the call sites live in the two
+/// dialects' `recover.rs` wrappers. Without the gate all four items are dead there, and
 /// `-Dwarnings` makes `dead_code` an error.
 ///
 /// **It was `pub`, and narrowing it to `pub(crate)` is what armed the lint** — rustc treats a
@@ -687,6 +782,10 @@ where
 /// buys an attacker a longer run before the guard engages. Lowering it to **1** would start
 /// refusing scans on honest input, because 1.0 is the identity rather than a bound approached from
 /// below.
+///
+/// The look-ahead meter in [`allowances`] takes the same factor, by decision rather than by
+/// derivation: what a header's look-aheads may lex per surviving item is what the scans may, and
+/// the parse's total is twice the guard's.
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 pub(crate) const SCAN_ALLOWANCE_FACTOR: usize = 8;
 
@@ -697,39 +796,143 @@ pub(crate) const SCAN_ALLOWANCE_FACTOR: usize = 8;
 /// `SCAN_ALLOWANCE_FACTOR * 0` refuses the very first scan of every input — turning the one
 /// recovery a truncated document needs into a token-by-token walk. The floor is also the absolute
 /// bound on what a *small* document can waste: nothing can spend more than this before its own
-/// surviving items start paying for the scans.
+/// surviving items start paying for the scans. The look-ahead meter has the same floor.
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 pub(crate) const SCAN_ALLOWANCE_FLOOR: usize = 4_096;
 
-/// Whether this parse has produced more lexer items than the ones it kept can pay for.
+/// The two allowances a recovery call reads, read together: `(exhausted, look_ahead_open)`.
 ///
-/// `spent` is every item the lexer produced; `committed` is the subset a rewind did not take back.
-/// **They must be the same unit.** Dividing events by bytes is what the first version of this did,
-/// and the module docs carry the measurement that killed it.
+/// `tally` is the input's [`TokenBudgetTally`](tokora::input::TokenBudgetTally), and `committed`
+/// the lexer state's token tally, which the dialect reads beside it.
+///
+/// - `exhausted` is [`scan_allowance_exhausted`]'s answer over `spent - look_ahead_spent`: every
+///   item the lexer produced, less those a look-ahead lexed and gave back. A look-ahead made
+///   through tokora's `InputRef::look_ahead` leaves that difference where it found it, so the
+///   scans behind it are allowed what they would be without it.
+/// - `look_ahead_open` is the look-ahead meter: the guard is open, and `look_ahead_spent` is within
+///   `SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR`. Leaving the look-aheads out of the
+///   guard leaves them out of the only bound the shipped default path has, and the meter puts one
+///   back, so the parse's total stays within twice the guard's, plus the calls in flight. Where it
+///   is shut, no look-ahead is made, and a header's list reads its head as main reads it.
+///
+/// A look-ahead moves neither `spent - look_ahead_spent` nor `committed`, and a scan does not move
+/// `look_ahead_spent`, so the look-aheads cannot starve the scans. The coupling the other way is
+/// intended: where the guard is spent, the meter is shut too. So at `spent`'s sentinel, where the
+/// guard refuses whatever the rest reads, the answer is `(true, false)`;
+/// [`scan_allowance_exhausted`] gives each counter's sentinel.
+///
+/// # Every allowance read goes through here
+///
+/// Each read site in both dialects calls this and nothing else, so no site subtracts readings
+/// taken at different moments. The two readings that build the durable-budget refusal,
+/// `lossless/depth.rs`'s and `lossless/macros.rs`'s, stay on raw `spent`: that refusal is about
+/// the work done, look-aheads included. So does the test-support instrument, which records raw
+/// `spent` with `look_ahead_spent` beside it: the linearity gates in `tests/resync_allowance.rs`
+/// measure total work, and a broken meter must show in them.
+///
+/// # Why this takes the tally and a number
+///
+/// `committed` is the lexer state's token tally, and reaching it means naming `smear-lexer` —
+/// which this module may not do, and `lossless_isolation.rs` enforces that. The number crosses the
+/// line the way [`crate::lossless::depth`]'s ceiling does: as a plain `usize`, read by dialect code
+/// that is allowed to know where it lives. Passing a `fn(&L::State) -> usize` instead would put a
+/// third `fn` pointer on [`unexpected`], over the threshold this module's header states for
+/// lifting a helper into the substrate at all. The tally is tokora's, which this module names.
+///
+/// Each dialect reads both immediately before the call, and the call decides on what it read.
+/// Nothing between the reading and the scan commits a token. What may run between them is the
+/// peek [`report_unexpected`] takes, a couple of events against a floor of four thousand, and, at
+/// a head on a definition's header, a whole look-ahead: the list makes the report, then the
+/// look-ahead, then the skip, on the decision read before both. The look-ahead settles before the
+/// skip and leaves `spent - look_ahead_spent` where it found it, so the decision is still the one
+/// the guard would take at the skip but for that peek; `look_ahead_spent` has moved, and no scan
+/// reads it.
+#[inline]
+#[must_use]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+pub(crate) fn allowances(
+  tally: &tokora::input::TokenBudgetTally,
+  committed: usize,
+) -> (bool, bool) {
+  let spent = tally.spent();
+  let look_ahead_spent = tally.look_ahead_spent();
+  #[cfg(all(feature = "test-support", feature = "std"))]
+  scan_allowance::record(spent, look_ahead_spent, committed);
+  allowances_from(spent, look_ahead_spent, committed)
+}
+
+/// [`allowances`] over its three readings rather than over the tally that holds two of them, so
+/// that a test can hand it readings no parse reaches: a `spent` at its sentinel, and readings
+/// near it.
+#[inline]
+#[must_use]
+#[cfg(any(feature = "graphql", feature = "graphqlx"))]
+pub(crate) fn allowances_from(
+  spent: usize,
+  look_ahead_spent: usize,
+  committed: usize,
+) -> (bool, bool) {
+  let exhausted = scan_allowance_exhausted(spent, look_ahead_spent, committed);
+  let meter_open = look_ahead_spent
+    <= SCAN_ALLOWANCE_FACTOR
+      .saturating_mul(committed)
+      .saturating_add(SCAN_ALLOWANCE_FLOOR);
+  (exhausted, !exhausted && meter_open)
+}
+
+/// Whether this parse has produced more lexer items, outside its look-aheads, than the ones it
+/// kept can pay for.
+///
+/// `spent - look_ahead_spent` is every item the lexer produced less those a look-ahead lexed and
+/// gave back, the difference [`allowances`] reads; `committed` is the subset a rewind did not take
+/// back. **They must be the same unit.** Dividing events by bytes is what the first version of
+/// this did, and the module docs carry the measurement that killed it.
+///
+/// # Each counter at its sentinel
+///
+/// - **`spent == usize::MAX` refuses, whatever the rest reads.** `spent` saturates there, which
+///   only an unlimited produce-event budget reaches, and on a 64-bit target no parse does. From
+///   then on it stops counting: a scan adds nothing to it, and a look-ahead adds nothing to
+///   `look_ahead_spent`, since tokora settles the count from `spent`. The difference is then
+///   frozen, and where both it and `look_ahead_spent` fit within the allowance, a guard that
+///   compared them would stay open while failed scans crossed the same tail again and again. So the
+///   sentinel answers first: no scan is made, and since the meter is shut wherever the guard is, no
+///   look-ahead either. Recovery takes one token at a time from there, which is linear.
+/// - **`look_ahead_spent == usize::MAX`** is never more than `spent`, so it holds only with `spent`
+///   at the sentinel too, and the first rule answers.
+/// - **`committed` large enough that `SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR`
+///   saturates** makes the allowance `usize::MAX`, which no reading can exceed: below the `spent`
+///   sentinel, neither the guard nor the meter closes again. The guard before the look-aheads
+///   behaved the same, since `spent > usize::MAX` never holds, so this is the guard's own limit and
+///   is left as it was. The lexer's tally saturates rather than wraps. A door starts it from the
+///   lexer state its caller hands over, and `LosslessLimits::increase_token` is public, so a caller
+///   can reach this with a short document on any target; a document alone reaches it only near
+///   `usize::MAX / 8` lexemes, about 537 million on a 32-bit target.
 ///
 /// # This is the parse's durable work bound, and `max_tokens` is not
 ///
 /// `smear-lexer`'s `LosslessLimits::max_tokens` reads like the total-work knob and is not one:
 /// its tally is `committed` above, which lives in `Lexer::State` and comes back with
 /// `sync_balanced`'s rewind, so a failed scan refunds every charge it made and a lexeme crossed
-/// eight times is charged once. `spent` is the reading no rollback refunds, and this comparison is
-/// the only thing standing between it and the document. Rearranged against the ceiling a caller
-/// configured, with `committed <= max_tokens + 1`:
+/// eight times is charged once. `spent` is the reading no rollback refunds, and this comparison
+/// and the look-ahead meter beside it are the only things standing between it and the document.
+/// Rearranged against the ceiling a caller configured, with `committed <= max_tokens + 1`:
 ///
 /// ```text
-/// produce-events <= SCAN_ALLOWANCE_FACTOR * max_tokens + SCAN_ALLOWANCE_FLOOR
+/// produce-events <= 2 * (SCAN_ALLOWANCE_FACTOR * max_tokens + SCAN_ALLOWANCE_FLOOR)
 /// ```
 ///
-/// The module header carries the measurement — 99 963 produce-events under a ceiling of 12 000 —
-/// and `max_tokens`'s own docs carry it at the door a caller reads.
+/// plus the calls in flight, and half of it on a document that makes no look-ahead. The module
+/// header carries the measurement — 99 963 produce-events under a ceiling of 12 000, on a document
+/// that makes none — and `max_tokens`'s own docs carry it at the door a caller reads.
 ///
 /// **The durable cell is installed now, and it is a second knob rather than a re-pointing of that
 /// one** — smear issue #193. `LosslessLimits::max_produce_events` is tokora's `TokenBudget`,
 /// which every lossless door installs through `lossless::depth::lossless_context`, and it is
 /// checked in front of the lexer in a cell no rollback reaches. It does not replace this guard and
 /// does not weaken it: its default is `usize::MAX`, so **every parse that does not name it is
-/// bounded by this comparison and by nothing else**, which is what keeps this the shipped default
-/// path's only work bound.
+/// bounded by this comparison and the look-ahead meter and by nothing else**, which is what keeps
+/// the two the shipped default path's only work bound.
 ///
 /// Where a caller does name it, the two compose in the safe direction. The durable ceiling is
 /// absolute and this one is relative to what survived, so whichever is tighter on a given document
@@ -739,19 +942,6 @@ pub(crate) const SCAN_ALLOWANCE_FLOOR: usize = 4_096;
 /// is: measured on `[ type ] ` x2000, `with_max_tokens(12_000)` parses to the end at 99 963
 /// produce-events while `with_max_produce_events(12_000)` refuses after **four** committed
 /// lexemes, because the first recovery scan alone spends the budget.
-///
-/// # Why this takes numbers instead of the handle
-///
-/// `committed` is the lexer state's token tally, and reaching it means naming `smear-lexer` —
-/// which this module may not do, and `lossless_isolation.rs` enforces that. The number crosses the
-/// line the way [`crate::lossless::depth`]'s ceiling does: as a plain `usize`, read by dialect code
-/// that is allowed to know where it lives. Passing a `fn(&L::State) -> usize` instead would put a
-/// third `fn` pointer on [`unexpected`], over the threshold this module's header states for
-/// lifting a helper into the substrate at all.
-///
-/// Each dialect reads it immediately before the call. Nothing between there and the scan commits a
-/// token, so the two readings differ by at most the peek [`report_unexpected`] takes — a couple of
-/// events against a floor of four thousand.
 ///
 /// # Every helper that scans consults it, and each must
 ///
@@ -769,20 +959,22 @@ pub(crate) const SCAN_ALLOWANCE_FLOOR: usize = 4_096;
 /// # If the premise under it ever breaks, it breaks safe
 ///
 /// Both readings are monotone at these call sites because no recovery call is inside a speculative
-/// attempt — the lossless tree's only `attempt`/`try_parse_input` bodies are single-token probes
-/// and the skip [`unexpected`] runs, which holds no recovery call and is declined back to its own
-/// start, never below a reading taken before it. Should that stop being true, a rollback lowers
-/// `committed` and never lowers `spent`, so the guard engages *earlier*: recovery coarsens, the
-/// bound holds, and nothing becomes unsound.
+/// attempt or a look-ahead — the lossless tree's only `attempt`/`try_parse_input` bodies are
+/// single-token probes and the skip [`unexpected`] runs, which holds no recovery call and is
+/// declined back to its own start, and the look-aheads a list on a definition's header and a
+/// directive definition's location make hold none either and leave the difference where they found
+/// it: none goes below a reading taken before it. Should that stop being true, a rollback lowers
+/// `committed` and never lowers `spent`, and a reading taken inside a look-ahead is the higher one,
+/// since `look_ahead_spent` moves only when the look-ahead settles. So the guard engages
+/// *earlier*: recovery coarsens, the bound holds, and nothing becomes unsound.
 #[inline]
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
-pub(crate) fn scan_allowance_exhausted(spent: usize, committed: usize) -> bool {
-  #[cfg(all(feature = "test-support", feature = "std"))]
-  scan_allowance::record(spent, committed);
-  let exhausted = spent
-    > SCAN_ALLOWANCE_FACTOR
-      .saturating_mul(committed)
-      .saturating_add(SCAN_ALLOWANCE_FLOOR);
+fn scan_allowance_exhausted(spent: usize, look_ahead_spent: usize, committed: usize) -> bool {
+  let exhausted = spent == usize::MAX
+    || spent.saturating_sub(look_ahead_spent)
+      > SCAN_ALLOWANCE_FACTOR
+        .saturating_mul(committed)
+        .saturating_add(SCAN_ALLOWANCE_FLOOR);
   #[cfg(all(feature = "test-support", feature = "std"))]
   if exhausted {
     scan_allowance::record_refusal(committed);
@@ -790,8 +982,8 @@ pub(crate) fn scan_allowance_exhausted(spent: usize, committed: usize) -> bool {
   exhausted
 }
 
-/// What `tests/resync_allowance.rs` reads: how often the guard refused, and the two readings it
-/// refused on.
+/// What `tests/resync_allowance.rs` reads: how often the guard refused, and the three readings
+/// `allowances` takes at each recovery call.
 ///
 /// Test-only because the shipped parser has no reason to publish any of it and a `pub` counter is
 /// a public surface to keep.
@@ -819,6 +1011,7 @@ pub mod scan_allowance {
   std::thread_local! {
     static REFUSALS: Cell<usize> = const { Cell::new(0) };
     static PEAK_SPENT: Cell<usize> = const { Cell::new(0) };
+    static PEAK_LOOK_AHEAD_SPENT: Cell<usize> = const { Cell::new(0) };
     static PEAK_COMMITTED: Cell<usize> = const { Cell::new(0) };
     static LAST_REFUSAL_COMMITTED: Cell<usize> = const { Cell::new(0) };
     static MIN_COMMIT_BETWEEN_REFUSALS: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -857,8 +1050,9 @@ pub mod scan_allowance {
 
   #[cfg(any(feature = "graphql", feature = "graphqlx"))]
   #[inline]
-  pub(super) fn record(spent: usize, committed: usize) {
+  pub(super) fn record(spent: usize, look_ahead_spent: usize, committed: usize) {
     PEAK_SPENT.with(|c| c.set(c.get().max(spent)));
+    PEAK_LOOK_AHEAD_SPENT.with(|c| c.set(c.get().max(look_ahead_spent)));
     PEAK_COMMITTED.with(|c| c.set(c.get().max(committed)));
   }
 
@@ -866,6 +1060,7 @@ pub mod scan_allowance {
   pub fn reset() {
     REFUSALS.with(|c| c.set(0));
     PEAK_SPENT.with(|c| c.set(0));
+    PEAK_LOOK_AHEAD_SPENT.with(|c| c.set(0));
     PEAK_COMMITTED.with(|c| c.set(0));
     LAST_REFUSAL_COMMITTED.with(|c| c.set(0));
     MIN_COMMIT_BETWEEN_REFUSALS.with(|c| c.set(usize::MAX));
@@ -877,7 +1072,8 @@ pub mod scan_allowance {
     REFUSALS.with(Cell::get)
   }
 
-  /// The largest `spent` this thread saw at a recovery call since [`reset`] — every item lexed.
+  /// The largest `spent` this thread saw at a recovery call since [`reset`] — every item lexed,
+  /// what the look-aheads lexed included.
   ///
   /// Zero when the parse made no recovery call at all, which is not the same as "spent nothing":
   /// a clean document reaches neither helper.
@@ -885,9 +1081,20 @@ pub mod scan_allowance {
     PEAK_SPENT.with(Cell::get)
   }
 
+  /// The largest `look_ahead_spent` this thread saw at a recovery call since [`reset`]: the share
+  /// of [`peak_spent`]'s items a header's look-aheads lexed and gave back.
+  ///
+  /// The guard reads `spent` less this, and the look-ahead meter reads this against the same
+  /// allowance. All three readings only climb through a parse, so the three peaks are the last
+  /// recovery call's, and `peak_spent() - peak_look_ahead_spent()` is the difference the guard read
+  /// there.
+  pub fn peak_look_ahead_spent() -> usize {
+    PEAK_LOOK_AHEAD_SPENT.with(Cell::get)
+  }
+
   /// The largest `committed` this thread saw at a recovery call — the items a rewind did not take
-  /// back. `peak_spent / peak_committed` is the parse's amplification factor, and the guard's
-  /// whole subject.
+  /// back. `peak_spent / peak_committed` is the parse's amplification factor; the guard's subject
+  /// is the same ratio with [`peak_look_ahead_spent`] taken out of the numerator.
   pub fn peak_committed() -> usize {
     PEAK_COMMITTED.with(Cell::get)
   }

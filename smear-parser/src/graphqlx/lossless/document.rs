@@ -97,7 +97,8 @@ use super::{
   recover,
   recover::{
     DEFINITION_HEADS, DESCRIBED_DEFINITION_HEADS, EXECUTABLE_ENTRY_HEADS, MOD_BODY_HEADS,
-    NAME_HEADS, TYPE_SYSTEM_ENTRY_HEADS, opener_span, starts_description, starts_mod_item,
+    MixedItems, NAME_HEADS, SchemaItems, TYPE_SYSTEM_ENTRY_HEADS, opener_span, starts_description,
+    starts_mod_item,
   },
   trivia::{eat_if, expect, peek_as, peek_kind},
   use_tree::use_definition,
@@ -338,7 +339,7 @@ lossless_production! {
       return executable_definition_at::<Src, Ctx>(inp, mark);
     }
     if keyword.is_some() {
-      return type_system_definition_at::<Src, Ctx>(inp, mark, Constness::Schema);
+      return type_system_definition_at::<Src, Ctx>(inp, mark, Constness::Schema, MixedItems);
     }
     // A name that is none of the twelve, or no name at all. Reported and skipped — `unexpected`
     // consumes at least one token whenever input remains, which is the document loops' only
@@ -408,7 +409,7 @@ lossless_production! {
         super::trivia::expect::<Src, Ctx>(inp, Kind::Identifier)?;
         type_system_extension::<Src, Ctx>(inp, extend_mark, konst)
       }
-      Some(_) => type_system_definition_at::<Src, Ctx>(inp, mark, konst),
+      Some(_) => type_system_definition_at::<Src, Ctx>(inp, mark, konst, SchemaItems),
       // After a description, a `}` while a brace is open closes a block this item stands in — a
       // module's body, or a brace junk opened before it — so it is reported and left to the loop
       // around the item, and a module ends where it was written. The description was this turn's

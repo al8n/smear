@@ -27,16 +27,27 @@
 //! resync, one call where the body would write two, and `skip_one` is the one-token step every
 //! helper there falls back to, spelled where a loop can take it by itself.
 
-use smear_lexer::graphqlx::lossless::LosslessTokenKind as Kind;
+use smear_lexer::graphqlx::lossless::{LosslessToken, LosslessTokenKind as Kind};
 use tokora::{
   SimpleSpan,
+  cache::{Cache as _, PeekedTokenExt as _},
   error::{UnclosedAngle, UnclosedBrace, UnclosedBracket, UnclosedParen},
   input::Balance,
+  span::Spanned,
+  utils::{
+    DowncastRef,
+    typenum::{U2, U3, U4, U5},
+  },
 };
 
 use crate::graphqlx::{GraphQLx, kinds::SyntaxKind as K};
 
-use super::{Keyword, trivia::kind_of};
+crate::lossless::directive_location_predicate!(smear_lexer::graphqlx::ContextualKeyword);
+
+use super::{
+  GraphqlxLosslessLexer, GraphqlxLosslessToken, Keyword,
+  trivia::{kind_of, peek_as, peek_kind},
+};
 use crate::lossless::recover::keyword_of;
 
 /// The token kinds a `Value` may begin with — what an "expected a value" diagnostic names.
@@ -622,28 +633,37 @@ fn is_sync_point(kind: Kind) -> bool {
 fn is_definition_start(kind: Kind, keyword: Option<Keyword>) -> bool {
   match kind {
     Kind::InlineString | Kind::BlockString => true,
-    Kind::Identifier => matches!(
-      keyword,
-      Some(
-        Keyword::Query
-          | Keyword::Mutation
-          | Keyword::Subscription
-          | Keyword::Fragment
-          | Keyword::Schema
-          | Keyword::Directive
-          | Keyword::Scalar
-          | Keyword::Type
-          | Keyword::Interface
-          | Keyword::Union
-          | Keyword::Enum
-          | Keyword::Input
-          | Keyword::Extend
-          | Keyword::Use
-          | Keyword::Mod
-      )
-    ),
+    Kind::Identifier => restarts_a_root(keyword),
     _ => false,
   }
+}
+
+/// Whether `keyword` is one of the fifteen spellings [`is_definition_start`] restarts a root at.
+///
+/// One table for the two: a list on a header ends in front of no keyword a root would not restart
+/// at.
+#[inline]
+const fn restarts_a_root(keyword: Option<Keyword>) -> bool {
+  matches!(
+    keyword,
+    Some(
+      Keyword::Query
+        | Keyword::Mutation
+        | Keyword::Subscription
+        | Keyword::Fragment
+        | Keyword::Schema
+        | Keyword::Directive
+        | Keyword::Scalar
+        | Keyword::Type
+        | Keyword::Interface
+        | Keyword::Union
+        | Keyword::Enum
+        | Keyword::Input
+        | Keyword::Extend
+        | Keyword::Use
+        | Keyword::Mod
+    )
+  )
 }
 
 /// GraphQLx's **four** delimiter pairs, for the recovery scans' depth counting.
@@ -728,6 +748,508 @@ fn braces(kind: &Kind) -> Balance<u8> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A list on a definition's header, and what it ends in front of.
+//
+// A list between parentheses stands in a member where a member's production calls it, and on a
+// header where a definition's own production does. A member's list ends at the `}` of the braces it
+// stands in. A header's has no such `}`, since no brace of its definition is open, so one that has
+// lost its `)` read the definition's body as members and the next definition's keyword as a
+// member's name, and lost both definitions at the `:` it then missed: smear issue #295. The
+// header's entries, `directive.rs`'s `header_directives` and `definition.rs`'s
+// `header_arguments_definition`, take their owner as one of the markers below. Such a list ends,
+// unclosed, in front of what its owner reads next and in front of the start of a definition, where
+// a test below finds that to be what stands at its head, and it reads as before everywhere else. A
+// member's entries are not touched.
+//
+// A head a valid list can hold, a name or a description's string, is decided through the peek
+// window, read no further than the member there would read and no further than the cache retains,
+// and a stop reports the `:` that member would miss, the token the window found. Where a window
+// meets the end of input across a run of lexer errors, the parse lexes that run a second time and
+// charges it twice, a ruled exception al8n/tokora#380 tracks: the run is the document's tail, and
+// its first lexer error is the first error either way, so no definition is lost. A head no valid
+// list holds is reported first, as `unexpected` reports it, and decided behind that report by a
+// look-ahead that is given back. So is a directive definition's location spelled like a keyword a
+// root restarts at, which no valid location is: the locations end in front of it only where the
+// definition that keyword begins reads its head, and then its header, with no report by its own
+// production's steps, and main's reading of the token behind the name builds nothing there, or
+// where the head is an operation's with no name at a mixed root or a whole extension's, whose node
+// holds main's. Everywhere else the name is a location, as main reads it.
+//
+// A look-ahead finds its evidence only where every token it crosses on the way passes one step,
+// `cross`: no name a root restarts at with anything but a `:` behind it, no `{` but the owner's
+// body's, no word the owner's list stops at directly inside a directive's arguments, and no
+// bracket that closes out of order or nests deeper than the parse has left. Behind their own
+// report, main's skip and root rebuild a definition from any part of the text that nobody asked,
+// so the step asks every part.
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `keyword` names what an `extend` extends: the eight `extension.rs`'s
+/// `type_system_extension` dispatches on.
+#[inline]
+const fn is_extendable(keyword: Option<Keyword>) -> bool {
+  matches!(
+    keyword,
+    Some(
+      Keyword::Schema
+        | Keyword::Directive
+        | Keyword::Scalar
+        | Keyword::Type
+        | Keyword::Interface
+        | Keyword::Union
+        | Keyword::Enum
+        | Keyword::Input
+    )
+  )
+}
+
+/// Whether a definition starts at a name spelled `keyword` that a token of `kind`, spelled
+/// `spelled`, stands behind: the name is one a root restarts at, and the token behind it is
+/// neither a `:`, which makes the name a member's, nor a second such keyword, at which a root
+/// would restart instead. `extend` and the keyword of what it extends are one start.
+#[inline]
+const fn starts_with(keyword: Option<Keyword>, kind: Kind, spelled: Option<Keyword>) -> bool {
+  if !restarts_a_root(keyword) {
+    return false;
+  }
+  match kind {
+    Kind::Colon => false,
+    Kind::Identifier if restarts_a_root(spelled) => {
+      matches!(keyword, Some(Keyword::Extend)) && is_extendable(spelled)
+    }
+    _ => true,
+  }
+}
+
+/// Whether `where`, `repeatable` or `on` is the word its owner reads next where a token of `kind`,
+/// spelled `spelled`, stands behind it: [`starts_with`]'s test of what stands behind, a `:` making
+/// the word a member's name and a keyword a root restarts at the start of a definition.
+#[inline]
+const fn word_goes_on(kind: Kind, spelled: Option<Keyword>) -> bool {
+  match kind {
+    Kind::Colon => false,
+    Kind::Identifier => !restarts_a_root(spelled),
+    _ => true,
+  }
+}
+
+/// Whether a name spelled `keyword`, which a look-ahead crosses on its way to its evidence, may be
+/// the keyword of a definition that begins there, `behind` the kind of the token behind it: the
+/// keyword is one a root restarts at, and anything but a `:` stands behind it, the end of input
+/// included. Main's skip and root, behind their own report, build a definition at such a name, a
+/// bare one where nothing names it, so what follows it is no evidence for the owner. Every name
+/// crossed is asked so, at every depth: a directive's, a member's, a step of a path, and any
+/// inside a directive's arguments, a path's type arguments or a body. Behind a `:` the name is a
+/// member's: a definition main builds from a keyword with a `:` or the end of input behind it is
+/// not counted lost, and the end of input refuses all the same, which only removes stops.
+#[inline]
+const fn may_start(keyword: Option<Keyword>, behind: Option<Kind>) -> bool {
+  restarts_a_root(keyword) && !matches!(behind, Some(Kind::Colon))
+}
+
+/// How many brackets a look-ahead's crossing holds open at most. A crossing that would nest
+/// deeper finds no evidence, which only removes stops; the bound keeps the crossing's state in a
+/// fixed array.
+const CROSS_CAP: usize = 32;
+
+/// The brackets a look-ahead's crossing holds open, innermost last, each as the closer that
+/// answers it: one stack over every pair this dialect has, `()`, `[]` and `<>`, with the opener
+/// of what it crosses at its bottom: a body's own `{`, or a group's own `(` or `<`. Where the
+/// location rule crosses a header's argument list, an object value's `{` is held on it too, and
+/// its `}` answers it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Crossing {
+  closers: [Kind; CROSS_CAP],
+  depth: usize,
+}
+
+impl Crossing {
+  /// A crossing that holds nothing open.
+  const fn new() -> Self {
+    Self {
+      closers: [Kind::RParen; CROSS_CAP],
+      depth: 0,
+    }
+  }
+
+  /// How many brackets it holds open.
+  const fn depth(&self) -> usize {
+    self.depth
+  }
+
+  /// The closer that answers the innermost bracket it holds open, where it holds one.
+  const fn innermost(&self) -> Option<Kind> {
+    if self.depth == 0 {
+      None
+    } else {
+      Some(self.closers[self.depth - 1])
+    }
+  }
+
+  /// Holds open a bracket that `closer` answers: `false` where [`CROSS_CAP`] are open already.
+  const fn enter(&mut self, closer: Kind) -> bool {
+    if self.depth == CROSS_CAP {
+      return false;
+    }
+    self.closers[self.depth] = closer;
+    self.depth += 1;
+    true
+  }
+
+  /// Closes the innermost bracket it holds open.
+  const fn leave(&mut self) {
+    self.depth = self.depth.saturating_sub(1);
+  }
+}
+
+/// Whether the reading that would take a look-ahead's evidence has room for `stack` frames, the
+/// brackets the crossing holds open where it asks, the one at hand among them, at a parser depth
+/// of `depth` under a ceiling of `limitation`, with two frames kept back. Both numbers are the
+/// parser's own, `InputRef::recursion`'s, which every production that reads a bracket descends
+/// against; the lexer's tally of open brackets is no measure of them, since a closer that answers
+/// nothing lowers it while the frames stay held.
+#[inline]
+const fn fits(depth: usize, limitation: usize, stack: usize) -> bool {
+  stack.saturating_add(2) <= limitation.saturating_sub(depth)
+}
+
+/// How many tokens a look-ahead takes at most, trivia among them, from where it starts. One that
+/// would take more finds no evidence, and the list reads as main reads it. The bound keeps what a
+/// look-ahead lexes, and gives back to be lexed again, to a constant at each head it is made at,
+/// however long a run of trivia or of crossed tokens stands there. A run of lexer errors is no
+/// token: tokora lexes it whole inside the one read that meets it and hands the parser none of
+/// it, so the cap does not count it, and a look-ahead lexes such a run in full where it reaches
+/// one. What it lexes there, with everything else it lexes, is left out of the recovery scan
+/// allowance and counted by the look-ahead meter instead, which bounds the runs the cap cannot:
+/// `crate::lossless::recover::allowances` reads both.
+const LOOK_AHEAD_CAP: usize = 256;
+
+/// What a look-ahead may still take of [`LOOK_AHEAD_CAP`], and whether it has met the cap, behind
+/// which nothing it reads is evidence.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reach {
+  left: usize,
+  spent: bool,
+}
+
+impl Reach {
+  /// The whole of [`LOOK_AHEAD_CAP`].
+  const fn new() -> Self {
+    Self {
+      left: LOOK_AHEAD_CAP,
+      spent: false,
+    }
+  }
+
+  /// Whether the look-ahead has met the cap.
+  const fn spent(&self) -> bool {
+    self.spent
+  }
+
+  /// One token more: `false` where the cap is met, which spends the reach.
+  const fn take(&mut self) -> bool {
+    if self.left == 0 {
+      self.spent = true;
+      return false;
+    }
+    self.left -= 1;
+    true
+  }
+}
+
+/// The owner of a list on a definition's header, as a type: what the owner's production reads
+/// behind the list, in front of which the list ends.
+///
+/// A marker has no size, so a call passes nothing for one, and each constant is folded into the
+/// loop compiled for its owner. Every marker states all four.
+pub(crate) trait Header: Copy {
+  /// A body, `{ … }`, behind the owner's directives: an object, an interface, an input object, an
+  /// enum, a schema, and the extension of each.
+  const BODY: bool;
+  /// A union's members, `= …`: a union and its extension.
+  const MEMBERS: bool;
+  /// A `where` clause behind the owner's directives: a scalar, an object, an interface, an input
+  /// object, a union, and the extensions of the last four.
+  const WHERE: bool;
+  /// `repeatable` and `on`: a directive definition, behind its own list and behind its
+  /// directives.
+  const TAIL: bool;
+}
+
+/// A scalar definition's header: a `where` clause.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScalarHeader;
+
+impl Header for ScalarHeader {
+  const BODY: bool = false;
+  const MEMBERS: bool = false;
+  const WHERE: bool = true;
+  const TAIL: bool = false;
+}
+
+/// An object's, an interface's and an input object's header, and their extensions': a `where`
+/// clause, then a body.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FieldsHeader;
+
+impl Header for FieldsHeader {
+  const BODY: bool = true;
+  const MEMBERS: bool = false;
+  const WHERE: bool = true;
+  const TAIL: bool = false;
+}
+
+/// An enum's and a schema's header, and their extensions': a body.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BodyHeader;
+
+impl Header for BodyHeader {
+  const BODY: bool = true;
+  const MEMBERS: bool = false;
+  const WHERE: bool = false;
+  const TAIL: bool = false;
+}
+
+/// A union's header and its extension's: the members, then a `where` clause.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnionHeader;
+
+impl Header for UnionHeader {
+  const BODY: bool = false;
+  const MEMBERS: bool = true;
+  const WHERE: bool = true;
+  const TAIL: bool = false;
+}
+
+/// A directive definition's header, behind its own list and behind its directives: `repeatable`,
+/// then `on`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DirectiveHeader;
+
+impl Header for DirectiveHeader {
+  const BODY: bool = false;
+  const MEMBERS: bool = false;
+  const WHERE: bool = false;
+  const TAIL: bool = true;
+}
+
+/// A scalar extension's header and a directive extension's: nothing behind the directives.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BareHeader;
+
+impl Header for BareHeader {
+  const BODY: bool = false;
+  const MEMBERS: bool = false;
+  const WHERE: bool = false;
+  const TAIL: bool = false;
+}
+
+/// Whether a list on `owner`'s header asks at a head of `kind` that no valid list holds: at a `{`
+/// where the owner reads a body, at an `=` where it reads a union's members, and at each other
+/// such head its caller hands it.
+#[inline]
+pub(crate) fn asks<O: Header>(_: O, kind: Kind) -> bool {
+  match kind {
+    Kind::LBrace => O::BODY,
+    Kind::Equal => O::MEMBERS,
+    _ => true,
+  }
+}
+
+/// Whether `keyword` is a word `owner` reads next: `where` where the owner reads one, and
+/// `repeatable` and `on` on a directive definition.
+#[inline]
+fn ends_at_word<O: Header>(_: O, keyword: Option<Keyword>) -> bool {
+  match keyword {
+    Some(Keyword::Where) => O::WHERE,
+    Some(Keyword::Repeatable | Keyword::On) => O::TAIL,
+    _ => false,
+  }
+}
+
+/// Where a directive definition stands, as a type: whether the root around it reads the executable
+/// definitions, which decides what main's reading builds behind a location spelled like a keyword.
+///
+/// A marker has no size, so a call passes nothing for one, and the constant is folded into each
+/// instance of the chain that carries it: `definition.rs`'s `type_system_definition_at`, its
+/// `directive_definition`, `directive_locations` and `location_name`, and [`location_ends`].
+pub(crate) trait Items: Copy {
+  /// `query`, `mutation`, `subscription` and `fragment` start definitions, and a `{` a shorthand
+  /// operation: at a mixed root. At a type-system root and in a module's body they are junk.
+  const EXECUTABLE: bool;
+}
+
+/// A mixed root's items: every definition, the executable ones among them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MixedItems;
+
+impl Items for MixedItems {
+  const EXECUTABLE: bool = true;
+}
+
+/// A type-system root's items, and a module's body's at every root: the `use` items, the modules,
+/// and the type-system definitions and extensions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SchemaItems;
+
+impl Items for SchemaItems {
+  const EXECUTABLE: bool = false;
+}
+
+/// Whether `items` reads the executable definitions.
+#[inline]
+fn executable<I: Items>(_: I) -> bool {
+  I::EXECUTABLE
+}
+
+/// Whether `keyword` is an executable definition's: `query`, `mutation`, `subscription` and
+/// `fragment`.
+#[inline]
+const fn is_executable_keyword(keyword: Option<Keyword>) -> bool {
+  matches!(
+    keyword,
+    Some(Keyword::Query | Keyword::Mutation | Keyword::Subscription | Keyword::Fragment)
+  )
+}
+
+/// Whether `keyword` is an operation's type: `query`, `mutation` or `subscription`.
+#[inline]
+const fn is_operation_keyword(keyword: Option<Keyword>) -> bool {
+  matches!(
+    keyword,
+    Some(Keyword::Query | Keyword::Mutation | Keyword::Subscription)
+  )
+}
+
+/// Whether a root that reads the executable definitions where `executable` says so dispatches at
+/// a name spelled `keyword`: every keyword a root restarts at at a mixed root, and at a type-system
+/// root and in a module's body those [`starts_mod_item`] names.
+#[inline]
+const fn dispatches(keyword: Option<Keyword>, executable: bool) -> bool {
+  restarts_a_root(keyword) && (executable || !is_executable_keyword(keyword))
+}
+
+/// Whether a token of `kind` starts a path: a name, or a root's sigil.
+#[inline]
+const fn is_path_head(kind: Option<Kind>) -> bool {
+  matches!(
+    kind,
+    Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret)
+  )
+}
+
+/// Lenient(B), the location rule's reading of main at `b`, the first token that is no trivia
+/// behind the keyword-spelled location, spelled `spelled`: whether main, which reads the name as a
+/// location and goes on at `b`, certainly builds nothing counted there. It reads `b` and, at a
+/// keyword the root dispatches, the token behind it, which `ends` says is a `:` or the end of
+/// input. It succeeds, and so answers `false`, at a `|`, any `}`, a string, a `{` where the root
+/// reads a shorthand operation, and a keyword the root dispatches with a token behind it that is
+/// neither; it fails, and so answers `true`, at everything else: junk, such a keyword with a `:`
+/// or the end of input behind it, and a `{` where the root reads no shorthand. A selection that
+/// raises leaves no shorthand behind, so the success at a `{` is a doubt resolved to main.
+///
+/// A `where` at `b` is the directive definition's own clause to main, and the caller decides it
+/// before this test where the head ends at it: [`where_fails_ahead`] reads the clause. Where the
+/// head reads past a `where`, an operation's or a fragment's name, this test fails, as main's
+/// clause does there.
+#[inline]
+const fn main_builds_nothing(
+  b: Kind,
+  spelled: Option<Keyword>,
+  ends: bool,
+  executable: bool,
+) -> bool {
+  match b {
+    Kind::Pipe | Kind::RBrace | Kind::InlineString | Kind::BlockString => false,
+    Kind::LBrace => !executable,
+    Kind::Identifier if dispatches(spelled, executable) => ends,
+    _ => true,
+  }
+}
+
+/// Whether `word`, the keyword a name behind a definition named `where` spells, is a word the
+/// header of the definition `keyword` begins reads at its first step: `implements` behind any of
+/// the six type kinds, `where` behind a scalar, an object, an interface or an input object, and
+/// `as` behind a `use` item.
+#[inline]
+const fn opens_header(keyword: Option<Keyword>, word: Option<Keyword>) -> bool {
+  match word {
+    Some(Keyword::Implements) => matches!(
+      keyword,
+      Some(
+        Keyword::Scalar
+          | Keyword::Type
+          | Keyword::Interface
+          | Keyword::Union
+          | Keyword::Enum
+          | Keyword::Input
+      )
+    ),
+    Some(Keyword::Where) => matches!(
+      keyword,
+      Some(Keyword::Scalar | Keyword::Type | Keyword::Interface | Keyword::Input)
+    ),
+    Some(Keyword::As) => matches!(keyword, Some(Keyword::Use)),
+    _ => false,
+  }
+}
+
+/// What the first member of a body is, where the location rule asks for its must step behind the
+/// body's `{`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum First {
+  /// A field: its name, then a `(` or a `:`.
+  Field,
+  /// An input value: its name, then a `:`.
+  InputValue,
+  /// Not asked: an enum's first value.
+  Unasked,
+}
+
+/// One token of the peek window, as a header's tests read it.
+#[derive(Debug, Clone)]
+pub(crate) enum Seen<T> {
+  /// Not read: the window would be wider than the cache retains, or it came back short of it,
+  /// where the input ends in front of it or the scanner stopped.
+  Short,
+  /// A trivia token.
+  Trivia,
+  /// A significant token: its kind, the keyword it spells where it spells one, and the token
+  /// itself with its span.
+  Token(Kind, Option<Keyword>, Spanned<T, SimpleSpan>),
+}
+
+/// What a header's tests read of `entry`, the window's token and its span where it holds one.
+#[inline]
+fn seen<S>(entry: Option<(&LosslessToken<S>, &SimpleSpan)>) -> Seen<LosslessToken<S>>
+where
+  LosslessToken<S>: Clone + DowncastRef<Keyword>,
+{
+  match entry {
+    None => Seen::Short,
+    Some((token, _)) if token.is_trivia() => Seen::Trivia,
+    Some((token, span)) => Seen::Token(
+      token.kind(),
+      keyword_of(token),
+      Spanned::new(*span, Clone::clone(token)),
+    ),
+  }
+}
+
+/// The first token that is no trivia behind a name or a description's string, where a header's
+/// test decides on it.
+#[derive(Debug, Clone)]
+pub(crate) struct Behind<T> {
+  /// Where it stands in the peek window, the head at 0.
+  at: usize,
+  /// Its kind.
+  kind: Kind,
+  /// The keyword it spells, where it spells one.
+  spelled: Option<Keyword>,
+  /// The token and its span, as the window read them: what a stop reports in place of the `:`.
+  found: Spanned<T, SimpleSpan>,
+}
+
+// ---------------------------------------------------------------------------------------------
 // The wrappers. Each one binds this dialect's tables to `crate::lossless::recover`'s logic and adds
 // nothing else; the `lossless_production!` bundle is what makes them nameable from a production
 // without a turbofish per argument.
@@ -802,9 +1324,9 @@ lossless_production! {
     // that crate — `lossless_isolation.rs` enforces it. **Both numbers are produce-events**, and
     // the byte count that reads so naturally in this position is the unsound version: one comment
     // token carries arbitrarily many bytes, so bytes grow without the meter growing and the guard
-    // stays open. See `scan_allowance_exhausted`.
-    let exhausted = crate::lossless::recover::scan_allowance_exhausted(
-      inp.token_budget().spent(),
+    // stays open. See `allowances`.
+    let (exhausted, _) = crate::lossless::recover::allowances(
+      inp.token_budget(),
       inp.state().token().tokens(),
     );
     crate::lossless::recover::unexpected(
@@ -828,9 +1350,9 @@ lossless_production! {
     // that crate — `lossless_isolation.rs` enforces it. **Both numbers are produce-events**, and
     // the byte count that reads so naturally in this position is the unsound version: one comment
     // token carries arbitrarily many bytes, so bytes grow without the meter growing and the guard
-    // stays open. See `scan_allowance_exhausted`.
-    let exhausted = crate::lossless::recover::scan_allowance_exhausted(
-      inp.token_budget().spent(),
+    // stays open. See `allowances`.
+    let (exhausted, _) = crate::lossless::recover::allowances(
+      inp.token_budget(),
       inp.state().token().tokens(),
     );
     crate::lossless::recover::resync_to(
@@ -870,8 +1392,8 @@ lossless_production! {
     // `smear-lexer`'s, and `crate::lossless::recover` may not name that crate. It is the state at
     // the committed position, so a head that is only peeked is in neither number.
     let state: super::LexerState = inp.state();
-    let exhausted: bool = crate::lossless::recover::scan_allowance_exhausted(
-      inp.token_budget().spent(),
+    let (exhausted, _) = crate::lossless::recover::allowances(
+      inp.token_budget(),
       state.token().tokens(),
     );
     crate::lossless::recover::resync_to_closing(
@@ -909,6 +1431,1930 @@ lossless_production! {
       inp.cst_start_at(mark, K::Error.raw());
       inp.cst_finish(K::Error.raw());
     }
+    Ok(())
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a list on a definition's header reads at its head before it ends there. The window reads
+// are for a head a valid list can hold and make no report but the stop's own; the look-ahead is for
+// a head no valid list holds, is made behind that head's report, and is given back. A directive
+// definition's location spelled like a definition's keyword is decided by one look-ahead of the
+// same kind, the location rule's: a head reader per keyword, each the unconditional prefix of that
+// definition's production written step by step; Lenient's test of main's reading at the token
+// behind the name, main's `where` clause among it; and a header reader per kind, which reads the
+// rest of the header by the production's steps, crossing each group to its closer, and a body's
+// first member's must step.
+//
+// Every token a look-ahead crosses on its way to its evidence passes `cross`. A reader takes no
+// token itself but the structure it reads, the head, an `@`, an `=`, a `|`, a path's sigils and
+// `::`, the owner's body's `{` and `}` and a group's own opener and closer, and its terminal
+// evidence. Every token it takes, trivia among them, it takes through `kind_ahead` and
+// `take_ahead`, within `LOOK_AHEAD_CAP`.
+// ---------------------------------------------------------------------------------------------
+
+lossless_production! {
+  dialect = graphqlx::lossless;
+
+  /// The token at `at` of the peek window, the head at 0, read through the narrowest window that
+  /// holds it, and only where the active cache retains that window: [`Seen::Short`] where it does
+  /// not, and where the window comes back short of the token at the end of input.
+  ///
+  /// A window the cache retains lexes nothing the parse does not lex next, but for one shape: where
+  /// it meets the end of input across a run of lexer errors, tokora retains nothing of the run
+  /// behind the newest token it holds, and the parse lexes the run a second time, each error
+  /// charged to the produce-event budget twice. That is a ruled exception, which al8n/tokora#380
+  /// tracks. The run is the document's tail and its first lexer error is the first error on both
+  /// readings, so no definition is lost: only under a produce-event ceiling within the run's
+  /// length of what the parse needs can the reports behind that error differ. The read raises a
+  /// stop the scanner meets while it fills, and that stop reads as [`Seen::Short`] too: it is no
+  /// answer, and the parse's own read meets it where it stands.
+  fn window_at<'inp, Src, Ctx>(
+    inp,
+    at: usize,
+    out: &mut Seen<GraphqlxLosslessToken<'inp, Src>>,
+  ) {
+    let cache = inp.cache();
+    if at >= cache.len().saturating_add(cache.remaining()) {
+      *out = Seen::Short;
+      return Ok(());
+    }
+    let read = match at {
+      1 => inp.peek_map::<U2, _, _>(|window| {
+        seen(window.get(1).map(|entry| (entry.token(), entry.span())))
+      }),
+      2 => inp.peek_map::<U3, _, _>(|window| {
+        seen(window.get(2).map(|entry| (entry.token(), entry.span())))
+      }),
+      3 => inp.peek_map::<U4, _, _>(|window| {
+        seen(window.get(3).map(|entry| (entry.token(), entry.span())))
+      }),
+      4 => inp.peek_map::<U5, _, _>(|window| {
+        seen(window.get(4).map(|entry| (entry.token(), entry.span())))
+      }),
+      _ => Ok(Seen::Short),
+    };
+    *out = match read {
+      Ok(token) => token,
+      Err(stop) if tokora::error::MaybeTerminal::is_terminal(&stop) => Seen::Short,
+      Err(error) => return Err(error),
+    };
+    Ok(())
+  }
+
+  /// The first token behind the peek window's `at` that is no trivia, where at most one trivia
+  /// token stands between, each read as [`window_at`] reads it. `None` where a window is not read
+  /// or comes back short of it, or where two trivia tokens stand between, since each blank is a
+  /// token of its own and the window sees past one.
+  fn token_behind<'inp, Src, Ctx>(
+    inp,
+    at: usize,
+    out: &mut Option<Behind<GraphqlxLosslessToken<'inp, Src>>>,
+  ) {
+    let mut behind = at + 1;
+    let mut token = Seen::Short;
+    window_at::<Src, Ctx>(inp, behind, &mut token)?;
+    if matches!(token, Seen::Trivia) {
+      behind += 1;
+      window_at::<Src, Ctx>(inp, behind, &mut token)?;
+    }
+    *out = match token {
+      Seen::Token(kind, spelled, found) => Some(Behind {
+        at: behind,
+        kind,
+        spelled,
+        found,
+      }),
+      Seen::Short | Seen::Trivia => None,
+    };
+    Ok(())
+  }
+
+  /// The report a member's `expect` makes where `found` stands in place of its `:`: the same
+  /// code, the same span and the same token found, built from what the window that made the stop
+  /// read. Nothing is read again, so no budget spent since can leave the stop without its report.
+  fn colon_missing<'inp, Src, Ctx>(
+    inp,
+    found: Spanned<GraphqlxLosslessToken<'inp, Src>, SimpleSpan>,
+  ) {
+    inp.emit_error(crate::lossless::trivia::expected_at::<
+      GraphqlxLosslessLexer<'inp, Src>,
+      Ctx,
+      GraphQLx,
+    >(found, Kind::Colon))?;
+    Ok(())
+  }
+
+  /// At a name at a member position of a list on `owner`'s header: whether the list ends in front
+  /// of it, which it does at the start of a definition and at `where`, `repeatable` or `on` where
+  /// the owner reads the word, each by what stands behind the name; and where it ends, the report
+  /// the member there would make first, the `:` it misses at the token behind the name.
+  ///
+  /// The spelling is asked first, so a member named like none of those words costs one test of
+  /// it. Only behind a spelling that matches are the brace count, which must be what it was behind
+  /// the list's `(`, and the peek window read. The window reads no further than that member reads
+  /// to its `:`, so every lexer error in front of the report is reported where the member would
+  /// report it, and no further than the cache retains: where the cache retains less, no stop is
+  /// made and the member reads as it always did. What it lexes twice is a run of lexer errors it
+  /// meets the end of input across, as [`window_at`] says.
+  ///
+  /// What begins at the stop reads on as it reads at a root, and may take in what main reads as a
+  /// definition, as a definition or a where clause that begins in the junk does: at a mixed root,
+  /// `type T @d(x: 1 type U { f: Int }` builds `U` where main builds the operation `{ f: Int }`,
+  /// and `type T @d(x: 1 where K: L { f: Int }` reads `{ f: Int }` as `T`'s body behind its where
+  /// clause. Both are among the costs of a stop the repair accepts; no look-ahead decides them.
+  fn name_ends_header<'inp, Src, Ctx>(inp, open_at: usize, owner: impl Header, ends: &mut bool) {
+    let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+    let start = restarts_a_root(keyword);
+    if !start && !ends_at_word(owner, keyword) {
+      return Ok(());
+    }
+    if inp.state().brace_depth() != open_at {
+      return Ok(());
+    }
+    let mut behind = None;
+    token_behind::<Src, Ctx>(inp, 0, &mut behind)?;
+    let Some(behind) = behind else {
+      return Ok(());
+    };
+    let stops = if start {
+      starts_with(keyword, behind.kind, behind.spelled)
+    } else {
+      word_goes_on(behind.kind, behind.spelled)
+    };
+    if stops {
+      colon_missing::<Src, Ctx>(inp, behind.found)?;
+      *ends = true;
+    }
+    Ok(())
+  }
+
+  /// At a description's string at a member position of a directive definition's own list: whether
+  /// the list ends in front of it, the description of a definition that starts behind it; and
+  /// where it ends, the report the member there would make first, the `:` its name misses at the
+  /// token behind that name.
+  ///
+  /// The brace count must be what it was behind the list's `(`. The window is then read in two
+  /// stages, each as far as the cache retains it. First the string and up to two tokens behind it;
+  /// where the first of them that is no trivia is not a name spelled like a keyword a root restarts
+  /// at, nothing more is asked. Where it is, the token behind that name. A token past what the
+  /// cache retains is not read, so no stop is made there, and the valid
+  /// `directive @d("doc" type: Int)` costs no produce event more than it would without this test.
+  /// A run of lexer errors a window meets the end of input across is lexed again, as
+  /// [`window_at`] says.
+  fn description_ends_header<'inp, Src, Ctx>(inp, open_at: usize, ends: &mut bool) {
+    if inp.state().brace_depth() != open_at {
+      return Ok(());
+    }
+    let mut name = None;
+    token_behind::<Src, Ctx>(inp, 0, &mut name)?;
+    let Some(Behind { at, kind: Kind::Identifier, spelled: keyword, .. }) = name else {
+      return Ok(());
+    };
+    if !restarts_a_root(keyword) {
+      return Ok(());
+    }
+    let mut behind = None;
+    token_behind::<Src, Ctx>(inp, at, &mut behind)?;
+    let Some(behind) = behind else {
+      return Ok(());
+    };
+    if starts_with(keyword, behind.kind, behind.spelled) {
+      colon_missing::<Src, Ctx>(inp, behind.found)?;
+      *ends = true;
+    }
+    Ok(())
+  }
+
+  /// Behind the report of a name where a directive definition reads a location, a name whose
+  /// spelling is no location's: whether the locations end in front of it, which leaves it to the
+  /// item loop. They end only at a name spelled like a keyword a root restarts at, and only where
+  /// one look-ahead, given back, finds [`competing_ahead`]'s answer: the definition that keyword
+  /// begins reads its head by its own production with no report and no part left unread, and then
+  /// either one of LG2's two clauses holds or main's reading of the token behind the name builds
+  /// nothing there and the definition's header reads clean too. Everywhere else the name is a
+  /// location, as main reads it: at a name spelled like no such keyword; at an operation's or a
+  /// fragment's keyword where `items` reads no executable definition, without a look-ahead; where
+  /// the look-ahead meter is shut; and where the look-ahead meets a stop or an error, or would take
+  /// more than [`LOOK_AHEAD_CAP`] tokens.
+  ///
+  /// No valid location is spelled like such a keyword, so no valid document makes the look-ahead.
+  /// What it lexes, at most [`LOOK_AHEAD_CAP`] tokens and any run of lexer errors among them, the
+  /// durable produce-event budget sees. The allowance does not: the look-ahead is tokora's
+  /// `InputRef::look_ahead`, which counts what it lexed apart and puts back the tokens the cache
+  /// held, and the look-ahead meter counts it instead. `crate::lossless::recover::allowances` says
+  /// what each is.
+  fn location_ends<'inp, Src, Ctx>(
+    inp,
+    keyword: Option<Keyword>,
+    items: impl Items,
+    ends: &mut bool,
+  ) {
+    if !restarts_a_root(keyword) {
+      return Ok(());
+    }
+    // At a type-system root and in a module's body an operation's or a fragment's keyword starts
+    // nothing.
+    if is_executable_keyword(keyword) && !executable(items) {
+      return Ok(());
+    }
+    // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
+    let (_, look_ahead_open) = crate::lossless::recover::allowances(
+      inp.token_budget(),
+      inp.state().token().tokens(),
+    );
+    let mut starts = false;
+    if look_ahead_open {
+      // Taken back always: every token the look-ahead reads, every report a lexer makes inside it
+      // and any stop it meets go with it, and what it lexed is left out of the allowance.
+      starts = inp.look_ahead(|inp| {
+        let mut reach = Reach::new();
+        let mut decided = false;
+        competing_ahead::<Src, Ctx>(inp, keyword, items, &mut reach, &mut decided).is_ok()
+          && decided
+          && !reach.spent()
+      });
+    }
+    *ends = starts;
+    Ok(())
+  }
+
+  /// [`unexpected`] behind its report: [`crate::lossless::recover::skip_unexpected`] with this
+  /// dialect's four pairs and its restart predicate, under the allowance `exhausted` that its
+  /// caller read where [`unexpected`] reads it. In a `const { … }` block it takes one token, as
+  /// [`unexpected`] does there.
+  fn skip_unexpected<'inp, Src, Ctx>(inp, exhausted: bool) {
+    if inp.state().in_const_block() {
+      return skip_one::<Src, Ctx>(inp);
+    }
+    crate::lossless::recover::skip_unexpected(
+      inp,
+      delimiters,
+      |t| is_sync_point(kind_of(t)),
+      K::Error.raw(),
+      exhausted,
+    )
+  }
+
+  /// [`unexpected`] at a head no valid list holds, at a member position of a list on `owner`'s
+  /// header in which nothing the list has read leaves a brace open: its report first, then a
+  /// look-ahead, given back, for what the owner reads next, and its skip only where the look-ahead
+  /// finds nothing. Where it finds something the list ends in front of the head, which the report
+  /// has named.
+  ///
+  /// The report goes first so that nothing the look-ahead spends of a durable budget can stop the
+  /// parse in front of it, and the head is reported once whichever way the look-ahead goes. The
+  /// allowance and the look-ahead meter are read where [`unexpected`] reads its allowance, in
+  /// front of the report. Where the allowance is spent no look-ahead is made, and the skip takes
+  /// what [`unexpected`]'s would; where the meter alone is shut no look-ahead is made either, and
+  /// the head reads as [`unexpected`] reads it.
+  ///
+  /// What the look-ahead costs is what it lexes: at most [`LOOK_AHEAD_CAP`] tokens, trivia among
+  /// them, the one it stops at and any run of lexer errors among them, which the cap cannot count,
+  /// once at this head. The durable produce-event budget sees all of it, as the real cost it is.
+  /// The allowance does not: the look-ahead is tokora's `InputRef::look_ahead`, which counts what
+  /// it lexed apart and puts back the tokens the cache held, so the skip behind it lexes none of
+  /// them again. The look-ahead meter counts it instead.
+  fn unexpected_or_ends<'inp, Src, Ctx>(
+    inp,
+    expected: &'static [Kind],
+    open_at: usize,
+    owner: impl Header,
+    ends: &mut bool,
+  ) {
+    if inp.state().in_const_block() {
+      return unexpected::<Src, Ctx>(inp, expected);
+    }
+    // `unexpected`'s guard, read where it reads it, and the look-ahead meter; `allowances` says
+    // what each is.
+    let (exhausted, look_ahead_open) = crate::lossless::recover::allowances(
+      inp.token_budget(),
+      inp.state().token().tokens(),
+    );
+    crate::lossless::recover::report_unexpected(inp, expected)?;
+    if look_ahead_open {
+      // Taken back always: every token the look-ahead reads, every report a lexer makes inside it
+      // and any stop it meets go with it, and what it lexed is left out of the allowance. A stop
+      // or an error is no evidence, and the skip below then meets it for real.
+      let found = inp.look_ahead(|inp| {
+        let mut reach = Reach::new();
+        let mut read = false;
+        ahead::<Src, Ctx>(inp, open_at, owner, &mut reach, &mut read).is_ok()
+          && read
+          && !reach.spent()
+      });
+      if found {
+        *ends = true;
+        return Ok(());
+      }
+    }
+    skip_unexpected::<Src, Ctx>(inp, exhausted)
+  }
+
+  /// What a look-ahead reads at a head no valid list holds, on `owner`'s header: whether what the
+  /// owner reads next stands there.
+  ///
+  /// - **A `{`:** the owner's body, read by [`body_ahead`]. The `}` that answers it is written,
+  ///   and behind it stands the end of input, a `}` that closes a block around the list, or the
+  ///   start of a definition.
+  /// - **An `@`:** the owner's next directive. One or more, each an `@`, its path and its
+  ///   arguments where a `(` follows, and behind them what may stand behind a body, or what the
+  ///   owner reads next by its own test.
+  /// - **An `=`:** a union's members. A `|` or none, paths between `|`, and behind them what may
+  ///   stand behind a body, or a `where` by its test.
+  /// - **A string:** the description of a definition that starts behind it.
+  ///
+  /// Every token it crosses on the way to what it asks about passes [`cross`], and where that
+  /// refuses one it finds nothing. So it finds nothing where a definition may begin in what it
+  /// crosses, at any depth, where a `{` but the owner's body's stands there, where a directive's
+  /// arguments hold a word the owner's list stops at, and where a bracket closes out of order or
+  /// nests deeper than the parse has left. Where it meets the end of input in place of what it
+  /// asks about, it finds nothing either.
+  ///
+  /// Every token it takes, trivia among them, it takes within `reach`, through [`kind_ahead`] and
+  /// [`take_ahead`], so it takes no more than [`LOOK_AHEAD_CAP`]: where it would, `reach` is spent
+  /// and what it read is no evidence, whatever it would have answered.
+  fn ahead<'inp, Src, Ctx>(
+    inp,
+    open_at: usize,
+    owner: impl Header,
+    reach: &mut Reach,
+    found: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    match head {
+      Some(Kind::LBrace) => body_ahead::<Src, Ctx>(inp, open_at, owner, true, reach, found),
+      Some(Kind::At) => directives_ahead::<Src, Ctx>(inp, open_at, owner, reach, found),
+      Some(Kind::Equal) => members_ahead::<Src, Ctx>(inp, open_at, owner, reach, found),
+      Some(Kind::InlineString | Kind::BlockString) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        starts_ahead::<Src, Ctx>(inp, reach, found)
+      }
+      _ => Ok(()),
+    }
+  }
+
+  /// The kind of the next token that is no trivia, ahead, the trivia in front of it taken within
+  /// `reach`. `None` at the end of input, and where `reach` is spent: where it is already, and
+  /// where the trivia would take the look-ahead past [`LOOK_AHEAD_CAP`], which spends it there.
+  ///
+  /// A reader projects a keyword, by `peek_as`, only behind a `Some` this answered: behind `None`
+  /// a spent reach can leave a run of trivia ahead, which the projection would skip through no
+  /// meter and the look-ahead would pay for past its cap.
+  fn kind_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, out: &mut Option<Kind>) {
+    *out = None;
+    if reach.spent() {
+      return Ok(());
+    }
+    inp.skip_while(|token| token.is_trivia() && reach.take())?;
+    if !reach.spent() {
+      *out = peek_kind::<Src, Ctx>(inp)?;
+    }
+    Ok(())
+  }
+
+  /// One token ahead taken, within `reach`: where none of it is left, nothing is taken and `reach`
+  /// is spent.
+  fn take_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach) {
+    if reach.take() {
+      inp.try_expect_or_stop(|_| true)?;
+    }
+    Ok(())
+  }
+
+  /// A body ahead, at its `{`: the `}` that answers it, every token between crossed by [`cross`]
+  /// with the body's `{` at the bottom of what the crossing holds open, and behind it what
+  /// [`behind_ahead`] finds. So nothing inside may begin a definition, no `{` stands inside, and
+  /// every bracket inside closes in order: the body's `}` ends it only where nothing above its `{`
+  /// is open. A bracket the body leaves open would hide what stands behind it from main's scan,
+  /// which counts the closers blind to which opener each answers, and main's walk would then read
+  /// the body.
+  ///
+  /// `end_counts` says whether the end of input behind the body is evidence. Behind a body reached
+  /// through a directive it is not: at a mixed root main's walk reads that `{` as an operation.
+  fn body_ahead<'inp, Src, Ctx>(
+    inp,
+    open_at: usize,
+    owner: impl Header,
+    end_counts: bool,
+    reach: &mut Reach,
+    found: &mut bool,
+  ) {
+    let mut crossing = Crossing::new();
+    let mut refused = false;
+    opener::<Src, Ctx>(inp, &mut crossing, Kind::RBrace, reach, &mut refused)?;
+    while !refused {
+      let mut head = None;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      match head {
+        None => return Ok(()),
+        Some(Kind::RBrace) if crossing.depth() == 1 => {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          return behind_ahead::<Src, Ctx>(inp, open_at, end_counts, reach, found);
+        }
+        Some(_) => {
+          cross::<Src, Ctx>(inp, owner, &mut crossing, false, false, reach, &mut refused)?
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// A group ahead, at its opener: the opener taken through [`opener`], so it is held open at the
+  /// bottom of the crossing and asked for the nesting the parse has left as every bracket inside
+  /// it is, every token behind it crossed by [`cross`], and the `closer` that ends the group
+  /// taken: a directive's arguments, `(` to `)`, or a path's type arguments, `<` to `>`. With
+  /// nothing open inside, only `closer` ends it, and any other closer refuses. `words` asks
+  /// [`cross`] for the owner's words where nothing but the group's opener is open, which a
+  /// directive's arguments do. `objects` admits an object value's `{` inside, held open until its
+  /// `}`, as [`cross`] says. `written` says whether the whole group is, with nothing in it
+  /// refused.
+  fn group_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    closer: Kind,
+    words: bool,
+    objects: bool,
+    reach: &mut Reach,
+    written: &mut bool,
+  ) {
+    let mut crossing = Crossing::new();
+    let mut refused = false;
+    opener::<Src, Ctx>(inp, &mut crossing, closer, reach, &mut refused)?;
+    while !refused {
+      let mut head = None;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      match head {
+        None => return Ok(()),
+        Some(kind) if kind == closer && crossing.depth() == 1 => {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          *written = true;
+          return Ok(());
+        }
+        Some(_) => {
+          cross::<Src, Ctx>(inp, owner, &mut crossing, words, objects, reach, &mut refused)?
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// An opener ahead, taken and held open on `crossing`, answered by `closer`: `refused` says
+  /// where that would nest past [`CROSS_CAP`], or past what [`fits`] finds the parse has left.
+  /// Every production the reading that would take the evidence runs at an opener requests a
+  /// frame of the parser there, where main scans the brackets flat, and a refusal at the parse's
+  /// nesting ceiling would end the document.
+  fn opener<'inp, Src, Ctx>(
+    inp,
+    crossing: &mut Crossing,
+    closer: Kind,
+    reach: &mut Reach,
+    refused: &mut bool,
+  ) {
+    let (depth, limitation) = (inp.recursion().depth(), inp.recursion().limitation());
+    if crossing.enter(closer) && fits(depth, limitation, crossing.depth()) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    } else {
+      *refused = true;
+    }
+    Ok(())
+  }
+
+  /// One token a look-ahead crosses on its way to its evidence, taken, and asked: `refused` says
+  /// where nothing behind it can be evidence for `owner`, since main's skip and root, behind their
+  /// own report, rebuild a definition from any token at any depth. That is so at
+  ///
+  /// - a name [`may_start`] finds the keyword of a definition;
+  /// - a `{`, since only the owner's body opens one, and that one its reader takes itself, unless
+  ///   `objects` admits it: the location rule crosses a header's argument list, where a `{` is an
+  ///   object value, a typed object's body or a collection's, and holds it open on `crossing`
+  ///   until the `}` that answers it;
+  /// - where `objects` admits a `{`, `const` with a `{` behind it, which opens a block the parse
+  ///   lexes in the block's own mode;
+  /// - where `words` asks it, with nothing but the group's own opener open: a word the owner's
+  ///   list stops at, by [`ends_at_word`], with a token behind it [`word_goes_on`] accepts, since
+  ///   a directive's arguments end there in the reading that would take the evidence;
+  /// - `set` or `map` with a `!` behind it, where [`fits`] finds no room for one frame more than
+  ///   the crossing holds: the reading that would take the evidence requests a frame for the
+  ///   collection there, in front of the `{` it then asks for;
+  /// - a closer that does not answer the innermost bracket `crossing` holds open;
+  /// - an opener [`opener`] refuses;
+  /// - the end of input.
+  ///
+  /// Nothing is taken at a `{` or a closer it refuses, nor at the end of input.
+  fn cross<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    crossing: &mut Crossing,
+    words: bool,
+    objects: bool,
+    reach: &mut Reach,
+    refused: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    match head {
+      Some(Kind::LBrace) if objects => {
+        opener::<Src, Ctx>(inp, crossing, Kind::RBrace, reach, refused)?
+      }
+      None | Some(Kind::LBrace) => *refused = true,
+      Some(Kind::Identifier) => {
+        let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        let word = words && crossing.depth() == 1 && ends_at_word(owner, keyword);
+        let collection = matches!(keyword, Some(Keyword::Set | Keyword::Map));
+        let block = objects && matches!(keyword, Some(Keyword::Const));
+        if restarts_a_root(keyword) || word || collection || block {
+          let mut behind = None;
+          kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
+          let word_ends = match behind {
+            Some(kind) if word => word_goes_on(kind, peek_as::<Src, Ctx, Keyword>(inp)?),
+            _ => false,
+          };
+          let (depth, limitation) = (inp.recursion().depth(), inp.recursion().limitation());
+          let frame = collection
+            && behind == Some(Kind::Bang)
+            && !fits(depth, limitation, crossing.depth().saturating_add(1));
+          *refused = may_start(keyword, behind)
+            || word_ends
+            || frame
+            || (block && behind == Some(Kind::LBrace));
+        }
+      }
+      Some(Kind::LParen) => opener::<Src, Ctx>(inp, crossing, Kind::RParen, reach, refused)?,
+      Some(Kind::LBracket) => opener::<Src, Ctx>(inp, crossing, Kind::RBracket, reach, refused)?,
+      Some(Kind::LAngle) => opener::<Src, Ctx>(inp, crossing, Kind::RAngle, reach, refused)?,
+      Some(closer @ (Kind::RParen | Kind::RBracket | Kind::RAngle | Kind::RBrace)) => {
+        if crossing.innermost() == Some(closer) {
+          crossing.leave();
+          take_ahead::<Src, Ctx>(inp, reach)?;
+        } else {
+          *refused = true;
+        }
+      }
+      Some(_) => take_ahead::<Src, Ctx>(inp, reach)?,
+    }
+    Ok(())
+  }
+
+  /// What may stand behind a body, the owner's directives or a union's members, ahead: the end of
+  /// input where `end_counts` says so, a `}` that closes a block around the list, by the brace
+  /// count at that `}`, or the start of a definition, a description's string in front of it or
+  /// not.
+  fn behind_ahead<'inp, Src, Ctx>(
+    inp,
+    open_at: usize,
+    end_counts: bool,
+    reach: &mut Reach,
+    found: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    match head {
+      None => *found = end_counts,
+      Some(Kind::RBrace) => *found = closes_enclosing_block(open_at, inp.state().brace_depth()),
+      Some(Kind::InlineString | Kind::BlockString) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        starts_ahead::<Src, Ctx>(inp, reach, found)?;
+      }
+      Some(Kind::Identifier) => starts_ahead::<Src, Ctx>(inp, reach, found)?,
+      Some(_) => {}
+    }
+    Ok(())
+  }
+
+  /// The start of a definition ahead, at a name: [`starts_with`]'s test of it and of the token
+  /// behind it, read across any trivia. The end of input behind the name is no evidence.
+  fn starts_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, found: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head != Some(Kind::Identifier) {
+      return Ok(());
+    }
+    let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+    if !restarts_a_root(keyword) {
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut behind = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
+    if let Some(kind) = behind {
+      *found = starts_with(keyword, kind, peek_as::<Src, Ctx, Keyword>(inp)?);
+    }
+    Ok(())
+  }
+
+  /// The location rule's look-ahead, at a location spelled `keyword`, a keyword a root restarts at:
+  /// whether the locations end in front of it, in this order.
+  ///
+  /// 1. The keyword `K` taken, and the head of the definition it begins read by [`head_ahead`],
+  ///    `B` the first token behind `K`. A head that is not clean answers no.
+  /// 2. LG2's clause A: an operation's keyword at a mixed root with a `{` at `B` answers yes, since
+  ///    the operation's selection set is the shorthand main reads there. Clause B: `extend`
+  ///    answers yes, since [`head_ahead`] reads an extension clean only where its tail is its
+  ///    definition's.
+  /// 3. Lenient(B), [`main_builds_nothing`]: where main's reading at `B` may build something, no.
+  ///    Where the head ends at `B` the token behind it is read for the test, across any trivia.
+  ///    Where it ends at a definition named `where`, that token, `T`, decides which reads it:
+  ///    where `T` heads no path, main's clause reports there and the header is read from `T`;
+  ///    where `T` is a word the header reads first, by [`opens_header`], the header decides alone;
+  ///    at any other path head the header is whole in front of `T`, but for a union's, and main's
+  ///    clause, read by [`where_fails_ahead`], decides.
+  /// 4. Where `K` is a type kind's, `directive`, `use` or `mod`, the header, [`header_ahead`],
+  ///    answers; every other `K` answers yes.
+  fn competing_ahead<'inp, Src, Ctx>(
+    inp,
+    keyword: Option<Keyword>,
+    items: impl Items,
+    reach: &mut Reach,
+    ends: &mut bool,
+  ) {
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut b = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut b)?;
+    // Step 0: the end of input or a `:` behind the keyword heads nothing.
+    let Some(b) = b.filter(|kind| *kind != Kind::Colon) else {
+      return Ok(());
+    };
+    let spelled = peek_as::<Src, Ctx, Keyword>(inp)?;
+    let mut past = false;
+    let mut last = None;
+    let mut clean = false;
+    head_ahead::<Src, Ctx>(inp, keyword, reach, &mut past, &mut last, &mut clean)?;
+    if !clean {
+      return Ok(());
+    }
+    if is_operation_keyword(keyword) && executable(items) && b == Kind::LBrace {
+      *ends = true;
+      return Ok(());
+    }
+    if keyword == Some(Keyword::Extend) {
+      *ends = true;
+      return Ok(());
+    }
+    if !past {
+      let mut behind = None;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
+      if spelled == Some(Keyword::Where) {
+        let word = if behind == Some(Kind::Identifier) {
+          peek_as::<Src, Ctx, Keyword>(inp)?
+        } else {
+          None
+        };
+        if is_path_head(behind) && !opens_header(keyword, word) {
+          // The header is whole in front of `T`, but a union's, whose `where` needs its members,
+          // and a module's, whose body's `{` is a must step `T` is not.
+          if keyword == Some(Keyword::Mod)
+            || (keyword == Some(Keyword::Union) && word == Some(Keyword::Where))
+          {
+            return Ok(());
+          }
+          return where_fails_ahead::<Src, Ctx>(inp, reach, ends);
+        }
+      } else if !main_builds_nothing(
+        b,
+        spelled,
+        matches!(behind, None | Some(Kind::Colon)),
+        executable(items),
+      ) {
+        return Ok(());
+      }
+    } else if !main_builds_nothing(b, spelled, false, executable(items)) {
+      return Ok(());
+    }
+    match keyword {
+      Some(
+        Keyword::Scalar
+        | Keyword::Type
+        | Keyword::Interface
+        | Keyword::Union
+        | Keyword::Enum
+        | Keyword::Input
+        | Keyword::Directive
+        | Keyword::Use
+        | Keyword::Mod,
+      ) => header_ahead::<Src, Ctx>(inp, keyword, last, reach, ends),
+      _ => {
+        *ends = true;
+        Ok(())
+      }
+    }
+  }
+
+  /// Main's reading of a directive definition's `where` clause at `T`, the path head behind its
+  /// `where`: whether it reports or raises at its head, which leaves main no definition counted
+  /// there. Its first predicate's path is read as `ty.rs`'s `type_path` reads it, and `fails` says
+  /// where a sigil has no `::` or a `::` no name, where the token behind the path is neither a `:`
+  /// nor a `<`, and where no path head stands behind the `:`. Type arguments behind the path are a
+  /// part this does not read, and it succeeds there.
+  fn where_fails_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, fails: &mut bool) {
+    let mut rooted = false;
+    root_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
+    if !rooted {
+      *fails = true;
+      return Ok(());
+    }
+    let mut head = None;
+    loop {
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::Identifier) {
+        *fails = true;
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::PathSeparator) {
+        break;
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+    match head {
+      Some(Kind::Colon) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        *fails = !is_path_head(head);
+      }
+      Some(Kind::LAngle) => {}
+      _ => *fails = true,
+    }
+    Ok(())
+  }
+
+  /// Strict(K): the head of the definition `keyword` begins, ahead, behind the keyword, read as
+  /// that definition's production reads it. `clean` says whether every step of it is there, read
+  /// with no report and no `Err`, with every name it takes behind its first token passing
+  /// [`may_start`] and room by [`fits`] for every opener it reads. `past` says whether it reads
+  /// past its first token, `B`, and `last` is the kind of the last token a `use` item's head reads.
+  ///
+  /// - A type kind's head is its name, `B` itself, and a module's its name.
+  /// - A directive definition's is its `@` and name.
+  /// - A schema's is its directives, each an `@` and a path, then its block's `{` and first
+  ///   mapping, `Op : P₀`.
+  /// - An operation's is its name and an angle list behind it, where they stand, and its selection
+  ///   set's `{`: a `(`, an `@` or a `where` there is a part the head does not read.
+  /// - A fragment's is an angle list, its name, which is not spelled `on`, an angle list, `on`, its
+  ///   type's path, and its selection set's `{`.
+  /// - An extension's is the kind it extends, which `scalar` and `directive` are not, its one plain
+  ///   name and the first part of its tail as the kind reads it. A schema's extension reads the
+  ///   schema's head, and its directives alone are a whole tail.
+  /// - A `use` item's is its tree's first part: a name, an inline string, or a root and a name, a
+  ///   `*` or a group's `{`.
+  fn head_ahead<'inp, Src, Ctx>(
+    inp,
+    keyword: Option<Keyword>,
+    reach: &mut Reach,
+    past: &mut bool,
+    last: &mut Option<Kind>,
+    clean: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    match keyword {
+      Some(
+        Keyword::Scalar
+        | Keyword::Type
+        | Keyword::Interface
+        | Keyword::Union
+        | Keyword::Enum
+        | Keyword::Input
+        | Keyword::Mod,
+      ) => {
+        if head == Some(Kind::Identifier) {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          *clean = true;
+        }
+        Ok(())
+      }
+      Some(Keyword::Directive) => {
+        *past = true;
+        if head == Some(Kind::At) {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          name_crossed::<Src, Ctx>(inp, BareHeader, reach, clean)?;
+        }
+        Ok(())
+      }
+      Some(Keyword::Schema) => {
+        *past = true;
+        schema_head_ahead::<Src, Ctx>(inp, false, reach, clean)
+      }
+      Some(Keyword::Query | Keyword::Mutation | Keyword::Subscription) => {
+        *past = true;
+        if head == Some(Kind::Identifier) {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+          if head == Some(Kind::LAngle) {
+            let mut read = false;
+            angle_head_ahead::<Src, Ctx>(inp, reach, &mut read)?;
+            if !read {
+              return Ok(());
+            }
+            kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+          }
+        }
+        if head == Some(Kind::LBrace) {
+          *clean = fits(inp.recursion().depth(), inp.recursion().limitation(), 1);
+        }
+        Ok(())
+      }
+      Some(Keyword::Fragment) => {
+        *past = true;
+        fragment_head_ahead::<Src, Ctx>(inp, reach, clean)
+      }
+      Some(Keyword::Extend) => {
+        *past = true;
+        extension_head_ahead::<Src, Ctx>(inp, reach, clean)
+      }
+      Some(Keyword::Use) => match head {
+        Some(Kind::Identifier | Kind::InlineString) => {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          *last = head;
+          *clean = true;
+          Ok(())
+        }
+        Some(Kind::Tilde | Kind::Caret | Kind::DotDot) => {
+          *past = true;
+          let mut rooted = false;
+          root_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
+          if !rooted {
+            return Ok(());
+          }
+          kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+          *last = head;
+          match head {
+            Some(Kind::Identifier) => name_crossed::<Src, Ctx>(inp, BareHeader, reach, clean)?,
+            Some(Kind::Asterisk) => {
+              take_ahead::<Src, Ctx>(inp, reach)?;
+              *clean = true;
+            }
+            Some(Kind::LBrace) => {
+              *clean = fits(inp.recursion().depth(), inp.recursion().limitation(), 1);
+            }
+            _ => {}
+          }
+          Ok(())
+        }
+        _ => Ok(()),
+      },
+      _ => Ok(()),
+    }
+  }
+
+  /// An angle list ahead in a head, at its `<`, as `generic.rs`'s `angle_name_list` and
+  /// `definition_type_generics` read it: the `<`, with room for its frame, one name or more, each
+  /// crossed by [`name_crossed`], and the `>`. Anything else inside, a default among it, is a part
+  /// a head does not read. `read` says whether the list is all there.
+  fn angle_head_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, read: &mut bool) {
+    if !fits(inp.recursion().depth(), inp.recursion().limitation(), 1) {
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut names = false;
+    loop {
+      let mut head = None;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      match head {
+        Some(Kind::Identifier) => {
+          let mut named = false;
+          name_crossed::<Src, Ctx>(inp, BareHeader, reach, &mut named)?;
+          if !named {
+            return Ok(());
+          }
+          names = true;
+        }
+        Some(Kind::RAngle) => {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          *read = names;
+          return Ok(());
+        }
+        _ => return Ok(()),
+      }
+    }
+  }
+
+  /// A schema's head ahead, behind its keyword, or behind `extend schema` where `extension` says
+  /// so: its directives, each an `@` and a path, then its block's `{` and first mapping, read by
+  /// [`mapping_ahead`]. A `(` or a `<` behind a directive's path is a part the head does not read.
+  /// Where no `{` stands behind the directives, the head is clean only behind `extend schema` with
+  /// one directive or more, whose directives are a whole tail.
+  fn schema_head_ahead<'inp, Src, Ctx>(inp, extension: bool, reach: &mut Reach, clean: &mut bool) {
+    let mut directives = false;
+    loop {
+      let mut head = None;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      match head {
+        Some(Kind::At) => {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          let mut rooted = false;
+          root_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
+          if !rooted {
+            return Ok(());
+          }
+          let mut named = false;
+          path_names_ahead::<Src, Ctx>(inp, BodyHeader, reach, &mut named)?;
+          if !named {
+            return Ok(());
+          }
+          directives = true;
+        }
+        Some(Kind::LBrace) => return mapping_ahead::<Src, Ctx>(inp, reach, clean),
+        Some(Kind::LParen | Kind::LAngle) => return Ok(()),
+        _ => {
+          *clean = extension && directives;
+          return Ok(());
+        }
+      }
+    }
+  }
+
+  /// A schema's block ahead, at its `{`, through its first mapping: the `{`, with room for its
+  /// frame, an operation's type, a `:` and a path's start, by [`path_start_ahead`].
+  fn mapping_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, clean: &mut bool) {
+    if !fits(inp.recursion().depth(), inp.recursion().limitation(), 1) {
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head != Some(Kind::Identifier) || !is_operation_keyword(peek_as::<Src, Ctx, Keyword>(inp)?) {
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head != Some(Kind::Colon) {
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    path_start_ahead::<Src, Ctx>(inp, BodyHeader, reach, clean)
+  }
+
+  /// A fragment's head ahead, behind its keyword: an angle list where one stands, its name, which
+  /// is not spelled `on`, an angle list where one stands, `on`, its type's path, and its selection
+  /// set's `{`, with room for its frame. A `<` behind the path, and an `@` or a `where` where the
+  /// `{` goes, are parts the head does not read.
+  fn fragment_head_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, clean: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    let generic = head == Some(Kind::LAngle);
+    if generic {
+      let mut read = false;
+      angle_head_ahead::<Src, Ctx>(inp, reach, &mut read)?;
+      if !read {
+        return Ok(());
+      }
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    }
+    if head != Some(Kind::Identifier) || peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::On) {
+      return Ok(());
+    }
+    // The name is `B` itself unless an angle list stands in front of it.
+    if generic {
+      let mut named = false;
+      name_crossed::<Src, Ctx>(inp, BareHeader, reach, &mut named)?;
+      if !named {
+        return Ok(());
+      }
+    } else {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::LAngle) {
+      let mut read = false;
+      angle_head_ahead::<Src, Ctx>(inp, reach, &mut read)?;
+      if !read {
+        return Ok(());
+      }
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    }
+    if head != Some(Kind::Identifier) || peek_as::<Src, Ctx, Keyword>(inp)? != Some(Keyword::On) {
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut rooted = false;
+    root_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
+    if !rooted {
+      return Ok(());
+    }
+    let mut named = false;
+    path_names_ahead::<Src, Ctx>(inp, BodyHeader, reach, &mut named)?;
+    if !named {
+      return Ok(());
+    }
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::LBrace) {
+      *clean = fits(inp.recursion().depth(), inp.recursion().limitation(), 1);
+    }
+    Ok(())
+  }
+
+  /// An extension's head ahead, behind `extend`: the keyword of the kind it extends, which is
+  /// neither `scalar` nor `directive`, and then, for a schema, the schema's head, read by
+  /// [`schema_head_ahead`]; for every other kind one plain name, with no `::` or `<` behind it, and
+  /// the first part of its tail as the kind reads it: `implements`, an `&` or none, and a path's
+  /// start, or an `@` and a path's start, for each; a `where`, a path, a `:` and a path's start for
+  /// an object, an interface and an input object; an `=`, a `|` or none, and a path's start for a
+  /// union; and a body's `{`, with room for its frame, for an object, an interface, an input object
+  /// and an enum. Each of these kinds' tail is its definition's, call for call, so the extension
+  /// holds main's definition where that builds.
+  fn extension_head_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, clean: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    // Every keyword is projected only behind a `Some` that `kind_ahead` read within the reach:
+    // a projection skips trivia through no meter.
+    if head != Some(Kind::Identifier) {
+      return Ok(());
+    }
+    let kind = peek_as::<Src, Ctx, Keyword>(inp)?;
+    if !is_extendable(kind) || matches!(kind, Some(Keyword::Scalar | Keyword::Directive)) {
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    if kind == Some(Keyword::Schema) {
+      return schema_head_ahead::<Src, Ctx>(inp, true, reach, clean);
+    }
+    let mut named = false;
+    name_crossed::<Src, Ctx>(inp, BodyHeader, reach, &mut named)?;
+    if !named {
+      return Ok(());
+    }
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    let word = if head == Some(Kind::Identifier) {
+      peek_as::<Src, Ctx, Keyword>(inp)?
+    } else {
+      None
+    };
+    let fields = matches!(
+      kind,
+      Some(Keyword::Type | Keyword::Interface | Keyword::Input)
+    );
+    let body = fields || kind == Some(Keyword::Enum);
+    match head {
+      Some(Kind::At) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        path_start_ahead::<Src, Ctx>(inp, BodyHeader, reach, clean)
+      }
+      Some(Kind::Identifier) if word == Some(Keyword::Implements) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if head == Some(Kind::Ampersand) {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+        }
+        path_start_ahead::<Src, Ctx>(inp, BodyHeader, reach, clean)
+      }
+      Some(Kind::Identifier) if fields && word == Some(Keyword::Where) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        let mut rooted = false;
+        root_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
+        if !rooted {
+          return Ok(());
+        }
+        let mut pathed = false;
+        path_names_ahead::<Src, Ctx>(inp, BodyHeader, reach, &mut pathed)?;
+        if !pathed {
+          return Ok(());
+        }
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if head != Some(Kind::Colon) {
+          return Ok(());
+        }
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        path_start_ahead::<Src, Ctx>(inp, BodyHeader, reach, clean)
+      }
+      Some(Kind::Equal) if kind == Some(Keyword::Union) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if head == Some(Kind::Pipe) {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+        }
+        path_start_ahead::<Src, Ctx>(inp, BodyHeader, reach, clean)
+      }
+      Some(Kind::LBrace) if body => {
+        *clean = fits(inp.recursion().depth(), inp.recursion().limitation(), 1);
+        Ok(())
+      }
+      _ => Ok(()),
+    }
+  }
+
+  /// A path's start ahead, as a head reads it: a root, by [`root_ahead`], and one name crossed by
+  /// [`name_crossed`]. `read` says whether both are there and the name passes.
+  fn path_start_ahead<'inp, Src, Ctx>(inp, owner: impl Header, reach: &mut Reach, read: &mut bool) {
+    let mut rooted = false;
+    root_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
+    if !rooted {
+      return Ok(());
+    }
+    name_crossed::<Src, Ctx>(inp, owner, reach, read)
+  }
+
+  /// Header(K), N2f: the rest of the header of the definition `keyword` begins, ahead, behind its
+  /// head, read by that definition's production's steps. `clean` says whether every step is there,
+  /// read with no report and no `Err`, every name taken passing [`may_start`] through [`cross`],
+  /// and every group crossed to its closer in order and within [`fits`]: a definition's generics
+  /// and a path's type arguments by [`group_ahead`] and [`angle_crossed_ahead`], and every
+  /// directive's arguments, and a directive definition's own, with an object value's `{` admitted
+  /// among what they hold. Each is crossed with the owner marker its production hands its header's
+  /// lists. `last` is the kind of the last token a `use` item's head read.
+  ///
+  /// - A scalar's header is its generics, `implements` and its interfaces, its directives and a
+  ///   `where` clause, each where it stands.
+  /// - An object's, an interface's and an input object's is the same, and a body, where one
+  ///   stands, through its first member's must step; behind a `where` the body must stand.
+  /// - An enum's is its generics, interfaces and directives and a body, where one stands.
+  /// - A union's is its generics, interfaces and directives, and behind an `=` its members and a
+  ///   `where` clause; a `where` with no members in front of it is not clean.
+  /// - A directive definition's is its generics and own arguments, where they stand, its
+  ///   directives, `repeatable` where it stands, `on`, its locations, each spelled as one, and a
+  ///   `where` clause.
+  /// - A `use` item's is the rest of its tree, by [`use_header_ahead`].
+  /// - A module's is its body's `{` and the first item's must step, by [`mod_header_ahead`].
+  fn header_ahead<'inp, Src, Ctx>(
+    inp,
+    keyword: Option<Keyword>,
+    last: Option<Kind>,
+    reach: &mut Reach,
+    clean: &mut bool,
+  ) {
+    let mut read = false;
+    let mut head = None;
+    match keyword {
+      Some(Keyword::Scalar) => {
+        header_prefix_ahead::<Src, Ctx>(inp, ScalarHeader, reach, &mut read)?;
+        if !read {
+          return Ok(());
+        }
+        optional_where_ahead::<Src, Ctx>(inp, ScalarHeader, reach, clean)
+      }
+      Some(Keyword::Type | Keyword::Interface | Keyword::Input) => {
+        header_prefix_ahead::<Src, Ctx>(inp, FieldsHeader, reach, &mut read)?;
+        if !read {
+          return Ok(());
+        }
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if head == Some(Kind::Identifier)
+          && peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Where)
+        {
+          read = false;
+          let mut stop = None;
+          where_header_ahead::<Src, Ctx>(inp, FieldsHeader, reach, &mut read, &mut stop)?;
+          // Behind a `where` the body must stand where the production's clause stops, which may be
+          // a token the reader's window has already taken.
+          if !read || stop != Some(Kind::LBrace) {
+            return Ok(());
+          }
+        }
+        let first = if keyword == Some(Keyword::Input) {
+          First::InputValue
+        } else {
+          First::Field
+        };
+        body_ahead_first::<Src, Ctx>(inp, first, reach, clean)
+      }
+      Some(Keyword::Enum) => {
+        header_prefix_ahead::<Src, Ctx>(inp, BodyHeader, reach, &mut read)?;
+        if !read {
+          return Ok(());
+        }
+        body_ahead_first::<Src, Ctx>(inp, First::Unasked, reach, clean)
+      }
+      Some(Keyword::Union) => {
+        header_prefix_ahead::<Src, Ctx>(inp, UnionHeader, reach, &mut read)?;
+        if !read {
+          return Ok(());
+        }
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if head == Some(Kind::Equal) {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          read = false;
+          separated_paths_ahead::<Src, Ctx>(inp, UnionHeader, Kind::Pipe, reach, &mut read)?;
+          if !read {
+            return Ok(());
+          }
+          return optional_where_ahead::<Src, Ctx>(inp, UnionHeader, reach, clean);
+        }
+        *clean = head != Some(Kind::Identifier)
+          || peek_as::<Src, Ctx, Keyword>(inp)? != Some(Keyword::Where);
+        Ok(())
+      }
+      Some(Keyword::Directive) => {
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if head == Some(Kind::LAngle) {
+          angle_crossed_ahead::<Src, Ctx>(inp, DirectiveHeader, reach, &mut read)?;
+          if !read {
+            return Ok(());
+          }
+          read = false;
+          kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        }
+        if head == Some(Kind::LParen) {
+          group_ahead::<Src, Ctx>(inp, DirectiveHeader, Kind::RParen, true, true, reach, &mut read)?;
+          if !read {
+            return Ok(());
+          }
+          read = false;
+        }
+        header_directives_ahead::<Src, Ctx>(inp, DirectiveHeader, reach, &mut read)?;
+        if !read {
+          return Ok(());
+        }
+        read = false;
+        locations_ahead::<Src, Ctx>(inp, reach, &mut read)?;
+        if !read {
+          return Ok(());
+        }
+        optional_where_ahead::<Src, Ctx>(inp, DirectiveHeader, reach, clean)
+      }
+      Some(Keyword::Use) => use_header_ahead::<Src, Ctx>(inp, last, reach, clean),
+      Some(Keyword::Mod) => mod_header_ahead::<Src, Ctx>(inp, reach, clean),
+      _ => Ok(()),
+    }
+  }
+
+  /// A module's header ahead, behind its name: its body's `{`, a must step, taken through
+  /// [`opener`] within [`fits`], since `document.rs`'s `mod_body` requests a frame there, and the
+  /// body's first item's must step: a `}`, a description's string, or a keyword a module's body
+  /// dispatches, by [`starts_mod_item`]. Anything else there the body reports as junk.
+  fn mod_header_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, clean: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head != Some(Kind::LBrace) {
+      return Ok(());
+    }
+    let mut crossing = Crossing::new();
+    let mut refused = false;
+    opener::<Src, Ctx>(inp, &mut crossing, Kind::RBrace, reach, &mut refused)?;
+    if refused {
+      return Ok(());
+    }
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    *clean = match head {
+      Some(Kind::RBrace | Kind::InlineString | Kind::BlockString) => true,
+      Some(Kind::Identifier) => starts_mod_item(peek_as::<Src, Ctx, Keyword>(inp)?),
+      _ => false,
+    };
+    Ok(())
+  }
+
+  /// A header's generics, interfaces and directives ahead: an angle list crossed by
+  /// [`angle_crossed_ahead`], `implements` and its interfaces, each a path read by [`path_ahead`]
+  /// with an `&` or none in front of the first and an `&` between each two, and the directives,
+  /// read by [`header_directives_ahead`], each where it stands. `read` says whether all of them
+  /// that stand are written, with nothing in them refused.
+  fn header_prefix_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    read: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::LAngle) {
+      let mut written = false;
+      angle_crossed_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+      if !written {
+        return Ok(());
+      }
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    }
+    if head == Some(Kind::Identifier)
+      && peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Implements)
+    {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      let mut written = false;
+      separated_paths_ahead::<Src, Ctx>(inp, owner, Kind::Ampersand, reach, &mut written)?;
+      if !written {
+        return Ok(());
+      }
+    }
+    header_directives_ahead::<Src, Ctx>(inp, owner, reach, read)
+  }
+
+  /// An angle list on a header ahead, at its `<`: [`group_ahead`]'s crossing to its `>`, with no
+  /// object value admitted, which refuses an empty list as well, since the production reports
+  /// one. `written` says whether the list is all there, with something in it and nothing refused.
+  fn angle_crossed_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    written: &mut bool,
+  ) {
+    let mut crossing = Crossing::new();
+    let mut refused = false;
+    opener::<Src, Ctx>(inp, &mut crossing, Kind::RAngle, reach, &mut refused)?;
+    let mut empty = true;
+    while !refused {
+      let mut head = None;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      match head {
+        None => return Ok(()),
+        Some(Kind::RAngle) if crossing.depth() == 1 => {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          *written = !empty;
+          return Ok(());
+        }
+        Some(_) => {
+          empty = false;
+          cross::<Src, Ctx>(inp, owner, &mut crossing, false, false, reach, &mut refused)?;
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// A header's directives ahead, each an `@`, a path read by [`path_ahead`], and where a `(`
+  /// follows the path, its arguments crossed by [`group_ahead`] with `owner`'s words asked and an
+  /// object value admitted, as long as an `@` follows. `read` says whether every one of them is
+  /// written, with nothing in them refused.
+  fn header_directives_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    read: &mut bool,
+  ) {
+    loop {
+      let mut head = None;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::At) {
+        *read = true;
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      let mut written = false;
+      path_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+      if !written {
+        return Ok(());
+      }
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head == Some(Kind::LParen) {
+        written = false;
+        group_ahead::<Src, Ctx>(inp, owner, Kind::RParen, true, true, reach, &mut written)?;
+        if !written {
+          return Ok(());
+        }
+      }
+    }
+  }
+
+  /// A `separator` or none, then paths read by [`path_ahead`] with a `separator` between each two:
+  /// `implements &? R (& R)*` behind `implements`, and `= |? R (| R)*` behind the `=`. `read` says
+  /// whether every path stands there, with nothing in it refused.
+  fn separated_paths_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    separator: Kind,
+    reach: &mut Reach,
+    read: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(separator) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+    loop {
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if !is_path_head(head) {
+        return Ok(());
+      }
+      let mut written = false;
+      path_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+      if !written {
+        return Ok(());
+      }
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(separator) {
+        *read = true;
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+  }
+
+  /// A `where` clause ahead where one stands, read by [`where_header_ahead`]; where none stands,
+  /// the header ends clean there.
+  fn optional_where_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    clean: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::Identifier) && peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Where) {
+      // The clause ends the header, so where it stops does not matter here.
+      let mut stop = None;
+      return where_header_ahead::<Src, Ctx>(inp, owner, reach, clean, &mut stop);
+    }
+    *clean = true;
+    Ok(())
+  }
+
+  /// A `where` clause on a header ahead, at its `where`, as `generic.rs`'s `where_clause` reads it:
+  /// the `where`, a path head behind it, and predicates, each a path, a `:`, and bounds with an `&`
+  /// between each two, every path read by [`path_ahead`]; another predicate wherever the
+  /// production's two-token window reads one, a name with a `:`, a `::` or a `<` behind it, or a
+  /// root's sigil with a `::`. The first name of a predicate the window reads is asked as
+  /// [`cross`] asks one. `read` says whether every step is there, with nothing in it refused.
+  ///
+  /// `stop` is the kind of the token the production's clause stops in front of. Where the window
+  /// declines another predicate, that is the name or the sigil it probed, which this reader has
+  /// taken to read the token behind it, so a caller that reads on behind the clause asks `stop`,
+  /// and not the token at hand.
+  fn where_header_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    read: &mut bool,
+    stop: &mut Option<Kind>,
+  ) {
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if !is_path_head(head) {
+      return Ok(());
+    }
+    let mut written = false;
+    path_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+    loop {
+      if !written {
+        return Ok(());
+      }
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::Colon) {
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      loop {
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if !is_path_head(head) {
+          return Ok(());
+        }
+        written = false;
+        path_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+        if !written {
+          return Ok(());
+        }
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if head != Some(Kind::Ampersand) {
+          break;
+        }
+        take_ahead::<Src, Ctx>(inp, reach)?;
+      }
+      written = false;
+      match head {
+        Some(Kind::Identifier) => {
+          let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          let mut behind = None;
+          kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
+          if !matches!(behind, Some(Kind::Colon | Kind::PathSeparator | Kind::LAngle)) {
+            *stop = Some(Kind::Identifier);
+            *read = true;
+            return Ok(());
+          }
+          if may_start(keyword, behind) {
+            return Ok(());
+          }
+          path_tail_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+        }
+        Some(sigil @ (Kind::Tilde | Kind::Caret | Kind::DotDot)) => {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+          if head != Some(Kind::PathSeparator) {
+            *stop = Some(sigil);
+            *read = true;
+            return Ok(());
+          }
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          // Behind a first `.. ::` the production reads only more of them before the name; a
+          // `~ ::` or a `^ ::` is a first root alone.
+          let mut rooted = true;
+          if sigil == Kind::DotDot {
+            rooted = false;
+            parents_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
+          }
+          if !rooted {
+            return Ok(());
+          }
+          let mut named = false;
+          path_names_ahead::<Src, Ctx>(inp, owner, reach, &mut named)?;
+          if !named {
+            return Ok(());
+          }
+          type_arguments_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+        }
+        _ => {
+          *stop = head;
+          *read = true;
+          return Ok(());
+        }
+      }
+    }
+  }
+
+  /// A directive definition's tail ahead, behind its directives: `repeatable` where it stands,
+  /// `on`, a `|` or none, and locations with a `|` between each two, each a name spelled as a
+  /// location. `read` says whether all of it is there.
+  fn locations_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, read: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    // Each word is projected only behind a name `kind_ahead` read within the reach: a projection
+    // skips trivia through no meter, and a spent reach reads `None` with trivia still ahead.
+    if head != Some(Kind::Identifier) {
+      return Ok(());
+    }
+    let mut word = peek_as::<Src, Ctx, Keyword>(inp)?;
+    if word == Some(Keyword::Repeatable) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::Identifier) {
+        return Ok(());
+      }
+      word = peek_as::<Src, Ctx, Keyword>(inp)?;
+    }
+    if word != Some(Keyword::On) {
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::Pipe) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+    loop {
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::Identifier)
+        || !peek_as::<Src, Ctx, Keyword>(inp)?.is_some_and(is_directive_location)
+      {
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::Pipe) {
+        *read = true;
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+  }
+
+  /// The rest of a `use` item's tree ahead, behind its head's last token, of kind `last`, as
+  /// `use_tree.rs` reads it: behind a name, `:: Name` as long as a name follows each `::`, each
+  /// crossed by [`name_crossed`], then a `::` into a `*` or a group's `{`, with room for its frame,
+  /// or `as` and a name crossed the same, or nothing; behind a `*`, no `as`; behind a group's `{`,
+  /// nothing, the group ending the header. An `as` behind a `*` is reported, so it is not clean.
+  fn use_header_ahead<'inp, Src, Ctx>(
+    inp,
+    last: Option<Kind>,
+    reach: &mut Reach,
+    clean: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    match last {
+      Some(Kind::Asterisk) => {
+        *clean = head != Some(Kind::Identifier)
+          || peek_as::<Src, Ctx, Keyword>(inp)? != Some(Keyword::As);
+        return Ok(());
+      }
+      Some(Kind::LBrace) => {
+        *clean = true;
+        return Ok(());
+      }
+      Some(Kind::Identifier) => {}
+      _ => return Ok(()),
+    }
+    loop {
+      match head {
+        Some(Kind::PathSeparator) => {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+          match head {
+            Some(Kind::Identifier) => {
+              let mut named = false;
+              name_crossed::<Src, Ctx>(inp, BareHeader, reach, &mut named)?;
+              if !named {
+                return Ok(());
+              }
+              kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+            }
+            Some(Kind::Asterisk) => {
+              take_ahead::<Src, Ctx>(inp, reach)?;
+              kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+              *clean = head != Some(Kind::Identifier)
+                || peek_as::<Src, Ctx, Keyword>(inp)? != Some(Keyword::As);
+              return Ok(());
+            }
+            Some(Kind::LBrace) => {
+              *clean = fits(inp.recursion().depth(), inp.recursion().limitation(), 1);
+              return Ok(());
+            }
+            _ => return Ok(()),
+          }
+        }
+        Some(Kind::Identifier) if peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::As) => {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          return name_crossed::<Src, Ctx>(inp, BareHeader, reach, clean);
+        }
+        _ => {
+          *clean = true;
+          return Ok(());
+        }
+      }
+    }
+  }
+
+  /// The end of a header ahead, where a body may stand: nothing more where no `{` stands there;
+  /// at a `{`, room for the body's frame, and behind it the step `first`'s production requires
+  /// next. A description's string may lead the member, and then its name must stand behind it; a
+  /// field's name must have a `(` or a `:` behind it, and an input value's a `:`. Any other first
+  /// token decides nothing, since the body's own loop reports it, and an enum's first value is not
+  /// asked.
+  fn body_ahead_first<'inp, Src, Ctx>(inp, first: First, reach: &mut Reach, clean: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head != Some(Kind::LBrace) {
+      *clean = true;
+      return Ok(());
+    }
+    if !fits(inp.recursion().depth(), inp.recursion().limitation(), 1) {
+      return Ok(());
+    }
+    if first == First::Unasked {
+      *clean = true;
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    let described = matches!(head, Some(Kind::InlineString | Kind::BlockString));
+    if described {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    }
+    if head != Some(Kind::Identifier) {
+      *clean = !described;
+      return Ok(());
+    }
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    *clean = head == Some(Kind::Colon) || (first == First::Field && head == Some(Kind::LParen));
+    Ok(())
+  }
+
+  /// The owner's next directive ahead, at its `@`: each `@`, its path, read by [`path_ahead`],
+  /// and where a `(` follows the path, its arguments, read by [`group_ahead`] with the owner's
+  /// words asked, again while an `@` follows; and behind them what [`next_ahead`] finds. Where a
+  /// path or arguments are unwritten, or crossed into a refusal, nothing is found.
+  fn directives_ahead<'inp, Src, Ctx>(
+    inp,
+    open_at: usize,
+    owner: impl Header,
+    reach: &mut Reach,
+    found: &mut bool,
+  ) {
+    loop {
+      let mut head = None;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::At) {
+        break;
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      let mut written = false;
+      path_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+      if written {
+        let mut next = None;
+        kind_ahead::<Src, Ctx>(inp, reach, &mut next)?;
+        if next == Some(Kind::LParen) {
+          written = false;
+          group_ahead::<Src, Ctx>(inp, owner, Kind::RParen, true, false, reach, &mut written)?;
+        }
+      }
+      if !written {
+        return Ok(());
+      }
+    }
+    next_ahead::<Src, Ctx>(inp, open_at, owner, reach, found)
+  }
+
+  /// What may stand behind the owner's directives, ahead: what [`behind_ahead`] finds, or what the
+  /// owner reads next by its own test, a body behind a `{` where it reads one, with no end of
+  /// input behind that body as evidence, a union's members behind an `=` where it reads them, and
+  /// `where`, `repeatable` or `on` where it reads the word.
+  fn next_ahead<'inp, Src, Ctx>(
+    inp,
+    open_at: usize,
+    owner: impl Header,
+    reach: &mut Reach,
+    found: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    let word = head == Some(Kind::Identifier)
+      && ends_at_word(owner, peek_as::<Src, Ctx, Keyword>(inp)?);
+    match head {
+      Some(Kind::LBrace) if asks(owner, Kind::LBrace) => {
+        body_ahead::<Src, Ctx>(inp, open_at, owner, false, reach, found)
+      }
+      Some(Kind::Equal) if asks(owner, Kind::Equal) => {
+        members_ahead::<Src, Ctx>(inp, open_at, owner, reach, found)
+      }
+      Some(Kind::Identifier) if word => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        word_ahead::<Src, Ctx>(inp, reach, found)
+      }
+      _ => behind_ahead::<Src, Ctx>(inp, open_at, true, reach, found),
+    }
+  }
+
+  /// A union's members ahead, at its `=`: a `|` or none, then paths with a `|` between each two,
+  /// each read by [`path_ahead`]; and behind them what [`behind_ahead`] finds, or a `where` by its
+  /// test where the owner reads one. Where a path is unwritten, or crossed into a refusal, nothing
+  /// is found.
+  fn members_ahead<'inp, Src, Ctx>(
+    inp,
+    open_at: usize,
+    owner: impl Header,
+    reach: &mut Reach,
+    found: &mut bool,
+  ) {
+    take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::Pipe) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+    loop {
+      let mut written = false;
+      path_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+      if !written {
+        return Ok(());
+      }
+      let mut next = None;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut next)?;
+      if next != Some(Kind::Pipe) {
+        break;
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+    let mut tail = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut tail)?;
+    if tail == Some(Kind::Identifier) && ends_at_word(owner, peek_as::<Src, Ctx, Keyword>(inp)?) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      return word_ahead::<Src, Ctx>(inp, reach, found);
+    }
+    behind_ahead::<Src, Ctx>(inp, open_at, true, reach, found)
+  }
+
+  /// The word its owner reads next, ahead, the word taken: [`word_goes_on`]'s test of the token
+  /// behind it, read across any trivia. The end of input behind the word is no evidence.
+  fn word_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, found: &mut bool) {
+    let mut behind = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
+    if let Some(kind) = behind {
+      *found = word_goes_on(kind, peek_as::<Src, Ctx, Keyword>(inp)?);
+    }
+    Ok(())
+  }
+
+  /// A path ahead, as a directive's name and a union's member are written, which `ty.rs`'s
+  /// `type_path` reads: a root, by [`root_ahead`]; a name, and `:: Name` any number of times, by
+  /// [`path_names_ahead`]; and where a `<` follows, its type arguments, by
+  /// [`type_arguments_ahead`]. `written` says whether the whole of it is, with nothing in it
+  /// refused.
+  fn path_ahead<'inp, Src, Ctx>(inp, owner: impl Header, reach: &mut Reach, written: &mut bool) {
+    let mut rooted = false;
+    root_ahead::<Src, Ctx>(inp, reach, &mut rooted)?;
+    if !rooted {
+      return Ok(());
+    }
+    let mut named = false;
+    path_names_ahead::<Src, Ctx>(inp, owner, reach, &mut named)?;
+    if !named {
+      return Ok(());
+    }
+    type_arguments_ahead::<Src, Ctx>(inp, owner, reach, written)
+  }
+
+  /// A path's root ahead: `~ ::` or `^ ::` once, `.. ::` any number of times, or none. `read` says
+  /// whether every sigil has its `::`.
+  fn root_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, read: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    match head {
+      Some(Kind::Tilde | Kind::Caret) => {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if head != Some(Kind::PathSeparator) {
+          return Ok(());
+        }
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        *read = true;
+        Ok(())
+      }
+      _ => parents_ahead::<Src, Ctx>(inp, reach, read),
+    }
+  }
+
+  /// `.. ::` ahead any number of times, or none: a root of parents, as `ty.rs`'s `path_root` reads
+  /// it from its first `..`, and all it reads behind a first `.. ::`, where a `~ ::` or a `^ ::`
+  /// stands in no path. `read` says whether every `..` has its `::`.
+  fn parents_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, read: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    while head == Some(Kind::DotDot) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::PathSeparator) {
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    }
+    *read = true;
+    Ok(())
+  }
+
+  /// A path's names ahead, behind its root: a name, and `:: Name` any number of times, each name
+  /// crossed by [`cross`]. `read` says whether every name stands there and passes: a `::` with no
+  /// name behind it leaves it unread.
+  fn path_names_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    read: &mut bool,
+  ) {
+    let mut crossing = Crossing::new();
+    let mut refused = false;
+    let mut head = None;
+    loop {
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::Identifier) {
+        return Ok(());
+      }
+      cross::<Src, Ctx>(inp, owner, &mut crossing, false, false, reach, &mut refused)?;
+      if refused {
+        return Ok(());
+      }
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::PathSeparator) {
+        *read = true;
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+  }
+
+  /// A path's type arguments ahead, where a `<` follows its names, read by [`group_ahead`] to
+  /// their `>`; where none follows, nothing. `written` says whether they are all there, with
+  /// nothing in them refused, or that none stand there.
+  fn type_arguments_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    written: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::LAngle) {
+      return group_ahead::<Src, Ctx>(inp, owner, Kind::RAngle, false, false, reach, written);
+    }
+    *written = true;
+    Ok(())
+  }
+
+  /// The rest of a path ahead, behind its first name, which its caller has taken: `:: Name` any
+  /// number of times, by [`path_names_ahead`], and its type arguments, by
+  /// [`type_arguments_ahead`]. `written` says whether the whole of it is, with nothing in it
+  /// refused.
+  fn path_tail_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    written: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::PathSeparator) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      let mut named = false;
+      path_names_ahead::<Src, Ctx>(inp, owner, reach, &mut named)?;
+      if !named {
+        return Ok(());
+      }
+    }
+    type_arguments_ahead::<Src, Ctx>(inp, owner, reach, written)
+  }
+
+  /// A name ahead, crossed by [`cross`]: `written` says whether one stands there and is not
+  /// refused.
+  fn name_crossed<'inp, Src, Ctx>(inp, owner: impl Header, reach: &mut Reach, written: &mut bool) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head != Some(Kind::Identifier) {
+      return Ok(());
+    }
+    let mut crossing = Crossing::new();
+    let mut refused = false;
+    cross::<Src, Ctx>(inp, owner, &mut crossing, false, false, reach, &mut refused)?;
+    *written = !refused;
     Ok(())
   }
 }
