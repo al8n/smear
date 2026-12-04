@@ -424,11 +424,17 @@ perf_targets=(peak_alloc wall_clock)
 # and for the `[profile.release]` it inherits from alike; and `CARGO_INCREMENTAL=0` because that
 # variable, when a caller's environment sets it, overrides the profile's `incremental`.
 #
-# THE VALUES ARE TODAY'S, NOT A CHOICE. They are cargo's built-in `release` settings, which `bench`
-# inherits, and they are what this job has always compiled with: no manifest in this workspace
-# declares a `[profile.*]` table and there is no `.cargo/config.toml`. Pinning them changes no
-# number this job reports. Whether the gate should compile another way — one codegen unit, say, for
-# a narrower floor — is a separate decision, and one that needs its own `perf-floor` runs.
+# THE VALUES ARE TODAY'S, NOT A CHOICE, with one exception. They are cargo's built-in `release`
+# settings, which `bench` inherits, and they are what this job has always compiled with: no
+# manifest in this workspace declares a `[profile.*]` table and there is no `.cargo/config.toml`.
+# Pinning them changes no number the allocation and wall-clock stages report.
+#
+# THE EXCEPTION is the count job, `PERF_ONLY=icount` alone, which builds as one codegen unit. With
+# 16 units rustc splits the bench's own crate, which instantiates every generic of the lexers, the
+# parsers and the executor, and a count then reads where two functions landed: a call that one
+# build inlines and the other leaves a call, in code the change never touched. With one unit there
+# is no placement, and a row's count follows its own code. The wall-clock and allocation stages keep
+# 16, as they have.
 #
 # Pinned: every key that can change the code rustc generates for a bench — optimisation, codegen
 # partitioning, LTO, debug info, the two runtime checks, incremental compilation. Not pinned:
@@ -441,9 +447,13 @@ perf_targets=(peak_alloc wall_clock)
 # the same way: `sides.py profile` compares the two trees' declarations before anything is built,
 # prints any difference, and stops the run as not comparable when the difference is neither in a
 # pinned key nor in `panic`, which no bench build reads.
+codegen_units=16
+if [ "$PERF_ONLY" = icount ]; then
+  codegen_units=1
+fi
 profile_pin=(
   opt-level=3
-  codegen-units=16
+  codegen-units="$codegen_units"
   lto=false
   debug=false
   debug-assertions=false

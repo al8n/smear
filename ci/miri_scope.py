@@ -245,6 +245,7 @@ MIRI_DECLARED_IGNORES = {
     "graphql-proto/src/response/tests.rs": 1,
     "graphql-proto/src/execute/tests.rs": 21,
     "graphql-proto/src/request/error/tests.rs": 1,
+    "graphql-proto/src/json/tests.rs": 6,
     "graphql-proto/tests/response_order.rs": 2,
     "smear-parser/tests/syntactic_terminal_reads.rs": 2,
     "smear-compiler/src/schema/builder/tests.rs": 1,

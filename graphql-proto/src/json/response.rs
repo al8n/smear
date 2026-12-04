@@ -48,18 +48,18 @@
 //! - **Every container in `data`.** [`write_node`] runs on an explicit work stack.
 //! - **Every error's response path, up the response tree.** The links point the wrong way for
 //!   draft §7.1.2's order, so the chain has to be reversed; reversing it per segment is quadratic
-//!   in the depth. That reversal belongs to `graphql-proto`, which owns the links, and it is done
-//!   once per path there — [`Path::collect_into`](graphql_proto::Path::collect_into). What this
+//!   in the depth. That reversal belongs to the response tree, which owns the links, and it is
+//!   done once per path there — [`Path::collect_into`](crate::Path::collect_into). What this
 //!   file owns is the buffer, hoisted beside [`Locations`] so that one serves the whole response;
-//!   `graphql-proto` owns how it *grows*, and reserves it against a depth the executor recorded
+//!   the tree owns how it *grows*, and reserves it against a depth the executor recorded
 //!   while building the tree, so filling it costs one allocation rather than a doubling sequence
 //!   with the old buffer and the new one both live at the peak.
 //!
-//! All three are stated as bounds and all three are measured — see this module's `visited` and
-//! `allocations` counters and the gates in `super::tests`, and `graphql-proto`'s own slot-traversal
-//! **and allocation** gate for the third — because a cost claim settled by reading the code is an
-//! opinion. That third gate needs both of its axes and would pass on either one alone, which is why
-//! the counter it reads says so at length.
+//! All three are stated as bounds and all three are measured — see this module's `visited` counter,
+//! the crate's `allocations` counter and the gates in `super::tests`, and the response tree's own
+//! slot-traversal **and allocation** gate for the third — because a cost claim settled by reading
+//! the code is an opinion. That third gate needs both of its axes and would pass on either one
+//! alone, which is why the counter it reads says so at length.
 //!
 //! # The three buffers THIS FILE grows, which are three rows of an enumeration one level up
 //!
@@ -76,19 +76,20 @@
 //!
 //! | buffer | what bounds its size | reserved from | growth |
 //! |---|---|---|---|
-//! | [`write_node`]'s frame stack | one frame per open container: the response's depth | [`Response::depth`](graphql_proto::Response::depth), recorded at each position's creation | one `try_reserve_exact`, [`Error::Allocation`] |
-//! | `write_response_with`'s `segments` | the deepest error path in the response | [`Path::len`](graphql_proto::Path::len), the same recorded number | one `try_reserve` per path, [`Error::Allocation`] |
+//! | [`write_node`]'s frame stack | one frame per open container: the response's depth | [`Response::depth`](crate::Response::depth), recorded at each position's creation | one `try_reserve_exact`, [`Error::Allocation`] |
+//! | `write_response_with`'s `segments` | the deepest error path in the response | [`Path::len`](crate::Path::len), the same recorded number | one `try_reserve` per path, [`Error::Allocation`] |
 //! | [`Locations`]'s checkpoints | one per [`STRIDE`] bytes of the document, plus one | the document's length | one `try_reserve_exact`, [`Error::Allocation`] |
 //!
 //! **THE TABLE IS SCOPED TO THIS FILE, AND SAYING SO IS THE REPAIR THE ROUND AFTER IT ASKED FOR.**
 //! It used to be headed "every growable allocation on this path", and that claim was wrong in two
 //! directions at once. The path leaves this file — a response leaf and an `extensions` value are
-//! written by [`super::materialized`] or by the caller — and an allocation is not the only thing a
-//! serialiser can exhaust. The defect that survived this table grew the **native stack**, in that
-//! sibling module, over a value whose nesting [`Response::depth`](graphql_proto::Response::depth)
-//! does not describe. A file-local table asserting a whole-path property is the shape of that
-//! mistake, so the closed list lives in [`super`]'s header, where both modules and both exhaustible
-//! resources can be named, and these three are three of its rows.
+//! written by `smear::json::materialized` or by the caller — and an allocation is not the only thing
+//! a serialiser can exhaust. The defect that survived this table grew the **native stack**, in that
+//! module, then this one's sibling, over a value whose nesting
+//! [`Response::depth`](crate::Response::depth) does not describe. A file-local table asserting a
+//! whole-path property is the shape of that mistake, so the closed list lives in [`super`]'s
+//! header, where both modules and both exhaustible resources can be named, and these three are
+//! three of its rows.
 //!
 //! And the rows that are *not* allocations, listed because "there is nothing else" is the claim and
 //! an absence has to be enumerated to be checked: the sink is the caller's `fmt::Write` and this
@@ -96,7 +97,7 @@
 //! stack buffers; a leaf, a `__typename`, an introspection string or enum value, an error message,
 //! an `extensions` key and a path segment are all written straight through, escaped as they
 //! stream; and every iterator this file drives —
-//! [`Response::errors`](graphql_proto::Response::errors), [`Children`],
+//! [`Response::errors`](crate::Response::errors), [`Children`],
 //! [`Extensions`]'s — is a cursor over a slice the executor already owns.
 //! What this file writes an error *message* with is [`Json::display`](super::Json::display) over
 //! the error's own `Display`, which renders no path and is a `match` over one error row, so it adds
@@ -104,12 +105,12 @@
 //!
 //! # A row this table crossed off, and the criterion that was wrong
 //!
-//! It used to end with a sentence naming the one door in `graphql-proto` that allocated infallibly
-//! — the iterator behind [`Path`](graphql_proto::Path)'s `Debug` and `Display` — and dismissing it
+//! It used to end with a sentence naming the one door in this crate that allocated infallibly
+//! — the iterator behind [`Path`](crate::Path)'s `Debug` and `Display` — and dismissing it
 //! as "deliberately not on this path". **The row was right and the dismissal was not.** It is not
 //! on this path. It is also public, both standard formatters went through it, and the depth is the
 //! client's, so any driver that logged a field error's path could abort the process on a buffer
-//! this file never touches. `graphql-proto` now turns a path around in a fixed window of its own
+//! this file never touches. `response` now turns a path around in a fixed window of its own
 //! frame and *truncates* a deeper one behind a marker — it does not allocate at any depth, and it
 //! does not answer `fmt::Error`, which `core` reserves for a failure the sink reported and which
 //! `format!` and `ToString` therefore `expect` on. The same re-audit found [`Node`]'s `Debug`
@@ -125,18 +126,25 @@ use core::fmt;
 
 use std::vec::Vec;
 
-use graphql_proto::{
+use tokora::SimpleSpan;
+
+use super::{Error, Json, Object};
+use crate::{
   Children, Error as FieldError, Extensions, Node, RequestErrorEntry, RequestErrorResult, Response,
   Segment,
 };
-use tokora::SimpleSpan;
 
-use super::{Error, Json, Object, WriteJson};
-
-/// Writes a finished draft §7.1 execution result as JSON.
+/// Writes a finished draft §7.1 execution result as JSON, with the caller saying how a leaf is
+/// written.
 ///
 /// `document` is the source text the operation was parsed from; see the module header for why it
 /// is not optional.
+///
+/// `write_leaf` writes one of the driver's values as exactly one JSON value. It is the door for a
+/// driver whose value is a handle into a table it owns: the closure can close over the table, which
+/// is the writing side of the argument [`Values`](crate::Values) makes for being a trait on the
+/// *space* rather than on the value. A driver whose values are self-describing has
+/// `smear::json::write_response`, which asks the value's own `WriteJson` instead.
 ///
 /// # Errors
 ///
@@ -144,26 +152,6 @@ use super::{Error, Json, Object, WriteJson};
 /// written in the sink, which is a partial document: this writer streams, so there is no point at
 /// which the whole response exists to be discarded. A caller that needs all-or-nothing writes into
 /// its own buffer and keeps it only on `Ok`.
-pub fn write_response<W, V>(out: W, response: &Response<'_, V>, document: &str) -> Result<(), Error>
-where
-  W: fmt::Write,
-  V: WriteJson,
-{
-  write_response_with(out, response, document, |value, json| {
-    value.write_json(json)
-  })
-}
-
-/// Writes a finished draft §7.1 execution result, with the caller saying how a leaf is written.
-///
-/// The door for a driver whose value is a handle into a table it owns: `write_leaf` can close over
-/// the table, which is the writing side of the argument
-/// [`Values`](crate::proto::Values) makes for being a trait on the *space* rather than on
-/// the value.
-///
-/// # Errors
-///
-/// As [`write_response`].
 pub fn write_response_with<W, V, F>(
   out: W,
   response: &Response<'_, V>,
@@ -230,7 +218,8 @@ where
   root.end()
 }
 
-/// Writes a draft §7.1.3 request error result as JSON.
+/// Writes a draft §7.1.3 request error result as JSON, with the caller saying how a leaf is
+/// written.
 ///
 /// No `data` key, ever: §7.1.3 reserves the absence for a request that never ran, and the type
 /// this takes has no `data` accessor to write. That is the distinction being kept — a present
@@ -241,29 +230,13 @@ where
 /// for an entry that has `locations`: an executor's refusal has none, and nor has a driver's entry
 /// built without spans.
 ///
-/// # Errors
-///
-/// As [`write_response`].
-pub fn write_request_error_result<W, V>(
-  out: W,
-  result: &RequestErrorResult<V>,
-  document: &str,
-) -> Result<(), Error>
-where
-  W: fmt::Write,
-  V: WriteJson,
-{
-  write_request_error_result_with(out, result, document, |value, json| value.write_json(json))
-}
-
-/// Writes a draft §7.1.3 request error result, with the caller saying how a leaf is written.
-///
 /// Every driver value here is in an `extensions` map — the result's own, or one of the driver's
-/// entries' — and they go through the same door [`write_response_with`] opens for the same reason.
+/// entries' — and they go through `write_leaf`, the door [`write_response_with`] opens for the
+/// same reason.
 ///
 /// # Errors
 ///
-/// As [`write_response`].
+/// As [`write_response_with`].
 pub fn write_request_error_result_with<W, V, F>(
   out: W,
   result: &RequestErrorResult<V>,
@@ -338,7 +311,7 @@ where
 /// of §7.1.6's own examples. The keys are the driver's and are escaped like any string, and the
 /// values go through `write_leaf`, the same leaf writer `data` and the response's §7.1.7 map use —
 /// they are the driver's `V`, exactly as a leaf is. An empty map writes `{}` and no map writes no
-/// entry, because [`Error::extensions`](graphql_proto::Error::extensions) keeps those two apart and
+/// entry, because [`Error::extensions`](crate::Error::extensions) keeps those two apart and
 /// writing one for the other would be this writer inventing or deleting an entry. An error the
 /// executor raised has no map to write.
 ///
@@ -438,14 +411,14 @@ struct Frame<'r, V> {
 
 /// Writes the `data` entry, or any node inside it.
 ///
-/// # On an explicit stack, because the depth is not this crate's to bound
+/// # On an explicit stack, because the depth is not the writer's to bound
 ///
 /// One frame per open container, on the heap. It used to recurse, and the reason that was wrong is
-/// one layer down rather than here: `graphql-proto` **deliberately** represents and walks response
+/// in the executor rather than here: this crate **deliberately** represents and walks response
 /// state on the heap — draft §6.3's collection runs on an explicit stack, and its own
 /// documentation records that the recursion it replaced aborted the process with `SIGABRT` at a
 /// few thousand links — so the depth of a response is bounded by
-/// [`Limits::max_response_slots`](crate::proto::Limits::max_response_slots) and by nothing that
+/// [`Limits::max_response_slots`](crate::Limits::max_response_slots) and by nothing that
 /// looks at a native frame. A recursive serialiser spends a native frame per level of a shape
 /// three configurable ceilings admit and no ceiling counts, which turns a response that *executed*
 /// into a process that dies while writing it out, after the status line and part of the body have
@@ -468,10 +441,10 @@ struct Frame<'r, V> {
 /// the answer to a finding reads as already designed. It was — for the one property it repaired.
 ///
 /// The fix is the one that buffer already got, from the number the executor already records:
-/// `depth` is [`Response::depth`](graphql_proto::Response::depth), the deepest position in the
+/// `depth` is [`Response::depth`](crate::Response::depth), the deepest position in the
 /// tree, so `depth + 1` frames is everything this stack can reach and one `try_reserve_exact`
 /// buys it. **Exact and not amortised**, which is the opposite of the choice
-/// [`Path::collect_into`](graphql_proto::Path::collect_into) makes and for the reason that one
+/// [`Path::collect_into`](crate::Path::collect_into) makes and for the reason that one
 /// gives: that buffer is shared by every error in the response, so its reservation is almost never
 /// the last one made on it, and this one is filled once and freed with the walk.
 ///
@@ -480,8 +453,8 @@ struct Frame<'r, V> {
 /// `Response::depth` says where the rest of the slack comes from.
 ///
 /// The separators are placed here rather than by [`Array`](super::Array) and
-/// [`Object`](super::Object) for the reason [`Frame`] gives; `Json::punct` is private to keep that
-/// exception to this one walk.
+/// [`Object`](super::Object) for the reason [`Frame`] gives; `Json::punct` is hidden to keep that
+/// exception to this walk and the value walk.
 ///
 /// # Errors
 ///
@@ -641,10 +614,11 @@ where
 // what the writer spends — THREE axes, and no two of them can see each other's defect
 // ---------------------------------------------------------------------------------------------
 
-// How many document bytes the writer has looked at, and how many times it went to the allocator.
-// Both counted only when this crate's own tests are built. The third axis — the native stack —
-// needs no counter here: `super::tests` runs the walk on a stack too small for a recursion, and the
-// process either survives it or aborts.
+// How many document bytes the writer has looked at, counted only when this crate's own tests are
+// built. The allocation axis is the crate's one counting allocator, in `crate::response`, because a
+// test binary has one `#[global_allocator]` and this crate's is that one. The third axis — the
+// native stack — needs no counter here: `super::tests` runs the walk on a stack too small for a
+// recursion, and the process either survives it or aborts.
 //
 // ── WHY BYTES ─────────────────────────────────────────────────────────────────────────────────
 //
@@ -665,7 +639,7 @@ where
 //   |---------|--------------------|--------------------------------------------------|
 //   | #162 R2 | document bytes     | a walk spending the NATIVE stack                 |
 //   | #162 R2 | native stack bytes | the heap the walk that replaced it grew           |
-//   | #162 R3 | slot traversals    | reallocation and copying (`graphql-proto`)        |
+//   | #162 R3 | slot traversals    | reallocation and copying (`response`)             |
 //   | #162 R4 | those two, jointly | a THIRD buffer, one structure over                |
 //
 // The native-stack gate is the sharpest case. It was written for this very walk, it passes on a
@@ -674,19 +648,13 @@ where
 // happened to it. A gate needs every axis its subject can grow along, and the answer to "is two
 // enough" is the enumeration in this module's header rather than another round.
 //
-// `realloc` counts, and counts as one event. Geometric growth is mostly `realloc`, so an allocator
-// that forwarded it silently would report the defect this instrument exists for as one allocation.
-// Every test-only instrument below is `std`-gated as well as `test`-gated: `thread_local!` and
-// `std::alloc::System` are `std`'s, so a `no_std` row (`--no-default-features --features proto`) has
-// no counters, and `json/tests.rs`, which reads all of them, is `std`-gated to match.
+// The counter is `std`-gated as well as `test`-gated: `thread_local!` is `std`'s, so a `no_std` row
+// (`--no-default-features --features alloc`) has no counter, and `json/tests.rs`, which reads it,
+// is `std`-gated to match.
 #[cfg(all(test, feature = "std"))]
 thread_local! {
   /// Document bytes the writer has looked at on this thread.
   static VISITED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-  /// Allocating events on this thread, whoever made them.
-  static ALLOCATED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-  /// The request size, in bytes, at and above which the allocator answers no on this thread.
-  static REFUSE_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
 }
 
 /// Records that the writer looked at `count` bytes of the document.
@@ -704,121 +672,6 @@ fn visit(count: usize) {
 #[cfg(all(test, feature = "std"))]
 pub(super) fn visited() -> u64 {
   VISITED.with(core::cell::Cell::get)
-}
-
-/// A pass-through global allocator that tallies every allocating event on the calling thread.
-///
-/// `graphql-proto`'s shape, one crate down, and here for the reason that one is in a *library* test
-/// rather than an integration target: the counter has to be read beside `visited`, which is private
-/// to this module. A `#[global_allocator]` belongs to a binary and an integration target's is not
-/// reachable from a lib test, so there is nothing to import.
-///
-/// It counts the whole thread and not this module, which is what the gate wants: the claim is about
-/// how many times *writing a response* goes to the allocator, and a buffer some other layer grows
-/// on the writer's behalf would be exactly the kind of thing a module-scoped counter would miss.
-/// The gate's fixture writes into a sink that allocates nothing, so what it reads is the writer's.
-#[cfg(all(test, feature = "std"))]
-struct Counting;
-
-#[cfg(all(test, feature = "std"))]
-// SAFETY: every method forwards to `System` with the layout it was given, unchanged, and returns
-// exactly what `System` returned — or a null pointer, which is the spelling of "the allocator said
-// no" and is what every caller of this trait already has to handle. The tally is a `Cell<u64>` in
-// thread-local storage, reached through `try_with` so that an allocation made while that storage is
-// being set up or torn down is left uncounted rather than re-entering it. A refused `realloc`
-// returns null and does **not** forward, so the block it was given is untouched and still the
-// caller's, which is what `GlobalAlloc::realloc` requires of a failure.
-unsafe impl core::alloc::GlobalAlloc for Counting {
-  unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-    allocate();
-    if refused(layout.size()) {
-      return core::ptr::null_mut();
-    }
-    unsafe { std::alloc::System.alloc(layout) }
-  }
-
-  unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
-    allocate();
-    if refused(layout.size()) {
-      return core::ptr::null_mut();
-    }
-    unsafe { std::alloc::System.alloc_zeroed(layout) }
-  }
-
-  unsafe fn realloc(&self, ptr: *mut u8, layout: core::alloc::Layout, new_size: usize) -> *mut u8 {
-    allocate();
-    if refused(new_size) {
-      return core::ptr::null_mut();
-    }
-    unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
-  }
-
-  unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-    unsafe { std::alloc::System.dealloc(ptr, layout) }
-  }
-}
-
-/// Makes this thread's allocator answer no to any single request of `bytes` or more, until
-/// [`allow_allocations`] puts it back.
-///
-/// # Why an allocator that refuses is the only instrument for the door
-///
-/// `Error::Allocation`'s documentation makes the strongest claim in this module — that **every**
-/// allocation the writer makes is behind that variant, so a refusal is something a server says
-/// rather than something it dies of. Nothing measured it. An allocation *counter* cannot: it sees
-/// how many requests were made and not what happens when one is answered no, and `Vec::push` and
-/// `Vec::with_capacity` register on it identically to `try_reserve` right up to the moment they
-/// abort the process instead of returning.
-///
-/// A size threshold rather than a countdown, because it is what makes the door **attributable**:
-/// each of the four buffers can be put on its own fixture where it is the only request above the
-/// threshold, so the refusal that comes back names one buffer rather than "one of four".
-///
-/// # Nothing may panic between this and [`allow_allocations`]
-///
-/// Not a style rule. Rust's panic machinery allocates — the message, and the backtrace printer's
-/// own buffer — so a panic while the allocator is armed meets a refusal inside the code that is
-/// handling the first one. Observed on this tree while checking one of these fixtures: an unwrap
-/// inside the window printed `memory allocation of 6144 bytes failed`, could not print its
-/// backtrace, and then hung instead of aborting. So every fixture arms the allocator immediately
-/// before the call under test, disarms immediately after, and asserts afterwards.
-#[cfg(all(test, feature = "std"))]
-pub(super) fn refuse_allocations_of_at_least(bytes: usize) {
-  REFUSE_AT.with(|refuse| refuse.set(bytes));
-}
-
-/// Puts this thread's allocator back to answering every request.
-#[cfg(all(test, feature = "std"))]
-pub(super) fn allow_allocations() {
-  REFUSE_AT.with(|refuse| refuse.set(usize::MAX));
-}
-
-/// Returns whether a request of this size is one the armed allocator refuses.
-///
-/// `try_with` and a default of "allowed" for the reason the tally uses it: this runs inside the
-/// global allocator, so a thread whose local storage is being set up or torn down must get an
-/// answer rather than a recursive initialisation.
-#[cfg(all(test, feature = "std"))]
-fn refused(size: usize) -> bool {
-  REFUSE_AT
-    .try_with(|refuse| size >= refuse.get())
-    .unwrap_or(false)
-}
-
-#[cfg(all(test, feature = "std"))]
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-/// Records one allocating event.
-#[cfg(all(test, feature = "std"))]
-fn allocate() {
-  let _ = ALLOCATED.try_with(|allocated| allocated.set(allocated.get() + 1));
-}
-
-/// Returns how many allocating events this thread has caused.
-#[cfg(all(test, feature = "std"))]
-pub(super) fn allocations() -> u64 {
-  ALLOCATED.with(core::cell::Cell::get)
 }
 
 mod document {

@@ -120,14 +120,12 @@ validator = ["parser", "graphql", "smear-compiler/graphql"]
 # `hashbrown` and `equivalent` beneath it, and with `alloc` `foldhash`, the hasher where `std` is
 # off — and both of its tiers turn that on, so a build with no tier compiles none of them.
 #
-# TWO MORE THIRD-PARTY CRATES ARRIVE HERE, and they are this crate's rather than that one's:
-# `smear::json` — the draft §7.2.1 writer, which is a module of THIS package because it needs both
-# the response and the values — renders numbers with `itoa` and `zmij`. The `[dependencies]` block
-# has why those two and why neither undoes the point of the module. They hang off `proto` rather
-# than off a `json` feature of their own so that the module is exactly as reachable as the
-# response it writes, and so that `ci/hack.sh` gains no cell for a gate that could only ever be on
-# where `proto` already is.
-proto = ["validator", "dep:graphql-proto", "dep:itoa", "dep:zmij"]
+# `smear::json` — the draft §7.2.1 writer — is `graphql-proto`'s `json` module, re-exported whole,
+# so its two number formatters, `itoa` and `zmij`, arrive through that crate's tiers rather than
+# through a dependency of this one; `graphql-proto/Cargo.toml` has why those two. They used to hang
+# off `proto` here, while the writer was a module of this package. What stays here is
+# `json::materialized`, behind `materialized-numbers`, which names neither.
+proto = ["validator", "dep:graphql-proto"]
 
 # The second construction door: building a `Schema` out of a draft §4 introspection response
 # instead of out of SDL (`Schema::from_introspection`).
@@ -276,28 +274,6 @@ smear-compiler.workspace = true
 # capability of its own accord; the unconditional edge above is what keeps `smear::diagnostic`
 # ungated, and the two requests unify the way cargo unifies any two.
 graphql-proto = { workspace = true, optional = true }
-
-# ── THE TWO NUMBER FORMATTERS, BEHIND `proto` WITH THE MODULE THAT USES THEM ─────────────────
-#
-# `smear::json` renders an integer with `itoa` and a double with `zmij`. Turning a number into text
-# is the one part of a JSON writer that is genuinely hard to beat and is already solved twice over,
-# and these two are checkable facts rather than reputation:
-#
-#   * `itoa` is ALREADY IN THIS WORKSPACE'S GRAPH — `serde_json`, the JSON writer's oracle among
-#     the dev-dependencies below, pulls it — so it is a new edge and not a new crate in the tree.
-#   * `zmij` is the same author's Schubfach + yy double-to-string, and is the only new crate.
-#
-# Both are `#![no_std]` with ZERO dependencies, which is what makes them coherent with the point of
-# the module they arrived for. That module exists so this workspace can stop depending on serde,
-# whose two crates are `std`-only in a stack carrying a no-std tier; replacing them with anything
-# heavier would undo the reason for doing it.
-#
-# `ryu` IS THE STALE ANSWER, recorded so the next reader does not "correct" this. serde_json
-# 1.0.151's own dependency list is `itoa, memchr, serde, serde_core, zmij` — no `ryu` — and `ryu`
-# is not in this workspace's lock file at all. `zmij` is its successor and ships a
-# `ryu_comparison` benchmark of its own.
-itoa = { version = "1", default-features = false, optional = true }
-zmij = { version = "1", default-features = false, optional = true }
 
 # `hipstr_0_8`, `bytes_1`, `bstr_1` and `smol-bytes_0_2` stay optional dependencies HERE, not only
 # forwards, because this package's own `tests/` name those types directly to build a source of each
