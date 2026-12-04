@@ -626,11 +626,13 @@ fn lex_graphql_syntactic(n: usize, region: &mut Region<'_>) {
     }
   }
   region(&mut || {
-    let mut items: Vec<GraphqlItem<'_>> = Vec::with_capacity(count);
+    // EXPERIMENT ONLY: the items are kept and never dropped one by one, so the region holds the
+    // lexing and one write for each item, and not the vector's walk over them at its end.
+    let mut items: Vec<std::mem::ManuallyDrop<GraphqlItem<'_>>> = Vec::with_capacity(count);
     for &source in &sources {
       let mut lexer = graphql_lexer::SyntacticLexer::<str>::new(source);
       while let Some(item) = lexer.lex() {
-        items.push(item);
+        items.push(std::mem::ManuallyDrop::new(item));
       }
     }
     black_box(&items);
@@ -653,11 +655,13 @@ fn lex_graphqlx_syntactic(n: usize, region: &mut Region<'_>) {
     }
   }
   region(&mut || {
-    let mut items: Vec<GraphqlxItem<'_>> = Vec::with_capacity(count);
+    // EXPERIMENT ONLY: the items are kept and never dropped one by one, so the region holds the
+    // lexing and one write for each item, and not the vector's walk over them at its end.
+    let mut items: Vec<std::mem::ManuallyDrop<GraphqlxItem<'_>>> = Vec::with_capacity(count);
     for &source in &sources {
       let mut lexer = graphqlx_lexer::SyntacticLexer::<str>::new(source);
       while let Some(item) = lexer.lex() {
-        items.push(item);
+        items.push(std::mem::ManuallyDrop::new(item));
       }
     }
     black_box(&items);
