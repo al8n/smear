@@ -13,6 +13,14 @@ All notable changes to Smear are documented in this file.
   writer's structural characters through `Json::punct`, which is public and hidden.
   `graphql-proto`'s tiers turn on `itoa`, `zmij` and `smear-lexer` for the module, and `smear`'s
   `proto` no longer names `itoa` or `zmij`.
+- `graphql-proto` and `smear`: `json::read` reads one RFC 8259 JSON text from a `&str` into an
+  owned `Tape`, one vector of entries and one string arena, and `Tape::root` is a `Value` that
+  borrows it: `Null`, `Bool`, `Number`, `String`, `Array` over `Elements` or `Object` over
+  `Members`, each iterator knowing its length. A string is decoded; a `Number` is its spelling,
+  so whether it is an `Int` or a `Float` is decided elsewhere. It refuses a name repeated in one
+  object and a lone surrogate escape, and nesting past its `max_depth`, `DEFAULT_MAX_DEPTH` being
+  64, as a `ReadError` with a `ReadErrorKind` and a byte offset. A tape has no more entries, and no
+  more arena bytes, than the text has bytes, and the reader is a loop with no recursion.
 - `smear-compiler`: the schema keeps each declared default as the literal it wrote, beside the
   two-bit `DefaultKind`, in two schema-wide tables: every default's values, and every string
   default's value, decoded. `Schema::input_default` and `Schema::input_field_default` return it, by

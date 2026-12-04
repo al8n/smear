@@ -1,10 +1,12 @@
-//! Draft §7.2.1 JSON: the writer for the draft §7.1 response the executor builds.
+//! JSON: draft §7.2.1's writer for the draft §7.1 response the executor builds, and RFC 8259's
+//! reader for the JSON a request arrives in.
 //!
 //! Most of this module is `graphql-proto`'s `json`, re-exported here whole, so every path in it is
 //! the one a consumer of this crate already writes: [`Json`] and its scoped writers, [`Error`], and
 //! the two doors that take a closure for each leaf, [`write_response_with`] and
-//! [`write_request_error_result_with`]. That module's header has the writer's design, what it costs
-//! and what it refuses to guess.
+//! [`write_request_error_result_with`]; and [`read`], which reads one JSON text into a [`Tape`].
+//! That module's header has the writer's design, what it costs and what it refuses to guess, and
+//! the reader's.
 //!
 //! # What is this crate's own, and why
 //!

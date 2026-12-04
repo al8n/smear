@@ -1,0 +1,851 @@
+//! RFC 8259 JSON in: one text read into an owned [`Tape`], and a view that borrows it.
+//!
+//! # The shape
+//!
+//! [`read`] takes the whole text as a `&str` and hands back a [`Tape`] that owns everything it
+//! read: one vector of entries in document order, and one string arena holding every string's
+//! decoded value and every number's spelling. Nothing borrows the input afterwards, so a driver can
+//! reuse the buffer the text arrived in while the tape lives. [`Tape::root`] is the way in, and a
+//! [`Value`] is a view that borrows the tape.
+//!
+//! An array's or an object's entry records where its last descendant ends and how many children it
+//! has, so a walk steps over a subtree in one move and knows a container's length without counting
+//! it. An object's member is its name's entry followed by its value's entries.
+//!
+//! # Strict, and the two places that is a choice
+//!
+//! The grammar is RFC 8259's and nothing else: one value with optional whitespace around it, any
+//! value at the top, and no comments, trailing commas, byte order mark, single quotes, unquoted
+//! names, `NaN`, `Infinity`, hexadecimal or leading `+`. Whitespace is §2's four characters. A string
+//! takes §7's eight two-character escapes and `\u` with four hexadecimal digits, and refuses an
+//! unescaped character below U+0020. Two things the RFC leaves to the receiver are refused:
+//!
+//! - **A name that repeats in one object.** §4 says names SHOULD be unique and that receivers
+//!   disagree about what a repeat means: some keep the last, some the first, some report it. A
+//!   request whose `variables` names `"id"` twice has two readings, so the reader picks neither.
+//!   Names are compared as decoded, so `"a"` and `"a"` are the same name. JSONTestSuite's
+//!   `y_object_duplicated_key` rows are accepted there and refused here, on purpose.
+//! - **A lone surrogate**: a `\u` escape naming a UTF-16 surrogate that is not one half of a
+//!   high-then-low pair. §8.2 says such a string's behaviour is unpredictable; it has no Unicode
+//!   scalar value to decode to, and a `&str` cannot hold one.
+//!
+//! # Numbers are kept as written
+//!
+//! A number is its text, exactly as the input spelled it, and nothing here decides whether it is an
+//! `Int` or a `Float`. That is coercion's, which accepts any integer-valued number in range for an
+//! `Int`, as graphql-js does — `1.0` and `1e2` included — and requires a `Float` to be finite. Both
+//! readings need the spelling: an `f64` read here would already have lost the integers above 2⁵³
+//! and turned `1e400` into an infinity.
+//!
+//! # Bounded
+//!
+//! - **Depth.** At most `max_depth` arrays and objects are open at once, [`DEFAULT_MAX_DEPTH`] by
+//!   the machine's default, and one more is [`ReadErrorKind::TooDeep`]. The reader is one loop over
+//!   an explicit stack, so a level costs a small frame on the heap and no native stack at all, and
+//!   a text deeper than the limit is refused at the bracket that would pass it, having read nothing
+//!   beyond.
+//! - **Entries ≤ input bytes.** Every entry has an input byte of its own: a container its opening
+//!   bracket, a string or a name its opening quote, a number or a literal its first character. So
+//!   a tape never has more entries than the text has bytes, whatever its shape.
+//! - **Arena ≤ input bytes.** A decoded string is never longer than its spelling — the quotes are
+//!   not kept, a two-character escape decodes to one byte, `\uXXXX` to at most three and a pair of
+//!   them to four — and a number is its spelling.
+//! - **Time.** One pass over the input, plus a sort of each object's names when it closes, for the
+//!   duplicate check: O(k log k) comparisons for an object of k members, and never a comparison of
+//!   every pair, which a client could make quadratic with one wide object.
+//!
+//! An allocator that refuses aborts the process, as `Vec` and `String` do. The bounds above are
+//! stated on the input, and the caller bounds the input: the machine refuses an `operations` field
+//! or a plain body past its configured size before the reader sees it.
+//!
+//! # What it does not decide
+//!
+//! Anything about GraphQL. That a request's `null` `variables` means the same as leaving them out
+//! is the machine's reading of a request, and what a value means for a variable's type is
+//! coercion's, which reads the tape through its own view.
+
+use core::fmt;
+
+use std::{string::String, vec::Vec};
+
+use derive_more::{IsVariant, TryUnwrap, Unwrap};
+
+#[cfg(all(test, feature = "std"))]
+mod tests;
+
+/// How many arrays and objects [`read`] admits open at once unless told otherwise: 64.
+///
+/// The machine's `json_max_depth` default. A GraphQL request's JSON is a few levels deep — the
+/// envelope, `variables`, and an input object per level a variable's type nests — so 64 is far
+/// above anything a schema declares and far below what a caller should want to walk.
+pub const DEFAULT_MAX_DEPTH: usize = 64;
+
+/// Reads one JSON text, exactly as RFC 8259 defines one, into an owned [`Tape`].
+///
+/// `max_depth` is how many arrays and objects may be open at once: `[[1]]` needs 2, a lone scalar
+/// needs 0, and [`DEFAULT_MAX_DEPTH`] is the machine's.
+///
+/// # Errors
+///
+/// The first [`ReadError`] in the reader's order, which is the input's order except for a
+/// repeated name: an object's names are compared when the object closes, so a text with a repeated
+/// name early and a syntax error later inside the same object answers the syntax error. The
+/// module header lists what is refused.
+///
+/// # Examples
+///
+/// ```
+/// use graphql_proto::json::{DEFAULT_MAX_DEPTH, ReadErrorKind, Value, read};
+///
+/// let tape = read(r#"{"id": 1.0, "tags": ["a\u0062"]}"#, DEFAULT_MAX_DEPTH).unwrap();
+/// let Value::Object(mut members) = tape.root() else { unreachable!() };
+///
+/// let (name, id) = members.next().unwrap();
+/// assert_eq!(name, "id");
+/// // Kept as written: whether `1.0` is an `Int` is coercion's question.
+/// assert_eq!(id.unwrap_number().as_str(), "1.0");
+///
+/// let (_, tags) = members.next().unwrap();
+/// let mut tags = tags.unwrap_array();
+/// assert_eq!(tags.len(), 1);
+/// assert_eq!(tags.next().unwrap().unwrap_string(), "ab");
+///
+/// let refused = read(r#"{"a": 1, "a": 2}"#, DEFAULT_MAX_DEPTH).unwrap_err();
+/// assert_eq!(refused.kind(), ReadErrorKind::DuplicateKey);
+/// assert_eq!(refused.offset(), 9);
+/// ```
+pub fn read(input: &str, max_depth: usize) -> Result<Tape, ReadError> {
+  Reader {
+    input,
+    bytes: input.as_bytes(),
+    at: 0,
+    max_depth,
+    entries: Vec::new(),
+    arena: String::with_capacity(input.len()),
+    stack: Vec::new(),
+    names: Vec::new(),
+  }
+  .document()
+}
+
+/// One JSON text, read: every value and name in it, owned.
+///
+/// Made by [`read`] and read through [`Tape::root`]. It borrows nothing, so it outlives the text it
+/// was read from.
+#[derive(Debug, Clone)]
+pub struct Tape {
+  /// Every value and every name, in document order. Never empty: a text has one value.
+  entries: Vec<Entry>,
+  /// Every string's decoded value and every number's spelling, back to back.
+  arena: String,
+}
+
+impl Tape {
+  /// The text's one top-level value.
+  #[inline]
+  pub fn root(&self) -> Value<'_> {
+    self.value(0)
+  }
+
+  /// The value whose entry is at `index`, which is a value's and not a name's.
+  fn value(&self, index: usize) -> Value<'_> {
+    match self.entries[index] {
+      Entry::Null => Value::Null,
+      Entry::Bool(value) => Value::Bool(value),
+      Entry::Number(text) => Value::Number(Number(self.text(text))),
+      Entry::String(text) => Value::String(self.text(text)),
+      Entry::Array(extent) => Value::Array(Elements {
+        tape: self,
+        next: index + 1,
+        remaining: extent.len,
+      }),
+      Entry::Object(extent) => Value::Object(Members {
+        tape: self,
+        next: index + 1,
+        remaining: extent.len,
+      }),
+    }
+  }
+
+  /// Where the entries after the subtree at `index` begin.
+  fn after(&self, index: usize) -> usize {
+    match self.entries[index] {
+      Entry::Array(extent) | Entry::Object(extent) => extent.end,
+      Entry::Null | Entry::Bool(_) | Entry::Number(_) | Entry::String(_) => index + 1,
+    }
+  }
+
+  /// A range of the arena, as the text it is.
+  fn text(&self, text: Text) -> &str {
+    &self.arena[text.start..text.end]
+  }
+}
+
+/// One value or one name on a [`Tape`].
+#[derive(Debug, Clone, Copy)]
+enum Entry {
+  Null,
+  Bool(bool),
+  /// The number's spelling.
+  Number(Text),
+  /// A string's decoded value, or an object member's decoded name, which is the entry before the
+  /// member's value.
+  String(Text),
+  Array(Extent),
+  Object(Extent),
+}
+
+/// A range of a [`Tape`]'s arena.
+#[derive(Debug, Clone, Copy)]
+struct Text {
+  start: usize,
+  end: usize,
+}
+
+/// What an array's or an object's entry knows about its contents.
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+  /// The index one past the container's last descendant, which is where the next sibling is.
+  end: usize,
+  /// How many elements, or members, it has.
+  len: usize,
+}
+
+/// One value of a [`Tape`], borrowed from it.
+///
+/// RFC 8259's six kinds of value. A string is its decoded value; a number is its spelling, as a
+/// [`Number`]; an array and an object are iterators over their children, in document order.
+#[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap)]
+#[unwrap(ref, ref_mut)]
+#[try_unwrap(ref, ref_mut)]
+pub enum Value<'t> {
+  /// `null`.
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  Null,
+  /// `true` or `false`.
+  Bool(bool),
+  /// A number, as the input spelled it.
+  Number(Number<'t>),
+  /// A string, with its escapes decoded.
+  String(&'t str),
+  /// An array's elements.
+  Array(Elements<'t>),
+  /// An object's members, each a decoded name and a value.
+  Object(Members<'t>),
+}
+
+/// A JSON number, as the input spelled it.
+///
+/// The text matches RFC 8259 §6's grammar — an optional `-`, an integer part with no leading zero,
+/// an optional fraction and an optional exponent — and is nothing more: no range, no precision and
+/// no `Int` or `Float` has been decided about it. Two numbers are equal here when their spellings
+/// are, so `1.0` and `1` differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Number<'t>(&'t str);
+
+impl<'t> Number<'t> {
+  /// The number's text, exactly as the input spelled it.
+  #[inline]
+  pub const fn as_str(&self) -> &'t str {
+    self.0
+  }
+}
+
+/// An array's elements, in document order. Returned inside [`Value::Array`].
+///
+/// It knows its length before it is walked, from the array's entry.
+#[derive(Clone)]
+pub struct Elements<'t> {
+  tape: &'t Tape,
+  /// The next element's entry.
+  next: usize,
+  /// How many elements are left.
+  remaining: usize,
+}
+
+impl<'t> Iterator for Elements<'t> {
+  type Item = Value<'t>;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    if self.remaining == 0 {
+      return None;
+    }
+    let value = self.tape.value(self.next);
+    self.next = self.tape.after(self.next);
+    self.remaining -= 1;
+    Some(value)
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    (self.remaining, Some(self.remaining))
+  }
+}
+
+impl ExactSizeIterator for Elements<'_> {}
+
+impl core::iter::FusedIterator for Elements<'_> {}
+
+/// Written by hand rather than derived: a derived `Debug` would print the whole tape it borrows,
+/// and one that printed the elements would recurse as deep as the array nests.
+impl fmt::Debug for Elements<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Elements")
+      .field("remaining", &self.remaining)
+      .finish()
+  }
+}
+
+/// An object's members, in document order: each its decoded name and its value. Returned inside
+/// [`Value::Object`].
+///
+/// The names are distinct, which [`read`] checked, and the object's length is known before it is
+/// walked.
+#[derive(Clone)]
+pub struct Members<'t> {
+  tape: &'t Tape,
+  /// The next member's name's entry.
+  next: usize,
+  /// How many members are left.
+  remaining: usize,
+}
+
+impl<'t> Iterator for Members<'t> {
+  type Item = (&'t str, Value<'t>);
+
+  fn next(&mut self) -> Option<Self::Item> {
+    if self.remaining == 0 {
+      return None;
+    }
+    // A member's name is a string entry by construction; anything else would be a tape `read`
+    // never builds, and the walk ends there rather than inventing a name.
+    let Entry::String(name) = self.tape.entries[self.next] else {
+      self.remaining = 0;
+      return None;
+    };
+    let value = self.next + 1;
+    let member = (self.tape.text(name), self.tape.value(value));
+    self.next = self.tape.after(value);
+    self.remaining -= 1;
+    Some(member)
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    (self.remaining, Some(self.remaining))
+  }
+}
+
+impl ExactSizeIterator for Members<'_> {}
+
+impl core::iter::FusedIterator for Members<'_> {}
+
+/// Written by hand rather than derived, for the reason [`Elements`]' is.
+impl fmt::Debug for Members<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Members")
+      .field("remaining", &self.remaining)
+      .finish()
+  }
+}
+
+/// Why [`read`] refused its input: what was wrong, and where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReadError {
+  kind: ReadErrorKind,
+  offset: usize,
+}
+
+impl ReadError {
+  #[inline]
+  const fn new(kind: ReadErrorKind, offset: usize) -> Self {
+    Self { kind, offset }
+  }
+
+  /// What was wrong.
+  #[inline]
+  pub const fn kind(&self) -> ReadErrorKind {
+    self.kind
+  }
+
+  /// The byte offset in the input where the reader stopped.
+  ///
+  /// The offending byte for most kinds. For [`ReadErrorKind::UnexpectedEnd`] it is the input's
+  /// length; for an escape it is the escape's backslash; for [`ReadErrorKind::DuplicateKey`] it is
+  /// the opening quote of the first name that repeats an earlier one; and for
+  /// [`ReadErrorKind::TooDeep`] it is the bracket that would have opened one level too many.
+  #[inline]
+  pub const fn offset(&self) -> usize {
+    self.offset
+  }
+}
+
+impl fmt::Display for ReadError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{} at byte {}", self.kind, self.offset)
+  }
+}
+
+impl core::error::Error for ReadError {}
+
+/// What was wrong with a JSON text [`read`] refused.
+///
+/// `#[non_exhaustive]`: what the reader refuses is its own vocabulary and may grow, so a release
+/// may add a variant without breaking a caller's `match`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant)]
+#[non_exhaustive]
+pub enum ReadErrorKind {
+  /// The input ended where the grammar needs more: inside a value, a string or an escape, or
+  /// before the one value a text must hold.
+  UnexpectedEnd,
+  /// A byte the grammar does not allow where it stands: one that begins no value, or a missing
+  /// `,`, `:`, `]` or `}`, or a literal that is not `true`, `false` or `null`.
+  UnexpectedByte,
+  /// Something other than whitespace after the text's one value.
+  TrailingContent,
+  /// A number §6's grammar does not admit: a leading zero, or no digit where one is due after
+  /// `-`, `.`, `e` or the exponent's sign.
+  InvalidNumber,
+  /// A character below U+0020 inside a string, unescaped.
+  ControlCharacter,
+  /// An escape §7 does not define, or a `\u` without four hexadecimal digits.
+  InvalidEscape,
+  /// A `\u` escape naming a UTF-16 surrogate that is not one half of a high-then-low pair.
+  LoneSurrogate,
+  /// A name that repeats an earlier name of the same object, compared as decoded.
+  DuplicateKey,
+  /// More arrays and objects open at once than `max_depth` admits.
+  TooDeep,
+}
+
+impl fmt::Display for ReadErrorKind {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Self::UnexpectedEnd => "the JSON text ends where the grammar needs more",
+      Self::UnexpectedByte => "a byte the JSON grammar does not allow here",
+      Self::TrailingContent => "more than whitespace after the JSON text's one value",
+      Self::InvalidNumber => "a number the JSON grammar does not admit",
+      Self::ControlCharacter => "an unescaped control character in a string",
+      Self::InvalidEscape => "an escape JSON does not define",
+      Self::LoneSurrogate => "a \\u escape naming half of a surrogate pair alone",
+      Self::DuplicateKey => "a name repeated in one object",
+      Self::TooDeep => "more arrays and objects open at once than the reader admits",
+    })
+  }
+}
+
+/// The reader's state, for one text.
+struct Reader<'i> {
+  input: &'i str,
+  bytes: &'i [u8],
+  /// The next byte to read.
+  at: usize,
+  max_depth: usize,
+  entries: Vec<Entry>,
+  arena: String,
+  /// One frame per open array or object.
+  stack: Vec<Frame>,
+  /// The names of every object still open, outermost first, so a closing object's own names are
+  /// the stack's top run.
+  names: Vec<Name>,
+}
+
+/// An array or object [`Reader`] has opened and not yet closed.
+struct Frame {
+  /// Where its entry is.
+  entry: usize,
+  /// How many elements, or members, are complete.
+  len: usize,
+  object: bool,
+  /// Where its names begin in [`Reader::names`].
+  names: usize,
+}
+
+/// One name of an open object.
+#[derive(Clone, Copy)]
+struct Name {
+  text: Text,
+  /// The offset of its opening quote, which is where a repeat is reported.
+  at: usize,
+}
+
+impl Reader<'_> {
+  /// Reads the text's one value, and refuses anything but whitespace after it.
+  ///
+  /// One loop and no recursion: the outer loop reads a value's first token, and a container's
+  /// opening pushes a frame and goes round for its first child; the inner loop runs after each
+  /// complete value, counting it into the open container and reading the `,` that asks for the
+  /// next child or the bracket that completes the container, which is itself a complete value one
+  /// level up.
+  fn document(mut self) -> Result<Tape, ReadError> {
+    'value: loop {
+      self.skip_whitespace();
+      let at = self.at;
+      match self.bytes.get(at).copied() {
+        Some(b'[') => {
+          self.open(at, false)?;
+          self.skip_whitespace();
+          if self.peek() == Some(b']') {
+            self.at += 1;
+            self.close();
+          } else {
+            continue 'value;
+          }
+        }
+        Some(b'{') => {
+          self.open(at, true)?;
+          self.skip_whitespace();
+          if self.peek() == Some(b'}') {
+            self.at += 1;
+            self.close();
+          } else {
+            self.name()?;
+            continue 'value;
+          }
+        }
+        Some(b'"') => {
+          self.at = at + 1;
+          let text = self.string()?;
+          self.entries.push(Entry::String(text));
+        }
+        Some(b't') => self.literal(b"true", Entry::Bool(true))?,
+        Some(b'f') => self.literal(b"false", Entry::Bool(false))?,
+        Some(b'n') => self.literal(b"null", Entry::Null)?,
+        Some(b'-' | b'0'..=b'9') => self.number()?,
+        Some(_) => return Err(ReadError::new(ReadErrorKind::UnexpectedByte, at)),
+        None => return Err(self.end()),
+      }
+
+      loop {
+        let Some(frame) = self.stack.last_mut() else {
+          self.skip_whitespace();
+          if self.at < self.bytes.len() {
+            return Err(ReadError::new(ReadErrorKind::TrailingContent, self.at));
+          }
+          return Ok(Tape {
+            entries: self.entries,
+            arena: self.arena,
+          });
+        };
+        frame.len += 1;
+        let object = frame.object;
+
+        self.skip_whitespace();
+        let at = self.at;
+        match self.bytes.get(at).copied() {
+          Some(b',') => {
+            self.at = at + 1;
+            if object {
+              self.skip_whitespace();
+              self.name()?;
+            }
+            continue 'value;
+          }
+          Some(b']') if !object => {
+            self.at = at + 1;
+            self.close();
+          }
+          Some(b'}') if object => {
+            self.repeated_name()?;
+            self.at = at + 1;
+            self.close();
+          }
+          Some(_) => return Err(ReadError::new(ReadErrorKind::UnexpectedByte, at)),
+          None => return Err(self.end()),
+        }
+      }
+    }
+  }
+
+  /// Opens an array or an object at `at`, which holds its bracket.
+  fn open(&mut self, at: usize, object: bool) -> Result<(), ReadError> {
+    if self.stack.len() >= self.max_depth {
+      return Err(ReadError::new(ReadErrorKind::TooDeep, at));
+    }
+    self.at = at + 1;
+    let entry = self.entries.len();
+    let open = Extent { end: 0, len: 0 };
+    self.entries.push(if object {
+      Entry::Object(open)
+    } else {
+      Entry::Array(open)
+    });
+    self.stack.push(Frame {
+      entry,
+      len: 0,
+      object,
+      names: self.names.len(),
+    });
+    Ok(())
+  }
+
+  /// Closes the innermost open array or object, whose closing bracket has been read: its entry
+  /// learns where its subtree ends and how many children it has, and its names leave the stack.
+  fn close(&mut self) {
+    let Some(frame) = self.stack.pop() else {
+      return;
+    };
+    let extent = Extent {
+      end: self.entries.len(),
+      len: frame.len,
+    };
+    self.entries[frame.entry] = if frame.object {
+      Entry::Object(extent)
+    } else {
+      Entry::Array(extent)
+    };
+    self.names.truncate(frame.names);
+  }
+
+  /// Refuses the innermost open object if one of its names repeats another.
+  ///
+  /// The names are sorted, so a repeat is a neighbour: O(k log k) comparisons for k names, where
+  /// comparing every pair would be k² and is what one wide object would buy a client. Ties sort by
+  /// offset, so the offset reported is the first name in document order that repeats an earlier
+  /// one. The sort reorders the names in place, and nothing reads them after: the object is about
+  /// to close and its names to leave the stack.
+  fn repeated_name(&mut self) -> Result<(), ReadError> {
+    let Some(frame) = self.stack.last() else {
+      return Ok(());
+    };
+    let names = &mut self.names[frame.names..];
+    if names.len() < 2 {
+      return Ok(());
+    }
+    let arena = self.arena.as_str();
+    let text = |name: &Name| &arena[name.text.start..name.text.end];
+    names.sort_unstable_by(|a, b| text(a).cmp(text(b)).then(a.at.cmp(&b.at)));
+    let mut first: Option<usize> = None;
+    for pair in names.windows(2) {
+      if text(&pair[0]) == text(&pair[1]) {
+        first = Some(first.map_or(pair[1].at, |at| at.min(pair[1].at)));
+      }
+    }
+    match first {
+      Some(at) => Err(ReadError::new(ReadErrorKind::DuplicateKey, at)),
+      None => Ok(()),
+    }
+  }
+
+  /// Reads one member's name and the `:` after it, at a position that has had its whitespace
+  /// skipped.
+  fn name(&mut self) -> Result<(), ReadError> {
+    let at = self.at;
+    match self.bytes.get(at).copied() {
+      Some(b'"') => {}
+      Some(_) => return Err(ReadError::new(ReadErrorKind::UnexpectedByte, at)),
+      None => return Err(self.end()),
+    }
+    self.at = at + 1;
+    let text = self.string()?;
+    self.entries.push(Entry::String(text));
+    self.names.push(Name { text, at });
+
+    self.skip_whitespace();
+    let colon = self.at;
+    match self.bytes.get(colon).copied() {
+      Some(b':') => {
+        self.at = colon + 1;
+        Ok(())
+      }
+      Some(_) => Err(ReadError::new(ReadErrorKind::UnexpectedByte, colon)),
+      None => Err(self.end()),
+    }
+  }
+
+  /// Reads a string whose opening quote has been read, through its closing quote, and appends its
+  /// decoded value to the arena.
+  ///
+  /// The runs between escapes are copied whole. Each run ends at a `"`, a `\` or a control
+  /// character, all of them ASCII, so both ends of a run are character boundaries of the input.
+  fn string(&mut self) -> Result<Text, ReadError> {
+    let input = self.input;
+    let bytes = self.bytes;
+    let start = self.arena.len();
+    let mut run = self.at;
+    loop {
+      let Some(found) = bytes.get(run..).and_then(|rest| {
+        rest
+          .iter()
+          .position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+      }) else {
+        return Err(self.end());
+      };
+      let at = run + found;
+      self.arena.push_str(&input[run..at]);
+      match bytes[at] {
+        b'"' => {
+          self.at = at + 1;
+          return Ok(Text {
+            start,
+            end: self.arena.len(),
+          });
+        }
+        b'\\' => run = self.escape(at)?,
+        _ => return Err(ReadError::new(ReadErrorKind::ControlCharacter, at)),
+      }
+    }
+  }
+
+  /// Decodes the escape whose backslash is at `at` into the arena, and returns the offset after it.
+  fn escape(&mut self, at: usize) -> Result<usize, ReadError> {
+    let decoded = match self.bytes.get(at + 1).copied() {
+      Some(b'"') => '"',
+      Some(b'\\') => '\\',
+      Some(b'/') => '/',
+      Some(b'b') => '\u{8}',
+      Some(b'f') => '\u{c}',
+      Some(b'n') => '\n',
+      Some(b'r') => '\r',
+      Some(b't') => '\t',
+      Some(b'u') => return self.unicode(at),
+      Some(_) => return Err(ReadError::new(ReadErrorKind::InvalidEscape, at)),
+      None => return Err(self.end()),
+    };
+    self.arena.push(decoded);
+    Ok(at + 2)
+  }
+
+  /// Decodes the `\u` escape whose backslash is at `at`, with the low half of a surrogate pair when
+  /// it names a high one, and returns the offset after it.
+  fn unicode(&mut self, at: usize) -> Result<usize, ReadError> {
+    let unit = self.hex4(at)?;
+    let (scalar, after) = match unit {
+      0xD800..=0xDBFF => {
+        // A high surrogate names nothing alone: the next six bytes must be a `\u` escape of a low
+        // one, and the two together name one character past U+FFFF.
+        let second = at + 6;
+        if self.bytes.get(second..second + 2) != Some(b"\\u".as_slice()) {
+          return Err(ReadError::new(ReadErrorKind::LoneSurrogate, at));
+        }
+        let low = self.hex4(second)?;
+        if !(0xDC00..=0xDFFF).contains(&low) {
+          return Err(ReadError::new(ReadErrorKind::LoneSurrogate, at));
+        }
+        let scalar = 0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+        (scalar, second + 6)
+      }
+      0xDC00..=0xDFFF => return Err(ReadError::new(ReadErrorKind::LoneSurrogate, at)),
+      _ => (u32::from(unit), at + 6),
+    };
+    // Every value reaching here is a scalar value: a code unit outside the surrogates, or a pair
+    // put together above. The `None` arm answers what cannot happen rather than panicking on it.
+    match char::from_u32(scalar) {
+      Some(decoded) => {
+        self.arena.push(decoded);
+        Ok(after)
+      }
+      None => Err(ReadError::new(ReadErrorKind::LoneSurrogate, at)),
+    }
+  }
+
+  /// Reads the four hexadecimal digits of the `\u` escape whose backslash is at `at`.
+  fn hex4(&self, at: usize) -> Result<u16, ReadError> {
+    let mut unit = 0u16;
+    for offset in at + 2..at + 6 {
+      let digit = match self.bytes.get(offset).copied() {
+        Some(byte @ b'0'..=b'9') => byte - b'0',
+        Some(byte @ b'a'..=b'f') => byte - b'a' + 10,
+        Some(byte @ b'A'..=b'F') => byte - b'A' + 10,
+        Some(_) => return Err(ReadError::new(ReadErrorKind::InvalidEscape, at)),
+        None => return Err(self.end()),
+      };
+      unit = (unit << 4) | u16::from(digit);
+    }
+    Ok(unit)
+  }
+
+  /// Reads `word`, whose first byte is at the cursor, and pushes `entry` for it.
+  fn literal(&mut self, word: &[u8], entry: Entry) -> Result<(), ReadError> {
+    let at = self.at;
+    for (offset, &expected) in word.iter().enumerate() {
+      match self.bytes.get(at + offset).copied() {
+        Some(byte) if byte == expected => {}
+        Some(_) => return Err(ReadError::new(ReadErrorKind::UnexpectedByte, at + offset)),
+        None => return Err(self.end()),
+      }
+    }
+    self.at = at + word.len();
+    self.entries.push(entry);
+    Ok(())
+  }
+
+  /// Reads a number, whose first byte (`-` or a digit) is at the cursor, and keeps its spelling.
+  ///
+  /// §6's grammar, and only it: `-`? then `0` or a nonzero digit and more digits, then `.` and at
+  /// least one digit, then `e` or `E`, a sign, and at least one digit, the last two parts each
+  /// optional. A digit after a leading `0` is refused here rather than read as a second value.
+  fn number(&mut self) -> Result<(), ReadError> {
+    let input = self.input;
+    let bytes = self.bytes;
+    let start = self.at;
+    let mut at = start;
+    if bytes.get(at) == Some(&b'-') {
+      at += 1;
+    }
+    match bytes.get(at).copied() {
+      Some(b'0') => {
+        at += 1;
+        if let Some(b'0'..=b'9') = bytes.get(at).copied() {
+          return Err(ReadError::new(ReadErrorKind::InvalidNumber, at));
+        }
+      }
+      Some(b'1'..=b'9') => at = digits(bytes, at + 1),
+      Some(_) => return Err(ReadError::new(ReadErrorKind::InvalidNumber, at)),
+      None => return Err(self.end()),
+    }
+    if bytes.get(at) == Some(&b'.') {
+      at = self.required_digits(at + 1)?;
+    }
+    if let Some(b'e' | b'E') = bytes.get(at).copied() {
+      at += 1;
+      if let Some(b'+' | b'-') = bytes.get(at).copied() {
+        at += 1;
+      }
+      at = self.required_digits(at)?;
+    }
+
+    let text = Text {
+      start: self.arena.len(),
+      end: self.arena.len() + (at - start),
+    };
+    self.arena.push_str(&input[start..at]);
+    self.entries.push(Entry::Number(text));
+    self.at = at;
+    Ok(())
+  }
+
+  /// Reads at least one digit at `at`, and every digit after it, and returns the offset past them.
+  fn required_digits(&self, at: usize) -> Result<usize, ReadError> {
+    match self.bytes.get(at).copied() {
+      Some(b'0'..=b'9') => Ok(digits(self.bytes, at + 1)),
+      Some(_) => Err(ReadError::new(ReadErrorKind::InvalidNumber, at)),
+      None => Err(self.end()),
+    }
+  }
+
+  /// Steps over §2's four whitespace characters: space, tab, line feed and carriage return.
+  fn skip_whitespace(&mut self) {
+    while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.bytes.get(self.at).copied() {
+      self.at += 1;
+    }
+  }
+
+  fn peek(&self) -> Option<u8> {
+    self.bytes.get(self.at).copied()
+  }
+
+  /// The input ran out: [`ReadErrorKind::UnexpectedEnd`], at the input's length.
+  fn end(&self) -> ReadError {
+    ReadError::new(ReadErrorKind::UnexpectedEnd, self.bytes.len())
+  }
+}
+
+/// The offset past the run of ASCII digits starting at `at`.
+fn digits(bytes: &[u8], mut at: usize) -> usize {
+  while let Some(b'0'..=b'9') = bytes.get(at).copied() {
+    at += 1;
+  }
+  at
+}

@@ -1,6 +1,20 @@
-//! Draft §7.2.1 JSON serialisation, for the draft §7.1 response this crate builds.
+//! JSON: draft §7.2.1's serialisation of the draft §7.1 response this crate builds, and
+//! [`read`], RFC 8259's reader for the JSON a request arrives in.
 //!
-//! # Why this is here, and the one part that is not
+//! # The reader
+//!
+//! [`read`] takes one JSON text as a `&str` and hands back a [`Tape`]: one vector of entries and one
+//! string arena, owned, so it outlives the buffer the text arrived in. [`Tape::root`] is a
+//! [`Value`] that borrows it. The reader is strict where RFC 8259 leaves a choice — a name repeated
+//! in one object and a lone surrogate escape are both refused — and it keeps a number as the input
+//! spelled it, as a [`Number`], because whether `1.0` is an `Int` is coercion's question. It is one
+//! loop over an explicit stack, bounded by `max_depth` ([`DEFAULT_MAX_DEPTH`] is the machine's 64),
+//! and a tape never has more entries, or more arena bytes, than the text has bytes. [`ReadError`]
+//! says what was wrong and at which byte.
+//!
+//! Everything below this section is about the writer.
+//!
+//! # Why the writer is here, and the part that is not
 //!
 //! The writer was a module of `smear`, above both the response and the materialised value tree. It
 //! moved into this crate when the server's machine needed it below the facade: `smear` mounts the
@@ -99,7 +113,7 @@
 //! has a column for the first two and a sentence for the others.
 //!
 //! And the two that are listed to be closed rather than tracked. **Operating-system resources** —
-//! descriptors, handles, threads, locks — is empty by construction: this module's whole import list
+//! descriptors, handles, threads, locks — is empty by construction: the writer's whole import list
 //! is [`core::fmt`], `std::vec::Vec`, [`itoa`], [`zmij`] and `smear-lexer`'s
 //! [`string_value_pieces_from_str`], and it opens, spawns and locks nothing. **Non-termination** is
 //! not a fifth resource but a way of making any of the four infinite, and it needs a cycle: the
@@ -177,8 +191,12 @@ use core::fmt;
 
 use smear_lexer::string_value_pieces_from_str;
 
+pub use reader::{
+  DEFAULT_MAX_DEPTH, Elements, Members, Number, ReadError, ReadErrorKind, Tape, Value, read,
+};
 pub use response::{write_request_error_result_with, write_response_with};
 
+mod reader;
 mod response;
 
 // `std` as well as `test`: the module drives threads, the crate's counting `System` allocator and

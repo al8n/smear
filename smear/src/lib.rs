@@ -253,10 +253,11 @@ pub mod analysis {
 // The writer was this crate's module, above both the response and the materialised value tree. It
 // moved into `graphql-proto` when the server's machine needed it below this facade, which mounts
 // the machine: Cargo refuses a package cycle. The module re-exports it whole, so every
-// `smear::json::…` path a consumer writes stays where it was. What stays here is the `WriteJson`
-// trait, its two doors and `materialized`, its implementation for the materialised value tree: the
-// tree is `smear-parser`'s, so the orphan rule lets the implementation live only beside the trait,
-// and `materialized-numbers` is this crate's feature. `json`'s own header has the rest.
+// `smear::json::…` path a consumer writes stays where it was, and `smear::json::read`, the request
+// reader written there, arrives through it. What stays here is the `WriteJson` trait, its two
+// doors and `materialized`, its implementation for the materialised value tree: the tree is
+// `smear-parser`'s, so the orphan rule lets the implementation live only beside the trait, and
+// `materialized-numbers` is this crate's feature. `json`'s own header has the rest.
 //
 // Gated on `proto` and a tier, `std` or `alloc`, alone, which is exactly when `graphql-proto`
 // compiles its module. NO NEW FEATURE: a `json` feature would be one more cell in each of

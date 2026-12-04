@@ -769,6 +769,22 @@ pub const EXEMPTIONS: &[Exemption] = &[
     issue: Some(122),
     reason: WRITER_DOCUMENT,
   },
+  // ── The RFC 8259 reader, the writer's other half ─────────────────────────────────────────────
+  Exemption {
+    module: "smear::proto::json::reader",
+    entry: "read",
+    param: "input",
+    kind: Kind::Structural,
+    issue: None,
+    reason: "A JSON text, which RFC 8259 §8.1 requires to be UTF-8 between systems, so the narrow \
+             type is the format's and not this crate's: a caller holding the body as bytes runs \
+             `core::str::from_utf8` over it once, which is the pass a byte door would have to make \
+             before it could hand out a `&str` of anything it read. Nothing the reader returns \
+             borrows the input — every string is decoded into the tape's own arena — so widening \
+             the parameter would change what is checked where and not what is held. The design \
+             takes `&str` (smear I/O design §9.1) and the machine is its caller. Test 3 does not \
+             acquit it because a free function with a `usize` beside it has no source type to hold.",
+  },
 ];
 
 /// The writer's output-side `&str`s: not a caller's document in either direction.

@@ -371,6 +371,21 @@ pub const EXEMPTIONS: &[Exemption] = &[
              softening it: it is the one refusal with no position even in the RESPONSE, since it \
              is raised because the path could not be assembled. Recorded, not accepted.",
   },
+  Exemption {
+    path: "smear::proto::json::ReadError",
+    kind: Kind::Tracked,
+    element: None,
+    issue: Some(126),
+    reason: "How the RFC 8259 reader refuses a request's JSON: the text ended early, a byte the \
+             grammar does not allow, content after the value, a malformed number or escape, an \
+             unescaped control character, a lone surrogate, a repeated name, or nesting past the \
+             caller's depth. It carries a kind and a byte offset, and the offset is into the JSON \
+             text, not into a GraphQL document, so the contract's `primary()` has no `Location` to \
+             give that means what every other row's means: a span of the document the diagnostic \
+             is about. It is the writer's sibling in phase D of al8n/smear#126 — the §7 boundary, \
+             decided with `json::Error` and `proto::StartError` — and giving it codes first would \
+             settle half of that phase's open question by accident. Recorded, not accepted.",
+  },
   // ── Draft §2 syntax errors: the containers ──────────────────────────────────────────────────
   //
   // Phase E of al8n/smear#126 closed with each dialect's `LexerError` and parser `Error` answering
