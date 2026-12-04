@@ -23,10 +23,12 @@ use crate::limits::SyntacticLimits;
 /// [`leave_const_block`](Self::leave_const_block).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyntacticState {
-  /// The block's word in the low half, zero outside a block and inside one, one more than the
-  /// count of open `<`, and the nesting ceiling in the high half. The two are halves of one `u64`
-  /// and not two `u32` fields so that no field of the state is narrower than a word, and the copy
-  /// of the state that tokora makes into each token it caches moves whole words.
+  /// The nesting ceiling in the low half, and the block's word in the high half: zero outside a
+  /// block, and inside one, one more than the count of open `<`. So outside a block the word is
+  /// the ceiling itself, and [`plain`](Self::plain) compares the depth with the whole word. The
+  /// two are halves of one `u64` and not two `u32` fields so that no field of the state is
+  /// narrower than a word, and the copy of the state that tokora makes into each token it caches
+  /// moves whole words.
   packed: u64,
   /// The count of open brackets.
   depth: usize,
@@ -61,10 +63,10 @@ const _: () = assert!(
 /// levels.
 const MAX_CEILING: u64 = u32::MAX as u64;
 
-/// The packed word's low half, where the block's word is.
+/// The packed word's low half, where the ceiling is.
 const LOW_HALF: u64 = u32::MAX as u64;
 
-/// The shift to the packed word's high half, where the ceiling is.
+/// The shift to the packed word's high half, where the block's word is.
 const HIGH_HALF: u32 = u32::BITS;
 
 impl SyntacticState {
@@ -79,37 +81,44 @@ impl SyntacticState {
       MAX_CEILING
     };
     Self {
-      packed: ceiling << HIGH_HALF,
+      packed: ceiling,
       depth: limits.depth(),
     }
   }
 
-  /// The nesting ceiling: the packed word's high half.
+  /// The nesting ceiling: the packed word's low half.
   #[inline(always)]
   const fn ceiling(&self) -> usize {
-    (self.packed >> HIGH_HALF) as usize
+    (self.packed & LOW_HALF) as usize
   }
 
-  /// The block's word: the packed word's low half.
+  /// The block's word: the packed word's high half.
   #[inline(always)]
   const fn block(&self) -> u32 {
-    self.packed as u32
+    (self.packed >> HIGH_HALF) as u32
   }
 
   /// Writes the block's word, and leaves the ceiling as it is.
   #[inline(always)]
   const fn set_block(&mut self, block: u32) {
-    self.packed = (self.packed & !LOW_HALF) | (block as u64);
+    self.packed = (self.packed & LOW_HALF) | ((block as u64) << HIGH_HALF);
+  }
+
+  /// Whether the lexer is outside a `const { … }` block with the brackets open within the
+  /// ceiling. The lexing loop asks it once for each item, and on a yes runs the instance that asks
+  /// the state nothing more but the check after a bracket that opens.
+  ///
+  /// The word is at most [`LOW_HALF`] exactly outside a block, and there it is the ceiling: so the
+  /// depth at most the word, and the word at most [`LOW_HALF`], is the answer.
+  #[inline(always)]
+  pub(crate) const fn plain(&self) -> bool {
+    self.depth as u64 <= self.packed && self.packed <= LOW_HALF
   }
 
   /// Whether the lexer is inside a `const { … }` block, where a comma is a token, `-` is always an
   /// operator, `>>` is a shift where no `<` is open, and a name touching a quote is a prefix.
   #[inline(always)]
   pub const fn in_const_block(&self) -> bool {
-    // The intent is one compare and no shift. Only the low half is tested, so a load of the word
-    // can narrow to that half and fold into a compare with memory, but only where the load feeds
-    // nothing else: where it also feeds the ceiling's read, the test is one compare of the word's
-    // 32-bit register. Only the ceiling's read shifts.
     self.block() != 0
   }
 
