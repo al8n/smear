@@ -1,0 +1,1 @@
+input I { a: T = const { { x: 1 y: 2 } } }

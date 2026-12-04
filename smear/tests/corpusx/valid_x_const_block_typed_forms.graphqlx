@@ -1,0 +1,5 @@
+input TypedForms {
+  pair: T = const { Pair<A, B> { x: 1, y: 2 } }
+  url: T = const { Url("x") }
+  wrapped: T = const { Wrap<Box<u8>>(1) }
+}

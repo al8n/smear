@@ -70,6 +70,7 @@ use crate::lossless::{lossless_drivers, lossless_production};
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// `(:: Name)*` after a use path's first name, for as long as a name follows each `::`.
   ///

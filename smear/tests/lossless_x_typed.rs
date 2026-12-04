@@ -1363,13 +1363,12 @@ fn corpus() -> Vec<(String, String)> {
 
 /// Sources this gate adds on top of the corpus, and what each one is for.
 ///
-/// The corpus reaches **every one of the 84 wrappers** on its own and calls all 389 getters, but 92
+/// The corpus reaches **every one of the 84 wrappers** on its own and calls all 389 getters, but 81
 /// of those getters had nothing to project from it: a getter is only exercised by a document that
 /// writes the shape it reaches for, and no corpus entry writes a float inside a set, a map on both
 /// halves of a map entry, a description on a scalar, a `where` on an extension, a directive
 /// definition's own directives, most kinds of item inside a module, or a block that holds a float,
-/// a boolean, a variable, a list, a set, a map, an object or a typed form, or stands in a set, an
-/// object or a typed value. These eight are that
+/// a boolean or a variable, or stands in a set, an object or a typed value. These eight are that
 /// complement and nothing else — they were written against the measured list in
 /// [`CORPUS_CANNOT_PROJECT`], which is what keeps them honest, and
 /// [`every_added_source_earns_its_place`] leaves each of them out in turn to check it is still the
@@ -1381,7 +1380,7 @@ fn corpus() -> Vec<(String, String)> {
 const FIXTURES: &[(&str, &str)] = &[
   // Every value kind in every value position the grammar has: a variable's default, a list's
   // members, a set's members, both halves of a map entry, and an object's fields. The corpus writes
-  // integers, strings and objects freely and almost nothing else, so 30 of the 92 gaps below are
+  // integers, strings and objects freely and almost nothing else, so 30 of the 81 gaps below are
   // here.
   (
     "every_value_kind_in_every_value_position",
@@ -1443,10 +1442,10 @@ const FIXTURES: &[(&str, &str)] = &[
      m: T = set!{ P { x: 1 } U(1) } n: T = map!{ P { x: 1 } => U(1) } \
      }",
   ),
-  // A block that holds a float, a boolean, and each of the six forms whose members are expressions
-  // there, and a block in a set, in an object's field and in a typed value: the corpus's blocks
-  // hold the other operands, and stand only in a default, a list, a map entry and a directive's
-  // argument.
+  // A block that holds a float and a boolean, and a block in a set, in an object's field and in a
+  // typed value: the corpus's blocks hold the other operands, the six forms whose members are
+  // expressions there among them, and stand only in a default, a list, a map entry and a
+  // directive's argument.
   (
     "a_block_in_every_position_and_every_operand_the_corpus_leaves_out",
     "input I { \
@@ -2113,13 +2112,11 @@ fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
 /// statement about what GraphQLx the corpus writes rather than about what the typed layer can
 /// reach.
 ///
-/// 64 of the 92 are a value kind in a value position (the corpus writes integers, strings and
+/// 53 of the 81 are a value kind in a value position (the corpus writes integers, strings and
 /// objects and little else, so `set`, `map`, floats, booleans, `null`, enums and variables are
 /// missing from most positions, and a typed value holds only a string there, and a set and a map
-/// entry no typed form, and a block no float, boolean, variable, list, set, map, object or typed
-/// form, and no set, object field or typed value a block, and so no list, set, map entry, object
-/// field or typed value an expression), and 2 are a list type where the corpus only ever writes a path
-/// type — a generic parameter's default and an argument's type. 7 are a description on a
+/// entry no typed form, and a block no float, boolean or variable, and no set, object field or
+/// typed value a block), and 2 are a list type where the corpus only ever writes a path type — a generic parameter's default and an argument's type. 7 are a description on a
 /// definition the corpus never describes. 6 are clauses no corpus entry writes on the definition
 /// that carries them: a directive definition's own directives, an interface's and an operation's
 /// directives, an interface extension's `implements`, and the `where` of two extensions. The last
@@ -2136,12 +2133,6 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("EnumTypeDefinition", "description"),
   ("Expression", "boolean_values"),
   ("Expression", "float_values"),
-  ("Expression", "list_values"),
-  ("Expression", "map_values"),
-  ("Expression", "object_values"),
-  ("Expression", "set_values"),
-  ("Expression", "typed_object_values"),
-  ("Expression", "typed_values"),
   ("Expression", "variable_values"),
   ("InputObjectTypeDefinition", "description"),
   ("InputObjectTypeExtension", "where_clause"),
@@ -2151,14 +2142,12 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("InterfaceTypeExtension", "implement_interfaces"),
   ("InterfaceTypeExtension", "where_clause"),
   ("ListValue", "boolean_values"),
-  ("ListValue", "expressions"),
   ("ListValue", "float_values"),
   ("ListValue", "map_values"),
   ("ListValue", "null_values"),
   ("ListValue", "set_values"),
   ("ListValue", "variable_values"),
   ("MapEntry", "boolean_values"),
-  ("MapEntry", "expressions"),
   ("MapEntry", "float_values"),
   ("MapEntry", "map_values"),
   ("MapEntry", "null_values"),
@@ -2180,7 +2169,6 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("ObjectField", "boolean_value"),
   ("ObjectField", "const_block"),
   ("ObjectField", "enum_value"),
-  ("ObjectField", "expression"),
   ("ObjectField", "float_value"),
   ("ObjectField", "list_value"),
   ("ObjectField", "map_value"),
@@ -2192,7 +2180,6 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("SchemaDefinition", "description"),
   ("SetValue", "boolean_values"),
   ("SetValue", "const_blocks"),
-  ("SetValue", "expressions"),
   ("SetValue", "float_values"),
   ("SetValue", "list_values"),
   ("SetValue", "map_values"),
@@ -2206,7 +2193,6 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("TypedValue", "char_value"),
   ("TypedValue", "const_block"),
   ("TypedValue", "enum_value"),
-  ("TypedValue", "expression"),
   ("TypedValue", "float_value"),
   ("TypedValue", "int_value"),
   ("TypedValue", "list_value"),

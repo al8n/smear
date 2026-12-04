@@ -26,7 +26,7 @@ use super::{
   unexpected_here,
 };
 use crate::{
-  combinator::{ParseCtx, try_at},
+  combinator::{FromExpressionRefusals, ParseCtx, try_at},
   graphqlx::{
     GraphQLx,
     ast::{ConstDirective, ConstDirectives, Directive, Directives, TypePath},
@@ -36,6 +36,24 @@ use crate::{
 
 macro_rules! directive_parser {
   (
+    $(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty;
+    $body:block
+  ) => {
+    directive_parser!(@impl [] $(#[$meta])* $visibility $name, $input, $output; $body);
+  };
+  // A production that can reach a `const { … }` block, whose expression tokora's flat driver
+  // reads: its error converts the driver's four refusals too.
+  (
+    @expressions $(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty;
+    $body:block
+  ) => {
+    directive_parser!(
+      @impl [GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,]
+      $(#[$meta])* $visibility $name, $input, $output; $body
+    );
+  };
+  (
+    @impl [$($bounds:tt)*]
     $(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty;
     $body:block
   ) => {
@@ -59,6 +77,7 @@ macro_rules! directive_parser {
       >,
       Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
       GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+      $($bounds)*
     $body
   };
 }
@@ -188,6 +207,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   take_directive_type_path
     .then(|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
@@ -268,6 +288,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let start = first_at.span().start();
   let mut parsed = Vec::from([const_directive_after_at::<Src, Ctx, SCHEMA>(inp, start)?]);
@@ -303,6 +324,7 @@ directive_parser!(
 );
 
 directive_parser!(
+  @expressions
   /// Parses one committed constant GraphQLx `Directive` production.
   ///
   /// This has the GraphQL directive shape, with GraphQLx type paths for names
@@ -342,6 +364,7 @@ directive_parser!(
 );
 
 directive_parser!(
+  @expressions
   /// Parses a constant GraphQLx `Directives` collection.
   ///
   /// If `@` is absent, this returns an empty zero-width collection without
@@ -390,6 +413,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let at = take_at(inp)?;
   const_directive_after_at::<Src, Ctx, true>(inp, at.span().start())
@@ -419,6 +443,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   // The committed end, as `const_directives` takes it.
   let start = inp.span().end();
@@ -435,16 +460,29 @@ macro_rules! impl_directive_api {
   (
     $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident;
   ) => {
-    impl_directive_api!(@impl graphqlx; $(#[$meta])* $slice, $node, $parser;);
+    impl_directive_api!(@impl graphqlx []; $(#[$meta])* $slice, $node, $parser;);
   };
-  // A schema position's twin, under the method name the invocation gives.
+  // A production that can reach a `const { … }` block: its error converts the four refusals of the
+  // block's expression driver too.
+  (
+    @expressions $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident;
+  ) => {
+    impl_directive_api!(
+      @impl graphqlx [GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,];
+      $(#[$meta])* $slice, $node, $parser;
+    );
+  };
+  // A schema position's twin, under the method name the invocation gives, which can reach a block.
   (
     $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident as $method:ident;
   ) => {
-    impl_directive_api!(@impl $method; $(#[$meta])* $slice, $node, $parser;);
+    impl_directive_api!(
+      @impl $method [GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,];
+      $(#[$meta])* $slice, $node, $parser;
+    );
   };
   (
-    @impl $method:ident; $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident;
+    @impl $method:ident [$($bounds:tt)*]; $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident;
   ) => {
     impl<$slice> $node {
       $(#[$meta])*
@@ -469,6 +507,7 @@ macro_rules! impl_directive_api {
         >,
         Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
         GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<$slice>>,
+        $($bounds)*
       {
         $parser(inp)
       }
@@ -488,6 +527,7 @@ impl_directive_api!(
   directive;
 );
 impl_directive_api!(
+  @expressions
   /// Parses one committed constant GraphQLx directive.
   ///
   /// GraphQLx extends directive names to generic-capable type paths and admits
@@ -510,6 +550,7 @@ impl_directive_api!(
   directives;
 );
 impl_directive_api!(
+  @expressions
   /// Parses constant GraphQLx directives, returning an empty zero-width list
   /// without consuming input when `@` is absent.
   ///

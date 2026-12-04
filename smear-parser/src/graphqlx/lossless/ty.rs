@@ -83,6 +83,7 @@ impl TypeAt {
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// The `:: Name` suffixes of a path, with the first name already consumed.
   ///

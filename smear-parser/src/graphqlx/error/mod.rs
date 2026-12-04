@@ -17,8 +17,9 @@ use tokora::{
   diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity},
   emitter::FromUnclosed,
   error::{
-    FullContainer, MaybeTerminal, MissingSyntax, MissingToken, SeparatedError, TooFew,
-    Unclosed as TokoraUnclosed, UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
+    FullContainer, MaybeTerminal, MissingSyntax, MissingToken, NonAssociativeChain, PrattStackFull,
+    SeparatedError, TooFew, Unclosed as TokoraUnclosed, UnexpectedEoLhs, UnexpectedEoRhs,
+    UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
   },
   utils::Expected,
 };
@@ -959,6 +960,55 @@ impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>
     } else {
       GraphqlxError::maybe_unexpected_token(None, Expectation::Unspecified, span).into()
     }
+  }
+}
+
+// THE FOUR REFUSALS OF TOKORA'S FLAT EXPRESSION DRIVER, which a `const { … }` block's expression is
+// read through, and whose signature bounds the error by a conversion from each. No parse of this
+// dialect raises one: the operand there declines only at a prefix operator, so the driver never
+// finds a term missing; the table writes no non-associative operator and no zero-token one; and
+// the bare mode stacks nothing. A missing operand routes on its terminal mark as the end of input
+// above does, and a full stack is terminal for every value, as tokora classifies it.
+impl<S, Lang: ?Sized> From<UnexpectedEoLhs<usize, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: UnexpectedEoLhs<usize, Lang>) -> Self {
+    missing_operand(err.offset(), err.is_terminal())
+  }
+}
+
+impl<S, Lang: ?Sized> From<UnexpectedEoRhs<usize, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: UnexpectedEoRhs<usize, Lang>) -> Self {
+    missing_operand(err.offset(), err.is_terminal())
+  }
+}
+
+impl<S, Lang: ?Sized> From<NonAssociativeChain<usize, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: NonAssociativeChain<usize, Lang>) -> Self {
+    let offset = err.offset();
+    GraphqlxError::maybe_unexpected_token(None, Expectation::Unspecified, Span::new(offset, offset))
+      .into()
+  }
+}
+
+impl<S, Lang: ?Sized> From<PrattStackFull<usize, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: PrattStackFull<usize, Lang>) -> Self {
+    let offset = err.offset();
+    GraphqlxError::terminal_end_of_input(Span::new(offset, offset)).into()
+  }
+}
+
+/// An operand the expression driver found missing at `offset`: the end of input that stands in
+/// for a scanner's stop where `terminal` holds, and otherwise a refusal against a constant value.
+#[inline]
+fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxErrors<S> {
+  let span = Span::new(offset, offset);
+  if terminal {
+    GraphqlxError::terminal_end_of_input(span).into()
+  } else {
+    GraphqlxError::maybe_unexpected_token(None, Expectation::ConstInputValue, span).into()
   }
 }
 

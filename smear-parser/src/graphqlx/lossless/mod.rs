@@ -36,7 +36,9 @@ use tokora::{
   Lexer as TokoraLexer,
   SimpleSpan,
   Source,
-  error::RecursionLimitReached,
+  error::{
+    NonAssociativeChain, PrattStackFull, RecursionLimitReached, UnexpectedEoLhs, UnexpectedEoRhs,
+  },
   input::Descent,
   state::LimitExceeded,
   utils::Expected,
@@ -234,6 +236,59 @@ crate::lossless::lossless_error_impls! {
     "{}" => unclosed_object,
     "<>" => unclosed_angle,
   };
+}
+
+// THE FOUR REFUSALS OF TOKORA'S FLAT EXPRESSION DRIVER, written here rather than in
+// `lossless_error_impls!` because this dialect alone reads an expression, and GraphQL's container
+// converts none of them. As in the syntactic container, whose conversions carry why, no parse
+// raises one: a missing operand routes on its terminal mark as the end of input does, a repeated
+// non-associative operator is a token refusal, and a full stack is terminal.
+impl<S, Lang: ?Sized> From<UnexpectedEoLhs<usize, Lang>> for GraphqlxLosslessErrors<S> {
+  #[inline]
+  fn from(err: UnexpectedEoLhs<usize, Lang>) -> Self {
+    missing_operand(err.offset(), err.is_terminal())
+  }
+}
+
+impl<S, Lang: ?Sized> From<UnexpectedEoRhs<usize, Lang>> for GraphqlxLosslessErrors<S> {
+  #[inline]
+  fn from(err: UnexpectedEoRhs<usize, Lang>) -> Self {
+    missing_operand(err.offset(), err.is_terminal())
+  }
+}
+
+impl<S, Lang: ?Sized> From<NonAssociativeChain<usize, Lang>> for GraphqlxLosslessErrors<S> {
+  #[inline]
+  fn from(err: NonAssociativeChain<usize, Lang>) -> Self {
+    let offset = err.offset();
+    GraphqlxLosslessErrorValue::maybe_unexpected_token(
+      None,
+      Expectation::Unspecified,
+      SimpleSpan::new(offset, offset),
+    )
+    .into()
+  }
+}
+
+impl<S, Lang: ?Sized> From<PrattStackFull<usize, Lang>> for GraphqlxLosslessErrors<S> {
+  #[inline]
+  fn from(err: PrattStackFull<usize, Lang>) -> Self {
+    let offset = err.offset();
+    GraphqlxLosslessErrorValue::terminal_end_of_input(SimpleSpan::new(offset, offset)).into()
+  }
+}
+
+/// An operand the expression driver found missing at `offset`: the end of input that stands in
+/// for a scanner's stop where `terminal` holds, and otherwise a refusal against a constant value.
+#[inline]
+fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxLosslessErrors<S> {
+  let span = SimpleSpan::new(offset, offset);
+  if terminal {
+    GraphqlxLosslessErrorValue::terminal_end_of_input(span).into()
+  } else {
+    GraphqlxLosslessErrorValue::maybe_unexpected_token(None, Expectation::ConstInputValue, span)
+      .into()
+  }
 }
 
 /// The lossless twin of `error.rs`'s `expectation_from_token_kind`.

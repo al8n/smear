@@ -44,5 +44,33 @@ pub use tokora::{
   utils::Equivalent,
 };
 
+use tokora::error::{NonAssociativeChain, PrattStackFull, UnexpectedEoLhs, UnexpectedEoRhs};
+
+/// The four refusals tokora's flat expression driver may raise beside an end of input, as one
+/// bound.
+///
+/// [`flat`](tokora::pratt::flat)'s `parse_into` bounds the error of its context by a conversion
+/// from each refusal it can return: the end of input [`ParseCtx`] already carries, and these
+/// four, an operand missing at a term, an operand missing after an infix operator, a repeated
+/// non-associative operator, and a full operator stack. A production that reads an expression
+/// through that driver carries this bound, and so does every production that can reach one.
+///
+/// It is implemented for every type that has the four conversions, and asks nothing more.
+pub trait FromExpressionRefusals<Lang: ?Sized>:
+  From<UnexpectedEoLhs<usize, Lang>>
+  + From<UnexpectedEoRhs<usize, Lang>>
+  + From<NonAssociativeChain<usize, Lang>>
+  + From<PrattStackFull<usize, Lang>>
+{
+}
+
+impl<Lang: ?Sized, T> FromExpressionRefusals<Lang> for T where
+  T: From<UnexpectedEoLhs<usize, Lang>>
+    + From<UnexpectedEoRhs<usize, Lang>>
+    + From<NonAssociativeChain<usize, Lang>>
+    + From<PrattStackFull<usize, Lang>>
+{
+}
+
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 mod tests;

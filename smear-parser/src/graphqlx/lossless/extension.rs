@@ -58,6 +58,7 @@ use crate::lossless::{lossless_drivers, lossless_production};
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// `extend scalar ExtensionName ImplementInterfaces? Directives[Const]?`, at least one of them
   /// present.
