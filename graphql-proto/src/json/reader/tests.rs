@@ -497,6 +497,36 @@ fn a_lone_surrogate_is_refused_at_its_escape() {
   assert_eq!(tape.root().unwrap_string(), "\u{1D11E}\u{1F600}");
 }
 
+/// A pair cut short by the end of the input is an end, at the input's length, since more input
+/// could have completed it; a byte that is there and is not the low half's escape leaves the high
+/// half alone. The reader's other fixed lookaheads decide the same way, and are pinned beside it.
+#[test]
+fn a_text_cut_short_is_an_end_and_a_wrong_byte_is_a_refusal() {
+  for (input, expected) in [
+    // A high half, then the end: before the low half's backslash, after it, and in its digits.
+    (r#""\uD800"#, (ReadErrorKind::UnexpectedEnd, 7)),
+    (r#""\uD800\"#, (ReadErrorKind::UnexpectedEnd, 8)),
+    (r#""\uD800\u"#, (ReadErrorKind::UnexpectedEnd, 9)),
+    (r#""\uD800\uDC0"#, (ReadErrorKind::UnexpectedEnd, 12)),
+    // A high half, then a byte that rules the pair out: a closing quote, another escape, text.
+    (r#""\uD800""#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\uD800\"""#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\uD800a""#, (ReadErrorKind::LoneSurrogate, 1)),
+    // The other fixed lookaheads: an escape's letter, a `\u`'s digits, a literal's letters and an
+    // exponent's digits.
+    (r#""\"#, (ReadErrorKind::UnexpectedEnd, 2)),
+    (r#""\u00"#, (ReadErrorKind::UnexpectedEnd, 5)),
+    (r#""\u00""#, (ReadErrorKind::InvalidEscape, 1)),
+    ("nul", (ReadErrorKind::UnexpectedEnd, 3)),
+    ("nulL", (ReadErrorKind::UnexpectedByte, 3)),
+    ("1e", (ReadErrorKind::UnexpectedEnd, 2)),
+    ("1e+", (ReadErrorKind::UnexpectedEnd, 3)),
+    ("1e+x", (ReadErrorKind::InvalidNumber, 3)),
+  ] {
+    assert_eq!(refused(input), expected, "{input:?}");
+  }
+}
+
 /// Each refusal names what was wrong and the byte it stopped at.
 #[test]
 fn a_refusal_names_its_kind_and_its_byte() {

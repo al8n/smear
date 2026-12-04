@@ -714,10 +714,16 @@ impl Reader<'_> {
     let (scalar, after) = match unit {
       0xD800..=0xDBFF => {
         // A high surrogate names nothing alone: the next six bytes must be a `\u` escape of a low
-        // one, and the two together name one character past U+FFFF.
+        // one, and the two together name one character past U+FFFF. A byte that is there and is
+        // not the escape's leaves the high half alone; an input that ends first could still have
+        // completed the pair, so it is an end, as it is everywhere else.
         let second = at + 6;
-        if self.bytes.get(second..second + 2) != Some(b"\\u".as_slice()) {
-          return Err(ReadError::new(ReadErrorKind::LoneSurrogate, at));
+        for (offset, expected) in [(second, b'\\'), (second + 1, b'u')] {
+          match self.bytes.get(offset).copied() {
+            Some(byte) if byte == expected => {}
+            Some(_) => return Err(ReadError::new(ReadErrorKind::LoneSurrogate, at)),
+            None => return Err(self.end()),
+          }
         }
         let low = self.hex4(second)?;
         if !(0xDC00..=0xDFFF).contains(&low) {
