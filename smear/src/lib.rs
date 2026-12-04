@@ -4,12 +4,12 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 
-// THE ALIAS IS HERE FOR `json::materialized`, the one module of this crate's own code. Every
-// member carries its own alias, and an umbrella that forwards a `no_std` stack must not itself
-// link `std`. The JSON writer brought the alias back while it was this crate's module, because its
-// walks over attacker-shaped input run on the heap; the writer is `graphql-proto`'s now, and what
-// is left here that allocates is the value walk's frame stack, a `Vec` whose reason is in
-// `json::materialized`'s header.
+// THE ALIAS IS HERE FOR `json::materialized`, the one part of this crate's code that allocates.
+// Every member carries its own alias, and an umbrella that forwards a `no_std` stack must not
+// itself link `std`. The JSON writer brought the alias back while it was this crate's module,
+// because its walks over attacker-shaped input run on the heap; the writer is `graphql-proto`'s
+// now, and what is left here that allocates is the value walk's frame stack, a `Vec` whose reason
+// is in `json::materialized`'s header.
 //
 // Gated on `alloc`, `proto` and `materialized-numbers` without `std`: with `std` the module's
 // `std::` paths are the standard library's, and without the two features there is no module to
@@ -247,19 +247,19 @@ pub mod analysis {
   pub use smear_compiler::graphqlx;
 }
 
-// `json` IS `graphql-proto`'s, RE-EXPORTED WHOLE, AND ONE MODULE OF THIS CRATE'S OWN CODE IS IN
-// IT (`analysis` above only holds a re-export).
+// THE ONE MODULE OF THIS CRATE'S OWN CODE (`analysis` above only holds a re-export), and most of
+// it is `graphql-proto`'s.
 //
 // The writer was this crate's module, above both the response and the materialised value tree. It
 // moved into `graphql-proto` when the server's machine needed it below this facade, which mounts
-// the machine: Cargo refuses a package cycle. The glob keeps every `smear::json::…` path a consumer
-// writes.
-//
-// What stays here is `materialized`, the `WriteJson` implementation for the materialised value
-// tree: `materialized-numbers` is this crate's feature, and `graphql-proto` has none to gate it on.
+// the machine: Cargo refuses a package cycle. The module re-exports it whole, so every
+// `smear::json::…` path a consumer writes stays where it was. What stays here is the `WriteJson`
+// trait, its two doors and `materialized`, its implementation for the materialised value tree: the
+// tree is `smear-parser`'s, so the orphan rule lets the implementation live only beside the trait,
+// and `materialized-numbers` is this crate's feature. `json`'s own header has the rest.
 //
 // Gated on `proto` and a tier, `std` or `alloc`, alone, which is exactly when `graphql-proto`
-// compiles the module. NO NEW FEATURE: a `json` feature would be one more cell in each of
+// compiles its module. NO NEW FEATURE: a `json` feature would be one more cell in each of
 // `ci/hack.sh`'s passes and a pair `ci/feature_reachability.py` would have to be told about, to
 // gate a module that is already exactly as reachable as the crate it writes.
 #[cfg(all(any(feature = "std", feature = "alloc"), feature = "proto"))]
@@ -267,20 +267,7 @@ pub mod analysis {
   docsrs,
   doc(cfg(all(any(feature = "std", feature = "alloc"), feature = "proto")))
 )]
-pub mod json {
-  //! Draft §7.2.1 JSON: the writer for the draft §7.1 response the executor builds.
-  //!
-  //! The module is `graphql-proto`'s `json`, re-exported here whole, so every path in it is the
-  //! one a consumer of this crate already writes. `materialized`, behind `materialized-numbers`,
-  //! is this crate's own: the writer's implementation for the materialised value tree.
-
-  #[doc(inline)]
-  pub use graphql_proto::json::*;
-
-  #[cfg(feature = "materialized-numbers")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "materialized-numbers")))]
-  pub mod materialized;
-}
+pub mod json;
 
 #[doc(hidden)]
 pub mod __private {

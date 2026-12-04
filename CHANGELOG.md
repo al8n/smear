@@ -5,11 +5,14 @@ All notable changes to Smear are documented in this file.
 ## [Unreleased]
 
 - `graphql-proto` and `smear`: the draft §7.2.1 JSON writer moves from `smear` into
-  `graphql-proto` as `graphql_proto::json`, and `smear` re-exports it whole, so every
-  `smear::json` path is unchanged. `smear::json::materialized` stays in `smear`, behind
-  `materialized-numbers`, and reaches the writer's structural characters through
-  `Json::punct`, which is public and hidden. `graphql-proto`'s tiers turn on `itoa`, `zmij` and
-  `smear-lexer` for the module, and `smear`'s `proto` no longer names `itoa` or `zmij`.
+  `graphql-proto` as `graphql_proto::json`, and `smear::json` re-exports it whole, so every
+  `smear::json` path is unchanged. `WriteJson`, `write_response` and `write_request_error_result`
+  stay in `smear`, beside `json::materialized` and `materialized-numbers`, because the orphan rule
+  lets the trait's implementation for `smear-parser`'s value tree live only beside the trait;
+  `graphql_proto::json` has the two doors that take a closure. The value walk reaches the
+  writer's structural characters through `Json::punct`, which is public and hidden.
+  `graphql-proto`'s tiers turn on `itoa`, `zmij` and `smear-lexer` for the module, and `smear`'s
+  `proto` no longer names `itoa` or `zmij`.
 - `smear-compiler`: the schema keeps each declared default as the literal it wrote, beside the
   two-bit `DefaultKind`, in two schema-wide tables: every default's values, and every string
   default's value, decoded. `Schema::input_default` and `Schema::input_field_default` return it, by

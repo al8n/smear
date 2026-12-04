@@ -701,6 +701,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
   //
   // The module is `graphql-proto`'s, which `smear` re-exports whole as `smear::json`, so the census
   // reads it where it is declared: under `smear::proto`, the path this table mounts that crate at.
+  // The two doors that take a `WriteJson` are `smear`'s own and are read in `smear::json`.
   Exemption {
     module: "smear::proto::json",
     entry: "Json::string",
@@ -737,7 +738,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
              is the whole of what it has to widen here.",
   },
   Exemption {
-    module: "smear::proto::json::response",
+    module: "smear::json",
     entry: "write_response",
     param: "document",
     kind: Kind::Tracked,
@@ -753,7 +754,7 @@ pub const EXEMPTIONS: &[Exemption] = &[
     reason: WRITER_DOCUMENT,
   },
   Exemption {
-    module: "smear::proto::json::response",
+    module: "smear::json",
     entry: "write_request_error_result",
     param: "document",
     kind: Kind::Tracked,

@@ -95,7 +95,7 @@
 //!
 //! [`json`] writes an execution result and a request error result out as draft §7.2.1 JSON, and a
 //! response stream's results one at a time. A leaf inside them is still the driver's to write,
-//! through [`json::WriteJson`] or a closure, for the reason a leaf is the driver's.
+//! through a closure the driver passes, for the reason a leaf is the driver's.
 //!
 //! # Scope
 //!

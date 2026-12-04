@@ -8,10 +8,16 @@
 //! re-exports this module whole as `smear::json`, so no path a consumer writes changed.
 //!
 //! It still does not write a driver's leaf. [`Values`](crate::Values) asks eight structural
-//! questions and none of them is *write this*, so a leaf reaches the writer through [`WriteJson`] or
-//! through the closure [`write_response_with`] takes, and the driver supplies either. The one
-//! [`WriteJson`] this workspace ships, for the materialised value tree at every width, stays in
-//! `smear` as `smear::json::materialized`, behind that crate's `materialized-numbers`.
+//! questions and none of them is *write this*, so a leaf reaches the writer through the closure
+//! [`write_response_with`] and [`write_request_error_result_with`] take, which the driver supplies.
+//!
+//! **Four items stayed in `smear`**, beside its `materialized-numbers`: the `WriteJson` trait, for
+//! a value that can write itself; `write_response` and `write_request_error_result`, the two doors
+//! that take one instead of a closure; and `json::materialized`, the trait's implementation for the
+//! materialised value tree. The orphan rule decides it. The value tree is `smear-parser`'s, so the
+//! implementation can live only with the trait, and a trait here would have needed the value tree
+//! here, behind a feature this crate does not have. A closure is all the server's machine needs,
+//! and it is what a driver whose values are handles into its own table writes anyway.
 //!
 //! # What the writer refuses to guess
 //!
@@ -99,7 +105,7 @@
 //! not a fifth resource but a way of making any of the four infinite, and it needs a cycle: the
 //! response tree is the executor's slabs, which are a tree by construction, and a materialised
 //! value is an owned tree over `Vec` with no shared and no interior-mutable node, so neither can
-//! contain one. A driver's own `WriteJson` can, and that is the driver's.
+//! contain one. A driver's own leaf writer can, and that is the driver's.
 //!
 //! **Static storage is deliberately not on the list, and it is the one to check next.** A `Vec` in
 //! a `static` or a thread-local is (2) plus *retention*: a peak that is freed with the call is
@@ -120,7 +126,7 @@
 //! | `response::Locations`'s checkpoints | heap | the document's length | one `try_reserve_exact`, [`Error::Allocation`] |
 //! | `smear::json::materialized`'s value stack | heap | the value's own nesting, which nothing recorded | `try_reserve` per level, amortised, [`Error::Allocation`] |
 //! | every walk in this module, and the value walk | native stack | **nothing recurses**: `write_node`, the value walk, the string-cooking walk `smear-lexer` runs for it, the location arithmetic and the escape scan are loops, and the only frame locals that are not words are [`itoa`]'s and [`zmij`]'s fixed buffers | — |
-//! | the caller's `write_leaf`, `WriteJson` and `Display` | both | the caller's | the caller's |
+//! | the caller's `write_leaf` and `Display` | both | the caller's | the caller's |
 //!
 //! **And which rows are measured, said exactly, because "measured" is what the last enumeration
 //! was not.** The four heap rows are measured twice over. First an allocation count, on a fixture
@@ -137,8 +143,8 @@
 //! measured as document bytes per location. Output amplification is not measured at all; it is a
 //! constant factor over the two escape maps.
 //!
-//! The last row is the boundary and not an omission. `write_leaf` is a closure, a driver's
-//! [`WriteJson`] is a driver's, and [`Json::display`] renders whatever `Display` it was handed; a
+//! The last row is the boundary and not an omission. `write_leaf` is a closure, a driver's own,
+//! and [`Json::display`] renders whatever `Display` it was handed; a
 //! recursive one spends native frames this module cannot count. What this module owes is that
 //! *it* adds no unbounded term, and this crate's own `Display` adds none.
 //!
@@ -171,9 +177,7 @@ use core::fmt;
 
 use smear_lexer::string_value_pieces_from_str;
 
-pub use response::{
-  write_request_error_result, write_request_error_result_with, write_response, write_response_with,
-};
+pub use response::{write_request_error_result_with, write_response_with};
 
 mod response;
 
@@ -286,25 +290,6 @@ impl From<fmt::Error> for Error {
   fn from(_: fmt::Error) -> Self {
     Self::Sink
   }
-}
-
-/// A value that can write itself as one JSON value.
-///
-/// Implemented in `smear` for the materialised constant value tree at every width
-/// (`smear::json::materialized`); a driver whose values are self-describing implements it for its
-/// own type and gets [`write_response`] for free.
-///
-/// **A handle is not self-describing**, and that is why [`write_response_with`] exists: a driver
-/// whose `V` is an index into a table it owns cannot answer from `&self` alone, so it passes a
-/// closure that has the table in scope. This is the same division [`Values`](crate::Values) draws
-/// by taking `&self` alongside every value it is asked about, arrived at from the writing side.
-pub trait WriteJson {
-  /// Writes `self` as exactly one JSON value.
-  ///
-  /// "Exactly one" is the whole contract, and it is what lets a caller place the value anywhere a
-  /// JSON value belongs. An implementation that writes two, or none, produces a document no
-  /// bracket count can rescue.
-  fn write_json<W: fmt::Write>(&self, out: &mut Json<W>) -> Result<(), Error>;
 }
 
 /// A JSON sink.

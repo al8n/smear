@@ -128,16 +128,23 @@ use std::vec::Vec;
 
 use tokora::SimpleSpan;
 
-use super::{Error, Json, Object, WriteJson};
+use super::{Error, Json, Object};
 use crate::{
   Children, Error as FieldError, Extensions, Node, RequestErrorEntry, RequestErrorResult, Response,
   Segment,
 };
 
-/// Writes a finished draft §7.1 execution result as JSON.
+/// Writes a finished draft §7.1 execution result as JSON, with the caller saying how a leaf is
+/// written.
 ///
 /// `document` is the source text the operation was parsed from; see the module header for why it
 /// is not optional.
+///
+/// `write_leaf` writes one of the driver's values as exactly one JSON value. It is the door for a
+/// driver whose value is a handle into a table it owns: the closure can close over the table, which
+/// is the writing side of the argument [`Values`](crate::Values) makes for being a trait on the
+/// *space* rather than on the value. A driver whose values are self-describing has
+/// `smear::json::write_response`, which asks the value's own `WriteJson` instead.
 ///
 /// # Errors
 ///
@@ -145,26 +152,6 @@ use crate::{
 /// written in the sink, which is a partial document: this writer streams, so there is no point at
 /// which the whole response exists to be discarded. A caller that needs all-or-nothing writes into
 /// its own buffer and keeps it only on `Ok`.
-pub fn write_response<W, V>(out: W, response: &Response<'_, V>, document: &str) -> Result<(), Error>
-where
-  W: fmt::Write,
-  V: WriteJson,
-{
-  write_response_with(out, response, document, |value, json| {
-    value.write_json(json)
-  })
-}
-
-/// Writes a finished draft §7.1 execution result, with the caller saying how a leaf is written.
-///
-/// The door for a driver whose value is a handle into a table it owns: `write_leaf` can close over
-/// the table, which is the writing side of the argument
-/// [`Values`](crate::Values) makes for being a trait on the *space* rather than on
-/// the value.
-///
-/// # Errors
-///
-/// As [`write_response`].
 pub fn write_response_with<W, V, F>(
   out: W,
   response: &Response<'_, V>,
@@ -231,7 +218,8 @@ where
   root.end()
 }
 
-/// Writes a draft §7.1.3 request error result as JSON.
+/// Writes a draft §7.1.3 request error result as JSON, with the caller saying how a leaf is
+/// written.
 ///
 /// No `data` key, ever: §7.1.3 reserves the absence for a request that never ran, and the type
 /// this takes has no `data` accessor to write. That is the distinction being kept — a present
@@ -242,29 +230,13 @@ where
 /// for an entry that has `locations`: an executor's refusal has none, and nor has a driver's entry
 /// built without spans.
 ///
-/// # Errors
-///
-/// As [`write_response`].
-pub fn write_request_error_result<W, V>(
-  out: W,
-  result: &RequestErrorResult<V>,
-  document: &str,
-) -> Result<(), Error>
-where
-  W: fmt::Write,
-  V: WriteJson,
-{
-  write_request_error_result_with(out, result, document, |value, json| value.write_json(json))
-}
-
-/// Writes a draft §7.1.3 request error result, with the caller saying how a leaf is written.
-///
 /// Every driver value here is in an `extensions` map — the result's own, or one of the driver's
-/// entries' — and they go through the same door [`write_response_with`] opens for the same reason.
+/// entries' — and they go through `write_leaf`, the door [`write_response_with`] opens for the
+/// same reason.
 ///
 /// # Errors
 ///
-/// As [`write_response`].
+/// As [`write_response_with`].
 pub fn write_request_error_result_with<W, V, F>(
   out: W,
   result: &RequestErrorResult<V>,

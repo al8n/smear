@@ -5,7 +5,7 @@
 //! **The cost gates are here rather than in the integration target for one reason**: the
 //! instrument is the library's own. `response::visited` and the crate's `allocations` counter are
 //! `#[cfg(test)]` and so are invisible across a crate boundary, and the gate has to drive
-//! `write_response` itself — one that called the resolver directly could not see a writer that
+//! `write_response_with` itself — one that called the resolver directly could not see a writer that
 //! built a fresh index per error, which is the defect one edit away from the one being fixed.
 //!
 //! The round-trip gate is the integration target, because its whole point is to read the output
