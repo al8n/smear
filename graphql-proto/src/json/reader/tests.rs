@@ -11,7 +11,9 @@
 //! Serde's reader is the differential oracle, in `smear`'s `tests/json_reader.rs`: it is a
 //! dev-dependency there and not here.
 
-use super::{DEFAULT_MAX_DEPTH, ReadError, ReadErrorKind, Reader, Tape, Value, read};
+use super::{
+  DEFAULT_MAX_DEPTH, Entry, Name, ReadError, ReadErrorKind, Reader, Tape, Text, Value, read,
+};
 
 /// JSONTestSuite's `y_` rows: RFC 8259 texts every parser must accept.
 const ACCEPTED: &[(&str, &str)] = &[
@@ -811,6 +813,43 @@ fn each_table_grows_to_its_ceiling_and_refuses_past_it() {
     (ReadErrorKind::TapeTooLarge, 1)
   );
   assert_eq!((reader.entries.len(), reader.entries.capacity()), full);
+
+  // A member whose colon is missing or wrong is refused by the colon's own error, before either
+  // vector grows: both are full here, and a reservation for an entry and a name that the refusal
+  // then discards is what the check at the quote cannot see.
+  for (input, expected) in [
+    (r#"{"a""#, (ReadErrorKind::UnexpectedEnd, 4)),
+    (r#"{"a"  "#, (ReadErrorKind::UnexpectedEnd, 6)),
+    (r#"{"a" x"#, (ReadErrorKind::UnexpectedByte, 5)),
+    (r#"{"a","b":0}"#, (ReadErrorKind::UnexpectedByte, 4)),
+  ] {
+    let mut reader = Reader::new(input, DEFAULT_MAX_DEPTH);
+    reader.entries = Vec::with_capacity(1);
+    reader.entries.push(Entry::Null);
+    reader.names = Vec::with_capacity(1);
+    reader.names.push(Name {
+      text: Text { start: 0, end: 0 },
+      at: 0,
+    });
+    reader.at = 1;
+    let full = (
+      (reader.entries.len(), reader.entries.capacity()),
+      (reader.names.len(), reader.names.capacity()),
+    );
+    let ((entries_len, entries_capacity), (names_len, names_capacity)) = full;
+    assert_eq!(entries_len, entries_capacity);
+    assert_eq!(names_len, names_capacity);
+    let refused = reader.name().expect_err(input);
+    assert_eq!((refused.kind(), refused.offset()), expected, "{input:?}");
+    assert_eq!(
+      (
+        (reader.entries.len(), reader.entries.capacity()),
+        (reader.names.len(), reader.names.capacity()),
+      ),
+      full,
+      "{input:?}"
+    );
+  }
 
   // The open objects' names: an inner object's names leave with it, so two at a time fit here,
   // and a third open at once is refused at its quote.

@@ -709,19 +709,20 @@ impl<'i> Reader<'i> {
     room(&self.names, self.name_limit, at)?;
     self.at = at + 1;
     let text = self.string()?;
-    self.push_entry(Entry::String(text), at)?;
-    push_within(&mut self.names, Name { text, at }, self.name_limit, at)?;
 
+    // The colon is read before either vector grows, so that no refusal follows a growth: the two
+    // rooms were checked at the quote, and nothing after the colon can refuse.
     self.skip_whitespace();
     let colon = self.at;
     match self.bytes.get(colon).copied() {
-      Some(b':') => {
-        self.at = colon + 1;
-        Ok(())
-      }
-      Some(_) => Err(ReadError::new(ReadErrorKind::UnexpectedByte, colon)),
-      None => Err(self.end()),
+      Some(b':') => {}
+      Some(_) => return Err(ReadError::new(ReadErrorKind::UnexpectedByte, colon)),
+      None => return Err(self.end()),
     }
+    self.push_entry(Entry::String(text), at)?;
+    push_within(&mut self.names, Name { text, at }, self.name_limit, at)?;
+    self.at = colon + 1;
+    Ok(())
   }
 
   /// Reads a string whose opening quote has been read, through its closing quote, and appends its
