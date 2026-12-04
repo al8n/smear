@@ -622,7 +622,9 @@ impl State for SyntacticLimits {
 /// 12 000 lexical items, and it needs recovery at every one of them. Under
 /// `with_max_tokens(12_000)` it parses to the end, and the parse produces **99 963** items —
 /// 8.33× the ceiling, which is smear issue #168's scan allowance (`8n + 4096`) rather than
-/// anything the caller asked for. Under `with_max_produce_events(12_000)` the same document is
+/// anything the caller asked for. That document makes no look-ahead; one whose definition headers
+/// do can buy as much again under the look-ahead meter, `16n + 8192` in all, plus the calls in
+/// flight. Under `with_max_produce_events(12_000)` the same document is
 /// **refused**, with four lexemes committed: the first recovery scan alone spends the budget. Both
 /// answers are correct for the question their knob asks, and neither answers the other's.
 ///
@@ -828,8 +830,12 @@ impl LosslessLimits {
   /// first recovery scan alone spends the whole budget. The same document under
   /// `with_max_tokens(12_000)` parses to the end and costs 99 963 produce-events. A caller sizing
   /// this number against a document's lexeme count is sizing it against the wrong quantity; what
-  /// it is for is *how much scanning may an untrusted document buy*, and #168's scan allowance —
-  /// `8 * committed + 4096` — is the multiplier to size it with.
+  /// it is for is *how much scanning may an untrusted document buy*. #168's scan allowance,
+  /// `8 * committed + 4096`, bounds the recovery scans, and the look-ahead meter beside it bounds
+  /// the look-aheads a broken definition header makes by the same figure, so the multiplier to size
+  /// it with is `16 * committed + 8192`, plus the calls in flight, or `8 * committed + 4096` for a
+  /// document that makes no look-ahead. The calls in flight are bounded by the document rather
+  /// than by a constant; [`max_tokens`](Self::max_tokens) says why.
   ///
   /// # A refusal is terminal and it is one diagnostic
   ///
@@ -941,23 +947,29 @@ impl LosslessLimits {
   ///
   /// The count no rollback refunds is the input layer's — `TokenBudgetTally::spent`, every item
   /// tokora's driver ever handed back, a re-lex included. What bounds *that* is smear issue #168's
-  /// scan allowance, `scan_allowance_exhausted` in `smear-parser/src/lossless/recover.rs`, which
-  /// refuses to start a recovery scan once
+  /// scan allowance, read by `allowances` in `smear-parser/src/lossless/recover.rs`, which refuses
+  /// to start a recovery scan once
   ///
   /// ```text
-  /// spent > SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR
+  /// spent - look_ahead_spent > SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR
   /// ```
   ///
-  /// and whose `committed` is this tally, so it is at most `max_tokens + 1`. **A
-  /// `with_max_tokens(n)` budget therefore permits on the order of `8n + 4096` produce-events
-  /// rather than `n`**, and that module's docs are where the two constants and their derivation
-  /// live. A caller who wants that number bounded outright, rather than bounded by a multiple,
+  /// and whose `committed` is this tally, so it is at most `max_tokens + 1`. `look_ahead_spent` is
+  /// what the look-aheads a broken definition header makes have lexed, and a meter of the same
+  /// figure bounds it apart. **A `with_max_tokens(n)` budget therefore permits on the order of
+  /// `16n + 8192` produce-events rather than `n`**, plus the recovery call and the look-ahead in
+  /// flight, and `8n + 4096` on a document that makes no look-ahead; that module's docs are where
+  /// the two constants and their derivation live. The work in flight is not in that figure and has
+  /// no constant bound: a look-ahead's 256-token cap counts the tokens the parser is handed, and a
+  /// run of lexer errors hands it none, so one admitted look-ahead can cross a run as long as the
+  /// input. A caller who wants that number bounded outright, rather than bounded by a multiple,
   /// sets [`max_produce_events`](Self::max_produce_events) beside this one.
   ///
-  /// Measured, because the multiplier is the whole of the difference: `[ type ] ` repeated 2 000
-  /// times is 12 000 lexical items; `with_max_tokens(12_000)` **completes** — the tally is refunded
-  /// by every failed scan, so it never gets past the 12 000 lexemes the document actually contains
-  /// and nothing is ever refused on its account — and the parse records **99 963** produce-events.
+  /// Measured, because the multiplier is the whole of the difference, on a document that makes no
+  /// look-ahead: `[ type ] ` repeated 2 000 times is 12 000 lexical items;
+  /// `with_max_tokens(12_000)` **completes** — the tally is refunded by every failed scan, so it
+  /// never gets past the 12 000 lexemes the document actually contains and nothing is ever refused
+  /// on its account — and the parse records **99 963** produce-events.
   /// That ratio belongs to the two constants and not to that document: it is
   /// `SCAN_ALLOWANCE_FACTOR + SCAN_ALLOWANCE_FLOOR / n`.
   /// `max_tokens_does_not_bound_the_work_the_scan_allowance_does`, in

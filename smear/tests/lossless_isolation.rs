@@ -561,9 +561,23 @@ fn the_substrate_names_no_dialect() {
 /// struct nothing builds would be dead. It names no dialect. It is a struct and not a tuple
 /// because a tuple's `RootTurn` element carried `#[must_use]` and a struct does not inherit the
 /// attribute from a field, so the struct carries it itself.
+///
+/// **25 with the look-ahead meter**: `lossless/recover.rs`'s `allowances`, which reads the scan
+/// allowance and the look-ahead meter together and is what every allowance read site in both
+/// dialects calls, so that no site subtracts readings taken at different moments. It is the
+/// `recover.rs` shape a sixth time: `pub(crate)`, with the two dialects' `recover.rs` as its only
+/// callers, so with no dialect in the crate it is dead. It names no dialect: the tally it reads is
+/// tokora's, and the lexer's tally arrives as a number. `scan_allowance_exhausted` went private
+/// behind it and keeps the gate it had, so the count moves by one.
+///
+/// **26 with `allowances_from`**, `allowances` over its three readings rather than over the tally,
+/// so that a test can hand it a `spent` at its sentinel, which no parse reaches and no tally a test
+/// can build holds. It is the same family as `allowances`: `pub(crate)`, called by `allowances`
+/// and by the GraphQL assembly's own tests, so with no dialect in the crate it is dead. It names no
+/// dialect.
 const SUBSTRATE_FEATURE_GATE: &str = r#"#[cfg(any(feature = "graphql", feature = "graphqlx"))]"#;
 /// How many times [`SUBSTRATE_FEATURE_GATE`] occurs.
-const SUBSTRATE_FEATURE_GATES: usize = 24;
+const SUBSTRATE_FEATURE_GATES: usize = 26;
 
 #[test]
 fn every_dialect_word_in_the_substrate_is_prose_or_the_one_feature_gate() {

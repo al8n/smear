@@ -45,6 +45,7 @@ mod lossless {
     parser::graphqlx::{
       Lossless, Recovery, Syntactic,
       ast::{TypeSystemDocument, TypeSystemItem},
+      error::GraphqlxError,
       kinds::SyntaxKind as K,
       lossless::{
         GraphqlxLosslessErrorValue, Parse, SyntaxNode, parse_document, parse_document_with_limits,
@@ -627,6 +628,24 @@ mod lossless {
       .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
       .collect();
     assert_eq!(operations, ["query R { g }"]);
+  }
+
+  /// A field's arguments definition that meets the `}` of the type around it reports its `)` as
+  /// missing and leaves the brace. The field then fails for want of its `:`, and the type with it,
+  /// and the root takes the brace as a stray and reads the next definition whole. It refuses the
+  /// removal of that arm in `arguments_definition`, without which the list takes the brace as junk
+  /// and reads `type` as an argument's name, which fails at `R`.
+  #[test]
+  fn an_unclosed_arguments_definition_leaves_the_definition_after_the_brace() {
+    let text = "type T { f(a: Int } type R { g: Int }";
+    let answer = read(text);
+    assert!(answer.errors, "{text}");
+    let types: Vec<String> = top(&answer.tree)
+      .children()
+      .filter(|node: &SyntaxNode| node.kind() == K::ObjectTypeDefinition)
+      .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+      .collect();
+    assert_eq!(types, ["type R { g: Int }"], "{text}");
   }
 
   // ── A string its line ends ─────────────────────────────────────────────────────────────────
@@ -3259,6 +3278,2150 @@ mod lossless {
       errors.get(1),
       Some(&(text.len()..text.len())),
       "{text}: {errors:?}"
+    );
+  }
+
+  // ── A list on a definition's header that has lost its `)`: smear issue #295 ─────────────────
+
+  /// The definitions and extensions that are direct children of the document, each as it is
+  /// written.
+  fn definitions(tree: &SyntaxNode) -> Vec<String> {
+    top(tree)
+      .children()
+      .filter(|node: &SyntaxNode| {
+        matches!(
+          node.kind(),
+          K::ScalarTypeDefinition
+            | K::ObjectTypeDefinition
+            | K::InterfaceTypeDefinition
+            | K::UnionTypeDefinition
+            | K::EnumTypeDefinition
+            | K::InputObjectTypeDefinition
+            | K::SchemaDefinition
+            | K::DirectiveDefinition
+            | K::ScalarTypeExtension
+            | K::ObjectTypeExtension
+        )
+      })
+      .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+      .collect()
+  }
+
+  /// A list on a header that has lost its `)` ends in front of its owner's body, where the `}`
+  /// that balances the body's `{` is written and the end of input or the start of a definition
+  /// stands behind it: one report, at the `{`, the definition built with its member, and the next
+  /// definition read. On each owner that reads a body, and behind another argument, a list or an
+  /// object.
+  #[test]
+  fn a_headers_list_that_lost_its_closer_leaves_the_owners_body() {
+    for (text, arguments, kept) in [
+      (
+        "type T @d(x: 1 { f: Int } scalar S",
+        &["x: 1"][..],
+        &["type T @d(x: 1 { f: Int }", "scalar S"][..],
+      ),
+      (
+        "interface N @d(x: 1 { f: Int } scalar S",
+        &["x: 1"][..],
+        &["interface N @d(x: 1 { f: Int }", "scalar S"][..],
+      ),
+      (
+        "input I @d(x: 1 { zz: Int } scalar S",
+        &["x: 1"][..],
+        &["input I @d(x: 1 { zz: Int }", "scalar S"][..],
+      ),
+      (
+        "enum E @d(x: 1 { A B } scalar S",
+        &["x: 1"][..],
+        &["enum E @d(x: 1 { A B }", "scalar S"][..],
+      ),
+      (
+        "schema @d(x: 1 { query: Q } scalar S",
+        &["x: 1"][..],
+        &["schema @d(x: 1 { query: Q }", "scalar S"][..],
+      ),
+      (
+        "extend type T @d(x: 1 { f: Int } scalar S",
+        &["x: 1"][..],
+        &["extend type T @d(x: 1 { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 y: 2 { f: Int } scalar S",
+        &["x: 1", "y: 2"][..],
+        &["type T @d(x: 1 y: 2 { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: [1 2] { f: Int } scalar S",
+        &["x: [1 2]"][..],
+        &["type T @d(x: [1 2] { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: { a: 1 } { f: Int } scalar S",
+        &["x: { a: 1 }"][..],
+        &["type T @d(x: { a: 1 } { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 { f: Int }",
+        &["x: 1"][..],
+        &["type T @d(x: 1 { f: Int }"][..],
+      ),
+    ] {
+      let at = text.rfind('{').expect("the body's brace");
+      let brace = at..at + 1;
+      assert_eq!(
+        error_spans(text),
+        [brace],
+        "{text}: one report, at the body's brace"
+      );
+      let answer = read(text);
+      assert_eq!(
+        members_of(&answer.tree, K::Arguments, K::Argument),
+        arguments,
+        "{text}"
+      );
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// Where the owner reads no body a `{` on its header is never its own, and the list reads it as
+  /// it always did, as junk: the members inside the group are the list's, and the reports are the
+  /// ones the list always made. A scalar, a union, a directive definition, a scalar's extension,
+  /// and a scalar in a module, which closes at its own `}`.
+  #[test]
+  fn an_owner_that_reads_no_body_reads_a_brace_on_its_header_as_before() {
+    for (text, list, member, members, reports) in [
+      (
+        "scalar A @d(x: 1 { a: 1 }",
+        K::Arguments,
+        K::Argument,
+        &["x: 1", "a: 1"][..],
+        3,
+      ),
+      (
+        "union U @d(x: 1 { a: 1 }",
+        K::Arguments,
+        K::Argument,
+        &["x: 1", "a: 1"][..],
+        3,
+      ),
+      (
+        "extend scalar A @d(x: 1 { a: 1 }",
+        K::Arguments,
+        K::Argument,
+        &["x: 1", "a: 1"][..],
+        3,
+      ),
+      (
+        "mod m { scalar A @d(x: 1 { a: 1 } }",
+        K::Arguments,
+        K::Argument,
+        &["x: 1", "a: 1"][..],
+        3,
+      ),
+      (
+        "directive @d(a: Int { b: Int }",
+        K::ArgumentsDefinition,
+        K::InputValueDefinition,
+        &["a: Int", "b: Int"][..],
+        5,
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(members_of(&answer.tree, list, member), members, "{text}");
+      assert_eq!(answer.reports, reports, "{text}");
+    }
+    assert!(holds_a_closing_brace(&module(
+      &read("mod m { scalar A @d(x: 1 { a: 1 } }").tree,
+      "mod m"
+    )));
+  }
+
+  /// A list on a header that has lost its `)` ends in front of the start of a definition: a keyword
+  /// a root restarts at, with a token behind it that is neither a `:` nor a second such keyword.
+  /// One report, the `:` the member there would miss, or the unexpected token at a string; the
+  /// definition is kept and the next one read. A description's string in front of the keyword is
+  /// that definition's, and `extend` with the keyword of what it extends is one start, so what
+  /// follows is the extension the text writes.
+  #[test]
+  fn a_headers_list_that_lost_its_closer_leaves_the_next_definition() {
+    for (text, kept) in [
+      (
+        "type T @d(x: 1 scalar S",
+        &["type T @d(x: 1", "scalar S"][..],
+      ),
+      (
+        "scalar A @d(x: 1 scalar S",
+        &["scalar A @d(x: 1", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 { f: Int } type U { g: Int }",
+        &["type T @d(x: 1 { f: Int }", "type U { g: Int }"][..],
+      ),
+      (
+        "type T @d(x: 1 \"doc\" scalar S",
+        &["type T @d(x: 1", "\"doc\" scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 extend type U { g: Int } scalar S",
+        &["type T @d(x: 1", "extend type U { g: Int }", "scalar S"][..],
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}");
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// A directive definition's two lists end in front of `repeatable` and `on`, by the test the
+  /// start of a definition makes of the token behind: the directive definition keeps what it
+  /// writes, and the next definition is read.
+  #[test]
+  fn a_directive_definitions_list_that_lost_its_closer_leaves_its_tail() {
+    for (text, kept, reports) in [
+      (
+        "directive @d(a: Int on FIELD scalar S",
+        &["directive @d(a: Int on FIELD", "scalar S"][..],
+        1,
+      ),
+      (
+        "directive @d(a: Int = 1 repeatable on FIELD scalar S",
+        &["directive @d(a: Int = 1 repeatable on FIELD", "scalar S"][..],
+        1,
+      ),
+      (
+        "directive @d(a: Int) @x(y: 1 on FIELD scalar S",
+        &["directive @d(a: Int) @x(y: 1 on FIELD", "scalar S"][..],
+        1,
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// A list on a header that has lost its `)` also ends in front of a union's members, in front of
+  /// the owner's next directive and in front of `where` where the owner reads one, each on its
+  /// evidence: the list keeps its own argument and the owner reads the rest. Where the list's `)`
+  /// stands behind the `@` or the `=`, or a `:` behind the name after the `@`, the head is the
+  /// list's junk, as it always was.
+  #[test]
+  fn a_headers_list_that_lost_its_closer_leaves_the_members_the_next_directive_and_where() {
+    for (text, kept) in [
+      (
+        "union U @d(x: 1 = A | B scalar S",
+        &["union U @d(x: 1 = A | B", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 @e { f: Int } scalar S",
+        &["type T @d(x: 1 @e { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 @e(y: 2) @g scalar S",
+        &["type T @d(x: 1 @e(y: 2) @g", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 where K: L { f: Int } scalar S",
+        &["type T @d(x: 1 where K: L { f: Int }", "scalar S"][..],
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}");
+      assert_eq!(
+        members_of(&answer.tree, K::Arguments, K::Argument),
+        ["x: 1"],
+        "{text}"
+      );
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+
+    for (text, kept, reports) in [
+      // `e` is then an argument's name, and the type is lost at its missing `:`.
+      (
+        "type T @d(x: 1 @e) { f: Int } scalar S",
+        &["scalar S"][..],
+        2,
+      ),
+      (
+        "union U @d(x: 1 = 2) = A | B",
+        &["union U @d(x: 1 = 2) = A | B"][..],
+        2,
+      ),
+      (
+        "type T @d(x: 1 @ e: 1) { f: Int }",
+        &["type T @d(x: 1 @ e: 1) { f: Int }"][..],
+        1,
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// A member, or a directive's name, spelled like a keyword a root restarts at with a token
+  /// behind it that may begin that definition is no evidence, wherever the chain reaches it: the
+  /// keyword may be a definition's. The list skips its junk as it always did, the owner is lost at
+  /// the `:` its next argument misses, and the root reads the definition whole, where the evidence
+  /// would have made its keyword a member or a directive, and its name and what follows the
+  /// owner's.
+  #[test]
+  fn a_member_spelled_like_a_definitions_keyword_is_no_evidence() {
+    for text in [
+      "union U @d(x: 1 = A | enum query { VALUE }",
+      "type T @d(x: 1 @a @enum query { VALUE }",
+    ] {
+      for (root, tree, _) in at_both_roots(text) {
+        assert_eq!(
+          written(&tree, K::EnumTypeDefinition),
+          ["enum query { VALUE }"],
+          "{text} at the {root} root"
+        );
+      }
+    }
+
+    // `directive` stands in the middle of the chain, and `on FIELD` behind its last directive.
+    let text = "directive @a(@e @\ndirective @b on FIELD";
+    for (root, tree, _) in at_both_roots(text) {
+      assert_eq!(
+        written(&tree, K::DirectiveDefinition),
+        ["directive @b on FIELD"],
+        "{text} at the {root} root"
+      );
+    }
+  }
+
+  /// What a look-ahead crosses on its way to its evidence is asked a token at a time, at every
+  /// depth, so a definition that begins inside it is no evidence: a keyword inside a directive's
+  /// arguments, inside a path's type arguments, on a directive and on a union's member, and inside
+  /// the body at the head; and a `)` inside a directive's arguments with a `[` still open in front
+  /// of it. The list skips its junk as it always did, and the root reads the definition, where the
+  /// evidence would have made it a value, a type argument or a member. In the first two the owner
+  /// is itself a scalar, so `S` stands beside it.
+  #[test]
+  fn a_definition_inside_what_a_look_ahead_crosses_is_no_evidence() {
+    for text in [
+      "scalar A @d(@e(x:[\nscalar S\n])",
+      "scalar A @d(@e<[\nscalar S\n]>",
+    ] {
+      for (root, tree, _) in at_both_roots(text) {
+        let scalars = written(&tree, K::ScalarTypeDefinition);
+        assert!(
+          scalars.iter().any(|scalar| scalar == "scalar S"),
+          "{text} at the {root} root: {scalars:?}"
+        );
+      }
+    }
+
+    for text in [
+      "union U @d(x: 1 = A<[\nscalar S\n]>",
+      "type T @d(x: 1 { f: Int @deprecated scalar S }",
+      "type T @d(x: 1 @e(y: [1) scalar S ])",
+    ] {
+      for (root, tree, _) in at_both_roots(text) {
+        assert_eq!(
+          written(&tree, K::ScalarTypeDefinition),
+          ["scalar S"],
+          "{text} at the {root} root"
+        );
+      }
+    }
+
+    let text = "enum E @d(x: 1 { A B scalar S } type T { f: Int }";
+    for (root, tree, _) in at_both_roots(text) {
+      assert_eq!(
+        written(&tree, K::ScalarTypeDefinition),
+        ["scalar S"],
+        "{text} at the {root} root"
+      );
+      assert_eq!(
+        written(&tree, K::ObjectTypeDefinition),
+        ["type T { f: Int }"],
+        "{text} at the {root} root"
+      );
+    }
+  }
+
+  /// A mixed root reads as an operation a `{` its scan leaves at the root, so a look-ahead finds
+  /// nothing where main would read one: at a `{` inside a directive's arguments, at the end of
+  /// input behind a body reached through a directive, and behind a body that leaves a bracket open
+  /// at its `}`, which hides from main's scan, blind to which closer answers which opener, the
+  /// definition behind it. The root reads the operation main reads, and the definition after it.
+  #[test]
+  fn an_operation_main_reads_behind_a_header_is_no_evidence() {
+    for (text, operation) in [
+      ("type T @d(@e(x: [\n{ me }\n])", "{ me }"),
+      ("type T @d(x: 1 @e @g\n{ me }", "{ me }"),
+      ("type T @d(x: 1 @e @g { f(b: 1 } scalar S", "{ f(b: 1 }"),
+    ] {
+      assert_eq!(
+        written(&parse_document(text).syntax(), K::OperationDefinition),
+        [operation],
+        "{text}"
+      );
+    }
+
+    let text = "type T @d(x: 1 @e @g { f(b: 1 } scalar S";
+    for (root, tree, _) in at_both_roots(text) {
+      assert_eq!(
+        written(&tree, K::ScalarTypeDefinition),
+        ["scalar S"],
+        "{text} at the {root} root"
+      );
+    }
+  }
+
+  /// A look-ahead crosses brackets only as deep as the parse has left, and only where each closes
+  /// the one open last: the reading that would take its evidence descends a frame for each, where
+  /// main scans them flat, and a refusal there ends the document. Inside a directive's arguments,
+  /// `}` answers no `[` under the default ceiling, and under a raised one 300 `[` nest past what a
+  /// crossing holds; inside a body, `)` answers no `[`. The type-system root lends no refusal, and
+  /// both roots read the definition behind as main does, which a refusal would have ended the
+  /// document in front of.
+  #[test]
+  fn a_look_ahead_crosses_no_deeper_than_the_parse_reads() {
+    let unpaired = format!("type T @d(x: 1 @e(y: {}1) scalar S", "[ } ".repeat(30));
+    let deep = format!(
+      "type T @d(x: 1 @e(y: {}1{}) scalar S",
+      "[".repeat(300),
+      "]".repeat(300)
+    );
+    let body = format!(
+      "type T @d(x: 1 {{ f: Int @x(a: {}1) }} scalar S",
+      "[ ) ".repeat(30)
+    );
+    for (text, limits) in [
+      (unpaired, LosslessLimits::default()),
+      (deep, LosslessLimits::with_max_nesting_depth(1000)),
+      (body, LosslessLimits::default()),
+    ] {
+      let errors = lent(&Lossless::with_limits(limits), &text);
+      assert!(
+        !errors
+          .iter()
+          .any(|(code, _)| code == "smear::syntax::nesting-limit"),
+        "{text}: {errors:?}"
+      );
+      for (root, parse) in [
+        ("mixed", parse_document_with_limits(&text, limits)),
+        (
+          "type-system",
+          parse_type_system_document_with_limits(&text, limits),
+        ),
+      ] {
+        assert_eq!(
+          written(&parse.syntax(), K::ScalarTypeDefinition),
+          ["scalar S"],
+          "{text} at the {root} root"
+        );
+      }
+    }
+  }
+
+  /// A look-ahead takes at most 256 tokens, trivia among them, from the head it is made at, so
+  /// what it lexes and gives back stays a constant there. Codex's witness stands five thousand
+  /// blanks inside the body it would cross: a look-ahead that crossed them all spent the scan
+  /// allowance with what it gave back, so that the list's next skip took one token and `T` was
+  /// lost. Here it stops at the cap, finds nothing, and leaves the allowance open, the list skips
+  /// its junk as main does, and `T` keeps its field.
+  #[test]
+  fn a_look_ahead_takes_no_more_than_its_cap() {
+    let text = ["type T @d({(x y)", &" ".repeat(5000), "}) { f: Int }"].concat();
+    assert_eq!(
+      written(&read(&text).tree, K::FieldDefinition),
+      ["f: Int"],
+      "{text}"
+    );
+  }
+
+  /// The cap counts from the head: with 246 blanks in front of `f` the look-ahead takes 256
+  /// tokens, to the blank in front of `S`, finds `scalar S` behind the body, and the list ends in
+  /// front of the body; with 247 it would take a 257th, finds nothing, and the list reads its junk
+  /// as main reads it, `f: Int` among its arguments. `S` is a definition either way.
+  #[test]
+  fn a_look_ahead_finds_its_evidence_up_to_its_cap_and_none_past_it() {
+    for (blanks, kept) in [(246, true), (247, false)] {
+      let text = ["type T @d(x: 1 {", &" ".repeat(blanks), "f: Int } scalar S"].concat();
+      let answer = read(&text);
+      let fields = written(&answer.tree, K::FieldDefinition);
+      assert_eq!(
+        fields.len(),
+        usize::from(kept),
+        "{blanks} blanks: {fields:?}"
+      );
+      let arguments = written(&answer.tree, K::Argument);
+      assert_eq!(
+        arguments.iter().any(|argument| argument == "f: Int"),
+        !kept,
+        "{blanks} blanks: {arguments:?}"
+      );
+      assert_eq!(scalars(&top(&answer.tree)), ["scalar S"], "{blanks} blanks");
+    }
+  }
+
+  /// What a look-ahead lexes is no part of the scan allowance. A run of lexer errors inside the
+  /// body it crosses is lexed whole and is no token, so the cap does not count it, and a
+  /// look-ahead that lexed five thousand of them and was charged for them spent the allowance: the
+  /// list's next scan took one token, and `T` was lost. The look-ahead's lexing is counted apart,
+  /// so the scan behind it runs as main's, and `T` keeps its field.
+  #[test]
+  fn a_look_ahead_leaves_the_scan_allowance_to_the_scans() {
+    let text = ["type T @d({(x y)", &"?".repeat(5000), "}) { f: Int }"].concat();
+    assert_eq!(
+      written(&read(&text).tree, K::FieldDefinition),
+      ["f: Int"],
+      "{text}"
+    );
+  }
+
+  /// The reading that would take a look-ahead's evidence requests a parser frame at a group's own
+  /// opener, and at `set!` or `map!` in front of the `{` it asks for next, and the look-ahead asks
+  /// for both. Codex's witness, under a nesting ceiling of one: `@e`'s arguments would take the
+  /// one frame `@d`'s leave free, and `set!` would request a second, which ends the document. The
+  /// list reads as main reads it, no root is refused, and `S` is a definition at both.
+  #[test]
+  fn a_look_ahead_asks_for_every_frame_the_reading_would_request() {
+    let text = "scalar A @d(] @e(x:set!) scalar S";
+    let limits = LosslessLimits::with_max_nesting_depth(1);
+    let errors = lent(&Lossless::with_limits(limits), text);
+    assert!(
+      !errors
+        .iter()
+        .any(|(code, _)| code == "smear::syntax::nesting-limit"),
+      "{text}: {errors:?}"
+    );
+    for (root, parse) in [
+      ("mixed", parse_document_with_limits(text, limits)),
+      (
+        "type-system",
+        parse_type_system_document_with_limits(text, limits),
+      ),
+    ] {
+      let scalars = written(&parse.syntax(), K::ScalarTypeDefinition);
+      assert!(
+        scalars.iter().any(|scalar| scalar == "scalar S"),
+        "{text} at the {root} root: {scalars:?}"
+      );
+    }
+  }
+
+  /// A brace inside a header's list stays the list's junk, as it always was, where no evidence of a
+  /// body stands behind its `}` or no `}` balances it: the list reads the members around and inside
+  /// it, and the definition keeps its own body.
+  #[test]
+  fn a_brace_inside_a_headers_list_stays_the_lists() {
+    for (text, arguments, field, reports) in [
+      (
+        "type T @d({ a: 1 }) { f: Int } scalar S",
+        &["a: 1"][..],
+        "f: Int",
+        2,
+      ),
+      (
+        "type T @d(x: 1 { a: 1 } y: 2) { f: Int } scalar S",
+        &["x: 1", "a: 1", "y: 2"][..],
+        "f: Int",
+        2,
+      ),
+      (
+        "type T @d(x: 1 { }) { f: Int } scalar S",
+        &["x: 1"][..],
+        "f: Int",
+        2,
+      ),
+      (
+        "type T @d(x: 1 { } } ) { f: Int } scalar S",
+        &["x: 1"][..],
+        "f: Int",
+        3,
+      ),
+      (
+        "type T @d(x: 1 { f: Int ) { g: Int } scalar S",
+        &["x: 1", "f: Int"][..],
+        "g: Int",
+        1,
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert_eq!(
+        members_of(&answer.tree, K::Arguments, K::Argument),
+        arguments,
+        "{text}"
+      );
+      assert_eq!(
+        members_of(&answer.tree, K::FieldsDefinition, K::FieldDefinition),
+        [field],
+        "{text}"
+      );
+      assert_eq!(scalars(&top(&answer.tree)), ["scalar S"], "{text}");
+    }
+  }
+
+  /// No valid document makes a stop: a member named like a definition's keyword or like a word its
+  /// owner reads has its `:` behind it, and a described member is a member.
+  #[test]
+  fn a_valid_header_reads_as_before() {
+    for text in [
+      "type T @d(type: 1 input: 2) { f: Int }",
+      "directive @d(on: Int repeatable: Int where: Int) on FIELD",
+      "directive @d(\"doc\" type: Int) on FIELD",
+      "scalar X @extern(lang: \"rust\", type: \"x\")",
+    ] {
+      let answer = read(text);
+      assert!(!answer.errors, "{text}");
+      assert_eq!(definitions(&answer.tree), [text], "{text}");
+    }
+  }
+
+  /// The least produce-event budget under which the parse of `text` is not refused.
+  fn least_budget(text: &str) -> usize {
+    (0..=4 * lexemes(text))
+      .find(|&max| {
+        let limits = LosslessLimits::default().with_max_produce_events(max);
+        lent(&Lossless::with_limits(limits), text)
+          .iter()
+          .all(|(code, _)| code.as_str() != "smear::syntax::token-budget")
+      })
+      .unwrap_or_else(|| panic!("{text} reads under no budget"))
+  }
+
+  /// The peek window lexes nothing twice where it meets no end of input across a run of lexer
+  /// errors: a header's argument named like a definition's keyword reads under the least
+  /// produce-event budget the same text reads under with a name that spells nothing, and so does a
+  /// described member of a directive definition, whose name's token behind stands past the cache
+  /// and is not read. With lexer errors in front of that token the window would have lexed them
+  /// all to fill its one slot, and each again where the member reads them. The last text's errors
+  /// have a `:` behind them. Where a window meets the end of input across such a run, the parse
+  /// lexes the run a second time, a ruled exception that al8n/tokora#380 tracks.
+  #[test]
+  fn the_window_lexes_nothing_twice() {
+    let text = "scalar X @extern(lang: \"rust\", type: \"x\")";
+    let limits = LosslessLimits::default().with_max_produce_events(lexemes(text) + 1);
+    assert!(
+      !read_with(&Lossless::with_limits(limits), text).errors,
+      "{text}"
+    );
+
+    for (text, plain, more) in [
+      (
+        "scalar X @extern(lang: \"rust\", type: \"x\")",
+        "scalar X @extern(lang: \"rust\", tipe: \"x\")",
+        0,
+      ),
+      (
+        "directive @d(\"doc\" type: Int) on FIELD",
+        "directive @d(\"doc\" tipe: Int) on FIELD",
+        0,
+      ),
+      (
+        "directive @d(\"doc\" type : Int) on FIELD",
+        "directive @d(\"doc\" tipe : Int) on FIELD",
+        0,
+      ),
+      (
+        "directive @d(\"doc\" type??: Int) on FIELD scalar S",
+        "directive @d(\"doc\" tipe??: Int) on FIELD scalar S",
+        0,
+      ),
+    ] {
+      assert_eq!(least_budget(text), least_budget(plain) + more, "{text}");
+    }
+  }
+
+  /// A list in a member reads as it did: inside a definition's braces a keyword is a member's name,
+  /// which loses the definition at its missing `:`, and a `{` is the list's junk.
+  #[test]
+  fn a_list_in_a_member_reads_as_before() {
+    for (text, reports) in [
+      ("type T { f: Int @d(x: 1 scalar S", 1),
+      ("type T { f(a: Int scalar S", 1),
+      ("type T { f: Int @d(x: 1 { g: Int } scalar S", 3),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert!(definitions(&answer.tree).is_empty(), "{text}");
+    }
+  }
+
+  /// Where a test says nothing the list reads its head as it always did: a keyword at the end of
+  /// input, a `{` that nothing balances, a body with junk behind it, a keyword behind a keyword,
+  /// a keyword with two blanks behind it, which the window does not see past, and a described
+  /// keyword whose token behind stands past the cache, which the window does not read.
+  #[test]
+  fn a_headers_list_reads_as_before_where_no_test_holds() {
+    for (text, kept, reports) in [
+      ("type T @d(x: 1 scalar", &[][..], 1),
+      ("type T @d(x: 1 {", &["type T @d(x: 1 {"][..], 2),
+      (
+        "type T @d(x: 1 { f: Int",
+        &["type T @d(x: 1 { f: Int"][..],
+        2,
+      ),
+      (
+        "type T @d(x: 1 { f: Int } junk scalar S",
+        &["scalar S"][..],
+        3,
+      ),
+      ("scalar A @d(x: 1 type scalar S", &["scalar S"][..], 1),
+      ("type T @d(x: 1 scalar  S", &[][..], 1),
+      ("directive @d(a: Int \"doc\" scalar S", &[][..], 1),
+      ("directive @d(a: Int \"doc\"scalar S", &[][..], 1),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// In a module a header's list stands one brace deep and still ends in front of its owner's
+  /// body: the definition keeps its field, the item behind it is the module's, and the module
+  /// closes at its own `}`, which may stand behind the body as its evidence.
+  #[test]
+  fn a_headers_list_in_a_module_leaves_the_body_to_its_owner() {
+    for (text, items) in [
+      (
+        "mod m { type T @d(x: 1 { f: Int } scalar S }",
+        &["scalar S"][..],
+      ),
+      ("mod m { type T @d(x: 1 { f: Int } }", &[][..]),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}");
+      assert_eq!(
+        members_of(&answer.tree, K::FieldsDefinition, K::FieldDefinition),
+        ["f: Int"],
+        "{text}"
+      );
+      let m = module(&answer.tree, "mod m");
+      assert_eq!(scalars(&m), items, "{text}");
+      assert!(
+        holds_a_closing_brace(&m),
+        "{text}: `m` closes at its own brace"
+      );
+    }
+  }
+
+  /// A run on a header keeps the definition. A `(` the run leaves open takes the list's `)` and
+  /// the argument in front of it (R21), and the list then ends in front of the body; where the
+  /// run's junk takes the list's `)`, the definition keeps all it writes.
+  #[test]
+  fn a_run_on_a_header_keeps_the_definition() {
+    for (operand, behind) in [
+      ("(c", " y: 2"),
+      ("([2", " y: 2"),
+      ("Url(c", " y: 2"),
+      ("( { ] }", ""),
+      ("( { > }", ""),
+      ("(1 >> 2", ""),
+    ] {
+      let text = format!("type T @d(x: 1 + {operand}{behind}) {{ f: Int }} scalar S");
+      let answer = read(&text);
+      assert_eq!(
+        members_of(&answer.tree, K::Arguments, K::Argument),
+        ["x: 1"],
+        "{text}"
+      );
+      assert_eq!(
+        members_of(&answer.tree, K::FieldsDefinition, K::FieldDefinition),
+        ["f: Int"],
+        "{text}"
+      );
+      assert_eq!(scalars(&top(&answer.tree)), ["scalar S"], "{text}");
+    }
+  }
+
+  /// A directive definition reads no location at the start of a definition: at the head of its
+  /// locations and behind a `|` such a keyword is reported as a location missing, at the keyword
+  /// and before anything behind it is read, and left to the root where a look-ahead behind that
+  /// report finds a definition starting there, across any trivia: the root reads the definition
+  /// behind. The first error is where it was, and a valid directive definition makes no report.
+  #[test]
+  fn a_directive_definition_reads_no_location_at_the_start_of_a_definition() {
+    // Each with the token its first error stands at: the `:` its member misses behind the list,
+    // and the `on` or the location missing at the keyword.
+    for (text, kept, first) in [
+      (
+        "directive @d(a: Int scalar S",
+        &["directive @d(a: Int", "scalar S"][..],
+        "S",
+      ),
+      (
+        "directive @d scalar S",
+        &["directive @d", "scalar S"][..],
+        "scalar",
+      ),
+      (
+        "directive @d on scalar S",
+        &["directive @d on", "scalar S"][..],
+        "scalar",
+      ),
+      (
+        "directive @d on scalar  S",
+        &["directive @d on", "scalar  S"][..],
+        "scalar",
+      ),
+      (
+        "directive @d(a: Int repeatable on scalar  S",
+        &["directive @d(a: Int repeatable on", "scalar  S"][..],
+        "on",
+      ),
+      (
+        "directive @d on FIELD | type U { g: Int }",
+        &["directive @d on FIELD |", "type U { g: Int }"][..],
+        "type",
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+      let at = text.rfind(first).expect("the first error's token");
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(
+          String::from("smear::syntax::unexpected-token"),
+          at..at + first.len()
+        )),
+        "{text}"
+      );
+    }
+
+    // The keyword's report is made before the look-ahead lexes the character behind it, at the
+    // head of the locations and behind a `|` alike.
+    for text in [
+      "directive @d on scalar?S",
+      "directive @d on FIELD | scalar?S",
+    ] {
+      let at = text.find("scalar").expect("the keyword");
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(
+          String::from("smear::syntax::unexpected-token"),
+          at..at + "scalar".len()
+        )),
+        "{text}"
+      );
+    }
+
+    let text = "directive @d on FIELD | OBJECT scalar S";
+    let answer = read(text);
+    assert_eq!(answer.reports, 0, "{text}");
+    assert_eq!(
+      definitions(&answer.tree),
+      ["directive @d on FIELD | OBJECT", "scalar S"],
+      "{text}"
+    );
+  }
+
+  /// A location spelled like a keyword is a location misspelled wherever what stands behind it does
+  /// not make the two a definition's head, as main reads it: the name is reported, and it stays in
+  /// the locations with every location behind it. A `|` behind it lost the locations behind the
+  /// `|`, since no definition reads one behind its keyword. Nor does `scalar` read a description's
+  /// string, a module's `}` or the definition's own `where`, `schema` a name, `extend` a name that
+  /// is no keyword of what it extends, or `directive` a `|`. A name behind `scalar` and `type`
+  /// does make a head: the cells above.
+  #[test]
+  fn a_location_spelled_like_a_keyword_is_one_where_no_definition_heads_there() {
+    for (text, location, locations) in [
+      ("directive @d on scalar | FIELD", "scalar", "scalar | FIELD"),
+      (
+        "directive @d on FIELD | scalar | OBJECT",
+        "scalar",
+        "FIELD | scalar | OBJECT",
+      ),
+      (
+        "directive @d on scalar \"doc\" type U { g: Int }",
+        "scalar",
+        "scalar",
+      ),
+      ("directive @d on schema FIELD", "schema", "schema"),
+      ("directive @d on extend FIELD", "extend", "extend"),
+      (
+        "directive @d on directive | FIELD",
+        "directive",
+        "directive | FIELD",
+      ),
+      ("mod m { directive @d on scalar }", "scalar", "scalar"),
+      (
+        "directive @d<A>(x: A) on scalar where A: Node",
+        "scalar",
+        "scalar",
+      ),
+    ] {
+      assert_eq!(
+        written(&read(text).tree, K::DirectiveLocations),
+        [locations],
+        "{text}"
+      );
+      let at = text.rfind(location).expect("the location");
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(
+          String::from("smear::syntax::unexpected-token"),
+          at..at + location.len()
+        )),
+        "{text}"
+      );
+    }
+
+    let text = "directive @d on scalar \"doc\" type U { g: Int }";
+    let kept = definitions(&read(text).tree);
+    assert!(
+      kept
+        .iter()
+        .any(|definition| definition == "\"doc\" type U { g: Int }"),
+      "{text}: {kept:?}"
+    );
+    let text = "mod m { directive @d on scalar }";
+    assert_eq!(
+      written(&read(text).tree, K::ModDefinition),
+      [text],
+      "{text}"
+    );
+    let text = "directive @d<A>(x: A) on scalar where A: Node";
+    assert_eq!(
+      written(&read(text).tree, K::WhereClause),
+      ["where A: Node"],
+      "{text}"
+    );
+  }
+
+  // ── The location rule: a keyword-spelled location decided by heads and headers ────────────
+
+  /// `text` at the root `root` names, `"mixed"` or `"type-system"`, through the doors.
+  fn parse_at(root: &str, text: &str) -> Parse {
+    let parse = if root == "mixed" {
+      parse_document(text)
+    } else {
+      parse_type_system_document(text)
+    };
+    assert_eq!(
+      parse.syntax().text().to_string(),
+      text,
+      "{root}: the tree spells its text"
+    );
+    parse
+  }
+
+  /// The counted nodes directly under the document's node, at either root, each as its kind and
+  /// as it is written: every node there but an `Error`.
+  fn counted(tree: &SyntaxNode) -> Vec<(K, String)> {
+    tree
+      .children()
+      .find(|node: &SyntaxNode| matches!(node.kind(), K::Document | K::TypeSystemDocument))
+      .expect("the document's node")
+      .children()
+      .filter(|node: &SyntaxNode| node.kind() != K::Error)
+      .map(|node: SyntaxNode| (node.kind(), node.text().to_string().trim().to_string()))
+      .collect()
+  }
+
+  /// Where the error diagnostics of `parse` start, in the order it holds them.
+  fn error_starts(parse: &Parse) -> Vec<usize> {
+    parse
+      .diagnostics()
+      .iter()
+      .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+      .map(|diagnostic| diagnostic.span().start)
+      .collect()
+  }
+
+  /// One acceptance row of the location rule: a text, the roots it is read at, the counted nodes
+  /// it builds there, its `DirectiveLocations`, and the token its first error stands at, as the
+  /// token and how many of its spellings stand in front of it.
+  type LocationRow = (
+    &'static str,
+    &'static [&'static str],
+    &'static [(K, &'static str)],
+    &'static [&'static str],
+    Option<(&'static str, usize)>,
+  );
+
+  /// Each row read at each of its roots: the counted nodes, the locations, and the first error,
+  /// which the layer lends as the unexpected token at the keyword-spelled location.
+  fn holds_location_rows(rows: &[LocationRow]) {
+    for &(text, roots, nodes, locations, first) in rows {
+      for &root in roots {
+        let parse = parse_at(root, text);
+        let tree: SyntaxNode = parse.syntax();
+        let expected: Vec<(K, String)> = nodes
+          .iter()
+          .map(|&(kind, written)| (kind, written.to_string()))
+          .collect();
+        assert_eq!(counted(&tree), expected, "{root}: {text}");
+        assert_eq!(
+          written(&tree, K::DirectiveLocations),
+          locations,
+          "{root}: {text}"
+        );
+        let at = first.map(|(token, nth)| {
+          let at = text
+            .match_indices(token)
+            .nth(nth)
+            .expect("the first error's token")
+            .0;
+          at..at + token.len()
+        });
+        assert_eq!(
+          error_starts(&parse).first().copied(),
+          at.clone().map(|at| at.start),
+          "{root}: {text}"
+        );
+        if root == "type-system" {
+          assert_eq!(
+            lent(&Lossless::new(), text).first(),
+            at.map(|at| (String::from("smear::syntax::unexpected-token"), at))
+              .as_ref(),
+            "{text}"
+          );
+        }
+      }
+    }
+  }
+
+  const BOTH: &[&str] = &["mixed", "type-system"];
+  const MIXED: &[&str] = &["mixed"];
+  const SCHEMA: &[&str] = &["type-system"];
+
+  /// al8n/smear#302, H5 and the pair the brief names, GraphQLx's twin: where the definition a
+  /// keyword-spelled location begins reads its head and its header clean, and main's reading of
+  /// the token behind the name builds nothing there, the locations end in front of it and the root
+  /// reads the definition; everywhere else the name is a location, as main reads it.
+  #[test]
+  fn the_location_rule_decides_the_issues_cells() {
+    holds_location_rows(&[
+      // R1 to R5.
+      (
+        "directive @d on scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on scalar | FIELD",
+        BOTH,
+        &[(K::DirectiveDefinition, "directive @d on scalar | FIELD")],
+        &["scalar | FIELD"],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on FIELD | scalar | OBJECT",
+        BOTH,
+        &[(
+          K::DirectiveDefinition,
+          "directive @d on FIELD | scalar | OBJECT",
+        )],
+        &["FIELD | scalar | OBJECT"],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on scalar type",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ScalarTypeDefinition, "scalar type"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on fragment on scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on fragment"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["fragment"],
+        Some(("fragment", 0)),
+      ),
+      // R6 and R6': a fragment's head at a mixed root; at a type-system root its keyword is junk.
+      (
+        "directive @d on FIELD | fragment<T> F on Node { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::FragmentDefinition, "fragment<T> F on Node { f }"),
+        ],
+        &["FIELD |"],
+        Some(("fragment", 0)),
+      ),
+      (
+        "directive @d on FIELD | fragment<T> F on Node { f }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on FIELD | fragment")],
+        &["FIELD | fragment"],
+        Some(("fragment", 0)),
+      ),
+      // R7: main's own clause has no path head at the `{`.
+      (
+        "directive @d on FIELD | type where { f: Int }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::ObjectTypeDefinition, "type where { f: Int }"),
+        ],
+        &["FIELD |"],
+        Some(("type", 0)),
+      ),
+      // R8: a block string behind `use` is a part of the head reported, and the description is
+      // the scalar's.
+      (
+        "directive @d on use \"\"\"Docs\"\"\" scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on use"),
+          (K::ScalarTypeDefinition, "\"\"\"Docs\"\"\" scalar S"),
+        ],
+        &["use"],
+        Some(("use", 0)),
+      ),
+      // R9 and R9'.
+      (
+        "directive @d on schema { viewer }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on schema"),
+          (K::OperationDefinition, "{ viewer }"),
+        ],
+        &["schema"],
+        Some(("schema", 0)),
+      ),
+      (
+        "directive @d on schema { viewer }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on schema")],
+        &["schema"],
+        Some(("schema", 0)),
+      ),
+      // R10.
+      (
+        "directive @d on extend scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on extend"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["extend"],
+        Some(("extend", 0)),
+      ),
+      // H5a to H5c.
+      (
+        "directive @d scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on FIELD | type U { g: Int }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::ObjectTypeDefinition, "type U { g: Int }"),
+        ],
+        &["FIELD |"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on FIELD | OBJECT scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD | OBJECT"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["FIELD | OBJECT"],
+        None,
+      ),
+      // T1.
+      (
+        "directive @d on scalar type Foo { }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on scalar"),
+          (K::ObjectTypeDefinition, "type Foo { }"),
+        ],
+        &["scalar"],
+        Some(("scalar", 0)),
+      ),
+    ]);
+  }
+
+  /// §5.2's further cases in GraphQLx: the root class, LG2's two clauses, the ties the rule cannot
+  /// improve, the parts it does not read, and its own refusals.
+  #[test]
+  fn the_location_rule_decides_the_further_cases() {
+    holds_location_rows(&[
+      // F2.
+      (
+        "directive @d on query Q { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::OperationDefinition, "query Q { f }"),
+        ],
+        &[],
+        Some(("query", 0)),
+      ),
+      (
+        "directive @d on query Q { f }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on query")],
+        &["query"],
+        Some(("query", 0)),
+      ),
+      // F3 and F4.
+      (
+        "directive @d on query { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::OperationDefinition, "query { f }"),
+        ],
+        &[],
+        Some(("query", 0)),
+      ),
+      (
+        "directive @d on mutation { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::OperationDefinition, "mutation { f }"),
+        ],
+        &[],
+        Some(("mutation", 0)),
+      ),
+      // F6.
+      (
+        "directive @d on schema { query: Q }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on schema"),
+          (K::OperationDefinition, "{ query: Q }"),
+        ],
+        &["schema"],
+        Some(("schema", 0)),
+      ),
+      (
+        "directive @d on schema { query: Q }",
+        SCHEMA,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::SchemaDefinition, "schema { query: Q }"),
+        ],
+        &[],
+        Some(("schema", 0)),
+      ),
+      // F7.
+      (
+        "directive @d on schema @dir { query: Q }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::SchemaDefinition, "schema @dir { query: Q }"),
+        ],
+        &[],
+        Some(("schema", 0)),
+      ),
+      // F12: an import's string is a description to main, a tie the rule cannot improve.
+      (
+        "directive @d on use \"pkg\" scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on use"),
+          (K::ScalarTypeDefinition, "\"pkg\" scalar S"),
+        ],
+        &["use"],
+        Some(("use", 0)),
+      ),
+      // F15 and F24.
+      (
+        "directive @d on extend schema @dir",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::SchemaExtension, "extend schema @dir"),
+        ],
+        &[],
+        Some(("extend", 0)),
+      ),
+      (
+        "directive @d on extend type T { f: Int }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ObjectTypeExtension, "extend type T { f: Int }"),
+        ],
+        &[],
+        Some(("extend", 0)),
+      ),
+      // F16.
+      (
+        "directive @d on directive @scalar on FIELD",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on directive"),
+          (K::ScalarTypeDefinition, "scalar on"),
+        ],
+        &["directive"],
+        Some(("directive", 1)),
+      ),
+      // F17 and V5.
+      (
+        "directive @d on type T { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f }"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T { f }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on type")],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      // V1.
+      (
+        "directive @d on schema @x { viewer }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on schema"),
+          (K::OperationDefinition, "{ viewer }"),
+        ],
+        &["schema"],
+        Some(("schema", 0)),
+      ),
+    ]);
+  }
+
+  /// N2f's own rows in GraphQLx: the brace a header's arguments may hold, the vetoes a header and
+  /// a body's first member make, a `where` clause on a header, the reading order at a definition
+  /// named `where`, and a `use` item's alias.
+  #[test]
+  fn the_location_rule_reads_the_competing_header() {
+    holds_location_rows(&[
+      // N1.
+      (
+        "directive @d on type T @auth(rules: { allow: owner }) { f: Int }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (
+            K::ObjectTypeDefinition,
+            "type T @auth(rules: { allow: owner }) { f: Int }",
+          ),
+        ],
+        &[],
+        Some(("type", 0)),
+      ),
+      // N2.
+      (
+        "directive @d on scalar W @e(y: 2 scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on scalar"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["scalar"],
+        Some(("scalar", 0)),
+      ),
+      // N3 and N4.
+      (
+        "directive @d on union U = A | scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on union"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["union"],
+        Some(("union", 0)),
+      ),
+      (
+        "directive @d on directive @e on scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on directive"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["directive"],
+        Some(("directive", 1)),
+      ),
+      // N5 and N6.
+      (
+        "directive @d on type T { \"doc\" } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ \"doc\" }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T { \"doc\" } scalar S",
+        SCHEMA,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on input V { h(a: Int): Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on input"),
+          (K::OperationDefinition, "{ h(a: Int): Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["input"],
+        Some(("input", 0)),
+      ),
+      (
+        "directive @d on input V { h(a: Int): Int } scalar S",
+        SCHEMA,
+        &[
+          (K::DirectiveDefinition, "directive @d on input"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["input"],
+        Some(("input", 0)),
+      ),
+      // N7 and N8.
+      (
+        "directive @d on type T { 1 f: Int } scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ObjectTypeDefinition, "type T { 1 f: Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on enum Kind { scalar object } scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::EnumTypeDefinition, "enum Kind { scalar object }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("enum", 0)),
+      ),
+      // N9: a `where` makes the body required.
+      (
+        "directive @d on type T where K: L scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      // N10: behind a definition named `where`, `implements` is the header's own word.
+      (
+        "directive @d on scalar where implements I scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ScalarTypeDefinition, "scalar where implements I"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+      // N12: the alias is a header name.
+      (
+        "directive @d on use a::b as scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on use"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["use"],
+        Some(("use", 0)),
+      ),
+      // The owner's words are asked at every name at the top of a directive's arguments, a value
+      // behind its `:` among them, which is stricter than the production and reads as main: an
+      // accepted case (Codex R9, F2(b), withdrawn by design rev 3.2).
+      (
+        "directive @d on FIELD | directive @e @tag(mode: on) on FIELD",
+        BOTH,
+        &[(K::DirectiveDefinition, "directive @d on FIELD | directive")],
+        &["FIELD | directive"],
+        Some(("directive", 1)),
+      ),
+      // Codex R9, F7: the clause's window declines another predicate at `junk`, so the production
+      // stops there, where the body must stand, and the header is not clean.
+      (
+        "directive @d on type T where A: B junk { f: Int }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f: Int }"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T where A: B junk { f: Int }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on type")],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      // Codex R10: behind a first `..::` a path reads only more of them before its name, so a
+      // `~::` or a `^::` there is no path, and main keeps the operation and the scalar; the valid
+      // `..::..::P` reads as the rule decides it.
+      (
+        "directive @d on type T where A: B ..::~::P: Q { f: Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f: Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T where A: B ..::^::P: Q { f: Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f: Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T where A: B ..::..::P: Q { f: Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (
+            K::ObjectTypeDefinition,
+            "type T where A: B ..::..::P: Q { f: Int }",
+          ),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("type", 0)),
+      ),
+      // Codex R9, F8: a module's header is its body's `{` and the first item's must step.
+      (
+        "directive @d on mod M scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on mod"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["mod"],
+        Some(("mod", 0)),
+      ),
+      (
+        "directive @d on mod M { viewer }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on mod"),
+          (K::OperationDefinition, "{ viewer }"),
+        ],
+        &["mod"],
+        Some(("mod", 0)),
+      ),
+      // H6's GraphQLx `where` trade, as ruled: main's own clause raises at `scalar`, so main keeps
+      // `scalar S` alone, and the stop keeps the directive definition, `scalar where` and
+      // `type scalar`.
+      (
+        "directive @d on scalar where type scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ScalarTypeDefinition, "scalar where"),
+          (K::ObjectTypeDefinition, "type scalar"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+    ]);
+  }
+
+  /// The losses the rule keeps, as ruled, and its refusals that read as main: F18, N11 and V7 as
+  /// in GraphQL, and F14, an extension of a rooted name, which the rule gives up to LG7.
+  #[test]
+  fn the_location_rule_keeps_its_ruled_losses() {
+    let text = "directive @d on type U { g: Int\nscalar S";
+    let parse = parse_at("type-system", text);
+    let tree: SyntaxNode = parse.syntax();
+    assert!(written(&tree, K::DirectiveLocations).is_empty(), "{text}");
+    let nodes = counted(&tree);
+    assert_eq!(
+      nodes.first(),
+      Some(&(K::DirectiveDefinition, String::from("directive @d on"))),
+      "{text}"
+    );
+    assert!(
+      !nodes.contains(&(K::ScalarTypeDefinition, String::from("scalar S"))),
+      "{text}: {nodes:?}"
+    );
+
+    let text = "directive @d on schema @x { query: Q viewer }";
+    let parse = parse_at("mixed", text);
+    let tree: SyntaxNode = parse.syntax();
+    assert!(written(&tree, K::DirectiveLocations).is_empty(), "{text}");
+    let nodes = counted(&tree);
+    assert_eq!(
+      nodes.first(),
+      Some(&(K::DirectiveDefinition, String::from("directive @d on"))),
+      "{text}"
+    );
+    assert!(
+      nodes
+        .iter()
+        .all(|(kind, _)| *kind != K::OperationDefinition),
+      "{text}: {nodes:?}"
+    );
+
+    let text = format!(
+      "directive @d on type T @e(y: {}1) scalar S",
+      "[ } ".repeat(30)
+    );
+    for root in BOTH {
+      let parse = parse_at(root, &text);
+      let tree: SyntaxNode = parse.syntax();
+      assert_eq!(
+        written(&tree, K::DirectiveLocations),
+        ["type"],
+        "{root}: {text}"
+      );
+      let nodes = counted(&tree);
+      assert_eq!(
+        nodes.first(),
+        Some(&(K::DirectiveDefinition, String::from("directive @d on type"))),
+        "{root}: {text}"
+      );
+      assert_eq!(
+        nodes.last(),
+        Some(&(K::ScalarTypeDefinition, String::from("scalar S"))),
+        "{root}: {text}"
+      );
+    }
+
+    let text = "directive @d on extend type ~::T @dir";
+    for root in BOTH {
+      let parse = parse_at(root, text);
+      let tree: SyntaxNode = parse.syntax();
+      assert_eq!(
+        written(&tree, K::DirectiveLocations),
+        ["extend"],
+        "{root}: {text}"
+      );
+      let at = text.find("extend").expect("the location");
+      assert_eq!(error_starts(&parse).first(), Some(&at), "{root}: {text}");
+    }
+  }
+
+  /// One row of the conformance table (LG8): the root, the text `h` a reader reads, the tail that
+  /// completes it to a whole definition, whether the readers read it clean, whether the decision
+  /// is asserted, which a `use` item's inline string is not, since main's reading of a string
+  /// succeeds, and whether the production's own reports are asserted, which a row that varies a
+  /// part the reader does not read, or a name `may_start` refuses, does not.
+  type ConformanceRow = (&'static str, &'static str, &'static str, bool, bool, bool);
+
+  /// Each row's two assertions. The decision: behind `directive @d on FIELD | `, `h` ends the
+  /// locations exactly where the row reads clean. The production: `h` completed and standing alone
+  /// at the same root makes no report inside `h` exactly where the row reads clean.
+  fn holds_conformance(rows: &[ConformanceRow]) {
+    for &(root, h, tail, clean, decision, production) in rows {
+      if decision {
+        let text = format!("directive @d on FIELD | {h}");
+        let tree: SyntaxNode = parse_at(root, &text).syntax();
+        assert_eq!(
+          written(&tree, K::DirectiveLocations)
+            .first()
+            .map(String::as_str)
+            == Some("FIELD |"),
+          clean,
+          "{root}: the decision at {h:?}"
+        );
+      }
+      if production {
+        let whole = format!("{h}{tail}");
+        let inside = error_starts(&parse_at(root, &whole))
+          .into_iter()
+          .filter(|start| *start < h.len())
+          .count();
+        assert_eq!(inside == 0, clean, "{root}: the production at {whole:?}");
+      }
+    }
+  }
+
+  /// The conformance table: for each row of the head and header tables, its clean form and one
+  /// variant for each step it names, each read by the rule and by the production it stands for.
+  #[test]
+  fn the_location_rules_readers_conform_to_their_productions() {
+    holds_conformance(&[
+      // The type kinds' heads and a module's: the name.
+      ("mixed", "scalar S", "", true, true, true),
+      ("type-system", "scalar S", "", true, true, true),
+      ("type-system", "scalar 1", "", false, true, true),
+      ("type-system", "type T", "", true, true, true),
+      ("type-system", "type 1", "", false, true, true),
+      ("type-system", "interface I", "", true, true, true),
+      ("type-system", "union U", "", true, true, true),
+      ("type-system", "enum E", "", true, true, true),
+      ("type-system", "input I", "", true, true, true),
+      ("type-system", "input 1", "", false, true, true),
+      ("type-system", "mod m { scalar", " S }", true, true, true),
+      ("type-system", "mod m { }", "", true, true, true),
+      ("type-system", "mod 1", " { scalar S }", false, true, true),
+      // A module's header (Codex R9, F8): its body's `{` and the first item's must step.
+      ("type-system", "mod m scalar", " S", false, true, true),
+      ("type-system", "mod m { viewer", " }", false, true, true),
+      // A directive definition's head.
+      ("type-system", "directive @e on FIELD", "", true, true, true),
+      ("type-system", "directive e on FIELD", "", false, true, true),
+      (
+        "type-system",
+        "directive @ 1 on FIELD",
+        "",
+        false,
+        true,
+        true,
+      ),
+      // A schema's head: its directives' paths, its block's `{` and first mapping.
+      ("type-system", "schema { query: Q", " }", true, true, true),
+      ("mixed", "schema @x { query: Q", " }", true, true, true),
+      (
+        "type-system",
+        "schema @a::x { query: Q",
+        " }",
+        true,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "schema { query: ~::Q",
+        " }",
+        true,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "schema @ 1 { query: Q",
+        " }",
+        false,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "schema @~ x { query: Q",
+        " }",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "schema { query Q", " }", false, true, true),
+      ("type-system", "schema { query: 1", " }", false, true, true),
+      ("type-system", "schema @x 1", "", false, true, true),
+      ("type-system", "schema { viewer: Q", " }", false, true, true),
+      ("type-system", "schema { }", "", false, true, true),
+      ("type-system", "schema {", "", false, true, true),
+      ("type-system", "schema { 1: Q", " }", false, true, true),
+      (
+        "type-system",
+        "schema @x(a: 1) { query: Q",
+        " }",
+        false,
+        true,
+        false,
+      ),
+      (
+        "type-system",
+        "schema @x<T> { query: Q",
+        " }",
+        false,
+        true,
+        false,
+      ),
+      // An operation's head, at a mixed root.
+      ("mixed", "query Q {", " f }", true, true, true),
+      ("mixed", "query {", " f }", true, true, true),
+      ("mixed", "mutation M {", " f }", true, true, true),
+      ("mixed", "subscription S {", " f }", true, true, true),
+      ("mixed", "query Q<T> {", " f }", true, true, true),
+      ("mixed", "query Q<> {", " f }", false, true, true),
+      ("mixed", "query Q 1", "", false, true, true),
+      ("mixed", "query Q<T = Int> {", " f }", false, true, false),
+      ("mixed", "query Q($v: Int) {", " f }", false, true, false),
+      ("mixed", "query Q @x {", " f }", false, true, false),
+      ("mixed", "query Q where T: U {", " f }", false, true, false),
+      // A fragment's head, at a mixed root.
+      ("mixed", "fragment F on T {", " f }", true, true, true),
+      ("mixed", "fragment<T> F on T {", " f }", true, true, true),
+      ("mixed", "fragment F<T> on T {", " f }", true, true, true),
+      ("mixed", "fragment F on a::T {", " f }", true, true, true),
+      ("mixed", "fragment 1 on T {", " f }", false, true, true),
+      ("mixed", "fragment<> F on T {", " f }", false, true, true),
+      ("mixed", "fragment F T {", " f }", false, true, true),
+      ("mixed", "fragment F on 1 {", " f }", false, true, true),
+      ("mixed", "fragment F on ~T {", " f }", false, true, true),
+      ("mixed", "fragment F on T 1", "", false, true, true),
+      ("mixed", "fragment F on T<U> {", " f }", false, true, false),
+      ("mixed", "fragment F on T @x {", " f }", false, true, false),
+      // An extension's head: the kind, one plain name and the first part of its tail.
+      (
+        "type-system",
+        "extend type T implements I",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "extend type T @x", "", true, true, true),
+      (
+        "type-system",
+        "extend type T where K: L",
+        " { f: Int }",
+        true,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "extend type T {",
+        " f: Int }",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "extend interface I @x", "", true, true, true),
+      ("type-system", "extend input I @x", "", true, true, true),
+      ("type-system", "extend union U = A", "", true, true, true),
+      (
+        "type-system",
+        "extend union U implements I",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "extend enum E {", " A }", true, true, true),
+      ("type-system", "extend schema @x", "", true, true, true),
+      (
+        "type-system",
+        "extend schema { query: Q",
+        " }",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "extend type 1 @x", "", false, true, true),
+      ("type-system", "extend type T @ 1", "", false, true, true),
+      ("type-system", "extend type T 1", "", false, true, true),
+      (
+        "type-system",
+        "extend type T implements 1",
+        "",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "extend union U = 1", "", false, true, true),
+      ("type-system", "extend schema 1", "", false, true, true),
+      (
+        "type-system",
+        "extend type T where K<V>: L",
+        " { f: Int }",
+        false,
+        true,
+        false,
+      ),
+      ("type-system", "extend type a::T @x", "", false, true, false),
+      // A `use` item's head: its tree's first part.
+      ("type-system", "use a", "", true, true, true),
+      ("type-system", "use ~::a", "", true, true, true),
+      ("type-system", "use ^::a", "", true, true, true),
+      ("type-system", "use ..::a", "", true, true, true),
+      ("type-system", "use ~::*", "", true, true, true),
+      ("type-system", "use ~::{", " b }", true, true, true),
+      ("type-system", "use \"pkg\"", "", true, false, true),
+      ("type-system", "use ~ a", "", false, true, true),
+      ("type-system", "use 1", "", false, true, true),
+      ("type-system", "use \"\"\"pkg\"\"\"", "", false, true, true),
+      ("type-system", "use ~:: 1", "", false, true, true),
+      // The headers, each behind a plain name.
+      (
+        "type-system",
+        "scalar S<T> implements I @x where T: U",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "scalar S<>", "", false, true, true),
+      ("type-system", "scalar S<T", "", false, true, true),
+      (
+        "type-system",
+        "scalar S implements 1",
+        "",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "scalar S @ 1", "", false, true, true),
+      ("type-system", "scalar S @x(a: 1", "", false, true, true),
+      (
+        "type-system",
+        "scalar S @x(a: { b: 1 })",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "scalar S where 1", "", false, true, true),
+      ("type-system", "scalar S where T U", "", false, true, true),
+      ("type-system", "scalar S where T: 1", "", false, true, true),
+      (
+        "type-system",
+        "type T<U> implements I @x where U: V {",
+        " f: Int }",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "type T where U: V 1", "", false, true, true),
+      // Behind a first `..::` a further predicate's path reads only more of them (Codex R10).
+      (
+        "type-system",
+        "type T where A: B ..::~::P: Q {",
+        " f: Int }",
+        false,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "type T where A: B ..::..::P: Q {",
+        " f: Int }",
+        true,
+        true,
+        true,
+      ),
+      // The clause's window declines at a name or a sigil, where the production stops and the
+      // body must stand (Codex R9, F7).
+      (
+        "type-system",
+        "type T where U: V junk {",
+        " f: Int }",
+        false,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "type T where U: V ~ {",
+        " f: Int }",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "type T { f 1", " }", false, true, true),
+      ("type-system", "type T { \"doc\" 1", " }", false, true, true),
+      (
+        "type-system",
+        "interface I @x {",
+        " f: Int }",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "input I @x {", " a: Int }", true, true, true),
+      ("type-system", "input I { a 1", " }", false, true, true),
+      ("type-system", "enum E<T> @x {", " A }", true, true, true),
+      (
+        "type-system",
+        "union U = A | B where A: C",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "union U = 1", "", false, true, true),
+      ("type-system", "union U where A: B", "", false, true, true),
+      (
+        "type-system",
+        "directive @e<T>(a: T) @x repeatable on FIELD where T: U",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "directive @e FIELD", "", false, true, true),
+      ("type-system", "directive @e on 1", "", false, true, true),
+      (
+        "type-system",
+        "directive @e on FIELD | foo",
+        "",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "use a::b::c", "", true, true, true),
+      ("type-system", "use a::*", "", true, true, true),
+      ("type-system", "use a::{", " b }", true, true, true),
+      ("type-system", "use a as b", "", true, true, true),
+      ("type-system", "use a:: 1", "", false, true, true),
+      ("type-system", "use a as 1", "", false, true, true),
+      ("type-system", "use a::* as b", "", false, true, true),
+      // The owner's words, asked at every name at the top of the group, a value, a default and a
+      // path segment among them: stricter than the production, which reads these with no report,
+      // so they read as main and assert the decision alone (Codex R9, F2(b), accepted).
+      (
+        "type-system",
+        "directive @e @tag(mode: on) on FIELD",
+        "",
+        false,
+        true,
+        false,
+      ),
+      (
+        "type-system",
+        "directive @e(a: Mode = on) on FIELD",
+        "",
+        false,
+        true,
+        false,
+      ),
+      (
+        "type-system",
+        "directive @e @tag(mode: Mode::on) on FIELD",
+        "",
+        false,
+        true,
+        false,
+      ),
+      // A name `may_start` refuses, and a `const` block, read as main; the production reads them
+      // with no report.
+      ("type-system", "use a::scalar S", "", false, true, false),
+      (
+        "type-system",
+        "scalar S @x(a: const { 1 })",
+        "",
+        false,
+        true,
+        false,
+      ),
+    ]);
+  }
+
+  /// The report at a head no valid list holds is made before the look-ahead behind it, so no
+  /// produce-event budget can stop the parse in front of it: under every budget the parse either
+  /// stops before it reaches the `{`, with the budget's refusal its one error, or lends the
+  /// unexpected token at the `{` first.
+  #[test]
+  fn a_headers_report_comes_before_its_look_ahead_under_every_budget() {
+    let text = "type T @d(x: 1 { f: Int } scalar S";
+    let at = text.find('{').expect("the body's brace");
+    let brace = (String::from("smear::syntax::unexpected-token"), at..at + 1);
+    let mut reached = 0usize;
+    for max in 0..=4 * lexemes(text) {
+      let limits = LosslessLimits::default().with_max_produce_events(max);
+      let errors = lent(&Lossless::with_limits(limits), text);
+      if errors.len() == 1 && errors[0].0 == "smear::syntax::token-budget" {
+        continue;
+      }
+      reached += 1;
+      assert_eq!(
+        errors.first(),
+        Some(&brace),
+        "max_produce_events({max}): {errors:?}"
+      );
+    }
+    assert!(reached > 0, "no budget let the parse reach the brace");
+  }
+
+  /// A stop's report is built from the token the window found, so no budget spent behind that
+  /// window can leave the stop without it: under every produce-event budget the parse either stops
+  /// before the report, with the budget's refusal its one error, or lends the `:` missing at `S`
+  /// first. A window the refusal cuts short is no answer, and the member's own read meets the
+  /// refusal. In the last two texts the token behind `scalar` stands past the cache, no stop is
+  /// made, and the member misses its `:` there itself.
+  #[test]
+  fn a_stops_report_comes_from_the_window_that_found_it() {
+    for text in [
+      "type T @d(x: 1 scalar S",
+      "directive @d(\"d\"scalar S",
+      "directive @d(\"d\" scalar S",
+    ] {
+      let at = text.rfind('S').expect("the name behind the keyword");
+      let colon = (String::from("smear::syntax::unexpected-token"), at..at + 1);
+      let mut reached = 0usize;
+      for max in 0..=4 * lexemes(text) {
+        let limits = LosslessLimits::default().with_max_produce_events(max);
+        let errors = lent(&Lossless::with_limits(limits), text);
+        if errors.len() == 1 && errors[0].0 == "smear::syntax::token-budget" {
+          continue;
+        }
+        reached += 1;
+        assert_eq!(
+          errors.first(),
+          Some(&colon),
+          "{text} under max_produce_events({max}): {errors:?}"
+        );
+      }
+      assert!(
+        reached > 0,
+        "{text}: no budget let the parse reach the report"
+      );
+    }
+  }
+
+  /// A lexer's error in front of a stop's report keeps its place: the window lexes no further than
+  /// the member there reads to its `:`, so the unknown character is the first error, in both
+  /// layers, as it always was.
+  #[test]
+  fn a_lexers_error_behind_a_keyword_on_a_header_keeps_its_place() {
+    let text = "type T @d(x: 1 scalar ? S";
+    let at = text.find('?').expect("the unknown character");
+    let unknown = (String::from("smear::syntax::unknown-character"), at..at + 1);
+    assert_eq!(
+      lent(&Lossless::new(), text).first(),
+      Some(&unknown),
+      "{text}"
+    );
+
+    let mut syntactic: Vec<GraphqlxError<&str>> = Vec::new();
+    let _ = Syntactic::new().type_system_document(text, &mut syntactic);
+    let first = syntactic
+      .first()
+      .expect("the syntactic layer refuses the text");
+    let span = first.primary().span();
+    assert_eq!(
+      (
+        String::from(first.code().as_str()),
+        span.map_or(0, |span| span.start())..span.map_or(0, |span| span.end()),
+      ),
+      unknown,
+      "{text}"
     );
   }
 
