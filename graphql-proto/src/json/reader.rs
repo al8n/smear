@@ -56,9 +56,10 @@
 //! - **One allocation each.** The arena is reserved at the input's length before the first byte is
 //!   read, so by the bound above it never grows. The entries, the stack of open arrays and objects
 //!   and the open objects' names grow as `std` grows a vector until doubling would pass what one
-//!   allocation of them can hold, `isize::MAX` bytes; then to that ceiling, once, and one element
-//!   more is [`ReadErrorKind::TapeTooLarge`]. Doubling past it, as `Vec::push` does, would panic on
-//!   a 32-bit target instead.
+//!   allocation of them can hold, `isize::MAX` bytes; then to that ceiling, once, and a value or name
+//!   that would need one element more is [`ReadErrorKind::TapeTooLarge`] at its first byte, before
+//!   any of it is read. Doubling past it, as `Vec::push` does, would panic on a 32-bit target
+//!   instead.
 //!
 //! Below those ceilings an allocator that refuses aborts the process, as `Vec` and `String` do.
 //! The bounds above are stated on the input, and the caller bounds the input: the machine refuses
@@ -551,6 +552,7 @@ impl<'i> Reader<'i> {
           }
         }
         Some(b'"') => {
+          self.entry_room(at)?;
           self.at = at + 1;
           let text = self.string()?;
           self.push_entry(Entry::String(text), at)?;
@@ -635,6 +637,14 @@ impl<'i> Reader<'i> {
     push_within(&mut self.entries, entry, self.entry_limit, at)
   }
 
+  /// Refuses the value or name whose first byte is at `at` when the tape is at its ceiling: there,
+  /// before any of it is read, as a container is refused at its bracket, so that an input ending
+  /// inside it is not taken for one that more input could complete. The push after the read asks
+  /// again, and is what holds the ceiling.
+  fn entry_room(&self, at: usize) -> Result<(), ReadError> {
+    room(&self.entries, self.entry_limit, at)
+  }
+
   /// Closes the innermost open array or object, whose closing bracket has been read: its entry
   /// learns where its subtree ends and how many children it has, and its names leave the stack.
   fn close(&mut self) {
@@ -692,6 +702,8 @@ impl<'i> Reader<'i> {
       Some(_) => return Err(ReadError::new(ReadErrorKind::UnexpectedByte, at)),
       None => return Err(self.end()),
     }
+    self.entry_room(at)?;
+    room(&self.names, self.name_limit, at)?;
     self.at = at + 1;
     let text = self.string()?;
     self.push_entry(Entry::String(text), at)?;
@@ -764,14 +776,19 @@ impl<'i> Reader<'i> {
 
   /// Decodes the `\u` escape whose backslash is at `at`, with the low half of a surrogate pair when
   /// it names a high one, and returns the offset after it.
+  ///
+  /// A code unit's first two digits settle what it names: `D8` to `DB` a high surrogate, `DC` to
+  /// `DF` a low one, and anything else a character. Each decision is taken at the byte that settles
+  /// it, so the input ending is an end only while what has arrived could still be completed.
   fn unicode(&mut self, at: usize) -> Result<usize, ReadError> {
-    let unit = self.hex4(at)?;
-    let (scalar, after) = match unit {
-      0xD800..=0xDBFF => {
+    let lead = self.hex(at, 0..2)?;
+    let (scalar, after) = match lead {
+      0xD8..=0xDB => {
+        let high = (lead << 8) | self.hex(at, 2..4)?;
         // A high surrogate names nothing alone: the next six bytes must be a `\u` escape of a low
-        // one, and the two together name one character past U+FFFF. A byte that is there and is
-        // not the escape's leaves the high half alone; an input that ends first could still have
-        // completed the pair, so it is an end, as it is everywhere else.
+        // one, and the two together name one character past U+FFFF. A byte that is there and rules
+        // the low half out leaves the high half alone: no backslash, no `u`, a first digit other
+        // than `D`, or a second outside `C` to `F`.
         let second = at + 6;
         for (offset, expected) in [(second, b'\\'), (second + 1, b'u')] {
           match self.bytes.get(offset).copied() {
@@ -780,15 +797,20 @@ impl<'i> Reader<'i> {
             None => return Err(self.end()),
           }
         }
-        let low = self.hex4(second)?;
-        if !(0xDC00..=0xDFFF).contains(&low) {
+        if self.hex(second, 0..1)? != 0xD {
           return Err(ReadError::new(ReadErrorKind::LoneSurrogate, at));
         }
-        let scalar = 0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+        let next = self.hex(second, 1..2)?;
+        if !(0xC..=0xF).contains(&next) {
+          return Err(ReadError::new(ReadErrorKind::LoneSurrogate, at));
+        }
+        let low = 0xD000 | (next << 8) | self.hex(second, 2..4)?;
+        let scalar = 0x1_0000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
         (scalar, second + 6)
       }
-      0xDC00..=0xDFFF => return Err(ReadError::new(ReadErrorKind::LoneSurrogate, at)),
-      _ => (u32::from(unit), at + 6),
+      // A low half with no high one before it, whatever its last two digits are.
+      0xDC..=0xDF => return Err(ReadError::new(ReadErrorKind::LoneSurrogate, at)),
+      _ => (u32::from((lead << 8) | self.hex(at, 2..4)?), at + 6),
     };
     // Every value reaching here is a scalar value: a code unit outside the surrogates, or a pair
     // put together above. The `None` arm answers what cannot happen rather than panicking on it.
@@ -801,25 +823,28 @@ impl<'i> Reader<'i> {
     }
   }
 
-  /// Reads the four hexadecimal digits of the `\u` escape whose backslash is at `at`.
-  fn hex4(&self, at: usize) -> Result<u16, ReadError> {
-    let mut unit = 0u16;
-    for offset in at + 2..at + 6 {
-      let digit = match self.bytes.get(offset).copied() {
+  /// Reads `digits` of the four hexadecimal digits of the `\u` escape whose backslash is at `at`, in
+  /// order, and returns their value. Each is decided as it arrives: a byte that is not a digit is
+  /// [`ReadErrorKind::InvalidEscape`] at the backslash, and the input ending first is an end.
+  fn hex(&self, at: usize, digits: core::ops::Range<usize>) -> Result<u16, ReadError> {
+    let mut value = 0u16;
+    for offset in digits {
+      let digit = match self.bytes.get(at + 2 + offset).copied() {
         Some(byte @ b'0'..=b'9') => byte - b'0',
         Some(byte @ b'a'..=b'f') => byte - b'a' + 10,
         Some(byte @ b'A'..=b'F') => byte - b'A' + 10,
         Some(_) => return Err(ReadError::new(ReadErrorKind::InvalidEscape, at)),
         None => return Err(self.end()),
       };
-      unit = (unit << 4) | u16::from(digit);
+      value = (value << 4) | u16::from(digit);
     }
-    Ok(unit)
+    Ok(value)
   }
 
   /// Reads `word`, whose first byte is at the cursor, and pushes `entry` for it.
   fn literal(&mut self, word: &[u8], entry: Entry) -> Result<(), ReadError> {
     let at = self.at;
+    self.entry_room(at)?;
     for (offset, &expected) in word.iter().enumerate() {
       match self.bytes.get(at + offset).copied() {
         Some(byte) if byte == expected => {}
@@ -840,6 +865,7 @@ impl<'i> Reader<'i> {
     let input = self.input;
     let bytes = self.bytes;
     let start = self.at;
+    self.entry_room(start)?;
     let mut at = start;
     if bytes.get(at) == Some(&b'-') {
       at += 1;
@@ -910,6 +936,15 @@ fn digits(bytes: &[u8], mut at: usize) -> usize {
   at
 }
 
+/// Refuses with [`ReadErrorKind::TapeTooLarge`] at `at` when `table` already holds `limit`
+/// elements, its ceiling.
+fn room<T>(table: &[T], limit: usize, at: usize) -> Result<(), ReadError> {
+  if table.len() >= limit {
+    return Err(ReadError::new(ReadErrorKind::TapeTooLarge, at));
+  }
+  Ok(())
+}
+
 /// Appends `element` to `table`, whose ceiling is `limit` elements, growing it as
 /// [`reserve_within`] does; or, when the table is at its ceiling, refuses with
 /// [`ReadErrorKind::TapeTooLarge`] at `at` before anything grows.
@@ -919,9 +954,7 @@ fn push_within<T>(
   limit: usize,
   at: usize,
 ) -> Result<(), ReadError> {
-  if table.len() >= limit {
-    return Err(ReadError::new(ReadErrorKind::TapeTooLarge, at));
-  }
+  room(table, limit, at)?;
   reserve_within(table, 1, limit);
   table.push(element);
   Ok(())

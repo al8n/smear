@@ -497,21 +497,45 @@ fn a_lone_surrogate_is_refused_at_its_escape() {
   assert_eq!(tape.root().unwrap_string(), "\u{1D11E}\u{1F600}");
 }
 
-/// A pair cut short by the end of the input is an end, at the input's length, since more input
-/// could have completed it; a byte that is there and is not the low half's escape leaves the high
-/// half alone. The reader's other fixed lookaheads decide the same way, and are pinned beside it.
+/// An input that ends inside an escape is an end only while what has arrived could still be
+/// completed, at the input's length. A byte that is there and rules the escape out is refused at
+/// once, whatever might follow it: after a high half, a missing backslash or `u`, a low half's
+/// first digit other than `D` or a second outside `C` to `F`; and a first escape whose two leading
+/// digits name a low half. The reader's other fixed lookaheads decide the same way, and are pinned
+/// beside them.
 #[test]
 fn a_text_cut_short_is_an_end_and_a_wrong_byte_is_a_refusal() {
   for (input, expected) in [
-    // A high half, then the end: before the low half's backslash, after it, and in its digits.
+    // A high half, then the end, while a low half could still follow: before its backslash, after
+    // it, and in its digits, in either case.
     (r#""\uD800"#, (ReadErrorKind::UnexpectedEnd, 7)),
     (r#""\uD800\"#, (ReadErrorKind::UnexpectedEnd, 8)),
     (r#""\uD800\u"#, (ReadErrorKind::UnexpectedEnd, 9)),
+    (r#""\uD800\uD"#, (ReadErrorKind::UnexpectedEnd, 10)),
+    (r#""\uD800\ud"#, (ReadErrorKind::UnexpectedEnd, 10)),
+    (r#""\uD800\uDc"#, (ReadErrorKind::UnexpectedEnd, 11)),
     (r#""\uD800\uDC0"#, (ReadErrorKind::UnexpectedEnd, 12)),
-    // A high half, then a byte that rules the pair out: a closing quote, another escape, text.
+    // A high half, then a byte that rules the low half out: a closing quote, another escape, text,
+    // a first digit other than `D`, a second outside `C` to `F`, even with the input ending or a
+    // bad digit after it.
     (r#""\uD800""#, (ReadErrorKind::LoneSurrogate, 1)),
     (r#""\uD800\"""#, (ReadErrorKind::LoneSurrogate, 1)),
     (r#""\uD800a""#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\uD800\u0"#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\uD800\uD8"#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\uD800\ud8"#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\uD800\u0ZZZ""#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\uDBFF\uDBFF""#, (ReadErrorKind::LoneSurrogate, 1)),
+    // A byte that is no hexadecimal digit is its own escape's fault.
+    (r#""\uD800\uZ"#, (ReadErrorKind::InvalidEscape, 7)),
+    // A first escape whose two leading digits name a low half, at those digits; and, as controls,
+    // a first escape that could still be a character or a high half.
+    (r#""\uDC"#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\udf"#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\uDCZZ""#, (ReadErrorKind::LoneSurrogate, 1)),
+    (r#""\uD"#, (ReadErrorKind::UnexpectedEnd, 4)),
+    (r#""\uDB"#, (ReadErrorKind::UnexpectedEnd, 5)),
+    (r#""\uDBF"#, (ReadErrorKind::UnexpectedEnd, 6)),
     // The other fixed lookaheads: an escape's letter, a `\u`'s digits, a literal's letters and an
     // exponent's digits.
     (r#""\"#, (ReadErrorKind::UnexpectedEnd, 2)),
@@ -780,6 +804,20 @@ fn each_table_grows_to_its_ceiling_and_refuses_past_it() {
   assert_eq!(
     refused_lowered(r#"{"a":{"b":0,"c":0}}"#, |reader| reader.name_limit = 2),
     (ReadErrorKind::TapeTooLarge, 12)
+  );
+
+  // A value or name the tape has no room for is refused at its first byte, before any of it is
+  // read, so an input that ends inside one is not an end: no more input could make it fit.
+  for input in ["[tru", r#"["ab"#, "[-", r#"{"a"#] {
+    assert_eq!(
+      refused_lowered(input, |reader| reader.entry_limit = 1),
+      (ReadErrorKind::TapeTooLarge, 1),
+      "{input:?}"
+    );
+  }
+  assert_eq!(
+    refused_lowered(r#"{"a":{"b"#, |reader| reader.name_limit = 1),
+    (ReadErrorKind::TapeTooLarge, 6)
   );
 }
 
