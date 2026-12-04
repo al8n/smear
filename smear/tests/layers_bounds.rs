@@ -12,10 +12,9 @@
 //! twelve tree doors keep the ceiling they run under.
 //!
 //! At the default limits there is no produce-event ceiling to reach. What bounds the lexing a
-//! text can buy there is the scan allowance and the look-ahead meter beside it: `16T + 8 192`
-//! events, one scan and one look-ahead for a text of `T` items whose definition headers make
-//! look-aheads, and `8T + 4 096` events and one scan for one that makes none.
-//! `resync_allowance.rs` gates it and `resync_cost.rs` measures it, and nothing here repeats them.
+//! text can buy there is the scan allowance, `8T + 4 096` events and one scan for a text of `T`
+//! items: `resync_allowance.rs` gates it and `resync_cost.rs` measures it, and nothing here
+//! repeats them.
 
 // The instrument the memory cell reads: `support/counting.rs`, whose header says why it is a file
 // and which targets include it. It is this binary's `#[global_allocator]`, so it is included once,

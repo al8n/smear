@@ -81,14 +81,13 @@ use super::{
     input_fields_definition, root_operation_type_definitions, starts_description,
     type_system_definition, union_member_types,
   },
-  directive::header_directives,
+  directive::directives,
   executable::{fragment_definition, operation_definition},
   recover,
   recover::{
-    BLOCK_EXTENSION_TAIL_HEADS, BareHeader, BodyHeader, DEFINITION_HEADS,
-    DESCRIBED_DEFINITION_HEADS, DIRECTIVE_EXTENSION_TAIL_HEADS, MixedItems,
-    OBJECT_EXTENSION_TAIL_HEADS, SCALAR_EXTENSION_TAIL_HEADS, SchemaItems, TYPE_EXTENSION_HEADS,
-    TYPE_SYSTEM_DEFINITION_HEADS, UNION_EXTENSION_TAIL_HEADS, UnionHeader,
+    BLOCK_EXTENSION_TAIL_HEADS, DEFINITION_HEADS, DESCRIBED_DEFINITION_HEADS,
+    DIRECTIVE_EXTENSION_TAIL_HEADS, OBJECT_EXTENSION_TAIL_HEADS, SCALAR_EXTENSION_TAIL_HEADS,
+    TYPE_EXTENSION_HEADS, TYPE_SYSTEM_DEFINITION_HEADS, UNION_EXTENSION_TAIL_HEADS,
   },
   trivia::{expect, peek_as, peek_kind},
   value::Constness,
@@ -115,7 +114,7 @@ lossless_production! {
       |inp: &mut GraphqlLosslessInput<'inp, '_, Src, Ctx>| {
         expect_two_names::<Src, Ctx>(inp)?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BareHeader)
+          directives::<Src, Ctx>(inp, Constness::Const)
         } else {
           // Reported, and nothing is consumed: whatever is here starts the next definition.
           recover::report_unexpected::<Src, Ctx>(inp, SCALAR_EXTENSION_TAIL_HEADS)
@@ -163,7 +162,7 @@ lossless_production! {
       present = true;
     }
     if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-      header_directives::<Src, Ctx>(inp, Constness::Const, BodyHeader)?;
+      directives::<Src, Ctx>(inp, Constness::Const)?;
       present = true;
     }
     if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
@@ -186,7 +185,7 @@ lossless_production! {
         expect_two_names::<Src, Ctx>(inp)?;
         let mut present = false;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, UnionHeader)?;
+          directives::<Src, Ctx>(inp, Constness::Const)?;
           present = true;
         }
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal) {
@@ -211,7 +210,7 @@ lossless_production! {
         expect_two_names::<Src, Ctx>(inp)?;
         let mut present = false;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BodyHeader)?;
+          directives::<Src, Ctx>(inp, Constness::Const)?;
           present = true;
         }
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
@@ -236,7 +235,7 @@ lossless_production! {
         expect_two_names::<Src, Ctx>(inp)?;
         let mut present = false;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BodyHeader)?;
+          directives::<Src, Ctx>(inp, Constness::Const)?;
           present = true;
         }
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
@@ -263,7 +262,7 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         let mut present = false;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BodyHeader)?;
+          directives::<Src, Ctx>(inp, Constness::Const)?;
           present = true;
         }
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
@@ -296,7 +295,7 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::At)?;
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
-          header_directives::<Src, Ctx>(inp, Constness::Const, BareHeader)
+          directives::<Src, Ctx>(inp, Constness::Const)
         } else {
           // Reported, and nothing is consumed: whatever is here starts the next definition.
           recover::report_unexpected::<Src, Ctx>(inp, DIRECTIVE_EXTENSION_TAIL_HEADS)
@@ -380,7 +379,7 @@ lossless_production! {
           }
           type_system_extension::<Src, Ctx>(inp, mark)
         }
-        _ => type_system_definition::<Src, Ctx>(inp, mark, MixedItems),
+        _ => type_system_definition::<Src, Ctx>(inp, mark),
       },
       _ => recover::unexpected::<Src, Ctx>(inp, DEFINITION_HEADS),
     }
@@ -405,7 +404,7 @@ lossless_production! {
           }
           type_system_extension::<Src, Ctx>(inp, mark)
         } else {
-          type_system_definition::<Src, Ctx>(inp, mark, SchemaItems)
+          type_system_definition::<Src, Ctx>(inp, mark)
         }
       }
       _ => recover::unexpected::<Src, Ctx>(inp, TYPE_SYSTEM_DEFINITION_HEADS),

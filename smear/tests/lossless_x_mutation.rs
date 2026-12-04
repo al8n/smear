@@ -636,7 +636,7 @@ const TRIED: &[((&str, &str), usize)] = &[
 const TRIED_TOTAL: usize = 165_830;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 148_253;
+const UNFAITHFUL: usize = 148_271;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
 const EQUAL: usize = 13_189;
@@ -645,38 +645,36 @@ const EQUAL: usize = 13_189;
 const BOTH_REFUSE: usize = 3687;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
-const LENIENT_EQUAL: usize = 553;
+const LENIENT_EQUAL: usize = 545;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 148;
+const LENIENT_BOTH_REFUSE: usize = 138;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
 ///
 /// A closer deleted mid-document re-parses to a different skeleton unless the list stops where it
-/// stood all the same: at the end of input, for a list opened by `(`, `[` or `<`, at a `}` that
-/// closes a block around the list, or, for a list on a definition's header, in front of what its
-/// owner reads next or of the start of a definition. The ninth row (an extension's `>`) has none
-/// and cannot: its list is hole-free without the `>` only there, where the extension has no tail,
-/// so the restored text is refused too. The tenth — a `use` group's `}` — is reached only by the
-/// entries whose last item ends on a group. Of the next ten, the rest of the closers the
-/// report-and-build census added in round seven, four are reached: a type's generic arguments, a
-/// list type and a list value by the entries that leave one of them unclosed in front of a `}`,
-/// every faithful mutation of which restores it, and by a closer deleted in front of the `}` of a
-/// block around its list; and a directive definition's own list, by its `)` deleted in front of its
-/// `repeatable` or its `on`. The other six have none from this corpus: wherever one of their
-/// closers is deleted, the list reads on into what follows. Their values are pinned by
+/// stood all the same: at the end of input, or, for a list opened by `(`, `[` or `<`, at a `}`
+/// that closes a block around the list. The ninth row (an extension's `>`) has none and cannot:
+/// its list is hole-free without the `>` only there, where the extension has no tail, so the
+/// restored text is refused too. The tenth — a `use` group's `}` — is reached only by the entries
+/// whose last item ends on a group. Of the next ten, the rest of the closers the report-and-build
+/// census added in round seven, three are reached — a type's generic arguments, a list type and a
+/// list value — by the entries that leave one of them unclosed in front of a `}`, every faithful
+/// mutation of which restores it, and by a closer deleted in front of the `}` of a block around
+/// its list. The other seven have none from this corpus: wherever one of their closers is
+/// deleted, the list reads on into what follows. Their values are pinned by
 /// `every_unclosed_closer_projects_what_the_closed_text_parses_to` and
-/// `nested_missing_closers_restore_innermost_first` instead. The twenty-first — a module's `}` — is
-/// reached the tenth's way, by the entries that end on a module, and by every faithful mutation of
-/// the one entry whose module never closes. Of the last two, a typed object's `}` has none, since
-/// its fields read on into what follows as an object's do, and a typed value's `)` is reached by a
-/// closer deleted in front of the `}` of an object around it. Of the block's two, its `}` has none,
-/// since the block's body takes the next `}` as its own, and a parenthesis's `)` is reached by the
-/// three of `valid_x_const_block_nested` that stand in front of a block's `}`, and by every
-/// faithful mutation of `invalid_x_const_block_unclosed_paren`, whose `)` never was.
+/// `nested_missing_closers_restore_innermost_first` instead. The twenty-first — a module's `}` —
+/// is reached the tenth's way, by the entries that end on a module, and by every faithful mutation
+/// of the one entry whose module never closes. Of the last two, a typed object's `}` has none,
+/// since its fields read on into what follows as an object's do, and a typed value's `)` is
+/// reached by a closer deleted in front of the `}` of an object around it. Of the block's two, its
+/// `}` has none, since the block's body takes the next `}` as its own, and a parenthesis's `)` is
+/// reached by the three of `valid_x_const_block_nested` that stand in front of a block's `}`, and
+/// by every faithful mutation of `invalid_x_const_block_unclosed_paren`, whose `)` never was.
 const LENIENT_HITS: [usize; 25] = [
-  100, 102, 26, 6, 6, 98, 15, 12, 0, 9, 0, 66, 2, 41, 0, 0, 0, 0, 6, 0, 64, 0, 2, 0, 58,
+  100, 102, 26, 6, 6, 96, 15, 12, 0, 9, 0, 66, 2, 41, 0, 0, 0, 0, 0, 0, 64, 0, 2, 0, 58,
 ];
 
 /// How many restorations each row contributed to [`LENIENT_BOTH_REFUSE`] — restored texts the
@@ -684,7 +682,7 @@ const LENIENT_HITS: [usize; 25] = [
 /// either list is a position no one-child mutation of this corpus reaches, and its witness is its
 /// report-and-build probe alone.
 const LENIENT_REFUSED_HITS: [usize; 25] = [
-  8, 29, 8, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 0, 0, 0, 0, 0, 2, 0, 43, 0, 0, 0, 2,
+  8, 29, 8, 6, 4, 10, 2, 4, 2, 15, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 43, 0, 0, 0, 2,
 ];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as

@@ -44,12 +44,10 @@ use super::{
     constrained_fields, constrained_union_members, enum_values_definition, optional_implements,
     root_operation_types_definition,
   },
-  directive::header_directives,
+  directive::directives,
   generic::extension_name,
   recover,
-  recover::{
-    BareHeader, BodyHeader, EXTENSION_TAIL_HEADS, FieldsHeader, TYPE_EXTENSION_HEADS, UnionHeader,
-  },
+  recover::{EXTENSION_TAIL_HEADS, TYPE_EXTENSION_HEADS},
   trivia::{expect, peek_as, peek_kind},
   value::Constness,
 };
@@ -74,7 +72,7 @@ lossless_production! {
         let implements = peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Implements);
         optional_implements::<Src, Ctx>(inp, konst)?;
         let has_directives = peek_kind::<Src, Ctx>(inp)? == Some(Kind::At);
-        header_directives::<Src, Ctx>(inp, konst, BareHeader)?;
+        directives::<Src, Ctx>(inp, konst)?;
         if implements || has_directives {
           return Ok(());
         }
@@ -102,7 +100,7 @@ lossless_production! {
         if peek_kind::<Src, Ctx>(inp)? != Some(Kind::At) {
           return recover::report_unexpected::<Src, Ctx>(inp, EXTENSION_TAIL_HEADS);
         }
-        header_directives::<Src, Ctx>(inp, konst, BareHeader)
+        directives::<Src, Ctx>(inp, konst)
       },
     )
     .parse_input(inp)
@@ -168,7 +166,7 @@ lossless_production! {
     let implements = peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Implements);
     optional_implements::<Src, Ctx>(inp, konst)?;
     let has_directives = peek_kind::<Src, Ctx>(inp)? == Some(Kind::At);
-    header_directives::<Src, Ctx>(inp, konst, FieldsHeader)?;
+    directives::<Src, Ctx>(inp, konst)?;
     let constrained = peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Where);
     let has_block = constrained || peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace);
     constrained_fields::<Src, Ctx>(inp, input_object, konst)?;
@@ -192,7 +190,7 @@ lossless_production! {
         let implements = peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Implements);
         optional_implements::<Src, Ctx>(inp, konst)?;
         let has_directives = peek_kind::<Src, Ctx>(inp)? == Some(Kind::At);
-        header_directives::<Src, Ctx>(inp, konst, UnionHeader)?;
+        directives::<Src, Ctx>(inp, konst)?;
         let has_members = peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal);
         constrained_union_members::<Src, Ctx>(inp, konst)?;
         if implements || has_directives || has_members {
@@ -217,7 +215,7 @@ lossless_production! {
         let implements = peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Implements);
         optional_implements::<Src, Ctx>(inp, konst)?;
         let has_directives = peek_kind::<Src, Ctx>(inp)? == Some(Kind::At);
-        header_directives::<Src, Ctx>(inp, konst, BodyHeader)?;
+        directives::<Src, Ctx>(inp, konst)?;
         let has_values = peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace);
         if has_values {
           enum_values_definition::<Src, Ctx>(inp, konst)?;
@@ -242,7 +240,7 @@ lossless_production! {
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         let has_directives = peek_kind::<Src, Ctx>(inp)? == Some(Kind::At);
-        header_directives::<Src, Ctx>(inp, konst, BodyHeader)?;
+        directives::<Src, Ctx>(inp, konst)?;
         let has_block = peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace);
         if has_block {
           root_operation_types_definition::<Src, Ctx>(inp, konst)?;
