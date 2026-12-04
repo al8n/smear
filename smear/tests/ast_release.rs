@@ -16,7 +16,8 @@
 //! its trees, and a module its items, in the same `Nested` container a selection set holds its
 //! selections in. A GraphQLx typed form owns a constant value too: a typed object through its
 //! fields, in a `Nested`, and a typed value through the one value it holds in place, behind the
-//! `Nest` its variant stands in.
+//! `Nest` its variant stands in. So does a `const { … }` block, through the one value it holds in
+//! place behind a `Nest` of its own.
 //!
 //! None needs a parse. `Type: From<ListType<Self>>`, every selection carrier's `new`,
 //! `UseTree::new` and `ModDefinition::new` are public, so **the chain is built with a loop and no
@@ -65,8 +66,8 @@
 //! dialect's `ast` module does not exist. A `#![cfg(all(feature = "graphql", feature =
 //! "graphqlx"))]` header would satisfy both of those rows — by compiling a test binary holding
 //! **zero** tests, which exits 0 and pins nothing. So the file's own gate stays at `parser` and
-//! each fixture carries the dialect it actually names: seven run under `graphql` alone, six under
-//! `graphqlx` alone, and fourteen with both. The twelfth is `a_deep_graphqlx_list_type_is_released`,
+//! each fixture carries the dialect it actually names: seven run under `graphql` alone, seven under
+//! `graphqlx` alone, and fifteen with both. The twelfth is `a_deep_graphqlx_list_type_is_released`,
 //! which is the one fixture that genuinely needs the pair — and it is not linked here, because a
 //! single-dialect row is a build in which that item does not exist. Its own documentation says
 //! why it needs both.
@@ -342,6 +343,22 @@ fn a_deep_typed_object_is_released() {
         typed_path("P"),
         Vec::from([field]).into(),
       )));
+    }
+    release(value);
+  });
+}
+
+/// A `const { … }` block holds one value, which may be a block inside it, and its constructor is
+/// public, so a caller nests one however deep with a loop and no parser in sight. The value stands
+/// in place in its node, behind the `Nest` the node holds it in, which is what releases it.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_deep_const_block_is_released() {
+  on_a_small_stack(|| {
+    let mut value: x::ConstInputValue<&str> =
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+    for _ in 0..DEPTH {
+      value = x::ConstInputValue::Block(x::ConstBlock::new(span(), value));
     }
     release(value);
   });
