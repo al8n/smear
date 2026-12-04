@@ -316,7 +316,7 @@ jobs:
     continue-on-error: true
     # Two builds and the count stage. Each callgrind run has its own bound in `run.sh`,
     # `PERF_ICOUNT_TIMEOUT`, so a run that hangs costs its row and not the job; this is for the rest.
-    timeout-minutes: 60
+    timeout-minutes: 150
     env:
       PERF_ONLY: icount
       # Named in each table's heading.

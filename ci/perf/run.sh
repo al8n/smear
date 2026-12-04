@@ -443,7 +443,7 @@ perf_targets=(peak_alloc wall_clock)
 # pinned key nor in `panic`, which no bench build reads.
 profile_pin=(
   opt-level=3
-  codegen-units=16
+  codegen-units=1
   lto=false
   debug=false
   debug-assertions=false
