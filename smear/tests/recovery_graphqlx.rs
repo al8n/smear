@@ -45,10 +45,12 @@ mod lossless {
     parser::graphqlx::{
       Lossless, Recovery, Syntactic,
       ast::{TypeSystemDocument, TypeSystemItem},
+      error::GraphqlxError,
       kinds::SyntaxKind as K,
       lossless::{
         GraphqlxLosslessErrorValue, Parse, SyntaxNode, parse_document, parse_document_with_limits,
-        parse_type_system_document, parse_type_system_document_with_limits,
+        parse_executable_document, parse_type_system_document,
+        parse_type_system_document_with_limits,
       },
     },
   };
@@ -628,6 +630,24 @@ mod lossless {
     assert_eq!(operations, ["query R { g }"]);
   }
 
+  /// A field's arguments definition that meets the `}` of the type around it reports its `)` as
+  /// missing and leaves the brace. The field then fails for want of its `:`, and the type with it,
+  /// and the root takes the brace as a stray and reads the next definition whole. It refuses the
+  /// removal of that arm in `arguments_definition`, without which the list takes the brace as junk
+  /// and reads `type` as an argument's name, which fails at `R`.
+  #[test]
+  fn an_unclosed_arguments_definition_leaves_the_definition_after_the_brace() {
+    let text = "type T { f(a: Int } type R { g: Int }";
+    let answer = read(text);
+    assert!(answer.errors, "{text}");
+    let types: Vec<String> = top(&answer.tree)
+      .children()
+      .filter(|node: &SyntaxNode| node.kind() == K::ObjectTypeDefinition)
+      .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+      .collect();
+    assert_eq!(types, ["type R { g: Int }"], "{text}");
+  }
+
   // ── A string its line ends ─────────────────────────────────────────────────────────────────
 
   /// A type whose first field's deprecation reason has no closing quote on its line, and two
@@ -870,8 +890,8 @@ mod lossless {
     for (what, text, own) in [
       (
         "angles in an argument list",
-        "mod m { scalar A @d(<<< } mod n { >>>) scalar B }",
-        "mod m { scalar A @d(<<< }",
+        "mod m { scalar A @d(< < < } mod n { >>>) scalar B }",
+        "mod m { scalar A @d(< < < }",
       ),
       (
         "brackets behind a parenthesis",
@@ -880,13 +900,13 @@ mod lossless {
       ),
       (
         "a definition's generic list",
-        "mod m { type T<<< } mod n { >>> scalar B }",
-        "mod m { type T<<< }",
+        "mod m { type T< < < } mod n { >>> scalar B }",
+        "mod m { type T< < < }",
       ),
       (
         "a type's generic list",
-        "mod m { type T { f: Box<<< } } mod n { >>> scalar B }",
-        "mod m { type T { f: Box<<< } }",
+        "mod m { type T { f: Box< < < } } mod n { >>> scalar B }",
+        "mod m { type T { f: Box< < < } }",
       ),
       (
         "a field's argument list",
@@ -1464,6 +1484,3945 @@ mod lossless {
         .unwrap_or_else(|why| panic!("{text} at the {root} root: {why}"));
       assert_eq!(held.read, 1, "at the {root} root");
     }
+  }
+
+  // ── An expression outside a block ──────────────────────────────────────────────────────────
+
+  /// A `(` where the run reads an operand is one value, to its own `)`: the map entry keeps its
+  /// `=>`, and the field after the map stays a field.
+  #[test]
+  fn a_parenthesis_a_run_reads_as_an_operand_leaves_the_arrow_to_its_entry() {
+    let answer = read("input I { a: T = map!{ 1 + (2) => 3 } b: Int }");
+    assert_eq!(answer.reports, 1, "one report, at the `+`");
+    let entry = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::MapEntry)
+      .expect("the map's entry");
+    assert!(
+      entry
+        .children_with_tokens()
+        .any(|element| element.kind() == K::FatArrow),
+      "the entry keeps its `=>`"
+    );
+    let members: Vec<String> = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+      .collect();
+    assert_eq!(members.len(), 2, "{members:?}");
+    assert_eq!(members[1], "b: Int", "`b` stays a field of `I`");
+  }
+
+  /// A schema map's key that begins with `(` is read to its own `)`, so the entry keeps its `=>`
+  /// and its value, and the field after the map stays a field.
+  #[test]
+  fn a_key_that_begins_with_a_parenthesis_leaves_the_arrow_to_its_entry() {
+    let answer = read("input I { a: T = map!{ (2) => 3 } b: Int }");
+    assert_eq!(answer.reports, 1, "one report, at the `(`");
+    let entry = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::MapEntry)
+      .expect("the map's entry");
+    assert!(
+      entry
+        .children_with_tokens()
+        .any(|element| element.kind() == K::FatArrow),
+      "the entry keeps its `=>`"
+    );
+    assert_eq!(
+      kinds(&entry).last(),
+      Some(&K::IntValue),
+      "the entry keeps its value"
+    );
+    let members = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .count();
+    assert_eq!(members, 2, "`b` stays a field of `I`");
+  }
+
+  /// A skip inside a block stops at the block's `}`, with its `(` still open, so nothing after the
+  /// `}` is lexed in the block's mode and then again outside it: under a produce-event budget of
+  /// one event for each lexeme, and one more, the text reads to its end. The `(` is read by its
+  /// own production, which leaves the block's `}` and reports its `)` missing in front of it.
+  #[test]
+  fn a_skip_inside_a_block_reads_nothing_past_the_blocks_brace() {
+    let text = "input I { a: T = [const { 1 (2 } -2] }";
+    let limits = LosslessLimits::default().with_max_produce_events(lexemes(text) + 1);
+    let answer = read_with(&Lossless::with_limits(limits), text);
+    assert_eq!(
+      answer.reports, 2,
+      "two reports, at the `(` and the `)` missing at the `}}`"
+    );
+    let list = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::ListValue)
+      .expect("the list");
+    assert_eq!(kinds(&list), [K::ConstBlock, K::IntValue]);
+    let last = list.children().last().expect("the list's second element");
+    assert_eq!(
+      last.text().to_string(),
+      "-2",
+      "lexed once, outside the block"
+    );
+  }
+
+  /// A missing operand inside a block leaves the delimiter its production reads next: a map entry
+  /// its `=>`, and the member loop its `,`. So the entries after it are read, and the definition
+  /// goes on.
+  #[test]
+  fn a_missing_operand_in_a_block_leaves_the_delimiter_its_production_owns() {
+    for text in [
+      "input I { a: T = const { map!{ => 1, 2 => 3 } } b: Int }",
+      "input I { a: T = const { map!{ 1 => , 2 => 3 } } b: Int }",
+    ] {
+      let answer = read(text);
+      assert_eq!(
+        answer.reports, 1,
+        "{text}: one report, at the missing operand"
+      );
+      let entries = answer
+        .tree
+        .descendants()
+        .filter(|node: &SyntaxNode| node.kind() == K::MapEntry)
+        .count();
+      assert_eq!(entries, 2, "{text}");
+      let members = answer
+        .tree
+        .descendants()
+        .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+        .count();
+      assert_eq!(members, 2, "{text}: `b` stays a field of `I`");
+    }
+  }
+
+  /// A skip inside a block stops in front of a `=>`, which only a map entry reads: junk after an
+  /// entry's key leaves the entry its arrow, and the entries after it are read.
+  #[test]
+  fn a_skip_inside_a_block_leaves_a_map_entry_its_arrow() {
+    let text = "input I { a: T = const { map!{ 1 + => 3, 4 => 5 } } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "one report, at the `+`");
+    let entries = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::MapEntry)
+      .count();
+    assert_eq!(entries, 2);
+    let members = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .count();
+    assert_eq!(members, 2, "`b` stays a field of `I`");
+  }
+
+  // ── Recovery inside a block, by what each production owns ─────────────────────────────────
+
+  /// The aggregate a member stands in, the kind of the member's node, and how it is written: the
+  /// member a hole stands in front of, which recovery at the hole must leave to its aggregate.
+  type Later = Option<(K, K, &'static str)>;
+
+  /// The audit's 34 holes inside a block, each written `@`, with the member after the hole where
+  /// one stands. Each stands in `input I { a : T = … }`, see [`at_hole`].
+  const HOLES: &[(&str, Later)] = &[
+    ("const { 1 @ }", None),
+    ("const { @ 1 }", None),
+    ("const { ( 1 @ ) }", None),
+    ("const { ( @ 1 ) }", None),
+    (
+      "const { [ 1 @ , 2 ] }",
+      Some((K::ListValue, K::Expression, "2")),
+    ),
+    ("const { [ 1 , @ 2 ] }", None),
+    (
+      "const { set!{ 1 @ , 2 } }",
+      Some((K::SetValue, K::Expression, "2")),
+    ),
+    ("const { set @ {1} }", None),
+    (
+      "const { map!{ 1 @ => 2 , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { map!{ @ 1 => 2 , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { map!{ 1 => 2 @ , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { map!{ 1 => @ 2 , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { { a : 1 @ , c : 2 } }",
+      Some((K::ObjectValue, K::ObjectField, "c : 2")),
+    ),
+    (
+      "const { { a @ : 1 , c : 2 } }",
+      Some((K::ObjectValue, K::ObjectField, "c : 2")),
+    ),
+    (
+      "const { { a : @ 1 , c : 2 } }",
+      Some((K::ObjectValue, K::ObjectField, "c : 2")),
+    ),
+    ("const { { @ a : 1 } }", None),
+    ("const { Url ( 1 @ ) }", None),
+    (
+      "const { P { x : 1 @ , y : 2 } }",
+      Some((K::TypedObjectValue, K::ObjectField, "y : 2")),
+    ),
+    ("const { Box < i32 @ > ( 1 ) }", None),
+    ("const { Box < @ i32 > ( 1 ) }", None),
+    ("const { Box < [ i32 @ ] > ( 1 ) }", None),
+    ("const { Box < i32 > @ ( 1 ) }", None),
+    ("const { const { 1 @ } }", None),
+    ("const { a @ :: c }", None),
+    ("const { a :: @ c }", None),
+    (
+      "const { map!{ 1 => [ 2 @ ] , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { map!{ 1 => ( 2 @ ) , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { map!{ 1 => { a : 2 @ } , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { map!{ ( 1 @ ) => 2 , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { map!{ [ 1 @ ] => 2 , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { map!{ Box < i32 @ > ( 1 ) => 2 , 3 => 4 } }",
+      Some((K::MapValue, K::MapEntry, "3 => 4")),
+    ),
+    (
+      "const { [ ( 1 @ ) , 2 ] }",
+      Some((K::ListValue, K::Expression, "2")),
+    ),
+    (
+      "const { [ { a : 1 @ } , 2 ] }",
+      Some((K::ListValue, K::Expression, "2")),
+    ),
+    ("const { ( [ 1 @ ] ) }", None),
+  ];
+
+  /// The audit's eighteen tokens a hole is filled with, a `{ }` one of them, so the junk holds a
+  /// `}` only behind its `{`.
+  const JUNK: &[&str] = &[
+    "1", "x", ",", "=>", "(", ")", "[", "]", "{ }", "{", ":", "+", "<", ">", "::", "!", "$", "~",
+  ];
+
+  /// `hole` filled with `junk`, an empty one taking the hole and its space away, as the default of
+  /// a field `zz` follows, and a scalar after the input.
+  ///
+  /// A `,` stands between the block and `zz`: a comma is a separator only to a lexer in a block's
+  /// mode, so a lexer still in the mode after the block's `}` shows as a separator outside it.
+  fn at_hole(hole: &str, junk: &str) -> String {
+    let value = if junk.is_empty() {
+      hole.replacen("@ ", "", 1)
+    } else {
+      hole.replacen('@', junk, 1)
+    };
+    format!("input I {{ a : T = {value} , zz : Int }}\nscalar S")
+  }
+
+  /// Whether `junk` at `hole` closes a bracket the hole stands inside, which it did not open.
+  fn closes_what_it_did_not_open(hole: &str, junk: &str) -> bool {
+    let opener = match junk {
+      ")" => "(",
+      "]" => "[",
+      ">" => "<",
+      _ => return false,
+    };
+    let before = &hole[..hole.find('@').expect("a hole")];
+    let mut open: Vec<&str> = Vec::new();
+    for token in before.split(' ') {
+      match token {
+        "(" | "[" | "<" | "{" | "set!{" | "map!{" => open.push(token),
+        ")" | "]" | ">" | "}" => {
+          open.pop();
+        }
+        _ => {}
+      }
+    }
+    open.contains(&opener)
+  }
+
+  /// The byte of the `}` that balances the `{` at `open`, counting braces alone, if one does.
+  fn balancing_brace(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate().skip(open) {
+      match byte {
+        b'{' => depth += 1,
+        b'}' => {
+          depth -= 1;
+          if depth == 0 {
+            return Some(at);
+          }
+        }
+        _ => {}
+      }
+    }
+    None
+  }
+
+  /// The falsifier for recovery inside a block, reduced to runs of none or one token: the audit's
+  /// 34 holes, each filled from its alphabet of eighteen.
+  ///
+  /// 1. For every text, each block's node ends at the `}` its own braces give it, counting braces
+  ///    alone from its `{`, and the lexer is out of the block's mode after it: no separator stands
+  ///    outside a block.
+  /// 2. Where the junk's braces balance, which is every token of the alphabet but the lone `{`,
+  ///    `zz` is a field and `S` a scalar.
+  /// 3. At the eighteen holes in front of a later member, for junk that leaves no `[` or `{` open,
+  ///    closes nothing it did not open and holds no `<`, the later member is a node of its
+  ///    aggregate. An unclosed `(` is in the family.
+  #[test]
+  fn recovery_inside_a_block_keeps_the_boundary_and_the_later_member() {
+    let mut texts = 0usize;
+    let mut later = 0usize;
+    for (hole, member) in HOLES {
+      for junk in core::iter::once("").chain(JUNK.iter().copied()) {
+        let text = at_hole(hole, junk);
+        let answer = read(&text);
+        texts += 1;
+        // 1. The block's braces, and the mode after them.
+        for block in answer
+          .tree
+          .descendants()
+          .filter(|node: &SyntaxNode| node.kind() == K::ConstBlock)
+        {
+          let own = block
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| token.kind() == K::LBrace)
+            .unwrap_or_else(|| panic!("{text}: a block with no `{{`"));
+          let closer = balancing_brace(&text, usize::from(own.text_range().start()))
+            .unwrap_or_else(|| panic!("{text}: no brace balances the block's"));
+          assert_eq!(
+            usize::from(block.text_range().end()),
+            closer + 1,
+            "{text}: the block at {:?} ends at a `}}` its braces do not give it",
+            block.text_range()
+          );
+        }
+        for token in answer
+          .tree
+          .descendants_with_tokens()
+          .filter_map(|element| element.into_token())
+          .filter(|token| token.kind() == K::Separator)
+        {
+          assert!(
+            token
+              .parent_ancestors()
+              .any(|node: SyntaxNode| node.kind() == K::ConstBlock),
+            "{text}: a separator at {:?} outside every block",
+            token.text_range()
+          );
+        }
+        // 2. What follows the block, where the junk's braces balance.
+        if junk != "{" {
+          assert!(
+            answer.tree.descendants().any(|node: SyntaxNode| {
+              node.kind() == K::InputValueDefinition
+                && node.text().to_string().trim().starts_with("zz")
+            }),
+            "{text}: `zz` is no field"
+          );
+          assert_eq!(scalars(&top(&answer.tree)), ["scalar S"], "{text}");
+        }
+        // 3. The later member, for the family that can keep it.
+        if let Some((aggregate, kind, written)) = member
+          && !matches!(junk, "[" | "{" | "<")
+          && !closes_what_it_did_not_open(hole, junk)
+        {
+          later += 1;
+          assert!(
+            answer.tree.descendants().any(|node: SyntaxNode| {
+              node.kind() == *aggregate
+                && node.children().any(|child: SyntaxNode| {
+                  child.kind() == *kind && child.text().to_string().trim() == *written
+                })
+            }),
+            "{text}: `{written}` is no member of its {aggregate:?}"
+          );
+        }
+      }
+    }
+    assert_eq!(texts, 34 * 19);
+    assert!(later >= 18 * 12, "only {later} texts held the later member");
+  }
+
+  /// The defect rows the falsifier does not reach: junk of two tokens in a map's key, a
+  /// parenthesis inside a list that a map entry's value holds, a list in a map's key that never
+  /// closes, a group in the junk after a set's member, type arguments that meet an entry's `=>`, a
+  /// list type that meets the arguments' `>`, and a collection with no `{`. Each keeps the
+  /// definition and the field after it, and what the row names.
+  #[test]
+  fn each_defect_inside_a_block_keeps_the_definition_and_what_its_row_names() {
+    /// The entries of the first map in `tree`, each as it is written.
+    fn entries(tree: &SyntaxNode) -> Vec<String> {
+      tree
+        .descendants()
+        .find(|node: &SyntaxNode| node.kind() == K::MapValue)
+        .expect("a map")
+        .children()
+        .filter(|node: &SyntaxNode| node.kind() == K::MapEntry)
+        .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+        .collect()
+    }
+    /// How many fields the input holds.
+    fn fields(tree: &SyntaxNode) -> usize {
+      tree
+        .descendants()
+        .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+        .count()
+    }
+    for (row, text, names) in [
+      // A2: `2` is junk after the key, `3` is read on to the `=>`, and the entry keeps both halves.
+      (
+        "A2",
+        "input I { a: T = const { map!{ 1 2 3 => 4 } } b: Int }",
+        &["1 2 3 => 4"][..],
+      ),
+      // A4: the parenthesis leaves the list its `]` and the map its `,`.
+      (
+        "A4",
+        "input I { a: T = const { map!{ 1 => [(2], 3 => 4 } } b: Int }",
+        &["1 => [(2]", "3 => 4"][..],
+      ),
+      // A5: the list leaves the entry its `=>`.
+      (
+        "A5",
+        "input I { a: T = const { map!{ [1 => 2, 3 => 4 } } b: Int }",
+        &["[1 => 2", "3 => 4"][..],
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(
+        fields(&answer.tree),
+        2,
+        "{row} {text}: `b` stays a field of `I`"
+      );
+      assert_eq!(entries(&answer.tree), names, "{row} {text}");
+    }
+
+    // A9 and A10: the type arguments, and a type missing in them, leave the entry its `=>`. After
+    // a lone `<` a comma is trivia and no separator, until a `>` or a brace, so what follows the
+    // entry's value up to the next `=>` is the entry's and no entry of its own: the lexer's rule,
+    // and no row's.
+    let answer = read("input I { a: T = const { map!{ Box< => 1, 2 => 3 } } b: Int }");
+    assert_eq!(fields(&answer.tree), 2, "A9: `b` stays a field of `I`");
+    assert_eq!(
+      entries(&answer.tree).first().map(String::as_str),
+      Some("Box< => 1, 2"),
+      "A9: {:?}",
+      entries(&answer.tree)
+    );
+    let answer = read("input I { a: T = const { map!{ x < 1 => 2, 3 => 4 } } b: Int }");
+    assert_eq!(fields(&answer.tree), 2, "A10: `b` stays a field of `I`");
+    assert!(
+      entries(&answer.tree)
+        .first()
+        .is_some_and(|entry| entry.starts_with("x < 1 => 2")),
+      "A10: {:?}",
+      entries(&answer.tree)
+    );
+
+    // A11: the list type leaves the arguments their `>`, and the typed value its `(1)`.
+    let answer = read("input I { a: T = const { Box<[i32 >(1) } b: Int }");
+    assert_eq!(fields(&answer.tree), 2, "A11: `b` stays a field of `I`");
+    let typed = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::TypedValue)
+      .expect("A11: the typed value keeps its body");
+    assert_eq!(typed.text().to_string(), "Box<[i32 >(1)", "A11");
+
+    // A8: after a member and the junk behind it, a `{` is read as an object, so its `}` is its own
+    // and the set keeps the member after it.
+    let answer = read("input I { a: T = const { set!{ 1 ! {} , 2 } } b: Int }");
+    assert_eq!(fields(&answer.tree), 2, "A8: `b` stays a field of `I`");
+    let members: Vec<String> = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::SetValue)
+      .expect("A8: the set")
+      .children()
+      .filter(|node: &SyntaxNode| node.kind() == K::Expression)
+      .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+      .collect();
+    assert_eq!(
+      members.last().map(String::as_str),
+      Some("2"),
+      "A8: {members:?}"
+    );
+
+    // A14: `set!` with no `{` is a form with no body, and the block goes on.
+    let answer = read("input I { a: T = const { set! 1 } b: Int }");
+    assert_eq!(fields(&answer.tree), 2, "A14: `b` stays a field of `I`");
+    let set = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::SetValue)
+      .expect("A14: the set");
+    assert_eq!(set.text().to_string().trim(), "set!", "A14");
+  }
+
+  /// Outside a block, a run after a value at a member position leaves the next member's name,
+  /// which a `:` follows (A25), and a map entry an expression stands in ends where its `=>` is
+  /// missing rather than unwinding the definition (A26), a key's group that never closes stopping
+  /// in front of the entry's `=>` (A27). What main keeps is kept.
+  #[test]
+  fn a_run_outside_a_block_keeps_the_next_member_and_entry() {
+    /// The direct children of kind `kind` of the first node of kind `parent`, each as written.
+    fn members(tree: &SyntaxNode, parent: K, kind: K) -> Vec<String> {
+      tree
+        .descendants()
+        .find(|node: &SyntaxNode| node.kind() == parent)
+        .unwrap_or_else(|| panic!("no {parent:?}"))
+        .children()
+        .filter(|node: &SyntaxNode| node.kind() == kind)
+        .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+        .collect()
+    }
+    // A25, after a member's default, in an object, and in a directive's arguments.
+    let answer = read("input I { a: T = 1 + b: Int }");
+    assert_eq!(answer.reports, 1, "A25: one report, at the `+`");
+    assert_eq!(
+      members(
+        &answer.tree,
+        K::InputFieldsDefinition,
+        K::InputValueDefinition
+      ),
+      ["a: T = 1 +", "b: Int"]
+    );
+    let answer = read("input I { a: T = { a: 1 + b: 2 } zz: Int }");
+    assert_eq!(answer.reports, 1, "A25: one report, at the `+`");
+    assert_eq!(
+      members(&answer.tree, K::ObjectValue, K::ObjectField),
+      ["a: 1", "b: 2"]
+    );
+    let answer = read("input I { a: T @d(x: 1 + y: 2) zz: Int }");
+    assert_eq!(answer.reports, 1, "A25: one report, at the `+`");
+    assert_eq!(
+      members(&answer.tree, K::Arguments, K::Argument),
+      ["x: 1", "y: 2"]
+    );
+
+    // A26 and A27: the map keeps the entry after the junk, and `b` stays a field.
+    for (row, text) in [
+      ("A26", "input I { a: T = map!{ 1 => 2 () 3 => 4 } b: Int }"),
+      ("A27", "input I { a: T = map!{ (1 => 2 3 => 4 } b: Int }"),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{row} {text}: one report, at the `(`");
+      let entries = members(&answer.tree, K::MapValue, K::MapEntry);
+      assert_eq!(
+        entries.last().map(String::as_str),
+        Some("3 => 4"),
+        "{row} {text}: {entries:?}"
+      );
+      assert_eq!(
+        members(
+          &answer.tree,
+          K::InputFieldsDefinition,
+          K::InputValueDefinition
+        )
+        .len(),
+        2,
+        "{row} {text}: `b` stays a field of `I`"
+      );
+    }
+  }
+
+  /// A run in place of a member's value, an operator's token where the value would be, leaves the
+  /// next member's name to the member loop, as a run after the value does: after a member's `=`,
+  /// in an object and in a directive's arguments. The member after it is kept, as main keeps it.
+  #[test]
+  fn a_run_in_place_of_a_members_value_leaves_the_next_member() {
+    for (text, parent, kind, written) in [
+      (
+        "input I { a: T = + b: Int }",
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+        "b: Int",
+      ),
+      (
+        "input I { a: T = { a: + b: 2 } zz: Int }",
+        K::ObjectValue,
+        K::ObjectField,
+        "b: 2",
+      ),
+      (
+        "input I { a: T @d(x: + y: 2) zz: Int }",
+        K::Arguments,
+        K::Argument,
+        "y: 2",
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}: one report, at the `+`");
+      let members: Vec<String> = answer
+        .tree
+        .descendants()
+        .find(|node: &SyntaxNode| node.kind() == parent)
+        .unwrap_or_else(|| panic!("{text}: no {parent:?}"))
+        .children()
+        .filter(|node: &SyntaxNode| node.kind() == kind)
+        .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+        .collect();
+      assert_eq!(
+        members.last().map(String::as_str),
+        Some(written),
+        "{text}: {members:?}"
+      );
+    }
+  }
+
+  /// The direct children of kind `kind` of the first node of kind `parent` in `tree`, each as it
+  /// is written.
+  fn members_of(tree: &SyntaxNode, parent: K, kind: K) -> Vec<String> {
+    tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == parent)
+      .unwrap_or_else(|| panic!("no {parent:?}"))
+      .children()
+      .filter(|node: &SyntaxNode| node.kind() == kind)
+      .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+      .collect()
+  }
+
+  /// A `(` a run reads as an operand is closed by its `)` through a brace it opened after it, and
+  /// the read goes on to that brace's own `}`: in `( { x: 1 ) }` the group ends with the brace. So
+  /// the definition's `}` stays the definition's and the member after the run is a member of `I`,
+  /// as main keeps it, whose skip counts every pair in one depth.
+  #[test]
+  fn a_group_closed_inside_its_brace_ends_with_the_brace() {
+    let text = "input I { a: T = 1 + ( { x: 1 ) } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "one report, at the `+`");
+    assert_eq!(
+      members_of(
+        &answer.tree,
+        K::InputFieldsDefinition,
+        K::InputValueDefinition
+      ),
+      ["a: T = 1 + ( { x: 1 ) }", "b: Int"]
+    );
+    let fields = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::InputFieldsDefinition)
+      .expect("the input's fields");
+    assert_eq!(
+      fields.text().to_string(),
+      &text["input I ".len()..],
+      "`I` ends at its own `}}`"
+    );
+  }
+
+  /// Whether the first node of kind `kind` in `tree` runs to the end of `text` and ends on a `}`:
+  /// the definition whose members it holds closes at its own brace.
+  fn closes_at_the_end(tree: &SyntaxNode, kind: K, text: &str) -> bool {
+    closes_in_front_of(tree, kind, text, "")
+  }
+
+  /// Whether the first node of kind `kind` in `tree` ends on a `}` with nothing behind it in
+  /// `text` but `after`: the definition whose members it holds closes at its own brace, in front
+  /// of what `after` writes.
+  fn closes_in_front_of(tree: &SyntaxNode, kind: K, text: &str, after: &str) -> bool {
+    tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == kind)
+      .is_some_and(|node: SyntaxNode| {
+        let written = node.text().to_string();
+        written.ends_with('}')
+          && text
+            .strip_suffix(after)
+            .is_some_and(|text: &str| text.ends_with(written.as_str()))
+      })
+  }
+
+  /// The direct child nodes of `node`, each as its kind and as it is written.
+  fn child_nodes(node: &SyntaxNode) -> Vec<(K, String)> {
+    node
+      .children()
+      .map(|child: SyntaxNode| (child.kind(), child.text().to_string().trim().to_string()))
+      .collect()
+  }
+
+  /// The error diagnostics of `text` read as a type-system document, each as its span.
+  fn error_spans(text: &str) -> Vec<Range<usize>> {
+    parse_type_system_document(text)
+      .diagnostics()
+      .iter()
+      .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+      .map(|diagnostic| diagnostic.span())
+      .collect()
+  }
+
+  /// The errors the lossless layer lends a sink for `text` under `layer`, in the order it lends
+  /// them, each as its code and its primary span.
+  fn lent(layer: &Lossless, text: &str) -> Vec<(String, Range<usize>)> {
+    let mut errors: Vec<GraphqlxLosslessErrorValue<&str>> = Vec::new();
+    let _ = layer
+      .type_system_document(text, &mut errors)
+      .expect("short enough for a tree");
+    errors
+      .iter()
+      .map(|error| {
+        let span = error.primary().span();
+        (
+          error.code().as_str().to_string(),
+          span.map_or(0, |span| span.start())..span.map_or(0, |span| span.end()),
+        )
+      })
+      .collect()
+  }
+
+  /// A member position of a run, `OPERAND` standing where its operand does: the node of the list
+  /// the run stands in, the kind of that list's members and how the member written after the run
+  /// reads, and the node of the definition's members and what the text writes after it, in front
+  /// of which the definition closes at its own brace.
+  type AtAMember = (&'static str, K, K, &'static str, K, &'static str);
+
+  /// The five member positions of a run: after a member's default and in its place, after a
+  /// default between a field's parentheses, after an object field's value, and after a directive
+  /// argument's. The lists of the third and the fifth close with `)`.
+  const AT_A_MEMBER: [AtAMember; 5] = [
+    (
+      "input I { a: T = 1 + OPERAND b: Int }",
+      K::InputFieldsDefinition,
+      K::InputValueDefinition,
+      "b: Int",
+      K::InputFieldsDefinition,
+      "",
+    ),
+    (
+      "input I { a: T = + OPERAND b: Int }",
+      K::InputFieldsDefinition,
+      K::InputValueDefinition,
+      "b: Int",
+      K::InputFieldsDefinition,
+      "",
+    ),
+    (
+      "type T { f(a: T = 1 + OPERAND b: Int): Int g: Int }",
+      K::ArgumentsDefinition,
+      K::InputValueDefinition,
+      "b: Int",
+      K::FieldsDefinition,
+      "",
+    ),
+    (
+      "input I { a: T = { a: 1 + OPERAND b: 2 } zz: Int }",
+      K::ObjectValue,
+      K::ObjectField,
+      "b: 2",
+      K::InputFieldsDefinition,
+      "",
+    ),
+    (
+      "input I { a: T @d(x: 1 + OPERAND y: 2) zz: Int }",
+      K::Arguments,
+      K::Argument,
+      "y: 2",
+      K::InputFieldsDefinition,
+      "",
+    ),
+  ];
+
+  /// Three member positions whose list closes with `)`: after a default between a field's
+  /// parentheses, after a directive argument's value inside a definition, and after one on a
+  /// definition's header, where the definition after it is kept as well.
+  const IN_PARENTHESES: [AtAMember; 3] = [
+    (
+      "type T { f(a: T = 1 + OPERAND zz: Int): Int g: Int }",
+      K::ArgumentsDefinition,
+      K::InputValueDefinition,
+      "zz: Int",
+      K::FieldsDefinition,
+      "",
+    ),
+    (
+      "input I { a: T @d(x: 1 + OPERAND y: 2) zz: Int }",
+      K::Arguments,
+      K::Argument,
+      "y: 2",
+      K::InputFieldsDefinition,
+      "",
+    ),
+    (
+      "type T @d(x: 1 + OPERAND y: 2) { f: Int } scalar S",
+      K::Arguments,
+      K::Argument,
+      "y: 2",
+      K::FieldsDefinition,
+      " scalar S",
+    ),
+  ];
+
+  /// `operand` at each of `positions`: the run's report is the only one, the list the run stands
+  /// in holds two members, the second of them the one written after the run, and the definition
+  /// closes at its own brace.
+  fn leaves_the_next_member_at(operand: &str, positions: &[AtAMember]) {
+    for &(template, list, kind, next, closes, after) in positions {
+      let text = template.replace("OPERAND", operand);
+      let answer = read(&text);
+      assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+      let kept = members_of(&answer.tree, list, kind);
+      assert_eq!(kept.len(), 2, "{text}: {kept:?}");
+      assert_eq!(
+        kept.last().map(String::as_str),
+        Some(next),
+        "{text}: {kept:?}"
+      );
+      assert!(
+        closes_in_front_of(&answer.tree, closes, &text, after),
+        "{text}: the definition closes at its own brace"
+      );
+    }
+  }
+
+  /// `operand` at each of [`AT_A_MEMBER`]'s positions, as [`leaves_the_next_member_at`] reads it.
+  fn leaves_the_next_member(operand: &str) {
+    leaves_the_next_member_at(operand, &AT_A_MEMBER);
+  }
+
+  /// An operand a run reads at a member position leaves the member after the run to the member
+  /// loop, whatever the operand is, and the definition closes at its own brace: a path or a
+  /// variable whose name is missing or is the next member's; a failure inside a bracket; a list or
+  /// type arguments left open; an operator's `>` inside a list; a `)` that closes its `(` through a
+  /// brace; nested runs; and a block. At all five member positions: a list or type arguments left
+  /// open inside an argument list stop at the next argument's name, as they do everywhere else.
+  ///
+  /// A `(` left open, alone or as a typed value's, stops at the next member's name only where the
+  /// list closes with `}`. Where it closes with `)` the `(` reads on to the list's own `)`, as
+  /// main's skip reads a `(` (R21): `a_parenthesis_left_open_reads_on_to_the_lists_own_closer`.
+  #[test]
+  fn a_run_leaves_the_next_member() {
+    for operand in [
+      "~",
+      "~::",
+      "^::",
+      "..::..::",
+      "c::",
+      "$",
+      "{ x: ~ }",
+      "{ x 1 }",
+      "[~ c]",
+      "Url(~)",
+      "P{ x: ~ }",
+      "Box<~>(1)",
+      "map!{ ~ => 1 }",
+      "set!",
+      "Box<",
+      "[c",
+      "[1 + 2 >> 3",
+      "( { x: 1 ) }",
+      "{ x: 1 + { q: ~ } bad: ~ }",
+      "Box<[i32>(1)",
+      "c < d",
+      "const { 2 }",
+    ] {
+      leaves_the_next_member(operand);
+    }
+    let in_braces = [AT_A_MEMBER[0], AT_A_MEMBER[1], AT_A_MEMBER[3]];
+    for operand in ["(c", "Url(c"] {
+      leaves_the_next_member_at(operand, &in_braces);
+    }
+  }
+
+  /// No operator's token closes a bracket a run opened: a `>`, alone or half of a `>>`, closes only
+  /// type arguments that are the innermost thing open. So a list, a parenthesis or type arguments
+  /// left open still stop at the next member's name, a parenthesis in a list that closes with `)`
+  /// too, since a `>` that closes nothing is a closer astray (R21).
+  #[test]
+  fn no_operators_token_closes_a_bracket_of_a_run() {
+    for operand in ["[1 + 2 >> 3", "(1 >> 2", "[c > d", "Box<[i32 >> 2"] {
+      leaves_the_next_member(operand);
+    }
+  }
+
+  /// A brace a run's operand opens is read to the `}` that balances it, whatever stands between: a
+  /// closer of another kind is that brace's junk, and what was opened inside the brace closes with
+  /// it. So the member after the run stays a member, and a list's element after it stays an
+  /// element. The review's fourth is `a_group_closed_inside_its_brace_ends_with_the_brace`.
+  #[test]
+  fn a_run_reads_a_brace_to_its_own_closer() {
+    for operand in ["{ x: 1 ) y: 2 }", "P { x: [1 }", "set!{ ( }"] {
+      leaves_the_next_member(operand);
+    }
+    let text = "input I { a: T = [1 + { x: (1 } 5] zz: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+    let list = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::ListValue)
+      .expect("the list");
+    assert_eq!(
+      child_nodes(&list),
+      [
+        (K::IntValue, String::from("1")),
+        (K::Error, String::from("+")),
+        (K::Error, String::from("{ x: (1 }")),
+        (K::IntValue, String::from("5")),
+      ],
+      "{text}: `5` is an element"
+    );
+    assert!(
+      closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+      "{text}"
+    );
+  }
+
+  /// A value that follows an operand the run read whole ends the run, as one that follows a scalar
+  /// does, so in a list or a set it is the next element. The review's map, r6-2, is in
+  /// `the_runs_review_rounds_4_to_6_raised_keep_what_follows_them`.
+  #[test]
+  fn a_run_ends_at_a_value_behind_a_closed_operand() {
+    let text = "input I { a: T = [1 + { x: ~ } c 5] b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+    let list = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::ListValue)
+      .expect("the list");
+    assert_eq!(
+      child_nodes(&list),
+      [
+        (K::IntValue, String::from("1")),
+        (K::Error, String::from("+")),
+        (K::Error, String::from("{ x: ~ }")),
+        (K::EnumValue, String::from("c")),
+        (K::IntValue, String::from("5")),
+      ],
+      "{text}"
+    );
+    assert!(
+      closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+      "{text}"
+    );
+
+    let text = "input I { a: T = set!{ 1 + [~] c } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+    let set = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::SetValue)
+      .expect("the set");
+    assert_eq!(
+      child_nodes(&set),
+      [
+        (K::IntValue, String::from("1")),
+        (K::Error, String::from("+")),
+        (K::Error, String::from("[~]")),
+        (K::EnumValue, String::from("c")),
+      ],
+      "{text}"
+    );
+    assert!(
+      closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+      "{text}"
+    );
+  }
+
+  /// A map entry's key that a run stands in leaves the entry its `=>` at every depth its group has
+  /// open outside a brace, so the entry keeps its value and the entries after it are read.
+  #[test]
+  fn a_key_leaves_its_arrow_at_every_depth() {
+    for (text, first) in [
+      (
+        "input I { a: T = map!{ 1 ((2 => 3 4 => 5 } b: Int }",
+        "1 ((2 => 3",
+      ),
+      (
+        "input I { a: T = map!{ ([2 => 3 4 => 5 } b: Int }",
+        "([2 => 3",
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+      assert_eq!(
+        members_of(&answer.tree, K::MapValue, K::MapEntry),
+        [first, "4 => 5"],
+        "{text}"
+      );
+      assert!(
+        closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+        "{text}"
+      );
+    }
+  }
+
+  /// A closer the run did not open ends it, inside a list or a parenthesis of its own too, and is
+  /// its owner's: an argument list and a typed value close on their own `)`. Where the list's `]`
+  /// meets a `(` the run left open, the list closes there, and its owner reads what follows it.
+  #[test]
+  fn a_run_stops_at_a_closer_it_did_not_open() {
+    for (text, owner, written) in [
+      (
+        "input I { a: T @d(x: 1 + [c) zz: Int }",
+        K::Arguments,
+        "(x: 1 + [c)",
+      ),
+      (
+        "input I { a: T = Url(1 + [c) zz: Int }",
+        K::TypedValue,
+        "Url(1 + [c)",
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+      let node = answer
+        .tree
+        .descendants()
+        .find(|node: &SyntaxNode| node.kind() == owner)
+        .unwrap_or_else(|| panic!("{text}: no {owner:?}"));
+      assert_eq!(
+        node.text().to_string(),
+        written,
+        "{text}: it ends at its own `)`"
+      );
+      let fields = members_of(
+        &answer.tree,
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+      );
+      assert_eq!(fields.len(), 2, "{text}: {fields:?}");
+      assert_eq!(
+        fields.last().map(String::as_str),
+        Some("zz: Int"),
+        "{text}: {fields:?}"
+      );
+    }
+
+    let text = "input I { a: T = [1 + (2 3] 4] zz: Int }";
+    let answer = read(text);
+    let fields = members_of(
+      &answer.tree,
+      K::InputFieldsDefinition,
+      K::InputValueDefinition,
+    );
+    assert_eq!(
+      fields.last().map(String::as_str),
+      Some("zz: Int"),
+      "{text}: {fields:?}"
+    );
+    assert!(
+      closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+      "{text}"
+    );
+  }
+
+  /// A scalar and a complete path among a run's operands are the values they are, so the brief's
+  /// four pins keep their trees: a number is a number wherever it stands, the one a `-` begins
+  /// among them, and a rooted or a qualified path is an `EnumValue` between the operators'
+  /// `Error`s.
+  #[test]
+  fn a_scalar_and_a_complete_path_stay_the_values_they_are() {
+    for (text, parent, expected) in [
+      (
+        "input I { a: T = [1 << 2, 3] }",
+        K::ListValue,
+        &[K::IntValue, K::Error, K::IntValue, K::IntValue][..],
+      ),
+      (
+        "input I { a: T = [1, <<2>>, 3] }",
+        K::ListValue,
+        &[K::IntValue, K::Error, K::IntValue, K::Error, K::IntValue][..],
+      ),
+      (
+        "input I { a: u32 = 256 >> 4 }",
+        K::InputValueDefinition,
+        &[
+          K::DefinitionTypePath,
+          K::DefaultValue,
+          K::Error,
+          K::IntValue,
+        ][..],
+      ),
+      (
+        "input I { a: u32 = HOUR-1 }",
+        K::InputValueDefinition,
+        &[K::DefinitionTypePath, K::DefaultValue, K::IntValue][..],
+      ),
+      (
+        "input I { a: T = 2 * ~::HOUR + c::d b: Int }",
+        K::InputValueDefinition,
+        &[
+          K::DefinitionTypePath,
+          K::DefaultValue,
+          K::Error,
+          K::EnumValue,
+          K::Error,
+          K::EnumValue,
+        ][..],
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+      let node = answer
+        .tree
+        .descendants()
+        .find(|node: &SyntaxNode| node.kind() == parent)
+        .unwrap_or_else(|| panic!("{text}: no {parent:?}"));
+      assert_eq!(kinds(&node), expected, "{text}");
+    }
+  }
+
+  /// Every operand in brackets, and a variable, is one `Error` that holds no node, reported by no
+  /// one since the run reported once: a typed value, a typed object, a list, a set, a map, an
+  /// object, a typed value with type arguments and a variable, each in front of the next member.
+  #[test]
+  fn an_operand_in_brackets_is_one_error() {
+    for (expression, operand) in [
+      ("2 * Seconds(30)", "Seconds(30)"),
+      ("1 + P { x: 1 }", "P { x: 1 }"),
+      ("1 + [1 2]", "[1 2]"),
+      ("1 + set!{ 1 }", "set!{ 1 }"),
+      ("1 + map!{ 1 => 2 }", "map!{ 1 => 2 }"),
+      ("1 + { x: 1 }", "{ x: 1 }"),
+      ("1 + Box<i32>(1)", "Box<i32>(1)"),
+      ("1 + $v", "$v"),
+    ] {
+      let text = format!("input I {{ a: T = {expression} b: Int }}");
+      let answer = read(&text);
+      assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+      let member = answer
+        .tree
+        .descendants()
+        .find(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+        .expect("the first member");
+      let last = member.children().last().expect("the member's last node");
+      assert_eq!(last.kind(), K::Error, "{text}");
+      assert_eq!(last.text().to_string().trim(), operand, "{text}");
+      assert_eq!(
+        last.children().count(),
+        0,
+        "{text}: the `Error` holds no node"
+      );
+      assert!(
+        closes_at_the_end(&answer.tree, K::InputFieldsDefinition, &text),
+        "{text}"
+      );
+      assert_eq!(
+        members_of(
+          &answer.tree,
+          K::InputFieldsDefinition,
+          K::InputValueDefinition
+        )
+        .last()
+        .map(String::as_str),
+        Some("b: Int"),
+        "{text}"
+      );
+    }
+  }
+
+  /// A `const { … }` block among a run's operands is read as a block, in the block's mode: it is a
+  /// `ConstBlock`. So a number refused right in front of its `}` leaves that `}` to the block, as it
+  /// would not outside the mode, where the refusal takes the brace, and the member after the run is
+  /// kept.
+  #[test]
+  fn a_block_among_a_runs_operands_is_read_as_a_block() {
+    let text = "input I { a: T = 1 + const { 2 } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+    let member = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .expect("the first member");
+    assert_eq!(
+      kinds(&member),
+      [
+        K::DefinitionTypePath,
+        K::DefaultValue,
+        K::Error,
+        K::ConstBlock
+      ],
+      "{text}"
+    );
+    assert!(
+      closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+      "{text}"
+    );
+
+    let text = "input I { a: T = 1 + const { 2.} b: Int }";
+    let answer = read(text);
+    assert!(
+      answer
+        .tree
+        .descendants()
+        .any(|node: SyntaxNode| node.kind() == K::ConstBlock),
+      "{text}: the block"
+    );
+    let fields = members_of(
+      &answer.tree,
+      K::InputFieldsDefinition,
+      K::InputValueDefinition,
+    );
+    assert_eq!(fields.len(), 2, "{text}: {fields:?}");
+    assert_eq!(
+      fields.last().map(String::as_str),
+      Some("b: Int"),
+      "{text}: {fields:?}"
+    );
+    assert!(
+      closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+      "{text}"
+    );
+  }
+
+  /// A run takes each token once and gives none back. It asks about no name inside a brace, so a
+  /// run whose operand nests braces sixteen deep reads to its end under a produce-event budget of
+  /// one event for each lexeme and one more, as r6-3's two deep does. Where it asks about the names
+  /// behind a `(` left open, a name and what follows it are read once more, so three such names read
+  /// to the end under three events for each lexeme.
+  #[test]
+  fn a_run_reads_no_token_twice() {
+    let mut nested = String::from("{ q: ~ }");
+    for _ in 0..15 {
+      nested = format!("{{ x: 1 + {nested} bad: ~ }}");
+    }
+    for text in [
+      String::from("input I { a: T = 1 + { x: 1 + { q: ~ } bad: ~ } b: Int }"),
+      format!("input I {{ a: T = 1 + {nested} b: Int }}"),
+    ] {
+      let limits = LosslessLimits::default().with_max_produce_events(lexemes(&text) + 1);
+      let answer = read_with(&Lossless::with_limits(limits), &text);
+      assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+      assert!(
+        closes_at_the_end(&answer.tree, K::InputFieldsDefinition, &text),
+        "{text}: read to its end"
+      );
+    }
+
+    let text = "input I { a: T = 1 + (c d b: Int }";
+    let limits = LosslessLimits::default().with_max_produce_events(3 * lexemes(text));
+    let answer = read_with(&Lossless::with_limits(limits), text);
+    assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+    assert_eq!(
+      members_of(
+        &answer.tree,
+        K::InputFieldsDefinition,
+        K::InputValueDefinition
+      ),
+      ["a: T = 1 + (c d", "b: Int"],
+      "{text}"
+    );
+  }
+
+  /// What a run spends on its brackets is linear in what it takes: a closer asks a count of its
+  /// kind and never searches what is open. So a hundred thousand pairs inside one brace, each of
+  /// which opens an entry, a `(` or the `<` behind a name, and closes nothing, read in linear time,
+  /// where a search of the open entries for each closer would take five thousand million steps.
+  #[test]
+  fn a_run_matches_its_brackets_in_linear_time() {
+    const PAIRS: usize = 100_000;
+    for pair in ["( ] ", "a < ] "] {
+      let text = format!(
+        "input I {{ a: T = 1 + {{ {} }} b: Int }}",
+        pair.repeat(PAIRS)
+      );
+      let answer = read(&text);
+      assert_eq!(answer.reports, 1, "{pair:?}: the run's report alone");
+      let fields = members_of(
+        &answer.tree,
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+      );
+      assert_eq!(fields.len(), 2, "{pair:?}");
+      assert_eq!(
+        fields.last().map(String::as_str),
+        Some("b: Int"),
+        "{pair:?}"
+      );
+    }
+  }
+
+  /// The texts of the review's rounds 4 to 6 that hold a run, as each was written: r4-1, r4-2, r4-3
+  /// with its gap of 1 024 spaces, r5-1, r5-2, r6-1, r6-2 and r6-3.
+  fn reviewed_runs() -> Vec<String> {
+    let gap = " ".repeat(1024);
+    vec![
+      String::from("input I { a: T = + b: Int }"),
+      String::from("input I { a: T = 1 + ~ b: Int }"),
+      format!("input I {{ a: T = 1 + b{gap}: Int }}"),
+      String::from("input I { a: T = 1 + ~:: b: Int }"),
+      String::from("input I { a: T = 1 + { x: ~ } b: Int }"),
+      String::from("input I { a: T = 1 + [1 + 2 >> 3 b: Int }"),
+      String::from("input I { a: T = map!{ 1 => + { x: ~ } next => 4 } }"),
+      String::from("input I { a: T = 1 + { x: 1 + { q: ~ } bad: ~ } b: Int }"),
+    ]
+  }
+
+  /// What the review's rounds 4 to 6 raised outside a block keeps what main keeps: one report, at
+  /// the run's first token, and the member or the entry the text writes after the run. r4-2's `~`
+  /// is one `Error`, r6-1's run is two, its operator's and its list's, and the definition closes at
+  /// its own brace.
+  #[test]
+  fn the_runs_review_rounds_4_to_6_raised_keep_what_follows_them() {
+    let gap = " ".repeat(1024);
+    let texts = reviewed_runs();
+    let expected: [(K, K, [String; 2]); 8] = [
+      (
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+        [String::from("a: T = +"), String::from("b: Int")],
+      ),
+      (
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+        [String::from("a: T = 1 + ~"), String::from("b: Int")],
+      ),
+      (
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+        [String::from("a: T = 1 +"), format!("b{gap}: Int")],
+      ),
+      (
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+        [String::from("a: T = 1 + ~::"), String::from("b: Int")],
+      ),
+      (
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+        [String::from("a: T = 1 + { x: ~ }"), String::from("b: Int")],
+      ),
+      (
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+        [
+          String::from("a: T = 1 + [1 + 2 >> 3"),
+          String::from("b: Int"),
+        ],
+      ),
+      (
+        K::MapValue,
+        K::MapEntry,
+        [String::from("1 => + { x: ~ }"), String::from("next => 4")],
+      ),
+      (
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+        [
+          String::from("a: T = 1 + { x: 1 + { q: ~ } bad: ~ }"),
+          String::from("b: Int"),
+        ],
+      ),
+    ];
+    for (text, (parent, kind, members)) in texts.iter().zip(expected) {
+      let at = text.find('+').expect("the run's first token");
+      let report = at..at + 1;
+      assert_eq!(error_spans(text), [report], "{text}: one report");
+      let answer = read(text);
+      assert_eq!(members_of(&answer.tree, parent, kind), members, "{text}");
+      assert!(
+        closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+        "{text}: the definition closes at its own brace"
+      );
+    }
+
+    let text = "input I { a: T = 1 + ~ b: Int }";
+    let member = read(text)
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .expect("the first member");
+    assert_eq!(
+      child_nodes(&member)
+        .into_iter()
+        .filter(|(kind, _)| *kind == K::Error)
+        .map(|(_, written)| written)
+        .collect::<Vec<String>>(),
+      ["+", "~"],
+      "{text}: the `~` is one `Error`"
+    );
+
+    let text = "input I { a: T = 1 + [1 + 2 >> 3 b: Int }";
+    let member = read(text)
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .expect("the first member");
+    assert_eq!(
+      child_nodes(&member)
+        .into_iter()
+        .filter(|(kind, _)| *kind == K::Error)
+        .map(|(_, written)| written)
+        .collect::<Vec<String>>(),
+      ["+", "[1 + 2 >> 3"],
+      "{text}"
+    );
+  }
+
+  /// What the review's rounds 4 to 6 raised that reaches no run reads as it did. An executable
+  /// document's type arguments and a variable's default at the end of input first err where the
+  /// input ends (r4-4, r4-5); a `set!` with no `{` inside a block, under a nesting ceiling the two
+  /// braces around it fill, is refused at the `{` it is missing and not at the depth (r5-3); and a
+  /// module the executable root refuses holds an enum value and an object, no typed form (r6-4).
+  #[test]
+  fn the_inputs_review_rounds_4_to_6_raised_that_hold_no_run_read_as_before() {
+    for text in ["query Q($v: Box<", "query Q($v: T = ~"] {
+      let errors: Vec<Range<usize>> = parse_executable_document(text)
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+        .map(|diagnostic| diagnostic.span())
+        .collect();
+      assert_eq!(
+        errors.first(),
+        Some(&(text.len()..text.len())),
+        "{text}: {errors:?}"
+      );
+    }
+
+    let text = "input I { a: T = const { set! } b: Int }";
+    let errors = lent(
+      &Lossless::with_limits(LosslessLimits::with_max_nesting_depth(2)),
+      text,
+    );
+    assert_eq!(
+      errors.first(),
+      Some(&(String::from("smear::syntax::unexpected-token"), 30..31)),
+      "{text}: {errors:?}"
+    );
+    assert!(
+      !errors
+        .iter()
+        .any(|(code, _)| code == "smear::syntax::nesting-limit"),
+      "{text}: {errors:?}"
+    );
+
+    let text = "mod M { input I { a: T = [P { x: 1 }] } }";
+    let tree: SyntaxNode = parse_executable_document(text).syntax();
+    let list = tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::ListValue)
+      .expect("the list");
+    assert_eq!(kinds(&list), [K::EnumValue, K::ObjectValue], "{text}");
+  }
+
+  /// Each text of the review's rounds 4 to 6 that holds a run, cut at every token boundary behind
+  /// the run's first token: the first error lent is the run's report at that token, and each after
+  /// it is an owner's, an unclosed delimiter or the end of input where the owner needed more. What
+  /// the run leaves open is no report of its own.
+  #[test]
+  fn a_run_cut_anywhere_is_its_own_first_error() {
+    for text in reviewed_runs() {
+      let at = text.find('+').expect("the run's first token");
+      let boundaries: Vec<usize> = parse_document(&text)
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .map(|token| usize::from(token.text_range().end()))
+        .filter(|end| *end > at)
+        .collect();
+      for cut in boundaries {
+        let prefix = &text[..cut];
+        let errors = lent(&Lossless::new(), prefix);
+        assert_eq!(
+          errors.first(),
+          Some(&(String::from("smear::syntax::unexpected-token"), at..at + 1)),
+          "{prefix}: {errors:?}"
+        );
+        assert!(
+          errors.iter().skip(1).all(|(code, _)| matches!(
+            code.as_str(),
+            "smear::syntax::unclosed-delimiter" | "smear::syntax::unexpected-end-of-input"
+          )),
+          "{prefix}: {errors:?}"
+        );
+      }
+    }
+  }
+
+  /// The rows where a run keeps less than main, one for each cause, as they stand, so that a change
+  /// to the reader is seen. A brace left open reads to the brace that balances it, the
+  /// definition's (A). A closer of another kind inside a `[` ends the run in front of it, and its
+  /// owner reads it as main does (B). A `]` inside a brace closes no `(`, so after the brace the `(`
+  /// takes the argument list's `)` (C). A `)` closes its `(` through a brace, the brace ends the
+  /// group, and the `)` after it closes the argument list (D).
+  #[test]
+  fn the_rows_below_main_keep_what_their_cause_leaves() {
+    let text = "input I { a: T = 1 + { x: 1 zz: Int } scalar S";
+    let document = top(&read(text).tree);
+    assert!(
+      !kinds(&document).contains(&K::InputObjectTypeDefinition),
+      "{text}: A, the definition is lost"
+    );
+    assert!(scalars(&document).is_empty(), "{text}: A, and the next one");
+
+    for (text, arguments) in [
+      (
+        "input I { a: T @d(x: 1 + [1 ) 2] y: 2) zz: Int } scalar S",
+        &["x: 1"][..],
+      ),
+      (
+        "input I { a: T @d(x: 1 + ( { ) ) ( ( } ) y: 2) zz: Int } scalar S",
+        &["x: 1"][..],
+      ),
+      (
+        "input I { a: T @d(x: 1 + ( { ] }) zz: Int } scalar S",
+        &["x: 1", "zz: Int"][..],
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(
+        members_of(&answer.tree, K::Arguments, K::Argument),
+        arguments,
+        "{text}"
+      );
+      assert_eq!(scalars(&top(&answer.tree)), ["scalar S"], "{text}");
+    }
+    for text in [
+      "input I { a: T @d(x: 1 + [1 ) 2] y: 2) zz: Int } scalar S",
+      "input I { a: T @d(x: 1 + ( { ) ) ( ( } ) y: 2) zz: Int } scalar S",
+      "input I { a: T = [1 + [1 ) 2] 5] zz: Int } scalar S",
+    ] {
+      let fields = members_of(
+        &read(text).tree,
+        K::InputFieldsDefinition,
+        K::InputValueDefinition,
+      );
+      assert_eq!(
+        fields.last().map(String::as_str),
+        Some("zz: Int"),
+        "{text}: B and D keep the member after the owner"
+      );
+    }
+    let text = "input I { a: T @d(x: 1 + ( { ] }) zz: Int } scalar S";
+    assert_eq!(
+      members_of(
+        &read(text).tree,
+        K::InputFieldsDefinition,
+        K::InputValueDefinition
+      )
+      .len(),
+      1,
+      "{text}: C, `zz` is the list's"
+    );
+
+    let text = "input I { a: T = [1 + [1 ) 2] 5] zz: Int } scalar S";
+    let answer = read(text);
+    let list = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::ListValue)
+      .expect("the list");
+    assert_eq!(
+      child_nodes(&list),
+      [
+        (K::IntValue, String::from("1")),
+        (K::Error, String::from("+")),
+        (K::Error, String::from("[1")),
+        (K::Error, String::from(")")),
+        (K::IntValue, String::from("2")),
+      ],
+      "{text}: B, the list closes on its `]`"
+    );
+    assert_eq!(scalars(&top(&answer.tree)), ["scalar S"], "{text}");
+  }
+
+  /// A group the text closes, in a member list that closes with `)`, is read whole: a name inside
+  /// it is the group's, and its own `)` closes it, so the list closes at its own `)` and what
+  /// follows the list is its owner's (R21). Round 7's text: the directive keeps its one argument,
+  /// with the run's two `Error`s behind it, and the field after the header is a field of `T`. And
+  /// six such groups, one in a typed value, one inside another and two with a list around or
+  /// inside, each in front of the next member of three lists that close with `)`: the member is
+  /// the list's second, and the definition closes at its own brace. A typed value's group between
+  /// a field's parentheses keeps the argument definition after it and the field after the field.
+  #[test]
+  fn a_group_that_closes_is_read_whole_where_the_list_closes_with_a_parenthesis() {
+    let text = "type T @d(x: 1 + (a: 2)) { f: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "{text}: the run's report alone");
+    let at = text.find('+').expect("the run's first token");
+    let report = at..at + 1;
+    assert_eq!(
+      error_spans(text),
+      [report],
+      "{text}: at the run's first token"
+    );
+    let arguments = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::Arguments)
+      .expect("the directive's arguments");
+    assert_eq!(
+      child_nodes(&arguments),
+      [
+        (K::Argument, String::from("x: 1")),
+        (K::Error, String::from("+")),
+        (K::Error, String::from("(a: 2)")),
+      ],
+      "{text}"
+    );
+    assert_eq!(
+      members_of(&answer.tree, K::FieldsDefinition, K::FieldDefinition),
+      ["f: Int"],
+      "{text}"
+    );
+    assert!(
+      closes_at_the_end(&answer.tree, K::FieldsDefinition, text),
+      "{text}: `T` ends at its own `}}`"
+    );
+
+    for operand in [
+      "(a: 2)",
+      "(1 a: 2)",
+      "Url(a: 2)",
+      "(a: (b: 2))",
+      "[(a: 2)]",
+      "([a: 2])",
+    ] {
+      leaves_the_next_member_at(operand, &IN_PARENTHESES);
+    }
+
+    let text = "type T { f(a: T = 1 + P(k: 2) zz: Int): Int g: Int }";
+    leaves_the_next_member_at("P(k: 2)", &IN_PARENTHESES[..1]);
+    assert_eq!(
+      members_of(&read(text).tree, K::FieldsDefinition, K::FieldDefinition)
+        .last()
+        .map(String::as_str),
+      Some("g: Int"),
+      "{text}: `g` is a field of `T`"
+    );
+  }
+
+  /// Where the list of members closes with `)`, a `(` the run's junk never closes, with no closer
+  /// astray in it, reads on to the list's own `)`, as main's skip reads a `(` (R21). Inside a
+  /// definition's braces main's skip finds no end there and falls back a token at a time, so main
+  /// keeps the next argument and the field behind the list. The run keeps neither: `y` is inside
+  /// the group, and `zz` is read as an argument of the list, which then meets the definition's `}`.
+  #[test]
+  fn a_parenthesis_left_open_reads_on_to_the_lists_own_closer() {
+    let text = "input I { a: T @d(x: 1 + ( [ [ y: 2) zz: Int }";
+    let answer = read(text);
+    assert_eq!(
+      answer.reports, 2,
+      "{text}: the run's report, and the list's `)` missing at the `}}`"
+    );
+    assert_eq!(
+      members_of(&answer.tree, K::Arguments, K::Argument),
+      ["x: 1", "zz: Int"],
+      "{text}"
+    );
+    assert_eq!(
+      members_of(
+        &answer.tree,
+        K::InputFieldsDefinition,
+        K::InputValueDefinition
+      )
+      .len(),
+      1,
+      "{text}: `zz` is no field of `I`"
+    );
+    assert!(
+      closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+      "{text}: `I` ends at its own `}}`"
+    );
+  }
+
+  /// Where the list of members closes with `}`, the next member's name still ends a `(` of the run,
+  /// closed or not: a `)` the run leaves behind is a stray to such a list and costs it no member,
+  /// and the stop is what keeps the member behind a `(` left open (R21). So a group the text closes
+  /// is cut at the name inside it: what follows is a field `a` with no type and a stray `)`, three
+  /// reports where main makes one, and `b` and `I` are kept.
+  #[test]
+  fn a_name_inside_a_parenthesis_still_ends_it_where_the_list_closes_with_a_brace() {
+    let text = "input I { a: T = 1 + (a: 2) b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 3, "{text}");
+    let fields = answer
+      .tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == K::InputFieldsDefinition)
+      .expect("the input's fields");
+    assert_eq!(
+      child_nodes(&fields),
+      [
+        (K::InputValueDefinition, String::from("a: T = 1 + (")),
+        (K::InputValueDefinition, String::from("a: 2")),
+        (K::Error, String::from(")")),
+        (K::InputValueDefinition, String::from("b: Int")),
+      ],
+      "{text}"
+    );
+    let typeless = fields.children().nth(1).expect("the field `a: 2`");
+    assert!(
+      !kinds(&typeless).contains(&K::DefinitionTypePath),
+      "{text}: the field `a` has no type"
+    );
+    assert!(
+      closes_at_the_end(&answer.tree, K::InputFieldsDefinition, text),
+      "{text}: `I` ends at its own `}}`"
+    );
+  }
+
+  /// A type's arguments that meet the end of input in an executable document ask for their first
+  /// type there, as main's do: the first error is the end of input, where that type should stand,
+  /// and not the `<` unclosed that a schema's type reports first. A variable's type, a type
+  /// condition, a directive's name, an operation's parameter and its `where` clause.
+  #[test]
+  fn an_executable_documents_type_arguments_at_the_end_are_read_as_mains() {
+    for text in [
+      "query Q($v: Box<",
+      "query Q { ... on Box<",
+      "query Q @d<",
+      "query Q<T = Box<",
+      "query Q<T> where T: Box<",
+    ] {
+      let errors: Vec<Range<usize>> = parse_executable_document(text)
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+        .map(|diagnostic| diagnostic.span())
+        .collect();
+      assert_eq!(
+        errors.first(),
+        Some(&(text.len()..text.len())),
+        "{text}: {errors:?}"
+      );
+    }
+  }
+
+  /// A module the executable root refuses is still read, in the grammar that root's constant
+  /// positions read, as main read it: no typed form, no block and no run of an expression reaches
+  /// the recovery tree, at a member's default or in a directive's arguments, in a definition, a
+  /// field's arguments, an extension or a module inside the module; a list keeps an enum value
+  /// and an object apart; and a type's arguments at the end of input ask for their first type.
+  #[test]
+  fn a_module_the_executable_root_refuses_reads_as_the_executable_document_does() {
+    for text in [
+      "mod M { input I { a: T = [P { x: 1 }] } }",
+      "mod M { input I { a: T = Url(1) } }",
+      "mod M { input I { a: T = const { 1 } } }",
+      "mod M { type T { f(a: X = [P { x: 1 }]): Int } }",
+      "mod M { scalar S @d(x: Box<i32>(1)) }",
+      "mod M { extend scalar S @d(x: P { x: 1 }) }",
+      "mod M { mod N { input I { a: T = [P { x: 1 }] } } }",
+    ] {
+      let tree: SyntaxNode = parse_executable_document(text).syntax();
+      assert_eq!(
+        tree.text().to_string(),
+        text,
+        "{text}: the tree spells its text"
+      );
+      let schema_only: Vec<String> = tree
+        .descendants()
+        .filter(|node: &SyntaxNode| {
+          matches!(
+            node.kind(),
+            K::TypedObjectValue | K::TypedValue | K::ConstBlock | K::Expression
+          )
+        })
+        .map(|node: SyntaxNode| format!("{:?} {}", node.kind(), node.text()))
+        .collect();
+      assert!(schema_only.is_empty(), "{text}: {schema_only:?}");
+      if let Some(list) = tree
+        .descendants()
+        .find(|node: &SyntaxNode| node.kind() == K::ListValue)
+      {
+        let items: Vec<K> = list
+          .children()
+          .map(|node: SyntaxNode| node.kind())
+          .collect();
+        assert_eq!(items, [K::EnumValue, K::ObjectValue], "{text}");
+      }
+    }
+
+    // No run reads on after a default: the member ends at its value, as main's does.
+    let text = "mod M { input I { a: T = 1 + 2 b: Int } }";
+    let tree: SyntaxNode = parse_executable_document(text).syntax();
+    let fields: Vec<String> = tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+      .collect();
+    assert_eq!(fields, ["a: T = 1", "b: Int"], "{text}");
+
+    // The module is refused first, and then the end of input where the first type argument should
+    // stand, before the `<` unclosed.
+    let text = "mod M { type T { f: Box<";
+    let errors: Vec<Range<usize>> = parse_executable_document(text)
+      .diagnostics()
+      .iter()
+      .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+      .map(|diagnostic| diagnostic.span())
+      .collect();
+    assert_eq!(errors.first(), Some(&(0..3)), "{text}: {errors:?}");
+    assert_eq!(
+      errors.get(1),
+      Some(&(text.len()..text.len())),
+      "{text}: {errors:?}"
+    );
+  }
+
+  // ── A list on a definition's header that has lost its `)`: smear issue #295 ─────────────────
+
+  /// The definitions and extensions that are direct children of the document, each as it is
+  /// written.
+  fn definitions(tree: &SyntaxNode) -> Vec<String> {
+    top(tree)
+      .children()
+      .filter(|node: &SyntaxNode| {
+        matches!(
+          node.kind(),
+          K::ScalarTypeDefinition
+            | K::ObjectTypeDefinition
+            | K::InterfaceTypeDefinition
+            | K::UnionTypeDefinition
+            | K::EnumTypeDefinition
+            | K::InputObjectTypeDefinition
+            | K::SchemaDefinition
+            | K::DirectiveDefinition
+            | K::ScalarTypeExtension
+            | K::ObjectTypeExtension
+        )
+      })
+      .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+      .collect()
+  }
+
+  /// A list on a header that has lost its `)` ends in front of its owner's body, where the `}`
+  /// that balances the body's `{` is written and the end of input or the start of a definition
+  /// stands behind it: one report, at the `{`, the definition built with its member, and the next
+  /// definition read. On each owner that reads a body, and behind another argument, a list or an
+  /// object.
+  #[test]
+  fn a_headers_list_that_lost_its_closer_leaves_the_owners_body() {
+    for (text, arguments, kept) in [
+      (
+        "type T @d(x: 1 { f: Int } scalar S",
+        &["x: 1"][..],
+        &["type T @d(x: 1 { f: Int }", "scalar S"][..],
+      ),
+      (
+        "interface N @d(x: 1 { f: Int } scalar S",
+        &["x: 1"][..],
+        &["interface N @d(x: 1 { f: Int }", "scalar S"][..],
+      ),
+      (
+        "input I @d(x: 1 { zz: Int } scalar S",
+        &["x: 1"][..],
+        &["input I @d(x: 1 { zz: Int }", "scalar S"][..],
+      ),
+      (
+        "enum E @d(x: 1 { A B } scalar S",
+        &["x: 1"][..],
+        &["enum E @d(x: 1 { A B }", "scalar S"][..],
+      ),
+      (
+        "schema @d(x: 1 { query: Q } scalar S",
+        &["x: 1"][..],
+        &["schema @d(x: 1 { query: Q }", "scalar S"][..],
+      ),
+      (
+        "extend type T @d(x: 1 { f: Int } scalar S",
+        &["x: 1"][..],
+        &["extend type T @d(x: 1 { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 y: 2 { f: Int } scalar S",
+        &["x: 1", "y: 2"][..],
+        &["type T @d(x: 1 y: 2 { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: [1 2] { f: Int } scalar S",
+        &["x: [1 2]"][..],
+        &["type T @d(x: [1 2] { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: { a: 1 } { f: Int } scalar S",
+        &["x: { a: 1 }"][..],
+        &["type T @d(x: { a: 1 } { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 { f: Int }",
+        &["x: 1"][..],
+        &["type T @d(x: 1 { f: Int }"][..],
+      ),
+    ] {
+      let at = text.rfind('{').expect("the body's brace");
+      let brace = at..at + 1;
+      assert_eq!(
+        error_spans(text),
+        [brace],
+        "{text}: one report, at the body's brace"
+      );
+      let answer = read(text);
+      assert_eq!(
+        members_of(&answer.tree, K::Arguments, K::Argument),
+        arguments,
+        "{text}"
+      );
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// Where the owner reads no body a `{` on its header is never its own, and the list reads it as
+  /// it always did, as junk: the members inside the group are the list's, and the reports are the
+  /// ones the list always made. A scalar, a union, a directive definition, a scalar's extension,
+  /// and a scalar in a module, which closes at its own `}`.
+  #[test]
+  fn an_owner_that_reads_no_body_reads_a_brace_on_its_header_as_before() {
+    for (text, list, member, members, reports) in [
+      (
+        "scalar A @d(x: 1 { a: 1 }",
+        K::Arguments,
+        K::Argument,
+        &["x: 1", "a: 1"][..],
+        3,
+      ),
+      (
+        "union U @d(x: 1 { a: 1 }",
+        K::Arguments,
+        K::Argument,
+        &["x: 1", "a: 1"][..],
+        3,
+      ),
+      (
+        "extend scalar A @d(x: 1 { a: 1 }",
+        K::Arguments,
+        K::Argument,
+        &["x: 1", "a: 1"][..],
+        3,
+      ),
+      (
+        "mod m { scalar A @d(x: 1 { a: 1 } }",
+        K::Arguments,
+        K::Argument,
+        &["x: 1", "a: 1"][..],
+        3,
+      ),
+      (
+        "directive @d(a: Int { b: Int }",
+        K::ArgumentsDefinition,
+        K::InputValueDefinition,
+        &["a: Int", "b: Int"][..],
+        5,
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(members_of(&answer.tree, list, member), members, "{text}");
+      assert_eq!(answer.reports, reports, "{text}");
+    }
+    assert!(holds_a_closing_brace(&module(
+      &read("mod m { scalar A @d(x: 1 { a: 1 } }").tree,
+      "mod m"
+    )));
+  }
+
+  /// A list on a header that has lost its `)` ends in front of the start of a definition: a keyword
+  /// a root restarts at, with a token behind it that is neither a `:` nor a second such keyword.
+  /// One report, the `:` the member there would miss, or the unexpected token at a string; the
+  /// definition is kept and the next one read. A description's string in front of the keyword is
+  /// that definition's, and `extend` with the keyword of what it extends is one start, so what
+  /// follows is the extension the text writes.
+  #[test]
+  fn a_headers_list_that_lost_its_closer_leaves_the_next_definition() {
+    for (text, kept) in [
+      (
+        "type T @d(x: 1 scalar S",
+        &["type T @d(x: 1", "scalar S"][..],
+      ),
+      (
+        "scalar A @d(x: 1 scalar S",
+        &["scalar A @d(x: 1", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 { f: Int } type U { g: Int }",
+        &["type T @d(x: 1 { f: Int }", "type U { g: Int }"][..],
+      ),
+      (
+        "type T @d(x: 1 \"doc\" scalar S",
+        &["type T @d(x: 1", "\"doc\" scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 extend type U { g: Int } scalar S",
+        &["type T @d(x: 1", "extend type U { g: Int }", "scalar S"][..],
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}");
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// A directive definition's two lists end in front of `repeatable` and `on`, by the test the
+  /// start of a definition makes of the token behind: the directive definition keeps what it
+  /// writes, and the next definition is read.
+  #[test]
+  fn a_directive_definitions_list_that_lost_its_closer_leaves_its_tail() {
+    for (text, kept, reports) in [
+      (
+        "directive @d(a: Int on FIELD scalar S",
+        &["directive @d(a: Int on FIELD", "scalar S"][..],
+        1,
+      ),
+      (
+        "directive @d(a: Int = 1 repeatable on FIELD scalar S",
+        &["directive @d(a: Int = 1 repeatable on FIELD", "scalar S"][..],
+        1,
+      ),
+      (
+        "directive @d(a: Int) @x(y: 1 on FIELD scalar S",
+        &["directive @d(a: Int) @x(y: 1 on FIELD", "scalar S"][..],
+        1,
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// A list on a header that has lost its `)` also ends in front of a union's members, in front of
+  /// the owner's next directive and in front of `where` where the owner reads one, each on its
+  /// evidence: the list keeps its own argument and the owner reads the rest. Where the list's `)`
+  /// stands behind the `@` or the `=`, or a `:` behind the name after the `@`, the head is the
+  /// list's junk, as it always was.
+  #[test]
+  fn a_headers_list_that_lost_its_closer_leaves_the_members_the_next_directive_and_where() {
+    for (text, kept) in [
+      (
+        "union U @d(x: 1 = A | B scalar S",
+        &["union U @d(x: 1 = A | B", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 @e { f: Int } scalar S",
+        &["type T @d(x: 1 @e { f: Int }", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 @e(y: 2) @g scalar S",
+        &["type T @d(x: 1 @e(y: 2) @g", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 where K: L { f: Int } scalar S",
+        &["type T @d(x: 1 where K: L { f: Int }", "scalar S"][..],
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}");
+      assert_eq!(
+        members_of(&answer.tree, K::Arguments, K::Argument),
+        ["x: 1"],
+        "{text}"
+      );
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+
+    for (text, kept, reports) in [
+      // `e` is then an argument's name, and the type is lost at its missing `:`.
+      (
+        "type T @d(x: 1 @e) { f: Int } scalar S",
+        &["scalar S"][..],
+        2,
+      ),
+      (
+        "union U @d(x: 1 = 2) = A | B",
+        &["union U @d(x: 1 = 2) = A | B"][..],
+        2,
+      ),
+      (
+        "type T @d(x: 1 @ e: 1) { f: Int }",
+        &["type T @d(x: 1 @ e: 1) { f: Int }"][..],
+        1,
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// A member, or a directive's name, spelled like a keyword a root restarts at with a token
+  /// behind it that may begin that definition is no evidence, wherever the chain reaches it: the
+  /// keyword may be a definition's. The list skips its junk as it always did, the owner is lost at
+  /// the `:` its next argument misses, and the root reads the definition whole, where the evidence
+  /// would have made its keyword a member or a directive, and its name and what follows the
+  /// owner's.
+  #[test]
+  fn a_member_spelled_like_a_definitions_keyword_is_no_evidence() {
+    for text in [
+      "union U @d(x: 1 = A | enum query { VALUE }",
+      "type T @d(x: 1 @a @enum query { VALUE }",
+    ] {
+      for (root, tree, _) in at_both_roots(text) {
+        assert_eq!(
+          written(&tree, K::EnumTypeDefinition),
+          ["enum query { VALUE }"],
+          "{text} at the {root} root"
+        );
+      }
+    }
+
+    // `directive` stands in the middle of the chain, and `on FIELD` behind its last directive.
+    let text = "directive @a(@e @\ndirective @b on FIELD";
+    for (root, tree, _) in at_both_roots(text) {
+      assert_eq!(
+        written(&tree, K::DirectiveDefinition),
+        ["directive @b on FIELD"],
+        "{text} at the {root} root"
+      );
+    }
+  }
+
+  /// What a look-ahead crosses on its way to its evidence is asked a token at a time, at every
+  /// depth, so a definition that begins inside it is no evidence: a keyword inside a directive's
+  /// arguments, inside a path's type arguments, on a directive and on a union's member, and inside
+  /// the body at the head; and a `)` inside a directive's arguments with a `[` still open in front
+  /// of it. The list skips its junk as it always did, and the root reads the definition, where the
+  /// evidence would have made it a value, a type argument or a member. In the first two the owner
+  /// is itself a scalar, so `S` stands beside it.
+  #[test]
+  fn a_definition_inside_what_a_look_ahead_crosses_is_no_evidence() {
+    for text in [
+      "scalar A @d(@e(x:[\nscalar S\n])",
+      "scalar A @d(@e<[\nscalar S\n]>",
+    ] {
+      for (root, tree, _) in at_both_roots(text) {
+        let scalars = written(&tree, K::ScalarTypeDefinition);
+        assert!(
+          scalars.iter().any(|scalar| scalar == "scalar S"),
+          "{text} at the {root} root: {scalars:?}"
+        );
+      }
+    }
+
+    for text in [
+      "union U @d(x: 1 = A<[\nscalar S\n]>",
+      "type T @d(x: 1 { f: Int @deprecated scalar S }",
+      "type T @d(x: 1 @e(y: [1) scalar S ])",
+    ] {
+      for (root, tree, _) in at_both_roots(text) {
+        assert_eq!(
+          written(&tree, K::ScalarTypeDefinition),
+          ["scalar S"],
+          "{text} at the {root} root"
+        );
+      }
+    }
+
+    let text = "enum E @d(x: 1 { A B scalar S } type T { f: Int }";
+    for (root, tree, _) in at_both_roots(text) {
+      assert_eq!(
+        written(&tree, K::ScalarTypeDefinition),
+        ["scalar S"],
+        "{text} at the {root} root"
+      );
+      assert_eq!(
+        written(&tree, K::ObjectTypeDefinition),
+        ["type T { f: Int }"],
+        "{text} at the {root} root"
+      );
+    }
+  }
+
+  /// A mixed root reads as an operation a `{` its scan leaves at the root, so a look-ahead finds
+  /// nothing where main would read one: at a `{` inside a directive's arguments, at the end of
+  /// input behind a body reached through a directive, and behind a body that leaves a bracket open
+  /// at its `}`, which hides from main's scan, blind to which closer answers which opener, the
+  /// definition behind it. The root reads the operation main reads, and the definition after it.
+  #[test]
+  fn an_operation_main_reads_behind_a_header_is_no_evidence() {
+    for (text, operation) in [
+      ("type T @d(@e(x: [\n{ me }\n])", "{ me }"),
+      ("type T @d(x: 1 @e @g\n{ me }", "{ me }"),
+      ("type T @d(x: 1 @e @g { f(b: 1 } scalar S", "{ f(b: 1 }"),
+    ] {
+      assert_eq!(
+        written(&parse_document(text).syntax(), K::OperationDefinition),
+        [operation],
+        "{text}"
+      );
+    }
+
+    let text = "type T @d(x: 1 @e @g { f(b: 1 } scalar S";
+    for (root, tree, _) in at_both_roots(text) {
+      assert_eq!(
+        written(&tree, K::ScalarTypeDefinition),
+        ["scalar S"],
+        "{text} at the {root} root"
+      );
+    }
+  }
+
+  /// A look-ahead crosses brackets only as deep as the parse has left, and only where each closes
+  /// the one open last: the reading that would take its evidence descends a frame for each, where
+  /// main scans them flat, and a refusal there ends the document. Inside a directive's arguments,
+  /// `}` answers no `[` under the default ceiling, and under a raised one 300 `[` nest past what a
+  /// crossing holds; inside a body, `)` answers no `[`. The type-system root lends no refusal, and
+  /// both roots read the definition behind as main does, which a refusal would have ended the
+  /// document in front of.
+  #[test]
+  fn a_look_ahead_crosses_no_deeper_than_the_parse_reads() {
+    let unpaired = format!("type T @d(x: 1 @e(y: {}1) scalar S", "[ } ".repeat(30));
+    let deep = format!(
+      "type T @d(x: 1 @e(y: {}1{}) scalar S",
+      "[".repeat(300),
+      "]".repeat(300)
+    );
+    let body = format!(
+      "type T @d(x: 1 {{ f: Int @x(a: {}1) }} scalar S",
+      "[ ) ".repeat(30)
+    );
+    for (text, limits) in [
+      (unpaired, LosslessLimits::default()),
+      (deep, LosslessLimits::with_max_nesting_depth(1000)),
+      (body, LosslessLimits::default()),
+    ] {
+      let errors = lent(&Lossless::with_limits(limits), &text);
+      assert!(
+        !errors
+          .iter()
+          .any(|(code, _)| code == "smear::syntax::nesting-limit"),
+        "{text}: {errors:?}"
+      );
+      for (root, parse) in [
+        ("mixed", parse_document_with_limits(&text, limits)),
+        (
+          "type-system",
+          parse_type_system_document_with_limits(&text, limits),
+        ),
+      ] {
+        assert_eq!(
+          written(&parse.syntax(), K::ScalarTypeDefinition),
+          ["scalar S"],
+          "{text} at the {root} root"
+        );
+      }
+    }
+  }
+
+  /// A look-ahead takes at most 256 tokens, trivia among them, from the head it is made at, so
+  /// what it lexes and gives back stays a constant there. Codex's witness stands five thousand
+  /// blanks inside the body it would cross: a look-ahead that crossed them all spent the scan
+  /// allowance with what it gave back, so that the list's next skip took one token and `T` was
+  /// lost. Here it stops at the cap, finds nothing, and leaves the allowance open, the list skips
+  /// its junk as main does, and `T` keeps its field.
+  #[test]
+  fn a_look_ahead_takes_no_more_than_its_cap() {
+    let text = ["type T @d({(x y)", &" ".repeat(5000), "}) { f: Int }"].concat();
+    assert_eq!(
+      written(&read(&text).tree, K::FieldDefinition),
+      ["f: Int"],
+      "{text}"
+    );
+  }
+
+  /// The cap counts from the head: with 246 blanks in front of `f` the look-ahead takes 256
+  /// tokens, to the blank in front of `S`, finds `scalar S` behind the body, and the list ends in
+  /// front of the body; with 247 it would take a 257th, finds nothing, and the list reads its junk
+  /// as main reads it, `f: Int` among its arguments. `S` is a definition either way.
+  #[test]
+  fn a_look_ahead_finds_its_evidence_up_to_its_cap_and_none_past_it() {
+    for (blanks, kept) in [(246, true), (247, false)] {
+      let text = ["type T @d(x: 1 {", &" ".repeat(blanks), "f: Int } scalar S"].concat();
+      let answer = read(&text);
+      let fields = written(&answer.tree, K::FieldDefinition);
+      assert_eq!(
+        fields.len(),
+        usize::from(kept),
+        "{blanks} blanks: {fields:?}"
+      );
+      let arguments = written(&answer.tree, K::Argument);
+      assert_eq!(
+        arguments.iter().any(|argument| argument == "f: Int"),
+        !kept,
+        "{blanks} blanks: {arguments:?}"
+      );
+      assert_eq!(scalars(&top(&answer.tree)), ["scalar S"], "{blanks} blanks");
+    }
+  }
+
+  /// What a look-ahead lexes is no part of the scan allowance. A run of lexer errors inside the
+  /// body it crosses is lexed whole and is no token, so the cap does not count it, and a
+  /// look-ahead that lexed five thousand of them and was charged for them spent the allowance: the
+  /// list's next scan took one token, and `T` was lost. The look-ahead's lexing is counted apart,
+  /// so the scan behind it runs as main's, and `T` keeps its field.
+  #[test]
+  fn a_look_ahead_leaves_the_scan_allowance_to_the_scans() {
+    let text = ["type T @d({(x y)", &"?".repeat(5000), "}) { f: Int }"].concat();
+    assert_eq!(
+      written(&read(&text).tree, K::FieldDefinition),
+      ["f: Int"],
+      "{text}"
+    );
+  }
+
+  /// The reading that would take a look-ahead's evidence requests a parser frame at a group's own
+  /// opener, and at `set!` or `map!` in front of the `{` it asks for next, and the look-ahead asks
+  /// for both. Codex's witness, under a nesting ceiling of one: `@e`'s arguments would take the
+  /// one frame `@d`'s leave free, and `set!` would request a second, which ends the document. The
+  /// list reads as main reads it, no root is refused, and `S` is a definition at both.
+  #[test]
+  fn a_look_ahead_asks_for_every_frame_the_reading_would_request() {
+    let text = "scalar A @d(] @e(x:set!) scalar S";
+    let limits = LosslessLimits::with_max_nesting_depth(1);
+    let errors = lent(&Lossless::with_limits(limits), text);
+    assert!(
+      !errors
+        .iter()
+        .any(|(code, _)| code == "smear::syntax::nesting-limit"),
+      "{text}: {errors:?}"
+    );
+    for (root, parse) in [
+      ("mixed", parse_document_with_limits(text, limits)),
+      (
+        "type-system",
+        parse_type_system_document_with_limits(text, limits),
+      ),
+    ] {
+      let scalars = written(&parse.syntax(), K::ScalarTypeDefinition);
+      assert!(
+        scalars.iter().any(|scalar| scalar == "scalar S"),
+        "{text} at the {root} root: {scalars:?}"
+      );
+    }
+  }
+
+  /// A brace inside a header's list stays the list's junk, as it always was, where no evidence of a
+  /// body stands behind its `}` or no `}` balances it: the list reads the members around and inside
+  /// it, and the definition keeps its own body.
+  #[test]
+  fn a_brace_inside_a_headers_list_stays_the_lists() {
+    for (text, arguments, field, reports) in [
+      (
+        "type T @d({ a: 1 }) { f: Int } scalar S",
+        &["a: 1"][..],
+        "f: Int",
+        2,
+      ),
+      (
+        "type T @d(x: 1 { a: 1 } y: 2) { f: Int } scalar S",
+        &["x: 1", "a: 1", "y: 2"][..],
+        "f: Int",
+        2,
+      ),
+      (
+        "type T @d(x: 1 { }) { f: Int } scalar S",
+        &["x: 1"][..],
+        "f: Int",
+        2,
+      ),
+      (
+        "type T @d(x: 1 { } } ) { f: Int } scalar S",
+        &["x: 1"][..],
+        "f: Int",
+        3,
+      ),
+      (
+        "type T @d(x: 1 { f: Int ) { g: Int } scalar S",
+        &["x: 1", "f: Int"][..],
+        "g: Int",
+        1,
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert_eq!(
+        members_of(&answer.tree, K::Arguments, K::Argument),
+        arguments,
+        "{text}"
+      );
+      assert_eq!(
+        members_of(&answer.tree, K::FieldsDefinition, K::FieldDefinition),
+        [field],
+        "{text}"
+      );
+      assert_eq!(scalars(&top(&answer.tree)), ["scalar S"], "{text}");
+    }
+  }
+
+  /// No valid document makes a stop: a member named like a definition's keyword or like a word its
+  /// owner reads has its `:` behind it, and a described member is a member.
+  #[test]
+  fn a_valid_header_reads_as_before() {
+    for text in [
+      "type T @d(type: 1 input: 2) { f: Int }",
+      "directive @d(on: Int repeatable: Int where: Int) on FIELD",
+      "directive @d(\"doc\" type: Int) on FIELD",
+      "scalar X @extern(lang: \"rust\", type: \"x\")",
+    ] {
+      let answer = read(text);
+      assert!(!answer.errors, "{text}");
+      assert_eq!(definitions(&answer.tree), [text], "{text}");
+    }
+  }
+
+  /// The least produce-event budget under which the parse of `text` is not refused.
+  fn least_budget(text: &str) -> usize {
+    (0..=4 * lexemes(text))
+      .find(|&max| {
+        let limits = LosslessLimits::default().with_max_produce_events(max);
+        lent(&Lossless::with_limits(limits), text)
+          .iter()
+          .all(|(code, _)| code.as_str() != "smear::syntax::token-budget")
+      })
+      .unwrap_or_else(|| panic!("{text} reads under no budget"))
+  }
+
+  /// The peek window lexes nothing twice where it meets no end of input across a run of lexer
+  /// errors: a header's argument named like a definition's keyword reads under the least
+  /// produce-event budget the same text reads under with a name that spells nothing, and so does a
+  /// described member of a directive definition, whose name's token behind stands past the cache
+  /// and is not read. With lexer errors in front of that token the window would have lexed them
+  /// all to fill its one slot, and each again where the member reads them. The last text's errors
+  /// have a `:` behind them. Where a window meets the end of input across such a run, the parse
+  /// lexes the run a second time, a ruled exception that al8n/tokora#380 tracks.
+  #[test]
+  fn the_window_lexes_nothing_twice() {
+    let text = "scalar X @extern(lang: \"rust\", type: \"x\")";
+    let limits = LosslessLimits::default().with_max_produce_events(lexemes(text) + 1);
+    assert!(
+      !read_with(&Lossless::with_limits(limits), text).errors,
+      "{text}"
+    );
+
+    for (text, plain, more) in [
+      (
+        "scalar X @extern(lang: \"rust\", type: \"x\")",
+        "scalar X @extern(lang: \"rust\", tipe: \"x\")",
+        0,
+      ),
+      (
+        "directive @d(\"doc\" type: Int) on FIELD",
+        "directive @d(\"doc\" tipe: Int) on FIELD",
+        0,
+      ),
+      (
+        "directive @d(\"doc\" type : Int) on FIELD",
+        "directive @d(\"doc\" tipe : Int) on FIELD",
+        0,
+      ),
+      (
+        "directive @d(\"doc\" type??: Int) on FIELD scalar S",
+        "directive @d(\"doc\" tipe??: Int) on FIELD scalar S",
+        0,
+      ),
+    ] {
+      assert_eq!(least_budget(text), least_budget(plain) + more, "{text}");
+    }
+  }
+
+  /// A list in a member reads as it did: inside a definition's braces a keyword is a member's name,
+  /// which loses the definition at its missing `:`, and a `{` is the list's junk.
+  #[test]
+  fn a_list_in_a_member_reads_as_before() {
+    for (text, reports) in [
+      ("type T { f: Int @d(x: 1 scalar S", 1),
+      ("type T { f(a: Int scalar S", 1),
+      ("type T { f: Int @d(x: 1 { g: Int } scalar S", 3),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert!(definitions(&answer.tree).is_empty(), "{text}");
+    }
+  }
+
+  /// Where a test says nothing the list reads its head as it always did: a keyword at the end of
+  /// input, a `{` that nothing balances, a body with junk behind it, a keyword behind a keyword,
+  /// a keyword with two blanks behind it, which the window does not see past, and a described
+  /// keyword whose token behind stands past the cache, which the window does not read.
+  #[test]
+  fn a_headers_list_reads_as_before_where_no_test_holds() {
+    for (text, kept, reports) in [
+      ("type T @d(x: 1 scalar", &[][..], 1),
+      ("type T @d(x: 1 {", &["type T @d(x: 1 {"][..], 2),
+      (
+        "type T @d(x: 1 { f: Int",
+        &["type T @d(x: 1 { f: Int"][..],
+        2,
+      ),
+      (
+        "type T @d(x: 1 { f: Int } junk scalar S",
+        &["scalar S"][..],
+        3,
+      ),
+      ("scalar A @d(x: 1 type scalar S", &["scalar S"][..], 1),
+      ("type T @d(x: 1 scalar  S", &[][..], 1),
+      ("directive @d(a: Int \"doc\" scalar S", &[][..], 1),
+      ("directive @d(a: Int \"doc\"scalar S", &[][..], 1),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, reports, "{text}");
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// In a module a header's list stands one brace deep and still ends in front of its owner's
+  /// body: the definition keeps its field, the item behind it is the module's, and the module
+  /// closes at its own `}`, which may stand behind the body as its evidence.
+  #[test]
+  fn a_headers_list_in_a_module_leaves_the_body_to_its_owner() {
+    for (text, items) in [
+      (
+        "mod m { type T @d(x: 1 { f: Int } scalar S }",
+        &["scalar S"][..],
+      ),
+      ("mod m { type T @d(x: 1 { f: Int } }", &[][..]),
+    ] {
+      let answer = read(text);
+      assert_eq!(answer.reports, 1, "{text}");
+      assert_eq!(
+        members_of(&answer.tree, K::FieldsDefinition, K::FieldDefinition),
+        ["f: Int"],
+        "{text}"
+      );
+      let m = module(&answer.tree, "mod m");
+      assert_eq!(scalars(&m), items, "{text}");
+      assert!(
+        holds_a_closing_brace(&m),
+        "{text}: `m` closes at its own brace"
+      );
+    }
+  }
+
+  /// A run on a header keeps the definition. A `(` the run leaves open takes the list's `)` and
+  /// the argument in front of it (R21), and the list then ends in front of the body; where the
+  /// run's junk takes the list's `)`, the definition keeps all it writes.
+  #[test]
+  fn a_run_on_a_header_keeps_the_definition() {
+    for (operand, behind) in [
+      ("(c", " y: 2"),
+      ("([2", " y: 2"),
+      ("Url(c", " y: 2"),
+      ("( { ] }", ""),
+      ("( { > }", ""),
+      ("(1 >> 2", ""),
+    ] {
+      let text = format!("type T @d(x: 1 + {operand}{behind}) {{ f: Int }} scalar S");
+      let answer = read(&text);
+      assert_eq!(
+        members_of(&answer.tree, K::Arguments, K::Argument),
+        ["x: 1"],
+        "{text}"
+      );
+      assert_eq!(
+        members_of(&answer.tree, K::FieldsDefinition, K::FieldDefinition),
+        ["f: Int"],
+        "{text}"
+      );
+      assert_eq!(scalars(&top(&answer.tree)), ["scalar S"], "{text}");
+    }
+  }
+
+  /// A directive definition reads no location at the start of a definition: at the head of its
+  /// locations and behind a `|` such a keyword is reported as a location missing, at the keyword
+  /// and before anything behind it is read, and left to the root where a look-ahead behind that
+  /// report finds a definition starting there, across any trivia: the root reads the definition
+  /// behind. The first error is where it was, and a valid directive definition makes no report.
+  #[test]
+  fn a_directive_definition_reads_no_location_at_the_start_of_a_definition() {
+    // Each with the token its first error stands at: the `:` its member misses behind the list,
+    // and the `on` or the location missing at the keyword.
+    for (text, kept, first) in [
+      (
+        "directive @d(a: Int scalar S",
+        &["directive @d(a: Int", "scalar S"][..],
+        "S",
+      ),
+      (
+        "directive @d scalar S",
+        &["directive @d", "scalar S"][..],
+        "scalar",
+      ),
+      (
+        "directive @d on scalar S",
+        &["directive @d on", "scalar S"][..],
+        "scalar",
+      ),
+      (
+        "directive @d on scalar  S",
+        &["directive @d on", "scalar  S"][..],
+        "scalar",
+      ),
+      (
+        "directive @d(a: Int repeatable on scalar  S",
+        &["directive @d(a: Int repeatable on", "scalar  S"][..],
+        "on",
+      ),
+      (
+        "directive @d on FIELD | type U { g: Int }",
+        &["directive @d on FIELD |", "type U { g: Int }"][..],
+        "type",
+      ),
+    ] {
+      let answer = read(text);
+      assert_eq!(definitions(&answer.tree), kept, "{text}");
+      let at = text.rfind(first).expect("the first error's token");
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(
+          String::from("smear::syntax::unexpected-token"),
+          at..at + first.len()
+        )),
+        "{text}"
+      );
+    }
+
+    // The keyword's report is made before the look-ahead lexes the character behind it, at the
+    // head of the locations and behind a `|` alike.
+    for text in [
+      "directive @d on scalar?S",
+      "directive @d on FIELD | scalar?S",
+    ] {
+      let at = text.find("scalar").expect("the keyword");
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(
+          String::from("smear::syntax::unexpected-token"),
+          at..at + "scalar".len()
+        )),
+        "{text}"
+      );
+    }
+
+    let text = "directive @d on FIELD | OBJECT scalar S";
+    let answer = read(text);
+    assert_eq!(answer.reports, 0, "{text}");
+    assert_eq!(
+      definitions(&answer.tree),
+      ["directive @d on FIELD | OBJECT", "scalar S"],
+      "{text}"
+    );
+  }
+
+  /// A location spelled like a keyword is a location misspelled wherever what stands behind it does
+  /// not make the two a definition's head, as main reads it: the name is reported, and it stays in
+  /// the locations with every location behind it. A `|` behind it lost the locations behind the
+  /// `|`, since no definition reads one behind its keyword. Nor does `scalar` read a description's
+  /// string, a module's `}` or the definition's own `where`, `schema` a name, `extend` a name that
+  /// is no keyword of what it extends, or `directive` a `|`. A name behind `scalar` and `type`
+  /// does make a head: the cells above.
+  #[test]
+  fn a_location_spelled_like_a_keyword_is_one_where_no_definition_heads_there() {
+    for (text, location, locations) in [
+      ("directive @d on scalar | FIELD", "scalar", "scalar | FIELD"),
+      (
+        "directive @d on FIELD | scalar | OBJECT",
+        "scalar",
+        "FIELD | scalar | OBJECT",
+      ),
+      (
+        "directive @d on scalar \"doc\" type U { g: Int }",
+        "scalar",
+        "scalar",
+      ),
+      ("directive @d on schema FIELD", "schema", "schema"),
+      ("directive @d on extend FIELD", "extend", "extend"),
+      (
+        "directive @d on directive | FIELD",
+        "directive",
+        "directive | FIELD",
+      ),
+      ("mod m { directive @d on scalar }", "scalar", "scalar"),
+      (
+        "directive @d<A>(x: A) on scalar where A: Node",
+        "scalar",
+        "scalar",
+      ),
+    ] {
+      assert_eq!(
+        written(&read(text).tree, K::DirectiveLocations),
+        [locations],
+        "{text}"
+      );
+      let at = text.rfind(location).expect("the location");
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(
+          String::from("smear::syntax::unexpected-token"),
+          at..at + location.len()
+        )),
+        "{text}"
+      );
+    }
+
+    let text = "directive @d on scalar \"doc\" type U { g: Int }";
+    let kept = definitions(&read(text).tree);
+    assert!(
+      kept
+        .iter()
+        .any(|definition| definition == "\"doc\" type U { g: Int }"),
+      "{text}: {kept:?}"
+    );
+    let text = "mod m { directive @d on scalar }";
+    assert_eq!(
+      written(&read(text).tree, K::ModDefinition),
+      [text],
+      "{text}"
+    );
+    let text = "directive @d<A>(x: A) on scalar where A: Node";
+    assert_eq!(
+      written(&read(text).tree, K::WhereClause),
+      ["where A: Node"],
+      "{text}"
+    );
+  }
+
+  // ── The location rule: a keyword-spelled location decided by heads and headers ────────────
+
+  /// `text` at the root `root` names, `"mixed"` or `"type-system"`, through the doors.
+  fn parse_at(root: &str, text: &str) -> Parse {
+    let parse = if root == "mixed" {
+      parse_document(text)
+    } else {
+      parse_type_system_document(text)
+    };
+    assert_eq!(
+      parse.syntax().text().to_string(),
+      text,
+      "{root}: the tree spells its text"
+    );
+    parse
+  }
+
+  /// The counted nodes directly under the document's node, at either root, each as its kind and
+  /// as it is written: every node there but an `Error`.
+  fn counted(tree: &SyntaxNode) -> Vec<(K, String)> {
+    tree
+      .children()
+      .find(|node: &SyntaxNode| matches!(node.kind(), K::Document | K::TypeSystemDocument))
+      .expect("the document's node")
+      .children()
+      .filter(|node: &SyntaxNode| node.kind() != K::Error)
+      .map(|node: SyntaxNode| (node.kind(), node.text().to_string().trim().to_string()))
+      .collect()
+  }
+
+  /// Where the error diagnostics of `parse` start, in the order it holds them.
+  fn error_starts(parse: &Parse) -> Vec<usize> {
+    parse
+      .diagnostics()
+      .iter()
+      .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+      .map(|diagnostic| diagnostic.span().start)
+      .collect()
+  }
+
+  /// One acceptance row of the location rule: a text, the roots it is read at, the counted nodes
+  /// it builds there, its `DirectiveLocations`, and the token its first error stands at, as the
+  /// token and how many of its spellings stand in front of it.
+  type LocationRow = (
+    &'static str,
+    &'static [&'static str],
+    &'static [(K, &'static str)],
+    &'static [&'static str],
+    Option<(&'static str, usize)>,
+  );
+
+  /// Each row read at each of its roots: the counted nodes, the locations, and the first error,
+  /// which the layer lends as the unexpected token at the keyword-spelled location.
+  fn holds_location_rows(rows: &[LocationRow]) {
+    for &(text, roots, nodes, locations, first) in rows {
+      for &root in roots {
+        let parse = parse_at(root, text);
+        let tree: SyntaxNode = parse.syntax();
+        let expected: Vec<(K, String)> = nodes
+          .iter()
+          .map(|&(kind, written)| (kind, written.to_string()))
+          .collect();
+        assert_eq!(counted(&tree), expected, "{root}: {text}");
+        assert_eq!(
+          written(&tree, K::DirectiveLocations),
+          locations,
+          "{root}: {text}"
+        );
+        let at = first.map(|(token, nth)| {
+          let at = text
+            .match_indices(token)
+            .nth(nth)
+            .expect("the first error's token")
+            .0;
+          at..at + token.len()
+        });
+        assert_eq!(
+          error_starts(&parse).first().copied(),
+          at.clone().map(|at| at.start),
+          "{root}: {text}"
+        );
+        if root == "type-system" {
+          assert_eq!(
+            lent(&Lossless::new(), text).first(),
+            at.map(|at| (String::from("smear::syntax::unexpected-token"), at))
+              .as_ref(),
+            "{text}"
+          );
+        }
+      }
+    }
+  }
+
+  const BOTH: &[&str] = &["mixed", "type-system"];
+  const MIXED: &[&str] = &["mixed"];
+  const SCHEMA: &[&str] = &["type-system"];
+
+  /// al8n/smear#302, H5 and the pair the brief names, GraphQLx's twin: where the definition a
+  /// keyword-spelled location begins reads its head and its header clean, and main's reading of
+  /// the token behind the name builds nothing there, the locations end in front of it and the root
+  /// reads the definition; everywhere else the name is a location, as main reads it.
+  #[test]
+  fn the_location_rule_decides_the_issues_cells() {
+    holds_location_rows(&[
+      // R1 to R5.
+      (
+        "directive @d on scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on scalar | FIELD",
+        BOTH,
+        &[(K::DirectiveDefinition, "directive @d on scalar | FIELD")],
+        &["scalar | FIELD"],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on FIELD | scalar | OBJECT",
+        BOTH,
+        &[(
+          K::DirectiveDefinition,
+          "directive @d on FIELD | scalar | OBJECT",
+        )],
+        &["FIELD | scalar | OBJECT"],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on scalar type",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ScalarTypeDefinition, "scalar type"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on fragment on scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on fragment"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["fragment"],
+        Some(("fragment", 0)),
+      ),
+      // R6 and R6': a fragment's head at a mixed root; at a type-system root its keyword is junk.
+      (
+        "directive @d on FIELD | fragment<T> F on Node { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::FragmentDefinition, "fragment<T> F on Node { f }"),
+        ],
+        &["FIELD |"],
+        Some(("fragment", 0)),
+      ),
+      (
+        "directive @d on FIELD | fragment<T> F on Node { f }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on FIELD | fragment")],
+        &["FIELD | fragment"],
+        Some(("fragment", 0)),
+      ),
+      // R7: main's own clause has no path head at the `{`.
+      (
+        "directive @d on FIELD | type where { f: Int }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::ObjectTypeDefinition, "type where { f: Int }"),
+        ],
+        &["FIELD |"],
+        Some(("type", 0)),
+      ),
+      // R8: a block string behind `use` is a part of the head reported, and the description is
+      // the scalar's.
+      (
+        "directive @d on use \"\"\"Docs\"\"\" scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on use"),
+          (K::ScalarTypeDefinition, "\"\"\"Docs\"\"\" scalar S"),
+        ],
+        &["use"],
+        Some(("use", 0)),
+      ),
+      // R9 and R9'.
+      (
+        "directive @d on schema { viewer }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on schema"),
+          (K::OperationDefinition, "{ viewer }"),
+        ],
+        &["schema"],
+        Some(("schema", 0)),
+      ),
+      (
+        "directive @d on schema { viewer }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on schema")],
+        &["schema"],
+        Some(("schema", 0)),
+      ),
+      // R10.
+      (
+        "directive @d on extend scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on extend"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["extend"],
+        Some(("extend", 0)),
+      ),
+      // H5a to H5c.
+      (
+        "directive @d scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+      (
+        "directive @d on FIELD | type U { g: Int }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::ObjectTypeDefinition, "type U { g: Int }"),
+        ],
+        &["FIELD |"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on FIELD | OBJECT scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD | OBJECT"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["FIELD | OBJECT"],
+        None,
+      ),
+      // T1.
+      (
+        "directive @d on scalar type Foo { }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on scalar"),
+          (K::ObjectTypeDefinition, "type Foo { }"),
+        ],
+        &["scalar"],
+        Some(("scalar", 0)),
+      ),
+    ]);
+  }
+
+  /// §5.2's further cases in GraphQLx: the root class, LG2's two clauses, the ties the rule cannot
+  /// improve, the parts it does not read, and its own refusals.
+  #[test]
+  fn the_location_rule_decides_the_further_cases() {
+    holds_location_rows(&[
+      // F2.
+      (
+        "directive @d on query Q { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::OperationDefinition, "query Q { f }"),
+        ],
+        &[],
+        Some(("query", 0)),
+      ),
+      (
+        "directive @d on query Q { f }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on query")],
+        &["query"],
+        Some(("query", 0)),
+      ),
+      // F3 and F4.
+      (
+        "directive @d on query { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::OperationDefinition, "query { f }"),
+        ],
+        &[],
+        Some(("query", 0)),
+      ),
+      (
+        "directive @d on mutation { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::OperationDefinition, "mutation { f }"),
+        ],
+        &[],
+        Some(("mutation", 0)),
+      ),
+      // F6.
+      (
+        "directive @d on schema { query: Q }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on schema"),
+          (K::OperationDefinition, "{ query: Q }"),
+        ],
+        &["schema"],
+        Some(("schema", 0)),
+      ),
+      (
+        "directive @d on schema { query: Q }",
+        SCHEMA,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::SchemaDefinition, "schema { query: Q }"),
+        ],
+        &[],
+        Some(("schema", 0)),
+      ),
+      // F7.
+      (
+        "directive @d on schema @dir { query: Q }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::SchemaDefinition, "schema @dir { query: Q }"),
+        ],
+        &[],
+        Some(("schema", 0)),
+      ),
+      // F12: an import's string is a description to main, a tie the rule cannot improve.
+      (
+        "directive @d on use \"pkg\" scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on use"),
+          (K::ScalarTypeDefinition, "\"pkg\" scalar S"),
+        ],
+        &["use"],
+        Some(("use", 0)),
+      ),
+      // F15 and F24.
+      (
+        "directive @d on extend schema @dir",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::SchemaExtension, "extend schema @dir"),
+        ],
+        &[],
+        Some(("extend", 0)),
+      ),
+      (
+        "directive @d on extend type T { f: Int }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ObjectTypeExtension, "extend type T { f: Int }"),
+        ],
+        &[],
+        Some(("extend", 0)),
+      ),
+      // F16.
+      (
+        "directive @d on directive @scalar on FIELD",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on directive"),
+          (K::ScalarTypeDefinition, "scalar on"),
+        ],
+        &["directive"],
+        Some(("directive", 1)),
+      ),
+      // F17 and V5.
+      (
+        "directive @d on type T { f }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f }"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T { f }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on type")],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      // V1.
+      (
+        "directive @d on schema @x { viewer }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on schema"),
+          (K::OperationDefinition, "{ viewer }"),
+        ],
+        &["schema"],
+        Some(("schema", 0)),
+      ),
+    ]);
+  }
+
+  /// N2f's own rows in GraphQLx: the brace a header's arguments may hold, the vetoes a header and
+  /// a body's first member make, a `where` clause on a header, the reading order at a definition
+  /// named `where`, and a `use` item's alias.
+  #[test]
+  fn the_location_rule_reads_the_competing_header() {
+    holds_location_rows(&[
+      // N1.
+      (
+        "directive @d on type T @auth(rules: { allow: owner }) { f: Int }",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (
+            K::ObjectTypeDefinition,
+            "type T @auth(rules: { allow: owner }) { f: Int }",
+          ),
+        ],
+        &[],
+        Some(("type", 0)),
+      ),
+      // N2.
+      (
+        "directive @d on scalar W @e(y: 2 scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on scalar"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["scalar"],
+        Some(("scalar", 0)),
+      ),
+      // N3 and N4.
+      (
+        "directive @d on union U = A | scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on union"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["union"],
+        Some(("union", 0)),
+      ),
+      (
+        "directive @d on directive @e on scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on directive"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["directive"],
+        Some(("directive", 1)),
+      ),
+      // N5 and N6.
+      (
+        "directive @d on type T { \"doc\" } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ \"doc\" }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T { \"doc\" } scalar S",
+        SCHEMA,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on input V { h(a: Int): Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on input"),
+          (K::OperationDefinition, "{ h(a: Int): Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["input"],
+        Some(("input", 0)),
+      ),
+      (
+        "directive @d on input V { h(a: Int): Int } scalar S",
+        SCHEMA,
+        &[
+          (K::DirectiveDefinition, "directive @d on input"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["input"],
+        Some(("input", 0)),
+      ),
+      // N7 and N8.
+      (
+        "directive @d on type T { 1 f: Int } scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ObjectTypeDefinition, "type T { 1 f: Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on enum Kind { scalar object } scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::EnumTypeDefinition, "enum Kind { scalar object }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("enum", 0)),
+      ),
+      // N9: a `where` makes the body required.
+      (
+        "directive @d on type T where K: L scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      // N10: behind a definition named `where`, `implements` is the header's own word.
+      (
+        "directive @d on scalar where implements I scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ScalarTypeDefinition, "scalar where implements I"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+      // N12: the alias is a header name.
+      (
+        "directive @d on use a::b as scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on use"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["use"],
+        Some(("use", 0)),
+      ),
+      // The owner's words are asked at every name at the top of a directive's arguments, a value
+      // behind its `:` among them, which is stricter than the production and reads as main: an
+      // accepted case (Codex R9, F2(b), withdrawn by design rev 3.2).
+      (
+        "directive @d on FIELD | directive @e @tag(mode: on) on FIELD",
+        BOTH,
+        &[(K::DirectiveDefinition, "directive @d on FIELD | directive")],
+        &["FIELD | directive"],
+        Some(("directive", 1)),
+      ),
+      // Codex R9, F7: the clause's window declines another predicate at `junk`, so the production
+      // stops there, where the body must stand, and the header is not clean.
+      (
+        "directive @d on type T where A: B junk { f: Int }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f: Int }"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T where A: B junk { f: Int }",
+        SCHEMA,
+        &[(K::DirectiveDefinition, "directive @d on type")],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      // Codex R10: behind a first `..::` a path reads only more of them before its name, so a
+      // `~::` or a `^::` there is no path, and main keeps the operation and the scalar; the valid
+      // `..::..::P` reads as the rule decides it.
+      (
+        "directive @d on type T where A: B ..::~::P: Q { f: Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f: Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T where A: B ..::^::P: Q { f: Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on type"),
+          (K::OperationDefinition, "{ f: Int }"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["type"],
+        Some(("type", 0)),
+      ),
+      (
+        "directive @d on type T where A: B ..::..::P: Q { f: Int } scalar S",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (
+            K::ObjectTypeDefinition,
+            "type T where A: B ..::..::P: Q { f: Int }",
+          ),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &[],
+        Some(("type", 0)),
+      ),
+      // Codex R9, F8: a module's header is its body's `{` and the first item's must step.
+      (
+        "directive @d on mod M scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on mod"),
+          (K::ScalarTypeDefinition, "scalar S"),
+        ],
+        &["mod"],
+        Some(("mod", 0)),
+      ),
+      (
+        "directive @d on mod M { viewer }",
+        MIXED,
+        &[
+          (K::DirectiveDefinition, "directive @d on mod"),
+          (K::OperationDefinition, "{ viewer }"),
+        ],
+        &["mod"],
+        Some(("mod", 0)),
+      ),
+      // H6's GraphQLx `where` trade, as ruled: main's own clause raises at `scalar`, so main keeps
+      // `scalar S` alone, and the stop keeps the directive definition, `scalar where` and
+      // `type scalar`.
+      (
+        "directive @d on scalar where type scalar S",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ScalarTypeDefinition, "scalar where"),
+          (K::ObjectTypeDefinition, "type scalar"),
+        ],
+        &[],
+        Some(("scalar", 0)),
+      ),
+    ]);
+  }
+
+  /// The losses the rule keeps, as ruled, and its refusals that read as main: F18, N11 and V7 as
+  /// in GraphQL, and F14, an extension of a rooted name, which the rule gives up to LG7.
+  #[test]
+  fn the_location_rule_keeps_its_ruled_losses() {
+    let text = "directive @d on type U { g: Int\nscalar S";
+    let parse = parse_at("type-system", text);
+    let tree: SyntaxNode = parse.syntax();
+    assert!(written(&tree, K::DirectiveLocations).is_empty(), "{text}");
+    let nodes = counted(&tree);
+    assert_eq!(
+      nodes.first(),
+      Some(&(K::DirectiveDefinition, String::from("directive @d on"))),
+      "{text}"
+    );
+    assert!(
+      !nodes.contains(&(K::ScalarTypeDefinition, String::from("scalar S"))),
+      "{text}: {nodes:?}"
+    );
+
+    let text = "directive @d on schema @x { query: Q viewer }";
+    let parse = parse_at("mixed", text);
+    let tree: SyntaxNode = parse.syntax();
+    assert!(written(&tree, K::DirectiveLocations).is_empty(), "{text}");
+    let nodes = counted(&tree);
+    assert_eq!(
+      nodes.first(),
+      Some(&(K::DirectiveDefinition, String::from("directive @d on"))),
+      "{text}"
+    );
+    assert!(
+      nodes
+        .iter()
+        .all(|(kind, _)| *kind != K::OperationDefinition),
+      "{text}: {nodes:?}"
+    );
+
+    let text = format!(
+      "directive @d on type T @e(y: {}1) scalar S",
+      "[ } ".repeat(30)
+    );
+    for root in BOTH {
+      let parse = parse_at(root, &text);
+      let tree: SyntaxNode = parse.syntax();
+      assert_eq!(
+        written(&tree, K::DirectiveLocations),
+        ["type"],
+        "{root}: {text}"
+      );
+      let nodes = counted(&tree);
+      assert_eq!(
+        nodes.first(),
+        Some(&(K::DirectiveDefinition, String::from("directive @d on type"))),
+        "{root}: {text}"
+      );
+      assert_eq!(
+        nodes.last(),
+        Some(&(K::ScalarTypeDefinition, String::from("scalar S"))),
+        "{root}: {text}"
+      );
+    }
+
+    let text = "directive @d on extend type ~::T @dir";
+    for root in BOTH {
+      let parse = parse_at(root, text);
+      let tree: SyntaxNode = parse.syntax();
+      assert_eq!(
+        written(&tree, K::DirectiveLocations),
+        ["extend"],
+        "{root}: {text}"
+      );
+      let at = text.find("extend").expect("the location");
+      assert_eq!(error_starts(&parse).first(), Some(&at), "{root}: {text}");
+    }
+  }
+
+  /// One row of the conformance table (LG8): the root, the text `h` a reader reads, the tail that
+  /// completes it to a whole definition, whether the readers read it clean, whether the decision
+  /// is asserted, which a `use` item's inline string is not, since main's reading of a string
+  /// succeeds, and whether the production's own reports are asserted, which a row that varies a
+  /// part the reader does not read, or a name `may_start` refuses, does not.
+  type ConformanceRow = (&'static str, &'static str, &'static str, bool, bool, bool);
+
+  /// Each row's two assertions. The decision: behind `directive @d on FIELD | `, `h` ends the
+  /// locations exactly where the row reads clean. The production: `h` completed and standing alone
+  /// at the same root makes no report inside `h` exactly where the row reads clean.
+  fn holds_conformance(rows: &[ConformanceRow]) {
+    for &(root, h, tail, clean, decision, production) in rows {
+      if decision {
+        let text = format!("directive @d on FIELD | {h}");
+        let tree: SyntaxNode = parse_at(root, &text).syntax();
+        assert_eq!(
+          written(&tree, K::DirectiveLocations)
+            .first()
+            .map(String::as_str)
+            == Some("FIELD |"),
+          clean,
+          "{root}: the decision at {h:?}"
+        );
+      }
+      if production {
+        let whole = format!("{h}{tail}");
+        let inside = error_starts(&parse_at(root, &whole))
+          .into_iter()
+          .filter(|start| *start < h.len())
+          .count();
+        assert_eq!(inside == 0, clean, "{root}: the production at {whole:?}");
+      }
+    }
+  }
+
+  /// The conformance table: for each row of the head and header tables, its clean form and one
+  /// variant for each step it names, each read by the rule and by the production it stands for.
+  #[test]
+  fn the_location_rules_readers_conform_to_their_productions() {
+    holds_conformance(&[
+      // The type kinds' heads and a module's: the name.
+      ("mixed", "scalar S", "", true, true, true),
+      ("type-system", "scalar S", "", true, true, true),
+      ("type-system", "scalar 1", "", false, true, true),
+      ("type-system", "type T", "", true, true, true),
+      ("type-system", "type 1", "", false, true, true),
+      ("type-system", "interface I", "", true, true, true),
+      ("type-system", "union U", "", true, true, true),
+      ("type-system", "enum E", "", true, true, true),
+      ("type-system", "input I", "", true, true, true),
+      ("type-system", "input 1", "", false, true, true),
+      ("type-system", "mod m { scalar", " S }", true, true, true),
+      ("type-system", "mod m { }", "", true, true, true),
+      ("type-system", "mod 1", " { scalar S }", false, true, true),
+      // A module's header (Codex R9, F8): its body's `{` and the first item's must step.
+      ("type-system", "mod m scalar", " S", false, true, true),
+      ("type-system", "mod m { viewer", " }", false, true, true),
+      // A directive definition's head.
+      ("type-system", "directive @e on FIELD", "", true, true, true),
+      ("type-system", "directive e on FIELD", "", false, true, true),
+      (
+        "type-system",
+        "directive @ 1 on FIELD",
+        "",
+        false,
+        true,
+        true,
+      ),
+      // A schema's head: its directives' paths, its block's `{` and first mapping.
+      ("type-system", "schema { query: Q", " }", true, true, true),
+      ("mixed", "schema @x { query: Q", " }", true, true, true),
+      (
+        "type-system",
+        "schema @a::x { query: Q",
+        " }",
+        true,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "schema { query: ~::Q",
+        " }",
+        true,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "schema @ 1 { query: Q",
+        " }",
+        false,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "schema @~ x { query: Q",
+        " }",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "schema { query Q", " }", false, true, true),
+      ("type-system", "schema { query: 1", " }", false, true, true),
+      ("type-system", "schema @x 1", "", false, true, true),
+      ("type-system", "schema { viewer: Q", " }", false, true, true),
+      ("type-system", "schema { }", "", false, true, true),
+      ("type-system", "schema {", "", false, true, true),
+      ("type-system", "schema { 1: Q", " }", false, true, true),
+      (
+        "type-system",
+        "schema @x(a: 1) { query: Q",
+        " }",
+        false,
+        true,
+        false,
+      ),
+      (
+        "type-system",
+        "schema @x<T> { query: Q",
+        " }",
+        false,
+        true,
+        false,
+      ),
+      // An operation's head, at a mixed root.
+      ("mixed", "query Q {", " f }", true, true, true),
+      ("mixed", "query {", " f }", true, true, true),
+      ("mixed", "mutation M {", " f }", true, true, true),
+      ("mixed", "subscription S {", " f }", true, true, true),
+      ("mixed", "query Q<T> {", " f }", true, true, true),
+      ("mixed", "query Q<> {", " f }", false, true, true),
+      ("mixed", "query Q 1", "", false, true, true),
+      ("mixed", "query Q<T = Int> {", " f }", false, true, false),
+      ("mixed", "query Q($v: Int) {", " f }", false, true, false),
+      ("mixed", "query Q @x {", " f }", false, true, false),
+      ("mixed", "query Q where T: U {", " f }", false, true, false),
+      // A fragment's head, at a mixed root.
+      ("mixed", "fragment F on T {", " f }", true, true, true),
+      ("mixed", "fragment<T> F on T {", " f }", true, true, true),
+      ("mixed", "fragment F<T> on T {", " f }", true, true, true),
+      ("mixed", "fragment F on a::T {", " f }", true, true, true),
+      ("mixed", "fragment 1 on T {", " f }", false, true, true),
+      ("mixed", "fragment<> F on T {", " f }", false, true, true),
+      ("mixed", "fragment F T {", " f }", false, true, true),
+      ("mixed", "fragment F on 1 {", " f }", false, true, true),
+      ("mixed", "fragment F on ~T {", " f }", false, true, true),
+      ("mixed", "fragment F on T 1", "", false, true, true),
+      ("mixed", "fragment F on T<U> {", " f }", false, true, false),
+      ("mixed", "fragment F on T @x {", " f }", false, true, false),
+      // An extension's head: the kind, one plain name and the first part of its tail.
+      (
+        "type-system",
+        "extend type T implements I",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "extend type T @x", "", true, true, true),
+      (
+        "type-system",
+        "extend type T where K: L",
+        " { f: Int }",
+        true,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "extend type T {",
+        " f: Int }",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "extend interface I @x", "", true, true, true),
+      ("type-system", "extend input I @x", "", true, true, true),
+      ("type-system", "extend union U = A", "", true, true, true),
+      (
+        "type-system",
+        "extend union U implements I",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "extend enum E {", " A }", true, true, true),
+      ("type-system", "extend schema @x", "", true, true, true),
+      (
+        "type-system",
+        "extend schema { query: Q",
+        " }",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "extend type 1 @x", "", false, true, true),
+      ("type-system", "extend type T @ 1", "", false, true, true),
+      ("type-system", "extend type T 1", "", false, true, true),
+      (
+        "type-system",
+        "extend type T implements 1",
+        "",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "extend union U = 1", "", false, true, true),
+      ("type-system", "extend schema 1", "", false, true, true),
+      (
+        "type-system",
+        "extend type T where K<V>: L",
+        " { f: Int }",
+        false,
+        true,
+        false,
+      ),
+      ("type-system", "extend type a::T @x", "", false, true, false),
+      // A `use` item's head: its tree's first part.
+      ("type-system", "use a", "", true, true, true),
+      ("type-system", "use ~::a", "", true, true, true),
+      ("type-system", "use ^::a", "", true, true, true),
+      ("type-system", "use ..::a", "", true, true, true),
+      ("type-system", "use ~::*", "", true, true, true),
+      ("type-system", "use ~::{", " b }", true, true, true),
+      ("type-system", "use \"pkg\"", "", true, false, true),
+      ("type-system", "use ~ a", "", false, true, true),
+      ("type-system", "use 1", "", false, true, true),
+      ("type-system", "use \"\"\"pkg\"\"\"", "", false, true, true),
+      ("type-system", "use ~:: 1", "", false, true, true),
+      // The headers, each behind a plain name.
+      (
+        "type-system",
+        "scalar S<T> implements I @x where T: U",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "scalar S<>", "", false, true, true),
+      ("type-system", "scalar S<T", "", false, true, true),
+      (
+        "type-system",
+        "scalar S implements 1",
+        "",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "scalar S @ 1", "", false, true, true),
+      ("type-system", "scalar S @x(a: 1", "", false, true, true),
+      (
+        "type-system",
+        "scalar S @x(a: { b: 1 })",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "scalar S where 1", "", false, true, true),
+      ("type-system", "scalar S where T U", "", false, true, true),
+      ("type-system", "scalar S where T: 1", "", false, true, true),
+      (
+        "type-system",
+        "type T<U> implements I @x where U: V {",
+        " f: Int }",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "type T where U: V 1", "", false, true, true),
+      // Behind a first `..::` a further predicate's path reads only more of them (Codex R10).
+      (
+        "type-system",
+        "type T where A: B ..::~::P: Q {",
+        " f: Int }",
+        false,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "type T where A: B ..::..::P: Q {",
+        " f: Int }",
+        true,
+        true,
+        true,
+      ),
+      // The clause's window declines at a name or a sigil, where the production stops and the
+      // body must stand (Codex R9, F7).
+      (
+        "type-system",
+        "type T where U: V junk {",
+        " f: Int }",
+        false,
+        true,
+        true,
+      ),
+      (
+        "type-system",
+        "type T where U: V ~ {",
+        " f: Int }",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "type T { f 1", " }", false, true, true),
+      ("type-system", "type T { \"doc\" 1", " }", false, true, true),
+      (
+        "type-system",
+        "interface I @x {",
+        " f: Int }",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "input I @x {", " a: Int }", true, true, true),
+      ("type-system", "input I { a 1", " }", false, true, true),
+      ("type-system", "enum E<T> @x {", " A }", true, true, true),
+      (
+        "type-system",
+        "union U = A | B where A: C",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "union U = 1", "", false, true, true),
+      ("type-system", "union U where A: B", "", false, true, true),
+      (
+        "type-system",
+        "directive @e<T>(a: T) @x repeatable on FIELD where T: U",
+        "",
+        true,
+        true,
+        true,
+      ),
+      ("type-system", "directive @e FIELD", "", false, true, true),
+      ("type-system", "directive @e on 1", "", false, true, true),
+      (
+        "type-system",
+        "directive @e on FIELD | foo",
+        "",
+        false,
+        true,
+        true,
+      ),
+      ("type-system", "use a::b::c", "", true, true, true),
+      ("type-system", "use a::*", "", true, true, true),
+      ("type-system", "use a::{", " b }", true, true, true),
+      ("type-system", "use a as b", "", true, true, true),
+      ("type-system", "use a:: 1", "", false, true, true),
+      ("type-system", "use a as 1", "", false, true, true),
+      ("type-system", "use a::* as b", "", false, true, true),
+      // The owner's words, asked at every name at the top of the group, a value, a default and a
+      // path segment among them: stricter than the production, which reads these with no report,
+      // so they read as main and assert the decision alone (Codex R9, F2(b), accepted).
+      (
+        "type-system",
+        "directive @e @tag(mode: on) on FIELD",
+        "",
+        false,
+        true,
+        false,
+      ),
+      (
+        "type-system",
+        "directive @e(a: Mode = on) on FIELD",
+        "",
+        false,
+        true,
+        false,
+      ),
+      (
+        "type-system",
+        "directive @e @tag(mode: Mode::on) on FIELD",
+        "",
+        false,
+        true,
+        false,
+      ),
+      // A name `may_start` refuses, and a `const` block, read as main; the production reads them
+      // with no report.
+      ("type-system", "use a::scalar S", "", false, true, false),
+      (
+        "type-system",
+        "scalar S @x(a: const { 1 })",
+        "",
+        false,
+        true,
+        false,
+      ),
+    ]);
+  }
+
+  /// The report at a head no valid list holds is made before the look-ahead behind it, so no
+  /// produce-event budget can stop the parse in front of it: under every budget the parse either
+  /// stops before it reaches the `{`, with the budget's refusal its one error, or lends the
+  /// unexpected token at the `{` first.
+  #[test]
+  fn a_headers_report_comes_before_its_look_ahead_under_every_budget() {
+    let text = "type T @d(x: 1 { f: Int } scalar S";
+    let at = text.find('{').expect("the body's brace");
+    let brace = (String::from("smear::syntax::unexpected-token"), at..at + 1);
+    let mut reached = 0usize;
+    for max in 0..=4 * lexemes(text) {
+      let limits = LosslessLimits::default().with_max_produce_events(max);
+      let errors = lent(&Lossless::with_limits(limits), text);
+      if errors.len() == 1 && errors[0].0 == "smear::syntax::token-budget" {
+        continue;
+      }
+      reached += 1;
+      assert_eq!(
+        errors.first(),
+        Some(&brace),
+        "max_produce_events({max}): {errors:?}"
+      );
+    }
+    assert!(reached > 0, "no budget let the parse reach the brace");
+  }
+
+  /// A stop's report is built from the token the window found, so no budget spent behind that
+  /// window can leave the stop without it: under every produce-event budget the parse either stops
+  /// before the report, with the budget's refusal its one error, or lends the `:` missing at `S`
+  /// first. A window the refusal cuts short is no answer, and the member's own read meets the
+  /// refusal. In the last two texts the token behind `scalar` stands past the cache, no stop is
+  /// made, and the member misses its `:` there itself.
+  #[test]
+  fn a_stops_report_comes_from_the_window_that_found_it() {
+    for text in [
+      "type T @d(x: 1 scalar S",
+      "directive @d(\"d\"scalar S",
+      "directive @d(\"d\" scalar S",
+    ] {
+      let at = text.rfind('S').expect("the name behind the keyword");
+      let colon = (String::from("smear::syntax::unexpected-token"), at..at + 1);
+      let mut reached = 0usize;
+      for max in 0..=4 * lexemes(text) {
+        let limits = LosslessLimits::default().with_max_produce_events(max);
+        let errors = lent(&Lossless::with_limits(limits), text);
+        if errors.len() == 1 && errors[0].0 == "smear::syntax::token-budget" {
+          continue;
+        }
+        reached += 1;
+        assert_eq!(
+          errors.first(),
+          Some(&colon),
+          "{text} under max_produce_events({max}): {errors:?}"
+        );
+      }
+      assert!(
+        reached > 0,
+        "{text}: no budget let the parse reach the report"
+      );
+    }
+  }
+
+  /// A lexer's error in front of a stop's report keeps its place: the window lexes no further than
+  /// the member there reads to its `:`, so the unknown character is the first error, in both
+  /// layers, as it always was.
+  #[test]
+  fn a_lexers_error_behind_a_keyword_on_a_header_keeps_its_place() {
+    let text = "type T @d(x: 1 scalar ? S";
+    let at = text.find('?').expect("the unknown character");
+    let unknown = (String::from("smear::syntax::unknown-character"), at..at + 1);
+    assert_eq!(
+      lent(&Lossless::new(), text).first(),
+      Some(&unknown),
+      "{text}"
+    );
+
+    let mut syntactic: Vec<GraphqlxError<&str>> = Vec::new();
+    let _ = Syntactic::new().type_system_document(text, &mut syntactic);
+    let first = syntactic
+      .first()
+      .expect("the syntactic layer refuses the text");
+    let span = first.primary().span();
+    assert_eq!(
+      (
+        String::from(first.code().as_str()),
+        span.map_or(0, |span| span.start())..span.map_or(0, |span| span.end()),
+      ),
+      unknown,
+      "{text}"
+    );
   }
 
   // ── Through the analyzer ───────────────────────────────────────────────────────────────────

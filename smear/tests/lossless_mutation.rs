@@ -589,7 +589,7 @@ const TRIED: &[((&str, &str), usize)] = &[
 const TRIED_TOTAL: usize = 46_645;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 40_177;
+const UNFAITHFUL: usize = 40_169;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
 const EQUAL: usize = 4469;
@@ -598,29 +598,31 @@ const EQUAL: usize = 4469;
 const BOTH_REFUSE: usize = 1728;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
-const LENIENT_EQUAL: usize = 212;
+const LENIENT_EQUAL: usize = 214;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 59;
+const LENIENT_BOTH_REFUSE: usize = 65;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
 ///
 /// A closer deleted mid-document re-parses to a different skeleton unless the list stops where it
-/// stood all the same: at the end of input, or, for a list opened by `(` or `[`, at a `}` that
-/// closes a block around the list. Of the last five — the closers the report-and-build census adds
-/// beyond the corpus's own unclosed brace — two are reached that way: a list value, by the entry
-/// that leaves one unclosed in front of the selection set's `}`, every faithful mutation of which
-/// restores it, and a list type, deleted in front of the `}` of the fields around it. The other
-/// three have none from this corpus: wherever one of their closers is deleted, the list reads on
-/// into what follows. Their values are pinned by `lossless_project.rs`'s
+/// stood all the same: at the end of input, for a list opened by `(` or `[`, at a `}` that closes
+/// a block around the list, or, for a list on a definition's header, in front of what its owner
+/// reads next or of the start of a definition. Of the last five — the closers the report-and-build
+/// census adds beyond the corpus's own unclosed brace — three are reached that way: a list value,
+/// by the entry that leaves one unclosed in front of the selection set's `}`, every faithful
+/// mutation of which restores it, a list type, deleted in front of the `}` of the fields around
+/// it, and a directive definition's own list, deleted in front of its `repeatable` or its `on`.
+/// The other two have none from this corpus: wherever one of their closers is deleted, the list
+/// reads on into what follows. Their values are pinned by `lossless_project.rs`'s
 /// `every_unclosed_closer_projects_what_the_closed_text_parses_to` and by
 /// `nested_missing_closers_restore_innermost_first` below instead.
-const LENIENT_HITS: [usize; 13] = [56, 58, 4, 4, 4, 67, 9, 14, 2, 34, 0, 0, 0];
+const LENIENT_HITS: [usize; 13] = [56, 58, 4, 4, 4, 67, 9, 14, 2, 34, 0, 0, 2];
 
 /// How many restorations each row contributed to [`LENIENT_BOTH_REFUSE`] — restored texts the
 /// parser still rejects for another reason, and the projection refuses too.
-const LENIENT_REFUSED_HITS: [usize; 13] = [4, 18, 2, 4, 2, 10, 13, 6, 0, 0, 0, 0, 0];
+const LENIENT_REFUSED_HITS: [usize; 13] = [4, 18, 2, 4, 2, 14, 13, 6, 0, 0, 0, 0, 2];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as
 /// `(parent token-kind text, count)` — the census that enumerates the leniency criterion.

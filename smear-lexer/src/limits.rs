@@ -29,10 +29,12 @@
 //! tokora's type.
 //!
 //! So these two newtypes are the decision: they are what [`Lexer::State`](tokora::Lexer::State)
-//! resolves to for smear's four lexers, and their `Default` is [`MAX_NESTING_DEPTH`]. Every
-//! existing call site — `parse_str`, `Lexer::new`, each `parse_lossless` — picks the ceiling up
-//! without being edited, and a caller who wants a different one hands a different value to
-//! `with_state` / `parse_*_with_state` / a lossless `*_with_limits` entry point.
+//! resolves to for GraphQL's two lexers, each GraphQLx lexer's state is built from one, and their
+//! `Default` is [`MAX_NESTING_DEPTH`]. Every existing call site — `parse_str`, `Lexer::new`, each
+//! `parse_lossless` — picks the ceiling up without being edited. A caller who wants a different
+//! one hands a different value to `with_state` / `parse_*_with_state`, inside the state
+//! (`SyntacticState`, `LosslessState`) where the lexer is GraphQLx's, or to a lossless
+//! `*_with_limits` entry point.
 //!
 //! # What this counter is **not**, and the correction that says so
 //!
@@ -133,21 +135,28 @@ use tokora::state::{
 /// | GraphQLx lossless, `use` groups `a::{ … }`, `str` | **256 or deeper** — a lower bound |
 /// | GraphQLx syntactic, modules `mod a { … }`, `str` | **48 or deeper** — a lower bound |
 /// | GraphQLx lossless, modules `mod a { … }`, `str` | **256 or deeper** — a lower bound |
+/// | GraphQLx syntactic, typed values `U(U( … ))`, `str` | **48 or deeper** — a lower bound |
+/// | GraphQLx lossless, typed values `U(U( … ))`, `str` | **256 or deeper** — a lower bound |
+/// | GraphQLx syntactic, typed objects `P { k: P { k: … } }`, `str` | **48 or deeper** — a lower bound |
+/// | GraphQLx lossless, typed objects `P { k: P { k: … } }`, `str` | **256 or deeper** — a lower bound |
 ///
-/// **The two `use`-group rows and the two module rows are not bisections.** A `use` item's group
-/// and a module's body are recursive positions the dialect gained after the rest of the table was
-/// measured, and their rows were never bisected. Each is the deepest chain a cell in
-/// `smear/tests/nesting_depth.rs` runs on the 2 MiB thread libtest hands every test, so none can
-/// stand in for the boundary:
+/// **The two `use`-group rows, the two module rows and the four typed-form rows are not
+/// bisections.** A `use` item's group, a module's body and a schema position's typed forms are
+/// recursive positions the dialect gained after the rest of the table was measured, and their rows
+/// were never bisected. Each is the deepest chain a cell in `smear/tests/nesting_depth.rs` runs on
+/// the 2 MiB thread libtest hands every test, so none can stand in for the boundary:
 ///
-/// - the syntactic rows are `a_use_group_chain_at_twice_the_ceiling_returns_on_the_default_thread`
-///   and `a_mod_chain_at_twice_the_ceiling_returns_on_the_default_thread`, which each parse a chain
-///   of 48 levels — twice this ceiling, raised for that cell only — in both layers and assert that it
-///   returns. CI running those cells is what proves 48, and they hold this number's margin only at
-///   48 / 24 = 2.0x, the least the cells can show;
-/// - the lossless rows are the `use_group` and `mod_body` cells of
-///   `a_refusal_is_one_diagnostic_at_every_cycle`, whose 300 levels, under a ceiling raised past
-///   [`HARD_MAX`], descend [`HARD_MAX`] levels before the parse refuses the next one, and return.
+/// - the syntactic rows are `a_use_group_chain_at_twice_the_ceiling_returns_on_the_default_thread`,
+///   `a_mod_chain_at_twice_the_ceiling_returns_on_the_default_thread`,
+///   `a_typed_value_chain_at_twice_the_ceiling_returns_on_the_default_thread` and
+///   `a_typed_object_chain_at_twice_the_ceiling_returns_on_the_default_thread`, which each parse a
+///   chain of 48 levels — twice this ceiling, raised for that cell only — in both layers and assert
+///   that it returns. CI running those cells is what proves 48, and they hold this number's margin
+///   only at 48 / 24 = 2.0x, the least the cells can show;
+/// - the lossless rows are the `use_group`, `mod_body`, `typed_value_body` and
+///   `typed_object_body` cells of `a_refusal_is_one_diagnostic_at_every_cycle`, whose 300 levels,
+///   under a ceiling raised past [`HARD_MAX`], descend [`HARD_MAX`] levels before the parse refuses
+///   the next one, and return.
 ///
 /// The two recovery-bypass rows are the shape that walked past the first fix, and they are why the
 /// count moved to the parse. They cost about the same per level as the row above them — a `field`
@@ -299,11 +308,13 @@ const _: () = assert!(
 /// | list values `[ … ]` | 1303 | 1299 |
 /// | `use` groups `a::{ … }` | — | **256 or deeper**, a lower bound |
 /// | modules `mod a { … }` | — | **256 or deeper**, a lower bound |
+/// | typed values `U(U( … ))` | — | **256 or deeper**, a lower bound |
+/// | typed objects `P { k: P { k: … } }` | — | **256 or deeper**, a lower bound |
 ///
-/// **The `use`-group and module rows are the lower bounds [`MAX_NESTING_DEPTH`]'s table records,
-/// not bisections.** The deepest chain any cell runs stops at this wall, so the wall's 1.9x margin
-/// is not re-proved for either cycle: 256 keeps it only if a cycle returns at 487 levels or deeper,
-/// which nothing in this tree shows.
+/// **The `use`-group, module and typed-form rows are the lower bounds [`MAX_NESTING_DEPTH`]'s table
+/// records, not bisections.** The deepest chain any cell runs stops at this wall, so the wall's
+/// 1.9x margin is not re-proved for any of these cycles: 256 keeps it only if a cycle returns at
+/// 487 levels or deeper, which nothing in this tree shows.
 ///
 /// **The shape list is the suite's own, not a guess.** It is the strongly-connected components of
 /// each dialect's lossless call graph — the enumeration `smear/tests/nesting_depth.rs`'s
@@ -455,11 +466,10 @@ const DEFAULT_MAX_DIAGNOSTICS: usize = 1 << 15;
 /// The budget a **syntactic** lex runs under: nesting depth, and nothing else.
 ///
 /// This is [`Lexer::State`](tokora::Lexer::State) for
-/// [`graphql::syntactic::SyntacticLexer`](crate::graphql::syntactic::SyntacticLexer) and its
-/// GraphQLx twin, so [`Default`] is what `Parser::with_parser(…).parse_str(src)` seeds a parse
-/// with — which is the whole reason the type exists rather than a bare
-/// [`RecursionLimiter`]. See the module
-/// header.
+/// [`graphql::syntactic::SyntacticLexer`](crate::graphql::syntactic::SyntacticLexer), and its
+/// GraphQLx twin's state, `SyntacticState`, is built from one. So [`Default`] is what
+/// `Parser::with_parser(…).parse_str(src)` seeds a parse with — which is the whole reason the
+/// type exists rather than a bare [`RecursionLimiter`]. See the module header.
 ///
 /// ```
 /// use smear_lexer::limits::{MAX_NESTING_DEPTH, SyntacticLimits};
@@ -503,11 +513,23 @@ impl SyntacticLimits {
   /// document and the native stack: it is for a parse whose input is trusted or whose depth is
   /// bounded before it arrives.
   ///
+  /// GraphQLx's syntactic lexer is the exception: its state holds a ceiling in 32 bits and holds
+  /// this one as 4,294,967,295, so there the tally trips past that many open brackets.
+  ///
   /// It is deliberately not spelled "unbounded". See [`MAX_NESTING_DEPTH`] for the second counter
   /// and where it does and does not still apply.
   #[inline(always)]
   pub const fn unlimited() -> Self {
     Self(RecursionLimiter::unlimited())
+  }
+
+  /// The budget `limiter` is, its ceiling and its depth: [`From`]'s answer, as a `const fn`, for a
+  /// state that keeps the two numbers apart and answers them as a budget in a const context. Its
+  /// one caller is GraphQLx's syntactic state, so it is compiled where that module is.
+  #[cfg(all(any(feature = "std", feature = "alloc"), feature = "graphqlx"))]
+  #[inline(always)]
+  pub(crate) const fn from_limiter(limiter: RecursionLimiter) -> Self {
+    Self(limiter)
   }
 
   /// The ceiling this budget refuses past.
@@ -568,9 +590,10 @@ impl State for SyntacticLimits {
 /// produce-event ceiling, and the ceiling on the diagnostics a parse keeps.
 ///
 /// This is [`Lexer::State`](tokora::Lexer::State) for
-/// [`graphql::lossless::LosslessLexer`](crate::graphql::lossless::LosslessLexer) and its GraphQLx
-/// twin — the Logos `Extras` those token grammars declare — so [`Default`] is what every
-/// `parse_lossless` call seeds a parse with. See the module header.
+/// [`graphql::lossless::LosslessLexer`](crate::graphql::lossless::LosslessLexer), the Logos
+/// `Extras` its token grammar declares, and its GraphQLx twin's state, `LosslessState`, holds
+/// one. So [`Default`] is what every `parse_lossless` call seeds a parse with. See the module
+/// header.
 ///
 /// The **token** half is left at tokora's unlimited default and is not part of issue #61's
 /// decision: a token count is bounded by the input length, so unlike nesting depth it cannot
@@ -599,7 +622,9 @@ impl State for SyntacticLimits {
 /// 12 000 lexical items, and it needs recovery at every one of them. Under
 /// `with_max_tokens(12_000)` it parses to the end, and the parse produces **99 963** items —
 /// 8.33× the ceiling, which is smear issue #168's scan allowance (`8n + 4096`) rather than
-/// anything the caller asked for. Under `with_max_produce_events(12_000)` the same document is
+/// anything the caller asked for. That document makes no look-ahead; one whose definition headers
+/// do can buy as much again under the look-ahead meter, `16n + 8192` in all, plus the calls in
+/// flight. Under `with_max_produce_events(12_000)` the same document is
 /// **refused**, with four lexemes committed: the first recovery scan alone spends the budget. Both
 /// answers are correct for the question their knob asks, and neither answers the other's.
 ///
@@ -805,8 +830,12 @@ impl LosslessLimits {
   /// first recovery scan alone spends the whole budget. The same document under
   /// `with_max_tokens(12_000)` parses to the end and costs 99 963 produce-events. A caller sizing
   /// this number against a document's lexeme count is sizing it against the wrong quantity; what
-  /// it is for is *how much scanning may an untrusted document buy*, and #168's scan allowance —
-  /// `8 * committed + 4096` — is the multiplier to size it with.
+  /// it is for is *how much scanning may an untrusted document buy*. #168's scan allowance,
+  /// `8 * committed + 4096`, bounds the recovery scans, and the look-ahead meter beside it bounds
+  /// the look-aheads a broken definition header makes by the same figure, so the multiplier to size
+  /// it with is `16 * committed + 8192`, plus the calls in flight, or `8 * committed + 4096` for a
+  /// document that makes no look-ahead. The calls in flight are bounded by the document rather
+  /// than by a constant; [`max_tokens`](Self::max_tokens) says why.
   ///
   /// # A refusal is terminal and it is one diagnostic
   ///
@@ -918,23 +947,29 @@ impl LosslessLimits {
   ///
   /// The count no rollback refunds is the input layer's — `TokenBudgetTally::spent`, every item
   /// tokora's driver ever handed back, a re-lex included. What bounds *that* is smear issue #168's
-  /// scan allowance, `scan_allowance_exhausted` in `smear-parser/src/lossless/recover.rs`, which
-  /// refuses to start a recovery scan once
+  /// scan allowance, read by `allowances` in `smear-parser/src/lossless/recover.rs`, which refuses
+  /// to start a recovery scan once
   ///
   /// ```text
-  /// spent > SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR
+  /// spent - look_ahead_spent > SCAN_ALLOWANCE_FACTOR * committed + SCAN_ALLOWANCE_FLOOR
   /// ```
   ///
-  /// and whose `committed` is this tally, so it is at most `max_tokens + 1`. **A
-  /// `with_max_tokens(n)` budget therefore permits on the order of `8n + 4096` produce-events
-  /// rather than `n`**, and that module's docs are where the two constants and their derivation
-  /// live. A caller who wants that number bounded outright, rather than bounded by a multiple,
+  /// and whose `committed` is this tally, so it is at most `max_tokens + 1`. `look_ahead_spent` is
+  /// what the look-aheads a broken definition header makes have lexed, and a meter of the same
+  /// figure bounds it apart. **A `with_max_tokens(n)` budget therefore permits on the order of
+  /// `16n + 8192` produce-events rather than `n`**, plus the recovery call and the look-ahead in
+  /// flight, and `8n + 4096` on a document that makes no look-ahead; that module's docs are where
+  /// the two constants and their derivation live. The work in flight is not in that figure and has
+  /// no constant bound: a look-ahead's 256-token cap counts the tokens the parser is handed, and a
+  /// run of lexer errors hands it none, so one admitted look-ahead can cross a run as long as the
+  /// input. A caller who wants that number bounded outright, rather than bounded by a multiple,
   /// sets [`max_produce_events`](Self::max_produce_events) beside this one.
   ///
-  /// Measured, because the multiplier is the whole of the difference: `[ type ] ` repeated 2 000
-  /// times is 12 000 lexical items; `with_max_tokens(12_000)` **completes** — the tally is refunded
-  /// by every failed scan, so it never gets past the 12 000 lexemes the document actually contains
-  /// and nothing is ever refused on its account — and the parse records **99 963** produce-events.
+  /// Measured, because the multiplier is the whole of the difference, on a document that makes no
+  /// look-ahead: `[ type ] ` repeated 2 000 times is 12 000 lexical items;
+  /// `with_max_tokens(12_000)` **completes** — the tally is refunded by every failed scan, so it
+  /// never gets past the 12 000 lexemes the document actually contains and nothing is ever refused
+  /// on its account — and the parse records **99 963** produce-events.
   /// That ratio belongs to the two constants and not to that document: it is
   /// `SCAN_ALLOWANCE_FACTOR + SCAN_ALLOWANCE_FLOOR / n`.
   /// `max_tokens_does_not_bound_the_work_the_scan_allowance_does`, in

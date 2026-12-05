@@ -24,8 +24,8 @@
 //! front of whatever follows it. `Arguments` is not in that class: it is delimited, so `()` is a
 //! real, written-down empty list and gets its node. Both rulings are GraphQL's twin's, and
 //! GraphQLx's `syntactic/` sibling agrees with each — its `arguments` has no `at_least(1)`
-//! (`argument/mod.rs:175-181`) and its `directives` returns a zero-width empty collection without
-//! consuming (`directive/mod.rs:267-273`).
+//! (`argument/mod.rs`'s `arguments`) and its `directives` returns a zero-width empty collection
+//! without consuming (`directive/mod.rs:267-273`).
 //!
 //! # An undelimited repetition ends with its trailing trivia inside it
 //!
@@ -47,10 +47,13 @@ use super::coverage::node;
 
 use super::{
   GraphqlxLosslessInput, recover,
-  recover::{ARGUMENT_HEADS, PARENS_CLOSER_HEADS, closes_enclosing_block, opener_span},
-  trivia::{eat_if, expect, peek_kind},
+  recover::{
+    ARGUMENT_HEADS, Header, PARENS_CLOSER_HEADS, closes_enclosing_block, continues_an_expression,
+    is_number, opener_span,
+  },
+  trivia::{eat_if, expect, peek_kind, peek_signed_number},
   ty::type_path,
-  value::{Constness, required_value},
+  value::{Constness, Member, RunAt, expression_run, required_value},
 };
 
 use crate::lossless::{lossless_drivers, lossless_production};
@@ -70,7 +73,8 @@ lossless_production! {
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         expect::<Src, Ctx>(inp, Kind::Colon)?;
-        required_value::<Src, Ctx>(inp, konst)
+        // A member of a list that closes with `)`.
+        required_value::<Src, Ctx>(inp, konst, Member::InParens)
       },
     )
     .parse_input(inp)
@@ -104,6 +108,15 @@ lossless_production! {
               return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
             }
             Some(Kind::Identifier) => argument::<Src, Ctx>(inp, konst)?,
+            // At a schema position's member position, what goes on with an expression offers a
+            // block, and the run consumes. The arguments close with `)`.
+            Some(head)
+              if konst == Constness::Schema
+                && (continues_an_expression(head)
+                  || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
+            {
+              expression_run::<Src, Ctx>(inp, RunAt::AfterMember(Member::InParens))?
+            }
             Some(_) => recover::unexpected::<Src, Ctx>(inp, ARGUMENT_HEADS)?,
           }
         }
@@ -122,7 +135,8 @@ lossless_production! {
       K::Directive.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::At)?;
-        type_path::<Src, Ctx>(inp)?;
+        // The name's type arguments are read where the document it stands in reads a type.
+        type_path::<Src, Ctx>(inp, konst.type_at())?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LParen) {
           arguments::<Src, Ctx>(inp, konst)?;
         }
@@ -139,12 +153,14 @@ lossless_production! {
   /// than looping, since a malformed directive is not something to resynchronise past here — the
   /// caller decides that.
   ///
-  /// # `konst` is the caller's, and the two flavours are not interchangeable
+  /// # `konst` is the caller's, and the three flavours are not interchangeable
   ///
-  /// The split is **not** "SDL versus executable": a `VariableDefinition`'s directives are const
-  /// too, in the middle of an executable document (`graphqlx/syntactic/executable/mod.rs:316`
-  /// calls `const_directives` where its operation and fragment definitions call plain
-  /// `directives`). Each call site names its own flavour and `syntactic/` is the reference for
+  /// A type-system definition's or extension's directives are a schema position's
+  /// ([`Schema`](Constness::Schema)), as `syntactic/`'s `schema_directives` reads them. A
+  /// `VariableDefinition`'s directives are const too, in the middle of an executable document,
+  /// and [`Const`](Constness::Const): `graphqlx/syntactic/executable/mod.rs` calls
+  /// `const_directives` for them where its operation and fragment definitions call plain
+  /// `directives`. Each call site names its own flavour and `syntactic/` is the reference for
   /// every one of them.
   fn directives<'inp, Src, Ctx>(inp, konst: Constness) {
     // The head peek happens OUTSIDE the node, so the trivia it crosses lands in the enclosing node
@@ -159,6 +175,123 @@ lossless_production! {
           directive::<Src, Ctx>(inp, konst)?;
         }
         Ok(())
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// [`directives`] on a definition's header, `owner`'s: the same run, each directive read by
+  /// [`header_directive`].
+  ///
+  /// A member's directives are [`directives`], which is not touched. `owner` is a marker with no
+  /// size, so this passes nothing [`directives`] does not.
+  fn header_directives<'inp, Src, Ctx>(inp, konst: Constness, owner: impl Header) {
+    if peek_kind::<Src, Ctx>(inp)? != Some(Kind::At) {
+      return Ok(());
+    }
+    node(
+      K::Directives.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        while peek_kind::<Src, Ctx>(inp)? == Some(Kind::At) {
+          header_directive::<Src, Ctx>(inp, konst, owner)?;
+        }
+        Ok(())
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// [`directive`] on `owner`'s header: the same directive, its arguments read by
+  /// [`header_arguments`].
+  fn header_directive<'inp, Src, Ctx>(inp, konst: Constness, owner: impl Header) {
+    node(
+      K::Directive.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::At)?;
+        type_path::<Src, Ctx>(inp, konst.type_at())?;
+        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LParen) {
+          header_arguments::<Src, Ctx>(inp, konst, owner)?;
+        }
+        Ok(())
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// [`arguments`] on `owner`'s header, which ends unclosed in front of what `owner` reads next and
+  /// in front of the start of a definition, where one stands at a member position and nothing the
+  /// list has read leaves a brace open: smear issue #295.
+  ///
+  /// No brace of a header's definition is open, so a `}` of a block around the list cannot bound
+  /// it as it bounds a member's, and a list that has lost its `)` would read on through the body
+  /// and the next definition. Each new arm is keyed by its head, and every other arm is
+  /// [`arguments`]' own, in its order:
+  ///
+  /// - **A name** is the member's head, so a valid list reaches it: its spelling is asked first,
+  ///   and only a name spelled like a definition's keyword or a word the owner reads is decided
+  ///   through the peek window, by [`recover::name_ends_header`].
+  /// - **A `{`, an `@`, an `=` or a string** stands at no member position of a valid list, and
+  ///   [`arguments`] sends each to `unexpected`. Here each is reported first, as `unexpected`
+  ///   reports it, and the list ends where a look-ahead behind that report finds what the owner
+  ///   reads next: [`recover::unexpected_or_ends`]. A `{` is asked only where the owner reads a
+  ///   body and an `=` only where it reads a union's members.
+  ///
+  /// Where a test says nothing the list reads its head as [`arguments`] does.
+  fn header_arguments<'inp, Src, Ctx>(inp, konst: Constness, owner: impl Header) {
+    let mut frame = super::descend::<Src, Ctx>(inp)?;
+    let inp = &mut *frame;
+    node(
+      K::Arguments.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::LParen)?;
+        let open = opener_span(inp.span().end());
+        let open_at: usize = inp.state().brace_depth();
+        loop {
+          if eat_if::<Src, Ctx>(inp, Kind::RParen)? {
+            return Ok(());
+          }
+          match peek_kind::<Src, Ctx>(inp)? {
+            None => return recover::unclosed_parens::<Src, Ctx>(inp, open),
+            Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
+              return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
+            }
+            Some(Kind::Identifier) => {
+              let mut ends = false;
+              recover::name_ends_header::<Src, Ctx>(inp, open_at, owner, &mut ends)?;
+              if ends {
+                return Ok(());
+              }
+              argument::<Src, Ctx>(inp, konst)?
+            }
+            Some(head)
+              if konst == Constness::Schema
+                && (continues_an_expression(head)
+                  || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
+            {
+              expression_run::<Src, Ctx>(inp, RunAt::AfterMember(Member::InParens))?
+            }
+            Some(
+              head @ (Kind::LBrace
+              | Kind::At
+              | Kind::Equal
+              | Kind::InlineString
+              | Kind::BlockString),
+            ) if recover::asks(owner, head) && inp.state().brace_depth() == open_at => {
+              let mut ends = false;
+              recover::unexpected_or_ends::<Src, Ctx>(
+                inp,
+                ARGUMENT_HEADS,
+                open_at,
+                owner,
+                &mut ends,
+              )?;
+              if ends {
+                return Ok(());
+              }
+            }
+            Some(_) => recover::unexpected::<Src, Ctx>(inp, ARGUMENT_HEADS)?,
+          }
+        }
       },
     )
     .parse_input(inp)

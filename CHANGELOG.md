@@ -4,6 +4,166 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-parser`!: a GraphQLx schema position reads the typed forms: a path followed by `{` is a
+  typed object, `Point { x: 1 }`, and a path followed by `(` is a typed value, `Url("x")`, each
+  with type arguments between when `<` follows the path, as in `Box<i32> {}`. The next significant
+  token decides, whatever trivia stands before it. An executable document reads neither.
+  - **The AST.** `graphqlx::ast::TypedObjectValue`, its span, its `TypePath` and its fields, and
+    `TypedValue`, its span, its `TypePath` and the one value it ascribes, with their
+    `…Components`; and the variants `ConstInputValue::TypedObject`, behind a `Box`, and
+    `ConstInputValue::Typed`, behind a `Nest`, which holds the value in place in its node so a
+    typed value costs one allocation. The enum stays 96 bytes on a 64-bit target.
+  - **The ranks.** A typed form drops its type path in place, so `ConstInputValue`'s
+    `Nestable::RANK` is 2, above the type tree's, and `TypeSystemItem`'s is 3.
+  - **The productions.** `schema_value`, the schema family's arguments, directives and defaults,
+    and the lists, sets, maps and objects a schema value holds, read the typed forms.
+    `const_value` and its family are unchanged. Type arguments that open neither bracket are
+    refused at the token found.
+  - **The tree.** `SyntaxKind` gains the nodes `TypedObjectValue` and `TypedValue` after
+    `CharValue`, which moves the raw value of every later kind by two, and the lossless layer's
+    typed wrappers of the same names. Each wrapper that holds a value gains a getter for each:
+    `typed_object_values` and `typed_values` on `ListValue`, `SetValue` and `MapEntry`, and
+    `typed_object_value` and `typed_value` on `ObjectField`, `DefaultValue` and `Argument`. A
+    typed object holds its fields directly, and no `ObjectValue`.
+  - **The one reading of GraphQL that changes.** In a list of a schema position, a name followed
+    by an object is one typed object: `[RED {a: 1}]` is one element, where GraphQL reads two.
+- `smear-compiler`: a GraphQLx typed object and typed value are each reported as
+  `smear::graphqlx::unknown-item`, once for a file, at the form, and lowered as one refused node
+  whatever they hold, until the analyzer gives them their meaning.
+- `smear-parser`!: a GraphQLx schema position reads a `const { … }` block when `const` is
+  followed by `{`, whatever trivia stands between; elsewhere, and before anything else, `const` is
+  a name. A block holds one value, and inside it a value may be a parenthesis, `(1)`, a bytes
+  value, `b"\x89PNG"`, an id value, `i"7"`, or a block, which switches nothing.
+  - **The AST.** `graphqlx::ast::ConstBlock` and `ParenValue`, each its span and the one value it
+    holds, in place behind a `Nest`, and `BytesValue` and `IdValue`, each its span and its
+    literal, with their `…Components`; and the variants `ConstInputValue::Block`, `Paren`,
+    `Bytes` and `Id`. Only a block holds the last three. The enum keeps its size.
+  - **The productions.** `const_block`, `block_expression` and `block_operand`, and
+    `schema_value` and the schema family read a block. `const_value` and its family are
+    unchanged.
+  - **What the parser writes of a lexer's state.** The block's production moves the lexer into
+    the block's mode at its `{` and back at its `}`, in both layers, and nothing else writes the
+    state: a comma between the braces is a separator, and a number there carries no sign. An error
+    the parse goes on from leaves the mode first; a terminal stop leaves it as the stop found it.
+    The syntactic layer's productions name its lexer's state, `SyntacticState`, in their bounds.
+  - **The tree.** `SyntaxKind` gains the nodes `ConstBlock`, `ParenValue`, `BytesValue`, `IdValue`
+    and `Expression` after `TypedValue`, which moves the raw value of every later kind by five,
+    and the lossless layer's typed wrappers of the same names. Every expression is one
+    `Expression` node, a lone operand's too: the trivia before it is its parent's and the trivia
+    after it is its own. Each wrapper that holds a value gains `const_blocks` or `const_block`, as
+    does `TypedValue`.
+  - **`Expectation::OperatorOrSeparator`,** "an operator or `,`", what an operand of a block is
+    refused against when something it cannot be followed by follows it.
+- `smear-compiler`: a GraphQLx `const { … }` block is reported as
+  `smear::graphqlx::unknown-item`, once for a file, at the block, and lowered as one refused node
+  whatever it holds, until the analyzer gives it its meaning.
+- `smear-parser`: inside a GraphQLx `const { … }` block a value may be a list, a set, a map, an
+  object, a typed object or a typed value. Each member is an expression, a `,` separates two and
+  one trailing `,` is allowed, and a path there decides a typed form as a schema position's does.
+  - **The tree.** Each member is an `Expression` node and each separator a `Separator` token, so
+    the lossless layer's `ListValue`, `SetValue` and `MapEntry` gain `expressions`, `ObjectField`
+    and `TypedValue` gain `expression`, and `Expression` gains a getter for each of the six forms.
+  - **The atoms.** `smear_parser::combinator` gains `comma` and `try_comma`.
+- `smear-parser`: a GraphQLx schema position offers a `const { … }` block where its value would be
+  an expression, in both layers: at an operator's token or a `(` at a value's head, and after a
+  value where no second value may follow at an operator's token, a `>`, a `^`, a `(` or a number
+  written with its `-`, as in `HOUR-1`. Each is refused at that token against
+  `Expectation::ConstBlock`, "a `const { … }` block around the expression". The
+  lossless layer reports once and reads the rest of the expression on, its tokens into an `Error`
+  and its values as values, in the node the refusal stands in. An executable document is as it was.
+- `smear-parser`: a GraphQLx schema position, a constant position of a type-system definition or
+  extension, reads its values through productions of its own: `schema_value`,
+  `schema_default_value` and `try_schema_default_value`, `schema_argument`, `schema_arguments`,
+  `schema_directive` and `schema_directives`, each reachable as `graphqlx_schema` on the node it
+  builds, and `try_graphqlx_schema` on `DefaultInputValue`. A member's default and every directive
+  of a type-system definition or extension read them, and each reads what its constant twin reads.
+  An executable document's constant positions, a variable's default and its directives, read the
+  constant family as they did.
+- `smear-parser`!: a GraphQLx `char` literal is a value in every value grammar, executable and
+  constant alike.
+  - **The AST.** `graphqlx::ast::CharValue`, its span and the lexer's `LitChar`, with
+    `CharValueComponents`, and the variants `InputValue::Char` and `ConstInputValue::Char`. Neither
+    enum grows: each stays 96 bytes on a 64-bit target.
+  - **The productions.** `graphqlx::syntactic::value::char_value` and `CharValue::graphqlx`, and
+    `value` and `const_value` read a `char` where they read a scalar, a list's member among them.
+  - **The tree.** `SyntaxKind` gains the node `CharValue` after `DefaultValue`, which moves the raw
+    value of every later kind by one, and the lossless layer's typed wrapper `CharValue`. Each
+    wrapper that holds a value gains a `char` getter: `char_values` on `ListValue`, `SetValue` and
+    `MapEntry`, and `char_value` on `ObjectField`, `DefaultValue` and `Argument`. The projection
+    reads the literal again through `LitChar`'s `TryFrom<&str>` door.
+- `smear-compiler`: a GraphQLx `char` literal is reported as `smear::graphqlx::unknown-item`, once
+  for a file, at the literal, until the analyzer gives a `char` its meaning.
+- `smear-lexer`: `graphqlx::int_in_block` and `graphqlx::float_in_block`, the scanner's reading of
+  a slice as one whole numeric literal inside a `const { … }` block, where it reads no sign into a
+  number. The lossless projection re-reads a block's numeric leaves through them.
+- `smear-lexer`: outside a `const { … }` block too, the syntactic GraphQLx lexer reads a `.` that
+  begins a fraction whose first digit is not the next byte, `._5` and `.ap1`, as one number with no
+  integer part, refused as one, as the lossless lexer's longest match does. It used to refuse the
+  `.` alone and lex the rest apart.
+- `smear-lexer`!: each GraphQLx lexer has a `const { … }` block's lexing mode, held in its state.
+  - **The state.** `LosslessState` gains one word, and `SyntacticState` none on a 64-bit target
+    (below). Both gain `in_const_block`, `open_angles`, `enter_const_block` and
+    `leave_const_block`. A lexer never enters or leaves a block by what it reads: its parser does,
+    and no parser does yet. Outside a block both lexers lex as they did.
+  - **What a block lexes otherwise.** A comma is the token `Separator` while no `<` is open, `-`
+    is always `Minus` and no number carries a sign, `>>` is the token `Shr` where no `<` is open,
+    and a brace clears the count of open `<`. A name touching a quote is one token: `b` or `i`
+    before a string is a `LitPrefixedStr`, whose `literal()` reads the string, and any other name
+    before a string, or any name before a `char` literal, is refused as a reserved prefix. In
+    `b"…"` a `\x` and two hexadecimal digits is one byte.
+  - **Tokens.** `Shr`, `Separator` and `LitPrefixedStr`, with their kinds, `StrPrefix`,
+    `smear_lexer::punctuator::Shr`, and `PunctuatorToken`'s `shr` and `comma`. `LitPrefixedStr<&str>`
+    has a `TryFrom<&str>` door, which reads from a state inside a block.
+  - **Refusals.** `LexerErrorData::ReservedPrefix` and `StringError::InvalidByteEscape`, with the
+    kinds `ReservedPrefix`, `smear::syntax::reserved-prefix`, and `InvalidByteEscape`,
+    `smear::syntax::invalid-byte-escape`.
+- `smear-parser`!: GraphQLx's `SyntaxKind` gains the images `Shr`, `Separator` and
+  `PrefixedString` after `Char`, which moves the raw value of every later kind by three.
+- `smear-lexer`!: GraphQLx's two lexers make the tokens the dialect has outside a `const` block
+  and in one.
+  - **Punctuators.** `/`, `%` and `<<` are the tokens `Slash`, `Percent` and `Shl`, with their
+    kinds. `<<` is one token wherever it is written, and steps no bracket tally. `>` stays one
+    token, and `>>` two. `SyntacticToken`'s `PunctuatorToken` impl answers `slash`, `percent`
+    and `shl`, and `smear_lexer::punctuator` gains `Slash`, `Percent` and `Shl`.
+  - **Typed numbers.** A number with a suffix is one token: `1u8`, `0xFF_u32` and `1.5f32`, and
+    `1f32`, a float. A suffix stands only when no letter, digit, `.` or `_` touches it, and an
+    integer's width fits a `u32`. Otherwise the number is refused as a letter after it is. A
+    hexadecimal float's exponent is decimal, so `0x1p1f` is refused at the `f`. `LitInt` and
+    `LitFloat` gain `suffix` and `suffix_len`, which answer `IntSuffix` and `FloatSuffix`.
+  - **Character literals.** `'a'` is the token `LitChar`, kind `Char`. Its body is read by an
+    inline string's rules, with one more escape, `\'`, so a fault in it is refused with the error
+    a string gets for it. `LitChar` answers its slice and its character, and `LitChar<&str>` has
+    the `TryFrom<&str>` door its numbers have.
+  - **Refusals.** `LexerErrorData` gains `EmptyChar`, `LongChar` and `UnterminatedChar`. Their
+    kinds are new: `InvalidChar`, `smear::syntax::invalid-char`, and `UnterminatedChar`,
+    `smear::syntax::unterminated-char`. A literal refused for its body and for itself reports
+    both, its body's faults first.
+  - **`const`.** `ContextualKeyword` gains `Const` and `smear_lexer::keywords` gains `Const`. The
+    lexers answer it as a name, as every contextual keyword.
+- `smear-parser`!: GraphQLx's `SyntaxKind` gains the images `Slash`, `Percent`, `Shl` and `Char`
+  after `BlockString`, which moves the raw value of every later kind by four. A new token stands
+  where no production expects one, and is refused as any unexpected token is.
+- `smear-compiler`: a GraphQLx number with a suffix is reported as `smear::graphqlx::unknown-item`,
+  once for a file, at the number, until the analyzer gives a suffix its meaning.
+- `smear-lexer` and `smear-parser`!: each GraphQLx lexer has a state type of its own.
+  `graphqlx::syntactic::SyntacticState` is the syntactic lexer's `Lexer::State`, and
+  `graphqlx::lossless::LosslessState` is the lossless lexer's and its grammar's Logos `Extras`,
+  where both were the limits types. Each holds its limits and nothing more, reads them back
+  through `limits()`, and answers `Default` with the limits' default. `LosslessState` answers the
+  eight reads of `LosslessLimits` with their signatures, and `smear-parser`'s
+  `graphqlx::lossless::LexerState` is it.
+  - **Building one by hand.** A caller who hands a GraphQLx lexer or parser a state, through
+    `with_state`, `parse_with_state` or `parse_str_with_state`, builds it from the limits with
+    `new` or `From`: `SyntacticState::new(SyntacticLimits::with_max_nesting_depth(32))`.
+  - **What does not change.** `SyntacticLimits` and `LosslessLimits` are as they were, and each
+    is still the state of GraphQL's lexers. Every door takes the parameter it took: the layers
+    their limits, and each lossless `*_with_limits` door a `LosslessLimits`.
+- `smear-lexer`: `graphqlx::syntactic::SyntacticState` is two words on a 64-bit target, the size
+  the lexer's state had in 0.0.1, because its nesting ceiling shares a word with the block's
+  state. On a 32-bit target it is 12 or 16 bytes, where it was 8. So it holds the ceiling in 32
+  bits: a state built from one above 4,294,967,295, `SyntacticLimits::unlimited()`'s among them,
+  refuses past 4,294,967,295 open brackets, and its `limits()`, which now answers the limits by
+  value, reads back 4,294,967,295 as the ceiling.
 - `graphql-proto` and `smear`: the draft §7.2.1 JSON writer moves from `smear` into
   `graphql-proto` as `graphql_proto::json`, and `smear::json` re-exports it whole, so every
   `smear::json` path is unchanged. `WriteJson`, `write_response` and `write_request_error_result`
@@ -348,6 +508,66 @@ All notable changes to Smear are documented in this file.
   skips wreckage that left delimiters open: it spends its first `left` closers on the wreckage and
   stops before the next restart point outside it. One call costs at most one scan and one token;
   a caller that loops on it bounds the loop with the allowance flag it passes.
+- `smear-parser`: in both dialects' lossless layers, a list on a definition's header that has lost
+  its `)`, a directive's arguments or a directive definition's own list, no longer reads the
+  definition's body and the next definition as its members. It ends, unclosed, in front of what the
+  definition reads next: its body, where the `}` that balances the `{` is written, nothing inside it
+  may begin a definition and every bracket inside it closes in order, and the end of input, a `}`
+  closing a block around the list or the start of a definition stands behind it; its next directive
+  and a union's members, on the same evidence but for the end of input behind a body reached through
+  a directive, and on none where anything the evidence crosses may begin a definition, a `{`
+  included, where a word the owner's list stops at stands at the top of a directive's arguments,
+  where a bracket inside a directive's arguments or a path's type arguments closes out of order, or
+  where what it crosses, a group's own opener and GraphQLx's `set!` and `map!` among it, would take
+  the reading deeper than the nesting the parse has left; GraphQLx's `where`, and a directive
+  definition's `repeatable` and `on`, with neither a `:` nor a definition's keyword behind the word;
+  and the start of a definition, a keyword a root restarts at with neither behind it, `extend` and
+  what it extends counting as one, its description's string in front of it or not. The report there
+  is the one the list made first at that head: the unexpected token at a `{`, an `@`, an `=` or a
+  string, or the `:` a member named like the keyword misses. What begins at a stop reads as it reads
+  at a root, so a definition, or GraphQLx's where clause, that begins in the junk may take in what
+  main reads as a definition: at a mixed root `type T @d(x: 1 type U { f: Int }` builds the type `U`
+  where main builds the operation `{ f: Int }`. A directive definition reads no location where a
+  definition starts: a location spelled like a definition's keyword is reported at once, and one
+  look-ahead behind that report ends the locations in front of it only where the definition that
+  keyword begins reads its head with no report by its own production's steps, and then either main's
+  reading of the token behind the name builds nothing there and the definition's header, through a
+  body's first member's must step, reads clean too, or the head is an operation's with no name and
+  a `{` behind its keyword at a mixed root, or a whole extension of one plain name whose tail is its
+  definition's, whose node holds main's. At a type-system root and in a module's body an operation's
+  or a fragment's keyword is always a location. Everywhere else, as at a `|`, a description's
+  string, a tie with main's reading or a part the readers do not read, and where that look-ahead
+  cannot be made, the name is a location, as before, and the locations behind a `|` stay the
+  directive's. To read a header, its directives' arguments are crossed with an object value's `{`
+  held open until its `}`, where #295's readers refuse a `{`; GraphQLx's `const {` is still refused.
+  Each look-ahead takes at most 256 tokens, trivia among them, and finds no evidence where it would
+  take more, and it runs only at a head or a location just reported, once at each. It is made
+  through tokora's `InputRef::look_ahead`, so what it lexes is left out of the recovery scan
+  allowance and the tokens the cache held come back after it: a look-ahead that finds nothing
+  leaves the allowance where it found it, and the recovery behind it reads as main's. A look-ahead
+  meter bounds the look-aheads instead, the runs of lexer errors they cross included, which the cap
+  cannot count: a look-ahead is made only while what they have lexed is within the allowance's own
+  `8 * committed + 4096`, and where the meter is shut the list reads its head as main does. The
+  produce-event budget sees all of it. At the default limits a document of `n` lexical items can now
+  buy `16n + 8192` produce-events, plus the recovery call and the look-ahead in flight, where it
+  could buy `8n + 4096`; a document that makes no look-ahead still buys `8n + 4096` and the recovery
+  call in flight, and `LosslessLimits::max_tokens` and `max_produce_events` say so. The work in
+  flight is not in those figures and has no constant bound: the 256-token cap counts the tokens the
+  parser is handed, so one look-ahead can cross a run of lexer errors as long as the input. Where
+  the produce-event count saturates, which only an unlimited budget on a 32-bit target reaches, no
+  recovery scan and no look-ahead is made from there on. A list inside a definition's braces reads
+  as it did, and so does every valid document, under a produce-event budget as well: what the list
+  reads ahead of a valid member stays within the lexer's cache, so no valid document costs an event
+  more than before. In a broken document, a window that meets the end of input across a run of lexer
+  errors has that run lexed a second time and charged twice, a ruled exception that al8n/tokora#380
+  tracks: the run is the document's tail and its first lexer error is the first error either way, so
+  no definition is lost, and only under a produce-event ceiling within the run's length can the
+  reports behind that error differ. The trees and the diagnostics of broken documents change
+  accordingly.
+- `smear-parser`: `lossless::recover::skip_unexpected`, `unexpected` behind its report, for a
+  caller that reads ahead between the two, and `lossless::trivia::expected_at`, the failure
+  `expect` reports, built from a token a production has read through the peek window.
+  `unexpected` is the report and the skip, as it was.
 - `smear-lexer`: `LosslessLimits::brace_depth()` answers how many `{` are open at the state's
   position. Both dialects' lossless lexers keep the count, over every source. It is no budget and
   nothing refuses on it; it lives in the rewindable state, so a rewind takes it back; and it joins
@@ -510,17 +730,18 @@ All notable changes to Smear are documented in this file.
   directives included. An extension that adds directives alone still builds.
 - `smear-compiler`: `SchemaErrorKind::UnreadableText` is no longer reachable from
   a parsed document. The kind is kept.
-- Builds on tokora 0.13.2 and smol-bytes 0.2. Paths through the
-  `smear::lexer::tokora` re-export follow the layout tokora adopted in 0.12. The
-  `smol-bytes` feature of `smear`, `smear-lexer` and `smear-parser` now enables
-  tokora's `smol-bytes_0_2` integration instead of `smol_bytes_0_1`, so the four
+- Builds on tokora, pinned by git to `main` at `68af905c` (tokora#384, #388, #389 and #390 merged) until tokora 0.14.0
+  is published, and on smol-bytes 0.2. Paths through the `smear::lexer::tokora`
+  re-export follow the layout tokora adopted in 0.12. The `smol-bytes` feature
+  of `smear`, `smear-lexer` and `smear-parser` now enables tokora's
+  `smol-bytes_0_2` integration instead of `smol_bytes_0_1`, so the four
   smol-bytes source types are smol-bytes 0.2's. Supersedes #235.
 - `smear-parser`!: the token-extent span vocabulary leaves `combinator`: `extent_start`,
   `extent_end`, `extent_since`, `TokenSpanned` and `TokenSpannedExt`. tokora 0.13.2's trimmed
   spans give the same answers, and the parsers now use them: `ParseInput::spanned_trimmed` for
   `.token_spanned()`, `InputRef::cursor_trimmed` and `InputRef::span_since_trimmed` for the start
   and the span, and `InputRef::span().end()` for `extent_end`. Every span the parsers report is
-  unchanged. The workspace requires tokora 0.13.2.
+  unchanged. The workspace pins tokora to `main` at `68af905c` by git until 0.14.0.
 - **Diagnostics follow tokora 0.13: label and help text is borrowed from the
   diagnostic.** `Diagnose::label` on every smear error type returns
   `Option<Label<'_>>`; `primary_label` and `help` are unchanged in what they
