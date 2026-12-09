@@ -1778,18 +1778,30 @@ mod lossless {
   }
 
   /// The block's mode across the `>` and the `<` that stand around it, each text pinned as it
-  /// falls, the three read before any is asserted, so that a moved one reports them all.
+  /// falls, the three read before any is asserted, so that a moved one reports them all. Every
+  /// report below is made by a recovery rule the block's expression does not change: the
+  /// definitions', the type arguments', the typed forms', and the block's end test, list and skip.
   ///
-  /// - A `<` left open on a definition's header outside any block takes what follows into its list:
-  ///   its parameters run on through the next definition's head, the block's `const { 8 >` among
-  ///   them, read out of the block's mode, so the `>>` is two closers and the first closes the
-  ///   list. The block is never entered: eight reports, no block and no shift.
-  /// - Inside a block an object's `}` clears the count of open `<` its field left, so the `>>`
-  ///   after it is one shift. Two reports.
-  /// - A `>>` that a `<` is open across is two closers, and the next block starts its count at
-  ///   zero, so its `>>` is one shift. Four reports.
+  /// - **A `<` left open on a definition's header, outside any block.** A definition's parameter
+  ///   list reads every name as a parameter and reports and takes any other token, so it runs on
+  ///   through the next definition's head, `input I { a: u32 = const { 8 >`, read out of the
+  ///   block's mode: the `>>` is two closers, and the first closes the list. The block is never
+  ///   entered, and the brief's reading that its `>>` is one shift does not arise: eight reports,
+  ///   no block and no shift.
+  /// - **An object's `}` inside a block clears the count of open `<` its field left,** so the `>>`
+  ///   after it is one shift. Two reports, both at that `}`: the type arguments' missing `>`, which
+  ///   a `}` closing a block around them ends, and the typed form's missing body after them.
+  /// - **A `>>` that a `<` is open across is two closers,** and the next block starts its count at
+  ///   zero, so its `>>` is one shift. Four reports in the first block, where the brief reads one:
+  ///   the `8`, which begins no type argument; the second `>`, at which the typed form finds no
+  ///   body; the same `>` again, which the element's end test finds after its operand; and the `1`,
+  ///   a member of the list with no `,` before it. The brief's one would need the `8` to be a type
+  ///   argument and the lone `>` to be no mistake, and the grammar has neither.
   #[test]
   fn a_shift_is_read_by_the_count_of_open_angles_the_block_holds() {
+    /// The code every report below carries.
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+
     let mut seen: Vec<String> = Vec::new();
     let mut held = true;
 
@@ -1811,20 +1823,30 @@ mod lossless {
       answer.reports
     ));
 
+    // The object's `}` is at 37.
     let text = "input I { a: T = const { { a: Box<u8 } >> 1 } }";
     let answer = read(text);
+    let errors = lent(&Lossless::new(), text);
     let expression = significant(&first_of(
       &first_of(&answer.tree, K::ConstBlock),
       K::Expression,
     ));
-    held &= answer.reports == 2 && expression == [K::ObjectValue, K::Shr, K::IntValue];
+    held &= answer.reports == 2
+      && errors
+        == [
+          (UNEXPECTED.to_string(), 37..38),
+          (UNEXPECTED.to_string(), 37..38),
+        ]
+      && expression == [K::ObjectValue, K::Shr, K::IntValue];
     seen.push(format!(
-      "{text:?}: {} reports, the block's expression {expression:?}",
+      "{text:?}: {} reports {errors:?}, the block's expression {expression:?}",
       answer.reports
     ));
 
+    // The `8` is at 34, the second `>` at 37 and the `1` at 39.
     let text = "input I { a: T = const { [Box<u8, 8 >> 1] } b: U = const { 1 >> 1 } }";
     let answer = read(text);
+    let errors = lent(&Lossless::new(), text);
     let blocks: Vec<SyntaxNode> = answer
       .tree
       .descendants()
@@ -1840,12 +1862,19 @@ mod lossless {
       .get(1)
       .map(|block| significant(&first_of(block, K::Expression)));
     held &= answer.reports == 4
+      && errors
+        == [
+          (UNEXPECTED.to_string(), 34..35),
+          (UNEXPECTED.to_string(), 37..38),
+          (UNEXPECTED.to_string(), 37..38),
+          (UNEXPECTED.to_string(), 39..40),
+        ]
       && blocks.len() == 2
       && first_shifts == Some(0)
       && second.as_deref() == Some(&[K::IntValue, K::Shr, K::IntValue][..]);
     seen.push(format!(
-      "{text:?}: {} reports, {} blocks, {first_shifts:?} shifts in the first, the second's \
-       expression {second:?}",
+      "{text:?}: {} reports {errors:?}, {} blocks, {first_shifts:?} shifts in the first, the \
+       second's expression {second:?}",
       answer.reports,
       blocks.len()
     ));
