@@ -1785,9 +1785,9 @@ mod lossless {
   ///   them, read out of the block's mode, so the `>>` is two closers and the first closes the
   ///   list. The block is never entered: eight reports, no block and no shift.
   /// - Inside a block an object's `}` clears the count of open `<` its field left, so the `>>`
-  ///   after it is one shift.
+  ///   after it is one shift. Two reports.
   /// - A `>>` that a `<` is open across is two closers, and the next block starts its count at
-  ///   zero, so its `>>` is one shift.
+  ///   zero, so its `>>` is one shift. Four reports.
   #[test]
   fn a_shift_is_read_by_the_count_of_open_angles_the_block_holds() {
     let mut seen: Vec<String> = Vec::new();
@@ -1817,7 +1817,7 @@ mod lossless {
       &first_of(&answer.tree, K::ConstBlock),
       K::Expression,
     ));
-    held &= expression == [K::ObjectValue, K::Shr, K::IntValue];
+    held &= answer.reports == 2 && expression == [K::ObjectValue, K::Shr, K::IntValue];
     seen.push(format!(
       "{text:?}: {} reports, the block's expression {expression:?}",
       answer.reports
@@ -1839,7 +1839,7 @@ mod lossless {
     let second = blocks
       .get(1)
       .map(|block| significant(&first_of(block, K::Expression)));
-    held &= answer.reports == 1
+    held &= answer.reports == 4
       && blocks.len() == 2
       && first_shifts == Some(0)
       && second.as_deref() == Some(&[K::IntValue, K::Shr, K::IntValue][..]);
