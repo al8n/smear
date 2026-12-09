@@ -388,7 +388,8 @@ impl<'p> Widths<'p> {
         | ConstInputValue::Block(_)
         | ConstInputValue::Paren(_)
         | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_) => {}
+        | ConstInputValue::Id(_)
+        | ConstInputValue::Expression(_) => {}
       }
     }
   }

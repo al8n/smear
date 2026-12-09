@@ -14,7 +14,8 @@
 //! - the **value** cycle absorbs two more containers — `set!{ … }` and `map!{ k => v }` — and a
 //!   map entry is the one place a single child slot yields *two* subtrees, so it nests through its
 //!   key as well as through its value; and in a schema position it absorbs the two typed forms,
-//!   `P { a: … }` and `U( … )`, each a frame of its own;
+//!   `P { a: … }` and `U( … )`, each a frame of its own, and the `const { … }` block, inside which
+//!   every member is an `Expression` node;
 //! - the **type** cycle absorbs what GraphQL splits off as a `NonNullType` wrapper (the `!` is a
 //!   token here) and gains one shape of its own: a path's **generic arguments**, which nest without
 //!   passing through a bracket at all;
@@ -259,7 +260,7 @@ fn nested_type(depth: usize, wrap: impl Fn(&str) -> String) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// the value cycle — five shapes, three of them GraphQLx-only
+// the value cycle — five shapes, three of them GraphQLx-only, and the block's
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -333,6 +334,41 @@ fn a_typed_object_projects_flat() {
     constant(&nested_value(depth, |inner| {
       std::format!("P {{a: {inner}}}")
     }))
+  });
+}
+
+/// `const { const { … } }` — a block in a block, a schema position's form and a block's, each
+/// holding one `Expression` node around the block inside it, so two green levels a bracket.
+#[test]
+fn a_const_block_chain_projects_flat() {
+  assert_projection_is_flat("const_value / block", false, |depth| {
+    constant(&nested_value(depth, |inner| {
+      std::format!("const {{ {inner} }}")
+    }))
+  });
+}
+
+/// `const { {a: {a: … }} }` — an object chain inside one block, each field's value an
+/// `Expression` node, so three green levels a bracket.
+#[test]
+fn an_object_chain_in_a_const_block_projects_flat() {
+  assert_projection_is_flat("const_value / object in a block", false, |depth| {
+    constant(&std::format!(
+      "const {{ {} }}",
+      nested_value(depth, |inner| std::format!("{{a: {inner}}}"))
+    ))
+  });
+}
+
+/// `const { (1 + (1 + … )) }` — a chain of parentheses inside one block, each holding an
+/// expression with an operator, which the walk reads as a frame of its own around its operands.
+#[test]
+fn a_chain_of_parenthesised_expressions_in_a_const_block_projects_flat() {
+  assert_projection_is_flat("const_value / expressions in a block", false, |depth| {
+    constant(&std::format!(
+      "const {{ {} }}",
+      nested_value(depth, |inner| std::format!("(1 + {inner})"))
+    ))
   });
 }
 

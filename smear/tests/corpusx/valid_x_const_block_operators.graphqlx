@@ -1,0 +1,19 @@
+input Operators {
+  mul: Int = const { 6 * 7 }
+  div: Int = const { 6 / 7 }
+  rem: Int = const { 6 % 7 }
+  add: Int = const { 6 + 7 }
+  sub: Int = const { 6 - 7 }
+  shl: Int = const { 6 << 7 }
+  shr: Int = const { 6 >> 7 }
+  bitand: Int = const { 6 & 7 }
+  bitxor: Int = const { 6 ^ 7 }
+  bitor: Int = const { 6 | 7 }
+  chain: Int = const { 1 + 2 * 3 - 4 }
+  grouped: Int = const { (1 + 2) * 3 }
+  negated: Int = const { - - 1 }
+  inverted: Boolean = const { !!A }
+  tight: Int = const {-1}
+  shifts: Int = const { 1 << 4 >> 5 }
+  typed: Int = const { Wrap<Box<u8>>(1) >> 1 }
+}

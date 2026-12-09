@@ -35,13 +35,17 @@
 //!    that proves a lower bound by parsing a chain at twice the ceiling hands that one parse to this
 //!    binary re-executed on the one test, as `leaf_obligation.rs` runs its payloads, and reads the
 //!    child's exit. An overflow there fails that cell with the child's status and the end of its
-//!    stderr, and every other cell still reports.
+//!    stderr, and every other cell still reports. A lossless chain through a `const { … }` block
+//!    that descends to GraphQLx's wall, `HARD_MAX_GRAPHQLX`, runs in a child too.
 //!
 //! # The reproduction proper
 //!
-//! Deliberately not here. Bisecting a stack overflow needs one parse per *process*, on an
-//! explicitly sized thread, with the bisection reading the child's exit status — a shape a test
-//! harness cannot host. `MAX_NESTING_DEPTH`'s own documentation carries the resulting table.
+//! Bisecting a stack overflow needs one parse per *process*, on an explicitly sized thread, with
+//! the bisection reading the child's exit status. `MAX_NESTING_DEPTH`'s own documentation carries
+//! the resulting table, and most of its rows were bisected out of this suite. The cycles each
+//! lossless wall is kept against are bisected here, by [`every_cycle_keeps_its_stack_margin`],
+//! each probe a child of its own on a thread it sizes, so the rows they record are re-measured on
+//! every run.
 
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 use smear::lexer::limits::MAX_NESTING_DEPTH;
@@ -197,7 +201,8 @@ fn the_ceiling_is_configurable_in_both_directions() {
   );
 }
 
-/// A raised ceiling is honoured up to [`HARD_MAX`] and **clamped** above it.
+/// A raised ceiling is honoured up to the dialect's wall and **clamped** above it: GraphQL's is
+/// [`HARD_MAX`], and GraphQLx's its own, lower [`HARD_MAX_GRAPHQLX`].
 ///
 /// # What this pins that [`the_ceiling_is_configurable_in_both_directions`] does not
 ///
@@ -209,20 +214,22 @@ fn the_ceiling_is_configurable_in_both_directions() {
 /// currently defaults to)`, so "how deep can a caller actually go" had no answer this file could
 /// assert.
 ///
-/// It does now: the doors install `min(ceiling, HARD_MAX)` as **the** recursion budget, so the two
+/// It does now: the doors install `min(ceiling, wall)` as **the** recursion budget, so the two
 /// halves below are the whole contract. Above the wall the refusal's *position* is the evidence —
-/// `HARD_MAX * 4` bytes in, not the requested ceiling's — because a count alone cannot tell a
-/// clamp from a coincidence.
+/// `wall * 4` bytes in, not the requested ceiling's — because a count alone cannot tell a clamp
+/// from a coincidence.
 ///
 /// # Why the deep cells here are safe, and why that is not a judgement call
 ///
 /// This file's header says nothing in it is deep, for a reason: past the native boundary a test
-/// does not go red, it aborts the harness. These cells reach `HARD_MAX + 1`, which is deeper than
-/// anything else here — and it is bounded by the same `const` assertion that makes `HARD_MAX`
-/// shippable at all. `HARD_MAX * 1.9 <= 671`, the measured lossless boundary, is checked at
-/// compile time beside the constant, so a `HARD_MAX` raised past what the bisection supports fails
-/// to *build* rather than killing this runner. The depth here cannot outrun the constant, and the
-/// constant cannot outrun the measurement.
+/// does not go red, it aborts the harness. These cells reach a wall and one past it, which is
+/// deeper than anything else here — and each is bounded by the same `const` assertion that makes
+/// its wall shippable at all. `HARD_MAX * 1.9 <= 671` and GraphQLx's own over its worst measured
+/// cycle are checked at compile time beside the constants, so a wall raised past what the
+/// bisection supports fails to *build* rather than killing this runner. The depth here cannot
+/// outrun the constant, and the constant cannot outrun the measurement.
+///
+/// [`HARD_MAX_GRAPHQLX`]: smear::lexer::limits::HARD_MAX_GRAPHQLX
 #[cfg(all(
   feature = "rowan_0_17",
   feature = "std",
@@ -231,7 +238,7 @@ fn the_ceiling_is_configurable_in_both_directions() {
 ))]
 #[test]
 fn a_raised_ceiling_is_honoured_to_hard_max_and_clamped_above_it() {
-  use smear::lexer::limits::{HARD_MAX, LosslessLimits};
+  use smear::lexer::limits::{HARD_MAX, HARD_MAX_GRAPHQLX, LosslessLimits};
 
   /// One nesting delimiter per level, four bytes per level, so a refusal entering level `n + 1`
   /// reports at byte `n * 4`.
@@ -259,17 +266,17 @@ fn a_raised_ceiling_is_honoured_to_hard_max_and_clamped_above_it() {
   }
 
   let mut cells = 0usize;
-  for (dialect, door) in [("graphql", gql as Door), ("graphqlx", glx as Door)] {
+  for (dialect, door, wall) in [
+    ("graphql", gql as Door, HARD_MAX),
+    ("graphqlx", glx as Door, HARD_MAX_GRAPHQLX),
+  ] {
     // ── HONOURED: a raise below the wall buys exactly the depth it asks for ───────────────────
     //
     // The ceiling is `MAX_NESTING_DEPTH * 4`, which is the raise this crate's own documentation
     // promises an 8 MiB caller. Both halves are asserted because a ceiling that only ever accepts
     // is not a ceiling.
     let raised = MAX_NESTING_DEPTH * 4;
-    assert!(
-      raised < HARD_MAX,
-      "the honoured cells must sit below the wall"
-    );
+    assert!(raised < wall, "the honoured cells must sit below the wall");
 
     let inside = sel(raised);
     let (count, text, _) = door(&inside, LosslessLimits::with_max_nesting_depth(raised));
@@ -292,37 +299,38 @@ fn a_raised_ceiling_is_honoured_to_hard_max_and_clamped_above_it() {
 
     // ── CLAMPED: a raise above the wall buys the wall, and the span says so ───────────────────
     //
-    // `HARD_MAX * 8` is far above the wall AND far above the depths below, so the lexer's own
+    // `HARD_MAX * 8` is far above either wall AND far above the depths below, so the lexer's own
     // tally — which reads the unclamped number and is the cheaper check — cannot fire first. What
     // refuses here is therefore the parse, at the clamped budget.
     let asked = HARD_MAX * 8;
     let limits = LosslessLimits::with_max_nesting_depth(asked);
 
-    let at_wall = sel(HARD_MAX);
+    let at_wall = sel(wall);
     let (count, text, _) = door(&at_wall, limits);
     assert_eq!(
       count, 0,
-      "{dialect}: HARD_MAX ({HARD_MAX}) levels must be accepted when the caller asked for {asked}"
+      "{dialect}: the wall's {wall} levels must be accepted when the caller asked for {asked}"
     );
     assert_eq!(text, at_wall, "{dialect}: the lossless guarantee survives");
     cells += 1;
 
-    let past_wall = sel(HARD_MAX + 1);
+    let past_wall = sel(wall + 1);
     let (count, text, first) = door(&past_wall, limits);
     assert_eq!(
       count, 1,
-      "{dialect}: one past HARD_MAX must be one refusal, not {count}"
+      "{dialect}: one past the wall must be one refusal, not {count}"
     );
     assert_eq!(
       text, past_wall,
       "{dialect}: the lossless guarantee survives"
     );
-    // THE CLAMP ITSELF. Four bytes a level, so a refusal entering level `HARD_MAX + 1` reports at
-    // `HARD_MAX * 4`. A door that honoured the request instead would not refuse at all here, and
-    // one that refused at some other number is enforcing something that is not HARD_MAX.
+    // THE CLAMP ITSELF. Four bytes a level, so a refusal entering level `wall + 1` reports at
+    // `wall * 4`. A door that honoured the request instead would not refuse at all here, and one
+    // that refused at some other number is enforcing something that is not its wall: GraphQLx's
+    // door clamping to `HARD_MAX` would accept these `wall + 1` levels.
     assert_eq!(
       first,
-      Some(HARD_MAX * 4..HARD_MAX * 4),
+      Some(wall * 4..wall * 4),
       "{dialect}: the refusal must land at the clamped ceiling, not at the {asked} asked for"
     );
     cells += 1;
@@ -1669,11 +1677,21 @@ const STDERR_TAIL: usize = 20;
 /// the child.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
 fn run_child(test: &str) -> std::process::Output {
-  std::process::Command::new(std::env::current_exe().expect("current_exe"))
+  run_child_with(test, &[])
+}
+
+/// [`run_child`], with `vars` set in the child's environment beside [`CHILD`]: what a cell that
+/// runs more than one deep parse tells its child to run.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn run_child_with(test: &str, vars: &[(&str, String)]) -> std::process::Output {
+  let mut command = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+  command
     .args(["--exact", test, "--nocapture", "--test-threads=1"])
-    .env(CHILD, "deep parse")
-    .output()
-    .expect("spawn the child test binary")
+    .env(CHILD, "deep parse");
+  for (key, value) in vars {
+    command.env(key, value);
+  }
+  command.output().expect("spawn the child test binary")
 }
 
 /// What the child's parse answered, read off its exit: [`PARSED`] or [`REFUSED`] when the parse
@@ -2469,25 +2487,858 @@ fn a_typed_object_chain_at_twice_the_ceiling_returns_on_the_default_thread() {
   );
 }
 
-/// One row of [`a_typed_form_adds_the_green_levels_its_rows_record`]: the chain's name, how a
-/// chain of a given depth is written, and the green levels its deepest clean parse measures.
+/// `input I { a: T = const { … } }` around a chain of one shape inside the block: `depth - 1`
+/// brackets of `open`, the innermost holding `1`, inside the block's `{` — `depth + 1`
+/// simultaneously open brackets, the input object's `{` and the block's among them.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
-type GreenRow = (&'static str, fn(usize) -> String, usize);
+fn in_a_block(open: &str, close: &str, depth: usize) -> String {
+  let inner = depth.saturating_sub(1);
+  let mut src = String::with_capacity(inner * (open.len() + close.len()) + 32);
+  src.push_str("input I { a: T = const { ");
+  for _ in 0..inner {
+    src.push_str(open);
+  }
+  src.push('1');
+  for _ in 0..inner {
+    src.push_str(close);
+  }
+  src.push_str(" } }");
+  src
+}
 
-/// The green levels a typed form adds for each of its brackets, at a ceiling of `HARD_MAX`: the
-/// rows of `WORST_DOOR_GREEN_TREE`'s table in `smear-parser/src/lossless/project.rs` for the two
-/// shapes. For each, the deepest chain that parses clean — `HARD_MAX` open brackets, the input
-/// object's `{` among them, while one more is refused — and its tree's depth against its brackets.
+/// `input I { a: T = const { const { … 1 … } } }`: `depth` blocks, the first the one a schema
+/// position reads and each other a block inside a block — `depth + 1` simultaneously open
+/// brackets, the input object's `{` among them.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn blocks_in_a_block(depth: usize) -> String {
+  let mut src = String::with_capacity(depth * 10 + 24);
+  src.push_str("input I { a: T = ");
+  for _ in 0..depth {
+    src.push_str("const { ");
+  }
+  src.push('1');
+  for _ in 0..depth {
+    src.push_str(" }");
+  }
+  src.push_str(" }");
+  src
+}
+
+/// Parentheses in a block, `((… 1 …))`, by [`in_a_block`]'s count.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn parens_in_a_block(depth: usize) -> String {
+  in_a_block("(", ")", depth)
+}
+
+/// Lists in a block, `[[… 1 …]]`, by [`in_a_block`]'s count.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn lists_in_a_block(depth: usize) -> String {
+  in_a_block("[", "]", depth)
+}
+
+/// Sets in a block, `set!{ set!{ … 1 … } }`, by [`in_a_block`]'s count.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn sets_in_a_block(depth: usize) -> String {
+  in_a_block("set!{ ", " }", depth)
+}
+
+/// Maps in a block, each the value of an entry of the one before it, `map!{ 1 => map!{ … } }`, by
+/// [`in_a_block`]'s count.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn map_values_in_a_block(depth: usize) -> String {
+  in_a_block("map!{ 1 => ", " }", depth)
+}
+
+/// Objects in a block, each the value of a field of the one before it, `{ k: { k: … } }`, by
+/// [`in_a_block`]'s count.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn object_fields_in_a_block(depth: usize) -> String {
+  in_a_block("{ k: ", " }", depth)
+}
+
+/// Typed objects in a block, each the value of a field of the one before it,
+/// `P { k: P { k: … } }`, by [`in_a_block`]'s count.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn typed_object_fields_in_a_block(depth: usize) -> String {
+  in_a_block("P { k: ", " }", depth)
+}
+
+/// Typed values in a block, `U(U(… 1 …))`, by [`in_a_block`]'s count.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn typed_values_in_a_block(depth: usize) -> String {
+  in_a_block("U(", ")", depth)
+}
+
+/// How a chain of a given depth is written.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+type Chain = fn(usize) -> String;
+
+/// A cycle through a block: its name, as `smear-lexer/src/limits.rs` names its rows, and how a
+/// chain of it is written.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+type BlockCycle = (&'static str, Chain);
+
+/// Sums in parentheses in a block, `(1 + (1 + … 1 …))`, by [`in_a_block`]'s count: an operator
+/// pending at every level, the expression's own cycle.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn sums_in_a_block(depth: usize) -> String {
+  in_a_block("(1 + ", ")", depth)
+}
+
+/// The nine cycles a chain runs through inside a `const { … }` block, each named as
+/// `smear-lexer/src/limits.rs` names its rows, and how a chain of a given depth is written.
+///
+/// Inside a block every member of a container is an expression, so each cycle passes through the
+/// block's expression at every level, whether or not its bracket has a production of its own. The
+/// last holds an operator pending at every level, which the expression's driver holds while the
+/// parenthesis after it is read.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+const BLOCK_CYCLES: [BlockCycle; 9] = [
+  (
+    "blocks in a block `const { const { … } }`",
+    blocks_in_a_block,
+  ),
+  ("parentheses in a block `((…))`", parens_in_a_block),
+  ("lists in a block `[[…]]`", lists_in_a_block),
+  ("sets in a block `set!{ set!{ … } }`", sets_in_a_block),
+  (
+    "map values in a block `map!{ 1 => map!{ … } }`",
+    map_values_in_a_block,
+  ),
+  (
+    "object fields in a block `{ k: { k: … } }`",
+    object_fields_in_a_block,
+  ),
+  (
+    "typed object fields in a block `P { k: P { k: … } }`",
+    typed_object_fields_in_a_block,
+  ),
+  ("typed values in a block `U(U(…))`", typed_values_in_a_block),
+  (
+    "sums in parentheses in a block `(1 + (1 + …))`",
+    sums_in_a_block,
+  ),
+];
+
+/// Which of [`BLOCK_CYCLES`] a re-executed cell's child runs, by its index. Absent in the parent.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+const CYCLE: &str = "SMEAR_NESTING_DEPTH_CYCLE";
+
+/// The block cycle [`CYCLE`] names, in a child that was handed one.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn the_childs_block_cycle() -> Option<BlockCycle> {
+  let index: usize = std::env::var(CYCLE)
+    .ok()?
+    .parse()
+    .expect("the parent names a block cycle by its index");
+  Some(BLOCK_CYCLES[index])
+}
+
+/// Whether GraphQLx's syntactic door accepts `src` under `limits`, on the thread it is called on.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn graphqlx_syntactic_accepts(src: &str, limits: smear::lexer::limits::SyntacticLimits) -> bool {
+  use smear::{
+    lexer::{
+      graphqlx::syntactic::SyntacticState,
+      tokora::{Parse as _, Parser},
+    },
+    parser::graphqlx::{
+      GraphQLx,
+      ast::Document,
+      error::GraphqlxErrors,
+      syntactic::{GraphqlxLexer, document},
+    },
+  };
+
+  Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
+    document,
+  )
+  .parse_str_with_state(src, SyntacticState::new(limits))
+  .is_ok()
+}
+
+/// A chain through each cycle inside a `const { … }` block at **twice** the default ceiling returns
+/// on the default test thread, in both layers — the lower bound `smear-lexer/src/limits.rs` records
+/// beside each block cycle's bisected rows, which
+/// [`every_cycle_keeps_its_stack_margin`] measures.
+///
+/// Each cycle as [`a_typed_chain_at_twice_the_ceiling_returns`] runs a typed form's: the chain at
+/// the default ceiling, one bracket past it, is refused in both layers first, and at twice the
+/// ceiling it parses in both, in a child process, which [`CYCLE`] tells which cycle to run.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+#[test]
+fn every_block_cycle_at_twice_the_ceiling_returns_on_the_default_thread() {
+  use smear::{
+    lexer::limits::{LosslessLimits, SyntacticLimits},
+    parser::graphqlx::lossless::{parse_document, parse_document_with_limits},
+  };
+
+  const TWICE: usize = MAX_NESTING_DEPTH * 2;
+  const CELL: &str = "every_block_cycle_at_twice_the_ceiling_returns_on_the_default_thread";
+
+  // THE CHILD: one cycle's parse at twice the ceiling in each layer, on the thread libtest gave
+  // it, after the parent's guard for that cycle has passed. Both run here, so an overflow in
+  // either fails this cell and names the cycle rather than ending the binary.
+  if std::env::var_os(CHILD).is_some() {
+    let (_, chain) = the_childs_block_cycle().expect("the parent names the cycle to run");
+    let src = chain(TWICE - 1);
+    let lossless = parse_document_with_limits(&src, LosslessLimits::with_max_nesting_depth(TWICE))
+      .diagnostics()
+      .is_empty();
+    let parsed =
+      lossless && graphqlx_syntactic_accepts(&src, SyntacticLimits::with_max_nesting_depth(TWICE));
+    std::process::exit(if parsed { PARSED } else { REFUSED });
+  }
+
+  for (index, (what, chain)) in BLOCK_CYCLES.into_iter().enumerate() {
+    // THE GUARD, AND IT MUST STAY FIRST: the chain at the ceiling opens one bracket past it.
+    let over = chain(MAX_NESTING_DEPTH);
+    assert!(
+      !graphqlx_syntactic_accepts(&over, SyntacticLimits::default()),
+      "{what}: the syntactic ceiling must hold at its default before anything deeper is parsed"
+    );
+    assert!(
+      parse_document(&over).has_errors(),
+      "{what}: the lossless ceiling must hold at its default before anything deeper is parsed"
+    );
+
+    let output = run_child_with(CELL, &[(CYCLE, index.to_string())]);
+    assert!(
+      the_child_parsed(&output, TWICE, what),
+      "{TWICE} open brackets of {what} must parse in both layers under a ceiling of {TWICE}"
+    );
+  }
+}
+
+/// `input I { a: Int = const { 1 * 1 / 1 … } }`: one block holding a chain of `operators` binary
+/// operators, which cycles through the ten.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn operator_chain(operators: usize) -> String {
+  const OPERATORS: [&str; 10] = ["*", "/", "%", "+", "-", "<<", ">>", "&", "^", "|"];
+  let mut src = String::with_capacity(operators * 5 + 40);
+  src.push_str("input I { a: Int = const { 1");
+  for index in 0..operators {
+    src.push(' ');
+    src.push_str(OPERATORS[index % OPERATORS.len()]);
+    src.push_str(" 1");
+  }
+  src.push_str(" } }");
+  src
+}
+
+/// `input I { a: Int = const { - ! - … 1 } }`: a run of `prefixes` prefix operators before one
+/// operand.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn prefix_run(prefixes: usize) -> String {
+  let mut src = String::with_capacity(prefixes * 2 + 40);
+  src.push_str("input I { a: Int = const { ");
+  for index in 0..prefixes {
+    src.push_str(if index % 2 == 0 { "- " } else { "! " });
+  }
+  src.push_str("1 } }");
+  src
+}
+
+/// A chain of 100 000 binary operators in one block, and a run of 100 000 prefix operators before
+/// one operand, each return on the default test thread, in both layers: the expression's driver
+/// reads both in a loop, with no native frame and no level of the nesting budget for an operator.
+/// The syntactic parse runs in a child, as this file's other deep cells do, and the lossless one
+/// here. Neither text opens a bracket past the block's, so the default limits read them.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+#[test]
+fn a_long_chain_and_a_long_run_of_operators_return_on_the_default_thread() {
+  use smear::{
+    lexer::limits::{LosslessLimits, SyntacticLimits},
+    parser::graphqlx::lossless::parse_document_with_limits,
+  };
+
+  const LONG: usize = 100_000;
+  const CELL: &str = "a_long_chain_and_a_long_run_of_operators_return_on_the_default_thread";
+
+  let texts = [operator_chain(LONG), prefix_run(LONG)];
+
+  // THE CHILD: one text's syntactic parse, on the thread libtest gave it.
+  if std::env::var_os(CHILD).is_some() {
+    let index: usize = std::env::var(CYCLE)
+      .ok()
+      .and_then(|index| index.parse().ok())
+      .expect("the parent names the text");
+    let parsed = graphqlx_syntactic_accepts(&texts[index], SyntacticLimits::default());
+    std::process::exit(if parsed { PARSED } else { REFUSED });
+  }
+
+  for (index, (what, src)) in ["the chain", "the run"].into_iter().zip(&texts).enumerate() {
+    let parse = parse_document_with_limits(src, LosslessLimits::default());
+    assert!(
+      parse.diagnostics().is_empty(),
+      "{what} of {LONG} operators must parse in the lossless layer"
+    );
+    assert_eq!(parse.syntax().text().to_string(), *src);
+    let output = run_child_with(CELL, &[(CYCLE, index.to_string())]);
+    assert!(
+      the_child_parsed(&output, LONG, what),
+      "{what} of {LONG} operators must parse in the syntactic layer"
+    );
+  }
+}
+
+/// A chain of shifts in parentheses, `(1 >> (1 >> (… 1 …)))`, one `(` and one `>>` a level, is
+/// refused at the default ceiling with one error in both layers, and read one level short of it:
+/// a `>>` is a shift and no closer, so it moves no count of open brackets.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+#[test]
+fn a_chain_of_shifts_in_parentheses_is_refused_at_the_ceiling_in_both_layers() {
+  use smear::{
+    lexer::limits::SyntacticLimits,
+    parser::graphqlx::{Syntactic, error::GraphqlxError, lossless::parse_document},
+  };
+
+  // `in_a_block` opens one bracket more than it is asked, the input object's `{` and the block's
+  // among them.
+  let at = in_a_block("(1 >> ", ")", MAX_NESTING_DEPTH - 1);
+  assert!(
+    graphqlx_syntactic_accepts(&at, SyntacticLimits::default()),
+    "{MAX_NESTING_DEPTH} open brackets are read in the syntactic layer"
+  );
+  assert!(
+    parse_document(&at).diagnostics().is_empty(),
+    "{MAX_NESTING_DEPTH} open brackets are read in the lossless layer"
+  );
+
+  let over = in_a_block("(1 >> ", ")", MAX_NESTING_DEPTH);
+  let mut lent: Vec<GraphqlxError<&str>> = Vec::new();
+  assert!(
+    Syntactic::new()
+      .type_system_document(over.as_str(), &mut lent)
+      .is_err(),
+    "one bracket past the ceiling is refused in the syntactic layer"
+  );
+  assert_eq!(lent.len(), 1, "one error in the syntactic layer: {lent:?}");
+  assert_eq!(
+    parse_document(&over).diagnostics().len(),
+    1,
+    "one diagnostic in the lossless layer"
+  );
+}
+
+/// The least syntactic boundary a cycle may have, with `str`: GraphQLx's worst bisected cycle in
+/// `MAX_NESTING_DEPTH`'s table, which that ceiling's derivation reads.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+const LEAST_SYNTACTIC_BOUNDARY: usize = 53;
+
+/// The thread the syntactic layer is measured on: the stack `MAX_NESTING_DEPTH` is derived against,
+/// and the one each lossless wall keeps its 1.9x margin on.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+const TWO_MIB: usize = 2 * 1024 * 1024;
+
+/// What one probe of [`every_cycle_keeps_its_stack_margin`] parses, in a child: the layer, the open
+/// brackets and the thread, as `syntactic|lossless <brackets> <bytes>`.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+const PROBE: &str = "SMEAR_NESTING_DEPTH_PROBE";
+
+/// The dialect a cycle of [`every_cycle_keeps_its_stack_margin`] is read in.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+#[derive(Clone, Copy)]
+enum Dialect {
+  Graphql,
+  Graphqlx,
+}
+
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+impl Dialect {
+  /// The dialect's name in a report line.
+  const fn name(self) -> &'static str {
+    match self {
+      Self::Graphql => "GraphQL",
+      Self::Graphqlx => "GraphQLx",
+    }
+  }
+
+  /// The ceiling the dialect's lossless doors clamp a raise to: the wall a cycle's margin is read
+  /// at.
+  const fn wall(self) -> usize {
+    match self {
+      Self::Graphql => smear::lexer::limits::HARD_MAX,
+      Self::Graphqlx => smear::lexer::limits::HARD_MAX_GRAPHQLX,
+    }
+  }
+
+  /// The most stack a lossless chain at the wall may need: two MiB scaled to the wall from the
+  /// least depth that keeps the wall's 1.9x margin, which is the wall's rule that a cycle keeps the
+  /// margin only if it returns that deep on two MiB. About 1,075 KiB at either wall.
+  const fn most_lossless_stack(self) -> usize {
+    let wall = self.wall();
+    TWO_MIB * wall / ((19 * wall).div_ceil(10))
+  }
+
+  /// Whether the dialect's syntactic door accepts `src` under `limits`, on the thread it is called
+  /// on.
+  fn syntactic_accepts(self, src: &str, limits: smear::lexer::limits::SyntacticLimits) -> bool {
+    match self {
+      Self::Graphql => graphql_syntactic_accepts(src, limits),
+      Self::Graphqlx => graphqlx_syntactic_accepts(src, limits),
+    }
+  }
+
+  /// Whether the dialect's lossless door parses `src` with no diagnostic under a ceiling of
+  /// `brackets`, on the thread it is called on.
+  fn lossless_clean(self, src: &str, brackets: usize) -> bool {
+    use smear::lexer::limits::LosslessLimits;
+
+    let limits = LosslessLimits::with_max_nesting_depth(brackets);
+    match self {
+      Self::Graphql => smear::parser::graphql::lossless::parse_document_with_limits(src, limits)
+        .diagnostics()
+        .is_empty(),
+      Self::Graphqlx => smear::parser::graphqlx::lossless::parse_document_with_limits(src, limits)
+        .diagnostics()
+        .is_empty(),
+    }
+  }
+}
+
+/// Whether GraphQL's syntactic door accepts `src` under `limits`, on the thread it is called on.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn graphql_syntactic_accepts(src: &str, limits: smear::lexer::limits::SyntacticLimits) -> bool {
+  use smear::{
+    lexer::tokora::{Parse as _, Parser},
+    parser::graphql::{
+      GraphQL,
+      ast::Document,
+      error::GraphqlErrors,
+      syntactic::{GraphqlLexer, document},
+    },
+  };
+
+  Parser::with_parser::<GraphqlLexer<'_, str>, Document<&str>, GraphqlErrors<&str>, _, GraphQL>(
+    document,
+  )
+  .parse_str_with_state(src, limits)
+  .is_ok()
+}
+
+/// `{ f { f … { f } … } }`: `depth + 1` selection sets, one `{` each.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn selection_sets(depth: usize) -> String {
+  format!("{}{}", "{ f ".repeat(depth + 1), "}".repeat(depth + 1))
+}
+
+/// `{ f(a: {k: {k: … 1 …}}) }`: `depth - 1` input objects in an argument list in a selection set,
+/// `depth + 1` open brackets.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn input_objects(depth: usize) -> String {
+  let inner = depth.saturating_sub(1);
+  format!("{{ f(a: {}1{}) }}", "{k: ".repeat(inner), "}".repeat(inner))
+}
+
+/// `{ f(a: [[… 1 …]]) }`: `depth - 1` lists in an argument list in a selection set, `depth + 1`
+/// open brackets.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn list_values(depth: usize) -> String {
+  let inner = depth.saturating_sub(1);
+  format!("{{ f(a: {}1{}) }}", "[".repeat(inner), "]".repeat(inner))
+}
+
+/// `query Q($v: [[… Int …]]) { f }`: `depth` list types in a variables definition, `depth + 1`
+/// open brackets.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn list_types(depth: usize) -> String {
+  format!(
+    "query Q($v: {}Int{}) {{ f }}",
+    "[".repeat(depth),
+    "]".repeat(depth)
+  )
+}
+
+/// [`use_groups`] by this cell's count: `depth + 1` groups, one `{` each.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn use_groups_by_brackets(depth: usize) -> String {
+  use_groups(depth + 1)
+}
+
+/// [`mod_chain`] by this cell's count: `depth + 1` modules, one `{` each.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn mods_by_brackets(depth: usize) -> String {
+  mod_chain(depth + 1)
+}
+
+/// A cycle [`every_cycle_keeps_its_stack_margin`] reads: its dialect, its name and how a chain of
+/// it is written.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+type MarginCycle = (Dialect, &'static str, Chain);
+
+/// The cycles [`every_cycle_keeps_its_stack_margin`] reads besides the nine through a block in
+/// [`BLOCK_CYCLES`]: GraphQL's own, at `HARD_MAX`, and GraphQLx's cycles outside a block that
+/// `smear-lexer/src/limits.rs` never bisected, at `HARD_MAX_GRAPHQLX`. Each is named as that file
+/// names its rows, and `chain(depth)` opens `depth + 1` brackets.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+const BLOCK_FREE_CYCLES: [MarginCycle; 9] = [
+  (Dialect::Graphql, "selection sets `{ f … }`", selection_sets),
+  (Dialect::Graphql, "inline fragments", inline_fragments),
+  (Dialect::Graphql, "input objects `{k: … }`", input_objects),
+  (Dialect::Graphql, "list values `[ … ]`", list_values),
+  (Dialect::Graphql, "list types `[ … ]Int`", list_types),
+  (Dialect::Graphqlx, "typed values `U(U( … ))`", typed_values),
+  (
+    Dialect::Graphqlx,
+    "typed objects `P { k: P { k: … } }`",
+    typed_objects,
+  ),
+  (
+    Dialect::Graphqlx,
+    "`use` groups `a::{ … }`",
+    use_groups_by_brackets,
+  ),
+  (Dialect::Graphqlx, "modules `mod a { … }`", mods_by_brackets),
+];
+
+/// How many cycles [`every_cycle_keeps_its_stack_margin`] reads.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+const MARGIN_CYCLES: usize = BLOCK_FREE_CYCLES.len() + BLOCK_CYCLES.len();
+
+/// The cycle [`every_cycle_keeps_its_stack_margin`] reads at `index`: [`BLOCK_FREE_CYCLES`]
+/// first, then [`BLOCK_CYCLES`], each of those GraphQLx's.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn margin_cycle(index: usize) -> MarginCycle {
+  match BLOCK_FREE_CYCLES.get(index) {
+    Some(&cycle) => cycle,
+    None => {
+      let (what, chain) = BLOCK_CYCLES[index - BLOCK_FREE_CYCLES.len()];
+      (Dialect::Graphqlx, what, chain)
+    }
+  }
+}
+
+/// The native stack each cycle costs, in both layers, bisected with one child process to a probe:
+/// GraphQL's cycles against [`HARD_MAX`](smear::lexer::limits::HARD_MAX), and GraphQLx's against
+/// its own, lower [`HARD_MAX_GRAPHQLX`](smear::lexer::limits::HARD_MAX_GRAPHQLX). The rows
+/// `smear-lexer/src/limits.rs` records for the two walls are this cell's readings.
+///
+/// # What is measured
+///
+/// - **Syntactic:** the deepest chain that returns on a two MiB thread, under a ceiling raised to
+///   the chain's own depth so that the stack is the only wall: the method of `MAX_NESTING_DEPTH`'s
+///   table, a depth being the chain's open brackets.
+/// - **Lossless:** the least thread, to a page, on which the chain at its dialect's wall returns
+///   clean. A lossless door clamps every ceiling to that wall, so a depth bisection there would
+///   read the clamp and not the stack; the stack a cycle needs at the wall is what bounds it.
+///   Two MiB times the wall over that thread is the depth a two MiB thread reaches, from below:
+///   the thread holds the frames under the chain as well as the chain's own.
+///
+/// Each probe is one parse in a child, on a thread the child spawns at the size the probe names,
+/// and an overflow is the child's abort, read off its exit and its stderr. So a cycle that overflows
+/// fails this cell and no other.
+///
+/// The cycles are GraphQL's five that `HARD_MAX`'s table bisected, the nine through a
+/// `const { … }` block, and the four GraphQLx cycles outside one that no table bisected: a schema
+/// position's typed values and typed objects, a `use` tree's group and a module's body. GraphQLx's
+/// other cycles are `HARD_MAX`'s rows, which return at 671 levels or deeper on aarch64.
+///
+/// # What is asserted
+///
+/// The two derivations' own thresholds: a syntactic boundary below [`LEAST_SYNTACTIC_BOUNDARY`],
+/// or a lossless chain needing more than its wall's [`Dialect::most_lossless_stack`], fails the
+/// cell and names the cycle. The rows are written out first, so a failing run still reports every
+/// cycle.
+///
+/// # How the reading leaves the run
+///
+/// Through the process's own standard output, which libtest does not capture, each line beginning
+/// `cycle stack:`: the rows are the cell's product, read off CI's log. The target's architecture
+/// heads them, since a frame's size is a codegen fact of the target.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+#[test]
+fn every_cycle_keeps_its_stack_margin() {
+  use std::{fmt::Write as _, io::Write as _};
+
+  use smear::lexer::limits::{HARD_MAX, HARD_MAX_GRAPHQLX, SyntacticLimits};
+
+  const CELL: &str = "every_cycle_keeps_its_stack_margin";
+  const PAGE: usize = 4 * 1024;
+
+  // THE CHILD: one probe, one parse on a thread of the probe's size. An overflow aborts this
+  // process, which is the reading.
+  if std::env::var_os(CHILD).is_some() {
+    let index: usize = std::env::var(CYCLE)
+      .ok()
+      .and_then(|index| index.parse().ok())
+      .expect("the parent names the cycle to probe");
+    let (dialect, _, chain) = margin_cycle(index);
+    let probe = std::env::var(PROBE).expect("the parent names the probe");
+    let mut words = probe.split(' ');
+    let syntactic = words.next() == Some("syntactic");
+    let brackets: usize = words
+      .next()
+      .and_then(|word| word.parse().ok())
+      .expect("the probe's brackets");
+    let stack: usize = words
+      .next()
+      .and_then(|word| word.parse().ok())
+      .expect("the probe's thread");
+    let src = chain(brackets - 1);
+    let returned = std::thread::Builder::new()
+      .stack_size(stack)
+      .spawn(move || {
+        if syntactic {
+          dialect.syntactic_accepts(&src, SyntacticLimits::with_max_nesting_depth(brackets))
+        } else {
+          dialect.lossless_clean(&src, brackets)
+        }
+      })
+      .expect("the probe's thread")
+      .join()
+      .expect("the probe's thread returned");
+    std::process::exit(if returned { PARSED } else { REFUSED });
+  }
+
+  // Whether one probe returned. A clean exit of the probe's parse is `PARSED`, an overflow is the
+  // child's abort with the runtime's report on its stderr, and anything else is a failure of this
+  // cell, not a reading.
+  let returns = |index: usize, syntactic: bool, brackets: usize, stack: usize| -> bool {
+    let layer = if syntactic { "syntactic" } else { "lossless" };
+    let output = run_child_with(
+      CELL,
+      &[
+        (CYCLE, index.to_string()),
+        (PROBE, format!("{layer} {brackets} {stack}")),
+      ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match output.status.code() {
+      Some(PARSED) => true,
+      _ if stderr.contains("overflowed its stack") || stderr.contains("stack overflow") => false,
+      _ => {
+        let (dialect, what, _) = margin_cycle(index);
+        let lines: Vec<&str> = stderr.lines().collect();
+        panic!(
+          "{} {what}: the {layer} probe of {brackets} open brackets on a thread of {stack} bytes \
+           exited with {}, which is neither a clean return nor an overflow; its stderr ends:\n{}",
+          dialect.name(),
+          output.status,
+          lines[lines.len().saturating_sub(STDERR_TAIL)..].join("\n")
+        )
+      }
+    }
+  };
+
+  // One row a cycle: the deepest syntactic chain on two MiB, and the least lossless thread for the
+  // dialect's wall, in bytes. `None` is a bound the bisection's range did not reach.
+  let mut rows: Vec<(Dialect, &str, Option<usize>, Option<usize>)> = Vec::new();
+  for index in 0..MARGIN_CYCLES {
+    let (dialect, what, _) = margin_cycle(index);
+    let name = dialect.name();
+    // Syntactic: `good` returns and `bad` does not. Two brackets are a chain of one level in its
+    // context, and 512 is past any frame a debug parse spends.
+    let (mut good, mut bad) = (2usize, 512usize);
+    assert!(
+      returns(index, true, good, TWO_MIB),
+      "{name} {what}: the syntactic chain of {good} open brackets must return on two MiB"
+    );
+    let syntactic = if returns(index, true, bad, TWO_MIB) {
+      None
+    } else {
+      while bad - good > 1 {
+        let mid = good + (bad - good) / 2;
+        if returns(index, true, mid, TWO_MIB) {
+          good = mid;
+        } else {
+          bad = mid;
+        }
+      }
+      Some(good)
+    };
+
+    // Lossless, in pages: `good` returns and `bad` does not, from 64 KiB to 8 MiB.
+    let wall = dialect.wall();
+    let (mut bad, mut good) = (16usize, 2048usize);
+    assert!(
+      returns(index, false, wall, good * PAGE),
+      "{name} {what}: the lossless chain of {wall} open brackets must return on 8 MiB"
+    );
+    let lossless = if returns(index, false, wall, bad * PAGE) {
+      None
+    } else {
+      while good - bad > 1 {
+        let mid = bad + (good - bad) / 2;
+        if returns(index, false, wall, mid * PAGE) {
+          good = mid;
+        } else {
+          bad = mid;
+        }
+      }
+      Some(good * PAGE)
+    };
+    rows.push((dialect, what, syntactic, lossless));
+  }
+
+  let build = if cfg!(debug_assertions) {
+    "debug"
+  } else {
+    "release"
+  };
+  let mut report = format!(
+    "\ncycle stack: {}, {build}, `str`; syntactic: the deepest chain that returns on 2 MiB, in \
+     open brackets; lossless: the least thread on which a chain at the dialect's wall returns, \
+     GraphQL's {HARD_MAX} and GraphQLx's {HARD_MAX_GRAPHQLX}\n",
+    std::env::consts::ARCH
+  );
+  for (dialect, what, syntactic, lossless) in &rows {
+    let wall = dialect.wall();
+    let syntactic = syntactic.map_or_else(|| "512 or deeper".to_string(), |s| s.to_string());
+    let lossless = lossless.map_or_else(
+      || "64 KiB or less".to_string(),
+      |bytes| {
+        format!(
+          "{} KiB for {wall} open brackets, {:.2} KiB a level, {} levels on 2 MiB or deeper",
+          bytes / 1024,
+          bytes as f64 / 1024.0 / wall as f64,
+          TWO_MIB * wall / bytes
+        )
+      },
+    );
+    let _ = writeln!(
+      report,
+      "cycle stack: {} {what}: syntactic {syntactic}; lossless {lossless}",
+      dialect.name()
+    );
+  }
+  let _ = std::io::stdout().lock().write_all(report.as_bytes());
+
+  for (dialect, what, syntactic, lossless) in rows {
+    let name = dialect.name();
+    if let Some(boundary) = syntactic {
+      assert!(
+        boundary >= LEAST_SYNTACTIC_BOUNDARY,
+        "{name} {what}: the syntactic chain returns on two MiB to {boundary} open brackets, under \
+         the {LEAST_SYNTACTIC_BOUNDARY} `MAX_NESTING_DEPTH` is derived from"
+      );
+    }
+    if let Some(bytes) = lossless {
+      let (wall, most) = (dialect.wall(), dialect.most_lossless_stack());
+      assert!(
+        bytes <= most,
+        "{name} {what}: the lossless chain of {wall} open brackets needs a thread of {bytes} \
+         bytes, past the {most} that keeps the wall's 1.9x margin"
+      );
+    }
+  }
+}
+
+/// One row of [`a_typed_form_adds_the_green_levels_its_rows_record`]: the chain's name, how a
+/// chain of a given depth is written, and the green levels its deepest clean parse measures over
+/// `b` open brackets, as `slope * b + offset`.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+type GreenRow = (&'static str, fn(usize) -> String, usize, usize);
+
+/// The green levels a typed form, and each cycle inside a `const { … }` block, adds for each of its
+/// brackets: the rows of `WORST_DOOR_GREEN_TREE`'s tables in `smear-parser/src/lossless/project.rs`.
+/// For each, the deepest chain that parses clean under a ceiling of `HARD_MAX`, which GraphQLx's
+/// doors clamp to `HARD_MAX_GRAPHQLX` — that many open brackets, the input object's `{` among them,
+/// and the block's for a chain inside one, while one more is refused — and its tree's depth
+/// against its brackets.
+///
+/// The tables were read at `HARD_MAX`'s 256 brackets, before GraphQLx clamped lower: 263 green
+/// levels for typed values, 517 for typed objects and for the block's two-a-bracket cycles, and
+/// 771 for its three-a-bracket ones. A row's slope is its levels a bracket and its offset the
+/// context around the chain, so each row reads the same line at GraphQLx's wall.
 ///
 /// A typed value is one green level a bracket, as a list is: the value it holds is its child. A
 /// typed object is two, as an object is, since a field stands between it and the next one; it
-/// holds its fields directly, so it costs no `ObjectValue` level on top. Both stay under
-/// `GREEN_LEVELS_PER_BRACKET`, which is four.
+/// holds its fields directly, so it costs no `ObjectValue` level on top. Inside a block every
+/// member is an `Expression` node, one level more: a block, a parenthesis, a list, a set and a
+/// typed value are two a bracket, and an object, a typed object and a map, whose fields and entries
+/// stand between, are three. Every row stays under `GREEN_LEVELS_PER_BRACKET`, which is four, and
+/// which `MAX_DOOR_BRACKETS` divides `MAX_GREEN_DEPTH` by.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
 #[test]
 fn a_typed_form_adds_the_green_levels_its_rows_record() {
   use smear::{
-    lexer::limits::{HARD_MAX, LosslessLimits},
+    lexer::limits::{HARD_MAX, HARD_MAX_GRAPHQLX, LosslessLimits},
     parser::graphqlx::lossless::parse_document_with_limits,
   };
 
@@ -2500,31 +3351,74 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
       .unwrap_or(0)
   }
 
+  // `GREEN_LEVELS_PER_BRACKET`, which the crate keeps private: the coefficient every row stays
+  // under.
+  const PER_BRACKET: usize = 4;
+  const CELL: &str = "a_typed_form_adds_the_green_levels_its_rows_record";
+
+  // The deepest clean chain is the wall's, whatever the ceiling asked above it.
+  let wall = HARD_MAX_GRAPHQLX;
   let limits = || LosslessLimits::with_max_nesting_depth(HARD_MAX);
-  let rows: [GreenRow; 2] = [
-    ("typed values", typed_values, 263),
-    ("typed objects", typed_objects, 517),
+  let rows: [GreenRow; 10] = [
+    ("typed values", typed_values, 1, 7),
+    ("typed objects", typed_objects, 2, 5),
+    ("blocks in a block", blocks_in_a_block, 2, 5),
+    ("parentheses in a block", parens_in_a_block, 2, 5),
+    ("lists in a block", lists_in_a_block, 2, 5),
+    ("sets in a block", sets_in_a_block, 2, 5),
+    ("map values in a block", map_values_in_a_block, 3, 3),
+    ("object fields in a block", object_fields_in_a_block, 3, 3),
+    (
+      "typed object fields in a block",
+      typed_object_fields_in_a_block,
+      3,
+      3,
+    ),
+    ("typed values in a block", typed_values_in_a_block, 2, 5),
   ];
-  for (what, chain, levels) in rows {
-    let src = chain(HARD_MAX - 1);
+
+  // THE CHILD: one row, its chain parsed at the wall, on the thread libtest gave it. A chain that
+  // overflows fails this cell and names the row rather than ending the binary.
+  if std::env::var_os(CHILD).is_some() {
+    let index: usize = std::env::var(CYCLE)
+      .ok()
+      .and_then(|index| index.parse().ok())
+      .expect("the parent names the row");
+    let (what, chain, slope, offset) = rows[index];
+    let src = chain(wall - 1);
     let parse = parse_document_with_limits(&src, limits());
     assert!(
       parse.diagnostics().is_empty(),
-      "{what}: {HARD_MAX} open brackets must parse clean at a ceiling of {HARD_MAX}"
+      "{what}: {wall} open brackets must parse clean at a ceiling of {HARD_MAX}, clamped to {wall}"
     );
     assert!(
-      parse_document_with_limits(&chain(HARD_MAX), limits()).has_errors(),
+      parse_document_with_limits(&chain(wall), limits()).has_errors(),
       "{what}: one bracket more must be refused, or the chain above is not the deepest"
     );
     let depth = depth_of(parse.green());
     assert_eq!(
-      depth, levels,
+      depth,
+      slope * wall + offset,
       "{what}: the green levels of the deepest clean chain moved"
     );
     assert!(
-      depth <= 3 * HARD_MAX,
-      "{what}: {depth} green levels over {HARD_MAX} brackets is more than three a bracket"
+      depth <= PER_BRACKET * wall,
+      "{what}: {depth} green levels over {wall} brackets is more than {PER_BRACKET} a bracket"
     );
+    std::process::exit(PARSED);
+  }
+
+  for (index, (what, ..)) in rows.iter().enumerate() {
+    let output = run_child_with(CELL, &[(CYCLE, index.to_string())]);
+    if output.status.code() != Some(PARSED) {
+      let stderr = String::from_utf8_lossy(&output.stderr);
+      let lines: Vec<&str> = stderr.lines().collect();
+      panic!(
+        "{what}: the child that reads the row exited with {}, and its stderr ends:\n{}",
+        output.status,
+        lines[lines.len().saturating_sub(STDERR_TAIL)..].join("\n")
+      );
+    }
   }
 }
 
@@ -2568,6 +3462,15 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
 /// productions — every member block, both argument lists, the variables definition, GraphQLx's
 /// `angle_name_list` — are in no cycle and cannot reach the ceiling on their own.
 ///
+/// Inside a `const { … }` block the value cycle runs through the block's own productions, and every
+/// member there is an expression, so a chain re-enters the expression at every level: nine more
+/// cells, one for each production a chain there re-enters, `block_braces`, `paren_value`,
+/// `block_list_value`, `block_collection_body`, `block_map_entry`, `block_object_value`,
+/// `block_typed_object_body` and `block_typed_value_body`, and a parenthesis after an operator,
+/// `paren_expression`, whose operator the expression's driver holds while the parenthesis is read. Each descends GraphQLx's wall,
+/// `HARD_MAX_GRAPHQLX`, in a child process of its own, so an overflow fails this cell and names the
+/// cycle.
+///
 /// # The tail is an axis, because the first version of this test had only one value of it
 ///
 /// Every cell here used to end in a **well-formed** tail, and the property held over all of them
@@ -2608,12 +3511,13 @@ fn a_refusal_is_one_diagnostic_at_every_cycle() {
   use smear::lexer::limits::LosslessLimits;
 
   // Above the door's clamp and above every shape's own depth below, so the *parse* refuses at
-  // `HARD_MAX` and the lexer's tally — which reads this number unclamped — never fires.
+  // its wall and the lexer's tally — which reads this number unclamped — never fires.
   const CEILING: usize = MAX_NESTING_DEPTH * 64;
   // Deep enough that a per-token tail would be unmistakable, and deep enough to clear the door's
-  // clamp: the budget installed is `min(CEILING, HARD_MAX)`, so the parse refuses at `HARD_MAX` —
-  // BELOW this number, which is what makes a refusal happen at all. Shallow enough to stay under
-  // `CEILING`, which is the number the lexer's own tally reads unclamped.
+  // clamp: the budget installed is `min(CEILING, wall)`, `HARD_MAX` in GraphQL and the lower
+  // `HARD_MAX_GRAPHQLX` in GraphQLx, so the parse refuses at its wall — BELOW this number, which
+  // is what makes a refusal happen at all. Shallow enough to stay under `CEILING`, which is the
+  // number the lexer's own tally reads unclamped.
   const DEPTH: usize = 300;
   // `0` is the cell the first version of this test had; the rest are the axis it was missing.
   const TAILS: &[usize] = &[0, 1, 4, 64];
@@ -2659,6 +3563,101 @@ fn a_refusal_is_one_diagnostic_at_every_cycle() {
       nest("P { k: ", "}", DEPTH, "input I { a: T = ", " }"),
     ),
   ];
+  // The value cycle inside a `const { … }` block, by the production a chain re-enters at every
+  // level, in `BLOCK_CYCLES`' order. Each runs in a child of its own, below.
+  let block_cycles: &[(&str, String)] = &[
+    (
+      "block_braces",
+      nest("const { ", "}", DEPTH, "input I { a: T = ", " }"),
+    ),
+    (
+      "paren_value",
+      nest("(", ")", DEPTH, "input I { a: T = const { ", " } }"),
+    ),
+    (
+      "block_list_value",
+      nest("[", "]", DEPTH, "input I { a: T = const { ", " } }"),
+    ),
+    (
+      "block_collection_body",
+      nest("set!{", "}", DEPTH, "input I { a: T = const { ", " } }"),
+    ),
+    (
+      "block_map_entry",
+      nest(
+        "map!{ 1 => ",
+        "}",
+        DEPTH,
+        "input I { a: T = const { ",
+        " } }",
+      ),
+    ),
+    (
+      "block_object_value",
+      nest("{ k: ", "}", DEPTH, "input I { a: T = const { ", " } }"),
+    ),
+    (
+      "block_typed_object_body",
+      nest("P { k: ", "}", DEPTH, "input I { a: T = const { ", " } }"),
+    ),
+    (
+      "block_typed_value_body",
+      nest("U(", ")", DEPTH, "input I { a: T = const { ", " } }"),
+    ),
+    (
+      "paren_expression",
+      nest("(1 + ", ")", DEPTH, "input I { a: T = const { ", " } }"),
+    ),
+  ];
+
+  // One cycle in one dialect, over every tail: the cells it counted.
+  let check = |dialect: &str, cycle: &str, base: &str| -> usize {
+    // The `n = 0` reading, held across the whole tail axis below.
+    let mut clean_first: Option<(core::ops::Range<usize>, _)> = None;
+    for &bad in TAILS {
+      let src = format!("{base} {}", "? ".repeat(bad));
+      let limits = LosslessLimits::with_max_nesting_depth(CEILING);
+      let (diags, text) = if dialect == "graphql" {
+        let p = smear::parser::graphql::lossless::parse_document_with_limits(&src, limits);
+        (p.diagnostics().to_vec(), p.syntax().text().to_string())
+      } else {
+        let p = smear::parser::graphqlx::lossless::parse_document_with_limits(&src, limits);
+        (p.diagnostics().to_vec(), p.syntax().text().to_string())
+      };
+      let count = diags.len();
+      assert_eq!(
+        count,
+        1,
+        "{dialect} {cycle} tail={bad}: a refusal must be one diagnostic, not {count} over {} \
+         bytes — a drain that reads the tail reports every lexer error in it",
+        src.len()
+      );
+      assert_eq!(
+        text, src,
+        "{dialect} {cycle} tail={bad}: the lossless guarantee survives the refusal"
+      );
+      let first = (diags[0].span(), diags[0].severity());
+      match &clean_first {
+        None => clean_first = Some(first),
+        Some(expected) => assert_eq!(
+          &first, expected,
+          "{dialect} {cycle} tail={bad}: the tail moved the refusal's own diagnostic"
+        ),
+      }
+    }
+    TAILS.len()
+  };
+
+  // THE CHILD: one cycle through a block, re-executed by the loop at the end of this cell.
+  if std::env::var_os(CHILD).is_some() {
+    let index: usize = std::env::var(CYCLE)
+      .ok()
+      .and_then(|index| index.parse().ok())
+      .expect("the parent names the cycle to run");
+    let (cycle, base) = &block_cycles[index];
+    check("graphqlx", cycle, base);
+    std::process::exit(PARSED);
+  }
 
   let mut cells = 0usize;
   for (cycle, base) in shapes.iter().chain(graphqlx_only) {
@@ -2666,46 +3665,35 @@ fn a_refusal_is_one_diagnostic_at_every_cycle() {
       if dialect == "graphql" && graphqlx_only.iter().any(|(c, _)| c == cycle) {
         continue;
       }
-      // The `n = 0` reading, held across the whole tail axis below.
-      let mut clean_first: Option<(core::ops::Range<usize>, _)> = None;
-      for &bad in TAILS {
-        let src = format!("{base} {}", "? ".repeat(bad));
-        let limits = LosslessLimits::with_max_nesting_depth(CEILING);
-        let (diags, text) = if dialect == "graphql" {
-          let p = smear::parser::graphql::lossless::parse_document_with_limits(&src, limits);
-          (p.diagnostics().to_vec(), p.syntax().text().to_string())
-        } else {
-          let p = smear::parser::graphqlx::lossless::parse_document_with_limits(&src, limits);
-          (p.diagnostics().to_vec(), p.syntax().text().to_string())
-        };
-        let count = diags.len();
-        assert_eq!(
-          count,
-          1,
-          "{dialect} {cycle} tail={bad}: a refusal must be one diagnostic, not {count} over {} \
-           bytes — a drain that reads the tail reports every lexer error in it",
-          src.len()
-        );
-        assert_eq!(
-          text, src,
-          "{dialect} {cycle} tail={bad}: the lossless guarantee survives the refusal"
-        );
-        let first = (diags[0].span(), diags[0].severity());
-        match &clean_first {
-          None => clean_first = Some(first),
-          Some(expected) => assert_eq!(
-            &first, expected,
-            "{dialect} {cycle} tail={bad}: the tail moved the refusal's own diagnostic"
-          ),
-        }
-        cells += 1;
-      }
+      cells += check(dialect, cycle, base);
     }
   }
 
+  // A cycle through a block descends GraphQLx's wall in a child of its own, as a syntactic parse
+  // past the ceiling does in this file's other cells: an overflow there fails this cell and names
+  // the cycle, where in this process it would end the binary. Each child runs its cycle over every
+  // tail, and exits `PARSED` when every assertion held.
+  for (index, (cycle, _)) in block_cycles.iter().enumerate() {
+    let output = run_child_with(
+      "a_refusal_is_one_diagnostic_at_every_cycle",
+      &[(CYCLE, index.to_string())],
+    );
+    if output.status.code() != Some(PARSED) {
+      let stderr = String::from_utf8_lossy(&output.stderr);
+      let lines: Vec<&str> = stderr.lines().collect();
+      panic!(
+        "graphqlx {cycle}: the child that runs the cycle exited with {}, and its stderr ends:\n{}",
+        output.status,
+        lines[lines.len().saturating_sub(STDERR_TAIL)..].join("\n")
+      );
+    }
+    cells += TAILS.len();
+  }
+
   // A filtered run that selects nothing exits `ok`, and so does a loop whose `continue` swallowed
-  // every cell. 14 dialect-cycle pairs (4 shared x 2 dialects, plus 6 GraphQLx-only) x 4 tails.
-  assert_eq!(cells, 14 * TAILS.len(), "the cell set collapsed");
+  // every cell. 23 dialect-cycle pairs (4 shared x 2 dialects, plus 6 GraphQLx-only and 9 through
+  // a block) x 4 tails.
+  assert_eq!(cells, 23 * TAILS.len(), "the cell set collapsed");
 }
 
 /// A refusal ends the document at **every** document root, not only the mixed one — smear issue

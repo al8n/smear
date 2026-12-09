@@ -1605,9 +1605,9 @@ mod lossless {
   /// entry's key leaves the entry its arrow, and the entries after it are read.
   #[test]
   fn a_skip_inside_a_block_leaves_a_map_entry_its_arrow() {
-    let text = "input I { a: T = const { map!{ 1 + => 3, 4 => 5 } } b: Int }";
+    let text = "input I { a: T = const { map!{ 1 @ => 3, 4 => 5 } } b: Int }";
     let answer = read(text);
-    assert_eq!(answer.reports, 1, "one report, at the `+`");
+    assert_eq!(answer.reports, 1, "one report, at the `@`");
     let entries = answer
       .tree
       .descendants()
@@ -1620,6 +1620,309 @@ mod lossless {
       .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
       .count();
     assert_eq!(members, 2, "`b` stays a field of `I`");
+  }
+
+  /// An operator that dangles in front of a map entry's `=>` is reported once, at the `=>`, where
+  /// its operand is missing: the entry keeps its arrow, and the entries after it are read.
+  #[test]
+  fn an_operator_dangling_in_front_of_a_map_entrys_arrow_is_reported_at_the_arrow() {
+    let text = "input I { a: T = const { map!{ 1 + => 3, 4 => 5 } } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "one report, at the `=>`");
+    let arrow = text.find("=>").expect("the arrow");
+    let errors = lent(&Lossless::new(), text);
+    assert_eq!(
+      errors.first().map(|(_, span)| span.clone()),
+      Some(arrow..arrow + 2),
+      "{errors:?}"
+    );
+    let entries = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::MapEntry)
+      .count();
+    assert_eq!(entries, 2);
+    let members = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .count();
+    assert_eq!(members, 2, "`b` stays a field of `I`");
+  }
+
+  // ── Recovery inside an expression ─────────────────────────────────────────────────────────
+
+  /// The kinds of `node`'s children, its nodes' and its tokens', trivia left out.
+  fn significant(node: &SyntaxNode) -> Vec<K> {
+    node
+      .children_with_tokens()
+      .map(|element| element.kind())
+      .filter(|kind| {
+        !matches!(
+          kind,
+          K::Space | K::Tab | K::Newline | K::Comma | K::Comment | K::Bom
+        )
+      })
+      .collect()
+  }
+
+  /// The first node of `kind` in `tree`, in document order.
+  fn first_of(tree: &SyntaxNode, kind: K) -> SyntaxNode {
+    tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == kind)
+      .unwrap_or_else(|| panic!("no {kind:?} in the tree"))
+  }
+
+  /// A missing operand where a term stands, in front of an operator, after an operator or after a
+  /// prefix one, is reported once and builds nothing: the operator after the hole is the
+  /// expression's own, and so is junk in front of it, which stops at the operator.
+  #[test]
+  fn a_missing_operand_is_one_report_and_the_operators_stay_the_expressions() {
+    for (inside, shape) in [
+      ("* 2", vec![K::Asterisk, K::IntValue]),
+      (
+        "1 + * 2",
+        vec![K::IntValue, K::Plus, K::Asterisk, K::IntValue],
+      ),
+      ("- * 2", vec![K::Minus, K::Asterisk, K::IntValue]),
+      (
+        "1 + @ * 2",
+        vec![K::IntValue, K::Plus, K::Error, K::Asterisk, K::IntValue],
+      ),
+      ("1 +", vec![K::IntValue, K::Plus]),
+      ("-", vec![K::Minus]),
+    ] {
+      let text = format!("input I {{ a: T = const {{ {inside} }} b: Int }}");
+      let answer = read(&text);
+      assert_eq!(answer.reports, 1, "{text}: one report");
+      let block = first_of(&answer.tree, K::ConstBlock);
+      assert_eq!(
+        significant(&block),
+        [K::Name, K::LBrace, K::Expression, K::RBrace],
+        "{text}: the block closes on its own brace"
+      );
+      assert_eq!(
+        significant(&first_of(&block, K::Expression)),
+        shape,
+        "{text}"
+      );
+      let members = answer
+        .tree
+        .descendants()
+        .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+        .count();
+      assert_eq!(members, 2, "{text}: `b` stays a field of `I`");
+    }
+  }
+
+  /// An operator that dangles in front of the delimiter its production reads next leaves that
+  /// delimiter where it stands: a list its `,`, a parenthesis its `)`, and a map entry its `=>`.
+  /// One report, at the delimiter.
+  #[test]
+  fn a_dangling_operator_leaves_the_delimiter_its_production_reads() {
+    for (inside, owner, shape) in [
+      (
+        "[1 +, 2]",
+        K::ListValue,
+        vec![
+          K::LBracket,
+          K::Expression,
+          K::Separator,
+          K::Expression,
+          K::RBracket,
+        ],
+      ),
+      (
+        "(1 +)",
+        K::ParenValue,
+        vec![K::LParen, K::Expression, K::RParen],
+      ),
+      (
+        "map!{ 1 + => 2 }",
+        K::MapEntry,
+        vec![K::Expression, K::FatArrow, K::Expression],
+      ),
+    ] {
+      let text = format!("input I {{ a: T = const {{ {inside} }} b: Int }}");
+      let answer = read(&text);
+      assert_eq!(answer.reports, 1, "{text}: one report");
+      let node = first_of(&answer.tree, owner);
+      assert_eq!(significant(&node), shape, "{text}");
+      assert_eq!(
+        significant(&first_of(&node, K::Expression)),
+        [K::IntValue, K::Plus],
+        "{text}: the operand the operator dangles behind"
+      );
+    }
+  }
+
+  /// A parenthesis left open by the block's `}` holds its whole expression, reports its `)`
+  /// missing there, and leaves the `}` to the block.
+  #[test]
+  fn an_unclosed_parenthesis_of_operators_leaves_the_block_its_brace() {
+    let text = "input I { a: T = const { (1 + 2 } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1);
+    let block = first_of(&answer.tree, K::ConstBlock);
+    assert_eq!(
+      significant(&block),
+      [K::Name, K::LBrace, K::Expression, K::RBrace]
+    );
+    let paren = first_of(&block, K::ParenValue);
+    assert_eq!(significant(&paren), [K::LParen, K::Expression]);
+    assert_eq!(
+      significant(&first_of(&paren, K::Expression)),
+      [K::IntValue, K::Plus, K::IntValue]
+    );
+  }
+
+  /// The block's mode across the `>` and the `<` that stand around it, each text pinned as it
+  /// falls, the three read before any is asserted, so that a moved one reports them all. Every
+  /// report below is made by a recovery rule the block's expression does not change: the
+  /// definitions', the type arguments', the typed forms', and the block's end test, list and skip.
+  ///
+  /// - **A `<` left open on a definition's header, outside any block.** A definition's parameter
+  ///   list reads every name as a parameter and reports and takes any other token, so it runs on
+  ///   through the next definition's head, `input I { a: u32 = const { 8 >`, read out of the
+  ///   block's mode: the `>>` is two closers, and the first closes the list. The block is never
+  ///   entered, and the brief's reading that its `>>` is one shift does not arise: eight reports,
+  ///   no block and no shift.
+  /// - **An object's `}` inside a block clears the count of open `<` its field left,** so the `>>`
+  ///   after it is one shift. Two reports, both at that `}`: the type arguments' missing `>`, which
+  ///   a `}` closing a block around them ends, and the typed form's missing body after them.
+  /// - **A `>>` that a `<` is open across is two closers,** and the next block starts its count at
+  ///   zero, so its `>>` is one shift. Four reports in the first block, where the brief reads one:
+  ///   the `8`, which begins no type argument; the second `>`, at which the typed form finds no
+  ///   body; the same `>` again, which the element's end test finds after its operand; and the `1`,
+  ///   a member of the list with no `,` before it. The brief's one would need the `8` to be a type
+  ///   argument and the lone `>` to be no mistake, and the grammar has neither.
+  #[test]
+  fn a_shift_is_read_by_the_count_of_open_angles_the_block_holds() {
+    /// The code every report below carries.
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut held = true;
+
+    let text = "scalar S<T\ninput I { a: u32 = const { 8 >> 1 } }";
+    let answer = read(text);
+    let blocks = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::ConstBlock)
+      .count();
+    let shifts = answer
+      .tree
+      .descendants_with_tokens()
+      .filter(|element| element.kind() == K::Shr)
+      .count();
+    held &= (answer.reports, blocks, shifts) == (8, 0, 0);
+    seen.push(format!(
+      "{text:?}: {} reports, {blocks} blocks, {shifts} shifts",
+      answer.reports
+    ));
+
+    // The object's `}` is at 37.
+    let text = "input I { a: T = const { { a: Box<u8 } >> 1 } }";
+    let answer = read(text);
+    let errors = lent(&Lossless::new(), text);
+    let expression = significant(&first_of(
+      &first_of(&answer.tree, K::ConstBlock),
+      K::Expression,
+    ));
+    held &= answer.reports == 2
+      && errors
+        == [
+          (UNEXPECTED.to_string(), 37..38),
+          (UNEXPECTED.to_string(), 37..38),
+        ]
+      && expression == [K::ObjectValue, K::Shr, K::IntValue];
+    seen.push(format!(
+      "{text:?}: {} reports {errors:?}, the block's expression {expression:?}",
+      answer.reports
+    ));
+
+    // The `8` is at 34, the second `>` at 37 and the `1` at 39.
+    let text = "input I { a: T = const { [Box<u8, 8 >> 1] } b: U = const { 1 >> 1 } }";
+    let answer = read(text);
+    let errors = lent(&Lossless::new(), text);
+    let blocks: Vec<SyntaxNode> = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::ConstBlock)
+      .collect();
+    let first_shifts = blocks.first().map(|block| {
+      block
+        .descendants_with_tokens()
+        .filter(|element| element.kind() == K::Shr)
+        .count()
+    });
+    let second = blocks
+      .get(1)
+      .map(|block| significant(&first_of(block, K::Expression)));
+    held &= answer.reports == 4
+      && errors
+        == [
+          (UNEXPECTED.to_string(), 34..35),
+          (UNEXPECTED.to_string(), 37..38),
+          (UNEXPECTED.to_string(), 37..38),
+          (UNEXPECTED.to_string(), 39..40),
+        ]
+      && blocks.len() == 2
+      && first_shifts == Some(0)
+      && second.as_deref() == Some(&[K::IntValue, K::Shr, K::IntValue][..]);
+    seen.push(format!(
+      "{text:?}: {} reports {errors:?}, {} blocks, {first_shifts:?} shifts in the first, the \
+       second's expression {second:?}",
+      answer.reports,
+      blocks.len()
+    ));
+
+    assert!(held, "{}", seen.join("\n"));
+  }
+
+  /// A block left open after an operator runs to the brace that balances it, as an unclosed object
+  /// does: the rest of the type's body is read inside the block, and the type's own brace is the
+  /// block's, so the type is left open at the end of input.
+  #[test]
+  fn a_block_left_open_after_an_operator_runs_to_the_brace_that_balances_it() {
+    let text = "input I { a: u32 = const { 1 +\n  b: u32\n}\n";
+    let answer = read(text);
+    let block = first_of(&answer.tree, K::ConstBlock);
+    let last = text.rfind('}').expect("the type's brace");
+    let range = block.text_range();
+    assert_eq!(
+      usize::from(range.end()),
+      last + 1,
+      "{text}: the block takes the brace that balances it"
+    );
+    assert_eq!(answer.reports, 3, "{text}: as it falls");
+  }
+
+  /// A block of operators in a list, cut short after an operator: one report, and after the block
+  /// the comma is trivia, out of the mode, and `2` is the list's second element.
+  #[test]
+  fn the_mode_is_off_after_a_block_that_ends_on_a_dangling_operator() {
+    let text = "input I { a: [Int] = [const { 1 + }, 2] }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1);
+    let list = first_of(&answer.tree, K::ListValue);
+    assert_eq!(
+      list
+        .children_with_tokens()
+        .map(|element| element.kind())
+        .collect::<Vec<K>>(),
+      [
+        K::LBracket,
+        K::ConstBlock,
+        K::Comma,
+        K::Space,
+        K::IntValue,
+        K::RBracket
+      ],
+      "{text}"
+    );
   }
 
   // ── Recovery inside a block, by what each production owns ─────────────────────────────────

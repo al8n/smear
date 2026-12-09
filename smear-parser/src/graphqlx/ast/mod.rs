@@ -371,9 +371,8 @@ impl<S, Span> Nestable for InputValue<S, Span> {
 /// - no [`TypedObject`](Self::TypedObject), [`Typed`](Self::Typed) or [`Block`](Self::Block) is
 ///   produced in an executable document, where a variable's default and its directives read the
 ///   constant grammar alone;
-/// - [`Paren`](Self::Paren), [`Bytes`](Self::Bytes) and [`Id`](Self::Id) stand only under a
-///   [`Block`](Self::Block), whose grammar alone reads them. An operator, when one is read, will
-///   stand only there too.
+/// - [`Paren`](Self::Paren), [`Expression`](Self::Expression), [`Bytes`](Self::Bytes) and
+///   [`Id`](Self::Id) stand only under a [`Block`](Self::Block), whose grammar alone reads them.
 ///
 /// # The typed forms stand behind a pointer
 ///
@@ -422,6 +421,9 @@ pub enum ConstInputValue<S, Span = SimpleSpan> {
   Bytes(BytesValue<S, Span>),
   /// An id value, `i"…"` — under a block alone.
   Id(IdValue<S, Span>),
+  /// An expression with an operator, `1 + 2` or `-1` — under a block alone. An operand with no
+  /// operator is the value itself.
+  Expression(Expression<S, Span>),
 }
 
 impl<S, Span> AsSpan<Span> for ConstInputValue<S, Span> {
@@ -445,6 +447,7 @@ impl<S, Span> AsSpan<Span> for ConstInputValue<S, Span> {
       Self::Paren(value) => value.as_span(),
       Self::Bytes(value) => value.as_span(),
       Self::Id(value) => value.as_span(),
+      Self::Expression(value) => value.as_span(),
     }
   }
 }
@@ -472,6 +475,7 @@ impl<S, Span> IntoSpan<Span> for ConstInputValue<S, Span> {
       Self::Paren(value) => value.into_span(),
       Self::Bytes(value) => value.into_span(),
       Self::Id(value) => value.into_span(),
+      Self::Expression(value) => value.into_span(),
     }
   }
 }
@@ -507,8 +511,9 @@ impl<S, Span> Nestable for ConstInputValue<S, Span> {
     match self {
       // These arms hold no value of this enum, so they are released here. They do hold `S` and
       // `Span`, and both are `Leaf`: each has declared that its release reaches no node, which is
-      // the property this arm needs of everything it drops (al8n/smear#176). `Span` matters here
-      // and nowhere else — this is the only pair that leaves it a parameter.
+      // the property this arm needs of everything it drops (al8n/smear#176). `Span` matters here,
+      // and in the expression's arm below, which drops its operators' spans in place: this is the
+      // only pair that leaves it a parameter.
       Self::Boolean(_)
       | Self::String(_)
       | Self::Float(_)
@@ -528,6 +533,9 @@ impl<S, Span> Nestable for ConstInputValue<S, Span> {
       // this one.
       Self::Block(block) => worklist.push(block.into_value()),
       Self::Paren(paren) => worklist.push(paren.into_value()),
+      // The operands are handed over as a list's elements are. The operators are leaves, each a
+      // span and a kind, and are dropped in place.
+      Self::Expression(expression) => worklist.adopt(expression.into_operands().into_vec()),
       Self::Object(object) => worklist.adopt_fields(object.into_fields().into_vec()),
       // The type path is dropped in place, by the rank edge asserted above; the fields are handed
       // over as an object's are.

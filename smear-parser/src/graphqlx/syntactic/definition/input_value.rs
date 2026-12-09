@@ -12,7 +12,7 @@ definition_parser!(
   pub input_value_definition,
   inp,
   InputValueDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let node_start = inp.cursor_trimmed()?;
     let description = description(inp)?;
@@ -45,5 +45,5 @@ impl_definition_api!(
   S,
   InputValueDefinition<S>,
   input_value_definition,
-  [contextual]
+  [contextual, expressions]
 );

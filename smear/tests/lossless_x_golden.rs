@@ -179,7 +179,7 @@ const OPENS_ON_LEADING_TRIVIA: &[&str] = &["Root > Document"];
 /// Every `parent > node` pairing where a node closes *after* the trivia behind it, so that the
 /// trivia lands inside the node's range instead of beside it.
 ///
-/// **Forty-nine entries where [`OPENS_ON_LEADING_TRIVIA`] has one.** The mechanism is the shared
+/// **Sixty-two entries where [`OPENS_ON_LEADING_TRIVIA`] has one.** The mechanism is the shared
 /// one and its full account is on the GraphQL twin's constant: an atom commits the trivia it
 /// crosses to whichever node is open at that moment, a production about to open a node crosses its
 /// leading trivia at a dispatch peek made *before* the mark, and trailing trivia has no such
@@ -244,6 +244,15 @@ const OPENS_ON_LEADING_TRIVIA: &[&str] = &["Root > Document"];
 /// **A `use` item's tree probes for what may still follow it.** After a glob or a group it peeks
 /// for the `as` the grammar refuses there, and after a bare string source for a `::`, so
 /// `UseDefinition > UseTree` holds the newline that ends the item.
+///
+/// **An expression inside a `const { … }` block probes for what goes on with it.** Every member
+/// there is an [`Expression`](K::Expression) node, and the read after its operand, the one that
+/// finds whether the expression goes on, is made from inside the node, so the trivia behind an
+/// operand is the expression's own: `ConstBlock > Expression` and `ParenValue > Expression`, and in
+/// an aggregate inside a block `ListValue > Expression`, `SetValue > Expression`,
+/// `MapEntry > Expression` and `ObjectField > Expression`. Junk a block skips takes the trivia
+/// behind it, as every skipped run does: `ConstBlock > Error`, `ObjectField > Error`,
+/// `ObjectValue > Error` and `TypedValue > Error`.
 ///
 /// **A name wrapper probes for `<`, and two of the three hold no path at all.**
 /// [`DefinitionName`](K::DefinitionName) and
@@ -336,11 +345,16 @@ const CLOSES_ON_TRAILING_TRIVIA: &[&str] = &[
   "InputFieldsDefinition > InputValueDefinition",
   "InputObjectTypeDefinition > DefinitionName",
   "InterfaceTypeDefinition > DefinitionName",
+  "ListValue > Expression",
+  "MapEntry > Expression",
   "ModDefinition > DefinitionName",
   "ModDefinition > Error",
+  "ObjectField > Error",
+  "ObjectField > Expression",
   "ObjectTypeDefinition > DefinitionName",
   "ObjectTypeDefinition > Directives",
   "ObjectTypeExtension > Directives",
+  "ObjectValue > Error",
   "OperationDefinition > DefinitionName",
   "ParenValue > Expression",
   "Root > Document",
@@ -349,9 +363,11 @@ const CLOSES_ON_TRAILING_TRIVIA: &[&str] = &[
   "SchemaDefinition > Directives",
   "SelectionSet > Field",
   "SelectionSet > FragmentSpread",
+  "SetValue > Expression",
   "TypeGenerics > Error",
   "TypeGenerics > ListType",
   "TypePath > Path",
+  "TypedValue > Error",
   "UnionTypeDefinition > DefinitionName",
   "UseDefinition > UseTree",
   "UseTree > Path",
@@ -488,6 +504,22 @@ const SHAPE_CASES: &[(&str, &str)] = &[
   (
     "const_block_two_operands",
     "input I { a: Int = const { 1 2 } }\n",
+  ),
+  // Every expression position a block has, each its own `Expression` node: the block's, and in a
+  // list each element, in a set each member, in a map each key and each value, in an object and a
+  // typed object each field's value, and the one a typed value and a parenthesis hold. Each
+  // aggregate holds two members, a `Separator` between them.
+  (
+    "const_block_aggregates",
+    "input I { a: T = const { [[1, 2], set!{ 1, 2 }, map!{ 1 => 2, 3 => 4 }, { x: 1, y: 2 }, \
+     P { x: 1, y: 2 }, U(1), (1)] } }\n",
+  ),
+  // An expression with operators is still one `Expression` node, its operators token children of
+  // it in written order: a prefix `-` in front of its operand, and a binary `+` between two terms,
+  // the trivia around it the expression's own.
+  (
+    "const_block_expression",
+    "input I { a: Int = const { -1 + 2 } }\n",
   ),
 ];
 

@@ -677,31 +677,33 @@ use smear_lexer::{
 use crate::{
   graphqlx::{
     ast::{
-      Alias, Argument, Arguments, ArgumentsDefinition, BooleanValue, BytesValue, CharValue,
-      ConstArgument, ConstArguments, ConstBlock, ConstDirective, ConstDirectives, ConstInputValue,
-      ConstList, ConstMap, ConstMapEntry, ConstObject, ConstObjectField, ConstSet,
+      Alias, Argument, Arguments, ArgumentsDefinition, BinaryOperator, BooleanValue, BytesValue,
+      CharValue, ConstArgument, ConstArguments, ConstBlock, ConstDirective, ConstDirectives,
+      ConstInputValue, ConstList, ConstMap, ConstMapEntry, ConstObject, ConstObjectField, ConstSet,
       DefaultInputValue, DefinitionName, DefinitionTypeGenerics, DefinitionTypeParam,
       DefinitionTypePath, Described, DescribedVariableDefinition, Directive, DirectiveExtension,
       DirectiveLocations, Directives, Document, DocumentItem, EnumTypeDefinition,
       EnumTypeExtension, EnumTypeExtensionData, EnumValue, EnumValuesDefinition,
       ExecutableDefinition, ExecutableDefinitionHeader, ExecutableDefinitionName,
-      ExecutableDefinitionTypeGenerics, ExecutableDocument, ExtensionDirectives, ExtensionFields,
-      ExtensionMembers, ExtensionName, ExtensionOperations, ExtensionTypeGenerics,
+      ExecutableDefinitionTypeGenerics, ExecutableDocument, Expression, ExtensionDirectives,
+      ExtensionFields, ExtensionMembers, ExtensionName, ExtensionOperations, ExtensionTypeGenerics,
       ExtensionTypeParam, ExtensionValues, Field, FieldsDefinition, FloatValue, FragmentSpread,
       IdValue, ImplementInterfaces, InlineFragment, InlineStringValue, InputFieldsDefinition,
       InputObjectTypeDefinition, InputObjectTypeExtension, InputObjectTypeExtensionData,
       InputValue, IntValue, InterfaceTypeDefinition, InterfaceTypeExtension, List, Map, MapEntry,
       ModDefinition, Name, NamedOperationDefinition, Nest, Nested, NullValue, Object, ObjectField,
       ObjectTypeDefinition, ObjectTypeExtension, OperationDefinition, OperationType, ParenValue,
-      ParentRoot, Path, PathRoot, RootOperationTypeDefinition, RootOperationTypesDefinition,
-      ScalarTypeDefinition, ScalarTypeExtension, ScalarTypeExtensionData, SchemaDefinition,
-      SchemaExtension, Selection, SelectionSet, Set, SourcePrefix, StringValue, Type,
-      TypeCondition, TypeDefinition, TypeExtension, TypeGenerics, TypePath, TypeSystemDefinition,
-      TypeSystemDocument, TypeSystemExtension, TypeSystemItem, TypedObjectValue, TypedValue,
-      UnionMemberTypes, UnionTypeDefinition, UnionTypeExtension, UnionTypeExtensionData,
-      UseDefinition, UseOrExecutableDefinition, UsePrefix, UseTree, UseTreeKind,
-      VariableDefinition, VariableValue, VariablesDefinition, WhereClause, WherePredicate,
+      ParentRoot, Path, PathRoot, PrefixOperator, RootOperationTypeDefinition,
+      RootOperationTypesDefinition, ScalarTypeDefinition, ScalarTypeExtension,
+      ScalarTypeExtensionData, SchemaDefinition, SchemaExtension, Selection, SelectionSet, Set,
+      SourcePrefix, StringValue, TermOperators, Type, TypeCondition, TypeDefinition, TypeExtension,
+      TypeGenerics, TypePath, TypeSystemDefinition, TypeSystemDocument, TypeSystemExtension,
+      TypeSystemItem, TypedObjectValue, TypedValue, UnionMemberTypes, UnionTypeDefinition,
+      UnionTypeExtension, UnionTypeExtensionData, UseDefinition, UseOrExecutableDefinition,
+      UsePrefix, UseTree, UseTreeKind, VariableDefinition, VariableValue, VariablesDefinition,
+      WhereClause, WherePredicate,
     },
+    expression::{tree_binary, tree_prefix},
     kinds::{GraphQLxLang, SyntaxKind},
     lossless::Parse,
     syntactic::definition::classify_location,
@@ -3752,8 +3754,8 @@ const VALUE_KINDS: [SyntaxKind; 15] = [
   K::ConstBlock,
 ];
 
-/// The operand kinds an [`Expression`](SyntaxKind::Expression) may hold while no operator is read:
-/// a block's own grammar, in which a parenthesis, bytes and an id stand and nowhere else, and whose
+/// The operand kinds an [`Expression`](SyntaxKind::Expression) holds, each after its operators: a
+/// block's own grammar, in which a parenthesis, bytes and an id stand and nowhere else, and whose
 /// lists, sets, maps, objects and typed forms hold expressions. A variable is built there and
 /// refused here, as in a constant position.
 const BLOCK_OPERAND_KINDS: [SyntaxKind; 18] = [
@@ -3795,14 +3797,102 @@ fn past_separator(cursor: &mut Cursor<'_>, in_block: bool) -> bool {
   !in_block || cursor.opt_token(K::Separator).is_some()
 }
 
-/// The one operand an [`Expression`](SyntaxKind::Expression) holds: an expression of one operand
-/// projects to that operand. An empty one is [`MissingChild`](ProjectErrorKind::MissingChild), and
-/// anything beside the operand, an operator's token among them, is refused where it stands.
-fn expression_operand(node: Node<'_>) -> Out<Node<'_>> {
+/// What an [`Expression`](SyntaxKind::Expression) holds, read as its production wrote it,
+/// `PrefixOp* Operand (BinaryOp PrefixOp* Operand)*`.
+enum ExpressionTerms<'g> {
+  /// One operand and no operator: the expression projects to that operand, with its own span.
+  Lone(Node<'g>),
+  /// An operator is written: the expression is a value of its own, its first term read and the
+  /// rest behind the cursor.
+  Operated(OpenExpression<'g>),
+}
+
+/// An expression with an operator whose first term is read: the cursor over its children, the
+/// first operand's node, and the operators before it.
+struct OpenExpression<'g> {
+  cursor: Cursor<'g>,
+  operand: Node<'g>,
+  operators: TermOperators,
+}
+
+/// The first term of an [`Expression`](SyntaxKind::Expression) node: a lone operand, or the opening
+/// of an expression with an operator.
+///
+/// An operand with no prefix operator and nothing after it is the lone operand, and anything after
+/// it but a binary operator is refused where it stands before the operand is read, as an
+/// expression of one operand always was. An empty expression is
+/// [`MissingChild`](ProjectErrorKind::MissingChild).
+fn expression_terms(node: Node<'_>) -> Out<ExpressionTerms<'_>> {
   let mut cursor = Cursor::new(node);
-  let operand = cursor.one_of(&BLOCK_OPERAND_KINDS, "an operand")?;
-  cursor.end()?;
-  Ok(operand)
+  let (operators, operand) = term(&mut cursor, TermOperators::none())?;
+  if operators.prefixes().is_empty() {
+    match cursor.peek() {
+      None => return Ok(ExpressionTerms::Lone(operand)),
+      // The frame reads the operator once the operand comes back.
+      Some(NodeOrToken::Token(token)) if tree_binary(token.kind()).is_some() => {}
+      Some(element) => return Err(cursor.unexpected(element)),
+    }
+  }
+  Ok(ExpressionTerms::Operated(OpenExpression {
+    cursor,
+    operand,
+    operators,
+  }))
+}
+
+/// A term after its binary operator, which `operators` holds where one was read: its prefix
+/// operators, gathered into `operators` in written order, and its operand's node, which is not yet
+/// covered.
+///
+/// A `Minus` or a `Bang` token is a prefix operator here. A binary operator where the operand is
+/// due, or the end of the children there, is [`MissingChild`](ProjectErrorKind::MissingChild); any
+/// other child that is no operand is [`UnexpectedChild`](ProjectErrorKind::UnexpectedChild) at it.
+fn term<'g>(
+  cursor: &mut Cursor<'g>,
+  mut operators: TermOperators,
+) -> Out<(TermOperators, Node<'g>)> {
+  loop {
+    match cursor.peek() {
+      Some(NodeOrToken::Token(token)) => {
+        let Some(kind) = tree_prefix(token.kind()) else {
+          return Err(if tree_binary(token.kind()).is_some() {
+            cursor.missing("an operand")
+          } else {
+            cursor.unexpected(NodeOrToken::Token(token))
+          });
+        };
+        cursor.bump();
+        cursor.extent.cover(token.text_range());
+        operators.push_prefix(PrefixOperator::new(to_span(token.text_range()), kind));
+      }
+      Some(NodeOrToken::Node(child)) if BLOCK_OPERAND_KINDS.contains(&child.kind()) => {
+        cursor.bump();
+        return Ok((operators, child));
+      }
+      Some(element) => return Err(cursor.unexpected(element)),
+      None => return Err(cursor.missing("an operand")),
+    }
+  }
+}
+
+/// The term after an operand, its binary operator read first, or none where the children end.
+///
+/// A `Minus` there is `Sub` and a `Caret` `BitXor`. An operand after an operand, or any other child
+/// that is no binary operator, is [`UnexpectedChild`](ProjectErrorKind::UnexpectedChild) at it.
+fn next_term<'g>(cursor: &mut Cursor<'g>) -> Out<Option<(TermOperators, Node<'g>)>> {
+  let token = match cursor.peek() {
+    None => return Ok(None),
+    Some(NodeOrToken::Token(token)) => token,
+    Some(element) => return Err(cursor.unexpected(element)),
+  };
+  let Some(kind) = tree_binary(token.kind()) else {
+    return Err(cursor.unexpected(NodeOrToken::Token(token)));
+  };
+  cursor.bump();
+  cursor.extent.cover(token.text_range());
+  let mut operators = TermOperators::none();
+  operators.set_binary(BinaryOperator::new(to_span(token.text_range()), kind));
+  term(cursor, operators).map(Some)
 }
 
 /// A leaf value's slice, its **token's** span and the node's extent.
@@ -4010,6 +4100,15 @@ trait ValueGrammar<'src> {
   /// An id value inside a block, on the terms of [`typed_object`](Self::typed_object).
   fn id(value: IdValue<&'src str>) -> Option<Self::Value>;
 
+  /// An expression with an operator inside a block, on the terms of
+  /// [`typed_object`](Self::typed_object): its span, its operands, and the operators written
+  /// before each, at the same index.
+  fn expression(
+    span: SimpleSpan,
+    operands: Vec<Self::Value>,
+    operators: Vec<TermOperators>,
+  ) -> Option<Self::Value>;
+
   /// Whether `value` is an enum value: a path, which in a schema position outside a block an object
   /// right after it makes a typed object's type. The walk asks it only where
   /// [`SCHEMA_FORMS`](Self::SCHEMA_FORMS) holds.
@@ -4115,6 +4214,10 @@ impl<'src> ValueGrammar<'src> for Executable {
   fn id(_: IdValue<&'src str>) -> Option<Self::Value> {
     None
   }
+
+  fn expression(_: SimpleSpan, _: Vec<Self::Value>, _: Vec<TermOperators>) -> Option<Self::Value> {
+    None
+  }
 }
 
 /// A constant value position, where the AST's own type system forbids a variable.
@@ -4216,6 +4319,10 @@ impl<'src> ValueGrammar<'src> for Constant {
   }
 
   fn id(_: IdValue<&'src str>) -> Option<Self::Value> {
+    None
+  }
+
+  fn expression(_: SimpleSpan, _: Vec<Self::Value>, _: Vec<TermOperators>) -> Option<Self::Value> {
     None
   }
 }
@@ -4329,6 +4436,18 @@ impl<'src> ValueGrammar<'src> for Schema {
   fn id(value: IdValue<&'src str>) -> Option<Self::Value> {
     Some(ConstInputValue::Id(value))
   }
+
+  fn expression(
+    span: SimpleSpan,
+    operands: Vec<Self::Value>,
+    operators: Vec<TermOperators>,
+  ) -> Option<Self::Value> {
+    Some(ConstInputValue::Expression(Expression::from_parts(
+      span,
+      Nested::new(operands),
+      operators,
+    )))
+  }
 }
 
 /// An `ObjectField` whose name and own tokens are folded and whose value is being built below.
@@ -4423,10 +4542,24 @@ enum Built<'g, 'src, G: ValueGrammar<'src>> {
   TypedObject(BuiltTypedObject<'g, 'src, G>),
   /// A `TypedValue`'s type path, while its one value is built below.
   Typed(TypePath<&'src str>),
-  /// A `ConstBlock`, while the operand its expression holds is built below.
+  /// A `ConstBlock`, while its expression is built below: the operand alone, where no operator is
+  /// written, and the expression's own value where one is.
   Block,
-  /// A `ParenValue`, while the operand its expression holds is built below.
+  /// A `ParenValue`, while its expression is built below, as a block's is.
   Paren,
+  /// An `Expression` with an operator: its finished operands, the operators before each, and the
+  /// operators before the operand built below.
+  Expression(BuiltExpression<'src, G>),
+}
+
+/// An `Expression`'s accumulator: [`Built::Expression`]'s payload.
+struct BuiltExpression<'src, G: ValueGrammar<'src>> {
+  /// The operands finished so far, in written order.
+  operands: Vec<G::Value>,
+  /// The operators written before each finished operand, at the same index.
+  operators: Vec<TermOperators>,
+  /// The operators written before the operand built below.
+  pending: TermOperators,
 }
 
 /// A `TypedObjectValue`'s accumulator: [`Built::TypedObject`]'s payload.
@@ -4693,45 +4826,63 @@ fn open_value_chain<'g, 'src, G: ValueGrammar<'src>>(
         node = first;
       }
       K::ConstBlock if G::SCHEMA_FORMS => {
-        // `const { Expression }` — the keyword and the brace, and then the operand the one
-        // expression holds, one descent. The expression has no image: it projects to its operand.
+        // `const { Expression }` — the keyword and the brace, and then the one expression, one
+        // descent: its operand where it holds no operator, and its own value where it does.
         let mut cursor = Cursor::new(node);
         cursor.keyword(ContextualKeyword::Const, "the `const` a block opens with")?;
         cursor.token(K::LBrace, "the `{` after a block's `const`")?;
         let expression = cursor.node(K::Expression, "the expression a block holds")?;
-        let operand = expression_operand(expression)?;
         frames.push(ValueFrame {
           cursor,
           built: Built::Block,
           in_block: true,
         });
         in_block = true;
-        parent = expression;
-        node = operand;
+        parent = node;
+        node = expression;
       }
       // A parenthesis stands inside a block alone, and so do bytes and an id: anywhere else each
       // falls to the refusal below.
       K::ParenValue if in_block => {
-        // `( Expression )` — the bracket, and then the operand the one expression holds.
+        // `( Expression )` — the bracket, and then the one expression, one descent.
         let mut cursor = Cursor::new(node);
         cursor.token(K::LParen, "the `(` a parenthesis opens with")?;
         let expression = cursor.node(K::Expression, "the expression a parenthesis holds")?;
-        let operand = expression_operand(expression)?;
         frames.push(ValueFrame {
           cursor,
           built: Built::Paren,
           in_block: true,
         });
-        parent = expression;
-        node = operand;
-      }
-      // A member of a container inside a block: the one operand its expression holds, as a
-      // block's own expression projects. An expression anywhere else falls to the refusal below.
-      K::Expression if in_block => {
-        let operand = expression_operand(node)?;
         parent = node;
-        node = operand;
+        node = expression;
       }
+      // An expression inside a block: a block's, a parenthesis's, a typed value's or a member's.
+      // Where it holds one operand and no operator it projects to that operand. Where an operator
+      // is written it is a value of its own, a frame of this walk, and each operand one descent
+      // through it, as a list's element is. An expression anywhere else falls to the refusal below.
+      K::Expression if in_block => match expression_terms(node)? {
+        ExpressionTerms::Lone(operand) => {
+          parent = node;
+          node = operand;
+        }
+        ExpressionTerms::Operated(OpenExpression {
+          cursor,
+          operand,
+          operators,
+        }) => {
+          frames.push(ValueFrame {
+            cursor,
+            built: Built::Expression(BuiltExpression {
+              operands: Vec::new(),
+              operators: Vec::new(),
+              pending: operators,
+            }),
+            in_block: true,
+          });
+          parent = node;
+          node = operand;
+        }
+      },
       K::BytesValue | K::IdValue if in_block => {
         let LeafText {
           text,
@@ -4965,7 +5116,7 @@ fn resume_value<'g, 'src, G: ValueGrammar<'src>>(
         }
       }
     }
-    // A block's or a parenthesis's operand came back, and the closer is all that is left.
+    // A block's or a parenthesis's expression came back, and the closer is all that is left.
     Built::Block => {
       cursor.extent.cover(piece);
       let range = close_container(&mut cursor)?;
@@ -4979,6 +5130,39 @@ fn resume_value<'g, 'src, G: ValueGrammar<'src>>(
       let built =
         G::paren(to_span(range), value).ok_or_else(|| unexpected(node, K::ParenValue, range))?;
       ResumedValue::Done((built, range))
+    }
+    // An operand of an expression came back: the next term, or the expression ends with it.
+    Built::Expression(BuiltExpression {
+      mut operands,
+      mut operators,
+      pending,
+    }) => {
+      cursor.extent.cover(piece);
+      operands.push(value);
+      operators.push(pending);
+      match next_term(&mut cursor)? {
+        Some((pending, operand)) => {
+          frames.push(ValueFrame {
+            cursor,
+            built: Built::Expression(BuiltExpression {
+              operands,
+              operators,
+              pending,
+            }),
+            in_block,
+          });
+          ResumedValue::Descend(NextValue {
+            dispatch: node,
+            value: operand,
+          })
+        }
+        None => {
+          let range = cursor.finish("an operand")?;
+          let built = G::expression(to_span(range), operands, operators)
+            .ok_or_else(|| unexpected(node, K::Expression, range))?;
+          ResumedValue::Done((built, range))
+        }
+      }
     }
     // The one value came back, and the `)` is all that is left.
     Built::Typed(ty) => {

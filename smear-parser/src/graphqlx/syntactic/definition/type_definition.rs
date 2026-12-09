@@ -24,6 +24,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   match keyword {
     ContextualKeyword::Scalar => {
@@ -58,7 +59,7 @@ definition_parser!(
   pub type_definition,
   inp,
   TypeDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let identifier_head =
       |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
@@ -104,7 +105,7 @@ definition_parser!(
   pub described_type_definition,
   inp,
   Described<TypeDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let node_start = inp.cursor_trimmed()?;
     let description = description(inp)?;
@@ -127,7 +128,7 @@ impl_definition_api!(
   S,
   TypeDefinition<S>,
   type_definition,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses one GraphQLx named type definition with an optional description.
@@ -136,5 +137,5 @@ impl_definition_api!(
   S,
   Described<TypeDefinition<S>, S>,
   described_type_definition,
-  [contextual]
+  [contextual, expressions]
 );

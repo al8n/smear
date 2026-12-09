@@ -1,7 +1,7 @@
-//! A number with a suffix, a `char` literal and a typed form, before the analyzer gives each its
-//! meaning: lowering reports each as an item of a kind it does not know, once for a file and at the
-//! form, and lowers it as one refused node, of which coercion says nothing. A typed form is one
-//! node whatever it holds. A custom scalar keeps a list with one inside it whole, and the list's
+//! A number with a suffix, a `char` literal, a typed form and a `const { … }` block, before the
+//! analyzer gives each its meaning: lowering reports each as an item of a kind it does not know,
+//! once for a file and at the form, and lowers it as one refused node, of which coercion says
+//! nothing. A typed form and a block are each one node whatever they hold. A custom scalar keeps a list with one inside it whole, and the list's
 //! refused node is never read.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
@@ -257,8 +257,60 @@ fn a_typed_form_and_a_char_are_one_report() {
   );
 }
 
-/// The two parser layers lower a suffixed number, a `char` literal and a typed form alike: the same
-/// codes at the same places.
+/// A block is one `unknown-item` at the whole block, whatever its expression holds, an operator or
+/// none, and nothing else: lowering enters no block, so nothing it holds is read.
+#[test]
+fn a_block_is_an_unknown_item_and_nothing_more() {
+  for (text, block) in [
+    ("input I { n: u8 = const { 1 } }\n", "const { 1 }"),
+    ("input I { n: u8 = const { 1 + 2 } }\n", "const { 1 + 2 }"),
+    ("input I { n: u8 = const { -1 } }\n", "const { -1 }"),
+    (
+      "input I { b: bytes = const { b\"x\" } }\n",
+      "const { b\"x\" }",
+    ),
+  ] {
+    let analysis = analyze_text(text);
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(UNKNOWN_ITEM, after(schema, text, " = ", block))],
+      "{text:?}"
+    );
+    assert!(!analysis.is_ok(), "{text:?}: a reported block is an error");
+  }
+}
+
+/// A block in a list is one node, whatever its expression holds, so the count lowering charged
+/// holds.
+#[test]
+fn a_block_in_a_list_keeps_the_count() {
+  let text = "input L { xs: [u8] = [1, const { 2 * 3 }, 3] }\n";
+  let analysis = analyze_text(text);
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    found(&analysis),
+    [(UNKNOWN_ITEM, after(schema, text, "1, ", "const { 2 * 3 }"))]
+  );
+}
+
+/// A block and a `char` literal in one file are one report, at the first.
+#[test]
+fn a_block_and_a_char_are_one_report() {
+  let text = "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = 'a'\n}\n";
+  let analysis = analyze_text(text);
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    found(&analysis),
+    [(
+      UNKNOWN_ITEM,
+      after(schema, text, "a: u8 = ", "const { 1 + 2 }")
+    )]
+  );
+}
+
+/// The two parser layers lower a suffixed number, a `char` literal, a typed form and a block
+/// alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn both_layers_agree() {
@@ -276,6 +328,12 @@ fn both_layers_agree() {
     "input I { u: u8 = u8(1) }\n",
     "input L { xs: [u8] = [1, u8(2), 3] }\n",
     "input I {\n  a: u8 = u8(1)\n  b: u8 = 'a'\n}\n",
+    "input I { n: u8 = const { 1 } }\n",
+    "input I { n: u8 = const { 1 + 2 } }\n",
+    "input I { n: u8 = const { -1 } }\n",
+    "input I { b: bytes = const { b\"x\" } }\n",
+    "input L { xs: [u8] = [1, const { 2 * 3 }, 3] }\n",
+    "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = 'a'\n}\n",
   ] {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)

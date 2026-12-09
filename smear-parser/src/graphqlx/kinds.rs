@@ -96,7 +96,7 @@ use crate::lossless::KindSpace;
 #[repr(u16)]
 pub enum SyntaxKind {
   // ---- token images, non-trivia: `LosslessTokenKind` in declaration order ----
-  /// `*` — a `use` glob.
+  /// `*` — a `use` glob, and inside a `const { … }` block the multiplication operator.
   Asterisk,
   /// `@` — a directive marker.
   At,
@@ -126,16 +126,21 @@ pub enum SyntaxKind {
   LBrace,
   /// `}` — the matching closer.
   RBrace,
-  /// `|` — a union member separator.
+  /// `|` — a union member separator, and inside a `const { … }` block the bitwise or.
   Pipe,
-  /// `!` — the non-null modifier, a token child of the type it modifies, and the token after the
-  /// keyword of a [`SetValue`](Self::SetValue) or a [`MapValue`](Self::MapValue).
+  /// `!` — the non-null modifier, a token child of the type it modifies, the token after the
+  /// keyword of a [`SetValue`](Self::SetValue) or a [`MapValue`](Self::MapValue), and inside a
+  /// `const { … }` block the prefix not.
   Bang,
-  /// `&` — an `implements` and a `where`-bound separator.
+  /// `&` — an `implements` and a `where`-bound separator, and inside a `const { … }` block the
+  /// bitwise and.
   Ampersand,
-  /// `+` — no GraphQLx production consumes it; it reaches the tree through recovery.
+  /// `+` — the addition operator inside a `const { … }` block; anywhere else it reaches the tree
+  /// through recovery.
   Plus,
-  /// `-` — a bare hyphen, distinct from a negative numeric literal; recovery-only, as `+` is.
+  /// `-` — a bare hyphen, distinct from a negative numeric literal: inside a `const { … }` block
+  /// the prefix negation at a term's head and the subtraction after an operand, and anywhere else
+  /// recovery-only, as `+` is.
   Minus,
   /// `::` — a path separator, and the token that ends each of a path's roots.
   PathSeparator,
@@ -144,7 +149,8 @@ pub enum SyntaxKind {
   /// `..` — the parent-module root's sigil, `..::` once per level, leading token children of the
   /// [`Path`](Self::Path).
   DotDot,
-  /// `^` — the dependency root's sigil, `^::`, a leading token child of the [`Path`](Self::Path).
+  /// `^` — the dependency root's sigil, `^::`, a leading token child of the [`Path`](Self::Path),
+  /// and after an operand inside a `const { … }` block the bitwise exclusive or.
   Caret,
   /// An identifier: every GraphQLx name, and every one of the forty-six contextual keywords.
   ///

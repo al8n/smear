@@ -135,6 +135,47 @@ fn a_rewind_across_a_typed_form_in_a_block_restores_the_lexer_outside_the_block(
   );
 }
 
+/// The same rewind across a block that holds operators: once the attempt that read the whole block
+/// declines, what the block held is lexed outside the block's mode: `<<` is still a shift, `>>` is
+/// two closers of type arguments, and `-4` is one signed number.
+#[test]
+fn a_rewind_across_an_expression_in_a_block_restores_the_lexer_outside_the_block() {
+  const SRC: &str = "const { 1 << 2 >> 3 -4 }";
+  let (before, after, kinds) = hold(SRC, LexerState::default(), |inp| {
+    let before = inp.state();
+    let declined = inp.attempt(|inp| {
+      let _ = value::<str, _>(inp, Constness::Schema);
+      None::<()>
+    });
+    assert!(declined.is_none());
+    let after = inp.state();
+    let mut kinds: Vec<TokenKind> = Vec::new();
+    while let Ok(Some(token)) = inp.next() {
+      if !token.data().is_trivia() {
+        kinds.push(token.data().kind());
+      }
+    }
+    (before, after, kinds)
+  });
+  assert_eq!(after, before);
+  assert!(!after.in_const_block());
+  assert_eq!(
+    kinds,
+    [
+      TokenKind::Identifier,
+      TokenKind::LBrace,
+      TokenKind::Int,
+      TokenKind::Shl,
+      TokenKind::Int,
+      TokenKind::RAngle,
+      TokenKind::RAngle,
+      TokenKind::Int,
+      TokenKind::Int,
+      TokenKind::RBrace,
+    ]
+  );
+}
+
 /// A stop inside a block leaves the lexer in the block: the production writes no state over a
 /// terminal error or a scanner's stop, so the stop stays one. Each of the parse's two ceilings is a
 /// cell: the brackets a state may hold open, and the items the input's budget allows.

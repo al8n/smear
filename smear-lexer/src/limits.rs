@@ -59,7 +59,8 @@
 //!   the ceiling one token before the parser reaches it — which is why the diagnostics for
 //!   ordinary over-deep input are unchanged by the parser-side budget. **Both qualifiers are
 //!   load-bearing and neither is guaranteed**: the parse refuses at `min(this number,
-//!   [`HARD_MAX`])`, so a caller who raises past the maximum gets a tally at the number they asked
+//!   [`HARD_MAX`])`, or at GraphQLx's lower [`HARD_MAX_GRAPHQLX`] in its place, so a caller who
+//!   raises past the maximum gets a tally at the number they asked
 //!   for and a parse budget below it, and the parse fires first; and on input whose closers do
 //!   *not* match, pair-blindness pins the tally below the parse's depth however the two numbers
 //!   compare. That is smear issue #169, and the parse side now ends the document itself rather
@@ -132,13 +133,13 @@ use tokora::state::{
 /// | GraphQL lossless, **the recovery bypass** `{ ) f {`, `str`, aarch64 | **673** |
 /// | GraphQLx lossless, the same with `)` and with `>` alike, `str`, aarch64 | **671** |
 /// | GraphQLx syntactic, `use` groups `a::{ … }`, `str` | **48 or deeper** — a lower bound |
-/// | GraphQLx lossless, `use` groups `a::{ … }`, `str` | **256 or deeper** — a lower bound |
+/// | GraphQLx lossless, `use` groups `a::{ … }`, `str` | **128 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
 /// | GraphQLx syntactic, modules `mod a { … }`, `str` | **48 or deeper** — a lower bound |
-/// | GraphQLx lossless, modules `mod a { … }`, `str` | **256 or deeper** — a lower bound |
+/// | GraphQLx lossless, modules `mod a { … }`, `str` | **128 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
 /// | GraphQLx syntactic, typed values `U(U( … ))`, `str` | **48 or deeper** — a lower bound |
-/// | GraphQLx lossless, typed values `U(U( … ))`, `str` | **256 or deeper** — a lower bound |
+/// | GraphQLx lossless, typed values `U(U( … ))`, `str` | **128 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
 /// | GraphQLx syntactic, typed objects `P { k: P { k: … } }`, `str` | **48 or deeper** — a lower bound |
-/// | GraphQLx lossless, typed objects `P { k: P { k: … } }`, `str` | **256 or deeper** — a lower bound |
+/// | GraphQLx lossless, typed objects `P { k: P { k: … } }`, `str` | **128 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
 ///
 /// **The two `use`-group rows, the two module rows and the four typed-form rows are not
 /// bisections.** A `use` item's group, a module's body and a schema position's typed forms are
@@ -155,8 +156,9 @@ use tokora::state::{
 ///   only at 48 / 24 = 2.0x, the least the cells can show;
 /// - the lossless rows are the `use_group`, `mod_body`, `typed_value_body` and
 ///   `typed_object_body` cells of `a_refusal_is_one_diagnostic_at_every_cycle`, whose 300 levels,
-///   under a ceiling raised past [`HARD_MAX`], descend [`HARD_MAX`] levels before the parse refuses
-///   the next one, and return.
+///   under a ceiling raised past [`HARD_MAX`], descend [`HARD_MAX_GRAPHQLX`] levels, GraphQLx's own
+///   wall, before the parse refuses the next one, and return. The stack each needs there is
+///   `every_cycle_keeps_its_stack_margin`'s reading.
 ///
 /// The two recovery-bypass rows are the shape that walked past the first fix, and they are why the
 /// count moved to the parse. They cost about the same per level as the row above them — a `field`
@@ -273,7 +275,9 @@ const _: () = assert!(
 /// [`MAX_NESTING_DEPTH`] is the default; this is the wall. `LosslessLimits::parse_ceiling` clamps
 /// the caller's request to it, and that number is installed as *the* recursion budget of the parse
 /// through `cst::parse_lossless_with_context`, so a request above this one is answered with a
-/// positioned diagnostic at this depth rather than with the depth that was asked for.
+/// positioned diagnostic at this depth rather than with the depth that was asked for. GraphQLx's
+/// doors clamp lower, to [`HARD_MAX_GRAPHQLX`], for the heavier frames of its typed forms and its
+/// `const { … }` blocks.
 ///
 /// # Why a lossless-only constant, and why a wall at all
 ///
@@ -306,15 +310,16 @@ const _: () = assert!(
 /// | input objects `{k: … }` | 886 | 884 |
 /// | list types `[ … ]Int` | 1083 | 1384 |
 /// | list values `[ … ]` | 1303 | 1299 |
-/// | `use` groups `a::{ … }` | — | **256 or deeper**, a lower bound |
-/// | modules `mod a { … }` | — | **256 or deeper**, a lower bound |
-/// | typed values `U(U( … ))` | — | **256 or deeper**, a lower bound |
-/// | typed objects `P { k: P { k: … } }` | — | **256 or deeper**, a lower bound |
+/// | `use` groups `a::{ … }` | — | see [`HARD_MAX_GRAPHQLX`] |
+/// | modules `mod a { … }` | — | see [`HARD_MAX_GRAPHQLX`] |
+/// | typed values `U(U( … ))` | — | see [`HARD_MAX_GRAPHQLX`] |
+/// | typed objects `P { k: P { k: … } }` | — | see [`HARD_MAX_GRAPHQLX`] |
 ///
-/// **The `use`-group, module and typed-form rows are the lower bounds [`MAX_NESTING_DEPTH`]'s table
-/// records, not bisections.** The deepest chain any cell runs stops at this wall, so the wall's
-/// 1.9x margin is not re-proved for any of these cycles: 256 keeps it only if a cycle returns at
-/// 487 levels or deeper, which nothing in this tree shows.
+/// **The `use`-group, module and typed-form rows were never bisected here.** They are cycles
+/// GraphQLx gained after this table was measured, and so are the cycles through a `const { … }`
+/// block. GraphQLx's doors clamp to [`HARD_MAX_GRAPHQLX`], not to this wall, and
+/// `every_cycle_keeps_its_stack_margin` in `smear/tests/nesting_depth.rs` reads each of them
+/// against that one, on every run.
 ///
 /// **The shape list is the suite's own, not a guess.** It is the strongly-connected components of
 /// each dialect's lossless call graph — the enumeration `smear/tests/nesting_depth.rs`'s
@@ -436,6 +441,73 @@ const _: () = assert!(
   HARD_MAX >= MAX_NESTING_DEPTH * 4,
   "HARD_MAX must leave room for the 4x raise the lossless doors document and the suite pins, or \
    `with_max_nesting_depth` clamps the one use case it exists for."
+);
+
+/// The greatest nesting ceiling a **GraphQLx** lossless parse will run under, whatever a caller
+/// asks for: GraphQLx's own [`HARD_MAX`], and lower than GraphQL's.
+///
+/// A GraphQLx lossless door installs `min(what the caller asked for, HARD_MAX_GRAPHQLX)` as the
+/// parse's recursion budget, as GraphQL's installs `min(…, HARD_MAX)`, so a raise above this one is
+/// answered with a positioned diagnostic at this depth. GraphQL's doors and [`HARD_MAX`] are
+/// unchanged by it.
+///
+/// # Why GraphQLx's wall is lower
+///
+/// Its typed forms and its `const { … }` blocks cost a lossless parse heavier native frames than any
+/// cycle [`HARD_MAX`]'s table measured. [`HARD_MAX`] keeps its 1.9x margin for a cycle only if the
+/// cycle returns at 487 levels or deeper on 2 MiB, and four of a block's cycles do not: on x86-64,
+/// debug, `str`, the least thread on which a chain of 256 open brackets returns is
+///
+/// | cycle, GraphQLx lossless, x86-64, debug | least thread for 256 brackets | a level | 2 MiB reaches |
+/// |---|---|---|---|
+/// | typed object fields in a block `P { k: P { k: … } }` | 1548 KiB | 6.05 KiB | **338** or deeper |
+/// | map values in a block `map!{ 1 => map!{ … } }` | 1480 KiB | 5.78 KiB | 354 or deeper |
+/// | sets in a block `set!{ set!{ … } }` | 1284 KiB | 5.02 KiB | 408 or deeper |
+/// | typed values in a block `U(U(…))` | 1148 KiB | 4.48 KiB | 456 or deeper |
+/// | object fields in a block `{ k: { k: … } }` | 1076 KiB | 4.20 KiB | 487 or deeper |
+/// | blocks in a block `const { const { … } }` | 1068 KiB | 4.17 KiB | 490 or deeper |
+/// | lists in a block `[[…]]` | 700 KiB | 2.73 KiB | 748 or deeper |
+/// | parentheses in a block `((…))` | 676 KiB | 2.64 KiB | 775 or deeper |
+///
+/// The last column is `2 MiB x 256 / least thread`, rounded down: a lower bound, since the least
+/// thread holds the parse's frames below the chain as well as the chain's own. These rows were read
+/// by the margin cell of `smear/tests/nesting_depth.rs`, before the block read any operator. That
+/// cell, `every_cycle_keeps_its_stack_margin`, now reads at this wall every GraphQLx cycle no table
+/// here bisected, and GraphQL's at [`HARD_MAX`].
+///
+/// # The value is provisional
+///
+/// 128 keeps the 1.9x margin over the worst row above with room: 338 / 1.9 is 177. It stands until
+/// the cycles are measured with the block's operators read, which adds the expression driver's
+/// frames to every cycle through a block, and the value is then derived from those rows: the worst
+/// GraphQLx cycle's levels on 2 MiB, divided by 1.9.
+pub const HARD_MAX_GRAPHQLX: usize = 128;
+
+/// The worst row in [`HARD_MAX_GRAPHQLX`]'s table, in levels a 2 MiB debug thread reaches: the
+/// chain through a typed object's fields inside a block.
+///
+/// A constant rather than only prose so that the assertion below can read it.
+const WORST_GRAPHQLX_LOSSLESS_BOUNDARY: usize = 338;
+
+// The same obligation `HARD_MAX` carries, over GraphQLx's own measurement.
+const _: () = assert!(
+  HARD_MAX_GRAPHQLX * 19 <= WORST_GRAPHQLX_LOSSLESS_BOUNDARY * 10,
+  "HARD_MAX_GRAPHQLX leaves less than the 1.9x margin under the worst measured GraphQLx lossless \
+   native-stack boundary. Raising it needs a new measurement, not a new constant."
+);
+
+// The 4x raise the lossless doors document holds in GraphQLx too.
+const _: () = assert!(
+  HARD_MAX_GRAPHQLX >= MAX_NESTING_DEPTH * 4,
+  "HARD_MAX_GRAPHQLX must leave room for the 4x raise the lossless doors document, or \
+   `with_max_nesting_depth` clamps the one use case it exists for."
+);
+
+// A dialect's own wall only ever lowers the shared one: every bound the projection derives from
+// `HARD_MAX` holds of GraphQLx's doors too.
+const _: () = assert!(
+  HARD_MAX_GRAPHQLX <= HARD_MAX,
+  "HARD_MAX_GRAPHQLX must not pass HARD_MAX, which every bound over a lossless tree is derived from."
 );
 
 // What each lexer state weighs, relative to tokora's own trackers so that it holds on every
@@ -739,9 +811,9 @@ impl LosslessLimits {
   /// See [`SyntacticLimits::unlimited`] for what removing the nesting ceiling gives up — and note
   /// the difference at *this* door: only the **lexer's** tally is unlimited by this value. The
   /// parse still descends under [`parse_ceiling`](Self::parse_ceiling), which clamps to
-  /// [`HARD_MAX`], so the effective bound here is [`HARD_MAX`] rather than no bound at all. That
-  /// is what makes this value safe to hand a lossless door: it removes the cheap pre-filter and
-  /// leaves the stack-safety wall standing.
+  /// [`HARD_MAX`], so the effective bound here is [`HARD_MAX`] rather than no bound at all, and at
+  /// a GraphQLx door [`HARD_MAX_GRAPHQLX`]. That is what makes this value safe to hand a lossless
+  /// door: it removes the cheap pre-filter and leaves the stack-safety wall standing.
   ///
   /// The ceiling on kept diagnostics stays at its default, as the parse's own depth ceiling stays:
   /// this value lifts the lexer's tally and no bound on what a parse keeps.
@@ -1029,10 +1101,12 @@ impl LosslessLimits {
   /// The recursion budget a lossless **parse** actually runs under: [`max_nesting_depth`] clamped
   /// to [`HARD_MAX`].
   ///
-  /// This is the number each lossless door installs through `InputContext::with_recursion_limiter`
-  /// and therefore the number `InputRef::descend` checks against — one budget, not two. The clamp
-  /// is here, on the type that owns both constants, rather than at six doors, because a door that
-  /// applied it differently would be a door with a different ceiling and nothing would say so.
+  /// This is the number each GraphQL lossless door installs through
+  /// `InputContext::with_recursion_limiter` and therefore the number `InputRef::descend` checks
+  /// against — one budget, not two. The clamp is here, on the type that owns both constants, rather
+  /// than at the doors, because a door that applied it differently would be a door with a
+  /// different ceiling and nothing would say so. GraphQLx's doors read their state's own
+  /// `parse_ceiling` instead, which clamps to [`HARD_MAX_GRAPHQLX`].
   ///
   /// The lexer's own tally still refuses at [`max_nesting_depth`] unclamped, and that asymmetry is
   /// deliberate: the tally is a byte count with no native-stack cost behind it, so there is

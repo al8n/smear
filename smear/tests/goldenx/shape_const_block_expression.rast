@@ -1,0 +1,41 @@
+Root@0..38
+  Document@0..38
+    InputObjectTypeDefinition@0..37
+      Name@0..5 "input"
+      Space@5..6 " "
+      DefinitionName@6..8
+        Name@6..7 "I"
+        Space@7..8 " "
+      InputFieldsDefinition@8..37
+        LBrace@8..9 "{"
+        Space@9..10 " "
+        InputValueDefinition@10..36
+          Name@10..11 "a"
+          Colon@11..12 ":"
+          Space@12..13 " "
+          DefinitionTypePath@13..17
+            Path@13..17
+              Name@13..16 "Int"
+              Space@16..17 " "
+          DefaultValue@17..35
+            Equal@17..18 "="
+            Space@18..19 " "
+            ConstBlock@19..35
+              Name@19..24 "const"
+              Space@24..25 " "
+              LBrace@25..26 "{"
+              Space@26..27 " "
+              Expression@27..34
+                Minus@27..28 "-"
+                IntValue@28..29
+                  Int@28..29 "1"
+                Space@29..30 " "
+                Plus@30..31 "+"
+                Space@31..32 " "
+                IntValue@32..33
+                  Int@32..33 "2"
+                Space@33..34 " "
+              RBrace@34..35 "}"
+          Space@35..36 " "
+        RBrace@36..37 "}"
+    Newline@37..38 "\n"

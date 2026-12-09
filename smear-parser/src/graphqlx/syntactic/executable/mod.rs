@@ -33,7 +33,7 @@ use super::{
   value::default_value,
 };
 use crate::{
-  combinator::{ParseCtx, try_colon, try_dollar},
+  combinator::{FromExpressionRefusals, ParseCtx, try_colon, try_dollar},
   graphqlx::{
     GraphQLx,
     ast::{
@@ -407,6 +407,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   take_dollar
     .ignore_then(take_name)
@@ -439,7 +440,10 @@ executable_parser!(
   pub variable_definition,
   inp,
   DescribedVariableDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     let node_start = inp.cursor_trimmed()?;
     let description = match try_description(inp)? {
@@ -516,7 +520,10 @@ executable_parser!(
   pub variables_definition,
   inp,
   VariablesDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     // The **committed** end, not `inp.offset()`: `offset()` reports the end of the newest *lexed*
     // token, so a caller that left a peek in the cache would anchor this absent collection past
@@ -598,6 +605,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let name = try_definition_name(inp).map(Into::into)?;
   let variables = variables_definition(inp)?;
@@ -718,6 +726,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   match head {
     ExecutableDefinitionHead::Shorthand => selection_set(inp)
@@ -747,7 +756,10 @@ executable_parser!(
   pub operation_definition,
   inp,
   OperationDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     let mut named_head = None;
     let branch: Branch<1> = match classify_executable_head(inp)? {
@@ -820,6 +832,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let mut named_head = None;
   let branch: Branch<2> = match classify_executable_head(inp)? {
@@ -860,7 +873,10 @@ executable_parser!(
   pub executable_definition,
   inp,
   DescribedExecutableDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     let node_start = inp.cursor_trimmed()?;
     let description = match try_description(inp)? {
@@ -889,7 +905,10 @@ executable_parser!(
   pub use_or_executable_definition,
   inp,
   UseOrExecutableDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     match try_description(inp)? {
       ParseAttempt::Accept(description) => {
@@ -959,7 +978,10 @@ executable_parser!(
   pub executable_document,
   inp,
   ExecutableDocument<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     let Spanned { span, data: definitions }: Spanned<
       Vec<UseOrExecutableDefinition<GraphqlxSlice<'inp, Src>>>,
@@ -1015,7 +1037,10 @@ impl_executable_api!(
   S,
   VariableDefinition<S>,
   variable_definition_core,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses a GraphQLx variable definition with its optional description.
@@ -1027,7 +1052,10 @@ impl_executable_api!(
   S,
   DescribedVariableDefinition<S>,
   variable_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses optional GraphQLx variable definitions.
@@ -1038,7 +1066,10 @@ impl_executable_api!(
   S,
   VariablesDefinition<S>,
   variables_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses a GraphQLx operation definition.
@@ -1049,7 +1080,10 @@ impl_executable_api!(
   S,
   OperationDefinition<S>,
   operation_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses a GraphQLx fragment definition.
@@ -1070,7 +1104,10 @@ impl_executable_api!(
   S,
   ExecutableDefinition<S>,
   executable_definition_core,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses one GraphQLx executable definition with an optional description.
@@ -1082,7 +1119,10 @@ impl_executable_api!(
   S,
   DescribedExecutableDefinition<S>,
   executable_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses one GraphQLx executable definition or `use` item.
@@ -1093,7 +1133,10 @@ impl_executable_api!(
   S,
   UseOrExecutableDefinition<S>,
   use_or_executable_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses a nonempty GraphQLx executable document.
@@ -1105,7 +1148,10 @@ impl_executable_api!(
   S,
   ExecutableDocument<S>,
   executable_document,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 
 impl OperationType {

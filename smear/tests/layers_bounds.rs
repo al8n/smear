@@ -72,7 +72,7 @@ macro_rules! dialect {
       #[test]
       fn a_text_nested_past_the_ceiling_ends_at_it_in_each_layer() {
         // Past every ceiling below: the lexers' default, `MAX_NESTING_DEPTH`, and the deepest a
-        // lossless parse descends, `HARD_MAX`.
+        // lossless parse descends, `HARD_MAX`, or GraphQLx's lower `HARD_MAX_GRAPHQLX`.
         let text = nested(300);
 
         let mut lent: Vec<$error<&str>> = Vec::new();
@@ -94,7 +94,7 @@ macro_rules! dialect {
         #[cfg(all(feature = "rowan_0_17", feature = "std"))]
         {
           // The lexer's tally is lifted over the text's depth, so that what refuses is the parse,
-          // whose ceiling a door clamps at `HARD_MAX`. `nesting_depth.rs` holds that such a
+          // whose ceiling a door clamps at its dialect's wall. `nesting_depth.rs` holds that such a
           // refusal is one diagnostic, at every document root.
           let limits = LosslessLimits::with_max_nesting_depth(MAX_NESTING_DEPTH * 64);
           let mut lent: Vec<$lent<&str>> = Vec::new();
