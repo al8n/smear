@@ -372,7 +372,9 @@ fn a_deep_const_block_is_released() {
 #[test]
 fn a_long_expression_is_released() {
   on_a_small_stack(|| {
-    let leaf = || x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+    let leaf = || -> x::ConstInputValue<&'static str> {
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()))
+    };
     let plus = || {
       x::TermOperators::new(
         Some(x::BinaryOperator::new(span(), x::BinaryOperatorKind::Add)),
@@ -398,7 +400,9 @@ fn a_long_expression_is_released() {
 #[test]
 fn a_deep_chain_of_parenthesised_expressions_is_released() {
   on_a_small_stack(|| {
-    let leaf = || x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+    let leaf = || -> x::ConstInputValue<&'static str> {
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()))
+    };
     let mut value = leaf();
     for _ in 0..DEPTH {
       let expression = x::Expression::new(
