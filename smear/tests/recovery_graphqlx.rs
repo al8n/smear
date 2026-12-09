@@ -1605,9 +1605,37 @@ mod lossless {
   /// entry's key leaves the entry its arrow, and the entries after it are read.
   #[test]
   fn a_skip_inside_a_block_leaves_a_map_entry_its_arrow() {
+    let text = "input I { a: T = const { map!{ 1 @ => 3, 4 => 5 } } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "one report, at the `@`");
+    let entries = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::MapEntry)
+      .count();
+    assert_eq!(entries, 2);
+    let members = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .count();
+    assert_eq!(members, 2, "`b` stays a field of `I`");
+  }
+
+  /// An operator that dangles in front of a map entry's `=>` is reported once, at the `=>`, where
+  /// its operand is missing: the entry keeps its arrow, and the entries after it are read.
+  #[test]
+  fn an_operator_dangling_in_front_of_a_map_entrys_arrow_is_reported_at_the_arrow() {
     let text = "input I { a: T = const { map!{ 1 + => 3, 4 => 5 } } b: Int }";
     let answer = read(text);
-    assert_eq!(answer.reports, 1, "one report, at the `+`");
+    assert_eq!(answer.reports, 1, "one report, at the `=>`");
+    let arrow = text.find("=>").expect("the arrow");
+    let errors = lent(&Lossless::new(), text);
+    assert_eq!(
+      errors.first().map(|(_, span)| span.clone()),
+      Some(arrow..arrow + 2),
+      "{errors:?}"
+    );
     let entries = answer
       .tree
       .descendants()

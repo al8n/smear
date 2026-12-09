@@ -514,6 +514,13 @@ const SHAPE_CASES: &[(&str, &str)] = &[
     "input I { a: T = const { [[1, 2], set!{ 1, 2 }, map!{ 1 => 2, 3 => 4 }, { x: 1, y: 2 }, \
      P { x: 1, y: 2 }, U(1), (1)] } }\n",
   ),
+  // An expression with operators is still one `Expression` node, its operators token children of
+  // it in written order: a prefix `-` in front of its operand, and a binary `+` between two terms,
+  // the trivia around it the expression's own.
+  (
+    "const_block_expression",
+    "input I { a: Int = const { -1 + 2 } }\n",
+  ),
 ];
 
 /// The directory the `.rast` files live in.

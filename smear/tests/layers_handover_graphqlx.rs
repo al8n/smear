@@ -918,6 +918,59 @@ mod lossless {
     assert_eq!(points.len(), 98, "the table's points");
   }
 
+  /// The thirteen tokens the short sequences are written in: two operands, a number and a name;
+  /// the two prefix operators; three binary operators, `>>` among them, which outside a block is two
+  /// closers; the `^` that roots a path at an operand's head and is the operator after one; and the
+  /// delimiters an expression stands between and the `,` that ends one.
+  const ALPHABET: [&str; 13] = [
+    "1", "a", "-", "!", "+", "*", ">>", "^", "(", ")", ",", "[", "]",
+  ];
+
+  /// Every sequence of one to four tokens of [`ALPHABET`], joined by spaces between a block's
+  /// braces in `input I { a: T = const { … } }`:
+  ///
+  /// - D1: the lossless tree's text is the source;
+  /// - D2: the syntactic layer accepts exactly when the lossless layer reports nothing;
+  /// - D3: where both accept, the lossless layer's projection is the syntactic layer's document.
+  #[test]
+  fn every_short_sequence_in_a_block_reads_alike_in_both_layers() {
+    let mut sequences = 0usize;
+    let mut accepted = 0usize;
+    let mut tokens: Vec<&str> = Vec::with_capacity(4);
+    for length in 1..=4u32 {
+      for index in 0..ALPHABET.len().pow(length) {
+        tokens.clear();
+        let mut digits = index;
+        for _ in 0..length {
+          tokens.push(ALPHABET[digits % ALPHABET.len()]);
+          digits /= ALPHABET.len();
+        }
+        let text = format!("input I {{ a: T = const {{ {} }} }}", tokens.join(" "));
+        let lossless = Lossless::new()
+          .type_system_document(text.as_str(), &mut ())
+          .expect("a short text is short enough for a tree");
+        assert_eq!(
+          lossless.tree().syntax().text().to_string(),
+          text,
+          "{text}: D1"
+        );
+        let syntactic = Syntactic::new().type_system_document(text.as_str(), &mut ());
+        assert_eq!(syntactic.is_ok(), lossless.is_valid(), "{text}: D2");
+        if let Ok(syntactic) = syntactic {
+          assert_eq!(lossless.document(), syntactic.document(), "{text}: D3");
+          accepted += 1;
+        }
+        sequences += 1;
+      }
+    }
+    // 13 + 13^2 + 13^3 + 13^4.
+    assert_eq!(sequences, 30_940, "the sequences");
+    assert!(
+      accepted >= 100,
+      "only {accepted} sequences read in both layers, too few for D3 to say much"
+    );
+  }
+
   /// A typed form's `<` at the end of input, out of a block and in one, and one level down: the
   /// `<` unclosed is both layers' first error, as it is where a type's arguments meet the end.
   #[test]

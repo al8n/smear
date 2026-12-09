@@ -122,23 +122,15 @@ const RENAMED_IMAGES: &[(&str, &str, &str)] = &[
 
 /// Node kinds whose name is not, literally, a name GraphQLx's own sources use.
 ///
-/// **The derivation produced none until the block, and the two it has now are the block's.** Every
+/// **The derivation produced none until the block, and the one it has now is the block's.** Every
 /// other node kind in the space is spelled exactly as some `graphqlx/ast/**` declaration, some
 /// shared carrier that module binds, or some `graphqlx/syntactic/**` public production. Having to
 /// write the reason down is the point of the door.
-const KINDS_WITH_NO_NAMED_SOURCE: &[(&str, &str)] = &[
-  (
-    "ConstBlock",
-    "the AST's `ConstBlock` and the `const_block` production, which the census reads as `Block`: \
+const KINDS_WITH_NO_NAMED_SOURCE: &[(&str, &str)] = &[(
+  "ConstBlock",
+  "the AST's `ConstBlock` and the `const_block` production, which the census reads as `Block`: \
      it strips the `Const` of a constant twin, and a block has no twin to be the constant one of",
-  ),
-  (
-    "Expression",
-    "the one node every expression a block holds is, a lone operand's too; the AST has no image \
-     of it, since an expression of one operand is that operand, and the production is \
-     `block_expression`",
-  ),
-];
+)];
 
 /// GraphQLx sources that deliberately have no kind of their own, each with the reason.
 ///
@@ -412,6 +404,43 @@ const SOURCES_WITH_NO_KIND: &[(&str, &str)] = &[
   (
     "IdValueComponents",
     "`IdValue`'s decomposition, the struct its `into_components` returns; not a production",
+  ),
+  // ---- an expression's operators are tokens of its node, and their kinds are no region ----
+  (
+    "BinaryOperator",
+    "one operator token between two terms of an Expression, a token child of that node",
+  ),
+  (
+    "PrefixOperator",
+    "one `-` or `!` token at a term's head, a token child of the Expression",
+  ),
+  (
+    "TermOperators",
+    "the operator tokens written before one operand, token children of the Expression around them",
+  ),
+  (
+    "BinaryOperatorKind",
+    "which of the ten binary operators a token is; the token's own kind says it",
+  ),
+  (
+    "PrefixOperatorKind",
+    "which of the two prefix operators a token is; the token's own kind says it",
+  ),
+  (
+    "ExpressionComponents",
+    "`Expression`'s decomposition, the struct its `into_components` returns; not a production",
+  ),
+  (
+    "TermOperatorsComponents",
+    "`TermOperators`' decomposition, the struct its `into_components` returns; not a production",
+  ),
+  (
+    "BinaryOperatorComponents",
+    "`BinaryOperator`'s decomposition, the struct its `into_components` returns; not a production",
+  ),
+  (
+    "PrefixOperatorComponents",
+    "`PrefixOperator`'s decomposition, the struct its `into_components` returns; not a production",
   ),
 ];
 

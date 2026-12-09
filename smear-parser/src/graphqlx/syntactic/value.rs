@@ -18,23 +18,25 @@
 //!
 //! A schema position reads a `const { … }` block too, when `const` is followed by `{`. Its
 //! production is the one that switches the lexer into the block's mode, at the `{`, and back, at
-//! the `}`; inside, a block holds one expression, whose operand may be a parenthesis, a prefixed
-//! string `b"…"` or `i"…"`, a block inside the block, which switches nothing, or a list, a set, a
-//! map, an object or a typed form, whose members a `,` separates and each of which is an
-//! expression. Outside a block an expression is refused at its first token, against the block it
+//! the `}`; inside, a block holds one expression, `PrefixOp* Operand (BinaryOp PrefixOp*
+//! Operand)*`, read by tokora's flat driver with no precedence applied. An operand may be a
+//! parenthesis, a prefixed string `b"…"` or `i"…"`, a block inside the block, which switches
+//! nothing, or a list, a set, a map, an object or a typed form, whose members a `,` separates and
+//! each of which is an expression. Outside a block an expression is refused at its first token, against the block it
 //! offers: an operator's token or a `(` at a value's head, and an operator's token, a `>` or a `^`
 //! after a value where no second value may follow.
 //!
 //! See the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
 
-use std::boxed::Box;
+use std::{boxed::Box, vec::Vec};
 
 use tokora::{
   Accumulator, Action, EmitterView, Lexer, ParseAttempt, ParseInput, ParseTokenChoice, SimpleSpan,
   Slice, Source, Token, TryParseInput,
   cache::{Peeked, PeekedTokenExt},
   combinator::parens,
-  span::Spanned,
+  pratt::{PrattHandler, PrattInfix, Precedenced, flat},
+  span::{AsSpan, Spanned},
   utils::{
     DowncastRef, IntoComponents,
     typenum::{U1, U2},
@@ -55,13 +57,14 @@ use crate::{
   graphqlx::{
     GraphQLx,
     ast::{
-      BooleanValue, BytesValue, CharValue, ConstBlock, ConstInputValue, ConstList, ConstMap,
-      ConstMapEntry, ConstObject, ConstObjectField, ConstSet, DefaultInputValue, EnumValue,
-      FloatValue, IdValue, InlineStringValue, InputValue, IntValue, List, Map, MapEntry, Nest,
-      Nested, NullValue, Object, ObjectField, ParenValue, Set, StringValue, TypePath,
-      TypedObjectValue, TypedValue, VariableValue,
+      BinaryOperator, BooleanValue, BytesValue, CharValue, ConstBlock, ConstInputValue, ConstList,
+      ConstMap, ConstMapEntry, ConstObject, ConstObjectField, ConstSet, DefaultInputValue,
+      EnumValue, Expression, FloatValue, IdValue, InlineStringValue, InputValue, IntValue, List,
+      Map, MapEntry, Nest, Nested, NullValue, Object, ObjectField, ParenValue, PrefixOperator, Set,
+      StringValue, TermOperators, TypePath, TypedObjectValue, TypedValue, VariableValue,
     },
     error::{Expectation, GraphqlxError as DialectGraphqlxError},
+    expression::{CONST_EXPR, ConstExpr, syntactic_binary, syntactic_prefix},
   },
 };
 
@@ -1815,11 +1818,21 @@ value_parser!(
 
 value_parser!(
   /// Parses the expression a `const { … }` block holds, or a parenthesis, a typed value or a member
-  /// of a list, a set, a map or an object inside one: an operand, and then what ends it.
+  /// of a list, a set, a map or an object inside one, `PrefixOp* Operand (BinaryOp PrefixOp*
+  /// Operand)*`, and then what ends it.
+  ///
+  /// The prefix operators are `-` and `!`, and the binary operators `*`, `/`, `%`, `+`, `-`, `<<`,
+  /// `>>`, `&`, `^` and `|`: a `-` is a prefix operator at a term's head and a subtraction after an
+  /// operand, and a `^` begins a rooted path at an operand's head and is the operator after one.
+  /// tokora's flat driver reads the terms in a loop, so a chain of operators and a run of prefix
+  /// operators cost no native frame each. An operand alone, with no operator, is the value itself
+  /// and allocates nothing; with an operator the value is an
+  /// [`Expression`](ConstInputValue::Expression) of the operands and the operators before each,
+  /// in written order. No precedence is applied, and no sign is folded into a number.
   ///
   /// A `,`, a closer, a `=>` or the end of input ends the expression. Anything else is refused at
-  /// the token found, against an operator or a `,`: no operator is read yet, so a second operand
-  /// written beside the first is refused there too.
+  /// the token found, against an operator or a `,`: a second operand written beside the first, and
+  /// a `<` or a `>` that is no operator here.
   ///
   /// **Called inside a block alone:** outside one the lexer hands it another token stream.
   pub block_expression,
@@ -1827,7 +1840,37 @@ value_parser!(
   ConstInputValue<GraphqlxSlice<'inp, Src>>,
   [complex, expressions],
   {
-    let operand = block_operand(inp)?;
+    let mut terms = Terms::new();
+    flat::<
+      ConstExpr,
+      u8,
+      _,
+      GraphqlxLexer<'inp, Src>,
+      ConstInputValue<GraphqlxSlice<'inp, Src>>,
+      Ctx,
+      GraphQLx,
+    >(
+      CONST_EXPR,
+      |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| -> Result<
+        ParseAttempt<ConstInputValue<GraphqlxSlice<'inp, Src>>>,
+        GraphqlxError<'inp, Src, Ctx>,
+      > {
+        match super::peek_kind(inp)? {
+          // A prefix operator, which the driver takes from the front, where the peek staged it.
+          Some(SyntacticTokenKind::Minus | SyntacticTokenKind::Bang) => Ok(ParseAttempt::Decline),
+          // Every other head is an operand's, or refused here as one would be: the driver's own
+          // refusal of a missing operand is never raised.
+          head => operand_after_peek(head, inp).map(ParseAttempt::Accept),
+        }
+      },
+    )
+    .bare()
+    .parse_into(inp, &mut terms)?;
+    let Some(value) = terms.finish() else {
+      // The driver tells an operand before it returns `Ok`, so no text reaches this arm.
+      return unexpected_here(inp, Expectation::ConstInputValue);
+    };
+    // The driver left what ended the expression staged, so this lexes nothing.
     match super::peek_kind(inp)? {
       None
       | Some(
@@ -1836,11 +1879,186 @@ value_parser!(
         | SyntacticTokenKind::RBracket
         | SyntacticTokenKind::RParen
         | SyntacticTokenKind::FatArrow,
-      ) => Ok(operand),
+      ) => Ok(value),
       Some(_) => unexpected_here(inp, Expectation::OperatorOrSeparator),
     }
   }
 );
+
+/// What tokora's flat driver tells [`block_expression`], gathered into the value it answers: the
+/// operand alone where no operator is written, with nothing allocated, and otherwise an
+/// [`Expression`] of the operands and the operators before each, filled in lockstep.
+struct Terms<S> {
+  /// The start of the expression's first item, an operator or an operand.
+  start: Option<usize>,
+  /// The end of the last operand told.
+  end: usize,
+  /// The first operand, alone in its slot while no operator has been told.
+  first: Option<ConstInputValue<S>>,
+  /// The operands after the slot's, beside the operators written before each.
+  operands: Nested<ConstInputValue<S>>,
+  /// The operators written before each operand of `operands`, at the same index.
+  operators: Vec<TermOperators>,
+  /// The operators gathered for the operand the driver tells next.
+  pending: TermOperators,
+  /// Whether an operator has been told.
+  operated: bool,
+}
+
+impl<S> Terms<S> {
+  /// No term yet.
+  #[inline]
+  const fn new() -> Self {
+    Self {
+      start: None,
+      end: 0,
+      first: None,
+      operands: Nested::empty(),
+      operators: Vec::new(),
+      pending: TermOperators::none(),
+      operated: false,
+    }
+  }
+
+  /// The start of an item told, which is the expression's when it is the first.
+  #[inline]
+  fn begin(&mut self, start: usize) {
+    if self.start.is_none() {
+      self.start = Some(start);
+    }
+  }
+
+  /// The value the terms make: the operand alone where no operator was told, and the expression
+  /// otherwise, from its first item's start to its last operand's end. None where no operand was
+  /// told, which a driver that returned `Ok` never leaves.
+  #[inline]
+  fn finish(mut self) -> Option<ConstInputValue<S>> {
+    if !self.operated {
+      return self.first;
+    }
+    if let Some(first) = self.first.take() {
+      self.operands.push(first);
+      self.operators.push(TermOperators::none());
+    }
+    let start = self.start?;
+    Some(ConstInputValue::Expression(Expression::from_parts(
+      SimpleSpan::new(start, self.end),
+      self.operands,
+      self.operators,
+    )))
+  }
+}
+
+impl<'inp, Src, Ctx>
+  PrattHandler<
+    'inp,
+    u8,
+    GraphqlxLexer<'inp, Src>,
+    ConstInputValue<GraphqlxSlice<'inp, Src>>,
+    Ctx,
+    GraphQLx,
+  > for Terms<GraphqlxSlice<'inp, Src>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  #[inline]
+  fn on_prefix(
+    &mut self,
+    _: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+    operator: Precedenced<Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>, u8>,
+  ) -> Result<(), GraphqlxError<'inp, Src, Ctx>> {
+    let Spanned { span, data: token } = operator.into_data();
+    match syntactic_prefix(token.kind()) {
+      Some(kind) => {
+        self.begin(span.start());
+        self.operated = true;
+        self.pending.push_prefix(PrefixOperator::new(span, kind));
+        Ok(())
+      }
+      // The table names a prefix operator through this mapping alone, so no token reaches here.
+      None => unexpected_after_consumed::<Src, Ctx, _>(token, span, Expectation::ConstInputValue),
+    }
+  }
+
+  #[inline]
+  fn on_operand(
+    &mut self,
+    _: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+    operand: ConstInputValue<GraphqlxSlice<'inp, Src>>,
+  ) -> Result<(), GraphqlxError<'inp, Src, Ctx>> {
+    let span = *operand.as_span();
+    self.begin(span.start());
+    self.end = span.end();
+    if !self.operated {
+      self.first = Some(operand);
+      return Ok(());
+    }
+    if let Some(first) = self.first.take() {
+      self.operands.push(first);
+      self.operators.push(TermOperators::none());
+    }
+    self.operands.push(operand);
+    self
+      .operators
+      .push(core::mem::replace(&mut self.pending, TermOperators::none()));
+    Ok(())
+  }
+
+  #[inline]
+  fn on_infix(
+    &mut self,
+    _: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+    operator: Precedenced<
+      PrattInfix<
+        Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
+        Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
+        Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
+      >,
+      u8,
+    >,
+  ) -> Result<(), GraphqlxError<'inp, Src, Ctx>> {
+    let (PrattInfix::Left(Spanned { span, data: token })
+    | PrattInfix::Right(Spanned { span, data: token })
+    | PrattInfix::Neither(Spanned { span, data: token })) = operator.into_data();
+    match syntactic_binary(token.kind()) {
+      Some(kind) => {
+        self.operated = true;
+        self.pending.set_binary(BinaryOperator::new(span, kind));
+        Ok(())
+      }
+      // The table names a binary operator through this mapping alone, so no token reaches here.
+      None => {
+        unexpected_after_consumed::<Src, Ctx, _>(token, span, Expectation::OperatorOrSeparator)
+      }
+    }
+  }
+
+  /// The table names no postfix operator, so the driver tells none: a token told here is refused
+  /// where it stands.
+  #[inline]
+  fn on_postfix(
+    &mut self,
+    _: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+    operator: Precedenced<Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>, u8>,
+  ) -> Result<(), GraphqlxError<'inp, Src, Ctx>> {
+    let Spanned { span, data: token } = operator.into_data();
+    unexpected_after_consumed::<Src, Ctx, _>(token, span, Expectation::OperatorOrSeparator)
+  }
+}
 
 value_parser!(
   /// Parses one operand inside a `const { … }` block: a number, which carries no sign there; a
@@ -1849,40 +2067,65 @@ value_parser!(
   /// object, whose members a `,` separates and each of which is an expression; or a path, from a
   /// name or a root's sigil, which `<`, `{` or `(` after it makes the type of a typed form.
   ///
-  /// A head that begins none of them is refused at the token found, against a constant value.
+  /// An operand has no prefix operator: a `-` or a `!` at its head is refused as every head that
+  /// begins no operand is, at the token found, against a constant value. [`block_expression`] reads
+  /// the prefix operators before an operand.
   ///
   /// **Called inside a block alone:** outside one the lexer hands it another token stream.
   pub block_operand,
   inp,
   ConstInputValue<GraphqlxSlice<'inp, Src>>,
   [complex, expressions],
-  {
-    match super::peek_kind(inp)? {
-      Some(SyntacticTokenKind::Int) => int_value(inp).map(ConstInputValue::Int),
-      Some(SyntacticTokenKind::Float) => float_value(inp).map(ConstInputValue::Float),
-      Some(SyntacticTokenKind::InlineString | SyntacticTokenKind::BlockString) => {
-        string_value(inp).map(ConstInputValue::String)
-      }
-      Some(SyntacticTokenKind::Char) => char_value(inp).map(ConstInputValue::Char),
-      Some(SyntacticTokenKind::PrefixedString) => prefixed_string_value(inp),
-      Some(SyntacticTokenKind::Identifier) => block_name(inp),
-      Some(
-        SyntacticTokenKind::Tilde | SyntacticTokenKind::DotDot | SyntacticTokenKind::Caret,
-      ) => {
-        let rooted = path(inp)?;
-        schema_path_value::<Src, Ctx, true>(EnumValue::new(*rooted.span(), rooted), inp)
-      }
-      Some(SyntacticTokenKind::LParen) => paren_value(inp).map(ConstInputValue::Paren),
-      Some(SyntacticTokenKind::LBracket) => block_list_value(inp).map(ConstInputValue::List),
-      Some(SyntacticTokenKind::LBrace) => block_object_value(inp).map(ConstInputValue::Object),
-      // A missing operand at the end of input is refused where the input ends.
-      None => at_the_end(inp, Expectation::ConstInputValue),
-      // A `::` begins no operand, and is refused as every head that begins none is, so the code
-      // is the one the lossless layer reports there.
-      _ => unexpected_here(inp, Expectation::ConstInputValue),
-    }
-  }
+  { operand_after_peek(super::peek_kind(inp)?, inp) }
 );
+
+/// One operand inside a block, its head peeked as `head`: the dispatch [`block_operand`] and the
+/// operand of [`block_expression`]'s driver share, so each operand costs one read of its head.
+#[inline(always)]
+fn operand_after_peek<'inp, Src, Ctx>(
+  head: Option<SyntacticTokenKind>,
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstInputValue<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  match head {
+    Some(SyntacticTokenKind::Int) => int_value(inp).map(ConstInputValue::Int),
+    Some(SyntacticTokenKind::Float) => float_value(inp).map(ConstInputValue::Float),
+    Some(SyntacticTokenKind::InlineString | SyntacticTokenKind::BlockString) => {
+      string_value(inp).map(ConstInputValue::String)
+    }
+    Some(SyntacticTokenKind::Char) => char_value(inp).map(ConstInputValue::Char),
+    Some(SyntacticTokenKind::PrefixedString) => prefixed_string_value(inp),
+    Some(SyntacticTokenKind::Identifier) => block_name(inp),
+    Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::DotDot | SyntacticTokenKind::Caret) => {
+      let rooted = path(inp)?;
+      schema_path_value::<Src, Ctx, true>(EnumValue::new(*rooted.span(), rooted), inp)
+    }
+    Some(SyntacticTokenKind::LParen) => paren_value(inp).map(ConstInputValue::Paren),
+    Some(SyntacticTokenKind::LBracket) => block_list_value(inp).map(ConstInputValue::List),
+    Some(SyntacticTokenKind::LBrace) => block_object_value(inp).map(ConstInputValue::Object),
+    // A missing operand at the end of input is refused where the input ends.
+    None => at_the_end(inp, Expectation::ConstInputValue),
+    // A `::` begins no operand, and is refused as every head that begins none is, so the code is
+    // the one the lossless layer reports there.
+    _ => unexpected_here(inp, Expectation::ConstInputValue),
+  }
+}
 
 value_parser!(
   /// A name at an operand's head inside a block: `true`, `false` and `null`; a block inside the

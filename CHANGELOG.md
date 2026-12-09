@@ -90,6 +90,23 @@ All notable changes to Smear are documented in this file.
   it is refused with one positioned diagnostic at it. `graphqlx::lossless::LosslessState`'s
   `parse_ceiling` clamps to it, and `LosslessLimits::parse_ceiling` is unchanged. The value is
   provisional, until the cycles are measured with a block's operators read.
+- `smear-parser`!: a GraphQLx `const { … }` block reads operators, `PrefixOp* Operand (BinaryOp
+  PrefixOp* Operand)*`: the prefix operators `-` and `!`, and the binary operators `*`, `/`, `%`,
+  `+`, `-`, `<<`, `>>`, `&`, `^` and `|`, wherever a block holds an expression: its own, a
+  parenthesis's, a typed value's and every member's. tokora's flat driver reads them in both layers,
+  with no native frame for an operator, and neither layer applies precedence or folds a sign: `-1`
+  is a prefix `-` and the number `1`.
+  - **The AST.** `ConstInputValue` gains `Expression`, which stands under a block alone; an operand
+    with no operator is the value itself. The new nodes are `Expression`, `TermOperators`,
+    `BinaryOperator` and `PrefixOperator`, and the kinds `BinaryOperatorKind` and
+    `PrefixOperatorKind` carry `binding_power`, Rust's order, for whoever evaluates the expression.
+  - **The tree.** An expression's operators are token children of its `Expression` node, in
+    written order with its operands, and the projection reads an `Expression` with an operator
+    into `ConstInputValue::Expression`.
+  - **Recovery.** A missing operand is reported through the prefix operators too.
+- `smear-compiler`: lowering reports a GraphQLx `Expression` as an item of a kind it does not know,
+  one refused node as it reports the block around it. No parse reaches it, since lowering enters no
+  block.
 - `smear-parser`: a GraphQLx schema position offers a `const { … }` block where its value would be
   an expression, in both layers: at an operator's token or a `(` at a value's head, and after a
   value where no second value may follow at an operator's token, a `>`, a `^`, a `(` or a number

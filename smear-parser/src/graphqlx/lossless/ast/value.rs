@@ -10,8 +10,8 @@
 //! because [`SetValue`], [`MapValue`] and [`CharValue`] are values here too, and so are a schema
 //! position's [`TypedObjectValue`], [`TypedValue`] and [`ConstBlock`]. A position that reads no
 //! schema form never holds one, so those getters answer `None` there. Inside a block an
-//! [`Expression`] holds the operand, and its getters are the block's own: a parenthesis, bytes and
-//! an id stand there and nowhere else. A member of a list, of a set, of a map entry, of an object
+//! [`Expression`] holds the operands and the operators between them, and its getters are the
+//! block's own: a parenthesis, bytes and an id stand there and nowhere else. A member of a list, of a set, of a map entry, of an object
 //! field and of a typed value inside a block is an expression too, so each of those has an
 //! `expressions` or an `expression` getter beside its fifteen, which answers there while the
 //! fifteen answer nothing.
@@ -471,11 +471,15 @@ ast_node!(
 
 ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
-  /// The expression a block or a parenthesis holds — GraphQLx only, inside a block.
+  /// The expression a block, a parenthesis, a typed value or a member of an aggregate holds —
+  /// GraphQLx only, inside a block.
   ///
   /// One node around every expression, a lone operand's too, so its getters are plural: each
-  /// answers the operands of its kind, which is the one operand an expression holds while no
-  /// operator is read.
+  /// answers the operands of its kind, in written order. Its operators are its token children,
+  /// written in order between its operands: a prefix operator, `-` or `!`, before the operand it
+  /// applies to, and a binary operator between two terms. No getter answers them, since an
+  /// operator means something only in order with the operands around it:
+  /// `syntax().children_with_tokens()` reads the operators and the operands together, as written.
   Expression => K::Expression {
     /// Every operand that is a variable, which a block reports and still builds.
     variable_values: many VariableValue,

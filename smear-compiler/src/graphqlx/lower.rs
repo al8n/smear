@@ -1865,12 +1865,13 @@ impl Lowering<'_, '_, '_> {
           RawKind::Refused
         }
         // A block is the same: one refused node, and nothing of it entered. Lowering never enters
-        // a block, so the three forms only a block holds reach this match through no parse; their
+        // a block, so the four forms only a block holds reach this match through no parse; their
         // arms are the match's.
         ConstInputValue::Block(_)
         | ConstInputValue::Paren(_)
         | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_) => {
+        | ConstInputValue::Id(_)
+        | ConstInputValue::Expression(_) => {
           self.unknown(source, span);
           RawKind::Refused
         }
@@ -1930,7 +1931,8 @@ impl Lowering<'_, '_, '_> {
         | ConstInputValue::Block(_)
         | ConstInputValue::Paren(_)
         | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_) => {}
+        | ConstInputValue::Id(_)
+        | ConstInputValue::Expression(_) => {}
       }
     }
     if let Some(count) = charged {
@@ -2809,7 +2811,8 @@ fn held<S>(value: &ConstInputValue<S>, index: usize) -> Option<&ConstInputValue<
     | ConstInputValue::Block(_)
     | ConstInputValue::Paren(_)
     | ConstInputValue::Bytes(_)
-    | ConstInputValue::Id(_) => None,
+    | ConstInputValue::Id(_)
+    | ConstInputValue::Expression(_) => None,
   }
 }
 

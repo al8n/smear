@@ -306,11 +306,17 @@ pub(crate) const TYPED_FORM_HEADS: &[Kind] = &[Kind::LBrace, Kind::LParen];
 /// their own.
 pub(crate) const BRACE_CLOSER_HEADS: &[Kind] = &[Kind::RBrace];
 
-/// What may begin an operand inside a `const { … }` block: the scalars' tokens, a prefixed string
+/// What may begin a term inside a `const { … }` block, what a missing operand is reported through:
+/// a prefix operator, `-` or `!`, and an operand's heads, the scalars' tokens, a prefixed string
 /// and a `char` literal, a name, a root's sigil, the `(` of a parenthesis, the `[` of a list and
-/// the `{` of an object. A number carries no sign there, so `-` is no head; and no variable is, as
-/// in a constant position.
+/// the `{` of an object. A number carries no sign there, so a `-` is the prefix operator; and no
+/// variable begins a term, as in a constant position.
+///
+/// Read by no test of contents: a report through it renders no expectation. [`begins_block_operand`]
+/// is the junk skip's own question, and leaves the two prefix operators out.
 pub(crate) const BLOCK_OPERAND_HEADS: &[Kind] = &[
+  Kind::Minus,
+  Kind::Bang,
   Kind::Int,
   Kind::Float,
   Kind::InlineString,
@@ -424,8 +430,13 @@ impl Owners {
   }
 }
 
-/// Whether `kind` begins an operand inside a `const { … }` block: [`BLOCK_OPERAND_HEADS`], and the
-/// `$` of a variable, which a block reports and still builds.
+/// Whether `kind` begins an operand inside a `const { … }` block: the operand heads of
+/// [`BLOCK_OPERAND_HEADS`], without its two prefix operators, and the `$` of a variable, which a
+/// block reports and still builds.
+///
+/// A run of junk stops in front of an operand and not in front of a `-` or a `!`: after an
+/// expression has ended, a prefix operator taken alone would only be reported again by the block's
+/// body, so `1 @ -2` is two reports and not three.
 #[inline]
 pub(crate) const fn begins_block_operand(kind: Kind) -> bool {
   matches!(

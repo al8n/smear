@@ -641,6 +641,285 @@ fn a_rewind_across_a_typed_form_in_a_block_restores_the_lexer_outside_the_block(
   assert!(!after.in_const_block());
 }
 
+/// The one value the block `text` holds, read as a schema position reads it.
+fn in_block(text: &str) -> ast::ConstInputValue<&str> {
+  match drive_str(ast::ConstInputValue::graphqlx_schema, text).expect(text) {
+    ast::ConstInputValue::Block(block) => block.into_value(),
+    other => panic!("{text}: no block: {other:?}"),
+  }
+}
+
+/// The expression the block `text` holds.
+fn expression_in(text: &str) -> ast::Expression<&str> {
+  match in_block(text) {
+    ast::ConstInputValue::Expression(expression) => expression,
+    other => panic!("{text}: no expression: {other:?}"),
+  }
+}
+
+/// Each term's binary operator, in written order.
+fn binaries(expression: &ast::Expression<&str>) -> std::vec::Vec<Option<ast::BinaryOperatorKind>> {
+  expression
+    .operators()
+    .iter()
+    .map(|operators| operators.binary().map(|binary| binary.kind()))
+    .collect()
+}
+
+/// Each term's prefix operators, in written order.
+fn prefixes(
+  expression: &ast::Expression<&str>,
+) -> std::vec::Vec<std::vec::Vec<ast::PrefixOperatorKind>> {
+  expression
+    .operators()
+    .iter()
+    .map(|operators| {
+      operators
+        .prefixes()
+        .iter()
+        .map(|prefix| prefix.kind())
+        .collect()
+    })
+    .collect()
+}
+
+/// Each binary operator's token is read as its kind, between two operands, and the first term has
+/// none.
+#[test]
+fn each_binary_operator_is_read_as_its_kind() {
+  use ast::BinaryOperatorKind as B;
+  use std::format;
+
+  for (operator, kind) in [
+    ("*", B::Mul),
+    ("/", B::Div),
+    ("%", B::Rem),
+    ("+", B::Add),
+    ("-", B::Sub),
+    ("<<", B::Shl),
+    (">>", B::Shr),
+    ("&", B::BitAnd),
+    ("^", B::BitXor),
+    ("|", B::BitOr),
+  ] {
+    let text = format!("const {{ 6 {operator} 7 }}");
+    let expression = expression_in(&text);
+    assert_eq!(binaries(&expression), [None, Some(kind)], "{text}");
+    assert_eq!(expression.operands().len(), 2, "{text}");
+    assert!(
+      prefixes(&expression)
+        .iter()
+        .all(|prefixes| prefixes.is_empty()),
+      "{text}"
+    );
+  }
+}
+
+/// `-` and `!` at a term's head are the prefix operators `Neg` and `Not`, before the one operand.
+#[test]
+fn each_prefix_operator_is_read_as_its_kind() {
+  use ast::PrefixOperatorKind as P;
+  use std::{format, vec};
+
+  for (operator, kind) in [("-", P::Neg), ("!", P::Not)] {
+    let text = format!("const {{ {operator}A }}");
+    let expression = expression_in(&text);
+    assert_eq!(expression.operands().len(), 1, "{text}");
+    assert_eq!(binaries(&expression), [None], "{text}");
+    assert_eq!(prefixes(&expression), [vec![kind]], "{text}");
+  }
+}
+
+/// A chain is its operands and the operators before each, in written order: no precedence is
+/// applied, and a run of prefix operators is one term's.
+#[test]
+fn a_chain_and_a_run_are_read_in_written_order() {
+  use ast::{BinaryOperatorKind as B, PrefixOperatorKind as P};
+  use std::vec;
+
+  let chain = expression_in("const { 1 + 2 * 3 - 4 }");
+  assert_eq!(chain.operands().len(), 4);
+  assert_eq!(
+    binaries(&chain),
+    [None, Some(B::Add), Some(B::Mul), Some(B::Sub)]
+  );
+
+  let run = expression_in("const { - - 1 }");
+  assert_eq!(run.operands().len(), 1);
+  assert_eq!(prefixes(&run), [vec![P::Neg, P::Neg]]);
+
+  let both = expression_in("const { 1 - -2 }");
+  assert_eq!(binaries(&both), [None, Some(B::Sub)]);
+  assert_eq!(prefixes(&both), [vec![], vec![P::Neg]]);
+}
+
+/// `HOUR-1`, `HOUR -1` and `HOUR - 1` are one subtraction, the same operands and kinds, and their
+/// spans differ by the whitespace alone: no number carries a sign in a block.
+#[test]
+fn a_subtraction_is_one_whatever_its_spacing() {
+  use ast::BinaryOperatorKind as B;
+
+  for (text, minus, one) in [
+    ("const { HOUR-1 }", 12, 13),
+    ("const { HOUR -1 }", 13, 14),
+    ("const { HOUR - 1 }", 13, 15),
+  ] {
+    let expression = expression_in(text);
+    assert_eq!(binaries(&expression), [None, Some(B::Sub)], "{text}");
+    let [hour, number] = expression.operands() else {
+      panic!("{text}: two operands");
+    };
+    assert!(matches!(hour, ast::ConstInputValue::Enum(_)), "{text}");
+    assert!(matches!(number, ast::ConstInputValue::Int(_)), "{text}");
+    assert_eq!(hour.as_span(), &SimpleSpan::new(8, 12), "{text}");
+    assert_eq!(number.as_span(), &SimpleSpan::new(one, one + 1), "{text}");
+    let binary = expression.operators()[1].binary().expect("the `-`");
+    assert_eq!(binary.span(), &SimpleSpan::new(minus, minus + 1), "{text}");
+    assert_eq!(expression.span(), &SimpleSpan::new(8, one + 1), "{text}");
+  }
+}
+
+/// After an operand a `^` is the operator, and at an operand's head it begins a path, the
+/// dependency root's.
+#[test]
+fn a_caret_is_the_operator_after_an_operand_and_a_root_at_one() {
+  let expression = expression_in("const { a ^ ^::b::C }");
+  assert_eq!(
+    binaries(&expression),
+    [None, Some(ast::BinaryOperatorKind::BitXor)]
+  );
+  let ast::ConstInputValue::Enum(rooted) = &expression.operands()[1] else {
+    panic!("the right operand is a path: {expression:?}");
+  };
+  assert!(matches!(
+    rooted.source().root(),
+    ast::PathRoot::Dependency(_)
+  ));
+}
+
+/// A parenthesis is the one grouping in the tree: `(1 + 2) * 3` is two operands, the first a
+/// parenthesis that holds an expression of its own.
+#[test]
+fn a_parenthesis_holds_an_expression_of_its_own() {
+  let expression = expression_in("const { (1 + 2) * 3 }");
+  assert_eq!(expression.operands().len(), 2);
+  let ast::ConstInputValue::Paren(paren) = &expression.operands()[0] else {
+    panic!("the first operand is a parenthesis: {expression:?}");
+  };
+  let ast::ConstInputValue::Expression(inner) = paren.value() else {
+    panic!("the parenthesis holds an expression: {paren:?}");
+  };
+  assert_eq!(inner.operands().len(), 2);
+}
+
+/// An operand with no operator is the value itself, with nothing around it.
+#[test]
+fn a_lone_operand_is_the_value_itself() {
+  assert!(matches!(
+    in_block("const { 1 }"),
+    ast::ConstInputValue::Int(_)
+  ));
+  let ast::ConstInputValue::Paren(paren) = in_block("const { (1) }") else {
+    panic!("a parenthesis");
+  };
+  assert!(matches!(paren.value(), ast::ConstInputValue::Int(_)));
+}
+
+/// An expression's span runs from its first item, an operator or an operand, to its last operand,
+/// and each operator's span is its token's.
+#[test]
+fn an_expressions_span_runs_from_its_first_item_to_its_last_operand() {
+  let expression = expression_in("const { -1 + 2 }");
+  assert_eq!(expression.span(), &SimpleSpan::new(8, 14));
+  let first = &expression.operators()[0];
+  assert_eq!(first.prefixes()[0].span(), &SimpleSpan::new(8, 9));
+  let second = &expression.operators()[1];
+  assert_eq!(
+    second.binary().map(|binary| *binary.span()),
+    Some(SimpleSpan::new(11, 12))
+  );
+  assert_eq!(expression.operands()[1].as_span(), &SimpleSpan::new(13, 14));
+}
+
+/// `const {-1}` is an expression of one operand whose prefix is `Neg`: the `1` is an unsigned
+/// literal, and no sign is folded into it.
+#[test]
+fn a_minus_before_a_number_is_a_prefix_operator() {
+  use std::vec;
+
+  let expression = expression_in("const {-1}");
+  assert_eq!(prefixes(&expression), [vec![ast::PrefixOperatorKind::Neg]]);
+  let [number] = expression.operands() else {
+    panic!("one operand: {expression:?}");
+  };
+  assert!(matches!(number, ast::ConstInputValue::Int(_)));
+  assert_eq!(number.as_span(), &SimpleSpan::new(8, 9));
+  assert_eq!(expression.span(), &SimpleSpan::new(7, 9));
+}
+
+/// The same rewind across a block that holds operators: the attempt reads the whole block, an
+/// expression of four operands, and once it declines, what the block held is lexed outside the
+/// block's mode: `<<` is still a shift, `>>` is two closers of type arguments, and `-4` is one
+/// signed number.
+#[test]
+fn a_rewind_across_an_expression_in_a_block_restores_the_lexer_outside_the_block() {
+  use smear_lexer::graphqlx::syntactic::SyntacticTokenKind as T;
+
+  let (read, before, after) = drive_str(
+    |inp| {
+      let before = inp.state();
+      let mut read = None;
+      let declined = inp.attempt(|inp| {
+        read = ast::ConstInputValue::graphqlx_schema(inp).ok();
+        None::<()>
+      });
+      assert!(declined.is_none());
+      let after = inp.state();
+      for kind in [
+        T::Identifier,
+        T::LBrace,
+        T::Int,
+        T::Shl,
+        T::Int,
+        T::RAngle,
+        T::RAngle,
+        T::Int,
+        T::Int,
+        T::RBrace,
+      ] {
+        assert_eq!(inp.next()?.map(|token| token.data().kind()), Some(kind));
+      }
+      assert!(inp.next()?.is_none());
+      Ok::<_, GraphqlxErrors<&str>>((read, before, after))
+    },
+    "const { 1 << 2 >> 3 -4 }",
+  )
+  .expect("the rewound source lexes outside a block");
+  let Some(ast::ConstInputValue::Block(block)) = &read else {
+    panic!("the attempt read the whole block: {read:?}")
+  };
+  let ast::ConstInputValue::Expression(expression) = block.value() else {
+    panic!("the block holds an expression: {block:?}")
+  };
+  assert_eq!(expression.operands().len(), 4);
+  assert_eq!(after, before);
+  assert!(!after.in_const_block());
+}
+
+/// The block's mode is off after a block that holds an operator, as after any other.
+#[test]
+fn the_mode_is_off_after_a_block_of_operators() {
+  let after = drive_str(
+    |inp| {
+      ast::ConstInputValue::graphqlx_schema(inp)?;
+      Ok::<_, GraphqlxErrors<&str>>(inp.state())
+    },
+    "const { 1 + 2 }",
+  )
+  .expect("a block of operators");
+  assert!(!after.in_const_block());
+}
+
 /// A scanner's stop inside a block leaves the lexer in the block. The production writes no state
 /// over the stop, so the stop stays one: it is still latched where the production stopped, and a
 /// read there is refused.
@@ -1737,4 +2016,156 @@ fn complete_document_rejects_descriptions_before_use_items_and_extensions() {
     Expectation::Production("a definition or a module after a description"),
     Some(SyntacticTokenKind::Identifier),
   );
+}
+
+/// Each valid entry of the GraphQLx corpus, `smear/tests/corpusx`, as `(name, text)`, in name
+/// order.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+fn valid_corpus() -> Vec<(String, String)> {
+  use std::{fs, path::PathBuf};
+
+  let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../smear/tests/corpusx");
+  let mut entries: Vec<(String, String)> = fs::read_dir(&dir)
+    .unwrap_or_else(|error| panic!("the corpus at {} is unreadable: {error}", dir.display()))
+    .map(|entry| entry.expect("a corpus directory entry").path())
+    .filter_map(|path| {
+      let name = path.file_name()?.to_string_lossy().into_owned();
+      (name.starts_with("valid_") && name.ends_with(".graphqlx")).then_some((name, path))
+    })
+    .map(|(name, path)| {
+      let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+      (name, text)
+    })
+    .collect();
+  entries.sort();
+  entries
+}
+
+/// What each layer spends past the lexemes `text` holds, read through the mixed root: the
+/// lossless layer's least produce-event budget under which the text parses clean, less every
+/// lexeme its tree holds, and the syntactic layer's token budget when the document's production
+/// returns, less the tree's lexemes that are no trivia. Whether the text writes a block is the
+/// third.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool) {
+  use smear_lexer::limits::LosslessLimits;
+
+  use super::{
+    kinds::SyntaxKind as K,
+    lossless::{parse_document, parse_document_with_limits},
+  };
+
+  let tree = parse_document(text);
+  assert!(tree.diagnostics().is_empty(), "{name}: a valid entry");
+  let lexemes = tree
+    .syntax()
+    .descendants_with_tokens()
+    .filter(|element| element.as_token().is_some())
+    .count();
+  let significant = tree
+    .syntax()
+    .descendants_with_tokens()
+    .filter(|element| {
+      element.as_token().is_some_and(|token| {
+        !matches!(
+          token.kind(),
+          K::Space | K::Tab | K::Newline | K::Comma | K::Comment | K::Bom
+        )
+      })
+    })
+    .count();
+  let blocked = tree
+    .syntax()
+    .descendants()
+    .any(|node| node.kind() == K::ConstBlock);
+
+  // A budget a parse reads clean under, a larger one reads it under too: halve between a refused
+  // budget and a clean one.
+  let clean = |max: usize| {
+    parse_document_with_limits(text, LosslessLimits::default().with_max_produce_events(max))
+      .diagnostics()
+      .is_empty()
+  };
+  let (mut refused, mut read) = (0usize, 4 * lexemes + 64);
+  assert!(!clean(refused), "{name}: a budget of nothing refuses");
+  assert!(clean(read), "{name}: reads under four events a lexeme");
+  while read - refused > 1 {
+    let mid = refused + (read - refused) / 2;
+    if clean(mid) {
+      read = mid;
+    } else {
+      refused = mid;
+    }
+  }
+
+  let spent = drive_str(
+    |inp| {
+      syntactic::document(inp)?;
+      Ok::<_, GraphqlxErrors<&str>>(inp.token_budget().spent())
+    },
+    text,
+  )
+  .unwrap_or_else(|errors| panic!("{name}: a valid entry: {errors:?}"));
+
+  (read - lexemes, spent - significant, blocked)
+}
+
+/// Nothing a block holds is lexed twice, in either layer: over every valid entry of the corpus, what
+/// each layer spends past the lexemes the text holds is one constant over the entries that write no
+/// block, and every entry that writes one spends the same. So do two texts whose blocks cross the
+/// mode at once: a `-` touching a number, one token outside the block's mode and two in it, and a
+/// block of operators in a list, followed by a comma that is trivia outside it.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
+  use std::collections::BTreeMap;
+
+  let mut lossless: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+  let mut syntactic: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+  let mut blocks = Vec::new();
+  for (name, text) in valid_corpus() {
+    let (past_lossless, past_syntactic, blocked) = spent_past_the_lexemes(&name, &text);
+    if blocked {
+      blocks.push((name, past_lossless, past_syntactic));
+    } else {
+      lossless
+        .entry(past_lossless)
+        .or_default()
+        .push(name.clone());
+      syntactic.entry(past_syntactic).or_default().push(name);
+    }
+  }
+  for pin in [
+    "input I { a: Int = const {-1} }",
+    "input I { a: [Int] = [const { 1 + 2 }, 3] }",
+  ] {
+    let (past_lossless, past_syntactic, blocked) = spent_past_the_lexemes(pin, pin);
+    assert!(blocked, "{pin}");
+    blocks.push((pin.to_string(), past_lossless, past_syntactic));
+  }
+
+  // The control: the entries that write no block, each layer one constant over them.
+  assert_eq!(
+    lossless.len(),
+    1,
+    "the lossless layer spends past the lexemes of a text with no block: {lossless:#?}"
+  );
+  assert_eq!(
+    syntactic.len(),
+    1,
+    "the syntactic layer spends past the lexemes of a text with no block: {syntactic:#?}"
+  );
+  let lossless_constant = *lossless.keys().next().expect("a text with no block");
+  let syntactic_constant = *syntactic.keys().next().expect("a text with no block");
+  assert!(blocks.len() >= 8, "too few texts write a block: {blocks:?}");
+  for (name, past_lossless, past_syntactic) in &blocks {
+    assert_eq!(
+      *past_lossless, lossless_constant,
+      "{name}: the lossless layer lexes a block's text more than once"
+    );
+    assert_eq!(
+      *past_syntactic, syntactic_constant,
+      "{name}: the syntactic layer lexes a block's text more than once"
+    );
+  }
 }

@@ -49,7 +49,9 @@
 //! between the braces is a [`Separator`](crate::graphqlx::kinds::SyntaxKind::Separator) and a
 //! number carries no sign. It holds one
 //! [`Expression`](crate::graphqlx::kinds::SyntaxKind::Expression), a lone operand's too, whose
-//! leading trivia is its caller's and whose trailing trivia is its own. Inside it stand a
+//! leading trivia is its caller's and whose trailing trivia is its own: `PrefixOp* Operand
+//! (BinaryOp PrefixOp* Operand)*`, read by tokora's flat driver, each operator one token child of
+//! the node in written order. Inside it stand a
 //! parenthesis, the prefixed strings `b"…"` and `i"…"`, a block inside the block, which switches
 //! nothing, and a list, a set, a map, an object and the typed forms, each of whose members is an
 //! `Expression` of its own, with a `Separator` between two.
@@ -78,9 +80,12 @@ use smear_lexer::graphqlx::{
   StrPrefix,
   lossless::{LosslessToken, LosslessTokenKind as Kind},
 };
-use tokora::{ParseInput as _, error::MaybeTerminal as _};
+use tokora::{ParseAttempt, ParseInput as _, error::MaybeTerminal as _, pratt::flat};
 
-use crate::graphqlx::kinds::SyntaxKind as K;
+use crate::graphqlx::{
+  expression::{CONST_EXPR, ConstExpr},
+  kinds::SyntaxKind as K,
+};
 
 // `node`/`node_at` come from `coverage`, not from `tokora::combinator`. Behind
 // `feature = "lossless-coverage"` they are those same combinators plus the per-node-kind hit
@@ -89,7 +94,7 @@ use crate::graphqlx::kinds::SyntaxKind as K;
 use super::coverage::{node, node_at};
 
 use super::{
-  GraphqlxLosslessError, GraphqlxLosslessInput, Keyword, recover,
+  Brand, GraphqlxLosslessError, GraphqlxLosslessInput, Keyword, recover,
   recover::{
     BLOCK_OPERAND_HEADS, BRACE_CLOSER_HEADS, COLLECTION_BODY_HEADS, COLON_HEADS, CONST_BLOCK_HEADS,
     CONST_VALUE_HEADS, FAT_ARROW_HEADS, LIST_CLOSER_HEADS, OBJECT_FIELD_HEADS,
@@ -1024,44 +1029,61 @@ lossless_production! {
     recover::skip_one::<Src, Ctx>(inp)
   }
 
-  /// The expression a block, a parenthesis or a block's member holds: one
-  /// [`Expression`](K::Expression) node around it, always, a lone operand's too.
+  /// The expression a block, a parenthesis or a block's member holds,
+  /// `PrefixOp* Operand (BinaryOp PrefixOp* Operand)*`: one [`Expression`](K::Expression) node
+  /// around it, always, a lone operand's too, read by tokora's flat driver.
   ///
   /// Where its trivia lands is the rule, and it is the substrate's own: a committed token lands in
   /// the innermost node open at its commit. The leading trivia is crossed by a peek made before the
-  /// node opens, so it is the caller's. The trailing trivia is crossed by the peek made inside the
-  /// node after the operand, the read that finds whether the expression goes on, so it is the
-  /// expression's. What ends the expression is judged after the node has closed: a `,`, a closer,
-  /// a `=>`, a token `owners` holds or the end of input ends it, and anything else is reported
-  /// once, against an operator or a `,`, and skipped as [`block_junk`] skips, beside the node, in
-  /// its caller's.
+  /// node opens, so it is the caller's. Every token after it is committed inside the node: a
+  /// prefix operator and a binary one by the driver, each as one token child of the node, and the
+  /// trivia in front of an operand by the operand's own peek. The trailing trivia is crossed by
+  /// the driver's read after the last operand, the read that finds whether the expression goes on,
+  /// so it is the expression's. What ends the expression is judged after the node has closed: a
+  /// `,`, a closer, a `=>`, a token `owners` holds or the end of input ends it, and anything else
+  /// is reported once, against an operator or a `,`, and skipped as [`block_junk`] skips, beside
+  /// the node, in its caller's.
   ///
   /// `owners` names what the productions around the expression read next, as far out as the
   /// nearest one delimited by braces: a missing operand in front of one is reported and leaves it
   /// to that production, as it leaves a closer.
   ///
-  /// # The expression is the net
+  /// # The operand is the net
   ///
-  /// The operand is judged as a module's body judges an item, through `depth::judge_turn`. A
-  /// failure that ends the document is returned, and nothing is written. Any other has reported
-  /// itself where it failed, and only the productions a constant position has raise one: a path's
-  /// `::` or name, or a variable's name, each under an operand. The expression then ends where the
-  /// failure left the input, and what stands there is judged as anything else that follows an
-  /// operand is. So no recoverable error leaves a block, and no definition is lost to a mistake
-  /// between a block's braces.
+  /// The driver's operand declines at a `-` or a `!`, which the driver then takes as a prefix
+  /// operator. At every other head it reads the operand as a module's body judges an item, through
+  /// `depth::judge_turn`. A failure that ends the document is returned, and nothing is written.
+  /// Any other has reported itself where it failed, and only the productions a constant position
+  /// has raise one: a path's `::` or name, or a variable's name, each under an operand. The operand
+  /// then accepts where the failure left the input. So no recoverable error leaves a block, no
+  /// definition is lost to a mistake between a block's braces, and the driver's own refusal of a
+  /// missing operand is never raised.
   fn block_expression<'inp, Src, Ctx>(inp, owners: Owners) {
     peek_kind::<Src, Ctx>(inp)?;
     node(
       K::Expression.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
-        let JudgedTurn { turn, .. }: JudgedTurn<(), GraphqlxLosslessError<'inp, Src, Ctx>> =
-          depth::judge_turn(inp, |inp| block_operand::<Src, Ctx>(inp, owners));
-        // A recoverable failure has reported itself, and the expression ends where it stands.
-        if let RootTurn::EndsTheDocument(error) = turn {
-          return Err(error);
-        }
-        peek_kind::<Src, Ctx>(inp)?;
-        Ok(())
+        flat::<ConstExpr, u8, _, super::GraphqlxLosslessLexer<'inp, Src>, (), Ctx, Brand>(
+          CONST_EXPR,
+          |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<
+            ParseAttempt<()>,
+            GraphqlxLosslessError<'inp, Src, Ctx>,
+          > {
+            // The peek commits the trivia in front of the term into the expression.
+            if let Some(Kind::Minus | Kind::Bang) = peek_kind::<Src, Ctx>(inp)? {
+              return Ok(ParseAttempt::Decline);
+            }
+            let JudgedTurn { turn, .. }: JudgedTurn<(), GraphqlxLosslessError<'inp, Src, Ctx>> =
+              depth::judge_turn(inp, |inp| block_operand::<Src, Ctx>(inp, owners));
+            // A recoverable failure has reported itself, and the operand accepts where it stands.
+            if let RootTurn::EndsTheDocument(error) = turn {
+              return Err(error);
+            }
+            Ok(ParseAttempt::Accept(()))
+          },
+        )
+        .bare()
+        .parse_into(inp, &mut ())
       },
     )
     .parse_input(inp)?;
@@ -1076,12 +1098,13 @@ lossless_production! {
   }
 
   /// One operand inside a block, read wherever it stands and reported through
-  /// [`BLOCK_OPERAND_HEADS`] where none begins.
+  /// [`BLOCK_OPERAND_HEADS`] where none begins. An operand has no prefix operator: the expression's
+  /// driver reads those before it is asked.
   ///
   /// A closer, a token `owners` holds, or the end of input is reported and left, as a required
-  /// value's is, and nothing is built there: the expression is then empty. Any other head that
-  /// begins no operand is [`block_junk`]'s, inside the expression. A `$` is reported and still
-  /// built, as in a constant position.
+  /// value's is, and nothing is built there: the operand is then empty. Any other head that begins
+  /// no operand is [`block_junk`]'s, inside the expression. A `$` is reported and still built, as
+  /// in a constant position.
   fn block_operand<'inp, Src, Ctx>(inp, owners: Owners) {
     match peek_kind::<Src, Ctx>(inp)? {
       Some(Kind::Dollar) => {
