@@ -2655,8 +2655,7 @@ fn graphqlx_syntactic_accepts(src: &str, limits: smear::lexer::limits::Syntactic
 ///
 /// Each cycle as [`a_typed_chain_at_twice_the_ceiling_returns`] runs a typed form's: the chain at
 /// the default ceiling, one bracket past it, is refused in both layers first, and at twice the
-/// ceiling it parses in both, the syntactic parse in a child process, which [`CYCLE`] tells which
-/// cycle to run.
+/// ceiling it parses in both, in a child process, which [`CYCLE`] tells which cycle to run.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
 #[test]
 fn every_block_cycle_at_twice_the_ceiling_returns_on_the_default_thread() {
@@ -2668,14 +2667,17 @@ fn every_block_cycle_at_twice_the_ceiling_returns_on_the_default_thread() {
   const TWICE: usize = MAX_NESTING_DEPTH * 2;
   const CELL: &str = "every_block_cycle_at_twice_the_ceiling_returns_on_the_default_thread";
 
-  // THE CHILD: one cycle's syntactic parse at twice the ceiling, on the thread libtest gave it,
-  // after the parent's guard for that cycle has passed.
+  // THE CHILD: one cycle's parse at twice the ceiling in each layer, on the thread libtest gave
+  // it, after the parent's guard for that cycle has passed. Both run here, so an overflow in
+  // either fails this cell and names the cycle rather than ending the binary.
   if std::env::var_os(CHILD).is_some() {
     let (_, chain) = the_childs_block_cycle().expect("the parent names the cycle to run");
-    let parsed = graphqlx_syntactic_accepts(
-      &chain(TWICE - 1),
-      SyntacticLimits::with_max_nesting_depth(TWICE),
-    );
+    let src = chain(TWICE - 1);
+    let lossless = parse_document_with_limits(&src, LosslessLimits::with_max_nesting_depth(TWICE))
+      .diagnostics()
+      .is_empty();
+    let parsed =
+      lossless && graphqlx_syntactic_accepts(&src, SyntacticLimits::with_max_nesting_depth(TWICE));
     std::process::exit(if parsed { PARSED } else { REFUSED });
   }
 
@@ -2691,16 +2693,10 @@ fn every_block_cycle_at_twice_the_ceiling_returns_on_the_default_thread() {
       "{what}: the lossless ceiling must hold at its default before anything deeper is parsed"
     );
 
-    let src = chain(TWICE - 1);
-    let parse = parse_document_with_limits(&src, LosslessLimits::with_max_nesting_depth(TWICE));
-    assert!(
-      parse.diagnostics().is_empty(),
-      "{TWICE} open brackets of {what} must parse in the lossless layer under a ceiling of {TWICE}"
-    );
     let output = run_child_with(CELL, &[(CYCLE, index.to_string())]);
     assert!(
       the_child_parsed(&output, TWICE, what),
-      "{TWICE} open brackets of {what} must parse in the syntactic layer under a ceiling of {TWICE}"
+      "{TWICE} open brackets of {what} must parse in both layers under a ceiling of {TWICE}"
     );
   }
 }
@@ -3339,6 +3335,7 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
   // `GREEN_LEVELS_PER_BRACKET`, which the crate keeps private: the coefficient every row stays
   // under.
   const PER_BRACKET: usize = 4;
+  const CELL: &str = "a_typed_form_adds_the_green_levels_its_rows_record";
 
   // The deepest clean chain is the wall's, whatever the ceiling asked above it.
   let wall = HARD_MAX_GRAPHQLX;
@@ -3360,7 +3357,15 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
     ),
     ("typed values in a block", typed_values_in_a_block, 2, 5),
   ];
-  for (what, chain, slope, offset) in rows {
+
+  // THE CHILD: one row, its chain parsed at the wall, on the thread libtest gave it. A chain that
+  // overflows fails this cell and names the row rather than ending the binary.
+  if std::env::var_os(CHILD).is_some() {
+    let index: usize = std::env::var(CYCLE)
+      .ok()
+      .and_then(|index| index.parse().ok())
+      .expect("the parent names the row");
+    let (what, chain, slope, offset) = rows[index];
     let src = chain(wall - 1);
     let parse = parse_document_with_limits(&src, limits());
     assert!(
@@ -3381,6 +3386,20 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
       depth <= PER_BRACKET * wall,
       "{what}: {depth} green levels over {wall} brackets is more than {PER_BRACKET} a bracket"
     );
+    std::process::exit(PARSED);
+  }
+
+  for (index, (what, ..)) in rows.iter().enumerate() {
+    let output = run_child_with(CELL, &[(CYCLE, index.to_string())]);
+    if output.status.code() != Some(PARSED) {
+      let stderr = String::from_utf8_lossy(&output.stderr);
+      let lines: Vec<&str> = stderr.lines().collect();
+      panic!(
+        "{what}: the child that reads the row exited with {}, and its stderr ends:\n{}",
+        output.status,
+        lines[lines.len().saturating_sub(STDERR_TAIL)..].join("\n")
+      );
+    }
   }
 }
 

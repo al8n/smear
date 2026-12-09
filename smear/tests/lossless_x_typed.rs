@@ -2348,7 +2348,7 @@ fn every_added_source_earns_its_place() {
      already have — either the corpus grew into their shape or they were never needed:{}",
     listed(freeloaders)
   );
-  assert_eq!(sources.len(), 17);
+  assert_eq!(sources.len(), 16);
 }
 
 #[test]

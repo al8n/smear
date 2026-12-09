@@ -2045,9 +2045,9 @@ fn valid_corpus() -> Vec<(String, String)> {
 /// lossless layer's least produce-event budget under which the text parses clean, less every
 /// lexeme its tree holds, and the syntactic layer's token budget when the document's production
 /// returns, less the tree's lexemes that are no trivia. Whether the text writes a block is the
-/// third.
+/// third, and whether it writes a `use` item or a `where` clause the fourth.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
-fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool) {
+fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool, bool) {
   use smear_lexer::limits::LosslessLimits;
 
   use super::{
@@ -2078,6 +2078,10 @@ fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool) {
     .syntax()
     .descendants()
     .any(|node| node.kind() == K::ConstBlock);
+  let looks_ahead = tree
+    .syntax()
+    .descendants()
+    .any(|node| matches!(node.kind(), K::UseDefinition | K::WhereClause));
 
   // A budget a parse reads clean under, a larger one reads it under too: halve between a refused
   // budget and a clean one.
@@ -2107,7 +2111,7 @@ fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool) {
   )
   .unwrap_or_else(|errors| panic!("{name}: a valid entry: {errors:?}"));
 
-  (read - lexemes, spent - significant, blocked)
+  (read - lexemes, spent - significant, blocked, looks_ahead)
 }
 
 /// Nothing a block holds is lexed twice, in either layer: over every valid entry of the corpus, what
@@ -2115,6 +2119,15 @@ fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool) {
 /// block, and every entry that writes one spends the same. So do two texts whose blocks cross the
 /// mode at once: a `-` touching a number, one token outside the block's mode and two in it, and a
 /// block of operators in a list, followed by a comma that is trivia outside it.
+///
+/// # The entries the count leaves out
+///
+/// An entry that writes a `use` item or a `where` clause is no reading at all. The lossless layer
+/// lexes some of their tokens twice, through the look-ahead those two forms are read with, which has
+/// nothing to do with a block: the entries with neither spend one constant past their lexemes, and
+/// those with either spend two to five more, by how often they look ahead. So the count runs over
+/// the entries with neither, which is every entry that writes a block. A count by the offset of each
+/// item lexed would read the others too, and is not built.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
@@ -2124,7 +2137,15 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
   let mut syntactic: BTreeMap<usize, Vec<String>> = BTreeMap::new();
   let mut blocks = Vec::new();
   for (name, text) in valid_corpus() {
-    let (past_lossless, past_syntactic, blocked) = spent_past_the_lexemes(&name, &text);
+    let (past_lossless, past_syntactic, blocked, looks_ahead) =
+      spent_past_the_lexemes(&name, &text);
+    if looks_ahead {
+      assert!(
+        !blocked,
+        "{name}: an entry with a block is left out of the count"
+      );
+      continue;
+    }
     if blocked {
       blocks.push((name, past_lossless, past_syntactic));
     } else {
@@ -2139,7 +2160,7 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
     "input I { a: Int = const {-1} }",
     "input I { a: [Int] = [const { 1 + 2 }, 3] }",
   ] {
-    let (past_lossless, past_syntactic, blocked) = spent_past_the_lexemes(pin, pin);
+    let (past_lossless, past_syntactic, blocked, _) = spent_past_the_lexemes(pin, pin);
     assert!(blocked, "{pin}");
     blocks.push((pin.to_string(), past_lossless, past_syntactic));
   }
