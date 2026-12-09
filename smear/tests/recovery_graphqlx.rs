@@ -1794,9 +1794,10 @@ mod lossless {
   /// - **A `>>` that a `<` is open across is two closers,** and the next block starts its count at
   ///   zero, so its `>>` is one shift. Four reports in the first block, where the brief reads one:
   ///   the `8`, which begins no type argument; the second `>`, at which the typed form finds no
-  ///   body; the same `>` again, which the element's end test finds after its operand; and the `1`,
-  ///   a member of the list with no `,` before it. The brief's one would need the `8` to be a type
-  ///   argument and the lone `>` to be no mistake, and the grammar has neither.
+  ///   body; the same `>` again, which the element's end test finds after its operand, a report of
+  ///   one token twice that al8n/smear#322 tracks; and the `1`, a member of the list with no `,`
+  ///   before it. The brief's one would need the `8` to be a type argument and the lone `>` to be
+  ///   no mistake, and the grammar has neither.
   #[test]
   fn a_shift_is_read_by_the_count_of_open_angles_the_block_holds() {
     /// The code every report below carries.
