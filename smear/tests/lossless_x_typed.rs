@@ -2254,18 +2254,20 @@ fn every_fixture_is_a_document_the_suite_accepts() {
 /// A list wrapper's children are all of one kind by construction — a `FieldsDefinition` holds
 /// `FieldDefinition`s and nothing else — so on every valid document `field_definitions()` and "hand
 /// back every child node" are the same function. Recovery is the only thing that ever puts a
-/// foreign child in such a list, and these seven are where it does. An eighth and a ninth are
+/// foreign child in such a list, and these six are where it does. A seventh and an eighth are
 /// malformed for another property: a variable in a typed value and in a block, which a schema
 /// position reports and still builds, so the typed value's `variable_value` and the expression's
 /// `variable_values` have something to answer.
 ///
-/// **They are seven and not twenty-three because that is what was measured**, and
+/// **They are six and not twenty-three because that is what was measured**, and
 /// [`every_added_source_earns_its_place`] re-measures it every run. Twenty-three malformed shapes
-/// were probed and sixteen dropped, in two groups:
+/// were probed and seventeen dropped, in two groups:
 ///
-/// - **Seven the corpus already covers.** A hole in a selection set, an enum body, a `use` group,
-///   a list value, a set value, a generic argument list or a variables definition separates
-///   nothing the `invalid_*` corpus entries do not separate already.
+/// - **Eight the corpus already covers.** A hole in a selection set, an enum body, a `use` group,
+///   a list value, a set value, an object value, a generic argument list or a variables definition
+///   separates nothing the `invalid_*` corpus entries do not separate already. The object value's
+///   is `invalid_x_const_block_object_missing_separator`'s, whose object inside a block holds the
+///   `Error` its unseparated field leaves.
 /// - **Nine that produce no foreign child at all.** Five aimed at `Directives`,
 ///   `ImplementInterfaces`, `UnionMemberTypes`, `WhereClause` and `WherePredicate`, and four aimed
 ///   at putting an `Error` in front of a definition's name. Both fail for the same structural
@@ -2274,14 +2276,12 @@ fn every_fixture_is_a_document_the_suite_accepts() {
 ///   `Error`s at document level and loses the enclosing node entirely. Those wrappers are in
 ///   [`UNDISCRIMINATED`].
 ///
-/// One of the seven is worth a line on its own. `type T { a: Int ! b: Int }` — the shape the
+/// One of the six is worth a line on its own. `type T { a: Int ! b: Int }` — the shape the
 /// GraphQL twin uses for this — **parses clean here**, because `Int !` is a non-null marker and the
 /// `!` is consumed by the type rather than left as a hole. The `*` in its place is an
 /// [`Asterisk`](K::Asterisk), which no field definition admits.
 const RECOVERY_FIXTURES: &[(&str, &str)] = &[
-  // An `Error` child inside an `ObjectValue`, beside two real `ObjectField`s.
-  ("an_object_value_with_a_hole", "{ f(o: {a: 1 ! b: 2}) }"),
-  // …inside a `MapValue`.
+  // An `Error` child inside a `MapValue`, beside two real `MapEntry`s.
   (
     "a_map_value_with_a_hole",
     "{ f(m: map!{ 1 => 2 ! 3 => 4 }) }",

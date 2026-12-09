@@ -607,7 +607,7 @@ const OPEN: &[(&str, usize)] = &[];
 
 /// The `(entry, door)` pairs the law runs over: every hole-free parse of every corpus entry under
 /// each of the three doors that builds that door's container.
-const PAIRS: usize = 386;
+const PAIRS: usize = 394;
 
 /// Of [`PAIRS`], the ones whose unmutated tree already lacks a lenient token — every mutation of
 /// them is compared against a restored text.
@@ -620,35 +620,35 @@ const TRIED: &[((&str, &str), usize)] = &[
   (("executable", "retext"), 1942),
   (("executable", "swap"), 890),
   (("executable", "transplant"), 16_747),
-  (("mixed", "delete"), 5391),
-  (("mixed", "duplicate"), 5391),
-  (("mixed", "retext"), 6861),
-  (("mixed", "swap"), 2775),
-  (("mixed", "transplant"), 65_528),
-  (("type-system", "delete"), 3623),
-  (("type-system", "duplicate"), 3623),
-  (("type-system", "retext"), 4867),
-  (("type-system", "swap"), 1831),
-  (("type-system", "transplant"), 43_027),
+  (("mixed", "delete"), 5838),
+  (("mixed", "duplicate"), 5838),
+  (("mixed", "retext"), 7246),
+  (("mixed", "swap"), 3008),
+  (("mixed", "transplant"), 74_006),
+  (("type-system", "delete"), 4070),
+  (("type-system", "duplicate"), 4070),
+  (("type-system", "retext"), 5252),
+  (("type-system", "swap"), 2064),
+  (("type-system", "transplant"), 51_505),
 ];
 
 /// Mutations tried in total.
-const TRIED_TOTAL: usize = 165_830;
+const TRIED_TOTAL: usize = 185_810;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 148_253;
+const UNFAITHFUL: usize = 167_369;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
-const EQUAL: usize = 13_189;
+const EQUAL: usize = 13_823;
 
 /// Skeleton-faithful, nothing lenient missing, and both refusing.
-const BOTH_REFUSE: usize = 3687;
+const BOTH_REFUSE: usize = 3885;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
-const LENIENT_EQUAL: usize = 553;
+const LENIENT_EQUAL: usize = 577;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 148;
+const LENIENT_BOTH_REFUSE: usize = 156;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
@@ -671,12 +671,14 @@ const LENIENT_BOTH_REFUSE: usize = 148;
 /// reached the tenth's way, by the entries that end on a module, and by every faithful mutation of
 /// the one entry whose module never closes. Of the last two, a typed object's `}` has none, since
 /// its fields read on into what follows as an object's do, and a typed value's `)` is reached by a
-/// closer deleted in front of the `}` of an object around it. Of the block's two, its `}` has none,
-/// since the block's body takes the next `}` as its own, and a parenthesis's `)` is reached by the
-/// three of `valid_x_const_block_nested` that stand in front of a block's `}`, and by every
-/// faithful mutation of `invalid_x_const_block_unclosed_paren`, whose `)` never was.
+/// closer deleted in front of the `}` of an object around it, or of a block around it, as the two
+/// of `valid_x_const_block_typed_forms` stand. Of the block's two, its `}` has none, since the
+/// block's body takes the next `}` as its own, and a parenthesis's `)` is reached by the three of
+/// `valid_x_const_block_nested` that stand in front of a block's `}`, by the one of
+/// `valid_x_const_block_aggregates` that stands in front of a list's `]`, and by every faithful
+/// mutation of `invalid_x_const_block_unclosed_paren`, whose `)` never was.
 const LENIENT_HITS: [usize; 25] = [
-  100, 102, 26, 6, 6, 98, 15, 12, 0, 9, 0, 66, 2, 41, 0, 0, 0, 0, 6, 0, 64, 0, 2, 0, 58,
+  100, 102, 30, 6, 6, 98, 15, 12, 0, 9, 0, 66, 2, 55, 0, 0, 0, 0, 6, 0, 64, 0, 6, 0, 60,
 ];
 
 /// How many restorations each row contributed to [`LENIENT_BOTH_REFUSE`] — restored texts the
@@ -684,7 +686,7 @@ const LENIENT_HITS: [usize; 25] = [
 /// either list is a position no one-child mutation of this corpus reaches, and its witness is its
 /// report-and-build probe alone.
 const LENIENT_REFUSED_HITS: [usize; 25] = [
-  8, 29, 8, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 0, 0, 0, 0, 0, 2, 0, 43, 0, 0, 0, 2,
+  8, 29, 12, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 2, 0, 0, 0, 0, 2, 0, 43, 0, 2, 0, 2,
 ];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as
