@@ -607,11 +607,11 @@ const OPEN: &[(&str, usize)] = &[];
 
 /// The `(entry, door)` pairs the law runs over: every hole-free parse of every corpus entry under
 /// each of the three doors that builds that door's container.
-const PAIRS: usize = 394;
+const PAIRS: usize = 412;
 
 /// Of [`PAIRS`], the ones whose unmutated tree already lacks a lenient token — every mutation of
 /// them is compared against a restored text.
-const LENIENT_BASES: usize = 11;
+const LENIENT_BASES: usize = 13;
 
 /// Mutations tried, per door, per operation — the population, cell by cell.
 const TRIED: &[((&str, &str), usize)] = &[
@@ -620,35 +620,35 @@ const TRIED: &[((&str, &str), usize)] = &[
   (("executable", "retext"), 1942),
   (("executable", "swap"), 890),
   (("executable", "transplant"), 16_747),
-  (("mixed", "delete"), 5838),
-  (("mixed", "duplicate"), 5838),
-  (("mixed", "retext"), 7246),
-  (("mixed", "swap"), 3008),
-  (("mixed", "transplant"), 74_006),
-  (("type-system", "delete"), 4070),
-  (("type-system", "duplicate"), 4070),
-  (("type-system", "retext"), 5252),
-  (("type-system", "swap"), 2064),
-  (("type-system", "transplant"), 51_505),
+  (("mixed", "delete"), 6715),
+  (("mixed", "duplicate"), 6715),
+  (("mixed", "retext"), 8026),
+  (("mixed", "swap"), 3482),
+  (("mixed", "transplant"), 88_073),
+  (("type-system", "delete"), 4947),
+  (("type-system", "duplicate"), 4947),
+  (("type-system", "retext"), 6032),
+  (("type-system", "swap"), 2538),
+  (("type-system", "transplant"), 65_572),
 ];
 
 /// Mutations tried in total.
-const TRIED_TOTAL: usize = 185_810;
+const TRIED_TOTAL: usize = 219_960;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 167_369;
+const UNFAITHFUL: usize = 199_573;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
-const EQUAL: usize = 13_823;
+const EQUAL: usize = 15_195;
 
 /// Skeleton-faithful, nothing lenient missing, and both refusing.
-const BOTH_REFUSE: usize = 3885;
+const BOTH_REFUSE: usize = 4387;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
-const LENIENT_EQUAL: usize = 577;
+const LENIENT_EQUAL: usize = 631;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 156;
+const LENIENT_BOTH_REFUSE: usize = 174;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
@@ -675,10 +675,12 @@ const LENIENT_BOTH_REFUSE: usize = 156;
 /// of `valid_x_const_block_typed_forms` stand. Of the block's two, its `}` has none, since the
 /// block's body takes the next `}` as its own, and a parenthesis's `)` is reached by the three of
 /// `valid_x_const_block_nested` that stand in front of a block's `}`, by the one of
-/// `valid_x_const_block_aggregates` that stands in front of a list's `]`, and by every faithful
-/// mutation of `invalid_x_const_block_unclosed_paren`, whose `)` never was.
+/// `valid_x_const_block_aggregates` that stands in front of a list's `]`, by one deleted in front of
+/// an operator, whose parenthesis then holds the rest of the expression up to the block's `}`, and
+/// by every faithful mutation of `invalid_x_const_block_unclosed_paren` and
+/// `invalid_x_const_block_unclosed_paren_expression`, whose `)` never was.
 const LENIENT_HITS: [usize; 25] = [
-  100, 102, 30, 6, 6, 98, 15, 12, 0, 9, 0, 66, 2, 55, 0, 0, 0, 0, 6, 0, 64, 0, 6, 0, 60,
+  100, 102, 38, 6, 6, 98, 15, 12, 0, 9, 0, 66, 2, 61, 0, 0, 0, 0, 6, 0, 64, 0, 6, 0, 112,
 ];
 
 /// How many restorations each row contributed to [`LENIENT_BOTH_REFUSE`] — restored texts the
@@ -686,7 +688,7 @@ const LENIENT_HITS: [usize; 25] = [
 /// either list is a position no one-child mutation of this corpus reaches, and its witness is its
 /// report-and-build probe alone.
 const LENIENT_REFUSED_HITS: [usize; 25] = [
-  8, 29, 12, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 2, 0, 0, 0, 0, 2, 0, 43, 0, 2, 0, 2,
+  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 4, 0, 0, 0, 0, 2, 0, 43, 0, 2, 0, 8,
 ];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as
@@ -695,17 +697,19 @@ const LENIENT_REFUSED_HITS: [usize; 25] = [
 /// A position is lenient iff the token has no AST image and the lossless parser builds the tree
 /// hole-free without it; a faithful deletion is exactly the second half, so any token here with
 /// no image would be a lenient position still strict. Every entry left has an image: a directive
-/// location, a generic parameter or argument name, a use tree's alias, a glob's `*`, a module's name
-/// — and a module's description, which is strict only under the executable door, where the module
-/// around it is refused whole. Round six's first run of this census found two image-less ones —
-/// `(DirectiveDefinition, on)` and `(ExtensionTypeGenerics, >)` — which are the eighth and ninth
-/// [`LENIENT`] rows now. Deleting a relative path's first segment is never faithful: it leaves a
-/// path that starts with `::`, which the parser refuses.
+/// location, a generic parameter or argument name, a use tree's alias, a glob's `*`, a module's name,
+/// an expression's prefix `-`, whose deletion from `invalid_x_const_block_lone_prefix` leaves its
+/// block with no operand — and a module's description, which is strict only under the executable
+/// door, where the module around it is refused whole. Round six's first run of this census found
+/// two image-less ones — `(DirectiveDefinition, on)` and `(ExtensionTypeGenerics, >)` — which are
+/// the eighth and ninth [`LENIENT`] rows now. Deleting a relative path's first segment is never
+/// faithful: it leaves a path that starts with `::`, which the parser refuses.
 const STRICT_DELETIONS: &[(&str, usize)] = &[
   ("DirectiveLocations Name ARGUMENT_DEFINITION", 2),
   ("DirectiveLocations Name INPUT_FIELD_DEFINITION", 2),
   ("DirectiveLocations Name OBJECT", 2),
   ("ExecutableDefinitionTypeGenerics Name T", 2),
+  ("Expression Minus -", 2),
   ("ExtensionTypeGenerics Name A", 8),
   ("ExtensionTypeGenerics Name B", 2),
   ("ModDefinition InlineString \"Shared media types.\"", 1),

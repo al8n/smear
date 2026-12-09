@@ -1777,55 +1777,80 @@ mod lossless {
     );
   }
 
-  /// The block's mode across the `>` and the `<` that stand around it: entering a block starts
-  /// the count of open `<` at zero, an object's `}` inside a block clears it, and a `>>` a `<` is
-  /// open across is two closers.
+  /// The block's mode across the `>` and the `<` that stand around it, each text pinned as it
+  /// falls, the three read before any is asserted, so that a moved one reports them all.
+  ///
+  /// - A `<` left open on a definition's header outside any block takes what follows into its list:
+  ///   its parameters run on through the next definition's head, the block's `const { 8 >` among
+  ///   them, read out of the block's mode, so the `>>` is two closers and the first closes the
+  ///   list. The block is never entered: eight reports, no block and no shift.
+  /// - Inside a block an object's `}` clears the count of open `<` its field left, so the `>>`
+  ///   after it is one shift.
+  /// - A `>>` that a `<` is open across is two closers, and the next block starts its count at
+  ///   zero, so its `>>` is one shift.
   #[test]
   fn a_shift_is_read_by_the_count_of_open_angles_the_block_holds() {
-    // A `<` left open outside the block does not reach in: the block's `>>` is one shift.
+    let mut seen: Vec<String> = Vec::new();
+    let mut held = true;
+
     let text = "scalar S<T\ninput I { a: u32 = const { 8 >> 1 } }";
     let answer = read(text);
-    assert_eq!(answer.reports, 1, "{text}: the `<` left open");
-    let expression = first_of(&first_of(&answer.tree, K::ConstBlock), K::Expression);
-    assert_eq!(
-      significant(&expression),
-      [K::IntValue, K::Shr, K::IntValue],
-      "{text}"
-    );
+    let blocks = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::ConstBlock)
+      .count();
+    let shifts = answer
+      .tree
+      .descendants_with_tokens()
+      .filter(|element| element.kind() == K::Shr)
+      .count();
+    held &= (answer.reports, blocks, shifts) == (8, 0, 0);
+    seen.push(format!(
+      "{text:?}: {} reports, {blocks} blocks, {shifts} shifts",
+      answer.reports
+    ));
 
-    // An object's `}` clears the count it held: the `>>` after it is one shift.
     let text = "input I { a: T = const { { a: Box<u8 } >> 1 } }";
     let answer = read(text);
-    let expression = first_of(&first_of(&answer.tree, K::ConstBlock), K::Expression);
-    assert_eq!(
-      significant(&expression),
-      [K::ObjectValue, K::Shr, K::IntValue],
-      "{text}"
-    );
+    let expression = significant(&first_of(
+      &first_of(&answer.tree, K::ConstBlock),
+      K::Expression,
+    ));
+    held &= expression == [K::ObjectValue, K::Shr, K::IntValue];
+    seen.push(format!(
+      "{text:?}: {} reports, the block's expression {expression:?}",
+      answer.reports
+    ));
 
-    // A `>>` with a `<` open is two closers, and the next block is clean.
     let text = "input I { a: T = const { [Box<u8, 8 >> 1] } b: U = const { 1 >> 1 } }";
     let answer = read(text);
-    assert_eq!(answer.reports, 1, "{text}: one report, in the first block");
     let blocks: Vec<SyntaxNode> = answer
       .tree
       .descendants()
       .filter(|node: &SyntaxNode| node.kind() == K::ConstBlock)
       .collect();
-    let [first, second] = &blocks[..] else {
-      panic!("{text}: two blocks, {blocks:?}");
-    };
-    assert!(
-      !first
+    let first_shifts = blocks.first().map(|block| {
+      block
         .descendants_with_tokens()
-        .any(|element| element.kind() == K::Shr),
-      "{text}: the first block's `>>` is two closers"
-    );
-    assert_eq!(
-      significant(&first_of(second, K::Expression)),
-      [K::IntValue, K::Shr, K::IntValue],
-      "{text}: the second block is clean"
-    );
+        .filter(|element| element.kind() == K::Shr)
+        .count()
+    });
+    let second = blocks
+      .get(1)
+      .map(|block| significant(&first_of(block, K::Expression)));
+    held &= answer.reports == 1
+      && blocks.len() == 2
+      && first_shifts == Some(0)
+      && second.as_deref() == Some(&[K::IntValue, K::Shr, K::IntValue][..]);
+    seen.push(format!(
+      "{text:?}: {} reports, {} blocks, {first_shifts:?} shifts in the first, the second's \
+       expression {second:?}",
+      answer.reports,
+      blocks.len()
+    ));
+
+    assert!(held, "{}", seen.join("\n"));
   }
 
   /// A block left open after an operator runs to the brace that balances it, as an unclosed object

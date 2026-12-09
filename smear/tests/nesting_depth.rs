@@ -2569,6 +2569,15 @@ fn typed_values_in_a_block(depth: usize) -> String {
   in_a_block("U(", ")", depth)
 }
 
+/// How a chain of a given depth is written.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+type Chain = fn(usize) -> String;
+
+/// A cycle through a block: its name, as `smear-lexer/src/limits.rs` names its rows, and how a
+/// chain of it is written.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+type BlockCycle = (&'static str, Chain);
+
 /// Sums in parentheses in a block, `(1 + (1 + … 1 …))`, by [`in_a_block`]'s count: an operator
 /// pending at every level, the expression's own cycle.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
@@ -2584,7 +2593,7 @@ fn sums_in_a_block(depth: usize) -> String {
 /// last holds an operator pending at every level, which the expression's driver holds while the
 /// parenthesis after it is read.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
-const BLOCK_CYCLES: [(&str, fn(usize) -> String); 9] = [
+const BLOCK_CYCLES: [BlockCycle; 9] = [
   (
     "blocks in a block `const { const { … } }`",
     blocks_in_a_block,
@@ -2617,7 +2626,7 @@ const CYCLE: &str = "SMEAR_NESTING_DEPTH_CYCLE";
 
 /// The block cycle [`CYCLE`] names, in a child that was handed one.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
-fn the_childs_block_cycle() -> Option<(&'static str, fn(usize) -> String)> {
+fn the_childs_block_cycle() -> Option<BlockCycle> {
   let index: usize = std::env::var(CYCLE)
     .ok()?
     .parse()
@@ -3013,6 +3022,16 @@ fn mods_by_brackets(depth: usize) -> String {
   mod_chain(depth + 1)
 }
 
+/// A cycle [`every_cycle_keeps_its_stack_margin`] reads: its dialect, its name and how a chain of
+/// it is written.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+type MarginCycle = (Dialect, &'static str, Chain);
+
 /// The cycles [`every_cycle_keeps_its_stack_margin`] reads besides the nine through a block in
 /// [`BLOCK_CYCLES`]: GraphQL's own, at `HARD_MAX`, and GraphQLx's cycles outside a block that
 /// `smear-lexer/src/limits.rs` never bisected, at `HARD_MAX_GRAPHQLX`. Each is named as that file
@@ -3023,7 +3042,7 @@ fn mods_by_brackets(depth: usize) -> String {
   feature = "graphql",
   feature = "graphqlx"
 ))]
-const BLOCK_FREE_CYCLES: [(Dialect, &str, fn(usize) -> String); 9] = [
+const BLOCK_FREE_CYCLES: [MarginCycle; 9] = [
   (Dialect::Graphql, "selection sets `{ f … }`", selection_sets),
   (Dialect::Graphql, "inline fragments", inline_fragments),
   (Dialect::Graphql, "input objects `{k: … }`", input_objects),
@@ -3060,7 +3079,7 @@ const MARGIN_CYCLES: usize = BLOCK_FREE_CYCLES.len() + BLOCK_CYCLES.len();
   feature = "graphql",
   feature = "graphqlx"
 ))]
-fn margin_cycle(index: usize) -> (Dialect, &'static str, fn(usize) -> String) {
+fn margin_cycle(index: usize) -> MarginCycle {
   match BLOCK_FREE_CYCLES.get(index) {
     Some(&cycle) => cycle,
     None => {
