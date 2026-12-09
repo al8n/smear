@@ -99,8 +99,8 @@ use super::{
     BLOCK_OPERAND_HEADS, BRACE_CLOSER_HEADS, COLLECTION_BODY_HEADS, COLON_HEADS, CONST_BLOCK_HEADS,
     CONST_VALUE_HEADS, FAT_ARROW_HEADS, LIST_CLOSER_HEADS, OBJECT_FIELD_HEADS,
     OPERATOR_OR_SEPARATOR_HEADS, Owners, PARENS_CLOSER_HEADS, TYPED_FORM_HEADS, VALUE_HEADS,
-    begins_block_operand, closes_enclosing_block, continues_an_expression, is_closer, is_number,
-    is_operator, opener_span, starts_value,
+    begins_block_operand, closes_enclosing_block, continues_an_expression, is_binary_only,
+    is_closer, is_number, is_operator, opener_span, starts_value,
   },
   trivia::{eat_if, expect, peek_as, peek_kind, peek_second_kind, peek_signed_number},
   ty::{TypeAt, path, path_root, path_tail, type_generics},
@@ -1102,9 +1102,12 @@ lossless_production! {
   /// driver reads those before it is asked.
   ///
   /// A closer, a token `owners` holds, or the end of input is reported and left, as a required
-  /// value's is, and nothing is built there: the operand is then empty. Any other head that begins
-  /// no operand is [`block_junk`]'s, inside the expression. A `$` is reported and still built, as
-  /// in a constant position.
+  /// value's is, and nothing is built there: the operand is then empty. So is a token only a binary
+  /// operator is, `*`, `/`, `%`, `+`, `<<`, `>>`, `&` or `|`, which the expression's driver then
+  /// takes as the operator after the hole: `1 + * 2` is one report and keeps both operators. Any
+  /// other head that begins no operand is [`block_junk`]'s, inside the expression, and its run
+  /// stops in front of an operator, which the driver reads next. A `$` is reported and still built,
+  /// as in a constant position.
   fn block_operand<'inp, Src, Ctx>(inp, owners: Owners) {
     match peek_kind::<Src, Ctx>(inp)? {
       Some(Kind::Dollar) => {
@@ -1124,10 +1127,10 @@ lossless_production! {
       }
       Some(Kind::Identifier) => block_name::<Src, Ctx>(inp, owners),
       None => recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS),
-      Some(head) if is_closer(head) || owners.owns(head) => {
+      Some(head) if is_closer(head) || owners.owns(head) || is_binary_only(head) => {
         recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)
       }
-      Some(_) => block_junk::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS, owners),
+      Some(_) => block_junk::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS, owners.with_operators()),
     }
   }
 
@@ -1508,8 +1511,10 @@ lossless_production! {
   /// [`paren_value`], [`block_list_value`] or [`block_object_value`], with `owners`, so a group is
   /// closed by the production that looks for its closer, and that production leaves an owned token
   /// as every other does. Any other token is taken, and after it every token that neither begins an
-  /// operand nor closes or separates anything, nor is held by `owners`: an operator, a `:`, a lone
-  /// `<`. So a run of operators is one node and one report.
+  /// operand nor closes or separates anything, nor is held by `owners`: a `:`, a lone `<`, and an
+  /// operator where `owners` does not hold the operators. So after an expression has ended a run of
+  /// operators is one node and one report, and where an operand stands a run stops in front of the
+  /// operator after it.
   ///
   /// The `Error` node may hold a node, a parenthesis, a list or an object read as junk. It is
   /// opened from a mark once the run is in hand, as a skipped token's is.

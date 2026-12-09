@@ -377,7 +377,8 @@ pub(crate) const FAT_ARROW_HEADS: &[Kind] = &[Kind::FatArrow];
 pub(crate) const COLLECTION_BODY_HEADS: &[Kind] = &[Kind::LBrace, Kind::LBrace];
 
 /// What the productions around one inside a `const { … }` block read next, as far out as the
-/// nearest production delimited by braces: a set over `,`, `=>`, `)`, `]`, `>` and `:`.
+/// nearest production delimited by braces: a set over `,`, `=>`, `)`, `]`, `>` and `:`, and the ten
+/// binary operators' tokens as one.
 ///
 /// Inside a block every token is an operand's, a delimiter, or junk, and each delimiter is the
 /// next read of exactly one production. A brace-delimited production — the block, an object, a
@@ -390,6 +391,11 @@ pub(crate) const COLLECTION_BODY_HEADS: &[Kind] = &[Kind::LBrace, Kind::LBrace];
 /// handed to the production that reads it, and reports its own closer missing in front of it; the
 /// innermost production that reads a token takes it, so a list reads its own `,` and `]` before it
 /// asks the set.
+///
+/// The operators are an expression's own, and only an operand's junk is handed them, through
+/// [`with_operators`](Self::with_operators): the run where an operand stands stops in front of the
+/// operator after it, which the expression reads next. No production an operand reads is handed
+/// them, since inside a parenthesis or a list the operators are that inner expression's.
 ///
 /// `Copy` and passed by value, one byte, so handing it down costs what the `&'static [Kind]` it
 /// replaces did, which held the caller's delimiter and no one else's.
@@ -404,6 +410,9 @@ impl Owners {
   /// What a member of an object, a typed object, a set or a map is handed: the `,` between two.
   pub(crate) const MEMBERS: Self = Self(Self::bit(Kind::Separator));
 
+  /// The one bit the ten binary operators' tokens share.
+  const OPERATORS: u8 = 1 << 6;
+
   /// The one bit `kind` has in the set, or none for a kind no production around another reads.
   const fn bit(kind: Kind) -> u8 {
     match kind {
@@ -413,6 +422,16 @@ impl Owners {
       Kind::RBracket => 1 << 3,
       Kind::RAngle => 1 << 4,
       Kind::Colon => 1 << 5,
+      Kind::Asterisk
+      | Kind::Slash
+      | Kind::Percent
+      | Kind::Plus
+      | Kind::Minus
+      | Kind::Shl
+      | Kind::Shr
+      | Kind::Ampersand
+      | Kind::Caret
+      | Kind::Pipe => Self::OPERATORS,
       _ => 0,
     }
   }
@@ -421,6 +440,13 @@ impl Owners {
   #[inline]
   pub(crate) const fn with(self, kind: Kind) -> Self {
     Self(self.0 | Self::bit(kind))
+  }
+
+  /// This set and the ten binary operators' tokens: what an operand's junk is handed, so that its
+  /// run stops in front of the operator the expression reads next.
+  #[inline]
+  pub(crate) const fn with_operators(self) -> Self {
+    Self(self.0 | Self::OPERATORS)
   }
 
   /// Whether a production around the one holding this set reads `kind` next.
@@ -455,6 +481,26 @@ pub(crate) const fn begins_block_operand(kind: Kind) -> bool {
       | Kind::LParen
       | Kind::LBracket
       | Kind::LBrace
+  )
+}
+
+/// Whether `kind` is written only as a binary operator inside a `const { … }` block: `*`, `/`,
+/// `%`, `+`, `<<`, `>>`, `&` and `|`. At an operand's head it begins no term, so an operand is
+/// missing in front of it, and the expression's driver takes it as the operator after the hole.
+/// The other two binary operators are more there: a `-` is a prefix operator at a term's head, and
+/// a `^` begins a path.
+#[inline]
+pub(crate) const fn is_binary_only(kind: Kind) -> bool {
+  matches!(
+    kind,
+    Kind::Asterisk
+      | Kind::Slash
+      | Kind::Percent
+      | Kind::Plus
+      | Kind::Shl
+      | Kind::Shr
+      | Kind::Ampersand
+      | Kind::Pipe
   )
 }
 

@@ -833,7 +833,8 @@ mod lossless {
   }
 
   /// The valid texts behind the audit's table of truncations inside a block, one for each form a
-  /// block holds, their tokens a space apart.
+  /// block holds, their tokens a space apart, and after them the forms of an expression with
+  /// operators.
   const BLOCK_FORMS: &[&str] = &[
     "const { 1 }",
     "const { ( 1 ) }",
@@ -850,6 +851,17 @@ mod lossless {
     "const { a :: b }",
     "const { .. :: .. :: a }",
     "const { ^ :: a < b :: c > ( 1 ) }",
+    "const { 1 + 2 * 3 }",
+    "const { - ! 1 }",
+    "const { ( 1 + 2 ) * 3 }",
+    "const { [ 1 + 2 , - 3 ] }",
+    "const { 1 << 2 >> 3 }",
+    "const { a ^ ^ :: b }",
+    "const { { k : 1 - 2 } }",
+    "const { map ! { 1 + 1 => - 2 } }",
+    "const { Box < u8 > ( 1 ) >> 1 }",
+    "const { const { 1 } + 2 }",
+    "const { 1 / 2 % 3 & 4 | 5 }",
   ];
 
   /// The bytes at which the openers `text` leaves unclosed stand. The text's tokens are a space
@@ -879,7 +891,7 @@ mod lossless {
   /// - T3: every later lossless error is an opener around the cut left unclosed, at that opener,
   ///   or the end of input refused where the text ends.
   ///
-  /// The bare cuts are the table's 98 points.
+  /// The bare cuts are 153 points: the table's 98, and 55 more the expression forms add.
   #[test]
   fn every_cut_inside_a_block_is_one_first_error_in_both_layers() {
     const HEAD: &str = "input I { a : T = ";
@@ -915,7 +927,7 @@ mod lossless {
         }
       }
     }
-    assert_eq!(points.len(), 98, "the table's points");
+    assert_eq!(points.len(), 153, "the cut points");
   }
 
   /// The thirteen tokens the short sequences are written in: two operands, a number and a name;
@@ -931,11 +943,16 @@ mod lossless {
   ///
   /// - D1: the lossless tree's text is the source;
   /// - D2: the syntactic layer accepts exactly when the lossless layer reports nothing;
-  /// - D3: where both accept, the lossless layer's projection is the syntactic layer's document.
+  /// - D3: where both accept, the lossless layer's projection is the syntactic layer's document;
+  /// - D4: where both refuse, the syntactic layer's one error is the lossless layer's first, in
+  ///   code and span.
+  ///
+  /// Every sequence D4 fails on is gathered and named, with both layers' first errors.
   #[test]
   fn every_short_sequence_in_a_block_reads_alike_in_both_layers() {
     let mut sequences = 0usize;
     let mut accepted = 0usize;
+    let mut apart: Vec<String> = Vec::new();
     let mut tokens: Vec<&str> = Vec::with_capacity(4);
     for length in 1..=4u32 {
       for index in 0..ALPHABET.len().pow(length) {
@@ -946,19 +963,33 @@ mod lossless {
           digits /= ALPHABET.len();
         }
         let text = format!("input I {{ a: T = const {{ {} }} }}", tokens.join(" "));
+        let mut ours: Vec<Lent<'_>> = Vec::new();
         let lossless = Lossless::new()
-          .type_system_document(text.as_str(), &mut ())
+          .type_system_document(text.as_str(), &mut ours)
           .expect("a short text is short enough for a tree");
         assert_eq!(
           lossless.tree().syntax().text().to_string(),
           text,
           "{text}: D1"
         );
-        let syntactic = Syntactic::new().type_system_document(text.as_str(), &mut ());
+        let mut theirs: Vec<GraphqlxError<&str>> = Vec::new();
+        let syntactic = Syntactic::new().type_system_document(text.as_str(), &mut theirs);
         assert_eq!(syntactic.is_ok(), lossless.is_valid(), "{text}: D2");
-        if let Ok(syntactic) = syntactic {
-          assert_eq!(lossless.document(), syntactic.document(), "{text}: D3");
-          accepted += 1;
+        match syntactic {
+          Ok(syntactic) => {
+            assert_eq!(lossless.document(), syntactic.document(), "{text}: D3");
+            accepted += 1;
+          }
+          Err(_) => {
+            let (ours, theirs) = (spanned(&ours), spanned(&theirs));
+            if ours.first() != theirs.first() {
+              apart.push(format!(
+                "{text}: lossless {:?}, syntactic {:?}",
+                ours.first(),
+                theirs.first()
+              ));
+            }
+          }
         }
         sequences += 1;
       }
@@ -969,6 +1000,78 @@ mod lossless {
       accepted >= 100,
       "only {accepted} sequences read in both layers, too few for D3 to say much"
     );
+    assert!(
+      apart.is_empty(),
+      "D4: {} sequences that both layers refuse open with different errors:\n{}",
+      apart.len(),
+      apart.join("\n")
+    );
+  }
+
+  /// A missing operand inside a block, and an operator with nothing after it, is one error in both
+  /// layers, at the same token: the token where the operand should stand, or the closer or the
+  /// delimiter the operator dangles in front of. The lossless layer reports it once.
+  #[test]
+  fn a_missing_operand_is_one_first_error_in_both_layers() {
+    for (inside, at) in [
+      ("* 2", "*"),
+      ("1 + * 2", "*"),
+      ("- * 2", "*"),
+      ("1 + @ * 2", "@"),
+      ("1 + }", "}"),
+      ("[1 +, 2] }", ","),
+      ("(1 +) }", ")"),
+      ("map!{ 1 + => 2 } }", "=>"),
+      ("- }", "}"),
+      ("(1 + 2 }", "}"),
+    ] {
+      // The block's own `}` is written by the case where it is the token in question.
+      let inside = inside.strip_suffix(" }").unwrap_or(inside);
+      let text = format!("input I {{ a: T = const {{ {inside} }} }}");
+      let block = text.find("const {").expect("the block") + "const { ".len();
+      let start = block + inside.find(at).unwrap_or(inside.len() + 1);
+      let (ours, theirs) = spans_of(&text);
+      assert_eq!(theirs.len(), 1, "{text}: {theirs:?}");
+      assert_eq!(ours.len(), 1, "{text}: one report, {ours:?}");
+      assert_eq!(ours.first(), theirs.first(), "{text}: {ours:?} {theirs:?}");
+      let (_, from, to) = &theirs[0];
+      assert_eq!(
+        (*from, *to),
+        (start, start + at.len()),
+        "{text}: the first error stands at `{at}`"
+      );
+    }
+  }
+
+  /// A lexer error inside an expression, where an operand stands and after one: the first error
+  /// is the lexer's in both layers, a reserved prefix at the `r` touching a quote, the lossless
+  /// layer reports it once, and its tree spells the text.
+  #[test]
+  fn a_lexer_error_inside_an_expression_is_the_first_error_in_both_layers() {
+    for text in [
+      "input I { a: T = const { 1 + r\"x\" } }",
+      "input I { a: T = const { 1 r\"x\" } }",
+    ] {
+      let (ours, theirs) = spans_of(text);
+      assert_eq!(theirs.len(), 1, "{text}: {theirs:?}");
+      assert_eq!(ours.first(), theirs.first(), "{text}: {ours:?} {theirs:?}");
+      let (code, from, to) = &theirs[0];
+      assert_eq!(code, "smear::syntax::reserved-prefix", "{text}");
+      let at = text.find("r\"x\"").expect("the reserved prefix");
+      assert!(
+        at <= *from && *to <= at + 4,
+        "{text}: the error stands at the prefixed string, not at {from}..{to}"
+      );
+      assert_eq!(
+        ours.iter().filter(|(lent, ..)| lent == code).count(),
+        1,
+        "{text}: the lexer's error is reported once, {ours:?}"
+      );
+      let parsed = Lossless::new()
+        .type_system_document(text, &mut ())
+        .expect("a short text is short enough for a tree");
+      assert_eq!(parsed.tree().syntax().text().to_string(), text);
+    }
   }
 
   /// A typed form's `<` at the end of input, out of a block and in one, and one level down: the

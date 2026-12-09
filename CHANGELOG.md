@@ -107,6 +107,12 @@ All notable changes to Smear are documented in this file.
 - `smear-compiler`: lowering reports a GraphQLx `Expression` as an item of a kind it does not know,
   one refused node as it reports the block around it. No parse reaches it, since lowering enters no
   block.
+- `smear-parser`: the GraphQLx lossless layer recovers inside a block's expression by what its
+  driver reads. A token only a binary operator is, at an operand's head, is a missing operand,
+  reported once and left to the expression as the operator after the hole, so `1 + * 2` is one
+  report that keeps both operators; and junk where an operand stands stops in front of the
+  operator after it. Each mistake is one first error, the same code at the same span as the
+  syntactic layer's.
 - `smear-parser`: a GraphQLx schema position offers a `const { … }` block where its value would be
   an expression, in both layers: at an operator's token or a `(` at a value's head, and after a
   value where no second value may follow at an operator's token, a `>`, a `^`, a `(` or a number

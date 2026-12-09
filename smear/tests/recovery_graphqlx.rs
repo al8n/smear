@@ -1650,6 +1650,227 @@ mod lossless {
     assert_eq!(members, 2, "`b` stays a field of `I`");
   }
 
+  // ── Recovery inside an expression ─────────────────────────────────────────────────────────
+
+  /// The kinds of `node`'s children, its nodes' and its tokens', trivia left out.
+  fn significant(node: &SyntaxNode) -> Vec<K> {
+    node
+      .children_with_tokens()
+      .map(|element| element.kind())
+      .filter(|kind| {
+        !matches!(
+          kind,
+          K::Space | K::Tab | K::Newline | K::Comma | K::Comment | K::Bom
+        )
+      })
+      .collect()
+  }
+
+  /// The first node of `kind` in `tree`, in document order.
+  fn first_of(tree: &SyntaxNode, kind: K) -> SyntaxNode {
+    tree
+      .descendants()
+      .find(|node: &SyntaxNode| node.kind() == kind)
+      .unwrap_or_else(|| panic!("no {kind:?} in the tree"))
+  }
+
+  /// A missing operand where a term stands, in front of an operator, after an operator or after a
+  /// prefix one, is reported once and builds nothing: the operator after the hole is the
+  /// expression's own, and so is junk in front of it, which stops at the operator.
+  #[test]
+  fn a_missing_operand_is_one_report_and_the_operators_stay_the_expressions() {
+    for (inside, shape) in [
+      ("* 2", vec![K::Asterisk, K::IntValue]),
+      (
+        "1 + * 2",
+        vec![K::IntValue, K::Plus, K::Asterisk, K::IntValue],
+      ),
+      ("- * 2", vec![K::Minus, K::Asterisk, K::IntValue]),
+      (
+        "1 + @ * 2",
+        vec![K::IntValue, K::Plus, K::Error, K::Asterisk, K::IntValue],
+      ),
+      ("1 +", vec![K::IntValue, K::Plus]),
+      ("-", vec![K::Minus]),
+    ] {
+      let text = format!("input I {{ a: T = const {{ {inside} }} b: Int }}");
+      let answer = read(&text);
+      assert_eq!(answer.reports, 1, "{text}: one report");
+      let block = first_of(&answer.tree, K::ConstBlock);
+      assert_eq!(
+        significant(&block),
+        [K::Name, K::LBrace, K::Expression, K::RBrace],
+        "{text}: the block closes on its own brace"
+      );
+      assert_eq!(
+        significant(&first_of(&block, K::Expression)),
+        shape,
+        "{text}"
+      );
+      let members = answer
+        .tree
+        .descendants()
+        .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+        .count();
+      assert_eq!(members, 2, "{text}: `b` stays a field of `I`");
+    }
+  }
+
+  /// An operator that dangles in front of the delimiter its production reads next leaves that
+  /// delimiter where it stands: a list its `,`, a parenthesis its `)`, and a map entry its `=>`.
+  /// One report, at the delimiter.
+  #[test]
+  fn a_dangling_operator_leaves_the_delimiter_its_production_reads() {
+    for (inside, owner, shape) in [
+      (
+        "[1 +, 2]",
+        K::ListValue,
+        vec![
+          K::LBracket,
+          K::Expression,
+          K::Separator,
+          K::Expression,
+          K::RBracket,
+        ],
+      ),
+      (
+        "(1 +)",
+        K::ParenValue,
+        vec![K::LParen, K::Expression, K::RParen],
+      ),
+      (
+        "map!{ 1 + => 2 }",
+        K::MapEntry,
+        vec![K::Expression, K::FatArrow, K::Expression],
+      ),
+    ] {
+      let text = format!("input I {{ a: T = const {{ {inside} }} b: Int }}");
+      let answer = read(&text);
+      assert_eq!(answer.reports, 1, "{text}: one report");
+      let node = first_of(&answer.tree, owner);
+      assert_eq!(significant(&node), shape, "{text}");
+      assert_eq!(
+        significant(&first_of(&node, K::Expression)),
+        [K::IntValue, K::Plus],
+        "{text}: the operand the operator dangles behind"
+      );
+    }
+  }
+
+  /// A parenthesis left open by the block's `}` holds its whole expression, reports its `)`
+  /// missing there, and leaves the `}` to the block.
+  #[test]
+  fn an_unclosed_parenthesis_of_operators_leaves_the_block_its_brace() {
+    let text = "input I { a: T = const { (1 + 2 } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1);
+    let block = first_of(&answer.tree, K::ConstBlock);
+    assert_eq!(
+      significant(&block),
+      [K::Name, K::LBrace, K::Expression, K::RBrace]
+    );
+    let paren = first_of(&block, K::ParenValue);
+    assert_eq!(significant(&paren), [K::LParen, K::Expression]);
+    assert_eq!(
+      significant(&first_of(&paren, K::Expression)),
+      [K::IntValue, K::Plus, K::IntValue]
+    );
+  }
+
+  /// The block's mode across the `>` and the `<` that stand around it: entering a block starts
+  /// the count of open `<` at zero, an object's `}` inside a block clears it, and a `>>` a `<` is
+  /// open across is two closers.
+  #[test]
+  fn a_shift_is_read_by_the_count_of_open_angles_the_block_holds() {
+    // A `<` left open outside the block does not reach in: the block's `>>` is one shift.
+    let text = "scalar S<T\ninput I { a: u32 = const { 8 >> 1 } }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "{text}: the `<` left open");
+    let expression = first_of(&first_of(&answer.tree, K::ConstBlock), K::Expression);
+    assert_eq!(
+      significant(&expression),
+      [K::IntValue, K::Shr, K::IntValue],
+      "{text}"
+    );
+
+    // An object's `}` clears the count it held: the `>>` after it is one shift.
+    let text = "input I { a: T = const { { a: Box<u8 } >> 1 } }";
+    let answer = read(text);
+    let expression = first_of(&first_of(&answer.tree, K::ConstBlock), K::Expression);
+    assert_eq!(
+      significant(&expression),
+      [K::ObjectValue, K::Shr, K::IntValue],
+      "{text}"
+    );
+
+    // A `>>` with a `<` open is two closers, and the next block is clean.
+    let text = "input I { a: T = const { [Box<u8, 8 >> 1] } b: U = const { 1 >> 1 } }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "{text}: one report, in the first block");
+    let blocks: Vec<SyntaxNode> = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::ConstBlock)
+      .collect();
+    let [first, second] = &blocks[..] else {
+      panic!("{text}: two blocks, {blocks:?}");
+    };
+    assert!(
+      !first
+        .descendants_with_tokens()
+        .any(|element| element.kind() == K::Shr),
+      "{text}: the first block's `>>` is two closers"
+    );
+    assert_eq!(
+      significant(&first_of(second, K::Expression)),
+      [K::IntValue, K::Shr, K::IntValue],
+      "{text}: the second block is clean"
+    );
+  }
+
+  /// A block left open after an operator runs to the brace that balances it, as an unclosed object
+  /// does: the rest of the type's body is read inside the block, and the type's own brace is the
+  /// block's, so the type is left open at the end of input.
+  #[test]
+  fn a_block_left_open_after_an_operator_runs_to_the_brace_that_balances_it() {
+    let text = "input I { a: u32 = const { 1 +\n  b: u32\n}\n";
+    let answer = read(text);
+    let block = first_of(&answer.tree, K::ConstBlock);
+    let last = text.rfind('}').expect("the type's brace");
+    let range = block.text_range();
+    assert_eq!(
+      usize::from(range.end()),
+      last + 1,
+      "{text}: the block takes the brace that balances it"
+    );
+    assert_eq!(answer.reports, 3, "{text}: as it falls");
+  }
+
+  /// A block of operators in a list, cut short after an operator: one report, and after the block
+  /// the comma is trivia, out of the mode, and `2` is the list's second element.
+  #[test]
+  fn the_mode_is_off_after_a_block_that_ends_on_a_dangling_operator() {
+    let text = "input I { a: [Int] = [const { 1 + }, 2] }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1);
+    let list = first_of(&answer.tree, K::ListValue);
+    assert_eq!(
+      list
+        .children_with_tokens()
+        .map(|element| element.kind())
+        .collect::<Vec<K>>(),
+      [
+        K::LBracket,
+        K::ConstBlock,
+        K::Comma,
+        K::Space,
+        K::IntValue,
+        K::RBracket
+      ],
+      "{text}"
+    );
+  }
+
   // ── Recovery inside a block, by what each production owns ─────────────────────────────────
 
   /// The aggregate a member stands in, the kind of the member's node, and how it is written: the
