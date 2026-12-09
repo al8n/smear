@@ -82,6 +82,14 @@ All notable changes to Smear are documented in this file.
     `use_or_executable_definition`, `executable_document`, `document_item` and `document`, and
     their methods, carry it too. Selection sets, fields, fragments, values with variables, types,
     `use` trees and generics do not.
+- `smear-lexer`!: GraphQLx's lossless doors clamp a raised nesting ceiling to the new
+  `limits::HARD_MAX_GRAPHQLX`, 128, below the `HARD_MAX` of 256 GraphQL's doors keep. GraphQLx's
+  typed forms and its `const { … }` blocks cost a lossless parse heavier native frames a level:
+  four of a block's cycles return short of 487 levels on a 2 MiB debug thread, the depth that
+  keeps 256's 1.9x margin, so a GraphQLx ceiling can be raised only to this value. A request above
+  it is refused with one positioned diagnostic at it. `graphqlx::lossless::LosslessState`'s
+  `parse_ceiling` clamps to it, and `LosslessLimits::parse_ceiling` is unchanged. The value is
+  provisional, until the cycles are measured with a block's operators read.
 - `smear-parser`: a GraphQLx schema position offers a `const { … }` block where its value would be
   an expression, in both layers: at an operator's token or a `(` at a value's head, and after a
   value where no second value may follow at an operator's token, a `>`, a `^`, a `(` or a number

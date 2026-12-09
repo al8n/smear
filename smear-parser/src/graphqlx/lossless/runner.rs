@@ -240,12 +240,18 @@ pub fn parse_document(src: &str) -> Parse {
 /// # The ceiling is clamped, and the clamp is not negotiable
 ///
 /// What this installs as the parse's recursion budget is `min(limits.max_nesting_depth(),
-/// `[`HARD_MAX`](smear_lexer::limits::HARD_MAX)`)`. A request above that maximum is answered with a
-/// positioned diagnostic at the maximum rather than with the depth that was asked for, because
-/// this function builds the parse's context and therefore owns whether it returns or aborts — and
-/// smear cannot see the stack its caller is on. The **lexer's** own tally still reads the
-/// unclamped number; see [`HARD_MAX`](smear_lexer::limits::HARD_MAX) for why only one of the two
-/// has a native-stack cost behind it.
+/// `[`HARD_MAX_GRAPHQLX`](smear_lexer::limits::HARD_MAX_GRAPHQLX)`)`. A request above that maximum
+/// is answered with a positioned diagnostic at the maximum rather than with the depth that was
+/// asked for, because this function builds the parse's context and therefore owns whether it
+/// returns or aborts — and smear cannot see the stack its caller is on. The **lexer's** own tally
+/// still reads the unclamped number; see [`HARD_MAX`](smear_lexer::limits::HARD_MAX) for why only
+/// one of the two has a native-stack cost behind it.
+///
+/// So a GraphQLx lossless nesting ceiling can be raised only to
+/// [`HARD_MAX_GRAPHQLX`](smear_lexer::limits::HARD_MAX_GRAPHQLX), which is lower than the
+/// [`HARD_MAX`](smear_lexer::limits::HARD_MAX) GraphQL's doors clamp to: GraphQLx's typed forms and
+/// its `const { … }` blocks cost a lossless parse heavier native frames a level, and the wall keeps
+/// the same 1.9x margin over the stack they need.
 ///
 /// # One precondition, and the sibling is the way around it
 ///

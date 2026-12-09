@@ -524,8 +524,9 @@ where
 /// probes are not productions, and one of them does so on purpose (below). The depth refusal in
 /// particular cannot come from a production, and the reason is three numbers rather than a wish:
 ///
-/// - Every lossless door installs `min(requested, HARD_MAX)` as the parse's recursion budget, so
-///   no parse this crate performs holds more than the lexer's `HARD_MAX` brackets open.
+/// - Every lossless door installs `min(requested, HARD_MAX)` as the parse's recursion budget, or
+///   GraphQLx's a lower maximum of its own, so no parse this crate performs holds more than the
+///   lexer's `HARD_MAX` brackets open.
 /// - The deepest tree a shipped production materialises at that maximum is **771** green levels:
 ///   an object, a typed object or a map chain inside a GraphQLx `const { … }` block, three levels
 ///   a bracket since every member there is an expression node, `WORST_DOOR_GREEN_TREE` in

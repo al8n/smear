@@ -184,6 +184,10 @@ pub const MAX_GREEN_DEPTH: usize = 1024;
 /// | map `map!{ k => map!{ k => … } }` | 254 | **771** | 3.024 |
 /// | list `[[…]]`, set, parenthesis, a block inside the block | 254 | 517 | 2.024 |
 ///
+/// GraphQLx's doors now clamp a ceiling below `HARD_MAX`, to a maximum of the dialect's own, so its
+/// rows here are what its chains build at `HARD_MAX`'s ceiling: deeper than its doors produce, and
+/// a bound on them from above.
+///
 /// **The number is recorded rather than computed.** The assertions use `GREEN_LEVELS_PER_BRACKET`,
 /// an integer above every row of these tables, rather than a formula fitted to one row.
 const WORST_DOOR_GREEN_TREE: usize = 771;

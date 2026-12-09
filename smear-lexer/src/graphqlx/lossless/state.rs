@@ -1,13 +1,16 @@
 use tokora::state::{LimitExceeded, State, TokenLimiter};
 
-use crate::{handlers::LosslessExtras, limits::LosslessLimits};
+use crate::{
+  handlers::LosslessExtras,
+  limits::{HARD_MAX_GRAPHQLX, LosslessLimits},
+};
 
 /// The state GraphQLx's lossless lexer runs under: the Logos `Extras` of its grammar, and its
 /// [`Lexer::State`](tokora::Lexer::State).
 ///
 /// It holds the lexer's [`LosslessLimits`] and answers their eight reads, each with the limits'
-/// own signature, and whether the lexer is inside a `const { … }` block, with how many `<` are
-/// open there. [`Default`] holds the limits' default, outside a block, which is what a lossless
+/// own signature and all but [`parse_ceiling`](Self::parse_ceiling) with the limits' own answer,
+/// and whether the lexer is inside a `const { … }` block, with how many `<` are open there. [`Default`] holds the limits' default, outside a block, which is what a lossless
 /// parse handed no limits is seeded with. Every lossless door takes [`LosslessLimits`] and builds
 /// the state from them.
 ///
@@ -128,10 +131,21 @@ impl LosslessState {
     self.limits.max_nesting_depth()
   }
 
-  /// The limits' [`parse_ceiling`](LosslessLimits::parse_ceiling).
+  /// The recursion budget a GraphQLx lossless parse runs under: the limits'
+  /// [`max_nesting_depth`](LosslessLimits::max_nesting_depth) clamped to [`HARD_MAX_GRAPHQLX`].
+  ///
+  /// GraphQLx's own wall, below the [`HARD_MAX`](crate::limits::HARD_MAX) the limits'
+  /// [`parse_ceiling`](LosslessLimits::parse_ceiling) clamps GraphQL's parse to: its typed forms
+  /// and its `const { … }` blocks cost heavier native frames. Every GraphQLx lossless door installs
+  /// this number, and the lexer's own tally still reads the unclamped one, as in GraphQL.
   #[inline(always)]
   pub const fn parse_ceiling(&self) -> usize {
-    self.limits.parse_ceiling()
+    let requested = self.limits.max_nesting_depth();
+    if requested < HARD_MAX_GRAPHQLX {
+      requested
+    } else {
+      HARD_MAX_GRAPHQLX
+    }
   }
 
   /// The limits' [`max_produce_events`](LosslessLimits::max_produce_events).
