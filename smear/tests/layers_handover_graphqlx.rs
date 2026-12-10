@@ -1008,6 +1008,373 @@ mod lossless {
     );
   }
 
+  /// The fifteen valid forms the cuts at an item are taken from, their tokens a space apart, each
+  /// the whole document: a constant's value of each kind, a described constant, a list type, an
+  /// alias with and without parameters, a union's members and default, an enum's, a scalar's and
+  /// an interface's default, a field's default between two fields, and a constant in a module.
+  const ITEM_FORMS: [&str; 15] = [
+    "const X : T = A",
+    "const X : T = 1",
+    "\"d\" const X : T = A",
+    "const X : [ T ! ] = [ 1 2 ]",
+    "const S : Shape = const { Circle { r : 1 } }",
+    "const B : Wrap = Box < i32 > ( 1 )",
+    "type A = B",
+    "type A < T > = [ B < T > ] where T : I",
+    "union U = [ A ] | B ! = A",
+    "union U = A | B = const { A { } }",
+    "enum E { A } = A",
+    "scalar S = A",
+    "interface I { a : T } = A",
+    "type T { f : T = A g : T }",
+    "mod m { const X : T = A }",
+  ];
+
+  /// What is wrong with how the two layers read `text`, a cut of a valid form at the type-system
+  /// root, against [`every_cut_at_an_item_is_one_first_error_in_both_layers`]'s laws: nothing,
+  /// or one line for each law it breaks.
+  fn cut_failures(text: &str) -> Vec<String> {
+    let mut ours: Vec<Lent<'_>> = Vec::new();
+    let lossless = Lossless::new()
+      .type_system_document(text, &mut ours)
+      .expect("a short text is short enough for a tree");
+    let mut theirs: Vec<GraphqlxError<&str>> = Vec::new();
+    let syntactic = Syntactic::new().type_system_document(text, &mut theirs);
+    let (ours, theirs) = (spanned(&ours), spanned(&theirs));
+    let mut failures = Vec::new();
+    if let Ok(syntactic) = syntactic {
+      if !ours.is_empty() || !lossless.is_valid() {
+        failures.push(format!(
+          "{text}: the syntactic layer accepts the cut and the lossless layer reports {ours:?}"
+        ));
+      } else if lossless.document() != syntactic.document() {
+        failures.push(format!(
+          "{text}: the projection is not the syntactic layer's document"
+        ));
+      }
+      return failures;
+    }
+    if ours.is_empty() {
+      failures.push(format!("{text}: T1, the lossless layer reports nothing"));
+      return failures;
+    }
+    if theirs.len() != 1 {
+      failures.push(format!(
+        "{text}: the syntactic layer lends {} errors: {theirs:?}",
+        theirs.len()
+      ));
+    }
+    if ours.first() != theirs.first() {
+      failures.push(format!(
+        "{text}: T2, lossless {ours:?}, syntactic {theirs:?}"
+      ));
+    }
+    let openers = unclosed_openers(text);
+    for (code, start, end) in ours.iter().skip(1) {
+      let at_an_opener =
+        code == "smear::syntax::unclosed-delimiter" && *end == start + 1 && openers.contains(start);
+      let at_the_end = code == "smear::syntax::unexpected-end-of-input"
+        && *start == text.len()
+        && *end == text.len();
+      if !(at_an_opener || at_the_end) {
+        failures.push(format!("{text}: T3, {code} at {start}..{end}: {ours:?}"));
+      }
+    }
+    let mut spans: Vec<(usize, usize)> =
+      ours.iter().map(|(_, start, end)| (*start, *end)).collect();
+    spans.sort_unstable();
+    if spans.windows(2).any(|pair| pair[0] == pair[1]) {
+      failures.push(format!(
+        "{text}: D5, two lossless errors share a span: {ours:?}"
+      ));
+    }
+    failures
+  }
+
+  /// Every form of [`ITEM_FORMS`] cut after each of its tokens but the last, bare and behind a
+  /// comment, read at the type-system root. Where the syntactic layer accepts a cut, the lossless
+  /// layer reports nothing and projects to the syntactic layer's document. Everywhere else:
+  ///
+  /// - T1: both layers refuse;
+  /// - T2: the syntactic layer's one error is the lossless layer's first, in code and span;
+  /// - T3: every later lossless error is an opener around the cut left unclosed, at that opener,
+  ///   or the end of input refused where the text ends;
+  /// - D5: no two lossless errors share a primary span.
+  ///
+  /// The bare cuts are 112 points: the forms' 128, less the 16 that are a prefix two forms share.
+  /// Every failure is gathered and named.
+  #[test]
+  fn every_cut_at_an_item_is_one_first_error_in_both_layers() {
+    let mut points: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut failures: Vec<String> = Vec::new();
+    for form in ITEM_FORMS {
+      assert_eq!(
+        spans_of(form),
+        (Vec::new(), Vec::new()),
+        "{form} is a valid text"
+      );
+      let tokens: Vec<&str> = form.split(' ').collect();
+      for cut in 1..tokens.len() {
+        let bare = tokens[..cut].join(" ");
+        points.insert(bare.clone());
+        for text in [bare.clone(), format!("{bare} # c")] {
+          failures.extend(cut_failures(&text));
+        }
+      }
+    }
+    assert_eq!(points.len(), 112, "the cut points");
+    assert!(
+      failures.is_empty(),
+      "{} failures at the cuts:\n{}",
+      failures.len(),
+      failures.join("\n")
+    );
+  }
+
+  /// The twelve tokens the short runs at an item are written in: two operands, a number and a name;
+  /// the brackets a value, a typed form and a type argument open and close; the `=` an item's
+  /// value follows; the two keywords a block and an alias begin with; and an operator.
+  const RUN_ALPHABET: [&str; 12] = [
+    "A", "1", "{", "}", "(", ")", "<", ">", "=", "const", "type", "+",
+  ];
+
+  /// An error as its code, where the root lends one, and its primary span.
+  type Coded = (Option<String>, usize, usize);
+
+  /// How both layers read one text at one root.
+  struct Reading {
+    /// The lossless tree's text.
+    text: String,
+    /// The lossless layer's errors, in the order it emits them.
+    ours: Vec<Coded>,
+    /// Whether the lossless layer found the text a document.
+    valid: bool,
+    /// The syntactic layer's errors.
+    theirs: Spans,
+    /// Whether the syntactic layer accepted the text.
+    accepted: bool,
+    /// Whether both accepted it and the lossless layer's projection is the syntactic document.
+    projects: bool,
+  }
+
+  /// `text` read as a type-system document, through the two layers.
+  fn read_type_system(text: &str) -> Reading {
+    let mut ours: Vec<Lent<'_>> = Vec::new();
+    let lossless = Lossless::new()
+      .type_system_document(text, &mut ours)
+      .expect("a short text is short enough for a tree");
+    let mut theirs: Vec<GraphqlxError<&str>> = Vec::new();
+    let syntactic = Syntactic::new().type_system_document(text, &mut theirs);
+    Reading {
+      text: lossless.tree().syntax().text().to_string(),
+      ours: spanned(&ours)
+        .into_iter()
+        .map(|(code, start, end)| (Some(code), start, end))
+        .collect(),
+      valid: lossless.is_valid(),
+      theirs: spanned(&theirs),
+      accepted: syntactic.is_ok(),
+      projects: syntactic
+        .as_ref()
+        .is_ok_and(|syntactic| lossless.document() == syntactic.document()),
+    }
+  }
+
+  /// `text` read as a mixed document: the lossless tree, whose diagnostics keep a span and no
+  /// code, and the syntactic document root, fail-fast as the layer's are.
+  fn read_mixed(text: &str) -> Reading {
+    use smear::parser::graphqlx::{
+      GraphQLx,
+      ast::Document,
+      error::GraphqlxErrors,
+      lossless::{parse_document, project},
+      syntactic::{GraphqlxLexer, document},
+    };
+    use tokora::{Parse as _, Parser};
+
+    let parse = parse_document(text);
+    let syntactic: Result<Document<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
+      '_,
+      GraphqlxLexer<'_, str>,
+      Document<&str>,
+      GraphqlxErrors<&str>,
+      _,
+      GraphQLx,
+    >(document)
+    .parse_str(text);
+    let theirs = match &syntactic {
+      Ok(_) => Vec::new(),
+      Err(errors) => errors
+        .iter()
+        .map(|error| {
+          let span = error.primary().span();
+          (
+            String::from(error.code().as_str()),
+            span.map_or(0, |span| span.start()),
+            span.map_or(0, |span| span.end()),
+          )
+        })
+        .collect(),
+    };
+    Reading {
+      text: parse.syntax().text().to_string(),
+      ours: parse
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+        .map(|diagnostic| {
+          let span = diagnostic.span();
+          (None, span.start, span.end)
+        })
+        .collect(),
+      valid: !parse.has_errors(),
+      theirs,
+      accepted: syntactic.is_ok(),
+      projects: syntactic
+        .as_ref()
+        .is_ok_and(|syntactic| project(&parse, text).ok().as_ref() == Some(syntactic)),
+    }
+  }
+
+  /// Whether `reading`'s first errors differ, D4: in code and span, or in span where the lossless
+  /// layer keeps no code.
+  fn first_errors_differ(reading: &Reading) -> bool {
+    match (reading.ours.first(), reading.theirs.first()) {
+      (Some((Some(code), start, end)), Some(theirs)) => &(code.clone(), *start, *end) != theirs,
+      (Some((None, start, end)), Some((_, from, to))) => (start, end) != (from, to),
+      _ => true,
+    }
+  }
+
+  /// Whether two of `reading`'s lossless errors share a primary span, D5.
+  fn spans_shared(reading: &Reading) -> bool {
+    let mut spans: Vec<(usize, usize)> = reading
+      .ours
+      .iter()
+      .map(|(_, start, end)| (*start, *end))
+      .collect();
+    spans.sort_unstable();
+    spans.windows(2).any(|pair| pair[0] == pair[1])
+  }
+
+  /// Every sequence of one to three tokens of [`RUN_ALPHABET`], joined by spaces, at an item's end
+  /// and at a field's default: behind a constant's `=` and behind an enum's, each followed by a
+  /// scalar on the next line, at the type-system root and at the mixed root; and behind a field's
+  /// `=` with a field after it, at the type-system root. 1,884 runs at five places, 9,420 texts:
+  ///
+  /// - D1: the lossless tree's text is the source;
+  /// - D2: the syntactic layer accepts exactly when the lossless layer reports nothing;
+  /// - D3: where both accept, the projection is the syntactic layer's document;
+  /// - D4: where both refuse, the syntactic layer's first error is the lossless layer's, in code
+  ///   and span, and at the mixed root, whose tree keeps no code, in span;
+  /// - D5: over the runs that hold no `const`, no two lossless errors share a primary span.
+  ///
+  /// A D4 or a D5 failure is named with both layers' errors, and with the same run at an input
+  /// field's default: one that shows there too is pre-existing and is listed apart from part 3's.
+  #[test]
+  fn every_short_run_at_an_item_reads_alike_in_both_layers() {
+    type Read = fn(&str) -> Reading;
+    let places: [(&str, &str, &str, Read); 5] = [
+      (
+        "type-system",
+        "const X: T = ",
+        "\nscalar Z",
+        read_type_system,
+      ),
+      ("mixed", "const X: T = ", "\nscalar Z", read_mixed),
+      (
+        "type-system",
+        "enum E { A } = ",
+        "\nscalar Z",
+        read_type_system,
+      ),
+      ("mixed", "enum E { A } = ", "\nscalar Z", read_mixed),
+      (
+        "type-system",
+        "type T { f: T = ",
+        " g: T }",
+        read_type_system,
+      ),
+    ];
+    let mut texts = 0usize;
+    let mut accepted = 0usize;
+    let mut ours: Vec<String> = Vec::new();
+    let mut pre_existing: Vec<String> = Vec::new();
+    let mut tokens: Vec<&str> = Vec::with_capacity(3);
+    for length in 1..=3u32 {
+      for index in 0..RUN_ALPHABET.len().pow(length) {
+        tokens.clear();
+        let mut digits = index;
+        for _ in 0..length {
+          tokens.push(RUN_ALPHABET[digits % RUN_ALPHABET.len()]);
+          digits /= RUN_ALPHABET.len();
+        }
+        let run = tokens.join(" ");
+        let holds_const = tokens.contains(&"const");
+        let control = read_type_system(&format!("input I {{ a: T = {run} }}"));
+        for (root, before, after, read) in places {
+          let text = format!("{before}{run}{after}");
+          let reading = read(&text);
+          texts += 1;
+          if reading.text != text {
+            ours.push(format!(
+              "{root} {text:?}: D1, the tree spells {:?}",
+              reading.text
+            ));
+          }
+          if reading.accepted != reading.valid {
+            ours.push(format!(
+              "{root} {text:?}: D2, the syntactic layer {} and the lossless layer reports {:?}",
+              if reading.accepted {
+                "accepts"
+              } else {
+                "refuses"
+              },
+              reading.ours
+            ));
+            continue;
+          }
+          if reading.accepted {
+            accepted += 1;
+            if !reading.projects {
+              ours.push(format!(
+                "{root} {text:?}: D3, the projection is not the syntactic document"
+              ));
+            }
+            continue;
+          }
+          let shown = format!(
+            "{root} {text:?}: lossless {:?}, syntactic {:?}; at an input field's default \
+             lossless {:?}, syntactic {:?}",
+            reading.ours, reading.theirs, control.ours, control.theirs
+          );
+          if first_errors_differ(&reading) {
+            let also = !control.accepted && first_errors_differ(&control);
+            (if also { &mut pre_existing } else { &mut ours }).push(format!("D4, {shown}"));
+          }
+          if !holds_const && spans_shared(&reading) {
+            let also = spans_shared(&control);
+            (if also { &mut pre_existing } else { &mut ours }).push(format!("D5, {shown}"));
+          }
+        }
+      }
+    }
+    // 12 + 12^2 + 12^3 runs, at five places.
+    assert_eq!(texts, 9_420, "the texts");
+    assert!(
+      accepted >= 10,
+      "only {accepted} texts read in both layers, too few for D3 to say much"
+    );
+    assert!(
+      ours.is_empty() && pre_existing.is_empty(),
+      "{} failures of part 3's:\n{}\n\n{} failures an input field's default shows too:\n{}",
+      ours.len(),
+      ours.join("\n"),
+      pre_existing.len(),
+      pre_existing.join("\n")
+    );
+  }
+
   /// A missing operand inside a block, and an operator with nothing after it, is one error in both
   /// layers, at the same token: the token where the operand should stand, or the closer or the
   /// delimiter the operator dangles in front of. The lossless layer reports it once.

@@ -2614,6 +2614,8 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
   for pin in [
     "input I { a: Int = const {-1} }",
     "input I { a: [Int] = [const { 1 + 2 }, 3] }",
+    // At an item's end: the `-1` behind the `{` lexes one way in a block and another outside.
+    "const X: i32 = const {-1}",
   ]
   .into_iter()
   .chain(LOOKS_AHEAD_BESIDE_A_BLOCK.iter().map(|(_, block)| *block))

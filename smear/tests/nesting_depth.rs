@@ -2363,6 +2363,17 @@ fn a_mod_chain_at_twice_the_ceiling_returns_on_the_default_thread() {
   );
 }
 
+/// `type T { f: T = U(U(… 1 …)) }`: [`typed_values`] in a field's default, inside the one `{` of
+/// the object whose field it defaults — `depth + 1` simultaneously open brackets.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn typed_values_in_a_field_default(depth: usize) -> String {
+  format!(
+    "type T {{ f: T = {}1{} }}",
+    "U(".repeat(depth),
+    ")".repeat(depth)
+  )
+}
+
 /// `input I { a: T = U(U(… 1 …)) }`: `depth` typed values, one `(` each, inside the one `{` of the
 /// input object whose member they default — `depth + 1` simultaneously open brackets.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
@@ -3309,6 +3320,90 @@ fn every_cycle_keeps_its_stack_margin() {
   }
 }
 
+/// A value at an item's end, a field's default and a type at an item nest under the budget the
+/// item leaves them: for each position, with no module and with two around the item, the deepest
+/// chain of lists is accepted in both layers with no diagnostic, and one list more is refused, in
+/// the lossless layer by one diagnostic over a tree that spells its text.
+///
+/// `k` modules take `k` brackets of the budget of [`MAX_NESTING_DEPTH`] open brackets, and a
+/// field's default stands inside its fields block's `{`, which takes one more. An item's default
+/// stands under no bracket of its item.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+#[test]
+fn a_default_nests_under_the_budget_its_item_leaves() {
+  use smear::{
+    lexer::tokora::{Parse as _, Parser},
+    parser::graphqlx::{
+      GraphQLx,
+      ast::Document,
+      error::GraphqlxErrors,
+      lossless::parse_document,
+      syntactic::{GraphqlxLexer, document},
+    },
+  };
+
+  fn syntactic(src: &str) -> bool {
+    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
+      document,
+    )
+    .parse_str(src)
+    .is_ok()
+  }
+
+  // Each position: what stands in front of the chain, the token innermost, what stands after it,
+  // and the deepest chain of lists accepted with no module around the item, `k = 0`.
+  let positions: [(&str, &str, &str, &str, usize); 5] = [
+    ("a constant's value", "const X: T = ", "1", "", 24),
+    ("an enum's default", "enum E { A } = ", "1", "", 24),
+    ("a field's default", "type T { f: T = ", "1", " }", 23),
+    ("a union's member", "union U = ", "A", "", 24),
+    ("an alias's type", "type A = ", "B", "", 24),
+  ];
+  for k in [0usize, 2] {
+    for (what, before, inner, after, deepest) in positions {
+      let deepest = deepest - k;
+      let chain = |lists: usize| {
+        format!(
+          "{}{before}{}{inner}{}{after}{}",
+          "mod m { ".repeat(k),
+          "[".repeat(lists),
+          "]".repeat(lists),
+          " }".repeat(k)
+        )
+      };
+      let inside = chain(deepest);
+      assert!(
+        syntactic(&inside),
+        "{what}, k = {k}: {deepest} lists must parse in the syntactic layer"
+      );
+      let parse = parse_document(&inside);
+      assert!(
+        parse.diagnostics().is_empty(),
+        "{what}, k = {k}: {deepest} lists must parse clean in the lossless layer: {:?}",
+        parse.diagnostics()
+      );
+      let over = chain(deepest + 1);
+      assert!(
+        !syntactic(&over),
+        "{what}, k = {k}: {} lists must be refused in the syntactic layer",
+        deepest + 1
+      );
+      let parse = parse_document(&over);
+      assert_eq!(
+        parse.diagnostics().len(),
+        1,
+        "{what}, k = {k}: a refusal is one diagnostic: {:?}",
+        parse.diagnostics()
+      );
+      assert_eq!(
+        parse.syntax().text().to_string(),
+        over,
+        "{what}, k = {k}: the tree spells its text"
+      );
+    }
+  }
+}
+
 /// One row of [`a_typed_form_adds_the_green_levels_its_rows_record`]: the chain's name, how a
 /// chain of a given depth is written, and the green levels its deepest clean parse measures over
 /// `b` open brackets, as `slope * b + offset`.
@@ -3359,8 +3454,16 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
   // The deepest clean chain is the wall's, whatever the ceiling asked above it.
   let wall = HARD_MAX_GRAPHQLX;
   let limits = || LosslessLimits::with_max_nesting_depth(HARD_MAX);
-  let rows: [GreenRow; 10] = [
+  let rows: [GreenRow; 11] = [
     ("typed values", typed_values, 1, 7),
+    // A field's default: its fields block's `{` puts `FieldsDefinition`, `FieldDefinition` and
+    // `DefaultValue` above the value, three levels, as an input field's default does.
+    (
+      "typed values in a field's default",
+      typed_values_in_a_field_default,
+      1,
+      7,
+    ),
     ("typed objects", typed_objects, 2, 5),
     ("blocks in a block", blocks_in_a_block, 2, 5),
     ("parentheses in a block", parens_in_a_block, 2, 5),
@@ -3562,6 +3665,35 @@ fn a_refusal_is_one_diagnostic_at_every_cycle() {
       "typed_object_body",
       nest("P { k: ", "}", DEPTH, "input I { a: T = ", " }"),
     ),
+    // A value at an item's end and a field's default, each a list chain: a constant's value, an
+    // enum's default and a field's.
+    (
+      "item_value_list",
+      nest("[", "]", DEPTH, "const X: T = ", ""),
+    ),
+    (
+      "type_default_list",
+      nest("[", "]", DEPTH, "enum E { A } = ", ""),
+    ),
+    (
+      "field_default_list",
+      nest("[", "]", DEPTH, "type T { f: T = ", " }"),
+    ),
+    // A list type's chain in a union's member, an alias's type and a constant's type. A list type
+    // holds a type, so the type's name stands innermost, written between the openers and the
+    // closers rather than after them as `nest` would put it.
+    (
+      "union_member_list_type",
+      format!("union U = {}A{}", "[".repeat(DEPTH), "]".repeat(DEPTH)),
+    ),
+    (
+      "alias_list_type",
+      format!("type A = {}B{}", "[".repeat(DEPTH), "]".repeat(DEPTH)),
+    ),
+    (
+      "const_list_type",
+      format!("const X: {}T{} = 1", "[".repeat(DEPTH), "]".repeat(DEPTH)),
+    ),
   ];
   // The value cycle inside a `const { … }` block, by the production a chain re-enters at every
   // level, in `BLOCK_CYCLES`' order. Each runs in a child of its own, below.
@@ -3691,9 +3823,9 @@ fn a_refusal_is_one_diagnostic_at_every_cycle() {
   }
 
   // A filtered run that selects nothing exits `ok`, and so does a loop whose `continue` swallowed
-  // every cell. 23 dialect-cycle pairs (4 shared x 2 dialects, plus 6 GraphQLx-only and 9 through
+  // every cell. 29 dialect-cycle pairs (4 shared x 2 dialects, plus 12 GraphQLx-only and 9 through
   // a block) x 4 tails.
-  assert_eq!(cells, 23 * TAILS.len(), "the cell set collapsed");
+  assert_eq!(cells, 29 * TAILS.len(), "the cell set collapsed");
 }
 
 /// A refusal ends the document at **every** document root, not only the mixed one — smear issue
