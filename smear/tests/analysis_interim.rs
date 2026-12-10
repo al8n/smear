@@ -1,9 +1,10 @@
-//! A number with a suffix, a `char` literal, a typed form, a `const { … }` block, a field's default
-//! and a definition's, before the analyzer gives each its meaning: lowering reports each as an item
-//! of a kind it does not know, once for a file and at the form. A value form it lowers as one
-//! refused node, of which coercion says nothing, and a default it lowers not at all. A typed form
-//! and a block are each one node whatever they hold. A custom scalar keeps a list with one inside
-//! it whole, and the list's refused node is never read.
+//! A number with a suffix, a `char` literal, a typed form, a `const { … }` block, a field's default,
+//! a definition's, and a union member that is a list or written with `!`, before the analyzer gives
+//! each its meaning: lowering reports each as an item of a kind it does not know, once for a file
+//! and at the form. A value form it lowers as one refused node, of which coercion says nothing, and
+//! a default or such a member it lowers not at all. A typed form and a block are each one node
+//! whatever they hold. A custom scalar keeps a list with one inside it whole, and the list's
+//! refused node is never read.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -368,6 +369,32 @@ fn a_definitions_default_is_an_unknown_item_and_nothing_more() {
   }
 }
 
+/// A union member that is a list, or that is written with `!`, is one `unknown-item` at the member,
+/// and the first of several is the file's one report. A path member beside it is lowered as one is
+/// today.
+#[test]
+fn a_list_or_non_null_union_member_is_an_unknown_item() {
+  const TYPES: &str = "type A { a: Int }\ntype B { b: Int }\n";
+  for (members, at) in [
+    ("union U = [A] | B\n", (10, 13)),
+    ("union U = A! | B\n", (10, 12)),
+    ("union U = [A] | B!\n", (10, 13)),
+  ] {
+    let text = format!("{members}{TYPES}");
+    let analysis = analyze_text(&text);
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(
+        UNKNOWN_ITEM,
+        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
+      )],
+      "{text:?}"
+    );
+    assert!(!analysis.is_ok(), "{text:?}: a reported member is an error");
+  }
+}
+
 /// The two parser layers lower a suffixed number, a `char` literal, a typed form and a block
 /// alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -399,6 +426,9 @@ fn both_layers_agree() {
     "enum E { A B } = A\n",
     "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
     "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
+    "union U = [A] | B\ntype A { a: Int }\ntype B { b: Int }\n",
+    "union U = A! | B\ntype A { a: Int }\ntype B { b: Int }\n",
+    "union U = [A] | B!\ntype A { a: Int }\ntype B { b: Int }\n",
   ] {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)

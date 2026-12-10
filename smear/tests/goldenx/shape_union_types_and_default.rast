@@ -1,0 +1,31 @@
+Root@0..22
+  Document@0..22
+    UnionTypeDefinition@0..22
+      Name@0..5 "union"
+      Space@5..6 " "
+      DefinitionName@6..8
+        Name@6..7 "U"
+        Space@7..8 " "
+      UnionMemberTypes@8..19
+        Equal@8..9 "="
+        Space@9..10 " "
+        ListType@10..14
+          LBracket@10..11 "["
+          DefinitionTypePath@11..12
+            Path@11..12
+              Name@11..12 "A"
+          RBracket@12..13 "]"
+          Space@13..14 " "
+        Pipe@14..15 "|"
+        Space@15..16 " "
+        DefinitionTypePath@16..18
+          Path@16..17
+            Name@16..17 "B"
+          Bang@17..18 "!"
+        Space@18..19 " "
+      DefaultValue@19..22
+        Equal@19..20 "="
+        Space@20..21 " "
+        EnumValue@21..22
+          Path@21..22
+            Name@21..22 "A"

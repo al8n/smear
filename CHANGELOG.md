@@ -4,6 +4,18 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-parser`!: a GraphQLx union's members are types, in a definition and in an extension, in
+  both layers: a path, a list, and either written with `!`, as in `union Json = string | f64 |
+  [Json]` and `extend union U = [A]`.
+  - **The AST.** `graphqlx::ast::UnionMemberTypes` holds `Type`s where it held `TypePath`s, its
+    container defaulting to `DefaultVec<Type>`.
+  - **The tree.** A path member is a `DefinitionTypePath` node where it was a `TypePath`, holding its
+    `!` as a field's type does, and a list member a `ListType`. The lossless layer's
+    `UnionMemberTypes` wrapper trades `type_paths` for `definition_type_paths` and `list_types`, and
+    a member missing behind a `|` is reported against a type's heads.
+- `smear-compiler`: a GraphQLx union member that is a list, or that is written with `!`, is reported
+  as `smear::graphqlx::unknown-item`, once for a file, at the member, and lowered not at all until
+  the analyzer gives it its meaning. A path member written with no `!` is lowered as before.
 - `smear-parser`!: a GraphQLx scalar, enum, interface or union definition may write a default at its
   end, after its last part, in both layers: `scalar Url = "x"`, `enum E { A B } = A`, `interface
   I { a: Int } = Impl`, `union U = A | B = A`. A union with no members writes none, since its first

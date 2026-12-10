@@ -46,13 +46,10 @@ pub type ImplementInterfaces<
   Container = DefaultVec<TypePath<S, Span, Ty>>,
 > = crate::type_system::ImplementInterfaces<TypePath<S, Span, Ty>, Container, Span>;
 
-/// A GraphQLx union-member clause whose members are generic-capable paths.
-pub type UnionMemberTypes<
-  S,
-  Span = SimpleSpan,
-  Ty = Type<S, Span>,
-  Container = DefaultVec<TypePath<S, Span, Ty>>,
-> = crate::type_system::UnionMemberTypes<TypePath<S, Span, Ty>, Container, Span>;
+/// A GraphQLx union-member clause whose members are types: a generic-capable path, a list, and
+/// either written with `!`.
+pub type UnionMemberTypes<S, Span = SimpleSpan, Ty = Type<S, Span>, Container = DefaultVec<Ty>> =
+  crate::type_system::UnionMemberTypes<Ty, Container, Span>;
 
 /// Definition of the arguments accepted by a field or directive.
 pub type ArgumentsDefinition<

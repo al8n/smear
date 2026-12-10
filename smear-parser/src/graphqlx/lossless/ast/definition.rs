@@ -133,10 +133,12 @@ ast_node!(
 
 ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
-  /// A union's `= A | B` member list.
+  /// A union's `= A | [B]` member list.
   UnionMemberTypes => K::UnionMemberTypes {
-    /// Every member type named, in order.
-    type_paths: many TypePath,
+    /// Every member that is a path type, in order.
+    definition_type_paths: many DefinitionTypePath,
+    /// Every member that is a list type, in order.
+    list_types: many ListType,
   }
 );
 

@@ -106,7 +106,7 @@
 //! what that costs — an `expect` that skips trivia on its accepting branch as well as before it
 //! moves trailing placement across the whole corpus while round-trip, the gap census, the parity
 //! gate, the injection gate and the projection differential all stay green. So the sentence is now
-//! [`CLOSES_ON_TRAILING_TRIVIA`], fifty-two pairings re-derived on every run by
+//! [`CLOSES_ON_TRAILING_TRIVIA`], sixty-five pairings re-derived on every run by
 //! [`only_the_recorded_nodes_close_on_their_trailing_trivia`]. It is nearly twice its GraphQL
 //! twin's length for a reason the constant states: two GraphQLx productions end on a probe for an
 //! optional continuation that is usually not there — `::` for a path, `<` for a definition's name
@@ -368,7 +368,10 @@ const CLOSES_ON_TRAILING_TRIVIA: &[&str] = &[
   "TypeGenerics > ListType",
   "TypePath > Path",
   "TypedValue > Error",
+  "UnionMemberTypes > DefinitionTypePath",
+  "UnionMemberTypes > ListType",
   "UnionTypeDefinition > DefinitionName",
+  "UnionTypeDefinition > UnionMemberTypes",
   "UseDefinition > UseTree",
   "UseTree > Path",
   "VariablesDefinition > Error",
@@ -532,6 +535,10 @@ const SHAPE_CASES: &[(&str, &str)] = &[
   // definition's, committed in front of the default's node because a default follows, which a
   // look-ahead decides and gives back; where none follows it is left outside the definition.
   ("enum_default", "enum E { A } = A"),
+  // A union's members are types: the space after a list member's `]` is the list's, crossed by its
+  // `!` probe, and the space after a member written with `!` is the members', crossed by the `|`
+  // probe after the member's node has closed.
+  ("union_types_and_default", "union U = [A] | B! = A"),
 ];
 
 /// The directory the `.rast` files live in.

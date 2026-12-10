@@ -609,7 +609,7 @@
 //! | [`SelectionSet`](SyntaxKind::SelectionSet) | `Selection+` in `{ }` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
 //! | [`VariablesDefinition`](SyntaxKind::VariablesDefinition) | `Definition+` in `( )` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
 //! | [`ImplementInterfaces`](SyntaxKind::ImplementInterfaces) | `TypePath+` after `implements` | `MissingChild` | kind-level only |
-//! | [`UnionMemberTypes`](SyntaxKind::UnionMemberTypes) | `TypePath+` after `=` | `MissingChild` | kind-level only |
+//! | [`UnionMemberTypes`](SyntaxKind::UnionMemberTypes) | `Type+` after `=` | `MissingChild` | kind-level only |
 //! | [`FieldsDefinition`](SyntaxKind::FieldsDefinition) | `Field+` in `{ }` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
 //! | [`ArgumentsDefinition`](SyntaxKind::ArgumentsDefinition) | `Definition+` in `( )` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
 //! | [`InputFieldsDefinition`](SyntaxKind::InputFieldsDefinition) | `Definition+` in `{ }` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
@@ -6040,14 +6040,13 @@ fn optional_union_members<'src>(
   let Some(clause) = clause else {
     return Ok(None);
   };
-  // `= |? TypePath (| TypePath)*`
+  // `= |? Type (| Type)*`
   let mut cursor = Cursor::new(clause);
   cursor.token(K::Equal, "the `=` before a union's members")?;
-  let listed =
-    cursor.separated_nodes(&[K::TypePath], K::Pipe, Leading::Allowed, "a member type")?;
+  let listed = cursor.separated_nodes(&TYPE_KINDS, K::Pipe, Leading::Allowed, "a member type")?;
   let mut members = Vec::with_capacity(listed.len());
   for child in listed {
-    members.push(cursor.keep(type_path(child, source)?));
+    members.push(cursor.keep(ty(child, source)?));
   }
   let extent = cursor.finish("a token")?;
   Ok(Some((

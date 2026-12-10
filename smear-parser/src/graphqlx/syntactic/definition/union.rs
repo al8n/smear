@@ -24,15 +24,15 @@ where
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
   let _leading = try_pipe(inp)?;
-  let first = type_path(inp)?;
-  let members: Vec<TypePath<GraphqlxSlice<'inp, Src>>> = pipe
-    .ignore_then(type_path)
+  let first = take_type(inp)?;
+  let members: Vec<super::super::ast::Type<GraphqlxSlice<'inp, Src>>> = pipe
+    .ignore_then(take_type)
     .repeated_while::<_, U1>(decide_pipe_tail::<Src, Ctx>)
     .collect_with(Vec::from([first]))
     .parse_input(inp)?;
   let end = members
     .last()
-    .expect("union member clauses contain their first path")
+    .expect("union member clauses contain their first type")
     .span()
     .end();
   Ok(UnionMemberTypes::new(SimpleSpan::new(start, end), members))
@@ -41,7 +41,8 @@ where
 definition_parser!(
   /// Parses a committed GraphQLx union member clause.
   ///
-  /// Qualified member paths are a GraphQLx extension.
+  /// Each member is a type: a qualified, generic-capable path, a list, and either written with `!`,
+  /// a GraphQLx extension.
   ///
   /// See the [GraphQL Union Member Types specification](https://spec.graphql.org/draft/#UnionMemberTypes).
   pub union_members,

@@ -682,6 +682,31 @@ fn four_definitions_write_a_default_at_their_end() {
   assert_eq!(span, SimpleSpan::new(13, 14));
 }
 
+/// A union's members are types: a path, a list, and either written with `!`, in a definition and in
+/// an extension.
+#[test]
+fn a_unions_members_are_types() {
+  let document = drive_str(ast::TypeSystemDocument::graphqlx, "union U = A | [B] | C!")
+    .expect("a union of types");
+  let ast::TypeSystemItem::Definition(described) = &document.definitions()[0] else {
+    panic!("the first item is a definition");
+  };
+  let ast::TypeSystemDefinition::Type(ast::TypeDefinition::Union(union)) = described.node() else {
+    panic!("the first item is a union");
+  };
+  let members = union
+    .member_types()
+    .expect("its members")
+    .target()
+    .members();
+  assert_eq!(members.len(), 3);
+  assert!(matches!(&members[0], ast::Type::Path(path) if !path.required()));
+  assert!(matches!(&members[1], ast::Type::List(_)));
+  assert!(matches!(&members[2], ast::Type::Path(path) if path.required()));
+  assert_eq!(*members[1].span(), SimpleSpan::new(14, 17));
+  drive_str(ast::TypeSystemDocument::graphqlx, "extend union U = [A]").expect("an extension");
+}
+
 /// An object's and an input object's default is derived from their fields, so an `=` after their
 /// body is refused there, against the next item.
 #[test]

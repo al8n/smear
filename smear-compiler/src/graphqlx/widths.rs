@@ -162,7 +162,7 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.type_path(member);
+              self.union_member(member);
             }
           }
         }
@@ -243,7 +243,7 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.type_path(member);
+              self.union_member(member);
             }
           }
         }
@@ -327,13 +327,28 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Reads a path with type arguments: an `implements` entry, a bound, a union member, a root
-  /// operation, or a directive's name.
+  /// Reads a path with type arguments: an `implements` entry, a bound, a root operation, or a
+  /// directive's name.
   fn type_path<S: AsRef<[u8]>>(&mut self, path: &TypePath<S>) {
     self.path(path.path());
     if let Some(arguments) = path.type_generics() {
       for argument in arguments.params() {
         self.ty(argument);
+      }
+    }
+  }
+
+  /// Reads a union member that is a path written with no `!`, as a path with type arguments. A
+  /// list member, or a member written with `!`, has no meaning yet, and nothing of it is read.
+  fn union_member<S: AsRef<[u8]>>(&mut self, member: &Type<S>) {
+    if let Type::Path(path) = member
+      && !path.required()
+    {
+      self.path(path.path());
+      if let Some(arguments) = path.type_generics() {
+        for argument in arguments.params() {
+          self.ty(argument);
+        }
       }
     }
   }

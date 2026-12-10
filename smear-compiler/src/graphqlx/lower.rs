@@ -470,7 +470,7 @@ struct Shape<'d, S> {
   clause: Option<&'d WhereClause<S>>,
   implements: Option<&'d ImplementInterfaces<S>>,
   /// A union's members.
-  union_members: &'d [TypePath<S>],
+  union_members: &'d [Type<S>],
   /// Its applications.
   directives: Option<&'d ConstDirectives<S>>,
   /// An object's or an interface's fields.
@@ -1278,10 +1278,23 @@ impl Lowering<'_, '_, '_> {
       }
       Occurrences::UnionMembers => {
         for member in shape.union_members {
-          let entry = self.type_path(part.site, member, Position::UnionMember);
-          self
-            .builder
-            .push_union_member(part.def, part.contribution, entry);
+          match member {
+            Type::Path(path) if !path.required() => {
+              let entry = self.path_with_arguments(
+                part.site,
+                *path.span(),
+                path.path(),
+                path.type_generics().map(|generics| generics.params()),
+                Position::UnionMember,
+              );
+              self
+                .builder
+                .push_union_member(part.def, part.contribution, entry);
+            }
+            // A list member, or a member written with `!`, has no meaning yet: it is reported where
+            // it is written, and nothing of it is lowered.
+            _ => self.unknown(part.site.source.get(), *member.span()),
+          }
         }
       }
       Occurrences::Applications => {
@@ -2149,13 +2162,33 @@ impl Lowering<'_, '_, '_> {
     path: &TypePath<S>,
     position: Position,
   ) -> TypeExprId {
+    self.path_with_arguments(
+      site,
+      *path.span(),
+      path.path(),
+      path.type_generics().map(|generics| generics.params()),
+      position,
+    )
+  }
+
+  /// Lowers the path `path`, written over `span` with the type arguments `arguments`, as an
+  /// occurrence that is never non-null: [`Self::type_path`]'s, and a union member's that is a path
+  /// written with no `!`.
+  fn path_with_arguments<S: AsRef<[u8]>>(
+    &mut self,
+    site: Site<'_>,
+    span: SimpleSpan,
+    path: &Path<S>,
+    arguments: Option<&[Type<S>]>,
+    position: Position,
+  ) -> TypeExprId {
     let id = self
       .builder
-      .push_type_expr(Location::new(site.source.get(), *path.span()), false);
-    self.path(site, id, path.path(), position);
-    if let Some(generics) = path.type_generics() {
+      .push_type_expr(Location::new(site.source.get(), span), false);
+    self.path(site, id, path, position);
+    if let Some(arguments) = arguments {
       let from = self.type_args.len();
-      for argument in generics.params() {
+      for argument in arguments {
         let argument = self.ty(site, argument, Position::Type);
         self.type_args.push(argument);
       }

@@ -82,9 +82,9 @@ use super::{
   recover::{
     BodyHeader, DERIVED_DEFAULT_HEADS, DESCRIBED_MEMBER_HEADS, DirectiveHeader, FIELDS_BLOCK_HEADS,
     FieldsHeader, Header, Items, NAME_HEADS, OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, PATH_HEADS,
-    ROOT_OPERATION_TYPES_HEADS, ScalarHeader, TYPE_SYSTEM_DEFINITION_HEADS, UNION_MEMBERS_HEADS,
-    UnionHeader, closes_enclosing_block, continues_an_expression, is_number, opener_span,
-    starts_description,
+    ROOT_OPERATION_TYPES_HEADS, ScalarHeader, TYPE_HEADS, TYPE_SYSTEM_DEFINITION_HEADS,
+    UNION_MEMBERS_HEADS, UnionHeader, closes_enclosing_block, continues_an_expression, is_number,
+    opener_span, starts_description,
   },
   trivia::{eat_if, expect, peek_as, peek_kind, peek_signed_number},
   ty::{type_path, type_ref},
@@ -385,10 +385,11 @@ lossless_production! {
     .parse_input(inp)
   }
 
-  /// `= |? TypePath (| TypePath)*`
+  /// `= |? Type (| Type)*`
   ///
   /// **Precondition: the head is `=`.** [`implements_interfaces`]'s shape with a different opener
-  /// and separator, and the same trailing-trivia law.
+  /// and separator, and the same trailing-trivia law. Each member is a type, a path or a list, and
+  /// either with its `!`.
   fn union_member_types<'inp, Src, Ctx>(inp, konst: Constness) {
     node(
       K::UnionMemberTypes.raw(),
@@ -398,11 +399,11 @@ lossless_production! {
         loop {
           if !matches!(
             peek_kind::<Src, Ctx>(inp)?,
-            Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret)
+            Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::LBracket)
           ) {
-            return recover::report_unexpected::<Src, Ctx>(inp, PATH_HEADS);
+            return recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS);
           }
-          type_path::<Src, Ctx>(inp, konst.type_at())?;
+          type_ref::<Src, Ctx>(inp, konst.type_at())?;
           if !eat_if::<Src, Ctx>(inp, Kind::Pipe)? {
             return Ok(());
           }

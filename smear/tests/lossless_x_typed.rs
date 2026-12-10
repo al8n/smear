@@ -3,7 +3,7 @@
 //! Two halves. The **shaped** half, first, is one test per grammar area, each walking a real tree
 //! through the wrappers rather than through
 //! [`SyntaxNode`](smear::parser::graphqlx::lossless::SyntaxNode). The **totality** half, from
-//! [`the_probe_table_is_exactly_the_shipped_inventory`] on, sweeps all 84 wrappers and all 394
+//! [`the_probe_table_is_exactly_the_shipped_inventory`] on, sweeps all 84 wrappers and all 395
 //! getters over the shared corpus and answers five questions the shaped half cannot: whether the
 //! probe table still matches what the crate ships, whether every getter ever *projected* anything,
 //! whether every getter's name states the kind it projects, whether each node kind casts to exactly
@@ -1118,7 +1118,7 @@ wrapper_table! {
   FieldsDefinition { many field_definitions }
   InputFieldsDefinition { many input_value_definitions }
   ImplementInterfaces { many type_paths }
-  UnionMemberTypes { many type_paths }
+  UnionMemberTypes { many definition_type_paths, many list_types }
   DirectiveLocations { toks locations }
   EnumValueDefinition { tok_any description, tok name, opt directives }
   EnumValuesDefinition { many enum_value_definitions }
@@ -1363,7 +1363,7 @@ fn corpus() -> Vec<(String, String)> {
 
 /// Sources this gate adds on top of the corpus, and what each one is for.
 ///
-/// The corpus reaches **every one of the 84 wrappers** on its own and calls all 394 getters, but 79
+/// The corpus reaches **every one of the 84 wrappers** on its own and calls all 395 getters, but 79
 /// of those getters had nothing to project from it: a getter is only exercised by a document that
 /// writes the shape it reaches for, and no corpus entry writes a float inside a set, a map on both
 /// halves of a map entry, a description on an interface, a `where` on an extension, a directive
@@ -1753,7 +1753,7 @@ fn listed<T: core::fmt::Debug>(items: impl IntoIterator<Item = T>) -> String {
 
 /// Getters whose name is not the plain snake of the kind they project, with that projection pinned.
 ///
-/// Twenty-one of 394, in two classes.
+/// Twenty-one of 395, in two classes.
 ///
 /// **Role-named, twenty.** Each names a position the grammar has and the kind space does not.
 /// Fifteen are `description`: divergence 12 removed GraphQL's `Description` node, so a description
@@ -1825,12 +1825,12 @@ fn the_probe_table_is_exactly_the_shipped_inventory() {
   // every comparison below vacuous, so the counts are pinned before they are used.
   assert_eq!(
     shipped.len(),
-    394,
-    "the wrapper sources should declare 394 getters"
+    395,
+    "the wrapper sources should declare 395 getters"
   );
   let shipped_wrappers: BTreeSet<&str> = shipped.iter().map(|g| g.wrapper.as_str()).collect();
   assert_eq!(shipped_wrappers.len(), 84, "…over 84 wrappers");
-  assert_eq!(DECLARED.len(), 394, "the table declares 394 getters");
+  assert_eq!(DECLARED.len(), 395, "the table declares 395 getters");
   assert_eq!(TABLE_WRAPPERS.len(), 84, "…over 84 wrappers");
 
   let table: BTreeSet<(&str, &str, &str)> = DECLARED.iter().copied().collect();
@@ -1863,7 +1863,7 @@ fn every_getter_is_named_for_what_it_projects() {
   // The defect this catches is the one no other gate can see: a getter aimed at a **plausible
   // neighbour** — `interface_type_definitions: many ObjectTypeDefinition` — which compiles,
   // navigates, answers `Some`, round-trips and keeps every byte. Only the name disagrees with the
-  // kind, so the name is what has to be checked, for all 394 rather than for the handful a fixture
+  // kind, so the name is what has to be checked, for all 395 rather than for the handful a fixture
   // happens to count.
   let mut pinned: BTreeSet<(String, String, String, String)> = NAME_EXCEPTIONS
     .iter()
@@ -2047,7 +2047,7 @@ fn every_getter_is_called_and_projects_something() {
      from a getter pointed at a kind that cannot occur:{}",
     listed(reg.unanswered())
   );
-  assert_eq!(reg.getters.len(), 394);
+  assert_eq!(reg.getters.len(), 395);
 }
 
 #[test]
@@ -2107,7 +2107,7 @@ fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
 /// write a set of floats would make one fixture redundant, and nothing would say so —
 /// [`every_added_source_earns_its_place`] is the other half of that guard.
 ///
-/// Note what is *not* here. The corpus reaches all 84 wrappers and calls all 394 getters on its
+/// Note what is *not* here. The corpus reaches all 84 wrappers and calls all 395 getters on its
 /// own; every entry below is a getter with a node to run on and nothing in it to find, which is a
 /// statement about what GraphQLx the corpus writes rather than about what the typed layer can
 /// reach.
@@ -2271,8 +2271,8 @@ fn every_fixture_is_a_document_the_suite_accepts() {
 ///   at putting an `Error` in front of a definition's name. Both fail for the same structural
 ///   reason, which [`a_hole_in_front_of_a_definitions_name_costs_the_whole_definition`] pins: a
 ///   definition that fails outside its body unwinds past its own mark, so the tree keeps sibling
-///   `Error`s at document level and loses the enclosing node entirely. Those wrappers are in
-///   [`UNDISCRIMINATED`].
+///   `Error`s at document level and loses the enclosing node entirely. Those wrappers but
+///   `UnionMemberTypes`, whose members are a path or a list, are in [`UNDISCRIMINATED`].
 ///
 /// One of the six is worth a line on its own. `type T { a: Int ! b: Int }` — the shape the
 /// GraphQL twin uses for this — **parses clean here**, because `Int !` is a non-null marker and the
@@ -2406,13 +2406,13 @@ fn every_recovery_fixture_really_is_malformed() {
 
 /// The getters no tree this gate sweeps ever separates from a kind-blind rival, and why.
 ///
-/// 53 of 394. Every other getter is **measured** to answer differently, at least once, from a
+/// 52 of 395. Every other getter is **measured** to answer differently, at least once, from a
 /// getter of the same arity that ignored kinds entirely — the property that makes this sweep's
 /// fixtures worth anything: over `"{ a }"` a `cast::child` is indistinguishable from "take the
 /// first child", and a suite built out of fixtures like that reports full coverage of a layer it
 /// never tested.
 ///
-/// The 53 fall into four shapes, and none of them is a weak fixture:
+/// The 52 fall into four shapes, and none of them is a weak fixture:
 ///
 /// - **The wanted child is always the node's first, 32.** Every `definition_name`, every
 ///   `extension_name`, every `type_path` and every `path` opens its parent — a typed form's type
@@ -2423,15 +2423,16 @@ fn every_recovery_fixture_really_is_malformed() {
 ///   first token" and "the `Name` token" are the same token in every tree the grammar builds.
 /// - **The node holds exactly one token, and the getter wants it, 8.** `IntValue`, `FloatValue`,
 ///   `StringValue`, `BooleanValue`, `NullValue`, `CharValue`, `BytesValue`, `IdValue`.
-/// - **Every child the node can have is of the projected kind, 5.** `Directives`,
-///   `ImplementInterfaces`, `UnionMemberTypes`, `WhereClause` and `WherePredicate`, whose parents
-///   admit exactly one child kind each and which recovery cannot be made to violate — see
-///   [`RECOVERY_FIXTURES`].
+/// - **Every child the node can have is of the projected kind, 4.** `Directives`,
+///   `ImplementInterfaces`, `WhereClause` and `WherePredicate`, whose parents admit exactly one
+///   child kind each and which recovery cannot be made to violate — see [`RECOVERY_FIXTURES`]. A
+///   union's members are a path or a list, so each of its two getters is separated by the members
+///   of the other kind.
 ///
 /// # The finding: this census is **larger** than the GraphQL twin's, and the design predicted the
 /// opposite
 ///
-/// GraphQL pins 24 of 210, 11.4%. This pins 53 of 394, 13.5% — more, absolutely and
+/// GraphQL pins 24 of 210, 11.4%. This pins 52 of 395, 13.2% — more, absolutely and
 /// proportionally. The design expected fewer, on the reasoning that divergences 1, 2, 10 and 11
 /// replace single-token positions with paths and generics lists, so nodes that held exactly one
 /// child over there hold structure here. **That reasoning has the direction backwards**, and the
@@ -2499,7 +2500,6 @@ const UNDISCRIMINATED: &[(&str, &str)] = &[
   ("TypePath", "path"),
   ("TypedObjectValue", "type_path"),
   ("TypedValue", "type_path"),
-  ("UnionMemberTypes", "type_paths"),
   ("UnionTypeDefinition", "definition_name"),
   ("UnionTypeExtension", "extension_name"),
   ("UseDefinition", "use_token"),
@@ -2530,7 +2530,7 @@ fn every_getter_but_these_answers_differently_from_a_kind_blind_rival() {
   );
   assert_eq!(
     DECLARED.len() - undiscriminated.len(),
-    341,
-    "341 of the 394 getters are proved to beat a kind-blind rival"
+    343,
+    "343 of the 395 getters are proved to beat a kind-blind rival"
   );
 }
