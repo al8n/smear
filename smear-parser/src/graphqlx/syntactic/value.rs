@@ -155,6 +155,33 @@ macro_rules! value_parser {
       GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
     $body
   };
+  // The value dispatch both constant grammars read, generic over the grammar as `@schema_generic`
+  // is and over two constants more: whether the value stands at an item's end, and there whether a
+  // query may begin after the item.
+  (@item_generic $(#[$meta:meta])* $name:ident, $input:ident, $output:ty, $body:block) => {
+    $(#[$meta])*
+    fn $name<'inp, Src, Ctx, const SCHEMA: bool, const ITEM_END: bool, const QUERIES: bool>(
+      $input: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+    ) -> Result<$output, GraphqlxError<'inp, Src, Ctx>>
+    where
+      Src: Source<usize> + ?Sized,
+      GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+      <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+      GraphqlxToken<'inp, Src>:
+        Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+      GraphqlxLexer<'inp, Src>: Lexer<
+        'inp,
+        Source = Src,
+        Token = GraphqlxToken<'inp, Src>,
+        Span = SimpleSpan,
+        Offset = usize,
+        State = smear_lexer::graphqlx::syntactic::SyntacticState,
+      >,
+      Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+      GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+      GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+    $body
+  };
   (
     @impl $(#[$meta:meta])* $visibility:vis $name:ident,
     $input:ident,
@@ -1362,18 +1389,23 @@ value_parser!(
   inp,
   ConstInputValue<GraphqlxSlice<'inp, Src>>,
   [complex, expressions],
-  { const_value_body::<Src, Ctx, false>(inp) }
+  { const_value_body::<Src, Ctx, false, false, false>(inp) }
 );
 
 value_parser!(
-  @schema_generic
+  @item_generic
   /// The dispatch both constant grammars read, written once: [`const_value`] is its instance with
-  /// `SCHEMA` false, and [`schema_value`] its instance with `SCHEMA` true.
+  /// `SCHEMA` false, and [`schema_value`] its instance with `SCHEMA` true, each with `ITEM_END`
+  /// false.
   ///
   /// The schema instance has three outcomes more, each decided after a path by the one token that
   /// follows it: a typed object, a typed value, and the refusal of type arguments that open
-  /// neither. Always inlined, so each instance is one function and a level of nesting costs the
-  /// frames it did when there was one instance.
+  /// neither. With `ITEM_END` the value stands at an item's end, where no typed object may stand at
+  /// its top: a `{` behind a bare path ends the value where `QUERIES` says a query may begin after
+  /// the item, and is refused where it says none may, and a `{` behind type arguments is refused
+  /// wherever the item stands. Only the top is the item's end: the members of what it holds are
+  /// schema values. Always inlined, so each instance is one function and a level of nesting costs
+  /// the frames it did when there was one instance.
   #[inline(always)]
   const_value_body,
   inp,
@@ -1466,7 +1498,7 @@ value_parser!(
     // A path a name began is decided in a schema position by the token after it. Every other value
     // the dispatch built is the value.
     ParseAttempt::Accept(ConstInputValue::Enum(value)) if SCHEMA => {
-      schema_path_value::<Src, Ctx, false>(value, inp)
+      schema_path_value::<Src, Ctx, false, ITEM_END, QUERIES>(value, inp)
     }
     ParseAttempt::Accept(value) => Ok(value),
     ParseAttempt::Decline => match super::peek_kind(inp)? {
@@ -1484,7 +1516,7 @@ value_parser!(
         let path = path(inp)?;
         let value = EnumValue::new(*path.span(), path);
         if SCHEMA {
-          schema_path_value::<Src, Ctx, false>(value, inp)
+          schema_path_value::<Src, Ctx, false, ITEM_END, QUERIES>(value, inp)
         } else {
           Ok(ConstInputValue::Enum(value))
         }
@@ -1505,11 +1537,22 @@ value_parser!(
 /// decided by the one token after it: `<`, `{` and `(` open a typed form, and anything else leaves
 /// the path the value.
 ///
+/// At an item's end, when `ITEM_END` holds, a `{` after the path opens no typed object: the path
+/// is the value where `QUERIES` says a query may begin after the item, and the `{` is that query's,
+/// and the `{` is refused where it says none may, against a block around the typed object.
+///
 /// The path's own loop ended on a declined `::`, which left that token staged, so this reads the
 /// staged token and lexes nothing. Inlined into the schema dispatch, and the typed forms are out of
 /// line, so a schema value that is no typed form carries none of their frame.
 #[inline(always)]
-fn schema_path_value<'inp, Src, Ctx, const IN_BLOCK: bool>(
+fn schema_path_value<
+  'inp,
+  Src,
+  Ctx,
+  const IN_BLOCK: bool,
+  const ITEM_END: bool,
+  const QUERIES: bool,
+>(
   value: EnumValue<GraphqlxSlice<'inp, Src>>,
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<ConstInputValue<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -1531,8 +1574,15 @@ where
   GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   match super::peek_kind(inp)? {
+    Some(SyntacticTokenKind::LBrace) if ITEM_END => {
+      if QUERIES {
+        Ok(ConstInputValue::Enum(value))
+      } else {
+        unexpected_here(inp, Expectation::BlockAtItemEnd)
+      }
+    }
     Some(SyntacticTokenKind::LAngle | SyntacticTokenKind::LBrace | SyntacticTokenKind::LParen) => {
-      typed_form::<Src, Ctx, IN_BLOCK>(value.into_components().source, inp)
+      typed_form::<Src, Ctx, IN_BLOCK, ITEM_END>(value.into_components().source, inp)
     }
     _ => Ok(ConstInputValue::Enum(value)),
   }
@@ -1545,10 +1595,13 @@ where
 /// position's, and inside a block, when `IN_BLOCK` holds, the block's own: each field holds an
 /// expression and a `,` separates the fields, and a typed value holds one expression.
 ///
+/// At an item's end, when `ITEM_END` holds, a `{` behind the type arguments is refused, against a
+/// block around the typed object, since no typed object may stand at an item's end.
+///
 /// Never inlined, and not cold: a schema value that is no typed form carries none of this frame,
 /// and a list of lists costs the native stack what it costs without the typed forms.
 #[inline(never)]
-fn typed_form<'inp, Src, Ctx, const IN_BLOCK: bool>(
+fn typed_form<'inp, Src, Ctx, const IN_BLOCK: bool, const ITEM_END: bool>(
   path: super::ast::Path<GraphqlxSlice<'inp, Src>>,
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<ConstInputValue<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -1594,6 +1647,9 @@ where
     .map_or(path_end, |generics| generics.span().end());
   let ty = TypePath::new(SimpleSpan::new(start, end), path, generics);
   match super::peek_kind(inp)? {
+    Some(SyntacticTokenKind::LBrace) if ITEM_END => {
+      unexpected_here(inp, Expectation::BlockAtItemEnd)
+    }
     Some(SyntacticTokenKind::LBrace) if IN_BLOCK => {
       let (fields, braces) = block_object_fields(inp)?;
       Ok(ConstInputValue::TypedObject(Box::new(
@@ -2114,7 +2170,7 @@ where
     Some(SyntacticTokenKind::Identifier) => block_name(inp),
     Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::DotDot | SyntacticTokenKind::Caret) => {
       let rooted = path(inp)?;
-      schema_path_value::<Src, Ctx, true>(EnumValue::new(*rooted.span(), rooted), inp)
+      schema_path_value::<Src, Ctx, true, false, false>(EnumValue::new(*rooted.span(), rooted), inp)
     }
     Some(SyntacticTokenKind::LParen) => paren_value(inp).map(ConstInputValue::Paren),
     Some(SyntacticTokenKind::LBracket) => block_list_value(inp).map(ConstInputValue::List),
@@ -2163,7 +2219,7 @@ value_parser!(
               _ => {
                 let value =
                   enum_after_first(span.start(), super::ast::Name::new(span, source), inp)?;
-                schema_path_value::<Src, Ctx, true>(value, inp)
+                schema_path_value::<Src, Ctx, true, false, false>(value, inp)
               }
             }
           }
@@ -2566,7 +2622,7 @@ where
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
   GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
-  const_value_body::<Src, Ctx, true>(inp)
+  const_value_body::<Src, Ctx, true, false, false>(inp)
 }
 
 /// Attempts an optional GraphQLx default assignment without consuming when
@@ -2704,6 +2760,132 @@ where
   GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   try_schema_default_value(inp).map(Into::into)
+}
+
+/// A schema value at an item's end, `QUERIES` saying whether a query may begin after the item: a
+/// constant's value and a definition's default, which no typed object may stand at the top of.
+///
+/// [`const_value_body`]'s instance at an item's end, always inlined into its caller, which is
+/// entered once for each item and is no frame of a value's nesting: what the value holds is read
+/// by [`schema_value`] as every member of a schema position's aggregates is.
+#[inline(always)]
+pub(super) fn schema_item_value_body<'inp, Src, Ctx, const QUERIES: bool>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstInputValue<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  const_value_body::<Src, Ctx, true, true, QUERIES>(inp)
+}
+
+/// Parses a committed GraphQLx value at an item's end: a constant's value, or the default a
+/// scalar, an enum, an interface or a union writes after its last part.
+///
+/// Every form [`schema_value`] reads is a value here, but for one at the top: no typed object
+/// stands at an item's end, since the `{` of a typed object is where the next item may begin. A
+/// path followed by `{` is the value, and the `{` is left for what reads next, which a document
+/// that may hold a query reads as one; a path with type arguments followed by `{` is refused at
+/// the `{`, against a `const { … }` block around the typed object. A typed value, `Url("x")`,
+/// stands here as anywhere, and a typed object inside a block or inside an aggregate the value
+/// holds is a member's, as in a schema value.
+pub fn schema_item_value<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstInputValue<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  schema_item_value_body::<Src, Ctx, true>(inp)
+}
+
+/// Attempts an optional GraphQLx default at an item's end without consuming when `=` is absent.
+/// Once the `=` is present its value is committed, and read by [`schema_item_value`].
+///
+/// See [`try_schema_default_value`], whose value is a schema value.
+pub fn try_schema_item_default_value<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ParseAttempt<DefaultInputValue<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  let node_start = inp.cursor_trimmed()?;
+  match try_equal(inp)? {
+    ParseAttempt::Accept(_) => {
+      let value = schema_item_value(inp)?;
+      Ok(ParseAttempt::Accept(DefaultInputValue::new(
+        inp.span_since_trimmed(&node_start),
+        value,
+      )))
+    }
+    ParseAttempt::Decline => Ok(ParseAttempt::Decline),
+  }
+}
+
+/// Parses an optional GraphQLx default at an item's end.
+///
+/// See [`try_schema_item_default_value`].
+pub fn schema_item_default_value<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<Option<DefaultInputValue<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  try_schema_item_default_value(inp).map(Into::into)
 }
 
 macro_rules! graphqlx_value_api {

@@ -156,6 +156,22 @@ pub enum Expectation {
   /// a value where no second value may follow, an operator's, a `>`, a `^` or a number written with
   /// its `-`.
   ConstBlock,
+  /// A `const { … }` block around a typed object at an item's end: what a constant's value and a
+  /// definition's default offer where a `{` follows the path at their top, which no typed object may
+  /// stand at.
+  ///
+  /// Raised at the `{`: behind type arguments wherever the item stands, and behind a bare path where
+  /// no query may begin after the item, at a type-system document's root and in a module's body.
+  BlockAtItemEnd,
+  /// The next item, since the default of an object or an input object is derived from its fields:
+  /// what follows an object's or an input object's body in place of a default.
+  ///
+  /// Raised at the `=`.
+  DerivedDefault,
+  /// A `:`, since a constant takes no type parameter: what follows a constant's name.
+  ///
+  /// Raised at a `<` behind the name.
+  ConstantColon,
 }
 
 /// What a message says was expected, as the object of "expected …": punctuation and keywords in
@@ -214,6 +230,14 @@ impl core::fmt::Display for Expectation {
       Self::Unspecified => Ok(()),
       Self::OperatorOrSeparator => f.write_str("an operator or `,`"),
       Self::ConstBlock => f.write_str("a `const { … }` block around the expression"),
+      Self::BlockAtItemEnd => {
+        f.write_str("a `const { … }` block around a typed object at an item's end")
+      }
+      Self::DerivedDefault => f.write_str(
+        "the next item, since the default of an object or an input object is derived from its \
+         fields",
+      ),
+      Self::ConstantColon => f.write_str("`:`, since a constant takes no type parameter"),
     }
   }
 }

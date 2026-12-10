@@ -2111,6 +2111,96 @@ fn a_module_in_an_executable_document_refuses() {
   }
 }
 
+/// Whether `parse`'s tree is whole: no `Error` and no `Gap` in it, so that what the walk refuses is
+/// the shape the parser built, and not a hole the preflight refuses first.
+fn whole(parse: &smear::parser::graphqlx::lossless::Parse) -> bool {
+  !parse
+    .syntax()
+    .descendants_with_tokens()
+    .any(|element| matches!(element.kind(), K::Error | K::Gap))
+}
+
+#[test]
+fn a_default_an_object_or_an_input_object_writes_refuses() {
+  // Neither writes a default: each derives its own from its fields. The lossless production
+  // reports the `=` and reads the default whole, into a `DefaultValue` as the definition's last
+  // child, so the walk meets a child the definition has no place for and refuses it there.
+  for (src, owner) in [
+    ("type T { a: Int } = x", K::ObjectTypeDefinition),
+    ("type A @d = B", K::ObjectTypeDefinition),
+    ("input I { a: Int } = {}", K::InputObjectTypeDefinition),
+  ] {
+    let parse = parse_document(src);
+    assert!(
+      parse.has_errors(),
+      "{src}: the lossless parser must report it"
+    );
+    assert!(
+      oracle(src).is_err(),
+      "{src}: the syntactic parser must refuse it"
+    );
+    assert!(whole(&parse), "{src}: the default must be read whole");
+    assert_eq!(
+      refuse(src),
+      ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(owner, K::DefaultValue)),
+      "{src}"
+    );
+  }
+}
+
+#[test]
+fn a_typed_object_at_an_items_end_refuses() {
+  // No typed object stands at the top of an item's value, since its `{` is where the next item may
+  // begin. Where no query may begin, at a type-system root, the parser reports the `{` and reads
+  // the typed object whole, so the walk meets one under the `DefaultValue` and refuses it there.
+  for src in [
+    "scalar S = Circle { r: 1 }",
+    "\"d\" scalar S = A { x: 1 }",
+    "enum E { A } = Box<i32> { v: 1 }",
+    "union U = A | B = A { x: 1 }",
+    "interface I { a: Int } = Impl { a: 1 }",
+  ] {
+    let parse = parse_type_system_document(src);
+    assert!(
+      parse.has_errors(),
+      "{src}: the lossless parser must report it"
+    );
+    assert!(
+      type_system_oracle(src).is_err(),
+      "{src}: the syntactic parser must refuse it"
+    );
+    assert!(whole(&parse), "{src}: the typed object must be read whole");
+    let kind = project_type_system_document(&parse, src)
+      .map(|_| ())
+      .expect_err("the projection was expected to refuse")
+      .kind()
+      .clone();
+    assert_eq!(
+      kind,
+      ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::DefaultValue, K::TypedObjectValue)),
+      "{src}"
+    );
+  }
+  // Type arguments in front of the `{` are refused at the mixed root too.
+  assert_eq!(
+    refuse("scalar S = Box<i32> { v: 1 }"),
+    ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::DefaultValue, K::TypedObjectValue))
+  );
+  // Where a query may begin, a bare path's `{` is the next item's: the path is the default.
+  let src = "scalar S = A\n{ x }";
+  assert!(project(&parse_document(src), src).is_ok(), "{src}");
+  // Inside a block or an aggregate, a typed object is a member's, and projects.
+  for src in [
+    "scalar S = const { Circle { r: 1 } }",
+    "scalar S = [Circle { r: 1 }]",
+    "scalar S = { a: Circle { r: 1 } }",
+  ] {
+    let parse = parse_type_system_document(src);
+    assert!(!parse.has_errors(), "{src}");
+    assert!(project_type_system_document(&parse, src).is_ok(), "{src}");
+  }
+}
+
 #[test]
 fn a_where_clause_with_nothing_to_constrain_refuses() {
   // The AST can only hold a `where` inside a `Constrained`, so a clause whose target the tree does
@@ -4352,6 +4442,16 @@ const SITES: &[Site] = &[
     "MissingChild SchemaDefinition",
     Absent::Imaged,
   ),
+  // A default after an object's or an input object's body, which neither writes: reported once at
+  // the `=`, and read whole into a `DefaultValue` the definition may not hold.
+  (
+    "definition.rs",
+    "report",
+    "type T { a: Int } = x",
+    Root::Mixed,
+    "UnexpectedChild ObjectTypeDefinition DefaultValue",
+    Absent::Not,
+  ),
   (
     "extension.rs",
     "report",
@@ -4604,6 +4704,34 @@ const SITES: &[Site] = &[
     Root::Mixed,
     "hole",
     Absent::Not,
+  ),
+  // An item's end. A module's `}` where the value should be is reported and left for the body; a
+  // `{` behind a path where no query may begin is reported, and the typed object read whole; and
+  // type arguments that open neither bracket are reported where the bracket should be, the typed
+  // object built with no body at the top of the item's value.
+  (
+    "value.rs",
+    "report",
+    "mod m { scalar S = }",
+    Root::Mixed,
+    "MissingChild DefaultValue",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "report",
+    "scalar S = Circle { r: 1 }",
+    Root::TypeSystem,
+    "UnexpectedChild DefaultValue TypedObjectValue",
+    Absent::Not,
+  ),
+  (
+    "value.rs",
+    "report",
+    "scalar S = Box<i32>",
+    Root::Mixed,
+    "UnexpectedChild DefaultValue TypedObjectValue",
+    Absent::Imaged,
   ),
   (
     "directive.rs",
@@ -4870,7 +4998,7 @@ fn every_report_and_build_site_has_a_measured_answer() {
   };
   assert_eq!(
     (total("report"), total("unclosed")),
-    (81, 24),
+    (85, 24),
     "the two families' populations"
   );
 

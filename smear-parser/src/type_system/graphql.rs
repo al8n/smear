@@ -1,8 +1,9 @@
-//! The scalar, enum, union and input object type-system carriers and the field definition's, which
-//! GraphQL binds and GraphQLx does not.
+//! The scalar, enum, union and input object type-system carriers and the field and interface
+//! definitions', which GraphQL binds and GraphQLx does not.
 //!
-//! GraphQLx's four kinds take an `implements` clause, and its field a default, and it binds
-//! carriers of its own for them from `crate::generic`, so these compile only with `graphql`.
+//! GraphQLx's four kinds take an `implements` clause, and its field and its interface a default,
+//! and it binds carriers of its own for them from `crate::generic`, so these compile only with
+//! `graphql`.
 
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::{
@@ -811,5 +812,75 @@ impl<Name, Arguments, Type, Directives, Span>
   #[inline]
   pub const fn directives(&self) -> Option<&Directives> {
     self.directives.as_ref()
+  }
+}
+
+/// An interface type definition.
+#[derive(Debug, Clone, PartialEq, Eq, Copy)]
+pub struct InterfaceTypeDefinition<Name, Implements, Directives, Fields, Span = SimpleSpan> {
+  span: Span,
+  name: Name,
+  implements: Option<Implements>,
+  directives: Option<Directives>,
+  fields_definition: Option<Fields>,
+}
+
+impl_node_traits!(
+  InterfaceTypeDefinition<Name, Implements, Directives, Fields, Span>,
+  InterfaceTypeDefinitionComponents,
+  (Span, Name, Option<Implements>, Option<Directives>, Option<Fields>),
+  (span, name, implements, directives, fields_definition),
+  [Name, Implements, Directives, Fields, Span]
+);
+
+impl<Name, Implements, Directives, Fields, Span>
+  InterfaceTypeDefinition<Name, Implements, Directives, Fields, Span>
+{
+  /// Creates an interface type definition in source order.
+  #[inline]
+  pub const fn new(
+    span: Span,
+    name: Name,
+    implements: Option<Implements>,
+    directives: Option<Directives>,
+    fields_definition: Option<Fields>,
+  ) -> Self {
+    Self {
+      span,
+      name,
+      implements,
+      directives,
+      fields_definition,
+    }
+  }
+
+  /// Returns the complete definition span.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the interface name.
+  #[inline]
+  pub const fn name(&self) -> &Name {
+    &self.name
+  }
+
+  /// Returns the optional implements clause.
+  #[inline]
+  pub const fn implements(&self) -> Option<&Implements> {
+    self.implements.as_ref()
+  }
+
+  /// Returns the optional directive collection.
+  #[inline]
+  pub const fn directives(&self) -> Option<&Directives> {
+    self.directives.as_ref()
+  }
+
+  /// Returns the optional fields definition.
+  #[inline]
+  pub const fn fields_definition(&self) -> Option<&Fields> {
+    self.fields_definition.as_ref()
   }
 }

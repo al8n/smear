@@ -74,7 +74,10 @@ definition_parser!(
   }
 );
 
-pub(super) fn union_after_keyword<'inp, Src, Ctx>(
+/// A union's tail after its `union`, its default read at an item's end, `QUERIES` saying whether a
+/// query may begin after it. A union with no members takes no default: an `=` after its directives
+/// opens its members.
+pub(super) fn union_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
 ) -> Result<UnionTypeDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -122,20 +125,27 @@ where
     (ParseAttempt::Decline, None) => None,
     (ParseAttempt::Decline, Some(_)) => unreachable!("a where clause requires union members"),
   };
+  // The second `=` is the default, the first having opened the members.
+  let default_value = if member_types.is_some() {
+    optional_definition_default::<Src, Ctx, QUERIES>(inp)?
+  } else {
+    None
+  };
   Ok(UnionTypeDefinition::new(
     SimpleSpan::new(start, inp.span().end()),
     name,
     implements,
     directives,
     member_types,
+    default_value,
   ))
 }
 
 definition_parser!(
   /// Parses a GraphQLx union type definition.
   ///
-  /// GraphQLx adds generic headers, qualified paths, an `implements` clause, and
-  /// `where` clauses.
+  /// GraphQLx adds generic headers, qualified paths, an `implements` clause, `where` clauses and
+  /// a default after the members.
   ///
   /// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
   pub union_type_definition,
@@ -144,7 +154,7 @@ definition_parser!(
   [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Union)?.start();
-    union_after_keyword(inp, start)
+    union_after_keyword::<Src, Ctx, true>(inp, start)
   }
 );
 
@@ -162,8 +172,8 @@ impl_definition_api!(
 impl_definition_api!(
   /// Parses a GraphQLx union type definition.
   ///
-  /// GraphQLx adds generic headers, qualified paths, an `implements` clause, and
-  /// `where` clauses.
+  /// GraphQLx adds generic headers, qualified paths, an `implements` clause, `where` clauses and
+  /// a default after the members.
   ///
   /// See the [GraphQL Union Type Definition specification](https://spec.graphql.org/draft/#UnionTypeDefinition).
   S,

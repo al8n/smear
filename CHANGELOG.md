@@ -4,6 +4,43 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-parser`!: a GraphQLx scalar, enum, interface or union definition may write a default at its
+  end, after its last part, in both layers: `scalar Url = "x"`, `enum E { A B } = A`, `interface
+  I { a: Int } = Impl`, `union U = A | B = A`. A union with no members writes none, since its first
+  `=` opens the members.
+  - **The rule at an item's end.** No typed object stands at the top of a definition's default,
+    since its `{` is where the next item may begin. Where a query may begin after the item, at a
+    mixed document's root and for a definition parsed on its own, a path followed by `{` is the
+    default, and the `{` is the query's. At a type-system document's root and in a module's body
+    that `{` is refused, against `Expectation::BlockAtItemEnd`, "a `const { … }` block around a
+    typed object at an item's end", and so is a `{` behind type arguments wherever the item stands.
+    A typed value, a block and a typed object inside a block or an aggregate read as anywhere.
+  - **An object's and an input object's default.** Each is derived from its fields, so an `=`
+    after an object's or an input object's body is refused, against `Expectation::DerivedDefault`.
+    The lossless layer reports it once and reads the default whole.
+  - **The AST.** `graphqlx::ast::ScalarTypeDefinition`, `EnumTypeDefinition` and
+    `UnionTypeDefinition` bind `DefaultInputValue` to a new type parameter of their carriers,
+    `DefaultValue`, before `Span`, and `InterfaceTypeDefinition` binds a carrier of GraphQLx's own,
+    GraphQL's with the default after its fields. Each holds `default_value` in a `Box`, so each grows
+    by eight bytes on a 64-bit target, and its `…Components` hold it too. **None of the four
+    carriers is `Copy` any more, and neither are their components:** `ScalarTypeDefinition`,
+    `EnumTypeDefinition`, `UnionTypeDefinition` and `InterfaceTypeDefinition`, with
+    `ScalarTypeDefinitionComponents`, `EnumTypeDefinitionComponents`,
+    `UnionTypeDefinitionComponents` and `InterfaceTypeDefinitionComponents`.
+  - **The productions.** `schema_item_value`, `schema_item_default_value` and
+    `try_schema_item_default_value` read a value at an item's end. What goes on with an expression
+    after a default is refused at its token, against `Expectation::ConstBlock`.
+  - **The tree.** A `DefaultValue` node is the definition's last child, and the lossless layer's
+    `ScalarTypeDefinition`, `EnumTypeDefinition`, `InterfaceTypeDefinition` and
+    `UnionTypeDefinition` wrappers gain `default_value`. The projection refuses a `DefaultValue`
+    under an object or an input object, and a `TypedObjectValue` at the top of a definition's
+    default.
+  - **`Expectation::BlockAtItemEnd` and `Expectation::DerivedDefault`,** and
+    `Expectation::ConstantColon`, "`:`, since a constant takes no type parameter", for a constant's
+    name, which no production reads yet.
+- `smear-compiler`: a GraphQLx scalar's, enum's, interface's or union's default is reported as
+  `smear::graphqlx::unknown-item`, once for a file, at the default from its `=`, until the
+  analyzer gives it its meaning.
 - `smear-parser`!: a GraphQLx field definition may write a default between its type and its
   directives, `f: Int = 1 @deprecated`, read as an input value's default is, in both layers.
   - **The AST.** `graphqlx::ast::FieldDefinition` describes a carrier of GraphQLx's own: GraphQL's,

@@ -8,7 +8,8 @@
 //! GraphQL gives them no `implements` clause, so their definitions and extensions
 //! bind carriers of GraphQLx's own with an `implements` slot after the name, and
 //! the payloads of their extensions are GraphQLx's own as well. A field definition
-//! may write a default, so it binds a carrier of GraphQLx's own too.
+//! may write a default, and so may an interface, so each binds a carrier of
+//! GraphQLx's own too.
 
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
 use tokora::{
@@ -127,13 +128,15 @@ pub type EnumValuesDefinition<
 > = crate::type_system::EnumValuesDefinition<EnumValueDefinition<S, Span>, Container, Span>;
 
 /// A GraphQLx scalar type definition with optional generic parameters, an
-/// optional `implements` clause, and an optional `where` clause that ends it.
+/// optional `implements` clause, an optional `where` clause, and an optional
+/// default that ends it.
 pub type ScalarTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   crate::generic::ScalarTypeDefinition<
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
     WhereClause<S, Span, Ty>,
+    DefaultInputValue<S, Span>,
     Span,
   >;
 
@@ -156,14 +159,15 @@ pub type ObjectTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
 pub type DescribedObjectTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   Described<ObjectTypeDefinition<S, Span, Ty>, S, Span>;
 
-/// A GraphQLx interface type definition with generic declaration and optional
-/// `where` clause before its fields.
+/// A GraphQLx interface type definition with generic declaration, optional
+/// `where` clause before its fields, and an optional default that ends it.
 pub type InterfaceTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  crate::type_system::InterfaceTypeDefinition<
+  crate::generic::InterfaceTypeDefinition<
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
     ConstrainedFieldsDefinition<S, Span, Ty>,
+    DefaultInputValue<S, Span>,
     Span,
   >;
 
@@ -172,13 +176,15 @@ pub type DescribedInterfaceTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Spa
   Described<InterfaceTypeDefinition<S, Span, Ty>, S, Span>;
 
 /// A GraphQLx union type definition with generic declaration, an optional
-/// `implements` clause, and an optional `where` clause after its member paths.
+/// `implements` clause, an optional `where` clause after its member paths, and
+/// an optional default that ends it.
 pub type UnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   crate::generic::UnionTypeDefinition<
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
     Constrained<UnionMemberTypes<S, Span, Ty>, WhereClause<S, Span, Ty>, Span>,
+    DefaultInputValue<S, Span>,
     Span,
   >;
 
@@ -186,14 +192,15 @@ pub type UnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
 pub type DescribedUnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   Described<UnionTypeDefinition<S, Span, Ty>, S, Span>;
 
-/// A GraphQLx enum type definition with optional generic parameters and an
-/// optional `implements` clause.
+/// A GraphQLx enum type definition with optional generic parameters, an
+/// optional `implements` clause, and an optional default that ends it.
 pub type EnumTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   crate::generic::EnumTypeDefinition<
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
     EnumValuesDefinition<S, Span>,
+    DefaultInputValue<S, Span>,
     Span,
   >;
 

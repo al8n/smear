@@ -225,6 +225,15 @@ const SOURCES_WITH_NO_KIND: &[(&str, &str)] = &[
     "the `schema_default_value` production; it builds a DefaultValue node, in a schema position",
   ),
   (
+    "SchemaItemValue",
+    "the `schema_item_value` production; the choice `Value` names, at an item's end, where no \
+     typed object stands at the top, and each arm is a *Value node",
+  ),
+  (
+    "SchemaItemDefaultValue",
+    "the `schema_item_default_value` production; it builds a DefaultValue node, at an item's end",
+  ),
+  (
     "SchemaArgument",
     "the `schema_argument` production; it builds an Argument node, in a schema position",
   ),

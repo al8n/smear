@@ -58,8 +58,9 @@
 //!
 //! A kind of definition this lowering does not know, which only a parser newer than the analyzer
 //! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is a
-//! field's default, which the analyzer gives no meaning yet: the report stands at the default, from
-//! its `=`, and is the file's one `unknown-item` with every other.
+//! field's default, and the default a scalar, an enum, an interface or a union writes at its end,
+//! which the analyzer gives no meaning yet: the report stands at the default, from its `=`, and is
+//! the file's one `unknown-item` with every other.
 //!
 //! # The occurrences
 //!
@@ -182,9 +183,9 @@ use smear_lexer::{
   graphqlx::{LitFloat, LitInt},
 };
 use smear_parser::graphqlx::ast::{
-  self, ConstArgument, ConstDirective, ConstDirectives, ConstInputValue, DefinitionName,
-  DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation, ExtensionName,
-  FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path,
+  self, ConstArgument, ConstDirective, ConstDirectives, ConstInputValue, DefaultInputValue,
+  DefinitionName, DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation,
+  ExtensionName, FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path,
   RootOperationTypeDefinition, StringValue, Type, TypeDefinition, TypeExtension, TypePath,
   TypeSystemDefinition, TypeSystemDirectiveLocation, TypeSystemExtension, TypeSystemItem,
   WhereClause,
@@ -813,7 +814,10 @@ impl Lowering<'_, '_, '_> {
   fn members<S: AsRef<[u8]>>(&mut self, at: Writer, described: &DescribedTypeSystemDefinition<S>) {
     match described.node() {
       TypeSystemDefinition::Type(definition) => match definition {
-        TypeDefinition::Scalar(scalar) => self.type_params(at, scalar.name()),
+        TypeDefinition::Scalar(scalar) => {
+          self.type_params(at, scalar.name());
+          self.definition_default(at, scalar.default_value());
+        }
         TypeDefinition::Object(object) => {
           self.type_params(at, object.name());
           if let Some(fields) = object.fields_definition() {
@@ -825,13 +829,18 @@ impl Lowering<'_, '_, '_> {
           if let Some(fields) = interface.fields_definition() {
             self.fields(at, fields.target().field_definitions());
           }
+          self.definition_default(at, interface.default_value());
         }
-        TypeDefinition::Union(union) => self.type_params(at, union.name()),
+        TypeDefinition::Union(union) => {
+          self.type_params(at, union.name());
+          self.definition_default(at, union.default_value());
+        }
         TypeDefinition::Enum(enumeration) => {
           self.type_params(at, enumeration.name());
           if let Some(values) = enumeration.enum_values_definition() {
             self.enum_values(at, values.enum_value_definitions());
           }
+          self.definition_default(at, enumeration.default_value());
         }
         TypeDefinition::InputObject(input) => {
           self.type_params(at, input.name());
@@ -1002,6 +1011,15 @@ impl Lowering<'_, '_, '_> {
       self
         .builder
         .push_type_param(at.def, sym, Location::new(at.source, *written.as_span()));
+    }
+  }
+
+  /// The default at the end of the scalar, enum, interface or union definition `at` writes, if it
+  /// has one: it has no meaning yet, so it is reported where it is written, from its `=`, and
+  /// nothing of it is lowered.
+  fn definition_default<S>(&mut self, at: Writer, default: Option<&DefaultInputValue<S>>) {
+    if let Some(default) = default {
+      self.unknown(at.source, *default.span());
     }
   }
 

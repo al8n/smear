@@ -1,9 +1,9 @@
-//! A number with a suffix, a `char` literal, a typed form, a `const { … }` block and a field's
-//! default, before the analyzer gives each its meaning: lowering reports each as an item of a kind
-//! it does not know, once for a file and at the form. A value form it lowers as one refused node,
-//! of which coercion says nothing, and a field's default it lowers not at all. A typed form and a
-//! block are each one node whatever they hold. A custom scalar keeps a list with one inside it
-//! whole, and the list's refused node is never read.
+//! A number with a suffix, a `char` literal, a typed form, a `const { … }` block, a field's default
+//! and a definition's, before the analyzer gives each its meaning: lowering reports each as an item
+//! of a kind it does not know, once for a file and at the form. A value form it lowers as one
+//! refused node, of which coercion says nothing, and a default it lowers not at all. A typed form
+//! and a block are each one node whatever they hold. A custom scalar keeps a list with one inside
+//! it whole, and the list's refused node is never read.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -335,6 +335,39 @@ fn a_fields_default_is_an_unknown_item_and_nothing_more() {
   }
 }
 
+/// The default a scalar, an enum, an interface or a union writes at its end is one `unknown-item`
+/// at the default, from its `=` to its value's end, and nothing else.
+#[test]
+fn a_definitions_default_is_an_unknown_item_and_nothing_more() {
+  for (text, at) in [
+    ("scalar S = 0\n", (9, 12)),
+    ("enum E { A B } = A\n", (15, 18)),
+    (
+      "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
+      (23, 26),
+    ),
+    (
+      "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
+      (16, 19),
+    ),
+  ] {
+    let analysis = analyze_text(text);
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(
+        UNKNOWN_ITEM,
+        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
+      )],
+      "{text:?}"
+    );
+    assert!(
+      !analysis.is_ok(),
+      "{text:?}: a reported default is an error"
+    );
+  }
+}
+
 /// The two parser layers lower a suffixed number, a `char` literal, a typed form and a block
 /// alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -362,6 +395,10 @@ fn both_layers_agree() {
     "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = 'a'\n}\n",
     "type T { f: Int = 1 }\n",
     "type T { f: Int = 1 g: Int = 2 }\n",
+    "scalar S = 0\n",
+    "enum E { A B } = A\n",
+    "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
+    "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
   ] {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)

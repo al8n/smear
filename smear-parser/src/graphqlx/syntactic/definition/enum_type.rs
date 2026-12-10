@@ -98,7 +98,9 @@ definition_parser!(
   }
 );
 
-pub(super) fn enum_after_keyword<'inp, Src, Ctx>(
+/// An enum's tail after its `enum`, its default read at an item's end, `QUERIES` saying whether a
+/// query may begin after it.
+pub(super) fn enum_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
 ) -> Result<EnumTypeDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -125,19 +127,22 @@ where
   let directives = optional_const_directives(inp)?;
   let enum_values_definition: Option<EnumValuesDefinition<GraphqlxSlice<'inp, Src>>> =
     try_enum_values_definition(inp)?.into();
+  let default_value = optional_definition_default::<Src, Ctx, QUERIES>(inp)?;
   Ok(EnumTypeDefinition::new(
     SimpleSpan::new(start, inp.span().end()),
     name,
     implements,
     directives,
     enum_values_definition,
+    default_value,
   ))
 }
 
 definition_parser!(
   /// Parses a GraphQLx enum type definition.
   ///
-  /// GraphQLx adds generic headers, qualified paths, and an `implements` clause.
+  /// GraphQLx adds generic headers, qualified paths, an `implements` clause and a default at the
+  /// end.
   ///
   /// See the [GraphQL Enum Type Definition specification](https://spec.graphql.org/draft/#EnumTypeDefinition).
   pub enum_type_definition,
@@ -146,7 +151,7 @@ definition_parser!(
   [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Enum)?.start();
-    enum_after_keyword(inp, start)
+    enum_after_keyword::<Src, Ctx, true>(inp, start)
   }
 );
 
@@ -171,7 +176,8 @@ impl_definition_api!(
 impl_definition_api!(
   /// Parses a GraphQLx enum type definition.
   ///
-  /// GraphQLx adds generic headers, qualified paths, and an `implements` clause.
+  /// GraphQLx adds generic headers, qualified paths, an `implements` clause and a default at the
+  /// end.
   ///
   /// See the [GraphQL Enum Type Definition specification](https://spec.graphql.org/draft/#EnumTypeDefinition).
   S,

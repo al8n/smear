@@ -80,15 +80,18 @@ use super::{
   generic::{definition_name, optional_where_clause},
   recover,
   recover::{
-    BodyHeader, DESCRIBED_MEMBER_HEADS, DirectiveHeader, FIELDS_BLOCK_HEADS, FieldsHeader, Header,
-    Items, NAME_HEADS, OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, PATH_HEADS,
+    BodyHeader, DERIVED_DEFAULT_HEADS, DESCRIBED_MEMBER_HEADS, DirectiveHeader, FIELDS_BLOCK_HEADS,
+    FieldsHeader, Header, Items, NAME_HEADS, OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, PATH_HEADS,
     ROOT_OPERATION_TYPES_HEADS, ScalarHeader, TYPE_SYSTEM_DEFINITION_HEADS, UNION_MEMBERS_HEADS,
     UnionHeader, closes_enclosing_block, continues_an_expression, is_number, opener_span,
     starts_description,
   },
   trivia::{eat_if, expect, peek_as, peek_kind, peek_signed_number},
   ty::{type_path, type_ref},
-  value::{Constness, Member, RunAt, default_value, expression_run},
+  value::{
+    Constness, ItemEnd, Member, RunAt, default_value, expression_run, item_default_value,
+    item_end_follows,
+  },
 };
 
 // The twenty directive-location spellings, from Task 7's macro. Written out per dialect
@@ -616,14 +619,22 @@ lossless_production! {
     Ok(())
   }
 
-  /// `Description? scalar DefinitionName ImplementInterfaces? Directives[Const]? WhereClause?`
+  /// `Description? scalar DefinitionName ImplementInterfaces? Directives[Const]? WhereClause?
+  /// DefaultValue?`
   ///
   /// **Precondition: `mark` was minted before the description, which is already committed, and the
   /// head is an `Identifier` spelled `scalar`.** [`type_system_definition`] establishes both.
   ///
-  /// The `where` ends the definition and forces nothing after it, as a directive definition's
-  /// does, so the next entry's head is what the clause's continuation test must decline on.
-  fn scalar_type_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness) {
+  /// The `where` forces nothing after it, as a directive definition's does, so the next entry's
+  /// head, or the default's `=`, is what the clause's continuation test must decline on. The
+  /// default ends the definition, read at an item's end, `items` saying what the root around it
+  /// reads.
+  fn scalar_type_definition<'inp, Src, Ctx>(
+    inp,
+    mark: EventMark,
+    konst: Constness,
+    items: impl Items,
+  ) {
     node_at(
       mark,
       K::ScalarTypeDefinition.raw(),
@@ -632,7 +643,8 @@ lossless_production! {
         definition_name::<Src, Ctx>(inp, konst.type_at())?;
         optional_implements::<Src, Ctx>(inp, konst)?;
         header_directives::<Src, Ctx>(inp, konst, ScalarHeader)?;
-        optional_where_clause::<Src, Ctx>(inp, konst.type_at())
+        optional_where_clause::<Src, Ctx>(inp, konst.type_at())?;
+        optional_item_default::<Src, Ctx>(inp, konst, items)
       },
     )
     .parse_input(inp)
@@ -640,34 +652,79 @@ lossless_production! {
 
   /// `Description? type DefinitionName ImplementInterfaces? Directives[Const]? WhereClause?
   /// FieldsDefinition?`
-  fn object_type_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness) {
+  ///
+  /// A default after the body is refused by [`refused_default`] and read all the same, `items`
+  /// saying what the root around the definition reads.
+  fn object_type_definition<'inp, Src, Ctx>(
+    inp,
+    mark: EventMark,
+    konst: Constness,
+    items: impl Items,
+  ) {
     node_at(
       mark,
       K::ObjectTypeDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         definition_name::<Src, Ctx>(inp, konst.type_at())?;
-        object_body::<Src, Ctx>(inp, konst)
+        object_body::<Src, Ctx>(inp, konst)?;
+        refused_default::<Src, Ctx>(inp, konst, items)
       },
     )
     .parse_input(inp)
   }
 
-  /// The `interface` form of [`object_type_definition`]'s shape.
+  /// The `interface` form of [`object_type_definition`]'s shape, and a default after the body,
+  /// read at an item's end, which ends the definition.
   ///
-  /// The body is shared rather than copied: the two grammars are identical after their keyword,
-  /// and `syntactic/`'s `object.rs` and `interface.rs` are the same file twice.
-  fn interface_type_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness) {
+  /// The body is shared rather than copied: the two grammars are identical after their keyword up
+  /// to the default, and `syntactic/`'s `object.rs` and `interface.rs` are the same file twice up
+  /// to it too.
+  fn interface_type_definition<'inp, Src, Ctx>(
+    inp,
+    mark: EventMark,
+    konst: Constness,
+    items: impl Items,
+  ) {
     node_at(
       mark,
       K::InterfaceTypeDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         definition_name::<Src, Ctx>(inp, konst.type_at())?;
-        object_body::<Src, Ctx>(inp, konst)
+        object_body::<Src, Ctx>(inp, konst)?;
+        optional_item_default::<Src, Ctx>(inp, konst, items)
       },
     )
     .parse_input(inp)
+  }
+
+  /// `DefaultValue?` at an item's end: the default a scalar, an enum, an interface and a union
+  /// write after their last part, read where an `=` stands at the head, and nothing opened where
+  /// none does. `items` is what the root around the definition reads. [`item_end_follows`] decides
+  /// it.
+  fn optional_item_default<'inp, Src, Ctx>(inp, konst: Constness, items: impl Items) {
+    let mut follows = false;
+    item_end_follows::<Src, Ctx>(inp, ItemEnd::Default, &mut follows)?;
+    if follows {
+      item_default_value::<Src, Ctx>(inp, konst, items)?;
+    }
+    Ok(())
+  }
+
+  /// An `=` after an object's or an input object's body, where no default of theirs is written:
+  /// the default of either is derived from its fields. It is reported once, at the `=`, against
+  /// the next item, and the default is read all the same into a `DefaultValue` as the
+  /// definition's last child, so nothing behind the `=` is reported a second time.
+  /// [`item_end_follows`] decides it.
+  fn refused_default<'inp, Src, Ctx>(inp, konst: Constness, items: impl Items) {
+    let mut follows = false;
+    item_end_follows::<Src, Ctx>(inp, ItemEnd::Default, &mut follows)?;
+    if follows {
+      recover::report_unexpected::<Src, Ctx>(inp, DERIVED_DEFAULT_HEADS)?;
+      item_default_value::<Src, Ctx>(inp, konst, items)?;
+    }
+    Ok(())
   }
 
   /// `ImplementInterfaces?` — the clause every type definition and every type extension may write
@@ -699,7 +756,18 @@ lossless_production! {
   /// parser guards the impossible fourth combination with an
   /// `unreachable!("a where clause requires union members")`, which is the tell that the
   /// constraint is real and not a tidy-up.
-  fn union_type_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness) {
+  ///
+  /// # A default after the members, and only there
+  ///
+  /// A union with members may write a default after them and their clause, read at an item's end,
+  /// which ends the definition: its `=` is the second, the first having opened the members. A union
+  /// with no members has none, since an `=` after its directives opens its members.
+  fn union_type_definition<'inp, Src, Ctx>(
+    inp,
+    mark: EventMark,
+    konst: Constness,
+    items: impl Items,
+  ) {
     node_at(
       mark,
       K::UnionTypeDefinition.raw(),
@@ -708,7 +776,8 @@ lossless_production! {
         definition_name::<Src, Ctx>(inp, konst.type_at())?;
         optional_implements::<Src, Ctx>(inp, konst)?;
         header_directives::<Src, Ctx>(inp, konst, UnionHeader)?;
-        constrained_union_members::<Src, Ctx>(inp, konst)
+        constrained_union_members::<Src, Ctx>(inp, konst)?;
+        optional_item_default::<Src, Ctx>(inp, konst, items)
       },
     )
     .parse_input(inp)
@@ -738,11 +807,17 @@ lossless_production! {
     Ok(())
   }
 
-  /// `Description? enum DefinitionName ImplementInterfaces? Directives[Const]? EnumValuesDefinition?`
+  /// `Description? enum DefinitionName ImplementInterfaces? Directives[Const]? EnumValuesDefinition?
+  /// DefaultValue?`
   ///
   /// The one type definition with **no** `where` clause at all — `enum_after_keyword` does not call
-  /// `try_where_clause` (`definition/enum_type.rs:96-121`).
-  fn enum_type_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness) {
+  /// `try_where_clause`. The default ends the definition, read at an item's end.
+  fn enum_type_definition<'inp, Src, Ctx>(
+    inp,
+    mark: EventMark,
+    konst: Constness,
+    items: impl Items,
+  ) {
     node_at(
       mark,
       K::EnumTypeDefinition.raw(),
@@ -754,7 +829,7 @@ lossless_production! {
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
           enum_values_definition::<Src, Ctx>(inp, konst)?;
         }
-        Ok(())
+        optional_item_default::<Src, Ctx>(inp, konst, items)
       },
     )
     .parse_input(inp)
@@ -764,8 +839,14 @@ lossless_production! {
   /// InputFieldsDefinition?`
   ///
   /// The third of divergence 16's five sites; the constraint is [`constrained_fields`]'s, with the
-  /// input-object block.
-  fn input_object_type_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness) {
+  /// input-object block. A default after the body is refused by [`refused_default`] and read all
+  /// the same.
+  fn input_object_type_definition<'inp, Src, Ctx>(
+    inp,
+    mark: EventMark,
+    konst: Constness,
+    items: impl Items,
+  ) {
     node_at(
       mark,
       K::InputObjectTypeDefinition.raw(),
@@ -774,7 +855,8 @@ lossless_production! {
         definition_name::<Src, Ctx>(inp, konst.type_at())?;
         optional_implements::<Src, Ctx>(inp, konst)?;
         header_directives::<Src, Ctx>(inp, konst, FieldsHeader)?;
-        constrained_fields::<Src, Ctx>(inp, true, konst)
+        constrained_fields::<Src, Ctx>(inp, true, konst)?;
+        refused_default::<Src, Ctx>(inp, konst, items)
       },
     )
     .parse_input(inp)
@@ -904,12 +986,14 @@ lossless_production! {
     items: impl Items,
   ) {
     match peek_as::<Src, Ctx, Keyword>(inp)? {
-      Some(Keyword::Scalar) => scalar_type_definition::<Src, Ctx>(inp, mark, konst),
-      Some(Keyword::Type) => object_type_definition::<Src, Ctx>(inp, mark, konst),
-      Some(Keyword::Interface) => interface_type_definition::<Src, Ctx>(inp, mark, konst),
-      Some(Keyword::Union) => union_type_definition::<Src, Ctx>(inp, mark, konst),
-      Some(Keyword::Enum) => enum_type_definition::<Src, Ctx>(inp, mark, konst),
-      Some(Keyword::Input) => input_object_type_definition::<Src, Ctx>(inp, mark, konst),
+      Some(Keyword::Scalar) => scalar_type_definition::<Src, Ctx>(inp, mark, konst, items),
+      Some(Keyword::Type) => object_type_definition::<Src, Ctx>(inp, mark, konst, items),
+      Some(Keyword::Interface) => interface_type_definition::<Src, Ctx>(inp, mark, konst, items),
+      Some(Keyword::Union) => union_type_definition::<Src, Ctx>(inp, mark, konst, items),
+      Some(Keyword::Enum) => enum_type_definition::<Src, Ctx>(inp, mark, konst, items),
+      Some(Keyword::Input) => {
+        input_object_type_definition::<Src, Ctx>(inp, mark, konst, items)
+      }
       Some(Keyword::Schema) => schema_definition::<Src, Ctx>(inp, mark, konst),
       Some(Keyword::Directive) => directive_definition::<Src, Ctx>(inp, mark, konst, items),
       // A name that is none of the eight, or no name at all. Reported and skipped — `unexpected`

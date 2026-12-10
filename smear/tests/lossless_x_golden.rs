@@ -528,6 +528,10 @@ const SHAPE_CASES: &[(&str, &str)] = &[
   // value's dispatch, and the space after the value is the field's, crossed by the read after the
   // default, as an input value's is.
   ("field_default", "type T { f: Int = 1 }"),
+  // A definition's default, behind its last part: the space between the `}` and the `=` is the
+  // definition's, committed in front of the default's node because a default follows, which a
+  // look-ahead decides and gives back; where none follows it is left outside the definition.
+  ("enum_default", "enum E { A } = A"),
 ];
 
 /// The directory the `.rast` files live in.

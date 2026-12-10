@@ -366,6 +366,40 @@ pub(crate) const COLON_HEADS: &[Kind] = &[Kind::Colon];
 /// as [`FatArrow`](crate::graphqlx::error::Expectation::FatArrow).
 pub(crate) const FAT_ARROW_HEADS: &[Kind] = &[Kind::FatArrow];
 
+/// A `const { … }` block around a typed object at an item's end, `const` and `{`, what a constant's
+/// value and a definition's default report where a `{` follows the path at their top: no typed object
+/// may stand at an item's end. A report through this set renders as
+/// [`BlockAtItemEnd`](crate::graphqlx::error::Expectation::BlockAtItemEnd).
+///
+/// The `{` is named twice so that no other set of this module has these contents: a set is read by
+/// what it holds, and [`CONST_BLOCK_HEADS`] holds the two tokens once each.
+pub(crate) const ITEM_END_BLOCK_HEADS: &[Kind] = &[Kind::Identifier, Kind::LBrace, Kind::LBrace];
+
+/// The next item, what an object or an input object reports where an `=` follows its body: the
+/// default of either is derived from its fields. A report through this set renders as
+/// [`DerivedDefault`](crate::graphqlx::error::Expectation::DerivedDefault).
+///
+/// The `=` is named twice so that no other set of this module has these contents: a set is read by
+/// what it holds, and [`UNION_MEMBERS_HEADS`] holds the `=` once, rendering nothing.
+pub(crate) const DERIVED_DEFAULT_HEADS: &[Kind] = &[Kind::Equal, Kind::Equal];
+
+/// The `:` after a constant's name, what a constant reports where a `<` follows its name: a
+/// constant takes no type parameter. A report through this set renders as
+/// [`ConstantColon`](crate::graphqlx::error::Expectation::ConstantColon).
+///
+/// The `:` is named twice so that no other set of this module has these contents: a set is read by
+/// what it holds, and [`COLON_HEADS`] holds the `:` once.
+pub(crate) const CONSTANT_COLON_HEADS: &[Kind] = &[Kind::Colon, Kind::Colon];
+
+/// The `=` before a constant's value, what a constant reports where its `=` is missing. A report
+/// through this set renders as [`Equal`](crate::graphqlx::error::Expectation::Equal), as a declined
+/// `expect` of the `=` does.
+///
+/// The `=` is named three times so that no other set of this module has these contents: a set is
+/// read by what it holds, [`UNION_MEMBERS_HEADS`] holds the `=` once and renders nothing, and
+/// [`DERIVED_DEFAULT_HEADS`] holds it twice.
+pub(crate) const EQUAL_HEADS: &[Kind] = &[Kind::Equal, Kind::Equal, Kind::Equal];
+
 /// The `{` a set's or a map's members open with after its `!`: what one inside a block reports
 /// where the `{` is missing, since the form reads it rather than expects it. A report through this
 /// set renders as [`LBrace`](crate::graphqlx::error::Expectation::LBrace), as a declined `expect` of
@@ -1152,9 +1186,9 @@ impl Items for SchemaItems {
   const EXECUTABLE: bool = false;
 }
 
-/// Whether `items` reads the executable definitions.
+/// Whether `items` reads the executable definitions: whether a query may begin after an item.
 #[inline]
-fn executable<I: Items>(_: I) -> bool {
+pub(crate) fn executable<I: Items>(_: I) -> bool {
   I::EXECUTABLE
 }
 
@@ -1683,6 +1717,57 @@ lossless_production! {
       *ends = true;
     }
     Ok(())
+  }
+
+  /// At a name a run of an expression at an item's end meets: whether the next item starts there,
+  /// which [`starts_with`] decides of the name by the token behind it, read through the peek window
+  /// as [`name_ends_header`] reads it. Where the window is not read, or the token behind is not
+  /// one, no item starts, and the run reads the name on. Nothing is consumed.
+  fn item_starts<'inp, Src, Ctx>(inp, starts: &mut bool) {
+    let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+    if !restarts_a_root(keyword) {
+      return Ok(());
+    }
+    let mut behind = None;
+    token_behind::<Src, Ctx>(inp, 0, &mut behind)?;
+    if let Some(behind) = behind {
+      *starts = starts_with(keyword, behind.kind, behind.spelled);
+    }
+    Ok(())
+  }
+
+  /// Behind a report a part of an item made at the head without consuming it, where nothing of the
+  /// item reads that head: the head is left where the loop around the item takes it without a
+  /// report of its own, and skipped everywhere else, so that no token carries two reports.
+  ///
+  /// It is left at the end of input; at a `}` while a brace is open, which closes a block the item
+  /// stands in, a module's body; at a string, a description the loop reads; at a `{` where `items`
+  /// reads a shorthand query; and at a name a definition the loop dispatches starts with, which
+  /// [`starts_with`] decides by the token behind it. Anything else is skipped as
+  /// [`unexpected`] skips behind its report, under the allowance read here, before the window is.
+  fn leave_or_skip<'inp, Src, Ctx>(inp, items: impl Items) {
+    let (exhausted, _) = crate::lossless::recover::allowances(
+      inp.token_budget(),
+      inp.state().token().tokens(),
+    );
+    let left = match peek_kind::<Src, Ctx>(inp)? {
+      None | Some(Kind::InlineString | Kind::BlockString) => true,
+      Some(Kind::RBrace) => inp.state().brace_depth() > 0,
+      Some(Kind::LBrace) => executable(items),
+      Some(Kind::Identifier) => {
+        let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+        let mut starts = false;
+        if dispatches(keyword, executable(items)) {
+          item_starts::<Src, Ctx>(inp, &mut starts)?;
+        }
+        starts
+      }
+      Some(_) => false,
+    };
+    if left {
+      return Ok(());
+    }
+    skip_unexpected::<Src, Ctx>(inp, exhausted)
   }
 
   /// Behind the report of a name where a directive definition reads a location, a name whose
