@@ -591,7 +591,9 @@ fn a_field_writes_a_default_between_its_type_and_its_directives() {
 }
 
 /// The scalar of a type-system document's one item.
-fn sdl_scalar(document: &ast::TypeSystemDocument<&str>) -> ast::ScalarTypeDefinition<&str> {
+fn sdl_scalar<'a>(
+  document: &ast::TypeSystemDocument<&'a str>,
+) -> ast::ScalarTypeDefinition<&'a str> {
   let ast::TypeSystemItem::Definition(described) = &document.definitions()[0] else {
     panic!("the first item is a definition");
   };
