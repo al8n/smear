@@ -521,6 +521,13 @@ const SHAPE_CASES: &[(&str, &str)] = &[
     "const_block_expression",
     "input I { a: Int = const { -1 + 2 } }\n",
   ),
+  // ---- The items ----
+  //
+  // A field's default, between its type and the `}`: the space before the default is the type's
+  // path's, crossed by its `::` probe, the space after the `=` is the default's, crossed by the
+  // value's dispatch, and the space after the value is the field's, crossed by the read after the
+  // default, as an input value's is.
+  ("field_default", "type T { f: Int = 1 }"),
 ];
 
 /// The directory the `.rast` files live in.

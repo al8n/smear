@@ -178,8 +178,9 @@ fn each_item_carrier_is_the_size_its_fields_make() {
     ],
     [
       // A span and an optional description around a span, a name, an optional argument list, a
-      // type and an optional directive list: 16 + 88 + 16 + 40 + 40 + 136 + 40.
-      ("field", 376),
+      // type, an optional boxed default and an optional directive list:
+      // 16 + 88 + 16 + 40 + 40 + 136 + 8 + 40.
+      ("field", 384),
       // A span, a definition name, and an optional `implements` clause, directive list and
       // `where` clause: 16 + 96 + 3 × 40.
       ("scalar", 232),

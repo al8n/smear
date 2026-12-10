@@ -4,6 +4,19 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-parser`!: a GraphQLx field definition may write a default between its type and its
+  directives, `f: Int = 1 @deprecated`, read as an input value's default is, in both layers.
+  - **The AST.** `graphqlx::ast::FieldDefinition` describes a carrier of GraphQLx's own: GraphQL's,
+    with `default_value` between its type and its directives, held in a `Box`, so a field grows by
+    eight bytes on a 64-bit target. `graphqlx::ast::FieldDefinitionComponents` is that carrier's,
+    with the default among its fields. Neither is `Copy`.
+  - **The productions.** `field_definition` reads the default and refuses what goes on with an
+    expression after it, against `Expectation::ConstBlock`, as an input value does. A field that
+    writes neither a default nor a directive builds no directive list.
+  - **The tree.** A `FieldDefinition` node holds its `DefaultValue` between its type and its
+    directives, and the lossless layer's `FieldDefinition` wrapper gains `default_value`.
+- `smear-compiler`: a GraphQLx field's default is reported as `smear::graphqlx::unknown-item`, once
+  for a file, at the default from its `=`, until the analyzer gives it its meaning.
 - `smear-parser`!: a GraphQLx schema position reads the typed forms: a path followed by `{` is a
   typed object, `Point { x: 1 }`, and a path followed by `(` is a typed value, `Url("x")`, each
   with type arguments between when `<` follows the path, as in `Box<i32> {}`. The next significant

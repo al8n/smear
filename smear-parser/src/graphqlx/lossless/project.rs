@@ -724,20 +724,22 @@ use crate::{
 // and `imports_granularity = "Crate"` re-folds any two statements a comment does not separate — so
 // the comments between them are load-bearing rather than decorative.
 //
-// All three hold **shared, dialect-free** AST carriers with no spelling under `graphqlx::ast`, and
-// a projection has to construct every one of them.
+// All three hold AST carriers with no spelling under `graphqlx::ast`, and a projection has to
+// construct every one of them.
 
-// The undescribed cores five `Described<…>` aliases wrap, and the three `…Data` enums the object,
-// interface and schema extensions encode their alternatives in. The scalar, union, enum and input
-// object extensions' four are this dialect's own and come in through `graphqlx::ast` above, with
-// the `Extension…` payloads every one of the seven enums holds its data-carrying alternatives in.
+// The undescribed cores the `Described<…>` aliases wrap, but a field's, and the three `…Data` enums
+// the object, interface and schema extensions encode their alternatives in. The scalar, union, enum
+// and input object extensions' four are this dialect's own and come in through `graphqlx::ast`
+// above, with the `Extension…` payloads every one of the seven enums holds its data-carrying
+// alternatives in.
 use crate::type_system::{
-  DirectiveDefinition, EnumValueDefinition, FieldDefinition, InputValueDefinition,
-  InterfaceTypeExtensionData, ObjectTypeExtensionData, SchemaExtensionData,
+  DirectiveDefinition, EnumValueDefinition, InputValueDefinition, InterfaceTypeExtensionData,
+  ObjectTypeExtensionData, SchemaExtensionData,
 };
 
-// The target six definitions and extensions hold their `where` clause with.
-use crate::generic::Constrained;
+// The target six definitions and extensions hold their `where` clause with, and the undescribed
+// core of a field definition, which is this dialect's own: it holds a default.
+use crate::generic::{Constrained, FieldDefinition};
 
 // The type carrier this dialect's `Type` stands behind a `Nest`. The enum names its pointee
 // inline rather than aliasing it, so the projection has to as well.
@@ -6029,7 +6031,7 @@ fn field_definition<'src>(
   node: Node<'_>,
   source: &'src str,
 ) -> Out<(crate::graphqlx::ast::FieldDefinition<&'src str>, TextRange)> {
-  // `Description? Name ArgumentsDefinition? : Type Directives[Const]?`
+  // `Description? Name ArgumentsDefinition? : Type DefaultValue? Directives[Const]?`
   let mut cursor = Cursor::new(node);
   let description_token = cursor.opt_description();
   // One span for both halves, description included — trunk's rule for this node, see the module
@@ -6041,6 +6043,7 @@ fn field_definition<'src>(
   let arguments_node = cursor.opt_node(K::ArgumentsDefinition);
   cursor.token(K::Colon, "the `:` before a field's type")?;
   let type_node = cursor.one_of(&TYPE_KINDS, "a type reference")?;
+  let default_node = cursor.opt_node(K::DefaultValue);
   let directives_node = cursor.opt_node(K::Directives);
   cursor.end()?;
 
@@ -6048,6 +6051,7 @@ fn field_definition<'src>(
   let arguments_definition =
     cursor.keep_opt(optional_arguments_definition(arguments_node, source)?);
   let ty = cursor.keep(ty(type_node, source)?);
+  let default_value = cursor.keep_opt(optional_default_value::<Schema>(default_node, source)?);
   let directives = cursor.keep_optional(optional_const_directives::<Schema>(
     directives_node,
     source,
@@ -6059,7 +6063,14 @@ fn field_definition<'src>(
     Described::new(
       span,
       description,
-      FieldDefinition::new(span, name, arguments_definition, ty, directives),
+      FieldDefinition::new(
+        span,
+        name,
+        arguments_definition,
+        ty,
+        default_value.map(Box::new),
+        directives,
+      ),
     ),
     extent,
   ))

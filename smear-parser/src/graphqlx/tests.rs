@@ -546,6 +546,50 @@ fn a_schema_position_reads_the_typed_forms_and_a_constant_one_does_not() {
   assert!(drive_str(ast::ConstInputValue::graphqlx_schema, "Box<i32> 1").is_err());
 }
 
+/// A field's default stands between its type and its directives and spans from its `=`; a field
+/// that writes neither has neither. A typed form is a field's default as it is an input value's,
+/// and what goes on with an expression after the default is refused at its operator, against the
+/// block.
+#[test]
+fn a_field_writes_a_default_between_its_type_and_its_directives() {
+  let field = drive_str(ast::FieldDefinition::graphqlx, "f: Int = 1 @deprecated").expect("a field");
+  let default = field.default_value().expect("a default");
+  assert_eq!(*default.span(), SimpleSpan::new(7, 10));
+  assert!(matches!(default.value(), ast::ConstInputValue::Int(_)));
+  assert_eq!(
+    field
+      .directives()
+      .expect("its directives")
+      .directives()
+      .len(),
+    1
+  );
+  assert_eq!(*field.span(), SimpleSpan::new(0, 22));
+
+  let bare = drive_str(ast::FieldDefinition::graphqlx, "f: Int").expect("a field");
+  assert!(bare.default_value().is_none());
+  assert!(bare.directives().is_none());
+
+  let directed = drive_str(ast::FieldDefinition::graphqlx, "f: Int @d").expect("a field");
+  assert!(directed.default_value().is_none());
+  assert!(directed.directives().is_some());
+
+  let typed =
+    drive_str(ast::FieldDefinition::graphqlx, "f: Shape = Circle { r: 1 }").expect("a field");
+  assert!(matches!(
+    typed.default_value().map(|default| default.value()),
+    Some(ast::ConstInputValue::TypedObject(_))
+  ));
+
+  let span = assert_unexpected(
+    |inp| ast::FieldDefinition::graphqlx(inp).map(|_| ()),
+    "f: Int = 1 + 2",
+    Expectation::ConstBlock,
+    Some(SyntacticTokenKind::Plus),
+  );
+  assert_eq!(span, SimpleSpan::new(11, 12));
+}
+
 /// A rewind across a block restores the lexer to its state before the block, so what is read after
 /// the rewind is lexed outside the block's mode: the prefixed string the block held is a name and a
 /// string again.

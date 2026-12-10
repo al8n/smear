@@ -248,7 +248,11 @@ lossless_production! {
     .parse_input(inp)
   }
 
-  /// `Description? Name ArgumentsDefinition? : Type Directives[Const]?`
+  /// `Description? Name ArgumentsDefinition? : Type DefaultValue? Directives[Const]?`
+  ///
+  /// A field's default is [`input_value_definition`]'s, read by the same three steps after the
+  /// type: the default, the run of an expression after it in a schema position, and the
+  /// directives. A field stands in a list that closes with `}`.
   fn field_definition<'inp, Src, Ctx>(inp, konst: Constness) {
     node(
       K::FieldDefinition.raw(),
@@ -262,6 +266,16 @@ lossless_production! {
         }
         expect::<Src, Ctx>(inp, Kind::Colon)?;
         type_ref::<Src, Ctx>(inp, konst.type_at())?;
+        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal) {
+          default_value::<Src, Ctx>(inp, konst, Member::InBraces)?;
+          if konst == Constness::Schema
+            && let Some(head) = peek_kind::<Src, Ctx>(inp)?
+            && (continues_an_expression(head)
+              || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?))
+          {
+            expression_run::<Src, Ctx>(inp, RunAt::AfterMember(Member::InBraces))?;
+          }
+        }
         directives::<Src, Ctx>(inp, konst)
       },
     )

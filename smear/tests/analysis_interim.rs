@@ -1,8 +1,9 @@
-//! A number with a suffix, a `char` literal, a typed form and a `const { … }` block, before the
-//! analyzer gives each its meaning: lowering reports each as an item of a kind it does not know,
-//! once for a file and at the form, and lowers it as one refused node, of which coercion says
-//! nothing. A typed form and a block are each one node whatever they hold. A custom scalar keeps a list with one inside it whole, and the list's
-//! refused node is never read.
+//! A number with a suffix, a `char` literal, a typed form, a `const { … }` block and a field's
+//! default, before the analyzer gives each its meaning: lowering reports each as an item of a kind
+//! it does not know, once for a file and at the form. A value form it lowers as one refused node,
+//! of which coercion says nothing, and a field's default it lowers not at all. A typed form and a
+//! block are each one node whatever they hold. A custom scalar keeps a list with one inside it
+//! whole, and the list's refused node is never read.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -309,6 +310,31 @@ fn a_block_and_a_char_are_one_report() {
   );
 }
 
+/// A field's default is one `unknown-item` at the default, from its `=` to its value's end, and
+/// nothing else, and a second one in the file adds no report.
+#[test]
+fn a_fields_default_is_an_unknown_item_and_nothing_more() {
+  for text in [
+    "type T { f: Int = 1 }\n",
+    "type T { f: Int = 1 g: Int = 2 }\n",
+  ] {
+    let analysis = analyze_text(text);
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(
+        UNKNOWN_ITEM,
+        Location::new(schema.get(), SimpleSpan::new(16, 19))
+      )],
+      "{text:?}"
+    );
+    assert!(
+      !analysis.is_ok(),
+      "{text:?}: a reported default is an error"
+    );
+  }
+}
+
 /// The two parser layers lower a suffixed number, a `char` literal, a typed form and a block
 /// alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -334,6 +360,8 @@ fn both_layers_agree() {
     "input I { b: bytes = const { b\"x\" } }\n",
     "input L { xs: [u8] = [1, const { 2 * 3 }, 3] }\n",
     "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = 'a'\n}\n",
+    "type T { f: Int = 1 }\n",
+    "type T { f: Int = 1 g: Int = 2 }\n",
   ] {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)

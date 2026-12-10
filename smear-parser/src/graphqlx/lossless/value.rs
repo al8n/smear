@@ -192,8 +192,8 @@ pub(crate) enum Member {
   /// No member's: a list's element, a set's member, a map entry's key or value, or the one value a
   /// typed value holds.
   No,
-  /// A member of a list that closes with `}`: an object's field, or an input object's field and its
-  /// default.
+  /// A member of a list that closes with `}`: an object's field, an input object's field and its
+  /// default, or a field definition's default.
   InBraces,
   /// A member of a list that closes with `)`: a directive's argument, or an argument definition and
   /// its default.

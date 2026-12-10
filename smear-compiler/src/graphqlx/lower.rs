@@ -57,7 +57,9 @@
 //! written, and no argument of the built-in library is counted.
 //!
 //! A kind of definition this lowering does not know, which only a parser newer than the analyzer
-//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered.
+//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is a
+//! field's default, which the analyzer gives no meaning yet: the report stands at the default, from
+//! its `=`, and is the file's one `unknown-item` with every other.
 //!
 //! # The occurrences
 //!
@@ -1004,6 +1006,8 @@ impl Lowering<'_, '_, '_> {
   }
 
   /// The fields `fields`, which `at` writes, as direct members, each id noted for its arguments.
+  /// A field's default has no meaning yet: it is reported where it is written, from its `=`, and
+  /// nothing of it is lowered.
   fn fields<S: AsRef<[u8]>>(&mut self, at: Writer, fields: &[FieldDefinition<S>]) {
     for field in fields {
       let id = self.member(
@@ -1014,6 +1018,9 @@ impl Lowering<'_, '_, '_> {
         field.description(),
       );
       self.field_ids.push(id);
+      if let Some(default) = field.default_value() {
+        self.unknown(at.source, *default.span());
+      }
     }
   }
 

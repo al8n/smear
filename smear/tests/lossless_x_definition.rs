@@ -138,6 +138,54 @@ fn a_field_definition_holds_its_arguments_type_and_directives() {
   );
 }
 
+/// A field's default stands between its type and its directives, a `DefaultValue` as an input
+/// value's is: the `=` and the value, with the space after the value left to the field.
+#[test]
+fn a_field_definition_holds_its_default_between_its_type_and_its_directives() {
+  assert_eq!(
+    kinds!(parse_field_definition, "f: Int = 1 @d"),
+    vec![
+      K::Root,
+      K::FieldDefinition,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefaultValue,
+      K::IntValue,
+      K::Directives,
+      K::Directive,
+      K::TypePath,
+      K::Path
+    ]
+  );
+  assert!(!parse_field_definition("f: Int = 1 @d").has_errors());
+  assert_eq!(
+    node_text!(parse_field_definition, "f: Int = 1 @d", K::DefaultValue).as_deref(),
+    Some("= 1")
+  );
+  assert_eq!(
+    kinds!(parse_type_system_definition, "type T { f: Int = 1 }"),
+    vec![
+      K::Root,
+      K::ObjectTypeDefinition,
+      K::DefinitionName,
+      K::FieldsDefinition,
+      K::FieldDefinition,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefaultValue,
+      K::IntValue
+    ]
+  );
+  assert!(
+    parse_field_definition("f: Int = 1 + 2").has_errors(),
+    "an expression after the default is refused, against the block"
+  );
+  assert_eq!(
+    text!(parse_field_definition, "f: Int = 1 + 2"),
+    "f: Int = 1 + 2"
+  );
+}
+
 #[test]
 fn the_three_delimited_member_blocks_are_three_node_kinds() {
   assert_eq!(

@@ -3,7 +3,7 @@
 //! Two halves. The **shaped** half, first, is one test per grammar area, each walking a real tree
 //! through the wrappers rather than through
 //! [`SyntaxNode`](smear::parser::graphqlx::lossless::SyntaxNode). The **totality** half, from
-//! [`the_probe_table_is_exactly_the_shipped_inventory`] on, sweeps all 84 wrappers and all 389
+//! [`the_probe_table_is_exactly_the_shipped_inventory`] on, sweeps all 84 wrappers and all 390
 //! getters over the shared corpus and answers five questions the shaped half cannot: whether the
 //! probe table still matches what the crate ships, whether every getter ever *projected* anything,
 //! whether every getter's name states the kind it projects, whether each node kind casts to exactly
@@ -1113,7 +1113,7 @@ wrapper_table! {
   ArgumentsDefinition { many input_value_definitions }
   FieldDefinition {
     tok_any description, tok name, opt arguments_definition, opt definition_type_path,
-    opt list_type, opt directives,
+    opt list_type, opt default_value, opt directives,
   }
   FieldsDefinition { many field_definitions }
   InputFieldsDefinition { many input_value_definitions }
@@ -1363,13 +1363,13 @@ fn corpus() -> Vec<(String, String)> {
 
 /// Sources this gate adds on top of the corpus, and what each one is for.
 ///
-/// The corpus reaches **every one of the 84 wrappers** on its own and calls all 389 getters, but 81
+/// The corpus reaches **every one of the 84 wrappers** on its own and calls all 390 getters, but 82
 /// of those getters had nothing to project from it: a getter is only exercised by a document that
 /// writes the shape it reaches for, and no corpus entry writes a float inside a set, a map on both
 /// halves of a map entry, a description on a scalar, a `where` on an extension, a directive
-/// definition's own directives, most kinds of item inside a module, or a block that holds a float,
-/// a boolean or a variable, or stands in a set, an object or a typed value. These eight are that
-/// complement and nothing else — they were written against the measured list in
+/// definition's own directives, most kinds of item inside a module, a field's default, or a block
+/// that holds a float, a boolean or a variable, or stands in a set, an object or a typed value.
+/// These nine are that complement and nothing else — they were written against the measured list in
 /// [`CORPUS_CANNOT_PROJECT`], which is what keeps them honest, and
 /// [`every_added_source_earns_its_place`] leaves each of them out in turn to check it is still the
 /// only thing in the sweep carrying what it carries.
@@ -1380,7 +1380,7 @@ fn corpus() -> Vec<(String, String)> {
 const FIXTURES: &[(&str, &str)] = &[
   // Every value kind in every value position the grammar has: a variable's default, a list's
   // members, a set's members, both halves of a map entry, and an object's fields. The corpus writes
-  // integers, strings and objects freely and almost nothing else, so 30 of the 81 gaps below are
+  // integers, strings and objects freely and almost nothing else, so 30 of the 82 gaps below are
   // here.
   (
     "every_value_kind_in_every_value_position",
@@ -1469,6 +1469,8 @@ const FIXTURES: &[(&str, &str)] = &[
      extend input In @d extend schema @d extend directive @dd @d \
      }",
   ),
+  // A field's default, between its type and its directives, which no corpus entry writes.
+  ("a_field_with_a_default", "type T { f: Int = 1 @d }"),
 ];
 
 /// Every source this gate adds on top of the corpus, valid and malformed alike.
@@ -1753,7 +1755,7 @@ fn listed<T: core::fmt::Debug>(items: impl IntoIterator<Item = T>) -> String {
 
 /// Getters whose name is not the plain snake of the kind they project, with that projection pinned.
 ///
-/// Twenty-one of 389, in two classes.
+/// Twenty-one of 390, in two classes.
 ///
 /// **Role-named, twenty.** Each names a position the grammar has and the kind space does not.
 /// Fifteen are `description`: divergence 12 removed GraphQL's `Description` node, so a description
@@ -1825,12 +1827,12 @@ fn the_probe_table_is_exactly_the_shipped_inventory() {
   // every comparison below vacuous, so the counts are pinned before they are used.
   assert_eq!(
     shipped.len(),
-    389,
-    "the wrapper sources should declare 389 getters"
+    390,
+    "the wrapper sources should declare 390 getters"
   );
   let shipped_wrappers: BTreeSet<&str> = shipped.iter().map(|g| g.wrapper.as_str()).collect();
   assert_eq!(shipped_wrappers.len(), 84, "…over 84 wrappers");
-  assert_eq!(DECLARED.len(), 389, "the table declares 389 getters");
+  assert_eq!(DECLARED.len(), 390, "the table declares 390 getters");
   assert_eq!(TABLE_WRAPPERS.len(), 84, "…over 84 wrappers");
 
   let table: BTreeSet<(&str, &str, &str)> = DECLARED.iter().copied().collect();
@@ -1863,7 +1865,7 @@ fn every_getter_is_named_for_what_it_projects() {
   // The defect this catches is the one no other gate can see: a getter aimed at a **plausible
   // neighbour** — `interface_type_definitions: many ObjectTypeDefinition` — which compiles,
   // navigates, answers `Some`, round-trips and keeps every byte. Only the name disagrees with the
-  // kind, so the name is what has to be checked, for all 389 rather than for the handful a fixture
+  // kind, so the name is what has to be checked, for all 390 rather than for the handful a fixture
   // happens to count.
   let mut pinned: BTreeSet<(String, String, String, String)> = NAME_EXCEPTIONS
     .iter()
@@ -2047,7 +2049,7 @@ fn every_getter_is_called_and_projects_something() {
      from a getter pointed at a kind that cannot occur:{}",
     listed(reg.unanswered())
   );
-  assert_eq!(reg.getters.len(), 389);
+  assert_eq!(reg.getters.len(), 390);
 }
 
 #[test]
@@ -2102,26 +2104,27 @@ fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
 
 /// Every getter the shared corpus alone calls but never gives anything to project.
 ///
-/// The census behind [`FIXTURES`], and the reason each of those six exists. It is pinned rather
+/// The census behind [`FIXTURES`], and the reason each of those nine exists. It is pinned rather
 /// than described because the alternative is a comment: a corpus entry added later that happens to
 /// write a set of floats would make one fixture redundant, and nothing would say so —
 /// [`every_added_source_earns_its_place`] is the other half of that guard.
 ///
-/// Note what is *not* here. The corpus reaches all 84 wrappers and calls all 389 getters on its
+/// Note what is *not* here. The corpus reaches all 84 wrappers and calls all 390 getters on its
 /// own; every entry below is a getter with a node to run on and nothing in it to find, which is a
 /// statement about what GraphQLx the corpus writes rather than about what the typed layer can
 /// reach.
 ///
-/// 53 of the 81 are a value kind in a value position (the corpus writes integers, strings and
+/// 53 of the 82 are a value kind in a value position (the corpus writes integers, strings and
 /// objects and little else, so `set`, `map`, floats, booleans, `null`, enums and variables are
 /// missing from most positions, and a typed value holds only a string there, and a set and a map
 /// entry no typed form, and a block no float, boolean or variable, and no set, object field or
 /// typed value a block), and 2 are a list type where the corpus only ever writes a path type — a generic parameter's default and an argument's type. 7 are a description on a
 /// definition the corpus never describes. 6 are clauses no corpus entry writes on the definition
 /// that carries them: a directive definition's own directives, an interface's and an operation's
-/// directives, an interface extension's `implements`, and the `where` of two extensions. The last
-/// 13 are item kinds no corpus module holds: four type definitions, a directive definition, a
-/// schema, and every extension but an object type's.
+/// directives, an interface extension's `implements`, and the `where` of two extensions. 13 are
+/// item kinds no corpus module holds: four type definitions, a directive definition, a schema, and
+/// every extension but an object type's. The last is a field's default, which no corpus entry
+/// writes.
 const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("DefaultValue", "float_value"),
   ("DefaultValue", "null_value"),
@@ -2134,6 +2137,7 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("Expression", "boolean_values"),
   ("Expression", "float_values"),
   ("Expression", "variable_values"),
+  ("FieldDefinition", "default_value"),
   ("InputObjectTypeDefinition", "description"),
   ("InputObjectTypeExtension", "where_clause"),
   ("InputValueDefinition", "list_type"),
@@ -2348,7 +2352,7 @@ fn every_added_source_earns_its_place() {
      already have — either the corpus grew into their shape or they were never needed:{}",
     listed(freeloaders)
   );
-  assert_eq!(sources.len(), 16);
+  assert_eq!(sources.len(), 17);
 }
 
 #[test]
@@ -2408,7 +2412,7 @@ fn every_recovery_fixture_really_is_malformed() {
 
 /// The getters no tree this gate sweeps ever separates from a kind-blind rival, and why.
 ///
-/// 53 of 389. Every other getter is **measured** to answer differently, at least once, from a
+/// 53 of 390. Every other getter is **measured** to answer differently, at least once, from a
 /// getter of the same arity that ignored kinds entirely — the property that makes this sweep's
 /// fixtures worth anything: over `"{ a }"` a `cast::child` is indistinguishable from "take the
 /// first child", and a suite built out of fixtures like that reports full coverage of a layer it
@@ -2433,7 +2437,7 @@ fn every_recovery_fixture_really_is_malformed() {
 /// # The finding: this census is **larger** than the GraphQL twin's, and the design predicted the
 /// opposite
 ///
-/// GraphQL pins 24 of 210, 11.4%. This pins 53 of 389, 13.6% — more, absolutely and
+/// GraphQL pins 24 of 210, 11.4%. This pins 53 of 390, 13.6% — more, absolutely and
 /// proportionally. The design expected fewer, on the reasoning that divergences 1, 2, 10 and 11
 /// replace single-token positions with paths and generics lists, so nodes that held exactly one
 /// child over there hold structure here. **That reasoning has the direction backwards**, and the
@@ -2532,7 +2536,7 @@ fn every_getter_but_these_answers_differently_from_a_kind_blind_rival() {
   );
   assert_eq!(
     DECLARED.len() - undiscriminated.len(),
-    336,
-    "336 of the 389 getters are proved to beat a kind-blind rival"
+    337,
+    "337 of the 390 getters are proved to beat a kind-blind rival"
   );
 }

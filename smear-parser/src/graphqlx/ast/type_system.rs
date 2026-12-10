@@ -7,7 +7,8 @@
 //! Scalars, enums, unions and input objects may implement interfaces here, where
 //! GraphQL gives them no `implements` clause, so their definitions and extensions
 //! bind carriers of GraphQLx's own with an `implements` slot after the name, and
-//! the payloads of their extensions are GraphQLx's own as well.
+//! the payloads of their extensions are GraphQLx's own as well. A field definition
+//! may write a default, so it binds a carrier of GraphQLx's own too.
 
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
 use tokora::{
@@ -81,12 +82,13 @@ pub type InputFieldsDefinition<
   Container = DefaultVec<InputValueDefinition<S, Span, Ty>>,
 > = crate::type_system::InputFieldsDefinition<InputValueDefinition<S, Span, Ty>, Container, Span>;
 
-/// A described GraphQLx field definition.
+/// A described GraphQLx field definition, with a default between its type and its directives.
 pub type FieldDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> = Described<
-  crate::type_system::FieldDefinition<
+  crate::generic::FieldDefinition<
     Name<S, Span>,
     ArgumentsDefinition<S, Span, Ty>,
     Ty,
+    DefaultInputValue<S, Span>,
     ConstDirectives<S, Span>,
     Span,
   >,
