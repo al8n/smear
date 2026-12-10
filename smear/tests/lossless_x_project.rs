@@ -5549,7 +5549,7 @@ fn every_walk_is_a_transcription() {
     1,
     "the cursor's trivia skip, and nothing else"
   );
-  assert_eq!(count("Cursor::new("), 79, "the walks, one cursor each");
+  assert_eq!(count("Cursor::new("), 80, "the walks, one cursor each");
 }
 
 #[test]

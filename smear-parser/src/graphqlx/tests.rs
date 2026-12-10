@@ -2406,6 +2406,10 @@ fn a_widened_item_end_look_ahead_is_refused() {
 fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
   use std::collections::BTreeMap;
 
+  // The valid entries that hold a block beside a look-ahead the count cannot read apart, a `where`
+  // clause: each is left out of the count, and a pin below holds its blocks.
+  const LOOKS_AHEAD_BESIDE_A_BLOCK: &[&str] = &["valid_x_definition_defaults.graphqlx"];
+
   let mut lossless: BTreeMap<usize, Vec<String>> = BTreeMap::new();
   let mut syntactic: BTreeMap<usize, Vec<String>> = BTreeMap::new();
   let mut blocks = Vec::new();
@@ -2414,7 +2418,7 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
       spent_past_the_lexemes(&name, &text);
     if looks_ahead {
       assert!(
-        !blocked,
+        !blocked || LOOKS_AHEAD_BESIDE_A_BLOCK.contains(&name.as_str()),
         "{name}: an entry with a block is left out of the count"
       );
       continue;
@@ -2432,6 +2436,9 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
   for pin in [
     "input I { a: Int = const {-1} }",
     "input I { a: [Int] = [const { 1 + 2 }, 3] }",
+    // The block of `valid_x_definition_defaults`, which that entry's `where` leaves out of the
+    // count.
+    "interface J { a: i32 } = const { Impl { a: 1 } }",
   ] {
     let (past_lossless, past_syntactic, blocked, _) = spent_past_the_lexemes(pin, pin);
     assert!(blocked, "{pin}");
