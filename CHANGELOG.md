@@ -35,7 +35,8 @@ All notable changes to Smear are documented in this file.
   both layers: a path, a list, and either written with `!`, as in `union Json = string | f64 |
   [Json]` and `extend union U = [A]`.
   - **The AST.** `graphqlx::ast::UnionMemberTypes` holds `Type`s where it held `TypePath`s, its
-    container defaulting to `DefaultVec<Type>`.
+    container defaulting to `DefaultVec<Type>`, and takes no `Ty` parameter, as `TypeGenerics`
+    takes none. A union and a union extension generic over `Ty` hold their members as `Ty`.
   - **The tree.** A path member is a `DefinitionTypePath` node where it was a `TypePath`, holding its
     `!` as a field's type does, and a list member a `ListType`. The lossless layer's
     `UnionMemberTypes` wrapper trades `type_paths` for `definition_type_paths` and `list_types`, and

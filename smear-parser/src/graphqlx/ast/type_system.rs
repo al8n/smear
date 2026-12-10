@@ -50,8 +50,12 @@ pub type ImplementInterfaces<
 
 /// A GraphQLx union-member clause whose members are types: a generic-capable path, a list, and
 /// either written with `!`.
-pub type UnionMemberTypes<S, Span = SimpleSpan, Ty = Type<S, Span>, Container = DefaultVec<Ty>> =
-  crate::type_system::UnionMemberTypes<Ty, Container, Span>;
+///
+/// It holds [`Type`], as `TypeGenerics` does, and takes no `Ty`: a member is a type and nothing
+/// else, so `S` would name nothing in a clause over another one. A union generic over its type
+/// holds the shared clause over that type.
+pub type UnionMemberTypes<S, Span = SimpleSpan, Container = DefaultVec<Type<S, Span>>> =
+  crate::type_system::UnionMemberTypes<Type<S, Span>, Container, Span>;
 
 /// Definition of the arguments accepted by a field or directive.
 pub type ArgumentsDefinition<
@@ -182,7 +186,11 @@ pub type UnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
-    Constrained<UnionMemberTypes<S, Span, Ty>, WhereClause<S, Span, Ty>, Span>,
+    Constrained<
+      crate::type_system::UnionMemberTypes<Ty, DefaultVec<Ty>, Span>,
+      WhereClause<S, Span, Ty>,
+      Span,
+    >,
     DefaultInputValue<S, Span>,
     Span,
   >;
@@ -306,7 +314,11 @@ pub type UnionTypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
     ExtensionName<S, Span>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
-    Constrained<UnionMemberTypes<S, Span, Ty>, WhereClause<S, Span, Ty>, Span>,
+    Constrained<
+      crate::type_system::UnionMemberTypes<Ty, DefaultVec<Ty>, Span>,
+      WhereClause<S, Span, Ty>,
+      Span,
+    >,
     Span,
   >;
 
