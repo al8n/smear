@@ -2407,18 +2407,38 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
   use std::collections::BTreeMap;
 
   // The valid entries that hold a block beside a look-ahead the count cannot read apart, a `where`
-  // clause: each is left out of the count, and a pin below holds its blocks.
-  const LOOKS_AHEAD_BESIDE_A_BLOCK: &[&str] = &["valid_x_definition_defaults.graphqlx"];
+  // clause, each with its block's text: the entry is left out of the count, and its block is
+  // measured as a pin in its place. Each entry must still hold both, and the text must be its own.
+  const LOOKS_AHEAD_BESIDE_A_BLOCK: &[(&str, &str)] = &[(
+    "valid_x_definition_defaults.graphqlx",
+    "interface J { a: i32 } = const { Impl { a: 1 } }",
+  )];
 
   let mut lossless: BTreeMap<usize, Vec<String>> = BTreeMap::new();
   let mut syntactic: BTreeMap<usize, Vec<String>> = BTreeMap::new();
   let mut blocks = Vec::new();
+  let mut exempted = Vec::new();
   for (name, text) in valid_corpus() {
     let (past_lossless, past_syntactic, blocked, looks_ahead) =
       spent_past_the_lexemes(&name, &text);
+    let exemption = LOOKS_AHEAD_BESIDE_A_BLOCK
+      .iter()
+      .find(|(entry, _)| *entry == name);
+    if let Some((_, block)) = exemption {
+      assert!(
+        looks_ahead && blocked,
+        "{name}: it no longer holds both a look-ahead and a block, so remove the exemption"
+      );
+      assert!(
+        text.contains(block),
+        "{name}: the pinned block `{block}` is no longer the entry's text"
+      );
+      exempted.push(name);
+      continue;
+    }
     if looks_ahead {
       assert!(
-        !blocked || LOOKS_AHEAD_BESIDE_A_BLOCK.contains(&name.as_str()),
+        !blocked,
         "{name}: an entry with a block is left out of the count"
       );
       continue;
@@ -2433,13 +2453,18 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
       syntactic.entry(past_syntactic).or_default().push(name);
     }
   }
+  assert_eq!(
+    exempted.len(),
+    LOOKS_AHEAD_BESIDE_A_BLOCK.len(),
+    "an exempted entry is no longer in the corpus, so remove the exemption: {exempted:?}"
+  );
   for pin in [
     "input I { a: Int = const {-1} }",
     "input I { a: [Int] = [const { 1 + 2 }, 3] }",
-    // The block of `valid_x_definition_defaults`, which that entry's `where` leaves out of the
-    // count.
-    "interface J { a: i32 } = const { Impl { a: 1 } }",
-  ] {
+  ]
+  .into_iter()
+  .chain(LOOKS_AHEAD_BESIDE_A_BLOCK.iter().map(|(_, block)| *block))
+  {
     let (past_lossless, past_syntactic, blocked, _) = spent_past_the_lexemes(pin, pin);
     assert!(blocked, "{pin}");
     blocks.push((pin.to_string(), past_lossless, past_syntactic));
