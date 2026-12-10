@@ -185,6 +185,8 @@ impl<'p> Widths<'p> {
             self.input_values(fields.target().input_value_definitions());
           }
         }
+        // An alias has no meaning yet, and the pass reads nothing of it.
+        TypeDefinition::Alias(_) => {}
         // `TypeDefinition` is `#[non_exhaustive]`: a kind this pass does not know may write a
         // width it cannot see. It is counted, and the walk refuses the count in a debug build.
         _ => self.unknown = self.unknown.saturating_add(1),

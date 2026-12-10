@@ -1,0 +1,6 @@
+type Ids = [id!]
+
+type Dict<K, V> = HashMap<K, V> where K: MapKey
+
+type A = B
+{ f }

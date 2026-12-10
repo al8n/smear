@@ -30,14 +30,15 @@ use crate::{
   graphqlx::{
     GraphQLx,
     ast::{
-      ArgumentsDefinition, ConstDirectives, Constrained, DefaultInputValue, Described,
-      DescribedTypeSystemDefinition, DirectiveDefinition, DirectiveExtension, DirectiveLocations,
-      EnumTypeDefinition, EnumTypeExtension, EnumValueDefinition, EnumValuesDefinition,
-      FieldDefinition, FieldsDefinition, ImplementInterfaces, InputFieldsDefinition,
-      InputObjectTypeDefinition, InputObjectTypeExtension, InputValueDefinition,
-      InterfaceTypeDefinition, InterfaceTypeExtension, Location, Name, ObjectTypeDefinition,
-      ObjectTypeExtension, RootOperationTypeDefinition, RootOperationTypesDefinition,
-      ScalarTypeDefinition, ScalarTypeExtension, SchemaDefinition, SchemaExtension, StringValue,
+      ArgumentsDefinition, ConstDefinition, ConstDirectives, Constrained, DefaultInputValue,
+      DefinitionName, Described, DescribedTypeSystemDefinition, DirectiveDefinition,
+      DirectiveExtension, DirectiveLocations, EnumTypeDefinition, EnumTypeExtension,
+      EnumValueDefinition, EnumValuesDefinition, FieldDefinition, FieldsDefinition,
+      ImplementInterfaces, InputFieldsDefinition, InputObjectTypeDefinition,
+      InputObjectTypeExtension, InputValueDefinition, InterfaceTypeDefinition,
+      InterfaceTypeExtension, Location, Name, ObjectTypeDefinition, ObjectTypeExtension,
+      RootOperationTypeDefinition, RootOperationTypesDefinition, ScalarTypeDefinition,
+      ScalarTypeExtension, SchemaDefinition, SchemaExtension, StringValue, TypeAliasDefinition,
       TypeDefinition, TypeExtension, TypePath, TypeSystemDefinition,
       TypeSystemDefinitionOrExtension, TypeSystemDocument, TypeSystemExtension, UnionMemberTypes,
       UnionTypeDefinition, UnionTypeExtension, WhereClause,
@@ -184,6 +185,13 @@ pub use scalar::scalar_type_definition;
 
 mod object;
 pub use object::object_type_definition;
+
+mod alias;
+pub use alias::type_alias_definition;
+
+mod constant;
+pub use constant::const_definition;
+pub(crate) use constant::const_item_after_keyword;
 
 mod interface;
 pub use interface::interface_type_definition;

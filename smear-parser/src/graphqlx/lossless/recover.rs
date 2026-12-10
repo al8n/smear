@@ -715,8 +715,8 @@ fn is_sync_point(kind: Kind) -> bool {
 
 /// Where a document loop is willing to restart after an entry failed: the head of another entry.
 ///
-/// **Fifteen spellings against GraphQL's thirteen** — `use` and `mod` are the extra two, and the
-/// absence of either would cost every such entry after a broken definition. `extend` is in the set
+/// **Sixteen spellings against GraphQL's thirteen** — `use`, `mod` and `const` are the extra three,
+/// and the absence of any would cost every such entry after a broken definition. `extend` is in the set
 /// for the reason GraphQL's is: an extension is an entry even though it is not a definition. The
 /// set is shared by the three roots, so the executable root restarts at a `mod` too, and reports
 /// it there.
@@ -729,7 +729,7 @@ fn is_definition_start(kind: Kind, keyword: Option<Keyword>) -> bool {
   }
 }
 
-/// Whether `keyword` is one of the fifteen spellings [`is_definition_start`] restarts a root at.
+/// Whether `keyword` is one of the sixteen spellings [`is_definition_start`] restarts a root at.
 ///
 /// One table for the two: a list on a header ends in front of no keyword a root would not restart
 /// at.
@@ -753,6 +753,7 @@ const fn restarts_a_root(keyword: Option<Keyword>) -> bool {
         | Keyword::Extend
         | Keyword::Use
         | Keyword::Mod
+        | Keyword::Const
     )
   )
 }
@@ -781,8 +782,8 @@ fn delimiters(kind: &Kind) -> Balance<u8> {
   }
 }
 
-/// Whether `keyword` opens an item of a module's body: a `use` item, a module, a type-system
-/// definition or an extension.
+/// Whether `keyword` opens an item of a module's body: a `use` item, a module, a constant, a
+/// type-system definition or an extension.
 ///
 /// The SDL root's entries, which is what a body holds. An executable definition's keyword is not
 /// among them, so a query or a fragment in a body is junk between two items.
@@ -793,6 +794,7 @@ pub(crate) const fn starts_mod_item(keyword: Option<Keyword>) -> bool {
     Some(
       Keyword::Use
         | Keyword::Mod
+        | Keyword::Const
         | Keyword::Extend
         | Keyword::Schema
         | Keyword::Directive
@@ -896,7 +898,10 @@ const fn is_extendable(keyword: Option<Keyword>) -> bool {
 /// Whether a definition starts at a name spelled `keyword` that a token of `kind`, spelled
 /// `spelled`, stands behind: the name is one a root restarts at, and the token behind it is
 /// neither a `:`, which makes the name a member's, nor a second such keyword, at which a root
-/// would restart instead. `extend` and the keyword of what it extends are one start.
+/// would restart instead. `extend` and the keyword of what it extends are one start. `const`
+/// before `{` opens a block, and starts nothing. A definition named `const`, as in
+/// `type const { … }`, is no start, as `type type` is not: a header list and an item run go on
+/// through it, and the root's own resync still restarts at its keyword.
 #[inline]
 const fn starts_with(keyword: Option<Keyword>, kind: Kind, spelled: Option<Keyword>) -> bool {
   if !restarts_a_root(keyword) {
@@ -904,6 +909,7 @@ const fn starts_with(keyword: Option<Keyword>, kind: Kind, spelled: Option<Keywo
   }
   match kind {
     Kind::Colon => false,
+    Kind::LBrace if matches!(keyword, Some(Keyword::Const)) => false,
     Kind::Identifier if restarts_a_root(spelled) => {
       matches!(keyword, Some(Keyword::Extend)) && is_extendable(spelled)
     }
@@ -1795,6 +1801,11 @@ lossless_production! {
     ends: &mut bool,
   ) {
     if !restarts_a_root(keyword) {
+      return Ok(());
+    }
+    // A location spelled `const` is a location, as main reads it: a constant's head and header
+    // would take a reader for its type, and its value no reader the look-ahead has.
+    if matches!(keyword, Some(Keyword::Const)) {
       return Ok(());
     }
     // At a type-system root and in a module's body an operation's or a fragment's keyword starts

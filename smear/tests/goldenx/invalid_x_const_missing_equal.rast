@@ -1,0 +1,13 @@
+Root@0..13
+  Document@0..13
+    ConstDefinition@0..13
+      Name@0..5 "const"
+      Space@5..6 " "
+      DefinitionName@6..7
+        Name@6..7 "X"
+      Colon@7..8 ":"
+      Space@8..9 " "
+      DefinitionTypePath@9..13
+        Path@9..13
+          Name@9..12 "i32"
+          Newline@12..13 "\n"

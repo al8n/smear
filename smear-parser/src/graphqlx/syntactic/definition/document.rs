@@ -117,11 +117,24 @@ where
 {
   // `peek_head_map`, not a raw `peek`: a scanner stop must not read as "no `mod` here" and send a
   // module down the definition path — smear issue #177.
-  let module = inp.peek_head_map(|token| keyword_of(token.data) == Some(ContextualKeyword::Mod))?;
-  if module == Some(true) {
-    take_contextual_keyword(inp, ContextualKeyword::Mod)?;
-    let start = description.span().start();
-    return mod_definition_after_keyword(inp, start, Some(description)).map(TypeSystemItem::Mod);
+  let keyword = inp.peek_head_map(|token| keyword_of(token.data))?.flatten();
+  match keyword {
+    Some(ContextualKeyword::Mod) => {
+      take_contextual_keyword(inp, ContextualKeyword::Mod)?;
+      let start = description.span().start();
+      return mod_definition_after_keyword(inp, start, Some(description)).map(TypeSystemItem::Mod);
+    }
+    Some(ContextualKeyword::Const) => {
+      take_contextual_keyword(inp, ContextualKeyword::Const)?;
+      let start = description.span().start();
+      return super::constant::const_item_after_keyword::<
+        Src,
+        Ctx,
+        TypeSystemItem<GraphqlxSlice<'inp, Src>>,
+        QUERIES,
+      >(inp, start, Some(description));
+    }
+    _ => {}
   }
   described_after_string::<Src, Ctx, QUERIES>(inp, description).map(TypeSystemItem::Definition)
 }
@@ -473,6 +486,12 @@ where
         Some(ContextualKeyword::Mod) => {
           mod_definition_after_keyword(inp, span.start(), None).map(TypeSystemItem::Mod)
         }
+        Some(ContextualKeyword::Const) => super::constant::const_item_after_keyword::<
+          Src,
+          Ctx,
+          TypeSystemItem<GraphqlxSlice<'inp, Src>>,
+          false,
+        >(inp, span.start(), None),
         Some(ContextualKeyword::Extend) => {
           super::extension::type_system_extension_after_extend(inp, span.start())
             .map(TypeSystemItem::Extension)

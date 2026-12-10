@@ -1,0 +1,4 @@
+scalar S<T> where T: I
+const X: i32 = 1
+
+scalar R<const> where const: I = 0

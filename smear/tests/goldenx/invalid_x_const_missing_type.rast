@@ -1,0 +1,14 @@
+Root@0..12
+  Document@0..12
+    ConstDefinition@0..11
+      Name@0..5 "const"
+      Space@5..6 " "
+      DefinitionName@6..8
+        Name@6..7 "X"
+        Space@7..8 " "
+      DefaultValue@8..11
+        Equal@8..9 "="
+        Space@9..10 " "
+        IntValue@10..11
+          Int@10..11 "1"
+    Newline@11..12 "\n"

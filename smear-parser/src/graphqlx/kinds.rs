@@ -78,7 +78,7 @@ use crate::lossless::KindSpace;
 ///
 /// # Layout
 ///
-/// The discriminants are the default `0..129` and [`ALL`](Self::ALL) is in declaration order, so
+/// The discriminants are the default `0..131` and [`ALL`](Self::ALL) is in declaration order, so
 /// [`raw`](Self::raw) is an index and [`from_raw`](Self::from_raw) is a bounds check. Four blocks,
 /// in this order:
 ///
@@ -86,8 +86,8 @@ use crate::lossless::KindSpace;
 /// |---|---|
 /// | `0..36` | the thirty-six non-trivia images, in `LosslessTokenKind`'s declaration order |
 /// | `36..42` | the six trivia images, in the same order, with the line terminators folded |
-/// | `42..126` | the eighty-four node kinds |
-/// | `126..129` | [`Error`](Self::Error), [`Gap`](Self::Gap), [`Root`](Self::Root) |
+/// | `42..128` | the eighty-six node kinds |
+/// | `128..131` | [`Error`](Self::Error), [`Gap`](Self::Gap), [`Root`](Self::Root) |
 ///
 /// **Nothing may be appended after [`Root`](Self::Root)** — the shared runner is parameterised over
 /// the last three positions, and the seventeen images GraphQL lacks therefore live *inside* the image
@@ -325,6 +325,8 @@ pub enum SyntaxKind {
   EnumTypeDefinition,
   /// `input DefinitionName ImplementInterfaces? Directives? WhereClause? InputFieldsDefinition?`.
   InputObjectTypeDefinition,
+  /// `type DefinitionName = Type WhereClause?` — GraphQLx only.
+  TypeAliasDefinition,
   /// `directive @ DefinitionName ArgumentsDefinition? Directives? repeatable? on
   /// DirectiveLocations WhereClause?`.
   DirectiveDefinition,
@@ -383,10 +385,13 @@ pub enum SyntaxKind {
   /// or `:: { UseTree+ }`. A group's trees are its direct children.
   UseTree,
 
-  // ---- inline modules: GraphQLx only, no GraphQL counterpart at all ----
+  // ---- inline modules and constants: GraphQLx only, no GraphQL counterpart at all ----
   /// `Description? mod Name { ModItem* }`. The description, the keyword, the name and the braces
   /// are its own tokens and its items are its direct children: the body has no node of its own.
   ModDefinition,
+  /// `Description? const DefinitionName : Type DefaultValue` — GraphQLx only. The name is a
+  /// [`DefinitionName`](Self::DefinitionName) whose generics a constant may not write.
+  ConstDefinition,
 
   // ---- generics: GraphQLx only, no GraphQL counterpart at all ----
   /// `Name (= Type)?` inside a [`DefinitionTypeGenerics`](Self::DefinitionTypeGenerics).
@@ -517,7 +522,7 @@ impl SyntaxKind {
     Self::VariablesDefinition,
     Self::OperationDefinition,
     Self::FragmentDefinition,
-    // SDL definitions (83..103)
+    // SDL definitions (83..104)
     Self::SchemaDefinition,
     Self::RootOperationTypesDefinition,
     Self::RootOperationTypeDefinition,
@@ -527,6 +532,7 @@ impl SyntaxKind {
     Self::UnionTypeDefinition,
     Self::EnumTypeDefinition,
     Self::InputObjectTypeDefinition,
+    Self::TypeAliasDefinition,
     Self::DirectiveDefinition,
     Self::ImplementInterfaces,
     Self::UnionMemberTypes,
@@ -538,7 +544,7 @@ impl SyntaxKind {
     Self::EnumValuesDefinition,
     Self::EnumValueDefinition,
     Self::DirectiveLocations,
-    // SDL extensions (103..111)
+    // SDL extensions (104..112)
     Self::SchemaExtension,
     Self::ScalarTypeExtension,
     Self::ObjectTypeExtension,
@@ -547,12 +553,13 @@ impl SyntaxKind {
     Self::EnumTypeExtension,
     Self::InputObjectTypeExtension,
     Self::DirectiveExtension,
-    // `use` items (111..113)
+    // `use` items (112..114)
     Self::UseDefinition,
     Self::UseTree,
-    // inline modules (113..114)
+    // inline modules and constants (114..116)
     Self::ModDefinition,
-    // generics (114..123)
+    Self::ConstDefinition,
+    // generics (116..125)
     Self::DefinitionTypeParam,
     Self::DefinitionTypeGenerics,
     Self::ExtensionTypeGenerics,
@@ -562,11 +569,11 @@ impl SyntaxKind {
     Self::ExecutableDefinitionName,
     Self::WherePredicate,
     Self::WhereClause,
-    // documents (123..126)
+    // documents (125..128)
     Self::Document,
     Self::ExecutableDocument,
     Self::TypeSystemDocument,
-    // bookkeeping (126..129)
+    // bookkeeping (128..131)
     Self::Error,
     Self::Gap,
     Self::Root,

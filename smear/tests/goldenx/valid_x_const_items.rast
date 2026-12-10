@@ -1,0 +1,160 @@
+Root@0..185
+  Document@0..185
+    ConstDefinition@0..20
+      Name@0..5 "const"
+      Space@5..6 " "
+      DefinitionName@6..8
+        Name@6..8 "KB"
+      Colon@8..9 ":"
+      Space@9..10 " "
+      DefinitionTypePath@10..14
+        Path@10..14
+          Name@10..13 "u32"
+          Space@13..14 " "
+      DefaultValue@14..20
+        Equal@14..15 "="
+        Space@15..16 " "
+        IntValue@16..20
+          Int@16..20 "1024"
+    Newline@20..21 "\n"
+    Newline@21..22 "\n"
+    ConstDefinition@22..65
+      InlineString@22..37 "\"the home page\""
+      Space@37..38 " "
+      Name@38..43 "const"
+      Space@43..44 " "
+      DefinitionName@44..48
+        Name@44..48 "HOME"
+      Colon@48..49 ":"
+      Space@49..50 " "
+      DefinitionTypePath@50..55
+        Path@50..55
+          Name@50..54 "Link"
+          Space@54..55 " "
+      DefaultValue@55..65
+        Equal@55..56 "="
+        Space@56..57 " "
+        TypedValue@57..65
+          TypePath@57..60
+            Path@57..60
+              Name@57..60 "Url"
+          LParen@60..61 "("
+          StringValue@61..64
+            InlineString@61..64 "\"x\""
+          RParen@64..65 ")"
+    Newline@65..66 "\n"
+    Newline@66..67 "\n"
+    ModDefinition@67..95
+      Name@67..70 "mod"
+      Space@70..71 " "
+      Name@71..72 "m"
+      Space@72..73 " "
+      LBrace@73..74 "{"
+      Newline@74..75 "\n"
+      Space@75..76 " "
+      Space@76..77 " "
+      ConstDefinition@77..93
+        Name@77..82 "const"
+        Space@82..83 " "
+        DefinitionName@83..84
+          Name@83..84 "X"
+        Colon@84..85 ":"
+        Space@85..86 " "
+        DefinitionTypePath@86..90
+          Path@86..90
+            Name@86..89 "i32"
+            Space@89..90 " "
+        DefaultValue@90..93
+          Equal@90..91 "="
+          Space@91..92 " "
+          IntValue@92..93
+            Int@92..93 "1"
+      Newline@93..94 "\n"
+      RBrace@94..95 "}"
+    Newline@95..96 "\n"
+    Newline@96..97 "\n"
+    ConstDefinition@97..139
+      Name@97..102 "const"
+      Space@102..103 " "
+      DefinitionName@103..104
+        Name@103..104 "S"
+      Colon@104..105 ":"
+      Space@105..106 " "
+      DefinitionTypePath@106..112
+        Path@106..112
+          Name@106..111 "Shape"
+          Space@111..112 " "
+      DefaultValue@112..139
+        Equal@112..113 "="
+        Space@113..114 " "
+        ConstBlock@114..139
+          Name@114..119 "const"
+          Space@119..120 " "
+          LBrace@120..121 "{"
+          Space@121..122 " "
+          Expression@122..138
+            TypedObjectValue@122..137
+              TypePath@122..129
+                Path@122..129
+                  Name@122..128 "Circle"
+                  Space@128..129 " "
+              LBrace@129..130 "{"
+              Space@130..131 " "
+              ObjectField@131..136
+                Name@131..132 "r"
+                Colon@132..133 ":"
+                Space@133..134 " "
+                Expression@134..136
+                  IntValue@134..135
+                    Int@134..135 "1"
+                  Space@135..136 " "
+              RBrace@136..137 "}"
+            Space@137..138 " "
+          RBrace@138..139 "}"
+    Newline@139..140 "\n"
+    Newline@140..141 "\n"
+    ConstDefinition@141..184
+      Name@141..146 "const"
+      Space@146..147 " "
+      DefinitionName@147..148
+        Name@147..148 "B"
+      Colon@148..149 ":"
+      Space@149..150 " "
+      DefinitionTypePath@150..155
+        Path@150..155
+          Name@150..154 "Wrap"
+          Space@154..155 " "
+      DefaultValue@155..184
+        Equal@155..156 "="
+        Space@156..157 " "
+        ConstBlock@157..184
+          Name@157..162 "const"
+          Space@162..163 " "
+          LBrace@163..164 "{"
+          Space@164..165 " "
+          Expression@165..183
+            TypedObjectValue@165..182
+              TypePath@165..173
+                Path@165..168
+                  Name@165..168 "Box"
+                TypeGenerics@168..173
+                  LAngle@168..169 "<"
+                  DefinitionTypePath@169..172
+                    Path@169..172
+                      Name@169..172 "i32"
+                  RAngle@172..173 ">"
+              Space@173..174 " "
+              LBrace@174..175 "{"
+              Space@175..176 " "
+              ObjectField@176..181
+                Name@176..177 "v"
+                Colon@177..178 ":"
+                Space@178..179 " "
+                Expression@179..181
+                  IntValue@179..180
+                    Int@179..180 "1"
+                  Space@180..181 " "
+              RBrace@181..182 "}"
+            Space@182..183 " "
+          RBrace@183..184 "}"
+    Newline@184..185 "\n"

@@ -715,7 +715,6 @@ fn an_object_and_an_input_object_refuse_a_default() {
     ("type T { a: Int } = x", (18, 19)),
     ("input I { a: Int } = {}", (19, 20)),
     ("type A @d = B", (10, 11)),
-    ("type A = B", (7, 8)),
   ] {
     let span = assert_unexpected(
       |inp| ast::Document::graphqlx(inp).map(|_| ()),
@@ -725,6 +724,137 @@ fn an_object_and_an_input_object_refuse_a_default() {
     );
     assert_eq!(span, SimpleSpan::new(at.0, at.1), "{text}");
   }
+}
+
+/// A constant is an item: its name, its type and its value, spanning from its keyword, or its
+/// description, to its value's end, and its value from its `=`.
+#[test]
+fn a_constant_is_an_item() {
+  let document = drive_str(
+    ast::TypeSystemDocument::graphqlx,
+    "const KB: u32 = 1024\n\"d\" const HOME: Link = Url(\"x\")",
+  )
+  .expect("two constants");
+  let ast::TypeSystemItem::Const(constant) = &document.definitions()[0] else {
+    panic!("the first item is a constant");
+  };
+  assert_eq!(*constant.name().as_span(), SimpleSpan::new(6, 8));
+  assert!(constant.description().is_none());
+  assert_eq!(*constant.span(), SimpleSpan::new(0, 20));
+  assert_eq!(*constant.value().span(), SimpleSpan::new(14, 20));
+  let ast::TypeSystemItem::Const(described) = &document.definitions()[1] else {
+    panic!("the second item is a constant");
+  };
+  assert!(described.description().is_some());
+  assert_eq!(*described.span(), SimpleSpan::new(21, 52));
+  assert!(matches!(
+    described.value().value(),
+    ast::ConstInputValue::Typed(_)
+  ));
+
+  // At the mixed root and in a module's body too.
+  let document = drive_str(
+    ast::Document::graphqlx,
+    "mod m { const X: i32 = 1 }\nconst Y: i32 = 2",
+  )
+  .expect("a constant in a module, and one at the root");
+  assert_eq!(document.definitions().len(), 2);
+  assert!(matches!(
+    document.definitions()[1],
+    ast::DocumentItem::Const(_)
+  ));
+
+  // N2 at a constant's value. At a mixed root the path is the value and the `{` the query's; at a
+  // type-system root and in a module's body the `{` is refused, as it is behind type arguments at
+  // every root. A typed value and a block read as anywhere.
+  let document = drive_str(ast::Document::graphqlx, "const D: Color = RED\n{ a: b }")
+    .expect("a constant and a query");
+  assert_eq!(document.definitions().len(), 2);
+  let span = assert_unexpected(
+    |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+    "const X: Shape = Circle { r: 1 }",
+    Expectation::BlockAtItemEnd,
+    Some(SyntacticTokenKind::LBrace),
+  );
+  assert_eq!(span, SimpleSpan::new(24, 25));
+  let span = assert_unexpected(
+    |inp| ast::Document::graphqlx(inp).map(|_| ()),
+    "mod m { const X: Shape = Circle { r: 1 } }",
+    Expectation::BlockAtItemEnd,
+    Some(SyntacticTokenKind::LBrace),
+  );
+  assert_eq!(span, SimpleSpan::new(32, 33));
+  let span = assert_unexpected(
+    |inp| ast::Document::graphqlx(inp).map(|_| ()),
+    "const X: Shape = Box<i32> { v: 1 }",
+    Expectation::BlockAtItemEnd,
+    Some(SyntacticTokenKind::LBrace),
+  );
+  assert_eq!(span, SimpleSpan::new(26, 27));
+  for text in [
+    "const X: T = U(1)",
+    "const X: T = const { Circle { r: 1 } }",
+  ] {
+    drive_str(ast::TypeSystemDocument::graphqlx, text).expect(text);
+    drive_str(ast::Document::graphqlx, text).expect(text);
+  }
+
+  // A type parameter, a missing `=` and an expression after the value are each refused.
+  let span = assert_unexpected(
+    |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+    "const MAX<T>: T = 1",
+    Expectation::ConstantColon,
+    Some(SyntacticTokenKind::LAngle),
+  );
+  assert_eq!(span, SimpleSpan::new(9, 10));
+  assert_unexpected(
+    |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+    "const X: i32",
+    Expectation::Equal,
+    None,
+  );
+  let span = assert_unexpected(
+    |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+    "const X: i32 = 1 + 2",
+    Expectation::ConstBlock,
+    Some(SyntacticTokenKind::Plus),
+  );
+  assert_eq!(span, SimpleSpan::new(17, 18));
+}
+
+/// A `type` definition is an alias where an `=` follows its name and its parameters, and an object
+/// everywhere else; an alias names a type, with a `where` clause where one is written.
+#[test]
+fn a_type_definition_is_an_alias_behind_an_equal() {
+  let document = drive_str(
+    ast::TypeSystemDocument::graphqlx,
+    "type Ids = [id!]\ntype Dict<K, V> = HashMap<K, V> where K: MapKey\ntype T implements I { a: Int }",
+  )
+  .expect("two aliases and an object");
+  let definition = |at: usize| {
+    let ast::TypeSystemItem::Definition(described) = &document.definitions()[at] else {
+      panic!("item {at} is a definition");
+    };
+    let ast::TypeSystemDefinition::Type(definition) = described.node() else {
+      panic!("item {at} is a type definition");
+    };
+    definition.clone()
+  };
+  let ast::TypeDefinition::Alias(ids) = definition(0) else {
+    panic!("an alias");
+  };
+  assert!(matches!(ids.ty(), ast::Type::List(_)));
+  assert_eq!(*ids.span(), SimpleSpan::new(0, 16));
+  let ast::TypeDefinition::Alias(dict) = definition(1) else {
+    panic!("an alias");
+  };
+  assert!(dict.where_clause().is_some());
+  assert!(matches!(definition(2), ast::TypeDefinition::Object(_)));
+
+  // At the mixed root a `{` after the alias's type is a query.
+  let document =
+    drive_str(ast::Document::graphqlx, "type A = B\n{ f }").expect("an alias and a query");
+  assert_eq!(document.definitions().len(), 2);
 }
 
 /// The rule at an item's end, row by row: a bare path and then `{` ends the default where a query may

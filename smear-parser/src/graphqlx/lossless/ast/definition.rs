@@ -339,6 +339,40 @@ ast_node!(
 
 ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
+  /// A type alias, `type DefinitionName = Type WhereClause?`: a name for a type.
+  TypeAliasDefinition => K::TypeAliasDefinition {
+    /// The definition's description, if it was given one.
+    description: tok_any K::InlineString | K::BlockString,
+    /// The alias's name, with its type parameters.
+    definition_name: opt DefinitionName,
+    /// The type the alias names, when it is a path type.
+    definition_type_path: opt DefinitionTypePath,
+    /// The type the alias names, when it is a list type.
+    list_type: opt ListType,
+    /// The alias's `where` clause, if it has one.
+    where_clause: opt WhereClause,
+  }
+);
+
+ast_node!(
+  lang = crate::graphqlx::kinds::GraphQLxLang;
+  /// A constant, `const DefinitionName : Type = Value`: an item as a module is.
+  ConstDefinition => K::ConstDefinition {
+    /// The constant's description, if it was given one.
+    description: tok_any K::InlineString | K::BlockString,
+    /// The constant's name: a `DefinitionName`, whose generics a constant may not write.
+    definition_name: opt DefinitionName,
+    /// The constant's type, when it is a path type.
+    definition_type_path: opt DefinitionTypePath,
+    /// The constant's type, when it is a list type.
+    list_type: opt ListType,
+    /// The constant's value, from its `=`.
+    default_value: opt DefaultValue,
+  }
+);
+
+ast_node!(
+  lang = crate::graphqlx::kinds::GraphQLxLang;
   /// A directive definition.
   ///
   /// **`repeatable` gets no getter.** It is a bare `Name` token between the argument definitions

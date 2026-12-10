@@ -4,6 +4,33 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-parser`!: GraphQLx constants and type aliases, in both layers.
+  - **A constant,** `Description? const Name : Type = Value`, is an item as a module is, at a
+    type-system document's root, a mixed document's and a module's body. Its value is read at an
+    item's end, as a definition's default is, and what goes on with an expression after it is
+    refused, against the block. A `<` behind its name is refused against
+    `Expectation::ConstantColon`, and a missing `=` against `Expectation::Equal`.
+  - **A type alias,** `type Name TypeParams? = Type WhereClause?`, is a `type` definition with an
+    `=` behind its name and its parameters; one with none is an object, as before.
+  - **The AST.** `graphqlx::ast::ConstDefinition` and `TypeAliasDefinition`, with their
+    `…Components`; `TypeSystemItem::Const` and `DocumentItem::Const`, and `TypeDefinition::Alias`,
+    each holding its item in a `Box`. **`TypeDefinition::span` is no longer `const`:** its alias arm
+    reads through a `Box`. The productions `const_definition` and `type_alias_definition`, and
+    `ConstDefinition::graphqlx` and `TypeAliasDefinition::graphqlx`.
+  - **The tree.** `SyntaxKind` gains `TypeAliasDefinition`, 92, after `InputObjectTypeDefinition`,
+    and `ConstDefinition`, 115, after `ModDefinition`, so every kind from `DirectiveDefinition` to
+    `DirectiveLocations` moves up by one, and every kind from `ConstDefinition`'s place on by two:
+    131 kinds, 86 of them nodes. A constant's name is a `DefinitionName`, whose generics the
+    lossless layer reports once and reads whole. The lossless layer's wrappers gain
+    `ConstDefinition` and `TypeAliasDefinition`; the projection builds both, and refuses a
+    constant's name with generics.
+  - **Recovery.** `const` restarts a root and begins a module's item, but not in front of a `{`,
+    where it opens a block. A constant's missing part is reported once, and the constant goes on
+    from a later part where the head begins one. A location spelled `const` stays a location.
+- `smear-compiler`: a GraphQLx constant or type alias is reported as
+  `smear::graphqlx::unknown-item` by the collect walk, which declares nothing of either, until the
+  analyzer gives each its meaning. A file has one such report across the collect walk and
+  lowering.
 - `smear-parser`!: a GraphQLx union's members are types, in a definition and in an extension, in
   both layers: a path, a list, and either written with `!`, as in `union Json = string | f64 |
   [Json]` and `extend union U = [A]`.

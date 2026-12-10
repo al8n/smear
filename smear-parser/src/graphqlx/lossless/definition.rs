@@ -77,14 +77,14 @@ use super::{
   GraphqlxLosslessInput, Keyword,
   directive::{directives, header_directives},
   executable::{description, operation_type},
-  generic::{definition_name, optional_where_clause},
+  generic::{definition_name, definition_type_generics, optional_where_clause},
   recover,
   recover::{
-    BodyHeader, DERIVED_DEFAULT_HEADS, DESCRIBED_MEMBER_HEADS, DirectiveHeader, FIELDS_BLOCK_HEADS,
-    FieldsHeader, Header, Items, NAME_HEADS, OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, PATH_HEADS,
-    ROOT_OPERATION_TYPES_HEADS, ScalarHeader, TYPE_HEADS, TYPE_SYSTEM_DEFINITION_HEADS,
-    UNION_MEMBERS_HEADS, UnionHeader, closes_enclosing_block, continues_an_expression, is_number,
-    opener_span, starts_description,
+    BodyHeader, COLON_HEADS, CONSTANT_COLON_HEADS, DERIVED_DEFAULT_HEADS, DESCRIBED_MEMBER_HEADS,
+    DirectiveHeader, EQUAL_HEADS, FIELDS_BLOCK_HEADS, FieldsHeader, Header, Items, NAME_HEADS,
+    OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, PATH_HEADS, ROOT_OPERATION_TYPES_HEADS,
+    ScalarHeader, TYPE_HEADS, TYPE_SYSTEM_DEFINITION_HEADS, UNION_MEMBERS_HEADS, UnionHeader,
+    closes_enclosing_block, continues_an_expression, is_number, opener_span, starts_description,
   },
   trivia::{eat_if, expect, peek_as, peek_kind, peek_signed_number},
   ty::{type_path, type_ref},
@@ -98,6 +98,49 @@ use super::{
 // it is the second place a dialect could forget one; generated, the two suites cannot disagree.
 // This is the invocation that leaves `crate::lossless`'s macro set with no unused member.
 crate::lossless::directive_location_predicate!(smear_lexer::graphqlx::ContextualKeyword);
+
+/// The parts of a constant, in the order they are written: see `const_definition`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstPart {
+  /// The name.
+  Name,
+  /// The `:` behind the name.
+  Colon,
+  /// The type.
+  Type,
+  /// The `=` and the value.
+  Value,
+}
+
+impl ConstPart {
+  /// The part after this one; the value is the last, and is read to the constant's end.
+  const fn next(self) -> Self {
+    match self {
+      Self::Name => Self::Colon,
+      Self::Colon => Self::Type,
+      Self::Type | Self::Value => Self::Value,
+    }
+  }
+
+  /// The set a report of this part missing names.
+  const fn heads(self) -> &'static [Kind] {
+    match self {
+      Self::Name => NAME_HEADS,
+      Self::Colon => COLON_HEADS,
+      Self::Type => TYPE_HEADS,
+      Self::Value => EQUAL_HEADS,
+    }
+  }
+}
+
+/// Whether `head` begins a type: a path's name or root, or a list's `[`.
+#[inline]
+const fn is_type_head(head: Option<Kind>) -> bool {
+  matches!(
+    head,
+    Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::LBracket)
+  )
+}
 
 use crate::lossless::{lossless_drivers, lossless_production};
 
@@ -652,24 +695,156 @@ lossless_production! {
   }
 
   /// `Description? type DefinitionName ImplementInterfaces? Directives[Const]? WhereClause?
-  /// FieldsDefinition?`
+  /// FieldsDefinition?`, or `Description? type DefinitionName = Type WhereClause?`, an alias.
   ///
-  /// A default after the body is refused by [`refused_default`] and read all the same, `items`
-  /// saying what the root around the definition reads.
-  fn object_type_definition<'inp, Src, Ctx>(
-    inp,
-    mark: EventMark,
-    konst: Constness,
-    items: impl Items,
-  ) {
+  /// One token decides, the one after the name and its parameters: an `=` there makes the
+  /// definition an alias, and anything else an object. So the node is the mark's, opened once the
+  /// name is read, as a collection's or an enum value's is. An object's default after its body is
+  /// refused by [`refused_default`] and read all the same, `items` saying what the root around the
+  /// definition reads.
+  fn type_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness, items: impl Items) {
+    expect::<Src, Ctx>(inp, Kind::Identifier)?;
+    definition_name::<Src, Ctx>(inp, konst.type_at())?;
+    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal) {
+      return node_at(
+        mark,
+        K::TypeAliasDefinition.raw(),
+        |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+          expect::<Src, Ctx>(inp, Kind::Equal)?;
+          if is_type_head(peek_kind::<Src, Ctx>(inp)?) {
+            type_ref::<Src, Ctx>(inp, konst.type_at())?;
+            optional_where_clause::<Src, Ctx>(inp, konst.type_at())
+          } else {
+            // No later part: the alias ends here, as a constant's missing part ends it.
+            recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS)?;
+            recover::leave_or_skip::<Src, Ctx>(inp, items)
+          }
+        },
+      )
+      .parse_input(inp);
+    }
     node_at(
       mark,
       K::ObjectTypeDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        definition_name::<Src, Ctx>(inp, konst.type_at())?;
         object_body::<Src, Ctx>(inp, konst)?;
         refused_default::<Src, Ctx>(inp, konst, items)
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// `Description? const DefinitionName : Type = ItemValue`, a constant, `items` saying what the
+  /// root around it reads. Its value is read at an item's end, by [`item_default_value`].
+  ///
+  /// # One report for a missing part, and one at a token
+  ///
+  /// A part missing at the head is reported once, through its own set, and where that head begins
+  /// a later part the constant goes on from there, the parts between passed over with no report:
+  /// the name's place begins the `:`'s at a `:`, the type's at a `[` and the value's at an `=`;
+  /// the `:`'s begins the type's at a `[` or a name no definition starts with, and the value's at
+  /// an `=`; the type's begins the value's at an `=`. At any other head the constant ends, and the
+  /// head is left or skipped by [`recover::leave_or_skip`], so the loop around the constant does not
+  /// report it a second time. A part whose head this constant has reported already is passed over.
+  ///
+  /// A `{` in the name's place fails the constant as an entry: the name is `expect`ed, which
+  /// reports once at the `{`, and the loop's resync takes the braces and what follows in silence.
+  ///
+  /// The lexer's count of open brackets is read in front of the type and behind it, and in front of
+  /// the name and behind it: where it stands higher behind, the type's own production, or the
+  /// refused generics', reported a truncated bracket, and the constant ends there with no report of
+  /// its own. A truncated `<` of refused generics is so reported twice, once refused and once
+  /// unclosed, at the one opener.
+  fn const_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness, items: impl Items) {
+    node_at(
+      mark,
+      K::ConstDefinition.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::Identifier)?;
+        let mut reported: Option<usize> = None;
+        let mut part = ConstPart::Name;
+        loop {
+          let head = peek_kind::<Src, Ctx>(inp)?;
+          let at = inp.span().end();
+          let present = match (part, head) {
+            (ConstPart::Name, Some(Kind::Identifier)) => {
+              let open = inp.state().depth();
+              constant_name::<Src, Ctx>(inp, konst, &mut reported)?;
+              if inp.state().depth() > open {
+                // The refused generics' own production reported a truncated `<`.
+                return Ok(());
+              }
+              true
+            }
+            // A `{` in the name's place fails the entry, and the resync takes the braces.
+            (ConstPart::Name, Some(Kind::LBrace)) => {
+              expect::<Src, Ctx>(inp, Kind::Identifier)?;
+              true
+            }
+            (ConstPart::Colon, Some(Kind::Colon)) => {
+              expect::<Src, Ctx>(inp, Kind::Colon)?;
+              true
+            }
+            (ConstPart::Type, head) if is_type_head(head) => {
+              let open = inp.state().depth();
+              type_ref::<Src, Ctx>(inp, konst.type_at())?;
+              if inp.state().depth() > open {
+                // The type's own production reported a truncated bracket.
+                return Ok(());
+              }
+              true
+            }
+            (ConstPart::Value, Some(Kind::Equal)) => {
+              return item_default_value::<Src, Ctx>(inp, konst, items);
+            }
+            _ => false,
+          };
+          if present {
+            part = part.next();
+            continue;
+          }
+          if reported != Some(at) {
+            recover::report_unexpected::<Src, Ctx>(inp, part.heads())?;
+            reported = Some(at);
+          }
+          // Where the head begins a later part, the constant goes on from it.
+          let later = match (part, head) {
+            (ConstPart::Name, Some(Kind::Colon)) => Some(ConstPart::Colon),
+            (ConstPart::Name | ConstPart::Colon, Some(Kind::LBracket)) => Some(ConstPart::Type),
+            (ConstPart::Name | ConstPart::Colon | ConstPart::Type, Some(Kind::Equal)) => {
+              Some(ConstPart::Value)
+            }
+            (ConstPart::Colon, Some(Kind::Identifier)) => {
+              let mut starts = false;
+              recover::item_starts::<Src, Ctx>(inp, &mut starts)?;
+              (!starts).then_some(ConstPart::Type)
+            }
+            _ => None,
+          };
+          match later {
+            Some(later) => part = later,
+            None => return recover::leave_or_skip::<Src, Ctx>(inp, items),
+          }
+        }
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// A constant's name: a [`DefinitionName`](K::DefinitionName) whose generics a constant may not
+  /// write. They are refused once, at the `<`, against a `:`, and read whole, so a written list
+  /// is one report, and `reported` records where it stands.
+  fn constant_name<'inp, Src, Ctx>(inp, konst: Constness, reported: &mut Option<usize>) {
+    node(
+      K::DefinitionName.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::Identifier)?;
+        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LAngle) {
+          *reported = Some(inp.span().end());
+          recover::report_unexpected::<Src, Ctx>(inp, CONSTANT_COLON_HEADS)?;
+          definition_type_generics::<Src, Ctx>(inp, konst.type_at())?;
+        }
+        Ok(())
       },
     )
     .parse_input(inp)
@@ -988,7 +1163,7 @@ lossless_production! {
   ) {
     match peek_as::<Src, Ctx, Keyword>(inp)? {
       Some(Keyword::Scalar) => scalar_type_definition::<Src, Ctx>(inp, mark, konst, items),
-      Some(Keyword::Type) => object_type_definition::<Src, Ctx>(inp, mark, konst, items),
+      Some(Keyword::Type) => type_definition::<Src, Ctx>(inp, mark, konst, items),
       Some(Keyword::Interface) => interface_type_definition::<Src, Ctx>(inp, mark, konst, items),
       Some(Keyword::Union) => union_type_definition::<Src, Ctx>(inp, mark, konst, items),
       Some(Keyword::Enum) => enum_type_definition::<Src, Ctx>(inp, mark, konst, items),
@@ -997,7 +1172,8 @@ lossless_production! {
       }
       Some(Keyword::Schema) => schema_definition::<Src, Ctx>(inp, mark, konst),
       Some(Keyword::Directive) => directive_definition::<Src, Ctx>(inp, mark, konst, items),
-      // A name that is none of the eight, or no name at all. Reported and skipped — `unexpected`
+      Some(Keyword::Const) => const_definition::<Src, Ctx>(inp, mark, konst, items),
+      // A name that is none of the nine, or no name at all. Reported and skipped — `unexpected`
       // consumes at least one token whenever input remains, which is the document loops' only
       // termination argument. The mark is left unspent, and an unspent mark materializes into
       // nothing.

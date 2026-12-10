@@ -246,7 +246,7 @@ pub(crate) fn lower<'p>(
     field_ids: Vec::new(),
     next_field: 0,
     arguments: BTreeMap::new(),
-    reported_unknown: BTreeSet::new(),
+    reported_unknown: declarations.reported.iter().copied().collect(),
     firsts: Vec::with_capacity(declarations.defs.len()),
     next_member: 0,
     direct: 0,
@@ -583,7 +583,10 @@ impl Lowering<'_, '_, '_> {
         TypeSystemExtension::Schema(_) => return None,
       },
       // An entry of the extensions is an extension.
-      TypeSystemItem::Definition(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => {
+      TypeSystemItem::Definition(_)
+      | TypeSystemItem::Use(_)
+      | TypeSystemItem::Mod(_)
+      | TypeSystemItem::Const(_) => {
         return None;
       }
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
@@ -800,8 +803,9 @@ impl Lowering<'_, '_, '_> {
         Step::Members => self.extension_members(at, extension),
         Step::Arguments => self.extension_arguments(at, extension),
       },
-      // A contribution is written by a definition or an extension, and by no other kind of item.
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => {}
+      // A contribution is written by a definition or an extension, and by no other kind of item. A
+      // constant, which the collect walk reported, is lowered not at all.
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => {}
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => self.unknown(at.source, *item.span()),
@@ -1497,7 +1501,7 @@ impl Lowering<'_, '_, '_> {
         // A schema extension is the schema's.
         TypeSystemExtension::Schema(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2665,7 +2669,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2727,7 +2731,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {

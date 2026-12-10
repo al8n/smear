@@ -1,0 +1,17 @@
+Root@0..16
+  Document@0..16
+    TypeAliasDefinition@0..16
+      Name@0..4 "type"
+      Space@4..5 " "
+      DefinitionName@5..9
+        Name@5..8 "Ids"
+        Space@8..9 " "
+      Equal@9..10 "="
+      Space@10..11 " "
+      ListType@11..16
+        LBracket@11..12 "["
+        DefinitionTypePath@12..15
+          Path@12..14
+            Name@12..14 "id"
+          Bang@14..15 "!"
+        RBracket@15..16 "]"

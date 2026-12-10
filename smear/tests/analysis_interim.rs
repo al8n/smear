@@ -395,6 +395,34 @@ fn a_list_or_non_null_union_member_is_an_unknown_item() {
   }
 }
 
+/// A constant and a type alias are one `unknown-item` each, at the item, from the collect walk,
+/// which declares nothing of either. The walk meets a constant before lowering meets a default, so
+/// a file holding both has its one report at the constant; and one with an earlier form lowering
+/// reports, a suffixed number, has its one report at the constant too, the walk's.
+#[test]
+fn a_constant_or_an_alias_is_an_unknown_item() {
+  for (text, at) in [
+    ("const KB: u32 = 1024\n", (0, 20)),
+    ("\"doc\" const X: i32 = 1\n", (0, 22)),
+    ("mod m { const X: i32 = 1 }\n", (8, 24)),
+    ("type Ids = [id!]\n", (0, 16)),
+    ("type T { f: Int = 1 }\nconst X: i32 = 1\n", (22, 38)),
+    ("input I { n: u8 = 1u8 }\nconst X: i32 = 1\n", (24, 40)),
+  ] {
+    let analysis = analyze_text(text);
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(
+        UNKNOWN_ITEM,
+        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
+      )],
+      "{text:?}"
+    );
+    assert!(!analysis.is_ok(), "{text:?}: a reported item is an error");
+  }
+}
+
 /// The two parser layers lower a suffixed number, a `char` literal, a typed form and a block
 /// alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -429,6 +457,12 @@ fn both_layers_agree() {
     "union U = [A] | B\ntype A { a: Int }\ntype B { b: Int }\n",
     "union U = A! | B\ntype A { a: Int }\ntype B { b: Int }\n",
     "union U = [A] | B!\ntype A { a: Int }\ntype B { b: Int }\n",
+    "const KB: u32 = 1024\n",
+    "\"doc\" const X: i32 = 1\n",
+    "mod m { const X: i32 = 1 }\n",
+    "type Ids = [id!]\n",
+    "type T { f: Int = 1 }\nconst X: i32 = 1\n",
+    "input I { n: u8 = 1u8 }\nconst X: i32 = 1\n",
   ] {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)

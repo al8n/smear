@@ -32,9 +32,7 @@ where
       super::scalar::scalar_after_keyword::<Src, Ctx, QUERIES>(inp, start)
         .map(TypeDefinition::Scalar)
     }
-    ContextualKeyword::Type => {
-      super::object::object_after_keyword(inp, start).map(TypeDefinition::Object)
-    }
+    ContextualKeyword::Type => super::object::type_after_keyword(inp, start),
     ContextualKeyword::Interface => {
       super::interface::interface_after_keyword::<Src, Ctx, QUERIES>(inp, start)
         .map(TypeDefinition::Interface)

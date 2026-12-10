@@ -126,11 +126,19 @@ const RENAMED_IMAGES: &[(&str, &str, &str)] = &[
 /// other node kind in the space is spelled exactly as some `graphqlx/ast/**` declaration, some
 /// shared carrier that module binds, or some `graphqlx/syntactic/**` public production. Having to
 /// write the reason down is the point of the door.
-const KINDS_WITH_NO_NAMED_SOURCE: &[(&str, &str)] = &[(
-  "ConstBlock",
-  "the AST's `ConstBlock` and the `const_block` production, which the census reads as `Block`: \
+const KINDS_WITH_NO_NAMED_SOURCE: &[(&str, &str)] = &[
+  (
+    "ConstBlock",
+    "the AST's `ConstBlock` and the `const_block` production, which the census reads as `Block`: \
      it strips the `Const` of a constant twin, and a block has no twin to be the constant one of",
-)];
+  ),
+  (
+    "ConstDefinition",
+    "the AST's `ConstDefinition` and the `const_definition` production, which the census reads as \
+     `Definition`: it strips the `Const` of a constant twin, and a constant has no twin to be the \
+     constant one of",
+  ),
+];
 
 /// GraphQLx sources that deliberately have no kind of their own, each with the reason.
 ///
@@ -450,6 +458,16 @@ const SOURCES_WITH_NO_KIND: &[(&str, &str)] = &[
   (
     "PrefixOperatorComponents",
     "`PrefixOperator`'s decomposition, the struct its `into_components` returns; not a production",
+  ),
+  // ---- the items' decompositions ----
+  (
+    "DefinitionComponents",
+    "`ConstDefinition`'s decomposition, read with its `Const` stripped; not a production",
+  ),
+  (
+    "TypeAliasDefinitionComponents",
+    "`TypeAliasDefinition`'s decomposition, the struct its `into_components` returns; not a \
+     production",
   ),
 ];
 
