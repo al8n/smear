@@ -868,7 +868,11 @@ mod lossless {
       .filter(|diagnostic| diagnostic.severity() == Severity::Error)
       .map(|diagnostic| diagnostic.span())
       .collect();
-    assert_eq!(lossless.first(), Some(&opener), "the lossless layer: {lossless:?}");
+    assert_eq!(
+      lossless.first(),
+      Some(&opener),
+      "the lossless layer: {lossless:?}"
+    );
     let refused: GraphqlxErrors<&str> = Parser::with_parser::<
       '_,
       GraphqlxLexer<'_, str>,
