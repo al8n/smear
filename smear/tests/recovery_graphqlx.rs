@@ -4256,9 +4256,8 @@ mod lossless {
   }
 
   /// Where a test says nothing the list reads its head as it always did: a keyword at the end of
-  /// input, a `{` that nothing balances, a body with junk behind it, a keyword behind a keyword,
-  /// and a described keyword whose token behind stands past the cache, which the window does not
-  /// read.
+  /// input, a `{` that nothing balances, a body with junk behind it, and a keyword behind a
+  /// keyword.
   #[test]
   fn a_headers_list_reads_as_before_where_no_test_holds() {
     for (text, kept, reports) in [
@@ -4275,8 +4274,6 @@ mod lossless {
         3,
       ),
       ("scalar A @d(x: 1 type scalar S", &["scalar S"][..], 1),
-      ("directive @d(a: Int \"doc\" scalar S", &[][..], 1),
-      ("directive @d(a: Int \"doc\"scalar S", &[][..], 1),
     ] {
       let answer = read(text);
       assert_eq!(answer.reports, reports, "{text}");
@@ -6247,6 +6244,211 @@ mod lossless {
       assert_eq!(
         syntactic_first(text).map(|(_, span)| span),
         Some(at),
+        "{text}"
+      );
+    }
+  }
+
+  /// Valid input first (Codex #323 R3): where a production the item-start predicate guards can go
+  /// on with a name an item's keyword spells, it does, so each valid continuation the syntactic
+  /// grammar has there parses in both layers with no diagnostic and one document: a typed object's
+  /// `{`, a typed value's `(`, a typed form's `<`, a path's `::`, a list, and a collection's `!`, as
+  /// a map's key, a list's or a set's member, a type argument and a typed value's value.
+  #[test]
+  fn every_valid_continuation_an_item_keyword_heads_parses_in_both_layers() {
+    for text in [
+      "const C: T = map!{schema { f: 1 } => 0}",
+      "const C: T = map!{schema(1) => 0}",
+      "const C: T = map!{schema<A>(1) => 0}",
+      "const C: T = map!{type::K => 0}",
+      "const C: T = map!{set!{1} => 0}",
+      "const C: T = map!{[type] => 0}",
+      "const C: T = [schema { f: 1 }, type::K, scalar(1), enum<A>(1), set!{1}, [type]]",
+      "const C: T = set!{schema { f: 1 }, type::K, scalar(1)}",
+      "const C: T = {type: 1, schema: 2}",
+      "const C: T = Box<u8>(type)",
+      "type A = Box<type::T>",
+      "type A = Box<type<B>>",
+      "type A = Box<[type]>",
+      "type A = Box<type!>",
+      "type A = [type]",
+      "type A<type = B> = C",
+    ] {
+      let mut ours: Vec<GraphqlxLosslessErrorValue<&str>> = Vec::new();
+      let lossless = Lossless::new()
+        .type_system_document(text, &mut ours)
+        .expect("short enough for a tree");
+      let mut theirs: Vec<GraphqlxError<&str>> = Vec::new();
+      let Ok(syntactic) = Syntactic::new().type_system_document(text, &mut theirs) else {
+        panic!("{text}: the syntactic layer refuses: {theirs:?}");
+      };
+      assert!(ours.is_empty() && lossless.is_valid(), "{text}: {ours:?}");
+      assert!(
+        lossless.document() == syntactic.document(),
+        "{text}: the projection is not the syntactic layer's document"
+      );
+      for (root, _, errors) in at_both_roots(text) {
+        assert!(errors.is_empty(), "{root} {text}: {errors:?}");
+      }
+    }
+  }
+
+  /// Codex #323 R3's witnesses of where an item starts, in both layers, with the items that
+  /// survive, their names and their own nodes: an item's name follows its declaration's own
+  /// identifier rule once the production cannot go on, so `const type` is a constant; a mixed
+  /// root's shorthand operation starts at a `{` the production cannot take; the first type
+  /// argument asks as the others do; a union's members behind a header list that lost its `)` are
+  /// read as types; and a described constant is read across the trivia behind its description.
+  #[test]
+  fn where_an_item_starts_reads_names_braces_first_arguments_and_trivia() {
+    let cases: [(&str, bool, Range<usize>, &[(K, &str)]); 4] = [
+      (
+        "type A = [T const type: Int = 1",
+        false,
+        12..17,
+        &[
+          (K::TypeAliasDefinition, "type A = [T"),
+          (K::ConstDefinition, "const type: Int = 1"),
+        ],
+      ),
+      (
+        "type A = [T { field }",
+        true,
+        12..13,
+        &[
+          (K::TypeAliasDefinition, "type A = [T"),
+          (K::OperationDefinition, "{ field }"),
+        ],
+      ),
+      (
+        "type A = Box<type B = T",
+        false,
+        20..21,
+        &[
+          (K::TypeAliasDefinition, "type A = Box<"),
+          (K::TypeAliasDefinition, "type B = T"),
+        ],
+      ),
+      (
+        "directive @d(\"doc\" const C: T = 1",
+        false,
+        25..26,
+        &[
+          (K::DirectiveDefinition, "directive @d("),
+          (K::ConstDefinition, "\"doc\" const C: T = 1"),
+        ],
+      ),
+    ];
+    for (text, mixed, at, kept) in cases {
+      let roots: &[&str] = if mixed { MIXED } else { BOTH };
+      for &root in roots {
+        let parse = parse_at(root, text);
+        let tree: SyntaxNode = parse.syntax();
+        let expected: Vec<(K, String)> = kept
+          .iter()
+          .map(|&(kind, written)| (kind, written.to_string()))
+          .collect();
+        assert_eq!(counted(&tree), expected, "{root}: {text}");
+        assert_eq!(
+          error_starts(&parse).first(),
+          Some(&at.start),
+          "{root}: {text}"
+        );
+      }
+      let syntactic = if mixed {
+        syntactic_first_mixed(text).map(|(_, span, _)| span)
+      } else {
+        syntactic_first(text).map(|(_, span)| span)
+      };
+      assert_eq!(syntactic, Some(at), "{text}");
+    }
+    // The constant's name is `type`.
+    let tree = parse_type_system_document("type A = [T const type: Int = 1").syntax();
+    let constant = first_of(&tree, K::ConstDefinition);
+    assert_eq!(
+      first_of(&constant, K::DefinitionName)
+        .text()
+        .to_string()
+        .trim(),
+      "type"
+    );
+    assert_eq!(
+      kinds(&constant),
+      [K::DefinitionName, K::DefinitionTypePath, K::DefaultValue]
+    );
+
+    // A union's header list that lost its `)` in front of its members ends there: the members are
+    // read as types, a list and a `!` among them, and a default behind them is the union's.
+    for (text, members) in [
+      ("union U @d(x: 1 = [T]", "= [T]"),
+      ("union U @d(x: 1 = A!", "= A!"),
+      ("union U @d(x: 1 = A = A", "= A"),
+    ] {
+      for (root, tree, errors) in at_both_roots(text) {
+        assert_eq!(errors.first(), Some(&(16..17)), "{root} {text}");
+        assert_eq!(
+          first_of(&tree, K::UnionMemberTypes)
+            .text()
+            .to_string()
+            .trim(),
+          members,
+          "{root} {text}"
+        );
+      }
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(16..17),
+        "{text}"
+      );
+    }
+  }
+
+  /// A `::` at a value's head is `leading-path-separator` in both layers, at every value position,
+  /// an item's end, a member's default, a directive's argument and a block's operand among them,
+  /// and the lossless layer reports it once and reads the value behind it (Codex #323 R3).
+  #[test]
+  fn a_leading_separator_at_a_values_head_is_one_code_in_both_layers() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    for (text, at) in [
+      ("const C: T = ::X", 13..15),
+      ("scalar S = ::X", 11..13),
+      ("input I { a: T = ::X }", 17..19),
+      ("type T @d(x: ::X) { f: Int }", 13..15),
+      ("const C: T = const { ::X }", 21..23),
+      ("const C: T = [1, ::X]", 17..19),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from(LEADING), at.clone())),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        errors.iter().filter(|(_, span)| *span == at).count(),
+        1,
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(LEADING), at)),
+        "{text}"
+      );
+    }
+  }
+
+  /// al8n/smear#326's residue, by design: a run left open reads an item's head as its own
+  /// continuation wherever every token of the head can be one, as the syntactic layer reads it, so
+  /// the item behind is dropped in both layers alike. `scalar S` is two type arguments here, and
+  /// both layers' first error is the one the syntactic layer makes.
+  #[test]
+  fn a_run_reads_an_items_head_it_can_continue_with() {
+    for text in ["type A = Box<T scalar S", "const C: T = [1 scalar S"] {
+      for (root, tree, _) in at_both_roots(text) {
+        assert!(!holds(&tree, K::ScalarTypeDefinition), "{root} {text}");
+      }
+      assert_eq!(
+        lent(&Lossless::new(), text).first().cloned(),
+        syntactic_first(text),
         "{text}"
       );
     }

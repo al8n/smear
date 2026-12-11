@@ -681,8 +681,9 @@ lossless_production! {
       }
       match peek_kind::<Src, Ctx>(inp)? {
         None => return recover::unclosed_object::<Src, Ctx>(inp, open),
-        Some(head @ (Kind::Identifier | Kind::InlineString | Kind::BlockString))
-          if konst.is_schema() =>
+        Some(
+          head @ (Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace),
+        ) if konst.is_schema() =>
         {
           let mut ends = false;
           recover::ends_at_item::<Src, Ctx>(
@@ -1108,7 +1109,9 @@ lossless_production! {
             // Behind its one value, a schema position's form ends in front of an item's head, its
             // `)` reported missing there, and the root reads the item: no form that closes holds a
             // second value.
-            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) if konst.is_schema() => {
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
+              if konst.is_schema() =>
+            {
               let mut ends = false;
               recover::ends_at_item::<Src, Ctx>(
                 inp,
@@ -1346,6 +1349,16 @@ lossless_production! {
         collection_or_enum::<Src, Ctx>(inp, Constness::SCHEMA, None, Some(owners))
       }
       Some(Kind::Identifier) => block_name::<Src, Ctx>(inp, owners),
+      // A `::` at an operand's head, as at a value's: `leading-path-separator`, the `::` alone in
+      // an `Error` node, and the operand behind it read in its place.
+      Some(Kind::PathSeparator) => {
+        recover::report_leading_separator::<Src, Ctx>(inp)?;
+        recover::skip_one::<Src, Ctx>(inp)?;
+        match peek_kind::<Src, Ctx>(inp)? {
+          Some(Kind::Identifier) => block_name::<Src, Ctx>(inp, owners),
+          _ => Ok(()),
+        }
+      }
       None => recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS),
       Some(head) if head == Kind::RBrace || owners.owns(head) || is_binary_only(head) => {
         recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)
@@ -2061,8 +2074,19 @@ lossless_production! {
       Some(Kind::Char) => char_value::<Src, Ctx>(inp),
       Some(Kind::LBracket) => list_value::<Src, Ctx>(inp, konst),
       Some(Kind::LBrace) => object_value::<Src, Ctx>(inp, konst),
+      // A `::` roots nothing: refused as the syntactic layer's value refuses it,
+      // `leading-path-separator` at the `::`, taken alone into an `Error` node, and the value
+      // behind it read in its place.
+      Some(Kind::PathSeparator) => {
+        recover::report_leading_separator::<Src, Ctx>(inp)?;
+        recover::skip_one::<Src, Ctx>(inp)?;
+        match peek_kind::<Src, Ctx>(inp)? {
+          Some(Kind::Identifier) => value::<Src, Ctx>(inp, konst),
+          _ => Ok(()),
+        }
+      }
       // GraphQLx only: a root's sigil opens a rooted enum value, or in a schema position a typed
-      // form's type as well. A `::` opens nothing and falls to the recovery below.
+      // form's type as well.
       Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => match konst {
         Constness::Schema(_) => collection_or_enum::<Src, Ctx>(inp, konst, None, None),
         Constness::Const | Constness::NonConst => enum_value::<Src, Ctx>(inp),

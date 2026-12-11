@@ -181,6 +181,28 @@ lossless_production! {
         let opened: usize = inp.state().depth();
         let block = at.owners();
         let inside = at.with(Kind::RAngle);
+        // In a schema position the list ends in front of an item's head before its first type as
+        // behind any other, where its types cannot go on: `Box<type B = T` keeps the alias `B`.
+        if let Some(policy) = at.policy()
+          && matches!(
+            peek_kind::<Src, Ctx>(inp)?,
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
+          )
+        {
+          let mut ends = false;
+          recover::ends_at_item::<Src, Ctx>(
+            inp,
+            policy,
+            Goes::Run(Of::Types),
+            Kind::RAngle,
+            ANGLE_CLOSER_HEADS,
+            opened,
+            &mut ends,
+          )?;
+          if ends {
+            return Ok(());
+          }
+        }
         // The mandatory first argument. `type_ref` reports a closer that stands where a type
         // should and leaves it, so an empty `<>` reports here and the list closes on its own `>`.
         // A `::` is no argument's head: the syntactic layer's repetition finds no type there and
@@ -214,7 +236,7 @@ lossless_production! {
               if let Some(policy) = at.policy()
                 && matches!(
                   head,
-                  Kind::Identifier | Kind::InlineString | Kind::BlockString
+                  Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace
                 )
               {
                 let mut ends = false;
@@ -334,7 +356,7 @@ lossless_production! {
             // Behind its one type, a schema position's list ends in front of an item's head, its
             // `]` reported missing there, and the root reads the item: no list that closes holds a
             // second type.
-            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString)
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
               if at.policy().is_some() =>
             {
               let mut ends = false;

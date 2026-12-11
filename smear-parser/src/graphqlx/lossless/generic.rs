@@ -139,8 +139,9 @@ lossless_production! {
             }
             // In a schema position the parameters end in front of an item's head where they
             // cannot go on, their `>` reported missing where they cannot.
-            Some(head @ (Kind::Identifier | Kind::InlineString | Kind::BlockString))
-              if at.policy().is_some() =>
+            Some(
+              head @ (Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace),
+            ) if at.policy().is_some() =>
             {
               let mut ends = false;
               if let Some(policy) = at.policy() {

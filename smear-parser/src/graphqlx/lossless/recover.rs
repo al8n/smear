@@ -907,31 +907,9 @@ const fn is_extendable(keyword: Option<Keyword>) -> bool {
   )
 }
 
-/// Whether a definition starts at a name spelled `keyword` that a token of `kind`, spelled
-/// `spelled`, stands behind: the name is one a root restarts at, and the token behind it is
-/// neither a `:`, which makes the name a member's, nor a second such keyword, at which a root
-/// would restart instead. `extend` and the keyword of what it extends are one start. `const`
-/// before `{` opens a block, and starts nothing. A definition named `const`, as in
-/// `type const { … }`, is no start, as `type type` is not: a header list and an item run go on
-/// through it, and the root's own resync still restarts at its keyword.
-#[inline]
-const fn starts_with(keyword: Option<Keyword>, kind: Kind, spelled: Option<Keyword>) -> bool {
-  if !restarts_a_root(keyword) {
-    return false;
-  }
-  match kind {
-    Kind::Colon => false,
-    Kind::LBrace if matches!(keyword, Some(Keyword::Const)) => false,
-    Kind::Identifier if restarts_a_root(spelled) => {
-      matches!(keyword, Some(Keyword::Extend)) && is_extendable(spelled)
-    }
-    _ => true,
-  }
-}
-
 /// Whether `where`, `repeatable` or `on` is the word its owner reads next where a token of `kind`,
-/// spelled `spelled`, stands behind it: [`starts_with`]'s test of what stands behind, a `:` making
-/// the word a member's name and a keyword a root restarts at the start of a definition.
+/// spelled `spelled`, stands behind it: a `:` makes the word a member's name, and a keyword a root
+/// restarts at the start of a definition.
 #[inline]
 const fn word_goes_on(kind: Kind, spelled: Option<Keyword>) -> bool {
   match kind {
@@ -1303,10 +1281,17 @@ const HEAD_TOKENS: usize = 4;
 /// and a constant's have a name, a directive definition's an `@`, a schema's its directives' `@`
 /// or its block's `{`, an extension's the keyword of what it extends, a `use` item's the first part
 /// of its tree, an operation's a name, its selection set, its variables, its directives or its
-/// type parameters, and a fragment's a name or its type parameters. A name is spelled like no
-/// keyword a root restarts at, as [`starts_with`] asks.
-const fn heads_item(keyword: Option<Keyword>, kind: Kind, spelled: Option<Keyword>) -> bool {
-  let name = matches!(kind, Kind::Identifier) && !restarts_a_root(spelled);
+/// type parameters, and a fragment's a name or its type parameters. A name is any name, as the
+/// declaration's own identifier rule reads it, `const type` among them, where the production
+/// around the head cannot go on; where `open`, both readings still stand, and a name spelled like a
+/// keyword a root restarts at is none, so `type type` is no start.
+const fn heads_item(
+  keyword: Option<Keyword>,
+  kind: Kind,
+  spelled: Option<Keyword>,
+  open: bool,
+) -> bool {
+  let name = matches!(kind, Kind::Identifier) && !(open && restarts_a_root(spelled));
   match keyword {
     Some(
       Keyword::Scalar
@@ -1358,13 +1343,7 @@ fn takes(goes: Goes, at: usize, described: bool, kind: Kind) -> Option<bool> {
           kind if keyed => Some(starts_value(kind)),
           kind => Some(kind == Kind::Identifier),
         }
-      } else if kind == wanted
-        || (keyed
-          && matches!(
-            kind,
-            Kind::PathSeparator | Kind::LParen | Kind::LAngle | Kind::Bang
-          ))
-      {
+      } else if kind == wanted || (keyed && continues_a_value(kind)) {
         None
       } else {
         Some(false)
@@ -1390,9 +1369,20 @@ fn takes(goes: Goes, at: usize, described: bool, kind: Kind) -> Option<bool> {
       | Kind::RBrace
       | Kind::RParen
       | Kind::RAngle => None,
-      kind => Some(starts_value(kind) || matches!(kind, Kind::PathSeparator | Kind::Bang)),
+      kind => Some(starts_value(kind) || continues_a_value(kind)),
     },
   }
+}
+
+/// Whether a token of `kind` goes on with a value that a name stands at the head of, as the
+/// syntactic layer's value reads it: a path's `::`, a typed object's `{`, a typed value's `(`, a
+/// typed form's `<`, a collection's `!` behind `set` or `map`, and in a schema position an
+/// expression's operator, which a block is offered for.
+const fn continues_a_value(kind: Kind) -> bool {
+  matches!(
+    kind,
+    Kind::PathSeparator | Kind::LBrace | Kind::LParen | Kind::LAngle | Kind::Bang
+  ) || continues_an_expression(kind)
 }
 
 /// Whether `keyword` is an executable definition's: `query`, `mutation`, `subscription` and
@@ -1906,12 +1896,17 @@ lossless_production! {
       return Ok(());
     };
     let described = matches!(head, Kind::InlineString | Kind::BlockString);
-    let keyword = if described {
+    // A shorthand operation's head is its `{`, an item a mixed root reads.
+    let shorthand = head == Kind::LBrace && policy.executable;
+    let keyword = if described || shorthand {
       None
     } else {
       peek_as::<Src, Ctx, Keyword>(inp)?
     };
-    if !described && (head != Kind::Identifier || !dispatches(keyword, policy.executable)) {
+    if !described
+      && !shorthand
+      && (head != Kind::Identifier || !dispatches(keyword, policy.executable))
+    {
       return Ok(());
     }
     // The head's tokens that are no trivia, as far as they are read: each one's kind, the keyword
@@ -1922,6 +1917,12 @@ lossless_production! {
       Some(false) => Some(None),
       Some(true) => None,
     };
+    if shorthand {
+      if let Some(found) = stop {
+        *out = Start::At { found };
+      }
+      return Ok(());
+    }
     // The shape asks of the keyword, behind a description where one stands, and the token behind.
     let keyword_at = usize::from(described);
     let mut read = 1;
@@ -1955,7 +1956,7 @@ lossless_production! {
       kind == Kind::Identifier
         && dispatches(keyword, policy.executable)
         && !(described && matches!(keyword, Some(Keyword::Use | Keyword::Extend)))
-        && heads_item(keyword, b, spelled)
+        && heads_item(keyword, b, spelled, false)
     } else {
       kept
         && kind == Kind::Identifier
@@ -2121,7 +2122,7 @@ lossless_production! {
         keyed: false,
         wanted: Kind::Colon,
       },
-      false,
+      true,
       &mut start,
     )?;
     if let Start::At {
@@ -2139,20 +2140,19 @@ lossless_production! {
   /// report of its own, and skipped everywhere else, so that no token carries two reports.
   ///
   /// It is left at the end of input; at a `}` while a brace is open, which closes a block the item
-  /// stands in, a module's body; at a string, a description the loop reads; at a `{` where `items`
-  /// reads a shorthand query; and at a name an item the loop reads starts with, which
-  /// [`item_start`] decides under the loop's policy. Anything else is skipped as [`unexpected`]
-  /// skips behind its report, under the allowance read here, before the window is.
+  /// stands in, a module's body; and at the head of an item the loop reads, a description, a
+  /// keyword or a mixed root's shorthand `{`, which [`item_start`] decides under the loop's
+  /// policy. Anything else is skipped as [`unexpected`] skips behind its report, under the
+  /// allowance read here, before the window is.
   fn leave_or_skip<'inp, Src, Ctx>(inp, items: impl Items) {
     let (exhausted, _) = crate::lossless::recover::allowances(
       inp.token_budget(),
       inp.state().token().tokens(),
     );
     let left = match peek_kind::<Src, Ctx>(inp)? {
-      None | Some(Kind::InlineString | Kind::BlockString) => true,
+      None => true,
       Some(Kind::RBrace) => inp.state().brace_depth() > 0,
-      Some(Kind::LBrace) => executable(items),
-      Some(Kind::Identifier) => {
+      Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace) => {
         let mut start = Start::No;
         item_start::<Src, Ctx>(inp, Policy::of(items), Goes::Closer, true, &mut start)?;
         matches!(start, Start::At { .. })
@@ -2367,9 +2367,11 @@ lossless_production! {
     for _ in 0..taken {
       take_ahead::<Src, Ctx>(inp, reach)?;
     }
+    // Trivia is crossed with no charge against the reach: the reach bounds what the read decides
+    // on, and trivia decides nothing.
     let mut at = taken;
     inp.skip_while(|token| {
-      let trivia = token.is_trivia() && reach.take();
+      let trivia = token.is_trivia();
       at += usize::from(trivia);
       trivia
     })?;
@@ -2597,8 +2599,9 @@ lossless_production! {
     Ok(())
   }
 
-  /// The start of a definition ahead, at a name: [`starts_with`]'s test of it and of the token
-  /// behind it, read across any trivia. The end of input behind the name is no evidence.
+  /// The start of a definition ahead, at a name: a keyword a root restarts at, and the head of the
+  /// item it begins by [`heads_item`]'s shape of the token behind it, read across any trivia, both
+  /// readings still standing there. The end of input behind the name is no evidence.
   fn starts_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, found: &mut bool) {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
@@ -2613,7 +2616,7 @@ lossless_production! {
     let mut behind = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
     if let Some(kind) = behind {
-      *found = starts_with(keyword, kind, peek_as::<Src, Ctx, Keyword>(inp)?);
+      *found = heads_item(keyword, kind, peek_as::<Src, Ctx, Keyword>(inp)?, true);
     }
     Ok(())
   }
@@ -2651,6 +2654,12 @@ lossless_production! {
       return Ok(());
     };
     let spelled = peek_as::<Src, Ctx, Keyword>(inp)?;
+    // The head of an item stands there, by the one shape every recovery asks of it, its name by the
+    // declaration's own rule; the location's own steps then read it whole, and main's reading of
+    // the token behind decides a name spelled like a keyword below.
+    if !heads_item(keyword, b, spelled, false) {
+      return Ok(());
+    }
     let mut past = false;
     let mut last = None;
     let mut clean = false;
@@ -3875,10 +3884,11 @@ lossless_production! {
     }
   }
 
-  /// A union's members ahead, at its `=`: a `|` or none, then paths with a `|` between each two,
-  /// each read by [`path_ahead`]; and behind them what [`behind_ahead`] finds, or a `where` by its
-  /// test where the owner reads one. Where a path is unwritten, or crossed into a refusal, nothing
-  /// is found.
+  /// A union's members ahead, at its `=`: types, a list and a `!` among them, with a `|` or none in
+  /// front of the first and a `|` between each two, read by [`separated_types_ahead`]; and behind
+  /// them the union's default, whose `=` the union reads at its end, what [`behind_ahead`] finds,
+  /// or a `where` by its test where the owner reads one. Where a type is unwritten, or crossed into
+  /// a refusal, nothing is found.
   fn members_ahead<'inp, Src, Ctx>(
     inp,
     open_at: usize,
@@ -3887,26 +3897,17 @@ lossless_production! {
     found: &mut bool,
   ) {
     take_ahead::<Src, Ctx>(inp, reach)?;
-    let mut head = None;
-    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
-    if head == Some(Kind::Pipe) {
-      take_ahead::<Src, Ctx>(inp, reach)?;
-    }
-    loop {
-      let mut written = false;
-      path_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
-      if !written {
-        return Ok(());
-      }
-      let mut next = None;
-      kind_ahead::<Src, Ctx>(inp, reach, &mut next)?;
-      if next != Some(Kind::Pipe) {
-        break;
-      }
-      take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut read = false;
+    separated_types_ahead::<Src, Ctx>(inp, owner, Kind::Pipe, reach, &mut read)?;
+    if !read {
+      return Ok(());
     }
     let mut tail = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut tail)?;
+    if tail == Some(Kind::Equal) {
+      *found = true;
+      return Ok(());
+    }
     if tail == Some(Kind::Identifier) && ends_at_word(owner, peek_as::<Src, Ctx, Keyword>(inp)?) {
       take_ahead::<Src, Ctx>(inp, reach)?;
       return word_ahead::<Src, Ctx>(inp, reach, found);
