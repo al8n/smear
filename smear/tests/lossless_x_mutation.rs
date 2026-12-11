@@ -488,6 +488,11 @@ fn restorations(root: &SyntaxNode) -> Vec<(usize, usize)> {
             .find(|child| child.kind() == before)
             .and_then(|child| after(usize::from(child.text_range().start())))
         }
+        // A constant's `:` stands behind its name, in front of its type.
+        K::Colon => node
+          .children()
+          .find(|child| child.kind() == K::DefinitionName)
+          .and_then(|child| after(usize::from(child.text_range().end()))),
         _ => after(usize::from(node.text_range().end())),
       };
       if let Some(offset) = anchor {
