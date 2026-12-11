@@ -2720,6 +2720,32 @@ fn a_frontier_is_searched_from_the_last_head_so_a_list_costs_linear_lookups() {
   }
 }
 
+/// Codex #323 R9: a constant that misses its `:` in front of an item decides once where the item
+/// starts, and leaves it to the document. `const C` and `scalar scalar` three times: the head of
+/// the first scalar is read by the one probe, which reads the six tokens behind it past the peek
+/// window once, and no other probe reads any of them, so each token is lexed once by a probe and
+/// once by the parse.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn a_constant_missing_its_colon_in_front_of_an_item_probes_the_items_once() {
+  use super::lossless::{parse_document, recover::relex};
+
+  let text = format!("const C {}", "scalar scalar ".repeat(3));
+  let _ = relex::take();
+  let tree = parse_document(&text);
+  let read = relex::take();
+  assert!(
+    !tree.diagnostics().is_empty(),
+    "the missing `:` is reported"
+  );
+  let last = text.rfind("scalar").expect("the last name");
+  let times = read
+    .iter()
+    .filter(|(_, from, to)| *from <= last && last + "scalar".len() <= *to)
+    .count();
+  assert!(times <= 1, "the last token is read {times} times: {read:?}");
+}
+
 /// Each valid entry of the GraphQLx corpus, `smear/tests/corpusx`, as `(name, text)`, in name
 /// order.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]

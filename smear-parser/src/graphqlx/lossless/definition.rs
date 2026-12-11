@@ -943,7 +943,13 @@ lossless_production! {
                 &mut recover::Frontier::default(),
                 &mut start,
               )?;
-              matches!(start, Start::No).then_some(ConstPart::Type)
+              // An item starts at the head: the constant ends here and leaves it to the loop
+              // around, which reads it as this probe did. `leave_or_skip` would ask again, with a
+              // frontier of its own, what this answered (Codex #323 R9).
+              if matches!(start, Start::At { .. }) {
+                return Ok(());
+              }
+              Some(ConstPart::Type)
             }
             (ConstPart::Name | ConstPart::Colon, Some(head)) if starts_type(head) => {
               Some(ConstPart::Type)
