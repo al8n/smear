@@ -46,7 +46,7 @@ use smear::parser::graphqlx::{
     GraphQLxLang, SyntaxNode, SyntaxToken,
     ast::{
       Alias, Argument, Arguments, ArgumentsDefinition, AstChildren, AstTokens, BooleanValue,
-      BytesValue, CastNode, CharValue, ConstBlock, DefaultValue, DefinitionName,
+      BytesValue, CastNode, CharValue, ConstBlock, ConstDefinition, DefaultValue, DefinitionName,
       DefinitionTypeGenerics, DefinitionTypeParam, DefinitionTypePath, Directive,
       DirectiveDefinition, DirectiveExtension, DirectiveLocations, Directives, Document,
       EnumTypeDefinition, EnumTypeExtension, EnumValue, EnumValueDefinition, EnumValuesDefinition,
@@ -59,9 +59,10 @@ use smear::parser::graphqlx::{
       ObjectTypeExtension, ObjectValue, OperationDefinition, ParenValue, Path,
       RootOperationTypeDefinition, RootOperationTypesDefinition, ScalarTypeDefinition,
       ScalarTypeExtension, SchemaDefinition, SchemaExtension, SelectionSet, SetValue, StringValue,
-      TypeCondition, TypeGenerics, TypePath, TypeSystemDocument, TypedObjectValue, TypedValue,
-      UnionMemberTypes, UnionTypeDefinition, UnionTypeExtension, UseDefinition, UseTree,
-      VariableDefinition, VariableValue, VariablesDefinition, WhereClause, WherePredicate,
+      TypeAliasDefinition, TypeCondition, TypeGenerics, TypePath, TypeSystemDocument,
+      TypedObjectValue, TypedValue, UnionMemberTypes, UnionTypeDefinition, UnionTypeExtension,
+      UseDefinition, UseTree, VariableDefinition, VariableValue, VariablesDefinition, WhereClause,
+      WherePredicate,
     },
     generic::test_support::{
       parse_definition_type_generics, parse_executable_definition_type_generics,

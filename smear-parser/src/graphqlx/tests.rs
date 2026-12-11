@@ -894,15 +894,13 @@ fn a_typed_object_stands_at_no_items_end() {
   assert_eq!(span, SimpleSpan::new(21, 22));
 
   // Type arguments and then `{`: refused at every root.
-  for text in ["scalar S = Box<i32> { v: 1 }"] {
-    let span = assert_unexpected(
-      |inp| ast::Document::graphqlx(inp).map(|_| ()),
-      text,
-      Expectation::BlockAtItemEnd,
-      Some(SyntacticTokenKind::LBrace),
-    );
-    assert_eq!(span, SimpleSpan::new(20, 21), "{text}");
-  }
+  let span = assert_unexpected(
+    |inp| ast::Document::graphqlx(inp).map(|_| ()),
+    "scalar S = Box<i32> { v: 1 }",
+    Expectation::BlockAtItemEnd,
+    Some(SyntacticTokenKind::LBrace),
+  );
+  assert_eq!(span, SimpleSpan::new(20, 21));
 
   // A typed value, a block, and a typed object inside a block or an aggregate read as anywhere.
   for text in [
