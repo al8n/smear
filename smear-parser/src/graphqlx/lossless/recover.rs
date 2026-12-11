@@ -2129,45 +2129,55 @@ lossless_production! {
     let end: usize = tokora::Source::len(inp.source());
     let mut reach = Reach::unbounded(head_end, *inp.offset());
     let mut ended = Ended::Read;
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
     let read = &mut frontier.read;
     let kept = inp.attempt(|inp| {
-      let mut at = 0;
-      while reads.reads_on() {
-        if at >= last_at {
-          *past = true;
-          return Some(());
-        }
-        at += 1;
-        let mut token = Seen::Short;
-        if window_at::<Src, Ctx>(inp, at, &mut token).is_err() {
-          return None;
-        }
-        let span = match &token {
-          Seen::Short => {
-            if reach.ends_behind_error(end) {
-              return None;
-            }
-            ended = Ended::Input;
-            return Some(());
+      let kept = 'window: {
+        let mut at = 0;
+        while reads.reads_on() {
+          if at >= last_at {
+            *past = true;
+            break 'window Some(());
           }
-          Seen::Trivia(span) => *span,
-          Seen::Token(_, _, found) => found.span,
-        };
-        if reach.behind_error(span.start()) {
-          return None;
+          at += 1;
+          let mut token = Seen::Short;
+          if window_at::<Src, Ctx>(inp, at, &mut token).is_err() {
+            break 'window None;
+          }
+          let span = match &token {
+            Seen::Short => {
+              if reach.ends_behind_error(end) {
+                break 'window None;
+              }
+              ended = Ended::Input;
+              break 'window Some(());
+            }
+            Seen::Trivia(span) => *span,
+            Seen::Token(_, _, found) => found.span,
+          };
+          if reach.behind_error(span.start()) {
+            break 'window None;
+          }
+          reach.last = span.end();
+          *taken = at;
+          if let Seen::Token(kind, spelled, found) = token {
+            reads.read(kind, spelled);
+            read.push(Behind {
+              kind,
+              spelled,
+              found,
+            });
+          }
         }
-        reach.last = span.end();
-        *taken = at;
-        if let Seen::Token(kind, spelled, found) = token {
-          reads.read(kind, spelled);
-          read.push(Behind {
-            kind,
-            spelled,
-            found,
-          });
-        }
+        Some(())
+      };
+      // What a fill given back lexed, the parse lexes again.
+      #[cfg(all(test, feature = "std"))]
+      if kept.is_none() {
+        relex::record("window", from, *inp.offset());
       }
-      Some(())
+      kept
     });
     frontier.ended = if kept.is_some() {
       ended
