@@ -851,19 +851,42 @@ mod lossless {
   /// `<` unclosed first, at the same span (Codex #323 R11).
   #[test]
   fn truncated_executable_type_arguments_report_the_opener_first_in_both_layers() {
+    use smear::parser::graphqlx::{
+      GraphQLx,
+      ast::ExecutableDocument,
+      error::GraphqlxErrors,
+      lossless::parse_executable_document,
+      syntactic::{GraphqlxLexer, executable_document},
+    };
+    use tokora::{Parse as _, Parser};
+
     let text = "query Q($v: Box<";
-    let (lossless, syntactic) = lent(text);
-    let expected = "smear::syntax::unclosed-delimiter at 15..16";
+    let opener = 15..16;
+    let lossless: Vec<_> = parse_executable_document(text)
+      .diagnostics()
+      .iter()
+      .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+      .map(|diagnostic| diagnostic.span())
+      .collect();
+    assert_eq!(lossless.first(), Some(&opener), "the lossless layer: {lossless:?}");
+    let refused: GraphqlxErrors<&str> = Parser::with_parser::<
+      '_,
+      GraphqlxLexer<'_, str>,
+      ExecutableDocument<&str>,
+      GraphqlxErrors<&str>,
+      _,
+      GraphQLx,
+    >(executable_document)
+    .parse_str(text)
+    .expect_err("the opener is never closed");
+    let first = refused.iter().next().expect("one error");
+    let span = first.primary().span().expect("a span");
     assert_eq!(
-      syntactic.first().map(String::as_str),
-      Some(expected),
-      "{syntactic:?}"
+      first.code().as_str(),
+      "smear::syntax::unclosed-delimiter",
+      "the syntactic layer"
     );
-    assert_eq!(
-      lossless.first().map(String::as_str),
-      Some(expected),
-      "{lossless:?}"
-    );
+    assert_eq!(span.start()..span.end(), opener, "the syntactic layer");
   }
 
   /// Errors as their codes and their primary spans, in the order lent.

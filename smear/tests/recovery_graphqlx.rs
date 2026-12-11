@@ -4189,7 +4189,7 @@ mod lossless {
         text,
         SyntacticState::new(SyntacticLimits::with_max_nesting_depth(1)),
       );
-      let errors = parsed.err().expect("the inner `<` is past the ceiling");
+      let errors = parsed.expect_err("the inner `<` is past the ceiling");
       let first = errors.iter().next().expect("one error");
       assert_eq!(
         first.code().as_str(),
@@ -6955,7 +6955,8 @@ mod lossless {
     let text = "use ::Q";
     let at = text.find("::").expect("the separator");
     for (root, tree, errors) in at_both_roots(text) {
-      assert_eq!(errors, [at..at + 2], "{root}");
+      assert_eq!(errors.len(), 1, "{root}: {errors:?}");
+      assert_eq!(errors.first(), Some(&(at..at + 2)), "{root}");
       assert_eq!(
         counted(&tree),
         [(K::UseDefinition, String::from(text))],
