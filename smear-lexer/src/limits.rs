@@ -133,13 +133,13 @@ use tokora::state::{
 /// | GraphQL lossless, **the recovery bypass** `{ ) f {`, `str`, aarch64 | **673** |
 /// | GraphQLx lossless, the same with `)` and with `>` alike, `str`, aarch64 | **671** |
 /// | GraphQLx syntactic, `use` groups `a::{ … }`, `str` | **48 or deeper** — a lower bound |
-/// | GraphQLx lossless, `use` groups `a::{ … }`, `str` | **128 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
+/// | GraphQLx lossless, `use` groups `a::{ … }`, `str` | **112 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
 /// | GraphQLx syntactic, modules `mod a { … }`, `str` | **48 or deeper** — a lower bound |
-/// | GraphQLx lossless, modules `mod a { … }`, `str` | **128 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
+/// | GraphQLx lossless, modules `mod a { … }`, `str` | **112 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
 /// | GraphQLx syntactic, typed values `U(U( … ))`, `str` | **48 or deeper** — a lower bound |
-/// | GraphQLx lossless, typed values `U(U( … ))`, `str` | **128 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
+/// | GraphQLx lossless, typed values `U(U( … ))`, `str` | **112 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
 /// | GraphQLx syntactic, typed objects `P { k: P { k: … } }`, `str` | **48 or deeper** — a lower bound |
-/// | GraphQLx lossless, typed objects `P { k: P { k: … } }`, `str` | **128 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
+/// | GraphQLx lossless, typed objects `P { k: P { k: … } }`, `str` | **112 or deeper** — a lower bound; see [`HARD_MAX_GRAPHQLX`] |
 ///
 /// **The two `use`-group rows, the two module rows and the four typed-form rows are not
 /// bisections.** A `use` item's group, a module's body and a schema position's typed forms are
@@ -455,39 +455,40 @@ const _: () = assert!(
 ///
 /// Its typed forms and its `const { … }` blocks cost a lossless parse heavier native frames than any
 /// cycle [`HARD_MAX`]'s table measured. [`HARD_MAX`] keeps its 1.9x margin for a cycle only if the
-/// cycle returns at 487 levels or deeper on 2 MiB, and four of a block's cycles do not: on x86-64,
-/// debug, `str`, the least thread on which a chain of 256 open brackets returns is
+/// cycle returns at 487 levels or deeper on 2 MiB, and the heaviest cycles through a block return
+/// far short of it.
 ///
-/// | cycle, GraphQLx lossless, x86-64, debug | least thread for 256 brackets | a level | 2 MiB reaches |
+/// # The measurement this is derived from
+///
+/// The binding cycle is the chain through a typed object's fields inside a block,
+/// `const { P { k: P { k: … } } }`, measured with the block's operators read and smear pinned to
+/// tokora#399's flat expression driver. In levels a 2 MiB debug thread holds on the lossless door,
+/// `str`:
+///
+/// | leg | levels on 2 MiB | the largest wall at 1.9x | the margin at 112 |
 /// |---|---|---|---|
-/// | typed object fields in a block `P { k: P { k: … } }` | 1548 KiB | 6.05 KiB | **338** or deeper |
-/// | map values in a block `map!{ 1 => map!{ … } }` | 1480 KiB | 5.78 KiB | 354 or deeper |
-/// | sets in a block `set!{ set!{ … } }` | 1284 KiB | 5.02 KiB | 408 or deeper |
-/// | typed values in a block `U(U(…))` | 1148 KiB | 4.48 KiB | 456 or deeper |
-/// | object fields in a block `{ k: { k: … } }` | 1076 KiB | 4.20 KiB | 487 or deeper |
-/// | blocks in a block `const { const { … } }` | 1068 KiB | 4.17 KiB | 490 or deeper |
-/// | lists in a block `[[…]]` | 700 KiB | 2.73 KiB | 748 or deeper |
-/// | parentheses in a block `((…))` | 676 KiB | 2.64 KiB | 775 or deeper |
+/// | x86-64 Linux, CI, stable | 292 | 153 | 2.6x |
+/// | aarch64 Linux, CI, stable | 248 | 130 | 2.21x |
+/// | aarch64 macOS, local, nightly, default debuginfo | 223 | 117 | 1.99x |
 ///
-/// The last column is `2 MiB x 256 / least thread`, rounded down: a lower bound, since the least
-/// thread holds the parse's frames below the chain as well as the chain's own. These rows were read
-/// by the margin cell of `smear/tests/nesting_depth.rs`, before the block read any operator. That
-/// cell, `every_cycle_keeps_its_stack_margin`, now reads at this wall every GraphQLx cycle no table
-/// here bisected, and GraphQL's at [`HARD_MAX`].
+/// On aarch64 a level of this cycle is 1.18x its x86-64 size, a level of map values in a block
+/// 1.13x and a level of sets in a block 1.12x, the next two cycles. The margin cell of
+/// `smear/tests/nesting_depth.rs`, `every_cycle_keeps_its_stack_margin`, reads every GraphQLx cycle
+/// at this wall, and GraphQL's at [`HARD_MAX`], on an x86-64 and an aarch64 Linux leg of CI.
 ///
-/// # The value is provisional
+/// # Why 112
 ///
-/// 128 keeps the 1.9x margin over the worst row above with room: 338 / 1.9 is 177. It stands until
-/// the cycles are measured with the block's operators read, which adds the expression driver's
-/// frames to every cycle through a block, and the value is then derived from those rows: the worst
-/// GraphQLx cycle's levels on 2 MiB, divided by 1.9.
-pub const HARD_MAX_GRAPHQLX: usize = 128;
+/// It keeps the 1.9x margin on every measured leg, the least of them 1.99x. 128, the provisional
+/// value before these rows were read, held on both CI legs but with 1.7% to spare on aarch64 Linux,
+/// 1056 KiB against 1074 KiB, and failed on macOS nightly. A caller loses nothing practical: the
+/// default ceiling is [`MAX_NESTING_DEPTH`], and this wall caps only how far a caller may raise it.
+pub const HARD_MAX_GRAPHQLX: usize = 112;
 
 /// The worst row in [`HARD_MAX_GRAPHQLX`]'s table, in levels a 2 MiB debug thread reaches: the
-/// chain through a typed object's fields inside a block.
+/// chain through a typed object's fields inside a block, on aarch64 macOS nightly.
 ///
 /// A constant rather than only prose so that the assertion below can read it.
-const WORST_GRAPHQLX_LOSSLESS_BOUNDARY: usize = 338;
+const WORST_GRAPHQLX_LOSSLESS_BOUNDARY: usize = 223;
 
 // The same obligation `HARD_MAX` carries, over GraphQLx's own measurement.
 const _: () = assert!(

@@ -173,13 +173,14 @@ All notable changes to Smear are documented in this file.
     their methods, carry it too. Selection sets, fields, fragments, values with variables, types,
     `use` trees and generics do not.
 - `smear-lexer`!: GraphQLx's lossless doors clamp a raised nesting ceiling to the new
-  `limits::HARD_MAX_GRAPHQLX`, 128, below the `HARD_MAX` of 256 GraphQL's doors keep. GraphQLx's
+  `limits::HARD_MAX_GRAPHQLX`, 112, below the `HARD_MAX` of 256 GraphQL's doors keep. GraphQLx's
   typed forms and its `const { … }` blocks cost a lossless parse heavier native frames a level:
-  four of a block's cycles return short of 487 levels on a 2 MiB debug thread, the depth that
-  keeps 256's 1.9x margin, so a GraphQLx ceiling can be raised only to this value. A request above
-  it is refused with one positioned diagnostic at it. `graphqlx::lossless::LosslessState`'s
-  `parse_ceiling` clamps to it, and `LosslessLimits::parse_ceiling` is unchanged. The value is
-  provisional, until the cycles are measured with a block's operators read.
+  the chain through a typed object's fields inside a block returns at 292 levels on a 2 MiB debug
+  thread on x86-64 Linux, 248 on aarch64 Linux and 223 on aarch64 macOS, short of the 487 that
+  keeps 256's 1.9x margin, and 112 keeps that margin on all three. A request above it is refused
+  with one positioned diagnostic at it. `graphqlx::lossless::LosslessState`'s `parse_ceiling`
+  clamps to it, and `LosslessLimits::parse_ceiling` is unchanged. CI runs `nesting_depth` on an
+  aarch64 Linux leg beside the x86-64 one.
 - `smear-parser`!: a GraphQLx `const { … }` block reads operators, `PrefixOp* Operand (BinaryOp
   PrefixOp* Operand)*`: the prefix operators `-` and `!`, and the binary operators `*`, `/`, `%`,
   `+`, `-`, `<<`, `>>`, `&`, `^` and `|`, wherever a block holds an expression: its own, a
