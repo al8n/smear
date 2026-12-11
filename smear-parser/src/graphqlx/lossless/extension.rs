@@ -195,8 +195,12 @@ lossless_production! {
         let has_directives = peek_kind::<Src, Ctx>(inp)? == Some(Kind::At);
         header_directives::<Src, Ctx>(inp, konst, UnionHeader)?;
         let has_members = peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal);
+        // A `where` with no members before it is refused at the `where` by the tail, which reads
+        // the clause on: the tail is not empty, and the report below would be a second one
+        // (Codex #323 R11).
+        let has_where = peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Where);
         constrained_union_members::<Src, Ctx>(inp, konst)?;
-        if implements || has_directives || has_members {
+        if implements || has_directives || has_members || has_where {
           return Ok(());
         }
         recover::report_unexpected::<Src, Ctx>(inp, EXTENSION_TAIL_HEADS)

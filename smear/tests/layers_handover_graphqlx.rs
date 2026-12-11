@@ -826,6 +826,27 @@ mod lossless {
     }
   }
 
+  /// A union extension with no members and a `where` behind its header: its one error is the one
+  /// at the `where`, in both layers, at the end of input and in front of a following definition.
+  /// The clause is read on behind that report, and the tail it leaves is no empty one, which would
+  /// report again, at the end or at the next definition's keyword. A bare `extend union U` is
+  /// still reported, once, by both layers alike (Codex #323 R11).
+  #[test]
+  fn a_memberless_union_extension_before_where_reports_once() {
+    for text in [
+      "extend union U where T: B",
+      "extend union U where T: B scalar S",
+    ] {
+      let (lossless, syntactic) = lent(text);
+      let expected = vec![String::from("smear::syntax::unexpected-token at 15..20")];
+      assert_eq!(syntactic, expected, "{text}: the syntactic layer");
+      assert_eq!(lossless, expected, "{text}: the lossless layer");
+    }
+    let (lossless, syntactic) = lent("extend union U");
+    assert_eq!(syntactic.len(), 1, "the syntactic layer: {syntactic:?}");
+    assert_eq!(lossless, syntactic, "a bare union extension");
+  }
+
   /// Errors as their codes and their primary spans, in the order lent.
   type Spans = Vec<(String, usize, usize)>;
 
