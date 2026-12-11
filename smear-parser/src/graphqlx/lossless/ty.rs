@@ -90,6 +90,18 @@ impl TypeAt {
     }
   }
 
+  /// Whether an executable definition may start behind the definition whose type is read here: at
+  /// an executable document's root, and at a mixed root outside a module's body. Only there may a
+  /// name spelled like an operation's or a fragment's keyword, with a `<` behind it, behind a
+  /// `where` clause's predicate, head the item behind the clause (Codex #323 R8).
+  pub(crate) const fn executable_follows(self) -> bool {
+    match self {
+      Self::Executable => true,
+      Self::Schema(policy) => policy.executable_follows(),
+      Self::Block(_) => false,
+    }
+  }
+
   /// This position where no item starts: a schema's, under its policy inside a body, which every
   /// recovery inside it reads as no item's head.
   pub(crate) const fn without_items(self) -> Self {

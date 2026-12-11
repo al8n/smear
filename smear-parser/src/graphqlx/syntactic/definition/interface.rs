@@ -29,7 +29,7 @@ where
   let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
     try_implements(inp)?.into();
   let directives = optional_const_directives(inp)?;
-  let where_clause = match try_where_clause(inp)? {
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
     ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };

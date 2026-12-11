@@ -65,12 +65,20 @@ All notable changes to Smear are documented in this file.
   fragment spread, the lossless layer refuses a leading `::` with that code too, once, and reads
   the path behind it.
 - `smear-parser`: a GraphQLx `where` clause ends in front of an item behind it whose head takes
-  type arguments, `fragment<U> F on X`, in both layers: at an operation's or a fragment's keyword
-  followed by `<`, the token behind the arguments decides, a `:` a predicate's, so `fragment<U>: B`
-  is still a predicate. At any other name followed by `<` a predicate stands, as before, and an
-  error inside its arguments is reported where it stands. The syntactic layer reads the token
+  type arguments, `fragment<U> F on X`, in both layers, where an executable definition may start
+  behind the clause, at a mixed root outside a module's body: at an operation's or a fragment's
+  keyword followed by `<`, the token behind the arguments decides, a `:` a predicate's, so
+  `fragment<U>: B` is still a predicate, and so is one whose arguments hold a lexical error, which
+  is reported where it stands. At a type-system root and in a module's body such a name heads a
+  predicate, read directly. At any other name followed by `<` a predicate stands, as before, and
+  an error inside its arguments is reported where it stands. The syntactic layer reads the token
   behind a predicate alone, and the one behind that only where the first may begin another
   predicate, so a lexical error behind the clause's end is reported where the parse reads it.
+- `smear-parser`: the GraphQLx lossless layer's look-aheads report nothing: a lexical error one
+  meets is reported where the parse reads it, in the order of the source, and decides nothing, so
+  a recovery that asks whether an item starts reads on to it rather than ending in front of it on
+  what stands behind it. The read of an item's head across a run of heads is one read, however
+  long the run, so no token of a valid list is lexed more than twice.
 - `smear-parser`: the GraphQLx lossless layer refuses a `set!` or a `map!` with no `{` at the `{`
   it is missing, as the syntactic layer does, under any nesting ceiling: it takes the level a
   body costs only once the `{` is there, and no longer stops the document with

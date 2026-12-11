@@ -570,16 +570,19 @@ where
   ))
 }
 
-/// Whether the `<` behind the name at the head closes, read as tokens, with a `:` behind its `>`:
-/// every `<` opens one more and every `>` closes one, across the tokens a type's arguments are
-/// written with, names, `::`, a root's sigils, `[`, `]` and `!`. Any other token, or the end of
-/// input, stands in no type's arguments, and answers `false` there. Read by an attempt that is
-/// always given back, so nothing is consumed; a stop met inside it answers `false`, and the read
-/// behind the clause meets it again.
+/// Whether the `<` behind the name at the head closes, read as tokens, with no `:` behind its
+/// `>`, so that the item behind the clause starts at the name: every `<` opens one more and every
+/// `>` closes one, across the tokens a type's arguments are written with, names, `::`, a root's
+/// sigils, `[`, `]` and `!`. Any other token, or the end of input, stands in no type's arguments,
+/// and the item starts there. Read by an attempt that is always given back, so nothing is
+/// consumed, and nothing it lexes is reported.
 ///
-/// The lossless layer's `where_goes_on` reads the same tokens the same way, so both layers decide
-/// a predicate behind an item's keyword alike, and read an error inside its arguments committed.
-fn angles_then_colon<'inp, Src, Ctx>(inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>) -> bool
+/// A lexical error or a stop the read meets is no token and no end of input: it answers `false`,
+/// and the predicate read behind meets the error where it stands and reports it, as the read in
+/// front of every other predicate does (Codex #323 R8). The lossless layer's `where_goes_on` reads
+/// the same tokens the same way, so both layers decide a predicate behind an item's keyword alike,
+/// and report the same first error.
+fn angles_end_the_clause<'inp, Src, Ctx>(inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>) -> bool
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
@@ -594,17 +597,19 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
-  let mut colon = false;
+  let mut ends = false;
   inp.attempt(|inp| {
-    colon = angles_ahead(inp).unwrap_or(false);
-    // Always given back: the answer leaves through `colon`.
+    ends = angles_ahead(inp) == Some(false);
+    // Always given back: the answer leaves through `ends`.
     None::<()>
   });
-  colon
+  ends
 }
 
-/// [`angles_then_colon`]'s read, inside its attempt: the name at the head taken, then the
-/// arguments from its `<`. `None` where a stop or an error ends the read.
+/// [`angles_end_the_clause`]'s read, inside its attempt: the name at the head taken, then the
+/// arguments from its `<`; `Some(true)` where their `>` has a `:` behind it, `Some(false)` where
+/// anything else stands, the end of input among it, and `None` where a lexical error or a stop
+/// ends the read.
 fn angles_ahead<'inp, Src, Ctx>(inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>) -> Option<bool>
 where
   Src: Source<usize> + ?Sized,
@@ -620,10 +625,13 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
-  inp.try_expect_or_stop(|_| true).ok()??;
+  inp.try_expect_or_stop(|_| true).ok()?;
   let mut open = 0usize;
   loop {
-    match super::peek_kind(inp).ok()?? {
+    let Some(kind) = super::peek_kind(inp).ok()? else {
+      return Some(false);
+    };
+    match kind {
       SyntacticTokenKind::LAngle => open += 1,
       SyntacticTokenKind::RAngle => {
         open = open.saturating_sub(1);
@@ -642,7 +650,7 @@ where
       | SyntacticTokenKind::Bang => {}
       _ => return Some(false),
     }
-    inp.try_expect_or_stop(|_| true).ok()??;
+    inp.try_expect_or_stop(|_| true).ok()?;
   }
 }
 
@@ -650,9 +658,13 @@ where
 ///
 /// This tail is shared by committed and optional callers, so accepting
 /// `where` never requires a second classification of the same token.
+/// `executable` says whether an executable definition may start behind the
+/// definition the clause belongs to, which only then may begin at a name
+/// spelled like its keyword with a `<` behind it.
 pub(crate) fn where_clause_after_where<'inp, Src, Ctx>(
   where_span: SimpleSpan,
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  executable: bool,
 ) -> Result<WhereClause<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
@@ -673,13 +685,13 @@ where
     Vec::from([where_predicate(inp)?]);
   // Another predicate follows where the next two tokens open one: a name followed by `:` or `::`,
   // or a root's sigil followed by its `::`. A name followed by `<` heads a predicate whose type
-  // takes arguments, read committed, so an error inside them is the clause's; but an operation's
-  // or a fragment's keyword followed by `<` may head the item behind the clause,
-  // `fragment<U> F`, and there the token behind the arguments decides, a `:` a predicate's, read
-  // as tokens by `angles_then_colon` (Codex #323 R5, R6). Any other pair ends the clause, which
-  // has no terminator of its own. The first token is read alone, and the second only behind one
-  // that may head a predicate, so a token behind the clause's end is read by what reads there
-  // (Codex #323 R7).
+  // takes arguments, read committed, so an error inside them is the clause's; but where an
+  // executable definition may start behind the clause, an operation's or a fragment's keyword
+  // followed by `<` may head it, `fragment<U> F`, and there the token behind the arguments
+  // decides, read as tokens by `angles_end_the_clause`: a `:` or a lexical error a predicate's
+  // (Codex #323 R5, R6, R8). Any other pair ends the clause, which has no terminator of its own.
+  // The first token is read alone, and the second only behind one that may head a predicate, so
+  // a token behind the clause's end is read by what reads there (Codex #323 R7).
   loop {
     let (first, keyword) = inp.peek_map::<U1, _, _>(|mut window| {
       window
@@ -713,7 +725,10 @@ where
         Some(SyntacticTokenKind::PathSeparator),
       ) => predicates.push(where_predicate(inp)?),
       (Some(SyntacticTokenKind::Identifier), Some(SyntacticTokenKind::LAngle)) => {
-        if crate::graphqlx::heads_an_item_with_angles(keyword) && !angles_then_colon(inp) {
+        if executable
+          && crate::graphqlx::heads_an_item_with_angles(keyword)
+          && angles_end_the_clause(inp)
+        {
           break;
         }
         predicates.push(where_predicate(inp)?);
@@ -741,12 +756,42 @@ generic_parser!(
   {
     match try_where(inp)? {
       ParseAttempt::Accept(where_span) => {
-        where_clause_after_where(where_span, inp).map(ParseAttempt::Accept)
+        where_clause_after_where(where_span, inp, true).map(ParseAttempt::Accept)
       }
       ParseAttempt::Decline => Ok(ParseAttempt::Decline),
     }
   }
 );
+
+/// [`try_where_clause`] on a type-system definition, `QUERIES` saying whether an executable
+/// definition may start behind it, as it says of a query: at a mixed root outside a module's
+/// body. Where none may, a name spelled like an operation's or a fragment's keyword with a `<`
+/// behind it heads a predicate, read directly (Codex #323 R8).
+pub(crate) fn try_where_clause_before<'inp, Src, Ctx, const QUERIES: bool>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ParseAttempt<WhereClause<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  match try_where(inp)? {
+    ParseAttempt::Accept(where_span) => {
+      where_clause_after_where(where_span, inp, QUERIES).map(ParseAttempt::Accept)
+    }
+    ParseAttempt::Decline => Ok(ParseAttempt::Decline),
+  }
+}
 
 generic_parser!(
   /// Parses a committed GraphQLx `where` clause with one or more predicates.

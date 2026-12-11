@@ -344,7 +344,7 @@ document_parser!(
       },
       |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
         let span = take_classified_identifier(inp, Expectation::Keyword("extend"))?;
-        type_system_extension_after_extend(inp, span.start())
+        type_system_extension_after_extend::<Src, Ctx, true>(inp, span.start())
           .map(DocumentItem::Extension)
       },
       |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {

@@ -7,7 +7,7 @@ use super::*;
 ///
 /// Out of line: an object, which nearly every `type` definition is, holds none of this in its frame.
 #[inline(never)]
-pub(super) fn alias_after_name<'inp, Src, Ctx>(
+pub(super) fn alias_after_name<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
   name: DefinitionName<GraphqlxSlice<'inp, Src>>,
@@ -33,7 +33,7 @@ where
     return expected_definition_phase(inp, Expectation::Equal);
   }
   let ty = take_type(inp)?;
-  let where_clause = match try_where_clause(inp)? {
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
     ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };
@@ -57,7 +57,7 @@ definition_parser!(
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Type)?.start();
     let name = definition_name(inp)?;
-    alias_after_name(inp, start, name)
+    alias_after_name::<Src, Ctx, true>(inp, start, name)
   }
 );
 

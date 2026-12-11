@@ -881,7 +881,9 @@ lossless_production! {
   /// `frontier`, the map's loop's: the key's first token and the token behind it, and behind a
   /// string, which may be a description, the token behind that one too, all the probe asks of.
   /// So valid input lexes nothing twice here, and invalid input lexes what the speculation read
-  /// once more, by the parse, and nothing else again.
+  /// once more, by the parse, and nothing else again. A lexical error among them is the end of
+  /// what is handed over, and its report goes back with the speculation, to be made where the
+  /// parse reads it (Codex #323 R8).
   fn key_head<'inp, Src, Ctx>(
     inp,
     frontier: &mut recover::Frontier<GraphqlxLosslessToken<'inp, Src>>,
@@ -920,20 +922,40 @@ lossless_production! {
         }
         _ => return None,
       };
-      let behind = peek_kind::<Src, Ctx>(inp).ok().flatten();
-      let settles = behind.is_some_and(recover::settles_key);
+      let mut behind = None;
+      let mut lexical = false;
+      let peeked =
+        recover::peek_kind_lexed::<Src, Ctx>(inp, &mut behind, &mut lexical).is_ok();
+      let settles = peeked && behind.is_some_and(recover::settles_key);
       if !settles {
         let mut first = None;
         let mut second = None;
-        let mut ended =
-          recover::head_seen::<Src, Ctx>(inp, &mut first).is_err() || first.is_none();
+        let mut ended = if lexical {
+          recover::Ended::Lexical
+        } else if !peeked
+          || recover::head_seen::<Src, Ctx>(inp, &mut first).is_err()
+          || first.is_none()
+        {
+          recover::Ended::Input
+        } else {
+          recover::Ended::Read
+        };
         // Behind a string, which may be a description, the probe asks of the token behind the
         // keyword too.
-        if name.is_none() && !ended {
-          ended = !matches!(inp.try_expect_or_stop(|_| true), Ok(Some(_)))
-            || peek_kind::<Src, Ctx>(inp).is_err()
-            || recover::head_seen::<Src, Ctx>(inp, &mut second).is_err()
-            || second.is_none();
+        if name.is_none() && ended == recover::Ended::Read {
+          let mut next = None;
+          let mut lexical = false;
+          ended = if !matches!(inp.try_expect_or_stop(|_| true), Ok(Some(_)))
+            || recover::peek_kind_lexed::<Src, Ctx>(inp, &mut next, &mut lexical).is_err()
+          {
+            recover::Ended::Input
+          } else if lexical {
+            recover::Ended::Lexical
+          } else if recover::head_seen::<Src, Ctx>(inp, &mut second).is_err() || second.is_none() {
+            recover::Ended::Input
+          } else {
+            recover::Ended::Read
+          };
         }
         frontier.hand(&[head, first, second], ended);
         #[cfg(all(test, feature = "std"))]

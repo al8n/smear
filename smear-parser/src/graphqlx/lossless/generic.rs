@@ -409,50 +409,32 @@ lossless_production! {
   ///
   /// - A name with a `:` or a `::` behind it, or a root's sigil with its `::`, heads a predicate.
   /// - A name with a `<` behind it heads a predicate, but for an operation's keyword and a
-  ///   fragment's, which may head the item behind the clause, `fragment<U> F`: there the token
-  ///   behind the arguments decides, and a `:` heads a predicate, [`WhereGoes::Read`], as
+  ///   fragment's, which may head the item behind the clause, `fragment<U> F`, where `executable`
+  ///   says an executable definition may start behind the definition: there the token behind the
+  ///   arguments decides, and a `:` heads a predicate, [`WhereGoes::Read`], as
   ///   [`crate::graphqlx::heads_an_item_with_angles`] says for both layers. The arguments are read
-  ///   by [`angles_ahead`] as tokens, which every type's arguments are written with alone.
+  ///   by [`angles_ahead`] as tokens, which every type's arguments are written with alone. Where
+  ///   no executable definition may start, at a type-system root and in a module's body, no item
+  ///   starts there, and the name heads a predicate, read directly (Codex #323 R8).
   /// - Anything else ends the clause.
   ///
+  /// A lexical error behind the head, or inside the arguments, is no token and no end of input:
+  /// the head heads a predicate, which meets the error where it stands and reports it first, as
+  /// the syntactic layer's clause reads it (Codex #323 R8). Nothing this read lexes is reported
+  /// here.
+  ///
   /// So the trivia behind the head, and the arguments behind an item's keyword, are lexed by this
-  /// look-ahead once and by the read behind it once: no other read crosses them. A stop met
-  /// taking the head or reading the token behind it is [`WhereGoes::Stop`], which the clause meets
-  /// again for real; one met inside the arguments ends the clause, and the item behind it meets
-  /// it.
-  fn where_goes_on<'inp, Src, Ctx>(inp, goes: &mut WhereGoes) {
+  /// look-ahead once and by the read behind it once: no other read crosses them. A stop it meets
+  /// is [`WhereGoes::Stop`], which the clause meets again for real.
+  fn where_goes_on<'inp, Src, Ctx>(inp, executable: bool, goes: &mut WhereGoes) {
     #[cfg(all(test, feature = "std"))]
     let from = *inp.offset();
     *goes = inp.look_ahead(|inp| {
-      let head = peek_kind::<Src, Ctx>(inp);
-      let keyword = peek_as::<Src, Ctx, Keyword>(inp);
-      let second = match inp.try_expect_or_stop(|_| true) {
-        Ok(Some(_)) => peek_kind::<Src, Ctx>(inp),
-        Ok(None) => Ok(None),
-        Err(error) => Err(error),
-      };
-      let goes = match (head, keyword, second) {
-        (Ok(Some(head)), Ok(keyword), Ok(second)) => match (head, second) {
-          (Kind::Identifier, Some(Kind::Colon | Kind::PathSeparator))
-          | (Kind::Tilde | Kind::Caret | Kind::DotDot, Some(Kind::PathSeparator)) => {
-            WhereGoes::Predicate
-          }
-          (Kind::Identifier, Some(Kind::LAngle))
-            if crate::graphqlx::heads_an_item_with_angles(keyword) =>
-          {
-            let mut colon = false;
-            if angles_ahead::<Src, Ctx>(inp, &mut colon).is_ok() && colon {
-              WhereGoes::Read
-            } else {
-              WhereGoes::End
-            }
-          }
-          (Kind::Identifier, Some(Kind::LAngle)) => WhereGoes::Predicate,
-          _ => WhereGoes::End,
-        },
-        (Ok(None), ..) => WhereGoes::End,
-        _ => WhereGoes::Stop,
-      };
+      let mut reach = recover::Reach::unbounded(inp.span().end(), *inp.offset());
+      let mut goes = WhereGoes::Stop;
+      if where_goes_ahead::<Src, Ctx>(inp, executable, &mut reach, &mut goes).is_err() {
+        goes = WhereGoes::Stop;
+      }
       #[cfg(all(test, feature = "std"))]
       super::recover::relex::record("where", from, *inp.offset());
       goes
@@ -460,17 +442,63 @@ lossless_production! {
     Ok(())
   }
 
+  /// [`where_goes_on`]'s read, inside its look-ahead, through `reach`, which says where a lexical
+  /// error stands.
+  fn where_goes_ahead<'inp, Src, Ctx>(
+    inp,
+    executable: bool,
+    reach: &mut recover::Reach,
+    goes: &mut WhereGoes,
+  ) {
+    let mut head = None;
+    recover::next_kind_ahead::<Src, Ctx>(inp, reach, false, &mut head)?;
+    let Some(head) = head else {
+      *goes = WhereGoes::End;
+      return Ok(());
+    };
+    let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+    recover::take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut second = None;
+    recover::next_kind_ahead::<Src, Ctx>(inp, reach, false, &mut second)?;
+    *goes = match (head, second) {
+      _ if reach.lexical() => WhereGoes::Predicate,
+      (Kind::Identifier, Some(Kind::Colon | Kind::PathSeparator))
+      | (Kind::Tilde | Kind::Caret | Kind::DotDot, Some(Kind::PathSeparator)) => {
+        WhereGoes::Predicate
+      }
+      (Kind::Identifier, Some(Kind::LAngle))
+        if executable && crate::graphqlx::heads_an_item_with_angles(keyword) =>
+      {
+        let mut colon = false;
+        angles_ahead::<Src, Ctx>(inp, reach, &mut colon)?;
+        if colon {
+          WhereGoes::Read
+        } else if reach.lexical() {
+          WhereGoes::Predicate
+        } else {
+          WhereGoes::End
+        }
+      }
+      (Kind::Identifier, Some(Kind::LAngle)) => WhereGoes::Predicate,
+      _ => WhereGoes::End,
+    };
+    Ok(())
+  }
+
   /// Ahead, from the `<` at the head, the `>` that closes it, every `<` opening one more and every
   /// `>` closing one, across the tokens a type's arguments are written with: names, `::`, a root's
   /// sigils, `[`, `]` and `!`. `colon` says that `>` stands there and a `:` behind it. Any other
-  /// token, or the end of input, stands in no type's arguments, and the read stops there with
-  /// `colon` unset, so it never crosses what an item behind the arguments would read: a `{`, a
-  /// `(`, a `=`, a `:`, a string or an `@`. Trivia is crossed as every read crosses it.
-  fn angles_ahead<'inp, Src, Ctx>(inp, colon: &mut bool) {
+  /// token, the end of input, or a lexical error, which `reach` then says, stands in no type's
+  /// arguments, and the read stops there with `colon` unset, so it never crosses what an item
+  /// behind the arguments would read: a `{`, a `(`, a `=`, a `:`, a string or an `@`. Trivia is
+  /// crossed as every read crosses it.
+  fn angles_ahead<'inp, Src, Ctx>(inp, reach: &mut recover::Reach, colon: &mut bool) {
     *colon = false;
     let mut open = 0usize;
     loop {
-      let Some(kind) = peek_kind::<Src, Ctx>(inp)? else {
+      let mut kind = None;
+      recover::next_kind_ahead::<Src, Ctx>(inp, reach, false, &mut kind)?;
+      let Some(kind) = kind else {
         return Ok(());
       };
       match kind {
@@ -478,8 +506,10 @@ lossless_production! {
         Kind::RAngle => {
           open = open.saturating_sub(1);
           if open == 0 {
-            inp.try_expect_or_stop(|_| true)?;
-            *colon = peek_kind::<Src, Ctx>(inp)? == Some(Kind::Colon);
+            recover::take_ahead::<Src, Ctx>(inp, reach)?;
+            let mut next = None;
+            recover::next_kind_ahead::<Src, Ctx>(inp, reach, false, &mut next)?;
+            *colon = next == Some(Kind::Colon);
             return Ok(());
           }
         }
@@ -493,7 +523,7 @@ lossless_production! {
         | Kind::Bang => {}
         _ => return Ok(()),
       }
-      inp.try_expect_or_stop(|_| true)?;
+      recover::take_ahead::<Src, Ctx>(inp, reach)?;
     }
   }
 
@@ -532,7 +562,7 @@ lossless_production! {
             return Ok(());
           }
           let mut goes = WhereGoes::End;
-          where_goes_on::<Src, Ctx>(inp, &mut goes)?;
+          where_goes_on::<Src, Ctx>(inp, at.executable_follows(), &mut goes)?;
           match goes {
             WhereGoes::Predicate => where_predicate::<Src, Ctx>(inp, at)?,
             WhereGoes::Read => read_where_predicate::<Src, Ctx>(inp, at)?,

@@ -2416,8 +2416,11 @@ fn complete_document_rejects_descriptions_before_use_items_and_extensions() {
 /// the run's heads share one frontier, so a head behind another's read reads nothing again; the
 /// one an item's end or a `use` path asks of; and behind a `where` clause's predicate the head's
 /// token behind it, and behind an item's keyword with a `<` behind it the arguments and the token
-/// behind them, in one look-ahead. See `nothing_a_block_holds_is_lexed_twice_in_either_layer` for
-/// where the bound is stated, and al8n/tokora#401 for what would let it go.
+/// behind them, in one look-ahead. A run of heads longer than the look-ahead's cap is read whole by
+/// the probe at its first head, since no cap cuts an item's head's read short of the decisions it
+/// is made for, and every probe behind reads the frontier (Codex #323 R8). See
+/// `nothing_a_block_holds_is_lexed_twice_in_either_layer` for where the bound is stated, and
+/// al8n/tokora#401 for what would let it go.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn the_probes_lex_each_token_at_most_twice() {
@@ -2425,7 +2428,13 @@ fn the_probes_lex_each_token_at_most_twice() {
 
   const GAP: usize = 40;
   let gap = " ".repeat(GAP);
-  let cases: [(&str, String, usize); 15] = [
+  // Codex #323 R8: a run of 260 values named like an item's keyword, four blanks apart, longer than
+  // the look-ahead's cap: the probe at the first reads every blank and value behind it and the
+  // `]`, once, and no probe reads any of them again.
+  const VALUES: usize = 260;
+  let values: std::vec::Vec<&str> = (0..VALUES).map(|_| "type").collect();
+  let long_run = format!("const C: T = [{}]", values.join("    "));
+  let cases: [(&str, String, usize); 16] = [
     // A run: a list's member named like an item's keyword, the next member behind the gap.
     ("run", format!("const C: T = [type{gap}scalar]"), GAP + 4),
     // A run of type arguments.
@@ -2500,6 +2509,7 @@ fn the_probes_lex_each_token_at_most_twice() {
       format!("type A<T> = T where T: B fragment{gap}<U> F on Q {{ f }}"),
       GAP + 5,
     ),
+    ("long run", long_run, (VALUES - 1) * 5 + 1),
   ];
   for (site, text, bound) in cases {
     let _ = relex::take();

@@ -26,7 +26,7 @@ where
   let name = definition_name(inp)?;
   let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
     try_implements(inp)?.into();
-  object_after_implements(inp, start, name, implements)
+  object_after_implements::<Src, Ctx, true>(inp, start, name, implements)
 }
 
 /// A `type` definition's tail after its name and its parameters: an alias where an `=` follows
@@ -34,7 +34,7 @@ where
 ///
 /// One read of the staged head decides, the read the object's `implements` clause makes: an `=`
 /// makes the definition an alias, a name the clause, and anything else an object with no clause.
-pub(super) fn type_after_keyword<'inp, Src, Ctx>(
+pub(super) fn type_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
 ) -> Result<TypeDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -58,18 +58,19 @@ where
   let name = definition_name(inp)?;
   let implements = match super::super::peek_kind(inp)? {
     Some(SyntacticTokenKind::Equal) => {
-      return super::alias::alias_after_name(inp, start, name)
+      return super::alias::alias_after_name::<Src, Ctx, QUERIES>(inp, start, name)
         .map(|alias| TypeDefinition::Alias(Box::new(alias)));
     }
     Some(SyntacticTokenKind::Identifier) => try_implements(inp)?.into(),
     _ => None,
   };
-  object_after_implements(inp, start, name, implements).map(TypeDefinition::Object)
+  object_after_implements::<Src, Ctx, QUERIES>(inp, start, name, implements)
+    .map(TypeDefinition::Object)
 }
 
 /// An object's tail after its name and its `implements` clause: its directives, its `where` clause
 /// and its fields, and the refusal of a default after them.
-fn object_after_implements<'inp, Src, Ctx>(
+fn object_after_implements<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
   name: DefinitionName<GraphqlxSlice<'inp, Src>>,
@@ -93,7 +94,7 @@ where
   GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let directives = optional_const_directives(inp)?;
-  let where_clause = match try_where_clause(inp)? {
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
     ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };

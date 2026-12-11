@@ -2232,8 +2232,9 @@ type LabelledScalars = (&'static str, fn(&str) -> Vec<String>);
 
 /// A type's header whose list makes two look-aheads, `errors` lexer errors in front of what the
 /// second would find. The first, at the `{`, reads the body and the string behind it, then the
-/// run, and runs out of its 256 tokens in the blanks behind the run. The second, at the string,
-/// is a hundred and three tokens nearer the scalar and reaches it.
+/// run, and runs out of its 256 tokens in the blanks behind the run; in GraphQLx a run stops it
+/// in front of those blanks once it has lexed the run, a lexical error ahead (Codex #323 R8). The
+/// second, at the string, is a hundred and three tokens nearer the scalar and reaches it.
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 fn two_look_aheads(errors: usize) -> String {
   [
@@ -2250,13 +2251,14 @@ fn two_look_aheads(errors: usize) -> String {
 /// Where what the look-aheads have lexed passes `8 * committed + 4096`, the meter is shut and no
 /// look-ahead is made: the list reads its head as main reads it.
 ///
-/// The first look-ahead lexes the run and finds nothing. With a run of one error the meter stays
-/// open, the second look-ahead finds `scalar S` behind the string, and the list ends in front of
-/// it, so the string is the scalar's description. With a run of eight thousand, the first
-/// look-ahead's share passes the meter's figure while the parse has committed about a hundred and
-/// ten items: the guard is open, since the share is left out of it, and the meter is shut. So the
-/// string is reported and skipped as main skips it, the list ends at `scalar` by the window's test
-/// of the name, and the scalar has no description.
+/// The first look-ahead lexes the run and finds nothing. With no run the meter stays open, the
+/// second look-ahead finds `scalar S` behind the string, and the list ends in front of it, so the
+/// string is the scalar's description; a run of one error behind the string would leave that
+/// look-ahead no evidence in GraphQLx, where a look-ahead decides nothing behind a lexical error
+/// (Codex #323 R8). With a run of eight thousand, the first look-ahead's share passes the meter's
+/// figure while the parse has committed about a hundred and ten items: the guard is open, since the
+/// share is left out of it, and the meter is shut. So the string is reported and skipped as main
+/// skips it, the list ends at `scalar` by the test of the name, and the scalar has no description.
 #[test]
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 #[allow(clippy::vec_init_then_push)]
@@ -2277,10 +2279,10 @@ fn the_look_ahead_meter_shuts_and_the_list_reads_its_head_as_main_does() {
   );
 
   for (dialect, scalars) in dialects {
-    let (written, at) = readings(|| scalars(&two_look_aheads(1)));
+    let (written, at) = readings(|| scalars(&two_look_aheads(0)));
     assert!(
       at.look_ahead_spent <= FACTOR * at.committed + FLOOR,
-      "{dialect}: the meter is shut on one error, so this is no control: {at:?}"
+      "{dialect}: the meter is shut with no run, so this is no control: {at:?}"
     );
     assert!(
       matches!(written.as_slice(), [scalar] if scalar.starts_with("\"s\"")),

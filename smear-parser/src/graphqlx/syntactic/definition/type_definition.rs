@@ -32,7 +32,7 @@ where
       super::scalar::scalar_after_keyword::<Src, Ctx, QUERIES>(inp, start)
         .map(TypeDefinition::Scalar)
     }
-    ContextualKeyword::Type => super::object::type_after_keyword(inp, start),
+    ContextualKeyword::Type => super::object::type_after_keyword::<Src, Ctx, QUERIES>(inp, start),
     ContextualKeyword::Interface => {
       super::interface::interface_after_keyword::<Src, Ctx, QUERIES>(inp, start)
         .map(TypeDefinition::Interface)
@@ -45,7 +45,8 @@ where
         .map(TypeDefinition::Enum)
     }
     ContextualKeyword::Input => {
-      super::input_object::input_object_after_keyword(inp, start).map(TypeDefinition::InputObject)
+      super::input_object::input_object_after_keyword::<Src, Ctx, QUERIES>(inp, start)
+        .map(TypeDefinition::InputObject)
     }
     _ => expected_definition_phase(inp, Expectation::Production("a type definition")),
   }

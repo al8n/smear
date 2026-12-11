@@ -44,7 +44,8 @@ where
       super::schema::schema_after_keyword(inp, start).map(TypeSystemDefinition::Schema)
     }
     ContextualKeyword::Directive => {
-      super::directive::directive_after_keyword(inp, start).map(TypeSystemDefinition::Directive)
+      super::directive::directive_after_keyword::<Src, Ctx, QUERIES>(inp, start)
+        .map(TypeSystemDefinition::Directive)
     }
     keyword @ (ContextualKeyword::Scalar
     | ContextualKeyword::Type
@@ -379,7 +380,11 @@ definition_parser!(
         let keyword = keyword_of(&token);
         match token {
           GraphqlxToken::<'inp, Src>::Identifier(_) => match keyword {
-            Some(ContextualKeyword::Extend) => super::extension::type_system_extension_after_extend(
+            Some(ContextualKeyword::Extend) => super::extension::type_system_extension_after_extend::<
+              Src,
+              Ctx,
+              true,
+            >(
               inp,
               span.start(),
             )
@@ -493,7 +498,7 @@ where
           false,
         >(inp, span.start(), None),
         Some(ContextualKeyword::Extend) => {
-          super::extension::type_system_extension_after_extend(inp, span.start())
+          super::extension::type_system_extension_after_extend::<Src, Ctx, false>(inp, span.start())
             .map(TypeSystemItem::Extension)
         }
         Some(

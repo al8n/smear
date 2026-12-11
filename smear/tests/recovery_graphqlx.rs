@@ -6976,6 +6976,95 @@ mod lossless {
     }
   }
 
+  /// Codex #323 R8: a probe reports nothing. The read that asks whether `scalar` starts an item
+  /// reads the `""` behind it, which settles that, and the string is a head a later probe of the
+  /// same loop asks at, so the read goes on behind it and meets the unknown character: a lexical
+  /// error ahead, which it reports nothing of and decides nothing on. So both layers' first error
+  /// is the `)` the typed value misses at `scalar`, at both roots, and the lossless layer reports
+  /// the `?` where its parse reads it, behind that.
+  #[test]
+  fn a_probe_reports_no_lexical_error_it_meets() {
+    let text = "const X: T = V(1 scalar\"\"?x)";
+    let at = text.find("scalar").expect("the keyword");
+    let unexpected = (
+      String::from("smear::syntax::unexpected-token"),
+      at..at + "scalar".len(),
+    );
+    let errors = lent(&Lossless::new(), text);
+    assert_eq!(errors.first(), Some(&unexpected), "{text}");
+    let unknown = text.find('?').expect("the unknown character");
+    assert!(
+      errors
+        .iter()
+        .skip(1)
+        .any(|(code, span)| code == "smear::syntax::unknown-character"
+          && *span == (unknown..unknown + 1)),
+      "{text}: {errors:?}"
+    );
+    assert_eq!(syntactic_first(text), Some(unexpected.clone()), "{text}");
+    assert_eq!(
+      error_starts(&parse_at("mixed", text)).first(),
+      Some(&at),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some(unexpected),
+      "{text}"
+    );
+  }
+
+  /// Codex #323 R8: a lexical error inside the arguments of a predicate whose type is named like a
+  /// fragment's keyword is no end of them. At a type-system root no fragment starts behind the
+  /// clause, and the predicate is read directly; at a mixed root the read ahead of the arguments
+  /// meets the error and decides nothing on it, and the predicate is read. So both layers report
+  /// the unknown character first, at both roots.
+  #[test]
+  fn a_lexical_error_in_a_predicates_arguments_is_the_predicates() {
+    let text = "type A = T where T: B fragment<X?>: C";
+    let at = text.find('?').expect("the unknown character");
+    let unknown = (String::from("smear::syntax::unknown-character"), at..at + 1);
+    assert_eq!(
+      lent(&Lossless::new(), text).first(),
+      Some(&unknown),
+      "{text}"
+    );
+    assert_eq!(syntactic_first(text), Some(unknown.clone()), "{text}");
+    assert_eq!(
+      error_starts(&parse_at("mixed", text)).first(),
+      Some(&at),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some(unknown),
+      "{text}"
+    );
+  }
+
+  /// Codex #323 R8: where no executable definition starts behind a definition, at a type-system
+  /// root, a name spelled like a fragment's keyword with a `<` behind it heads a predicate, read
+  /// directly in both layers, and the `:` it misses at `F` is both layers' first error. At a mixed
+  /// root the fragment starts behind the clause, and the text is valid in both layers.
+  #[test]
+  fn a_fragments_keyword_heads_a_predicate_where_no_fragment_starts() {
+    let text = "type A = T where T: B fragment<X> F on Y { f }";
+    let at = text.find(" F ").expect("the fragment's name") + 1;
+    let unexpected = (String::from("smear::syntax::unexpected-token"), at..at + 1);
+    assert_eq!(
+      lent(&Lossless::new(), text).first(),
+      Some(&unexpected),
+      "{text}"
+    );
+    assert_eq!(syntactic_first(text), Some(unexpected), "{text}");
+    assert_eq!(
+      error_starts(&parse_at("mixed", text)),
+      Vec::<usize>::new(),
+      "{text}"
+    );
+    assert_eq!(syntactic_first_mixed(text), None, "{text}");
+  }
+
   /// al8n/smear#326's residue, by design: a run left open reads an item's head as its own
   /// continuation wherever every token of the head can be one, as the syntactic layer reads it, so
   /// the item behind is dropped in both layers alike. `scalar S` is two type arguments here, and

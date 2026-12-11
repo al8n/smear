@@ -245,7 +245,7 @@ lossless_production! {
   ///
   /// - **A name** is the member's head, so a valid list reaches it: its spelling is asked first,
   ///   and only a name spelled like a definition's keyword or a word the owner reads is decided
-  ///   through the peek window, by [`recover::name_ends_header`].
+  ///   by a look-ahead, by [`recover::name_ends_header`].
   /// - **A `{`, an `@`, an `=` or a string** stands at no member position of a valid list, and
   ///   [`arguments`] sends each to `unexpected`. Here each is reported first, as `unexpected`
   ///   reports it, and the list ends where a look-ahead behind that report finds what the owner

@@ -104,7 +104,7 @@ where
     try_implements(inp)?.into();
   let directives = optional_const_directives(inp)?;
   let members = try_union_members(inp)?;
-  let where_clause = match try_where_clause(inp)? {
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
     ParseAttempt::Accept(where_clause) => {
       if matches!(&members, ParseAttempt::Decline) {
         return expected_definition_phase(inp, Expectation::Equal);
