@@ -87,6 +87,11 @@ where
 ///
 /// This helper is shared by GraphQLx productions that attach optional type
 /// arguments to a path, rather than duplicating recursive type parsing.
+///
+/// Always inlined, as [`try_type_generics`], [`try_typed_form_generics`] and [`ty`] are: each only
+/// names an instance of the generic cycle, and a call left in place would cost every type read
+/// through it a call and a frame.
+#[inline(always)]
 pub(crate) fn type_generics<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<TypeGenerics<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -181,6 +186,7 @@ where
 
 /// Attempts an optional GraphQLx type-argument list without consuming when
 /// the next token is not an opening angle bracket.
+#[inline(always)]
 pub(crate) fn try_type_generics<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<Option<TypeGenerics<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
@@ -204,6 +210,7 @@ where
 
 /// A typed form's optional type arguments: [`try_type_generics`], with an argument list that holds
 /// no type refused at its `>` at every level, as `type_generics_in` refuses it.
+#[inline(always)]
 pub(crate) fn try_typed_form_generics<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<Option<TypeGenerics<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
@@ -305,6 +312,7 @@ where
 /// extending named types to paths with optional type arguments.
 ///
 /// See the [GraphQL Type References specification](https://spec.graphql.org/draft/#sec-Type-References).
+#[inline(always)]
 pub fn ty<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<Type<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
