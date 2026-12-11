@@ -5997,7 +5997,7 @@ mod lossless {
           .iter()
           .map(|(_, span)| span.clone())
           .collect::<Vec<_>>(),
-        [at.clone()],
+        std::slice::from_ref(&at),
         "{text}: one report, {errors:?}"
       );
       assert_eq!(
@@ -6017,7 +6017,7 @@ mod lossless {
 
     // A missing `=` in front of a definition: one report, at its keyword, and the definition kept.
     let text = "const X: T\ntype U { f: Int }";
-    assert_eq!(error_spans(text), [11..15], "{text}");
+    assert_eq!(error_spans(text), std::slice::from_ref(&(11..15)), "{text}");
     assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(11..15));
     assert_eq!(scalars_and_objects(&read(text).tree), ["U"], "{text}");
   }
@@ -6238,7 +6238,7 @@ mod lossless {
     // missing at the description, and the described constant is kept whole.
     let text = "type A = Box<T \"doc\" const N: Int = 1";
     for (root, tree, errors) in at_both_roots(text) {
-      assert_eq!(errors, [15..20], "{root} {text}");
+      assert_eq!(errors, std::slice::from_ref(&(15..20)), "{root} {text}");
       assert_eq!(
         items_of(&tree),
         [
@@ -6284,7 +6284,7 @@ mod lossless {
       ),
     ] {
       for (root, tree, errors) in at_both_roots(text) {
-        assert_eq!(errors, [at.clone()], "{root} {text}");
+        assert_eq!(errors, std::slice::from_ref(&at), "{root} {text}");
         let items = items_of(&tree);
         assert_eq!(items.len(), 1, "{root} {text}: {items:?}");
         assert_eq!(items[0].0, K::ConstDefinition, "{root} {text}");
@@ -6360,7 +6360,15 @@ mod lossless {
   /// member's name, the description staying the member's (Codex #323 R4).
   #[test]
   fn where_an_item_starts_reads_names_braces_first_arguments_and_trivia() {
-    let cases: [(&str, bool, Range<usize>, &[(K, &str)]); 4] = [
+    // A witness: its text, whether it is read at the mixed root alone, its first error, and the
+    // items that survive, by kind and text.
+    type Witness = (
+      &'static str,
+      bool,
+      Range<usize>,
+      &'static [(K, &'static str)],
+    );
+    let cases: [Witness; 4] = [
       (
         "type A = [T const type: Int = 1",
         false,
@@ -6748,7 +6756,7 @@ mod lossless {
   #[test]
   fn a_brace_in_a_constants_names_place_fails_the_entry() {
     for (text, at) in [
-      ("const { a }\nscalar S", &[6..7][..]),
+      ("const { a }\nscalar S", std::slice::from_ref(&(6..7))),
       (
         "input I { a b: T = const { x } }\nscalar S",
         &[12..13, 25..26][..],
@@ -6781,14 +6789,14 @@ mod lossless {
   fn a_run_at_an_items_end_is_one_report_at_its_operator() {
     let text = "const X: i32 = 1 + type T { f: Int }";
     for (root, tree, errors) in at_both_roots(text) {
-      assert_eq!(errors, [17..18], "{root} {text}");
+      assert_eq!(errors, std::slice::from_ref(&(17..18)), "{root} {text}");
       assert_eq!(scalars_and_objects(&tree), ["T"], "{root} {text}");
     }
     assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(17..18));
 
     let text = "const X: i32 = 1 + const { 2 }";
     for (root, tree, errors) in at_both_roots(text) {
-      assert_eq!(errors, [17..18], "{root} {text}");
+      assert_eq!(errors, std::slice::from_ref(&(17..18)), "{root} {text}");
       assert!(holds(&tree, K::ConstBlock), "{root} {text}: the block");
     }
     assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(17..18));
@@ -6806,7 +6814,7 @@ mod lossless {
       "const C: T = 1 +\nscalar   \n\n  S",
     ] {
       for (root, tree, errors) in at_both_roots(text) {
-        assert_eq!(errors, [15..16], "{root} {text}");
+        assert_eq!(errors, std::slice::from_ref(&(15..16)), "{root} {text}");
         let scalars: Vec<String> = counted(&tree)
           .into_iter()
           .filter(|(kind, _)| *kind == K::ScalarTypeDefinition)
@@ -6832,7 +6840,7 @@ mod lossless {
     let text = "const X: i32 = const { 1 + }\nenum E { A, B }";
     let parsed = read(text);
     assert_eq!(parsed.reports, 1, "{text}");
-    assert_eq!(error_spans(text), [27..28], "{text}");
+    assert_eq!(error_spans(text), std::slice::from_ref(&(27..28)), "{text}");
     let values = first_of(&parsed.tree, K::EnumValuesDefinition);
     assert_eq!(
       values
@@ -6962,7 +6970,7 @@ mod lossless {
     assert_eq!(errors.first().cloned(), syntactic_first(text), "{text}");
 
     let text = "mod m { const X: [T }";
-    assert_eq!(error_spans(text), [20..21], "{text}");
+    assert_eq!(error_spans(text), std::slice::from_ref(&(20..21)), "{text}");
     assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(20..21));
   }
 
