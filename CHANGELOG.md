@@ -74,11 +74,12 @@ All notable changes to Smear are documented in this file.
   an error inside its arguments is reported where it stands. The syntactic layer reads the token
   behind a predicate alone, and the one behind that only where the first may begin another
   predicate, so a lexical error behind the clause's end is reported where the parse reads it.
-- `smear-parser`: the GraphQLx lossless layer's look-aheads report nothing: a lexical error one
-  meets is reported where the parse reads it, in the order of the source, and decides nothing, so
-  a recovery that asks whether an item starts reads on to it rather than ending in front of it on
-  what stands behind it. The read of an item's head across a run of heads is one read, however
-  long the run, so no token of a valid list is lexed more than twice.
+- `smear-parser`: the GraphQLx lossless layer's probes report nothing. A probe's peek into the
+  cache is kept only where it met no lexical error, and its look-ahead gives back what it lexed. A
+  lexical error a probe meets is reported where the parse reads it, in the order of the source,
+  and decides nothing, so a recovery that asks whether an item starts reads on to it rather than
+  ending in front of it on what stands behind it. The read of an item's head across a run of
+  heads is one read, however long the run, so no token of a valid list is lexed more than twice.
 - `smear-parser`: the GraphQLx lossless layer refuses a `set!` or a `map!` with no `{` at the `{`
   it is missing, as the syntactic layer does, under any nesting ceiling: it takes the level a
   body costs only once the `{` is there, and no longer stops the document with

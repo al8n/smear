@@ -380,15 +380,13 @@ definition_parser!(
         let keyword = keyword_of(&token);
         match token {
           GraphqlxToken::<'inp, Src>::Identifier(_) => match keyword {
-            Some(ContextualKeyword::Extend) => super::extension::type_system_extension_after_extend::<
-              Src,
-              Ctx,
-              true,
-            >(
-              inp,
-              span.start(),
-            )
-            .map(TypeSystemDefinitionOrExtension::Extension),
+            Some(ContextualKeyword::Extend) => {
+              super::extension::type_system_extension_after_extend::<Src, Ctx, true>(
+                inp,
+                span.start(),
+              )
+              .map(TypeSystemDefinitionOrExtension::Extension)
+            }
             Some(
               keyword @ (ContextualKeyword::Schema
               | ContextualKeyword::Directive

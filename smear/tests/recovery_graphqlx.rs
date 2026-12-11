@@ -7065,6 +7065,20 @@ mod lossless {
     assert_eq!(syntactic_first_mixed(text), None, "{text}");
   }
 
+  /// Codex #323 R8: a run of heads longer than the look-ahead's cap reads as written in both
+  /// layers, at both roots: 260 values spelled `type`, four blanks apart, are one list with no
+  /// error. `the_probes_lex_each_token_at_most_twice` holds what the lossless layer lexes for it.
+  #[test]
+  fn a_run_longer_than_the_cap_reads_as_written_in_both_layers() {
+    let values: Vec<&str> = (0..260).map(|_| "type").collect();
+    let text = format!("const C: T = [{}]", values.join("    "));
+    for (root, _, errors) in at_both_roots(&text) {
+      assert!(errors.is_empty(), "{root}: {errors:?}");
+    }
+    assert_eq!(syntactic_first(&text), None);
+    assert!(syntactic_first_mixed(&text).is_none());
+  }
+
   /// al8n/smear#326's residue, by design: a run left open reads an item's head as its own
   /// continuation wherever every token of the head can be one, as the syntactic layer reads it, so
   /// the item behind is dropped in both layers alike. `scalar S` is two type arguments here, and
