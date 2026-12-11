@@ -644,7 +644,7 @@ const TRIED: &[((&str, &str), usize)] = &[
 const TRIED_TOTAL: usize = 250_781;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 228_293;
+const UNFAITHFUL: usize = 228_280;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
 const EQUAL: usize = 16_591;
@@ -653,10 +653,10 @@ const EQUAL: usize = 16_591;
 const BOTH_REFUSE: usize = 5035;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
-const LENIENT_EQUAL: usize = 654;
+const LENIENT_EQUAL: usize = 665;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 208;
+const LENIENT_BOTH_REFUSE: usize = 210;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
@@ -668,19 +668,24 @@ const LENIENT_BOTH_REFUSE: usize = 208;
 /// and cannot: its list is hole-free without the `>` only there, where the extension has no tail,
 /// so the restored text is refused too. The tenth — a `use` group's `}` — is reached only by the
 /// entries whose last item ends on a group. Of the next ten, the rest of the closers the
-/// report-and-build census added in round seven, four are reached: a type's generic arguments, a
+/// report-and-build census added in round seven, six are reached: a type's generic arguments, a
 /// list type and a list value by the entries that leave one of them unclosed in front of a `}`,
 /// every faithful mutation of which restores it, and by a closer deleted in front of the `}` of a
-/// block around its list; and a directive definition's own list, by its `)` deleted in front of its
-/// `repeatable` or its `on`. The other six have none from this corpus: wherever one of their
-/// closers is deleted, the list reads on into what follows. Their values are pinned by
+/// block around its list; a directive definition's own list, by its `)` deleted in front of its
+/// `repeatable` or its `on`; and, since a list left open in a schema position ends in front of an
+/// item's head (al8n/smear#323), a closer deleted in front of the start of a definition, which
+/// reaches six rows: a definition's type parameters (one equal, one refused), a type's generic
+/// arguments (three equal, one refused), a list type (three), an object value (two) and, below, a
+/// typed value (two). The other four have none from this corpus: wherever one of their closers is
+/// deleted, the list reads on into what follows. Their values are pinned by
 /// `every_unclosed_closer_projects_what_the_closed_text_parses_to` and
 /// `nested_missing_closers_restore_innermost_first` instead. The twenty-first — a module's `}` — is
 /// reached the tenth's way, by the entries that end on a module, and by every faithful mutation of
 /// the one entry whose module never closes. Of the last two, a typed object's `}` has none, since
 /// its fields read on into what follows as an object's do, and a typed value's `)` is reached by a
 /// closer deleted in front of the `}` of an object around it, or of a block around it, as the two
-/// of `valid_x_const_block_typed_forms` stand. Of the block's two, its `}` is reached only where a
+/// of `valid_x_const_block_typed_forms` stand, and in front of the start of a definition. Of the
+/// block's two, its `}` is reached only where a
 /// mutation leaves a block open at the end of the text, as the blocks that end
 /// `valid_x_definition_defaults` and `valid_x_const_items` stand, since anywhere else the block's
 /// body takes the next `}` as its own; and a parenthesis's `)` is reached by the three of
@@ -692,7 +697,7 @@ const LENIENT_BOTH_REFUSE: usize = 208;
 /// constant's `:`, is reached by every faithful deletion of it, since a constant goes on from its
 /// type where its `:` is missing.
 const LENIENT_HITS: [usize; 26] = [
-  102, 102, 38, 6, 6, 98, 15, 12, 0, 9, 0, 66, 4, 61, 0, 0, 0, 0, 6, 0, 64, 0, 6, 5, 112, 14,
+  102, 102, 38, 6, 6, 98, 15, 12, 0, 9, 1, 69, 7, 61, 2, 0, 0, 0, 6, 0, 64, 0, 8, 5, 112, 14,
 ];
 
 /// How many restorations each row contributed to [`LENIENT_BOTH_REFUSE`] — restored texts the
@@ -700,7 +705,7 @@ const LENIENT_HITS: [usize; 26] = [
 /// either list is a position no one-child mutation of this corpus reaches, and its witness is its
 /// report-and-build probe alone.
 const LENIENT_REFUSED_HITS: [usize; 26] = [
-  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 4, 2, 0, 0, 0, 2, 0, 43, 7, 2, 0, 8, 25,
+  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 1, 7, 0, 4, 2, 0, 0, 0, 2, 0, 43, 7, 2, 0, 8, 25,
 ];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as
