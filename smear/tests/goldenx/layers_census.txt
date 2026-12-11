@@ -61,7 +61,7 @@ invalid_x_const_block_typed_value_empty.graphqlx: lossless 1 first smear::syntax
 invalid_x_const_block_typed_value_of_two.graphqlx: lossless 2 first smear::syntax::unexpected-token at 30..31; syntactic 1 first smear::syntax::unexpected-token at 30..31; code same, span same, message differs
 invalid_x_const_block_unclosed_paren.graphqlx: lossless 1 first smear::syntax::unexpected-token at 28..29; syntactic 1 first smear::syntax::unexpected-token at 28..29; code same, span same, message differs
 invalid_x_const_block_unclosed_paren_expression.graphqlx: lossless 1 first smear::syntax::unexpected-token at 32..33; syntactic 1 first smear::syntax::unexpected-token at 32..33; code same, span same, message differs
-invalid_x_const_missing_equal.graphqlx: lossless 1 first smear::syntax::unexpected-end-of-input at 13..13; syntactic 1 first smear::syntax::unexpected-end-of-input at 12..12; code same, span differs, message same
+invalid_x_const_missing_equal.graphqlx: lossless 1 first smear::syntax::unexpected-end-of-input at 13..13; syntactic 1 first smear::syntax::unexpected-end-of-input at 12..12; code same, span differs, message differs
 invalid_x_const_missing_type.graphqlx: lossless 1 first smear::syntax::unexpected-token at 8..9; syntactic 1 first smear::syntax::unexpected-token at 8..9; code same, span same, message same
 invalid_x_const_missing_value.graphqlx: lossless 1 first smear::syntax::unexpected-end-of-input at 15..15; syntactic 1 first smear::syntax::unexpected-end-of-input at 14..14; code same, span differs, message differs
 invalid_x_const_specialization.graphqlx: lossless 1 first smear::syntax::unexpected-token at 9..10; syntactic 1 first smear::syntax::unexpected-token at 9..10; code same, span same, message same

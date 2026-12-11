@@ -24,10 +24,10 @@ Root@0..84
         Name@23..27 "Dict"
         DefinitionTypeGenerics@27..33
           LAngle@27..28 "<"
-          DefinitionTypeParam@28..29
+          DefinitionTypeParam@28..31
             Name@28..29 "K"
-          Comma@29..30 ","
-          Space@30..31 " "
+            Comma@29..30 ","
+            Space@30..31 " "
           DefinitionTypeParam@31..32
             Name@31..32 "V"
           RAngle@32..33 ">"
@@ -39,11 +39,11 @@ Root@0..84
           Name@36..43 "HashMap"
         TypeGenerics@43..49
           LAngle@43..44 "<"
-          DefinitionTypePath@44..45
-            Path@44..45
+          DefinitionTypePath@44..47
+            Path@44..47
               Name@44..45 "K"
-          Comma@45..46 ","
-          Space@46..47 " "
+              Comma@45..46 ","
+              Space@46..47 " "
           DefinitionTypePath@47..48
             Path@47..48
               Name@47..48 "V"

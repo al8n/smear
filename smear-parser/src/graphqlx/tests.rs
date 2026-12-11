@@ -2112,8 +2112,8 @@ fn a_scalar_ends_on_its_where_clause_and_the_next_entry_is_its_own() {
 fn a_path_missing_its_head_or_a_segment_is_refused_by_what_it_takes() {
   // Every position that takes a path refuses a missing first name as a missing path, at the token
   // standing in its place, whether the path has a root or not: an interface after `implements` or
-  // `&`, each type a `where` predicate names, a union member, a type condition, a root operation
-  // type, an extension's name, and a rooted spread, type or enum value.
+  // `&`, each type a `where` predicate names, a type condition, a root operation type, an
+  // extension's name, and a rooted spread, type or enum value.
   for (src, found) in [
     ("scalar S implements 5", Some(SyntacticTokenKind::Int)),
     (
@@ -2128,8 +2128,6 @@ fn a_path_missing_its_head_or_a_segment_is_refused_by_what_it_takes() {
     ("scalar S where 5", Some(SyntacticTokenKind::Int)),
     ("scalar S<A> where A: 5", Some(SyntacticTokenKind::Int)),
     ("scalar S<A> where A: B & 5", Some(SyntacticTokenKind::Int)),
-    ("union U = 5", Some(SyntacticTokenKind::Int)),
-    ("union U = A | 5", Some(SyntacticTokenKind::Int)),
     ("fragment F on 5 { f }", Some(SyntacticTokenKind::Int)),
     ("{ ... on 5 { f } }", Some(SyntacticTokenKind::Int)),
     ("schema { query: 5 }", Some(SyntacticTokenKind::Int)),
@@ -2143,6 +2141,16 @@ fn a_path_missing_its_head_or_a_segment_is_refused_by_what_it_takes() {
       src,
       Expectation::Path,
       found,
+    );
+  }
+
+  // A union member is a type, so a missing one is refused as a missing type.
+  for src in ["union U = 5", "union U = A | 5"] {
+    assert_unexpected(
+      |inp| ast::Document::graphqlx(inp).map(|_| ()),
+      src,
+      Expectation::Type,
+      Some(SyntacticTokenKind::Int),
     );
   }
 

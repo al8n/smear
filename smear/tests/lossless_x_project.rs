@@ -5098,7 +5098,7 @@ fn every_report_and_build_site_has_a_measured_answer() {
 }
 
 /// How many of [`SITES`]' probes project.
-const PROJECTING_SITES: usize = 31;
+const PROJECTING_SITES: usize = 32;
 
 /// Image-less tokens a site can leave out whose probe is **not** a witness.
 ///
@@ -5304,12 +5304,13 @@ fn the_separated_atoms_refuse_at_the_obstruction() {
       )),
       "B",
     ),
+    // A union's members are types, so its member here is a type's node.
     (
       K::UnionMemberTypes,
       |tree| {
-        type_path_named(tree, "A");
+        tree.named_type("A");
         tree.token(K::Pipe, "|").token(K::Pipe, "|");
-        type_path_named(tree, "B");
+        tree.named_type("B");
       },
       ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::UnionMemberTypes, K::Pipe)),
       "|B",

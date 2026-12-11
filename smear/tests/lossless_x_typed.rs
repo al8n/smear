@@ -1372,7 +1372,7 @@ fn corpus() -> Vec<(String, String)> {
 
 /// Sources this gate adds on top of the corpus, and what each one is for.
 ///
-/// The corpus reaches **every one of the 86 wrappers** on its own and calls all 405 getters, but 81
+/// The corpus reaches **every one of the 86 wrappers** on its own and calls all 405 getters, but 80
 /// of those getters had nothing to project from it: a getter is only exercised by a document that
 /// writes the shape it reaches for, and no corpus entry writes a float inside a set, a map on both
 /// halves of a map entry, a description on an interface, a `where` on an extension, a directive
@@ -1390,7 +1390,7 @@ fn corpus() -> Vec<(String, String)> {
 const FIXTURES: &[(&str, &str)] = &[
   // Every value kind in every value position the grammar has: a variable's default, a list's
   // members, a set's members, both halves of a map entry, and an object's fields. The corpus writes
-  // integers, strings and objects freely and almost nothing else, so 30 of the 81 gaps below are
+  // integers, strings and objects freely and almost nothing else, so 29 of the 80 gaps below are
   // here.
   (
     "every_value_kind_in_every_value_position",
@@ -1945,16 +1945,18 @@ fn every_getter_is_named_for_what_it_projects() {
 ///
 /// The positive control for [`no_getter_reaches_a_name_by_counting_keywords`]. "This dialect has no
 /// positional getter" is a claim about an absence, and an absence is satisfied just as well by an
-/// inventory that lost its getters as by a grammar that never needed them — so the sixteen
+/// inventory that lost its getters as by a grammar that never needed them — so the eighteen
 /// positions where the twin *would* have counted are pinned by what they hold instead.
 ///
-/// Sixteen is the twin's fifteen plus one. GraphQL spells `type T` as two `K::Name` tokens under
+/// Eighteen is the twin's fifteen plus three. GraphQL spells `type T` as two `K::Name` tokens under
 /// one parent and reaches the second by index, fifteen times over; here each of those is a
-/// [`DefinitionName`] or an [`ExtensionName`] node. The extra one is
+/// [`DefinitionName`] or an [`ExtensionName`] node. The first extra one is
 /// [`OperationDefinition`]: GraphQL wraps `query` in an `OperationType` **node**, which leaves the
 /// operation's own name as the first bare `K::Name` and reachable with a plain `tok`, while this
-/// dialect has no such node and puts the name in a [`DefinitionName`] instead.
+/// dialect has no such node and puts the name in a [`DefinitionName`] instead. The other two are a
+/// constant and a type alias, which GraphQL has not at all.
 const NAME_NODE_CARRIERS: &[(&str, &str, &str)] = &[
+  ("ConstDefinition", "definition_name", "DefinitionName"),
   ("DirectiveDefinition", "definition_name", "DefinitionName"),
   ("DirectiveExtension", "extension_name", "ExtensionName"),
   ("EnumTypeDefinition", "definition_name", "DefinitionName"),
@@ -1985,6 +1987,7 @@ const NAME_NODE_CARRIERS: &[(&str, &str, &str)] = &[
   ("OperationDefinition", "definition_name", "DefinitionName"),
   ("ScalarTypeDefinition", "definition_name", "DefinitionName"),
   ("ScalarTypeExtension", "extension_name", "ExtensionName"),
+  ("TypeAliasDefinition", "definition_name", "DefinitionName"),
   ("UnionTypeDefinition", "definition_name", "DefinitionName"),
   ("UnionTypeExtension", "extension_name", "ExtensionName"),
 ];
@@ -2035,7 +2038,7 @@ fn no_getter_reaches_a_name_by_counting_keywords() {
     carriers, pinned,
     "the set of wrappers that name themselves through a node moved"
   );
-  assert_eq!(carriers.len(), 16);
+  assert_eq!(carriers.len(), 18);
 }
 
 #[test]
@@ -2124,19 +2127,19 @@ fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
 /// write a set of floats would make one fixture redundant, and nothing would say so —
 /// [`every_added_source_earns_its_place`] is the other half of that guard.
 ///
-/// Note what is *not* here. The corpus reaches all 84 wrappers and calls all 405 getters on its
+/// Note what is *not* here. The corpus reaches all 86 wrappers and calls all 405 getters on its
 /// own; every entry below is a getter with a node to run on and nothing in it to find, which is a
 /// statement about what GraphQLx the corpus writes rather than about what the typed layer can
 /// reach.
 ///
-/// 52 of the 79 are a value kind in a value position (the corpus writes integers, strings and
+/// 51 of the 80 are a value kind in a value position (the corpus writes integers, strings and
 /// objects and little else, so `set`, `map`, floats, booleans, `null`, enums and variables are
 /// missing from most positions, and a typed value holds only a string there, and a set and a map
 /// entry no typed form, and a block no float, boolean or variable, and no set, object field or
 /// typed value a block), and 3 are a list type where the corpus only ever writes a path type — a
 /// generic parameter's default, an argument's type and a constant's type. 7 are a description on a
-/// definition the corpus never describes, an alias among them. 6 are clauses no corpus entry writes on the definition
-/// that carries them: a directive definition's own directives, an interface's and an operation's
+/// definition the corpus never describes, an alias among them. 6 are clauses no corpus entry writes
+/// on the definition that carries them: a directive definition's own directives, an interface's and an operation's
 /// directives, an interface extension's `implements`, and the `where` of two extensions. The last
 /// 13 are item kinds no corpus module holds: four type definitions, a directive definition, a
 /// schema, and every extension but an object type's.
@@ -2186,7 +2189,6 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("ModDefinition", "union_type_extensions"),
   ("ObjectField", "boolean_value"),
   ("ObjectField", "const_block"),
-  ("ObjectField", "enum_value"),
   ("ObjectField", "float_value"),
   ("ObjectField", "list_value"),
   ("ObjectField", "map_value"),

@@ -93,7 +93,7 @@ const fn is_trivia(kind: K) -> bool {
 /// instrument: its [`STRICT_DELETIONS`] census would name any image-less position the derivation
 /// missed. A token with an image is never lenient: an alias after its `as` and
 /// `(WherePredicate, TypePath)` are al8n/smear#58 round five's two findings, not rows.
-const LENIENT: [(K, K, &str); 25] = [
+const LENIENT: [(K, K, &str); 26] = [
   // The unclosed-delimiter family — `recover.rs`'s `unclosed_{object,parens}`, which report and
   // build no hole. `the_unclosed_brace_class_projects_although_the_parser_rejects_it` pins the
   // value.
@@ -137,6 +137,9 @@ const LENIENT: [(K, K, &str); 25] = [
   // is, in front of the `}` of the block around it too.
   (K::ConstBlock, K::RBrace, "}"),
   (K::ParenValue, K::RParen, ")"),
+  // A constant's `:`, the one site its four parts share: a constant with no `:` goes on from its
+  // type, and the token has no AST image.
+  (K::ConstDefinition, K::Colon, ":"),
 ];
 
 fn raw(kind: K) -> rowan::SyntaxKind {
@@ -607,7 +610,7 @@ const OPEN: &[(&str, usize)] = &[];
 
 /// The `(entry, door)` pairs the law runs over: every hole-free parse of every corpus entry under
 /// each of the three doors that builds that door's container.
-const PAIRS: usize = 424;
+const PAIRS: usize = 448;
 
 /// Of [`PAIRS`], the ones whose unmutated tree already lacks a lenient token — every mutation of
 /// them is compared against a restored text.
@@ -620,35 +623,35 @@ const TRIED: &[((&str, &str), usize)] = &[
   (("executable", "retext"), 1942),
   (("executable", "swap"), 890),
   (("executable", "transplant"), 16_747),
-  (("mixed", "delete"), 6940),
-  (("mixed", "duplicate"), 6940),
-  (("mixed", "retext"), 8291),
-  (("mixed", "swap"), 3591),
-  (("mixed", "transplant"), 93_752),
-  (("type-system", "delete"), 5259),
-  (("type-system", "duplicate"), 5259),
-  (("type-system", "retext"), 6397),
-  (("type-system", "swap"), 2689),
-  (("type-system", "transplant"), 72_138),
+  (("mixed", "delete"), 7489),
+  (("mixed", "duplicate"), 7489),
+  (("mixed", "retext"), 9001),
+  (("mixed", "swap"), 3858),
+  (("mixed", "transplant"), 101_920),
+  (("type-system", "delete"), 5626),
+  (("type-system", "duplicate"), 5626),
+  (("type-system", "retext"), 6862),
+  (("type-system", "swap"), 2865),
+  (("type-system", "transplant"), 77_132),
 ];
 
 /// Mutations tried in total.
-const TRIED_TOTAL: usize = 234_169;
+const TRIED_TOTAL: usize = 250_781;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 212_983;
+const UNFAITHFUL: usize = 228_293;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
-const EQUAL: usize = 15_697;
+const EQUAL: usize = 16_591;
 
 /// Skeleton-faithful, nothing lenient missing, and both refusing.
-const BOTH_REFUSE: usize = 4676;
+const BOTH_REFUSE: usize = 5049;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
-const LENIENT_EQUAL: usize = 633;
+const LENIENT_EQUAL: usize = 654;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 180;
+const LENIENT_BOTH_REFUSE: usize = 194;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
@@ -672,24 +675,27 @@ const LENIENT_BOTH_REFUSE: usize = 180;
 /// the one entry whose module never closes. Of the last two, a typed object's `}` has none, since
 /// its fields read on into what follows as an object's do, and a typed value's `)` is reached by a
 /// closer deleted in front of the `}` of an object around it, or of a block around it, as the two
-/// of `valid_x_const_block_typed_forms` stand. Of the block's two, its `}` is reached only where it
-/// is the text's last token, by the block that ends `valid_x_definition_defaults`, since anywhere
-/// else the block's body takes the next `}` as its own; and a parenthesis's `)` is reached by the
-/// three of `valid_x_const_block_nested` that stand in front of a block's `}`, by the one of
+/// of `valid_x_const_block_typed_forms` stand. Of the block's two, its `}` is reached only where a
+/// mutation leaves a block open at the end of the text, as the blocks that end
+/// `valid_x_definition_defaults` and `valid_x_const_items` stand, since anywhere else the block's
+/// body takes the next `}` as its own; and a parenthesis's `)` is reached by the three of
+/// `valid_x_const_block_nested` that stand in front of a block's `}`, by the one of
 /// `valid_x_const_block_aggregates` that stands in front of a list's `]`, by one deleted in front of
 /// an operator, whose parenthesis then holds the rest of the expression up to the block's `}`, and
 /// by every faithful mutation of `invalid_x_const_block_unclosed_paren` and
-/// `invalid_x_const_block_unclosed_paren_expression`, whose `)` never was.
-const LENIENT_HITS: [usize; 25] = [
-  100, 102, 38, 6, 6, 98, 15, 12, 0, 9, 0, 66, 2, 61, 0, 0, 0, 0, 6, 0, 64, 0, 6, 2, 112,
+/// `invalid_x_const_block_unclosed_paren_expression`, whose `)` never was. The last row, a
+/// constant's `:`, is reached by every faithful deletion of it, since a constant goes on from its
+/// type where its `:` is missing.
+const LENIENT_HITS: [usize; 26] = [
+  102, 102, 38, 6, 6, 98, 15, 12, 0, 9, 0, 66, 4, 61, 0, 0, 0, 0, 6, 0, 64, 0, 6, 5, 112, 14,
 ];
 
 /// How many restorations each row contributed to [`LENIENT_BOTH_REFUSE`] — restored texts the
 /// parser still rejects for another reason, and the projection refuses too. A row with none in
 /// either list is a position no one-child mutation of this corpus reaches, and its witness is its
 /// report-and-build probe alone.
-const LENIENT_REFUSED_HITS: [usize; 25] = [
-  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 4, 2, 0, 0, 0, 2, 0, 43, 4, 2, 0, 8,
+const LENIENT_REFUSED_HITS: [usize; 26] = [
+  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 4, 2, 0, 0, 0, 2, 0, 43, 7, 2, 0, 8, 11,
 ];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as
@@ -717,7 +723,7 @@ const STRICT_DELETIONS: &[(&str, usize)] = &[
   ("ExtensionTypeGenerics Name B", 2),
   ("ModDefinition InlineString \"Shared media types.\"", 1),
   ("ModDefinition Name inner", 3),
-  ("ModDefinition Name m", 1),
+  ("ModDefinition Name m", 3),
   ("ModDefinition Name media", 3),
   ("ModDefinition Name outer", 3),
   ("ModDefinition Name x", 3),
@@ -736,8 +742,8 @@ struct Tally {
   both_refuse: usize,
   lenient_equal: usize,
   lenient_both_refuse: usize,
-  lenient_hits: [usize; 25],
-  lenient_refused_hits: [usize; 25],
+  lenient_hits: [usize; 26],
+  lenient_refused_hits: [usize; 26],
   strict_deletions: BTreeMap<String, usize>,
   violations: Vec<String>,
 }
