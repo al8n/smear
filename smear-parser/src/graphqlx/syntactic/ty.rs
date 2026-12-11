@@ -83,15 +83,11 @@ where
   })
 }
 
-/// Parses one nonempty angle-delimited GraphQLx type-argument list, the one helper the GraphQLx
-/// productions that attach optional type arguments to a path share, rather than each duplicating
-/// recursive type parsing.
+/// Parses one nonempty angle-delimited GraphQLx type-argument list.
 ///
-/// With `REFUSE_EMPTY` an argument list that holds no type is refused at its `>`, against a type,
-/// at this level and at every level its types nest: a typed form's arguments, where the lossless
-/// layer refuses it there too. Every other type position reads the list as before, and an empty
-/// one there is refused by the count.
-fn type_generics_in<'inp, Src, Ctx, const REFUSE_EMPTY: bool>(
+/// This helper is shared by GraphQLx productions that attach optional type
+/// arguments to a path, rather than duplicating recursive type parsing.
+pub(crate) fn type_generics<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<TypeGenerics<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
@@ -109,23 +105,7 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  if REFUSE_EMPTY
-    && let Some(span) = inp.peek_map::<U2, _, _>(|mut window| {
-      window
-        .pop_front()
-        .filter(|token| matches!(token.token(), GraphqlxToken::<'inp, Src>::LAngle))?;
-      window
-        .pop_front()
-        .filter(|token| matches!(token.token(), GraphqlxToken::<'inp, Src>::RAngle))
-        .map(|token| *token.span())
-    })?
-  {
-    return Err(
-      DialectGraphqlxError::unexpected_token(SyntacticTokenKind::RAngle, Expectation::Type, span)
-        .into(),
-    );
-  }
-  (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| ty_in::<Src, Ctx, REFUSE_EMPTY>(inp))
+  (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| ty(inp))
     .repeated_while::<_, U1>(decide_type_head::<_, Ctx>)
     .at_least(1)
     .delimited_by_angles()
@@ -160,11 +140,6 @@ where
 
 /// Attempts an optional GraphQLx type-argument list without consuming when
 /// the next token is not an opening angle bracket.
-///
-/// Always inlined, as [`try_typed_form_generics`] and [`ty`] are: each only names an instance of
-/// the generic cycle, and a call left in place would cost every type read through it a call and a
-/// frame.
-#[inline(always)]
 pub(crate) fn try_type_generics<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<Option<TypeGenerics<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
@@ -183,52 +158,7 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  try_type_generics_in::<Src, Ctx, false>(inp)
-}
-
-/// A typed form's optional type arguments: [`try_type_generics`], with an argument list that holds
-/// no type refused at its `>` at every level, as `type_generics_in` refuses it.
-#[inline(always)]
-pub(crate) fn try_typed_form_generics<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<Option<TypeGenerics<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  try_type_generics_in::<Src, Ctx, true>(inp)
-}
-
-fn try_type_generics_in<'inp, Src, Ctx, const REFUSE_EMPTY: bool>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<Option<TypeGenerics<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  type_generics_in::<Src, Ctx, REFUSE_EMPTY>
+  type_generics
     .peek_then_try::<_, U1>(decide_type_generics_opener::<Src, Ctx>)
     .try_parse_input(inp)
     .map(|attempt| match attempt {
@@ -237,7 +167,7 @@ where
     })
 }
 
-fn path_type_after_path<'inp, Src, Ctx, const REFUSE_EMPTY: bool>(
+fn path_type_after_path<'inp, Src, Ctx>(
   path: super::ast::Path<GraphqlxSlice<'inp, Src>>,
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<TypeCore<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -256,11 +186,11 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  let generics = try_type_generics_in::<Src, Ctx, REFUSE_EMPTY>(inp)?;
+  let generics = try_type_generics(inp)?;
   Ok(TypeCore::Path(PathCore { path, generics }))
 }
 
-fn list_type_core<'inp, Src, Ctx, const REFUSE_EMPTY: bool>(
+fn list_type_core<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<TypeCore<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
@@ -278,7 +208,7 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| ty_in::<Src, Ctx, REFUSE_EMPTY>(inp))
+  (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| ty(inp))
     .delimited_by_brackets()
     .parse_input(inp)
     .map(|delimited| TypeCore::List(delimited.into_data()))
@@ -290,31 +220,7 @@ where
 /// extending named types to paths with optional type arguments.
 ///
 /// See the [GraphQL Type References specification](https://spec.graphql.org/draft/#sec-Type-References).
-#[inline(always)]
 pub fn ty<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<Type<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  ty_in::<Src, Ctx, false>(inp)
-}
-
-/// [`ty`], with `REFUSE_EMPTY` handed to every type argument list it reads: see
-/// `type_generics_in`.
-fn ty_in<'inp, Src, Ctx, const REFUSE_EMPTY: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<Type<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
@@ -339,7 +245,7 @@ where
       GraphqlxToken::<'inp, Src>::Identifier(source) => {
         let first = super::ast::Name::new(span, source);
         let path = path_after_first(span.start(), first, super::ast::PathRoot::Relative, inp)?;
-        path_type_after_path::<Src, Ctx, REFUSE_EMPTY>(path, inp)
+        path_type_after_path(path, inp)
       }
       _ => unreachable!("fused GraphQLx type dispatch received a non-identifier token"),
     };
@@ -349,10 +255,202 @@ where
   {
     ParseAttempt::Accept(core) => core,
     ParseAttempt::Decline => match peek_kind(inp)? {
-      Some(SyntacticTokenKind::LBracket) => list_type_core::<Src, Ctx, REFUSE_EMPTY>(inp)?,
+      Some(SyntacticTokenKind::LBracket) => list_type_core(inp)?,
       // A rooted path: `path` reads the root, then the names.
       Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::DotDot | SyntacticTokenKind::Caret) => {
-        path_type_after_path::<Src, Ctx, REFUSE_EMPTY>(path(inp)?, inp)?
+        path_type_after_path(path(inp)?, inp)?
+      }
+      Some(SyntacticTokenKind::PathSeparator) => return leading_path_separator(inp),
+      _ => return unexpected_here(inp, Expectation::Type),
+    },
+  };
+  let required = matches!(try_bang(inp)?, ParseAttempt::Accept(_));
+  let span = inp.span_since_trimmed(&node_start);
+  Ok(match core {
+    TypeCore::Path(PathCore { path, generics }) => {
+      // A path's arguments are the second way a GraphQLx type nests, so the list that closes the
+      // cycle is the one `Nested` releases. Every other carrier that holds an argument list holds
+      // a flat one, which is why the conversion is here rather than in `try_type_generics`.
+      let generics = generics.map(|generics| {
+        let TypeGenericsComponents { span, params } = generics.into_components();
+        TypeGenerics::new(span, params.into())
+      });
+      Type::Path(DefinitionTypePath::new(span, path, generics, required))
+    }
+    TypeCore::List(element) => {
+      Type::List(Nest::new(crate::ty::ListType::new(span, element, required)))
+    }
+  })
+}
+
+// ── A typed form's type arguments ───────────────────────────────────────────────────────────────
+//
+// The type cycle above, copied, with one difference: an argument list that holds no type is
+// refused at its `>`, against a type, at every level the arguments' own types nest, where the
+// lossless layer refuses it too. A copy rather than a parameter on the cycle above, so that every
+// other type position runs the functions it ran before, unchanged.
+
+/// A typed form's optional type arguments: [`try_type_generics`], with an argument list that holds
+/// no type refused at its `>` at this level and at every level its types nest.
+pub(crate) fn try_typed_form_generics<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<Option<TypeGenerics<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  typed_form_generics
+    .peek_then_try::<_, U1>(decide_type_generics_opener::<Src, Ctx>)
+    .try_parse_input(inp)
+    .map(|attempt| match attempt {
+      ParseAttempt::Accept(generics) => Some(generics),
+      ParseAttempt::Decline => None,
+    })
+}
+
+/// [`type_generics`] in a typed form's arguments, refusing an empty list at its `>`.
+fn typed_form_generics<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<TypeGenerics<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  if let Some(span) = inp.peek_map::<U2, _, _>(|mut window| {
+    window
+      .pop_front()
+      .filter(|token| matches!(token.token(), GraphqlxToken::<'inp, Src>::LAngle))?;
+    window
+      .pop_front()
+      .filter(|token| matches!(token.token(), GraphqlxToken::<'inp, Src>::RAngle))
+      .map(|token| *token.span())
+  })? {
+    return Err(
+      DialectGraphqlxError::unexpected_token(SyntacticTokenKind::RAngle, Expectation::Type, span)
+        .into(),
+    );
+  }
+  (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| typed_form_ty(inp))
+    .repeated_while::<_, U1>(decide_type_head::<_, Ctx>)
+    .at_least(1)
+    .delimited_by_angles()
+    .collect_with(Vec::new())
+    .spanned_trimmed()
+    .parse_input(inp)
+    .map(|Spanned { span, data }| TypeGenerics::new(span, data))
+}
+
+/// `path_type_after_path` in a typed form's arguments.
+fn typed_form_path_type<'inp, Src, Ctx>(
+  path: super::ast::Path<GraphqlxSlice<'inp, Src>>,
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<TypeCore<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  let generics = try_typed_form_generics(inp)?;
+  Ok(TypeCore::Path(PathCore { path, generics }))
+}
+
+/// `list_type_core` in a typed form's arguments.
+fn typed_form_list_type<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<TypeCore<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| typed_form_ty(inp))
+    .delimited_by_brackets()
+    .parse_input(inp)
+    .map(|delimited| TypeCore::List(delimited.into_data()))
+}
+
+/// [`ty`] in a typed form's arguments: its own arguments are read by [`typed_form_generics`].
+fn typed_form_ty<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<Type<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  let node_start = inp.cursor_trimmed()?;
+  let identifier_head =
+    |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
+     inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
+      GraphqlxToken::<'inp, Src>::Identifier(source) => {
+        let first = super::ast::Name::new(span, source);
+        let path = path_after_first(span.start(), first, super::ast::PathRoot::Relative, inp)?;
+        typed_form_path_type(path, inp)
+      }
+      _ => unreachable!("fused GraphQLx type dispatch received a non-identifier token"),
+    };
+  let core = match (identifier_head,)
+    .fused_dispatch_on_kind(&[SyntacticTokenKind::Identifier])
+    .try_parse_input(inp)?
+  {
+    ParseAttempt::Accept(core) => core,
+    ParseAttempt::Decline => match peek_kind(inp)? {
+      Some(SyntacticTokenKind::LBracket) => typed_form_list_type(inp)?,
+      // A rooted path: `path` reads the root, then the names.
+      Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::DotDot | SyntacticTokenKind::Caret) => {
+        typed_form_path_type(path(inp)?, inp)?
       }
       Some(SyntacticTokenKind::PathSeparator) => return leading_path_separator(inp),
       _ => return unexpected_here(inp, Expectation::Type),
