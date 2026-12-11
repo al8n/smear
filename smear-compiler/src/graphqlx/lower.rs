@@ -60,7 +60,9 @@
 //! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is a
 //! field's default, and the default a scalar, an enum, an interface or a union writes at its end,
 //! which the analyzer gives no meaning yet: the report stands at the default, from its `=`, and is
-//! the file's one `unknown-item` with every other.
+//! the file's one `unknown-item` with every other. The collect walk has reported every such form
+//! already, where it met the first of a file's, so lowering's report is made only where the walk
+//! made none.
 //!
 //! # The occurrences
 //!

@@ -396,9 +396,9 @@ fn a_list_or_non_null_union_member_is_an_unknown_item() {
 }
 
 /// A constant and a type alias are one `unknown-item` each, at the item, from the collect walk,
-/// which declares nothing of either. The walk meets a constant before lowering meets a default, so
-/// a file holding both has its one report at the constant; and one with an earlier form lowering
-/// reports, a suffixed number, has its one report at the constant too, the walk's.
+/// which declares nothing of either. The walk finds every other form with no meaning yet too, so a
+/// file holding one and then a constant has its one report at the form, the first: a field's
+/// default, or a suffixed number.
 #[test]
 fn a_constant_or_an_alias_is_an_unknown_item() {
   for (text, at) in [
@@ -406,8 +406,8 @@ fn a_constant_or_an_alias_is_an_unknown_item() {
     ("\"doc\" const X: i32 = 1\n", (0, 22)),
     ("mod m { const X: i32 = 1 }\n", (8, 24)),
     ("type Ids = [id!]\n", (0, 16)),
-    ("type T { f: Int = 1 }\nconst X: i32 = 1\n", (22, 38)),
-    ("input I { n: u8 = 1u8 }\nconst X: i32 = 1\n", (24, 40)),
+    ("type T { f: Int = 1 }\nconst X: i32 = 1\n", (16, 19)),
+    ("input I { n: u8 = 1u8 }\nconst X: i32 = 1\n", (18, 21)),
   ] {
     let analysis = analyze_text(text);
     let schema = schema_file(&analysis);
@@ -420,6 +420,39 @@ fn a_constant_or_an_alias_is_an_unknown_item() {
       "{text:?}"
     );
     assert!(!analysis.is_ok(), "{text:?}: a reported item is an error");
+  }
+}
+
+/// A form with no meaning yet that lowering never reaches is reported all the same, once, where
+/// it is written: inside an extension whose type is not found, beside the extension's own refusal,
+/// and inside a schema definition that gives the schema nothing, a second one. The collect walk
+/// reports it, from what the width pass found as it read the item.
+#[test]
+fn a_form_lowering_never_reaches_is_still_reported() {
+  for (text, at) in [
+    ("extend type Missing { f: Int = 1 }\n", (29, 32)),
+    ("extend interface Missing { f: Int = 1 }\n", (34, 37)),
+    ("extend union Missing = [A]\n", (23, 26)),
+    ("extend input Missing { a: u8 = 1u8 }\n", (31, 34)),
+    ("extend type Missing { f(a: u8 = 'c'): Int }\n", (32, 35)),
+    (
+      "type Q { a: Int }\nschema { query: Q }\nschema @d(x: 1u8) { query: Q }\n",
+      (51, 54),
+    ),
+  ] {
+    let analysis = analyze_text(text);
+    let schema = schema_file(&analysis);
+    let unknown: Vec<Location> = found(&analysis)
+      .into_iter()
+      .filter(|(code, _)| *code == UNKNOWN_ITEM)
+      .map(|(_, location)| location)
+      .collect();
+    assert_eq!(
+      unknown,
+      [Location::new(schema.get(), SimpleSpan::new(at.0, at.1))],
+      "{text}"
+    );
+    assert!(!analysis.is_ok(), "{text}");
   }
 }
 
@@ -463,6 +496,12 @@ fn both_layers_agree() {
     "type Ids = [id!]\n",
     "type T { f: Int = 1 }\nconst X: i32 = 1\n",
     "input I { n: u8 = 1u8 }\nconst X: i32 = 1\n",
+    "extend type Missing { f: Int = 1 }\n",
+    "extend interface Missing { f: Int = 1 }\n",
+    "extend union Missing = [A]\n",
+    "extend input Missing { a: u8 = 1u8 }\n",
+    "extend type Missing { f(a: u8 = 'c'): Int }\n",
+    "type Q { a: Int }\nschema { query: Q }\nschema @d(x: 1u8) { query: Q }\n",
   ] {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)

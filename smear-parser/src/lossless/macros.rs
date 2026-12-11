@@ -78,6 +78,11 @@
 /// conversion of the bundle. A dialect that writes no such line expands exactly as it did before
 /// the line existed, and its container converts none of the four.
 ///
+/// The one such dialect, GraphQLx, also reads paths, and the line carries the one conversion that
+/// gives: its `FromLeadingSeparator`, by which a type position refuses a path that starts with
+/// `::` as its syntactic layer does. The dialect names the trait at the path the other names are
+/// reached by.
+///
 /// The line is matched by two public arms that hand the productions, one at a time, to one
 /// internal arm, with the extra bound as tokens or as none. `macro_rules!` transcribes a fragment
 /// only at the depth of repetition it was matched at, so an optional header written beside the
@@ -183,7 +188,10 @@ macro_rules! lossless_production {
     $($production:tt)*
   ) => {
     $crate::lossless::lossless_production! {
-      @each [$dm $dl] [+ $crate::combinator::FromExpressionRefusals<$crate::$dm::$dl::Brand>]
+      @each [$dm $dl] [
+        + $crate::combinator::FromExpressionRefusals<$crate::$dm::$dl::Brand>
+        + $crate::$dm::$dl::FromLeadingSeparator
+      ]
       $($production)*
     }
   };

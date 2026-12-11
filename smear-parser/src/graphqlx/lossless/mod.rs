@@ -238,6 +238,24 @@ crate::lossless::lossless_error_impls! {
   };
 }
 
+/// A dialect error container that can name a path refused for the `::` it starts with: the
+/// syntactic layer's `leading-path-separator`, which tokora has no error type for.
+///
+/// A trait rather than a `From` bound, for [`FromNestingLimit`]'s reason, and so that the
+/// `lossless_production!` bundle carries it with no lifetime or source of its own beside the
+/// expression driver's refusals.
+pub(crate) trait FromLeadingSeparator {
+  /// The `::` at `span` starts a path, where a path's root is written in front of its first `::`.
+  fn leading_separator(span: SimpleSpan) -> Self;
+}
+
+impl<S> FromLeadingSeparator for GraphqlxLosslessErrors<S> {
+  #[inline]
+  fn leading_separator(span: SimpleSpan) -> Self {
+    GraphqlxLosslessErrorValue::leading_path_separator(span).into()
+  }
+}
+
 // THE FOUR REFUSALS OF TOKORA'S FLAT EXPRESSION DRIVER, written here rather than in
 // `lossless_error_impls!` because this dialect alone reads an expression, and GraphQL's container
 // converts none of them. As in the syntactic container, whose conversions carry why, no parse

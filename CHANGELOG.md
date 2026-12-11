@@ -22,15 +22,27 @@ All notable changes to Smear are documented in this file.
     `DirectiveLocations` moves up by one, and every kind from `ConstDefinition`'s place on by two:
     131 kinds, 86 of them nodes. A constant's name is a `DefinitionName`, whose generics the
     lossless layer reports once and reads whole. The lossless layer's wrappers gain
-    `ConstDefinition` and `TypeAliasDefinition`; the projection builds both, and refuses a
-    constant's name with generics.
+    `ConstDefinition` and `TypeAliasDefinition`, and `Document`, `TypeSystemDocument` and
+    `ModDefinition` gain `const_definitions` and `type_alias_definitions`; the projection builds
+    both, and refuses a constant's name with generics.
   - **Recovery.** `const` restarts a root and begins a module's item, but not in front of a `{`,
     where it opens a block. A constant's missing part is reported once, and the constant goes on
-    from a later part where the head begins one. A location spelled `const` stays a location.
+    from a later part where the head begins one. A directive's locations end in front of a
+    location spelled `const` where a constant's name, `:` and type's first step follow it, and in
+    front of `type` where an alias's `=` and type's first step follow its name. A list type or a
+    typed value's parentheses left open behind their one element, and an object's or a map's
+    braces left open behind a whole member, end in front of an item's head in a schema position,
+    so the items after them are kept. Whether a name an item starts with ends a run or a list is
+    read across any trivia behind it.
 - `smear-compiler`: a GraphQLx constant or type alias is reported as
   `smear::graphqlx::unknown-item` by the collect walk, which declares nothing of either, until the
-  analyzer gives each its meaning. A file has one such report across the collect walk and
-  lowering.
+  analyzer gives each its meaning. A file has one such report, at the first item or form the
+  analyzer gives no meaning yet that the collect walk meets, a form found as the walk reads its
+  item: one inside an extension whose target is not found, or inside a schema definition that
+  gives the schema nothing, is reported all the same.
+- `smear-parser`: the GraphQLx lossless layer refuses a type that starts with `::` as
+  `smear::syntax::leading-path-separator`, the syntactic layer's code, at every type's head but a
+  type argument's own, where both refuse the token as unexpected.
 - `smear-parser`!: a GraphQLx union's members are types, in a definition and in an extension, in
   both layers: a path, a list, and either written with `!`, as in `union Json = string | f64 |
   [Json]` and `extend union U = [A]`.

@@ -5238,6 +5238,74 @@ mod lossless {
     }
   }
 
+  /// A location left missing behind a `|` in front of an item no location rule read before part 3
+  /// knew, a constant or an alias, leaves the item to the root: the location rule reads a
+  /// constant's head, its name, its `:` and its type's first step, and an alias's header, its `=`
+  /// and its type's first step, so the item is built at both roots and in a module's body, and the
+  /// first error is the location's, at the keyword, in both layers (Codex #323 R1, F4).
+  #[test]
+  fn a_missing_location_leaves_a_constant_or_an_alias_to_the_root() {
+    holds_location_rows(&[
+      (
+        "directive @d on FIELD |\nconst X: T = 1",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::ConstDefinition, "const X: T = 1"),
+        ],
+        &["FIELD |"],
+        Some(("const", 0)),
+      ),
+      (
+        "directive @d on FIELD |\ntype A = B",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::TypeAliasDefinition, "type A = B"),
+        ],
+        &["FIELD |"],
+        Some(("type", 0)),
+      ),
+    ]);
+    for (text, keyword) in [
+      ("directive @d on FIELD |\nconst X: T = 1", "const"),
+      ("directive @d on FIELD |\ntype A = B", "type"),
+    ] {
+      let at = text.find(keyword).expect("the keyword");
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(at..at + keyword.len()),
+        "{text}"
+      );
+    }
+    for (text, kind, item) in [
+      (
+        "mod m { directive @d on FIELD | const X: T = 1 }",
+        K::ConstDefinition,
+        "const X: T = 1",
+      ),
+      (
+        "mod m { directive @d on FIELD | type A = B }",
+        K::TypeAliasDefinition,
+        "type A = B",
+      ),
+    ] {
+      for root in BOTH {
+        let tree: SyntaxNode = parse_at(root, text).syntax();
+        assert_eq!(
+          first_of(&tree, kind).text().to_string().trim(),
+          item,
+          "{root}: {text}"
+        );
+        assert_eq!(
+          written(&tree, K::DirectiveLocations),
+          ["FIELD |"],
+          "{root}: {text}"
+        );
+      }
+    }
+  }
+
   /// One row of the conformance table (LG8): the root, the text `h` a reader reads, the tail that
   /// completes it to a whole definition, whether the readers read it clean, whether the decision
   /// is asserted, which a `use` item's inline string is not, since main's reading of a string
@@ -5295,6 +5363,18 @@ mod lossless {
       // A module's header (Codex R9, F8): its body's `{` and the first item's must step.
       ("type-system", "mod m scalar", " S", false, true, true),
       ("type-system", "mod m { viewer", " }", false, true, true),
+      // A constant's head: its name, its `:` and its type's first step (Codex #323 R1, F4).
+      ("type-system", "const X: T", " = 1", true, true, true),
+      ("mixed", "const X: T", " = 1", true, true, true),
+      ("type-system", "const X: [T]", " = 1", true, true, true),
+      ("type-system", "const X T", " = 1", false, true, true),
+      ("type-system", "const X: 1", " = 1", false, true, true),
+      ("type-system", "const 1", ": T = 1", false, true, true),
+      // An alias's header: its `=` and its type's first step, behind its generics.
+      ("type-system", "type A = B", "", true, true, true),
+      ("mixed", "type A = B", "", true, true, true),
+      ("type-system", "type A<T> = [T]", "", true, true, true),
+      ("type-system", "type A = 1", "", false, true, true),
       // A directive definition's head.
       ("type-system", "directive @e on FIELD", "", true, true, true),
       ("type-system", "directive e on FIELD", "", false, true, true),
@@ -5877,6 +5957,114 @@ mod lossless {
     assert_eq!(error_spans(text), [11..15], "{text}");
     assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(11..15));
     assert_eq!(scalars_and_objects(&read(text).tree), ["U"], "{text}");
+  }
+
+  /// A `::` where a type begins roots nothing, and both layers refuse it alike: the syntactic
+  /// layer's `ty` as `leading-path-separator` at the `::`, and the lossless layer the same, at
+  /// every type position an item opens, an alias's, a constant's and a union member's, first or
+  /// behind a `|`, at a list's element inside each, and at a typed form's and a field's. Each
+  /// recovers as it did, so the scalar after it is kept at both roots. A typed form's first type
+  /// argument is the one type head the syntactic layer reads by a repetition that finds no type
+  /// at a `::`, and there both refuse the token.
+  #[test]
+  fn a_leading_separator_at_a_type_head_is_one_code_in_both_layers() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+    for (text, code, at) in [
+      ("type A = ::B\nscalar S", LEADING, 9..11),
+      ("const C: ::B = 1\nscalar S", LEADING, 9..11),
+      ("union U = ::A\nscalar S", LEADING, 10..12),
+      ("union U = A | ::B\nscalar S", LEADING, 14..16),
+      ("type A = [::B]\nscalar S", LEADING, 10..12),
+      ("const C: [::B] = 1\nscalar S", LEADING, 10..12),
+      ("union U = [::A]\nscalar S", LEADING, 11..13),
+      (
+        "input I { a: T = Box<[::A]>(1) }\nscalar S",
+        LEADING,
+        22..24,
+      ),
+      ("type T { f: ::A }\nscalar S", LEADING, 12..14),
+      (
+        "input I { a: T = Box<::A>(1) }\nscalar S",
+        UNEXPECTED,
+        21..23,
+      ),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from(code), at.clone())),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(code), at)),
+        "{text}"
+      );
+      for (root, tree, _) in at_both_roots(text) {
+        assert!(
+          holds(&tree, K::ScalarTypeDefinition),
+          "{root} {text}: the scalar after it"
+        );
+      }
+    }
+  }
+
+  /// A list or a typed value's parentheses left open behind their one element, and an object's or
+  /// a map's braces left open behind a whole member, end in front of an item's head in a schema
+  /// position: the closer, or the member's `:` or `=>`, is reported missing where the syntactic
+  /// layer reports it, and the items after it are kept, at both roots and in a module's body
+  /// (Codex #323 R1, F1).
+  #[test]
+  fn an_open_list_or_form_leaves_the_items_after_it() {
+    for (text, first, kept) in [
+      (
+        "union U = [A\nscalar S\nscalar T",
+        13..19,
+        &["scalar S", "scalar T"][..],
+      ),
+      ("type A = [B\nscalar S", 12..18, &["scalar S"][..]),
+      ("const C: [T\nscalar S", 12..18, &["scalar S"][..]),
+      (
+        "union U = A | [B\n\"doc\" scalar S",
+        17..22,
+        &["\"doc\" scalar S"][..],
+      ),
+      (
+        "const C: T = Box<u8>(1\nscalar S",
+        23..29,
+        &["scalar S"][..],
+      ),
+      ("const C: T = {a: 1\nscalar S", 26..27, &["scalar S"][..]),
+      (
+        "const C: T = map!{1 => 2\nscalar S",
+        32..33,
+        &["scalar S"][..],
+      ),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      let syntactic = syntactic_first(text).expect("the syntactic layer refuses");
+      assert_eq!(syntactic.1, first, "{text}");
+      assert_eq!(errors.first(), Some(&syntactic), "{text}: {errors:?}");
+      for (root, tree, _) in at_both_roots(text) {
+        let scalars: Vec<String> = counted(&tree)
+          .into_iter()
+          .filter(|(kind, _)| *kind == K::ScalarTypeDefinition)
+          .map(|(_, written)| written)
+          .collect();
+        assert_eq!(scalars, kept, "{root} {text}");
+      }
+      let nested = format!("mod m {{ {text} }}");
+      for (root, tree, _) in at_both_roots(&nested) {
+        let module = first_of(&tree, K::ModDefinition);
+        let scalars: Vec<String> = module
+          .descendants()
+          .filter(|node: &SyntaxNode| node.kind() == K::ScalarTypeDefinition)
+          .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+          .collect();
+        assert_eq!(scalars, kept, "{root} {nested}");
+      }
+    }
   }
 
   /// The names of the objects `tree` holds.

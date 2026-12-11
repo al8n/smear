@@ -610,17 +610,31 @@ lossless_production! {
   /// `{ ObjectField* }` inside whichever node its caller opened: an object value's, and a typed
   /// object's after its type path. Opens no node, and is always inlined, so an object costs the
   /// frames it did when its loop was written in its node's closure.
+  ///
+  /// In a schema position the fields end in front of an item's head, where a name an item starts
+  /// with stands at a member position with no `:` behind it: the `:` is reported missing at the
+  /// token behind the name, as the field there would report it, and the root reads the item.
   #[inline(always)]
   fn object_fields<'inp, Src, Ctx>(inp, konst: Constness) {
     expect::<Src, Ctx>(inp, Kind::LBrace)?;
     let open = opener_span(inp.span().end());
+    let open_at: usize = inp.state().brace_depth();
     loop {
       if eat_if::<Src, Ctx>(inp, Kind::RBrace)? {
         return Ok(());
       }
       match peek_kind::<Src, Ctx>(inp)? {
         None => return recover::unclosed_object::<Src, Ctx>(inp, open),
-        Some(Kind::Identifier) => object_field::<Src, Ctx>(inp, konst)?,
+        Some(Kind::Identifier) => {
+          if konst == Constness::Schema {
+            let mut ends = false;
+            recover::member_ends_at_item::<Src, Ctx>(inp, open_at, Kind::Colon, &mut ends)?;
+            if ends {
+              return Ok(());
+            }
+          }
+          object_field::<Src, Ctx>(inp, konst)?
+        }
         // At a schema position's member position, what goes on with an expression offers a block,
         // and the run consumes, up to the next field's name. The fields close with `}`.
         Some(head)
@@ -734,12 +748,24 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::Bang)?;
         expect::<Src, Ctx>(inp, Kind::LBrace)?;
         let open = opener_span(inp.span().end());
+        let open_at: usize = inp.state().brace_depth();
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RBrace)? {
             return Ok(());
           }
           match peek_kind::<Src, Ctx>(inp)? {
             None => return recover::unclosed_object::<Src, Ctx>(inp, open),
+            // In a schema position a map's entries end in front of an item's head, as an
+            // object's fields do, with the entry's `=>` reported missing behind the name. A set's
+            // members are values, and a name an item starts with is one.
+            Some(Kind::Identifier) if konst == Constness::Schema && collection == Collection::Map => {
+              let mut ends = false;
+              recover::member_ends_at_item::<Src, Ctx>(inp, open_at, Kind::FatArrow, &mut ends)?;
+              if ends {
+                return Ok(());
+              }
+              map_entry::<Src, Ctx>(inp, konst)?
+            }
             Some(head) if starts_value(head) => match collection {
               Collection::Set => value::<Src, Ctx>(inp, konst)?,
               // A member whose head starts a value but which then has no `=>` returns `Err` from
@@ -981,6 +1007,20 @@ lossless_production! {
                   || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
             {
               expression_run::<Src, Ctx>(inp, RunAt::AfterValue)?
+            }
+            // Behind its one value, a schema position's form ends in front of an item's head, a
+            // description's string or a name an item starts with, its `)` reported missing there,
+            // and the root reads the item: no form that closes holds a second value.
+            Some(Kind::InlineString | Kind::BlockString) if konst == Constness::Schema => {
+              return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
+            }
+            Some(Kind::Identifier) if konst == Constness::Schema => {
+              let mut starts = false;
+              recover::item_follows::<Src, Ctx>(inp, &mut starts)?;
+              if starts {
+                return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
+              }
+              recover::unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS)?
             }
             // `unexpected` reports and consumes, so every turn returns or consumes.
             Some(_) => recover::unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS)?,

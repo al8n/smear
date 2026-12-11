@@ -444,7 +444,7 @@ lossless_production! {
             peek_kind::<Src, Ctx>(inp)?,
             Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::LBracket)
           ) {
-            return recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS);
+            return recover::report_no_type::<Src, Ctx>(inp, TYPE_HEADS);
           }
           type_ref::<Src, Ctx>(inp, konst.type_at())?;
           if !eat_if::<Src, Ctx>(inp, Kind::Pipe)? {
@@ -716,7 +716,7 @@ lossless_production! {
             optional_where_clause::<Src, Ctx>(inp, konst.type_at())
           } else {
             // No later part: the alias ends here, as a constant's missing part ends it.
-            recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS)?;
+            recover::report_no_type::<Src, Ctx>(inp, TYPE_HEADS)?;
             recover::leave_or_skip::<Src, Ctx>(inp, items)
           }
         },
@@ -804,7 +804,10 @@ lossless_production! {
             continue;
           }
           if reported != Some(at) {
-            recover::report_unexpected::<Src, Ctx>(inp, part.heads())?;
+            match part {
+              ConstPart::Type => recover::report_no_type::<Src, Ctx>(inp, part.heads())?,
+              _ => recover::report_unexpected::<Src, Ctx>(inp, part.heads())?,
+            }
             reported = Some(at);
           }
           // Where the head begins a later part, the constant goes on from it.

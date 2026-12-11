@@ -32,7 +32,12 @@
 //!
 //! An item of a kind the walk does not know, or one holding a part the width pass does not know,
 //! which only a parser newer than the walk can make, is reported once per file, at the first such
-//! item, in every build; a debug build also refuses it once the walk ends.
+//! item, in every build; a debug build also refuses it once the walk ends. A form the analyzer gives
+//! no meaning yet is reported by the same report: a constant and a type alias at the item, and a
+//! default, a union member that is a list or written with `!`, a suffixed number, a `char`
+//! literal, a typed form or a block where the width pass finds it, the first of an item's by where
+//! it starts. So a file's one report stands at the first such item or form the walk meets, whether
+//! or not lowering reaches what holds it.
 //!
 //! The walk is written generic over the slice type of a parsed document, and nothing it does
 //! depends on which parser made a document. Every document it is handed is one of text: a byte text
@@ -441,7 +446,8 @@ impl<'d> Walk<'d, '_> {
       next: 0,
       module,
     });
-    // Where the first item of this file that holds a node of a kind the walk does not know is.
+    // Where the first item of this file that holds a node of a kind the walk does not know, or a
+    // form with no meaning yet, is: at the item, or at the form.
     let mut unknown_at: Option<Location> = None;
     while let Some(frame) = stack.last_mut() {
       // Past the definition limit nothing more is collected.
@@ -497,9 +503,19 @@ impl<'d> Walk<'d, '_> {
         // every analysis test until the walk places it.
         _ => self.unknown = self.unknown.saturating_add(1),
       }
+      // A form with no meaning yet that the item holds, which the width pass noted as it read
+      // the item. It is reported here, where it is written, and not where lowering would meet it:
+      // lowering reaches no extension whose target is not found, and no schema definition but the
+      // one that gives the schema its parts.
+      let form = self.widths.interim();
       // An item's span is the parser's to give whatever its kind, so it is where the report goes.
       if unknown_at.is_none() && self.reportable() != before {
         unknown_at = Some(Location::new(source.get(), *item.span()));
+      }
+      if unknown_at.is_none()
+        && let Some(span) = form
+      {
+        unknown_at = Some(Location::new(source.get(), span));
       }
     }
     if let Some(at) = unknown_at {
