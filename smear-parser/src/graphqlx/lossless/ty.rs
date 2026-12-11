@@ -46,9 +46,8 @@ use super::{
 
 use crate::lossless::{lossless_drivers, lossless_production};
 
-/// Where a type is read. The three readings part in two places only: at the end of input, where an
-/// executable document's type arguments still ask for their first type, and inside a block, where
-/// what the productions around a typed form read next is left to them.
+/// Where a type is read. The three readings part in one place only: inside a block, where what the
+/// productions around a typed form read next is left to them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypeAt {
   /// An executable document's type. Its type arguments read as a schema's do at the end of input:

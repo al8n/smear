@@ -3190,18 +3190,24 @@ mod lossless {
   /// module the executable root refuses holds an enum value and an object, no typed form (r6-4).
   #[test]
   fn the_inputs_review_rounds_4_to_6_raised_that_hold_no_run_read_as_before() {
-    for text in ["query Q($v: Box<", "query Q($v: T = ~"] {
+    for (text, first) in [
+      // The `<` unclosed, as the syntactic layer reports it (Codex #323 R11).
+      (
+        "query Q($v: Box<",
+        "query Q($v: Box<".len() - 1.."query Q($v: Box<".len(),
+      ),
+      (
+        "query Q($v: T = ~",
+        "query Q($v: T = ~".len().."query Q($v: T = ~".len(),
+      ),
+    ] {
       let errors: Vec<Range<usize>> = parse_executable_document(text)
         .diagnostics()
         .iter()
         .filter(|diagnostic| diagnostic.severity() == Severity::Error)
         .map(|diagnostic| diagnostic.span())
         .collect();
-      assert_eq!(
-        errors.first(),
-        Some(&(text.len()..text.len())),
-        "{text}: {errors:?}"
-      );
+      assert_eq!(errors.first(), Some(&first), "{text}: {errors:?}");
     }
 
     let text = "input I { a: T = const { set! } b: Int }";
@@ -3487,12 +3493,12 @@ mod lossless {
     );
   }
 
-  /// A type's arguments that meet the end of input in an executable document ask for their first
-  /// type there, as main's do: the first error is the end of input, where that type should stand,
-  /// and not the `<` unclosed that a schema's type reports first. A variable's type, a type
-  /// condition, a directive's name, an operation's parameter and its `where` clause.
+  /// A type's arguments that meet the end of input in an executable document ask for no first
+  /// type there, as a schema's do and as the syntactic layer's: the first error is the `<`
+  /// unclosed (Codex #323 R11). A variable's type, a type condition, a directive's name, an
+  /// operation's parameter and its `where` clause.
   #[test]
-  fn an_executable_documents_type_arguments_at_the_end_are_read_as_mains() {
+  fn an_executable_documents_type_arguments_at_the_end_are_the_angle_unclosed() {
     for text in [
       "query Q($v: Box<",
       "query Q { ... on Box<",
@@ -3508,7 +3514,7 @@ mod lossless {
         .collect();
       assert_eq!(
         errors.first(),
-        Some(&(text.len()..text.len())),
+        Some(&(text.len() - 1..text.len())),
         "{text}: {errors:?}"
       );
     }
@@ -3518,7 +3524,7 @@ mod lossless {
   /// positions read, as main read it: no typed form, no block and no run of an expression reaches
   /// the recovery tree, at a member's default or in a directive's arguments, in a definition, a
   /// field's arguments, an extension or a module inside the module; a list keeps an enum value
-  /// and an object apart; and a type's arguments at the end of input ask for their first type.
+  /// and an object apart; and a type's arguments at the end of input report their `<` unclosed.
   #[test]
   fn a_module_the_executable_root_refuses_reads_as_the_executable_document_does() {
     for text in [
@@ -3569,8 +3575,7 @@ mod lossless {
       .collect();
     assert_eq!(fields, ["a: T = 1", "b: Int"], "{text}");
 
-    // The module is refused first, and then the end of input where the first type argument should
-    // stand, before the `<` unclosed.
+    // The module is refused first, and then the `<` unclosed.
     let text = "mod M { type T { f: Box<";
     let errors: Vec<Range<usize>> = parse_executable_document(text)
       .diagnostics()
@@ -3581,7 +3586,7 @@ mod lossless {
     assert_eq!(errors.first(), Some(&(0..3)), "{text}: {errors:?}");
     assert_eq!(
       errors.get(1),
-      Some(&(text.len()..text.len())),
+      Some(&(text.len() - 1..text.len())),
       "{text}: {errors:?}"
     );
   }
