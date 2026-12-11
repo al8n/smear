@@ -1020,8 +1020,8 @@ const fn fits(depth: usize, limitation: usize, stack: usize) -> bool {
 /// `crate::lossless::recover::allowances` reads both.
 const LOOK_AHEAD_CAP: usize = 256;
 
-/// The last place of the peek window [`window_at`] reads, the head at 0: the window holds five
-/// tokens.
+/// The last place of the peek window [`window_at`] reads, the head at 0, where the cache retains
+/// that many: the window holds five tokens.
 const WINDOW_LAST: usize = 4;
 
 /// What a look-ahead may still take of [`LOOK_AHEAD_CAP`], and whether it has met the cap, behind
@@ -1638,30 +1638,35 @@ lossless_production! {
     Ok(())
   }
 
-  /// The first token behind the peek window's `at` that is no trivia, read across the trivia
-  /// between, however much: through the window, each token as [`window_at`] reads it, as far as
-  /// its last place; and where every token the window holds behind `at` is trivia, or `at` is its
-  /// last place, by a look-ahead, given back, that takes the tokens up to `at`'s and crosses the
-  /// trivia behind it within [`LOOK_AHEAD_CAP`], as [`token_behind_ahead`] does. Each blank is a token
-  /// of its own, so the window alone would see past three.
+  /// The first token behind the peek window's `at` that is no trivia: through the window, each
+  /// token as [`window_at`] reads it, as far as the last place it reads, where the cache retains
+  /// it; and, with `read_on`, where the window's last place holds trivia still, by a look-ahead,
+  /// given back, that takes the tokens up to `at`'s and crosses the trivia behind it within
+  /// [`LOOK_AHEAD_CAP`], as [`token_behind_ahead`] does. Each blank is a token of its own, and the
+  /// cache retains three, so the window alone sees past one.
   ///
-  /// `None` where the window comes back short of it in front of its last place, at the end of
-  /// input, where the cache retains less or at a stop, and where the look-ahead meets the end of
-  /// input, a stop or an error. `None` too where the look-ahead meter is shut or the look-ahead
-  /// meets its cap, and `blank` then says that only trivia stood behind `at` as far as the read
-  /// went.
+  /// `None` where the window comes back short of it, at the end of input, at a stop, or where `at`
+  /// stands at the window's last place, and where the look-ahead meets the end of input, a stop or
+  /// an error. `None` too where the look-ahead meter is shut or the look-ahead meets its cap, and
+  /// `blank` then says that only trivia stood behind `at` as far as the read went; and without
+  /// `read_on`, where the window's last place holds trivia, which `blank` says as well.
   fn token_behind<'inp, Src, Ctx>(
     inp,
     at: usize,
+    read_on: bool,
     out: &mut Option<Behind<GraphqlxLosslessToken<'inp, Src>>>,
     blank: &mut bool,
   ) {
     *out = None;
     *blank = false;
+    let last = {
+      let cache = inp.cache();
+      WINDOW_LAST.min(cache.len().saturating_add(cache.remaining()).saturating_sub(1))
+    };
     let mut behind = at + 1;
     let mut token = Seen::Short;
     window_at::<Src, Ctx>(inp, behind, &mut token)?;
-    while matches!(token, Seen::Trivia) && behind < WINDOW_LAST {
+    while matches!(token, Seen::Trivia) && behind < last {
       behind += 1;
       window_at::<Src, Ctx>(inp, behind, &mut token)?;
     }
@@ -1675,8 +1680,12 @@ lossless_production! {
         });
         return Ok(());
       }
-      Seen::Short if behind <= WINDOW_LAST => return Ok(()),
-      Seen::Short | Seen::Trivia => {}
+      Seen::Short => return Ok(()),
+      Seen::Trivia if !read_on => {
+        *blank = true;
+        return Ok(());
+      }
+      Seen::Trivia => {}
     }
     // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
     let (_, look_ahead_open) = crate::lossless::recover::allowances(
@@ -1746,7 +1755,7 @@ lossless_production! {
     // The stop reports at the token behind the name, so where the read finds none there is no
     // stop, however much trivia it met.
     let mut behind = None;
-    token_behind::<Src, Ctx>(inp, 0, &mut behind, &mut false)?;
+    token_behind::<Src, Ctx>(inp, 0, true, &mut behind, &mut false)?;
     let Some(behind) = behind else {
       return Ok(());
     };
@@ -1768,20 +1777,20 @@ lossless_production! {
   /// token behind that name.
   ///
   /// The brace count must be what it was behind the list's `(`. The window is then read in two
-  /// stages, each as far as the cache retains it, by [`token_behind`]. First the string and the
-  /// first token behind it that is no trivia; where that is not a name spelled like a keyword a
-  /// root restarts at, nothing more is asked. Where it is, the token behind that name. A token past
-  /// what the cache retains is not read, so no stop is made there, and the valid
-  /// `directive @d("doc" type: Int)` costs no produce event more than it would without this test;
-  /// only where trivia fills the window behind the string or the name does a look-ahead read on.
-  /// A run of lexer errors a window meets the end of input across is lexed again, as
+  /// stages, each as far as the cache retains it, by [`token_behind`] with no look-ahead. First
+  /// the string and the first token behind it that is no trivia; where that is not a name spelled
+  /// like a keyword a root restarts at, nothing more is asked. Where it is, the token behind that
+  /// name. A token past what the cache retains is not read, so no stop is made there, and the valid
+  /// `directive @d("doc" type: Int)` costs no produce event more than it would without this test.
+  /// A look-ahead behind the string could find no name whose token behind the window reads, so
+  /// none is made. A run of lexer errors a window meets the end of input across is lexed again, as
   /// [`window_at`] says.
   fn description_ends_header<'inp, Src, Ctx>(inp, open_at: usize, ends: &mut bool) {
     if inp.state().brace_depth() != open_at {
       return Ok(());
     }
     let mut name = None;
-    token_behind::<Src, Ctx>(inp, 0, &mut name, &mut false)?;
+    token_behind::<Src, Ctx>(inp, 0, false, &mut name, &mut false)?;
     let Some(Behind { at, kind: Kind::Identifier, spelled: keyword, .. }) = name else {
       return Ok(());
     };
@@ -1789,7 +1798,7 @@ lossless_production! {
       return Ok(());
     }
     let mut behind = None;
-    token_behind::<Src, Ctx>(inp, at, &mut behind, &mut false)?;
+    token_behind::<Src, Ctx>(inp, at, false, &mut behind, &mut false)?;
     let Some(behind) = behind else {
       return Ok(());
     };
@@ -1814,7 +1823,7 @@ lossless_production! {
     }
     let mut behind = None;
     let mut blank = false;
-    token_behind::<Src, Ctx>(inp, 0, &mut behind, &mut blank)?;
+    token_behind::<Src, Ctx>(inp, 0, true, &mut behind, &mut blank)?;
     *starts = match behind {
       Some(behind) => starts_with(keyword, behind.kind, behind.spelled),
       None => blank,
@@ -1848,7 +1857,7 @@ lossless_production! {
       return Ok(());
     }
     let mut behind = None;
-    token_behind::<Src, Ctx>(inp, 0, &mut behind, &mut false)?;
+    token_behind::<Src, Ctx>(inp, 0, true, &mut behind, &mut false)?;
     let Some(behind) = behind else {
       return Ok(());
     };

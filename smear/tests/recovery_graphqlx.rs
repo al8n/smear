@@ -3743,13 +3743,22 @@ mod lossless {
   /// One report, the `:` the member there would miss, or the unexpected token at a string; the
   /// definition is kept and the next one read. A description's string in front of the keyword is
   /// that definition's, and `extend` with the keyword of what it extends is one start, so what
-  /// follows is the extension the text writes.
+  /// follows is the extension the text writes. The token behind the keyword is read across any
+  /// trivia, blanks and comments alike (Codex #323 R1, F3).
   #[test]
   fn a_headers_list_that_lost_its_closer_leaves_the_next_definition() {
     for (text, kept) in [
       (
         "type T @d(x: 1 scalar S",
         &["type T @d(x: 1", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 scalar  S",
+        &["type T @d(x: 1", "scalar  S"][..],
+      ),
+      (
+        "type T @d(x: 1 scalar # c\nS",
+        &["type T @d(x: 1", "scalar # c\nS"][..],
       ),
       (
         "scalar A @d(x: 1 scalar S",
@@ -4248,8 +4257,8 @@ mod lossless {
 
   /// Where a test says nothing the list reads its head as it always did: a keyword at the end of
   /// input, a `{` that nothing balances, a body with junk behind it, a keyword behind a keyword,
-  /// a keyword with two blanks behind it, which the window does not see past, and a described
-  /// keyword whose token behind stands past the cache, which the window does not read.
+  /// and a described keyword whose token behind stands past the cache, which the window does not
+  /// read.
   #[test]
   fn a_headers_list_reads_as_before_where_no_test_holds() {
     for (text, kept, reports) in [
@@ -4266,7 +4275,6 @@ mod lossless {
         3,
       ),
       ("scalar A @d(x: 1 type scalar S", &["scalar S"][..], 1),
-      ("type T @d(x: 1 scalar  S", &[][..], 1),
       ("directive @d(a: Int \"doc\" scalar S", &[][..], 1),
       ("directive @d(a: Int \"doc\"scalar S", &[][..], 1),
     ] {
@@ -6135,6 +6143,36 @@ mod lossless {
     assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(17..18));
   }
 
+  /// Whether a run at an item's end meets the next item's name is read across any trivia behind
+  /// the name, so a comment between the keyword and the name keeps the item as a blank does: one
+  /// report, at the operator, in both layers, and the scalar kept at both roots (Codex #323 R1,
+  /// F3).
+  #[test]
+  fn a_run_meets_the_next_item_across_any_trivia() {
+    for text in [
+      "const C: T = 1 +\nscalar S",
+      "const C: T = 1 +\nscalar # comment\nS",
+      "const C: T = 1 +\nscalar   \n\n  S",
+    ] {
+      for (root, tree, errors) in at_both_roots(text) {
+        assert_eq!(errors, [15..16], "{root} {text}");
+        let scalars: Vec<String> = counted(&tree)
+          .into_iter()
+          .filter(|(kind, _)| *kind == K::ScalarTypeDefinition)
+          .map(|(_, written)| written)
+          .collect();
+        assert_eq!(scalars.len(), 1, "{root} {text}: {scalars:?}");
+        assert!(scalars[0].starts_with("scalar"), "{root} {text}");
+        assert!(scalars[0].ends_with('S'), "{root} {text}");
+      }
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(15..16),
+        "{text}"
+      );
+    }
+  }
+
   /// A block at an item's end that ends on a dangling operator turns the block's mode off at its
   /// `}`: the comma after it is trivia again, the enum behind it holds its two values, and the one
   /// report is at the `}`.
@@ -6212,27 +6250,47 @@ mod lossless {
     assert!(holds(&read(text).tree, K::ConstDefinition), "{text}");
   }
 
-  /// A location spelled `const` reads as main read it: as a location, as a word of the same
-  /// length that names nothing reads, so the constant behind it is lost. Follow-up A4 on #305 is
-  /// a head and a header for a constant in a location list.
+  /// A location spelled `const` ends the locations where a constant's name, its `:` and its type's
+  /// first step follow it, the location rule's head for a constant (Codex #323 R1, F4; it was
+  /// follow-up A4 on #305): the root reads the constant, and the first error is the location's, at
+  /// `const`, as the syntactic layer's is. A word of the same length that names nothing is a
+  /// location still, and the constant behind it is lost.
   #[test]
-  fn a_location_spelled_const_reads_as_main() {
+  fn a_location_spelled_const_ends_the_locations_in_front_of_a_constant() {
     let text = "directive @d on const X: i32 = 1";
     let control = "directive @d on konst X: i32 = 1";
-    let shape = |tree: &SyntaxNode| -> Vec<K> {
-      tree
-        .descendants()
-        .map(|node: SyntaxNode| node.kind())
-        .collect()
-    };
-    for ((root, tree, errors), (_, control_tree, control_errors)) in
-      at_both_roots(text).into_iter().zip(at_both_roots(control))
-    {
-      assert_eq!(errors, control_errors, "{root} {text}");
-      assert_eq!(shape(&tree), shape(&control_tree), "{root} {text}");
-      assert!(!holds(&tree, K::ConstDefinition), "{root} {text}");
+    holds_location_rows(&[
+      (
+        text,
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ConstDefinition, "const X: i32 = 1"),
+        ],
+        &[],
+        Some(("const", 0)),
+      ),
+      (
+        control,
+        BOTH,
+        &[(K::DirectiveDefinition, "directive @d on konst")],
+        &["konst"],
+        Some(("konst", 0)),
+      ),
+    ]);
+    for (root, tree, _) in at_both_roots(control) {
+      assert!(!holds(&tree, K::ConstDefinition), "{root} {control}");
     }
-    assert_eq!(syntactic_first(text), syntactic_first(control), "{text}");
+    assert_eq!(
+      syntactic_first(text).map(|(_, span)| span),
+      Some(16..21),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first(control).map(|(_, span)| span),
+      Some(16..21),
+      "{control}"
+    );
   }
 
   /// A constant's type cut short is the type's own report and nothing of the constant's: at the
