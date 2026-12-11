@@ -149,9 +149,11 @@ lossless_production! {
 
   /// `< Type (Type)* >` — the arguments applied to a path.
   ///
-  /// Nonempty: `graphqlx/syntactic/ty.rs:86` is `.at_least(1)`, so `Foo<>` is an error rather than
-  /// a path with no arguments. The first element is parsed first and the loop handles the rest,
-  /// which is what makes the emptiness a diagnostic instead of a silently accepted shape.
+  /// Nonempty: the syntactic layer's `refuse_empty_angles` refuses `Foo<>` at its `>`, an unexpected
+  /// token against a type, at every depth and in every position a type argument list stands, so
+  /// `Foo<>` is an error rather than a path with no arguments. The first element is parsed first
+  /// and the loop handles the rest, which is what makes the emptiness a diagnostic instead of a
+  /// silently accepted shape, reported at the same `>`.
   ///
   /// Where `at` is a schema's or a block's, the first element is asked for only where a token
   /// stands. At the end of input the loop then meets the end and reports the `<` unclosed, which

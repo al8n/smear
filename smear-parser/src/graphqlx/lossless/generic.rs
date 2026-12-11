@@ -103,7 +103,8 @@ lossless_production! {
 
   /// `< DefinitionTypeParam+ >` — the parameters a definition declares.
   ///
-  /// Nonempty (`generic/mod.rs:263` is `.at_least(1)`), and the empty spelling is reported with
+  /// Nonempty: the syntactic layer's `refuse_empty_angles` refuses `<>` at its `>`, an unexpected
+  /// token, and the empty spelling is reported at the same `>`, with
   /// [`crate::lossless::recover::report_unexpected`] rather than
   /// [`crate::lossless::recover::unexpected`]: the report consumes nothing, so the `>` is still
   /// the loop's to eat and `<>` closes on its own delimiter. Reaching for the consuming form here

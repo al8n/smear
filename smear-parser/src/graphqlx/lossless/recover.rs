@@ -1590,10 +1590,10 @@ lossless_production! {
     crate::lossless::recover::report_unexpected(inp, expected)
   }
 
-  /// A `::` at the head, where a type begins: a path's root is written in front of its first `::`,
-  /// so this one roots nothing. Reported as the syntactic layer's `ty` refuses it,
-  /// `leading-path-separator` at the `::`, and **nothing is consumed**: `ty.rs`'s `type_ref` takes
-  /// the `::` behind the report and reads the path behind it.
+  /// A `::` at the head, where a type or a value begins: a path's root is written in front of its
+  /// first `::`, so this one roots nothing. Reported as the syntactic layer's `ty` and value refuse
+  /// it, `leading-path-separator` at the `::`, and **nothing is consumed**: the caller takes the
+  /// `::` behind the report, alone, and reads what stands behind it.
   fn report_leading_separator<'inp, Src, Ctx>(inp) {
     if let Some(span) = inp.peek_head_map(|token| *token.span)? {
       inp.emit_error(Spanned::new(span, FromLeadingSeparator::leading_separator(span)))?;
@@ -1803,8 +1803,9 @@ lossless_production! {
   /// token as [`window_at`] reads it, as far as the last place it reads, where the cache retains
   /// it; and, with `read_on`, where the window's last place holds trivia still or `at` stands at it
   /// or past it, by a look-ahead, given back, that takes the tokens up to `at`'s and crosses the
-  /// trivia behind it within [`LOOK_AHEAD_CAP`], as [`token_behind_ahead`] does. Each blank is a
-  /// token of its own, and the cache retains three, so the window alone sees past one.
+  /// trivia behind it, the tokens that are no trivia within [`LOOK_AHEAD_CAP`] and the trivia with
+  /// no charge, as [`token_behind_ahead`] does. Each blank is a token of its own, and the cache
+  /// retains three, so the window alone sees past one.
   ///
   /// `None` where the window comes back short of it, at the end of input or at a stop; without
   /// `read_on`, where the window does not reach it; and where the look-ahead meter is shut, or the
@@ -2354,29 +2355,33 @@ lossless_production! {
   }
 
   /// Ahead, the first token that is no trivia behind the `taken` tokens at the head, for
-  /// [`token_behind`]: those are taken, whatever each is, and the trivia behind them crossed, all
-  /// within `reach`. `out` is that token, read as [`window_at`] reads one, its place counted from
-  /// the head. Where the reach runs out first, or the input ends there, `out` is `None`, and
-  /// `reach` says which.
+  /// [`token_behind`]: those are taken, whatever each is, and the trivia behind them crossed. Only
+  /// a token that is no trivia is taken within `reach`, among the `taken` as behind them: the
+  /// reach bounds what the read decides on, and trivia decides nothing, so a run of blanks of any
+  /// length in front of the head's next token leaves it read (Codex #323 R4). `out` is that token,
+  /// read as [`window_at`] reads one, its place counted from the head. Where the reach runs out
+  /// first, or the input ends there, `out` is `None`, and `reach` says which.
   fn token_behind_ahead<'inp, Src, Ctx>(
     inp,
     taken: usize,
     reach: &mut Reach,
     out: &mut Option<Behind<GraphqlxLosslessToken<'inp, Src>>>,
   ) {
-    for _ in 0..taken {
+    let mut at = 0;
+    loop {
+      inp.skip_while(|token| {
+        let trivia = token.is_trivia();
+        at += usize::from(trivia);
+        trivia
+      })?;
+      if at >= taken {
+        break;
+      }
       take_ahead::<Src, Ctx>(inp, reach)?;
-    }
-    // Trivia is crossed with no charge against the reach: the reach bounds what the read decides
-    // on, and trivia decides nothing.
-    let mut at = taken;
-    inp.skip_while(|token| {
-      let trivia = token.is_trivia();
-      at += usize::from(trivia);
-      trivia
-    })?;
-    if reach.spent() {
-      return Ok(());
+      if reach.spent() {
+        return Ok(());
+      }
+      at += 1;
     }
     *out = inp
       .peek_head_map(|token| Spanned::new(*token.span, Clone::clone(token.data)))?

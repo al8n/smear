@@ -863,6 +863,13 @@ lossless_production! {
                 Collection::Map => map_entry::<Src, Ctx>(inp, konst)?,
               }
             }
+            // A `::` roots nothing: a set's member and a map's key are values, and [`value`]
+            // refuses it as at every value's head, `leading-path-separator`, and reads the value
+            // behind it (Codex #323 R4).
+            Some(Kind::PathSeparator) => match collection {
+              Collection::Set => value::<Src, Ctx>(inp, konst)?,
+              Collection::Map => map_entry::<Src, Ctx>(inp, konst)?,
+            },
             Some(head) if starts_value(head) => match collection {
               Collection::Set => value::<Src, Ctx>(inp, konst)?,
               // A member whose head starts a value but which then has no `=>` returns `Err` from
@@ -1917,7 +1924,8 @@ lossless_production! {
   /// reported and left, and the body closes on it. Any other closer closes nothing an item stands
   /// in, so it is reported and skipped, which leaves nothing for the loop around the item to report
   /// a second time. In a schema position an operator's token or a `(` at the head begins an
-  /// expression, whose run stops in front of the next item.
+  /// expression, whose run stops in front of the next item, and a `::` is refused as [`value`]
+  /// refuses it, with the value behind it read here again.
   fn item_value<'inp, Src, Ctx>(inp, konst: Constness, items: impl Items) {
     match peek_kind::<Src, Ctx>(inp)? {
       Some(Kind::RBrace) if inp.state().brace_depth() > 0 => {
@@ -1936,6 +1944,18 @@ lossless_production! {
       }
       Some(Kind::Tilde | Kind::DotDot | Kind::Caret) if konst.is_schema() => {
         item_path_value::<Src, Ctx>(inp, konst, items)
+      }
+      // A `::` roots nothing: refused as [`value`] refuses it, `leading-path-separator` at the
+      // `::`, taken alone into an `Error` node, and the value behind it read as an item's end
+      // reads one, so a `{` behind its path where `items` reads a shorthand query is the next
+      // item's (Codex #323 R4).
+      Some(Kind::PathSeparator) if konst.is_schema() => {
+        recover::report_leading_separator::<Src, Ctx>(inp)?;
+        recover::skip_one::<Src, Ctx>(inp)?;
+        match peek_kind::<Src, Ctx>(inp)? {
+          Some(Kind::Identifier) => item_value::<Src, Ctx>(inp, konst, items),
+          _ => Ok(()),
+        }
       }
       _ => value::<Src, Ctx>(inp, konst),
     }

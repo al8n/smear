@@ -3783,6 +3783,37 @@ mod lossless {
     }
   }
 
+  /// A directive definition's arguments end in front of a described definition, the description
+  /// read through the shared predicate past the window (Codex #323 R3): the definition behind keeps
+  /// its description, and both layers' first error is the `:` the described argument would miss,
+  /// at the definition's name.
+  #[test]
+  fn a_directive_definitions_arguments_end_in_front_of_a_described_definition() {
+    for text in [
+      "directive @d(a: Int \"doc\" scalar S",
+      "directive @d(a: Int \"doc\"scalar S",
+    ] {
+      let answer = read(text);
+      let described = &text[text.find('"').expect("the description")..];
+      assert_eq!(
+        definitions(&answer.tree),
+        ["directive @d(a: Int", described],
+        "{text}"
+      );
+      let at = text.rfind('S').expect("the scalar's name");
+      assert_eq!(
+        error_starts(&parse_at("type-system", text)).first(),
+        Some(&at),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(at..at + 1),
+        "{text}"
+      );
+    }
+  }
+
   /// A directive definition's two lists end in front of `repeatable` and `on`, by the test the
   /// start of a definition makes of the token behind: the directive definition keeps what it
   /// writes, and the next definition is read.
@@ -6416,6 +6447,12 @@ mod lossless {
       ("type T @d(x: ::X) { f: Int }", 13..15),
       ("const C: T = const { ::X }", 21..23),
       ("const C: T = [1, ::X]", 17..19),
+      // A set's member and a map's key are values too (Codex #323 R4), in a block and out of one.
+      ("const C: T = set!{ ::X }", 19..21),
+      ("const C: T = map!{ ::X => 0 }", 19..21),
+      ("const C: T = const { set!{ ::X } }", 27..29),
+      ("const C: T = const { map!{ ::X => 0 } }", 27..29),
+      ("const C: T = ::Tag { alias: field }", 13..15),
     ] {
       let errors = lent(&Lossless::new(), text);
       assert_eq!(
@@ -6431,6 +6468,122 @@ mod lossless {
       assert_eq!(
         syntactic_first(text),
         Some((String::from(LEADING), at)),
+        "{text}"
+      );
+    }
+  }
+
+  /// Codex #323 R4: a `::` at an item's end is refused once, `leading-path-separator`, and the
+  /// value behind it is read as an item's end reads one, so at a mixed root the `{` behind its
+  /// path is the shorthand query's, as it is with no `::` in front of the path.
+  #[test]
+  fn a_leading_separator_at_an_items_end_leaves_the_query_behind_it() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    for (text, value) in [
+      ("const C: T = ::Tag { alias: field }", "const C: T = ::Tag"),
+      ("const C: T = Tag { alias: field }", "const C: T = Tag"),
+    ] {
+      let parse = parse_at("mixed", text);
+      let tree: SyntaxNode = parse.syntax();
+      assert_eq!(
+        counted(&tree),
+        [
+          (K::ConstDefinition, String::from(value)),
+          (K::OperationDefinition, String::from("{ alias: field }")),
+        ],
+        "{text}"
+      );
+      if text.contains("::") {
+        assert_eq!(error_starts(&parse), [13], "{text}");
+        assert_eq!(
+          syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+          Some((String::from(LEADING), 13..15)),
+          "{text}"
+        );
+      } else {
+        assert!(error_starts(&parse).is_empty(), "{text}");
+        assert!(syntactic_first_mixed(text).is_none(), "{text}");
+      }
+    }
+  }
+
+  /// Codex #323 R4: the look-ahead that reads the head of an item behind a description takes no
+  /// blank against its reach, among the tokens it takes again as behind them, so a run of blanks
+  /// of any length between a description and the constant behind it leaves the constant whole, at
+  /// both roots, and both layers' first error at the constant's name, where the argument's `:` is
+  /// missing.
+  #[test]
+  fn a_described_item_behind_any_run_of_blanks_is_read() {
+    for blanks in [1, 255, 256, 257, 300, 1_000] {
+      let gap = " ".repeat(blanks);
+      let text = format!("directive @d(\"doc\"{gap}const C: T = 1");
+      let at = text.find(" C:").expect("the constant's name") + 1;
+      for (root, tree, errors) in at_both_roots(&text) {
+        assert_eq!(
+          counted(&tree),
+          [
+            (K::DirectiveDefinition, String::from("directive @d(")),
+            (K::ConstDefinition, format!("\"doc\"{gap}const C: T = 1")),
+          ],
+          "{root}, {blanks} blanks"
+        );
+        assert_eq!(
+          errors.first(),
+          Some(&(at..at + 1)),
+          "{root}, {blanks} blanks"
+        );
+      }
+      assert_eq!(
+        syntactic_first(&text).map(|(_, span)| span),
+        Some(at..at + 1),
+        "{blanks} blanks"
+      );
+    }
+  }
+
+  /// Every GraphQLx angle list that holds nothing, `<>`, is refused at its `>` as an unexpected
+  /// token in both layers (Codex #323 R4): type arguments in every position a type or a path with
+  /// arguments stands, nested ones among them, and the three parameter lists. The lossless layer's
+  /// own code is read at the type-system root, and the executable lists' at the mixed root by
+  /// their spans, as `angle_name_list` reports both.
+  #[test]
+  fn an_empty_angle_list_is_one_code_in_both_layers() {
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+    for (text, at) in [
+      ("type A = Box<>", 13..14),
+      ("const C: Box<> = 1", 13..14),
+      ("type A = Box<Vec<>>", 17..18),
+      ("type T { f: ns::Box<> }", 20..21),
+      ("union U = A<>", 12..13),
+      ("scalar S @d<>", 12..13),
+      ("type T implements I<> { f: Int }", 20..21),
+      ("input I { a: T = Box<>(1) }", 21..22),
+      ("type T<> { f: Int }", 7..8),
+      ("extend type T<> @d", 14..15),
+    ] {
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(String::from(UNEXPECTED), at.clone())),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(UNEXPECTED), at)),
+        "{text}"
+      );
+    }
+    for (text, at) in [
+      ("query Q<> { f }", 8..9),
+      ("fragment F on T<> { f }", 16..17),
+    ] {
+      assert_eq!(
+        error_starts(&parse_at("mixed", text)).first(),
+        Some(&at.start),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(UNEXPECTED), at)),
         "{text}"
       );
     }

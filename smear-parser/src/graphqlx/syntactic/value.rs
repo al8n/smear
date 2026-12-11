@@ -1621,11 +1621,10 @@ where
 {
   let start = path.span().start();
   let path_end = path.span().end();
-  // Type arguments that hold no type are refused at their `>`, against a type, where the lossless
-  // layer refuses them, rather than over the `<>` the list's count would answer: one code and one
-  // span in both layers, in a block and out of one, at this level and at every level the
-  // arguments' own types nest.
-  let generics = super::ty::try_typed_form_generics(inp)?;
+  // Type arguments that hold no type are refused at their `>`, against a type, as every type
+  // argument list is, at every level the arguments' own types nest: the type cycle's own
+  // `refuse_empty_angles`.
+  let generics = super::ty::try_type_generics(inp)?;
   let end = generics
     .as_ref()
     .map_or(path_end, |generics| generics.span().end());

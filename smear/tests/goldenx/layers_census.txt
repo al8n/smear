@@ -70,12 +70,12 @@ invalid_x_const_typed_object_at_item_end.graphqlx: lossless 1 first smear::synta
 invalid_x_const_typed_object_with_arguments.graphqlx: lossless 1 first smear::syntax::unexpected-token at 25..26; syntactic 1 first smear::syntax::unexpected-token at 25..26; code same, span same, message same
 invalid_x_described_scalar_typed_object_default.graphqlx: lossless 1 first smear::syntax::unexpected-token at 17..18; syntactic 1 first smear::syntax::unexpected-token at 17..18; code same, span same, message same
 invalid_x_described_use.graphqlx: lossless 1 first smear::syntax::unexpected-token at 6..9; syntactic 1 first smear::syntax::unexpected-token at 6..9; code same, span same, message differs
-invalid_x_empty_definition_generics.graphqlx: lossless 1 first smear::syntax::unexpected-token at 7..8; syntactic 1 first smear::syntax::invalid-syntax at 6..8; code differs, span differs, message differs
+invalid_x_empty_definition_generics.graphqlx: lossless 1 first smear::syntax::unexpected-token at 7..8; syntactic 1 first smear::syntax::unexpected-token at 7..8; code same, span same, message differs
 invalid_x_empty_enum_values_definition.graphqlx: lossless 1 first smear::syntax::unexpected-token at 9..10; syntactic 1 first smear::syntax::invalid-syntax at 7..10; code differs, span differs, message differs
 invalid_x_empty_input_fields_definition.graphqlx: lossless 1 first smear::syntax::unexpected-token at 10..11; syntactic 1 first smear::syntax::invalid-syntax at 8..11; code differs, span differs, message differs
 invalid_x_empty_root_operation_types.graphqlx: lossless 1 first smear::syntax::unexpected-token at 9..10; syntactic 1 first smear::syntax::invalid-syntax at 7..10; code differs, span differs, message differs
 invalid_x_empty_selection_set.graphqlx: lossless 4 first smear::syntax::unexpected-token at 0..5; syntactic 1 first smear::syntax::unexpected-token at 0..5; code same, span same, message differs
-invalid_x_empty_type_generics.graphqlx: lossless 1 first smear::syntax::unexpected-token at 20..21; syntactic 1 first smear::syntax::invalid-syntax at 19..21; code differs, span differs, message differs
+invalid_x_empty_type_generics.graphqlx: lossless 1 first smear::syntax::unexpected-token at 20..21; syntactic 1 first smear::syntax::unexpected-token at 20..21; code same, span same, message differs
 invalid_x_empty_use_group.graphqlx: lossless 1 first smear::syntax::unexpected-token at 11..12; syntactic 1 first smear::syntax::invalid-syntax at 9..12; code differs, span differs, message differs
 invalid_x_empty_variables_definition.graphqlx: lossless 6 first smear::syntax::unexpected-token at 0..5; syntactic 1 first smear::syntax::unexpected-token at 0..5; code same, span same, message differs
 invalid_x_extension_default.graphqlx: lossless 3 first smear::syntax::unexpected-token at 14..15; syntactic 1 first smear::syntax::unexpected-token at 14..15; code same, span same, message differs
