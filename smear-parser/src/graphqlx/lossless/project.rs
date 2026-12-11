@@ -23,8 +23,8 @@
 //! The contract, the error vocabulary, the span rule, the `(tree, source)` verification and the
 //! green traversal are [the substrate](crate::lossless::project)'s, and the entry shapes are the
 //! naming symmetry its header states. **Everything below that is this dialect's**: sixteen of
-//! GraphQLx's eighty-four wrappers are structurally identical to a GraphQL one, thirty-seven
-//! share a name with a different shape, and thirty-one have no GraphQL image at all. Three of those
+//! GraphQLx's eighty-six wrappers are structurally identical to a GraphQL one, thirty-seven
+//! share a name with a different shape, and thirty-three have no GraphQL image at all. Three of those
 //! differences are *mapping* divergences rather than renamings, and each one changes what a walk
 //! has to do rather than what it has to call something:
 //!
@@ -120,10 +120,10 @@
 //! GraphQLx's lossless productions **report and continue**: a violation goes on the diagnostic
 //! channel and the node is built anyway, so `Parse::has_errors()` sees it and the *shape* does not.
 //! Every one of those shapes reaches this projection looking well-formed, and each needs an
-//! answer. The population is every call that reports without building a hole — **74**
-//! `recover::report_unexpected::<…>` sites and **22** `recover::unclosed_{list,object,parens,angle}::<…>`
+//! answer. The population is every call that reports without building a hole — **88**
+//! `recover::report_unexpected::<…>` sites and **24** `recover::unclosed_{list,object,parens,angle}::<…>`
 //! sites across `graphqlx/lossless/*.rs`, the counts `grep -c` gives for those spellings — and
-//! **all 96 are mapped** in the table below, one probe each: a text that reaches the site with a
+//! **all 112 are mapped** in the table below, one probe each: a text that reaches the site with a
 //! hole-free tree, and what this projection answers for it. The table is executable:
 //! `every_report_and_build_site_has_a_measured_answer` holds the same rows, asserts their count
 //! per file and family against the source's own spelling of each call, and measures every answer.
@@ -145,7 +145,7 @@
 //! without the token — and the cell derives the missing-token table below from exactly that and
 //! asserts the two are the same set.
 //!
-//! **Twenty-nine project; seventy-one refuse.** The twenty-nine are the lenient rows a site can leave
+//! **Thirty-two project; eighty refuse.** The thirty-two are the lenient rows a site can leave
 //! with a well-formed value. The others refuse either the shape the site built, or — for the
 //! unclosed sites whose definition the parser cannot finish at end of input — the rubble the
 //! document is left holding, or, for the two rows above, the hole.
@@ -220,6 +220,10 @@
 //! | `definition.rs` | report | `directive @d FIELD` | `on` of `DirectiveDefinition` — **no image** | **projects** |
 //! | `definition.rs` | report | `directive @d on` | a constituent with an image | `MissingChild(DirectiveDefinition)` |
 //! | `definition.rs` | report | `schema @k` | a constituent with an image | `MissingChild(SchemaDefinition)` |
+//! | `definition.rs` | report | `type T { a: Int } = x` | nothing — a present default is refused | `UnexpectedChild(ObjectTypeDefinition, DefaultValue)` |
+//! | `definition.rs` | report | `type A =` | a constituent with an image | `MissingChild(TypeAliasDefinition)` |
+//! | `definition.rs` | report | `const X T = 1` | `:` of `ConstDefinition` — **no image** | **projects** |
+//! | `definition.rs` | report | `const X<T>: T = 1` | nothing — a present part is refused | `UnexpectedChild(DefinitionName, DefinitionTypeGenerics)` |
 //! | `extension.rs` | report | `extend scalar S` | a constituent with an image | `MissingChild(ScalarTypeExtension)` |
 //! | `extension.rs` | report | `extend type T` | a constituent with an image | `MissingChild(ObjectTypeExtension)` |
 //! | `extension.rs` | report | `extend union U` | a constituent with an image | `MissingChild(UnionTypeExtension)` |
@@ -250,6 +254,9 @@
 //! | `value.rs` | report | `input I { a: T = const { set! } }` | a constituent with an image — the body | `MissingChild(SetValue)` |
 //! | `value.rs` | report | `input I { a: T = const { map!{1 => 2,, 3 => 4} } }` | a constituent with an image — a member | `UnexpectedChild(MapValue, Separator)` |
 //! | `value.rs` | report | `input I { a: u32 = HOUR - 1 }` | nothing — a present token is refused | **a hole** — the run keeps the `-` as an `Error` |
+//! | `value.rs` | report | `mod m { scalar S = }` | a constituent with an image | `MissingChild(DefaultValue)` |
+//! | `value.rs` | report | `scalar S = Circle { r: 1 }` (SDL root) | nothing — a present typed object is refused | `UnexpectedChild(DefaultValue, TypedObjectValue)` |
+//! | `value.rs` | report | `scalar S = Box<i32>` | a constituent with an image — and the typed object stands at an item's end | `UnexpectedChild(DefaultValue, TypedObjectValue)` |
 //! | `directive.rs` | unclosed | `{ f(a: 1` | `)` of `Arguments` — **no image** | **projects** |
 //! | `directive.rs` | report | `{ f(a: 1 }` | `)` of `Arguments` — **no image** | **projects** |
 //! | `ty.rs` | unclosed | `type T { f: A<B` | `>` of `TypeGenerics` — **no image** | **projects** |
@@ -272,6 +279,8 @@
 //! | an unknown directive location | `MalformedToken` | `an_unknown_directive_location_refuses` |
 //! | a `where` clause with no block to constrain | `MissingChild` | `a_where_clause_with_nothing_to_constrain_refuses` |
 //! | a `mod` in an executable document | `UnexpectedChild(ExecutableDocument, ModDefinition)` | `a_module_in_an_executable_document_refuses` |
+//! | a default after an object's or an input object's body | `UnexpectedChild(ObjectTypeDefinition, DefaultValue)`, `UnexpectedChild(InputObjectTypeDefinition, DefaultValue)` | `a_default_an_object_or_an_input_object_writes_refuses` |
+//! | a typed object at the top of an item's value | `UnexpectedChild(DefaultValue, TypedObjectValue)` | `a_typed_object_at_an_items_end_refuses` |
 //! | a block string as a `use` source | `UnexpectedChild` | `a_use_source_that_is_a_block_string_refuses` |
 //! | a root or a string source in front of a group's tree | `UnexpectedChild` at the root's sigil or at the string | `a_group_member_with_a_root_or_a_source_refuses` |
 //! | an empty `use` group | `MissingChild` | `a_present_but_empty_required_container_refuses` |
@@ -304,6 +313,7 @@
 //! | [`Arguments`](SyntaxKind::Arguments) | `)` | `directive.rs` unclosed — `{ f(a: 1` |
 //! | [`TypeCondition`](SyntaxKind::TypeCondition) | `on` | `selection.rs` report — `fragment F T { f }`; Codex round five's first finding |
 //! | [`DirectiveDefinition`](SyntaxKind::DirectiveDefinition) | `on` | `definition.rs` report — `directive @d FIELD` |
+//! | [`ConstDefinition`](SyntaxKind::ConstDefinition) | `:` | `definition.rs` report — `const X T = 1` |
 //! | [`ExtensionTypeGenerics`](SyntaxKind::ExtensionTypeGenerics) | `>` | `generic.rs` unclosed — `extend type T<A`; refuses either way, the extension having no tail |
 //! | [`UseTree`](SyntaxKind::UseTree) | `}` | `use_tree.rs` unclosed — `use a::{b` |
 //! | [`ModDefinition`](SyntaxKind::ModDefinition) | `}` | `document.rs` unclosed — `mod m {` |
@@ -326,7 +336,7 @@
 //! lenient iff its token has no AST image and the lossless parser builds a hole-free tree holding
 //! the node without it; the report-and-build census above enumerates every place the parser leaves
 //! a token out without a hole, and the pairs its image-less rows leave out — each witnessed by the
-//! tree of at least one probe — are these twenty-five, which the cell asserts. A pair can have two
+//! tree of at least one probe — are these twenty-six, which the cell asserts. A pair can have two
 //! sites: a `(`, `[` or `<` list leaves its closer out at the end of input, and again at the `}`
 //! of a block around it. Two of the pairs are witnessed only as **orphans**: at end of input the
 //! operation or the fragment around the list cannot be finished, so the root keeps the list as a
@@ -603,7 +613,7 @@
 //! | [`SelectionSet`](SyntaxKind::SelectionSet) | `Selection+` in `{ }` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
 //! | [`VariablesDefinition`](SyntaxKind::VariablesDefinition) | `Definition+` in `( )` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
 //! | [`ImplementInterfaces`](SyntaxKind::ImplementInterfaces) | `TypePath+` after `implements` | `MissingChild` | kind-level only |
-//! | [`UnionMemberTypes`](SyntaxKind::UnionMemberTypes) | `TypePath+` after `=` | `MissingChild` | kind-level only |
+//! | [`UnionMemberTypes`](SyntaxKind::UnionMemberTypes) | `Type+` after `=` | `MissingChild` | kind-level only |
 //! | [`FieldsDefinition`](SyntaxKind::FieldsDefinition) | `Field+` in `{ }` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
 //! | [`ArgumentsDefinition`](SyntaxKind::ArgumentsDefinition) | `Definition+` in `( )` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
 //! | [`InputFieldsDefinition`](SyntaxKind::InputFieldsDefinition) | `Definition+` in `{ }` | `MissingChild` | `a_present_but_empty_required_container_refuses` |
@@ -678,30 +688,30 @@ use crate::{
   graphqlx::{
     ast::{
       Alias, Argument, Arguments, ArgumentsDefinition, BinaryOperator, BooleanValue, BytesValue,
-      CharValue, ConstArgument, ConstArguments, ConstBlock, ConstDirective, ConstDirectives,
-      ConstInputValue, ConstList, ConstMap, ConstMapEntry, ConstObject, ConstObjectField, ConstSet,
-      DefaultInputValue, DefinitionName, DefinitionTypeGenerics, DefinitionTypeParam,
-      DefinitionTypePath, Described, DescribedVariableDefinition, Directive, DirectiveExtension,
-      DirectiveLocations, Directives, Document, DocumentItem, EnumTypeDefinition,
-      EnumTypeExtension, EnumTypeExtensionData, EnumValue, EnumValuesDefinition,
-      ExecutableDefinition, ExecutableDefinitionHeader, ExecutableDefinitionName,
-      ExecutableDefinitionTypeGenerics, ExecutableDocument, Expression, ExtensionDirectives,
-      ExtensionFields, ExtensionMembers, ExtensionName, ExtensionOperations, ExtensionTypeGenerics,
-      ExtensionTypeParam, ExtensionValues, Field, FieldsDefinition, FloatValue, FragmentSpread,
-      IdValue, ImplementInterfaces, InlineFragment, InlineStringValue, InputFieldsDefinition,
-      InputObjectTypeDefinition, InputObjectTypeExtension, InputObjectTypeExtensionData,
-      InputValue, IntValue, InterfaceTypeDefinition, InterfaceTypeExtension, List, Map, MapEntry,
-      ModDefinition, Name, NamedOperationDefinition, Nest, Nested, NullValue, Object, ObjectField,
-      ObjectTypeDefinition, ObjectTypeExtension, OperationDefinition, OperationType, ParenValue,
-      ParentRoot, Path, PathRoot, PrefixOperator, RootOperationTypeDefinition,
-      RootOperationTypesDefinition, ScalarTypeDefinition, ScalarTypeExtension,
-      ScalarTypeExtensionData, SchemaDefinition, SchemaExtension, Selection, SelectionSet, Set,
-      SourcePrefix, StringValue, TermOperators, Type, TypeCondition, TypeDefinition, TypeExtension,
-      TypeGenerics, TypePath, TypeSystemDefinition, TypeSystemDocument, TypeSystemExtension,
-      TypeSystemItem, TypedObjectValue, TypedValue, UnionMemberTypes, UnionTypeDefinition,
-      UnionTypeExtension, UnionTypeExtensionData, UseDefinition, UseOrExecutableDefinition,
-      UsePrefix, UseTree, UseTreeKind, VariableDefinition, VariableValue, VariablesDefinition,
-      WhereClause, WherePredicate,
+      CharValue, ConstArgument, ConstArguments, ConstBlock, ConstDefinition, ConstDirective,
+      ConstDirectives, ConstInputValue, ConstList, ConstMap, ConstMapEntry, ConstObject,
+      ConstObjectField, ConstSet, DefaultInputValue, DefinitionName, DefinitionTypeGenerics,
+      DefinitionTypeParam, DefinitionTypePath, Described, DescribedVariableDefinition, Directive,
+      DirectiveExtension, DirectiveLocations, Directives, Document, DocumentItem,
+      EnumTypeDefinition, EnumTypeExtension, EnumTypeExtensionData, EnumValue,
+      EnumValuesDefinition, ExecutableDefinition, ExecutableDefinitionHeader,
+      ExecutableDefinitionName, ExecutableDefinitionTypeGenerics, ExecutableDocument, Expression,
+      ExtensionDirectives, ExtensionFields, ExtensionMembers, ExtensionName, ExtensionOperations,
+      ExtensionTypeGenerics, ExtensionTypeParam, ExtensionValues, Field, FieldsDefinition,
+      FloatValue, FragmentSpread, IdValue, ImplementInterfaces, InlineFragment, InlineStringValue,
+      InputFieldsDefinition, InputObjectTypeDefinition, InputObjectTypeExtension,
+      InputObjectTypeExtensionData, InputValue, IntValue, InterfaceTypeDefinition,
+      InterfaceTypeExtension, List, Map, MapEntry, ModDefinition, Name, NamedOperationDefinition,
+      Nest, Nested, NullValue, Object, ObjectField, ObjectTypeDefinition, ObjectTypeExtension,
+      OperationDefinition, OperationType, ParenValue, ParentRoot, Path, PathRoot, PrefixOperator,
+      RootOperationTypeDefinition, RootOperationTypesDefinition, ScalarTypeDefinition,
+      ScalarTypeExtension, ScalarTypeExtensionData, SchemaDefinition, SchemaExtension, Selection,
+      SelectionSet, Set, SourcePrefix, StringValue, TermOperators, Type, TypeAliasDefinition,
+      TypeCondition, TypeDefinition, TypeExtension, TypeGenerics, TypePath, TypeSystemDefinition,
+      TypeSystemDocument, TypeSystemExtension, TypeSystemItem, TypedObjectValue, TypedValue,
+      UnionMemberTypes, UnionTypeDefinition, UnionTypeExtension, UnionTypeExtensionData,
+      UseDefinition, UseOrExecutableDefinition, UsePrefix, UseTree, UseTreeKind,
+      VariableDefinition, VariableValue, VariablesDefinition, WhereClause, WherePredicate,
     },
     expression::{tree_binary, tree_prefix},
     kinds::{GraphQLxLang, SyntaxKind},
@@ -724,20 +734,22 @@ use crate::{
 // and `imports_granularity = "Crate"` re-folds any two statements a comment does not separate — so
 // the comments between them are load-bearing rather than decorative.
 //
-// All three hold **shared, dialect-free** AST carriers with no spelling under `graphqlx::ast`, and
-// a projection has to construct every one of them.
+// All three hold AST carriers with no spelling under `graphqlx::ast`, and a projection has to
+// construct every one of them.
 
-// The undescribed cores five `Described<…>` aliases wrap, and the three `…Data` enums the object,
-// interface and schema extensions encode their alternatives in. The scalar, union, enum and input
-// object extensions' four are this dialect's own and come in through `graphqlx::ast` above, with
-// the `Extension…` payloads every one of the seven enums holds its data-carrying alternatives in.
+// The undescribed cores the `Described<…>` aliases wrap, but a field's, and the three `…Data` enums
+// the object, interface and schema extensions encode their alternatives in. The scalar, union, enum
+// and input object extensions' four are this dialect's own and come in through `graphqlx::ast`
+// above, with the `Extension…` payloads every one of the seven enums holds its data-carrying
+// alternatives in.
 use crate::type_system::{
-  DirectiveDefinition, EnumValueDefinition, FieldDefinition, InputValueDefinition,
-  InterfaceTypeExtensionData, ObjectTypeExtensionData, SchemaExtensionData,
+  DirectiveDefinition, EnumValueDefinition, InputValueDefinition, InterfaceTypeExtensionData,
+  ObjectTypeExtensionData, SchemaExtensionData,
 };
 
-// The target six definitions and extensions hold their `where` clause with.
-use crate::generic::Constrained;
+// The target six definitions and extensions hold their `where` clause with, and the undescribed
+// core of a field definition, which is this dialect's own: it holds a default.
+use crate::generic::{Constrained, FieldDefinition};
 
 // The type carrier this dialect's `Type` stands behind a `Nest`. The enum names its pointee
 // inline rather than aliasing it, so the projection has to as well.
@@ -1865,25 +1877,26 @@ const EXTENSION_KINDS: [SyntaxKind; 8] = [
   K::DirectiveExtension,
 ];
 
-/// The eight type-system definition kinds.
-const TYPE_SYSTEM_DEFINITION_KINDS: [SyntaxKind; 8] = [
+/// The nine type-system definition kinds.
+const TYPE_SYSTEM_DEFINITION_KINDS: [SyntaxKind; 9] = [
   K::ScalarTypeDefinition,
   K::ObjectTypeDefinition,
   K::InterfaceTypeDefinition,
   K::UnionTypeDefinition,
   K::EnumTypeDefinition,
   K::InputObjectTypeDefinition,
+  K::TypeAliasDefinition,
   K::DirectiveDefinition,
   K::SchemaDefinition,
 ];
 
 /// What the mixed root's entry run holds: a `use` item, either executable definition, a module, a
-/// type-system definition or an extension.
-const MIXED_ENTRY_KINDS: [SyntaxKind; 20] = entry_kinds::<20>(true, true);
+/// constant, a type-system definition or an extension.
+const MIXED_ENTRY_KINDS: [SyntaxKind; 22] = entry_kinds::<22>(true, true);
 
 /// What the SDL root's entry run holds — the mixed run without the two executable kinds — and what
 /// a module's body holds.
-const TYPE_SYSTEM_ENTRY_KINDS: [SyntaxKind; 18] = entry_kinds::<18>(false, true);
+const TYPE_SYSTEM_ENTRY_KINDS: [SyntaxKind; 20] = entry_kinds::<20>(false, true);
 
 /// What the executable root's entry run holds — a `use` item or one of the two executable kinds.
 const EXECUTABLE_ENTRY_KINDS: [SyntaxKind; 3] = entry_kinds::<3>(true, false);
@@ -1901,7 +1914,8 @@ const fn entry_kinds<const N: usize>(executable: bool, type_system: bool) -> [Sy
   }
   if type_system {
     kinds[at] = K::ModDefinition;
-    at += 1;
+    kinds[at + 1] = K::ConstDefinition;
+    at += 2;
     let mut i = 0;
     while i < TYPE_SYSTEM_DEFINITION_KINDS.len() {
       kinds[at] = TYPE_SYSTEM_DEFINITION_KINDS[i];
@@ -1956,6 +1970,10 @@ fn document_entry<'src>(
     let (module, extent) = mod_definition(node, source)?;
     return Ok((DocumentItem::Mod(module), extent));
   }
+  if node.kind() == K::ConstDefinition {
+    let (constant, extent) = const_definition(node, source)?;
+    return Ok((DocumentItem::Const(Box::new(constant)), extent));
+  }
   if let Some((extension, extent)) = type_system_extension(node, source)? {
     return Ok((DocumentItem::Extension(extension), extent));
   }
@@ -2008,6 +2026,10 @@ fn type_system_entry<'src>(
   if node.kind() == K::ModDefinition {
     let (module, extent) = mod_definition(node, source)?;
     return Ok((TypeSystemItem::Mod(module), extent));
+  }
+  if node.kind() == K::ConstDefinition {
+    let (constant, extent) = const_definition(node, source)?;
+    return Ok((TypeSystemItem::Const(Box::new(constant)), extent));
   }
   if let Some((extension, extent)) = type_system_extension(node, source)? {
     return Ok((TypeSystemItem::Extension(extension), extent));
@@ -2155,6 +2177,18 @@ fn type_system_definition<'src>(
   source: &'src str,
 ) -> Out<HoistedDefinition<'src, TypeSystemDefinition<&'src str>>> {
   Ok(match node.kind() {
+    K::TypeAliasDefinition => {
+      let HoistedDefinition {
+        description,
+        definition,
+        range: outer,
+      } = type_alias_definition(node, source)?;
+      HoistedDefinition {
+        description,
+        definition: TypeSystemDefinition::Type(TypeDefinition::Alias(Box::new(definition))),
+        range: outer,
+      }
+    }
     K::ScalarTypeDefinition => {
       let HoistedDefinition {
         description,
@@ -3754,6 +3788,27 @@ const VALUE_KINDS: [SyntaxKind; 15] = [
   K::ConstBlock,
 ];
 
+/// [`VALUE_KINDS`] but for [`TypedObjectValue`](SyntaxKind::TypedObjectValue): what may stand at
+/// the top of a value at an item's end, a constant's value or a definition's default, where the
+/// `{` of a typed object is where the next item may begin. A typed object there is refused as a
+/// child its default may not hold.
+const ITEM_VALUE_KINDS: [SyntaxKind; 14] = [
+  K::VariableValue,
+  K::IntValue,
+  K::FloatValue,
+  K::StringValue,
+  K::BooleanValue,
+  K::NullValue,
+  K::EnumValue,
+  K::ListValue,
+  K::SetValue,
+  K::MapValue,
+  K::ObjectValue,
+  K::CharValue,
+  K::TypedValue,
+  K::ConstBlock,
+];
+
 /// The operand kinds an [`Expression`](SyntaxKind::Expression) holds, each after its operators: a
 /// block's own grammar, in which a parenthesis, bytes and an id stand and nowhere else, and whose
 /// lists, sets, maps, objects and typed forms hold expressions. A variable is built there and
@@ -5324,6 +5379,40 @@ where
   )))
 }
 
+/// `= ItemValue`, a definition's default at its end, read by the grammar `G` names: a default's
+/// shape, whose value is no typed object at its top. A typed object there is
+/// [`UnexpectedChild`](ProjectErrorKind::UnexpectedChild) of the `DefaultValue`, as the AST's own
+/// invariant on an item's value has it: the parser reports one there and reads it whole.
+fn optional_item_default_value<'src, G>(
+  default: Option<Node<'_>>,
+  source: &'src str,
+) -> Out<Option<(DefaultInputValue<&'src str>, TextRange)>>
+where
+  G: ValueGrammar<'src, Value = ConstInputValue<&'src str>>,
+{
+  default
+    .map(|default| item_default_value::<G>(default, source))
+    .transpose()
+}
+
+/// [`optional_item_default_value`]'s default, written: a definition's default or a constant's
+/// value, from its `=`.
+fn item_default_value<'src, G>(
+  default: Node<'_>,
+  source: &'src str,
+) -> Out<(DefaultInputValue<&'src str>, TextRange)>
+where
+  G: ValueGrammar<'src, Value = ConstInputValue<&'src str>>,
+{
+  let mut cursor = Cursor::new(default);
+  cursor.token(K::Equal, "the `=` a default opens with")?;
+  let value_node = cursor.one_of(&ITEM_VALUE_KINDS, "a value")?;
+  cursor.end()?;
+  let value = cursor.keep(const_value::<G>(default, value_node, source)?);
+  let extent = cursor.range("a token")?;
+  Ok((DefaultInputValue::new(to_span(extent), value), extent))
+}
+
 // ---------------------------------------------------------------------------------------------
 // selections
 // ---------------------------------------------------------------------------------------------
@@ -5985,14 +6074,13 @@ fn optional_union_members<'src>(
   let Some(clause) = clause else {
     return Ok(None);
   };
-  // `= |? TypePath (| TypePath)*`
+  // `= |? Type (| Type)*`
   let mut cursor = Cursor::new(clause);
   cursor.token(K::Equal, "the `=` before a union's members")?;
-  let listed =
-    cursor.separated_nodes(&[K::TypePath], K::Pipe, Leading::Allowed, "a member type")?;
+  let listed = cursor.separated_nodes(&TYPE_KINDS, K::Pipe, Leading::Allowed, "a member type")?;
   let mut members = Vec::with_capacity(listed.len());
   for child in listed {
-    members.push(cursor.keep(type_path(child, source)?));
+    members.push(cursor.keep(ty(child, source)?));
   }
   let extent = cursor.finish("a token")?;
   Ok(Some((
@@ -6029,7 +6117,7 @@ fn field_definition<'src>(
   node: Node<'_>,
   source: &'src str,
 ) -> Out<(crate::graphqlx::ast::FieldDefinition<&'src str>, TextRange)> {
-  // `Description? Name ArgumentsDefinition? : Type Directives[Const]?`
+  // `Description? Name ArgumentsDefinition? : Type DefaultValue? Directives[Const]?`
   let mut cursor = Cursor::new(node);
   let description_token = cursor.opt_description();
   // One span for both halves, description included — trunk's rule for this node, see the module
@@ -6041,6 +6129,7 @@ fn field_definition<'src>(
   let arguments_node = cursor.opt_node(K::ArgumentsDefinition);
   cursor.token(K::Colon, "the `:` before a field's type")?;
   let type_node = cursor.one_of(&TYPE_KINDS, "a type reference")?;
+  let default_node = cursor.opt_node(K::DefaultValue);
   let directives_node = cursor.opt_node(K::Directives);
   cursor.end()?;
 
@@ -6048,6 +6137,7 @@ fn field_definition<'src>(
   let arguments_definition =
     cursor.keep_opt(optional_arguments_definition(arguments_node, source)?);
   let ty = cursor.keep(ty(type_node, source)?);
+  let default_value = cursor.keep_opt(optional_default_value::<Schema>(default_node, source)?);
   let directives = cursor.keep_optional(optional_const_directives::<Schema>(
     directives_node,
     source,
@@ -6059,7 +6149,14 @@ fn field_definition<'src>(
     Described::new(
       span,
       description,
-      FieldDefinition::new(span, name, arguments_definition, ty, directives),
+      FieldDefinition::new(
+        span,
+        name,
+        arguments_definition,
+        ty,
+        default_value.map(Box::new),
+        directives,
+      ),
     ),
     extent,
   ))
@@ -6258,6 +6355,7 @@ fn scalar_type_definition<'src>(
   let implements_node = cursor.opt_node(K::ImplementInterfaces);
   let directives_node = cursor.opt_node(K::Directives);
   let where_node = cursor.opt_node(K::WhereClause);
+  let default_node = cursor.opt_node(K::DefaultValue);
   cursor.end()?;
 
   let (description, described) = hoisted_description(description_token, source)?;
@@ -6268,6 +6366,7 @@ fn scalar_type_definition<'src>(
     source,
   )?);
   let where_clause = cursor.keep_opt(optional_where_clause(where_node, source)?);
+  let default_value = cursor.keep_opt(optional_item_default_value::<Schema>(default_node, source)?);
 
   let (outer, inner) = described_extents(node, cursor.extent, described)?;
   Ok(HoistedDefinition {
@@ -6278,9 +6377,83 @@ fn scalar_type_definition<'src>(
       implements,
       directives,
       where_clause,
+      default_value.map(Box::new),
     ),
     range: outer,
   })
+}
+
+/// A type alias, `Description? type DefinitionName = Type WhereClause?`.
+fn type_alias_definition<'src>(
+  node: Node<'_>,
+  source: &'src str,
+) -> Out<HoistedDefinition<'src, TypeAliasDefinition<&'src str>>> {
+  let mut cursor = Cursor::new(node);
+  let description_token = cursor.opt_description();
+  cursor.keyword(ContextualKeyword::Type, "the `type` keyword")?;
+  let name_node = cursor.node(K::DefinitionName, "a definition name")?;
+  cursor.token(K::Equal, "the `=` an alias names its type with")?;
+  let type_node = cursor.one_of(&TYPE_KINDS, "the type an alias names")?;
+  let where_node = cursor.opt_node(K::WhereClause);
+  cursor.end()?;
+
+  let (description, described) = hoisted_description(description_token, source)?;
+  let name = cursor.keep(definition_name(name_node, source)?);
+  let ty = cursor.keep(ty(type_node, source)?);
+  let where_clause = cursor.keep_opt(optional_where_clause(where_node, source)?);
+
+  let (outer, inner) = described_extents(node, cursor.extent, described)?;
+  Ok(HoistedDefinition {
+    description,
+    definition: TypeAliasDefinition::new(to_span(inner), name, ty, where_clause),
+    range: outer,
+  })
+}
+
+/// A constant, `Description? const DefinitionName : Type DefaultValue`: an item, whose description
+/// is its own, so its span starts at it, as a module's does.
+///
+/// Its name is a [`DefinitionName`](SyntaxKind::DefinitionName) that projects to its `Name`: a
+/// constant takes no type parameter, so generics in it are
+/// [`UnexpectedChild`](ProjectErrorKind::UnexpectedChild). Its value is a default's at an item's
+/// end, which no typed object stands at the top of.
+fn const_definition<'src>(
+  node: Node<'_>,
+  source: &'src str,
+) -> Out<(ConstDefinition<&'src str>, TextRange)> {
+  let mut cursor = Cursor::new(node);
+  let description_token = cursor.opt_description();
+  if let Some(token) = description_token {
+    cursor.extent.cover(token.text_range());
+  }
+  cursor.keyword(ContextualKeyword::Const, "the `const` keyword")?;
+  let name_node = cursor.node(K::DefinitionName, "a constant's name")?;
+  // Lenient: a constant missing its `:` is the constant the parser reads, and the token has no
+  // image in the AST.
+  cursor.opt_token(K::Colon);
+  let type_node = cursor.one_of(&TYPE_KINDS, "a constant's type")?;
+  let value_node = cursor.node(K::DefaultValue, "a constant's value")?;
+  cursor.end()?;
+
+  let (description, _) = hoisted_description(description_token, source)?;
+  let name = cursor.keep(constant_name(name_node, source)?);
+  let ty = cursor.keep(ty(type_node, source)?);
+  let value = cursor.keep(item_default_value::<Schema>(value_node, source)?);
+  let extent = cursor.finish("a token")?;
+  Ok((
+    ConstDefinition::new(to_span(extent), description, name, ty, value),
+    extent,
+  ))
+}
+
+/// A constant's name: a [`DefinitionName`](SyntaxKind::DefinitionName) holding a name alone, whose
+/// generics, which the parser reports and reads whole, are refused.
+fn constant_name<'src>(node: Node<'_>, source: &'src str) -> Out<(Name<&'src str>, TextRange)> {
+  let mut cursor = Cursor::new(node);
+  let name = cursor.name_token(source, "a name")?;
+  cursor.end()?;
+  let extent = cursor.range("a token")?;
+  Ok((name, extent))
 }
 
 fn object_type_definition<'src>(
@@ -6342,6 +6515,7 @@ fn interface_type_definition<'src>(
   let directives_node = cursor.opt_node(K::Directives);
   let where_node = cursor.opt_node(K::WhereClause);
   let fields_node = cursor.opt_node(K::FieldsDefinition);
+  let default_node = cursor.opt_node(K::DefaultValue);
   cursor.end()?;
 
   let (description, described) = hoisted_description(description_token, source)?;
@@ -6358,6 +6532,7 @@ fn interface_type_definition<'src>(
     "the fields a where clause constrains",
   )?;
   let fields_definition = cursor.keep_opt(fields);
+  let default_value = cursor.keep_opt(optional_item_default_value::<Schema>(default_node, source)?);
 
   let (outer, inner) = described_extents(node, cursor.extent, described)?;
   Ok(HoistedDefinition {
@@ -6368,6 +6543,7 @@ fn interface_type_definition<'src>(
       implements,
       directives,
       fields_definition,
+      default_value.map(Box::new),
     ),
     range: outer,
   })
@@ -6387,6 +6563,7 @@ fn union_type_definition<'src>(
   let directives_node = cursor.opt_node(K::Directives);
   let members_node = cursor.opt_node(K::UnionMemberTypes);
   let where_node = cursor.opt_node(K::WhereClause);
+  let default_node = cursor.opt_node(K::DefaultValue);
   cursor.end()?;
 
   let (description, described) = hoisted_description(description_token, source)?;
@@ -6403,6 +6580,12 @@ fn union_type_definition<'src>(
     "the members a where clause constrains",
   )?;
   let member_types = cursor.keep_opt(members);
+  // The first `=` after a union's name always opens its members, so a default with no members in
+  // front of it is a tree no syntactic parse makes, as a `where` clause with none is.
+  if default_node.is_some() && member_types.is_none() {
+    return Err(missing(node, "the members a default follows"));
+  }
+  let default_value = cursor.keep_opt(optional_item_default_value::<Schema>(default_node, source)?);
 
   let (outer, inner) = described_extents(node, cursor.extent, described)?;
   Ok(HoistedDefinition {
@@ -6413,6 +6596,7 @@ fn union_type_definition<'src>(
       implements,
       directives,
       member_types,
+      default_value.map(Box::new),
     ),
     range: outer,
   })
@@ -6431,6 +6615,7 @@ fn enum_type_definition<'src>(
   let implements_node = cursor.opt_node(K::ImplementInterfaces);
   let directives_node = cursor.opt_node(K::Directives);
   let values_node = cursor.opt_node(K::EnumValuesDefinition);
+  let default_node = cursor.opt_node(K::DefaultValue);
   cursor.end()?;
 
   let (description, described) = hoisted_description(description_token, source)?;
@@ -6441,11 +6626,19 @@ fn enum_type_definition<'src>(
     source,
   )?);
   let values = cursor.keep_opt(optional_enum_values(values_node, source)?);
+  let default_value = cursor.keep_opt(optional_item_default_value::<Schema>(default_node, source)?);
 
   let (outer, inner) = described_extents(node, cursor.extent, described)?;
   Ok(HoistedDefinition {
     description,
-    definition: EnumTypeDefinition::new(to_span(inner), name, implements, directives, values),
+    definition: EnumTypeDefinition::new(
+      to_span(inner),
+      name,
+      implements,
+      directives,
+      values,
+      default_value.map(Box::new),
+    ),
     range: outer,
   })
 }

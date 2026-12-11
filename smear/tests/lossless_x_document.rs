@@ -190,7 +190,7 @@ fn an_extension_union_where_clause_requires_its_members() {
       K::ExtensionName,
       K::Path,
       K::UnionMemberTypes,
-      K::TypePath,
+      K::DefinitionTypePath,
       K::Path,
       K::WhereClause,
       K::WherePredicate,

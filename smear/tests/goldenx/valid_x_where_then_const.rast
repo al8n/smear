@@ -1,0 +1,74 @@
+Root@0..76
+  Document@0..76
+    ScalarTypeDefinition@0..23
+      Name@0..6 "scalar"
+      Space@6..7 " "
+      DefinitionName@7..11
+        Name@7..8 "S"
+        DefinitionTypeGenerics@8..11
+          LAngle@8..9 "<"
+          DefinitionTypeParam@9..10
+            Name@9..10 "T"
+          RAngle@10..11 ">"
+      Space@11..12 " "
+      WhereClause@12..23
+        Name@12..17 "where"
+        Space@17..18 " "
+        WherePredicate@18..23
+          TypePath@18..19
+            Path@18..19
+              Name@18..19 "T"
+          Colon@19..20 ":"
+          Space@20..21 " "
+          TypePath@21..23
+            Path@21..23
+              Name@21..22 "I"
+              Newline@22..23 "\n"
+    ConstDefinition@23..39
+      Name@23..28 "const"
+      Space@28..29 " "
+      DefinitionName@29..30
+        Name@29..30 "X"
+      Colon@30..31 ":"
+      Space@31..32 " "
+      DefinitionTypePath@32..36
+        Path@32..36
+          Name@32..35 "i32"
+          Space@35..36 " "
+      DefaultValue@36..39
+        Equal@36..37 "="
+        Space@37..38 " "
+        IntValue@38..39
+          Int@38..39 "1"
+    Newline@39..40 "\n"
+    Newline@40..41 "\n"
+    ScalarTypeDefinition@41..75
+      Name@41..47 "scalar"
+      Space@47..48 " "
+      DefinitionName@48..56
+        Name@48..49 "R"
+        DefinitionTypeGenerics@49..56
+          LAngle@49..50 "<"
+          DefinitionTypeParam@50..55
+            Name@50..55 "const"
+          RAngle@55..56 ">"
+      Space@56..57 " "
+      WhereClause@57..72
+        Name@57..62 "where"
+        Space@62..63 " "
+        WherePredicate@63..72
+          TypePath@63..68
+            Path@63..68
+              Name@63..68 "const"
+          Colon@68..69 ":"
+          Space@69..70 " "
+          TypePath@70..72
+            Path@70..72
+              Name@70..71 "I"
+              Space@71..72 " "
+      DefaultValue@72..75
+        Equal@72..73 "="
+        Space@73..74 " "
+        IntValue@74..75
+          Int@74..75 "0"
+    Newline@75..76 "\n"

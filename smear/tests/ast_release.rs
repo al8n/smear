@@ -427,6 +427,64 @@ fn a_deep_chain_of_parenthesised_expressions_is_released() {
   });
 }
 
+/// A list chain [`DEPTH`] deep, built through the public constructors, for the two items below
+/// that hold a value in place.
+#[cfg(feature = "graphqlx")]
+fn list_chain() -> x::ConstInputValue<&'static str> {
+  let mut value: x::ConstInputValue<&'static str> =
+    x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+  for _ in 0..DEPTH {
+    value = x::ConstInputValue::List(x::ConstList::new(span(), Vec::from([value]).into()));
+  }
+  value
+}
+
+/// A constant holds its value in place, and every constructor on the way is public, so a caller
+/// gives one a value however deep with a loop and no parser in sight. The item drops the value
+/// where it stands, and the value's own loop releases it.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_constants_deep_value_is_released() {
+  on_a_small_stack(|| {
+    let constant = x::ConstDefinition::new(
+      span(),
+      None,
+      x::Name::new(span(), "X"),
+      graphqlx_leaf(),
+      x::DefaultInputValue::new(span(), list_chain()),
+    );
+    release(x::TypeSystemItem::Const(Box::new(constant)));
+  });
+}
+
+/// The field a described GraphQLx field definition holds, which the AST names only through the
+/// `Described` around it, and so here through the `Deref` that `Described` answers with.
+#[cfg(feature = "graphqlx")]
+type FieldNode = <x::FieldDefinition<&'static str> as core::ops::Deref>::Target;
+
+/// A field's default holds its value in place, behind the box the field holds the default in, and
+/// every constructor on the way is public. The field drops the default where it stands, and the
+/// value's own loop releases it.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_fields_deep_default_is_released() {
+  on_a_small_stack(|| {
+    let field: x::FieldDefinition<&'static str> = x::FieldDefinition::new(
+      span(),
+      None,
+      <FieldNode>::new(
+        span(),
+        x::Name::new(span(), "f"),
+        None,
+        graphqlx_leaf(),
+        Some(Box::new(x::DefaultInputValue::new(span(), list_chain()))),
+        None,
+      ),
+    );
+    release(field);
+  });
+}
+
 /// A field's optional nested set, which is how a query nests.
 #[cfg(feature = "graphql")]
 #[test]

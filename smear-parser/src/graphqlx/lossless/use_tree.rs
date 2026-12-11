@@ -236,8 +236,8 @@ lossless_production! {
 
   /// One use tree: a bare root, a path or a string source, then what it binds.
   ///
-  /// **Precondition: the head is a name, a root's sigil or a string.** Every caller dispatches on
-  /// it, and its peek commits the leading trivia before the node opens.
+  /// **Precondition: the head is a name, a root's sigil, a string or, at a `use` item's, a `::`.**
+  /// Every caller dispatches on it, and its peek commits the leading trivia before the node opens.
   ///
   /// `item` says whether the tree is a `use` item's own rather than a group's member, which only
   /// [`misplaced_alias`] reads.
@@ -247,6 +247,17 @@ lossless_production! {
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| match peek_kind::<Src, Ctx>(inp)? {
         Some(Kind::InlineString | Kind::BlockString) => source_tree::<Src, Ctx>(inp, item),
         Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => rooted_tree::<Src, Ctx>(inp, item),
+        // A `::` roots nothing: refused as the syntactic layer's use tree refuses it,
+        // `leading-path-separator` at the `::`, taken alone, and the path behind it read.
+        Some(Kind::PathSeparator) => {
+          recover::report_leading_separator::<Src, Ctx>(inp)?;
+          recover::skip_one::<Src, Ctx>(inp)?;
+          if peek_kind::<Src, Ctx>(inp)? != Some(Kind::Identifier) {
+            return Ok(());
+          }
+          use_path::<Src, Ctx>(inp)?;
+          after_path::<Src, Ctx>(inp, item)
+        }
         _ => {
           use_path::<Src, Ctx>(inp)?;
           after_path::<Src, Ctx>(inp, item)
@@ -270,11 +281,14 @@ lossless_production! {
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         match peek_kind::<Src, Ctx>(inp)? {
+          // A `::` too: the tree refuses it, `leading-path-separator`, as the syntactic layer's
+          // tree does, and reads the path behind it (Codex #323 R6).
           Some(
             Kind::Identifier
             | Kind::Tilde
             | Kind::DotDot
             | Kind::Caret
+            | Kind::PathSeparator
             | Kind::InlineString
             | Kind::BlockString,
           ) => use_tree::<Src, Ctx>(inp, true),

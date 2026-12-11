@@ -1,0 +1,8 @@
+const D: Color = RED
+{ a: b }
+
+enum Color { RED } = RED
+{ a: b }
+
+union U = A | B = A
+{ x }

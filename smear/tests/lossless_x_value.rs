@@ -178,14 +178,15 @@ fn a_root_sigil_opens_a_rooted_enum_value() {
     );
   }
 
-  // A `::` roots nothing: it only joins, so a value that starts with one is junk in front of the
-  // name after it.
+  // A `::` roots nothing: it only joins, so a value that starts with one is refused at the `::`,
+  // `leading-path-separator` as the syntactic layer reports it, the `::` alone in an `Error` node,
+  // and the path behind it read as the value.
   let parse = parse_value("::ns::Colour");
   assert!(parse.has_errors(), "a leading `::` must report");
   assert_eq!(
     kinds!(parse_value, "::ns::Colour"),
-    vec![K::Root, K::Error],
-    "the leading `::` is recovered as junk, not opened as a path"
+    vec![K::Root, K::Error, K::EnumValue, K::Path],
+    "the leading `::` is taken alone, and the path behind it read"
   );
   assert_eq!(text!(parse_value, "::ns::Colour"), "::ns::Colour");
 }
@@ -996,7 +997,7 @@ fn every_named_value_head_actually_opens_a_value() {
 
   // …and a kind the set does *not* name reaches the recovery instead. Without this the loop above
   // would pass for a set that named every kind in the lexer.
-  for src in [")", "!", "=>", "*", "|", "::a"] {
+  for src in [")", "!", "=>", "*", "|"] {
     assert_eq!(
       kinds!(parse_value, src),
       vec![K::Root, K::Error],
@@ -1022,13 +1023,23 @@ fn every_named_type_head_actually_opens_a_type() {
     );
   }
 
-  for src in ["!", "$x", "1", "<Int>", "::Int"] {
+  for src in ["!", "$x", "1", "<Int>"] {
     assert_eq!(
       kinds!(parse_type_ref, src),
       vec![K::Root, K::Error],
       "{src:?} is not a type head and must recover"
     );
   }
+
+  // A `::` is a type's head the type-head predicate names and `TYPE_HEADS` does not: the type
+  // reports it, as the syntactic layer's `ty` does, takes it alone into an `Error` node, and reads
+  // the path behind it as the type.
+  assert_eq!(
+    kinds!(parse_type_ref, "::Int"),
+    vec![K::Root, K::Error, K::DefinitionTypePath, K::Path],
+    "a leading `::` is reported and the path behind it read"
+  );
+  assert!(parse_type_ref("::Int").has_errors());
 
   // A closing delimiter is no type head either, and it is the one head a type position leaves: it
   // is the closer of the block the position stands in, so it is reported and no `Error` node takes

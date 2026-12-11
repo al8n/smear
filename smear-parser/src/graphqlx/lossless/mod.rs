@@ -238,6 +238,24 @@ crate::lossless::lossless_error_impls! {
   };
 }
 
+/// A dialect error container that can name a path refused for the `::` it starts with: the
+/// syntactic layer's `leading-path-separator`, which tokora has no error type for.
+///
+/// A trait rather than a `From` bound, for [`FromNestingLimit`]'s reason, and so that the
+/// `lossless_production!` bundle carries it with no lifetime or source of its own beside the
+/// expression driver's refusals.
+pub(crate) trait FromLeadingSeparator {
+  /// The `::` at `span` starts a path, where a path's root is written in front of its first `::`.
+  fn leading_separator(span: SimpleSpan) -> Self;
+}
+
+impl<S> FromLeadingSeparator for GraphqlxLosslessErrors<S> {
+  #[inline]
+  fn leading_separator(span: SimpleSpan) -> Self {
+    GraphqlxLosslessErrorValue::leading_path_separator(span).into()
+  }
+}
+
 // THE FOUR REFUSALS OF TOKORA'S FLAT EXPRESSION DRIVER, written here rather than in
 // `lossless_error_impls!` because this dialect alone reads an expression, and GraphQL's container
 // converts none of them. As in the syntactic container, whose conversions carry why, no parse
@@ -314,13 +332,17 @@ fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxLosslessErrors<S
 /// other seven, `/`, `%`, `<<`, `>>`, a separating `,`, a character literal and a prefixed string,
 /// so they have no row.
 ///
-/// A report through a head set answers [`Expectation::Unspecified`], whatever the set, but for five
+/// A report through a head set answers [`Expectation::Unspecified`], whatever the set, but for nine
 /// sets read by their contents: inside a `const { … }` block, what may follow an operand, which
 /// answers [`Expectation::OperatorOrSeparator`]; the two tokens a block opens with, offered where a
-/// schema position's value would be an expression, which answers [`Expectation::ConstBlock`]; and
-/// the `:`, the `=>` and the `{` a block's field, map entry and collection read rather than expect,
+/// schema position's value would be an expression, which answers [`Expectation::ConstBlock`]; the
+/// `:`, the `=>` and the `{` a block's field, map entry and collection read rather than expect,
 /// which answer [`Expectation::Colon`], [`Expectation::FatArrow`] and [`Expectation::LBrace`] as a
-/// declined `expect` of each does. Each is what the syntactic layer's refusal there says.
+/// declined `expect` of each does; the block offered around a typed object at an item's end, which
+/// answers [`Expectation::BlockAtItemEnd`]; the next item, offered where an object or an input
+/// object writes a default, which answers [`Expectation::DerivedDefault`]; and a constant's `:`
+/// behind its name, and its `=`, which answer [`Expectation::ConstantColon`] and
+/// [`Expectation::Equal`]. Each is what the syntactic layer's refusal there says.
 fn expectation_of(expected: Option<Expected<'_, LosslessTokenKind>>) -> Expectation {
   match expected {
     Some(Expected::OneOf(set)) if set.as_slice() == recover::OPERATOR_OR_SEPARATOR_HEADS => {
@@ -336,6 +358,16 @@ fn expectation_of(expected: Option<Expected<'_, LosslessTokenKind>>) -> Expectat
     Some(Expected::OneOf(set)) if set.as_slice() == recover::COLLECTION_BODY_HEADS => {
       Expectation::LBrace
     }
+    Some(Expected::OneOf(set)) if set.as_slice() == recover::ITEM_END_BLOCK_HEADS => {
+      Expectation::BlockAtItemEnd
+    }
+    Some(Expected::OneOf(set)) if set.as_slice() == recover::DERIVED_DEFAULT_HEADS => {
+      Expectation::DerivedDefault
+    }
+    Some(Expected::OneOf(set)) if set.as_slice() == recover::CONSTANT_COLON_HEADS => {
+      Expectation::ConstantColon
+    }
+    Some(Expected::OneOf(set)) if set.as_slice() == recover::EQUAL_HEADS => Expectation::Equal,
     Some(Expected::One(kind)) => match kind {
       LosslessTokenKind::Identifier => Expectation::Name,
       LosslessTokenKind::Int => Expectation::InputValue,

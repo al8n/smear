@@ -1792,11 +1792,11 @@ mod lossless {
   ///   after it is one shift. Two reports, both at that `}`: the type arguments' missing `>`, which
   ///   a `}` closing a block around them ends, and the typed form's missing body after them.
   /// - **A `>>` that a `<` is open across is two closers,** and the next block starts its count at
-  ///   zero, so its `>>` is one shift. Four reports in the first block, where the brief reads one:
+  ///   zero, so its `>>` is one shift. Three reports in the first block, where the brief reads one:
   ///   the `8`, which begins no type argument; the second `>`, at which the typed form finds no
-  ///   body; the same `>` again, which the element's end test finds after its operand; and the `1`,
-  ///   a member of the list with no `,` before it. The brief's one would need the `8` to be a type
-  ///   argument and the lone `>` to be no mistake, and the grammar has neither.
+  ///   body, and which the form then takes behind it, since nothing around it reads a `>`; and the
+  ///   `1`, a member of the list with no `,` before it. The brief's one would need the `8` to be a
+  ///   type argument and the lone `>` to be no mistake, and the grammar has neither.
   #[test]
   fn a_shift_is_read_by_the_count_of_open_angles_the_block_holds() {
     /// The code every report below carries.
@@ -1817,7 +1817,10 @@ mod lossless {
       .descendants_with_tokens()
       .filter(|element| element.kind() == K::Shr)
       .count();
-    held &= (answer.reports, blocks, shifts) == (8, 0, 0);
+    // The scalar's parameters, left open, end in front of the input object, an item's head, with
+    // their `>` reported missing at its `{`; the input object is then read whole, its block and
+    // its shift with it.
+    held &= (answer.reports, blocks, shifts) == (1, 1, 1);
     seen.push(format!(
       "{text:?}: {} reports, {blocks} blocks, {shifts} shifts",
       answer.reports
@@ -1861,11 +1864,10 @@ mod lossless {
     let second = blocks
       .get(1)
       .map(|block| significant(&first_of(block, K::Expression)));
-    held &= answer.reports == 4
+    held &= answer.reports == 3
       && errors
         == [
           (UNEXPECTED.to_string(), 34..35),
-          (UNEXPECTED.to_string(), 37..38),
           (UNEXPECTED.to_string(), 37..38),
           (UNEXPECTED.to_string(), 39..40),
         ]
@@ -3188,18 +3190,24 @@ mod lossless {
   /// module the executable root refuses holds an enum value and an object, no typed form (r6-4).
   #[test]
   fn the_inputs_review_rounds_4_to_6_raised_that_hold_no_run_read_as_before() {
-    for text in ["query Q($v: Box<", "query Q($v: T = ~"] {
+    for (text, first) in [
+      // The `<` unclosed, as the syntactic layer reports it (Codex #323 R11).
+      (
+        "query Q($v: Box<",
+        "query Q($v: Box<".len() - 1.."query Q($v: Box<".len(),
+      ),
+      (
+        "query Q($v: T = ~",
+        "query Q($v: T = ~".len().."query Q($v: T = ~".len(),
+      ),
+    ] {
       let errors: Vec<Range<usize>> = parse_executable_document(text)
         .diagnostics()
         .iter()
         .filter(|diagnostic| diagnostic.severity() == Severity::Error)
         .map(|diagnostic| diagnostic.span())
         .collect();
-      assert_eq!(
-        errors.first(),
-        Some(&(text.len()..text.len())),
-        "{text}: {errors:?}"
-      );
+      assert_eq!(errors.first(), Some(&first), "{text}: {errors:?}");
     }
 
     let text = "input I { a: T = const { set! } b: Int }";
@@ -3485,12 +3493,12 @@ mod lossless {
     );
   }
 
-  /// A type's arguments that meet the end of input in an executable document ask for their first
-  /// type there, as main's do: the first error is the end of input, where that type should stand,
-  /// and not the `<` unclosed that a schema's type reports first. A variable's type, a type
-  /// condition, a directive's name, an operation's parameter and its `where` clause.
+  /// A type's arguments that meet the end of input in an executable document ask for no first
+  /// type there, as a schema's do and as the syntactic layer's: the first error is the `<`
+  /// unclosed (Codex #323 R11). A variable's type, a type condition, a directive's name, an
+  /// operation's parameter and its `where` clause.
   #[test]
-  fn an_executable_documents_type_arguments_at_the_end_are_read_as_mains() {
+  fn an_executable_documents_type_arguments_at_the_end_are_the_angle_unclosed() {
     for text in [
       "query Q($v: Box<",
       "query Q { ... on Box<",
@@ -3506,7 +3514,7 @@ mod lossless {
         .collect();
       assert_eq!(
         errors.first(),
-        Some(&(text.len()..text.len())),
+        Some(&(text.len() - 1..text.len())),
         "{text}: {errors:?}"
       );
     }
@@ -3516,7 +3524,7 @@ mod lossless {
   /// positions read, as main read it: no typed form, no block and no run of an expression reaches
   /// the recovery tree, at a member's default or in a directive's arguments, in a definition, a
   /// field's arguments, an extension or a module inside the module; a list keeps an enum value
-  /// and an object apart; and a type's arguments at the end of input ask for their first type.
+  /// and an object apart; and a type's arguments at the end of input report their `<` unclosed.
   #[test]
   fn a_module_the_executable_root_refuses_reads_as_the_executable_document_does() {
     for text in [
@@ -3567,8 +3575,7 @@ mod lossless {
       .collect();
     assert_eq!(fields, ["a: T = 1", "b: Int"], "{text}");
 
-    // The module is refused first, and then the end of input where the first type argument should
-    // stand, before the `<` unclosed.
+    // The module is refused first, and then the `<` unclosed.
     let text = "mod M { type T { f: Box<";
     let errors: Vec<Range<usize>> = parse_executable_document(text)
       .diagnostics()
@@ -3579,7 +3586,7 @@ mod lossless {
     assert_eq!(errors.first(), Some(&(0..3)), "{text}: {errors:?}");
     assert_eq!(
       errors.get(1),
-      Some(&(text.len()..text.len())),
+      Some(&(text.len() - 1..text.len())),
       "{text}: {errors:?}"
     );
   }
@@ -3744,13 +3751,22 @@ mod lossless {
   /// One report, the `:` the member there would miss, or the unexpected token at a string; the
   /// definition is kept and the next one read. A description's string in front of the keyword is
   /// that definition's, and `extend` with the keyword of what it extends is one start, so what
-  /// follows is the extension the text writes.
+  /// follows is the extension the text writes. The token behind the keyword is read across any
+  /// trivia, blanks and comments alike (Codex #323 R1, F3).
   #[test]
   fn a_headers_list_that_lost_its_closer_leaves_the_next_definition() {
     for (text, kept) in [
       (
         "type T @d(x: 1 scalar S",
         &["type T @d(x: 1", "scalar S"][..],
+      ),
+      (
+        "type T @d(x: 1 scalar  S",
+        &["type T @d(x: 1", "scalar  S"][..],
+      ),
+      (
+        "type T @d(x: 1 scalar # c\nS",
+        &["type T @d(x: 1", "scalar # c\nS"][..],
       ),
       (
         "scalar A @d(x: 1 scalar S",
@@ -3772,6 +3788,37 @@ mod lossless {
       let answer = read(text);
       assert_eq!(answer.reports, 1, "{text}");
       assert_eq!(definitions(&answer.tree), kept, "{text}");
+    }
+  }
+
+  /// A directive definition's arguments end at a described member's name where a definition
+  /// starts there, asked behind the description as an undescribed member's name is (Codex #323
+  /// R3): the description stays the member's, the definition is kept, and both layers' first error
+  /// is the `:` the described member misses, at the definition's name.
+  #[test]
+  fn a_directive_definitions_arguments_end_at_a_described_members_name() {
+    for text in [
+      "directive @d(a: Int \"doc\" scalar S",
+      "directive @d(a: Int \"doc\"scalar S",
+    ] {
+      let answer = read(text);
+      let tail = text.find("scalar").expect("the scalar");
+      assert_eq!(
+        definitions(&answer.tree),
+        [text[..tail].trim_end(), &text[tail..]],
+        "{text}"
+      );
+      let at = text.rfind('S').expect("the scalar's name");
+      assert_eq!(
+        error_starts(&parse_at("type-system", text)).first(),
+        Some(&at),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(at..at + 1),
+        "{text}"
+      );
     }
   }
 
@@ -4108,6 +4155,59 @@ mod lossless {
     }
   }
 
+  /// Codex #323 R9: a stop the look-ahead behind an item's keyword meets inside the type arguments
+  /// is no answer, and the predicate is the reading it probed, so the parse meets the stop for
+  /// real and both layers report it first. Under a nesting ceiling of one the inner `<` is past
+  /// the ceiling: the syntactic layer reports `resource-limit` there, and the lossless layer's
+  /// first error stands at the same span, not at the outer `<`.
+  #[test]
+  fn a_stop_inside_the_arguments_a_clause_probes_is_reported_first_by_both_layers() {
+    use smear::{
+      lexer::{graphqlx::syntactic::SyntacticState, limits::SyntacticLimits},
+      parser::graphqlx::{
+        GraphQLx,
+        ast::Document,
+        error::GraphqlxErrors,
+        syntactic::{GraphqlxLexer, document},
+      },
+    };
+    use tokora::{Parse as _, Parser};
+
+    for text in [
+      "type A = T where T: B fragment<X<Y>>: Z",
+      "type A = T where T: B fragment<X<Y>>: Z\nscalar S",
+    ] {
+      let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
+        '_,
+        GraphqlxLexer<'_, str>,
+        Document<&str>,
+        GraphqlxErrors<&str>,
+        _,
+        GraphQLx,
+      >(document)
+      .parse_str_with_state(
+        text,
+        SyntacticState::new(SyntacticLimits::with_max_nesting_depth(1)),
+      );
+      let errors = parsed.expect_err("the inner `<` is past the ceiling");
+      let first = errors.iter().next().expect("one error");
+      assert_eq!(
+        first.code().as_str(),
+        "smear::syntax::resource-limit",
+        "{text}"
+      );
+      let theirs = first.primary().span().map(|span| span.start()..span.end());
+
+      let parse = parse_document_with_limits(text, LosslessLimits::with_max_nesting_depth(1));
+      let ours = parse
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.severity() == Severity::Error)
+        .map(|diagnostic| diagnostic.span());
+      assert_eq!(ours, theirs, "{text}: the first error stands at the stop");
+    }
+  }
+
   /// A brace inside a header's list stays the list's junk, as it always was, where no evidence of a
   /// body stands behind its `}` or no `}` balances it: the list reads the members around and inside
   /// it, and the definition keeps its own body.
@@ -4192,10 +4292,9 @@ mod lossless {
   /// The peek window lexes nothing twice where it meets no end of input across a run of lexer
   /// errors: a header's argument named like a definition's keyword reads under the least
   /// produce-event budget the same text reads under with a name that spells nothing, and so does a
-  /// described member of a directive definition, whose name's token behind stands past the cache
-  /// and is not read. With lexer errors in front of that token the window would have lexed them
-  /// all to fill its one slot, and each again where the member reads them. The last text's errors
-  /// have a `:` behind them. Where a window meets the end of input across such a run, the parse
+  /// described member of a directive definition, whose name is asked behind its description as
+  /// an undescribed member's is, the token behind it read through the window, which retains it
+  /// with the lexer errors in front of it. The last text's errors have a `:` behind them. Where a window meets the end of input across such a run, the parse
   /// lexes the run a second time, a ruled exception that al8n/tokora#380 tracks.
   #[test]
   fn the_window_lexes_nothing_twice() {
@@ -4248,9 +4347,7 @@ mod lossless {
   }
 
   /// Where a test says nothing the list reads its head as it always did: a keyword at the end of
-  /// input, a `{` that nothing balances, a body with junk behind it, a keyword behind a keyword,
-  /// a keyword with two blanks behind it, which the window does not see past, and a described
-  /// keyword whose token behind stands past the cache, which the window does not read.
+  /// input, a `{` that nothing balances, and a body with junk behind it.
   #[test]
   fn a_headers_list_reads_as_before_where_no_test_holds() {
     for (text, kept, reports) in [
@@ -4266,15 +4363,38 @@ mod lossless {
         &["scalar S"][..],
         3,
       ),
-      ("scalar A @d(x: 1 type scalar S", &["scalar S"][..], 1),
-      ("type T @d(x: 1 scalar  S", &[][..], 1),
-      ("directive @d(a: Int \"doc\" scalar S", &[][..], 1),
-      ("directive @d(a: Int \"doc\"scalar S", &[][..], 1),
     ] {
       let answer = read(text);
       assert_eq!(answer.reports, reports, "{text}");
       assert_eq!(definitions(&answer.tree), kept, "{text}");
     }
+  }
+
+  /// A keyword behind a keyword: once the list cannot go on, the first heads an item by its
+  /// declaration's own rule, so `type scalar` is an object named `scalar` (Codex #323 R3). The list
+  /// ends in front of it, with the `:` its name misses reported at `scalar`, where the syntactic
+  /// layer reports it; the object is read bodiless, and the `S` behind it is the root's junk.
+  #[test]
+  fn a_keyword_behind_a_keyword_heads_an_item_by_its_own_rule() {
+    let text = "scalar A @d(x: 1 type scalar S";
+    let answer = read(text);
+    assert_eq!(answer.reports, 2, "{text}");
+    assert_eq!(
+      definitions(&answer.tree),
+      ["scalar A @d(x: 1", "type scalar"],
+      "{text}"
+    );
+    let at = text.find("scalar S").expect("the second keyword");
+    assert_eq!(
+      error_starts(&parse_at("type-system", text)).first(),
+      Some(&at),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first(text).map(|(_, span)| span),
+      Some(at..at + "scalar".len()),
+      "{text}"
+    );
   }
 
   /// In a module a header's list stands one brace deep and still ends in front of its owner's
@@ -5239,6 +5359,74 @@ mod lossless {
     }
   }
 
+  /// A location left missing behind a `|` in front of an item no location rule read before part 3
+  /// knew, a constant or an alias, leaves the item to the root: the location rule reads a
+  /// constant's head, its name, its `:` and its type's first step, and an alias's header, its `=`
+  /// and its type's first step, so the item is built at both roots and in a module's body, and the
+  /// first error is the location's, at the keyword, in both layers (Codex #323 R1, F4).
+  #[test]
+  fn a_missing_location_leaves_a_constant_or_an_alias_to_the_root() {
+    holds_location_rows(&[
+      (
+        "directive @d on FIELD |\nconst X: T = 1",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::ConstDefinition, "const X: T = 1"),
+        ],
+        &["FIELD |"],
+        Some(("const", 0)),
+      ),
+      (
+        "directive @d on FIELD |\ntype A = B",
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on FIELD |"),
+          (K::TypeAliasDefinition, "type A = B"),
+        ],
+        &["FIELD |"],
+        Some(("type", 0)),
+      ),
+    ]);
+    for (text, keyword) in [
+      ("directive @d on FIELD |\nconst X: T = 1", "const"),
+      ("directive @d on FIELD |\ntype A = B", "type"),
+    ] {
+      let at = text.find(keyword).expect("the keyword");
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(at..at + keyword.len()),
+        "{text}"
+      );
+    }
+    for (text, kind, item) in [
+      (
+        "mod m { directive @d on FIELD | const X: T = 1 }",
+        K::ConstDefinition,
+        "const X: T = 1",
+      ),
+      (
+        "mod m { directive @d on FIELD | type A = B }",
+        K::TypeAliasDefinition,
+        "type A = B",
+      ),
+    ] {
+      for root in BOTH {
+        let tree: SyntaxNode = parse_at(root, text).syntax();
+        assert_eq!(
+          first_of(&tree, kind).text().to_string().trim(),
+          item,
+          "{root}: {text}"
+        );
+        assert_eq!(
+          written(&tree, K::DirectiveLocations),
+          ["FIELD |"],
+          "{root}: {text}"
+        );
+      }
+    }
+  }
+
   /// One row of the conformance table (LG8): the root, the text `h` a reader reads, the tail that
   /// completes it to a whole definition, whether the readers read it clean, whether the decision
   /// is asserted, which a `use` item's inline string is not, since main's reading of a string
@@ -5296,6 +5484,18 @@ mod lossless {
       // A module's header (Codex R9, F8): its body's `{` and the first item's must step.
       ("type-system", "mod m scalar", " S", false, true, true),
       ("type-system", "mod m { viewer", " }", false, true, true),
+      // A constant's head: its name, its `:` and its type's first step (Codex #323 R1, F4).
+      ("type-system", "const X: T", " = 1", true, true, true),
+      ("mixed", "const X: T", " = 1", true, true, true),
+      ("type-system", "const X: [T]", " = 1", true, true, true),
+      ("type-system", "const X T", " = 1", false, true, true),
+      ("type-system", "const X: 1", " = 1", false, true, true),
+      ("type-system", "const 1", ": T = 1", false, true, true),
+      // An alias's header: its `=` and its type's first step, behind its generics.
+      ("type-system", "type A = B", "", true, true, true),
+      ("mixed", "type A = B", "", true, true, true),
+      ("type-system", "type A<T> = [T]", "", true, true, true),
+      ("type-system", "type A = 1", "", false, true, true),
       // A directive definition's head.
       ("type-system", "directive @e on FIELD", "", true, true, true),
       ("type-system", "directive e on FIELD", "", false, true, true),
@@ -5666,8 +5866,8 @@ mod lossless {
   /// window can leave the stop without it: under every produce-event budget the parse either stops
   /// before the report, with the budget's refusal its one error, or lends the `:` missing at `S`
   /// first. A window the refusal cuts short is no answer, and the member's own read meets the
-  /// refusal. In the last two texts the token behind `scalar` stands past the cache, no stop is
-  /// made, and the member misses its `:` there itself.
+  /// refusal. In the last two texts the description is the member's, and the stop is made at its
+  /// name, behind it, as at an undescribed member's.
   #[test]
   fn a_stops_report_comes_from_the_window_that_found_it() {
     for text in [
@@ -5726,6 +5926,1557 @@ mod lossless {
       unknown,
       "{text}"
     );
+  }
+
+  // ── Items: constants, aliases and defaults ─────────────────────────────────────────────────
+
+  /// The syntactic layer's first error for `text` at the type-system root, as its code and its
+  /// primary span.
+  fn syntactic_first(text: &str) -> Option<(String, Range<usize>)> {
+    let mut errors: Vec<GraphqlxError<&str>> = Vec::new();
+    let _ = Syntactic::new().type_system_document(text, &mut errors);
+    errors.first().map(|error| {
+      let span = error.primary().span();
+      (
+        error.code().as_str().to_string(),
+        span.map_or(0, |span| span.start())..span.map_or(0, |span| span.end()),
+      )
+    })
+  }
+
+  /// The syntactic layer's first error for `text` at the mixed root, fail-fast as the layer's
+  /// door is: its code, its primary span, and its message and help.
+  fn syntactic_first_mixed(text: &str) -> Option<(String, Range<usize>, String)> {
+    use smear::parser::graphqlx::{
+      GraphQLx,
+      ast::Document,
+      error::GraphqlxErrors,
+      syntactic::{GraphqlxLexer, document},
+    };
+    use tokora::{Parse as _, Parser};
+
+    let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
+      '_,
+      GraphqlxLexer<'_, str>,
+      Document<&str>,
+      GraphqlxErrors<&str>,
+      _,
+      GraphQLx,
+    >(document)
+    .parse_str(text);
+    let errors = parsed.err()?;
+    let error = errors.iter().next()?;
+    let span = error.primary().span();
+    Some((
+      error.code().as_str().to_string(),
+      span.map_or(0, |span| span.start())..span.map_or(0, |span| span.end()),
+      format!("{error} {}", error.help().unwrap_or_default()),
+    ))
+  }
+
+  /// Whether `tree` holds a node of `kind` anywhere.
+  fn holds(tree: &SyntaxNode, kind: K) -> bool {
+    tree
+      .descendants()
+      .any(|node: SyntaxNode| node.kind() == kind)
+  }
+
+  /// N2 in a mixed document: the path is the union's default and the `{` the query's, so both
+  /// layers' first error is the query's own, at the `1` its field's alias stands in front of, and
+  /// no word of it is N2's block.
+  #[test]
+  fn n2_leaves_a_mixed_documents_query_its_own_error() {
+    let text = "union U = A | B = A { x: 1 }";
+    let [(_, tree, errors), _] = at_both_roots(text);
+    assert_eq!(errors.first(), Some(&(25..26)), "{text}: {errors:?}");
+    let union = first_of(&tree, K::UnionTypeDefinition);
+    assert!(
+      holds(&union, K::DefaultValue),
+      "{text}: the union's default"
+    );
+    let (code, span, said) = syntactic_first_mixed(text).expect("the syntactic layer refuses");
+    assert_eq!(
+      (code.as_str(), span),
+      ("smear::syntax::unexpected-token", 25..26),
+      "{text}"
+    );
+    assert!(
+      !said.contains("item's end"),
+      "{text}: the query's error offers N2's block: {said}"
+    );
+  }
+
+  /// A constant behind a definition that failed is kept, at both roots and in a module's body:
+  /// `const` is a keyword a root restarts at.
+  #[test]
+  fn a_constant_behind_a_broken_definition_is_kept() {
+    for text in [
+      "type T { f: }\nconst X: i32 = 1",
+      "mod m { type T { f: }\nconst X: i32 = 1 }",
+    ] {
+      for (root, tree, _) in at_both_roots(text) {
+        assert_eq!(
+          first_of(&tree, K::ConstDefinition)
+            .text()
+            .to_string()
+            .trim(),
+          "const X: i32 = 1",
+          "{root} {text}"
+        );
+      }
+    }
+  }
+
+  /// A constant's missing part is one report, the same token as the syntactic layer's first
+  /// error, and the constant is built but for the part: the name, the `:`, or the type's
+  /// place reported and the constant going on from the part its head begins.
+  #[test]
+  fn a_constants_missing_part_is_one_report_and_the_rest_is_built() {
+    for (text, at, parts) in [
+      (
+        "const X = 1",
+        8..9,
+        &[K::DefinitionName, K::DefaultValue][..],
+      ),
+      (
+        "const : T = 1",
+        6..7,
+        &[K::DefinitionTypePath, K::DefaultValue][..],
+      ),
+      (
+        "const X T = 1",
+        8..9,
+        &[K::DefinitionName, K::DefinitionTypePath, K::DefaultValue][..],
+      ),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors
+          .iter()
+          .map(|(_, span)| span.clone())
+          .collect::<Vec<_>>(),
+        std::slice::from_ref(&at),
+        "{text}: one report, {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(at),
+        "{text}"
+      );
+      assert_eq!(
+        errors.first().map(|(code, _)| code.clone()),
+        syntactic_first(text).map(|(code, _)| code),
+        "{text}"
+      );
+      let tree = read(text).tree;
+      let constant = first_of(&tree, K::ConstDefinition);
+      assert_eq!(kinds(&constant), parts, "{text}");
+    }
+
+    // A missing `=` in front of a definition: one report, at its keyword, and the definition kept.
+    let text = "const X: T\ntype U { f: Int }";
+    assert_eq!(error_spans(text), std::slice::from_ref(&(11..15)), "{text}");
+    assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(11..15));
+    assert_eq!(scalars_and_objects(&read(text).tree), ["U"], "{text}");
+  }
+
+  /// A `::` where a type begins roots nothing, and both layers refuse it alike: the syntactic
+  /// layer's `ty` as `leading-path-separator` at the `::`, and the lossless layer the same, at
+  /// every type position an item opens, an alias's, a constant's and a union member's, first or
+  /// behind a `|`, at a list's element inside each, and at a typed form's and a field's. Each
+  /// recovers as it did, so the scalar after it is kept at both roots. A typed form's first type
+  /// argument is the one type head the syntactic layer reads by a repetition that finds no type
+  /// at a `::`, and there both refuse the token.
+  #[test]
+  fn a_leading_separator_at_a_type_head_is_one_code_in_both_layers() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+    for (text, code, at) in [
+      ("type A = ::B\nscalar S", LEADING, 9..11),
+      ("const C: ::B = 1\nscalar S", LEADING, 9..11),
+      ("union U = ::A\nscalar S", LEADING, 10..12),
+      ("union U = A | ::B\nscalar S", LEADING, 14..16),
+      ("type A = [::B]\nscalar S", LEADING, 10..12),
+      ("const C: [::B] = 1\nscalar S", LEADING, 10..12),
+      ("union U = [::A]\nscalar S", LEADING, 11..13),
+      (
+        "input I { a: T = Box<[::A]>(1) }\nscalar S",
+        LEADING,
+        22..24,
+      ),
+      ("type T { f: ::A }\nscalar S", LEADING, 12..14),
+      (
+        "input I { a: T = Box<::A>(1) }\nscalar S",
+        UNEXPECTED,
+        21..23,
+      ),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from(code), at.clone())),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(code), at)),
+        "{text}"
+      );
+      for (root, tree, _) in at_both_roots(text) {
+        assert!(
+          holds(&tree, K::ScalarTypeDefinition),
+          "{root} {text}: the scalar after it"
+        );
+      }
+    }
+  }
+
+  /// A list or a typed value's parentheses left open behind their one element, and an object's or
+  /// a map's braces left open behind a whole member, end in front of an item's head in a schema
+  /// position: the closer, or the member's `:` or `=>`, is reported missing where the syntactic
+  /// layer reports it, and the items after it are kept, at both roots and in a module's body
+  /// (Codex #323 R1, F1).
+  #[test]
+  fn an_open_list_or_form_leaves_the_items_after_it() {
+    for (text, first, kept) in [
+      (
+        "union U = [A\nscalar S\nscalar T",
+        13..19,
+        &["scalar S", "scalar T"][..],
+      ),
+      ("type A = [B\nscalar S", 12..18, &["scalar S"][..]),
+      ("const C: [T\nscalar S", 12..18, &["scalar S"][..]),
+      (
+        "union U = A | [B\n\"doc\" scalar S",
+        17..22,
+        &["\"doc\" scalar S"][..],
+      ),
+      (
+        "const C: T = Box<u8>(1\nscalar S",
+        23..29,
+        &["scalar S"][..],
+      ),
+      ("const C: T = {a: 1\nscalar S", 26..27, &["scalar S"][..]),
+      (
+        "const C: T = map!{1 => 2\nscalar S",
+        32..33,
+        &["scalar S"][..],
+      ),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      let syntactic = syntactic_first(text).expect("the syntactic layer refuses");
+      assert_eq!(syntactic.1, first, "{text}");
+      assert_eq!(errors.first(), Some(&syntactic), "{text}: {errors:?}");
+      for (root, tree, _) in at_both_roots(text) {
+        let scalars: Vec<String> = counted(&tree)
+          .into_iter()
+          .filter(|(kind, _)| *kind == K::ScalarTypeDefinition)
+          .map(|(_, written)| written)
+          .collect();
+        assert_eq!(scalars, kept, "{root} {text}");
+      }
+      let nested = format!("mod m {{ {text} }}");
+      for (root, tree, _) in at_both_roots(&nested) {
+        let module = first_of(&tree, K::ModDefinition);
+        let scalars: Vec<String> = module
+          .descendants()
+          .filter(|node: &SyntaxNode| node.kind() == K::ScalarTypeDefinition)
+          .map(|node: SyntaxNode| node.text().to_string().trim().to_string())
+          .collect();
+        assert_eq!(scalars, kept, "{root} {nested}");
+      }
+    }
+  }
+
+  /// The kinds and the trimmed texts of the items `tree`'s document holds, and the kinds of each
+  /// item's own nodes.
+  fn items_of(tree: &SyntaxNode) -> Vec<(K, String, Vec<K>)> {
+    tree
+      .children()
+      .find(|node: &SyntaxNode| matches!(node.kind(), K::Document | K::TypeSystemDocument))
+      .expect("the document's node")
+      .children()
+      .filter(|node: &SyntaxNode| node.kind() != K::Error)
+      .map(|node: SyntaxNode| {
+        (
+          node.kind(),
+          node.text().to_string().trim().to_string(),
+          kinds(&node),
+        )
+      })
+      .collect()
+  }
+
+  /// Where an item starts is one rule at every recovery that asks it (Codex #323 R2): a
+  /// description or a keyword the root reads, and only where the production the recovery stands in
+  /// cannot go on with the head's first tokens and an item's head stands there whole. Each of the
+  /// review's five witnesses, in both layers, with the items that survive, their names and their
+  /// own nodes. A qualified map key goes on as a path, so no item starts at its `type`, and both
+  /// layers read the key whole and agree on the document.
+  #[test]
+  fn where_an_item_starts_is_one_rule_at_every_recovery() {
+    // A map's key `type::K` goes on as a path: no item starts, in either layer.
+    let text = "const C: T = map!{type::K => 1}";
+    let mut ours: Vec<GraphqlxLosslessErrorValue<&str>> = Vec::new();
+    let lossless = Lossless::new()
+      .type_system_document(text, &mut ours)
+      .expect("short enough for a tree");
+    let mut theirs: Vec<GraphqlxError<&str>> = Vec::new();
+    let Ok(syntactic) = Syntactic::new().type_system_document(text, &mut theirs) else {
+      panic!("{text}: the syntactic layer refuses: {theirs:?}");
+    };
+    assert!(ours.is_empty() && lossless.is_valid(), "{text}: {ours:?}");
+    assert!(
+      lossless.document() == syntactic.document(),
+      "{text}: the projection is not the syntactic layer's document"
+    );
+    for (root, tree, errors) in at_both_roots(text) {
+      assert!(errors.is_empty(), "{root} {text}: {errors:?}");
+      let entry = first_of(&tree, K::MapEntry);
+      assert_eq!(
+        first_of(&entry, K::EnumValue).text().to_string().trim(),
+        "type::K",
+        "{root} {text}"
+      );
+    }
+
+    // A union's member list left open at a mixed root ends in front of a query, an item that root
+    // reads: one report, at `query`, and the operation kept. A type-system root reads no query.
+    let text = "union U = [A query Q { f }";
+    let tree = parse_document(text).syntax();
+    assert_eq!(
+      items_of(&tree),
+      [
+        (
+          K::UnionTypeDefinition,
+          String::from("union U = [A"),
+          vec![K::DefinitionName, K::UnionMemberTypes]
+        ),
+        (
+          K::OperationDefinition,
+          String::from("query Q { f }"),
+          vec![K::DefinitionName, K::SelectionSet]
+        ),
+      ],
+      "{text}"
+    );
+    assert_eq!(
+      error_starts(&parse_document(text)).first(),
+      Some(&13),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some((String::from("smear::syntax::unexpected-token"), 13..18)),
+      "{text}"
+    );
+    let tree = parse_type_system_document(text).syntax();
+    assert!(!holds(&tree, K::OperationDefinition), "{text}");
+
+    // A location missing in front of a union whose member is a list type ends the locations: the
+    // location rule reads the union's members as types.
+    let text = "directive @d on union U = [A]";
+    holds_location_rows(&[(
+      text,
+      BOTH,
+      &[
+        (K::DirectiveDefinition, "directive @d on"),
+        (K::UnionTypeDefinition, "union U = [A]"),
+      ],
+      &[],
+      Some(("union", 0)),
+    )]);
+    assert_eq!(
+      syntactic_first(text).map(|(_, span)| span),
+      Some(16..21),
+      "{text}"
+    );
+
+    // A description behind an alias's type argument ends the argument list, its `>` reported
+    // missing at the description, and the described constant is kept whole.
+    let text = "type A = Box<T \"doc\" const N: Int = 1";
+    for (root, tree, errors) in at_both_roots(text) {
+      assert_eq!(errors, std::slice::from_ref(&(15..20)), "{root} {text}");
+      assert_eq!(
+        items_of(&tree),
+        [
+          (
+            K::TypeAliasDefinition,
+            String::from("type A = Box<T"),
+            vec![K::DefinitionName, K::DefinitionTypePath]
+          ),
+          (
+            K::ConstDefinition,
+            String::from("\"doc\" const N: Int = 1"),
+            vec![K::DefinitionName, K::DefinitionTypePath, K::DefaultValue]
+          ),
+        ],
+        "{root} {text}"
+      );
+    }
+    assert_eq!(
+      lent(&Lossless::new(), text).first().cloned(),
+      syntactic_first(text),
+      "{text}"
+    );
+
+    // A constant whose `:` is missing in front of a rooted type keeps the type and its value: the
+    // transition into the type's part asks the type-head predicate, which names the root's sigils
+    // and the `::` a path cannot start with. That `::` is the `:`'s one report, and is passed over
+    // into an `Error` node with no second.
+    for (text, at, children) in [
+      (
+        "const X ^::T = 1",
+        8..9,
+        &[K::DefinitionName, K::DefinitionTypePath, K::DefaultValue][..],
+      ),
+      (
+        "const X ::T = 1",
+        8..10,
+        &[
+          K::DefinitionName,
+          K::Error,
+          K::DefinitionTypePath,
+          K::DefaultValue,
+        ][..],
+      ),
+    ] {
+      for (root, tree, errors) in at_both_roots(text) {
+        assert_eq!(errors, std::slice::from_ref(&at), "{root} {text}");
+        let items = items_of(&tree);
+        assert_eq!(items.len(), 1, "{root} {text}: {items:?}");
+        assert_eq!(items[0].0, K::ConstDefinition, "{root} {text}");
+        assert_eq!(items[0].2, children, "{root} {text}");
+        let constant = first_of(&tree, K::ConstDefinition);
+        assert_eq!(
+          first_of(&constant, K::DefinitionName)
+            .text()
+            .to_string()
+            .trim(),
+          "X",
+          "{root} {text}"
+        );
+      }
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(at),
+        "{text}"
+      );
+    }
+  }
+
+  /// Valid input first (Codex #323 R3): where a production the item-start predicate guards can go
+  /// on with a name an item's keyword spells, it does, so each valid continuation the syntactic
+  /// grammar has there parses in both layers with no diagnostic and one document: a typed object's
+  /// `{`, a typed value's `(`, a typed form's `<`, a path's `::`, a list, and a collection's `!`, as
+  /// a map's key, a list's or a set's member, a type argument and a typed value's value.
+  #[test]
+  fn every_valid_continuation_an_item_keyword_heads_parses_in_both_layers() {
+    for text in [
+      "const C: T = map!{schema { f: 1 } => 0}",
+      "const C: T = map!{schema(1) => 0}",
+      "const C: T = map!{schema<A>(1) => 0}",
+      "const C: T = map!{type::K => 0}",
+      "const C: T = map!{set!{1} => 0}",
+      "const C: T = map!{[type] => 0}",
+      "const C: T = [schema { f: 1 }, type::K, scalar(1), enum<A>(1), set!{1}, [type]]",
+      "const C: T = set!{schema { f: 1 }, type::K, scalar(1)}",
+      "const C: T = {type: 1, schema: 2}",
+      "const C: T = Box<u8>(type)",
+      "type A = Box<type::T>",
+      "type A = Box<type<B>>",
+      "type A = Box<[type]>",
+      "type A = Box<type!>",
+      "type A = [type]",
+      "type A<type = B> = C",
+    ] {
+      let mut ours: Vec<GraphqlxLosslessErrorValue<&str>> = Vec::new();
+      let lossless = Lossless::new()
+        .type_system_document(text, &mut ours)
+        .expect("short enough for a tree");
+      let mut theirs: Vec<GraphqlxError<&str>> = Vec::new();
+      let Ok(syntactic) = Syntactic::new().type_system_document(text, &mut theirs) else {
+        panic!("{text}: the syntactic layer refuses: {theirs:?}");
+      };
+      assert!(ours.is_empty() && lossless.is_valid(), "{text}: {ours:?}");
+      assert!(
+        lossless.document() == syntactic.document(),
+        "{text}: the projection is not the syntactic layer's document"
+      );
+      for (root, _, errors) in at_both_roots(text) {
+        assert!(errors.is_empty(), "{root} {text}: {errors:?}");
+      }
+    }
+  }
+
+  /// Codex #323 R3's witnesses of where an item starts, in both layers, with the items that
+  /// survive, their names and their own nodes: an item's name follows its declaration's own
+  /// identifier rule once the production cannot go on, so `const type` is a constant; a mixed
+  /// root's shorthand operation starts at a `{` the production cannot take; the first type
+  /// argument asks as the others do; a union's members behind a header list that lost its `)` are
+  /// read as types; and a constant behind a described member's description is read at the
+  /// member's name, the description staying the member's (Codex #323 R4).
+  #[test]
+  fn where_an_item_starts_reads_names_braces_first_arguments_and_trivia() {
+    // A witness: its text, whether it is read at the mixed root alone, its first error, and the
+    // items that survive, by kind and text.
+    type Witness = (
+      &'static str,
+      bool,
+      Range<usize>,
+      &'static [(K, &'static str)],
+    );
+    let cases: [Witness; 4] = [
+      (
+        "type A = [T const type: Int = 1",
+        false,
+        12..17,
+        &[
+          (K::TypeAliasDefinition, "type A = [T"),
+          (K::ConstDefinition, "const type: Int = 1"),
+        ],
+      ),
+      (
+        "type A = [T { field }",
+        true,
+        12..13,
+        &[
+          (K::TypeAliasDefinition, "type A = [T"),
+          (K::OperationDefinition, "{ field }"),
+        ],
+      ),
+      (
+        "type A = Box<type B = T",
+        false,
+        20..21,
+        &[
+          (K::TypeAliasDefinition, "type A = Box<"),
+          (K::TypeAliasDefinition, "type B = T"),
+        ],
+      ),
+      (
+        "directive @d(\"doc\" const C: T = 1",
+        false,
+        25..26,
+        &[
+          (K::DirectiveDefinition, "directive @d(\"doc\""),
+          (K::ConstDefinition, "const C: T = 1"),
+        ],
+      ),
+    ];
+    for (text, mixed, at, kept) in cases {
+      let roots: &[&str] = if mixed { MIXED } else { BOTH };
+      for &root in roots {
+        let parse = parse_at(root, text);
+        let tree: SyntaxNode = parse.syntax();
+        let expected: Vec<(K, String)> = kept
+          .iter()
+          .map(|&(kind, written)| (kind, written.to_string()))
+          .collect();
+        assert_eq!(counted(&tree), expected, "{root}: {text}");
+        assert_eq!(
+          error_starts(&parse).first(),
+          Some(&at.start),
+          "{root}: {text}"
+        );
+      }
+      let syntactic = if mixed {
+        syntactic_first_mixed(text).map(|(_, span, _)| span)
+      } else {
+        syntactic_first(text).map(|(_, span)| span)
+      };
+      assert_eq!(syntactic, Some(at), "{text}");
+    }
+    // The constant's name is `type`.
+    let tree = parse_type_system_document("type A = [T const type: Int = 1").syntax();
+    let constant = first_of(&tree, K::ConstDefinition);
+    assert_eq!(
+      first_of(&constant, K::DefinitionName)
+        .text()
+        .to_string()
+        .trim(),
+      "type"
+    );
+    assert_eq!(
+      kinds(&constant),
+      [K::DefinitionName, K::DefinitionTypePath, K::DefaultValue]
+    );
+
+    // A union's header list that lost its `)` in front of its members ends there: the members are
+    // read as types, a list and a `!` among them, and a default behind them is the union's.
+    for (text, members) in [
+      ("union U @d(x: 1 = [T]", "= [T]"),
+      ("union U @d(x: 1 = A!", "= A!"),
+      ("union U @d(x: 1 = A = A", "= A"),
+    ] {
+      for (root, tree, errors) in at_both_roots(text) {
+        assert_eq!(errors.first(), Some(&(16..17)), "{root} {text}");
+        assert_eq!(
+          first_of(&tree, K::UnionMemberTypes)
+            .text()
+            .to_string()
+            .trim(),
+          members,
+          "{root} {text}"
+        );
+      }
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(16..17),
+        "{text}"
+      );
+    }
+  }
+
+  /// A `::` at a value's head is `leading-path-separator` in both layers, at every value position,
+  /// an item's end, a member's default, a directive's argument and a block's operand among them,
+  /// and the lossless layer reports it once and reads the value behind it (Codex #323 R3).
+  #[test]
+  fn a_leading_separator_at_a_values_head_is_one_code_in_both_layers() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    for (text, at) in [
+      ("const C: T = ::X", 13..15),
+      ("scalar S = ::X", 11..13),
+      ("input I { a: T = ::X }", 17..19),
+      ("type T @d(x: ::X) { f: Int }", 13..15),
+      ("const C: T = const { ::X }", 21..23),
+      ("const C: T = [1, ::X]", 17..19),
+      // A set's member and a map's key are values too (Codex #323 R4), in a block and out of one.
+      ("const C: T = set!{ ::X }", 19..21),
+      ("const C: T = map!{ ::X => 0 }", 19..21),
+      ("const C: T = const { set!{ ::X } }", 27..29),
+      ("const C: T = const { map!{ ::X => 0 } }", 27..29),
+      ("const C: T = ::Tag { alias: field }", 13..15),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from(LEADING), at.clone())),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        errors.iter().filter(|(_, span)| *span == at).count(),
+        1,
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(LEADING), at)),
+        "{text}"
+      );
+    }
+  }
+
+  /// Codex #323 R4: a `::` at an item's end is refused once, `leading-path-separator`, and the
+  /// value behind it is read as an item's end reads one, so at a mixed root the `{` behind its
+  /// path is the shorthand query's, as it is with no `::` in front of the path.
+  #[test]
+  fn a_leading_separator_at_an_items_end_leaves_the_query_behind_it() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    for (text, value) in [
+      ("const C: T = ::Tag { alias: field }", "const C: T = ::Tag"),
+      ("const C: T = Tag { alias: field }", "const C: T = Tag"),
+    ] {
+      let parse = parse_at("mixed", text);
+      let tree: SyntaxNode = parse.syntax();
+      assert_eq!(
+        counted(&tree),
+        [
+          (K::ConstDefinition, String::from(value)),
+          (K::OperationDefinition, String::from("{ alias: field }")),
+        ],
+        "{text}"
+      );
+      if text.contains("::") {
+        assert_eq!(error_starts(&parse), [13], "{text}");
+        assert_eq!(
+          syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+          Some((String::from(LEADING), 13..15)),
+          "{text}"
+        );
+      } else {
+        assert!(error_starts(&parse).is_empty(), "{text}");
+        assert!(syntactic_first_mixed(text).is_none(), "{text}");
+      }
+    }
+  }
+
+  /// Codex #323 R4: a run of blanks of any length between a described member's description and a
+  /// constant behind it is crossed by the member's own read, and the member's name is then asked
+  /// whether an item starts there, as an undescribed member's is: the constant is kept whole, at
+  /// both roots, its description the member's, and both layers' first error is at the constant's
+  /// name, where the member's `:` is missing. Nothing is read ahead of the description.
+  #[test]
+  fn a_described_item_behind_any_run_of_blanks_is_read() {
+    for blanks in [1, 255, 256, 257, 300, 1_000] {
+      let gap = " ".repeat(blanks);
+      let text = format!("directive @d(\"doc\"{gap}const C: T = 1");
+      let at = text.find(" C:").expect("the constant's name") + 1;
+      for (root, tree, errors) in at_both_roots(&text) {
+        assert_eq!(
+          counted(&tree),
+          [
+            (K::DirectiveDefinition, String::from("directive @d(\"doc\"")),
+            (K::ConstDefinition, String::from("const C: T = 1")),
+          ],
+          "{root}, {blanks} blanks"
+        );
+        assert_eq!(
+          errors.first(),
+          Some(&(at..at + 1)),
+          "{root}, {blanks} blanks"
+        );
+      }
+      assert_eq!(
+        syntactic_first(&text).map(|(_, span)| span),
+        Some(at..at + 1),
+        "{blanks} blanks"
+      );
+    }
+  }
+
+  /// Every GraphQLx angle list that holds nothing, `<>`, is refused at its `>` as an unexpected
+  /// token in both layers (Codex #323 R4): type arguments in every position a type or a path with
+  /// arguments stands, nested ones among them, and the three parameter lists. The lossless layer's
+  /// own code is read at the type-system root, and the executable lists' at the mixed root by
+  /// their spans, as `angle_name_list` reports both.
+  #[test]
+  fn an_empty_angle_list_is_one_code_in_both_layers() {
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+    for (text, at) in [
+      ("type A = Box<>", 13..14),
+      ("const C: Box<> = 1", 13..14),
+      ("type A = Box<Vec<>>", 17..18),
+      ("type T { f: ns::Box<> }", 20..21),
+      ("union U = A<>", 12..13),
+      ("scalar S @d<>", 12..13),
+      ("type T implements I<> { f: Int }", 20..21),
+      ("input I { a: T = Box<>(1) }", 21..22),
+      ("type T<> { f: Int }", 7..8),
+      ("extend type T<> @d", 14..15),
+    ] {
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(String::from(UNEXPECTED), at.clone())),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(UNEXPECTED), at)),
+        "{text}"
+      );
+    }
+    for (text, at) in [
+      ("query Q<> { f }", 8..9),
+      ("fragment F on T<> { f }", 16..17),
+    ] {
+      assert_eq!(
+        error_starts(&parse_at("mixed", text)).first(),
+        Some(&at.start),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(UNEXPECTED), at)),
+        "{text}"
+      );
+    }
+  }
+
+  /// Inside a definition's body no item starts: its loop reads members, a name spelled like a
+  /// keyword among them, so a value in a member's default that ended in front of `type g` would
+  /// leave the head to a member that reports it a second time. Each value reads on instead, and no
+  /// two errors share a span, at both roots; both layers' first error is the field's `:` missing
+  /// at `g` (the short runs' D5 at a field's default, Codex #323 R4).
+  #[test]
+  fn a_value_inside_a_body_leaves_no_head_to_an_item() {
+    for text in [
+      "type T { f: T = { type g: T }",
+      "type T { f: T = { type g: T } }",
+      "type T { f: T = { 1 type g: T }",
+      "type T { f: T = A { type g: T }",
+    ] {
+      let at = text.find(" g:").expect("the name behind `type`") + 1;
+      for (root, _, mut errors) in at_both_roots(text) {
+        errors.sort_by_key(|span| (span.start, span.end));
+        assert!(
+          errors.windows(2).all(|pair| pair[0] != pair[1]),
+          "{root} {text}: {errors:?}"
+        );
+      }
+      let first = syntactic_first(text).map(|(_, span)| span);
+      assert_eq!(
+        first,
+        lent(&Lossless::new(), text)
+          .first()
+          .map(|(_, span)| span.clone()),
+        "{text}"
+      );
+      if !text.contains("{ 1") {
+        assert_eq!(first, Some(at..at + 1), "{text}");
+      }
+    }
+  }
+
+  /// A shorthand query's head is its whole selection set: a `{` that nothing balances ahead is no
+  /// query's, so a value left open in front of it reads it as it always did, and no `{` carries
+  /// both the value's report and the query's (the short runs' D5 at a mixed root, Codex #323 R4).
+  /// Where the `}` balances it, the query is kept, as `where_an_item_starts_reads_names_braces_
+  /// first_arguments_and_trivia` pins.
+  #[test]
+  fn a_shorthand_query_left_open_is_no_item() {
+    for text in [
+      "const X: T = { {\nscalar Z",
+      "const X: T = { { A\nscalar Z",
+      "const X: T = { 1 {\nscalar Z",
+      "enum E { A } = { ) {\nscalar Z",
+      "const X: T = A < {\nscalar Z",
+      "const X: T = type < {\nscalar Z",
+    ] {
+      let parse = parse_at("mixed", text);
+      let tree: SyntaxNode = parse.syntax();
+      assert!(!holds(&tree, K::OperationDefinition), "{text}");
+      // The first error is the first one the parse lends, which an unclosed `<` it reports at the
+      // end of input, in front of it, does not move.
+      let starts = error_starts(&parse);
+      assert_eq!(
+        starts.first().copied(),
+        syntactic_first_mixed(text).map(|(_, span, _)| span.start),
+        "{text}"
+      );
+      let mut sorted = starts.clone();
+      sorted.sort_unstable();
+      assert!(
+        sorted.windows(2).all(|pair| pair[0] != pair[1]),
+        "{text}: {starts:?}"
+      );
+    }
+  }
+
+  /// Type arguments left open at an item's end, in front of a shorthand query whose `}` balances
+  /// it, end there with their `>` reported missing at the `{`, and the typed object is built with
+  /// no body: the query is the mixed root's, and the `{` carries one report (Codex #323 R4).
+  #[test]
+  fn type_arguments_left_open_leave_a_shorthand_query_behind_them() {
+    let text = "const X: T = A < { f }";
+    let parse = parse_at("mixed", text);
+    let tree: SyntaxNode = parse.syntax();
+    assert_eq!(
+      counted(&tree),
+      [
+        (K::ConstDefinition, String::from("const X: T = A <")),
+        (K::OperationDefinition, String::from("{ f }")),
+      ],
+      "{text}"
+    );
+    assert_eq!(error_starts(&parse), [17], "{text}");
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some((String::from("smear::syntax::unexpected-token"), 17..18)),
+      "{text}"
+    );
+  }
+
+  /// Codex #323 R5, valid input in both layers: a `where` clause ends in front of an item behind
+  /// it whose head takes type arguments, a fragment's `fragment<U> F`, decided as the syntactic
+  /// layer decides it by the token behind the arguments, a `:` a predicate's; and `fragment<U>:
+  /// C` stays a predicate. A scalar's clause ends its definition as an alias's does; an object's
+  /// asks for its fields behind it, so no item follows that one.
+  #[test]
+  fn a_where_clause_ends_in_front_of_a_fragment_that_takes_arguments() {
+    for (text, kinds) in [
+      (
+        "type A<T> = T where T: B\nfragment<U> F on X { f }",
+        [K::TypeAliasDefinition, K::FragmentDefinition],
+      ),
+      (
+        "scalar S where T: B\nfragment<U> F on X { f }",
+        [K::ScalarTypeDefinition, K::FragmentDefinition],
+      ),
+      (
+        "type A<T> = T where T: B fragment<U>: C\nscalar S",
+        [K::TypeAliasDefinition, K::ScalarTypeDefinition],
+      ),
+    ] {
+      let parse = parse_at("mixed", text);
+      let tree: SyntaxNode = parse.syntax();
+      assert!(error_starts(&parse).is_empty(), "{text}");
+      let read: Vec<K> = counted(&tree).into_iter().map(|(kind, _)| kind).collect();
+      assert_eq!(read, kinds, "{text}");
+      assert!(syntactic_first_mixed(text).is_none(), "{text}");
+    }
+    // The predicate reading, at both roots: two predicates in the clause.
+    let text = "type A<T> = T where T: B fragment<U>: C\nscalar S";
+    for (root, tree, errors) in at_both_roots(text) {
+      assert!(errors.is_empty(), "{root} {text}");
+      let clause = first_of(&tree, K::WhereClause);
+      assert_eq!(
+        clause
+          .children()
+          .filter(|node: &SyntaxNode| node.kind() == K::WherePredicate)
+          .count(),
+        2,
+        "{root} {text}"
+      );
+    }
+    assert_eq!(syntactic_first(text), None, "{text}");
+  }
+
+  /// Codex #323 R5: where the probe that reads a shorthand query's `}` is cut by its bound, the
+  /// `{` is left to the document, not discarded, so the query a production left in front of it is
+  /// kept on both sides of the cut: three fields, and three hundred, more than the look-ahead's
+  /// reach. One error, at the `{`, in both layers.
+  #[test]
+  fn a_shorthand_query_past_the_probes_reach_is_kept() {
+    for fields in [3usize, 300] {
+      let names: Vec<String> = (0..fields).map(|index| format!("f{index}")).collect();
+      let text = format!("type A =\n{{ {} }}", names.join(" "));
+      let at = text.find('{').expect("the query's brace");
+      let parse = parse_at("mixed", &text);
+      let tree: SyntaxNode = parse.syntax();
+      let read: Vec<K> = counted(&tree).into_iter().map(|(kind, _)| kind).collect();
+      assert_eq!(
+        read,
+        [K::TypeAliasDefinition, K::OperationDefinition],
+        "{fields} fields"
+      );
+      assert_eq!(error_starts(&parse), [at], "{fields} fields");
+      assert_eq!(
+        syntactic_first_mixed(&text).map(|(_, span, _)| span),
+        Some(at..at + 1),
+        "{fields} fields"
+      );
+    }
+  }
+
+  /// Codex #323 R5: a leading `::` at every path position, a `where` predicate's type and its
+  /// bounds, an interface, a directive's name, an extension's target, a `use` tree, a root
+  /// operation's type, a type condition and a fragment spread, is `leading-path-separator` in both
+  /// layers, reported once, and the path behind it read.
+  #[test]
+  fn a_leading_separator_at_every_path_position_is_one_code_in_both_layers() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    for text in [
+      "type Id<T> = T where T: ::Bound",
+      "type Id<T> = T where T: A & ::Bound",
+      "type Id<T> = T where ::T: Bound",
+      "type T implements ::I { f: Int }",
+      "type T implements A & ::I { f: Int }",
+      "scalar S @::d",
+      "extend scalar ::S @d",
+      "use ::a",
+      "schema { query: ::Q }",
+    ] {
+      let at = text.find("::").expect("the separator");
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from(LEADING), at..at + 2)),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        errors
+          .iter()
+          .filter(|(_, span)| *span == (at..at + 2))
+          .count(),
+        1,
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(LEADING), at..at + 2)),
+        "{text}"
+      );
+    }
+    for text in [
+      "{ ... on ::T { f } }",
+      "fragment F on ::T { f }",
+      "{ ...::F }",
+    ] {
+      let at = text.find("::").expect("the separator");
+      assert_eq!(
+        error_starts(&parse_at("mixed", text)).first(),
+        Some(&at),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(LEADING), at..at + 2)),
+        "{text}"
+      );
+    }
+  }
+
+  /// Codex #323 R6: a `where` predicate whose type takes arguments is read committed wherever no
+  /// item can start at its name, so an error inside the arguments is the clause's, in both layers
+  /// and through both doors: `G<[::Q]>: C` is `leading-path-separator` at its `::`, not a clause
+  /// that ends at `G`. Behind an operation's or a fragment's keyword the token behind the
+  /// arguments decides, read as tokens alike in both layers, and a `:` there reads the predicate
+  /// committed too.
+  #[test]
+  fn an_error_inside_a_predicates_arguments_is_the_clauses_in_both_layers() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    for text in [
+      "type A = T where T: B G<[::Q]>: C",
+      "type A = T where T: B fragment<[::Q]>: C",
+      "scalar S where T: B G<[::Q]>: C",
+    ] {
+      let at = text.find("::").expect("the separator");
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from(LEADING), at..at + 2)),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(LEADING), at..at + 2)),
+        "{text}"
+      );
+      assert_eq!(
+        error_starts(&parse_at("mixed", text)).first(),
+        Some(&at),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(LEADING), at..at + 2)),
+        "{text}"
+      );
+    }
+  }
+
+  /// Codex #323 R6: a `use` item whose tree begins with `::` is refused at the `::`,
+  /// `leading-path-separator`, through both documents' doors in both layers, and the lossless
+  /// tree keeps the `::` and the path behind it inside the item.
+  #[test]
+  fn a_use_items_leading_separator_is_one_code_through_both_doors() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    let text = "use ::Q";
+    let at = text.find("::").expect("the separator");
+    for (root, tree, errors) in at_both_roots(text) {
+      assert_eq!(errors.len(), 1, "{root}: {errors:?}");
+      assert_eq!(errors.first(), Some(&(at..at + 2)), "{root}");
+      assert_eq!(
+        counted(&tree),
+        [(K::UseDefinition, String::from(text))],
+        "{root}"
+      );
+    }
+    assert_eq!(
+      lent(&Lossless::new(), text).first(),
+      Some(&(String::from(LEADING), at..at + 2))
+    );
+    assert_eq!(
+      syntactic_first(text),
+      Some((String::from(LEADING), at..at + 2))
+    );
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some((String::from(LEADING), at..at + 2))
+    );
+  }
+
+  /// Codex #323 R7: the probe at a run's later head reads what its own decision asks of where the
+  /// probe at an earlier head stopped short of it, so no deciding token is skipped. Behind
+  /// `directive X`, the probe at `type` reads the `=` behind `B`, and both roots keep the alias
+  /// `B`, the arguments' `>` reported missing at the `=`, as the syntactic layer reports it.
+  #[test]
+  fn a_runs_later_head_reads_the_token_that_decides_it() {
+    let text = "type A = Box<directive X type B = T";
+    let at = text.rfind('=').expect("the alias's `=`");
+    for (root, tree, errors) in at_both_roots(text) {
+      assert_eq!(errors.first(), Some(&(at..at + 1)), "{root}");
+      assert_eq!(
+        counted(&tree),
+        [
+          (
+            K::TypeAliasDefinition,
+            String::from("type A = Box<directive X")
+          ),
+          (K::TypeAliasDefinition, String::from("type B = T")),
+        ],
+        "{root}"
+      );
+    }
+    let first = syntactic_first(text);
+    assert_eq!(
+      first.as_ref().map(|(_, span)| span.clone()),
+      Some(at..at + 1)
+    );
+    assert_eq!(lent(&Lossless::new(), text).first(), first.as_ref());
+  }
+
+  /// Codex #323 R7: a `where` clause reads the token behind its last predicate alone, and the one
+  /// behind that only where the first may head a predicate, so a lexical error behind a token
+  /// that ends the clause is met where the parse reads it: in both layers and through both doors,
+  /// the first error is the stray `)`.
+  #[test]
+  fn a_where_clause_reads_no_token_behind_its_end() {
+    for text in ["type A = Int where T: U ) 0x)", "scalar S where T: U ) 0x)"] {
+      let at = text.find(')').expect("the stray closer");
+      let unexpected = (String::from("smear::syntax::unexpected-token"), at..at + 1);
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&unexpected),
+        "{text}"
+      );
+      assert_eq!(syntactic_first(text), Some(unexpected.clone()), "{text}");
+      assert_eq!(
+        error_starts(&parse_at("mixed", text)).first(),
+        Some(&at),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some(unexpected),
+        "{text}"
+      );
+    }
+  }
+
+  /// Codex #323 R8: a probe reports nothing. The read that asks whether `scalar` starts an item
+  /// reads the `""` behind it, which settles that, and the string is a head a later probe of the
+  /// same loop asks at, so the read goes on behind it and meets the unknown character: a lexical
+  /// error ahead, which it reports nothing of and decides nothing on. So both layers' first error
+  /// is the `)` the typed value misses at `scalar`, at both roots, and the lossless layer reports
+  /// the `?` where its parse reads it, behind that.
+  #[test]
+  fn a_probe_reports_no_lexical_error_it_meets() {
+    let text = "const X: T = V(1 scalar\"\"?x)";
+    let at = text.find("scalar").expect("the keyword");
+    let unexpected = (
+      String::from("smear::syntax::unexpected-token"),
+      at..at + "scalar".len(),
+    );
+    let errors = lent(&Lossless::new(), text);
+    assert_eq!(errors.first(), Some(&unexpected), "{text}");
+    let unknown = text.find('?').expect("the unknown character");
+    assert!(
+      errors
+        .iter()
+        .skip(1)
+        .any(|(code, span)| code == "smear::syntax::unknown-character"
+          && *span == (unknown..unknown + 1)),
+      "{text}: {errors:?}"
+    );
+    assert_eq!(syntactic_first(text), Some(unexpected.clone()), "{text}");
+    assert_eq!(
+      error_starts(&parse_at("mixed", text)).first(),
+      Some(&at),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some(unexpected),
+      "{text}"
+    );
+  }
+
+  /// Codex #323 R8: a lexical error inside the arguments of a predicate whose type is named like a
+  /// fragment's keyword is no end of them. At a type-system root no fragment starts behind the
+  /// clause, and the predicate is read directly; at a mixed root the read ahead of the arguments
+  /// meets the error and decides nothing on it, and the predicate is read. So both layers report
+  /// the unknown character first, at both roots.
+  #[test]
+  fn a_lexical_error_in_a_predicates_arguments_is_the_predicates() {
+    let text = "type A = T where T: B fragment<X?>: C";
+    let at = text.find('?').expect("the unknown character");
+    let unknown = (String::from("smear::syntax::unknown-character"), at..at + 1);
+    assert_eq!(
+      lent(&Lossless::new(), text).first(),
+      Some(&unknown),
+      "{text}"
+    );
+    assert_eq!(syntactic_first(text), Some(unknown.clone()), "{text}");
+    assert_eq!(
+      error_starts(&parse_at("mixed", text)).first(),
+      Some(&at),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some(unknown),
+      "{text}"
+    );
+  }
+
+  /// Codex #323 R8: where no executable definition starts behind a definition, at a type-system
+  /// root, a name spelled like a fragment's keyword with a `<` behind it heads a predicate, read
+  /// directly in both layers, and the `:` it misses at `F` is both layers' first error. At a mixed
+  /// root the fragment starts behind the clause, and the text is valid in both layers.
+  #[test]
+  fn a_fragments_keyword_heads_a_predicate_where_no_fragment_starts() {
+    let text = "type A = T where T: B fragment<X> F on Y { f }";
+    let at = text.find(" F ").expect("the fragment's name") + 1;
+    let unexpected = (String::from("smear::syntax::unexpected-token"), at..at + 1);
+    assert_eq!(
+      lent(&Lossless::new(), text).first(),
+      Some(&unexpected),
+      "{text}"
+    );
+    assert_eq!(syntactic_first(text), Some(unexpected), "{text}");
+    assert_eq!(
+      error_starts(&parse_at("mixed", text)),
+      Vec::<usize>::new(),
+      "{text}"
+    );
+    assert_eq!(syntactic_first_mixed(text), None, "{text}");
+  }
+
+  /// Codex #323 R8: a run of heads longer than the look-ahead's cap reads as written in both
+  /// layers, at both roots: 260 values spelled `type`, four blanks apart, are one list with no
+  /// error. `the_probes_lex_each_token_at_most_twice` holds what the lossless layer lexes for it.
+  #[test]
+  fn a_run_longer_than_the_cap_reads_as_written_in_both_layers() {
+    let values: Vec<&str> = (0..260).map(|_| "type").collect();
+    let text = format!("const C: T = [{}]", values.join("    "));
+    for (root, _, errors) in at_both_roots(&text) {
+      assert!(errors.is_empty(), "{root}: {errors:?}");
+    }
+    assert_eq!(syntactic_first(&text), None);
+    assert!(syntactic_first_mixed(&text).is_none());
+  }
+
+  /// al8n/smear#326's residue, by design: a run left open reads an item's head as its own
+  /// continuation wherever every token of the head can be one, as the syntactic layer reads it, so
+  /// the item behind is dropped in both layers alike. `scalar S` is two type arguments here, and
+  /// both layers' first error is the one the syntactic layer makes.
+  #[test]
+  fn a_run_reads_an_items_head_it_can_continue_with() {
+    for text in ["type A = Box<T scalar S", "const C: T = [1 scalar S"] {
+      for (root, tree, _) in at_both_roots(text) {
+        assert!(!holds(&tree, K::ScalarTypeDefinition), "{root} {text}");
+      }
+      assert_eq!(
+        lent(&Lossless::new(), text).first().cloned(),
+        syntactic_first(text),
+        "{text}"
+      );
+    }
+  }
+
+  /// The names of the objects `tree` holds.
+  fn scalars_and_objects(tree: &SyntaxNode) -> Vec<String> {
+    tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::ObjectTypeDefinition)
+      .filter_map(|node: SyntaxNode| {
+        node
+          .children()
+          .find(|child: &SyntaxNode| child.kind() == K::DefinitionName)
+      })
+      .map(|name: SyntaxNode| name.text().to_string().trim().to_string())
+      .collect()
+  }
+
+  /// A `{` in a constant's name's place fails the constant as an entry, at both roots: one report,
+  /// at the `{`, and the resync takes the braces up to the next definition, so no query is built
+  /// of them. Behind a failed member the resync stops at the block's `const` and the same holds,
+  /// one report more. Where no definition follows, the fallback takes one token and the root
+  /// reports the rest, as for any failed entry; no count is pinned for that.
+  #[test]
+  fn a_brace_in_a_constants_names_place_fails_the_entry() {
+    for (text, at) in [
+      ("const { a }\nscalar S", std::slice::from_ref(&(6..7))),
+      (
+        "input I { a b: T = const { x } }\nscalar S",
+        &[12..13, 25..26][..],
+      ),
+    ] {
+      for (root, tree, errors) in at_both_roots(text) {
+        assert_eq!(errors, at, "{root} {text}");
+        assert!(!holds(&tree, K::OperationDefinition), "{root} {text}");
+        assert!(
+          holds(&tree, K::ScalarTypeDefinition),
+          "{root} {text}: `S` kept"
+        );
+      }
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        at.first().cloned(),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(_, span, _)| span),
+        at.first().cloned(),
+        "{text}"
+      );
+    }
+  }
+
+  /// What goes on behind an item's value is refused once, at the operator, and the definition
+  /// after it is kept; a block among the run's operands is read as a block (F3).
+  #[test]
+  fn a_run_at_an_items_end_is_one_report_at_its_operator() {
+    let text = "const X: i32 = 1 + type T { f: Int }";
+    for (root, tree, errors) in at_both_roots(text) {
+      assert_eq!(errors, std::slice::from_ref(&(17..18)), "{root} {text}");
+      assert_eq!(scalars_and_objects(&tree), ["T"], "{root} {text}");
+    }
+    assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(17..18));
+
+    let text = "const X: i32 = 1 + const { 2 }";
+    for (root, tree, errors) in at_both_roots(text) {
+      assert_eq!(errors, std::slice::from_ref(&(17..18)), "{root} {text}");
+      assert!(holds(&tree, K::ConstBlock), "{root} {text}: the block");
+    }
+    assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(17..18));
+  }
+
+  /// Whether a run at an item's end meets the next item's name is read across any trivia behind
+  /// the name, so a comment between the keyword and the name keeps the item as a blank does: one
+  /// report, at the operator, in both layers, and the scalar kept at both roots (Codex #323 R1,
+  /// F3).
+  #[test]
+  fn a_run_meets_the_next_item_across_any_trivia() {
+    for text in [
+      "const C: T = 1 +\nscalar S",
+      "const C: T = 1 +\nscalar # comment\nS",
+      "const C: T = 1 +\nscalar   \n\n  S",
+    ] {
+      for (root, tree, errors) in at_both_roots(text) {
+        assert_eq!(errors, std::slice::from_ref(&(15..16)), "{root} {text}");
+        let scalars: Vec<String> = counted(&tree)
+          .into_iter()
+          .filter(|(kind, _)| *kind == K::ScalarTypeDefinition)
+          .map(|(_, written)| written)
+          .collect();
+        assert_eq!(scalars.len(), 1, "{root} {text}: {scalars:?}");
+        assert!(scalars[0].starts_with("scalar"), "{root} {text}");
+        assert!(scalars[0].ends_with('S'), "{root} {text}");
+      }
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(15..16),
+        "{text}"
+      );
+    }
+  }
+
+  /// A block at an item's end that ends on a dangling operator turns the block's mode off at its
+  /// `}`: the comma after it is trivia again, the enum behind it holds its two values, and the one
+  /// report is at the `}`.
+  #[test]
+  fn the_mode_is_off_after_a_block_at_an_items_end() {
+    let text = "const X: i32 = const { 1 + }\nenum E { A, B }";
+    let parsed = read(text);
+    assert_eq!(parsed.reports, 1, "{text}");
+    assert_eq!(error_spans(text), std::slice::from_ref(&(27..28)), "{text}");
+    let values = first_of(&parsed.tree, K::EnumValuesDefinition);
+    assert_eq!(
+      values
+        .children()
+        .filter(|node: &SyntaxNode| node.kind() == K::EnumValueDefinition)
+        .count(),
+      2,
+      "{text}"
+    );
+    assert!(
+      values
+        .descendants_with_tokens()
+        .any(|element| element.kind() == K::Comma),
+      "{text}: the comma is a trivia leaf"
+    );
+  }
+
+  /// An executable document holds no constant: both layers refuse at `const`, as at any other
+  /// type-system keyword.
+  #[test]
+  fn a_constant_in_an_executable_document_is_refused_at_its_keyword() {
+    use smear::parser::graphqlx::{
+      GraphQLx,
+      ast::ExecutableDocument,
+      error::GraphqlxErrors,
+      syntactic::{GraphqlxLexer, executable_document},
+    };
+    use tokora::{Parse as _, Parser};
+
+    let text = "const X: i32 = 1";
+    let errors: Vec<Range<usize>> = parse_executable_document(text)
+      .diagnostics()
+      .iter()
+      .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+      .map(|diagnostic| diagnostic.span())
+      .collect();
+    assert_eq!(errors.first(), Some(&(0..5)), "{errors:?}");
+    let refused: GraphqlxErrors<&str> = Parser::with_parser::<
+      '_,
+      GraphqlxLexer<'_, str>,
+      ExecutableDocument<&str>,
+      GraphqlxErrors<&str>,
+      _,
+      GraphQLx,
+    >(executable_document)
+    .parse_str(text)
+    .expect_err("an executable document holds no constant");
+    let first = refused.iter().next().expect("one error");
+    let span = first.primary().span().expect("a span");
+    assert_eq!(span.start()..span.end(), 0..5);
+  }
+
+  /// A header list that lost its `)` in front of a constant: the list's last name is `const`, an
+  /// argument's, and both layers' first error is the `:` it misses, at `X`. The lossless layer's
+  /// stop leaves the constant, which the root then reads.
+  #[test]
+  fn a_header_list_that_lost_its_closer_leaves_a_constant_behind_it() {
+    let text = "type T @d(x: 1 const X: i32 = 1";
+    let errors = lent(&Lossless::new(), text);
+    assert_eq!(
+      errors.first().map(|(_, span)| span.clone()),
+      Some(21..22),
+      "{errors:?}"
+    );
+    assert_eq!(errors.first().cloned(), syntactic_first(text), "{text}");
+    assert!(holds(&read(text).tree, K::ConstDefinition), "{text}");
+  }
+
+  /// A location spelled `const` ends the locations where a constant's name, its `:` and its type's
+  /// first step follow it, the location rule's head for a constant (Codex #323 R1, F4; it was
+  /// follow-up A4 on #305): the root reads the constant, and the first error is the location's, at
+  /// `const`, as the syntactic layer's is. A word of the same length that names nothing is a
+  /// location still, and the constant behind it is lost.
+  #[test]
+  fn a_location_spelled_const_ends_the_locations_in_front_of_a_constant() {
+    let text = "directive @d on const X: i32 = 1";
+    let control = "directive @d on konst X: i32 = 1";
+    holds_location_rows(&[
+      (
+        text,
+        BOTH,
+        &[
+          (K::DirectiveDefinition, "directive @d on"),
+          (K::ConstDefinition, "const X: i32 = 1"),
+        ],
+        &[],
+        Some(("const", 0)),
+      ),
+      (
+        control,
+        BOTH,
+        &[(K::DirectiveDefinition, "directive @d on konst")],
+        &["konst"],
+        Some(("konst", 0)),
+      ),
+    ]);
+    for (root, tree, _) in at_both_roots(control) {
+      assert!(!holds(&tree, K::ConstDefinition), "{root} {control}");
+    }
+    assert_eq!(
+      syntactic_first(text).map(|(_, span)| span),
+      Some(16..21),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first(control).map(|(_, span)| span),
+      Some(16..21),
+      "{control}"
+    );
+  }
+
+  /// A constant's type cut short is the type's own report and nothing of the constant's: at the
+  /// end of input the end, then the `[` left open; at a module's `}` the one report the list
+  /// makes there (F4).
+  #[test]
+  fn a_constants_truncated_type_is_the_types_report_alone() {
+    let text = "const X: [";
+    let errors = lent(&Lossless::new(), text);
+    assert_eq!(
+      errors
+        .iter()
+        .map(|(_, span)| span.clone())
+        .collect::<Vec<_>>(),
+      [10..10, 9..10],
+      "{text}: {errors:?}"
+    );
+    assert_eq!(errors.first().cloned(), syntactic_first(text), "{text}");
+
+    let text = "mod m { const X: [T }";
+    assert_eq!(error_spans(text), std::slice::from_ref(&(20..21)), "{text}");
+    assert_eq!(syntactic_first(text).map(|(_, span)| span), Some(20..21));
+  }
+
+  /// A constant's type parameters cut short at the end of input are two reports at the one `<`:
+  /// the refusal of the parameters, then the `<` left open. The constant adds nothing behind
+  /// them. A truncation of a refused part, pinned as the gate's first option for F4 rules.
+  #[test]
+  fn a_constants_truncated_type_parameters_are_two_reports_at_the_angle() {
+    let text = "const MAX<T";
+    assert_eq!(
+      lent(&Lossless::new(), text),
+      [
+        (String::from("smear::syntax::unexpected-token"), 9..10),
+        (String::from("smear::syntax::unclosed-delimiter"), 9..10),
+      ],
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first(text),
+      Some((String::from("smear::syntax::unexpected-token"), 9..10)),
+      "{text}"
+    );
+  }
+
+  // ── #321's first Codex round ───────────────────────────────────────────────────────────────
+
+  /// A closer no production around an operand reads, standing where the operand should, closes
+  /// nothing: it is the operand's junk, one report, and the run behind it stops in front of the
+  /// next operator, so the expression keeps what follows it.
+  #[test]
+  fn a_stray_closer_where_an_operand_stands_keeps_the_rest_of_the_expression() {
+    let text = "input I { a: T = const { 1 + ) * 2 } }";
+    let errors = lent(&Lossless::new(), text);
+    assert_eq!(
+      errors,
+      [(String::from("smear::syntax::unexpected-token"), 29..30)],
+      "{text}"
+    );
+    assert_eq!(syntactic_first(text), errors.first().cloned(), "{text}");
+    let parsed = read(text);
+    let expression = first_of(&first_of(&parsed.tree, K::ConstBlock), K::Expression);
+    assert_eq!(
+      significant(&expression),
+      [K::IntValue, K::Plus, K::Error, K::Asterisk, K::IntValue],
+      "{text}: `* 2` stays in the expression"
+    );
+  }
+
+  /// The same class at the two other places a block's productions met a closer that nothing around
+  /// them reads: a type's place inside a typed form's arguments, and a typed form's body. Each is
+  /// one report, at the closer, in both layers.
+  #[test]
+  fn a_stray_closer_in_a_typed_forms_type_or_body_is_one_report() {
+    for (text, at) in [
+      ("input I { a: T = const { Box<[)]>(1) } }", 30..31),
+      ("input I { a: T = const { Box<u8> ) } }", 33..34),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors,
+        [(String::from("smear::syntax::unexpected-token"), at)],
+        "{text}"
+      );
+      assert_eq!(syntactic_first(text), errors.first().cloned(), "{text}");
+    }
+  }
+
+  /// Type arguments that hold no type are refused at their `>`, against a type, in both layers, at
+  /// whatever depth a typed form's arguments nest them, in a block and out of one.
+  #[test]
+  fn empty_type_arguments_nested_in_a_typed_form_are_one_error_in_both_layers() {
+    for (text, at) in [
+      ("input I { a: T = const { Outer<Inner<>>(1) } }", 37..38),
+      ("input I { a: T = const { A<B<C<>>>(1) } }", 31..32),
+      ("input I { a: T = Outer<Inner<>>(1) }", 29..30),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from("smear::syntax::unexpected-token"), at)),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(syntactic_first(text), errors.first().cloned(), "{text}");
+    }
   }
 
   // ── Through the analyzer ───────────────────────────────────────────────────────────────────

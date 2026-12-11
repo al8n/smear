@@ -1,0 +1,9 @@
+union Json = string | f64 | [Json]
+
+union U = A | B = A
+
+union V = A | B = const { A {} }
+
+union N = i32! | String
+
+extend union U = [A]

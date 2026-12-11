@@ -1,5 +1,6 @@
 //! The four type kinds GraphQLx lets implement interfaces where GraphQL does not — scalars, enums,
-//! unions and input objects — as definitions and as extensions.
+//! unions and input objects — as definitions and as extensions, and the field and interface
+//! definitions, which GraphQLx lets write a default.
 //!
 //! Each carrier is GraphQL's type-system carrier of the same name with an `implements` slot after
 //! its name, and a scalar definition carries a `where` clause after its directives as well. GraphQL
@@ -7,8 +8,16 @@
 //! only with `graphql`, and the GraphQLx aliases bind these instead. An extension's payload names
 //! each nonempty form the grammar allows, as the object extension's does: interfaces alone, or
 //! directives or the kind's own body with optional interfaces before them.
+//!
+//! A field definition is GraphQL's with a default between its type and its directives, and an
+//! interface definition GraphQL's with a default after its fields, so each is GraphQLx's own here
+//! too, and GraphQL's keeps its shape. A scalar, an enum and a union definition write a default at
+//! their end as well. A default is boxed, so that a definition that writes none, which is nearly
+//! every one, pays the eight bytes of an empty pointer and not the size of a value. A carrier with
+//! a default is not `Copy`, and neither are its components.
 
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
+use std::boxed::Box;
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
@@ -19,6 +28,41 @@ use crate::type_system::{ExtensionDirectives, ExtensionFields};
 
 macro_rules! impl_node_traits {
   (
+    $node:ident<$($generic:ident),+>,
+    $components:ident,
+    ($($component:ty),+),
+    ($($field:ident),+),
+    [$($used:ident),+]
+  ) => {
+    impl_node_traits!(
+      @impl [Copy]
+      $node<$($generic),+>,
+      $components,
+      ($($component),+),
+      ($($field),+),
+      [$($used),+]
+    );
+  };
+  // A carrier that holds a box: its components hold the box too, so neither is `Copy`.
+  (
+    no_copy
+    $node:ident<$($generic:ident),+>,
+    $components:ident,
+    ($($component:ty),+),
+    ($($field:ident),+),
+    [$($used:ident),+]
+  ) => {
+    impl_node_traits!(
+      @impl []
+      $node<$($generic),+>,
+      $components,
+      ($($component),+),
+      ($($field),+),
+      [$($used),+]
+    );
+  };
+  (
+    @impl [$($copy:ident)?]
     $node:ident<$($generic:ident),+>,
     $components:ident,
     ($($component:ty),+),
@@ -40,7 +84,7 @@ macro_rules! impl_node_traits {
     }
 
     #[doc = concat!("`", stringify!($node), "` taken apart: every field, in the order it is written.")]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, $($copy,)? PartialEq, Eq)]
     pub struct $components<$($used),+> {
       $(
         #[doc = concat!("The node's `", stringify!($field), "`.")]
@@ -59,33 +103,43 @@ macro_rules! impl_node_traits {
   };
 }
 
-/// A scalar type definition, with the interfaces it implements and the `where` clause that ends
-/// it.
-#[derive(Debug, Clone, PartialEq, Eq, Copy)]
-pub struct ScalarTypeDefinition<Name, Implements, Directives, WhereClause, Span = SimpleSpan> {
+/// A scalar type definition, with the interfaces it implements, its `where` clause and the default
+/// that ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScalarTypeDefinition<
+  Name,
+  Implements,
+  Directives,
+  WhereClause,
+  DefaultValue,
+  Span = SimpleSpan,
+> {
   span: Span,
   name: Name,
   implements: Option<Implements>,
   directives: Option<Directives>,
   where_clause: Option<WhereClause>,
+  default_value: Option<Box<DefaultValue>>,
 }
 
 impl_node_traits!(
-  ScalarTypeDefinition<Name, Implements, Directives, WhereClause, Span>,
+  no_copy
+  ScalarTypeDefinition<Name, Implements, Directives, WhereClause, DefaultValue, Span>,
   ScalarTypeDefinitionComponents,
   (
     Span,
     Name,
     Option<Implements>,
     Option<Directives>,
-    Option<WhereClause>
+    Option<WhereClause>,
+    Option<Box<DefaultValue>>
   ),
-  (span, name, implements, directives, where_clause),
-  [Name, Implements, Directives, WhereClause, Span]
+  (span, name, implements, directives, where_clause, default_value),
+  [Name, Implements, Directives, WhereClause, DefaultValue, Span]
 );
 
-impl<Name, Implements, Directives, WhereClause, Span>
-  ScalarTypeDefinition<Name, Implements, Directives, WhereClause, Span>
+impl<Name, Implements, Directives, WhereClause, DefaultValue, Span>
+  ScalarTypeDefinition<Name, Implements, Directives, WhereClause, DefaultValue, Span>
 {
   /// Creates a scalar type definition in source order.
   #[inline]
@@ -95,6 +149,7 @@ impl<Name, Implements, Directives, WhereClause, Span>
     implements: Option<Implements>,
     directives: Option<Directives>,
     where_clause: Option<WhereClause>,
+    default_value: Option<Box<DefaultValue>>,
   ) -> Self {
     Self {
       span,
@@ -102,6 +157,7 @@ impl<Name, Implements, Directives, WhereClause, Span>
       implements,
       directives,
       where_clause,
+      default_value,
     }
   }
 
@@ -129,39 +185,58 @@ impl<Name, Implements, Directives, WhereClause, Span>
     self.directives.as_ref()
   }
 
-  /// Returns the optional `where` clause, which ends the definition.
+  /// Returns the optional `where` clause.
   #[inline]
   pub const fn where_clause(&self) -> Option<&WhereClause> {
     self.where_clause.as_ref()
   }
+
+  /// Returns the scalar's default, if one is written, which ends the definition.
+  ///
+  /// It is written at an item's end, so no typed object stands at its top: the value at its top is
+  /// never a typed object, though one may stand inside a block or an aggregate it holds.
+  #[inline]
+  pub fn default_value(&self) -> Option<&DefaultValue> {
+    self.default_value.as_deref()
+  }
 }
 
-/// An enum type definition, with the interfaces it implements.
-#[derive(Debug, Clone, PartialEq, Eq, Copy)]
-pub struct EnumTypeDefinition<Name, Implements, Directives, EnumValues, Span = SimpleSpan> {
+/// An enum type definition, with the interfaces it implements and the default that ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumTypeDefinition<
+  Name,
+  Implements,
+  Directives,
+  EnumValues,
+  DefaultValue,
+  Span = SimpleSpan,
+> {
   span: Span,
   name: Name,
   implements: Option<Implements>,
   directives: Option<Directives>,
   enum_values_definition: Option<EnumValues>,
+  default_value: Option<Box<DefaultValue>>,
 }
 
 impl_node_traits!(
-  EnumTypeDefinition<Name, Implements, Directives, EnumValues, Span>,
+  no_copy
+  EnumTypeDefinition<Name, Implements, Directives, EnumValues, DefaultValue, Span>,
   EnumTypeDefinitionComponents,
   (
     Span,
     Name,
     Option<Implements>,
     Option<Directives>,
-    Option<EnumValues>
+    Option<EnumValues>,
+    Option<Box<DefaultValue>>
   ),
-  (span, name, implements, directives, enum_values_definition),
-  [Name, Implements, Directives, EnumValues, Span]
+  (span, name, implements, directives, enum_values_definition, default_value),
+  [Name, Implements, Directives, EnumValues, DefaultValue, Span]
 );
 
-impl<Name, Implements, Directives, EnumValues, Span>
-  EnumTypeDefinition<Name, Implements, Directives, EnumValues, Span>
+impl<Name, Implements, Directives, EnumValues, DefaultValue, Span>
+  EnumTypeDefinition<Name, Implements, Directives, EnumValues, DefaultValue, Span>
 {
   /// Creates an enum type definition in source order.
   #[inline]
@@ -171,6 +246,7 @@ impl<Name, Implements, Directives, EnumValues, Span>
     implements: Option<Implements>,
     directives: Option<Directives>,
     enum_values_definition: Option<EnumValues>,
+    default_value: Option<Box<DefaultValue>>,
   ) -> Self {
     Self {
       span,
@@ -178,6 +254,7 @@ impl<Name, Implements, Directives, EnumValues, Span>
       implements,
       directives,
       enum_values_definition,
+      default_value,
     }
   }
 
@@ -210,34 +287,54 @@ impl<Name, Implements, Directives, EnumValues, Span>
   pub const fn enum_values_definition(&self) -> Option<&EnumValues> {
     self.enum_values_definition.as_ref()
   }
+
+  /// Returns the enum's default, if one is written, which ends the definition.
+  ///
+  /// It is written at an item's end, so no typed object stands at its top: the value at its top is
+  /// never a typed object, though one may stand inside a block or an aggregate it holds.
+  #[inline]
+  pub fn default_value(&self) -> Option<&DefaultValue> {
+    self.default_value.as_deref()
+  }
 }
 
-/// A union type definition, with the interfaces it implements.
-#[derive(Debug, Clone, PartialEq, Eq, Copy)]
-pub struct UnionTypeDefinition<Name, Implements, Directives, MemberTypes, Span = SimpleSpan> {
+/// A union type definition, with the interfaces it implements and the default that ends it. A
+/// union with no members has no default: the `=` after its directives opens its members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnionTypeDefinition<
+  Name,
+  Implements,
+  Directives,
+  MemberTypes,
+  DefaultValue,
+  Span = SimpleSpan,
+> {
   span: Span,
   name: Name,
   implements: Option<Implements>,
   directives: Option<Directives>,
   member_types: Option<MemberTypes>,
+  default_value: Option<Box<DefaultValue>>,
 }
 
 impl_node_traits!(
-  UnionTypeDefinition<Name, Implements, Directives, MemberTypes, Span>,
+  no_copy
+  UnionTypeDefinition<Name, Implements, Directives, MemberTypes, DefaultValue, Span>,
   UnionTypeDefinitionComponents,
   (
     Span,
     Name,
     Option<Implements>,
     Option<Directives>,
-    Option<MemberTypes>
+    Option<MemberTypes>,
+    Option<Box<DefaultValue>>
   ),
-  (span, name, implements, directives, member_types),
-  [Name, Implements, Directives, MemberTypes, Span]
+  (span, name, implements, directives, member_types, default_value),
+  [Name, Implements, Directives, MemberTypes, DefaultValue, Span]
 );
 
-impl<Name, Implements, Directives, MemberTypes, Span>
-  UnionTypeDefinition<Name, Implements, Directives, MemberTypes, Span>
+impl<Name, Implements, Directives, MemberTypes, DefaultValue, Span>
+  UnionTypeDefinition<Name, Implements, Directives, MemberTypes, DefaultValue, Span>
 {
   /// Creates a union type definition in source order.
   #[inline]
@@ -247,6 +344,7 @@ impl<Name, Implements, Directives, MemberTypes, Span>
     implements: Option<Implements>,
     directives: Option<Directives>,
     member_types: Option<MemberTypes>,
+    default_value: Option<Box<DefaultValue>>,
   ) -> Self {
     Self {
       span,
@@ -254,6 +352,7 @@ impl<Name, Implements, Directives, MemberTypes, Span>
       implements,
       directives,
       member_types,
+      default_value,
     }
   }
 
@@ -285,6 +384,15 @@ impl<Name, Implements, Directives, MemberTypes, Span>
   #[inline]
   pub const fn member_types(&self) -> Option<&MemberTypes> {
     self.member_types.as_ref()
+  }
+
+  /// Returns the union's default, if one is written, which ends the definition.
+  ///
+  /// It is written at an item's end, so no typed object stands at its top: the value at its top is
+  /// never a typed object, though one may stand inside a block or an aggregate it holds.
+  #[inline]
+  pub fn default_value(&self) -> Option<&DefaultValue> {
+    self.default_value.as_deref()
   }
 }
 
@@ -361,6 +469,191 @@ impl<Name, Implements, Directives, Fields, Span>
   #[inline]
   pub const fn fields_definition(&self) -> Option<&Fields> {
     self.fields_definition.as_ref()
+  }
+}
+
+/// A field definition in an object or interface type: GraphQL's, with a default between its type
+/// and its directives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDefinition<Name, Arguments, Type, DefaultValue, Directives, Span = SimpleSpan> {
+  span: Span,
+  name: Name,
+  arguments_definition: Option<Arguments>,
+  ty: Type,
+  default_value: Option<Box<DefaultValue>>,
+  directives: Option<Directives>,
+}
+
+impl_node_traits!(
+  no_copy
+  FieldDefinition<Name, Arguments, Type, DefaultValue, Directives, Span>,
+  FieldDefinitionComponents,
+  (
+    Span,
+    Name,
+    Option<Arguments>,
+    Type,
+    Option<Box<DefaultValue>>,
+    Option<Directives>
+  ),
+  (span, name, arguments_definition, ty, default_value, directives),
+  [Name, Arguments, Type, DefaultValue, Directives, Span]
+);
+
+impl<Name, Arguments, Type, DefaultValue, Directives, Span>
+  FieldDefinition<Name, Arguments, Type, DefaultValue, Directives, Span>
+{
+  /// Creates a field definition in source order.
+  #[inline]
+  pub const fn new(
+    span: Span,
+    name: Name,
+    arguments_definition: Option<Arguments>,
+    ty: Type,
+    default_value: Option<Box<DefaultValue>>,
+    directives: Option<Directives>,
+  ) -> Self {
+    Self {
+      span,
+      name,
+      arguments_definition,
+      ty,
+      default_value,
+      directives,
+    }
+  }
+
+  /// Returns the complete definition span.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the field name.
+  #[inline]
+  pub const fn name(&self) -> &Name {
+    &self.name
+  }
+
+  /// Returns the optional arguments definition.
+  #[inline]
+  pub const fn arguments_definition(&self) -> Option<&Arguments> {
+    self.arguments_definition.as_ref()
+  }
+
+  /// Returns the field type.
+  #[inline]
+  pub const fn ty(&self) -> &Type {
+    &self.ty
+  }
+
+  /// Returns the field's default, if one is written.
+  #[inline]
+  pub fn default_value(&self) -> Option<&DefaultValue> {
+    self.default_value.as_deref()
+  }
+
+  /// Returns the optional directive collection.
+  #[inline]
+  pub const fn directives(&self) -> Option<&Directives> {
+    self.directives.as_ref()
+  }
+}
+
+/// An interface type definition: GraphQL's, with the default that ends it after its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceTypeDefinition<
+  Name,
+  Implements,
+  Directives,
+  Fields,
+  DefaultValue,
+  Span = SimpleSpan,
+> {
+  span: Span,
+  name: Name,
+  implements: Option<Implements>,
+  directives: Option<Directives>,
+  fields_definition: Option<Fields>,
+  default_value: Option<Box<DefaultValue>>,
+}
+
+impl_node_traits!(
+  no_copy
+  InterfaceTypeDefinition<Name, Implements, Directives, Fields, DefaultValue, Span>,
+  InterfaceTypeDefinitionComponents,
+  (
+    Span,
+    Name,
+    Option<Implements>,
+    Option<Directives>,
+    Option<Fields>,
+    Option<Box<DefaultValue>>
+  ),
+  (span, name, implements, directives, fields_definition, default_value),
+  [Name, Implements, Directives, Fields, DefaultValue, Span]
+);
+
+impl<Name, Implements, Directives, Fields, DefaultValue, Span>
+  InterfaceTypeDefinition<Name, Implements, Directives, Fields, DefaultValue, Span>
+{
+  /// Creates an interface type definition in source order.
+  #[inline]
+  pub const fn new(
+    span: Span,
+    name: Name,
+    implements: Option<Implements>,
+    directives: Option<Directives>,
+    fields_definition: Option<Fields>,
+    default_value: Option<Box<DefaultValue>>,
+  ) -> Self {
+    Self {
+      span,
+      name,
+      implements,
+      directives,
+      fields_definition,
+      default_value,
+    }
+  }
+
+  /// Returns the complete definition span.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the interface name.
+  #[inline]
+  pub const fn name(&self) -> &Name {
+    &self.name
+  }
+
+  /// Returns the optional implements clause.
+  #[inline]
+  pub const fn implements(&self) -> Option<&Implements> {
+    self.implements.as_ref()
+  }
+
+  /// Returns the optional directive collection.
+  #[inline]
+  pub const fn directives(&self) -> Option<&Directives> {
+    self.directives.as_ref()
+  }
+
+  /// Returns the optional fields definition.
+  #[inline]
+  pub const fn fields_definition(&self) -> Option<&Fields> {
+    self.fields_definition.as_ref()
+  }
+
+  /// Returns the interface's default, if one is written, which ends the definition.
+  ///
+  /// It is written at an item's end, so no typed object stands at its top: the value at its top is
+  /// never a typed object, though one may stand inside a block or an aggregate it holds.
+  #[inline]
+  pub fn default_value(&self) -> Option<&DefaultValue> {
+    self.default_value.as_deref()
   }
 }
 

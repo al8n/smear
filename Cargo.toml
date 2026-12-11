@@ -95,7 +95,7 @@ derive_more = { version = "2", default-features = false, features = ["unwrap", "
 # one, `cargo publish` would drop the git source and verify each package against the registry
 # release that key names, not the commit every build here uses. Without one, it refuses to
 # package, which is right while the pin stands.
-tokora = { git = "https://github.com/al8n/tokora", rev = "68af905c4ec4fc5ecad48f09b5e979dbbf02283f", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
+tokora = { git = "https://github.com/al8n/tokora", rev = "34ed789e72e7da868f788ad20c9af89ea358e24b", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
 
 paste = "1"
 thiserror = { version = "2", default-features = false }

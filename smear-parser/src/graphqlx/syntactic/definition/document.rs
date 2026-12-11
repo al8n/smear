@@ -14,8 +14,10 @@ use super::*;
 use crate::graphqlx::ast::{ModDefinition, Nested, TypeSystemItem};
 
 /// Enters a type-system-definition tail after its leading keyword was consumed
-/// and classified by fused dispatch.
-pub(crate) fn type_system_definition_after_keyword<'inp, Src, Ctx>(
+/// and classified by fused dispatch. `QUERIES` says whether a query may begin after the definition,
+/// which a default at its end reads: at a mixed document's root, and for a definition parsed on its
+/// own.
+pub(crate) fn type_system_definition_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   keyword: ContextualKeyword,
   start: usize,
@@ -42,7 +44,8 @@ where
       super::schema::schema_after_keyword(inp, start).map(TypeSystemDefinition::Schema)
     }
     ContextualKeyword::Directive => {
-      super::directive::directive_after_keyword(inp, start).map(TypeSystemDefinition::Directive)
+      super::directive::directive_after_keyword::<Src, Ctx, QUERIES>(inp, start)
+        .map(TypeSystemDefinition::Directive)
     }
     keyword @ (ContextualKeyword::Scalar
     | ContextualKeyword::Type
@@ -50,14 +53,18 @@ where
     | ContextualKeyword::Union
     | ContextualKeyword::Enum
     | ContextualKeyword::Input) => {
-      super::type_definition::type_definition_after_keyword(inp, keyword, start)
-        .map(TypeSystemDefinition::Type)
+      super::type_definition::type_definition_after_keyword::<Src, Ctx, QUERIES>(
+        inp, keyword, start,
+      )
+      .map(TypeSystemDefinition::Type)
     }
     _ => expected_definition_phase(inp, Expectation::Production("a type-system definition")),
   }
 }
 
-fn described_after_string<'inp, Src, Ctx>(
+/// A type-system definition after its leading description, `QUERIES` saying whether a query may
+/// begin after it.
+fn described_after_string<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   description: StringValue<GraphqlxSlice<'inp, Src>>,
 ) -> Result<DescribedTypeSystemDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -79,15 +86,16 @@ where
   GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let start = description.span().start();
-  type_system_definition(inp).map(|definition| {
+  type_system_definition_body::<Src, Ctx, QUERIES>(inp).map(|definition| {
     let end = definition.span().end();
     Described::new(SimpleSpan::new(start, end), Some(description), definition)
   })
 }
 
 /// A type-system item after its leading description: a module, whose description is its own, or a
-/// type-system definition, which the description decorates.
-fn described_item_after_string<'inp, Src, Ctx>(
+/// type-system definition, which the description decorates. `QUERIES` says whether a query may
+/// begin after the item.
+fn described_item_after_string<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   description: StringValue<GraphqlxSlice<'inp, Src>>,
 ) -> Result<TypeSystemItem<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -110,13 +118,26 @@ where
 {
   // `peek_head_map`, not a raw `peek`: a scanner stop must not read as "no `mod` here" and send a
   // module down the definition path — smear issue #177.
-  let module = inp.peek_head_map(|token| keyword_of(token.data) == Some(ContextualKeyword::Mod))?;
-  if module == Some(true) {
-    take_contextual_keyword(inp, ContextualKeyword::Mod)?;
-    let start = description.span().start();
-    return mod_definition_after_keyword(inp, start, Some(description)).map(TypeSystemItem::Mod);
+  let keyword = inp.peek_head_map(|token| keyword_of(token.data))?.flatten();
+  match keyword {
+    Some(ContextualKeyword::Mod) => {
+      take_contextual_keyword(inp, ContextualKeyword::Mod)?;
+      let start = description.span().start();
+      return mod_definition_after_keyword(inp, start, Some(description)).map(TypeSystemItem::Mod);
+    }
+    Some(ContextualKeyword::Const) => {
+      take_contextual_keyword(inp, ContextualKeyword::Const)?;
+      let start = description.span().start();
+      return super::constant::const_item_after_keyword::<
+        Src,
+        Ctx,
+        TypeSystemItem<GraphqlxSlice<'inp, Src>>,
+        QUERIES,
+      >(inp, start, Some(description));
+    }
+    _ => {}
   }
-  described_after_string(inp, description).map(TypeSystemItem::Definition)
+  described_after_string::<Src, Ctx, QUERIES>(inp, description).map(TypeSystemItem::Definition)
 }
 
 /// A module's body, `{ ModItem* }`, and the span of its braces.
@@ -233,45 +254,75 @@ definition_parser!(
   inp,
   TypeSystemDefinition<GraphqlxSlice<'inp, Src>>,
   [contextual, expressions],
+  { type_system_definition_body::<Src, Ctx, true>(inp) }
+);
+
+/// [`type_system_definition`]'s dispatch, `QUERIES` saying whether a query may begin after the
+/// definition: a definition parsed on its own reads as at a mixed document's root, and a described
+/// one at a type-system document's root or in a module's body reads as there.
+fn type_system_definition_body<'inp, Src, Ctx, const QUERIES: bool>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<TypeSystemDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  let identifier_head = |Spanned { span, data: token }: Spanned<
+    GraphqlxToken<'inp, Src>,
+    SimpleSpan,
+  >,
+                         inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+    let kind = token.kind();
+    let keyword = keyword_of(&token);
+    match token {
+      GraphqlxToken::<'inp, Src>::Identifier(_) => match keyword {
+        Some(
+          keyword @ (ContextualKeyword::Schema
+          | ContextualKeyword::Directive
+          | ContextualKeyword::Scalar
+          | ContextualKeyword::Type
+          | ContextualKeyword::Interface
+          | ContextualKeyword::Union
+          | ContextualKeyword::Enum
+          | ContextualKeyword::Input),
+        ) => type_system_definition_after_keyword::<Src, Ctx, QUERIES>(inp, keyword, span.start()),
+        _ => Err(
+          DialectGraphqlxError::unexpected_token(
+            kind,
+            Expectation::Production("a type-system definition"),
+            span,
+          )
+          .into(),
+        ),
+      },
+      _ => {
+        unreachable!("fused GraphQLx type-system-definition arm received a non-identifier token")
+      }
+    }
+  };
+  match (identifier_head,)
+    .fused_dispatch_on_kind(&[SyntacticTokenKind::Identifier])
+    .try_parse_input(inp)?
   {
-    let identifier_head =
-      |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
-       inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
-        let kind = token.kind();
-        let keyword = keyword_of(&token);
-        match token {
-          GraphqlxToken::<'inp, Src>::Identifier(_) => match keyword {
-            Some(
-              keyword @ (ContextualKeyword::Schema
-              | ContextualKeyword::Directive
-              | ContextualKeyword::Scalar
-              | ContextualKeyword::Type
-              | ContextualKeyword::Interface
-              | ContextualKeyword::Union
-              | ContextualKeyword::Enum
-              | ContextualKeyword::Input),
-            ) => type_system_definition_after_keyword(inp, keyword, span.start()),
-            _ => Err(
-              DialectGraphqlxError::unexpected_token(
-                kind,
-                Expectation::Production("a type-system definition"),
-                span,
-              )
-              .into(),
-            ),
-          },
-          _ => unreachable!("fused GraphQLx type-system-definition arm received a non-identifier token"),
-        }
-      };
-    match (identifier_head,)
-      .fused_dispatch_on_kind(&[SyntacticTokenKind::Identifier])
-      .try_parse_input(inp)?
-    {
-      ParseAttempt::Accept(definition) => Ok(definition),
-      ParseAttempt::Decline => expected_definition_phase(inp, Expectation::Production("a type-system definition")),
+    ParseAttempt::Accept(definition) => Ok(definition),
+    ParseAttempt::Decline => {
+      expected_definition_phase(inp, Expectation::Production("a type-system definition"))
     }
   }
-);
+}
 
 definition_parser!(
   /// Parses a GraphQLx type-system definition with one optional description.
@@ -308,7 +359,7 @@ definition_parser!(
       |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
        inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
         GraphqlxToken::<'inp, Src>::LitInlineStr(value) => {
-          described_after_string(inp, StringValue::new(span, value.into()))
+          described_after_string::<Src, Ctx, true>(inp, StringValue::new(span, value.into()))
             .map(TypeSystemDefinitionOrExtension::Definition)
         }
         _ => unreachable!("fused GraphQLx type-system-entry arm received a non-inline string"),
@@ -317,7 +368,7 @@ definition_parser!(
       |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
        inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
         GraphqlxToken::<'inp, Src>::LitBlockStr(value) => {
-          described_after_string(inp, StringValue::new(span, value.into()))
+          described_after_string::<Src, Ctx, true>(inp, StringValue::new(span, value.into()))
             .map(TypeSystemDefinitionOrExtension::Definition)
         }
         _ => unreachable!("fused GraphQLx type-system-entry arm received a non-block string"),
@@ -329,11 +380,13 @@ definition_parser!(
         let keyword = keyword_of(&token);
         match token {
           GraphqlxToken::<'inp, Src>::Identifier(_) => match keyword {
-            Some(ContextualKeyword::Extend) => super::extension::type_system_extension_after_extend(
-              inp,
-              span.start(),
-            )
-            .map(TypeSystemDefinitionOrExtension::Extension),
+            Some(ContextualKeyword::Extend) => {
+              super::extension::type_system_extension_after_extend::<Src, Ctx, true>(
+                inp,
+                span.start(),
+              )
+              .map(TypeSystemDefinitionOrExtension::Extension)
+            }
             Some(
               keyword @ (ContextualKeyword::Schema
               | ContextualKeyword::Directive
@@ -343,10 +396,11 @@ definition_parser!(
               | ContextualKeyword::Union
               | ContextualKeyword::Enum
               | ContextualKeyword::Input),
-            ) => type_system_definition_after_keyword(inp, keyword, span.start()).map(|definition| {
-              let span = *definition.span();
-              TypeSystemDefinitionOrExtension::Definition(Described::new(span, None, definition))
-            }),
+            ) => type_system_definition_after_keyword::<Src, Ctx, true>(inp, keyword, span.start())
+              .map(|definition| {
+                let span = *definition.span();
+                TypeSystemDefinitionOrExtension::Definition(Described::new(span, None, definition))
+              }),
             _ => Err(
               DialectGraphqlxError::unexpected_token(
                 kind,
@@ -407,7 +461,7 @@ where
     |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
      inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
       GraphqlxToken::<'inp, Src>::LitInlineStr(value) => {
-        described_item_after_string(inp, StringValue::new(span, value.into()))
+        described_item_after_string::<Src, Ctx, false>(inp, StringValue::new(span, value.into()))
       }
       _ => unreachable!("fused GraphQLx type-system-document arm received a non-inline string"),
     };
@@ -415,7 +469,7 @@ where
     |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
      inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| match token {
       GraphqlxToken::<'inp, Src>::LitBlockStr(value) => {
-        described_item_after_string(inp, StringValue::new(span, value.into()))
+        described_item_after_string::<Src, Ctx, false>(inp, StringValue::new(span, value.into()))
       }
       _ => unreachable!("fused GraphQLx type-system-document arm received a non-block string"),
     };
@@ -435,8 +489,14 @@ where
         Some(ContextualKeyword::Mod) => {
           mod_definition_after_keyword(inp, span.start(), None).map(TypeSystemItem::Mod)
         }
+        Some(ContextualKeyword::Const) => super::constant::const_item_after_keyword::<
+          Src,
+          Ctx,
+          TypeSystemItem<GraphqlxSlice<'inp, Src>>,
+          false,
+        >(inp, span.start(), None),
         Some(ContextualKeyword::Extend) => {
-          super::extension::type_system_extension_after_extend(inp, span.start())
+          super::extension::type_system_extension_after_extend::<Src, Ctx, false>(inp, span.start())
             .map(TypeSystemItem::Extension)
         }
         Some(
@@ -448,10 +508,11 @@ where
           | ContextualKeyword::Union
           | ContextualKeyword::Enum
           | ContextualKeyword::Input),
-        ) => type_system_definition_after_keyword(inp, keyword, span.start()).map(|definition| {
-          let span = *definition.span();
-          TypeSystemItem::Definition(Described::new(span, None, definition))
-        }),
+        ) => type_system_definition_after_keyword::<Src, Ctx, false>(inp, keyword, span.start())
+          .map(|definition| {
+            let span = *definition.span();
+            TypeSystemItem::Definition(Described::new(span, None, definition))
+          }),
         _ => Err(
           DialectGraphqlxError::unexpected_token(
             kind,

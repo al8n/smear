@@ -32,7 +32,12 @@
 //!
 //! An item of a kind the walk does not know, or one holding a part the width pass does not know,
 //! which only a parser newer than the walk can make, is reported once per file, at the first such
-//! item, in every build; a debug build also refuses it once the walk ends.
+//! item, in every build; a debug build also refuses it once the walk ends. A form the analyzer gives
+//! no meaning yet is reported by the same report: a constant and a type alias at the item, and a
+//! default, a union member that is a list or written with `!`, a suffixed number, a `char`
+//! literal, a typed form or a block where the width pass finds it, the first of an item's by where
+//! it starts. So a file's one report stands at the first such item or form the walk meets, whether
+//! or not lowering reaches what holds it.
 //!
 //! The walk is written generic over the slice type of a parsed document, and nothing it does
 //! depends on which parser made a document. Every document it is handed is one of text: a byte text
@@ -87,6 +92,10 @@ pub(crate) struct Collected<'d, 'a> {
   /// Every primitive a placed file writes where its package may have it, or a root package's
   /// definition makes, keyed by its place among `core`'s materialised definitions.
   pub(crate) written: BTreeMap<Rank, Primitive>,
+  /// The sources the walk reported an item of a kind it does not know in, or of a kind whose
+  /// meaning the analyzer does not give yet: lowering reports nothing more in them, so a file has
+  /// one such report across the two phases.
+  pub(crate) reported: Vec<u32>,
 }
 
 /// One document's items, flattened. Every document is one of text: a byte text that is not UTF-8
@@ -189,6 +198,8 @@ pub(crate) fn items<'d, 'a: 'd>(
     extensions: Vec::new(),
     schemas: Vec::new(),
     unknown: 0,
+    interim: 0,
+    reported: Vec::new(),
   };
   let mut items: Vec<Option<Items<'d, 'a>>> = Vec::new();
   items.resize_with(sources.len() as usize, || None);
@@ -249,6 +260,7 @@ pub(crate) fn items<'d, 'a: 'd>(
     extensions: walk.extensions,
     schemas: walk.schemas,
     written,
+    reported: walk.reported,
   }
 }
 
@@ -339,6 +351,13 @@ struct Walk<'d, 'r> {
   schemas: Vec<Placed>,
   /// How many items of a kind it does not know the walk met.
   unknown: u32,
+  /// How many items of a kind it knows, and whose meaning the analyzer does not give yet, the walk
+  /// met: a constant and a type alias. Each is reported as an item of a kind it does not know, and
+  /// declares nothing, but no debug build refuses it.
+  interim: u32,
+  /// The sources the walk reported such an item in, in the order it read them: lowering reports
+  /// nothing more in them.
+  reported: Vec<u32>,
 }
 
 impl<'d> Walk<'d, '_> {
@@ -427,7 +446,8 @@ impl<'d> Walk<'d, '_> {
       next: 0,
       module,
     });
-    // Where the first item of this file that holds a node of a kind the walk does not know is.
+    // Where the first item of this file that holds a node of a kind the walk does not know, or a
+    // form with no meaning yet, is: at the item, or at the form.
     let mut unknown_at: Option<Location> = None;
     while let Some(frame) = stack.last_mut() {
       // Past the definition limit nothing more is collected.
@@ -448,7 +468,7 @@ impl<'d> Walk<'d, '_> {
         item: dense(walked.len()),
       };
       walked.push(item);
-      let before = self.unknown_nodes();
+      let before = self.reportable();
       match item {
         TypeSystemItem::Mod(declaration) => {
           if let Some(child) = self.declare(declaration, source, module) {
@@ -475,19 +495,32 @@ impl<'d> Walk<'d, '_> {
           self.admit_written();
           self.uses.push(placed);
         }
+        // A constant has no meaning yet: it is reported below, and declares nothing.
+        TypeSystemItem::Const(_) => self.interim = self.interim.saturating_add(1),
         // `TypeSystemItem` is `#[non_exhaustive]`, and an item of a kind this walk does not know
         // may declare what it cannot place. It is counted, and reported below, once per file; and a
         // debug build refuses the count once the walk ends, so a parser that grows a kind fails
         // every analysis test until the walk places it.
         _ => self.unknown = self.unknown.saturating_add(1),
       }
+      // A form with no meaning yet that the item holds, which the width pass noted as it read
+      // the item. It is reported here, where it is written, and not where lowering would meet it:
+      // lowering reaches no extension whose target is not found, and no schema definition but the
+      // one that gives the schema its parts.
+      let form = self.widths.interim();
       // An item's span is the parser's to give whatever its kind, so it is where the report goes.
-      if unknown_at.is_none() && self.unknown_nodes() != before {
+      if unknown_at.is_none() && self.reportable() != before {
         unknown_at = Some(Location::new(source.get(), *item.span()));
+      }
+      if unknown_at.is_none()
+        && let Some(span) = form
+      {
+        unknown_at = Some(Location::new(source.get(), span));
       }
     }
     if let Some(at) = unknown_at {
       unknown_item(self.reporter, at);
+      self.reported.push(source.get());
     }
     walked
   }
@@ -495,6 +528,12 @@ impl<'d> Walk<'d, '_> {
   /// How many nodes of a kind it does not know the walk, and its width pass, have met so far.
   fn unknown_nodes(&self) -> u32 {
     self.unknown.saturating_add(self.widths.unknown())
+  }
+
+  /// How many items it reports the walk has met so far: those of a kind it does not know, and
+  /// those of a kind whose meaning the analyzer does not give yet.
+  fn reportable(&self) -> u32 {
+    self.unknown_nodes().saturating_add(self.interim)
   }
 
   /// Keeps the definition `described`, at `placed`: a type or a directive, when the model may hold
@@ -512,6 +551,12 @@ impl<'d> Walk<'d, '_> {
         TypeDefinition::Union(union) => (DefKind::Union, union.name().name()),
         TypeDefinition::Enum(enumeration) => (DefKind::Enum, enumeration.name().name()),
         TypeDefinition::InputObject(input) => (DefKind::InputObject, input.name().name()),
+        // A type alias has no meaning yet: it is reported where the item stands, and declares
+        // nothing.
+        TypeDefinition::Alias(_) => {
+          self.interim = self.interim.saturating_add(1);
+          return;
+        }
         // `TypeDefinition` is `#[non_exhaustive]`: a kind of definition this walk does not know is
         // counted, as an unknown item is, and a debug build refuses the count.
         _ => {

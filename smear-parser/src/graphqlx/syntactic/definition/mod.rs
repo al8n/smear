@@ -5,7 +5,7 @@
 //! and extension dispatch consume their contextual keyword once, then enter a
 //! committed tail; none of the syntactic fast paths use transactions.
 
-use std::vec::Vec;
+use std::{boxed::Box, vec::Vec};
 
 use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind};
 use tokora::{
@@ -18,7 +18,7 @@ use tokora::{
 
 use super::{
   GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken,
-  generic::{definition_name, extension_name, try_where_clause, type_path},
+  generic::{at_where, definition_name, extension_name, try_where_clause_before, type_path},
   keyword_of,
   ty::ty,
   unexpected_here,
@@ -26,27 +26,28 @@ use super::{
 };
 use crate::{
   combinator::{FromExpressionRefusals, ParseCtx, try_at, try_colon, try_equal},
+  generic::FieldDefinition as FieldDefinitionCore,
   graphqlx::{
     GraphQLx,
     ast::{
-      ArgumentsDefinition, ConstDirectives, Constrained, Described, DescribedTypeSystemDefinition,
-      DirectiveDefinition, DirectiveExtension, DirectiveLocations, EnumTypeDefinition,
-      EnumTypeExtension, EnumValueDefinition, EnumValuesDefinition, FieldDefinition,
-      FieldsDefinition, ImplementInterfaces, InputFieldsDefinition, InputObjectTypeDefinition,
+      ArgumentsDefinition, ConstDefinition, ConstDirectives, Constrained, DefaultInputValue,
+      DefinitionName, Described, DescribedTypeSystemDefinition, DirectiveDefinition,
+      DirectiveExtension, DirectiveLocations, EnumTypeDefinition, EnumTypeExtension,
+      EnumValueDefinition, EnumValuesDefinition, FieldDefinition, FieldsDefinition,
+      ImplementInterfaces, InputFieldsDefinition, InputObjectTypeDefinition,
       InputObjectTypeExtension, InputValueDefinition, InterfaceTypeDefinition,
       InterfaceTypeExtension, Location, Name, ObjectTypeDefinition, ObjectTypeExtension,
       RootOperationTypeDefinition, RootOperationTypesDefinition, ScalarTypeDefinition,
-      ScalarTypeExtension, SchemaDefinition, SchemaExtension, StringValue, TypeDefinition,
-      TypeExtension, TypePath, TypeSystemDefinition, TypeSystemDefinitionOrExtension,
-      TypeSystemDocument, TypeSystemExtension, UnionMemberTypes, UnionTypeDefinition,
-      UnionTypeExtension, WhereClause,
+      ScalarTypeExtension, SchemaDefinition, SchemaExtension, StringValue, TypeAliasDefinition,
+      TypeDefinition, TypeExtension, TypePath, TypeSystemDefinition,
+      TypeSystemDefinitionOrExtension, TypeSystemDocument, TypeSystemExtension, UnionMemberTypes,
+      UnionTypeDefinition, UnionTypeExtension, WhereClause,
     },
     error::{Expectation, GraphqlxError as DialectGraphqlxError},
   },
   type_system::{
     EnumValueDefinition as EnumValueDefinitionCore, ExecutableDirectiveLocation,
-    FieldDefinition as FieldDefinitionCore, InputValueDefinition as InputValueDefinitionCore,
-    TypeSystemDirectiveLocation,
+    InputValueDefinition as InputValueDefinitionCore, TypeSystemDirectiveLocation,
   },
 };
 
@@ -184,6 +185,13 @@ pub use scalar::scalar_type_definition;
 
 mod object;
 pub use object::object_type_definition;
+
+mod alias;
+pub use alias::type_alias_definition;
+
+mod constant;
+pub use constant::const_definition;
+pub(crate) use constant::const_item_after_keyword;
 
 mod interface;
 pub use interface::interface_type_definition;

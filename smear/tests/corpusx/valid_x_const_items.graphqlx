@@ -1,0 +1,11 @@
+const KB: u32 = 1024
+
+"the home page" const HOME: Link = Url("x")
+
+mod m {
+  const X: i32 = 1
+}
+
+const S: Shape = const { Circle { r: 1 } }
+
+const B: Wrap = const { Box<i32> { v: 1 } }

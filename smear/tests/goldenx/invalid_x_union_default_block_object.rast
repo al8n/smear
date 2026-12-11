@@ -1,0 +1,41 @@
+Root@0..33
+  Document@0..33
+    UnionTypeDefinition@0..32
+      Name@0..5 "union"
+      Space@5..6 " "
+      DefinitionName@6..8
+        Name@6..7 "U"
+        Space@7..8 " "
+      UnionMemberTypes@8..16
+        Equal@8..9 "="
+        Space@9..10 " "
+        DefinitionTypePath@10..12
+          Path@10..12
+            Name@10..11 "A"
+            Space@11..12 " "
+        Pipe@12..13 "|"
+        Space@13..14 " "
+        DefinitionTypePath@14..16
+          Path@14..16
+            Name@14..15 "B"
+            Space@15..16 " "
+      DefaultValue@16..32
+        Equal@16..17 "="
+        Space@17..18 " "
+        ConstBlock@18..32
+          Name@18..23 "const"
+          Space@23..24 " "
+          LBrace@24..25 "{"
+          Space@25..26 " "
+          Expression@26..27
+            EnumValue@26..27
+              Path@26..27
+                Name@26..27 "a"
+          Error@27..29
+            Colon@27..28 ":"
+            Space@28..29 " "
+          Error@29..31
+            Int@29..30 "1"
+            Space@30..31 " "
+          RBrace@31..32 "}"
+    Newline@32..33 "\n"

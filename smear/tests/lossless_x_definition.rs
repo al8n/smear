@@ -12,12 +12,15 @@
 
 use smear::parser::graphqlx::{
   kinds::SyntaxKind as K,
-  lossless::definition::test_support::{
-    parse_arguments_definition, parse_directive_definition, parse_directive_locations,
-    parse_enum_values_definition, parse_field_definition, parse_fields_definition,
-    parse_implements_interfaces, parse_input_fields_definition, parse_input_value_definition,
-    parse_root_operation_types_definition, parse_schema_definition, parse_type_system_definition,
-    parse_union_member_types,
+  lossless::{
+    definition::test_support::{
+      parse_arguments_definition, parse_directive_definition, parse_directive_locations,
+      parse_enum_values_definition, parse_field_definition, parse_fields_definition,
+      parse_implements_interfaces, parse_input_fields_definition, parse_input_value_definition,
+      parse_root_operation_types_definition, parse_schema_definition, parse_type_system_definition,
+      parse_union_member_types,
+    },
+    parse_document,
   },
 };
 
@@ -136,6 +139,263 @@ fn a_field_definition_holds_its_arguments_type_and_directives() {
       K::Path
     ]
   );
+}
+
+/// A field's default stands between its type and its directives, a `DefaultValue` as an input
+/// value's is: the `=` and the value, with the space after the value left to the field.
+#[test]
+fn a_field_definition_holds_its_default_between_its_type_and_its_directives() {
+  assert_eq!(
+    kinds!(parse_field_definition, "f: Int = 1 @d"),
+    vec![
+      K::Root,
+      K::FieldDefinition,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefaultValue,
+      K::IntValue,
+      K::Directives,
+      K::Directive,
+      K::TypePath,
+      K::Path
+    ]
+  );
+  assert!(!parse_field_definition("f: Int = 1 @d").has_errors());
+  assert_eq!(
+    node_text!(parse_field_definition, "f: Int = 1 @d", K::DefaultValue).as_deref(),
+    Some("= 1")
+  );
+  assert_eq!(
+    kinds!(parse_type_system_definition, "type T { f: Int = 1 }"),
+    vec![
+      K::Root,
+      K::ObjectTypeDefinition,
+      K::DefinitionName,
+      K::FieldsDefinition,
+      K::FieldDefinition,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefaultValue,
+      K::IntValue
+    ]
+  );
+  assert!(
+    parse_field_definition("f: Int = 1 + 2").has_errors(),
+    "an expression after the default is refused, against the block"
+  );
+  assert_eq!(
+    text!(parse_field_definition, "f: Int = 1 + 2"),
+    "f: Int = 1 + 2"
+  );
+}
+
+/// A definition's default is its last child, a `DefaultValue` behind its last part: the space in
+/// front of the `=` is the definition's, and the space after it the default's. A default whose
+/// value goes on with an expression is refused, and its text kept.
+#[test]
+fn a_definition_holds_its_default_behind_its_last_part() {
+  assert_eq!(
+    kinds!(parse_type_system_definition, "enum E { A } = A"),
+    vec![
+      K::Root,
+      K::EnumTypeDefinition,
+      K::DefinitionName,
+      K::EnumValuesDefinition,
+      K::EnumValueDefinition,
+      K::DefaultValue,
+      K::EnumValue,
+      K::Path
+    ]
+  );
+  assert!(!parse_type_system_definition("enum E { A } = A").has_errors());
+  assert_eq!(
+    node_text!(
+      parse_type_system_definition,
+      "enum E { A } = A",
+      K::DefaultValue
+    )
+    .as_deref(),
+    Some("= A")
+  );
+  for (src, definition) in [
+    ("scalar S = 0", K::ScalarTypeDefinition),
+    ("interface I { a: Int } = Impl", K::InterfaceTypeDefinition),
+    ("union U = A | B = A", K::UnionTypeDefinition),
+  ] {
+    let tree = parse_type_system_definition(src);
+    assert!(!tree.has_errors(), "{src:?}");
+    let node = tree
+      .syntax()
+      .descendants()
+      .find(|n| n.kind() == definition)
+      .unwrap_or_else(|| panic!("{src:?}: no {definition:?}"));
+    assert_eq!(
+      node.last_child().map(|n| n.kind()),
+      Some(K::DefaultValue),
+      "{src:?}"
+    );
+  }
+  // An object's and an input object's default is refused, and read all the same.
+  for src in ["type T { a: Int } = x", "input I { a: Int } = {}"] {
+    assert!(parse_type_system_definition(src).has_errors(), "{src:?}");
+    assert_eq!(
+      node_text!(parse_type_system_definition, src, K::DefaultValue).as_deref(),
+      src.find('=').map(|at| &src[at..]),
+      "{src:?}"
+    );
+  }
+  assert!(parse_type_system_definition("scalar S = 1 + 2").has_errors());
+  assert_eq!(
+    text!(parse_type_system_definition, "scalar S = 1 + 2"),
+    "scalar S = 1 + 2"
+  );
+}
+
+/// A constant and a type alias, each one definition: a constant's name is a `DefinitionName`, and
+/// its value a `DefaultValue`; an alias's type follows its `=` directly.
+#[test]
+fn a_constant_and_an_alias_are_definitions() {
+  assert_eq!(
+    kinds!(parse_type_system_definition, "const KB: u32 = 1024"),
+    vec![
+      K::Root,
+      K::ConstDefinition,
+      K::DefinitionName,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefaultValue,
+      K::IntValue
+    ]
+  );
+  assert!(!parse_type_system_definition("const KB: u32 = 1024").has_errors());
+  assert_eq!(
+    kinds!(parse_type_system_definition, "type Ids = [id!]"),
+    vec![
+      K::Root,
+      K::TypeAliasDefinition,
+      K::DefinitionName,
+      K::ListType,
+      K::DefinitionTypePath,
+      K::Path
+    ]
+  );
+  assert!(!parse_type_system_definition("type Ids = [id!]").has_errors());
+  // A constant's generics are refused once and read whole; a missing part is reported once.
+  for src in [
+    "const MAX<T>: T = 1",
+    "const X = 1",
+    "const X T = 1",
+    "type A =",
+  ] {
+    let tree = parse_type_system_definition(src);
+    assert_eq!(tree.diagnostics().len(), 1, "{src:?}");
+    assert_eq!(text!(parse_type_system_definition, src), src);
+  }
+}
+
+/// The kinds of the document's children at the mixed root, nodes and tokens.
+fn document_children(src: &str) -> Vec<K> {
+  parse_document(src)
+    .syntax()
+    .first_child()
+    .expect("the document")
+    .children_with_tokens()
+    .map(|element| element.kind())
+    .collect()
+}
+
+/// Each token of `src` at the mixed root, by where it starts, with the kind of the node it stands
+/// in.
+fn parents(src: &str) -> Vec<(usize, K)> {
+  parse_document(src)
+    .syntax()
+    .descendants_with_tokens()
+    .filter_map(|element| element.into_token())
+    .filter_map(|token| {
+      let parent = token.parent()?.kind();
+      Some((usize::from(token.text_range().start()), parent))
+    })
+    .collect()
+}
+
+/// The kind of the node the token of `src` that starts at `offset` stands in, at the mixed root.
+fn parent_at(src: &str, offset: usize) -> Option<K> {
+  parents(src)
+    .into_iter()
+    .find(|(start, _)| *start == offset)
+    .map(|(_, parent)| parent)
+}
+
+/// Asserts that every token of `src` that starts in `range` stands in `owner`, at the mixed root,
+/// and that there is one.
+fn owned_by(src: &str, range: std::ops::Range<usize>, owner: K) {
+  let tokens: Vec<(usize, K)> = parents(src)
+    .into_iter()
+    .filter(|(start, _)| range.contains(start))
+    .collect();
+  assert!(!tokens.is_empty(), "no token in {range:?}");
+  for (start, parent) in tokens {
+    assert_eq!(parent, owner, "the token at {start}");
+  }
+}
+
+/// Trivia is committed into an item's node only between two children it separates. A definition
+/// that its default ends closes on its `DefaultValue`, and the newline behind it is the
+/// document's, as it is behind a definition that writes no default. The trivia between the
+/// definition's last part and its `=` is the definition's, however long a run of comments it is,
+/// and so is the trivia between a default and the run of an expression behind it.
+#[test]
+fn trivia_is_an_items_own_only_between_two_children_it_separates() {
+  // Each value ends on its own token, so no probe of the value's takes the newline.
+  for (src, definition) in [
+    ("scalar S = 1\n", K::ScalarTypeDefinition),
+    ("enum E { A } = \"a\"\n", K::EnumTypeDefinition),
+    ("interface I { a: Int } = {}\n", K::InterfaceTypeDefinition),
+    ("union U = A | B = 1\n", K::UnionTypeDefinition),
+    ("type T { a: Int } = 1\n", K::ObjectTypeDefinition),
+    ("input I { a: Int } = 1\n", K::InputObjectTypeDefinition),
+  ] {
+    assert_eq!(document_children(src), [definition, K::Newline], "{src:?}");
+    let last = parse_document(src)
+      .syntax()
+      .descendants()
+      .find(|n| n.kind() == definition)
+      .and_then(|n| n.children_with_tokens().last())
+      .map(|element| element.kind());
+    assert_eq!(last, Some(K::DefaultValue), "{src:?}");
+    if let Some(space) = src.find("} =") {
+      assert_eq!(parent_at(src, space + 1), Some(definition), "{src:?}");
+    }
+  }
+
+  // With no default, the trivia behind the definition is the document's.
+  for (src, definition) in [
+    ("type T { a: Int }\n", K::ObjectTypeDefinition),
+    ("input I { a: Int }\n", K::InputObjectTypeDefinition),
+    ("enum E { A }\n", K::EnumTypeDefinition),
+    ("interface I { a: Int }\n", K::InterfaceTypeDefinition),
+  ] {
+    assert_eq!(document_children(src), [definition, K::Newline], "{src:?}");
+  }
+
+  // A long run of comments between the `}` and the `=`, every token of it the enum's.
+  let comments = "\n  # a comment".repeat(1000);
+  let src = format!("enum E {{ A }}{comments}\n= 1\n");
+  assert!(!parse_document(&src).has_errors());
+  assert_eq!(document_children(&src), [K::EnumTypeDefinition, K::Newline]);
+  let close = src.find('}').expect("the `}`") + 1;
+  let equal = src.rfind('=').expect("the `=`");
+  owned_by(&src, close..equal, K::EnumTypeDefinition);
+
+  // A default the run of an expression goes on behind: the space between them is the
+  // definition's, and so is a long run of comments there.
+  let src = "scalar S = 1 + 2\n";
+  assert!(parse_document(src).has_errors());
+  assert_eq!(parent_at(src, 12), Some(K::ScalarTypeDefinition));
+  let src = format!("scalar S = 1{comments}\n+ 2\n");
+  assert!(parse_document(&src).has_errors());
+  let plus = src.find('+').expect("the `+`");
+  owned_by(&src, 12..plus, K::ScalarTypeDefinition);
 }
 
 #[test]
@@ -275,19 +535,57 @@ fn an_implements_clause_holds_type_paths_not_bare_names() {
   );
 }
 
+/// A union's members are types: a path is a `DefinitionTypePath`, a list a `ListType`, and either
+/// holds its own `!`.
 #[test]
-fn a_union_member_clause_holds_type_paths() {
+fn a_union_member_clause_holds_types() {
   assert_eq!(
     kinds!(parse_union_member_types, "= | A | ns::B"),
     vec![
       K::Root,
       K::UnionMemberTypes,
-      K::TypePath,
+      K::DefinitionTypePath,
       K::Path,
-      K::TypePath,
+      K::DefinitionTypePath,
       K::Path
     ]
   );
+  assert_eq!(
+    kinds!(parse_union_member_types, "= [A] | B!"),
+    vec![
+      K::Root,
+      K::UnionMemberTypes,
+      K::ListType,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefinitionTypePath,
+      K::Path
+    ]
+  );
+  assert!(!parse_union_member_types("= [A] | B!").has_errors());
+  assert_eq!(
+    node_text!(parse_union_member_types, "= [A] | B!", K::ListType).as_deref(),
+    Some("[A] ")
+  );
+  // The whole definition, members and default, through the definition driver.
+  assert_eq!(
+    kinds!(parse_type_system_definition, "union U = [A] | B! = A"),
+    vec![
+      K::Root,
+      K::UnionTypeDefinition,
+      K::DefinitionName,
+      K::UnionMemberTypes,
+      K::ListType,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefaultValue,
+      K::EnumValue,
+      K::Path
+    ]
+  );
+  assert!(!parse_type_system_definition("union U = [A] | B! = A").has_errors());
 }
 
 #[test]
@@ -448,7 +746,7 @@ fn each_definition_reaches_its_own_block_and_clause_productions() {
         K::UnionTypeDefinition,
         K::DefinitionName,
         K::UnionMemberTypes,
-        K::TypePath,
+        K::DefinitionTypePath,
         K::Path,
       ],
     ),
@@ -508,7 +806,7 @@ fn the_four_kinds_take_an_implements_clause_after_their_name() {
         K::TypePath,
         K::Path,
         K::UnionMemberTypes,
-        K::TypePath,
+        K::DefinitionTypePath,
         K::Path,
       ],
     ),
@@ -726,7 +1024,7 @@ fn a_union_where_clause_requires_its_members_and_follows_them() {
       K::UnionTypeDefinition,
       K::DefinitionName,
       K::UnionMemberTypes,
-      K::TypePath,
+      K::DefinitionTypePath,
       K::Path,
       K::WhereClause,
       K::WherePredicate,

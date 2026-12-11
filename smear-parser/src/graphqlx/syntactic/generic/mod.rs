@@ -307,11 +307,14 @@ generic_parser!(
 
 generic_parser!(
   /// Parses one nonempty angle-delimited GraphQLx definition generic list.
+  ///
+  /// `<>` is refused at its `>`, against a name, by `ty.rs`'s `refuse_empty_angles`.
   pub definition_type_generics,
   inp,
   DefinitionTypeGenerics<GraphqlxSlice<'inp, Src>>,
   token_bounds = [];
   {
+    super::ty::refuse_empty_angles(inp, Expectation::Name)?;
     (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| definition_type_param(inp))
       .repeated_while::<_, U1>(decide_angle_member::<Src, Ctx>)
       .at_least(1)
@@ -337,11 +340,14 @@ generic_parser!(
 
 generic_parser!(
   /// Parses one nonempty angle-delimited GraphQLx extension generic list.
+  ///
+  /// `<>` is refused at its `>`, against a name, by `ty.rs`'s `refuse_empty_angles`.
   pub extension_type_generics,
   inp,
   ExtensionTypeGenerics<GraphqlxSlice<'inp, Src>>,
   token_bounds = [];
   {
+    super::ty::refuse_empty_angles(inp, Expectation::Name)?;
     (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| extension_type_param(inp))
       .repeated_while::<_, U1>(decide_angle_member::<Src, Ctx>)
       .at_least(1)
@@ -355,11 +361,14 @@ generic_parser!(
 
 generic_parser!(
   /// Parses one nonempty angle-delimited GraphQLx executable generic list.
+  ///
+  /// `<>` is refused at its `>`, against a name, by `ty.rs`'s `refuse_empty_angles`.
   pub executable_definition_type_generics,
   inp,
   ExecutableDefinitionTypeGenerics<GraphqlxSlice<'inp, Src>>,
   token_bounds = [];
   {
+    super::ty::refuse_empty_angles(inp, Expectation::Name)?;
     (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| take_name(inp))
       .repeated_while::<_, U1>(decide_angle_member::<Src, Ctx>)
       .at_least(1)
@@ -517,92 +526,16 @@ generic_parser!(
   token_bounds = [];
   {
     let bounded_type = type_path(inp)?;
-    colon(inp)?;
-    let first = type_path(inp)?;
-    let bounds: Vec<TypePath<GraphqlxSlice<'inp, Src>>> = ampersand
-      .ignore_then(type_path)
-      .repeated_while::<_, U1>(decide_ampersand_tail::<Src, Ctx>)
-      .collect_with(Vec::from([first]))
-      .parse_input(inp)?;
-    let end = bounds
-      .last()
-      .expect("where predicates contain their first bound")
-      .span()
-      .end();
-    Ok(WherePredicate::new(
-      SimpleSpan::new(bounded_type.span().start(), end),
-      bounded_type,
-      bounds,
-    ))
+    where_predicate_after_type(bounded_type, inp)
   }
 );
 
-/// Whether the next two tokens open another `where` predicate: a name followed by `:`, `::` or
-/// `<`, or a root's sigil followed by its `::`. Any other pair ends the clause, which has no
-/// terminator of its own.
-fn predicate_head_in_window<'inp, Src>(
-  mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U2>,
-) -> bool
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-{
-  let first = peeked.pop_front().map(|token| token.token().kind());
-  let second = peeked.pop_front().map(|token| token.token().kind());
-  matches!(
-    (first, second),
-    (
-      Some(SyntacticTokenKind::Identifier),
-      Some(
-        SyntacticTokenKind::Colon | SyntacticTokenKind::PathSeparator | SyntacticTokenKind::LAngle
-      )
-    ) | (
-      Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::Caret | SyntacticTokenKind::DotDot),
-      Some(SyntacticTokenKind::PathSeparator)
-    )
-  )
-}
-
-fn decide_where_predicate_tail<'inp, Src, Ctx>(
-  peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U2>,
-  _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
-) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-{
-  Ok(if predicate_head_in_window(peeked) {
-    Action::Continue
-  } else {
-    Action::Stop
-  })
-}
-
-/// Enters a GraphQLx `where` clause after its keyword has been consumed.
-///
-/// This tail is shared by committed and optional callers, so accepting
-/// `where` never requires a second classification of the same token.
-pub(crate) fn where_clause_after_where<'inp, Src, Ctx>(
-  where_span: SimpleSpan,
+/// A `where` predicate behind its bounded type: the `:` and the bounds, `TypePath ('&'
+/// TypePath)*`.
+fn where_predicate_after_type<'inp, Src, Ctx>(
+  bounded_type: TypePath<GraphqlxSlice<'inp, Src>>,
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<WhereClause<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+) -> Result<WherePredicate<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
@@ -618,11 +551,191 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  let first = where_predicate(inp)?;
-  let predicates: Vec<WherePredicate<GraphqlxSlice<'inp, Src>>> = where_predicate
-    .repeated_while::<_, U2>(decide_where_predicate_tail::<Src, Ctx>)
+  colon(inp)?;
+  let first = type_path(inp)?;
+  let bounds: Vec<TypePath<GraphqlxSlice<'inp, Src>>> = ampersand
+    .ignore_then(type_path)
+    .repeated_while::<_, U1>(decide_ampersand_tail::<Src, Ctx>)
     .collect_with(Vec::from([first]))
     .parse_input(inp)?;
+  let end = bounds
+    .last()
+    .expect("where predicates contain their first bound")
+    .span()
+    .end();
+  Ok(WherePredicate::new(
+    SimpleSpan::new(bounded_type.span().start(), end),
+    bounded_type,
+    bounds,
+  ))
+}
+
+/// Whether the `<` behind the name at the head closes, read as tokens, with no `:` behind its
+/// `>`, so that the item behind the clause starts at the name: every `<` opens one more and every
+/// `>` closes one, across the tokens a type's arguments are written with, names, `::`, a root's
+/// sigils, `[`, `]` and `!`. Any other token, or the end of input, stands in no type's arguments,
+/// and the item starts there. Read by an attempt that is always given back, so nothing is
+/// consumed, and nothing it lexes is reported.
+///
+/// A lexical error or a stop the read meets is no token and no end of input: it answers `false`,
+/// and the predicate read behind meets the error where it stands and reports it, as the read in
+/// front of every other predicate does (Codex #323 R8). The lossless layer's `where_goes_on` reads
+/// the same tokens the same way, so both layers decide a predicate behind an item's keyword alike,
+/// and report the same first error.
+fn angles_end_the_clause<'inp, Src, Ctx>(inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>) -> bool
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+{
+  let mut ends = false;
+  inp.attempt(|inp| {
+    ends = angles_ahead(inp) == Some(false);
+    // Always given back: the answer leaves through `ends`.
+    None::<()>
+  });
+  ends
+}
+
+/// [`angles_end_the_clause`]'s read, inside its attempt: the name at the head taken, then the
+/// arguments from its `<`; `Some(true)` where their `>` has a `:` behind it, `Some(false)` where
+/// anything else stands, the end of input among it, and `None` where a lexical error or a stop
+/// ends the read.
+fn angles_ahead<'inp, Src, Ctx>(inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>) -> Option<bool>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+{
+  inp.try_expect_or_stop(|_| true).ok()?;
+  let mut open = 0usize;
+  loop {
+    let Some(kind) = super::peek_kind(inp).ok()? else {
+      return Some(false);
+    };
+    match kind {
+      SyntacticTokenKind::LAngle => open += 1,
+      SyntacticTokenKind::RAngle => {
+        open = open.saturating_sub(1);
+        if open == 0 {
+          inp.try_expect_or_stop(|_| true).ok()??;
+          return Some(super::peek_kind(inp).ok()? == Some(SyntacticTokenKind::Colon));
+        }
+      }
+      SyntacticTokenKind::Identifier
+      | SyntacticTokenKind::PathSeparator
+      | SyntacticTokenKind::Tilde
+      | SyntacticTokenKind::DotDot
+      | SyntacticTokenKind::Caret
+      | SyntacticTokenKind::LBracket
+      | SyntacticTokenKind::RBracket
+      | SyntacticTokenKind::Bang => {}
+      _ => return Some(false),
+    }
+    inp.try_expect_or_stop(|_| true).ok()?;
+  }
+}
+
+/// Enters a GraphQLx `where` clause after its keyword has been consumed.
+///
+/// This tail is shared by committed and optional callers, so accepting
+/// `where` never requires a second classification of the same token.
+/// `executable` says whether an executable definition may start behind the
+/// definition the clause belongs to, which only then may begin at a name
+/// spelled like its keyword with a `<` behind it.
+pub(crate) fn where_clause_after_where<'inp, Src, Ctx>(
+  where_span: SimpleSpan,
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  executable: bool,
+) -> Result<WhereClause<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  let mut predicates: Vec<WherePredicate<GraphqlxSlice<'inp, Src>>> =
+    Vec::from([where_predicate(inp)?]);
+  // Another predicate follows where the next two tokens open one: a name followed by `:` or `::`,
+  // or a root's sigil followed by its `::`. A name followed by `<` heads a predicate whose type
+  // takes arguments, read committed, so an error inside them is the clause's; but where an
+  // executable definition may start behind the clause, an operation's or a fragment's keyword
+  // followed by `<` may head it, `fragment<U> F`, and there the token behind the arguments
+  // decides, read as tokens by `angles_end_the_clause`: a `:` or a lexical error a predicate's
+  // (Codex #323 R5, R6, R8). Any other pair ends the clause, which has no terminator of its own.
+  // The first token is read alone, and the second only behind one that may head a predicate, so
+  // a token behind the clause's end is read by what reads there (Codex #323 R7).
+  loop {
+    let (first, keyword) = inp.peek_map::<U1, _, _>(|mut window| {
+      window
+        .pop_front()
+        .map(|token| (token.token().kind(), keyword_of(token.token())))
+        .unzip()
+    })?;
+    if !matches!(
+      first,
+      Some(
+        SyntacticTokenKind::Identifier
+          | SyntacticTokenKind::Tilde
+          | SyntacticTokenKind::Caret
+          | SyntacticTokenKind::DotDot
+      )
+    ) {
+      break;
+    }
+    let second = inp.peek_map::<U2, _, _>(|mut window| {
+      window.pop_front()?;
+      window.pop_front().map(|token| token.token().kind())
+    })?;
+    let keyword = keyword.flatten();
+    match (first, second) {
+      (
+        Some(SyntacticTokenKind::Identifier),
+        Some(SyntacticTokenKind::Colon | SyntacticTokenKind::PathSeparator),
+      )
+      | (
+        Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::Caret | SyntacticTokenKind::DotDot),
+        Some(SyntacticTokenKind::PathSeparator),
+      ) => predicates.push(where_predicate(inp)?),
+      (Some(SyntacticTokenKind::Identifier), Some(SyntacticTokenKind::LAngle)) => {
+        if executable
+          && crate::graphqlx::heads_an_item_with_angles(keyword)
+          && angles_end_the_clause(inp)
+        {
+          break;
+        }
+        predicates.push(where_predicate(inp)?);
+      }
+      _ => break,
+    }
+  }
   let end = predicates
     .last()
     .expect("a GraphQLx where clause has one predicate")
@@ -643,12 +756,69 @@ generic_parser!(
   {
     match try_where(inp)? {
       ParseAttempt::Accept(where_span) => {
-        where_clause_after_where(where_span, inp).map(ParseAttempt::Accept)
+        where_clause_after_where(where_span, inp, true).map(ParseAttempt::Accept)
       }
       ParseAttempt::Decline => Ok(ParseAttempt::Decline),
     }
   }
 );
+
+/// Whether a `where` stands at the head, which nothing consumes: a clause no members precede is
+/// refused at its keyword, as the lossless layer refuses it (Codex #323 R10).
+pub(crate) fn at_where<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<bool, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  Ok(
+    inp
+      .peek_head_map(|token| keyword_of(token.data) == Some(ContextualKeyword::Where))?
+      .unwrap_or(false),
+  )
+}
+
+/// [`try_where_clause`] on a type-system definition, `QUERIES` saying whether an executable
+/// definition may start behind it, as it says of a query: at a mixed root outside a module's
+/// body. Where none may, a name spelled like an operation's or a fragment's keyword with a `<`
+/// behind it heads a predicate, read directly (Codex #323 R8).
+pub(crate) fn try_where_clause_before<'inp, Src, Ctx, const QUERIES: bool>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ParseAttempt<WhereClause<GraphqlxSlice<'inp, Src>>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  match try_where(inp)? {
+    ParseAttempt::Accept(where_span) => {
+      where_clause_after_where(where_span, inp, QUERIES).map(ParseAttempt::Accept)
+    }
+    ParseAttempt::Decline => Ok(ParseAttempt::Decline),
+  }
+}
 
 generic_parser!(
   /// Parses a committed GraphQLx `where` clause with one or more predicates.

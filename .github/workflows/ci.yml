@@ -971,6 +971,37 @@ jobs:
     - name: Run the analysis example
       run: cargo run -p smear --example analysis_model --features analysis
 
+  # `nesting_depth` on aarch64 Linux, beside the x86-64 leg that `test` runs it in.
+  #
+  # The suite's stack cells read native frames, and a frame's size is a codegen fact of the
+  # architecture: a level of GraphQLx's binding cycle, a typed object's fields inside a block, is
+  # 1.18x its x86-64 size on aarch64, so a margin that holds on x86-64 can fail here first.
+  # `smear-lexer/src/limits.rs` derives `HARD_MAX_GRAPHQLX` from both legs, and this one keeps the
+  # aarch64 half of that derivation true on every run. Stable, under the workflow's `RUSTFLAGS`, as
+  # `test` runs. `--test nesting_depth` names the target, so a rename fails here rather than
+  # matching nothing.
+  #
+  # In no `needs:` chain, so it blocks nothing.
+  nesting-depth-arm64:
+    name: nesting_depth (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-${{ runner.arch }}-nesting-depth-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-nesting-depth-
+    - name: Install Rust
+      run: rustup update stable --no-self-update && rustup default stable
+    - name: Run nesting_depth
+      run: cargo test -p smear --all-features --test nesting_depth -- --quiet
+
   # Build the documentation under `-D warnings`.
   #
   # An intra-doc link is a compile-time reference, not prose: it resolves against

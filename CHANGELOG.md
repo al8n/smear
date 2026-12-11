@@ -4,6 +4,154 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-parser`!: GraphQLx constants and type aliases, in both layers.
+  - **A constant,** `Description? const Name : Type = Value`, is an item as a module is, at a
+    type-system document's root, a mixed document's and a module's body. Its value is read at an
+    item's end, as a definition's default is, and what goes on with an expression after it is
+    refused, against the block. A `<` behind its name is refused against
+    `Expectation::ConstantColon`, and a missing `=` against `Expectation::Equal`.
+  - **A type alias,** `type Name TypeParams? = Type WhereClause?`, is a `type` definition with an
+    `=` behind its name and its parameters; one with none is an object, as before.
+  - **The AST.** `graphqlx::ast::ConstDefinition` and `TypeAliasDefinition`, with their
+    `…Components`; `TypeSystemItem::Const` and `DocumentItem::Const`, and `TypeDefinition::Alias`,
+    each holding its item in a `Box`. **`TypeDefinition::span` is no longer `const`:** its alias arm
+    reads through a `Box`. The productions `const_definition` and `type_alias_definition`, and
+    `ConstDefinition::graphqlx` and `TypeAliasDefinition::graphqlx`.
+  - **The tree.** `SyntaxKind` gains `TypeAliasDefinition`, 92, after `InputObjectTypeDefinition`,
+    and `ConstDefinition`, 115, after `ModDefinition`, so every kind from `DirectiveDefinition` to
+    `DirectiveLocations` moves up by one, and every kind from `ConstDefinition`'s place on by two:
+    131 kinds, 86 of them nodes. A constant's name is a `DefinitionName`, whose generics the
+    lossless layer reports once and reads whole. The lossless layer's wrappers gain
+    `ConstDefinition` and `TypeAliasDefinition`, and `Document`, `TypeSystemDocument` and
+    `ModDefinition` gain `const_definitions` and `type_alias_definitions`; the projection builds
+    both, and refuses a constant's name with generics.
+  - **Recovery.** `const` restarts a root and begins a module's item, but not in front of a `{`,
+    where it opens a block. A constant's missing part is reported once, and the constant goes on
+    from a later part where the head begins one. A directive's locations end in front of a
+    location spelled `const` where a constant's name, `:` and type's first step follow it, and in
+    front of `type` where an alias's `=` and type's first step follow its name, a union's members
+    read as types. Every other recovery ends in front of an item by one rule: at a description, or
+    a keyword the root reads, a mixed root's executable definitions among them, where what the
+    recovery stands in cannot go on with the head's first tokens and the head of an item stands
+    there, `type ::` going on as a path and `type Name =` starting an item. So a list type and a
+    typed value's parentheses left open behind their one element, a type-argument list, a
+    definition's type parameters, a value list and a set left open, an object's and a map's
+    members and a run at an item's end each keep the items behind them, the closer or the member's
+    `:` or `=>` reported where the syntactic layer reports it. Where the production can go on with
+    a name an item's keyword spells, it does, as the syntactic layer's grammar does: a map's key
+    `schema { f: 1 }`, a list's member `scalar(1)`. Where it cannot, an item's name follows its
+    declaration's own rule, so `const type: Int` is a constant, and at a mixed root a `{` that the
+    `}` balancing it answers begins a shorthand query. Inside a definition's body no item starts,
+    since its loop reads members. A described member of a directive definition's own list is asked
+    at its name, behind its description, which stays the member's. The tokens behind the head are
+    read across any run of trivia, which counts against no look-ahead's reach. A part a constant
+    misses goes on from any type's head behind it, a root's sigil and a leading `::` among
+    them.
+- `smear-compiler`: a GraphQLx constant or type alias is reported as
+  `smear::graphqlx::unknown-item` by the collect walk, which declares nothing of either, until the
+  analyzer gives each its meaning. A file has one such report, at the first item or form the
+  analyzer gives no meaning yet that the collect walk meets, a form found as the walk reads its
+  item: one inside an extension whose target is not found, or inside a schema definition that
+  gives the schema nothing, is reported all the same.
+- `smear-parser`: the GraphQLx lossless layer refuses a type that starts with `::` as
+  `smear::syntax::leading-path-separator`, the syntactic layer's code, at every type's head but a
+  type argument's own, where both refuse the token as unexpected, and reads the path behind the
+  `::` as the type. Both layers refuse a value that starts with `::` the same way at every value's
+  head, a list's, a set's and a block's member and a map's key among them, where the syntactic
+  layer refused it in a list and at a block's operand as `smear::syntax::unexpected-token`; the
+  lossless layer reads the value behind the `::`, at an item's end as an item's end reads one. At
+  every path position, a `where` predicate's type and its bounds, an interface, a directive's
+  name, an extension's target, a `use` tree, a root operation's type, a type condition and a
+  fragment spread, the lossless layer refuses a leading `::` with that code too, once, and reads
+  the path behind it.
+- `smear-parser`: a GraphQLx `where` clause ends in front of an item behind it whose head takes
+  type arguments, `fragment<U> F on X`, in both layers, where an executable definition may start
+  behind the clause, at a mixed root outside a module's body: at an operation's or a fragment's
+  keyword followed by `<`, the token behind the arguments decides, a `:` a predicate's, so
+  `fragment<U>: B` is still a predicate, and so is one whose arguments hold a lexical error, which
+  is reported where it stands. At a type-system root and in a module's body such a name heads a
+  predicate, read directly. At any other name followed by `<` a predicate stands, as before, and
+  an error inside its arguments is reported where it stands. The syntactic layer reads the token
+  behind a predicate alone, and the one behind that only where the first may begin another
+  predicate, so a lexical error behind the clause's end is reported where the parse reads it.
+- `smear-parser`: the GraphQLx lossless layer's probes report nothing. A probe's peek into the
+  cache is kept only where it met no lexical error, and its look-ahead gives back what it lexed. A
+  lexical error a probe meets is reported where the parse reads it, in the order of the source,
+  and decides nothing, so a recovery that asks whether an item starts reads on to it rather than
+  ending in front of it on what stands behind it. The read of an item's head across a run of
+  heads is one read, however long the run, so no token of a valid list is lexed more than twice.
+- `smear-parser`: the GraphQLx lossless layer refuses a `set!` or a `map!` with no `{` at the `{`
+  it is missing, as the syntactic layer does, under any nesting ceiling: it takes the level a
+  body costs only once the `{` is there, and no longer stops the document with
+  `smear::syntax::nesting-limit` at a list that fills the ceiling.
+- `smear-parser`: GraphQLx refuses an angle list that holds nothing, `<>`, at its `>` as
+  `smear::syntax::unexpected-token` in both layers, wherever one stands: type arguments, at every
+  depth, and the parameters of a definition, an extension and an executable definition. The
+  syntactic layer refused it as `smear::syntax::invalid-syntax`, over the `<>`, but in a typed
+  form's arguments.
+- `smear-parser`!: a GraphQLx union's members are types, in a definition and in an extension, in
+  both layers: a path, a list, and either written with `!`, as in `union Json = string | f64 |
+  [Json]` and `extend union U = [A]`.
+  - **The AST.** `graphqlx::ast::UnionMemberTypes` holds `Type`s where it held `TypePath`s, its
+    container defaulting to `DefaultVec<Type>`, and takes no `Ty` parameter, as `TypeGenerics`
+    takes none. A union and a union extension generic over `Ty` hold their members as `Ty`.
+  - **The tree.** A path member is a `DefinitionTypePath` node where it was a `TypePath`, holding its
+    `!` as a field's type does, and a list member a `ListType`. The lossless layer's
+    `UnionMemberTypes` wrapper trades `type_paths` for `definition_type_paths` and `list_types`, and
+    a member missing behind a `|` is reported against a type's heads.
+- `smear-compiler`: a GraphQLx union member that is a list, or that is written with `!`, is reported
+  as `smear::graphqlx::unknown-item`, once for a file, at the member, and lowered not at all until
+  the analyzer gives it its meaning. A path member written with no `!` is lowered as before.
+- `smear-parser`!: a GraphQLx scalar, enum, interface or union definition may write a default at its
+  end, after its last part, in both layers: `scalar Url = "x"`, `enum E { A B } = A`, `interface
+  I { a: Int } = Impl`, `union U = A | B = A`. A union with no members writes none, since its first
+  `=` opens the members.
+  - **The rule at an item's end.** No typed object stands at the top of a definition's default,
+    since its `{` is where the next item may begin. Where a query may begin after the item, at a
+    mixed document's root and for a definition parsed on its own, a path followed by `{` is the
+    default, and the `{` is the query's. At a type-system document's root and in a module's body
+    that `{` is refused, against `Expectation::BlockAtItemEnd`, "a `const { … }` block around a
+    typed object at an item's end", and so is a `{` behind type arguments wherever the item stands.
+    A typed value, a block and a typed object inside a block or an aggregate read as anywhere.
+  - **An object's and an input object's default.** Each is derived from its fields, so an `=`
+    after an object's or an input object's body is refused, against `Expectation::DerivedDefault`.
+    The lossless layer reports it once and reads the default whole.
+  - **The AST.** `graphqlx::ast::ScalarTypeDefinition`, `EnumTypeDefinition` and
+    `UnionTypeDefinition` bind `DefaultInputValue` to a new type parameter of their carriers,
+    `DefaultValue`, before `Span`, and `InterfaceTypeDefinition` binds a carrier of GraphQLx's own,
+    GraphQL's with the default after its fields. Each holds `default_value` in a `Box`, so each grows
+    by eight bytes on a 64-bit target, and its `…Components` hold it too. **None of the four
+    carriers is `Copy` any more, and neither are their components:** `ScalarTypeDefinition`,
+    `EnumTypeDefinition`, `UnionTypeDefinition` and `InterfaceTypeDefinition`, with
+    `ScalarTypeDefinitionComponents`, `EnumTypeDefinitionComponents`,
+    `UnionTypeDefinitionComponents` and `InterfaceTypeDefinitionComponents`.
+  - **The productions.** `schema_item_value`, `schema_item_default_value` and
+    `try_schema_item_default_value` read a value at an item's end. What goes on with an expression
+    after a default is refused at its token, against `Expectation::ConstBlock`.
+  - **The tree.** A `DefaultValue` node is the definition's last child, and the lossless layer's
+    `ScalarTypeDefinition`, `EnumTypeDefinition`, `InterfaceTypeDefinition` and
+    `UnionTypeDefinition` wrappers gain `default_value`. The projection refuses a `DefaultValue`
+    under an object or an input object, and a `TypedObjectValue` at the top of a definition's
+    default.
+  - **`Expectation::BlockAtItemEnd` and `Expectation::DerivedDefault`,** and
+    `Expectation::ConstantColon`, "`:`, since a constant takes no type parameter", for a constant's
+    name, which no production reads yet.
+- `smear-compiler`: a GraphQLx scalar's, enum's, interface's or union's default is reported as
+  `smear::graphqlx::unknown-item`, once for a file, at the default from its `=`, until the
+  analyzer gives it its meaning.
+- `smear-parser`!: a GraphQLx field definition may write a default between its type and its
+  directives, `f: Int = 1 @deprecated`, read as an input value's default is, in both layers.
+  - **The AST.** `graphqlx::ast::FieldDefinition` describes a carrier of GraphQLx's own: GraphQL's,
+    with `default_value` between its type and its directives, held in a `Box`, so a field grows by
+    eight bytes on a 64-bit target. `graphqlx::ast::FieldDefinitionComponents` is that carrier's,
+    with the default among its fields. Neither is `Copy`.
+  - **The productions.** `field_definition` reads the default and refuses what goes on with an
+    expression after it, against `Expectation::ConstBlock`, as an input value does. A field that
+    writes neither a default nor a directive builds no directive list.
+  - **The tree.** A `FieldDefinition` node holds its `DefaultValue` between its type and its
+    directives, and the lossless layer's `FieldDefinition` wrapper gains `default_value`.
+- `smear-compiler`: a GraphQLx field's default is reported as `smear::graphqlx::unknown-item`, once
+  for a file, at the default from its `=`, until the analyzer gives it its meaning.
 - `smear-parser`!: a GraphQLx schema position reads the typed forms: a path followed by `{` is a
   typed object, `Point { x: 1 }`, and a path followed by `(` is a typed value, `Url("x")`, each
   with type arguments between when `<` follows the path, as in `Box<i32> {}`. The next significant
@@ -83,13 +231,14 @@ All notable changes to Smear are documented in this file.
     their methods, carry it too. Selection sets, fields, fragments, values with variables, types,
     `use` trees and generics do not.
 - `smear-lexer`!: GraphQLx's lossless doors clamp a raised nesting ceiling to the new
-  `limits::HARD_MAX_GRAPHQLX`, 128, below the `HARD_MAX` of 256 GraphQL's doors keep. GraphQLx's
+  `limits::HARD_MAX_GRAPHQLX`, 112, below the `HARD_MAX` of 256 GraphQL's doors keep. GraphQLx's
   typed forms and its `const { … }` blocks cost a lossless parse heavier native frames a level:
-  four of a block's cycles return short of 487 levels on a 2 MiB debug thread, the depth that
-  keeps 256's 1.9x margin, so a GraphQLx ceiling can be raised only to this value. A request above
-  it is refused with one positioned diagnostic at it. `graphqlx::lossless::LosslessState`'s
-  `parse_ceiling` clamps to it, and `LosslessLimits::parse_ceiling` is unchanged. The value is
-  provisional, until the cycles are measured with a block's operators read.
+  the chain through a typed object's fields inside a block returns at 292 levels on a 2 MiB debug
+  thread on x86-64 Linux, 248 on aarch64 Linux and 223 on aarch64 macOS, short of the 487 that
+  keeps 256's 1.9x margin, and 112 keeps that margin on all three. A request above it is refused
+  with one positioned diagnostic at it. `graphqlx::lossless::LosslessState`'s `parse_ceiling`
+  clamps to it, and `LosslessLimits::parse_ceiling` is unchanged. CI runs `nesting_depth` on an
+  aarch64 Linux leg beside the x86-64 one.
 - `smear-parser`!: a GraphQLx `const { … }` block reads operators, `PrefixOp* Operand (BinaryOp
   PrefixOp* Operand)*`: the prefix operators `-` and `!`, and the binary operators `*`, `/`, `%`,
   `+`, `-`, `<<`, `>>`, `&`, `^` and `|`, wherever a block holds an expression: its own, a
@@ -779,7 +928,7 @@ All notable changes to Smear are documented in this file.
   directives included. An extension that adds directives alone still builds.
 - `smear-compiler`: `SchemaErrorKind::UnreadableText` is no longer reachable from
   a parsed document. The kind is kept.
-- Builds on tokora, pinned by git to `main` at `68af905c` (tokora#384, #388, #389 and #390 merged) until tokora 0.14.0
+- Builds on tokora, pinned by git to `main` at `34ed789e` (tokora#384, #388, #389, #390, #393, #394 and #399 merged) until tokora 0.14.0
   is published, and on smol-bytes 0.2. Paths through the `smear::lexer::tokora`
   re-export follow the layout tokora adopted in 0.12. The `smol-bytes` feature
   of `smear`, `smear-lexer` and `smear-parser` now enables tokora's
@@ -790,7 +939,7 @@ All notable changes to Smear are documented in this file.
   spans give the same answers, and the parsers now use them: `ParseInput::spanned_trimmed` for
   `.token_spanned()`, `InputRef::cursor_trimmed` and `InputRef::span_since_trimmed` for the start
   and the span, and `InputRef::span().end()` for `extent_end`. Every span the parsers report is
-  unchanged. The workspace pins tokora to `main` at `68af905c` by git until 0.14.0.
+  unchanged. The workspace pins tokora to `main` at `34ed789e` by git until 0.14.0.
 - **Diagnostics follow tokora 0.13: label and help text is borrowed from the
   diagnostic.** `Diagnose::label` on every smear error type returns
   `Option<Label<'_>>`; `primary_label` and `help` are unchanged in what they

@@ -45,10 +45,60 @@ use crate::graphqlx::{GraphQLx, kinds::SyntaxKind as K};
 crate::lossless::directive_location_predicate!(smear_lexer::graphqlx::ContextualKeyword);
 
 use super::{
-  GraphqlxLosslessLexer, GraphqlxLosslessToken, Keyword,
-  trivia::{kind_of, peek_as, peek_kind},
+  FromLeadingSeparator, GraphqlxLosslessLexer, GraphqlxLosslessToken, Keyword,
+  trivia::{expect, kind_of, peek_as, peek_kind},
 };
 use crate::lossless::recover::keyword_of;
+
+/// The comparisons the frontier's lookups make, read by this crate's own tests, which hold them
+/// linear in the length of a list. Thread-local, as `relex` is.
+#[cfg(all(test, feature = "std"))]
+pub(crate) mod compares {
+  use core::cell::Cell;
+
+  std::thread_local! {
+    static COMPARED: Cell<usize> = const { Cell::new(0) };
+  }
+
+  /// Counts one comparison of a frontier lookup.
+  pub(crate) fn bump() {
+    COMPARED.with(|compared| compared.set(compared.get() + 1));
+  }
+
+  /// The comparisons of frontier lookups on this thread since the last take.
+  pub(crate) fn take() -> usize {
+    COMPARED.with(|compared| compared.replace(0))
+  }
+}
+
+/// What the probes on this layer's input lex again, read by this crate's own tests: each
+/// look-ahead and each speculation it gives back records the source it read past the lexer's
+/// frontier, from where the frontier stood to where it stopped, which the parse then lexes a
+/// second time. `the_probes_lex_each_token_at_most_twice` holds every valid text to one such read
+/// over any token, within the bound its doc states. Thread-local, as `item_end` is, so that each
+/// reading belongs to the parses of the test that made it.
+#[cfg(all(test, feature = "std"))]
+pub(crate) mod relex {
+  use core::cell::RefCell;
+  use std::vec::Vec;
+
+  std::thread_local! {
+    static READ: RefCell<Vec<(&'static str, usize, usize)>> = const { RefCell::new(Vec::new()) };
+  }
+
+  /// Records that a probe at `site` read the source from `from` to `to` past the frontier and gave
+  /// it back.
+  pub(crate) fn record(site: &'static str, from: usize, to: usize) {
+    if to > from {
+      READ.with(|read| read.borrow_mut().push((site, from, to)));
+    }
+  }
+
+  /// What the probes read past the frontier on this thread since the last take.
+  pub(crate) fn take() -> Vec<(&'static str, usize, usize)> {
+    READ.with(|read| core::mem::take(&mut *read.borrow_mut()))
+  }
+}
 
 /// The token kinds a `Value` may begin with — what an "expected a value" diagnostic names.
 ///
@@ -366,6 +416,40 @@ pub(crate) const COLON_HEADS: &[Kind] = &[Kind::Colon];
 /// as [`FatArrow`](crate::graphqlx::error::Expectation::FatArrow).
 pub(crate) const FAT_ARROW_HEADS: &[Kind] = &[Kind::FatArrow];
 
+/// A `const { … }` block around a typed object at an item's end, `const` and `{`, what a constant's
+/// value and a definition's default report where a `{` follows the path at their top: no typed object
+/// may stand at an item's end. A report through this set renders as
+/// [`BlockAtItemEnd`](crate::graphqlx::error::Expectation::BlockAtItemEnd).
+///
+/// The `{` is named twice so that no other set of this module has these contents: a set is read by
+/// what it holds, and [`CONST_BLOCK_HEADS`] holds the two tokens once each.
+pub(crate) const ITEM_END_BLOCK_HEADS: &[Kind] = &[Kind::Identifier, Kind::LBrace, Kind::LBrace];
+
+/// The next item, what an object or an input object reports where an `=` follows its body: the
+/// default of either is derived from its fields. A report through this set renders as
+/// [`DerivedDefault`](crate::graphqlx::error::Expectation::DerivedDefault).
+///
+/// The `=` is named twice so that no other set of this module has these contents: a set is read by
+/// what it holds, and [`UNION_MEMBERS_HEADS`] holds the `=` once, rendering nothing.
+pub(crate) const DERIVED_DEFAULT_HEADS: &[Kind] = &[Kind::Equal, Kind::Equal];
+
+/// The `:` after a constant's name, what a constant reports where a `<` follows its name: a
+/// constant takes no type parameter. A report through this set renders as
+/// [`ConstantColon`](crate::graphqlx::error::Expectation::ConstantColon).
+///
+/// The `:` is named twice so that no other set of this module has these contents: a set is read by
+/// what it holds, and [`COLON_HEADS`] holds the `:` once.
+pub(crate) const CONSTANT_COLON_HEADS: &[Kind] = &[Kind::Colon, Kind::Colon];
+
+/// The `=` before a constant's value, what a constant reports where its `=` is missing. A report
+/// through this set renders as [`Equal`](crate::graphqlx::error::Expectation::Equal), as a declined
+/// `expect` of the `=` does.
+///
+/// The `=` is named three times so that no other set of this module has these contents: a set is
+/// read by what it holds, [`UNION_MEMBERS_HEADS`] holds the `=` once and renders nothing, and
+/// [`DERIVED_DEFAULT_HEADS`] holds it twice.
+pub(crate) const EQUAL_HEADS: &[Kind] = &[Kind::Equal, Kind::Equal, Kind::Equal];
+
 /// The `{` a set's or a map's members open with after its `!`: what one inside a block reports
 /// where the `{` is missing, since the form reads it rather than expects it. A report through this
 /// set renders as [`LBrace`](crate::graphqlx::error::Expectation::LBrace), as a declined `expect` of
@@ -568,13 +652,25 @@ pub(crate) const fn starts_value(kind: Kind) -> bool {
   )
 }
 
-/// Whether `kind` can begin a type reference — [`TYPE_HEADS`] as a predicate, kept in step with the
-/// set by the same test that pins [`starts_value`] against [`VALUE_HEADS`].
+/// Whether a type is read at a head of `kind`, where a type stands: a path's name or its root's
+/// sigil, a list's `[`, and the `::` a path cannot start with, which `ty.rs`'s `type_ref` refuses as
+/// the syntactic layer's `ty` does and reads the path behind. The one type-head predicate: every
+/// type position asks it, and every transition into one, a union's member, an alias's type and a
+/// constant's among them. [`TYPE_HEADS`] is what a head that starts no type is reported against,
+/// which names no `::`, as the syntactic layer's expectation does not; the same test that pins
+/// [`starts_value`] against [`VALUE_HEADS`] pins the two apart by exactly the `::`. A type argument
+/// behind the first alone is asked otherwise, by the syntactic layer's repetition, which reads no
+/// `::`.
 #[inline]
 pub(crate) const fn starts_type(kind: Kind) -> bool {
   matches!(
     kind,
-    Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::LBracket
+    Kind::Identifier
+      | Kind::Tilde
+      | Kind::DotDot
+      | Kind::Caret
+      | Kind::LBracket
+      | Kind::PathSeparator
   )
 }
 
@@ -681,8 +777,8 @@ fn is_sync_point(kind: Kind) -> bool {
 
 /// Where a document loop is willing to restart after an entry failed: the head of another entry.
 ///
-/// **Fifteen spellings against GraphQL's thirteen** — `use` and `mod` are the extra two, and the
-/// absence of either would cost every such entry after a broken definition. `extend` is in the set
+/// **Sixteen spellings against GraphQL's thirteen** — `use`, `mod` and `const` are the extra three,
+/// and the absence of any would cost every such entry after a broken definition. `extend` is in the set
 /// for the reason GraphQL's is: an extension is an entry even though it is not a definition. The
 /// set is shared by the three roots, so the executable root restarts at a `mod` too, and reports
 /// it there.
@@ -695,7 +791,7 @@ fn is_definition_start(kind: Kind, keyword: Option<Keyword>) -> bool {
   }
 }
 
-/// Whether `keyword` is one of the fifteen spellings [`is_definition_start`] restarts a root at.
+/// Whether `keyword` is one of the sixteen spellings [`is_definition_start`] restarts a root at.
 ///
 /// One table for the two: a list on a header ends in front of no keyword a root would not restart
 /// at.
@@ -719,6 +815,7 @@ const fn restarts_a_root(keyword: Option<Keyword>) -> bool {
         | Keyword::Extend
         | Keyword::Use
         | Keyword::Mod
+        | Keyword::Const
     )
   )
 }
@@ -747,8 +844,8 @@ fn delimiters(kind: &Kind) -> Balance<u8> {
   }
 }
 
-/// Whether `keyword` opens an item of a module's body: a `use` item, a module, a type-system
-/// definition or an extension.
+/// Whether `keyword` opens an item of a module's body: a `use` item, a module, a constant, a
+/// type-system definition or an extension.
 ///
 /// The SDL root's entries, which is what a body holds. An executable definition's keyword is not
 /// among them, so a query or a fragment in a body is junk between two items.
@@ -759,6 +856,7 @@ pub(crate) const fn starts_mod_item(keyword: Option<Keyword>) -> bool {
     Some(
       Keyword::Use
         | Keyword::Mod
+        | Keyword::Const
         | Keyword::Extend
         | Keyword::Schema
         | Keyword::Directive
@@ -820,10 +918,10 @@ fn braces(kind: &Kind) -> Balance<u8> {
 //
 // A head a valid list can hold, a name or a description's string, is decided through the peek
 // window, read no further than the member there would read and no further than the cache retains,
-// and a stop reports the `:` that member would miss, the token the window found. Where a window
-// meets the end of input across a run of lexer errors, the parse lexes that run a second time and
-// charges it twice, a ruled exception al8n/tokora#380 tracks: the run is the document's tail, and
-// its first lexer error is the first error either way, so no definition is lost. A head no valid
+// and past it by a look-ahead that is given back, and a stop reports the `:` that member would
+// miss, the token the read found. The read reports nothing: the window's fill is kept only where it
+// met no lexical error, and a lexical error the read meets is no token behind the name, so the
+// member meets it where it stands and reports it first (Codex #323 R8). A head no valid
 // list holds is reported first, as `unexpected` reports it, and decided behind that report by a
 // look-ahead that is given back. So is a directive definition's location spelled like a keyword a
 // root restarts at, which no valid location is: the locations end in front of it only where the
@@ -859,27 +957,9 @@ const fn is_extendable(keyword: Option<Keyword>) -> bool {
   )
 }
 
-/// Whether a definition starts at a name spelled `keyword` that a token of `kind`, spelled
-/// `spelled`, stands behind: the name is one a root restarts at, and the token behind it is
-/// neither a `:`, which makes the name a member's, nor a second such keyword, at which a root
-/// would restart instead. `extend` and the keyword of what it extends are one start.
-#[inline]
-const fn starts_with(keyword: Option<Keyword>, kind: Kind, spelled: Option<Keyword>) -> bool {
-  if !restarts_a_root(keyword) {
-    return false;
-  }
-  match kind {
-    Kind::Colon => false,
-    Kind::Identifier if restarts_a_root(spelled) => {
-      matches!(keyword, Some(Keyword::Extend)) && is_extendable(spelled)
-    }
-    _ => true,
-  }
-}
-
 /// Whether `where`, `repeatable` or `on` is the word its owner reads next where a token of `kind`,
-/// spelled `spelled`, stands behind it: [`starts_with`]'s test of what stands behind, a `:` making
-/// the word a member's name and a keyword a root restarts at the start of a definition.
+/// spelled `spelled`, stands behind it: a `:` makes the word a member's name, and a keyword a root
+/// restarts at the start of a definition.
 #[inline]
 const fn word_goes_on(kind: Kind, spelled: Option<Keyword>) -> bool {
   match kind {
@@ -975,31 +1055,91 @@ const fn fits(depth: usize, limitation: usize, stack: usize) -> bool {
 /// however long a run of trivia or of crossed tokens stands there. A run of lexer errors is no
 /// token: tokora lexes it whole inside the one read that meets it and hands the parser none of
 /// it, so the cap does not count it, and a look-ahead lexes such a run in full where it reaches
-/// one. What it lexes there, with everything else it lexes, is left out of the recovery scan
-/// allowance and counted by the look-ahead meter instead, which bounds the runs the cap cannot:
-/// `crate::lossless::recover::allowances` reads both.
-const LOOK_AHEAD_CAP: usize = 256;
+/// one, and reads no further, a lexical error ahead. What it lexes there, with everything else it
+/// lexes, is left out of the recovery scan allowance and counted by the look-ahead meter instead,
+/// which bounds the runs the cap cannot: `crate::lossless::recover::allowances` reads both.
+///
+/// The read of an item's head is not cut by it (Codex #323 R8). That read stops at the token that
+/// decides the last decision it is made for, its head's and those of the heads behind it a probe of
+/// the same loop asks at, each of which reads at most [`HEAD_TOKENS`] tokens that are no trivia
+/// behind its head; it is longer than a few tokens only across a run of such heads, and then every
+/// probe behind its first reads what it read, through the loop's [`Frontier`], and lexes nothing.
+/// A cap would cut such a run, and the probe behind the cut would lex again what the read in front
+/// of it lexed, since a look-ahead begins where the parse stands (al8n/tokora#401). Uncut, each
+/// token of the run is lexed by one probe and by the parse, and the look-ahead meter bounds the
+/// whole.
+pub(crate) const LOOK_AHEAD_CAP: usize = 256;
+
+/// The last place of the peek window [`window_at`] reads, the head at 0, where the cache retains
+/// that many: the window holds five tokens.
+const WINDOW_LAST: usize = 4;
 
 /// What a look-ahead may still take of [`LOOK_AHEAD_CAP`], and whether it has met the cap, behind
-/// which nothing it reads is evidence.
+/// which nothing it reads is evidence; where the last token it read ends; and whether it met a
+/// lexical error ahead, behind which nothing it reads is evidence either (Codex #323 R8).
+///
+/// A probe never reports: what it lexes it gives back, a lexer's report with it, and the parse
+/// reports it where it reads it, in the order of the source. So a lexical error a probe meets is
+/// no token and no end of input to it, but its own answer, [`Reach::lexical`], on which no
+/// decision is made as though the source behind it were absent. It shows as source between two
+/// tokens that neither holds, a run the lexer passed over with its report: each token read is held
+/// to begin where the last one read ends. Only a run past `lexed`, the end of the last token lexed
+/// before the probe began, is one the probe met: a run in front of that was lexed, and reported,
+/// by the parse.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Reach {
   left: usize,
   spent: bool,
+  last: usize,
+  lexed: usize,
+  lexical: bool,
 }
 
 impl Reach {
-  /// The whole of [`LOOK_AHEAD_CAP`].
-  const fn new() -> Self {
+  /// The whole of [`LOOK_AHEAD_CAP`], from the token that ends at `last`, the probe begun where
+  /// the last token lexed ends at `lexed`.
+  const fn new(last: usize, lexed: usize) -> Self {
     Self {
       left: LOOK_AHEAD_CAP,
       spent: false,
+      last,
+      lexed,
+      lexical: false,
     }
+  }
+
+  /// A reach no count of tokens spends, as [`Reach::new`] begins one: a read whose length the
+  /// decisions it is made for bound, as an item's head's does.
+  pub(crate) const fn unbounded(last: usize, lexed: usize) -> Self {
+    Self {
+      left: usize::MAX,
+      spent: false,
+      last,
+      lexed,
+      lexical: false,
+    }
+  }
+
+  /// Whether a token that begins at `start`, read behind the last, stands behind a lexical error
+  /// the probe met.
+  const fn behind_error(&self, start: usize) -> bool {
+    start != self.last && self.last >= self.lexed
   }
 
   /// Whether the look-ahead has met the cap.
   const fn spent(&self) -> bool {
     self.spent
+  }
+
+  /// Whether the look-ahead met a lexical error ahead.
+  pub(crate) const fn lexical(&self) -> bool {
+    self.lexical
+  }
+
+  /// Whether the end of input, met behind the last token read, stands behind a lexical error the
+  /// probe met: source of `end`'s length goes on past that token.
+  const fn ends_behind_error(&self, end: usize) -> bool {
+    end > self.last && self.last >= self.lexed
   }
 
   /// One token more: `false` where the cap is met, which spends the reach.
@@ -1152,10 +1292,242 @@ impl Items for SchemaItems {
   const EXECUTABLE: bool = false;
 }
 
-/// Whether `items` reads the executable definitions.
+/// Whether `items` reads the executable definitions: whether a query may begin after an item.
 #[inline]
-fn executable<I: Items>(_: I) -> bool {
+pub(crate) fn executable<I: Items>(_: I) -> bool {
   I::EXECUTABLE
+}
+
+// ---------------------------------------------------------------------------------------------
+// WHERE AN ITEM STARTS. One predicate, `item_start`, answers it for every recovery that asks: a
+// list or a run left open, a member list, a part an item reported missing, and a head a part left
+// behind its report. It asks under the policy of the loop around the item the recovery stands in,
+// at a mixed root the executable definitions among the items, and it asks of a description, or of
+// a keyword that loop reads, two things: whether the production the recovery stands in can go on
+// with the head's first tokens, which `takes` decides, and, only where it cannot, whether the head
+// of an item stands there, the shape each kind of item's head has, which `heads_item` decides of
+// the keyword and the token behind it. So `type ::` goes on as a path, and `type Name =` starts an
+// item. The location rule asks a stricter question of the same heads, whether the definition a
+// location's keyword begins reads its head and its header clean, since main reads that keyword
+// as a location, and its own reader, `head_ahead`, implies each kind's shape here.
+// ---------------------------------------------------------------------------------------------
+
+/// The items the loop around a recovery reads, which the recovery may leave to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Policy {
+  /// Whether an executable definition is one: at a mixed root, outside a module's body.
+  executable: bool,
+  /// Whether an item starts here at all: not inside a definition's body, whose loop reads its
+  /// members, a name spelled like a keyword among them, so that a recovery that ended there would
+  /// leave its head to a member that reports it a second time.
+  items: bool,
+}
+
+impl Policy {
+  /// A type-system root's, and a module's body's at every root.
+  pub(crate) const SCHEMA: Self = Self {
+    executable: false,
+    items: true,
+  };
+  /// A mixed root's, which reads the executable definitions too.
+  pub(crate) const MIXED: Self = Self {
+    executable: true,
+    items: true,
+  };
+
+  /// The policy of the loop `items` names.
+  #[inline]
+  pub(crate) fn of<I: Items>(items: I) -> Self {
+    Self {
+      executable: executable(items),
+      items: true,
+    }
+  }
+
+  /// The policy inside a definition's body, where no item starts.
+  #[inline]
+  pub(crate) const fn in_body(self) -> Self {
+    Self {
+      executable: self.executable,
+      items: false,
+    }
+  }
+
+  /// Whether an executable definition may start behind the item this policy's loop reads: at a
+  /// mixed root, outside a module's body and outside a definition's body. The syntactic layer's
+  /// `QUERIES` says the same of a type-system definition.
+  #[inline]
+  pub(crate) const fn executable_follows(self) -> bool {
+    self.executable && self.items
+  }
+}
+
+/// What the production a recovery stands in reads from the head on, which an item's head is read
+/// against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Goes {
+  /// Nothing an item's head begins with: a list type's `]` behind its one type, a typed value's
+  /// `)` behind its one value, a run at an item's end, and a head a part of an item reported.
+  Closer,
+  /// A member: a name, and then `wanted`, an object field's `:`, a directive argument's or an
+  /// argument definition's; or, where `keyed`, a map entry's key, a value, and its `=>`. A
+  /// described argument definition is asked at its name, behind its description, as an
+  /// undescribed one is.
+  Member { keyed: bool, wanted: Kind },
+  /// A run of what [`Of`] names, which closes on its closer.
+  Run(Of),
+}
+
+/// What a run reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Of {
+  /// A type-argument list's types.
+  Types,
+  /// A definition's type parameters: names, each with a type behind an `=` where it has a default.
+  Params,
+  /// A value list's values, or a set's members.
+  Values,
+}
+
+/// The answer of the last [`list_ends_at_item`] probe and the head it was asked at, in bytes.
+#[allow(type_alias_bounds)]
+pub(crate) type Decided<'inp, Src: tokora::Source<usize> + ?Sized> =
+  Option<(usize, Start<GraphqlxLosslessToken<'inp, Src>>)>;
+
+/// Where an item starts, as [`item_start`] answers.
+#[derive(Debug, Clone)]
+pub(crate) enum Start<T> {
+  /// No item starts at the head, and the production reads on.
+  No,
+  /// An item starts at the head. The production cannot go on at `found`, a token of the head
+  /// behind its first that is no trivia, or, where `found` is `None`, at the head's first token
+  /// itself: its report stands there.
+  At {
+    found: Option<Spanned<T, SimpleSpan>>,
+  },
+}
+
+/// How many tokens of an item's head that are no trivia [`item_start`] reads against the
+/// production: a description, a keyword, a name, and the token behind the name, which begins its
+/// header.
+const HEAD_TOKENS: usize = 4;
+
+/// Whether the head of the item `keyword` begins stands there, a token of `kind`, spelled
+/// `spelled`, behind the keyword: the shape of each kind's head. A type definition's, a module's
+/// and a constant's have a name, a directive definition's an `@`, a schema's its directives' `@`
+/// or its block's `{`, an extension's the keyword of what it extends, a `use` item's the first part
+/// of its tree, an operation's a name, its selection set, its variables, its directives or its
+/// type parameters, and a fragment's a name or its type parameters. A name is any name, as the
+/// declaration's own identifier rule reads it, `const type` among them, where the production
+/// around the head cannot go on; where `open`, both readings still stand, and a name spelled like a
+/// keyword a root restarts at is none, so `type type` is no start.
+const fn heads_item(
+  keyword: Option<Keyword>,
+  kind: Kind,
+  spelled: Option<Keyword>,
+  open: bool,
+) -> bool {
+  let name = matches!(kind, Kind::Identifier) && !(open && restarts_a_root(spelled));
+  match keyword {
+    Some(
+      Keyword::Scalar
+      | Keyword::Type
+      | Keyword::Interface
+      | Keyword::Union
+      | Keyword::Enum
+      | Keyword::Input
+      | Keyword::Mod
+      | Keyword::Const,
+    ) => name,
+    Some(Keyword::Directive) => matches!(kind, Kind::At),
+    Some(Keyword::Schema) => matches!(kind, Kind::At | Kind::LBrace),
+    Some(Keyword::Extend) => matches!(kind, Kind::Identifier) && is_extendable(spelled),
+    Some(Keyword::Use) => {
+      name
+        || matches!(
+          kind,
+          Kind::InlineString | Kind::Tilde | Kind::Caret | Kind::DotDot
+        )
+    }
+    Some(Keyword::Query | Keyword::Mutation | Keyword::Subscription) => {
+      name || matches!(kind, Kind::LBrace | Kind::LParen | Kind::At | Kind::LAngle)
+    }
+    Some(Keyword::Fragment) => name || matches!(kind, Kind::LAngle),
+    _ => false,
+  }
+}
+
+/// Whether the production `goes` names takes the `at`-th token of a head that is no trivia, of
+/// `kind`: `Some(true)` where it takes it and the next token decides, `Some(false)` where it
+/// cannot take it, and `None` where it goes on past what a head can decide: a member written
+/// whole, a key that goes on as a path or a typed form, a bracket a run or a key opens, and a
+/// run's closer.
+fn takes(goes: Goes, at: usize, kind: Kind) -> Option<bool> {
+  match goes {
+    Goes::Closer => Some(false),
+    Goes::Member { keyed, wanted } => {
+      if at == 0 {
+        match kind {
+          Kind::LBracket | Kind::LBrace if keyed => None,
+          kind if keyed => Some(starts_value(kind)),
+          kind => Some(kind == Kind::Identifier),
+        }
+      } else if kind == wanted || (keyed && continues_a_value(kind)) {
+        None
+      } else {
+        Some(false)
+      }
+    }
+    Goes::Run(Of::Types | Of::Params) => match kind {
+      Kind::LBracket | Kind::LAngle | Kind::RBracket | Kind::RAngle => None,
+      Kind::Identifier
+      | Kind::Tilde
+      | Kind::DotDot
+      | Kind::Caret
+      | Kind::PathSeparator
+      | Kind::Bang => Some(true),
+      Kind::Equal => Some(goes == Goes::Run(Of::Params)),
+      _ => Some(false),
+    },
+    Goes::Run(Of::Values) => match kind {
+      Kind::LBracket
+      | Kind::LBrace
+      | Kind::LParen
+      | Kind::LAngle
+      | Kind::RBracket
+      | Kind::RBrace
+      | Kind::RParen
+      | Kind::RAngle => None,
+      kind => Some(starts_value(kind) || continues_a_value(kind)),
+    },
+  }
+}
+
+/// Whether a token of `kind`, behind the first token of a map's key, settles the key as the
+/// entry's: the entry's `=>`, or a token a value goes on with. [`takes`] answers `None` for a key
+/// there, so no item starts at the key, and this is that answer.
+#[inline]
+pub(crate) fn settles_key(kind: Kind) -> bool {
+  takes(
+    Goes::Member {
+      keyed: true,
+      wanted: Kind::FatArrow,
+    },
+    1,
+    kind,
+  )
+  .is_none()
+}
+
+/// Whether a token of `kind` goes on with a value that a name stands at the head of, as the
+/// syntactic layer's value reads it: a path's `::`, a typed object's `{`, a typed value's `(`, a
+/// typed form's `<`, a collection's `!` behind `set` or `map`, and in a schema position an
+/// expression's operator, which a block is offered for.
+const fn continues_a_value(kind: Kind) -> bool {
+  matches!(
+    kind,
+    Kind::PathSeparator | Kind::LBrace | Kind::LParen | Kind::LAngle | Kind::Bang
+  ) || continues_an_expression(kind)
 }
 
 /// Whether `keyword` is an executable definition's: `query`, `mutation`, `subscription` and
@@ -1262,20 +1634,19 @@ pub(crate) enum First {
   Unasked,
 }
 
-/// One token of the peek window, as a header's tests read it.
+/// One place of the peek window, as a head's read takes it.
 #[derive(Debug, Clone)]
 pub(crate) enum Seen<T> {
-  /// Not read: the window would be wider than the cache retains, or it came back short of it,
-  /// where the input ends in front of it or the scanner stopped.
+  /// Not read: the window came back short of the place, where the input ends in front of it.
   Short,
-  /// A trivia token.
-  Trivia,
+  /// A trivia token, and where it stands.
+  Trivia(SimpleSpan),
   /// A significant token: its kind, the keyword it spells where it spells one, and the token
   /// itself with its span.
   Token(Kind, Option<Keyword>, Spanned<T, SimpleSpan>),
 }
 
-/// What a header's tests read of `entry`, the window's token and its span where it holds one.
+/// What a head's read takes of `entry`, the window's token and its span where it holds one.
 #[inline]
 fn seen<S>(entry: Option<(&LosslessToken<S>, &SimpleSpan)>) -> Seen<LosslessToken<S>>
 where
@@ -1283,7 +1654,7 @@ where
 {
   match entry {
     None => Seen::Short,
-    Some((token, _)) if token.is_trivia() => Seen::Trivia,
+    Some((token, span)) if token.is_trivia() => Seen::Trivia(*span),
     Some((token, span)) => Seen::Token(
       token.kind(),
       keyword_of(token),
@@ -1292,17 +1663,269 @@ where
   }
 }
 
-/// The first token that is no trivia behind a name or a description's string, where a header's
-/// test decides on it.
+/// The probe frontier of one loop that asks [`item_start`] at its heads (Codex #323 R6, R7, R8):
+/// the tokens that are no trivia the last probe that read read from its head on, the head first,
+/// in order, through the peek window and its one look-ahead, as [`read_from_head`] reads them,
+/// and how that read ended.
+///
+/// A probe reads until its own decision is settled and, behind it, the decision of every head it
+/// read that a probe of the same loop may ask at, a description or a keyword the loop reads, with
+/// no cap on the count: a run of such heads is read once, each token of it lexed by this read and
+/// by the parse, and by nothing else. So a head behind it finds the tokens its decision asks of
+/// here, and its probe lexes nothing. Where the read that left them met the end of input, a
+/// lexical error or a stop, or the look-ahead meter was shut, a head whose decision runs past them
+/// reads them as that read did: the end of input as no token, a lexical error as no evidence, and
+/// a shut meter as a cut. A head not here reads for itself.
+///
+/// A member's speculation that is given back, a name's with no `:` behind it or a map key's whose
+/// next token settles nothing, hands what it read to the probe at the same head through it, by
+/// [`Frontier::hand`], so that probe lexes nothing again either. Each loop that asks at its heads
+/// holds one for all the probes it makes and the speculations in front of them, and every other
+/// probe holds its own, so no probe reads a frontier another loop left.
+#[derive(Debug)]
+pub(crate) struct Frontier<T> {
+  read: std::vec::Vec<Behind<T>>,
+  ended: Ended,
+  /// The place in `read` the last head located stood at, where [`Frontier::locate`] begins its
+  /// search for the next: a loop's heads are asked in the order of the source.
+  at: usize,
+  /// Whether a read behind a head goes on for the decisions of the heads behind it. A loop's
+  /// frontier does, since it keeps the tokens for its later probes; a probe's own, discarded after
+  /// one decision, reads the head's decision only (Codex #323 R10).
+  chain: bool,
+}
+
+impl<T> Default for Frontier<T> {
+  fn default() -> Self {
+    Self {
+      read: std::vec::Vec::new(),
+      ended: Ended::Read,
+      at: 0,
+      chain: true,
+    }
+  }
+}
+
+impl<T> Frontier<T> {
+  /// A frontier for one probe whose tokens are discarded behind its one decision: its read stops
+  /// at the token that settles that decision, and chains no look-ahead through the heads behind
+  /// it, which no later probe would read there (Codex #323 R10).
+  pub(crate) fn single() -> Self {
+    Self {
+      chain: false,
+      ..Self::default()
+    }
+  }
+}
+
+/// Where the token `seen` begins, counted in tests as one comparison of a lookup.
+fn start_of<T>(seen: &Behind<T>) -> usize {
+  #[cfg(all(test, feature = "std"))]
+  compares::bump();
+  seen.found.span.start()
+}
+
+impl<T> Frontier<T> {
+  /// Where in the tokens recorded the token that starts at `head` stands, where it is one of them.
+  /// They are in the order of the source and a loop asks at its heads in that order, so the search
+  /// begins at the place the last head stood and gallops forward: a head that follows the last
+  /// costs a comparison or two whatever the length of what is recorded, and a run of heads costs
+  /// time linear in the tokens it crosses (Codex #323 R9).
+  fn locate(&mut self, head: usize) -> Option<usize> {
+    let len = self.read.len();
+    let from = self.at.min(len);
+    let here = self.read.get(from).map(start_of);
+    let found = if here == Some(head) {
+      Some(from)
+    } else if here.is_some_and(|here| here < head) {
+      let mut bound = 1;
+      while from + bound < len && start_of(&self.read[from + bound]) < head {
+        bound *= 2;
+      }
+      let end = (from + bound + 1).min(len);
+      self.read[from..end]
+        .binary_search_by_key(&head, start_of)
+        .ok()
+        .map(|index| from + index)
+    } else {
+      self.read[..from].binary_search_by_key(&head, start_of).ok()
+    };
+    if let Some(index) = found {
+      self.at = index;
+    }
+    found
+  }
+
+  /// The tokens recorded behind the token that starts at `head`, where it is one of them, as
+  /// [`Frontier::locate`] finds it.
+  fn behind(&mut self, head: usize) -> Option<&[Behind<T>]> {
+    let index = self.locate(head)?;
+    self.read.get(index + 1..)
+  }
+
+  /// Whether the tokens behind a head, `behind`, settle the decision `first` begins, or no read
+  /// past them could find more for it: the read that left them ended at anything but a decided
+  /// decision.
+  fn settles(&self, behind: &[Behind<T>], first: Settles) -> bool {
+    let mut settles = first;
+    behind.iter().any(|token| !settles.reads_on(token.kind)) || self.ended != Ended::Read
+  }
+
+  /// Empties it for a read from a new head.
+  fn reset(&mut self) {
+    self.read.clear();
+    self.ended = Ended::Read;
+    self.at = 0;
+  }
+
+  /// What a member's speculation read and gave back, handed to the probe at the same head that
+  /// follows it (Codex #323 R6): `read`, the head and the tokens behind it, each read by
+  /// [`head_seen`], in place of any read before, and how the read `ended` behind them. The probe
+  /// decides on them and reads nothing, so what the speculation lexed is lexed once more, by the
+  /// parse, and by nothing else.
+  pub(crate) fn hand(&mut self, read: &[Option<Behind<T>>], ended: Ended)
+  where
+    T: Clone,
+  {
+    self.reset();
+    self.read.extend(read.iter().flatten().cloned());
+    self.ended = ended;
+  }
+}
+
+/// Where the decision of one head stands in a read of the tokens behind it, as the loop in
+/// [`item_start`] reads them, so that a read stops at the token that settles it and lexes nothing
+/// behind it (Codex #323 R6): not behind a run's closer, which the read behind the run crosses
+/// next and an item's end may read ahead of again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Settles {
+  goes: Goes,
+  /// The place, among the head's tokens that are no trivia, of the next token read.
+  read: usize,
+  /// The place of the keyword, behind a description where one stands.
+  keyword_at: usize,
+  /// Whether the production stopped at a token read already.
+  stopped: bool,
+}
+
+impl Settles {
+  /// The decision of a head of `kind`, a description's where `described`, against `goes`, before
+  /// a token behind it is read: `None` where the production goes on past the head itself, which
+  /// settles it with nothing read.
+  fn new(goes: Goes, kind: Kind, described: bool) -> Option<Self> {
+    let stopped = !takes(goes, 0, kind)?;
+    Some(Self {
+      goes,
+      read: 1,
+      keyword_at: usize::from(described),
+      stopped,
+    })
+  }
+
+  /// Whether the decision reads on behind a token of `kind`, the next it reads, as the loop in
+  /// [`item_start`] does: not at a token the production goes on past, which decides it, and behind
+  /// a token it stops at, only to the token behind the keyword.
+  fn reads_on(&mut self, kind: Kind) -> bool {
+    if !self.stopped {
+      match takes(self.goes, self.read, kind) {
+        None => return false,
+        Some(false) => self.stopped = true,
+        Some(true) => {}
+      }
+    }
+    self.read += 1;
+    (!self.stopped && self.read < HEAD_TOKENS) || self.read <= self.keyword_at + 1
+  }
+}
+
+/// The decisions one read of the tokens behind a head is still made for: the head's own, and,
+/// where `chain`, the decision of every head behind it that a probe of the same loop may ask at, a
+/// description or a keyword the loop's `policy` reads, each begun where its head is read. The read
+/// goes on while any is undecided. A head's decision asks of at most [`HEAD_TOKENS`] tokens behind
+/// it, so no more than that many are undecided at once.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reads {
+  goes: Goes,
+  policy: Policy,
+  chain: bool,
+  undecided: [Option<Settles>; HEAD_TOKENS],
+}
+
+impl Reads {
+  /// A read for the decision `first`, and where `chain`, for every head behind it.
+  fn new(goes: Goes, policy: Policy, first: Settles, chain: bool) -> Self {
+    let mut undecided = [None; HEAD_TOKENS];
+    undecided[0] = Some(first);
+    Self {
+      goes,
+      policy,
+      chain,
+      undecided,
+    }
+  }
+
+  /// A read of the one token behind a head.
+  fn one() -> Self {
+    let first = Settles {
+      goes: Goes::Closer,
+      read: 1,
+      keyword_at: 0,
+      stopped: true,
+    };
+    Self::new(Goes::Closer, Policy::SCHEMA, first, false)
+  }
+
+  /// Whether a decision is still undecided.
+  fn reads_on(&self) -> bool {
+    self.undecided.iter().any(Option::is_some)
+  }
+
+  /// A token of `kind`, spelled `spelled`, read: every undecided decision takes it, and where it
+  /// is a head a probe of the loop may ask at, its own decision begins behind it.
+  fn read(&mut self, kind: Kind, spelled: Option<Keyword>) {
+    for slot in &mut self.undecided {
+      if let Some(settles) = slot
+        && !settles.reads_on(kind)
+      {
+        *slot = None;
+      }
+    }
+    let described = matches!(kind, Kind::InlineString | Kind::BlockString);
+    let head =
+      described || (kind == Kind::Identifier && dispatches(spelled, self.policy.executable));
+    if self.chain
+      && head
+      && let Some(settles) = Settles::new(self.goes, kind, described)
+      && let Some(slot) = self.undecided.iter_mut().find(|slot| slot.is_none())
+    {
+      *slot = Some(settles);
+    }
+  }
+}
+
+/// How a read of the tokens behind a head ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+  /// Every decision it was made for is decided: a read past it could find more.
+  Read,
+  /// The look-ahead meter was shut, and nothing past the cache was read; or the read was not to
+  /// read past the cache.
+  Meter,
+  /// The end of input ended it.
+  Input,
+  /// A lexical error or a stop ahead ended it, which is no evidence: no decision is made as though
+  /// the source behind it were absent, and the parse reports it where it reads it (Codex #323 R8).
+  Lexical,
+}
+
+/// A token that is no trivia behind a head, as a probe read it.
 #[derive(Debug, Clone)]
 pub(crate) struct Behind<T> {
-  /// Where it stands in the peek window, the head at 0.
-  at: usize,
   /// Its kind.
   kind: Kind,
   /// The keyword it spells, where it spells one.
   spelled: Option<Keyword>,
-  /// The token and its span, as the window read them: what a stop reports in place of the `:`.
+  /// The token and its span, as the probe read them: what a stop reports in place of the `:`.
   found: Spanned<T, SimpleSpan>,
 }
 
@@ -1361,6 +1984,17 @@ lossless_production! {
   /// rather than for [`unexpected`], and each of the shapes it serves is a bug if it consumes.
   fn report_unexpected<'inp, Src, Ctx>(inp, expected: &'static [Kind]) {
     crate::lossless::recover::report_unexpected(inp, expected)
+  }
+
+  /// A `::` at the head, where a type or a value begins: a path's root is written in front of its
+  /// first `::`, so this one roots nothing. Reported as the syntactic layer's `ty` and value refuse
+  /// it, `leading-path-separator` at the `::`, and **nothing is consumed**: the caller takes the
+  /// `::` behind the report, alone, and reads what stands behind it.
+  fn report_leading_separator<'inp, Src, Ctx>(inp) {
+    if let Some(span) = inp.peek_head_map(|token| *token.span)? {
+      inp.emit_error(Spanned::new(span, FromLeadingSeparator::leading_separator(span)))?;
+    }
+    Ok(())
   }
 
   /// Nothing that could start one of `expected` is here, and there is still input.
@@ -1516,18 +2150,10 @@ lossless_production! {
   expressions;
 
   /// The token at `at` of the peek window, the head at 0, read through the narrowest window that
-  /// holds it, and only where the active cache retains that window: [`Seen::Short`] where it does
-  /// not, and where the window comes back short of the token at the end of input.
-  ///
-  /// A window the cache retains lexes nothing the parse does not lex next, but for one shape: where
-  /// it meets the end of input across a run of lexer errors, tokora retains nothing of the run
-  /// behind the newest token it holds, and the parse lexes the run a second time, each error
-  /// charged to the produce-event budget twice. That is a ruled exception, which al8n/tokora#380
-  /// tracks. The run is the document's tail and its first lexer error is the first error on both
-  /// readings, so no definition is lost: only under a produce-event ceiling within the run's
-  /// length of what the parse needs can the reports behind that error differ. The read raises a
-  /// stop the scanner meets while it fills, and that stop reads as [`Seen::Short`] too: it is no
-  /// answer, and the parse's own read meets it where it stands.
+  /// holds it, where the active cache retains that window: [`Seen::Short`] where it does not, and
+  /// where the window comes back short of it at the end of input. Each place is read once, as
+  /// [`window_ahead`] asks for it, so a read lexes no place past the last one it asks for. A stop
+  /// or an error the fill meets is returned, for the speculation around it to take back.
   fn window_at<'inp, Src, Ctx>(
     inp,
     at: usize,
@@ -1538,69 +2164,593 @@ lossless_production! {
       *out = Seen::Short;
       return Ok(());
     }
-    let read = match at {
+    *out = match at {
       1 => inp.peek_map::<U2, _, _>(|window| {
         seen(window.get(1).map(|entry| (entry.token(), entry.span())))
-      }),
+      })?,
       2 => inp.peek_map::<U3, _, _>(|window| {
         seen(window.get(2).map(|entry| (entry.token(), entry.span())))
-      }),
+      })?,
       3 => inp.peek_map::<U4, _, _>(|window| {
         seen(window.get(3).map(|entry| (entry.token(), entry.span())))
-      }),
+      })?,
       4 => inp.peek_map::<U5, _, _>(|window| {
         seen(window.get(4).map(|entry| (entry.token(), entry.span())))
-      }),
-      _ => Ok(Seen::Short),
-    };
-    *out = match read {
-      Ok(token) => token,
-      Err(stop) if tokora::error::MaybeTerminal::is_terminal(&stop) => Seen::Short,
-      Err(error) => return Err(error),
+      })?,
+      _ => Seen::Short,
     };
     Ok(())
   }
 
-  /// The first token behind the peek window's `at` that is no trivia, where at most one trivia
-  /// token stands between, each read as [`window_at`] reads it. `None` where a window is not read
-  /// or comes back short of it, or where two trivia tokens stand between, since each blank is a
-  /// token of its own and the window sees past one.
+  /// The tokens behind the head the cache retains, read through the peek window while `reads` has
+  /// a decision undecided, each that is no trivia pushed onto `frontier`, which holds the head:
+  /// by a peek that fills the cache, made inside a speculation that keeps the fill where it met no
+  /// lexical error, so that the parse reads those tokens from the cache and valid input lexes
+  /// nothing twice (Codex #323 R4, R6). Where the fill meets a lexical error, as [`Reach`] finds
+  /// one, a stop, or the end of input behind a run of lexer errors, the speculation is given back
+  /// with every report the fill made, and `frontier` ends there, [`Ended::Lexical`]: a probe
+  /// reports nothing (Codex #323 R8). It keeps the tokens it read in front of the error, which the
+  /// parse lexes again behind it. `taken` is the window's last place read, the head at 0, and
+  /// `past` says whether a decision is still undecided where the window runs out of the cache.
+  fn window_ahead<'inp, Src, Ctx>(
+    inp,
+    reads: &mut Reads,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
+    taken: &mut usize,
+    past: &mut bool,
+  ) {
+    *taken = 0;
+    *past = false;
+    let Some(head_end) = frontier.read.last().map(|head| head.found.span.end()) else {
+      return Ok(());
+    };
+    let last_at = {
+      let cache = inp.cache();
+      WINDOW_LAST.min(cache.len().saturating_add(cache.remaining()).saturating_sub(1))
+    };
+    let end: usize = tokora::Source::len(inp.source());
+    let mut reach = Reach::unbounded(head_end, *inp.offset());
+    let mut ended = Ended::Read;
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
+    let read = &mut frontier.read;
+    let kept = inp.attempt(|inp| {
+      let kept = 'window: {
+        let mut at = 0;
+        while reads.reads_on() {
+          if at >= last_at {
+            *past = true;
+            break 'window Some(());
+          }
+          at += 1;
+          let mut token = Seen::Short;
+          if window_at::<Src, Ctx>(inp, at, &mut token).is_err() {
+            break 'window None;
+          }
+          let span = match &token {
+            Seen::Short => {
+              if reach.ends_behind_error(end) {
+                break 'window None;
+              }
+              ended = Ended::Input;
+              break 'window Some(());
+            }
+            Seen::Trivia(span) => *span,
+            Seen::Token(_, _, found) => found.span,
+          };
+          if reach.behind_error(span.start()) {
+            break 'window None;
+          }
+          reach.last = span.end();
+          *taken = at;
+          if let Seen::Token(kind, spelled, found) = token {
+            reads.read(kind, spelled);
+            read.push(Behind {
+              kind,
+              spelled,
+              found,
+            });
+          }
+        }
+        Some(())
+      };
+      // What a fill given back lexed, the parse lexes again.
+      #[cfg(all(test, feature = "std"))]
+      if kept.is_none() {
+        relex::record("window", from, *inp.offset());
+      }
+      kept
+    });
+    frontier.ended = if kept.is_some() {
+      ended
+    } else {
+      Ended::Lexical
+    };
+    Ok(())
+  }
+
+  /// A read of the tokens behind the head, from scratch, onto `frontier`, which holds the head and
+  /// then what is read: through the peek window, by [`window_ahead`], and where `read_on` and a
+  /// decision is still undecided where the window runs out of the cache, past it by
+  /// [`looks_behind`]. It reads while `reads` has a decision undecided.
+  fn read_from_head<'inp, Src, Ctx>(
+    inp,
+    reads: &mut Reads,
+    read_on: bool,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
+  ) {
+    frontier.reset();
+    let mut head = None;
+    head_seen::<Src, Ctx>(inp, &mut head)?;
+    let Some(head) = head else {
+      frontier.ended = Ended::Input;
+      return Ok(());
+    };
+    frontier.read.push(head);
+    let mut taken = 0;
+    let mut past = false;
+    window_ahead::<Src, Ctx>(inp, reads, frontier, &mut taken, &mut past)?;
+    if past && frontier.ended == Ended::Read {
+      if !read_on {
+        frontier.ended = Ended::Meter;
+        return Ok(());
+      }
+      looks_behind::<Src, Ctx>(inp, taken, reads, frontier)?;
+    }
+    Ok(())
+  }
+
+  /// The first token that is no trivia behind the head, read as [`read_from_head`] reads one:
+  /// `None` where the look-ahead meter is shut with the window spent, or the read meets the end of
+  /// input, a lexical error or a stop. `cut` says, for a `None`, whether the meter shut the read.
   fn token_behind<'inp, Src, Ctx>(
     inp,
-    at: usize,
     out: &mut Option<Behind<GraphqlxLosslessToken<'inp, Src>>>,
+    cut: &mut bool,
   ) {
-    let mut behind = at + 1;
-    let mut token = Seen::Short;
-    window_at::<Src, Ctx>(inp, behind, &mut token)?;
-    if matches!(token, Seen::Trivia) {
-      behind += 1;
-      window_at::<Src, Ctx>(inp, behind, &mut token)?;
+    let mut read = Frontier::default();
+    read_from_head::<Src, Ctx>(inp, &mut Reads::one(), true, &mut read)?;
+    *out = read.read.get(1).cloned();
+    *cut = out.is_none() && read.ended == Ended::Meter;
+    Ok(())
+  }
+
+  /// The tokens that are no trivia behind the window, pushed onto `frontier` in order, read by
+  /// ONE look-ahead, given back, that takes the head and the window's `taken` places behind it,
+  /// which the cache holds, and crosses the trivia among and behind the tokens it reads with no
+  /// charge, as [`tokens_behind_ahead`] does. It reads while `reads` has a decision undecided,
+  /// and no token behind the one that decides the last, so a probe lexes what it reads past the
+  /// cache once more than the parse does and no more (al8n/tokora#401 is what would let it lex
+  /// nothing again).
+  ///
+  /// It reports nothing: what it lexes it gives back with every report, and a lexical error it
+  /// meets ends it, [`Ended::Lexical`], keeping what it read in front of the error, so the parse
+  /// reports the error where it reads it, in the order of the source (Codex #323 R8). The end
+  /// says the rest: every decision decided, the look-ahead meter shut with nothing read, or the
+  /// end of input.
+  fn looks_behind<'inp, Src, Ctx>(
+    inp,
+    taken: usize,
+    reads: &mut Reads,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
+  ) {
+    // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
+    let (_, look_ahead_open) = crate::lossless::recover::allowances(
+      inp.token_budget(),
+      inp.state().token().tokens(),
+    );
+    if !look_ahead_open {
+      frontier.ended = Ended::Meter;
+      return Ok(());
     }
-    *out = match token {
-      Seen::Token(kind, spelled, found) => Some(Behind {
-        at: behind,
-        kind,
-        spelled,
-        found,
-      }),
-      Seen::Short | Seen::Trivia => None,
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
+    let read = &mut frontier.read;
+    let how = inp.look_ahead(|inp| {
+      let mut reach = Reach::unbounded(inp.span().end(), *inp.offset());
+      let mut how = Ended::Read;
+      let done =
+        tokens_behind_ahead::<Src, Ctx>(inp, taken, reads, &mut reach, read, &mut how).is_ok();
+      #[cfg(all(test, feature = "std"))]
+      relex::record("item head", from, *inp.offset());
+      if done { how } else { Ended::Lexical }
+    });
+    frontier.ended = how;
+    Ok(())
+  }
+
+  /// A read of the tokens behind the head, from scratch, onto `frontier`, as [`read_from_head`]
+  /// reads them: while a decision is undecided, the head's, `first`, and that of every head behind
+  /// it a probe of the loop may ask at, so that the loop's later probes read here.
+  fn read_behind<'inp, Src, Ctx>(
+    inp,
+    policy: Policy,
+    first: Settles,
+    read_on: bool,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
+  ) {
+    let mut reads = Reads::new(first.goes, policy, first, frontier.chain);
+    read_from_head::<Src, Ctx>(inp, &mut reads, read_on, frontier)
+  }
+
+  /// Where an item starts at the head, under `policy`, against what the production a recovery
+  /// stands in reads from the head on, which `goes` names: [`Start::At`] where `policy` lets an
+  /// item start at all, outside a definition's body; a description, a keyword `policy`'s loop
+  /// reads, or at a mixed root a shorthand query's `{`, stands at the head; the production cannot
+  /// go on at one of the head's first [`HEAD_TOKENS`] tokens that are no trivia, which [`takes`]
+  /// decides of each in turn; and the head of an item stands there: the keyword and the token
+  /// behind it, which [`heads_item`] decides, behind a description neither a `use` item's keyword
+  /// nor an extension's, which their production refuses there; or a `{` that the `}` balancing it
+  /// answers ahead, which [`closes_ahead`] reads, so that a query left open is no item and no `{`
+  /// carries both the production's report and the query's, or that the read's bound leaves
+  /// undecided, which is left to the document. Everywhere else [`Start::No`], and the
+  /// production reads on: where it takes the head's first tokens, `type ::` going on as a path,
+  /// and where a token it asks of is not read. The tokens behind the head's first are read through
+  /// the window, and where `read_on`, past it by one look-ahead, across any trivia, as
+  /// [`read_from_head`] reads them; the read goes on while this decision, or that of a head behind
+  /// it a probe of the same loop may ask at, is undecided, and reads no token behind the one that
+  /// decides the last, as [`Reads`] says. Where `frontier`, the
+  /// loop's, holds what this decision asks of, the decision reads it there and lexes nothing, as
+  /// [`Frontier`] says. Where the token behind the keyword is not read because the look-ahead
+  /// meter is shut, the keyword is kept, since the production cannot go on there anyway; a lexical
+  /// error in front of a token the decision asks of decides nothing, and the production reads on to
+  /// meet it and report it first (Codex #323 R8). Nothing is consumed, and nothing is reported. The
+  /// one predicate of where an item starts: see the section above.
+  fn item_start<'inp, Src, Ctx>(
+    inp,
+    policy: Policy,
+    goes: Goes,
+    read_on: bool,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
+    out: &mut Start<GraphqlxLosslessToken<'inp, Src>>,
+  ) {
+    *out = Start::No;
+    if !policy.items {
+      return Ok(());
+    }
+    let Some(head) = peek_kind::<Src, Ctx>(inp)? else {
+      return Ok(());
     };
+    let described = matches!(head, Kind::InlineString | Kind::BlockString);
+    // A shorthand operation's head is its `{`, an item a mixed root reads.
+    let shorthand = head == Kind::LBrace && policy.executable;
+    let keyword = if described || shorthand {
+      None
+    } else {
+      peek_as::<Src, Ctx, Keyword>(inp)?
+    };
+    if !described
+      && !shorthand
+      && (head != Kind::Identifier || !dispatches(keyword, policy.executable))
+    {
+      return Ok(());
+    }
+    // The head's tokens that are no trivia, as far as they are read: each one's kind and the
+    // keyword it spells.
+    let mut tokens: [(Kind, Option<Keyword>); HEAD_TOKENS] = [(head, keyword); HEAD_TOKENS];
+    let mut stop = match takes(goes, 0, head) {
+      None => return Ok(()),
+      Some(false) => Some(None),
+      Some(true) => None,
+    };
+    if shorthand {
+      if let Some(found) = stop {
+        let mut closes = false;
+        closes_ahead::<Src, Ctx>(inp, &mut closes)?;
+        if closes {
+          *out = Start::At { found };
+        }
+      }
+      return Ok(());
+    }
+    // The shape asks of the keyword, behind a description where one stands, and the token behind.
+    let keyword_at = usize::from(described);
+    let first = Settles {
+      goes,
+      read: 1,
+      keyword_at,
+      stopped: stop.is_some(),
+    };
+    // The loop's frontier: where the last probe that read read this head and what this decision
+    // asks of, the decision reads it there and nothing is lexed. Anywhere else this probe reads
+    // from the head on, for its own decision and those of the heads behind it, and what it reads
+    // is the frontier.
+    let head_at = inp.peek_head_map(|token| token.span.start())?;
+    // Located once, and again only behind a read that began the frontier over: both questions of a
+    // head ask of the one suffix (Codex #323 R9).
+    let mut located = head_at.and_then(|at| frontier.locate(at));
+    let settled =
+      located.is_some_and(|index| frontier.settles(&frontier.read[index + 1..], first));
+    if !settled {
+      read_behind::<Src, Ctx>(inp, policy, first, read_on, frontier)?;
+      located = head_at.and_then(|at| frontier.locate(at));
+    }
+    let behind = located.map_or(&[][..], |index| &frontier.read[index + 1..]);
+    let cut = frontier.ended == Ended::Meter;
+    let mut read = 1;
+    let mut kept = false;
+    while (stop.is_none() && read < HEAD_TOKENS) || read <= keyword_at + 1 {
+      let Some(token) = behind.get(read - 1) else {
+        // A token the production's answer waits on is no evidence; one the shape alone asks of
+        // keeps the keyword where only the budget stopped the read.
+        kept = stop.is_some() && cut && read == keyword_at + 1;
+        break;
+      };
+      tokens[read] = (token.kind, token.spelled);
+      if stop.is_none() {
+        match takes(goes, read, token.kind) {
+          None => return Ok(()),
+          Some(false) => stop = Some(Some(token.found.clone())),
+          Some(true) => {}
+        }
+      }
+      read += 1;
+    }
+    let Some(found) = stop else {
+      return Ok(());
+    };
+    let (kind, keyword) = tokens[keyword_at];
+    let stands = if read > keyword_at + 1 {
+      let (b, spelled) = tokens[keyword_at + 1];
+      kind == Kind::Identifier
+        && dispatches(keyword, policy.executable)
+        && !(described && matches!(keyword, Some(Keyword::Use | Keyword::Extend)))
+        && heads_item(keyword, b, spelled, false)
+    } else {
+      kept
+        && kind == Kind::Identifier
+        && dispatches(keyword, policy.executable)
+        && !(described && matches!(keyword, Some(Keyword::Use | Keyword::Extend)))
+    };
+    if stands {
+      *out = Start::At { found };
+    }
     Ok(())
   }
 
   /// The report a member's `expect` makes where `found` stands in place of its `:`: the same
-  /// code, the same span and the same token found, built from what the window that made the stop
+  /// code, the same span and the same token found, built from what the read that made the stop
   /// read. Nothing is read again, so no budget spent since can leave the stop without its report.
   fn colon_missing<'inp, Src, Ctx>(
     inp,
     found: Spanned<GraphqlxLosslessToken<'inp, Src>, SimpleSpan>,
   ) {
+    missing_at::<Src, Ctx>(inp, found, Kind::Colon)
+  }
+
+  /// The report a production makes where `found` stands in place of the `wanted` it reads next,
+  /// a token an item's head holds behind the head, which [`item_start`] read: the same code, the
+  /// same span and the same token found as the production's own `expect` would make there, as
+  /// [`colon_missing`] makes for a member's `:`.
+  fn missing_at<'inp, Src, Ctx>(
+    inp,
+    found: Spanned<GraphqlxLosslessToken<'inp, Src>, SimpleSpan>,
+    wanted: Kind,
+  ) {
     inp.emit_error(crate::lossless::trivia::expected_at::<
       GraphqlxLosslessLexer<'inp, Src>,
       Ctx,
       GraphQLx,
-    >(found, Kind::Colon))?;
+    >(found, wanted))?;
+    Ok(())
+  }
+
+  /// Where a delimiter left open, at a head inside it, ends in front of an item that starts there,
+  /// under `policy`, against what it reads, which `goes` names, its closer `closer` and the heads
+  /// `heads` it reports a head against: [`item_start`]'s answer, and where an item starts, the
+  /// report the delimiter makes there, against `heads` at the head and as the `closer` missing at
+  /// a token behind it, as the syntactic layer's own read reports it. `opened` is how many brackets
+  /// stood open behind the delimiter's opener: where more stand open at the head, a delimiter
+  /// inside it ended there already and reported, so this one ends with no report of its own.
+  /// `frontier` is the delimiter's loop's, which it holds for every head it asks at. `ends` says
+  /// whether it ends. Nothing is consumed.
+  #[allow(clippy::too_many_arguments)]
+  fn ends_at_item<'inp, Src, Ctx>(
+    inp,
+    policy: Policy,
+    goes: Goes,
+    closer: Kind,
+    heads: &'static [Kind],
+    opened: usize,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
+    ends: &mut bool,
+  ) {
+    let inner = inp.state().depth() > opened;
+    let mut start = Start::No;
+    item_start::<Src, Ctx>(inp, policy, goes, true, frontier, &mut start)?;
+    let Start::At { found, .. } = start else {
+      return Ok(());
+    };
+    *ends = true;
+    match found {
+      _ if inner => Ok(()),
+      None => report_unexpected::<Src, Ctx>(inp, heads),
+      Some(found) => missing_at::<Src, Ctx>(inp, found, closer),
+    }
+  }
+
+  /// [`ends_at_item`] for the closer check of a list type, which asks it of the head with a
+  /// frontier of its own that chains nothing, since the one decision is all it reads, and answers
+  /// each head once: `decided`, the answer at the last head asked, is kept by the nested lists a
+  /// type holds, which unwind at the one head one after another, each asking what the inner one
+  /// did, so the keyword run behind the head and the trivia in it are read once, not once for each
+  /// list (Codex #323 R11).
+  fn list_ends_at_item<'inp, Src, Ctx>(
+    inp,
+    policy: Policy,
+    closer: Kind,
+    heads: &'static [Kind],
+    opened: usize,
+    decided: &mut Decided<'inp, Src>,
+    ends: &mut bool,
+  ) {
+    let inner = inp.state().depth() > opened;
+    let head_at = inp.peek_head_map(|token| token.span.start())?;
+    let kept = match (&*decided, head_at) {
+      (Some((at, start)), Some(head)) if *at == head => Some(start.clone()),
+      _ => None,
+    };
+    let start = match kept {
+      Some(start) => start,
+      None => {
+        let mut start = Start::No;
+        item_start::<Src, Ctx>(
+          inp,
+          policy,
+          Goes::Closer,
+          true,
+          &mut Frontier::single(),
+          &mut start,
+        )?;
+        if let Some(head) = head_at {
+          *decided = Some((head, start.clone()));
+        }
+        start
+      }
+    };
+    let Start::At { found, .. } = start else {
+      return Ok(());
+    };
+    *ends = true;
+    match found {
+      _ if inner => Ok(()),
+      None => report_unexpected::<Src, Ctx>(inp, heads),
+      Some(found) => missing_at::<Src, Ctx>(inp, found, closer),
+    }
+  }
+
+  /// The token at the head that is no trivia, as [`Behind`] holds one: what a speculation reads to
+  /// hand to the probe that follows it, through [`Frontier::hand`]. `None` at the end of input.
+  /// Its caller has peeked the head, so this reads the cache and lexes nothing.
+  fn head_seen<'inp, Src, Ctx>(inp, out: &mut Option<Behind<GraphqlxLosslessToken<'inp, Src>>>) {
+    *out = inp
+      .peek_head_map(|token| Spanned::new(*token.span, Clone::clone(token.data)))?
+      .map(|found| Behind {
+        kind: found.data.kind(),
+        spelled: keyword_of(&found.data),
+        found,
+      });
+    Ok(())
+  }
+
+  /// Whether [`name_ends_header`] asks anything of the name at the head, at a member position of a
+  /// list on `owner`'s header whose `(` the brace count `open_at` stood at: a name spelled like a
+  /// keyword `policy`'s loop reads, or like a word the owner reads, with the brace count what it
+  /// was behind the `(`. Reads the head's spelling and nothing behind it.
+  fn name_asks<'inp, Src, Ctx>(
+    inp,
+    open_at: usize,
+    owner: impl Header,
+    policy: Policy,
+    asks: &mut bool,
+  ) {
+    let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+    *asks = (ends_at_word(owner, keyword) || dispatches(keyword, policy.executable))
+      && inp.state().brace_depth() == open_at;
+    Ok(())
+  }
+
+  /// Whether [`item_start`] asks anything of the name at the head, under `policy`: a name spelled
+  /// like a keyword the loop reads, where an item may start at all. Reads the head's spelling and
+  /// nothing behind it.
+  fn names_an_item<'inp, Src, Ctx>(inp, policy: Policy, asks: &mut bool) {
+    *asks = policy.items
+      && peek_kind::<Src, Ctx>(inp)? == Some(Kind::Identifier)
+      && dispatches(peek_as::<Src, Ctx, Keyword>(inp)?, policy.executable);
+    Ok(())
+  }
+
+  /// Whether [`item_start`] asks anything of the head of a map's key, under `policy`: a name
+  /// spelled like a keyword the loop reads, or a string, which may be an item's description,
+  /// where an item may start at all. Reads the head's spelling and nothing behind it.
+  fn key_asks<'inp, Src, Ctx>(inp, policy: Policy, asks: &mut bool) {
+    *asks = false;
+    if policy.items {
+      *asks = match peek_kind::<Src, Ctx>(inp)? {
+        Some(Kind::InlineString | Kind::BlockString) => true,
+        Some(Kind::Identifier) => {
+          dispatches(peek_as::<Src, Ctx, Keyword>(inp)?, policy.executable)
+        }
+        _ => false,
+      };
+    }
+    Ok(())
+  }
+
+  /// A member's name at the head, read whole where `wanted`, its `:` or a map entry's `=>`,
+  /// stands behind it: the name is taken, the trivia behind it crossed, and `mark` is the anchor in
+  /// front of the name that the member's node opens at, which the caller retro-wraps. Where
+  /// `wanted` does not stand there, nothing is taken and `mark` is `None`.
+  ///
+  /// Valid input first (Codex #323 R5): a member whose name has its `:` behind it is valid
+  /// input's, read once by the speculation it commits, so no question asked of the name lexes what
+  /// it read a second time. Only a member with no `:` there is given back, and the name is then
+  /// asked whether an item starts at it: the name and the token behind it, which the speculation
+  /// read, are handed to that question through `frontier`, so it reads them there and lexes
+  /// nothing again (Codex #323 R6). The speculation covers the name and the token behind it alone.
+  ///
+  /// A lexical error behind the name is reported where the member reads it, in the order of the
+  /// source: the speculation that keeps what it read reads it where the member would, and one
+  /// given back takes its report back, and hands over the name alone, with the error ahead of it
+  /// as the frontier's end, so the question decides nothing on what stands behind the error
+  /// (Codex #323 R8).
+  fn name_wanted<'inp, Src, Ctx>(
+    inp,
+    wanted: Kind,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
+    mark: &mut Option<tokora::cst::EventMark>,
+  ) {
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
+    *mark = inp.attempt(|inp| {
+      let mark = inp.cst_mark();
+      let mut head = None;
+      let seen = head_seen::<Src, Ctx>(inp, &mut head).is_ok();
+      let named = seen && expect::<Src, Ctx>(inp, Kind::Identifier).is_ok();
+      let mut next = None;
+      let mut lexical = false;
+      let peeked = named && peek_kind_lexed::<Src, Ctx>(inp, &mut next, &mut lexical).is_ok();
+      let taken = peeked && next == Some(wanted);
+      if named && !taken {
+        let mut behind = None;
+        let ended = if lexical {
+          Ended::Lexical
+        } else if !peeked || head_seen::<Src, Ctx>(inp, &mut behind).is_err() || behind.is_none()
+        {
+          Ended::Input
+        } else {
+          Ended::Read
+        };
+        frontier.hand(&[head, behind], ended);
+        #[cfg(all(test, feature = "std"))]
+        relex::record("member", from, *inp.offset());
+      }
+      taken.then_some(mark)
+    });
+    Ok(())
+  }
+
+  /// Inside a speculation that keeps what it reads where it decides to, the kind of the next token
+  /// that is no trivia, the trivia in front of it taken, as [`peek_kind`] reads it, and `lexical`,
+  /// whether the read met a lexical error in front of that token, or in front of the end of input
+  /// where it found none, which it reads as [`Reach`] says. The speculation reads past the error as
+  /// the production would, and decides on the token behind it only to keep what it read; given
+  /// back, it hands over nothing behind the error.
+  fn peek_kind_lexed<'inp, Src, Ctx>(inp, out: &mut Option<Kind>, lexical: &mut bool) {
+    let mut reach = Reach::unbounded(inp.span().end(), *inp.offset());
+    inp.skip_while(|token| {
+      if reach.behind_error(token.span.start()) {
+        reach.lexical = true;
+      }
+      let trivia = token.is_trivia();
+      if trivia {
+        reach.last = token.span.end();
+      }
+      trivia
+    })?;
+    *out = peek_kind::<Src, Ctx>(inp)?;
+    let end: usize = tokora::Source::len(inp.source());
+    *lexical = reach.lexical() || (out.is_none() && reach.ends_behind_error(end));
     Ok(())
   }
 
@@ -1611,78 +2761,112 @@ lossless_production! {
   ///
   /// The spelling is asked first, so a member named like none of those words costs one test of
   /// it. Only behind a spelling that matches are the brace count, which must be what it was behind
-  /// the list's `(`, and the peek window read. The window reads no further than that member reads
-  /// to its `:`, so every lexer error in front of the report is reported where the member would
-  /// report it, and no further than the cache retains: where the cache retains less, no stop is
-  /// made and the member reads as it always did. What it lexes twice is a run of lexer errors it
-  /// meets the end of input across, as [`window_at`] says.
+  /// the list's `(`, and the token behind the name read: through the peek window as far as the
+  /// cache retains it, and past it by a look-ahead, given back, that crosses any trivia with no
+  /// charge, as [`token_behind`] reads one, or where the speculation in front of it read them, from
+  /// `frontier`. It reads no further than that member reads to its `:`, and reports nothing: a
+  /// lexical error in front of the token behind the name leaves no token there, and no stop, so the
+  /// member reads on and reports the error where it stands (Codex #323 R8). The look-ahead lexes
+  /// what it crosses a second time, where the member reads it. A described member of a directive
+  /// definition's own list is asked here too, at its name, behind its description, which stays the
+  /// member's.
   ///
   /// What begins at the stop reads on as it reads at a root, and may take in what main reads as a
   /// definition, as a definition or a where clause that begins in the junk does: at a mixed root,
   /// `type T @d(x: 1 type U { f: Int }` builds `U` where main builds the operation `{ f: Int }`,
   /// and `type T @d(x: 1 where K: L { f: Int }` reads `{ f: Int }` as `T`'s body behind its where
   /// clause. Both are among the costs of a stop the repair accepts; no look-ahead decides them.
-  fn name_ends_header<'inp, Src, Ctx>(inp, open_at: usize, owner: impl Header, ends: &mut bool) {
+  fn name_ends_header<'inp, Src, Ctx>(
+    inp,
+    open_at: usize,
+    owner: impl Header,
+    policy: Policy,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
+    ends: &mut bool,
+  ) {
     let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
-    let start = restarts_a_root(keyword);
-    if !start && !ends_at_word(owner, keyword) {
+    let word = ends_at_word(owner, keyword);
+    if !word && !dispatches(keyword, policy.executable) {
       return Ok(());
     }
     if inp.state().brace_depth() != open_at {
       return Ok(());
     }
-    let mut behind = None;
-    token_behind::<Src, Ctx>(inp, 0, &mut behind)?;
-    let Some(behind) = behind else {
+    if word {
+      // The stop reports at the token behind the word, so where the read finds none there is no
+      // stop. Where the speculation in front of this read the name, the token behind it is the one
+      // it handed over through `frontier`, and nothing is read again.
+      let head_at = inp.peek_head_map(|token| token.span.start())?;
+      let mut behind = None;
+      match head_at.and_then(|at| frontier.behind(at)) {
+        Some(read) => behind = read.first().cloned(),
+        None => token_behind::<Src, Ctx>(inp, &mut behind, &mut false)?,
+      }
+      if let Some(behind) = behind
+        && word_goes_on(behind.kind, behind.spelled)
+      {
+        colon_missing::<Src, Ctx>(inp, behind.found)?;
+        *ends = true;
+      }
       return Ok(());
-    };
-    let stops = if start {
-      starts_with(keyword, behind.kind, behind.spelled)
-    } else {
-      word_goes_on(behind.kind, behind.spelled)
-    };
-    if stops {
-      colon_missing::<Src, Ctx>(inp, behind.found)?;
+    }
+    let mut start = Start::No;
+    item_start::<Src, Ctx>(
+      inp,
+      policy,
+      Goes::Member {
+        keyed: false,
+        wanted: Kind::Colon,
+      },
+      true,
+      frontier,
+      &mut start,
+    )?;
+    if let Start::At {
+      found: Some(found), ..
+    } = start
+    {
+      colon_missing::<Src, Ctx>(inp, found)?;
       *ends = true;
     }
     Ok(())
   }
 
-  /// At a description's string at a member position of a directive definition's own list: whether
-  /// the list ends in front of it, the description of a definition that starts behind it; and
-  /// where it ends, the report the member there would make first, the `:` its name misses at the
-  /// token behind that name.
+  /// Behind a report a part of an item made at the head without consuming it, where nothing of the
+  /// item reads that head: the head is left where the loop around the item takes it without a
+  /// report of its own, and skipped everywhere else, so that no token carries two reports.
   ///
-  /// The brace count must be what it was behind the list's `(`. The window is then read in two
-  /// stages, each as far as the cache retains it. First the string and up to two tokens behind it;
-  /// where the first of them that is no trivia is not a name spelled like a keyword a root restarts
-  /// at, nothing more is asked. Where it is, the token behind that name. A token past what the
-  /// cache retains is not read, so no stop is made there, and the valid
-  /// `directive @d("doc" type: Int)` costs no produce event more than it would without this test.
-  /// A run of lexer errors a window meets the end of input across is lexed again, as
-  /// [`window_at`] says.
-  fn description_ends_header<'inp, Src, Ctx>(inp, open_at: usize, ends: &mut bool) {
-    if inp.state().brace_depth() != open_at {
-      return Ok(());
-    }
-    let mut name = None;
-    token_behind::<Src, Ctx>(inp, 0, &mut name)?;
-    let Some(Behind { at, kind: Kind::Identifier, spelled: keyword, .. }) = name else {
-      return Ok(());
+  /// It is left at the end of input; at a `}` while a brace is open, which closes a block the item
+  /// stands in, a module's body; and at the head of an item the loop reads, a description, a
+  /// keyword or a mixed root's shorthand `{`, which [`item_start`] decides under the loop's
+  /// policy. Anything else is skipped as [`unexpected`] skips behind its report, under the
+  /// allowance read here, before the window is.
+  fn leave_or_skip<'inp, Src, Ctx>(inp, items: impl Items) {
+    let (exhausted, _) = crate::lossless::recover::allowances(
+      inp.token_budget(),
+      inp.state().token().tokens(),
+    );
+    let left = match peek_kind::<Src, Ctx>(inp)? {
+      None => true,
+      Some(Kind::RBrace) => inp.state().brace_depth() > 0,
+      Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace) => {
+        let mut start = Start::No;
+        item_start::<Src, Ctx>(
+          inp,
+          Policy::of(items),
+          Goes::Closer,
+          true,
+          &mut Frontier::single(),
+          &mut start,
+        )?;
+        matches!(start, Start::At { .. })
+      }
+      Some(_) => false,
     };
-    if !restarts_a_root(keyword) {
+    if left {
       return Ok(());
     }
-    let mut behind = None;
-    token_behind::<Src, Ctx>(inp, at, &mut behind)?;
-    let Some(behind) = behind else {
-      return Ok(());
-    };
-    if starts_with(keyword, behind.kind, behind.spelled) {
-      colon_missing::<Src, Ctx>(inp, behind.found)?;
-      *ends = true;
-    }
-    Ok(())
+    skip_unexpected::<Src, Ctx>(inp, exhausted)
   }
 
   /// Behind the report of a name where a directive definition reads a location, a name whose
@@ -1726,12 +2910,16 @@ lossless_production! {
     if look_ahead_open {
       // Taken back always: every token the look-ahead reads, every report a lexer makes inside it
       // and any stop it meets go with it, and what it lexed is left out of the allowance.
+      #[cfg(all(test, feature = "std"))]
+      let from = *inp.offset();
       starts = inp.look_ahead(|inp| {
-        let mut reach = Reach::new();
+        let mut reach = Reach::new(inp.span().end(), *inp.offset());
         let mut decided = false;
-        competing_ahead::<Src, Ctx>(inp, keyword, items, &mut reach, &mut decided).is_ok()
-          && decided
-          && !reach.spent()
+        let read =
+          competing_ahead::<Src, Ctx>(inp, keyword, items, &mut reach, &mut decided).is_ok();
+        #[cfg(all(test, feature = "std"))]
+        relex::record("location", from, *inp.offset());
+        read && decided && !reach.spent() && !reach.lexical()
       });
     }
     *ends = starts;
@@ -1795,12 +2983,15 @@ lossless_production! {
       // Taken back always: every token the look-ahead reads, every report a lexer makes inside it
       // and any stop it meets go with it, and what it lexed is left out of the allowance. A stop
       // or an error is no evidence, and the skip below then meets it for real.
+      #[cfg(all(test, feature = "std"))]
+      let from = *inp.offset();
       let found = inp.look_ahead(|inp| {
-        let mut reach = Reach::new();
+        let mut reach = Reach::new(inp.span().end(), *inp.offset());
         let mut read = false;
-        ahead::<Src, Ctx>(inp, open_at, owner, &mut reach, &mut read).is_ok()
-          && read
-          && !reach.spent()
+        let done = ahead::<Src, Ctx>(inp, open_at, owner, &mut reach, &mut read).is_ok();
+        #[cfg(all(test, feature = "std"))]
+        relex::record("header list", from, *inp.offset());
+        done && read && !reach.spent() && !reach.lexical()
       });
       if found {
         *ends = true;
@@ -1862,22 +3053,184 @@ lossless_production! {
   /// a spent reach can leave a run of trivia ahead, which the projection would skip through no
   /// meter and the look-ahead would pay for past its cap.
   fn kind_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, out: &mut Option<Kind>) {
+    next_kind_ahead::<Src, Ctx>(inp, reach, true, out)
+  }
+
+  /// The kind of the next token that is no trivia, ahead, the trivia in front of it taken: within
+  /// `reach` where `charge`, and free where not. `None` at the end of input; where `reach` is
+  /// spent, where it is already, and where the trivia would take the look-ahead past
+  /// [`LOOK_AHEAD_CAP`]; and where the lexer passed over source in front of the token, or in
+  /// front of the end of input, a lexical error, which [`Reach::lexical`] then says, and behind
+  /// which nothing is read. Each token is held to begin where the last one read ends, which is how
+  /// a lexical error shows: it is no token, and its report, made inside the look-ahead, is given
+  /// back with it (Codex #323 R8).
+  fn next_kind_ahead<'inp, Src, Ctx>(
+    inp,
+    reach: &mut Reach,
+    charge: bool,
+    out: &mut Option<Kind>,
+  ) {
     *out = None;
-    if reach.spent() {
+    if reach.spent() || reach.lexical() {
       return Ok(());
     }
-    inp.skip_while(|token| token.is_trivia() && reach.take())?;
+    inp.skip_while(|token| {
+      if reach.behind_error(token.span.start()) {
+        reach.lexical = true;
+        return false;
+      }
+      let take = token.is_trivia() && (!charge || reach.take());
+      if take {
+        reach.last = token.span.end();
+      }
+      take
+    })?;
+    if reach.lexical() {
+      return Ok(());
+    }
     if !reach.spent() {
       *out = peek_kind::<Src, Ctx>(inp)?;
+      // The end of input: where source the lexer passed over stands in front of it, the read met a
+      // lexical error there, which is no end of input.
+      let end: usize = tokora::Source::len(inp.source());
+      if out.is_none() && reach.ends_behind_error(end) {
+        reach.lexical = true;
+      }
+    }
+    Ok(())
+  }
+
+  /// Whether the `{` at the head may stand for a shorthand query: a shorthand query's head is its
+  /// whole selection set, so a `{` the `}` balancing it answers ahead, read by a look-ahead given
+  /// back, as [`braces_ahead`] reads it, is one, and a `{` the end of input or a stop leaves open
+  /// is none. Where the read's bound stops it first, the look-ahead meter shut or the reach spent,
+  /// the answer is not "none" but "not decided", and the `{` is left to the document, which reads
+  /// it as the query it may be: a production that cannot go on at the `{` discards nothing on a
+  /// bound's account (Codex #323 R5). A lexical error ahead is no end of input, and leaves it not
+  /// decided too: the query meets the error where it stands and reports it there (Codex #323 R8).
+  ///
+  /// Only malformed input asks it: a `{` behind delimiters left open. Each delimiter left open in
+  /// front of the `{` asks it again as it ends there, so the query behind `depth` of them is read
+  /// ahead once by each: at most `depth` times [`LOOK_AHEAD_CAP`] tokens that are no trivia, a
+  /// stated bound beside the re-lex bound, which the test
+  /// `nested_open_lists_ask_a_shorthand_query_once_each` holds (Codex #323 R7, al8n/smear#326). An
+  /// answer handed from the innermost delimiter out would not be the outer ones' own: a delimiter
+  /// that goes on with the `{` asks no question of it.
+  fn closes_ahead<'inp, Src, Ctx>(inp, closes: &mut bool) {
+    // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
+    let (_, look_ahead_open) = crate::lossless::recover::allowances(
+      inp.token_budget(),
+      inp.state().token().tokens(),
+    );
+    if !look_ahead_open {
+      *closes = true;
+      return Ok(());
+    }
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
+    *closes = inp.look_ahead(|inp| {
+      let mut reach = Reach::new(inp.span().end(), *inp.offset());
+      let mut found = false;
+      let read = braces_ahead::<Src, Ctx>(inp, &mut reach, &mut found).is_ok();
+      #[cfg(all(test, feature = "std"))]
+      relex::record("shorthand", from, *inp.offset());
+      (read && found) || reach.spent() || reach.lexical()
+    });
+    Ok(())
+  }
+
+  /// Ahead, from the `{` at the head, the `}` that balances it: every `{` opens one more and every
+  /// `}` closes one, and `found` says the head's closed. Only a token that is no trivia is taken
+  /// within `reach`, the trivia crossed with no charge, as [`tokens_behind_ahead`] crosses it; a
+  /// lexical error ahead ends the read, as [`next_kind_ahead`] says.
+  fn braces_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, found: &mut bool) {
+    let mut open = 0usize;
+    loop {
+      let mut kind = None;
+      next_kind_ahead::<Src, Ctx>(inp, reach, false, &mut kind)?;
+      let Some(kind) = kind else {
+        return Ok(());
+      };
+      match kind {
+        Kind::LBrace => open += 1,
+        Kind::RBrace => {
+          open = open.saturating_sub(1);
+          if open == 0 {
+            *found = true;
+            return Ok(());
+          }
+        }
+        _ => {}
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      if reach.spent() {
+        return Ok(());
+      }
+    }
+  }
+
+  /// Ahead, the tokens that are no trivia behind the window, for [`looks_behind`]: the head and
+  /// the window's `taken` places behind it, which the cache holds, are taken, whatever each is,
+  /// and behind them each token, the trivia among them crossed with no charge, so a run of blanks
+  /// of any length in front of the next token leaves it read (Codex #323 R4). Each read token is
+  /// pushed onto `out` while `reads` has a decision undecided; the last is read and not taken, so
+  /// nothing behind it is lexed. Where the input ends, or a lexical error stands ahead, as
+  /// [`next_kind_ahead`] finds one, the read stops there, and `ended` says which.
+  fn tokens_behind_ahead<'inp, Src, Ctx>(
+    inp,
+    taken: usize,
+    reads: &mut Reads,
+    reach: &mut Reach,
+    out: &mut std::vec::Vec<Behind<GraphqlxLosslessToken<'inp, Src>>>,
+    ended: &mut Ended,
+  ) {
+    // The head, at the cursor, which the probe's caller peeked, and the window's places behind it.
+    for _ in 0..=taken {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+    let mut first = true;
+    while reads.reads_on() {
+      if !first {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+      }
+      first = false;
+      let mut kind = None;
+      next_kind_ahead::<Src, Ctx>(inp, reach, false, &mut kind)?;
+      if reach.lexical() {
+        *ended = Ended::Lexical;
+        return Ok(());
+      }
+      let found = match kind {
+        Some(_) => inp.peek_head_map(|token| Spanned::new(*token.span, Clone::clone(token.data)))?,
+        None => None,
+      };
+      let Some(found) = found else {
+        *ended = Ended::Input;
+        return Ok(());
+      };
+      let kind = found.data.kind();
+      let spelled = keyword_of(&found.data);
+      reads.read(kind, spelled);
+      out.push(Behind {
+        kind,
+        spelled,
+        found,
+      });
     }
     Ok(())
   }
 
   /// One token ahead taken, within `reach`: where none of it is left, nothing is taken and `reach`
-  /// is spent.
+  /// is spent. The token is held to begin where the last one read ends, as [`next_kind_ahead`]
+  /// holds one.
   fn take_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach) {
-    if reach.take() {
-      inp.try_expect_or_stop(|_| true)?;
+    if reach.take()
+      && let Some(token) = inp.try_expect_or_stop(|_| true)?
+    {
+      if reach.behind_error(token.span.start()) {
+        reach.lexical = true;
+      }
+      reach.last = token.span.end();
     }
     Ok(())
   }
@@ -2083,8 +3436,9 @@ lossless_production! {
     Ok(())
   }
 
-  /// The start of a definition ahead, at a name: [`starts_with`]'s test of it and of the token
-  /// behind it, read across any trivia. The end of input behind the name is no evidence.
+  /// The start of a definition ahead, at a name: a keyword a root restarts at, and the head of the
+  /// item it begins by [`heads_item`]'s shape of the token behind it, read across any trivia, both
+  /// readings still standing there. The end of input behind the name is no evidence.
   fn starts_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, found: &mut bool) {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
@@ -2099,7 +3453,7 @@ lossless_production! {
     let mut behind = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut behind)?;
     if let Some(kind) = behind {
-      *found = starts_with(keyword, kind, peek_as::<Src, Ctx, Keyword>(inp)?);
+      *found = heads_item(keyword, kind, peek_as::<Src, Ctx, Keyword>(inp)?, true);
     }
     Ok(())
   }
@@ -2137,6 +3491,12 @@ lossless_production! {
       return Ok(());
     };
     let spelled = peek_as::<Src, Ctx, Keyword>(inp)?;
+    // The head of an item stands there, by the one shape every recovery asks of it, its name by the
+    // declaration's own rule; the location's own steps then read it whole, and main's reading of
+    // the token behind decides a name spelled like a keyword below.
+    if !heads_item(keyword, b, spelled, false) {
+      return Ok(());
+    }
     let mut past = false;
     let mut last = None;
     let mut clean = false;
@@ -2247,6 +3607,8 @@ lossless_production! {
   /// past its first token, `B`, and `last` is the kind of the last token a `use` item's head reads.
   ///
   /// - A type kind's head is its name, `B` itself, and a module's its name.
+  /// - A constant's is its name, its `:` and its type's first step, by [`type_start_ahead`]: what
+  ///   the constant reads with no report in front of its value, which no reader here has.
   /// - A directive definition's is its `@` and name.
   /// - A schema's is its directives, each an `@` and a path, then its block's `{` and first
   ///   mapping, `Op : P₀`.
@@ -2290,6 +3652,18 @@ lossless_production! {
         if head == Some(Kind::At) {
           take_ahead::<Src, Ctx>(inp, reach)?;
           name_crossed::<Src, Ctx>(inp, BareHeader, reach, clean)?;
+        }
+        Ok(())
+      }
+      Some(Keyword::Const) => {
+        *past = true;
+        if head == Some(Kind::Identifier) {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+          if head == Some(Kind::Colon) {
+            take_ahead::<Src, Ctx>(inp, reach)?;
+            type_start_ahead::<Src, Ctx>(inp, BareHeader, reach, clean)?;
+          }
         }
         Ok(())
       }
@@ -2585,7 +3959,7 @@ lossless_production! {
         if head == Some(Kind::Pipe) {
           take_ahead::<Src, Ctx>(inp, reach)?;
         }
-        path_start_ahead::<Src, Ctx>(inp, BodyHeader, reach, clean)
+        type_start_ahead::<Src, Ctx>(inp, BodyHeader, reach, clean)
       }
       Some(Kind::LBrace) if body => {
         *clean = fits(inp.recursion().depth(), inp.recursion().limitation(), 1);
@@ -2619,6 +3993,8 @@ lossless_production! {
   ///   `where` clause, each where it stands.
   /// - An object's, an interface's and an input object's is the same, and a body, where one
   ///   stands, through its first member's must step; behind a `where` the body must stand.
+  /// - An alias's, a `type` whose generics, where they stand, an `=` follows, is that `=` and its
+  ///   type's first step, by [`type_start_ahead`].
   /// - An enum's is its generics, interfaces and directives and a body, where one stands.
   /// - A union's is its generics, interfaces and directives, and behind an `=` its members and a
   ///   `where` clause; a `where` with no members in front of it is not clean.
@@ -2645,7 +4021,17 @@ lossless_production! {
         optional_where_ahead::<Src, Ctx>(inp, ScalarHeader, reach, clean)
       }
       Some(Keyword::Type | Keyword::Interface | Keyword::Input) => {
-        header_prefix_ahead::<Src, Ctx>(inp, FieldsHeader, reach, &mut read)?;
+        let mut generics = false;
+        generics_ahead::<Src, Ctx>(inp, FieldsHeader, reach, &mut generics)?;
+        if !generics {
+          return Ok(());
+        }
+        kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+        if keyword == Some(Keyword::Type) && head == Some(Kind::Equal) {
+          take_ahead::<Src, Ctx>(inp, reach)?;
+          return type_start_ahead::<Src, Ctx>(inp, BareHeader, reach, clean);
+        }
+        header_rest_ahead::<Src, Ctx>(inp, FieldsHeader, reach, &mut read)?;
         if !read {
           return Ok(());
         }
@@ -2685,7 +4071,7 @@ lossless_production! {
         if head == Some(Kind::Equal) {
           take_ahead::<Src, Ctx>(inp, reach)?;
           read = false;
-          separated_paths_ahead::<Src, Ctx>(inp, UnionHeader, Kind::Pipe, reach, &mut read)?;
+          separated_types_ahead::<Src, Ctx>(inp, UnionHeader, Kind::Pipe, reach, &mut read)?;
           if !read {
             return Ok(());
           }
@@ -2765,16 +4151,53 @@ lossless_production! {
     reach: &mut Reach,
     read: &mut bool,
   ) {
+    let mut generics = false;
+    generics_ahead::<Src, Ctx>(inp, owner, reach, &mut generics)?;
+    if !generics {
+      return Ok(());
+    }
+    header_rest_ahead::<Src, Ctx>(inp, owner, reach, read)
+  }
+
+  /// A definition's generics ahead, where its `<` stands, crossed by [`angle_crossed_ahead`]:
+  /// `read` says whether they are all there, or none stands.
+  fn generics_ahead<'inp, Src, Ctx>(inp, owner: impl Header, reach: &mut Reach, read: &mut bool) {
     let mut head = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
     if head == Some(Kind::LAngle) {
-      let mut written = false;
-      angle_crossed_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
-      if !written {
-        return Ok(());
-      }
-      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      return angle_crossed_ahead::<Src, Ctx>(inp, owner, reach, read);
     }
+    *read = true;
+    Ok(())
+  }
+
+  /// A type's first step ahead, as `ty.rs`'s `type_ref` reads it: a list's `[`, with room for its
+  /// frame, or a path's start, by [`path_start_ahead`]. `read` says whether it is there.
+  fn type_start_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    read: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::LBracket) {
+      *read = fits(inp.recursion().depth(), inp.recursion().limitation(), 1);
+      return Ok(());
+    }
+    path_start_ahead::<Src, Ctx>(inp, owner, reach, read)
+  }
+
+  /// A header's `implements` and its interfaces, and its directives, ahead, each where it stands,
+  /// behind the definition's generics: the rest of [`header_prefix_ahead`].
+  fn header_rest_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    reach: &mut Reach,
+    read: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
     if head == Some(Kind::Identifier)
       && peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Implements)
     {
@@ -2886,6 +4309,81 @@ lossless_production! {
       }
       take_ahead::<Src, Ctx>(inp, reach)?;
     }
+  }
+
+  /// [`separated_paths_ahead`] for a union's members, which are types: a `separator` or none, then
+  /// types read by [`type_ahead`] with a `separator` between each two. `read` says whether every
+  /// type stands there whole, with nothing in it refused.
+  fn separated_types_ahead<'inp, Src, Ctx>(
+    inp,
+    owner: impl Header,
+    separator: Kind,
+    reach: &mut Reach,
+    read: &mut bool,
+  ) {
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(separator) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+    loop {
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      // A `::` begins a type the production refuses, so no head reads clean behind one.
+      if !head.is_some_and(|kind| starts_type(kind) && kind != Kind::PathSeparator) {
+        return Ok(());
+      }
+      let mut written = false;
+      type_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
+      if !written {
+        return Ok(());
+      }
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(separator) {
+        *read = true;
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+  }
+
+  /// A type ahead, as `ty.rs`'s `type_ref` reads a union's member: the `[` of each list it nests,
+  /// with room for the frame each takes, a path, by [`path_ahead`], and behind the path and behind
+  /// each list's `]` a `!` where one stands. `written` says whether the whole of it is, with
+  /// nothing in it refused.
+  fn type_ahead<'inp, Src, Ctx>(inp, owner: impl Header, reach: &mut Reach, written: &mut bool) {
+    let mut lists = 0_usize;
+    let mut head = None;
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    while head == Some(Kind::LBracket) {
+      lists += 1;
+      if !fits(inp.recursion().depth(), inp.recursion().limitation(), lists) {
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    }
+    let mut path = false;
+    path_ahead::<Src, Ctx>(inp, owner, reach, &mut path)?;
+    if !path {
+      return Ok(());
+    }
+    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+    if head == Some(Kind::Bang) {
+      take_ahead::<Src, Ctx>(inp, reach)?;
+    }
+    for _ in 0..lists {
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head != Some(Kind::RBracket) {
+        return Ok(());
+      }
+      take_ahead::<Src, Ctx>(inp, reach)?;
+      kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
+      if head == Some(Kind::Bang) {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+      }
+    }
+    *written = true;
+    Ok(())
   }
 
   /// A `where` clause ahead where one stands, read by [`where_header_ahead`]; where none stands,
@@ -3223,10 +4721,11 @@ lossless_production! {
     }
   }
 
-  /// A union's members ahead, at its `=`: a `|` or none, then paths with a `|` between each two,
-  /// each read by [`path_ahead`]; and behind them what [`behind_ahead`] finds, or a `where` by its
-  /// test where the owner reads one. Where a path is unwritten, or crossed into a refusal, nothing
-  /// is found.
+  /// A union's members ahead, at its `=`: types, a list and a `!` among them, with a `|` or none in
+  /// front of the first and a `|` between each two, read by [`separated_types_ahead`]; and behind
+  /// them the union's default, whose `=` the union reads at its end, what [`behind_ahead`] finds,
+  /// or a `where` by its test where the owner reads one. Where a type is unwritten, or crossed into
+  /// a refusal, nothing is found.
   fn members_ahead<'inp, Src, Ctx>(
     inp,
     open_at: usize,
@@ -3235,26 +4734,17 @@ lossless_production! {
     found: &mut bool,
   ) {
     take_ahead::<Src, Ctx>(inp, reach)?;
-    let mut head = None;
-    kind_ahead::<Src, Ctx>(inp, reach, &mut head)?;
-    if head == Some(Kind::Pipe) {
-      take_ahead::<Src, Ctx>(inp, reach)?;
-    }
-    loop {
-      let mut written = false;
-      path_ahead::<Src, Ctx>(inp, owner, reach, &mut written)?;
-      if !written {
-        return Ok(());
-      }
-      let mut next = None;
-      kind_ahead::<Src, Ctx>(inp, reach, &mut next)?;
-      if next != Some(Kind::Pipe) {
-        break;
-      }
-      take_ahead::<Src, Ctx>(inp, reach)?;
+    let mut read = false;
+    separated_types_ahead::<Src, Ctx>(inp, owner, Kind::Pipe, reach, &mut read)?;
+    if !read {
+      return Ok(());
     }
     let mut tail = None;
     kind_ahead::<Src, Ctx>(inp, reach, &mut tail)?;
+    if tail == Some(Kind::Equal) {
+      *found = true;
+      return Ok(());
+    }
     if tail == Some(Kind::Identifier) && ends_at_word(owner, peek_as::<Src, Ctx, Keyword>(inp)?) {
       take_ahead::<Src, Ctx>(inp, reach)?;
       return word_ahead::<Src, Ctx>(inp, reach, found);

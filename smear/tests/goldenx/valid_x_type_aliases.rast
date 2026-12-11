@@ -1,0 +1,86 @@
+Root@0..84
+  Document@0..84
+    TypeAliasDefinition@0..18
+      Name@0..4 "type"
+      Space@4..5 " "
+      DefinitionName@5..9
+        Name@5..8 "Ids"
+        Space@8..9 " "
+      Equal@9..10 "="
+      Space@10..11 " "
+      ListType@11..18
+        LBracket@11..12 "["
+        DefinitionTypePath@12..15
+          Path@12..14
+            Name@12..14 "id"
+          Bang@14..15 "!"
+        RBracket@15..16 "]"
+        Newline@16..17 "\n"
+        Newline@17..18 "\n"
+    TypeAliasDefinition@18..67
+      Name@18..22 "type"
+      Space@22..23 " "
+      DefinitionName@23..33
+        Name@23..27 "Dict"
+        DefinitionTypeGenerics@27..33
+          LAngle@27..28 "<"
+          DefinitionTypeParam@28..31
+            Name@28..29 "K"
+            Comma@29..30 ","
+            Space@30..31 " "
+          DefinitionTypeParam@31..32
+            Name@31..32 "V"
+          RAngle@32..33 ">"
+      Space@33..34 " "
+      Equal@34..35 "="
+      Space@35..36 " "
+      DefinitionTypePath@36..50
+        Path@36..43
+          Name@36..43 "HashMap"
+        TypeGenerics@43..49
+          LAngle@43..44 "<"
+          DefinitionTypePath@44..47
+            Path@44..47
+              Name@44..45 "K"
+              Comma@45..46 ","
+              Space@46..47 " "
+          DefinitionTypePath@47..48
+            Path@47..48
+              Name@47..48 "V"
+          RAngle@48..49 ">"
+        Space@49..50 " "
+      WhereClause@50..67
+        Name@50..55 "where"
+        Space@55..56 " "
+        WherePredicate@56..67
+          TypePath@56..57
+            Path@56..57
+              Name@56..57 "K"
+          Colon@57..58 ":"
+          Space@58..59 " "
+          TypePath@59..67
+            Path@59..67
+              Name@59..65 "MapKey"
+              Newline@65..66 "\n"
+              Newline@66..67 "\n"
+    TypeAliasDefinition@67..78
+      Name@67..71 "type"
+      Space@71..72 " "
+      DefinitionName@72..74
+        Name@72..73 "A"
+        Space@73..74 " "
+      Equal@74..75 "="
+      Space@75..76 " "
+      DefinitionTypePath@76..78
+        Path@76..78
+          Name@76..77 "B"
+          Newline@77..78 "\n"
+    OperationDefinition@78..83
+      SelectionSet@78..83
+        LBrace@78..79 "{"
+        Space@79..80 " "
+        Field@80..82
+          Name@80..81 "f"
+          Space@81..82 " "
+        RBrace@82..83 "}"
+    Newline@83..84 "\n"

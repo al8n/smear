@@ -75,7 +75,7 @@ ast_node!(
 
 ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
-  /// One field definition, `name(args) : T @directives`.
+  /// One field definition, `name(args) : T = default @directives`.
   FieldDefinition => K::FieldDefinition {
     /// The definition's description, if it was given one.
     description: tok_any K::InlineString | K::BlockString,
@@ -88,6 +88,8 @@ ast_node!(
     definition_type_path: opt DefinitionTypePath,
     /// The field's type, when it is a list.
     list_type: opt ListType,
+    /// The field's default, if it was given one.
+    default_value: opt DefaultValue,
     /// The definition's directives, if it was given any.
     directives: opt Directives,
   }
@@ -131,10 +133,12 @@ ast_node!(
 
 ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
-  /// A union's `= A | B` member list.
+  /// A union's `= A | [B]` member list.
   UnionMemberTypes => K::UnionMemberTypes {
-    /// Every member type named, in order.
-    type_paths: many TypePath,
+    /// Every member that is a path type, in order.
+    definition_type_paths: many DefinitionTypePath,
+    /// Every member that is a list type, in order.
+    list_types: many ListType,
   }
 );
 
@@ -215,8 +219,10 @@ ast_node!(
     implement_interfaces: opt ImplementInterfaces,
     /// The definition's directives, if it was given any.
     directives: opt Directives,
-    /// The scalar's `where` clause, if it has one — the last thing in the definition.
+    /// The scalar's `where` clause, if it has one.
     where_clause: opt WhereClause,
+    /// The scalar's default, if it has one — the last thing in the definition.
+    default_value: opt DefaultValue,
   }
 );
 
@@ -246,8 +252,8 @@ ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
   /// An interface type definition.
   ///
-  /// [`ObjectTypeDefinition`]'s shape keyword for keyword; the two grammars are identical after
-  /// their keyword.
+  /// [`ObjectTypeDefinition`]'s shape keyword for keyword, and a default after its fields; the two
+  /// grammars are identical after their keyword up to the default.
   InterfaceTypeDefinition => K::InterfaceTypeDefinition {
     /// The definition's description, if it was given one.
     description: tok_any K::InlineString | K::BlockString,
@@ -261,6 +267,8 @@ ast_node!(
     where_clause: opt WhereClause,
     /// The interface's fields, if it declares any.
     fields_definition: opt FieldsDefinition,
+    /// The interface's default, if it has one — the last thing in the definition.
+    default_value: opt DefaultValue,
   }
 );
 
@@ -284,6 +292,8 @@ ast_node!(
     union_member_types: opt UnionMemberTypes,
     /// The union's `where` clause, if it has one.
     where_clause: opt WhereClause,
+    /// The union's default, if it has one — the last thing in the definition, after its members.
+    default_value: opt DefaultValue,
   }
 );
 
@@ -303,6 +313,8 @@ ast_node!(
     directives: opt Directives,
     /// The enum's values, if it declares any.
     enum_values_definition: opt EnumValuesDefinition,
+    /// The enum's default, if it has one — the last thing in the definition.
+    default_value: opt DefaultValue,
   }
 );
 
@@ -327,6 +339,40 @@ ast_node!(
 
 ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
+  /// A type alias, `type DefinitionName = Type WhereClause?`: a name for a type.
+  TypeAliasDefinition => K::TypeAliasDefinition {
+    /// The definition's description, if it was given one.
+    description: tok_any K::InlineString | K::BlockString,
+    /// The alias's name, with its type parameters.
+    definition_name: opt DefinitionName,
+    /// The type the alias names, when it is a path type.
+    definition_type_path: opt DefinitionTypePath,
+    /// The type the alias names, when it is a list type.
+    list_type: opt ListType,
+    /// The alias's `where` clause, if it has one.
+    where_clause: opt WhereClause,
+  }
+);
+
+ast_node!(
+  lang = crate::graphqlx::kinds::GraphQLxLang;
+  /// A constant, `const DefinitionName : Type = Value`: an item as a module is.
+  ConstDefinition => K::ConstDefinition {
+    /// The constant's description, if it was given one.
+    description: tok_any K::InlineString | K::BlockString,
+    /// The constant's name: a `DefinitionName`, whose generics a constant may not write.
+    definition_name: opt DefinitionName,
+    /// The constant's type, when it is a path type.
+    definition_type_path: opt DefinitionTypePath,
+    /// The constant's type, when it is a list type.
+    list_type: opt ListType,
+    /// The constant's value, from its `=`.
+    default_value: opt DefaultValue,
+  }
+);
+
+ast_node!(
+  lang = crate::graphqlx::kinds::GraphQLxLang;
   /// A directive definition.
   ///
   /// **`repeatable` gets no getter.** It is a bare `Name` token between the argument definitions
@@ -334,8 +380,8 @@ ast_node!(
   /// is what a consumer wanting it must do. Unlike in GraphQL, its optionality costs nothing else:
   /// the directive's own name is a [`DefinitionName`] node, so no index shifts behind it.
   ///
-  /// This and [`ScalarTypeDefinition`] are the two definitions the grammar ends on a `where`
-  /// clause, which forces nothing after it.
+  /// This is the one definition the grammar ends on a `where` clause, which forces nothing after it;
+  /// a [`ScalarTypeDefinition`]'s may be followed by its default.
   DirectiveDefinition => K::DirectiveDefinition {
     /// The definition's description, if it was given one.
     description: tok_any K::InlineString | K::BlockString,

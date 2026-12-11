@@ -1,0 +1,15 @@
+type User {
+  name: string = "anon" @deprecated
+  f: Shape = Circle { r: 1 }
+  g(a: Int = 1): Int = 2
+}
+
+enum Color { RED GREEN } = RED
+
+scalar D<T> @x where T: I = 0
+
+scalar S = { a: 1 }
+
+interface I { a: i32 } = Impl
+
+interface J { a: i32 } = const { Impl { a: 1 } }
