@@ -6678,16 +6678,19 @@ mod lossless {
       let parse = parse_at("mixed", text);
       let tree: SyntaxNode = parse.syntax();
       assert!(!holds(&tree, K::OperationDefinition), "{text}");
-      let mut starts = error_starts(&parse);
-      starts.sort_unstable();
-      assert!(
-        starts.windows(2).all(|pair| pair[0] != pair[1]),
-        "{text}: {starts:?}"
-      );
+      // The first error is the first one the parse lends, which an unclosed `<` it reports at the
+      // end of input, in front of it, does not move.
+      let starts = error_starts(&parse);
       assert_eq!(
         starts.first().copied(),
         syntactic_first_mixed(text).map(|(_, span, _)| span.start),
         "{text}"
+      );
+      let mut sorted = starts.clone();
+      sorted.sort_unstable();
+      assert!(
+        sorted.windows(2).all(|pair| pair[0] != pair[1]),
+        "{text}: {starts:?}"
       );
     }
   }
