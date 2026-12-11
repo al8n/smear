@@ -1389,6 +1389,11 @@ pub(crate) enum Of {
   Values,
 }
 
+/// The answer of the last [`list_ends_at_item`] probe and the head it was asked at, in bytes.
+#[allow(type_alias_bounds)]
+pub(crate) type Decided<'inp, Src: tokora::Source<usize> + ?Sized> =
+  Option<(usize, Start<GraphqlxLosslessToken<'inp, Src>>)>;
+
 /// Where an item starts, as [`item_start`] answers.
 #[derive(Debug, Clone)]
 pub(crate) enum Start<T> {
@@ -2553,6 +2558,56 @@ lossless_production! {
     let inner = inp.state().depth() > opened;
     let mut start = Start::No;
     item_start::<Src, Ctx>(inp, policy, goes, true, frontier, &mut start)?;
+    let Start::At { found, .. } = start else {
+      return Ok(());
+    };
+    *ends = true;
+    match found {
+      _ if inner => Ok(()),
+      None => report_unexpected::<Src, Ctx>(inp, heads),
+      Some(found) => missing_at::<Src, Ctx>(inp, found, closer),
+    }
+  }
+
+  /// [`ends_at_item`] for the closer check of a list type, which asks it of the head with a
+  /// frontier of its own that chains nothing, since the one decision is all it reads, and answers
+  /// each head once: `decided`, the answer at the last head asked, is kept by the nested lists a
+  /// type holds, which unwind at the one head one after another, each asking what the inner one
+  /// did, so the keyword run behind the head and the trivia in it are read once, not once for each
+  /// list (Codex #323 R11).
+  fn list_ends_at_item<'inp, Src, Ctx>(
+    inp,
+    policy: Policy,
+    closer: Kind,
+    heads: &'static [Kind],
+    opened: usize,
+    decided: &mut Decided<'inp, Src>,
+    ends: &mut bool,
+  ) {
+    let inner = inp.state().depth() > opened;
+    let head_at = inp.peek_head_map(|token| token.span.start())?;
+    let kept = match (&*decided, head_at) {
+      (Some((at, start)), Some(head)) if *at == head => Some(start.clone()),
+      _ => None,
+    };
+    let start = match kept {
+      Some(start) => start,
+      None => {
+        let mut start = Start::No;
+        item_start::<Src, Ctx>(
+          inp,
+          policy,
+          Goes::Closer,
+          true,
+          &mut Frontier::single(),
+          &mut start,
+        )?;
+        if let Some(head) = head_at {
+          *decided = Some((head, start.clone()));
+        }
+        start
+      }
+    };
     let Start::At { found, .. } = start else {
       return Ok(());
     };

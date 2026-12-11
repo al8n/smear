@@ -2789,6 +2789,45 @@ fn consecutive_constants_missing_their_colons_lex_the_suffix_at_most_twice() {
   }
 }
 
+/// Codex #323 R11: nested list types left unclosed unwind at the one head of the item behind them,
+/// and each asks whether it ends there. The decision is read once and shared, so the comment
+/// behind the `scalar scalar` run is read no more times behind eight lists than behind one.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn nested_unclosed_list_types_decide_where_the_item_starts_once() {
+  use super::lossless::{parse_document, recover::relex};
+
+  let comment = format!("# {}", "x".repeat(200));
+  let mut reads: std::vec::Vec<(usize, usize)> = std::vec::Vec::new();
+  for depth in [1usize, 2, 4, 8] {
+    let text = format!(
+      "type A = {}T {}{comment}",
+      "[".repeat(depth),
+      "scalar scalar ".repeat(3)
+    );
+    let _ = relex::take();
+    let tree = parse_document(&text);
+    let read = relex::take();
+    assert!(
+      !tree.diagnostics().is_empty(),
+      "{depth} open lists: the missing `]` is reported"
+    );
+    let at = text.rfind('#').expect("the comment");
+    let times = read
+      .iter()
+      .filter(|(_, from, to)| *from <= at && at + comment.len() <= *to)
+      .count();
+    reads.push((depth, times));
+  }
+  let first = reads[0].1;
+  for (depth, times) in &reads {
+    assert!(
+      *times <= first,
+      "{depth} open lists read the comment {times} times, one list {first}: {reads:?}"
+    );
+  }
+}
+
 /// Each valid entry of the GraphQLx corpus, `smear/tests/corpusx`, as `(name, text)`, in name
 /// order.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]

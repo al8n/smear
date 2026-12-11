@@ -204,7 +204,11 @@ lossless_production! {
   /// braces, so it leaves those as it leaves a `}`, with its `>` reported missing, and its junk is
   /// the block's, read by `value.rs`'s `block_junk` with the `>` beside them. Outside a block it is
   /// main's.
-  fn type_generics<'inp, Src, Ctx>(inp, at: TypeAt) {
+  fn type_generics_in<'inp, Src, Ctx>(
+    inp,
+    at: TypeAt,
+    decided: &mut recover::Decided<'inp, Src>,
+  ) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -250,7 +254,7 @@ lossless_production! {
             Some(owners) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, owners)?,
           },
           Some(_) => {
-            type_ref::<Src, Ctx>(inp, inside)?;
+            type_ref_in::<Src, Ctx>(inp, inside, decided)?;
           }
           None => {}
         }
@@ -294,7 +298,7 @@ lossless_production! {
               // A type argument behind the first is asked by the syntactic layer's repetition,
               // which reads no `::`: there the token is the list's junk.
               if starts_type(head) && head != Kind::PathSeparator {
-                type_ref::<Src, Ctx>(inp, inside)?;
+                type_ref_in::<Src, Ctx>(inp, inside, decided)?;
               } else {
                 match inside.owners() {
                   None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
@@ -336,14 +340,18 @@ lossless_production! {
   /// The `!` is consumed **inside** the node, so it is a child of the type it modifies. See the
   /// module docs for why there is no wrapper node to put it under instead. `at` is
   /// [`type_generics`]'s.
-  fn definition_type_path<'inp, Src, Ctx>(inp, at: TypeAt) {
+  fn definition_type_path_in<'inp, Src, Ctx>(
+    inp,
+    at: TypeAt,
+    decided: &mut recover::Decided<'inp, Src>,
+  ) {
     peek_kind::<Src, Ctx>(inp)?;
     node(
       K::DefinitionTypePath.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         path::<Src, Ctx>(inp)?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LAngle) {
-          type_generics::<Src, Ctx>(inp, at)?;
+          type_generics_in::<Src, Ctx>(inp, at, decided)?;
         }
         eat_if::<Src, Ctx>(inp, Kind::Bang)?;
         Ok(())
@@ -364,7 +372,11 @@ lossless_production! {
   /// Inside a block, where `at` is [`TypeAt::Block`], it leaves what the productions `at` names
   /// read next, as [`type_generics`] does, with its `]` reported missing, and its junk is the
   /// block's, with the `]` beside them.
-  fn list_type<'inp, Src, Ctx>(inp, at: TypeAt) {
+  fn list_type_in<'inp, Src, Ctx>(
+    inp,
+    at: TypeAt,
+    decided: &mut recover::Decided<'inp, Src>,
+  ) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -376,8 +388,7 @@ lossless_production! {
         let opened: usize = inp.state().depth();
         let block = at.owners();
         let inside = at.with(Kind::RBracket);
-        type_ref::<Src, Ctx>(inp, inside)?;
-        let mut frontier = recover::Frontier::default();
+        type_ref_in::<Src, Ctx>(inp, inside, decided)?;
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RBracket)? {
             eat_if::<Src, Ctx>(inp, Kind::Bang)?;
@@ -400,14 +411,15 @@ lossless_production! {
             {
               let mut ends = false;
               if let Some(policy) = at.policy() {
-                recover::ends_at_item::<Src, Ctx>(
+                // One decision, asked of the head again by each enclosing list as the lists
+                // unwind at it: answered once (Codex #323 R11).
+                recover::list_ends_at_item::<Src, Ctx>(
                   inp,
                   policy,
-                  Goes::Closer,
                   Kind::RBracket,
                   LIST_CLOSER_HEADS,
                   opened,
-                  &mut frontier,
+                  decided,
                   &mut ends,
                 )?;
               }
@@ -436,15 +448,19 @@ lossless_production! {
   /// `at` says where the type is read: an executable document's, a schema's, or, as
   /// [`TypeAt::Block`], a typed form's arguments inside a `const { … }` block, where what `at`
   /// names is left as a closer is, and junk is the block's.
-  fn type_ref<'inp, Src, Ctx>(inp, at: TypeAt) {
+  fn type_ref_in<'inp, Src, Ctx>(
+    inp,
+    at: TypeAt,
+    decided: &mut recover::Decided<'inp, Src>,
+  ) {
     let block = at.owners();
     // The head peek first, so the leading trivia it crosses is committed BEFORE any node opens and
     // therefore lands outside it.
     match peek_kind::<Src, Ctx>(inp)? {
       Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
-        definition_type_path::<Src, Ctx>(inp, at)
+        definition_type_path_in::<Src, Ctx>(inp, at, decided)
       }
-      Some(Kind::LBracket) => list_type::<Src, Ctx>(inp, at),
+      Some(Kind::LBracket) => list_type_in::<Src, Ctx>(inp, at, decided),
       // A `::` roots nothing: the syntactic layer's `ty` refuses it as `leading-path-separator`,
       // and so does this. The `::` is taken into an `Error` node behind its report, and the path
       // behind it is read as the type, so the place keeps the type the text writes there.
@@ -452,7 +468,7 @@ lossless_production! {
         recover::report_leading_separator::<Src, Ctx>(inp)?;
         recover::skip_one::<Src, Ctx>(inp)?;
         match peek_kind::<Src, Ctx>(inp)? {
-          Some(Kind::Identifier) => definition_type_path::<Src, Ctx>(inp, at),
+          Some(Kind::Identifier) => definition_type_path_in::<Src, Ctx>(inp, at, decided),
           _ => Ok(()),
         }
       }
@@ -477,6 +493,17 @@ lossless_production! {
         Some(owners) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, owners),
       },
     }
+  }
+
+  /// A type, as [`type_ref_in`] reads one, with no answer kept from a list type read before it.
+  fn type_ref<'inp, Src, Ctx>(inp, at: TypeAt) {
+    type_ref_in::<Src, Ctx>(inp, at, &mut None)
+  }
+
+  /// A type's arguments, as [`type_generics_in`] reads them, with no answer kept from a list type
+  /// read before them.
+  fn type_generics<'inp, Src, Ctx>(inp, at: TypeAt) {
+    type_generics_in::<Src, Ctx>(inp, at, &mut None)
   }
 
   /// A path where a path — and not a type — is what the grammar wants, with recovery.

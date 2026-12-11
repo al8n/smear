@@ -279,7 +279,7 @@ lossless_production! {
                 // by the speculation that sees the `:`, and nothing it read is lexed again. Only
                 // where no `:` stands there is the name asked whether the list ends at it.
                 let mut mark = None;
-                let mut frontier = recover::Frontier::default();
+                let mut frontier = recover::Frontier::single();
                 recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut frontier, &mut mark)?;
                 if let Some(mark) = mark {
                   argument_after_name::<Src, Ctx>(inp, mark, konst)?;
