@@ -885,7 +885,10 @@ lossless_production! {
   /// form's type is one. `<` and then neither bracket is reported where the bracket should be, and
   /// the form is built as a typed object with no body: the type was written, and what is missing is
   /// the rest. With `block` the form's members are a block's, and its type arguments and its
-  /// parenthesis leave what the productions `block` names read next.
+  /// parenthesis leave what the productions `block` names read next. There a `)`, a `]` or a `>`
+  /// in the bracket's place that no production around the form reads is taken behind the form,
+  /// reported by no one more, as [`block_operand`] takes one where an operand stands: it closes
+  /// nothing, and left, it would be reported again by what reads after the form.
   fn typed_form<'inp, Src, Ctx>(
     inp,
     value: tokora::cst::EventMark,
@@ -913,14 +916,22 @@ lossless_production! {
       }
       (Some(Kind::LBrace), None) => typed_object_body::<Src, Ctx>(inp, value, konst),
       (Some(Kind::LParen), None) => typed_value_body::<Src, Ctx>(inp, value, konst),
-      _ => {
+      (head, block) => {
         recover::report_unexpected::<Src, Ctx>(inp, TYPED_FORM_HEADS)?;
         node_at(
           value,
           K::TypedObjectValue.raw(),
           |_: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<(), GraphqlxLosslessError<'inp, Src, Ctx>> { Ok(()) },
         )
-        .parse_input(inp)
+        .parse_input(inp)?;
+        match (head, block) {
+          (Some(head), Some(owners))
+            if is_closer(head) && head != Kind::RBrace && !owners.owns(head) =>
+          {
+            block_skip::<Src, Ctx>(inp, owners.with_operators())
+          }
+          _ => Ok(()),
+        }
       }
     }
   }
@@ -1166,12 +1177,14 @@ lossless_production! {
   /// [`BLOCK_OPERAND_HEADS`] where none begins. An operand has no prefix operator: the expression's
   /// driver reads those before it is asked.
   ///
-  /// A closer, a token `owners` holds, or the end of input is reported and left, as a required
-  /// value's is, and nothing is built there: the operand is then empty. So is a token only a binary
-  /// operator is, `*`, `/`, `%`, `+`, `<<`, `>>`, `&` or `|`, which the expression's driver then
-  /// takes as the operator after the hole: `1 + * 2` is one report and keeps both operators. Any
-  /// other head that begins no operand is [`block_junk`]'s, inside the expression, and its run
-  /// stops in front of an operator, which the driver reads next. A `$` is reported and still built,
+  /// A `}`, a token `owners` holds, or the end of input is reported and left, as a required value's
+  /// is, and nothing is built there: the operand is then empty. So is a token only a binary operator
+  /// is, `*`, `/`, `%`, `+`, `<<`, `>>`, `&` or `|`, which the expression's driver then takes as the
+  /// operator after the hole: `1 + * 2` is one report and keeps both operators. Any other head that
+  /// begins no operand is [`block_junk`]'s, inside the expression, and its run stops in front of an
+  /// operator, which the driver reads next. That holds of a `)`, a `]` or a `>` no production
+  /// around the operand reads: it closes nothing, so it is junk where the operand stands, and
+  /// `1 + ) * 2` is one report and keeps `* 2` in the expression. A `$` is reported and still built,
   /// as in a constant position.
   fn block_operand<'inp, Src, Ctx>(inp, owners: Owners) {
     match peek_kind::<Src, Ctx>(inp)? {
@@ -1192,7 +1205,7 @@ lossless_production! {
       }
       Some(Kind::Identifier) => block_name::<Src, Ctx>(inp, owners),
       None => recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS),
-      Some(head) if is_closer(head) || owners.owns(head) || is_binary_only(head) => {
+      Some(head) if head == Kind::RBrace || owners.owns(head) || is_binary_only(head) => {
         recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)
       }
       Some(_) => block_junk::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS, owners.with_operators()),

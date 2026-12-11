@@ -1792,12 +1792,11 @@ mod lossless {
   ///   after it is one shift. Two reports, both at that `}`: the type arguments' missing `>`, which
   ///   a `}` closing a block around them ends, and the typed form's missing body after them.
   /// - **A `>>` that a `<` is open across is two closers,** and the next block starts its count at
-  ///   zero, so its `>>` is one shift. Four reports in the first block, where the brief reads one:
+  ///   zero, so its `>>` is one shift. Three reports in the first block, where the brief reads one:
   ///   the `8`, which begins no type argument; the second `>`, at which the typed form finds no
-  ///   body; the same `>` again, which the element's end test finds after its operand, a report of
-  ///   one token twice that al8n/smear#322 tracks; and the `1`, a member of the list with no `,`
-  ///   before it. The brief's one would need the `8` to be a type argument and the lone `>` to be
-  ///   no mistake, and the grammar has neither.
+  ///   body, and which the form then takes behind it, since nothing around it reads a `>`; and the
+  ///   `1`, a member of the list with no `,` before it. The brief's one would need the `8` to be a
+  ///   type argument and the lone `>` to be no mistake, and the grammar has neither.
   #[test]
   fn a_shift_is_read_by_the_count_of_open_angles_the_block_holds() {
     /// The code every report below carries.
@@ -1862,11 +1861,10 @@ mod lossless {
     let second = blocks
       .get(1)
       .map(|block| significant(&first_of(block, K::Expression)));
-    held &= answer.reports == 4
+    held &= answer.reports == 3
       && errors
         == [
           (UNEXPECTED.to_string(), 34..35),
-          (UNEXPECTED.to_string(), 37..38),
           (UNEXPECTED.to_string(), 37..38),
           (UNEXPECTED.to_string(), 39..40),
         ]
@@ -6090,6 +6088,68 @@ mod lossless {
       Some((String::from("smear::syntax::unexpected-token"), 9..10)),
       "{text}"
     );
+  }
+
+  // ── #321's first Codex round ───────────────────────────────────────────────────────────────
+
+  /// A closer no production around an operand reads, standing where the operand should, closes
+  /// nothing: it is the operand's junk, one report, and the run behind it stops in front of the
+  /// next operator, so the expression keeps what follows it.
+  #[test]
+  fn a_stray_closer_where_an_operand_stands_keeps_the_rest_of_the_expression() {
+    let text = "input I { a: T = const { 1 + ) * 2 } }";
+    let errors = lent(&Lossless::new(), text);
+    assert_eq!(
+      errors,
+      [(String::from("smear::syntax::unexpected-token"), 29..30)],
+      "{text}"
+    );
+    assert_eq!(syntactic_first(text), errors.first().cloned(), "{text}");
+    let parsed = read(text);
+    let expression = first_of(&first_of(&parsed.tree, K::ConstBlock), K::Expression);
+    assert_eq!(
+      significant(&expression),
+      [K::IntValue, K::Plus, K::Error, K::Asterisk, K::IntValue],
+      "{text}: `* 2` stays in the expression"
+    );
+  }
+
+  /// The same class at the two other places a block's productions met a closer that nothing around
+  /// them reads: a type's place inside a typed form's arguments, and a typed form's body. Each is
+  /// one report, at the closer, in both layers.
+  #[test]
+  fn a_stray_closer_in_a_typed_forms_type_or_body_is_one_report() {
+    for (text, at) in [
+      ("input I { a: T = const { Box<[)]>(1) } }", 30..31),
+      ("input I { a: T = const { Box<u8> ) } }", 33..34),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors,
+        [(String::from("smear::syntax::unexpected-token"), at)],
+        "{text}"
+      );
+      assert_eq!(syntactic_first(text), errors.first().cloned(), "{text}");
+    }
+  }
+
+  /// Type arguments that hold no type are refused at their `>`, against a type, in both layers, at
+  /// whatever depth a typed form's arguments nest them, in a block and out of one.
+  #[test]
+  fn empty_type_arguments_nested_in_a_typed_form_are_one_error_in_both_layers() {
+    for (text, at) in [
+      ("input I { a: T = const { Outer<Inner<>>(1) } }", 37..38),
+      ("input I { a: T = const { A<B<C<>>>(1) } }", 31..32),
+      ("input I { a: T = Outer<Inner<>>(1) }", 29..30),
+    ] {
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from("smear::syntax::unexpected-token"), at)),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(syntactic_first(text), errors.first().cloned(), "{text}");
+    }
   }
 
   // ── Through the analyzer ───────────────────────────────────────────────────────────────────

@@ -314,8 +314,14 @@ lossless_production! {
       // Reported and left, so that block closes on it and what follows the block is still parsed.
       // Every caller has consumed a token of its own before it asks for a type, and goes on to a
       // loop that tests its closer first, so leaving the head costs no progress. Inside a block,
-      // what the productions around the form read next is left the same way.
-      Some(head) if is_closer(head) || block.is_some_and(|owners| owners.owns(head)) => {
+      // a `}` and what the productions around the form read next are left the same way, and any
+      // other closer closes nothing, so it is the block's junk below.
+      Some(head)
+        if match block {
+          None => is_closer(head),
+          Some(owners) => head == Kind::RBrace || owners.owns(head),
+        } =>
+      {
         recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS)
       }
       // No type starts here. Report and consume, exactly as `value`'s dispatcher does: an `Err`
