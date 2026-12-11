@@ -6722,7 +6722,8 @@ mod lossless {
   /// Codex #323 R5, valid input in both layers: a `where` clause ends in front of an item behind
   /// it whose head takes type arguments, a fragment's `fragment<U> F`, decided as the syntactic
   /// layer decides it by the token behind the arguments, a `:` a predicate's; and `fragment<U>:
-  /// C` stays a predicate.
+  /// C` stays a predicate. A scalar's clause ends its definition as an alias's does; an object's
+  /// asks for its fields behind it, so no item follows that one.
   #[test]
   fn a_where_clause_ends_in_front_of_a_fragment_that_takes_arguments() {
     for (text, kinds) in [
@@ -6731,8 +6732,8 @@ mod lossless {
         [K::TypeAliasDefinition, K::FragmentDefinition],
       ),
       (
-        "type O<T> where T: B\nfragment<U> F on X { f }",
-        [K::ObjectTypeDefinition, K::FragmentDefinition],
+        "scalar S where T: B\nfragment<U> F on X { f }",
+        [K::ScalarTypeDefinition, K::FragmentDefinition],
       ),
       (
         "type A<T> = T where T: B fragment<U>: C\nscalar S",
@@ -6846,6 +6847,75 @@ mod lossless {
         "{text}"
       );
     }
+  }
+
+  /// Codex #323 R6: a `where` predicate whose type takes arguments is read committed wherever no
+  /// item can start at its name, so an error inside the arguments is the clause's, in both layers
+  /// and through both doors: `G<[::Q]>: C` is `leading-path-separator` at its `::`, not a clause
+  /// that ends at `G`. Behind an operation's or a fragment's keyword the token behind the
+  /// arguments decides, read as tokens alike in both layers, and a `:` there reads the predicate
+  /// committed too.
+  #[test]
+  fn an_error_inside_a_predicates_arguments_is_the_clauses_in_both_layers() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    for text in [
+      "type A = T where T: B G<[::Q]>: C",
+      "type A = T where T: B fragment<[::Q]>: C",
+      "scalar S where T: B G<[::Q]>: C",
+    ] {
+      let at = text.find("::").expect("the separator");
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from(LEADING), at..at + 2)),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(LEADING), at..at + 2)),
+        "{text}"
+      );
+      assert_eq!(
+        error_starts(&parse_at("mixed", text)).first(),
+        Some(&at),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(LEADING), at..at + 2)),
+        "{text}"
+      );
+    }
+  }
+
+  /// Codex #323 R6: a `use` item whose tree begins with `::` is refused at the `::`,
+  /// `leading-path-separator`, through both documents' doors in both layers, and the lossless
+  /// tree keeps the `::` and the path behind it inside the item.
+  #[test]
+  fn a_use_items_leading_separator_is_one_code_through_both_doors() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    let text = "use ::Q";
+    let at = text.find("::").expect("the separator");
+    for (root, tree, errors) in at_both_roots(text) {
+      assert_eq!(errors, [at..at + 2], "{root}");
+      assert_eq!(
+        counted(&tree),
+        [(K::UseDefinition, String::from(text))],
+        "{root}"
+      );
+    }
+    assert_eq!(
+      lent(&Lossless::new(), text).first(),
+      Some(&(String::from(LEADING), at..at + 2))
+    );
+    assert_eq!(
+      syntactic_first(text),
+      Some((String::from(LEADING), at..at + 2))
+    );
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some((String::from(LEADING), at..at + 2))
+    );
   }
 
   /// al8n/smear#326's residue, by design: a run left open reads an item's head as its own

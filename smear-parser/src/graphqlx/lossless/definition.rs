@@ -193,11 +193,19 @@ lossless_production! {
           // taken by the speculation that sees the `:`, inside this node, and nothing is lexed
           // again.
           let mut mark = None;
-          recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut mark)?;
+          let mut frontier = recover::Frontier::default();
+          recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut frontier, &mut mark)?;
           if mark.is_some() {
             return input_value_rest::<Src, Ctx>(inp, konst, Member::InParens);
           }
-          recover::name_ends_header::<Src, Ctx>(inp, open_at, owner, konst.policy(), ends)?;
+          recover::name_ends_header::<Src, Ctx>(
+            inp,
+            open_at,
+            owner,
+            konst.policy(),
+            &mut frontier,
+            ends,
+          )?;
           if *ends {
             return Ok(());
           }
@@ -333,7 +341,8 @@ lossless_production! {
                 // the speculation that sees the `:`, and nothing it read is lexed again. Only
                 // where no `:` stands there is the name asked whether the list ends at it.
                 let mut mark = None;
-                recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut mark)?;
+                let mut frontier = recover::Frontier::default();
+                recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut frontier, &mut mark)?;
                 if let Some(mark) = mark {
                   input_value_after_name::<Src, Ctx>(inp, mark, konst, Member::InParens)?;
                   continue;
@@ -344,6 +353,7 @@ lossless_production! {
                   open_at,
                   owner,
                   konst.policy(),
+                  &mut frontier,
                   &mut ends,
                 )?;
                 if ends {
@@ -930,6 +940,7 @@ lossless_production! {
                 Policy::of(items),
                 Goes::Closer,
                 true,
+                &mut recover::Frontier::default(),
                 &mut start,
               )?;
               matches!(start, Start::No).then_some(ConstPart::Type)

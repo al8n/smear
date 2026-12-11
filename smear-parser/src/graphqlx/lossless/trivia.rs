@@ -123,14 +123,13 @@ where
 ///
 /// Every other atom answers about the head, and that is deliberate: over a trivia-surfacing stream
 /// a fixed `peek::<U2>()` answers about *trivia*, which is the trap Task 10's `set`/`map` dispatch
-/// recorded and worked around by consuming the keyword and peeking again. **One GraphQLx
-/// production cannot use that workaround.** A `where` clause's continuation test is
-/// `(Identifier, Colon | PathSeparator | LAngle) | (Tilde | Caret | DotDot, PathSeparator)`
-/// (`graphqlx/syntactic/generic/mod.rs:481-507`), and on the *decline* branch the head belongs to
-/// the next definition — `directive @d on FIELD where A: B` followed by `type X { f: Int }` ends
-/// its clause at `B`, and a one-token test would read `type` as another predicate's bounded type,
-/// consume it, and lose the whole `ObjectTypeDefinition`. There is no retro-wrap for a token that
-/// must not be consumed at all.
+/// recorded and worked around by consuming the keyword and peeking again. **A GraphQLx production
+/// that must not consume its head cannot use that workaround.** A `use` path's tail goes on at a
+/// `::` with a name behind it, and leaves a `::` with none behind it to the tree, which reads it as
+/// the way into a glob or a group; an expression's run outside a block ends at the next member's
+/// name, a name with a `:` behind it. There is no retro-wrap for a token that must not be consumed
+/// at all. A `where` clause's continuation test asked it too, until it came to need the token
+/// behind a type's arguments as well: `generic.rs`'s `where_goes_on` reads both in one look-ahead.
 ///
 /// # Why this is the sink's own discipline and not a second buffering layer
 ///

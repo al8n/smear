@@ -37,12 +37,13 @@
 //!
 //! # The `where` continuation test needs **two** significant tokens, and one position proves it
 //!
-//! `graphqlx/syntactic/generic/mod.rs:481-507` decides whether another predicate follows with a
-//! two-token window: `(Identifier, Colon | PathSeparator | LAngle)` or
-//! `(Tilde | Caret | DotDot, PathSeparator)`. A one-token test — *does a `TypePath` start here?* —
-//! is exact wherever the clause is followed by a token that cannot start one, which covers
-//! divergence 19's two executable sites and divergence 16's five block sites, because a `{` follows
-//! all seven.
+//! `graphqlx/syntactic/generic/mod.rs`'s `where_clause_after_where` decides whether another
+//! predicate follows with a two-token window: `(Identifier, Colon | PathSeparator | LAngle)` or
+//! `(Tilde | Caret | DotDot, PathSeparator)`, and behind an operation's or a fragment's keyword
+//! with a `<` behind it, the token behind the arguments. A one-token test — *does a `TypePath`
+//! start here?* — is exact wherever the clause is followed by a token that cannot start one, which
+//! covers divergence 19's two executable sites and divergence 16's five block sites, because a `{`
+//! follows all seven.
 //!
 //! It is **wrong** at the eighth. Divergence 18 puts a `where` at the *end* of a directive
 //! definition, forcing nothing after it, so `directive @d on FIELD where A: B` followed by
@@ -51,28 +52,45 @@
 //! and costs the whole `ObjectTypeDefinition` — on **valid** input. A scalar definition's `where`
 //! ends the definition the same way, and the same question decides where it stops.
 //!
-//! So this module's `where_clause` asks the two-token question, through the atom set's
-//! `peek_second_kind` — the one atom GraphQLx adds to the shared set, and the only place in either
-//! suite that spends the sink's rollback. Its own docs carry why a fixed `peek::<U2>()` cannot
-//! serve and why this is the sink's discipline rather than a second buffering layer.
+//! So this module's `where_clause` asks the two-token question, and behind an item's keyword the
+//! question of the token behind its arguments, in one look-ahead at each head, `where_goes_on`,
+//! which is given back: the trivia it crosses is lexed once by it and once by the read behind it,
+//! and no other read crosses it (Codex #323 R6). A fixed `peek::<U2>()` cannot serve, for the
+//! reason `peek_second_kind` gives: the second significant token may stand behind any number of
+//! trivia tokens.
 
 use smear_lexer::graphqlx::lossless::LosslessTokenKind as Kind;
 use tokora::ParseInput as _;
 
 use crate::graphqlx::kinds::SyntaxKind as K;
 
-use super::coverage::{node, node_at};
+use super::coverage::node;
 
 use super::{
   GraphqlxLosslessInput, Keyword, recover,
   recover::{
     ANGLE_CLOSER_HEADS, Goes, NAME_HEADS, Of, PATH_HEADS, closes_enclosing_block, opener_span,
   },
-  trivia::{eat_if, expect, peek_as, peek_kind, peek_second_kind},
+  trivia::{eat_if, expect, peek_as, peek_kind},
   ty::{TypeAt, path, type_path, type_ref},
 };
 
 use crate::lossless::{lossless_drivers, lossless_production};
+
+/// What a `where` clause reads at a head behind a predicate, as `where_goes_on` decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WhereGoes {
+  /// The clause ends in front of the head.
+  End,
+  /// Another predicate stands at the head.
+  Predicate,
+  /// Another predicate, whose type is a name an item's head may stand at, with arguments the
+  /// look-ahead read whole and a `:` behind them: no item starts inside them.
+  Read,
+  /// The look-ahead met a stop at the head or at the token behind it, which the clause meets
+  /// again for real.
+  Stop,
+}
 
 lossless_production! {
   dialect = graphqlx::lossless;
@@ -129,6 +147,7 @@ lossless_production! {
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::RAngle) {
           recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS)?;
         }
+        let mut frontier = recover::Frontier::default();
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RAngle)? {
             return Ok(());
@@ -153,6 +172,7 @@ lossless_production! {
                   Kind::RAngle,
                   ANGLE_CLOSER_HEADS,
                   opened,
+                  &mut frontier,
                   &mut ends,
                 )?;
               }
@@ -366,34 +386,114 @@ lossless_production! {
     }
   }
 
-  /// A predicate whose type takes arguments, or the head of an item behind the clause that takes
-  /// them, a fragment's `fragment<U> F`: the token behind the arguments decides, a `:` a
-  /// predicate's, as the syntactic layer's clause decides it (Codex #323 R5). The type is read
-  /// speculatively and kept, through its `:`, only where the `:` stands behind it, so a valid
-  /// predicate lexes nothing twice; `taken` says it was. Where it was not, the speculation is
-  /// given back, and the clause ends in front of the head.
-  fn speculative_where_predicate<'inp, Src, Ctx>(inp, at: TypeAt, taken: &mut bool) {
+  /// A predicate whose type is a name an item's head may stand at, with type arguments that
+  /// [`where_goes_on`] read whole and a `:` behind them: `fragment<U>: C`. The type is read where
+  /// no item starts, since none starts inside arguments that close with their `:` behind them,
+  /// and no recovery inside them asks, or reads ahead again what the look-ahead read. The bounds
+  /// are read as every predicate's are.
+  fn read_where_predicate<'inp, Src, Ctx>(inp, at: TypeAt) {
+    node(
+      K::WherePredicate.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        type_path::<Src, Ctx>(inp, at.without_items())?;
+        where_bounds::<Src, Ctx>(inp, at)
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// What the clause reads at the head behind a predicate, decided as the syntactic layer's clause
+  /// decides it, by ONE look-ahead that is given back (Codex #323 R6): it takes the head and reads
+  /// the token behind it, and behind a name an item's head may stand at with a `<` behind it, the
+  /// arguments to the `>` that closes them and the token behind that.
+  ///
+  /// - A name with a `:` or a `::` behind it, or a root's sigil with its `::`, heads a predicate.
+  /// - A name with a `<` behind it heads a predicate, but for an operation's keyword and a
+  ///   fragment's, which may head the item behind the clause, `fragment<U> F`: there the token
+  ///   behind the arguments decides, and a `:` heads a predicate, [`WhereGoes::Read`], as
+  ///   [`crate::graphqlx::heads_an_item_with_angles`] says for both layers. The arguments are read
+  ///   by [`angles_ahead`] as tokens, which every type's arguments are written with alone.
+  /// - Anything else ends the clause.
+  ///
+  /// So the trivia behind the head, and the arguments behind an item's keyword, are lexed by this
+  /// look-ahead once and by the read behind it once: no other read crosses them. A stop met
+  /// taking the head or reading the token behind it is [`WhereGoes::Stop`], which the clause meets
+  /// again for real; one met inside the arguments ends the clause, and the item behind it meets
+  /// it.
+  fn where_goes_on<'inp, Src, Ctx>(inp, goes: &mut WhereGoes) {
     #[cfg(all(test, feature = "std"))]
     let from = *inp.offset();
-    let mark = inp.attempt(|inp| {
-      let mark = inp.cst_mark();
-      let taken = type_path::<Src, Ctx>(inp, at).is_ok()
-        && peek_kind::<Src, Ctx>(inp).ok() == Some(Some(Kind::Colon));
+    *goes = inp.look_ahead(|inp| {
+      let head = peek_kind::<Src, Ctx>(inp);
+      let keyword = peek_as::<Src, Ctx, Keyword>(inp);
+      let second = match inp.try_expect_or_stop(|_| true) {
+        Ok(Some(_)) => peek_kind::<Src, Ctx>(inp),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+      };
+      let goes = match (head, keyword, second) {
+        (Ok(Some(head)), Ok(keyword), Ok(second)) => match (head, second) {
+          (Kind::Identifier, Some(Kind::Colon | Kind::PathSeparator))
+          | (Kind::Tilde | Kind::Caret | Kind::DotDot, Some(Kind::PathSeparator)) => {
+            WhereGoes::Predicate
+          }
+          (Kind::Identifier, Some(Kind::LAngle))
+            if crate::graphqlx::heads_an_item_with_angles(keyword) =>
+          {
+            let mut colon = false;
+            if angles_ahead::<Src, Ctx>(inp, &mut colon).is_ok() && colon {
+              WhereGoes::Read
+            } else {
+              WhereGoes::End
+            }
+          }
+          (Kind::Identifier, Some(Kind::LAngle)) => WhereGoes::Predicate,
+          _ => WhereGoes::End,
+        },
+        (Ok(None), ..) => WhereGoes::End,
+        _ => WhereGoes::Stop,
+      };
       #[cfg(all(test, feature = "std"))]
-      if !taken {
-        super::recover::relex::record("where", from, *inp.offset());
-      }
-      taken.then_some(mark)
+      super::recover::relex::record("where", from, *inp.offset());
+      goes
     });
-    *taken = mark.is_some();
-    match mark {
-      Some(mark) => node_at(
-        mark,
-        K::WherePredicate.raw(),
-        |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| where_bounds::<Src, Ctx>(inp, at),
-      )
-      .parse_input(inp),
-      None => Ok(()),
+    Ok(())
+  }
+
+  /// Ahead, from the `<` at the head, the `>` that closes it, every `<` opening one more and every
+  /// `>` closing one, across the tokens a type's arguments are written with: names, `::`, a root's
+  /// sigils, `[`, `]` and `!`. `colon` says that `>` stands there and a `:` behind it. Any other
+  /// token, or the end of input, stands in no type's arguments, and the read stops there with
+  /// `colon` unset, so it never crosses what an item behind the arguments would read: a `{`, a
+  /// `(`, a `=`, a `:`, a string or an `@`. Trivia is crossed as every read crosses it.
+  fn angles_ahead<'inp, Src, Ctx>(inp, colon: &mut bool) {
+    *colon = false;
+    let mut open = 0usize;
+    loop {
+      let Some(kind) = peek_kind::<Src, Ctx>(inp)? else {
+        return Ok(());
+      };
+      match kind {
+        Kind::LAngle => open += 1,
+        Kind::RAngle => {
+          open = open.saturating_sub(1);
+          if open == 0 {
+            inp.try_expect_or_stop(|_| true)?;
+            *colon = peek_kind::<Src, Ctx>(inp)? == Some(Kind::Colon);
+            return Ok(());
+          }
+        }
+        Kind::Identifier
+        | Kind::PathSeparator
+        | Kind::Tilde
+        | Kind::DotDot
+        | Kind::Caret
+        | Kind::LBracket
+        | Kind::RBracket
+        | Kind::Bang => {}
+        _ => return Ok(()),
+      }
+      inp.try_expect_or_stop(|_| true)?;
     }
   }
 
@@ -403,10 +503,10 @@ lossless_production! {
   /// through [`peek_as`] before dispatching here; the keyword is consumed with a plain `expect`
   /// and not re-tested, the ruling Task 10 recorded for the reserved value spellings.
   ///
-  /// The continuation test is the syntactic parser's, reproduced: its two-token window through
-  /// [`peek_second_kind`](super::trivia::peek_second_kind), the module docs giving the position that
-  /// makes the second token load-bearing, and at a name followed by `<` the token behind the type's
-  /// arguments, read by [`speculative_where_predicate`]. `at` is [`where_predicate`]'s.
+  /// The continuation test is the syntactic parser's, reproduced: its two-token window, the module
+  /// docs giving the position that makes the second token load-bearing, and behind an item's
+  /// keyword with a `<` behind it the token behind the type's arguments, all read by the one
+  /// look-ahead [`where_goes_on`] makes at each head. `at` is [`where_predicate`]'s.
   fn where_clause<'inp, Src, Ctx>(inp, at: TypeAt) {
     peek_kind::<Src, Ctx>(inp)?;
     node(
@@ -421,30 +521,29 @@ lossless_production! {
           ) => where_predicate::<Src, Ctx>(inp, at)?,
           _ => return recover::report_unexpected::<Src, Ctx>(inp, PATH_HEADS),
         }
-        // The syntactic layer's continuation test, reproduced: a name followed by `:` or `::`, or
-        // a root's sigil followed by its `::`, opens a predicate, and a name followed by `<` opens
-        // one only where its type has a `:` behind it, which the speculation decides. Every arm
-        // that continues consumes the head, so the loop makes progress on every turn it takes.
+        // The syntactic layer's continuation test, reproduced by one look-ahead at each head,
+        // which `where_goes_on` makes. Every arm that continues consumes the head, so the loop
+        // makes progress on every turn it takes.
         loop {
-          let second = match peek_kind::<Src, Ctx>(inp)? {
-            Some(Kind::Identifier | Kind::Tilde | Kind::Caret | Kind::DotDot) => {
-              peek_second_kind::<Src, Ctx>(inp)?
+          if !matches!(
+            peek_kind::<Src, Ctx>(inp)?,
+            Some(Kind::Identifier | Kind::Tilde | Kind::Caret | Kind::DotDot)
+          ) {
+            return Ok(());
+          }
+          let mut goes = WhereGoes::End;
+          where_goes_on::<Src, Ctx>(inp, &mut goes)?;
+          match goes {
+            WhereGoes::Predicate => where_predicate::<Src, Ctx>(inp, at)?,
+            WhereGoes::Read => read_where_predicate::<Src, Ctx>(inp, at)?,
+            WhereGoes::End => return Ok(()),
+            // The stop again, for real, as `peek_second_kind` meets one: taking the head and
+            // reading the token behind it is what the look-ahead stopped at.
+            WhereGoes::Stop => {
+              inp.try_expect_or_stop(|_| true)?;
+              peek_kind::<Src, Ctx>(inp)?;
+              return Ok(());
             }
-            _ => return Ok(()),
-          };
-          match (peek_kind::<Src, Ctx>(inp)?, second) {
-            (Some(Kind::Identifier), Some(Kind::Colon | Kind::PathSeparator))
-            | (Some(Kind::Tilde | Kind::Caret | Kind::DotDot), Some(Kind::PathSeparator)) => {
-              where_predicate::<Src, Ctx>(inp, at)?
-            }
-            (Some(Kind::Identifier), Some(Kind::LAngle)) => {
-              let mut taken = false;
-              speculative_where_predicate::<Src, Ctx>(inp, at, &mut taken)?;
-              if !taken {
-                return Ok(());
-              }
-            }
-            _ => return Ok(()),
           }
         }
       },

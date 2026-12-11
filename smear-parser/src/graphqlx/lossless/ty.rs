@@ -89,6 +89,15 @@ impl TypeAt {
       other => other,
     }
   }
+
+  /// This position where no item starts: a schema's, under its policy inside a body, which every
+  /// recovery inside it reads as no item's head.
+  pub(crate) const fn without_items(self) -> Self {
+    match self {
+      Self::Schema(policy) => Self::Schema(policy.in_body()),
+      other => other,
+    }
+  }
 }
 
 lossless_production! {
@@ -197,6 +206,7 @@ lossless_production! {
         let opened: usize = inp.state().depth();
         let block = at.owners();
         let inside = at.with(Kind::RAngle);
+        let mut frontier = recover::Frontier::default();
         // In a schema position the list ends in front of an item's head before its first type as
         // behind any other, where its types cannot go on: `Box<type B = T` keeps the alias `B`.
         if let Some(policy) = at.policy()
@@ -213,6 +223,7 @@ lossless_production! {
             Kind::RAngle,
             ANGLE_CLOSER_HEADS,
             opened,
+            &mut frontier,
             &mut ends,
           )?;
           if ends {
@@ -263,6 +274,7 @@ lossless_production! {
                   Kind::RAngle,
                   ANGLE_CLOSER_HEADS,
                   opened,
+                  &mut frontier,
                   &mut ends,
                 )?;
                 if ends {
@@ -355,6 +367,7 @@ lossless_production! {
         let block = at.owners();
         let inside = at.with(Kind::RBracket);
         type_ref::<Src, Ctx>(inp, inside)?;
+        let mut frontier = recover::Frontier::default();
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RBracket)? {
             eat_if::<Src, Ctx>(inp, Kind::Bang)?;
@@ -384,6 +397,7 @@ lossless_production! {
                   Kind::RBracket,
                   LIST_CLOSER_HEADS,
                   opened,
+                  &mut frontier,
                   &mut ends,
                 )?;
               }

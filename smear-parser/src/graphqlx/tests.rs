@@ -2409,12 +2409,15 @@ fn complete_document_rejects_descriptions_before_use_items_and_extensions() {
 }
 
 /// The bound on what the probes on valid input lex again, counted by the offset of each token
-/// (Codex #323 R5): over long trivia at every site a probe reads past the cache from, no token is
-/// lexed more than twice, a member whose `:` or `=>` stands behind its name lexes nothing again,
-/// and every other probe lexes again no more than the trivia it reads past the cache and the four
-/// tokens that are no trivia a run may ask of, or the one an item's end, a `where` clause or a
-/// `use` path asks of. See `nothing_a_block_holds_is_lexed_twice_in_either_layer` for where the
-/// bound is stated, and al8n/tokora#401 for what would let it go.
+/// (Codex #323 R5, R6): over long trivia at every site a probe reads past the cache from, no token
+/// is lexed more than twice, a member whose `:` or `=>` stands behind its name or its string lexes
+/// nothing again, and every other probe lexes again no more than the trivia it reads past the
+/// cache and the tokens that are no trivia it asks of: at most four in a run, where the probes at
+/// the run's heads share one frontier, so a head behind another's read reads nothing again; the
+/// one an item's end or a `use` path asks of; and behind a `where` clause's predicate the head's
+/// token behind it, and behind an item's keyword with a `<` behind it the arguments and the token
+/// behind them, in one look-ahead. See `nothing_a_block_holds_is_lexed_twice_in_either_layer` for
+/// where the bound is stated, and al8n/tokora#401 for what would let it go.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn the_probes_lex_each_token_at_most_twice() {
@@ -2422,7 +2425,7 @@ fn the_probes_lex_each_token_at_most_twice() {
 
   const GAP: usize = 40;
   let gap = " ".repeat(GAP);
-  let cases: [(&str, String, usize); 11] = [
+  let cases: [(&str, String, usize); 15] = [
     // A run: a list's member named like an item's keyword, the next member behind the gap.
     ("run", format!("const C: T = [type{gap}scalar]"), GAP + 4),
     // A run of type arguments.
@@ -2459,12 +2462,43 @@ fn the_probes_lex_each_token_at_most_twice() {
     ),
     // A `use` path's window, the gap behind its `::`.
     ("use", format!("use a::{gap}b"), GAP + 1),
-    // A `where` clause's second predicate, whose type takes arguments: its speculation keeps the
-    // gap it read, and only the window in front of it lexes the `<` again.
+    // A `where` clause's second predicate, whose type takes arguments: the look-ahead reads its
+    // name and the `<` behind it, and the predicate is read committed, so the gap behind the
+    // arguments is lexed once.
     (
       "where arguments",
       format!("type A<T> = T where T: B T<U>{gap}: C"),
       4,
+    ),
+    // Codex #323 R6: two adjacent members of a run named like an item's keyword, the gap behind
+    // the second. The probe at the first reads across the gap, and the probe at the second reads
+    // what the first read, through the run's frontier.
+    (
+      "adjacent run",
+      format!("const C: T = [type type{gap}X]"),
+      GAP + 4,
+    ),
+    // A run of strings, each a description an item may stand behind: one probe reads the three
+    // behind the first across their gaps, and every probe behind it reads the frontier.
+    (
+      "strings",
+      format!("const C: T = [\"a\"{gap}\"b\"{gap}\"c\"{gap}\"d\"]"),
+      3 * GAP + 4,
+    ),
+    // A map's key that is a string, whose `=>` stands behind the gap: read by the speculation
+    // that keeps what it read.
+    (
+      "string key",
+      format!("const C: T = map!{{\"k\"{gap}=> 1}}"),
+      0,
+    ),
+    // Codex #323 R6: a fragment with type parameters behind a `where` clause, the gap between its
+    // keyword and its `<`. One look-ahead reads the keyword, the arguments and the name behind
+    // them, and the fragment reads them once more.
+    (
+      "where fragment",
+      format!("type A<T> = T where T: B fragment{gap}<U> F on Q {{ f }}"),
+      GAP + 5,
     ),
   ];
   for (site, text, bound) in cases {
@@ -2498,6 +2532,71 @@ fn the_probes_lex_each_token_at_most_twice() {
     assert!(
       again <= bound,
       "{site}: {again} tokens lexed again, past the bound {bound}: {read:?}"
+    );
+  }
+}
+
+/// A map's key whose entry, nested inside the key, has no `=>` costs the parse work linear in the
+/// depth (Codex #323 R6). Each level is `map!{ type(…) => 1 }` around an innermost `map!{ 1 2 }`,
+/// whose entry has no `=>`: a speculation that read a key's whole value would give it back at the
+/// key around the error and read it again behind every key around that, twice the work per level.
+/// Read from depth 1 to 16, the least produce-event budget under which the parse reads as it reads
+/// with none grows by no more at any level than twice its first step, and stays under four events
+/// a lexeme.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn a_nested_keys_missing_arrow_costs_work_linear_in_the_depth() {
+  use smear_lexer::limits::LosslessLimits;
+
+  use super::lossless::parse_document_with_limits;
+
+  // Two brackets a level, past the default nesting ceiling at depth 12.
+  const NESTING: usize = 64;
+  let mut least: Vec<usize> = Vec::new();
+  for depth in 1..=16usize {
+    let mut value = String::from("map!{ 1 2 }");
+    for _ in 0..depth {
+      value = format!("map!{{ type({value}) => 1 }}");
+    }
+    let text = format!("const C: T = {value}");
+    let limits = LosslessLimits::with_max_nesting_depth(NESTING);
+    let unbounded = parse_document_with_limits(&text, limits);
+    assert!(
+      !unbounded.diagnostics().is_empty(),
+      "depth {depth}: the missing `=>` is reported"
+    );
+    let lexemes = unbounded
+      .syntax()
+      .descendants_with_tokens()
+      .filter(|element| element.as_token().is_some())
+      .count();
+    let reads = |max: usize| {
+      parse_document_with_limits(&text, limits.with_max_produce_events(max)).diagnostics()
+        == unbounded.diagnostics()
+    };
+    let (mut refused, mut read) = (0usize, 4 * lexemes + 64);
+    assert!(
+      reads(read),
+      "depth {depth}: reads under four events a lexeme"
+    );
+    while read - refused > 1 {
+      let mid = refused + (read - refused) / 2;
+      if reads(mid) {
+        read = mid;
+      } else {
+        refused = mid;
+      }
+    }
+    least.push(read);
+  }
+  let first = least[1].saturating_sub(least[0]);
+  assert!(first > 0, "a level costs work: {least:?}");
+  for (level, pair) in least.windows(2).enumerate() {
+    assert!(
+      pair[1] > pair[0] && pair[1] - pair[0] <= 2 * first,
+      "depth {}: a level costs {} events against {first} at the first: {least:?}",
+      level + 2,
+      pair[1].saturating_sub(pair[0])
     );
   }
 }
@@ -2661,13 +2760,17 @@ fn a_widened_item_end_look_ahead_is_refused() {
 /// What this count leaves out is bounded, and the bound is its own test,
 /// `the_probes_lex_each_token_at_most_twice`, which counts by the offset of each token what the
 /// probes read past the cache and gave back. On valid input a member whose `:` or `=>` stands
-/// behind its name, a header list's argument, an object's field or a map's key, is read once by a
-/// speculation that keeps what it read, and lexes nothing again. Every other probe reads past the
-/// cache at most once: a run's, which reads the tokens that are no trivia it may ask of, at most
-/// four, and the trivia among them, in one look-ahead; the item end's `=` probe, which reads the
-/// trivia between an item's end and the next significant token, and that token; the `where`
-/// clause's and a `use` path's window, which read the trivia behind a name and the token behind
-/// it. So no token is lexed more than twice, and the work stays linear in the text.
+/// behind its name, a header list's argument, an object's field or a map's key, a string among
+/// them, is read once by a speculation that keeps what it read, and lexes nothing again. Every
+/// other probe reads past the cache at most once: a run's, which reads the tokens that are no
+/// trivia it may ask of, at most four, and the trivia among them, in one look-ahead that stops at
+/// the token that settles it, and the probes at the run's later heads read what it read through
+/// the run's frontier; the item end's `=` probe, which reads the trivia between an item's end and
+/// the next significant token, and that token; a `use` path's window, which reads the trivia
+/// behind a `::` and the token behind it; and the `where` clause's look-ahead, which reads the
+/// trivia behind a predicate's head and the token behind it, and behind an operation's or a
+/// fragment's keyword with a `<` behind it the arguments and the token behind them. So no token
+/// is lexed more than twice, and the work stays linear in the text.
 /// al8n/tokora#401, a CST finish-at-mark or deferred-trivia API, is what would let the run and the
 /// item end lex nothing again.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]

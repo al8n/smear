@@ -65,8 +65,10 @@ All notable changes to Smear are documented in this file.
   fragment spread, the lossless layer refuses a leading `::` with that code too, once, and reads
   the path behind it.
 - `smear-parser`: a GraphQLx `where` clause ends in front of an item behind it whose head takes
-  type arguments, `fragment<U> F on X`, in both layers: at a name followed by `<`, the token behind
-  the arguments decides, a `:` a predicate's, so `fragment<U>: B` is still a predicate.
+  type arguments, `fragment<U> F on X`, in both layers: at an operation's or a fragment's keyword
+  followed by `<`, the token behind the arguments decides, a `:` a predicate's, so `fragment<U>: B`
+  is still a predicate. At any other name followed by `<` a predicate stands, as before, and an
+  error inside its arguments is reported where it stands.
 - `smear-parser`: GraphQLx refuses an angle list that holds nothing, `<>`, at its `>` as
   `smear::syntax::unexpected-token` in both layers, wherever one stands: type arguments, at every
   depth, and the parameters of a definition, an extension and an executable definition. The

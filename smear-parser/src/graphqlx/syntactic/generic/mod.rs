@@ -570,6 +570,82 @@ where
   ))
 }
 
+/// Whether the `<` behind the name at the head closes, read as tokens, with a `:` behind its `>`:
+/// every `<` opens one more and every `>` closes one, across the tokens a type's arguments are
+/// written with, names, `::`, a root's sigils, `[`, `]` and `!`. Any other token, or the end of
+/// input, stands in no type's arguments, and answers `false` there. Read by an attempt that is
+/// always given back, so nothing is consumed; a stop met inside it answers `false`, and the read
+/// behind the clause meets it again.
+///
+/// The lossless layer's `where_goes_on` reads the same tokens the same way, so both layers decide
+/// a predicate behind an item's keyword alike, and read an error inside its arguments committed.
+fn angles_then_colon<'inp, Src, Ctx>(inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>) -> bool
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+{
+  let mut colon = false;
+  inp.attempt(|inp| {
+    colon = angles_ahead(inp).unwrap_or(false);
+    // Always given back: the answer leaves through `colon`.
+    None::<()>
+  });
+  colon
+}
+
+/// [`angles_then_colon`]'s read, inside its attempt: the name at the head taken, then the
+/// arguments from its `<`. `None` where a stop or an error ends the read.
+fn angles_ahead<'inp, Src, Ctx>(inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>) -> Option<bool>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+{
+  inp.try_expect_or_stop(|_| true).ok()??;
+  let mut open = 0usize;
+  loop {
+    match super::peek_kind(inp).ok()?? {
+      SyntacticTokenKind::LAngle => open += 1,
+      SyntacticTokenKind::RAngle => {
+        open = open.saturating_sub(1);
+        if open == 0 {
+          inp.try_expect_or_stop(|_| true).ok()??;
+          return Some(super::peek_kind(inp).ok()? == Some(SyntacticTokenKind::Colon));
+        }
+      }
+      SyntacticTokenKind::Identifier
+      | SyntacticTokenKind::PathSeparator
+      | SyntacticTokenKind::Tilde
+      | SyntacticTokenKind::DotDot
+      | SyntacticTokenKind::Caret
+      | SyntacticTokenKind::LBracket
+      | SyntacticTokenKind::RBracket
+      | SyntacticTokenKind::Bang => {}
+      _ => return Some(false),
+    }
+    inp.try_expect_or_stop(|_| true).ok()??;
+  }
+}
+
 /// Enters a GraphQLx `where` clause after its keyword has been consumed.
 ///
 /// This tail is shared by committed and optional callers, so accepting
@@ -581,7 +657,7 @@ pub(crate) fn where_clause_after_where<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
       Source = Src,
@@ -596,16 +672,20 @@ where
   let mut predicates: Vec<WherePredicate<GraphqlxSlice<'inp, Src>>> =
     Vec::from([where_predicate(inp)?]);
   // Another predicate follows where the next two tokens open one: a name followed by `:` or `::`,
-  // or a root's sigil followed by its `::`. A name followed by `<` is a predicate whose type takes
-  // arguments, or the head of an item behind the clause that takes them, a fragment's
-  // `fragment<U> F`: the token behind the arguments decides, a `:` a predicate's (Codex #323 R5).
-  // The type is read speculatively and kept only where its `:` stands behind it. Any other pair
-  // ends the clause, which has no terminator of its own.
+  // or a root's sigil followed by its `::`. A name followed by `<` heads a predicate whose type
+  // takes arguments, read committed, so an error inside them is the clause's; but an operation's
+  // or a fragment's keyword followed by `<` may head the item behind the clause,
+  // `fragment<U> F`, and there the token behind the arguments decides, a `:` a predicate's, read
+  // as tokens by `angles_then_colon` (Codex #323 R5, R6). Any other pair ends the clause, which
+  // has no terminator of its own.
   loop {
-    let pair = inp.peek_map::<U2, _, _>(|mut window| {
-      let first = window.pop_front().map(|token| token.token().kind());
+    let (pair, keyword) = inp.peek_map::<U2, _, _>(|mut window| {
+      let (first, keyword) = match window.pop_front() {
+        Some(token) => (Some(token.token().kind()), keyword_of(token.token())),
+        None => (None, None),
+      };
       let second = window.pop_front().map(|token| token.token().kind());
-      (first, second)
+      ((first, second), keyword)
     })?;
     match pair {
       (
@@ -617,13 +697,10 @@ where
         Some(SyntacticTokenKind::PathSeparator),
       ) => predicates.push(where_predicate(inp)?),
       (Some(SyntacticTokenKind::Identifier), Some(SyntacticTokenKind::LAngle)) => {
-        let Some(bounded_type) = inp.attempt(|inp| {
-          let bounded_type = type_path(inp).ok()?;
-          (super::peek_kind(inp).ok()? == Some(SyntacticTokenKind::Colon)).then_some(bounded_type)
-        }) else {
+        if crate::graphqlx::heads_an_item_with_angles(keyword) && !angles_then_colon(inp) {
           break;
-        };
-        predicates.push(where_predicate_after_type(bounded_type, inp)?);
+        }
+        predicates.push(where_predicate(inp)?);
       }
       _ => break,
     }
