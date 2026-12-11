@@ -2683,6 +2683,43 @@ fn nested_open_lists_ask_a_shorthand_query_once_each() {
   }
 }
 
+/// Codex #323 R9, a bound on valid input: a loop's frontier is searched from where its last head
+/// stood, so a list of `n` names an item's head may stand at costs lookups linear in `n`, not
+/// `n log n`. Each doubling of the list at most doubles the comparisons the lookups make, and no
+/// list costs more than a fixed number a head.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn a_frontier_is_searched_from_the_last_head_so_a_list_costs_linear_lookups() {
+  use super::lossless::{parse_document, recover::compares};
+
+  let mut costs: std::vec::Vec<(usize, usize)> = std::vec::Vec::new();
+  for names in [256usize, 512, 1024, 2048] {
+    let values: std::vec::Vec<&str> = (0..names).map(|_| "type").collect();
+    let text = format!("const C: T = [{}]", values.join(" "));
+    let _ = compares::take();
+    let tree = parse_document(&text);
+    let compared = compares::take();
+    assert!(
+      tree.diagnostics().is_empty(),
+      "{names} names: a valid text: {:?}",
+      tree.diagnostics()
+    );
+    assert!(
+      compared <= 10 * names,
+      "{names} names: {compared} comparisons, more than ten a head"
+    );
+    costs.push((names, compared));
+  }
+  for pair in costs.windows(2) {
+    assert!(
+      pair[1].1 <= 2 * pair[0].1 + 32,
+      "doubling {} names to {} more than doubled the comparisons: {costs:?}",
+      pair[0].0,
+      pair[1].0
+    );
+  }
+}
+
 /// Each valid entry of the GraphQLx corpus, `smear/tests/corpusx`, as `(name, text)`, in name
 /// order.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]

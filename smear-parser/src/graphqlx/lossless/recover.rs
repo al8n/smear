@@ -50,6 +50,27 @@ use super::{
 };
 use crate::lossless::recover::keyword_of;
 
+/// The comparisons the frontier's lookups make, read by this crate's own tests, which hold them
+/// linear in the length of a list. Thread-local, as `relex` is.
+#[cfg(all(test, feature = "std"))]
+pub(crate) mod compares {
+  use core::cell::Cell;
+
+  std::thread_local! {
+    static COMPARED: Cell<usize> = const { Cell::new(0) };
+  }
+
+  /// Counts one comparison of a frontier lookup.
+  pub(crate) fn bump() {
+    COMPARED.with(|compared| compared.set(compared.get() + 1));
+  }
+
+  /// The comparisons of frontier lookups on this thread since the last take.
+  pub(crate) fn take() -> usize {
+    COMPARED.with(|compared| compared.replace(0))
+  }
+}
+
 /// What the probes on this layer's input lex again, read by this crate's own tests: each
 /// look-ahead and each speculation it gives back records the source it read past the lexer's
 /// frontier, from where the frontier stood to where it stopped, which the parse then lexes a
@@ -1660,6 +1681,9 @@ where
 pub(crate) struct Frontier<T> {
   read: std::vec::Vec<Behind<T>>,
   ended: Ended,
+  /// The place in `read` the last head located stood at, where [`Frontier::locate`] begins its
+  /// search for the next: a loop's heads are asked in the order of the source.
+  at: usize,
 }
 
 impl<T> Default for Frontier<T> {
@@ -1667,18 +1691,53 @@ impl<T> Default for Frontier<T> {
     Self {
       read: std::vec::Vec::new(),
       ended: Ended::Read,
+      at: 0,
     }
   }
 }
 
+/// Where the token `seen` begins, counted in tests as one comparison of a lookup.
+fn start_of<T>(seen: &Behind<T>) -> usize {
+  #[cfg(all(test, feature = "std"))]
+  compares::bump();
+  seen.found.span.start()
+}
+
 impl<T> Frontier<T> {
-  /// The tokens recorded behind the token that starts at `head`, where it is one of them. They are
-  /// in the order of the source, so it is found by halving.
-  fn behind(&self, head: usize) -> Option<&[Behind<T>]> {
-    let index = self
-      .read
-      .binary_search_by_key(&head, |seen| seen.found.span.start())
-      .ok()?;
+  /// Where in the tokens recorded the token that starts at `head` stands, where it is one of them.
+  /// They are in the order of the source and a loop asks at its heads in that order, so the search
+  /// begins at the place the last head stood and gallops forward: a head that follows the last
+  /// costs a comparison or two whatever the length of what is recorded, and a run of heads costs
+  /// time linear in the tokens it crosses (Codex #323 R9).
+  fn locate(&mut self, head: usize) -> Option<usize> {
+    let len = self.read.len();
+    let from = self.at.min(len);
+    let here = self.read.get(from).map(start_of);
+    let found = if here == Some(head) {
+      Some(from)
+    } else if here.is_some_and(|here| here < head) {
+      let mut bound = 1;
+      while from + bound < len && start_of(&self.read[from + bound]) < head {
+        bound *= 2;
+      }
+      let end = (from + bound + 1).min(len);
+      self.read[from..end]
+        .binary_search_by_key(&head, start_of)
+        .ok()
+        .map(|index| from + index)
+    } else {
+      self.read[..from].binary_search_by_key(&head, start_of).ok()
+    };
+    if let Some(index) = found {
+      self.at = index;
+    }
+    found
+  }
+
+  /// The tokens recorded behind the token that starts at `head`, where it is one of them, as
+  /// [`Frontier::locate`] finds it.
+  fn behind(&mut self, head: usize) -> Option<&[Behind<T>]> {
+    let index = self.locate(head)?;
     self.read.get(index + 1..)
   }
 
@@ -1694,6 +1753,7 @@ impl<T> Frontier<T> {
   fn reset(&mut self) {
     self.read.clear();
     self.ended = Ended::Read;
+    self.at = 0;
   }
 
   /// What a member's speculation read and gave back, handed to the probe at the same head that
@@ -2374,15 +2434,16 @@ lossless_production! {
     // from the head on, for its own decision and those of the heads behind it, and what it reads
     // is the frontier.
     let head_at = inp.peek_head_map(|token| token.span.start())?;
-    let settled = head_at
-      .and_then(|at| frontier.behind(at))
-      .is_some_and(|behind| frontier.settles(behind, first));
+    // Located once, and again only behind a read that began the frontier over: both questions of a
+    // head ask of the one suffix (Codex #323 R9).
+    let mut located = head_at.and_then(|at| frontier.locate(at));
+    let settled =
+      located.is_some_and(|index| frontier.settles(&frontier.read[index + 1..], first));
     if !settled {
       read_behind::<Src, Ctx>(inp, policy, first, read_on, frontier)?;
+      located = head_at.and_then(|at| frontier.locate(at));
     }
-    let behind = head_at
-      .and_then(|at| frontier.behind(at))
-      .unwrap_or_default();
+    let behind = located.map_or(&[][..], |index| &frontier.read[index + 1..]);
     let cut = frontier.ended == Ended::Meter;
     let mut read = 1;
     let mut kept = false;
