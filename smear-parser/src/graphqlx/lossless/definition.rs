@@ -940,7 +940,7 @@ lossless_production! {
                 Policy::of(items),
                 Goes::Closer,
                 true,
-                &mut recover::Frontier::default(),
+                &mut recover::Frontier::single(),
                 &mut start,
               )?;
               // An item starts at the head: the constant ends here and leaves it to the loop

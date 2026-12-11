@@ -2746,6 +2746,49 @@ fn a_constant_missing_its_colon_in_front_of_an_item_probes_the_items_once() {
   assert!(times <= 1, "the last token is read {times} times: {read:?}");
 }
 
+/// Codex #323 R10: a constant that misses its `:` decides where an item starts from the head's
+/// own tokens, and chains no look-ahead behind them: its frontier is discarded after the one
+/// decision, so a run of such constants must not rescan the suffix once each. `const const`
+/// forty times and a long comment behind them: each token behind, the comment among them, is
+/// lexed by at most one probe and by the parse.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn consecutive_constants_missing_their_colons_lex_the_suffix_at_most_twice() {
+  use super::lossless::{parse_document, recover::relex};
+
+  let comment = format!("# {}", "x".repeat(200));
+  let text = format!("{}{comment}", "const const ".repeat(40));
+  let _ = relex::take();
+  let tree = parse_document(&text);
+  let read = relex::take();
+  assert!(
+    !tree.diagnostics().is_empty(),
+    "the missing `:` is reported"
+  );
+  for (what, at, len) in [
+    (
+      "the last `const`",
+      text.rfind("const").expect("the last keyword"),
+      "const".len(),
+    ),
+    (
+      "the comment",
+      text.rfind('#').expect("the comment"),
+      comment.len(),
+    ),
+  ] {
+    let times = read
+      .iter()
+      .filter(|(_, from, to)| *from <= at && at + len <= *to)
+      .count();
+    assert!(
+      times <= 2,
+      "{what} is lexed {times} times: {} reads",
+      read.len()
+    );
+  }
+}
+
 /// Each valid entry of the GraphQLx corpus, `smear/tests/corpusx`, as `(name, text)`, in name
 /// order.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]

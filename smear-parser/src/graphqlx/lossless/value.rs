@@ -2505,7 +2505,7 @@ lossless_production! {
               policy,
               Goes::Closer,
               true,
-              &mut recover::Frontier::default(),
+              &mut recover::Frontier::single(),
               &mut start,
             )?;
           }
@@ -2817,7 +2817,7 @@ lossless_production! {
               policy,
               Goes::Closer,
               true,
-              &mut recover::Frontier::default(),
+              &mut recover::Frontier::single(),
               &mut start,
             )?;
           }

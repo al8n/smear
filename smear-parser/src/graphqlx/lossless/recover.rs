@@ -1684,6 +1684,10 @@ pub(crate) struct Frontier<T> {
   /// The place in `read` the last head located stood at, where [`Frontier::locate`] begins its
   /// search for the next: a loop's heads are asked in the order of the source.
   at: usize,
+  /// Whether a read behind a head goes on for the decisions of the heads behind it. A loop's
+  /// frontier does, since it keeps the tokens for its later probes; a probe's own, discarded after
+  /// one decision, reads the head's decision only (Codex #323 R10).
+  chain: bool,
 }
 
 impl<T> Default for Frontier<T> {
@@ -1692,6 +1696,19 @@ impl<T> Default for Frontier<T> {
       read: std::vec::Vec::new(),
       ended: Ended::Read,
       at: 0,
+      chain: true,
+    }
+  }
+}
+
+impl<T> Frontier<T> {
+  /// A frontier for one probe whose tokens are discarded behind its one decision: its read stops
+  /// at the token that settles that decision, and chains no look-ahead through the heads behind
+  /// it, which no later probe would read there (Codex #323 R10).
+  pub(crate) fn single() -> Self {
+    Self {
+      chain: false,
+      ..Self::default()
     }
   }
 }
@@ -2347,7 +2364,7 @@ lossless_production! {
     read_on: bool,
     frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
   ) {
-    let mut reads = Reads::new(first.goes, policy, first, true);
+    let mut reads = Reads::new(first.goes, policy, first, frontier.chain);
     read_from_head::<Src, Ctx>(inp, &mut reads, read_on, frontier)
   }
 
@@ -2784,7 +2801,7 @@ lossless_production! {
           Policy::of(items),
           Goes::Closer,
           true,
-          &mut Frontier::default(),
+          &mut Frontier::single(),
           &mut start,
         )?;
         matches!(start, Start::At { .. })
