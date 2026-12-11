@@ -470,7 +470,14 @@ lossless_production! {
         if executable && crate::graphqlx::heads_an_item_with_angles(keyword) =>
       {
         let mut colon = false;
-        angles_ahead::<Src, Ctx>(inp, reach, &mut colon)?;
+        // A stop inside the arguments decides nothing, and the predicate is the reading probed:
+        // the syntactic layer's `angles_end_the_clause` answers `false` to a stop, and its
+        // predicate meets the stop for real. Committing here makes the lossless one meet it at
+        // the same place, so both layers report it first (Codex #323 R9).
+        if angles_ahead::<Src, Ctx>(inp, reach, &mut colon).is_err() {
+          *goes = WhereGoes::Predicate;
+          return Ok(());
+        }
         if colon {
           WhereGoes::Read
         } else if reach.lexical() {

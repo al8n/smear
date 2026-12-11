@@ -4150,6 +4150,59 @@ mod lossless {
     }
   }
 
+  /// Codex #323 R9: a stop the look-ahead behind an item's keyword meets inside the type arguments
+  /// is no answer, and the predicate is the reading it probed, so the parse meets the stop for
+  /// real and both layers report it first. Under a nesting ceiling of one the inner `<` is past
+  /// the ceiling: the syntactic layer reports `resource-limit` there, and the lossless layer's
+  /// first error stands at the same span, not at the outer `<`.
+  #[test]
+  fn a_stop_inside_the_arguments_a_clause_probes_is_reported_first_by_both_layers() {
+    use smear::{
+      lexer::{graphqlx::syntactic::SyntacticState, limits::SyntacticLimits},
+      parser::graphqlx::{
+        GraphQLx,
+        ast::Document,
+        error::GraphqlxErrors,
+        syntactic::{GraphqlxLexer, document},
+      },
+    };
+    use tokora::{Parse as _, Parser};
+
+    for text in [
+      "type A = T where T: B fragment<X<Y>>: Z",
+      "type A = T where T: B fragment<X<Y>>: Z\nscalar S",
+    ] {
+      let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
+        '_,
+        GraphqlxLexer<'_, str>,
+        Document<&str>,
+        GraphqlxErrors<&str>,
+        _,
+        GraphQLx,
+      >(document)
+      .parse_str_with_state(
+        text,
+        SyntacticState::new(SyntacticLimits::with_max_nesting_depth(1)),
+      );
+      let errors = parsed.err().expect("the inner `<` is past the ceiling");
+      let first = errors.iter().next().expect("one error");
+      assert_eq!(
+        first.code().as_str(),
+        "smear::syntax::resource-limit",
+        "{text}"
+      );
+      let theirs = first.primary().span().map(|span| span.start()..span.end());
+
+      let parse = parse_document_with_limits(text, LosslessLimits::with_max_nesting_depth(1));
+      let ours = parse
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.severity() == Severity::Error)
+        .map(|diagnostic| diagnostic.span());
+      assert_eq!(ours, theirs, "{text}: the first error stands at the stop");
+    }
+  }
+
   /// A brace inside a header's list stays the list's junk, as it always was, where no evidence of a
   /// body stands behind its `}` or no `}` balances it: the list reads the members around and inside
   /// it, and the definition keeps its own body.
