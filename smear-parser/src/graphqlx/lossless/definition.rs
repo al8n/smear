@@ -184,7 +184,19 @@ lossless_production! {
       K::InputValueDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         description::<Src, Ctx>(inp)?;
+        let mut asks = false;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Identifier) {
+          recover::name_asks::<Src, Ctx>(inp, open_at, owner, konst.policy(), &mut asks)?;
+        }
+        if asks {
+          // Valid input first, as at an undescribed member: the name with its `:` behind it is
+          // taken by the speculation that sees the `:`, inside this node, and nothing is lexed
+          // again.
+          let mut mark = None;
+          recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut mark)?;
+          if mark.is_some() {
+            return input_value_rest::<Src, Ctx>(inp, konst, Member::InParens);
+          }
           recover::name_ends_header::<Src, Ctx>(inp, open_at, owner, konst.policy(), ends)?;
           if *ends {
             return Ok(());
@@ -200,6 +212,30 @@ lossless_production! {
   /// Directives[Const]?`, into the node its caller opened.
   fn input_value_tail<'inp, Src, Ctx>(inp, konst: Constness, member: Member) {
     expect::<Src, Ctx>(inp, Kind::Identifier)?;
+    input_value_rest::<Src, Ctx>(inp, konst, member)
+  }
+
+  /// [`input_value_definition`] behind its name, which a speculation took in front of `mark` with
+  /// its `:` seen behind it: the node opens at `mark`.
+  fn input_value_after_name<'inp, Src, Ctx>(
+    inp,
+    mark: tokora::cst::EventMark,
+    konst: Constness,
+    member: Member,
+  ) {
+    node_at(
+      mark,
+      K::InputValueDefinition.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        input_value_rest::<Src, Ctx>(inp, konst, member)
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// What an input value definition reads behind its name: `: Type DefaultValue?
+  /// Directives[Const]?`.
+  fn input_value_rest<'inp, Src, Ctx>(inp, konst: Constness, member: Member) {
     expect::<Src, Ctx>(inp, Kind::Colon)?;
     type_ref::<Src, Ctx>(inp, konst.type_at())?;
     // Dispatched on a peek rather than attempted, so the `=` is consumed *inside* the
@@ -290,16 +326,29 @@ lossless_production! {
               return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
             }
             Some(Kind::Identifier) => {
-              let mut ends = false;
-              recover::name_ends_header::<Src, Ctx>(
-                inp,
-                open_at,
-                owner,
-                konst.policy(),
-                &mut ends,
-              )?;
-              if ends {
-                return Ok(());
+              let mut asks = false;
+              recover::name_asks::<Src, Ctx>(inp, open_at, owner, konst.policy(), &mut asks)?;
+              if asks {
+                // Valid input first: a member whose name has its `:` behind it is read whole by
+                // the speculation that sees the `:`, and nothing it read is lexed again. Only
+                // where no `:` stands there is the name asked whether the list ends at it.
+                let mut mark = None;
+                recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut mark)?;
+                if let Some(mark) = mark {
+                  input_value_after_name::<Src, Ctx>(inp, mark, konst, Member::InParens)?;
+                  continue;
+                }
+                let mut ends = false;
+                recover::name_ends_header::<Src, Ctx>(
+                  inp,
+                  open_at,
+                  owner,
+                  konst.policy(),
+                  &mut ends,
+                )?;
+                if ends {
+                  return Ok(());
+                }
               }
               input_value_definition::<Src, Ctx>(inp, konst, Member::InParens)?
             }
@@ -456,10 +505,11 @@ lossless_production! {
         loop {
           if !matches!(
             peek_kind::<Src, Ctx>(inp)?,
-            Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret)
+            Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::PathSeparator)
           ) {
             // `implements` or an `&` with nothing after it. Reported, and nothing is consumed:
-            // whatever is here belongs to the next component.
+            // whatever is here belongs to the next component. A leading `::` is the path's to
+            // refuse, as the syntactic layer's is.
             return recover::report_unexpected::<Src, Ctx>(inp, PATH_HEADS);
           }
           type_path::<Src, Ctx>(inp, konst.type_at())?;

@@ -183,6 +183,8 @@ where
     return Ok(None);
   }
   let mut answer = Ok(None);
+  #[cfg(all(test, feature = "std"))]
+  let from = *inp.offset();
   inp.attempt(|inp| {
     // `_or_stop`, for the reason the paragraph above gives about the inner peek: folding a stop
     // into `None` would let it pass for end of input, and this read is the step over the head that
@@ -194,6 +196,8 @@ where
       Ok(None) => Ok(None),
       Err(err) => Err(err),
     };
+    #[cfg(all(test, feature = "std"))]
+    super::recover::relex::record("second token", from, *inp.offset());
     // Always. The whole point is that nothing here survives.
     None::<()>
   });

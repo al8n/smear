@@ -695,6 +695,20 @@ lossless_production! {
           head @ (Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace),
         ) if konst.is_schema() =>
         {
+          // Valid input first: a field named like an item's keyword whose `:` stands behind its
+          // name is read whole by the speculation that sees the `:`, and nothing it read is lexed
+          // again (Codex #323 R5). Only where no `:` stands there is the head asked whether an
+          // item starts at it.
+          let mut asks = false;
+          recover::names_an_item::<Src, Ctx>(inp, konst.policy(), &mut asks)?;
+          if asks {
+            let mut mark = None;
+            recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut mark)?;
+            if let Some(mark) = mark {
+              object_field_after_name::<Src, Ctx>(inp, mark, konst)?;
+              continue;
+            }
+          }
           let mut ends = false;
           recover::ends_at_item::<Src, Ctx>(
             inp,
@@ -748,6 +762,38 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         expect::<Src, Ctx>(inp, Kind::Colon)?;
         required_value::<Src, Ctx>(inp, konst, Member::InBraces)
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// [`object_field`] behind its name, which a speculation took in front of `mark` with its `:`
+  /// seen behind it: the node opens at `mark`.
+  fn object_field_after_name<'inp, Src, Ctx>(
+    inp,
+    mark: tokora::cst::EventMark,
+    konst: Constness,
+  ) {
+    node_at(
+      mark,
+      K::ObjectField.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::Colon)?;
+        required_value::<Src, Ctx>(inp, konst, Member::InBraces)
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// [`map_entry`] behind its key, which a speculation read in front of `mark` with its `=>` seen
+  /// behind it: the node opens at `mark`.
+  fn map_entry_after_key<'inp, Src, Ctx>(inp, mark: tokora::cst::EventMark, konst: Constness) {
+    node_at(
+      mark,
+      K::MapEntry.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::FatArrow)?;
+        required_value::<Src, Ctx>(inp, konst, Member::No)
       },
     )
     .parse_input(inp)
@@ -843,10 +889,36 @@ lossless_production! {
             // key, as the entry there would report it; a set's run of values, its `}` reported
             // missing where they cannot go on. A key that goes on as a path, `type::K`, is one.
             Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) if konst.is_schema() => {
+              // Valid input first: a map's key named like an item's keyword whose `=>` stands
+              // behind the key is read whole by the speculation that sees the `=>`, and nothing it
+              // read is lexed again (Codex #323 R5). Only where no `=>` stands there is the head
+              // asked whether an item starts at it.
+              if matches!(collection, Collection::Map) {
+                let mut asks = false;
+                recover::names_an_item::<Src, Ctx>(inp, konst.policy(), &mut asks)?;
+                if asks {
+                  #[cfg(all(test, feature = "std"))]
+                  let from = *inp.offset();
+                  let mark = inp.attempt(|inp| {
+                    let mark = inp.cst_mark();
+                    let taken = value::<Src, Ctx>(inp, konst).is_ok()
+                      && peek_kind::<Src, Ctx>(inp).ok() == Some(Some(Kind::FatArrow));
+                    #[cfg(all(test, feature = "std"))]
+                    if !taken {
+                      super::recover::relex::record("key", from, *inp.offset());
+                    }
+                    taken.then_some(mark)
+                  });
+                  if let Some(mark) = mark {
+                    map_entry_after_key::<Src, Ctx>(inp, mark, konst)?;
+                    continue;
+                  }
+                }
+              }
               let (goes, wanted) = match collection {
                 Collection::Map => (
                   Goes::Member {
-                          keyed: true,
+                    keyed: true,
                     wanted: Kind::FatArrow,
                   },
                   Kind::FatArrow,
@@ -1889,6 +1961,8 @@ lossless_production! {
   fn item_end_follows<'inp, Src, Ctx>(inp, behind: ItemEnd, follows: &mut bool) {
     #[cfg(all(test, feature = "std"))]
     let before = inp.token_budget().look_ahead_spent();
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
     let (ahead, head, crossed) = inp.look_ahead(|inp| {
       // The plant: a look-ahead that reads one token more than it may, which the assertion below
       // must refuse. A debug test build alone has it.
@@ -1906,6 +1980,8 @@ lossless_production! {
             || (is_number(head) && matches!(peek_signed_number::<Src, Ctx>(inp), Ok(true)))
         }
       };
+      #[cfg(all(test, feature = "std"))]
+      super::recover::relex::record("item end", from, *inp.offset());
       (found, head, inp.span().end())
     });
     #[cfg(all(test, feature = "std"))]

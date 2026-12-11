@@ -43,7 +43,7 @@ use crate::graphqlx::kinds::SyntaxKind as K;
 // `feature = "lossless-coverage"` it is that same combinator plus the per-node-kind hit counter
 // gate 2 measures its reach with, so a production cannot open a node without being counted;
 // without the feature it is tokora's own, re-exported unchanged.
-use super::coverage::node;
+use super::coverage::{node, node_at};
 
 use super::{
   GraphqlxLosslessInput, recover,
@@ -73,12 +73,27 @@ lossless_production! {
       K::Argument.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        expect::<Src, Ctx>(inp, Kind::Colon)?;
-        // A member of a list that closes with `)`.
-        required_value::<Src, Ctx>(inp, konst, Member::InParens)
+        argument_rest::<Src, Ctx>(inp, konst)
       },
     )
     .parse_input(inp)
+  }
+
+  /// [`argument`] behind its name, which a speculation took in front of `mark` with its `:` seen
+  /// behind it: the node opens at `mark`.
+  fn argument_after_name<'inp, Src, Ctx>(inp, mark: tokora::cst::EventMark, konst: Constness) {
+    node_at(
+      mark,
+      K::Argument.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| argument_rest::<Src, Ctx>(inp, konst),
+    )
+    .parse_input(inp)
+  }
+
+  /// What an argument reads behind its name: `: Value`, a member of a list that closes with `)`.
+  fn argument_rest<'inp, Src, Ctx>(inp, konst: Constness) {
+    expect::<Src, Ctx>(inp, Kind::Colon)?;
+    required_value::<Src, Ctx>(inp, konst, Member::InParens)
   }
 
   /// `( Argument* )`
@@ -257,16 +272,29 @@ lossless_production! {
               return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
             }
             Some(Kind::Identifier) => {
-              let mut ends = false;
-              recover::name_ends_header::<Src, Ctx>(
-                inp,
-                open_at,
-                owner,
-                konst.policy(),
-                &mut ends,
-              )?;
-              if ends {
-                return Ok(());
+              let mut asks = false;
+              recover::name_asks::<Src, Ctx>(inp, open_at, owner, konst.policy(), &mut asks)?;
+              if asks {
+                // Valid input first: an argument whose name has its `:` behind it is read whole
+                // by the speculation that sees the `:`, and nothing it read is lexed again. Only
+                // where no `:` stands there is the name asked whether the list ends at it.
+                let mut mark = None;
+                recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut mark)?;
+                if let Some(mark) = mark {
+                  argument_after_name::<Src, Ctx>(inp, mark, konst)?;
+                  continue;
+                }
+                let mut ends = false;
+                recover::name_ends_header::<Src, Ctx>(
+                  inp,
+                  open_at,
+                  owner,
+                  konst.policy(),
+                  &mut ends,
+                )?;
+                if ends {
+                  return Ok(());
+                }
               }
               argument::<Src, Ctx>(inp, konst)?
             }

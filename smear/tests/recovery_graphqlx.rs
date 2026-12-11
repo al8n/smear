@@ -6719,6 +6719,135 @@ mod lossless {
     );
   }
 
+  /// Codex #323 R5, valid input in both layers: a `where` clause ends in front of an item behind
+  /// it whose head takes type arguments, a fragment's `fragment<U> F`, decided as the syntactic
+  /// layer decides it by the token behind the arguments, a `:` a predicate's; and `fragment<U>:
+  /// C` stays a predicate.
+  #[test]
+  fn a_where_clause_ends_in_front_of_a_fragment_that_takes_arguments() {
+    for (text, kinds) in [
+      (
+        "type A<T> = T where T: B\nfragment<U> F on X { f }",
+        [K::TypeAliasDefinition, K::FragmentDefinition],
+      ),
+      (
+        "type O<T> where T: B\nfragment<U> F on X { f }",
+        [K::ObjectTypeDefinition, K::FragmentDefinition],
+      ),
+      (
+        "type A<T> = T where T: B fragment<U>: C\nscalar S",
+        [K::TypeAliasDefinition, K::ScalarTypeDefinition],
+      ),
+    ] {
+      let parse = parse_at("mixed", text);
+      let tree: SyntaxNode = parse.syntax();
+      assert!(error_starts(&parse).is_empty(), "{text}");
+      let read: Vec<K> = counted(&tree).into_iter().map(|(kind, _)| kind).collect();
+      assert_eq!(read, kinds, "{text}");
+      assert!(syntactic_first_mixed(text).is_none(), "{text}");
+    }
+    // The predicate reading, at both roots: two predicates in the clause.
+    let text = "type A<T> = T where T: B fragment<U>: C\nscalar S";
+    for (root, tree, errors) in at_both_roots(text) {
+      assert!(errors.is_empty(), "{root} {text}");
+      let clause = first_of(&tree, K::WhereClause);
+      assert_eq!(
+        clause
+          .children()
+          .filter(|node: &SyntaxNode| node.kind() == K::WherePredicate)
+          .count(),
+        2,
+        "{root} {text}"
+      );
+    }
+    assert_eq!(syntactic_first(text), None, "{text}");
+  }
+
+  /// Codex #323 R5: where the probe that reads a shorthand query's `}` is cut by its bound, the
+  /// `{` is left to the document, not discarded, so the query a production left in front of it is
+  /// kept on both sides of the cut: three fields, and three hundred, more than the look-ahead's
+  /// reach. One error, at the `{`, in both layers.
+  #[test]
+  fn a_shorthand_query_past_the_probes_reach_is_kept() {
+    for fields in [3usize, 300] {
+      let names: Vec<String> = (0..fields).map(|index| format!("f{index}")).collect();
+      let text = format!("type A =\n{{ {} }}", names.join(" "));
+      let at = text.find('{').expect("the query's brace");
+      let parse = parse_at("mixed", &text);
+      let tree: SyntaxNode = parse.syntax();
+      let read: Vec<K> = counted(&tree).into_iter().map(|(kind, _)| kind).collect();
+      assert_eq!(
+        read,
+        [K::TypeAliasDefinition, K::OperationDefinition],
+        "{fields} fields"
+      );
+      assert_eq!(error_starts(&parse), [at], "{fields} fields");
+      assert_eq!(
+        syntactic_first_mixed(&text).map(|(_, span, _)| span),
+        Some(at..at + 1),
+        "{fields} fields"
+      );
+    }
+  }
+
+  /// Codex #323 R5: a leading `::` at every path position, a `where` predicate's type and its
+  /// bounds, an interface, a directive's name, an extension's target, a `use` tree, a root
+  /// operation's type, a type condition and a fragment spread, is `leading-path-separator` in both
+  /// layers, reported once, and the path behind it read.
+  #[test]
+  fn a_leading_separator_at_every_path_position_is_one_code_in_both_layers() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    for text in [
+      "type Id<T> = T where T: ::Bound",
+      "type Id<T> = T where T: A & ::Bound",
+      "type Id<T> = T where ::T: Bound",
+      "type T implements ::I { f: Int }",
+      "type T implements A & ::I { f: Int }",
+      "scalar S @::d",
+      "extend scalar ::S @d",
+      "use ::a",
+      "schema { query: ::Q }",
+    ] {
+      let at = text.find("::").expect("the separator");
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from(LEADING), at..at + 2)),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        errors
+          .iter()
+          .filter(|(_, span)| *span == (at..at + 2))
+          .count(),
+        1,
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(LEADING), at..at + 2)),
+        "{text}"
+      );
+    }
+    for text in [
+      "{ ... on ::T { f } }",
+      "fragment F on ::T { f }",
+      "{ ...::F }",
+    ] {
+      let at = text.find("::").expect("the separator");
+      assert_eq!(
+        error_starts(&parse_at("mixed", text)).first(),
+        Some(&at),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(LEADING), at..at + 2)),
+        "{text}"
+      );
+    }
+  }
+
   /// al8n/smear#326's residue, by design: a run left open reads an item's head as its own
   /// continuation wherever every token of the head can be one, as the syntactic layer reads it, so
   /// the item behind is dropped in both layers alike. `scalar S` is two type arguments here, and

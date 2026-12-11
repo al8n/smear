@@ -95,9 +95,10 @@ lossless_production! {
           recover::report_unexpected::<Src, Ctx>(inp, TYPE_CONDITION_HEADS)?;
         }
         match peek_kind::<Src, Ctx>(inp)? {
-          Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
-            type_path::<Src, Ctx>(inp, TypeAt::Executable)
-          }
+          // A leading `::` is the path's to refuse, as the syntactic layer's is.
+          Some(
+            Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::PathSeparator,
+          ) => type_path::<Src, Ctx>(inp, TypeAt::Executable),
           // `on` with nothing after it. Reported, and again nothing is consumed: whatever is here
           // is the next component's, not this one's.
           _ => recover::report_unexpected::<Src, Ctx>(inp, TYPE_CONDITION_HEADS),
@@ -187,6 +188,9 @@ lossless_production! {
       // such head, so this arm has no counterpart to port and is the one a port would be missing —
       // after which `... ^::ns::F` would report and become an `Error` node that still round-trips.
       Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => fragment_spread_tail::<Src, Ctx>(inp, mark),
+      // A leading `::` roots nothing: the spread's path refuses it as the syntactic layer's does,
+      // `leading-path-separator`, and reads the name behind it.
+      Some(Kind::PathSeparator) => fragment_spread_tail::<Src, Ctx>(inp, mark),
       // No type condition, but a selection set (with or without directives) — an inline fragment
       // on the enclosing type.
       Some(Kind::At | Kind::LBrace) => node_at(

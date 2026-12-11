@@ -526,67 +526,20 @@ generic_parser!(
   token_bounds = [];
   {
     let bounded_type = type_path(inp)?;
-    colon(inp)?;
-    let first = type_path(inp)?;
-    let bounds: Vec<TypePath<GraphqlxSlice<'inp, Src>>> = ampersand
-      .ignore_then(type_path)
-      .repeated_while::<_, U1>(decide_ampersand_tail::<Src, Ctx>)
-      .collect_with(Vec::from([first]))
-      .parse_input(inp)?;
-    let end = bounds
-      .last()
-      .expect("where predicates contain their first bound")
-      .span()
-      .end();
-    Ok(WherePredicate::new(
-      SimpleSpan::new(bounded_type.span().start(), end),
-      bounded_type,
-      bounds,
-    ))
+    where_predicate_after_type(bounded_type, inp)
   }
 );
 
-/// Whether the next two tokens open another `where` predicate: a name followed by `:`, `::` or
-/// `<`, or a root's sigil followed by its `::`. Any other pair ends the clause, which has no
-/// terminator of its own.
-fn predicate_head_in_window<'inp, Src>(
-  mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U2>,
-) -> bool
+/// A `where` predicate behind its bounded type: the `:` and the bounds, `TypePath ('&'
+/// TypePath)*`.
+fn where_predicate_after_type<'inp, Src, Ctx>(
+  bounded_type: TypePath<GraphqlxSlice<'inp, Src>>,
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<WherePredicate<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-{
-  let first = peeked.pop_front().map(|token| token.token().kind());
-  let second = peeked.pop_front().map(|token| token.token().kind());
-  matches!(
-    (first, second),
-    (
-      Some(SyntacticTokenKind::Identifier),
-      Some(
-        SyntacticTokenKind::Colon | SyntacticTokenKind::PathSeparator | SyntacticTokenKind::LAngle
-      )
-    ) | (
-      Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::Caret | SyntacticTokenKind::DotDot),
-      Some(SyntacticTokenKind::PathSeparator)
-    )
-  )
-}
-
-fn decide_where_predicate_tail<'inp, Src, Ctx>(
-  peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U2>,
-  _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
-) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
       Source = Src,
@@ -596,12 +549,25 @@ where
       State = smear_lexer::graphqlx::syntactic::SyntacticState,
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  Ok(if predicate_head_in_window(peeked) {
-    Action::Continue
-  } else {
-    Action::Stop
-  })
+  colon(inp)?;
+  let first = type_path(inp)?;
+  let bounds: Vec<TypePath<GraphqlxSlice<'inp, Src>>> = ampersand
+    .ignore_then(type_path)
+    .repeated_while::<_, U1>(decide_ampersand_tail::<Src, Ctx>)
+    .collect_with(Vec::from([first]))
+    .parse_input(inp)?;
+  let end = bounds
+    .last()
+    .expect("where predicates contain their first bound")
+    .span()
+    .end();
+  Ok(WherePredicate::new(
+    SimpleSpan::new(bounded_type.span().start(), end),
+    bounded_type,
+    bounds,
+  ))
 }
 
 /// Enters a GraphQLx `where` clause after its keyword has been consumed.
@@ -627,11 +593,41 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  let first = where_predicate(inp)?;
-  let predicates: Vec<WherePredicate<GraphqlxSlice<'inp, Src>>> = where_predicate
-    .repeated_while::<_, U2>(decide_where_predicate_tail::<Src, Ctx>)
-    .collect_with(Vec::from([first]))
-    .parse_input(inp)?;
+  let mut predicates: Vec<WherePredicate<GraphqlxSlice<'inp, Src>>> =
+    Vec::from([where_predicate(inp)?]);
+  // Another predicate follows where the next two tokens open one: a name followed by `:` or `::`,
+  // or a root's sigil followed by its `::`. A name followed by `<` is a predicate whose type takes
+  // arguments, or the head of an item behind the clause that takes them, a fragment's
+  // `fragment<U> F`: the token behind the arguments decides, a `:` a predicate's (Codex #323 R5).
+  // The type is read speculatively and kept only where its `:` stands behind it. Any other pair
+  // ends the clause, which has no terminator of its own.
+  loop {
+    let pair = inp.peek_map::<U2, _, _>(|mut window| {
+      let first = window.pop_front().map(|token| token.token().kind());
+      let second = window.pop_front().map(|token| token.token().kind());
+      (first, second)
+    })?;
+    match pair {
+      (
+        Some(SyntacticTokenKind::Identifier),
+        Some(SyntacticTokenKind::Colon | SyntacticTokenKind::PathSeparator),
+      )
+      | (
+        Some(SyntacticTokenKind::Tilde | SyntacticTokenKind::Caret | SyntacticTokenKind::DotDot),
+        Some(SyntacticTokenKind::PathSeparator),
+      ) => predicates.push(where_predicate(inp)?),
+      (Some(SyntacticTokenKind::Identifier), Some(SyntacticTokenKind::LAngle)) => {
+        let Some(bounded_type) = inp.attempt(|inp| {
+          let bounded_type = type_path(inp).ok()?;
+          (super::peek_kind(inp).ok()? == Some(SyntacticTokenKind::Colon)).then_some(bounded_type)
+        }) else {
+          break;
+        };
+        predicates.push(where_predicate_after_type(bounded_type, inp)?);
+      }
+      _ => break,
+    }
+  }
   let end = predicates
     .last()
     .expect("a GraphQLx where clause has one predicate")

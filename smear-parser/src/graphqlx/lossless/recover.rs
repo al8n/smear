@@ -46,9 +46,38 @@ crate::lossless::directive_location_predicate!(smear_lexer::graphqlx::Contextual
 
 use super::{
   FromLeadingSeparator, GraphqlxLosslessLexer, GraphqlxLosslessToken, Keyword,
-  trivia::{kind_of, peek_as, peek_kind},
+  trivia::{expect, kind_of, peek_as, peek_kind},
 };
 use crate::lossless::recover::keyword_of;
+
+/// What the probes on this layer's input lex again, read by this crate's own tests: each
+/// look-ahead and each speculation it gives back records the source it read past the lexer's
+/// frontier, from where the frontier stood to where it stopped, which the parse then lexes a
+/// second time. `the_probes_lex_each_token_at_most_twice` holds every valid text to one such read
+/// over any token, within the bound its doc states. Thread-local, as `item_end` is, so that each
+/// reading belongs to the parses of the test that made it.
+#[cfg(all(test, feature = "std"))]
+pub(crate) mod relex {
+  use core::cell::RefCell;
+  use std::vec::Vec;
+
+  std::thread_local! {
+    static READ: RefCell<Vec<(&'static str, usize, usize)>> = const { RefCell::new(Vec::new()) };
+  }
+
+  /// Records that a probe at `site` read the source from `from` to `to` past the frontier and gave
+  /// it back.
+  pub(crate) fn record(site: &'static str, from: usize, to: usize) {
+    if to > from {
+      READ.with(|read| read.borrow_mut().push((site, from, to)));
+    }
+  }
+
+  /// What the probes read past the frontier on this thread since the last take.
+  pub(crate) fn take() -> Vec<(&'static str, usize, usize)> {
+    READ.with(|read| core::mem::take(&mut *read.borrow_mut()))
+  }
+}
 
 /// The token kinds a `Value` may begin with — what an "expected a value" diagnostic names.
 ///
@@ -1814,7 +1843,7 @@ lossless_production! {
   /// it; and, with `read_on`, where the window's last place holds trivia still or `at` stands at it
   /// or past it, by a look-ahead, given back, that takes the tokens up to `at`'s and crosses the
   /// trivia behind it, the tokens that are no trivia within [`LOOK_AHEAD_CAP`] and the trivia with
-  /// no charge, as [`token_behind_ahead`] does. Each blank is a token of its own, and the cache
+  /// no charge, as [`looks_behind`] does. Each blank is a token of its own, and the cache
   /// retains three, so the window alone sees past one.
   ///
   /// `None` where the window comes back short of it, at the end of input or at a stop; without
@@ -1828,8 +1857,33 @@ lossless_production! {
     out: &mut Option<Behind<GraphqlxLosslessToken<'inp, Src>>>,
     cut: &mut bool,
   ) {
-    *out = None;
     *cut = false;
+    let mut past = false;
+    window_behind::<Src, Ctx>(inp, at, out, &mut past)?;
+    if out.is_none() && past && read_on {
+      let mut read: [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS] =
+        Default::default();
+      let mut spent = false;
+      looks_behind::<Src, Ctx>(inp, at, 1, &mut read, &mut spent)?;
+      *out = read[0].take();
+      *cut = out.is_none() && spent;
+    }
+    Ok(())
+  }
+
+  /// The first token behind the peek window's `at` that is no trivia, read through the window as
+  /// far as the cache retains it, each token as [`window_at`] reads it. `None` where the window
+  /// comes back short of it, at the end of input or at a stop, and where it does not reach it,
+  /// which `past` then says: the window's last place holds trivia still, or `at` stands at it or
+  /// past it. Nothing is read ahead of the cache.
+  fn window_behind<'inp, Src, Ctx>(
+    inp,
+    at: usize,
+    out: &mut Option<Behind<GraphqlxLosslessToken<'inp, Src>>>,
+    past: &mut bool,
+  ) {
+    *out = None;
+    *past = false;
     let last = {
       let cache = inp.cache();
       WINDOW_LAST.min(cache.len().saturating_add(cache.remaining()).saturating_sub(1))
@@ -1856,29 +1910,53 @@ lossless_production! {
         Seen::Trivia => {}
       }
     }
-    if !read_on {
-      return Ok(());
-    }
+    *past = true;
+    Ok(())
+  }
+
+  /// Up to `want` tokens that are no trivia behind the peek window's `at`, in `out` from its first
+  /// slot, read by ONE look-ahead, given back, that takes the tokens up to `at`'s and crosses the
+  /// trivia among and behind them, the tokens that are no trivia within [`LOOK_AHEAD_CAP`] and the
+  /// trivia with no charge, as [`tokens_behind_ahead`] does. A probe that must read past the cache
+  /// reads every token it may still ask of in this one look-ahead, so it lexes what it reads there
+  /// once more than the parse does and no more (al8n/tokora#401 is what would let it lex nothing
+  /// again). `spent` says the reach ran out, or the look-ahead meter is shut and nothing was read;
+  /// a stop or an error is no evidence, and leaves `out` empty.
+  fn looks_behind<'inp, Src, Ctx>(
+    inp,
+    at: usize,
+    want: usize,
+    out: &mut [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS],
+    spent: &mut bool,
+  ) {
+    *spent = false;
     // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
     let (_, look_ahead_open) = crate::lossless::recover::allowances(
       inp.token_budget(),
       inp.state().token().tokens(),
     );
     if !look_ahead_open {
-      *cut = true;
+      *spent = true;
       return Ok(());
     }
-    let mut spent = false;
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
     // Taken back always, as the location rule's look-ahead is: a stop or an error is no evidence,
     // and the parse meets it where it stands.
-    *out = inp.look_ahead(|inp| {
+    let (read, ran_out) = inp.look_ahead(|inp| {
       let mut reach = Reach::new();
-      let mut read = None;
-      let done = token_behind_ahead::<Src, Ctx>(inp, at + 1, &mut reach, &mut read);
-      spent = reach.spent();
-      done.ok().and(read)
+      let mut read: [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS] =
+        Default::default();
+      let done = tokens_behind_ahead::<Src, Ctx>(inp, at + 1, want, &mut reach, &mut read);
+      #[cfg(all(test, feature = "std"))]
+      relex::record("item head", from, *inp.offset());
+      if done.is_err() {
+        read = Default::default();
+      }
+      (read, reach.spent())
     });
-    *cut = out.is_none() && spent;
+    *out = read;
+    *spent = ran_out;
     Ok(())
   }
 
@@ -1891,7 +1969,8 @@ lossless_production! {
   /// behind it, which [`heads_item`] decides, behind a description neither a `use` item's keyword
   /// nor an extension's, which their production refuses there; or a `{` that the `}` balancing it
   /// answers ahead, which [`closes_ahead`] reads, so that a query left open is no item and no `{`
-  /// carries both the production's report and the query's. Everywhere else [`Start::No`], and the
+  /// carries both the production's report and the query's, or that the read's bound leaves
+  /// undecided, which is left to the document. Everywhere else [`Start::No`], and the
   /// production reads on: where it takes the head's first tokens, `type ::` going on as a path,
   /// and where a token it asks of is not read. Each token behind the head's first is read by
   /// [`token_behind`], across any trivia where `read_on` and through the window alone where not;
@@ -1948,10 +2027,37 @@ lossless_production! {
     let keyword_at = usize::from(described);
     let mut read = 1;
     let mut kept = false;
+    // What the one look-ahead read, where the window did not reach: every token the decision may
+    // still ask of, read together, so that what the probe reads past the cache it lexes once.
+    let mut ahead: [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS] =
+      Default::default();
+    let mut looked = false;
+    let mut next = 0;
+    let mut spent = false;
     while (stop.is_none() && read < HEAD_TOKENS) || read <= keyword_at + 1 {
       let mut behind = None;
       let mut cut = false;
-      token_behind::<Src, Ctx>(inp, tokens[read - 1].2, read_on, &mut behind, &mut cut)?;
+      if looked {
+        behind = ahead.get_mut(next).and_then(Option::take);
+        next += 1;
+        cut = behind.is_none() && spent;
+      } else {
+        let mut past = false;
+        window_behind::<Src, Ctx>(inp, tokens[read - 1].2, &mut behind, &mut past)?;
+        if behind.is_none() && past && read_on {
+          looked = true;
+          looks_behind::<Src, Ctx>(
+            inp,
+            tokens[read - 1].2,
+            HEAD_TOKENS - read,
+            &mut ahead,
+            &mut spent,
+          )?;
+          behind = ahead[0].take();
+          next = 1;
+          cut = behind.is_none() && spent;
+        }
+      }
       let Some(behind) = behind else {
         // A token the production's answer waits on is no evidence; one the shape alone asks of
         // keeps the keyword where only the budget stopped the read.
@@ -2046,6 +2152,59 @@ lossless_production! {
       None => report_unexpected::<Src, Ctx>(inp, heads),
       Some(found) => missing_at::<Src, Ctx>(inp, found, closer),
     }
+  }
+
+  /// Whether [`name_ends_header`] asks anything of the name at the head, at a member position of a
+  /// list on `owner`'s header whose `(` the brace count `open_at` stood at: a name spelled like a
+  /// keyword `policy`'s loop reads, or like a word the owner reads, with the brace count what it
+  /// was behind the `(`. Reads the head's spelling and nothing behind it.
+  fn name_asks<'inp, Src, Ctx>(
+    inp,
+    open_at: usize,
+    owner: impl Header,
+    policy: Policy,
+    asks: &mut bool,
+  ) {
+    let keyword = peek_as::<Src, Ctx, Keyword>(inp)?;
+    *asks = (ends_at_word(owner, keyword) || dispatches(keyword, policy.executable))
+      && inp.state().brace_depth() == open_at;
+    Ok(())
+  }
+
+  /// Whether [`item_start`] asks anything of the name at the head, under `policy`: a name spelled
+  /// like a keyword the loop reads, where an item may start at all. Reads the head's spelling and
+  /// nothing behind it.
+  fn names_an_item<'inp, Src, Ctx>(inp, policy: Policy, asks: &mut bool) {
+    *asks = policy.items
+      && peek_kind::<Src, Ctx>(inp)? == Some(Kind::Identifier)
+      && dispatches(peek_as::<Src, Ctx, Keyword>(inp)?, policy.executable);
+    Ok(())
+  }
+
+  /// A member's name at the head, read whole where `wanted`, its `:` or a map entry's `=>`,
+  /// stands behind it: the name is taken, the trivia behind it crossed, and `mark` is the anchor in
+  /// front of the name that the member's node opens at, which the caller retro-wraps. Where
+  /// `wanted` does not stand there, nothing is taken and `mark` is `None`.
+  ///
+  /// Valid input first (Codex #323 R5): a member whose name has its `:` behind it is valid
+  /// input's, read once by the speculation it commits, so no question asked of the name lexes what
+  /// it read a second time. Only a member with no `:` there is given back, and the name is then
+  /// asked whether an item starts at it, which may read ahead of the cache: that is invalid input,
+  /// which may lex the tokens it read again.
+  fn name_wanted<'inp, Src, Ctx>(inp, wanted: Kind, mark: &mut Option<tokora::cst::EventMark>) {
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
+    *mark = inp.attempt(|inp| {
+      let mark = inp.cst_mark();
+      let taken = expect::<Src, Ctx>(inp, Kind::Identifier).is_ok()
+        && peek_kind::<Src, Ctx>(inp).ok() == Some(Some(wanted));
+      #[cfg(all(test, feature = "std"))]
+      if !taken {
+        relex::record("member", from, *inp.offset());
+      }
+      taken.then_some(mark)
+    });
+    Ok(())
   }
 
   /// At a name at a member position of a list on `owner`'s header: whether the list ends in front
@@ -2189,12 +2348,16 @@ lossless_production! {
     if look_ahead_open {
       // Taken back always: every token the look-ahead reads, every report a lexer makes inside it
       // and any stop it meets go with it, and what it lexed is left out of the allowance.
+      #[cfg(all(test, feature = "std"))]
+      let from = *inp.offset();
       starts = inp.look_ahead(|inp| {
         let mut reach = Reach::new();
         let mut decided = false;
-        competing_ahead::<Src, Ctx>(inp, keyword, items, &mut reach, &mut decided).is_ok()
-          && decided
-          && !reach.spent()
+        let read =
+          competing_ahead::<Src, Ctx>(inp, keyword, items, &mut reach, &mut decided).is_ok();
+        #[cfg(all(test, feature = "std"))]
+        relex::record("location", from, *inp.offset());
+        read && decided && !reach.spent()
       });
     }
     *ends = starts;
@@ -2258,12 +2421,15 @@ lossless_production! {
       // Taken back always: every token the look-ahead reads, every report a lexer makes inside it
       // and any stop it meets go with it, and what it lexed is left out of the allowance. A stop
       // or an error is no evidence, and the skip below then meets it for real.
+      #[cfg(all(test, feature = "std"))]
+      let from = *inp.offset();
       let found = inp.look_ahead(|inp| {
         let mut reach = Reach::new();
         let mut read = false;
-        ahead::<Src, Ctx>(inp, open_at, owner, &mut reach, &mut read).is_ok()
-          && read
-          && !reach.spent()
+        let done = ahead::<Src, Ctx>(inp, open_at, owner, &mut reach, &mut read).is_ok();
+        #[cfg(all(test, feature = "std"))]
+        relex::record("header list", from, *inp.offset());
+        done && read && !reach.spent()
       });
       if found {
         *ends = true;
@@ -2336,31 +2502,39 @@ lossless_production! {
     Ok(())
   }
 
-  /// Whether the `{` at the head is answered ahead by the `}` that balances it, read by a
-  /// look-ahead given back, as [`braces_ahead`] reads it: a shorthand query's head is its whole
-  /// selection set, so a `{` left open is no query's. Not where the look-ahead meter is shut, and
-  /// not where the end of input, the reach, a stop or an error comes first.
+  /// Whether the `{` at the head may stand for a shorthand query: a shorthand query's head is its
+  /// whole selection set, so a `{` the `}` balancing it answers ahead, read by a look-ahead given
+  /// back, as [`braces_ahead`] reads it, is one, and a `{` the end of input, a stop or an error
+  /// leaves open is none. Where the read's bound stops it first, the look-ahead meter shut or the
+  /// reach spent, the answer is not "none" but "not decided", and the `{` is left to the document,
+  /// which reads it as the query it may be: a production that cannot go on at the `{` discards
+  /// nothing on a bound's account (Codex #323 R5).
   fn closes_ahead<'inp, Src, Ctx>(inp, closes: &mut bool) {
-    *closes = false;
     // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
     let (_, look_ahead_open) = crate::lossless::recover::allowances(
       inp.token_budget(),
       inp.state().token().tokens(),
     );
     if !look_ahead_open {
+      *closes = true;
       return Ok(());
     }
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
     *closes = inp.look_ahead(|inp| {
       let mut reach = Reach::new();
       let mut found = false;
-      braces_ahead::<Src, Ctx>(inp, &mut reach, &mut found).is_ok() && found
+      let read = braces_ahead::<Src, Ctx>(inp, &mut reach, &mut found).is_ok();
+      #[cfg(all(test, feature = "std"))]
+      relex::record("shorthand", from, *inp.offset());
+      (read && found) || reach.spent()
     });
     Ok(())
   }
 
   /// Ahead, from the `{` at the head, the `}` that balances it: every `{` opens one more and every
   /// `}` closes one, and `found` says the head's closed. Only a token that is no trivia is taken
-  /// within `reach`, the trivia crossed with no charge, as [`token_behind_ahead`] crosses it.
+  /// within `reach`, the trivia crossed with no charge, as [`tokens_behind_ahead`] crosses it.
   fn braces_ahead<'inp, Src, Ctx>(inp, reach: &mut Reach, found: &mut bool) {
     let mut open = 0usize;
     loop {
@@ -2386,18 +2560,20 @@ lossless_production! {
     }
   }
 
-  /// Ahead, the first token that is no trivia behind the `taken` tokens at the head, for
-  /// [`token_behind`]: those are taken, whatever each is, and the trivia behind them crossed. Only
-  /// a token that is no trivia is taken within `reach`, among the `taken` as behind them: the
-  /// reach bounds what the read decides on, and trivia decides nothing, so a run of blanks of any
-  /// length in front of the head's next token leaves it read (Codex #323 R4). `out` is that token,
-  /// read as [`window_at`] reads one, its place counted from the head. Where the reach runs out
-  /// first, or the input ends there, `out` is `None`, and `reach` says which.
-  fn token_behind_ahead<'inp, Src, Ctx>(
+  /// Ahead, the first `want` tokens that are no trivia behind the `taken` tokens at the head, for
+  /// [`looks_behind`]: those are taken, whatever each is, and the trivia among and behind them
+  /// crossed. Only a token that is no trivia is taken within `reach`: the reach bounds what the
+  /// read decides on, and trivia decides nothing, so a run of blanks of any length in front of the
+  /// head's next token leaves it read (Codex #323 R4). Each read token is in `out`, read as
+  /// [`window_at`] reads one, its place counted from the head; the last is read and not taken, so
+  /// nothing behind it is lexed. Where the reach runs out first, or the input ends, the slots
+  /// behind are left empty, and `reach` says which.
+  fn tokens_behind_ahead<'inp, Src, Ctx>(
     inp,
     taken: usize,
+    want: usize,
     reach: &mut Reach,
-    out: &mut Option<Behind<GraphqlxLosslessToken<'inp, Src>>>,
+    out: &mut [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS],
   ) {
     let mut at = 0;
     loop {
@@ -2415,14 +2591,31 @@ lossless_production! {
       }
       at += 1;
     }
-    *out = inp
-      .peek_head_map(|token| Spanned::new(*token.span, Clone::clone(token.data)))?
-      .map(|found| Behind {
+    for (index, slot) in out.iter_mut().take(want).enumerate() {
+      if index > 0 {
+        take_ahead::<Src, Ctx>(inp, reach)?;
+        if reach.spent() {
+          return Ok(());
+        }
+        at += 1;
+        inp.skip_while(|token| {
+          let trivia = token.is_trivia();
+          at += usize::from(trivia);
+          trivia
+        })?;
+      }
+      let Some(found) =
+        inp.peek_head_map(|token| Spanned::new(*token.span, Clone::clone(token.data)))?
+      else {
+        return Ok(());
+      };
+      *slot = Some(Behind {
         at,
         kind: found.data.kind(),
         spelled: keyword_of(&found.data),
         found,
       });
+    }
     Ok(())
   }
 

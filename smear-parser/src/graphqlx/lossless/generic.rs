@@ -61,7 +61,7 @@ use tokora::ParseInput as _;
 
 use crate::graphqlx::kinds::SyntaxKind as K;
 
-use super::coverage::node;
+use super::coverage::{node, node_at};
 
 use super::{
   GraphqlxLosslessInput, Keyword, recover,
@@ -338,24 +338,63 @@ lossless_production! {
       K::WherePredicate.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         type_path::<Src, Ctx>(inp, at)?;
-        expect::<Src, Ctx>(inp, Kind::Colon)?;
-        loop {
-          match peek_kind::<Src, Ctx>(inp)? {
-            Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
-              type_path::<Src, Ctx>(inp, at)?
-            }
-            // A `:` or an `&` with nothing after it. Reported without consuming: whatever is
-            // here belongs to the next component, and `type_path` above already made this
-            // production's progress.
-            _ => recover::report_unexpected::<Src, Ctx>(inp, PATH_HEADS)?,
-          }
-          if !eat_if::<Src, Ctx>(inp, Kind::Ampersand)? {
-            return Ok(());
-          }
-        }
+        where_bounds::<Src, Ctx>(inp, at)
       },
     )
     .parse_input(inp)
+  }
+
+  /// A predicate's `:` and its bounds, `TypePath ('&' TypePath)*`, into the node its caller
+  /// opened. A bound's leading `::` reaches [`path`], which refuses it as the
+  /// syntactic layer's path does, `leading-path-separator`, and reads the bound behind it (Codex
+  /// #323 R5).
+  fn where_bounds<'inp, Src, Ctx>(inp, at: TypeAt) {
+    expect::<Src, Ctx>(inp, Kind::Colon)?;
+    loop {
+      match peek_kind::<Src, Ctx>(inp)? {
+        Some(
+          Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::PathSeparator,
+        ) => type_path::<Src, Ctx>(inp, at)?,
+        // A `:` or an `&` with nothing after it. Reported without consuming: whatever is here
+        // belongs to the next component, and `type_path` above already made this production's
+        // progress.
+        _ => recover::report_unexpected::<Src, Ctx>(inp, PATH_HEADS)?,
+      }
+      if !eat_if::<Src, Ctx>(inp, Kind::Ampersand)? {
+        return Ok(());
+      }
+    }
+  }
+
+  /// A predicate whose type takes arguments, or the head of an item behind the clause that takes
+  /// them, a fragment's `fragment<U> F`: the token behind the arguments decides, a `:` a
+  /// predicate's, as the syntactic layer's clause decides it (Codex #323 R5). The type is read
+  /// speculatively and kept, through its `:`, only where the `:` stands behind it, so a valid
+  /// predicate lexes nothing twice; `taken` says it was. Where it was not, the speculation is
+  /// given back, and the clause ends in front of the head.
+  fn speculative_where_predicate<'inp, Src, Ctx>(inp, at: TypeAt, taken: &mut bool) {
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
+    let mark = inp.attempt(|inp| {
+      let mark = inp.cst_mark();
+      let taken = type_path::<Src, Ctx>(inp, at).is_ok()
+        && peek_kind::<Src, Ctx>(inp).ok() == Some(Some(Kind::Colon));
+      #[cfg(all(test, feature = "std"))]
+      if !taken {
+        super::recover::relex::record("where", from, *inp.offset());
+      }
+      taken.then_some(mark)
+    });
+    *taken = mark.is_some();
+    match mark {
+      Some(mark) => node_at(
+        mark,
+        K::WherePredicate.raw(),
+        |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| where_bounds::<Src, Ctx>(inp, at),
+      )
+      .parse_input(inp),
+      None => Ok(()),
+    }
   }
 
   /// `where WherePredicate+`
@@ -364,9 +403,10 @@ lossless_production! {
   /// through [`peek_as`] before dispatching here; the keyword is consumed with a plain `expect`
   /// and not re-tested, the ruling Task 10 recorded for the reserved value spellings.
   ///
-  /// The continuation test is the syntactic parser's two-token window, reproduced through
-  /// [`peek_second_kind`](super::trivia::peek_second_kind); the module docs give the position that
-  /// makes the second token load-bearing. `at` is [`where_predicate`]'s.
+  /// The continuation test is the syntactic parser's, reproduced: its two-token window through
+  /// [`peek_second_kind`](super::trivia::peek_second_kind), the module docs giving the position that
+  /// makes the second token load-bearing, and at a name followed by `<` the token behind the type's
+  /// arguments, read by [`speculative_where_predicate`]. `at` is [`where_predicate`]'s.
   fn where_clause<'inp, Src, Ctx>(inp, at: TypeAt) {
     peek_kind::<Src, Ctx>(inp)?;
     node(
@@ -376,29 +416,36 @@ lossless_production! {
         // The mandatory first predicate. Guarded rather than required, so a `where` with nothing
         // after it costs one diagnostic instead of the enclosing definition.
         match peek_kind::<Src, Ctx>(inp)? {
-          Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
-            where_predicate::<Src, Ctx>(inp, at)?
-          }
+          Some(
+            Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::PathSeparator,
+          ) => where_predicate::<Src, Ctx>(inp, at)?,
           _ => return recover::report_unexpected::<Src, Ctx>(inp, PATH_HEADS),
         }
-        // The two-token continuation test, reproduced exactly. Every arm that continues has an
-        // `Identifier` or a root's sigil at the head, which `where_predicate`'s `type_path`
-        // consumes, so the loop makes progress on every turn it takes.
+        // The syntactic layer's continuation test, reproduced: a name followed by `:` or `::`, or
+        // a root's sigil followed by its `::`, opens a predicate, and a name followed by `<` opens
+        // one only where its type has a `:` behind it, which the speculation decides. Every arm
+        // that continues consumes the head, so the loop makes progress on every turn it takes.
         loop {
-          let another = match peek_kind::<Src, Ctx>(inp)? {
-            Some(Kind::Identifier) => matches!(
-              peek_second_kind::<Src, Ctx>(inp)?,
-              Some(Kind::Colon | Kind::PathSeparator | Kind::LAngle)
-            ),
-            Some(Kind::Tilde | Kind::Caret | Kind::DotDot) => {
-              matches!(peek_second_kind::<Src, Ctx>(inp)?, Some(Kind::PathSeparator))
+          let second = match peek_kind::<Src, Ctx>(inp)? {
+            Some(Kind::Identifier | Kind::Tilde | Kind::Caret | Kind::DotDot) => {
+              peek_second_kind::<Src, Ctx>(inp)?
             }
-            _ => false,
+            _ => return Ok(()),
           };
-          if !another {
-            return Ok(());
+          match (peek_kind::<Src, Ctx>(inp)?, second) {
+            (Some(Kind::Identifier), Some(Kind::Colon | Kind::PathSeparator))
+            | (Some(Kind::Tilde | Kind::Caret | Kind::DotDot), Some(Kind::PathSeparator)) => {
+              where_predicate::<Src, Ctx>(inp, at)?
+            }
+            (Some(Kind::Identifier), Some(Kind::LAngle)) => {
+              let mut taken = false;
+              speculative_where_predicate::<Src, Ctx>(inp, at, &mut taken)?;
+              if !taken {
+                return Ok(());
+              }
+            }
+            _ => return Ok(()),
           }
-          where_predicate::<Src, Ctx>(inp, at)?;
         }
       },
     )

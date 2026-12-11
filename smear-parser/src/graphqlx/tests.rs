@@ -2408,6 +2408,100 @@ fn complete_document_rejects_descriptions_before_use_items_and_extensions() {
   );
 }
 
+/// The bound on what the probes on valid input lex again, counted by the offset of each token
+/// (Codex #323 R5): over long trivia at every site a probe reads past the cache from, no token is
+/// lexed more than twice, a member whose `:` or `=>` stands behind its name lexes nothing again,
+/// and every other probe lexes again no more than the trivia it reads past the cache and the four
+/// tokens that are no trivia a run may ask of, or the one an item's end, a `where` clause or a
+/// `use` path asks of. See `nothing_a_block_holds_is_lexed_twice_in_either_layer` for where the
+/// bound is stated, and al8n/tokora#401 for what would let it go.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn the_probes_lex_each_token_at_most_twice() {
+  use super::lossless::{parse_document, recover::relex};
+
+  const GAP: usize = 40;
+  let gap = " ".repeat(GAP);
+  let cases: [(&str, String, usize); 11] = [
+    // A run: a list's member named like an item's keyword, the next member behind the gap.
+    ("run", format!("const C: T = [type{gap}scalar]"), GAP + 4),
+    // A run of type arguments.
+    (
+      "type arguments",
+      format!("type A = Box<type{gap}::T>"),
+      GAP + 4,
+    ),
+    // Members, whose `:` or `=>` stands behind the gap.
+    ("object field", format!("const C: T = {{type{gap}: 1}}"), 0),
+    (
+      "map key",
+      format!("const C: T = map!{{type::K{gap}=> 1}}"),
+      0,
+    ),
+    ("argument", format!("scalar S @d(type{gap}: 1)"), 0),
+    (
+      "argument definition",
+      format!("directive @d(type{gap}: Int) on FIELD"),
+      0,
+    ),
+    (
+      "described argument definition",
+      format!("directive @d(\"doc\" type{gap}: Int) on FIELD"),
+      0,
+    ),
+    // The item end's `=` probe, the gap between two items.
+    ("item end", format!("enum E {{ A }}{gap}scalar S"), GAP + 1),
+    // The `where` clause's window, the gap behind a predicate's name.
+    (
+      "where",
+      format!("type A<T, U> = T where T: B U{gap}: C"),
+      GAP + 1,
+    ),
+    // A `use` path's window, the gap behind its `::`.
+    ("use", format!("use a::{gap}b"), GAP + 1),
+    // A `where` clause's second predicate, whose type takes arguments: its speculation keeps the
+    // gap it read, and only the window in front of it lexes the `<` again.
+    (
+      "where arguments",
+      format!("type A<T> = T where T: B T<U>{gap}: C"),
+      4,
+    ),
+  ];
+  for (site, text, bound) in cases {
+    let _ = relex::take();
+    let tree = parse_document(&text);
+    let read = relex::take();
+    assert!(
+      tree.diagnostics().is_empty(),
+      "{site}: a valid text: {:?}",
+      tree.diagnostics()
+    );
+    let mut again = 0usize;
+    for token in tree
+      .syntax()
+      .descendants_with_tokens()
+      .filter_map(|element| element.into_token())
+    {
+      let range = token.text_range();
+      let (start, end) = (usize::from(range.start()), usize::from(range.end()));
+      let times = read
+        .iter()
+        .filter(|(_, from, to)| *from <= start && end <= *to)
+        .count();
+      assert!(
+        times <= 1,
+        "{site}: the token at {start}..{end} is lexed {} times: {read:?}",
+        times + 1
+      );
+      again += times;
+    }
+    assert!(
+      again <= bound,
+      "{site}: {again} tokens lexed again, past the bound {bound}: {read:?}"
+    );
+  }
+}
+
 /// Each valid entry of the GraphQLx corpus, `smear/tests/corpusx`, as `(name, text)`, in name
 /// order.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -2560,8 +2654,22 @@ fn a_widened_item_end_look_ahead_is_refused() {
 /// lexes some of their tokens twice, through the look-ahead those two forms are read with, which has
 /// nothing to do with a block: the entries with neither spend one constant past their lexemes, and
 /// those with either spend two to five more, by how often they look ahead. So the count runs over
-/// the entries with neither, which is every entry that writes a block. A count by the offset of each
-/// item lexed would read the others too, and is not built.
+/// the entries with neither, which is every entry that writes a block.
+///
+/// # The bound on what a probe lexes again
+///
+/// What this count leaves out is bounded, and the bound is its own test,
+/// `the_probes_lex_each_token_at_most_twice`, which counts by the offset of each token what the
+/// probes read past the cache and gave back. On valid input a member whose `:` or `=>` stands
+/// behind its name, a header list's argument, an object's field or a map's key, is read once by a
+/// speculation that keeps what it read, and lexes nothing again. Every other probe reads past the
+/// cache at most once: a run's, which reads the tokens that are no trivia it may ask of, at most
+/// four, and the trivia among them, in one look-ahead; the item end's `=` probe, which reads the
+/// trivia between an item's end and the next significant token, and that token; the `where`
+/// clause's and a `use` path's window, which read the trivia behind a name and the token behind
+/// it. So no token is lexed more than twice, and the work stays linear in the text.
+/// al8n/tokora#401, a CST finish-at-mark or deferred-trivia API, is what would let the run and the
+/// item end lex nothing again.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {

@@ -59,7 +59,14 @@ All notable changes to Smear are documented in this file.
   `::` as the type. Both layers refuse a value that starts with `::` the same way at every value's
   head, a list's, a set's and a block's member and a map's key among them, where the syntactic
   layer refused it in a list and at a block's operand as `smear::syntax::unexpected-token`; the
-  lossless layer reads the value behind the `::`, at an item's end as an item's end reads one.
+  lossless layer reads the value behind the `::`, at an item's end as an item's end reads one. At
+  every path position, a `where` predicate's type and its bounds, an interface, a directive's
+  name, an extension's target, a `use` tree, a root operation's type, a type condition and a
+  fragment spread, the lossless layer refuses a leading `::` with that code too, once, and reads
+  the path behind it.
+- `smear-parser`: a GraphQLx `where` clause ends in front of an item behind it whose head takes
+  type arguments, `fragment<U> F on X`, in both layers: at a name followed by `<`, the token behind
+  the arguments decides, a `:` a predicate's, so `fragment<U>: B` is still a predicate.
 - `smear-parser`: GraphQLx refuses an angle list that holds nothing, `<>`, at its `>` as
   `smear::syntax::unexpected-token` in both layers, wherever one stands: type arguments, at every
   depth, and the parameters of a definition, an extension and an executable definition. The
