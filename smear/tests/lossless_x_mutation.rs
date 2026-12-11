@@ -619,7 +619,7 @@ const PAIRS: usize = 448;
 
 /// Of [`PAIRS`], the ones whose unmutated tree already lacks a lenient token — every mutation of
 /// them is compared against a restored text.
-const LENIENT_BASES: usize = 13;
+const LENIENT_BASES: usize = 15;
 
 /// Mutations tried, per door, per operation — the population, cell by cell.
 const TRIED: &[((&str, &str), usize)] = &[
@@ -650,13 +650,13 @@ const UNFAITHFUL: usize = 228_293;
 const EQUAL: usize = 16_591;
 
 /// Skeleton-faithful, nothing lenient missing, and both refusing.
-const BOTH_REFUSE: usize = 5049;
+const BOTH_REFUSE: usize = 5035;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
 const LENIENT_EQUAL: usize = 654;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 194;
+const LENIENT_BOTH_REFUSE: usize = 208;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
@@ -700,7 +700,7 @@ const LENIENT_HITS: [usize; 26] = [
 /// either list is a position no one-child mutation of this corpus reaches, and its witness is its
 /// report-and-build probe alone.
 const LENIENT_REFUSED_HITS: [usize; 26] = [
-  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 4, 2, 0, 0, 0, 2, 0, 43, 7, 2, 0, 8, 11,
+  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 4, 2, 0, 0, 0, 2, 0, 43, 7, 2, 0, 8, 25,
 ];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as
