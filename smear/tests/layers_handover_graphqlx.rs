@@ -847,6 +847,25 @@ mod lossless {
     assert_eq!(lossless, syntactic, "a bare union extension");
   }
 
+  /// An executable definition's type arguments cut off right behind the `<`: both layers report the
+  /// `<` unclosed first, at the same span (Codex #323 R11).
+  #[test]
+  fn truncated_executable_type_arguments_report_the_opener_first_in_both_layers() {
+    let text = "query Q($v: Box<";
+    let (lossless, syntactic) = lent(text);
+    let expected = "smear::syntax::unclosed-delimiter at 15..16";
+    assert_eq!(
+      syntactic.first().map(String::as_str),
+      Some(expected),
+      "{syntactic:?}"
+    );
+    assert_eq!(
+      lossless.first().map(String::as_str),
+      Some(expected),
+      "{lossless:?}"
+    );
+  }
+
   /// Errors as their codes and their primary spans, in the order lent.
   type Spans = Vec<(String, usize, usize)>;
 

@@ -51,8 +51,8 @@ use crate::lossless::{lossless_drivers, lossless_production};
 /// what the productions around a typed form read next is left to them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypeAt {
-  /// An executable document's type: type arguments ask for their first type at the end of input
-  /// too, so the end is reported where that type should stand, before the `<` unclosed.
+  /// An executable document's type. Its type arguments read as a schema's do at the end of input:
+  /// the `<` is reported unclosed first, as the syntactic layer reports it (Codex #323 R11).
   Executable,
   /// A type-system definition's type, or a schema value's typed form outside a block: type
   /// arguments ask for their first type only where a token stands. It carries the items the loop
@@ -190,12 +190,10 @@ lossless_production! {
   /// and the loop handles the rest, which is what makes the emptiness a diagnostic instead of a
   /// silently accepted shape, reported at the same `>`.
   ///
-  /// Where `at` is a schema's or a block's, the first element is asked for only where a token
-  /// stands. At the end of input the loop then meets the end and reports the `<` unclosed, which
-  /// is what the syntactic driver reports there, at every depth: a type asked for at the end of
-  /// input would report the end first, and the two layers' first errors would part. An executable
-  /// document's type asks for it at the end too and reports the end first, so the executable
-  /// grammar's first error there does not move with the schema's.
+  /// The first element is asked for only where a token stands, at every `at`. At the end of input
+  /// the loop then meets the end and reports the `<` unclosed, which is what the syntactic driver
+  /// reports there, at every depth: a type asked for at the end of input would report the end
+  /// first, and the two layers' first errors would part (Codex #323 R11).
   ///
   /// A `}` of a block around the list ends it unclosed, by [`closes_enclosing_block`]:
   /// `type T { f: Box<Int }` keeps the fields' brace for the fields, and the definitions after
@@ -251,10 +249,10 @@ lossless_production! {
             None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
             Some(owners) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, owners)?,
           },
-          head if at == TypeAt::Executable || head.is_some() => {
+          Some(_) => {
             type_ref::<Src, Ctx>(inp, inside)?;
           }
-          _ => {}
+          None => {}
         }
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RAngle)? {
