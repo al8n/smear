@@ -37,11 +37,11 @@ use super::coverage::node;
 use super::{
   GraphqlxLosslessInput, recover,
   recover::{
-    ANGLE_CLOSER_HEADS, LIST_CLOSER_HEADS, Owners, PATH_HEADS, TYPE_HEADS, closes_enclosing_block,
-    is_closer, opener_span, starts_type,
+    ANGLE_CLOSER_HEADS, Goes, LIST_CLOSER_HEADS, Of, Owners, PATH_HEADS, Policy, TYPE_HEADS,
+    closes_enclosing_block, is_closer, opener_span, starts_type,
   },
   trivia::{eat_if, expect, peek_kind},
-  value::{block_junk, block_skip},
+  value::block_junk,
 };
 
 use crate::lossless::{lossless_drivers, lossless_production};
@@ -55,8 +55,9 @@ pub(crate) enum TypeAt {
   /// too, so the end is reported where that type should stand, before the `<` unclosed.
   Executable,
   /// A type-system definition's type, or a schema value's typed form outside a block: type
-  /// arguments ask for their first type only where a token stands.
-  Schema,
+  /// arguments ask for their first type only where a token stands. It carries the items the loop
+  /// around its item reads, which a list left open in it may leave to that loop.
+  Schema(Policy),
   /// A typed form's type inside a `const { … }` block, as [`Schema`](Self::Schema) reads one, with
   /// what the productions around the form read next.
   Block(Owners),
@@ -67,7 +68,16 @@ impl TypeAt {
   const fn owners(self) -> Option<Owners> {
     match self {
       Self::Block(owners) => Some(owners),
-      Self::Executable | Self::Schema => None,
+      Self::Executable | Self::Schema(_) => None,
+    }
+  }
+
+  /// The items the loop around a schema position's item reads, which a list left open in it may
+  /// leave to that loop; at no other position does a list ask.
+  pub(crate) const fn policy(self) -> Option<Policy> {
+    match self {
+      Self::Schema(policy) => Some(policy),
+      Self::Executable | Self::Block(_) => None,
     }
   }
 
@@ -168,6 +178,7 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::LAngle)?;
         let open = opener_span(inp.span().end());
         let open_at: usize = inp.state().brace_depth();
+        let opened: usize = inp.state().depth();
         let block = at.owners();
         let inside = at.with(Kind::RAngle);
         // The mandatory first argument. `type_ref` reports a closer that stands where a type
@@ -197,11 +208,40 @@ lossless_production! {
             {
               return recover::report_unexpected::<Src, Ctx>(inp, ANGLE_CLOSER_HEADS);
             }
-            Some(head) if starts_type(head) => type_ref::<Src, Ctx>(inp, inside)?,
-            Some(_) => match inside.owners() {
-              None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
-              Some(inside) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, inside)?,
-            },
+            Some(head) => {
+              // In a schema position the list ends in front of an item's head where its types
+              // cannot go on: a description, or a keyword whose head holds what no type does.
+              if let Some(policy) = at.policy()
+                && matches!(
+                  head,
+                  Kind::Identifier | Kind::InlineString | Kind::BlockString
+                )
+              {
+                let mut ends = false;
+                recover::ends_at_item::<Src, Ctx>(
+                  inp,
+                  policy,
+                  Goes::Run(Of::Types),
+                  Kind::RAngle,
+                  ANGLE_CLOSER_HEADS,
+                  opened,
+                  &mut ends,
+                )?;
+                if ends {
+                  return Ok(());
+                }
+              }
+              // A type argument behind the first is asked by the syntactic layer's repetition,
+              // which reads no `::`: there the token is the list's junk.
+              if starts_type(head) && head != Kind::PathSeparator {
+                type_ref::<Src, Ctx>(inp, inside)?;
+              } else {
+                match inside.owners() {
+                  None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
+                  Some(inside) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, inside)?,
+                }
+              }
+            }
           }
         }
       },
@@ -273,6 +313,7 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::LBracket)?;
         let open = opener_span(inp.span().end());
         let open_at: usize = inp.state().brace_depth();
+        let opened: usize = inp.state().depth();
         let block = at.owners();
         let inside = at.with(Kind::RBracket);
         type_ref::<Src, Ctx>(inp, inside)?;
@@ -290,17 +331,26 @@ lossless_production! {
             {
               return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
             }
-            // Behind its one type, a schema position's list ends in front of an item's head, a
-            // description's string or a name an item starts with, its `]` reported missing there,
-            // and the root reads the item: no list that closes holds a second type.
-            Some(Kind::InlineString | Kind::BlockString) if at == TypeAt::Schema => {
-              return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
-            }
-            Some(Kind::Identifier) if at == TypeAt::Schema => {
-              let mut starts = false;
-              recover::item_follows::<Src, Ctx>(inp, &mut starts)?;
-              if starts {
-                return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
+            // Behind its one type, a schema position's list ends in front of an item's head, its
+            // `]` reported missing there, and the root reads the item: no list that closes holds a
+            // second type.
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString)
+              if at.policy().is_some() =>
+            {
+              let mut ends = false;
+              if let Some(policy) = at.policy() {
+                recover::ends_at_item::<Src, Ctx>(
+                  inp,
+                  policy,
+                  Goes::Closer,
+                  Kind::RBracket,
+                  LIST_CLOSER_HEADS,
+                  opened,
+                  &mut ends,
+                )?;
+              }
+              if ends {
+                return Ok(());
               }
               recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?;
             }
@@ -334,14 +384,16 @@ lossless_production! {
       }
       Some(Kind::LBracket) => list_type::<Src, Ctx>(inp, at),
       // A `::` roots nothing: the syntactic layer's `ty` refuses it as `leading-path-separator`,
-      // and so does this, skipping what every other head no type starts with skips below.
-      Some(Kind::PathSeparator) => match block {
-        None => recover::leading_separator::<Src, Ctx>(inp),
-        Some(owners) => {
-          recover::report_leading_separator::<Src, Ctx>(inp)?;
-          block_skip::<Src, Ctx>(inp, owners)
+      // and so does this. The `::` is taken into an `Error` node behind its report, and the path
+      // behind it is read as the type, so the place keeps the type the text writes there.
+      Some(Kind::PathSeparator) => {
+        recover::report_leading_separator::<Src, Ctx>(inp)?;
+        recover::skip_one::<Src, Ctx>(inp)?;
+        match peek_kind::<Src, Ctx>(inp)? {
+          Some(Kind::Identifier) => definition_type_path::<Src, Ctx>(inp, at),
+          _ => Ok(()),
         }
-      },
+      }
       // No type starts here, and the head closes a block: the block this position stands in.
       // Reported and left, so that block closes on it and what follows the block is still parsed.
       // Every caller has consumed a token of its own before it asks for a type, and goes on to a

@@ -29,11 +29,17 @@ All notable changes to Smear are documented in this file.
     where it opens a block. A constant's missing part is reported once, and the constant goes on
     from a later part where the head begins one. A directive's locations end in front of a
     location spelled `const` where a constant's name, `:` and type's first step follow it, and in
-    front of `type` where an alias's `=` and type's first step follow its name. A list type or a
-    typed value's parentheses left open behind their one element, and an object's or a map's
-    braces left open behind a whole member, end in front of an item's head in a schema position,
-    so the items after them are kept. Whether a name an item starts with ends a run or a list is
-    read across any trivia behind it.
+    front of `type` where an alias's `=` and type's first step follow its name, a union's members
+    read as types. Every other recovery ends in front of an item by one rule: at a description, or
+    a keyword the root reads, a mixed root's executable definitions among them, where what the
+    recovery stands in cannot go on with the head's first tokens and the head of an item stands
+    there, `type ::` going on as a path and `type Name =` starting an item. So a list type and a
+    typed value's parentheses left open behind their one element, a type-argument list, a
+    definition's type parameters, a value list and a set left open, an object's and a map's
+    members and a run at an item's end each keep the items behind them, the closer or the member's
+    `:` or `=>` reported where the syntactic layer reports it. The tokens behind the head are read
+    across any trivia. A part a constant misses goes on from any type's head behind it, a root's
+    sigil and a leading `::` among them.
 - `smear-compiler`: a GraphQLx constant or type alias is reported as
   `smear::graphqlx::unknown-item` by the collect walk, which declares nothing of either, until the
   analyzer gives each its meaning. A file has one such report, at the first item or form the
@@ -42,7 +48,8 @@ All notable changes to Smear are documented in this file.
   gives the schema nothing, is reported all the same.
 - `smear-parser`: the GraphQLx lossless layer refuses a type that starts with `::` as
   `smear::syntax::leading-path-separator`, the syntactic layer's code, at every type's head but a
-  type argument's own, where both refuse the token as unexpected.
+  type argument's own, where both refuse the token as unexpected, and reads the path behind the
+  `::` as the type.
 - `smear-parser`!: a GraphQLx union's members are types, in a definition and in an extension, in
   both layers: a path, a list, and either written with `!`, as in `union Json = string | f64 |
   [Json]` and `extend union U = [A]`.

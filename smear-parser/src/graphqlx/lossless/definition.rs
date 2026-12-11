@@ -81,10 +81,11 @@ use super::{
   recover,
   recover::{
     BodyHeader, COLON_HEADS, CONSTANT_COLON_HEADS, DERIVED_DEFAULT_HEADS, DESCRIBED_MEMBER_HEADS,
-    DirectiveHeader, EQUAL_HEADS, FIELDS_BLOCK_HEADS, FieldsHeader, Header, Items, NAME_HEADS,
-    OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, PATH_HEADS, ROOT_OPERATION_TYPES_HEADS,
-    ScalarHeader, TYPE_HEADS, TYPE_SYSTEM_DEFINITION_HEADS, UNION_MEMBERS_HEADS, UnionHeader,
-    closes_enclosing_block, continues_an_expression, is_number, opener_span, starts_description,
+    DirectiveHeader, EQUAL_HEADS, FIELDS_BLOCK_HEADS, FieldsHeader, Goes, Header, Items,
+    NAME_HEADS, OPERATION_TYPE_HEADS, PARENS_CLOSER_HEADS, PATH_HEADS, Policy,
+    ROOT_OPERATION_TYPES_HEADS, ScalarHeader, Start, TYPE_HEADS, TYPE_SYSTEM_DEFINITION_HEADS,
+    UNION_MEMBERS_HEADS, UnionHeader, closes_enclosing_block, continues_an_expression, is_number,
+    opener_span, starts_description, starts_type,
   },
   trivia::{eat_if, expect, peek_as, peek_kind, peek_signed_number},
   ty::{type_path, type_ref},
@@ -133,15 +134,6 @@ impl ConstPart {
   }
 }
 
-/// Whether `head` begins a type: a path's name or root, or a list's `[`.
-#[inline]
-const fn is_type_head(head: Option<Kind>) -> bool {
-  matches!(
-    head,
-    Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::LBracket)
-  )
-}
-
 use crate::lossless::{lossless_drivers, lossless_production};
 
 lossless_production! {
@@ -176,7 +168,7 @@ lossless_production! {
           // After a written default, what goes on with an expression offers a block, and the run
           // reads on beside the `DefaultValue`, in the member's node. The read crosses what the
           // directives' own probe crosses there, in the same node.
-          if konst == Constness::Schema
+          if konst.is_schema()
             && let Some(head) = peek_kind::<Src, Ctx>(inp)?
             && (continues_an_expression(head)
               || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?))
@@ -262,9 +254,20 @@ lossless_production! {
             Some(head @ (Kind::Identifier | Kind::InlineString | Kind::BlockString)) => {
               let mut ends = false;
               if head == Kind::Identifier {
-                recover::name_ends_header::<Src, Ctx>(inp, open_at, owner, &mut ends)?;
+                recover::name_ends_header::<Src, Ctx>(
+                  inp,
+                  open_at,
+                  owner,
+                  konst.policy(),
+                  &mut ends,
+                )?;
               } else {
-                recover::description_ends_header::<Src, Ctx>(inp, open_at, &mut ends)?;
+                recover::description_ends_header::<Src, Ctx>(
+                  inp,
+                  open_at,
+                  konst.policy(),
+                  &mut ends,
+                )?;
               }
               if ends {
                 return Ok(());
@@ -314,7 +317,7 @@ lossless_production! {
         type_ref::<Src, Ctx>(inp, konst.type_at())?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal) {
           default_value::<Src, Ctx>(inp, konst, Member::InBraces)?;
-          if konst == Constness::Schema
+          if konst.is_schema()
             && let Some(head) = peek_kind::<Src, Ctx>(inp)?
             && (continues_an_expression(head)
               || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?))
@@ -440,11 +443,8 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::Equal)?;
         eat_if::<Src, Ctx>(inp, Kind::Pipe)?;
         loop {
-          if !matches!(
-            peek_kind::<Src, Ctx>(inp)?,
-            Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::LBracket)
-          ) {
-            return recover::report_no_type::<Src, Ctx>(inp, TYPE_HEADS);
+          if !peek_kind::<Src, Ctx>(inp)?.is_some_and(starts_type) {
+            return recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS);
           }
           type_ref::<Src, Ctx>(inp, konst.type_at())?;
           if !eat_if::<Src, Ctx>(inp, Kind::Pipe)? {
@@ -711,12 +711,12 @@ lossless_production! {
         K::TypeAliasDefinition.raw(),
         |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
           expect::<Src, Ctx>(inp, Kind::Equal)?;
-          if is_type_head(peek_kind::<Src, Ctx>(inp)?) {
+          if peek_kind::<Src, Ctx>(inp)?.is_some_and(starts_type) {
             type_ref::<Src, Ctx>(inp, konst.type_at())?;
             optional_where_clause::<Src, Ctx>(inp, konst.type_at())
           } else {
             // No later part: the alias ends here, as a constant's missing part ends it.
-            recover::report_no_type::<Src, Ctx>(inp, TYPE_HEADS)?;
+            recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS)?;
             recover::leave_or_skip::<Src, Ctx>(inp, items)
           }
         },
@@ -741,11 +741,15 @@ lossless_production! {
   ///
   /// A part missing at the head is reported once, through its own set, and where that head begins
   /// a later part the constant goes on from there, the parts between passed over with no report:
-  /// the name's place begins the `:`'s at a `:`, the type's at a `[` and the value's at an `=`;
-  /// the `:`'s begins the type's at a `[` or a name no definition starts with, and the value's at
-  /// an `=`; the type's begins the value's at an `=`. At any other head the constant ends, and the
-  /// head is left or skipped by [`recover::leave_or_skip`], so the loop around the constant does not
-  /// report it a second time. A part whose head this constant has reported already is passed over.
+  /// the name's place and the `:`'s begin the type's at a type's head, as the one type-head
+  /// predicate, [`starts_type`](recover::starts_type), names one, a root's sigil and a leading `::`
+  /// among them, but at a name an item starts with, which [`recover::item_start`] decides and
+  /// which ends the constant; the name's place begins the `:`'s at a `:`; and each of the three
+  /// begins the value's at an `=`. At any other head the constant ends, and the head is left or
+  /// skipped by [`recover::leave_or_skip`], so the loop around the constant does not report it a
+  /// second time. A part whose head this constant has reported already is passed over: a `::` it
+  /// reported as the `:` it misses is taken into an `Error` node with no second report, and the
+  /// type read behind it.
   ///
   /// A `{` in the name's place fails the constant as an entry: the name is `expect`ed, which
   /// reports once at the `{`, and the loop's resync takes the braces and what follows in silence.
@@ -785,7 +789,13 @@ lossless_production! {
               expect::<Src, Ctx>(inp, Kind::Colon)?;
               true
             }
-            (ConstPart::Type, head) if is_type_head(head) => {
+            // A `::` this constant reported as the `:` it misses is passed over, and the type is
+            // read behind it.
+            (ConstPart::Type, Some(Kind::PathSeparator)) if reported == Some(at) => {
+              recover::skip_one::<Src, Ctx>(inp)?;
+              continue;
+            }
+            (ConstPart::Type, head) if head.is_some_and(starts_type) => {
               let open = inp.state().depth();
               type_ref::<Src, Ctx>(inp, konst.type_at())?;
               if inp.state().depth() > open {
@@ -804,23 +814,30 @@ lossless_production! {
             continue;
           }
           if reported != Some(at) {
-            match part {
-              ConstPart::Type => recover::report_no_type::<Src, Ctx>(inp, part.heads())?,
-              _ => recover::report_unexpected::<Src, Ctx>(inp, part.heads())?,
-            }
+            recover::report_unexpected::<Src, Ctx>(inp, part.heads())?;
             reported = Some(at);
           }
-          // Where the head begins a later part, the constant goes on from it.
+          // Where the head begins a later part, the constant goes on from it: a type's head, as
+          // the type-head predicate names one, begins the type's part, but for a name an item
+          // starts with, which ends the constant.
           let later = match (part, head) {
             (ConstPart::Name, Some(Kind::Colon)) => Some(ConstPart::Colon),
-            (ConstPart::Name | ConstPart::Colon, Some(Kind::LBracket)) => Some(ConstPart::Type),
             (ConstPart::Name | ConstPart::Colon | ConstPart::Type, Some(Kind::Equal)) => {
               Some(ConstPart::Value)
             }
-            (ConstPart::Colon, Some(Kind::Identifier)) => {
-              let mut starts = false;
-              recover::item_starts::<Src, Ctx>(inp, &mut starts)?;
-              (!starts).then_some(ConstPart::Type)
+            (ConstPart::Name | ConstPart::Colon, Some(Kind::Identifier)) => {
+              let mut start = Start::No;
+              recover::item_start::<Src, Ctx>(
+                inp,
+                Policy::of(items),
+                Goes::Closer,
+                true,
+                &mut start,
+              )?;
+              matches!(start, Start::No).then_some(ConstPart::Type)
+            }
+            (ConstPart::Name | ConstPart::Colon, Some(head)) if starts_type(head) => {
+              Some(ConstPart::Type)
             }
             _ => None,
           };
@@ -1195,27 +1212,27 @@ lossless_drivers! {
   /// `super::input_value_definition` over `src`, as an input object's field, whose list closes
   /// with `}`.
   fn parse_input_value_definition => input_value_definition [
-    Constness::Schema,
+    Constness::SCHEMA,
     crate::graphqlx::lossless::value::Member::InBraces,
   ];
 
   /// `super::arguments_definition` over `src`.
-  fn parse_arguments_definition => arguments_definition [Constness::Schema];
+  fn parse_arguments_definition => arguments_definition [Constness::SCHEMA];
 
   /// `super::field_definition` over `src`.
-  fn parse_field_definition => field_definition [Constness::Schema];
+  fn parse_field_definition => field_definition [Constness::SCHEMA];
 
   /// `super::fields_definition` over `src`.
-  fn parse_fields_definition => fields_definition [Constness::Schema];
+  fn parse_fields_definition => fields_definition [Constness::SCHEMA];
 
   /// `super::input_fields_definition` over `src` — the block whose members are input values.
-  fn parse_input_fields_definition => input_fields_definition [Constness::Schema];
+  fn parse_input_fields_definition => input_fields_definition [Constness::SCHEMA];
 
   /// `super::implements_interfaces` over `src`.
-  fn parse_implements_interfaces => implements_interfaces [Constness::Schema];
+  fn parse_implements_interfaces => implements_interfaces [Constness::SCHEMA];
 
   /// `super::union_member_types` over `src`.
-  fn parse_union_member_types => union_member_types [Constness::Schema];
+  fn parse_union_member_types => union_member_types [Constness::SCHEMA];
 
   /// `super::directive_locations` over `src` — the only door to `directive_location`. A name at
   /// the head of `src` is the caller's to ask, as `directive_definition` asks it, so a `src` that
@@ -1223,25 +1240,25 @@ lossless_drivers! {
   fn parse_directive_locations => directive_locations [super::super::recover::SchemaItems];
 
   /// `super::enum_values_definition` over `src` — the only door to `enum_value_definition`.
-  fn parse_enum_values_definition => enum_values_definition [Constness::Schema];
+  fn parse_enum_values_definition => enum_values_definition [Constness::SCHEMA];
 
   /// `super::root_operation_types_definition` over `src` — the only door to
   /// `root_operation_type_definition`.
-  fn parse_root_operation_types_definition => root_operation_types_definition [Constness::Schema];
+  fn parse_root_operation_types_definition => root_operation_types_definition [Constness::SCHEMA];
 
   /// `super::schema_definition` over `src`.
-  fn parse_schema_definition => schema_definition (mark) [Constness::Schema];
+  fn parse_schema_definition => schema_definition (mark) [Constness::SCHEMA];
 
   /// `super::directive_definition` over `src`.
   fn parse_directive_definition => directive_definition (mark) [
-    Constness::Schema,
+    Constness::SCHEMA,
     super::super::recover::SchemaItems,
   ];
 
   /// `super::type_system_definition` over `src` — the entry every SDL definition position uses,
   /// and the only door to the six `*_type_definition` productions.
   fn parse_type_system_definition => type_system_definition [
-    Constness::Schema,
+    Constness::SCHEMA,
     super::super::recover::SchemaItems,
   ];
 }

@@ -97,10 +97,11 @@ use super::{
   Brand, GraphqlxLosslessError, GraphqlxLosslessInput, Keyword, recover,
   recover::{
     BLOCK_OPERAND_HEADS, BRACE_CLOSER_HEADS, COLLECTION_BODY_HEADS, COLON_HEADS, CONST_BLOCK_HEADS,
-    CONST_VALUE_HEADS, FAT_ARROW_HEADS, ITEM_END_BLOCK_HEADS, Items, LIST_CLOSER_HEADS,
-    OBJECT_FIELD_HEADS, OPERATOR_OR_SEPARATOR_HEADS, Owners, PARENS_CLOSER_HEADS, TYPED_FORM_HEADS,
-    VALUE_HEADS, begins_block_operand, closes_enclosing_block, continues_an_expression, executable,
-    is_binary_only, is_closer, is_number, is_operator, opener_span, starts_value,
+    CONST_VALUE_HEADS, FAT_ARROW_HEADS, Goes, ITEM_END_BLOCK_HEADS, Items, LIST_CLOSER_HEADS,
+    OBJECT_FIELD_HEADS, OPERATOR_OR_SEPARATOR_HEADS, Of, Owners, PARENS_CLOSER_HEADS, Policy,
+    Start, TYPED_FORM_HEADS, VALUE_HEADS, begins_block_operand, closes_enclosing_block,
+    continues_an_expression, executable, is_binary_only, is_closer, is_number, is_operator,
+    opener_span, starts_value,
   },
   trivia::{eat_if, expect, peek_as, peek_kind, peek_second_kind, peek_signed_number},
   ty::{TypeAt, path, path_root, path_tail, type_generics},
@@ -124,15 +125,39 @@ pub(crate) enum Constness {
   NonConst,
   /// A schema position: a constant position of a type-system definition or extension, which is a
   /// member's default and every directive such a definition applies. It reads every form a
-  /// [`Const`](Self::Const) position reads, and a `VariableValue` here is reported as there.
-  Schema,
+  /// [`Const`](Self::Const) position reads, and a `VariableValue` here is reported as there. It
+  /// carries the items the loop around its item reads, which a recovery inside it may leave to that
+  /// loop: [`recover::item_start`] reads them.
+  Schema(Policy),
 }
 
 impl Constness {
+  /// A schema position of an item a type-system root or a module's body reads.
+  pub(crate) const SCHEMA: Self = Self::Schema(Policy::SCHEMA);
+  /// A schema position of an item a mixed root reads, behind which an executable definition may
+  /// start.
+  pub(crate) const MIXED: Self = Self::Schema(Policy::MIXED);
+
+  /// Whether this is a schema position.
+  #[inline]
+  pub(crate) const fn is_schema(self) -> bool {
+    matches!(self, Self::Schema(_))
+  }
+
+  /// The items the loop around this position's item reads: a schema position's own, and a
+  /// type-system root's for every other position, where no recovery asks.
+  #[inline]
+  pub(crate) const fn policy(self) -> Policy {
+    match self {
+      Self::Schema(policy) => policy,
+      Self::Const | Self::NonConst => Policy::SCHEMA,
+    }
+  }
+
   /// Whether a variable in this position is a grammar error.
   #[inline]
   pub(crate) const fn forbids_variable(self) -> bool {
-    matches!(self, Self::Const | Self::Schema)
+    matches!(self, Self::Const | Self::Schema(_))
   }
 
   /// The head set a diagnostic raised in this position names — [`VALUE_HEADS`] without the `$` when
@@ -140,7 +165,7 @@ impl Constness {
   #[inline]
   pub(crate) const fn value_heads(self) -> &'static [Kind] {
     match self {
-      Self::Const | Self::Schema => CONST_VALUE_HEADS,
+      Self::Const | Self::Schema(_) => CONST_VALUE_HEADS,
       Self::NonConst => VALUE_HEADS,
     }
   }
@@ -151,7 +176,7 @@ impl Constness {
   #[inline]
   pub(crate) const fn type_at(self) -> TypeAt {
     match self {
-      Self::Schema => TypeAt::Schema,
+      Self::Schema(policy) => TypeAt::Schema(policy),
       Self::Const | Self::NonConst => TypeAt::Executable,
     }
   }
@@ -199,9 +224,20 @@ pub(crate) enum Member {
   /// its default.
   InParens,
   /// An item's value, at an item's end: a constant's value, or the default a scalar, an enum, an
-  /// interface or a union writes. What follows it is the next item, whose head is a name a
-  /// definition starts with, with no `:` behind it.
-  Item,
+  /// interface or a union writes. What follows it is the next item, which the loop around the
+  /// item reads under the policy it carries.
+  Item(Policy),
+}
+
+impl Member {
+  /// The items the loop around an item's value reads, where this is one.
+  #[inline]
+  pub(crate) const fn item(self) -> Option<Policy> {
+    match self {
+      Self::Item(policy) => Some(policy),
+      Self::No | Self::InBraces | Self::InParens => None,
+    }
+  }
 }
 
 /// Where a schema position's run of an expression outside a block begins, which decides what the
@@ -576,6 +612,7 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::LBracket)?;
         let open = opener_span(inp.span().end());
         let open_at: usize = inp.state().brace_depth();
+        let opened: usize = inp.state().depth();
         while !eat_if::<Src, Ctx>(inp, Kind::RBracket)? {
           match peek_kind::<Src, Ctx>(inp)? {
             // Unterminated at end of input: report and return `Ok`, so the enclosing `node` still
@@ -583,6 +620,24 @@ lossless_production! {
             None => return recover::unclosed_list::<Src, Ctx>(inp, open),
             Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
               return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
+            }
+            // In a schema position the list ends in front of an item's head where its values
+            // cannot go on, its `]` reported missing where they cannot.
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) if konst.is_schema() => {
+              let mut ends = false;
+              recover::ends_at_item::<Src, Ctx>(
+                inp,
+                konst.policy(),
+                Goes::Run(Of::Values),
+                Kind::RBracket,
+                LIST_CLOSER_HEADS,
+                opened,
+                &mut ends,
+              )?;
+              if ends {
+                return Ok(());
+              }
+              value::<Src, Ctx>(inp, konst)?
             }
             // `value` recovers on a head that starts no value, and that recovery is guaranteed to
             // consume. The two arms above return, so every turn returns or consumes — which is
@@ -611,34 +666,52 @@ lossless_production! {
   /// object's after its type path. Opens no node, and is always inlined, so an object costs the
   /// frames it did when its loop was written in its node's closure.
   ///
-  /// In a schema position the fields end in front of an item's head, where a name an item starts
-  /// with stands at a member position with no `:` behind it: the `:` is reported missing at the
-  /// token behind the name, as the field there would report it, and the root reads the item.
+  /// In a schema position the fields end in front of an item's head at a member position, where
+  /// no field can go on: at a description, reported as a field's head, and at a name an item
+  /// starts with and no `:` stands behind, with the `:` reported missing at the token behind the
+  /// name, as the field there would report it. The root reads the item.
   #[inline(always)]
   fn object_fields<'inp, Src, Ctx>(inp, konst: Constness) {
     expect::<Src, Ctx>(inp, Kind::LBrace)?;
     let open = opener_span(inp.span().end());
-    let open_at: usize = inp.state().brace_depth();
+    let opened: usize = inp.state().depth();
     loop {
       if eat_if::<Src, Ctx>(inp, Kind::RBrace)? {
         return Ok(());
       }
       match peek_kind::<Src, Ctx>(inp)? {
         None => return recover::unclosed_object::<Src, Ctx>(inp, open),
-        Some(Kind::Identifier) => {
-          if konst == Constness::Schema {
-            let mut ends = false;
-            recover::member_ends_at_item::<Src, Ctx>(inp, open_at, Kind::Colon, &mut ends)?;
-            if ends {
-              return Ok(());
-            }
+        Some(head @ (Kind::Identifier | Kind::InlineString | Kind::BlockString))
+          if konst.is_schema() =>
+        {
+          let mut ends = false;
+          recover::ends_at_item::<Src, Ctx>(
+            inp,
+            konst.policy(),
+            Goes::Member {
+              described: false,
+              keyed: false,
+              wanted: Kind::Colon,
+            },
+            Kind::Colon,
+            OBJECT_FIELD_HEADS,
+            opened,
+            &mut ends,
+          )?;
+          if ends {
+            return Ok(());
           }
-          object_field::<Src, Ctx>(inp, konst)?
+          if head == Kind::Identifier {
+            object_field::<Src, Ctx>(inp, konst)?
+          } else {
+            recover::unexpected::<Src, Ctx>(inp, OBJECT_FIELD_HEADS)?
+          }
         }
+        Some(Kind::Identifier) => object_field::<Src, Ctx>(inp, konst)?,
         // At a schema position's member position, what goes on with an expression offers a block,
         // and the run consumes, up to the next field's name. The fields close with `}`.
         Some(head)
-          if konst == Constness::Schema
+          if konst.is_schema()
             && (continues_an_expression(head)
               || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
         {
@@ -690,7 +763,7 @@ lossless_production! {
         // A schema key that begins with an operator's token or a `(` is an expression the block is
         // offered for, and its run reads a `(` to its own `)`, so the entry keeps its `=>` and its
         // value.
-        let mut ran = konst == Constness::Schema
+        let mut ran = konst.is_schema()
           && peek_kind::<Src, Ctx>(inp)?
             .is_some_and(|head| is_operator(head) || head == Kind::LParen);
         if ran {
@@ -700,7 +773,7 @@ lossless_production! {
         }
         // After a schema position's key, what goes on with an expression offers a block, and the
         // run reads on to the `=>`. The read is the one `expect` makes, in the same node.
-        if konst == Constness::Schema
+        if konst.is_schema()
           && let Some(head) = peek_kind::<Src, Ctx>(inp)?
           && (continues_an_expression(head)
             || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?))
@@ -748,23 +821,46 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::Bang)?;
         expect::<Src, Ctx>(inp, Kind::LBrace)?;
         let open = opener_span(inp.span().end());
-        let open_at: usize = inp.state().brace_depth();
+        let opened: usize = inp.state().depth();
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RBrace)? {
             return Ok(());
           }
           match peek_kind::<Src, Ctx>(inp)? {
             None => return recover::unclosed_object::<Src, Ctx>(inp, open),
-            // In a schema position a map's entries end in front of an item's head, as an
-            // object's fields do, with the entry's `=>` reported missing behind the name. A set's
-            // members are values, and a name an item starts with is one.
-            Some(Kind::Identifier) if konst == Constness::Schema && collection == Collection::Map => {
+            // In a schema position the members end in front of an item's head where they cannot
+            // go on: a map's entry, a key and its `=>`, reported missing at the token behind the
+            // key, as the entry there would report it; a set's run of values, its `}` reported
+            // missing where they cannot go on. A key that goes on as a path, `type::K`, is one.
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) if konst.is_schema() => {
+              let (goes, wanted) = match collection {
+                Collection::Map => (
+                  Goes::Member {
+                    described: false,
+                    keyed: true,
+                    wanted: Kind::FatArrow,
+                  },
+                  Kind::FatArrow,
+                ),
+                Collection::Set => (Goes::Run(Of::Values), Kind::RBrace),
+              };
               let mut ends = false;
-              recover::member_ends_at_item::<Src, Ctx>(inp, open_at, Kind::FatArrow, &mut ends)?;
+              recover::ends_at_item::<Src, Ctx>(
+                inp,
+                konst.policy(),
+                goes,
+                wanted,
+                BRACE_CLOSER_HEADS,
+                opened,
+                &mut ends,
+              )?;
               if ends {
                 return Ok(());
               }
-              map_entry::<Src, Ctx>(inp, konst)?
+              match collection {
+                Collection::Set => value::<Src, Ctx>(inp, konst)?,
+                Collection::Map => map_entry::<Src, Ctx>(inp, konst)?,
+              }
             }
             Some(head) if starts_value(head) => match collection {
               Collection::Set => value::<Src, Ctx>(inp, konst)?,
@@ -778,7 +874,7 @@ lossless_production! {
             // whose key the expression is, so the entry keeps its `=>` and its value, and a `=>`
             // the run does not reach ends the entry: see `map_entry`.
             Some(head)
-              if konst == Constness::Schema && (is_operator(head) || head == Kind::LParen) =>
+              if konst.is_schema() && (is_operator(head) || head == Kind::LParen) =>
             {
               match collection {
                 Collection::Set => value::<Src, Ctx>(inp, konst)?,
@@ -887,7 +983,7 @@ lossless_production! {
     }
 
     let opens_a_typed_form = match konst {
-      Constness::Schema => matches!(
+      Constness::Schema(_) => matches!(
         peek_kind::<Src, Ctx>(inp)?,
         Some(Kind::LAngle | Kind::LBrace | Kind::LParen)
       ),
@@ -928,7 +1024,7 @@ lossless_production! {
       K::TypePath.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         if has_arguments {
-          type_generics::<Src, Ctx>(inp, block.map_or(TypeAt::Schema, TypeAt::Block))
+          type_generics::<Src, Ctx>(inp, block.map_or(TypeAt::Schema(konst.policy()), TypeAt::Block))
         } else {
           Ok(())
         }
@@ -989,6 +1085,7 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::LParen)?;
         let open = opener_span(inp.span().end());
         let open_at: usize = inp.state().brace_depth();
+        let opened: usize = inp.state().depth();
         required_value::<Src, Ctx>(inp, konst, Member::No)?;
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RParen)? {
@@ -1002,23 +1099,28 @@ lossless_production! {
             // After the one value a schema position's typed value holds, what goes on with an
             // expression offers a block, and the run consumes.
             Some(head)
-              if konst == Constness::Schema
+              if konst.is_schema()
                 && (continues_an_expression(head)
                   || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
             {
               expression_run::<Src, Ctx>(inp, RunAt::AfterValue)?
             }
-            // Behind its one value, a schema position's form ends in front of an item's head, a
-            // description's string or a name an item starts with, its `)` reported missing there,
-            // and the root reads the item: no form that closes holds a second value.
-            Some(Kind::InlineString | Kind::BlockString) if konst == Constness::Schema => {
-              return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
-            }
-            Some(Kind::Identifier) if konst == Constness::Schema => {
-              let mut starts = false;
-              recover::item_follows::<Src, Ctx>(inp, &mut starts)?;
-              if starts {
-                return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
+            // Behind its one value, a schema position's form ends in front of an item's head, its
+            // `)` reported missing there, and the root reads the item: no form that closes holds a
+            // second value.
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) if konst.is_schema() => {
+              let mut ends = false;
+              recover::ends_at_item::<Src, Ctx>(
+                inp,
+                konst.policy(),
+                Goes::Closer,
+                Kind::RParen,
+                PARENS_CLOSER_HEADS,
+                opened,
+                &mut ends,
+              )?;
+              if ends {
+                return Ok(());
               }
               recover::unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS)?
             }
@@ -1241,7 +1343,7 @@ lossless_production! {
       Some(Kind::LBracket) => block_list_value::<Src, Ctx>(inp, owners),
       Some(Kind::LBrace) => block_object_value::<Src, Ctx>(inp),
       Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => {
-        collection_or_enum::<Src, Ctx>(inp, Constness::Schema, None, Some(owners))
+        collection_or_enum::<Src, Ctx>(inp, Constness::SCHEMA, None, Some(owners))
       }
       Some(Kind::Identifier) => block_name::<Src, Ctx>(inp, owners),
       None => recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS),
@@ -1265,7 +1367,7 @@ lossless_production! {
       Some(Keyword::Const) => Some(Opener::Block),
       _ => None,
     };
-    collection_or_enum::<Src, Ctx>(inp, Constness::Schema, opener, Some(owners))
+    collection_or_enum::<Src, Ctx>(inp, Constness::SCHEMA, opener, Some(owners))
   }
 
   /// `b"…"` or `i"…"`: one token, whose node is [`BytesValue`](K::BytesValue) or
@@ -1705,7 +1807,7 @@ lossless_production! {
       }
       Some(head)
         if member != Member::No
-          && konst == Constness::Schema
+          && konst.is_schema()
           && (is_operator(head) || head == Kind::LParen) =>
       {
         expression_run::<Src, Ctx>(inp, RunAt::MemberValue(member))
@@ -1729,11 +1831,11 @@ lossless_production! {
       },
     )
     .parse_input(inp)?;
-    if konst == Constness::Schema {
+    if konst.is_schema() {
       let mut goes_on = false;
       item_end_follows::<Src, Ctx>(inp, ItemEnd::Expression, &mut goes_on)?;
       if goes_on {
-        expression_run::<Src, Ctx>(inp, RunAt::AfterMember(Member::Item))?;
+        expression_run::<Src, Ctx>(inp, RunAt::AfterMember(Member::Item(konst.policy())))?;
       }
     }
     Ok(())
@@ -1809,17 +1911,17 @@ lossless_production! {
         recover::report_unexpected::<Src, Ctx>(inp, konst.value_heads())
       }
       Some(head) if is_closer(head) => recover::unexpected::<Src, Ctx>(inp, konst.value_heads()),
-      Some(head) if konst == Constness::Schema && (is_operator(head) || head == Kind::LParen) => {
-        expression_run::<Src, Ctx>(inp, RunAt::MemberValue(Member::Item))
+      Some(head) if konst.is_schema() && (is_operator(head) || head == Kind::LParen) => {
+        expression_run::<Src, Ctx>(inp, RunAt::MemberValue(Member::Item(konst.policy())))
       }
       // `true`, `false` and `null` first, as [`value`] reads them, and then every path.
-      Some(Kind::Identifier) if konst == Constness::Schema => {
+      Some(Kind::Identifier) if konst.is_schema() => {
         match peek_as::<Src, Ctx, Keyword>(inp)? {
           Some(Keyword::True | Keyword::False | Keyword::Null) => value::<Src, Ctx>(inp, konst),
           _ => item_path_value::<Src, Ctx>(inp, konst, items),
         }
       }
-      Some(Kind::Tilde | Kind::DotDot | Kind::Caret) if konst == Constness::Schema => {
+      Some(Kind::Tilde | Kind::DotDot | Kind::Caret) if konst.is_schema() => {
         item_path_value::<Src, Ctx>(inp, konst, items)
       }
       _ => value::<Src, Ctx>(inp, konst),
@@ -1908,7 +2010,7 @@ lossless_production! {
       K::TypePath.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         if has_arguments {
-          type_generics::<Src, Ctx>(inp, TypeAt::Schema)
+          type_generics::<Src, Ctx>(inp, TypeAt::Schema(konst.policy()))
         } else {
           Ok(())
         }
@@ -1962,7 +2064,7 @@ lossless_production! {
       // GraphQLx only: a root's sigil opens a rooted enum value, or in a schema position a typed
       // form's type as well. A `::` opens nothing and falls to the recovery below.
       Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => match konst {
-        Constness::Schema => collection_or_enum::<Src, Ctx>(inp, konst, None, None),
+        Constness::Schema(_) => collection_or_enum::<Src, Ctx>(inp, konst, None, None),
         Constness::Const | Constness::NonConst => enum_value::<Src, Ctx>(inp),
       },
       Some(Kind::Identifier) => match peek_as::<Src, Ctx, Keyword>(inp)? {
@@ -1982,7 +2084,7 @@ lossless_production! {
         ),
         // A schema position's block, before `{`; everywhere else `const` is a name.
         Some(Keyword::Const) => match konst {
-          Constness::Schema => {
+          Constness::Schema(_) => {
             collection_or_enum::<Src, Ctx>(inp, konst, Some(Opener::Block), None)
           }
           Constness::Const | Constness::NonConst => enum_value::<Src, Ctx>(inp),
@@ -1991,13 +2093,13 @@ lossless_production! {
         // `ContextualKeyword` also carries — is a perfectly good first path segment, and in a
         // schema position the type a typed form may name.
         _ => match konst {
-          Constness::Schema => collection_or_enum::<Src, Ctx>(inp, konst, None, None),
+          Constness::Schema(_) => collection_or_enum::<Src, Ctx>(inp, konst, None, None),
           Constness::Const | Constness::NonConst => enum_value::<Src, Ctx>(inp),
         },
       },
       // In a schema position an operator's token or a `(` at a value's head begins an expression,
       // which only a `const { … }` block reads: the block is offered, and the run reads on.
-      Some(head) if konst == Constness::Schema && (is_operator(head) || head == Kind::LParen) => {
+      Some(head) if konst.is_schema() && (is_operator(head) || head == Kind::LParen) => {
         expression_run::<Src, Ctx>(inp, RunAt::Value)
       }
       _ => recover::unexpected::<Src, Ctx>(inp, konst.value_heads()),
@@ -2082,10 +2184,12 @@ lossless_production! {
           return Ok(());
         }
         // At an item's end, the next item's name is the item loop's; any other name is an operand.
-        Some(Kind::Identifier) if member == Member::Item => {
-          let mut starts = false;
-          recover::item_starts::<Src, Ctx>(inp, &mut starts)?;
-          if starts {
+        Some(Kind::Identifier) if member.item().is_some() => {
+          let mut start = Start::No;
+          if let Some(policy) = member.item() {
+            recover::item_start::<Src, Ctx>(inp, policy, Goes::Closer, true, &mut start)?;
+          }
+          if matches!(start, Start::At { .. }) {
             return Ok(());
           }
           let mut left = Left::Nothing;
@@ -2377,18 +2481,20 @@ lossless_production! {
       let a_name_ends_it = braces == 0
         && match member {
           Member::No => false,
-          Member::InBraces | Member::Item => true,
+          Member::InBraces | Member::Item(_) => true,
           Member::InParens => astray || !stack.answers(Kind::RParen),
         };
       let stop = match head {
         Kind::RBrace if braces == 0 => Some(Left::Closer),
         Kind::RParen | Kind::RBracket if braces == 0 && !stack.answers(head) => Some(Left::Closer),
         Kind::FatArrow if at_key && braces == 0 => Some(Left::Arrow),
-        // At an item's end the next item's name ends the group, where a definition starts with it.
-        Kind::Identifier if a_name_ends_it && member == Member::Item => {
-          let mut starts = false;
-          recover::item_starts::<Src, Ctx>(inp, &mut starts)?;
-          starts.then_some(Left::Member)
+        // At an item's end the next item's name ends the group, where an item starts with it.
+        Kind::Identifier if a_name_ends_it && member.item().is_some() => {
+          let mut start = Start::No;
+          if let Some(policy) = member.item() {
+            recover::item_start::<Src, Ctx>(inp, policy, Goes::Closer, true, &mut start)?;
+          }
+          matches!(start, Start::At { .. }).then_some(Left::Member)
         }
         Kind::Identifier
           if a_name_ends_it && peek_second_kind::<Src, Ctx>(inp)? == Some(Kind::Colon) =>
@@ -2446,7 +2552,7 @@ lossless_drivers! {
 
   /// `super::value` over `src`, in a **schema** position — the flavour a member's default and every
   /// SDL directive argument reach.
-  fn parse_schema_value => value [Constness::Schema];
+  fn parse_schema_value => value [Constness::SCHEMA];
 
   /// `super::default_value` over `src`, in a const position — the one value production `value`
   /// cannot reach — as a variable's default, whose list of definitions closes with `)`.

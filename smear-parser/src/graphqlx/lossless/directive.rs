@@ -112,7 +112,7 @@ lossless_production! {
             // At a schema position's member position, what goes on with an expression offers a
             // block, and the run consumes. The arguments close with `)`.
             Some(head)
-              if konst == Constness::Schema
+              if konst.is_schema()
                 && (continues_an_expression(head)
                   || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
             {
@@ -258,14 +258,20 @@ lossless_production! {
             }
             Some(Kind::Identifier) => {
               let mut ends = false;
-              recover::name_ends_header::<Src, Ctx>(inp, open_at, owner, &mut ends)?;
+              recover::name_ends_header::<Src, Ctx>(
+                inp,
+                open_at,
+                owner,
+                konst.policy(),
+                &mut ends,
+              )?;
               if ends {
                 return Ok(());
               }
               argument::<Src, Ctx>(inp, konst)?
             }
             Some(head)
-              if konst == Constness::Schema
+              if konst.is_schema()
                 && (continues_an_expression(head)
                   || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
             {

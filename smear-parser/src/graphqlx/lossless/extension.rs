@@ -318,8 +318,8 @@ lossless_drivers! {
 
   /// `super::extension` over `src` — the entry every extension position uses, and the only door
   /// to the seven `*_type_extension` productions and `directive_extension`.
-  fn parse_type_system_extension => extension [Constness::Schema];
+  fn parse_type_system_extension => extension [Constness::SCHEMA];
 
   /// `super::extension` over `src` again, under the name divergence 17's test reads.
-  fn parse_union_type_extension => extension [Constness::Schema];
+  fn parse_union_type_extension => extension [Constness::SCHEMA];
 }

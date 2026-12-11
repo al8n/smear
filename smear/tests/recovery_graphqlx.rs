@@ -6075,6 +6075,183 @@ mod lossless {
     }
   }
 
+  /// The kinds and the trimmed texts of the items `tree`'s document holds, and the kinds of each
+  /// item's own nodes.
+  fn items_of(tree: &SyntaxNode) -> Vec<(K, String, Vec<K>)> {
+    tree
+      .children()
+      .find(|node: &SyntaxNode| matches!(node.kind(), K::Document | K::TypeSystemDocument))
+      .expect("the document's node")
+      .children()
+      .filter(|node: &SyntaxNode| node.kind() != K::Error)
+      .map(|node: SyntaxNode| {
+        (
+          node.kind(),
+          node.text().to_string().trim().to_string(),
+          kinds(&node),
+        )
+      })
+      .collect()
+  }
+
+  /// Where an item starts is one rule at every recovery that asks it (Codex #323 R2): a
+  /// description or a keyword the root reads, and only where the production the recovery stands in
+  /// cannot go on with the head's first tokens and an item's head stands there whole. Each of the
+  /// review's five witnesses, in both layers, with the items that survive, their names and their
+  /// own nodes. A qualified map key goes on as a path, so no item starts at its `type`, and both
+  /// layers read the key whole and agree on the document.
+  #[test]
+  fn where_an_item_starts_is_one_rule_at_every_recovery() {
+    // A map's key `type::K` goes on as a path: no item starts, in either layer.
+    let text = "const C: T = map!{type::K => 1}";
+    let mut ours: Vec<GraphqlxLosslessErrorValue<&str>> = Vec::new();
+    let lossless = Lossless::new()
+      .type_system_document(text, &mut ours)
+      .expect("short enough for a tree");
+    let mut theirs: Vec<GraphqlxError<&str>> = Vec::new();
+    let Ok(syntactic) = Syntactic::new().type_system_document(text, &mut theirs) else {
+      panic!("{text}: the syntactic layer refuses: {theirs:?}");
+    };
+    assert!(ours.is_empty() && lossless.is_valid(), "{text}: {ours:?}");
+    assert!(
+      lossless.document() == syntactic.document(),
+      "{text}: the projection is not the syntactic layer's document"
+    );
+    for (root, tree, errors) in at_both_roots(text) {
+      assert!(errors.is_empty(), "{root} {text}: {errors:?}");
+      let entry = first_of(&tree, K::MapEntry);
+      assert_eq!(
+        first_of(&entry, K::EnumValue).text().to_string().trim(),
+        "type::K",
+        "{root} {text}"
+      );
+    }
+
+    // A union's member list left open at a mixed root ends in front of a query, an item that root
+    // reads: one report, at `query`, and the operation kept. A type-system root reads no query.
+    let text = "union U = [A query Q { f }";
+    let tree = parse_document(text).syntax();
+    assert_eq!(
+      items_of(&tree),
+      [
+        (
+          K::UnionTypeDefinition,
+          String::from("union U = [A"),
+          vec![K::DefinitionName, K::UnionMemberTypes]
+        ),
+        (
+          K::OperationDefinition,
+          String::from("query Q { f }"),
+          vec![K::DefinitionName, K::SelectionSet]
+        ),
+      ],
+      "{text}"
+    );
+    assert_eq!(
+      error_starts(&parse_document(text)).first(),
+      Some(&13),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some((String::from("smear::syntax::unexpected-token"), 13..18)),
+      "{text}"
+    );
+    let tree = parse_type_system_document(text).syntax();
+    assert!(!holds(&tree, K::OperationDefinition), "{text}");
+
+    // A location missing in front of a union whose member is a list type ends the locations: the
+    // location rule reads the union's members as types.
+    let text = "directive @d on union U = [A]";
+    holds_location_rows(&[(
+      text,
+      BOTH,
+      &[
+        (K::DirectiveDefinition, "directive @d on"),
+        (K::UnionTypeDefinition, "union U = [A]"),
+      ],
+      &[],
+      Some(("union", 0)),
+    )]);
+    assert_eq!(
+      syntactic_first(text).map(|(_, span)| span),
+      Some(16..21),
+      "{text}"
+    );
+
+    // A description behind an alias's type argument ends the argument list, its `>` reported
+    // missing at the description, and the described constant is kept whole.
+    let text = "type A = Box<T \"doc\" const N: Int = 1";
+    for (root, tree, errors) in at_both_roots(text) {
+      assert_eq!(errors, [15..20], "{root} {text}");
+      assert_eq!(
+        items_of(&tree),
+        [
+          (
+            K::TypeAliasDefinition,
+            String::from("type A = Box<T"),
+            vec![K::DefinitionName, K::DefinitionTypePath]
+          ),
+          (
+            K::ConstDefinition,
+            String::from("\"doc\" const N: Int = 1"),
+            vec![K::DefinitionName, K::DefinitionTypePath, K::DefaultValue]
+          ),
+        ],
+        "{root} {text}"
+      );
+    }
+    assert_eq!(
+      lent(&Lossless::new(), text).first().cloned(),
+      syntactic_first(text),
+      "{text}"
+    );
+
+    // A constant whose `:` is missing in front of a rooted type keeps the type and its value: the
+    // transition into the type's part asks the type-head predicate, which names the root's sigils
+    // and the `::` a path cannot start with. That `::` is the `:`'s one report, and is passed over
+    // into an `Error` node with no second.
+    for (text, at, children) in [
+      (
+        "const X ^::T = 1",
+        8..9,
+        &[K::DefinitionName, K::DefinitionTypePath, K::DefaultValue][..],
+      ),
+      (
+        "const X ::T = 1",
+        8..10,
+        &[
+          K::DefinitionName,
+          K::Error,
+          K::DefinitionTypePath,
+          K::DefaultValue,
+        ][..],
+      ),
+    ] {
+      for (root, tree, errors) in at_both_roots(text) {
+        assert_eq!(errors, [at.clone()], "{root} {text}");
+        let items = items_of(&tree);
+        assert_eq!(items.len(), 1, "{root} {text}: {items:?}");
+        assert_eq!(items[0].0, K::ConstDefinition, "{root} {text}");
+        assert_eq!(items[0].2, children, "{root} {text}");
+        let constant = first_of(&tree, K::ConstDefinition);
+        assert_eq!(
+          first_of(&constant, K::DefinitionName)
+            .text()
+            .to_string()
+            .trim(),
+          "X",
+          "{root} {text}"
+        );
+      }
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(at),
+        "{text}"
+      );
+    }
+  }
+
   /// The names of the objects `tree` holds.
   fn scalars_and_objects(tree: &SyntaxNode) -> Vec<String> {
     tree
