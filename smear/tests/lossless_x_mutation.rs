@@ -644,7 +644,7 @@ const TRIED: &[((&str, &str), usize)] = &[
 const TRIED_TOTAL: usize = 250_781;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 228_280;
+const UNFAITHFUL: usize = 228_283;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
 const EQUAL: usize = 16_591;
@@ -653,10 +653,10 @@ const EQUAL: usize = 16_591;
 const BOTH_REFUSE: usize = 5035;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
-const LENIENT_EQUAL: usize = 665;
+const LENIENT_EQUAL: usize = 663;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 210;
+const LENIENT_BOTH_REFUSE: usize = 209;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
@@ -675,9 +675,11 @@ const LENIENT_BOTH_REFUSE: usize = 210;
 /// `repeatable` or its `on`; and, since a list left open in a schema position ends in front of an
 /// item's head (al8n/smear#323), a closer deleted in front of the start of a definition, which
 /// reaches six rows: a definition's type parameters (one equal, one refused), a type's generic
-/// arguments (three equal, one refused), a list type (three), an object value (two) and, below, a
-/// typed value (two). The other four have none from this corpus: wherever one of their closers is
-/// deleted, the list reads on into what follows. Their values are pinned by
+/// arguments (one equal), a list type (three), an object value (two) and, below, a typed value
+/// (two). No item starts inside a definition's body, so a typed object's `{` written there heads no
+/// shorthand query, and its arguments read on into it. The other four have none from this corpus:
+/// wherever one of their closers is deleted, the list reads on into what follows. Their values are
+/// pinned by
 /// `every_unclosed_closer_projects_what_the_closed_text_parses_to` and
 /// `nested_missing_closers_restore_innermost_first` instead. The twenty-first — a module's `}` — is
 /// reached the tenth's way, by the entries that end on a module, and by every faithful mutation of
@@ -697,7 +699,7 @@ const LENIENT_BOTH_REFUSE: usize = 210;
 /// constant's `:`, is reached by every faithful deletion of it, since a constant goes on from its
 /// type where its `:` is missing.
 const LENIENT_HITS: [usize; 26] = [
-  102, 102, 38, 6, 6, 98, 15, 12, 0, 9, 1, 69, 7, 61, 2, 0, 0, 0, 6, 0, 64, 0, 8, 5, 112, 14,
+  102, 102, 38, 6, 6, 98, 15, 12, 0, 9, 1, 67, 7, 61, 2, 0, 0, 0, 6, 0, 64, 0, 8, 5, 112, 14,
 ];
 
 /// How many restorations each row contributed to [`LENIENT_BOTH_REFUSE`] — restored texts the
@@ -705,7 +707,7 @@ const LENIENT_HITS: [usize; 26] = [
 /// either list is a position no one-child mutation of this corpus reaches, and its witness is its
 /// report-and-build probe alone.
 const LENIENT_REFUSED_HITS: [usize; 26] = [
-  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 1, 7, 0, 4, 2, 0, 0, 0, 2, 0, 43, 7, 2, 0, 8, 25,
+  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 1, 6, 0, 4, 2, 0, 0, 0, 2, 0, 43, 7, 2, 0, 8, 25,
 ];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as
