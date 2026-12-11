@@ -83,40 +83,14 @@ where
   })
 }
 
-/// Parses one nonempty angle-delimited GraphQLx type-argument list.
+/// Parses one nonempty angle-delimited GraphQLx type-argument list, the one helper the GraphQLx
+/// productions that attach optional type arguments to a path share, rather than each duplicating
+/// recursive type parsing.
 ///
-/// This helper is shared by GraphQLx productions that attach optional type
-/// arguments to a path, rather than duplicating recursive type parsing.
-///
-/// Always inlined, as [`try_type_generics`], [`try_typed_form_generics`] and [`ty`] are: each only
-/// names an instance of the generic cycle, and a call left in place would cost every type read
-/// through it a call and a frame.
-#[inline(always)]
-pub(crate) fn type_generics<'inp, Src, Ctx>(
-  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
-) -> Result<TypeGenerics<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxLexer<'inp, Src>: Lexer<
-      'inp,
-      Source = Src,
-      Token = GraphqlxToken<'inp, Src>,
-      Span = SimpleSpan,
-      Offset = usize,
-      State = smear_lexer::graphqlx::syntactic::SyntacticState,
-    >,
-  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
-  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
-{
-  type_generics_in::<Src, Ctx, false>(inp)
-}
-
-/// [`type_generics`], and with `REFUSE_EMPTY` an argument list that holds no type refused at its
-/// `>`, against a type, at this level and at every level its types nest: a typed form's arguments,
-/// where the lossless layer refuses it there too. Every other type position reads the list as
-/// before, and an empty one there is refused by the count.
+/// With `REFUSE_EMPTY` an argument list that holds no type is refused at its `>`, against a type,
+/// at this level and at every level its types nest: a typed form's arguments, where the lossless
+/// layer refuses it there too. Every other type position reads the list as before, and an empty
+/// one there is refused by the count.
 fn type_generics_in<'inp, Src, Ctx, const REFUSE_EMPTY: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<TypeGenerics<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -186,6 +160,10 @@ where
 
 /// Attempts an optional GraphQLx type-argument list without consuming when
 /// the next token is not an opening angle bracket.
+///
+/// Always inlined, as [`try_typed_form_generics`] and [`ty`] are: each only names an instance of
+/// the generic cycle, and a call left in place would cost every type read through it a call and a
+/// frame.
 #[inline(always)]
 pub(crate) fn try_type_generics<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
