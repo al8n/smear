@@ -154,6 +154,16 @@ impl Constness {
     }
   }
 
+  /// This flavour inside a definition's body, whose loop reads its members: a schema position
+  /// there leaves no head to an item, which the body would read as a member and report again.
+  #[inline]
+  pub(crate) const fn in_body(self) -> Self {
+    match self {
+      Self::Schema(policy) => Self::Schema(policy.in_body()),
+      Self::Const | Self::NonConst => self,
+    }
+  }
+
   /// Whether a variable in this position is a grammar error.
   #[inline]
   pub(crate) const fn forbids_variable(self) -> bool {
@@ -690,7 +700,6 @@ lossless_production! {
             inp,
             konst.policy(),
             Goes::Member {
-              described: false,
               keyed: false,
               wanted: Kind::Colon,
             },
@@ -837,8 +846,7 @@ lossless_production! {
               let (goes, wanted) = match collection {
                 Collection::Map => (
                   Goes::Member {
-                    described: false,
-                    keyed: true,
+                          keyed: true,
                     wanted: Kind::FatArrow,
                   },
                   Kind::FatArrow,
@@ -1970,6 +1978,9 @@ lossless_production! {
   /// - a `(`, or type arguments and then a `(`: a typed value, read by [`typed_form`]'s own steps;
   /// - a `{` behind no type arguments where `items` reads a shorthand query: the path is the value,
   ///   an [`EnumValue`](K::EnumValue), and the `{` is the next item's;
+  /// - a `{` in front of which type arguments left open ended, where a shorthand query begins: the
+  ///   typed object is built with no body, and the `{` is the next item's, reported by the
+  ///   arguments alone;
   /// - a `{` anywhere else, behind type arguments or not: reported once, against a block around the
   ///   typed object, and the typed object is read whole;
   /// - type arguments and then neither bracket: reported where the bracket should be, and built as
@@ -2038,6 +2049,7 @@ lossless_production! {
       .parse_input(inp);
     }
     let has_arguments = head == Some(Kind::LAngle);
+    let before: usize = inp.state().depth();
     node_at(
       typed,
       K::TypePath.raw(),
@@ -2052,6 +2064,15 @@ lossless_production! {
     .parse_input(inp)?;
     match peek_kind::<Src, Ctx>(inp)? {
       Some(Kind::LParen) => typed_value_body::<Src, Ctx>(inp, outer, konst),
+      // Type arguments left open, their `<` still counted, ended in front of this `{` with their
+      // own report, where a shorthand query begins: the typed object is built with no body, and
+      // the `{` is left to the loop around the item, reported by no one more (Codex #323 R4).
+      Some(Kind::LBrace) if has_arguments && inp.state().depth() > before => node_at(
+        outer,
+        K::TypedObjectValue.raw(),
+        |_: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<(), GraphqlxLosslessError<'inp, Src, Ctx>> { Ok(()) },
+      )
+      .parse_input(inp),
       // Reached behind no type arguments only where no query may begin after the item.
       Some(Kind::LBrace) => {
         recover::report_unexpected::<Src, Ctx>(inp, ITEM_END_BLOCK_HEADS)?;

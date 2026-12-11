@@ -594,6 +594,9 @@ where
 {
   Ok(match peeked.pop_front() {
     Some(token) if value_head(token.token()).is_some() => Action::Continue,
+    // A `::` roots nothing, and the value refuses it as at every value's head,
+    // `leading-path-separator`, which the lossless layer reports there too.
+    Some(token) if token.token().kind() == SyntacticTokenKind::PathSeparator => Action::Continue,
     _ => Action::Stop,
   })
 }
@@ -622,6 +625,9 @@ where
   Ok(match peeked.pop_front() {
     Some(token) if const_value_head(token.token()) => Action::Continue,
     Some(token) if SCHEMA && begins_an_expression(token.token().kind()) => Action::Continue,
+    // A `::` roots nothing, and the member refuses it as at every value's head,
+    // `leading-path-separator`, which the lossless layer reports there too.
+    Some(token) if token.token().kind() == SyntacticTokenKind::PathSeparator => Action::Continue,
     _ => Action::Stop,
   })
 }

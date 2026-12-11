@@ -1817,7 +1817,10 @@ mod lossless {
       .descendants_with_tokens()
       .filter(|element| element.kind() == K::Shr)
       .count();
-    held &= (answer.reports, blocks, shifts) == (8, 0, 0);
+    // The scalar's parameters, left open, end in front of the input object, an item's head, with
+    // their `>` reported missing at its `{`; the input object is then read whole, its block and
+    // its shift with it.
+    held &= (answer.reports, blocks, shifts) == (1, 1, 1);
     seen.push(format!(
       "{text:?}: {} reports, {blocks} blocks, {shifts} shifts",
       answer.reports
@@ -3783,21 +3786,21 @@ mod lossless {
     }
   }
 
-  /// A directive definition's arguments end in front of a described definition, the description
-  /// read through the shared predicate past the window (Codex #323 R3): the definition behind keeps
-  /// its description, and both layers' first error is the `:` the described argument would miss,
-  /// at the definition's name.
+  /// A directive definition's arguments end at a described member's name where a definition
+  /// starts there, asked behind the description as an undescribed member's name is (Codex #323
+  /// R3): the description stays the member's, the definition is kept, and both layers' first error
+  /// is the `:` the described member misses, at the definition's name.
   #[test]
-  fn a_directive_definitions_arguments_end_in_front_of_a_described_definition() {
+  fn a_directive_definitions_arguments_end_at_a_described_members_name() {
     for text in [
       "directive @d(a: Int \"doc\" scalar S",
       "directive @d(a: Int \"doc\"scalar S",
     ] {
       let answer = read(text);
-      let described = &text[text.find('"').expect("the description")..];
+      let tail = text.find("scalar").expect("the scalar");
       assert_eq!(
         definitions(&answer.tree),
-        ["directive @d(a: Int", described],
+        [text[..tail].trim_end(), &text[tail..]],
         "{text}"
       );
       let at = text.rfind('S').expect("the scalar's name");
@@ -4231,10 +4234,9 @@ mod lossless {
   /// The peek window lexes nothing twice where it meets no end of input across a run of lexer
   /// errors: a header's argument named like a definition's keyword reads under the least
   /// produce-event budget the same text reads under with a name that spells nothing, and so does a
-  /// described member of a directive definition, whose name's token behind stands past the cache
-  /// and is not read. With lexer errors in front of that token the window would have lexed them
-  /// all to fill its one slot, and each again where the member reads them. The last text's errors
-  /// have a `:` behind them. Where a window meets the end of input across such a run, the parse
+  /// described member of a directive definition, whose name is asked behind its description as
+  /// an undescribed member's is, the token behind it read through the window, which retains it
+  /// with the lexer errors in front of it. The last text's errors have a `:` behind them. Where a window meets the end of input across such a run, the parse
   /// lexes the run a second time, a ruled exception that al8n/tokora#380 tracks.
   #[test]
   fn the_window_lexes_nothing_twice() {
@@ -4287,8 +4289,7 @@ mod lossless {
   }
 
   /// Where a test says nothing the list reads its head as it always did: a keyword at the end of
-  /// input, a `{` that nothing balances, a body with junk behind it, and a keyword behind a
-  /// keyword.
+  /// input, a `{` that nothing balances, and a body with junk behind it.
   #[test]
   fn a_headers_list_reads_as_before_where_no_test_holds() {
     for (text, kept, reports) in [
@@ -4304,12 +4305,38 @@ mod lossless {
         &["scalar S"][..],
         3,
       ),
-      ("scalar A @d(x: 1 type scalar S", &["scalar S"][..], 1),
     ] {
       let answer = read(text);
       assert_eq!(answer.reports, reports, "{text}");
       assert_eq!(definitions(&answer.tree), kept, "{text}");
     }
+  }
+
+  /// A keyword behind a keyword: once the list cannot go on, the first heads an item by its
+  /// declaration's own rule, so `type scalar` is an object named `scalar` (Codex #323 R3). The list
+  /// ends in front of it, with the `:` its name misses reported at `scalar`, where the syntactic
+  /// layer reports it; the object is read bodiless, and the `S` behind it is the root's junk.
+  #[test]
+  fn a_keyword_behind_a_keyword_heads_an_item_by_its_own_rule() {
+    let text = "scalar A @d(x: 1 type scalar S";
+    let answer = read(text);
+    assert_eq!(answer.reports, 2, "{text}");
+    assert_eq!(
+      definitions(&answer.tree),
+      ["scalar A @d(x: 1", "type scalar"],
+      "{text}"
+    );
+    let at = text.find("scalar S").expect("the second keyword");
+    assert_eq!(
+      error_starts(&parse_at("type-system", text)).first(),
+      Some(&at),
+      "{text}"
+    );
+    assert_eq!(
+      syntactic_first(text).map(|(_, span)| span),
+      Some(at..at + "scalar".len()),
+      "{text}"
+    );
   }
 
   /// In a module a header's list stands one brace deep and still ends in front of its owner's
@@ -5781,8 +5808,8 @@ mod lossless {
   /// window can leave the stop without it: under every produce-event budget the parse either stops
   /// before the report, with the budget's refusal its one error, or lends the `:` missing at `S`
   /// first. A window the refusal cuts short is no answer, and the member's own read meets the
-  /// refusal. In the last two texts the token behind `scalar` stands past the cache, no stop is
-  /// made, and the member misses its `:` there itself.
+  /// refusal. In the last two texts the description is the member's, and the stop is made at its
+  /// name, behind it, as at an undescribed member's.
   #[test]
   fn a_stops_report_comes_from_the_window_that_found_it() {
     for text in [
@@ -6329,7 +6356,8 @@ mod lossless {
   /// identifier rule once the production cannot go on, so `const type` is a constant; a mixed
   /// root's shorthand operation starts at a `{` the production cannot take; the first type
   /// argument asks as the others do; a union's members behind a header list that lost its `)` are
-  /// read as types; and a described constant is read across the trivia behind its description.
+  /// read as types; and a constant behind a described member's description is read at the
+  /// member's name, the description staying the member's (Codex #323 R4).
   #[test]
   fn where_an_item_starts_reads_names_braces_first_arguments_and_trivia() {
     let cases: [(&str, bool, Range<usize>, &[(K, &str)]); 4] = [
@@ -6365,8 +6393,8 @@ mod lossless {
         false,
         25..26,
         &[
-          (K::DirectiveDefinition, "directive @d("),
-          (K::ConstDefinition, "\"doc\" const C: T = 1"),
+          (K::DirectiveDefinition, "directive @d(\"doc\""),
+          (K::ConstDefinition, "const C: T = 1"),
         ],
       ),
     ];
@@ -6507,11 +6535,11 @@ mod lossless {
     }
   }
 
-  /// Codex #323 R4: the look-ahead that reads the head of an item behind a description takes no
-  /// blank against its reach, among the tokens it takes again as behind them, so a run of blanks
-  /// of any length between a description and the constant behind it leaves the constant whole, at
-  /// both roots, and both layers' first error at the constant's name, where the argument's `:` is
-  /// missing.
+  /// Codex #323 R4: a run of blanks of any length between a described member's description and a
+  /// constant behind it is crossed by the member's own read, and the member's name is then asked
+  /// whether an item starts there, as an undescribed member's is: the constant is kept whole, at
+  /// both roots, its description the member's, and both layers' first error is at the constant's
+  /// name, where the member's `:` is missing. Nothing is read ahead of the description.
   #[test]
   fn a_described_item_behind_any_run_of_blanks_is_read() {
     for blanks in [1, 255, 256, 257, 300, 1_000] {
@@ -6522,8 +6550,8 @@ mod lossless {
         assert_eq!(
           counted(&tree),
           [
-            (K::DirectiveDefinition, String::from("directive @d(")),
-            (K::ConstDefinition, format!("\"doc\"{gap}const C: T = 1")),
+            (K::DirectiveDefinition, String::from("directive @d(\"doc\"")),
+            (K::ConstDefinition, String::from("const C: T = 1")),
           ],
           "{root}, {blanks} blanks"
         );
@@ -6587,6 +6615,97 @@ mod lossless {
         "{text}"
       );
     }
+  }
+
+  /// Inside a definition's body no item starts: its loop reads members, a name spelled like a
+  /// keyword among them, so a value in a member's default that ended in front of `type g` would
+  /// leave the head to a member that reports it a second time. Each value reads on instead, and no
+  /// two errors share a span, at both roots; both layers' first error is the field's `:` missing
+  /// at `g` (the short runs' D5 at a field's default, Codex #323 R4).
+  #[test]
+  fn a_value_inside_a_body_leaves_no_head_to_an_item() {
+    for text in [
+      "type T { f: T = { type g: T }",
+      "type T { f: T = { type g: T } }",
+      "type T { f: T = { 1 type g: T }",
+      "type T { f: T = A { type g: T }",
+    ] {
+      let at = text.find(" g:").expect("the name behind `type`") + 1;
+      for (root, _, mut errors) in at_both_roots(text) {
+        errors.sort_by_key(|span| (span.start, span.end));
+        assert!(
+          errors.windows(2).all(|pair| pair[0] != pair[1]),
+          "{root} {text}: {errors:?}"
+        );
+      }
+      let first = syntactic_first(text).map(|(_, span)| span);
+      assert_eq!(
+        first,
+        lent(&Lossless::new(), text)
+          .first()
+          .map(|(_, span)| span.clone()),
+        "{text}"
+      );
+      if !text.contains("{ 1") {
+        assert_eq!(first, Some(at..at + 1), "{text}");
+      }
+    }
+  }
+
+  /// A shorthand query's head is its whole selection set: a `{` that nothing balances ahead is no
+  /// query's, so a value left open in front of it reads it as it always did, and no `{` carries
+  /// both the value's report and the query's (the short runs' D5 at a mixed root, Codex #323 R4).
+  /// Where the `}` balances it, the query is kept, as `where_an_item_starts_reads_names_braces_
+  /// first_arguments_and_trivia` pins.
+  #[test]
+  fn a_shorthand_query_left_open_is_no_item() {
+    for text in [
+      "const X: T = { {\nscalar Z",
+      "const X: T = { { A\nscalar Z",
+      "const X: T = { 1 {\nscalar Z",
+      "enum E { A } = { ) {\nscalar Z",
+      "const X: T = A < {\nscalar Z",
+      "const X: T = type < {\nscalar Z",
+    ] {
+      let parse = parse_at("mixed", text);
+      let tree: SyntaxNode = parse.syntax();
+      assert!(!holds(&tree, K::OperationDefinition), "{text}");
+      let mut starts = error_starts(&parse);
+      starts.sort_unstable();
+      assert!(
+        starts.windows(2).all(|pair| pair[0] != pair[1]),
+        "{text}: {starts:?}"
+      );
+      assert_eq!(
+        starts.first().copied(),
+        syntactic_first_mixed(text).map(|(_, span, _)| span.start),
+        "{text}"
+      );
+    }
+  }
+
+  /// Type arguments left open at an item's end, in front of a shorthand query whose `}` balances
+  /// it, end there with their `>` reported missing at the `{`, and the typed object is built with
+  /// no body: the query is the mixed root's, and the `{` carries one report (Codex #323 R4).
+  #[test]
+  fn type_arguments_left_open_leave_a_shorthand_query_behind_them() {
+    let text = "const X: T = A < { f }";
+    let parse = parse_at("mixed", text);
+    let tree: SyntaxNode = parse.syntax();
+    assert_eq!(
+      counted(&tree),
+      [
+        (K::ConstDefinition, String::from("const X: T = A <")),
+        (K::OperationDefinition, String::from("{ f }")),
+      ],
+      "{text}"
+    );
+    assert_eq!(error_starts(&parse), [17], "{text}");
+    assert_eq!(
+      syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+      Some((String::from("smear::syntax::unexpected-token"), 17..18)),
+      "{text}"
+    );
   }
 
   /// al8n/smear#326's residue, by design: a run left open reads an item's head as its own

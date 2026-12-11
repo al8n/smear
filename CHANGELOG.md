@@ -40,10 +40,13 @@ All notable changes to Smear are documented in this file.
     `:` or `=>` reported where the syntactic layer reports it. Where the production can go on with
     a name an item's keyword spells, it does, as the syntactic layer's grammar does: a map's key
     `schema { f: 1 }`, a list's member `scalar(1)`. Where it cannot, an item's name follows its
-    declaration's own rule, so `const type: Int` is a constant, and at a mixed root a `{` begins a
-    shorthand query. The tokens behind the head are read across any run of trivia, which counts
-    against no look-ahead's reach. A part a constant misses goes on from any type's head behind
-    it, a root's sigil and a leading `::` among them.
+    declaration's own rule, so `const type: Int` is a constant, and at a mixed root a `{` that the
+    `}` balancing it answers begins a shorthand query. Inside a definition's body no item starts,
+    since its loop reads members. A described member of a directive definition's own list is asked
+    at its name, behind its description, which stays the member's. The tokens behind the head are
+    read across any run of trivia, which counts against no look-ahead's reach. A part a constant
+    misses goes on from any type's head behind it, a root's sigil and a leading `::` among
+    them.
 - `smear-compiler`: a GraphQLx constant or type alias is reported as
   `smear::graphqlx::unknown-item` by the collect walk, which declares nothing of either, until the
   analyzer gives each its meaning. A file has one such report, at the first item or form the
@@ -54,9 +57,9 @@ All notable changes to Smear are documented in this file.
   `smear::syntax::leading-path-separator`, the syntactic layer's code, at every type's head but a
   type argument's own, where both refuse the token as unexpected, and reads the path behind the
   `::` as the type. Both layers refuse a value that starts with `::` the same way at every value's
-  head, a set's member, a map's key and a block's operand among them, where the syntactic layer's
-  block operand refused it as `smear::syntax::unexpected-token`; the lossless layer reads the value
-  behind the `::`, at an item's end as an item's end reads one.
+  head, a list's, a set's and a block's member and a map's key among them, where the syntactic
+  layer refused it in a list and at a block's operand as `smear::syntax::unexpected-token`; the
+  lossless layer reads the value behind the `::`, at an item's end as an item's end reads one.
 - `smear-parser`: GraphQLx refuses an angle list that holds nothing, `<>`, at its `>` as
   `smear::syntax::unexpected-token` in both layers, wherever one stands: type arguments, at every
   depth, and the parameters of a definition, an extension and an executable definition. The

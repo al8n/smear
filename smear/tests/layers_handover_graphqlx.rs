@@ -676,8 +676,8 @@ mod lossless {
     }
   }
 
-  /// A `::` at a block operand's head begins no operand, and both layers refuse it as they refuse
-  /// every head that begins none: one code, at one token.
+  /// A `::` at a block operand's head roots nothing, and both layers refuse it as at every value's
+  /// head, `leading-path-separator` (Codex #323 R3): one code, at one token.
   #[test]
   fn a_leading_separator_in_a_block_is_one_code_in_both_layers() {
     let (ours, theirs, _) = said("input I { a: T = const { ::X } }");
@@ -685,7 +685,7 @@ mod lossless {
     assert_eq!(code_and_span(&ours), code_and_span(&theirs));
     assert_eq!(
       code_and_span(&ours),
-      "smear::syntax::unexpected-token at 25..27"
+      "smear::syntax::leading-path-separator at 25..27"
     );
   }
 

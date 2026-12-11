@@ -158,28 +158,66 @@ lossless_production! {
         if starts_description(peek_kind::<Src, Ctx>(inp)?) {
           description::<Src, Ctx>(inp)?;
         }
-        expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        expect::<Src, Ctx>(inp, Kind::Colon)?;
-        type_ref::<Src, Ctx>(inp, konst.type_at())?;
-        // Dispatched on a peek rather than attempted, so the `=` is consumed *inside* the
-        // `DefaultValue` node and an absent default opens nothing.
-        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal) {
-          default_value::<Src, Ctx>(inp, konst, member)?;
-          // After a written default, what goes on with an expression offers a block, and the run
-          // reads on beside the `DefaultValue`, in the member's node. The read crosses what the
-          // directives' own probe crosses there, in the same node.
-          if konst.is_schema()
-            && let Some(head) = peek_kind::<Src, Ctx>(inp)?
-            && (continues_an_expression(head)
-              || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?))
-          {
-            expression_run::<Src, Ctx>(inp, RunAt::AfterMember(member))?;
-          }
-        }
-        directives::<Src, Ctx>(inp, konst)
+        input_value_tail::<Src, Ctx>(inp, konst, member)
       },
     )
     .parse_input(inp)
+  }
+
+  /// A described member of a directive definition's own list on `owner`'s header, whose `(` the
+  /// brace count `open_at` stood at: [`input_value_definition`], with the question
+  /// [`recover::name_ends_header`] asks of an undescribed member asked at its name, behind the
+  /// description. Where the list ends there, `ends` says so, the `:` the name misses is reported
+  /// at the token behind it, and the member holds its description alone (Codex #323 R3, R4).
+  ///
+  /// The description is the member's either way. Nothing is read ahead of it, so a valid described
+  /// member lexes nothing twice, and the run of trivia behind it, of any length, is crossed by the
+  /// member's own read before the name is asked of.
+  fn described_header_member<'inp, Src, Ctx>(
+    inp,
+    konst: Constness,
+    open_at: usize,
+    owner: impl Header,
+    ends: &mut bool,
+  ) {
+    node(
+      K::InputValueDefinition.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        description::<Src, Ctx>(inp)?;
+        if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Identifier) {
+          recover::name_ends_header::<Src, Ctx>(inp, open_at, owner, konst.policy(), ends)?;
+          if *ends {
+            return Ok(());
+          }
+        }
+        input_value_tail::<Src, Ctx>(inp, konst, Member::InParens)
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// What an input value definition reads behind its description: `Name : Type DefaultValue?
+  /// Directives[Const]?`, into the node its caller opened.
+  fn input_value_tail<'inp, Src, Ctx>(inp, konst: Constness, member: Member) {
+    expect::<Src, Ctx>(inp, Kind::Identifier)?;
+    expect::<Src, Ctx>(inp, Kind::Colon)?;
+    type_ref::<Src, Ctx>(inp, konst.type_at())?;
+    // Dispatched on a peek rather than attempted, so the `=` is consumed *inside* the
+    // `DefaultValue` node and an absent default opens nothing.
+    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal) {
+      default_value::<Src, Ctx>(inp, konst, member)?;
+      // After a written default, what goes on with an expression offers a block, and the run
+      // reads on beside the `DefaultValue`, in the member's node. The read crosses what the
+      // directives' own probe crosses there, in the same node.
+      if konst.is_schema()
+        && let Some(head) = peek_kind::<Src, Ctx>(inp)?
+        && (continues_an_expression(head)
+          || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?))
+      {
+        expression_run::<Src, Ctx>(inp, RunAt::AfterMember(member))?;
+      }
+    }
+    directives::<Src, Ctx>(inp, konst)
   }
 
   /// `( InputValueDefinition+ )`
@@ -226,10 +264,10 @@ lossless_production! {
   /// unclosed in front of what `owner` reads next and in front of the start of a definition:
   /// `directive.rs`'s `header_arguments`, with an input value for the member.
   ///
-  /// A description's string is that member's head as well as a name, so its question stands in
-  /// front of the member as the name's does, decided through the peek window by
-  /// [`recover::description_ends_header`]: the description of a definition that starts behind it
-  /// ends the list. Every other arm is [`arguments_definition`]'s own, in its order.
+  /// A description's string is the head of a described member, which the list reads whole and
+  /// asks the name's question of behind it, by [`described_header_member`]: the list ends in front
+  /// of a definition that starts at the name, and the description stays the member's. Every
+  /// other arm is [`arguments_definition`]'s own, in its order.
   fn header_arguments_definition<'inp, Src, Ctx>(inp, konst: Constness, owner: impl Header) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
@@ -251,28 +289,26 @@ lossless_production! {
             Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
               return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
             }
-            Some(head @ (Kind::Identifier | Kind::InlineString | Kind::BlockString)) => {
+            Some(Kind::Identifier) => {
               let mut ends = false;
-              if head == Kind::Identifier {
-                recover::name_ends_header::<Src, Ctx>(
-                  inp,
-                  open_at,
-                  owner,
-                  konst.policy(),
-                  &mut ends,
-                )?;
-              } else {
-                recover::description_ends_header::<Src, Ctx>(
-                  inp,
-                  open_at,
-                  konst.policy(),
-                  &mut ends,
-                )?;
-              }
+              recover::name_ends_header::<Src, Ctx>(
+                inp,
+                open_at,
+                owner,
+                konst.policy(),
+                &mut ends,
+              )?;
               if ends {
                 return Ok(());
               }
               input_value_definition::<Src, Ctx>(inp, konst, Member::InParens)?
+            }
+            Some(Kind::InlineString | Kind::BlockString) => {
+              let mut ends = false;
+              described_header_member::<Src, Ctx>(inp, konst, open_at, owner, &mut ends)?;
+              if ends {
+                return Ok(());
+              }
             }
             Some(head @ (Kind::LBrace | Kind::At | Kind::Equal))
               if recover::asks(owner, head) && inp.state().brace_depth() == open_at =>
@@ -333,6 +369,9 @@ lossless_production! {
 
   /// `{ FieldDefinition+ }`
   fn fields_definition<'inp, Src, Ctx>(inp, konst: Constness) {
+    // The body's loop reads members, a name spelled like a keyword among them: no item starts
+    // inside it.
+    let konst = konst.in_body();
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -366,6 +405,9 @@ lossless_production! {
   /// shared one, because the two blocks admit different members and a typed accessor that had to
   /// distinguish them at run time would be paying for a difference the grammar already makes.
   fn input_fields_definition<'inp, Src, Ctx>(inp, konst: Constness) {
+    // The body's loop reads members, a name spelled like a keyword among them: no item starts
+    // inside it.
+    let konst = konst.in_body();
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -557,6 +599,9 @@ lossless_production! {
 
   /// `{ EnumValueDefinition+ }`
   fn enum_values_definition<'inp, Src, Ctx>(inp, konst: Constness) {
+    // The body's loop reads members, a name spelled like a keyword among them: no item starts
+    // inside it.
+    let konst = konst.in_body();
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -612,6 +657,9 @@ lossless_production! {
 
   /// `{ RootOperationTypeDefinition+ }`
   fn root_operation_types_definition<'inp, Src, Ctx>(inp, konst: Constness) {
+    // The body's loop reads members, a name spelled like a keyword among them: no item starts
+    // inside it.
+    let konst = konst.in_body();
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
