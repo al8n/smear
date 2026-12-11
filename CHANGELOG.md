@@ -68,7 +68,13 @@ All notable changes to Smear are documented in this file.
   type arguments, `fragment<U> F on X`, in both layers: at an operation's or a fragment's keyword
   followed by `<`, the token behind the arguments decides, a `:` a predicate's, so `fragment<U>: B`
   is still a predicate. At any other name followed by `<` a predicate stands, as before, and an
-  error inside its arguments is reported where it stands.
+  error inside its arguments is reported where it stands. The syntactic layer reads the token
+  behind a predicate alone, and the one behind that only where the first may begin another
+  predicate, so a lexical error behind the clause's end is reported where the parse reads it.
+- `smear-parser`: the GraphQLx lossless layer refuses a `set!` or a `map!` with no `{` at the `{`
+  it is missing, as the syntactic layer does, under any nesting ceiling: it takes the level a
+  body costs only once the `{` is there, and no longer stops the document with
+  `smear::syntax::nesting-limit` at a list that fills the ceiling.
 - `smear-parser`: GraphQLx refuses an angle list that holds nothing, `<>`, at its `>` as
   `smear::syntax::unexpected-token` in both layers, wherever one stands: type arguments, at every
   depth, and the parameters of a definition, an extension and an executable definition. The

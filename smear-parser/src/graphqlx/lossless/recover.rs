@@ -1037,7 +1037,7 @@ const fn fits(depth: usize, limitation: usize, stack: usize) -> bool {
 /// one. What it lexes there, with everything else it lexes, is left out of the recovery scan
 /// allowance and counted by the look-ahead meter instead, which bounds the runs the cap cannot:
 /// `crate::lossless::recover::allowances` reads both.
-const LOOK_AHEAD_CAP: usize = 256;
+pub(crate) const LOOK_AHEAD_CAP: usize = 256;
 
 /// The last place of the peek window [`window_at`] reads, the head at 0, where the cache retains
 /// that many: the window holds five tokens.
@@ -1574,18 +1574,21 @@ where
   }
 }
 
-/// The probe frontier of one loop that asks [`item_start`] at its heads (Codex #323 R6): the
-/// tokens that are no trivia the last probe that read read behind its head, in order, through the
-/// window or its one look-ahead, and whether a read past them could find more.
+/// The probe frontier of one loop that asks [`item_start`] at its heads (Codex #323 R6, R7): the
+/// tokens that are no trivia the last probe that read read from its head on, the head first, in
+/// order, through the window and its one look-ahead, and how that read ended.
 ///
-/// A probe whose head is among them decides on the tokens behind it here and reads nothing, so
-/// the probes at two heads of one run, the second behind the first within the first's read, lex
-/// the trivia between those tokens once between them, and the parse lexes it once more. Where the
-/// tokens here run out before its decision, its read is cut there as a spent reach cuts one, and
-/// where the read that left them met the end of input, it ends there as that read did: either way
-/// it lexes nothing past them, since every token it could read there would be lexed a third time.
-/// On valid input that changes no answer: no item starts inside a run that closes. A probe whose
-/// head is not among them reads as it always did, and what it reads replaces them.
+/// A probe reads until its own decision is settled and, behind it, the decision of every head it
+/// read that a probe of the same loop may ask at, a description or a keyword the loop reads: so a
+/// head behind it finds the tokens its decision asks of here, and its probe lexes nothing. The
+/// probes at the heads of one run lex the trivia between their tokens once between them, and the
+/// parse lexes it once more. No deciding token is skipped: a head whose decision the tokens here
+/// do not settle, where the read that left them stopped short of it, reads for itself, as a head
+/// that is not here does. Only a read the reach cut, at [`LOOK_AHEAD_CAP`], leaves such a head,
+/// and its own read then lexes again what lies between the cache and the frontier's end: at most
+/// the two tokens behind the head the earlier read took and the trivia among them, once in a reach.
+/// Where the read that left them met the end of input, or the look-ahead meter was shut, a head
+/// whose decision runs past them reads them as that read did.
 ///
 /// A member's speculation that is given back, a name's with no `:` behind it or a map key's whose
 /// next token settles nothing, hands what it read to the probe at the same head through it, by
@@ -1594,47 +1597,42 @@ where
 /// probe holds its own, so no probe reads a frontier another loop left.
 #[derive(Debug)]
 pub(crate) struct Frontier<T> {
-  read: [Option<Behind<T>>; HEAD_TOKENS],
-  /// Whether a read past the tokens here could find more: not where the read that left them met
-  /// the end of input, a stop or an error.
-  cut: bool,
+  read: std::vec::Vec<Behind<T>>,
+  ended: Ended,
 }
 
 impl<T> Default for Frontier<T> {
   fn default() -> Self {
     Self {
-      read: Default::default(),
-      cut: true,
+      read: std::vec::Vec::new(),
+      ended: Ended::Read,
     }
   }
 }
 
 impl<T> Frontier<T> {
   /// The tokens recorded behind the token that starts at `head`, where it is one of them.
-  fn behind(&self, head: usize) -> Option<[Option<Behind<T>>; HEAD_TOKENS]>
-  where
-    T: Clone,
-  {
-    let index = self.read.iter().position(|slot| {
-      slot
-        .as_ref()
-        .is_some_and(|seen| seen.found.span.start() == head)
-    })?;
-    let mut behind: [Option<Behind<T>>; HEAD_TOKENS] = Default::default();
-    for (slot, seen) in behind.iter_mut().zip(self.read.iter().skip(index + 1)) {
-      slot.clone_from(seen);
-    }
-    Some(behind)
+  fn behind(&self, head: usize) -> Option<&[Behind<T>]> {
+    let index = self
+      .read
+      .iter()
+      .position(|seen| seen.found.span.start() == head)?;
+    self.read.get(index + 1..)
   }
 
-  /// Records `token`, the next token a probe that reads read behind its head.
-  fn record(&mut self, token: &Behind<T>)
-  where
-    T: Clone,
-  {
-    if let Some(slot) = self.read.iter_mut().find(|slot| slot.is_none()) {
-      *slot = Some(token.clone());
-    }
+  /// Whether the tokens behind a head, `behind`, settle the decision `first` begins, or no read
+  /// past them could find more for it: the read that left them met the end of input, or the
+  /// look-ahead meter was shut.
+  fn settles(&self, behind: &[Behind<T>], first: Settles) -> bool {
+    let mut settles = first;
+    behind.iter().any(|token| !settles.reads_on(token.kind))
+      || matches!(self.ended, Ended::Input | Ended::Meter)
+  }
+
+  /// Empties it for a read from a new head.
+  fn reset(&mut self) {
+    self.read.clear();
+    self.ended = Ended::Read;
   }
 
   /// What a member's speculation read and gave back, handed to the probe at the same head that
@@ -1646,18 +1644,18 @@ impl<T> Frontier<T> {
   where
     T: Clone,
   {
-    *self = Self::default();
-    for token in read.iter().flatten() {
-      self.record(token);
+    self.reset();
+    self.read.extend(read.iter().flatten().cloned());
+    if ended {
+      self.ended = Ended::Input;
     }
-    self.cut = !ended;
   }
 }
 
-/// Where [`item_start`]'s read of a head stands when it reads ahead, so that its one look-ahead
-/// stops at the token that settles the decision, as the loop that reads the window does, and lexes
-/// nothing behind it (Codex #323 R6): not behind a run's closer, which the read behind the run
-/// crosses next and an item's end may read ahead of again.
+/// Where the decision of one head stands in a read of the tokens behind it, as the loop in
+/// [`item_start`] reads them, so that a read stops at the token that settles it and lexes nothing
+/// behind it (Codex #323 R6): not behind a run's closer, which the read behind the run crosses
+/// next and an item's end may read ahead of again.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Settles {
   goes: Goes,
@@ -1670,6 +1668,19 @@ pub(crate) struct Settles {
 }
 
 impl Settles {
+  /// The decision of a head of `kind`, a description's where `described`, against `goes`, before
+  /// a token behind it is read: `None` where the production goes on past the head itself, which
+  /// settles it with nothing read.
+  fn new(goes: Goes, kind: Kind, described: bool) -> Option<Self> {
+    let stopped = !takes(goes, 0, kind)?;
+    Some(Self {
+      goes,
+      read: 1,
+      keyword_at: usize::from(described),
+      stopped,
+    })
+  }
+
   /// Whether the decision reads on behind a token of `kind`, the next it reads, as the loop in
   /// [`item_start`] does: not at a token the production goes on past, which decides it, and behind
   /// a token it stops at, only to the token behind the keyword.
@@ -1686,14 +1697,81 @@ impl Settles {
   }
 }
 
+/// The decisions one read of the tokens behind a head is still made for: the head's own, and,
+/// where `chain`, the decision of every head behind it that a probe of the same loop may ask at, a
+/// description or a keyword the loop's `policy` reads, each begun where its head is read. The read
+/// goes on while any is undecided. A head's decision asks of at most [`HEAD_TOKENS`] tokens behind
+/// it, so no more than that many are undecided at once.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reads {
+  goes: Goes,
+  policy: Policy,
+  chain: bool,
+  undecided: [Option<Settles>; HEAD_TOKENS],
+}
+
+impl Reads {
+  /// A read for the decision `first`, and where `chain`, for every head behind it.
+  fn new(goes: Goes, policy: Policy, first: Settles, chain: bool) -> Self {
+    let mut undecided = [None; HEAD_TOKENS];
+    undecided[0] = Some(first);
+    Self {
+      goes,
+      policy,
+      chain,
+      undecided,
+    }
+  }
+
+  /// A read of the one token behind a head.
+  fn one() -> Self {
+    let first = Settles {
+      goes: Goes::Closer,
+      read: 1,
+      keyword_at: 0,
+      stopped: true,
+    };
+    Self::new(Goes::Closer, Policy::SCHEMA, first, false)
+  }
+
+  /// Whether a decision is still undecided.
+  fn reads_on(&self) -> bool {
+    self.undecided.iter().any(Option::is_some)
+  }
+
+  /// A token of `kind`, spelled `spelled`, read: every undecided decision takes it, and where it
+  /// is a head a probe of the loop may ask at, its own decision begins behind it.
+  fn read(&mut self, kind: Kind, spelled: Option<Keyword>) {
+    for slot in &mut self.undecided {
+      if let Some(settles) = slot
+        && !settles.reads_on(kind)
+      {
+        *slot = None;
+      }
+    }
+    let described = matches!(kind, Kind::InlineString | Kind::BlockString);
+    let head =
+      described || (kind == Kind::Identifier && dispatches(spelled, self.policy.executable));
+    if self.chain
+      && head
+      && let Some(settles) = Settles::new(self.goes, kind, described)
+      && let Some(slot) = self.undecided.iter_mut().find(|slot| slot.is_none())
+    {
+      *slot = Some(settles);
+    }
+  }
+}
+
 /// How a read of the tokens behind a head ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ended {
-  /// It read every token it was asked for, or the one that settles its decision: a read past it
-  /// could find more.
+  /// Every decision it was made for is decided: a read past it could find more.
   Read,
-  /// Its budget ran out first: the look-ahead meter shut, or the reach spent.
-  Spent,
+  /// The reach ran out first, at [`LOOK_AHEAD_CAP`].
+  Reach,
+  /// The look-ahead meter was shut, and nothing past the cache was read; or the read was not to
+  /// read past the cache.
+  Meter,
   /// The end of input, a stop or an error ended it.
   Input,
 }
@@ -2001,12 +2079,10 @@ lossless_production! {
     let mut past = false;
     window_behind::<Src, Ctx>(inp, at, out, &mut past)?;
     if out.is_none() && past && read_on {
-      let mut read: [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS] =
-        Default::default();
-      let mut ended = Ended::Read;
-      looks_behind::<Src, Ctx>(inp, at, 1, None, &mut read, &mut ended)?;
-      *out = read[0].take();
-      *cut = out.is_none() && ended == Ended::Spent;
+      let mut read = Frontier::default();
+      looks_behind::<Src, Ctx>(inp, at, &mut Reads::one(), &mut read)?;
+      *out = read.read.into_iter().next();
+      *cut = out.is_none() && matches!(read.ended, Ended::Reach | Ended::Meter);
     }
     Ok(())
   }
@@ -2054,63 +2130,98 @@ lossless_production! {
     Ok(())
   }
 
-  /// Up to `want` tokens that are no trivia behind the peek window's `at`, in `out` from its first
-  /// slot, read by ONE look-ahead, given back, that takes the tokens up to `at`'s and crosses the
-  /// trivia among and behind them, the tokens that are no trivia within [`LOOK_AHEAD_CAP`] and the
-  /// trivia with no charge, as [`tokens_behind_ahead`] does. A probe that must read past the cache
-  /// reads every token it may still ask of in this one look-ahead, and with `settles`, no token
-  /// behind the one that settles its decision, so it lexes what it reads there once more than the
-  /// parse does and no more (al8n/tokora#401 is what would let it lex nothing again). `ended` says
-  /// how the read ended: the reach ran out, or the look-ahead meter is shut and nothing was read;
-  /// or the input ended, where a stop or an error is no evidence, and leaves `out` empty.
+  /// The tokens that are no trivia behind the peek window's `at`, pushed onto `frontier` in order,
+  /// read by ONE look-ahead, given back, that takes the tokens up to `at`'s and crosses the trivia
+  /// among and behind them, the tokens that are no trivia within [`LOOK_AHEAD_CAP`] and the trivia
+  /// with no charge, as [`tokens_behind_ahead`] does. It reads while `reads` has a decision
+  /// undecided, and no token behind the one that decides the last, so a probe that must read past
+  /// the cache lexes what it reads there once more than the parse does and no more
+  /// (al8n/tokora#401 is what would let it lex nothing again). The frontier's end says how the read
+  /// ended: every decision decided, the reach spent, the look-ahead meter shut with nothing read,
+  /// or the input ended, where a stop or an error is no evidence, and leaves nothing pushed.
   fn looks_behind<'inp, Src, Ctx>(
     inp,
     at: usize,
-    want: usize,
-    settles: Option<Settles>,
-    out: &mut [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS],
-    ended: &mut Ended,
+    reads: &mut Reads,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
   ) {
-    *ended = Ended::Read;
     // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
     let (_, look_ahead_open) = crate::lossless::recover::allowances(
       inp.token_budget(),
       inp.state().token().tokens(),
     );
     if !look_ahead_open {
-      *ended = Ended::Spent;
+      frontier.ended = Ended::Meter;
       return Ok(());
     }
     #[cfg(all(test, feature = "std"))]
     let from = *inp.offset();
+    let kept = frontier.read.len();
+    let read = &mut frontier.read;
     // Taken back always, as the location rule's look-ahead is: a stop or an error is no evidence,
     // and the parse meets it where it stands.
-    let (read, how) = inp.look_ahead(|inp| {
+    let (done, how) = inp.look_ahead(|inp| {
       let mut reach = Reach::new();
-      let mut read: [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS] =
-        Default::default();
       let mut how = Ended::Read;
-      let done = tokens_behind_ahead::<Src, Ctx>(
-        inp,
-        at + 1,
-        want,
-        settles,
-        &mut reach,
-        &mut read,
-        &mut how,
-      );
+      let done = tokens_behind_ahead::<Src, Ctx>(inp, at + 1, reads, &mut reach, read, &mut how)
+        .is_ok();
       #[cfg(all(test, feature = "std"))]
       relex::record("item head", from, *inp.offset());
-      if done.is_err() {
-        read = Default::default();
+      if !done {
         how = Ended::Input;
       } else if reach.spent() {
-        how = Ended::Spent;
+        how = Ended::Reach;
       }
-      (read, how)
+      (done, how)
     });
-    *out = read;
-    *ended = how;
+    if !done {
+      frontier.read.truncate(kept);
+    }
+    frontier.ended = how;
+    Ok(())
+  }
+
+  /// A read of the tokens behind the head, from scratch, onto `frontier`, which holds the head and
+  /// then what is read: through the window, each token as [`window_at`] reads it, and where
+  /// `read_on` and the window does not reach, by ONE look-ahead, [`looks_behind`], for the rest. It
+  /// reads while a decision is undecided, the head's, `first`, and that of every head behind it a
+  /// probe of the loop may ask at, so that the loop's later probes read here.
+  fn read_behind<'inp, Src, Ctx>(
+    inp,
+    policy: Policy,
+    first: Settles,
+    read_on: bool,
+    frontier: &mut Frontier<GraphqlxLosslessToken<'inp, Src>>,
+  ) {
+    frontier.reset();
+    let mut head = None;
+    head_seen::<Src, Ctx>(inp, &mut head)?;
+    let Some(head) = head else {
+      frontier.ended = Ended::Input;
+      return Ok(());
+    };
+    frontier.read.push(head);
+    let mut reads = Reads::new(first.goes, policy, first, true);
+    let mut at = 0;
+    while reads.reads_on() {
+      let mut behind = None;
+      let mut past = false;
+      window_behind::<Src, Ctx>(inp, at, &mut behind, &mut past)?;
+      match behind {
+        Some(token) => {
+          at = token.at;
+          reads.read(token.kind, token.spelled);
+          frontier.read.push(token);
+        }
+        None if past && read_on => return looks_behind::<Src, Ctx>(inp, at, &mut reads, frontier),
+        // The window came back short, at the end of input or at a stop, past which nothing is
+        // read; or it does not reach, and no look-ahead is made.
+        None => {
+          frontier.ended = if past { Ended::Meter } else { Ended::Input };
+          return Ok(());
+        }
+      }
+    }
     Ok(())
   }
 
@@ -2127,13 +2238,13 @@ lossless_production! {
   /// undecided, which is left to the document. Everywhere else [`Start::No`], and the
   /// production reads on: where it takes the head's first tokens, `type ::` going on as a path,
   /// and where a token it asks of is not read. Each token behind the head's first is read through
-  /// the window, and where `read_on`, past it by one look-ahead that reads every token the decision
-  /// may still ask of and none behind the one that settles it, as [`Settles`] says, across any
-  /// trivia; where `frontier`, the loop's, holds the tokens behind the head, the decision reads
-  /// them there and lexes nothing, as [`Frontier`] says. Where the token behind the keyword is not
-  /// read because the read's budget ran out, the keyword is kept, since the production cannot go on
-  /// there anyway. Nothing is consumed. The one predicate of where an item starts: see the section
-  /// above.
+  /// the window, and where `read_on`, past it by one look-ahead, across any trivia; the read goes
+  /// on while this decision, or that of a head behind it a probe of the same loop may ask at, is
+  /// undecided, and reads no token behind the one that decides the last, as [`Reads`] says. Where
+  /// `frontier`, the loop's, holds what this decision asks of, the decision reads it there and
+  /// lexes nothing, as [`Frontier`] says. Where the token behind the keyword is not read because
+  /// the read's budget ran out, the keyword is kept, since the production cannot go on there
+  /// anyway. Nothing is consumed. The one predicate of where an item starts: see the section above.
   fn item_start<'inp, Src, Ctx>(
     inp,
     policy: Policy,
@@ -2183,82 +2294,41 @@ lossless_production! {
     }
     // The shape asks of the keyword, behind a description where one stands, and the token behind.
     let keyword_at = usize::from(described);
+    let first = Settles {
+      goes,
+      read: 1,
+      keyword_at,
+      stopped: stop.is_some(),
+    };
+    // The loop's frontier: where the last probe that read read this head and what this decision
+    // asks of, the decision reads it there and nothing is lexed. Anywhere else this probe reads
+    // from the head on, for its own decision and those of the heads behind it, and what it reads
+    // is the frontier.
+    let head_at = inp.peek_head_map(|token| token.span.start())?;
+    let settled = head_at
+      .and_then(|at| frontier.behind(at))
+      .is_some_and(|behind| frontier.settles(behind, first));
+    if !settled {
+      read_behind::<Src, Ctx>(inp, policy, first, read_on, frontier)?;
+    }
+    let behind = head_at
+      .and_then(|at| frontier.behind(at))
+      .unwrap_or_default();
+    let cut = matches!(frontier.ended, Ended::Reach | Ended::Meter);
     let mut read = 1;
     let mut kept = false;
-    // What the one look-ahead read, where the window did not reach: every token the decision may
-    // still ask of, read together, so that what the probe reads past the cache it lexes once.
-    let mut ahead: [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS] =
-      Default::default();
-    let mut looked = false;
-    let mut next = 0;
-    let mut spent = false;
-    // The loop's frontier: where the last probe that read read this head, the tokens behind it are
-    // the ones it read, and this probe reads nothing; where they run out, its read is cut as that
-    // read left it. Anywhere else this probe reads, and what it reads is the frontier.
-    let head_at = inp.peek_head_map(|token| token.span.start())?;
-    match head_at.and_then(|at| frontier.behind(at)) {
-      Some(behind) => {
-        ahead = behind;
-        looked = true;
-        spent = frontier.cut;
-      }
-      None => *frontier = Frontier::default(),
-    }
     while (stop.is_none() && read < HEAD_TOKENS) || read <= keyword_at + 1 {
-      let mut behind = None;
-      let mut cut = false;
-      if looked {
-        behind = ahead.get_mut(next).and_then(Option::take);
-        next += 1;
-        cut = behind.is_none() && spent;
-      } else {
-        let mut past = false;
-        window_behind::<Src, Ctx>(inp, tokens[read - 1].2, &mut behind, &mut past)?;
-        if let Some(token) = &behind {
-          frontier.record(token);
-        } else if past && read_on {
-          looked = true;
-          let settles = Settles {
-            goes,
-            read,
-            keyword_at,
-            stopped: stop.is_some(),
-          };
-          let mut ended = Ended::Read;
-          looks_behind::<Src, Ctx>(
-            inp,
-            tokens[read - 1].2,
-            HEAD_TOKENS - read,
-            Some(settles),
-            &mut ahead,
-            &mut ended,
-          )?;
-          spent = ended == Ended::Spent;
-          // All the look-ahead read is recorded, and whether a read past it could find more.
-          for token in ahead.iter().flatten() {
-            frontier.record(token);
-          }
-          frontier.cut = ended != Ended::Input;
-          behind = ahead[0].take();
-          next = 1;
-          cut = behind.is_none() && spent;
-        } else {
-          // The window came back short, at the end of input or at a stop, past which nothing is
-          // read; or it does not reach, and no look-ahead is made.
-          frontier.cut = past;
-        }
-      }
-      let Some(behind) = behind else {
+      let Some(token) = behind.get(read - 1) else {
         // A token the production's answer waits on is no evidence; one the shape alone asks of
         // keeps the keyword where only the budget stopped the read.
         kept = stop.is_some() && cut && read == keyword_at + 1;
         break;
       };
-      tokens[read] = (behind.kind, behind.spelled, behind.at);
+      tokens[read] = (token.kind, token.spelled, token.at);
       if stop.is_none() {
-        match takes(goes, read, behind.kind) {
+        match takes(goes, read, token.kind) {
           None => return Ok(()),
-          Some(false) => stop = Some(Some(behind.found)),
+          Some(false) => stop = Some(Some(token.found.clone())),
           Some(true) => {}
         }
       }
@@ -2487,7 +2557,7 @@ lossless_production! {
       let head_at = inp.peek_head_map(|token| token.span.start())?;
       let mut behind = None;
       match head_at.and_then(|at| frontier.behind(at)) {
-        Some(mut read) => behind = read[0].take(),
+        Some(read) => behind = read.first().cloned(),
         None => token_behind::<Src, Ctx>(inp, 0, true, &mut behind, &mut false)?,
       }
       if let Some(behind) = behind
@@ -2759,6 +2829,14 @@ lossless_production! {
   /// reach spent, the answer is not "none" but "not decided", and the `{` is left to the document,
   /// which reads it as the query it may be: a production that cannot go on at the `{` discards
   /// nothing on a bound's account (Codex #323 R5).
+  ///
+  /// Only malformed input asks it: a `{` behind delimiters left open. Each delimiter left open in
+  /// front of the `{` asks it again as it ends there, so the query behind `depth` of them is read
+  /// ahead once by each: at most `depth` times [`LOOK_AHEAD_CAP`] tokens that are no trivia, a
+  /// stated bound beside the re-lex bound, which the test
+  /// `nested_open_lists_ask_a_shorthand_query_once_each` holds (Codex #323 R7, al8n/smear#326). An
+  /// answer handed from the innermost delimiter out would not be the outer ones' own: a delimiter
+  /// that goes on with the `{` asks no question of it.
   fn closes_ahead<'inp, Src, Ctx>(inp, closes: &mut bool) {
     // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
     let (_, look_ahead_open) = crate::lossless::recover::allowances(
@@ -2810,25 +2888,22 @@ lossless_production! {
     }
   }
 
-  /// Ahead, the first `want` tokens that are no trivia behind the `taken` tokens at the head, for
+  /// Ahead, the tokens that are no trivia behind the `taken` tokens at the head, for
   /// [`looks_behind`]: those are taken, whatever each is, and the trivia among and behind them
   /// crossed. Only a token that is no trivia is taken within `reach`: the reach bounds what the
   /// read decides on, and trivia decides nothing, so a run of blanks of any length in front of the
-  /// head's next token leaves it read (Codex #323 R4). Each read token is in `out`, read as
-  /// [`window_at`] reads one, its place counted from the head; the last is read and not taken, so
-  /// nothing behind it is lexed. With `settles`, the read ends at the token that settles the
-  /// decision it reads for, which is the last. Where the reach runs out first, or the input ends,
-  /// the slots behind are left empty, and `reach`, or `ended`, says which.
+  /// head's next token leaves it read (Codex #323 R4). Each read token is pushed onto `out`, read
+  /// as [`window_at`] reads one, its place counted from the head, while `reads` has a decision
+  /// undecided; the last is read and not taken, so nothing behind it is lexed. Where the reach
+  /// runs out first, or the input ends, the read stops there, and `reach`, or `ended`, says which.
   fn tokens_behind_ahead<'inp, Src, Ctx>(
     inp,
     taken: usize,
-    want: usize,
-    settles: Option<Settles>,
+    reads: &mut Reads,
     reach: &mut Reach,
-    out: &mut [Option<Behind<GraphqlxLosslessToken<'inp, Src>>>; HEAD_TOKENS],
+    out: &mut std::vec::Vec<Behind<GraphqlxLosslessToken<'inp, Src>>>,
     ended: &mut Ended,
   ) {
-    let mut settles = settles;
     let mut at = 0;
     loop {
       inp.skip_while(|token| {
@@ -2845,8 +2920,9 @@ lossless_production! {
       }
       at += 1;
     }
-    for (index, slot) in out.iter_mut().take(want).enumerate() {
-      if index > 0 {
+    let mut first = true;
+    while reads.reads_on() {
+      if !first {
         take_ahead::<Src, Ctx>(inp, reach)?;
         if reach.spent() {
           return Ok(());
@@ -2858,6 +2934,7 @@ lossless_production! {
           trivia
         })?;
       }
+      first = false;
       let Some(found) =
         inp.peek_head_map(|token| Spanned::new(*token.span, Clone::clone(token.data)))?
       else {
@@ -2865,17 +2942,14 @@ lossless_production! {
         return Ok(());
       };
       let kind = found.data.kind();
-      *slot = Some(Behind {
+      let spelled = keyword_of(&found.data);
+      reads.read(kind, spelled);
+      out.push(Behind {
         at,
         kind,
-        spelled: keyword_of(&found.data),
+        spelled,
         found,
       });
-      if let Some(settles) = settles.as_mut()
-        && !settles.reads_on(kind)
-      {
-        return Ok(());
-      }
     }
     Ok(())
   }

@@ -1668,6 +1668,57 @@ mod lossless {
     }
   }
 
+  /// Codex #323 R7: the same outside a block. A `set!` or a `map!` with no `{`, in a list that
+  /// fills the depth, a ceiling of one and the default of 24: both layers refuse the missing `{`
+  /// where it should be, and the lossless layer takes no level for a body that is not there, so it
+  /// refuses no depth and reads on.
+  #[test]
+  fn a_collection_with_no_brace_outside_a_block_is_refused_at_the_brace_in_both_layers() {
+    fn shown<E: Diagnose>(errors: &[E]) -> Vec<String> {
+      errors
+        .iter()
+        .map(|error| {
+          let span = error.primary().span();
+          format!(
+            "{} at {}..{}",
+            error.code().as_str(),
+            span.map_or(0, |span| span.start()),
+            span.map_or(0, |span| span.end())
+          )
+        })
+        .collect()
+    }
+    let nested = format!(
+      "const C: T = {}set!{}\nscalar S",
+      "[".repeat(24),
+      "]".repeat(24)
+    );
+    for (text, depth) in [
+      ("const C: T = [set!]\nscalar S", 1),
+      ("const C: T = [map!]\nscalar S", 1),
+      (nested.as_str(), 24),
+    ] {
+      let at = text.find(']').expect("the closer behind the `!`");
+      let expected = format!("smear::syntax::unexpected-token at {at}..{}", at + 1);
+      let mut lossless: Vec<Lent<'_>> = Vec::new();
+      let _ = Lossless::with_limits(LosslessLimits::with_max_nesting_depth(depth))
+        .type_system_document(text, &mut lossless)
+        .expect("a short text is short enough for a tree");
+      let mut syntactic: Vec<GraphqlxError<&str>> = Vec::new();
+      let _ = Syntactic::with_limits(SyntacticLimits::with_max_nesting_depth(depth))
+        .type_system_document(text, &mut syntactic);
+      let (ours, theirs) = (shown(&lossless), shown(&syntactic));
+      assert_eq!(theirs.first(), Some(&expected), "{text}: {theirs:?}");
+      assert_eq!(ours.first(), Some(&expected), "{text}: {ours:?}");
+      assert!(
+        !ours
+          .iter()
+          .any(|error| error.starts_with("smear::syntax::nesting-limit")),
+        "{text}: {ours:?}"
+      );
+    }
+  }
+
   // ── The message bound ──────────────────────────────────────────────────────────────────────
 
   /// The most bytes a syntax error's message holds.

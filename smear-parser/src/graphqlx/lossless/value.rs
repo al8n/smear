@@ -879,9 +879,9 @@ lossless_production! {
   /// them again behind every enclosing key whose own read failed, which is exponential in the
   /// depth. Where it is given back, what it read is handed to the probe at the key through
   /// `frontier`, the map's loop's: the key's first token and the token behind it, and behind a
-  /// string, which may be a description, the token behind a name there too, all the probe asks
-  /// of. So valid input lexes nothing twice here, and invalid input lexes what the speculation
-  /// read once more, by the parse, and nothing else again.
+  /// string, which may be a description, the token behind that one too, all the probe asks of.
+  /// So valid input lexes nothing twice here, and invalid input lexes what the speculation read
+  /// once more, by the parse, and nothing else again.
   fn key_head<'inp, Src, Ctx>(
     inp,
     frontier: &mut recover::Frontier<GraphqlxLosslessToken<'inp, Src>>,
@@ -927,7 +927,9 @@ lossless_production! {
         let mut second = None;
         let mut ended =
           recover::head_seen::<Src, Ctx>(inp, &mut first).is_err() || first.is_none();
-        if name.is_none() && !ended && behind == Some(Kind::Identifier) {
+        // Behind a string, which may be a description, the probe asks of the token behind the
+        // keyword too.
+        if name.is_none() && !ended {
           ended = !matches!(inp.try_expect_or_stop(|_| true), Ok(Some(_)))
             || peek_kind::<Src, Ctx>(inp).is_err()
             || recover::head_seen::<Src, Ctx>(inp, &mut second).is_err()
@@ -967,14 +969,17 @@ lossless_production! {
   /// that began at the `{` would lose the only token that says which collection it is. The `!` is
   /// consumed inside the wrap too, so it is a child of the node, and any trivia between the keyword,
   /// the `!` and the `{` lands between the node's own tokens.
+  ///
+  /// The level of nesting the body costs is taken once its `{` is there, and held through its
+  /// members, as the syntactic layer counts it and [`block_collection_body`] takes it (Codex #323
+  /// R7): a `set!` or a `map!` with no `{` is refused at the `{` it is missing, whatever the
+  /// ceiling, and never at the depth.
   fn collection_body<'inp, Src, Ctx>(
     inp,
     mark: tokora::cst::EventMark,
     konst: Constness,
     collection: Collection,
   ) {
-    let mut frame = super::descend::<Src, Ctx>(inp)?;
-    let inp = &mut *frame;
     let kind = match collection {
       Collection::Set => K::SetValue,
       Collection::Map => K::MapValue,
@@ -984,6 +989,11 @@ lossless_production! {
       kind.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Bang)?;
+        if peek_kind::<Src, Ctx>(inp)? != Some(Kind::LBrace) {
+          return expect::<Src, Ctx>(inp, Kind::LBrace);
+        }
+        let mut frame = super::descend::<Src, Ctx>(inp)?;
+        let inp = &mut *frame;
         expect::<Src, Ctx>(inp, Kind::LBrace)?;
         let open = opener_span(inp.span().end());
         let opened: usize = inp.state().depth();

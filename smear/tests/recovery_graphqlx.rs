@@ -6918,6 +6918,64 @@ mod lossless {
     );
   }
 
+  /// Codex #323 R7: the probe at a run's later head reads what its own decision asks of where the
+  /// probe at an earlier head stopped short of it, so no deciding token is skipped. Behind
+  /// `directive X`, the probe at `type` reads the `=` behind `B`, and both roots keep the alias
+  /// `B`, the arguments' `>` reported missing at the `=`, as the syntactic layer reports it.
+  #[test]
+  fn a_runs_later_head_reads_the_token_that_decides_it() {
+    let text = "type A = Box<directive X type B = T";
+    let at = text.rfind('=').expect("the alias's `=`");
+    for (root, tree, errors) in at_both_roots(text) {
+      assert_eq!(errors.first(), Some(&(at..at + 1)), "{root}");
+      assert_eq!(
+        counted(&tree),
+        [
+          (
+            K::TypeAliasDefinition,
+            String::from("type A = Box<directive X")
+          ),
+          (K::TypeAliasDefinition, String::from("type B = T")),
+        ],
+        "{root}"
+      );
+    }
+    let first = syntactic_first(text);
+    assert_eq!(
+      first.as_ref().map(|(_, span)| span.clone()),
+      Some(at..at + 1)
+    );
+    assert_eq!(lent(&Lossless::new(), text).first(), first.as_ref());
+  }
+
+  /// Codex #323 R7: a `where` clause reads the token behind its last predicate alone, and the one
+  /// behind that only where the first may head a predicate, so a lexical error behind a token
+  /// that ends the clause is met where the parse reads it: in both layers and through both doors,
+  /// the first error is the stray `)`.
+  #[test]
+  fn a_where_clause_reads_no_token_behind_its_end() {
+    for text in ["type A = Int where T: U ) 0x)", "scalar S where T: U ) 0x)"] {
+      let at = text.find(')').expect("the stray closer");
+      let unexpected = (String::from("smear::syntax::unexpected-token"), at..at + 1);
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&unexpected),
+        "{text}"
+      );
+      assert_eq!(syntactic_first(text), Some(unexpected.clone()), "{text}");
+      assert_eq!(
+        error_starts(&parse_at("mixed", text)).first(),
+        Some(&at),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some(unexpected),
+        "{text}"
+      );
+    }
+  }
+
   /// al8n/smear#326's residue, by design: a run left open reads an item's head as its own
   /// continuation wherever every token of the head can be one, as the syntactic layer reads it, so
   /// the item behind is dropped in both layers alike. `scalar S` is two type arguments here, and

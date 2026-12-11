@@ -2601,6 +2601,78 @@ fn a_nested_keys_missing_arrow_costs_work_linear_in_the_depth() {
   }
 }
 
+/// Codex #323 R7, a bound on malformed input: each list left open in front of a shorthand query's
+/// `{` asks the `{` itself whether its `}` answers it, so a query behind `depth` open lists is read
+/// ahead once by each, and no more, within the look-ahead's cap: at most `depth` times
+/// `LOOK_AHEAD_CAP` tokens that are no trivia in all.
+/// The query's last name is read again once by each open list; past the cap, no probe reads more
+/// than the cap allows.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn nested_open_lists_ask_a_shorthand_query_once_each() {
+  use super::{
+    kinds::SyntaxKind as K,
+    lossless::{
+      parse_document,
+      recover::{LOOK_AHEAD_CAP, relex},
+    },
+  };
+
+  for depth in 1..=8usize {
+    let text = format!("type A = {}T {{ a b c d longName }}", "[".repeat(depth));
+    let _ = relex::take();
+    let _ = parse_document(&text);
+    let read = relex::take();
+    let at = text.find("longName").expect("the query's last name");
+    let times = read
+      .iter()
+      .filter(|(site, from, to)| {
+        *site == "shorthand" && *from <= at && at + "longName".len() <= *to
+      })
+      .count();
+    assert_eq!(times, depth, "{depth} open lists: {read:?}");
+  }
+
+  let names: std::vec::Vec<String> = (0..300).map(|index| format!("f{index}")).collect();
+  for depth in [1usize, 4, 8] {
+    let text = format!("type A = {}T {{ {} }}", "[".repeat(depth), names.join(" "));
+    let _ = relex::take();
+    let tree = parse_document(&text);
+    let read = relex::take();
+    let significant: std::vec::Vec<(usize, usize)> = tree
+      .syntax()
+      .descendants_with_tokens()
+      .filter_map(|element| element.into_token())
+      .filter(|token| {
+        !matches!(
+          token.kind(),
+          K::Space | K::Tab | K::Newline | K::Comma | K::Comment | K::Bom
+        )
+      })
+      .map(|token| {
+        let range = token.text_range();
+        (usize::from(range.start()), usize::from(range.end()))
+      })
+      .collect();
+    let mut total = 0usize;
+    for (_, from, to) in read.iter().filter(|(site, ..)| *site == "shorthand") {
+      let tokens = significant
+        .iter()
+        .filter(|(start, end)| *from <= *start && *end <= *to)
+        .count();
+      assert!(
+        tokens <= LOOK_AHEAD_CAP + 1,
+        "{depth} open lists: a probe read {tokens} tokens"
+      );
+      total += tokens;
+    }
+    assert!(
+      total <= depth * (LOOK_AHEAD_CAP + 1),
+      "{depth} open lists read {total} tokens again"
+    );
+  }
+}
+
 /// Each valid entry of the GraphQLx corpus, `smear/tests/corpusx`, as `(name, text)`, in name
 /// order.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -2770,7 +2842,9 @@ fn a_widened_item_end_look_ahead_is_refused() {
 /// behind a `::` and the token behind it; and the `where` clause's look-ahead, which reads the
 /// trivia behind a predicate's head and the token behind it, and behind an operation's or a
 /// fragment's keyword with a `<` behind it the arguments and the token behind them. So no token
-/// is lexed more than twice, and the work stays linear in the text.
+/// is lexed more than twice, and the work stays linear in the text. On malformed input alone, a
+/// shorthand query's `{` behind delimiters left open is read ahead once by each of them, at most
+/// their depth times the look-ahead's cap: `nested_open_lists_ask_a_shorthand_query_once_each`.
 /// al8n/tokora#401, a CST finish-at-mark or deferred-trivia API, is what would let the run and the
 /// item end lex nothing again.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]

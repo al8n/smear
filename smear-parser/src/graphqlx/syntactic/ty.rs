@@ -86,8 +86,9 @@ where
 /// Refuses an angle-delimited list that holds nothing, `<>`, at its `>`: the unexpected token
 /// against `expected`, which is what the lossless layer reports there, rather than the failed
 /// minimum of the list's repetition. Every GraphQLx angle list asks it first, type arguments at
-/// every depth and the three parameter lists. It reads the two tokens at the head, `<` and what
-/// follows it, and consumes nothing.
+/// every depth and the three parameter lists. It reads the token at the head alone, and the one
+/// behind it only where the head is `<`, the token the list reads next (Codex #323 R7); it
+/// consumes nothing.
 pub(crate) fn refuse_empty_angles<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   expected: Expectation,
@@ -106,15 +107,20 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  if let Some(span) = inp.peek_map::<U2, _, _>(|mut window| {
+  let opens = inp.peek_map::<U1, _, _>(|mut window| {
     window
       .pop_front()
-      .filter(|token| matches!(token.token(), GraphqlxToken::<'inp, Src>::LAngle))?;
-    window
-      .pop_front()
-      .filter(|token| matches!(token.token(), GraphqlxToken::<'inp, Src>::RAngle))
-      .map(|token| *token.span())
-  })? {
+      .is_some_and(|token| matches!(token.token(), GraphqlxToken::<'inp, Src>::LAngle))
+  })?;
+  if opens
+    && let Some(span) = inp.peek_map::<U2, _, _>(|mut window| {
+      window.pop_front()?;
+      window
+        .pop_front()
+        .filter(|token| matches!(token.token(), GraphqlxToken::<'inp, Src>::RAngle))
+        .map(|token| *token.span())
+    })?
+  {
     return Err(
       DialectGraphqlxError::unexpected_token(SyntacticTokenKind::RAngle, expected, span).into(),
     );

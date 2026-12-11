@@ -677,17 +677,33 @@ where
   // or a fragment's keyword followed by `<` may head the item behind the clause,
   // `fragment<U> F`, and there the token behind the arguments decides, a `:` a predicate's, read
   // as tokens by `angles_then_colon` (Codex #323 R5, R6). Any other pair ends the clause, which
-  // has no terminator of its own.
+  // has no terminator of its own. The first token is read alone, and the second only behind one
+  // that may head a predicate, so a token behind the clause's end is read by what reads there
+  // (Codex #323 R7).
   loop {
-    let (pair, keyword) = inp.peek_map::<U2, _, _>(|mut window| {
-      let (first, keyword) = match window.pop_front() {
-        Some(token) => (Some(token.token().kind()), keyword_of(token.token())),
-        None => (None, None),
-      };
-      let second = window.pop_front().map(|token| token.token().kind());
-      ((first, second), keyword)
+    let (first, keyword) = inp.peek_map::<U1, _, _>(|mut window| {
+      window
+        .pop_front()
+        .map(|token| (token.token().kind(), keyword_of(token.token())))
+        .unzip()
     })?;
-    match pair {
+    if !matches!(
+      first,
+      Some(
+        SyntacticTokenKind::Identifier
+          | SyntacticTokenKind::Tilde
+          | SyntacticTokenKind::Caret
+          | SyntacticTokenKind::DotDot
+      )
+    ) {
+      break;
+    }
+    let second = inp.peek_map::<U2, _, _>(|mut window| {
+      window.pop_front()?;
+      window.pop_front().map(|token| token.token().kind())
+    })?;
+    let keyword = keyword.flatten();
+    match (first, second) {
       (
         Some(SyntacticTokenKind::Identifier),
         Some(SyntacticTokenKind::Colon | SyntacticTokenKind::PathSeparator),
