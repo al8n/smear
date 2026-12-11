@@ -802,6 +802,30 @@ mod lossless {
     }
   }
 
+  /// A union, or a union extension, with no members and a `where` behind its header, at the end
+  /// of input: both layers refuse the missing `=` at the `where`, before the clause is read, so
+  /// that their first error is the same code at the same span (Codex #323 R10).
+  #[test]
+  fn a_memberless_union_before_where_is_refused_at_the_where_in_both_layers() {
+    for (text, at) in [
+      ("union U where T: B", "8..13"),
+      ("extend union U where T: B", "15..20"),
+    ] {
+      let (lossless, syntactic) = lent(text);
+      let expected = format!("smear::syntax::unexpected-token at {at}");
+      assert_eq!(
+        syntactic.first(),
+        Some(&expected),
+        "{text}: the syntactic layer: {syntactic:?}"
+      );
+      assert_eq!(
+        lossless.first(),
+        Some(&expected),
+        "{text}: the lossless layer: {lossless:?}"
+      );
+    }
+  }
+
   /// Errors as their codes and their primary spans, in the order lent.
   type Spans = Vec<(String, usize, usize)>;
 

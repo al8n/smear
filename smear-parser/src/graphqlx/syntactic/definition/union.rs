@@ -104,13 +104,12 @@ where
     try_implements(inp)?.into();
   let directives = optional_const_directives(inp)?;
   let members = try_union_members(inp)?;
+  // A clause no members precede is refused at its keyword, before it is read.
+  if matches!(&members, ParseAttempt::Decline) && at_where(inp)? {
+    return expected_definition_phase(inp, Expectation::Equal);
+  }
   let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
-    ParseAttempt::Accept(where_clause) => {
-      if matches!(&members, ParseAttempt::Decline) {
-        return expected_definition_phase(inp, Expectation::Equal);
-      }
-      Some(where_clause)
-    }
+    ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };
   let member_types = match (members, where_clause) {

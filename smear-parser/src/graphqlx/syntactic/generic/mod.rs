@@ -763,6 +763,33 @@ generic_parser!(
   }
 );
 
+/// Whether a `where` stands at the head, which nothing consumes: a clause no members precede is
+/// refused at its keyword, as the lossless layer refuses it (Codex #323 R10).
+pub(crate) fn at_where<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<bool, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  Ok(
+    inp
+      .peek_head_map(|token| keyword_of(token.data) == Some(ContextualKeyword::Where))?
+      .unwrap_or(false),
+  )
+}
+
 /// [`try_where_clause`] on a type-system definition, `QUERIES` saying whether an executable
 /// definition may start behind it, as it says of a query: at a mixed root outside a module's
 /// body. Where none may, a name spelled like an operation's or a fragment's keyword with a `<`
