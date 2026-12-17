@@ -178,14 +178,15 @@ fn a_root_sigil_opens_a_rooted_enum_value() {
     );
   }
 
-  // A `::` roots nothing: it only joins, so a value that starts with one is junk in front of the
-  // name after it.
+  // A `::` roots nothing: it only joins, so a value that starts with one is refused at the `::`,
+  // `leading-path-separator` as the syntactic layer reports it, the `::` alone in an `Error` node,
+  // and the path behind it read as the value.
   let parse = parse_value("::ns::Colour");
   assert!(parse.has_errors(), "a leading `::` must report");
   assert_eq!(
     kinds!(parse_value, "::ns::Colour"),
-    vec![K::Root, K::Error],
-    "the leading `::` is recovered as junk, not opened as a path"
+    vec![K::Root, K::Error, K::EnumValue, K::Path],
+    "the leading `::` is taken alone, and the path behind it read"
   );
   assert_eq!(text!(parse_value, "::ns::Colour"), "::ns::Colour");
 }
@@ -996,7 +997,7 @@ fn every_named_value_head_actually_opens_a_value() {
 
   // …and a kind the set does *not* name reaches the recovery instead. Without this the loop above
   // would pass for a set that named every kind in the lexer.
-  for src in [")", "!", "=>", "*", "|", "::a"] {
+  for src in [")", "!", "=>", "*", "|"] {
     assert_eq!(
       kinds!(parse_value, src),
       vec![K::Root, K::Error],

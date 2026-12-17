@@ -30,7 +30,7 @@ where
     try_implements(inp)?.into();
   let directives = optional_const_directives(inp)?;
   // The clause ends the definition and forces nothing after it, as a directive definition's does.
-  let where_clause = match try_where_clause(inp)? {
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
     ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };

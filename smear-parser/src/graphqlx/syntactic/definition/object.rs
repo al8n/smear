@@ -26,6 +26,9 @@ where
   let name = definition_name(inp)?;
   let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
     try_implements(inp)?.into();
+  object_after_implements::<Src, Ctx, true>(inp, start, name, implements)
+}
+
 /// A `type` definition's tail after its name and its parameters: an alias where an `=` follows
 /// them, and an object everywhere else.
 ///
@@ -61,6 +64,8 @@ where
     Some(SyntacticTokenKind::Identifier) => try_implements(inp)?.into(),
     _ => None,
   };
+  object_after_implements::<Src, Ctx, QUERIES>(inp, start, name, implements)
+    .map(TypeDefinition::Object)
 }
 
 /// An object's tail after its name and its `implements` clause: its directives, its `where` clause
@@ -89,7 +94,7 @@ where
   GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let directives = optional_const_directives(inp)?;
-  let where_clause = match try_where_clause(inp)? {
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
     ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };

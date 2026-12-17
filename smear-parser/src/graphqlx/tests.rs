@@ -2407,6 +2407,316 @@ fn complete_document_rejects_descriptions_before_use_items_and_extensions() {
     Some(SyntacticTokenKind::Identifier),
   );
 }
+
+/// The bound on what the probes on valid input lex again, counted by the offset of each token: over
+/// long trivia at every site a probe reads past the cache from, no token is lexed more than twice,
+/// a member whose `:` or `=>` stands behind its name or its string lexes nothing again, and every
+/// other probe lexes again no more than the trivia it reads past the cache and the tokens that are
+/// no trivia it asks of: at most four in a run, where the probes at the run's heads share one
+/// frontier, so a head behind another's read reads nothing again; the one an item's end or a `use`
+/// path asks of; and behind a `where` clause's predicate the head's token behind it, and behind an
+/// item's keyword with a `<` behind it the arguments and the token behind them, in one look-ahead.
+/// A run of heads longer than the look-ahead's cap is read whole by the probe at its first head,
+/// since no cap cuts an item's head's read short of the decisions it is made for, and every probe
+/// behind reads the frontier. See `nothing_a_block_holds_is_lexed_twice_in_either_layer` for where
+/// the bound is stated, and al8n/tokora#401 for what would let it go.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn the_probes_lex_each_token_at_most_twice() {
+  use super::lossless::{parse_document, recover::relex};
+
+  const GAP: usize = 40;
+  let gap = " ".repeat(GAP);
+  // A run of 260 values named like an item's keyword, four blanks apart, longer than the
+  // look-ahead's cap: the probe at the first reads every blank and value behind it and the `]`,
+  // once, and no probe reads any of them again.
+  const VALUES: usize = 260;
+  let values: std::vec::Vec<&str> = (0..VALUES).map(|_| "type").collect();
+  let long_run = format!("const C: T = [{}]", values.join("    "));
+  let cases: [(&str, String, usize); 16] = [
+    // A run: a list's member named like an item's keyword, the next member behind the gap.
+    ("run", format!("const C: T = [type{gap}scalar]"), GAP + 4),
+    // A run of type arguments.
+    (
+      "type arguments",
+      format!("type A = Box<type{gap}::T>"),
+      GAP + 4,
+    ),
+    // Members, whose `:` or `=>` stands behind the gap.
+    ("object field", format!("const C: T = {{type{gap}: 1}}"), 0),
+    (
+      "map key",
+      format!("const C: T = map!{{type::K{gap}=> 1}}"),
+      0,
+    ),
+    ("argument", format!("scalar S @d(type{gap}: 1)"), 0),
+    (
+      "argument definition",
+      format!("directive @d(type{gap}: Int) on FIELD"),
+      0,
+    ),
+    (
+      "described argument definition",
+      format!("directive @d(\"doc\" type{gap}: Int) on FIELD"),
+      0,
+    ),
+    // The item end's `=` probe, the gap between two items.
+    ("item end", format!("enum E {{ A }}{gap}scalar S"), GAP + 1),
+    // The `where` clause's window, the gap behind a predicate's name.
+    (
+      "where",
+      format!("type A<T, U> = T where T: B U{gap}: C"),
+      GAP + 1,
+    ),
+    // A `use` path's window, the gap behind its `::`.
+    ("use", format!("use a::{gap}b"), GAP + 1),
+    // A `where` clause's second predicate, whose type takes arguments: the look-ahead reads its
+    // name and the `<` behind it, and the predicate is read committed, so the gap behind the
+    // arguments is lexed once.
+    (
+      "where arguments",
+      format!("type A<T> = T where T: B T<U>{gap}: C"),
+      4,
+    ),
+    // Two adjacent members of a run named like an item's keyword, the gap behind the second. The
+    // probe at the first reads across the gap, and the probe at the second reads what the first
+    // read, through the run's frontier.
+    (
+      "adjacent run",
+      format!("const C: T = [type type{gap}X]"),
+      GAP + 4,
+    ),
+    // A run of strings, each a description an item may stand behind: one probe reads the three
+    // behind the first across their gaps, and every probe behind it reads the frontier.
+    (
+      "strings",
+      format!("const C: T = [\"a\"{gap}\"b\"{gap}\"c\"{gap}\"d\"]"),
+      3 * GAP + 4,
+    ),
+    // A map's key that is a string, whose `=>` stands behind the gap: read by the speculation
+    // that keeps what it read.
+    (
+      "string key",
+      format!("const C: T = map!{{\"k\"{gap}=> 1}}"),
+      0,
+    ),
+    // A fragment with type parameters behind a `where` clause, the gap between its keyword and its
+    // `<`. One look-ahead reads the keyword, the arguments and the name behind them, and the
+    // fragment reads them once more.
+    (
+      "where fragment",
+      format!("type A<T> = T where T: B fragment{gap}<U> F on Q {{ f }}"),
+      GAP + 5,
+    ),
+    ("long run", long_run, (VALUES - 1) * 5 + 1),
+  ];
+  for (site, text, bound) in cases {
+    let _ = relex::take();
+    let tree = parse_document(&text);
+    let read = relex::take();
+    assert!(
+      tree.diagnostics().is_empty(),
+      "{site}: a valid text: {:?}",
+      tree.diagnostics()
+    );
+    let mut again = 0usize;
+    for token in tree
+      .syntax()
+      .descendants_with_tokens()
+      .filter_map(|element| element.into_token())
+    {
+      let range = token.text_range();
+      let (start, end) = (usize::from(range.start()), usize::from(range.end()));
+      let times = read
+        .iter()
+        .filter(|(_, from, to)| *from <= start && end <= *to)
+        .count();
+      assert!(
+        times <= 1,
+        "{site}: the token at {start}..{end} is lexed {} times: {read:?}",
+        times + 1
+      );
+      again += times;
+    }
+    assert!(
+      again <= bound,
+      "{site}: {again} tokens lexed again, past the bound {bound}: {read:?}"
+    );
+  }
+}
+
+/// A map's key whose entry, nested inside the key, has no `=>` costs the parse work linear in the
+/// depth. Each level is `map!{ type(…) => 1 }` around an innermost `map!{ 1 2 }`, whose entry has
+/// no `=>`: a speculation that read a key's whole value would give it back at the key around the
+/// error and read it again behind every key around that, twice the work per level. Read from depth
+/// 1 to 16, the least produce-event budget under which the parse reads as it reads with none grows
+/// by no more at any level than twice its first step, and stays under four events a lexeme.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn a_nested_keys_missing_arrow_costs_work_linear_in_the_depth() {
+  use smear_lexer::limits::LosslessLimits;
+
+  use super::lossless::parse_document_with_limits;
+
+  // Two brackets a level, past the default nesting ceiling at depth 12.
+  const NESTING: usize = 64;
+  let mut least: Vec<usize> = Vec::new();
+  for depth in 1..=16usize {
+    let mut value = String::from("map!{ 1 2 }");
+    for _ in 0..depth {
+      value = format!("map!{{ type({value}) => 1 }}");
+    }
+    let text = format!("const C: T = {value}");
+    let limits = LosslessLimits::with_max_nesting_depth(NESTING);
+    let unbounded = parse_document_with_limits(&text, limits);
+    assert!(
+      !unbounded.diagnostics().is_empty(),
+      "depth {depth}: the missing `=>` is reported"
+    );
+    let lexemes = unbounded
+      .syntax()
+      .descendants_with_tokens()
+      .filter(|element| element.as_token().is_some())
+      .count();
+    let reads = |max: usize| {
+      parse_document_with_limits(&text, limits.with_max_produce_events(max)).diagnostics()
+        == unbounded.diagnostics()
+    };
+    let (mut refused, mut read) = (0usize, 4 * lexemes + 64);
+    assert!(
+      reads(read),
+      "depth {depth}: reads under four events a lexeme"
+    );
+    while read - refused > 1 {
+      let mid = refused + (read - refused) / 2;
+      if reads(mid) {
+        read = mid;
+      } else {
+        refused = mid;
+      }
+    }
+    least.push(read);
+  }
+  let first = least[1].saturating_sub(least[0]);
+  assert!(first > 0, "a level costs work: {least:?}");
+  for (level, pair) in least.windows(2).enumerate() {
+    assert!(
+      pair[1] > pair[0] && pair[1] - pair[0] <= 2 * first,
+      "depth {}: a level costs {} events against {first} at the first: {least:?}",
+      level + 2,
+      pair[1].saturating_sub(pair[0])
+    );
+  }
+}
+
+/// A bound on malformed input: a shorthand query behind `depth` lists left open in front of its `{`
+/// is asked once in all, at every depth. The innermost list asks whether the `}` that balances it
+/// is there; each list enclosing it reuses that decision, made at the same offset, instead of
+/// reading the query ahead again. The query's last name is read once, not once per open list; past
+/// the cap, no probe reads more than the cap allows.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn nested_open_lists_ask_a_shorthand_query_once_in_total() {
+  use super::{
+    kinds::SyntaxKind as K,
+    lossless::{
+      parse_document,
+      recover::{LOOK_AHEAD_CAP, relex},
+    },
+  };
+
+  for depth in 1..=8usize {
+    let text = format!("type A = {}T {{ a b c d longName }}", "[".repeat(depth));
+    let _ = relex::take();
+    let _ = parse_document(&text);
+    let read = relex::take();
+    let at = text.find("longName").expect("the query's last name");
+    let times = read
+      .iter()
+      .filter(|(site, from, to)| {
+        *site == "shorthand" && *from <= at && at + "longName".len() <= *to
+      })
+      .count();
+    assert_eq!(times, 1, "{depth} open lists: {read:?}");
+  }
+
+  let names: std::vec::Vec<String> = (0..300).map(|index| format!("f{index}")).collect();
+  for depth in [1usize, 4, 8] {
+    let text = format!("type A = {}T {{ {} }}", "[".repeat(depth), names.join(" "));
+    let _ = relex::take();
+    let tree = parse_document(&text);
+    let read = relex::take();
+    let significant: std::vec::Vec<(usize, usize)> = tree
+      .syntax()
+      .descendants_with_tokens()
+      .filter_map(|element| element.into_token())
+      .filter(|token| {
+        !matches!(
+          token.kind(),
+          K::Space | K::Tab | K::Newline | K::Comma | K::Comment | K::Bom
+        )
+      })
+      .map(|token| {
+        let range = token.text_range();
+        (usize::from(range.start()), usize::from(range.end()))
+      })
+      .collect();
+    let mut total = 0usize;
+    for (_, from, to) in read.iter().filter(|(site, ..)| *site == "shorthand") {
+      let tokens = significant
+        .iter()
+        .filter(|(start, end)| *from <= *start && *end <= *to)
+        .count();
+      assert!(
+        tokens <= LOOK_AHEAD_CAP + 1,
+        "{depth} open lists: a probe read {tokens} tokens"
+      );
+      total += tokens;
+    }
+    assert!(
+      total <= depth * (LOOK_AHEAD_CAP + 1),
+      "{depth} open lists read {total} tokens again"
+    );
+  }
+}
+
+/// A bound on valid input: a loop's frontier is searched from where its last head stood, so a list
+/// of `n` names an item's head may stand at costs lookups linear in `n`, not `n log n`. Each
+/// doubling of the list at most doubles the comparisons the lookups make, and no list costs more
+/// than a fixed number a head.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn a_frontier_is_searched_from_the_last_head_so_a_list_costs_linear_lookups() {
+  use super::lossless::{parse_document, recover::compares};
+
+  let mut costs: std::vec::Vec<(usize, usize)> = std::vec::Vec::new();
+  for names in [256usize, 512, 1024, 2048] {
+    let values: std::vec::Vec<&str> = (0..names).map(|_| "type").collect();
+    let text = format!("const C: T = [{}]", values.join(" "));
+    let _ = compares::take();
+    let tree = parse_document(&text);
+    let compared = compares::take();
+    assert!(
+      tree.diagnostics().is_empty(),
+      "{names} names: a valid text: {:?}",
+      tree.diagnostics()
+    );
+    assert!(
+      compared <= 10 * names,
+      "{names} names: {compared} comparisons, more than ten a head"
+    );
+    costs.push((names, compared));
+  }
+  for pair in costs.windows(2) {
+    assert!(
+      pair[1].1 <= 2 * pair[0].1 + 32,
+      "doubling {} names to {} more than doubled the comparisons: {costs:?}",
+      pair[0].0,
+      pair[1].0
+    );
+  }
+}
+
 /// A constant that misses its `:` in front of an item decides once where the item starts, and
 /// leaves it to the document. `const C` and `scalar scalar` three times: the head of the first
 /// scalar is read by the one probe, which reads the six tokens behind it past the peek window once,
@@ -2431,6 +2741,49 @@ fn a_constant_missing_its_colon_in_front_of_an_item_probes_the_items_once() {
     .filter(|(_, from, to)| *from <= last && last + "scalar".len() <= *to)
     .count();
   assert!(times <= 1, "the last token is read {times} times: {read:?}");
+}
+
+/// A constant that misses its `:` decides where an item starts from the head's own tokens, and
+/// chains no look-ahead behind them: its frontier is discarded after the one decision, so a run of
+/// such constants must not rescan the suffix once each. `const const` forty times and a long
+/// comment behind them: each token behind, the comment among them, is lexed by at most one probe
+/// and by the parse.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn consecutive_constants_missing_their_colons_lex_the_suffix_at_most_twice() {
+  use super::lossless::{parse_document, recover::relex};
+
+  let comment = format!("# {}", "x".repeat(200));
+  let text = format!("{}{comment}", "const const ".repeat(40));
+  let _ = relex::take();
+  let tree = parse_document(&text);
+  let read = relex::take();
+  assert!(
+    !tree.diagnostics().is_empty(),
+    "the missing `:` is reported"
+  );
+  for (what, at, len) in [
+    (
+      "the last `const`",
+      text.rfind("const").expect("the last keyword"),
+      "const".len(),
+    ),
+    (
+      "the comment",
+      text.rfind('#').expect("the comment"),
+      comment.len(),
+    ),
+  ] {
+    let times = read
+      .iter()
+      .filter(|(_, from, to)| *from <= at && at + len <= *to)
+      .count();
+    assert!(
+      times <= 2,
+      "{what} is lexed {times} times: {} reads",
+      read.len()
+    );
+  }
 }
 
 /// Nested list types left unclosed unwind at the one head of the item behind them, and each asks
@@ -2625,6 +2978,27 @@ fn a_widened_item_end_look_ahead_is_refused() {
 /// nothing to do with a block: the entries with neither spend one constant past their lexemes, and
 /// those with either spend two to five more, by how often they look ahead. So the count runs over
 /// the entries with neither, which is every entry that writes a block.
+///
+/// # The bound on what a probe lexes again
+///
+/// What this count leaves out is bounded, and the bound is its own test,
+/// `the_probes_lex_each_token_at_most_twice`, which counts by the offset of each token what the
+/// probes read past the cache and gave back. On valid input a member whose `:` or `=>` stands
+/// behind its name, a header list's argument, an object's field or a map's key, a string among
+/// them, is read once by a speculation that keeps what it read, and lexes nothing again. Every
+/// other probe reads past the cache at most once: a run's, which reads the tokens that are no
+/// trivia it may ask of, at most four, and the trivia among them, in one look-ahead that stops at
+/// the token that settles it, and the probes at the run's later heads read what it read through
+/// the run's frontier; the item end's `=` probe, which reads the trivia between an item's end and
+/// the next significant token, and that token; a `use` path's window, which reads the trivia
+/// behind a `::` and the token behind it; and the `where` clause's look-ahead, which reads the
+/// trivia behind a predicate's head and the token behind it, and behind an operation's or a
+/// fragment's keyword with a `<` behind it the arguments and the token behind them. So no token
+/// is lexed more than twice, and the work stays linear in the text. On malformed input alone, a
+/// shorthand query's `{` behind lists left open is read ahead once in all, at most the look-ahead's
+/// cap: `nested_open_lists_ask_a_shorthand_query_once_in_total`.
+/// al8n/tokora#401, a CST finish-at-mark or deferred-trivia API, is what would let the run and the
+/// item end lex nothing again.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {

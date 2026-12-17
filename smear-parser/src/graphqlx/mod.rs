@@ -62,6 +62,22 @@ pub use crate::layer::{Parsed, ParsedComponents, Recovery, Rejected, Report};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GraphQLx(());
 
+/// Whether a name spelled `keyword` heads an item where a `<` stands behind it: an operation's
+/// keyword and a fragment's, whose type parameters stand there. Behind a `where` clause's
+/// predicate a name with a `<` behind it heads another predicate, or that item, and both layers'
+/// clauses ask this of the name: only behind these does the token behind the arguments decide,
+/// and every other name heads a predicate.
+#[inline]
+pub(crate) const fn heads_an_item_with_angles(
+  keyword: Option<smear_lexer::graphqlx::ContextualKeyword>,
+) -> bool {
+  use smear_lexer::graphqlx::ContextualKeyword as Keyword;
+  matches!(
+    keyword,
+    Some(Keyword::Query | Keyword::Mutation | Keyword::Subscription | Keyword::Fragment)
+  )
+}
+
 /// Whether a number's token, `source`, begins with `-`, read from its first character.
 ///
 /// After a value where no second value may follow, a number written with a `-` goes on with an
