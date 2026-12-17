@@ -9,10 +9,10 @@ use tokora::diagnostic::Diagnose;
 
 use super::*;
 use crate::{
-  Base, BaseNames,
+  Base, BaseNames, Generator,
   build::Schema,
   options::{BUILT_IN_SCALARS, SPECIFIED_DIRECTIVES},
-  test_support::{analyze, analyze_with_base, begin, generate},
+  test_support::{analyze, analyze_with_base, base_lookups, begin, begin_claiming, generate},
 };
 
 /// The definition `canonical` names in `namespace`.
@@ -53,7 +53,7 @@ fn the_package_analyzes_clean_in_both_forms() {
   let text = "use ^::codegen::rust\ntype Query @rust(name: \"Root\") { a: Int }\n";
   let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
-  let lookups = Lookups::find(analysis.model(), analysis.sources(), &options);
+  let lookups = base_lookups(&analysis, &options);
   assert_eq!(
     lookups.rust,
     Some(found(
@@ -79,7 +79,7 @@ fn the_package_analyzes_clean_in_both_forms() {
   let text = "type Query @rust(name: \"Root\") { a: Int }\n";
   let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
-  let lookups = Lookups::find(analysis.model(), analysis.sources(), &options);
+  let lookups = base_lookups(&analysis, &options);
   assert_eq!(
     lookups.rust,
     Some(found(
@@ -97,7 +97,7 @@ fn the_package_analyzes_clean_in_both_forms() {
 #[test]
 fn a_schema_analyzed_without_the_base_has_no_lookups() {
   let analysis = analyze(&[("schema.graphqlx", "type Query { a: Int }\n")]);
-  let lookups = Lookups::find(analysis.model(), analysis.sources(), &CodegenOptions::new());
+  let lookups = base_lookups(&analysis, &CodegenOptions::new());
   assert_eq!(
     lookups,
     Lookups {
@@ -226,7 +226,7 @@ fn renamed_names_are_the_ones_defined() {
   );
 
   // The lookups follow the names, and the descriptions keep `lang: "rust"`.
-  let lookups = Lookups::find(model, analysis.sources(), &options);
+  let lookups = base_lookups(&analysis, &options);
   assert_eq!(lookups.rust, Some(rs));
   assert_eq!(lookups.default, Some(dflt));
   assert!(options.base_names().text().contains("lang: \\\"rust\\\""));
@@ -356,7 +356,7 @@ fn a_base_whose_argument_types_name_another_definition_is_refused() {
     .map(|diagnostic| diagnostic.code())
     .collect();
   assert_eq!(codes, [schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
-  let (_, reported) = begin(&analysis, &options);
+  let (_, reported) = begin_claiming(&analysis, &options, source(&analysis, "codegen.graphqlx"));
   let reported: Vec<_> = reported
     .iter()
     .map(|diagnostic| (diagnostic.code(), start(diagnostic)))
@@ -385,7 +385,7 @@ fn a_base_argument_of_a_list_type_is_refused_at_the_argument() {
     SourceFile::new("codegen.graphqlx", base.as_str()),
   ]);
   let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
-  let (_, reported) = begin(&analysis, &options);
+  let (_, reported) = begin_claiming(&analysis, &options, source(&analysis, "codegen.graphqlx"));
   let reported: Vec<_> = reported
     .iter()
     .map(|diagnostic| {
@@ -433,7 +433,13 @@ fn the_base_is_found_by_the_file_that_defines_it() {
   let built = Schema::new(&generator, &root, &[]);
   let analysis = built.analyze(&Limits::new(), &Options::new());
   let model = analysis.model();
-  let lookups = Lookups::find(model, analysis.sources(), &options);
+  let injected = injected(
+    model,
+    analysis.sources(),
+    &built.bind(&analysis),
+    generator.options(),
+  );
+  let lookups = Lookups::find(model, injected, generator.options());
   assert_eq!(
     lookups.rust,
     model.lookup(Namespace::Directive, "@^::app::sub::rust")
@@ -482,7 +488,7 @@ fn a_schema_without_the_base_at_its_path_has_no_lookups() {
   ]);
   let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
-  let lookups = Lookups::find(analysis.model(), analysis.sources(), &options);
+  let lookups = base_lookups(&analysis, &options);
   assert_eq!(
     lookups,
     Lookups {
@@ -559,4 +565,104 @@ fn the_base_is_send_and_sync() {
   is::<BaseNames>();
   is::<CodegenOptions>();
   let _: Option<Analysis> = None;
+}
+
+/// The root package's source at `path` in `analysis`.
+fn source(analysis: &Analysis, path: &str) -> SourceId {
+  let model = analysis.model();
+  model
+    .package(model.root_package())
+    .sources()
+    .into_iter()
+    .find(|&source| analysis.sources().source(source).path() == path)
+    .expect("the root holds the file")
+}
+
+#[test]
+fn a_bare_generation_claims_no_users_file_as_the_base() {
+  // A root of the File form's own, analyzed without the injection, whose `codegen.graphqlx`
+  // defines a `@default` of its own: no base, so nothing of it is judged.
+  let options = CodegenOptions::new()
+    .with_base_form(BaseForm::File)
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  let generator = Base::new(options.clone());
+  let own = "directive @default on SCALAR\nscalar Money @default\n";
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("codegen.graphqlx", own)]);
+  let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
+  let output = crate::generate(&generator, &analysis, &analysis.sources().bind(&root, &[]));
+  assert!(
+    output.diagnostics().is_empty(),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_some());
+
+  // Nor a file of the base's very text, which the build did not add: in either form, an `@rust`
+  // the base would refuse on a scalar is not judged.
+  let text = BaseNames::new().text().to_owned();
+  for form in [BaseForm::File, BaseForm::Package] {
+    let options = CodegenOptions::new()
+      .with_base_form(form)
+      .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+    let generator = Base::new(options.clone());
+    let subject = "scalar S @rust(name: \"Bad\")\n";
+    let (root, dependencies): (Package<&str>, Vec<Package<&str>>) = match form {
+      BaseForm::File => (
+        Package::new("app", Layout::Flat, Tier::Std).with_files([
+          SourceFile::new("schema.graphqlx", subject),
+          SourceFile::new("codegen.graphqlx", text.as_str()),
+        ]),
+        Vec::new(),
+      ),
+      _ => (
+        Package::new("app", Layout::Flat, Tier::Std)
+          .with_files([SourceFile::new(
+            "schema.graphqlx",
+            "use ^::codegen::rust\nscalar S @rust(name: \"Bad\")\n",
+          )])
+          .with_dependencies(["codegen"]),
+        vec![
+          Package::new("codegen", Layout::Flat, Tier::Alloc)
+            .with_files([SourceFile::new("codegen.graphqlx", text.as_str())]),
+        ],
+      ),
+    };
+    let analysis = analyze_packages(&root, &dependencies, &Limits::new(), &Options::new());
+    let texts = analysis.sources().bind(&root, &dependencies);
+    assert_eq!(
+      injected(
+        analysis.model(),
+        analysis.sources(),
+        &texts,
+        generator.options()
+      ),
+      None,
+      "{form:?}"
+    );
+    let output = crate::generate(&generator, &analysis, &texts);
+    assert!(
+      output.diagnostics().is_empty(),
+      "{form:?}: {:#?}",
+      output.diagnostics()
+    );
+
+    // The build's own injection of the same text is the base, and judges the scalar's `@rust`.
+    let user_root = Package::new("app", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+      "schema.graphqlx",
+      match form {
+        BaseForm::File => subject,
+        _ => "use ^::codegen::rust\nscalar S @rust(name: \"Bad\")\n",
+      },
+    )]);
+    let built = Schema::new(&generator, &user_root, &[]);
+    let analysis = built.analyze(&Limits::new(), &Options::new());
+    let codes: Vec<_> = built
+      .generate(&analysis)
+      .diagnostics()
+      .iter()
+      .map(|diagnostic| diagnostic.code())
+      .collect();
+    assert_eq!(codes, [DiagnosticKind::RustMisuse.code()], "{form:?}");
+  }
 }

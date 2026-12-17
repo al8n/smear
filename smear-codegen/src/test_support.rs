@@ -5,13 +5,14 @@ use core::cell::RefCell;
 
 use quote::format_ident;
 use smear_compiler::graphqlx::{
-  Analysis, Cx, Def, DefKind, Diagnostics, Layout, Limits, Options, Package, Packages, SourceFile,
-  Tier, Visitor, analyze as analyze_packages, visit,
+  Analysis, Bound, Cx, Def, DefKind, Diagnostics, Layout, Limits, Options, Package, Packages,
+  SourceFile, SourceId, Tier, Visitor, analyze as analyze_packages, visit,
 };
 use syn::parse_quote;
 
 use crate::{
-  Base, CodegenOptions, GenCx, Generator, Item, Items, Output,
+  Base, BaseForm, CodegenOptions, GenCx, Generator, Item, Items, Output,
+  base::{self, Lookups},
   build::Schema,
   driver::{Driver, Tables},
 };
@@ -39,11 +40,82 @@ pub(crate) fn analyze_with_base(files: &[(&str, &str)], options: &CodegenOptions
   Schema::new(&generator, &root, &[]).analyze(&Limits::new(), &Options::new())
 }
 
+/// Runs `run` with `analysis`'s sources bound as a build binds them for `generator`, to the base
+/// alone: its file, in its own package or in the root, with the very text `generator`'s options
+/// hold, as `build::Schema` adds it. The analyses these tests make with the base hold it at that
+/// place, so `generate` identifies it as it identifies an injected base; no other file's text is
+/// bound.
+fn with_base_bound<G: Generator + ?Sized, R>(
+  generator: &G,
+  analysis: &Analysis,
+  run: impl FnOnce(&Bound<'_>) -> R,
+) -> R {
+  let options = generator.options().as_ref();
+  let names = options.base_names();
+  let model = analysis.model();
+  let name = model.package(model.root_package()).name();
+  let file = SourceFile::new(names.file(), names.text());
+  let (root, dependencies) = match options.base_form() {
+    BaseForm::Package => (
+      Package::new(name, Layout::Flat, Tier::Std),
+      vec![Package::new(names.package(), Layout::Flat, Tier::Alloc).with_files([file])],
+    ),
+    _ => (
+      Package::new(name, Layout::Flat, Tier::Std).with_files([file]),
+      Vec::new(),
+    ),
+  };
+  run(&analysis.sources().bind(&root, &dependencies))
+}
+
+/// The base's file in `analysis` as `generate` identifies it for `generator`, through
+/// [`with_base_bound`].
+pub(crate) fn injected<G: Generator + ?Sized>(
+  generator: &G,
+  analysis: &Analysis,
+) -> Option<SourceId> {
+  with_base_bound(generator, analysis, |texts| {
+    base::injected(
+      analysis.model(),
+      analysis.sources(),
+      texts,
+      generator.options().as_ref(),
+    )
+  })
+}
+
+/// The base's definitions in `analysis` under `options`, the base identified as `generate`
+/// identifies it.
+pub(crate) fn base_lookups(analysis: &Analysis, options: &CodegenOptions) -> Lookups {
+  let base = Base::new(options.clone());
+  Lookups::find(analysis.model(), injected(&base, analysis), base.options())
+}
+
 /// `begin` alone, as `generate` runs it for the base under `options`: the tables it builds, and
 /// what it reported.
 pub(crate) fn begin(analysis: &Analysis, options: &CodegenOptions) -> (Tables, Diagnostics) {
   let base = Base::new(options.clone());
-  let mut driver = Driver::new(&base, base.options(), analysis);
+  let injected = injected(&base, analysis);
+  begin_with(analysis, &base, injected)
+}
+
+/// `begin` alone under `options`, with `claimed` taken for the base's file whatever its text: a
+/// stand-in for an injection of another text than the options', which no build makes.
+pub(crate) fn begin_claiming(
+  analysis: &Analysis,
+  options: &CodegenOptions,
+  claimed: SourceId,
+) -> (Tables, Diagnostics) {
+  begin_with(analysis, &Base::new(options.clone()), Some(claimed))
+}
+
+/// `begin` alone under `base`, with `injected` for the base's file.
+fn begin_with(
+  analysis: &Analysis,
+  base: &Base,
+  injected: Option<SourceId>,
+) -> (Tables, Diagnostics) {
+  let mut driver = Driver::new(base, base.options(), analysis, injected);
   let reported = visit(analysis, Packages::Supplied, &mut BeginOnly(&mut driver));
   let tables = driver.into_tables().expect("`begin` builds the tables");
   (tables, reported)
@@ -54,7 +126,8 @@ pub(crate) fn begin(analysis: &Analysis, options: &CodegenOptions) -> (Tables, D
 /// it.
 pub(crate) fn walk(analysis: &Analysis, options: &CodegenOptions) -> Diagnostics {
   let base = Base::new(options.clone());
-  let mut driver = Driver::new(&base, base.options(), analysis);
+  let injected = injected(&base, analysis);
+  let mut driver = Driver::new(&base, base.options(), analysis, injected);
   visit(analysis, Packages::Supplied, &mut driver)
 }
 
@@ -72,17 +145,11 @@ pub(crate) fn generate(analysis: &Analysis, options: &CodegenOptions) -> Output 
   generate_with(&Base::new(options.clone()), analysis)
 }
 
-/// `generate` with `generator`. The texts are bound to a root package of the analysis's root's name
-/// that holds no file, so that no file's text is found: `generate` reads none.
+/// `generate` with `generator`, the texts bound by [`with_base_bound`].
 pub(crate) fn generate_with<G: Generator + ?Sized>(generator: &G, analysis: &Analysis) -> Output {
-  let model = analysis.model();
-  let root: Package<&str> = Package::new(
-    model.package(model.root_package()).name(),
-    Layout::Flat,
-    Tier::Std,
-  );
-  let texts = analysis.sources().bind(&root, &[]);
-  crate::generate(generator, analysis, &texts)
+  with_base_bound(generator, analysis, |texts| {
+    crate::generate(generator, analysis, texts)
+  })
 }
 
 /// A generator that records the name of each definition `extra_items` is called for, and adds for

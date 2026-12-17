@@ -8,8 +8,8 @@ use proc_macro2::TokenStream;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Analysis, ApplicationId, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, Packages,
-  Resolution, TyKind, TypeExpr, TypeExprId, TypeExprKind, UnboundedInstantiation, ValueId,
-  ValueKind, Visitor, visit,
+  Resolution, SourceId, TyKind, TypeExpr, TypeExprId, TypeExprKind, UnboundedInstantiation,
+  ValueId, ValueKind, Visitor, visit,
 };
 use syn::{
   Ident, Type,
@@ -43,7 +43,11 @@ use crate::{
 /// the output depends on a hasher or on the order the caller passed the packages in.
 ///
 /// `texts` are the analysis's sources bound to the packages it was made from
-/// ([`SourceMap::bind`](crate::graphqlx::SourceMap::bind)). This release reads none of them.
+/// ([`SourceMap::bind`](crate::graphqlx::SourceMap::bind)). This release reads one of them: the
+/// base's, which identifies the base the build injected. The base is the file at the place the
+/// generator's options name whose bound text is the very text those options hold, as
+/// [`build::Schema`](crate::build::Schema) adds it; a schema analyzed without that injection, a
+/// file of its own at that place included, is read as one without the base.
 ///
 /// # Stack
 ///
@@ -80,7 +84,6 @@ pub fn generate<G: Generator + ?Sized>(
   analysis: &Analysis,
   texts: &Bound<'_>,
 ) -> Output {
-  let _ = texts;
   let options = generator.options().as_ref();
   if let Some(refusal) = precondition(analysis, options) {
     return Output {
@@ -90,9 +93,10 @@ pub fn generate<G: Generator + ?Sized>(
     };
   }
 
+  let injected = base::injected(analysis.model(), analysis.sources(), texts, options);
   let mut walk = (
     UnboundedInstantiation::default(),
-    Driver::new(generator, options, analysis),
+    Driver::new(generator, options, analysis, injected),
   );
   let diagnostics = visit(analysis, Packages::Supplied, &mut walk);
   let (_, driver) = walk;
@@ -295,6 +299,8 @@ struct Filed {
 pub(crate) struct Driver<'g, G: ?Sized> {
   generator: &'g G,
   options: &'g CodegenOptions,
+  /// The base's file, when the build injected it.
+  injected: Option<SourceId>,
   /// The input objects that can hold a `TypeRef` value, in id order: smear's answer, which stage 3
   /// reads.
   holders: Vec<(DefId, MemberId)>,
@@ -314,10 +320,16 @@ pub(crate) struct Driver<'g, G: ?Sized> {
 impl<'g, G: Generator + ?Sized> Driver<'g, G> {
   /// The driver of a run of `generator` over `analysis`, under `options`, its options'
   /// `CodegenOptions`.
-  pub(crate) fn new(generator: &'g G, options: &'g CodegenOptions, analysis: &Analysis) -> Self {
+  pub(crate) fn new(
+    generator: &'g G,
+    options: &'g CodegenOptions,
+    analysis: &Analysis,
+    injected: Option<SourceId>,
+  ) -> Self {
     Self {
       generator,
       options,
+      injected,
       holders: analysis.type_ref_holders(),
       tables: None,
       filed: Vec::new(),
@@ -361,7 +373,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let model = cx.model();
     // 1. `@rust` and `@default`: the base's definitions, by identity, checked to mean what the base
     // wrote, then every application of them.
-    let lookups = Lookups::find(model, cx.sources(), self.options);
+    let lookups = Lookups::find(model, self.injected, self.options);
     base::verify(cx, lookups);
     let rust_attrs = RustAttrs::read(cx, lookups);
     // 3. Each definition's disposition.

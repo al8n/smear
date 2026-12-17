@@ -3,17 +3,23 @@
 //!
 //! # Identity
 //!
-//! The base's definitions are the ones its own file defines, the file the generator's options name
-//! in the form they say: in the Package form the one file of the package named
-//! [`BaseNames::package`](crate::BaseNames::package), and in the File form the root package's file
-//! at [`BaseNames::file`](crate::BaseNames::file), wherever the layout places that file's module.
-//! An application is `@rust` or `@default` if and only if it resolves to one of those definitions,
-//! compared by id. A name is never looked up, so a module of the root package that defines its own
-//! `@rust`, or that reaches the base's through a path of its own, changes nothing. A schema that
-//! holds the base's text at another path is read as one without the base.
+//! The base's definitions are the ones its own file defines: the file the build injected, found at
+//! the place the generator's options name in the form they say, in the Package form the one file of
+//! the package named [`BaseNames::package`](crate::BaseNames::package), and in the File form the
+//! root package's file at [`BaseNames::file`](crate::BaseNames::file), wherever the layout places
+//! that file's module. The injection carries its identity: the texts the run is given bind that
+//! file to the very text the options hold, the one [`build::Schema`](crate::build::Schema) adds, by
+//! address. A file at that place with a text of its own, however alike, is not the base, and a
+//! schema without the injection is read as one without the base.
+//!
+//! An application is `@rust` or `@default` if and only if it resolves to one of the base's
+//! definitions, compared by id. A name is never looked up, so a module of the root package that
+//! defines its own `@rust`, or that reaches the base's through a path of its own, changes
+//! nothing.
 
 use smear_compiler::graphqlx::{
-  Cx, DefId, DefKind, Diagnostic, MemberId, Model, PackageKind, Primitive, SourceMap, TyKind,
+  Bound, Cx, DefId, DefKind, Diagnostic, MemberId, Model, PackageKind, Primitive, SourceId,
+  SourceMap, TyKind,
 };
 
 use crate::{BaseForm, CodegenOptions, DiagnosticKind};
@@ -39,33 +45,18 @@ pub(crate) struct Lookups {
 }
 
 impl Lookups {
-  /// The definitions the base's file defines, under the names `options` give them, the file found
-  /// by its package and its path, as the module's docs say.
-  pub(crate) fn find(model: &Model, sources: &SourceMap, options: &CodegenOptions) -> Self {
+  /// The definitions `injected`, the base's file, defines, under the names `options` give them;
+  /// none when there is no such file.
+  pub(crate) fn find(model: &Model, injected: Option<SourceId>, options: &CodegenOptions) -> Self {
     let mut found = Self {
       rust: None,
       default: None,
       literal: None,
     };
+    let Some(file) = injected else {
+      return found;
+    };
     let names = options.base_names();
-    let package = match options.base_form() {
-      BaseForm::Package => model.packages().into_iter().find(|&package| {
-        let info = model.package(package);
-        info.kind() == PackageKind::Dependency && info.name() == names.package()
-      }),
-      BaseForm::File => Some(model.root_package()),
-    };
-    let Some(package) = package else {
-      return found;
-    };
-    let Some(file) = model
-      .package(package)
-      .sources()
-      .into_iter()
-      .find(|&source| sources.source(source).path() == names.file())
-    else {
-      return found;
-    };
     for id in model.defs() {
       let def = model.def(id);
       if def.location().source() != file.get() {
@@ -81,6 +72,33 @@ impl Lookups {
     }
     found
   }
+}
+
+/// The base's file, when the build injected it, as the module's docs say: the source at the place
+/// `options` name whose text, as `texts` bind it, is the very text `options` hold.
+pub(crate) fn injected(
+  model: &Model,
+  sources: &SourceMap,
+  texts: &Bound<'_>,
+  options: &CodegenOptions,
+) -> Option<SourceId> {
+  let names = options.base_names();
+  let package = match options.base_form() {
+    BaseForm::Package => model.packages().into_iter().find(|&package| {
+      let info = model.package(package);
+      info.kind() == PackageKind::Dependency && info.name() == names.package()
+    }),
+    BaseForm::File => Some(model.root_package()),
+  }?;
+  let file = model
+    .package(package)
+    .sources()
+    .into_iter()
+    .find(|&source| sources.source(source).path() == names.file())?;
+  texts
+    .text(file)
+    .is_some_and(|text| core::ptr::eq(text, names.text()))
+    .then_some(file)
 }
 
 /// Stage 1's first step: checks that the base's definitions mean what the base wrote. Each argument
