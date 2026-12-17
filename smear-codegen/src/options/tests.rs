@@ -140,3 +140,26 @@ fn an_identifier_rust_cannot_name_an_item_with_is_refused_where_it_is_given() {
   // `Ident::new` accepts a keyword, which no item can be named.
   let _ = CodegenOptions::new().with_scope(Ident::new("type", Span::call_site()));
 }
+
+#[test]
+#[should_panic(expected = "write it raw")]
+fn gen_is_refused_as_the_scope_marker() {
+  // `gen` is a keyword of Rust 2024, the output's edition, and syn 3 reads it as an identifier.
+  let _ = CodegenOptions::new().with_scope(Ident::new("gen", Span::call_site()));
+}
+
+#[test]
+#[should_panic(expected = "write it raw")]
+fn gen_is_refused_in_a_path() {
+  let mut path: Path = parse_quote!(::runtime::vitrina);
+  path.segments[0].ident = Ident::new("gen", Span::call_site());
+  let _ = CodegenOptions::new().with_vitrina(path);
+}
+
+#[test]
+fn raw_gen_is_accepted() {
+  let raw: Ident = parse_quote!(r#gen);
+  let options = CodegenOptions::new().with_scope(raw.clone());
+  assert_eq!(options.scope(), raw);
+  assert_eq!(options.scope().to_string(), "r#gen");
+}

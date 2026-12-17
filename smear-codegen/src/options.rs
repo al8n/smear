@@ -8,6 +8,8 @@ use smear_compiler::graphqlx::Tier;
 use syn::{Ident, Path, parse::Parse};
 use tokora::diagnostic::Code;
 
+use crate::keyword;
+
 /// The base's switches for one run: where its directives come from, the names of the tree's
 /// runtime paths and scope marker, its tier, the waived codes and the derives (design §11, §12).
 ///
@@ -83,7 +85,8 @@ impl CodegenOptions {
   /// # Panics
   ///
   /// If `name` does not parse back from its text as an identifier: a keyword that
-  /// `Ident::new` made, which no item can be named. Write it raw.
+  /// `Ident::new` made, which no item can be named. Or if it is `gen`, a keyword of Rust 2024, the
+  /// output's edition, which syn reads as an identifier. Write it raw.
   #[must_use]
   pub fn with_scope(mut self, name: Ident) -> Self {
     self.scope = printed(&name, "the scope marker's name");
@@ -101,7 +104,8 @@ impl CodegenOptions {
   /// # Panics
   ///
   /// If `path` does not parse back from its text as a path: one with a segment that no source can
-  /// spell, a keyword that `Ident::new` made.
+  /// spell, a keyword that `Ident::new` made. Or if a segment is `gen`, a keyword of Rust 2024 that
+  /// syn reads as an identifier, written bare.
   #[must_use]
   pub fn with_vitrina(mut self, path: Path) -> Self {
     self.vitrina = printed(&path, "vitrina's path");
@@ -494,12 +498,14 @@ impl Default for Derives {
   }
 }
 
-/// `value` printed, as an option holds it, once its text is checked to parse back as a `T`.
+/// `value` printed, as an option holds it, once its text is checked to parse back as a `T` and to
+/// hold no keyword of Rust 2024, the output's edition, written bare.
 ///
 /// # Panics
 ///
 /// If the text does not parse back: a value built from tokens no source spells, such as a keyword
-/// that `Ident::new` made. `what` names the value in the message.
+/// that `Ident::new` made. Or if it holds a keyword of Rust 2024 that syn reads as an identifier,
+/// `gen`, written bare. `what` names the value in the message.
 fn printed<T: Parse + ToTokens>(value: &T, what: &str) -> String {
   let text = value.to_token_stream().to_string();
   assert!(
@@ -507,6 +513,12 @@ fn printed<T: Parse + ToTokens>(value: &T, what: &str) -> String {
     "{what} `{text}` does not parse back from its text: a keyword made with `Ident::new` names \
      nothing, so write it raw"
   );
+  if let Some(word) = keyword::bare(value.to_token_stream()) {
+    panic!(
+      "{what} `{text}` holds `{word}`, a keyword of Rust 2024, the output's edition, which names \
+       nothing there: write it raw, `r#{word}`"
+    );
+  }
   text
 }
 

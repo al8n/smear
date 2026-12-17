@@ -207,6 +207,39 @@ fn name_and_item_must_be_identifiers() {
 }
 
 #[test]
+fn a_keyword_of_rust_2024_must_be_written_raw() {
+  // syn reads `gen` as an identifier, and Rust 2024, the output's edition, reserves it.
+  let run = Run::new(
+    "type Query {\n\
+       a: Int @rust(name: \"gen\")\n\
+       b: Int @rust(name: \"r#gen\")\n\
+       c: [Int!]! @rust(item: \"gen\")\n\
+       d: Int @rust(default: \"gen::DEFAULT\")\n\
+     }\n\
+     scalar S @extern(lang: \"rust\", type: \"s::S\") @rust(view: \"gen::View\", via: \"s::view\")\n",
+  );
+  assert_eq!(
+    run.spots(DiagnosticKind::InvalidRustType),
+    [
+      run.at("name: \"gen\""),
+      run.at("item: \"gen\""),
+      run.at("default: \"gen"),
+      run.arg("scalar S", "view"),
+    ]
+  );
+  assert_eq!(run.reported.len(), 4, "{:#?}", run.reported);
+  let name = |member: &str| {
+    run
+      .tables
+      .rust_attrs()
+      .name(Place::Member(run.member("Query", member)))
+      .map(ToString::to_string)
+  };
+  assert_eq!(name("a"), None);
+  assert_eq!(name("b"), Some(String::from("r#gen")));
+}
+
+#[test]
 fn view_and_via_go_together_on_a_scalar_with_a_rust_extern() {
   let run = Run::new(
     "type Query { a: Int }\n\

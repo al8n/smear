@@ -292,3 +292,15 @@ fn a_modules_description_is_its_docs() {
   // A package's module, and a module no `mod` declares, has no description.
   assert!(docs(&app.attrs).is_empty());
 }
+
+#[test]
+fn a_keyword_of_rust_2024_is_written_raw() {
+  // syn reads `gen` as an identifier, and Rust 2024, the output's edition, reserves it.
+  let analysis = analyze(&[("schema.graphqlx", "mod gen {\n  scalar Money\n}\n")]);
+  let output = generate_with(&Markers::new(waive_query_root()), &analysis);
+  let file = parsed(&output);
+  let app = module(&file.items, "app");
+  assert_eq!(shapes(content(app)), ["mod r#gen"]);
+  let text = output.file().expect("a file");
+  assert!(text.contains("pub mod r#gen {"), "{text}");
+}

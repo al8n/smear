@@ -15,7 +15,7 @@ use syn::{
 use tokora::diagnostic::Location;
 
 use crate::{
-  CodegenOptions, DiagnosticKind,
+  CodegenOptions, DiagnosticKind, keyword,
   walk::{Disposition, Kind},
 };
 
@@ -225,12 +225,15 @@ fn path(segments: Vec<Ident>) -> Path {
   }
 }
 
-/// `text` as a Rust identifier: as it is, or raw when it is a keyword that a raw identifier may
-/// spell. `None` when it can be neither, as `self` and `_` cannot.
+/// `text` as a Rust identifier of Rust 2024, the output's edition: as it is, or raw when it is a
+/// keyword that a raw identifier may spell, `gen` among them, which syn reads as an identifier.
+/// `None` when it can be neither, as `self` and `_` cannot.
 fn identifier(text: &str) -> Option<Ident> {
-  syn::parse_str::<Ident>(text)
-    .ok()
-    .or_else(|| syn::parse_str::<Ident>(&format!("r#{text}")).ok())
+  let raw = || syn::parse_str::<Ident>(&format!("r#{text}")).ok();
+  if keyword::unread(text) {
+    return raw();
+  }
+  syn::parse_str::<Ident>(text).ok().or_else(raw)
 }
 
 /// `pub mod name { items }`, with `attrs`.

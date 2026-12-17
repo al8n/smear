@@ -72,6 +72,7 @@ mod driver;
 mod facts;
 mod generator;
 mod items;
+mod keyword;
 mod options;
 mod rust_type;
 #[cfg(test)]
