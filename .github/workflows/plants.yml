@@ -1,0 +1,207 @@
+name: Plants
+
+# ── EVERY CELL HERE MUST FAIL, AND FAIL THE RIGHT WAY ───────────────────────────────────────
+#
+# `graphql-proto/src/hold/plants.rs` plants, behind a `cfg` each, the defects the owned holder's
+# premises exclude: a source kept inline, a source in a `Box`, a pointer loaded through a second
+# holder, a source text re-derived on every read, and a capture taken before the source is in its
+# `Arc`. Each cell builds one plant, runs the one test that exercises it, and passes only when
+# that test FAILS with the diagnostic named beside it. A cell that goes green means the lane named
+# can no longer see the defect it exists for, which is the finding.
+#
+# What a cell checks, in order:
+#   1. the command failed. A plant whose test passes is the lane gone blind;
+#   2. `running 1 test` is in the log, so the failure is the test's own. A compile error, or a
+#      filter that matched nothing (cargo then exits 0 with `running 0 tests`), is not a plant
+#      failing;
+#   3. the log has the expected kind: a Miri undefined-behaviour report, ASan's
+#      `heap-use-after-free`, or one of two panics. Never a compile error.
+#
+# No other workflow sets these `cfg`s: the Miri scripts and every `RUSTFLAGS` elsewhere leave them
+# out, so no other build compiles a plant. The `MIRIFLAGS` are `ci/miri_sb.sh`'s and
+# `ci/miri_tb.sh`'s, so a plant reaches the interpreter as the controls do in `miri.yml`.
+#
+# The boxed source runs on Stacked Borrows alone. Its pointer is retagged by a typed move of the
+# holder, and Tree Borrows leaves that tag `Reserved` under foreign reads, so a green Tree Borrows
+# run there is expected and proves nothing. The cross-holder plant runs twice over: with the brand
+# compiled out (`graphql_proto_unbranded`), where Miri and ASan must see the freed load, and with
+# the brand in, in a debug `cargo test`, where the brand's assertion must stop the load first.
+
+on:
+  push:
+    # The same list as `.github/workflows/ci.yml`: `ci/check_workflow_triggers.sh` requires every
+    # workflow with a push filter to carry the one list, and that file says why.
+    branches:
+      - main
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'docs/**.md'
+      - '**.txt'
+  pull_request:
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'docs/**.md'
+      - '**.txt'
+  workflow_dispatch:
+
+concurrency:
+  # As in `.github/workflows/ci.yml`: one run per ref, except that every push to an integration
+  # branch keeps its own.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  hold-plant:
+    name: hold-plant (${{ matrix.plant }}, ${{ matrix.lane }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      # Every cell is its own question; one cell's verdict must not cancel another's.
+      fail-fast: false
+      matrix:
+        include:
+          - plant: inline-holder
+            lane: miri-sb
+            cfg: --cfg graphql_proto_plant_inline_holder
+            test: hold::plants::an_inline_source_dangles_when_the_slab_grows
+            expect: 'Undefined Behavior:.*(has been freed|use-after-free)'
+          - plant: inline-holder
+            lane: miri-tb
+            cfg: --cfg graphql_proto_plant_inline_holder
+            test: hold::plants::an_inline_source_dangles_when_the_slab_grows
+            expect: 'Undefined Behavior:.*(has been freed|use-after-free)'
+          - plant: inline-holder
+            lane: asan
+            cfg: --cfg graphql_proto_plant_inline_holder
+            test: hold::plants::an_inline_source_dangles_when_the_slab_grows
+            expect: 'AddressSanitizer: heap-use-after-free'
+          - plant: box-holder
+            lane: miri-sb
+            cfg: --cfg graphql_proto_plant_box_holder
+            test: hold::plants::a_boxed_source_is_retagged_by_a_typed_move
+            expect: 'Undefined Behavior:.*does not exist in the borrow stack'
+          - plant: cross-holder-unbranded
+            lane: miri-sb
+            cfg: --cfg graphql_proto_plant_cross_holder --cfg graphql_proto_unbranded
+            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
+            expect: 'Undefined Behavior:.*(has been freed|use-after-free)'
+          - plant: cross-holder-unbranded
+            lane: miri-tb
+            cfg: --cfg graphql_proto_plant_cross_holder --cfg graphql_proto_unbranded
+            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
+            expect: 'Undefined Behavior:.*(has been freed|use-after-free)'
+          - plant: cross-holder-unbranded
+            lane: asan
+            cfg: --cfg graphql_proto_plant_cross_holder --cfg graphql_proto_unbranded
+            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
+            expect: 'AddressSanitizer: heap-use-after-free'
+          - plant: cross-holder-branded
+            lane: test
+            cfg: --cfg graphql_proto_plant_cross_holder
+            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
+            expect: 'hold: a reference kept through one holder was loaded through another'
+          - plant: rederive-source
+            lane: test
+            cfg: --cfg graphql_proto_plant_rederive_source
+            test: hold::plants::a_re_derived_source_text_follows_the_flip
+            expect: 'left: "\{ b \}"'
+          - plant: capture-before-arc
+            lane: miri-sb
+            cfg: --cfg graphql_proto_plant_capture_before_arc
+            test: hold::plants::a_capture_before_the_arc_points_into_a_dead_frame
+            expect: 'Undefined Behavior:.*(has been freed|use-after-free|dangling)'
+          - plant: capture-before-arc
+            lane: miri-tb
+            cfg: --cfg graphql_proto_plant_capture_before_arc
+            test: hold::plants::a_capture_before_the_arc_points_into_a_dead_frame
+            expect: 'Undefined Behavior:.*(has been freed|use-after-free|dangling)'
+    steps:
+      - uses: actions/checkout@v7
+      # The registry only. `RUSTFLAGS` differs in every cell and is in every unit's fingerprint, so a
+      # cached `target` would be rebuilt whole and only take cache space from the other workflows.
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-plants-registry-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-plants-registry-
+      - name: Install Rust
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          case "$LANE" in
+            miri-sb|miri-tb)
+              rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+              cargo +nightly miri setup
+              ;;
+            asan)
+              rustup toolchain install nightly --profile minimal --no-self-update
+              ;;
+            test)
+              rustup update stable --no-self-update && rustup default stable
+              ;;
+          esac
+      - name: The plant's test must fail, and with the expected kind
+        env:
+          LANE: ${{ matrix.lane }}
+          PLANT_CFG: ${{ matrix.cfg }}
+          PLANT_TEST: ${{ matrix.test }}
+          EXPECT: ${{ matrix.expect }}
+        run: |
+          # The test is expected to fail, so `-e`, which the `bash` shell sets, is off.
+          set +e -uo pipefail
+          case "$LANE" in
+            miri-sb|miri-tb)
+              MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check"
+              if [ "$LANE" = miri-tb ]; then
+                MIRIFLAGS="$MIRIFLAGS -Zmiri-tree-borrows"
+              fi
+              export MIRIFLAGS
+              export RUSTFLAGS="-Dwarnings $PLANT_CFG"
+              cmd=(cargo +nightly miri test -p graphql-proto --target x86_64-unknown-linux-gnu --lib)
+              ;;
+            asan)
+              export RUSTFLAGS="-Dwarnings -Zsanitizer=address $PLANT_CFG"
+              export ASAN_OPTIONS="detect_odr_violation=0 detect_leaks=0"
+              cmd=(cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib)
+              ;;
+            test)
+              export RUSTFLAGS="-Dwarnings $PLANT_CFG"
+              cmd=(cargo test -p graphql-proto --lib)
+              ;;
+            *)
+              echo "::error::unknown lane '$LANE'"
+              exit 1
+              ;;
+          esac
+          echo "RUSTFLAGS=$RUSTFLAGS"
+          LOG="$(mktemp)"
+          "${cmd[@]}" -- --exact "$PLANT_TEST" 2>&1 | tee "$LOG"
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -eq 0 ]; then
+            echo "::error::the plant's test passed on $LANE; the lane no longer sees this defect"
+            exit 1
+          fi
+          if ! grep -q 'running 1 test' "$LOG"; then
+            echo "::error::'$PLANT_TEST' never ran (a build error, or a filter that matched nothing), so its failure says nothing about the plant"
+            exit 1
+          fi
+          if ! grep -Eq "$EXPECT" "$LOG"; then
+            echo "::error::the plant's test failed on $LANE, but not with the expected kind: /$EXPECT/"
+            exit 1
+          fi
+          echo "the plant failed as it must, exit $STATUS:"
+          grep -Em1 "$EXPECT" "$LOG"
