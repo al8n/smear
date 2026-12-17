@@ -77,6 +77,10 @@ const TOKEN_IMAGES: &[&str] = &[
   "Int",
   "InlineString",
   "BlockString",
+  "Slash",
+  "Percent",
+  "Shl",
+  "Char",
   "Bom",
   "Comma",
   "Space",
@@ -514,6 +518,10 @@ fn the_image_block_matches_the_graphqlx_lexer() {
     LosslessTokenKind::Int,
     LosslessTokenKind::InlineString,
     LosslessTokenKind::BlockString,
+    LosslessTokenKind::Slash,
+    LosslessTokenKind::Percent,
+    LosslessTokenKind::Shl,
+    LosslessTokenKind::Char,
   ];
 
   for (index, kind) in LEXER_KINDS.iter().enumerate() {
@@ -669,6 +677,10 @@ fn image_of(kind: LosslessTokenKind) -> X {
     LosslessTokenKind::Int => X::Int,
     LosslessTokenKind::InlineString => X::InlineString,
     LosslessTokenKind::BlockString => X::BlockString,
+    LosslessTokenKind::Slash => X::Slash,
+    LosslessTokenKind::Percent => X::Percent,
+    LosslessTokenKind::Shl => X::Shl,
+    LosslessTokenKind::Char => X::Char,
     // `LosslessTokenKind` is `#[non_exhaustive]`, so this arm is forced. It is a panic rather
     // than a fallback kind: an image with no tree kind must stop the suite, not land in the tree
     // as something else.
@@ -725,6 +737,10 @@ fn lexed_samples() -> BTreeMap<LosslessTokenKind, LosslessToken<&'static str>> {
     "1",
     "\"s\"",
     "\"\"\"b\"\"\"",
+    "/",
+    "%",
+    "<<",
+    "'a'",
   ];
 
   let mut samples = BTreeMap::new();

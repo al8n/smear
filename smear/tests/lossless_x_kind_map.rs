@@ -96,6 +96,10 @@ const CASES: &[(&str, LK, X)] = &[
   ("1.0", LK::Float, X::Float),
   ("\"s\"", LK::InlineString, X::InlineString),
   ("\"\"\"b\"\"\"", LK::BlockString, X::BlockString),
+  ("/", LK::Slash, X::Slash),
+  ("%", LK::Percent, X::Percent),
+  ("<<", LK::Shl, X::Shl),
+  ("'a'", LK::Char, X::Char),
 ];
 
 /// Lex `src` and hand back its single token, asserting that it *is* single.

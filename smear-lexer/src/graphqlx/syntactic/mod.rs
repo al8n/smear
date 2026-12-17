@@ -19,7 +19,11 @@ use crate::{
   error::{BadStateError, UnterminatedSpreadOperatorError},
   graphqlx::error::{LexerError, LexerErrorData, LexerErrors},
   skip_block_str_from_bytes, skip_inline_str_simd,
-  string_lexer::{DelegateStringError, DelegatedRefusal},
+  string_lexer::{
+    DelegateStringError, DelegatedRefusal,
+    byte_str::{ByteStr, ByteStrBody},
+    char_literal::{CharBody, CharLiteral},
+  },
   utf8::IllFormedUtf8,
 };
 
@@ -239,6 +243,18 @@ pub enum SyntacticToken<S> {
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   Caret,
+  /// Slash `/` token, the division operator
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  Slash,
+  /// Percent `%` token, the remainder operator
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  Percent,
+  /// Shift-left `<<` token, one token wherever it is written
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  Shl,
   /// Identifier token
   Identifier(S),
   /// Float literal token
@@ -249,6 +265,8 @@ pub enum SyntacticToken<S> {
   LitInlineStr(LitInlineStr<S>),
   /// Block string token
   LitBlockStr(LitBlockStr<S>),
+  /// Character literal token
+  LitChar(LitChar<S>),
 }
 
 impl<S> SyntacticToken<S> {
@@ -285,6 +303,10 @@ impl<S> SyntacticToken<S> {
       Self::DotDot => SyntacticTokenKind::DotDot,
       Self::Caret => SyntacticTokenKind::Caret,
       Self::Asterisk => SyntacticTokenKind::Asterisk,
+      Self::Slash => SyntacticTokenKind::Slash,
+      Self::Percent => SyntacticTokenKind::Percent,
+      Self::Shl => SyntacticTokenKind::Shl,
+      Self::LitChar(_) => SyntacticTokenKind::Char,
     }
   }
 }
@@ -416,6 +438,32 @@ where
   #[inline(always)]
   fn is_multiline_string_literal(&self) -> bool {
     matches!(self, Self::LitBlockStr(_))
+  }
+
+  // `'a'`.
+  #[inline(always)]
+  fn is_char_literal(&self) -> bool {
+    matches!(self, Self::LitChar(_))
+  }
+
+  // Only the `b` prefix. The `i` prefix makes an id, which is not a byte string and, as tokora
+  // keeps the plain strings apart from their sibling families, not a plain string either.
+  #[inline(always)]
+  fn is_byte_string_literal(&self) -> bool {
+    matches!(self, Self::LitPrefixedStr(lit) if matches!(lit.prefix(), StrPrefix::Bytes))
+  }
+
+  // Tokora has no predicate for an id string `i"…"`, so `is_literal` names it here, beside what
+  // the trait's default names, which it must still answer for.
+  #[inline(always)]
+  fn is_literal(&self) -> bool {
+    matches!(self, Self::LitPrefixedStr(_))
+      || self.is_numeric_literal()
+      || self.is_string_literal()
+      || self.is_char_literal()
+      || self.is_byte_string_literal()
+      || self.is_boolean_literal()
+      || self.is_null_literal()
   }
 
   #[inline(always)]
@@ -552,6 +600,22 @@ where
   fn caret() -> Option<Self::Kind> {
     Some(SyntacticTokenKind::Caret)
   }
+
+  #[inline(always)]
+  fn slash() -> Option<Self::Kind> {
+    Some(SyntacticTokenKind::Slash)
+  }
+
+  #[inline(always)]
+  fn percent() -> Option<Self::Kind> {
+    Some(SyntacticTokenKind::Percent)
+  }
+
+  #[inline(always)]
+  fn shl() -> Option<Self::Kind> {
+    Some(SyntacticTokenKind::Shl)
+  }
+
 }
 
 /// The kind of a [`SyntacticToken`], without the associated source data.
@@ -621,6 +685,14 @@ pub enum SyntacticTokenKind {
   DotDot,
   /// Caret `^` token
   Caret,
+  /// Slash `/` token
+  Slash,
+  /// Percent `%` token
+  Percent,
+  /// Shift-left `<<` token
+  Shl,
+  /// Character literal token
+  Char,
 }
 
 macro_rules! into_token_kind {
@@ -660,6 +732,9 @@ into_token_kind!(
   Plus::Plus,
   Spread::Spread,
   Tilde::Tilde,
+  Slash::Slash,
+  Percent::Percent,
+  ShiftLeft::Shl,
 );
 
 /// The kind as a diagnostic names what it found: punctuation in backticks, and every class as a
@@ -696,6 +771,10 @@ impl core::fmt::Display for SyntacticTokenKind {
       Self::Tilde => f.write_str("`~`"),
       Self::DotDot => f.write_str("`..`"),
       Self::Caret => f.write_str("`^`"),
+      Self::Slash => f.write_str("`/`"),
+      Self::Percent => f.write_str("`%`"),
+      Self::Shl => f.write_str("`<<`"),
+      Self::Char => f.write_str("character"),
     }
   }
 }
@@ -977,9 +1056,15 @@ where
         b'+' => return Some(emit_punct!(self: token_start, SyntacticToken::Plus)),
         b'~' => return Some(emit_punct!(self: token_start, SyntacticToken::Tilde)),
         b'^' => return Some(emit_punct!(self: token_start, SyntacticToken::Caret)),
+        b'/' => return Some(emit_punct!(self: token_start, SyntacticToken::Slash)),
+        b'%' => return Some(emit_punct!(self: token_start, SyntacticToken::Percent)),
         b'(' => return Some(increase_recursion!(self: token_start, SyntacticToken::LParen)),
         b'[' => return Some(increase_recursion!(self: token_start, SyntacticToken::LBracket)),
         b'{' => return Some(increase_recursion!(self: token_start, SyntacticToken::LBrace)),
+        // `<<` is one token by longest match, and a shift opens nothing: it steps no tally.
+        b'<' if bytes.get(1) == Some(&b'<') => {
+          return Some(emit_punct2!(self: token_start, SyntacticToken::Shl));
+        }
         b'<' => return Some(increase_recursion!(self: token_start, SyntacticToken::LAngle)),
         b')' => return Some(decrease_recursion!(self: token_start, SyntacticToken::RParen)),
         b']' => return Some(decrease_recursion!(self: token_start, SyntacticToken::RBracket)),
@@ -1129,6 +1214,33 @@ where
                 // error here.
                 Err(_) => return self.delegate_string_error(token_start, false),
               }
+            }
+          }
+        }
+        // A `char` literal, read to its closing `'` or its line's end by the reader the lossless
+        // lexer shares, its body by the inline string's sub-lexer for this source's alphabet. A
+        // refused literal is one error token over everything it holds.
+        b'\'' => {
+          let after: &[u8] = bytes.get(1..).unwrap_or_default();
+          let CharLiteral { len, read } =
+            <<S::Slice<'inp> as Slice<'inp>>::Char as CharBody>::read_char_literal(
+              after,
+              token_start,
+            );
+          self.cursor += len;
+          let span = SimpleSpan::new(token_start, self.cursor);
+          self.last_span = span;
+          match read {
+            Ok(value) => {
+              let slice = self.src.slice(&token_start..&self.cursor)?;
+              return Some(finish!(
+                self,
+                SyntacticToken::LitChar(LitChar::new(slice, value))
+              ));
+            }
+            Err(refusal) => {
+              self.last_error_span = Some(span);
+              return Some(Err(error::char_refusal(refusal, span)));
             }
           }
         }

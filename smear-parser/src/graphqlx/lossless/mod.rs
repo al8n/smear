@@ -124,8 +124,8 @@ pub type TokenKind = LosslessTokenKind;
 /// This dialect's contextual-keyword projection — the door a production reads a keyword's
 /// *spelling* through, since every one of them arrives as an ordinary identifier token.
 ///
-/// GraphQLx has forty-five of them against GraphQL's thirty-nine: `use`, `mod`, `as`, `where`,
-/// `set` and `map` are keywords here and ordinary names there.
+/// GraphQLx has forty-six of them against GraphQL's thirty-nine: `use`, `mod`, `as`, `where`,
+/// `set`, `map` and `const` are keywords here and ordinary names there.
 pub type Keyword = smear_lexer::graphqlx::ContextualKeyword;
 
 /// [`GraphqlxLosslessLexer`], under the name the shared macros reach it by.
