@@ -1,7 +1,7 @@
 //! `Directory`: a package read from a directory of `.graphqlx` and `.graphql` files.
 
 use std::{
-  fs, io,
+  fmt, fs, io,
   path::{Path, PathBuf},
 };
 
@@ -32,7 +32,9 @@ impl Directory {
   ///
   /// # Errors
   ///
-  /// An I/O error of the directory or of a file; or one of kind
+  /// An I/O error of the directory or of a file, of the kind the operating system gave, whose
+  /// message names what was being done and the path: listing a directory, reading an entry's
+  /// metadata, following a symlink, or reading a file; or one of kind
   /// [`InvalidData`](io::ErrorKind::InvalidData), naming the path, for a file whose path or text
   /// is not UTF-8.
   pub fn read(name: &str, dir: impl AsRef<Path>, layout: Layout, tier: Tier) -> io::Result<Self> {
@@ -41,15 +43,18 @@ impl Directory {
     let mut files: Vec<(String, String, PathBuf)> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
-      for entry in fs::read_dir(&current)? {
-        let entry = entry?;
+      let listing =
+        fs::read_dir(&current).map_err(|error| failed("list the directory", &current, error))?;
+      for entry in listing {
+        let entry = entry.map_err(|error| failed("list the directory", &current, error))?;
         if entry.file_name().to_string_lossy().starts_with('.') {
           continue;
         }
         let path = entry.path();
-        let mut kind = fs::symlink_metadata(&path)?;
+        let mut kind = fs::symlink_metadata(&path)
+          .map_err(|error| failed("read the metadata of", &path, error))?;
         if kind.is_symlink() {
-          kind = fs::metadata(&path)?;
+          kind = fs::metadata(&path).map_err(|error| failed("follow the symlink", &path, error))?;
           if kind.is_dir() {
             // A symlinked directory is not followed.
             continue;
@@ -60,7 +65,7 @@ impl Directory {
           stack.push(path);
         } else if kind.is_file() && is_schema(&path) {
           let relative = relative(dir, &path)?;
-          let bytes = fs::read(&path)?;
+          let bytes = fs::read(&path).map_err(|error| failed("read the file", &path, error))?;
           let text = String::from_utf8(bytes)
             .map_err(|_| invalid(format!("the file {} is not UTF-8", path.display())))?;
           files.push((relative, text, path));
@@ -166,4 +171,43 @@ fn relative(dir: &Path, path: &Path) -> io::Result<String> {
 
 fn invalid(message: String) -> io::Error {
   io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// `error`, which `operation` on `path` failed with, as an error of the same kind that names both,
+/// and whose source is `error`.
+pub(super) fn failed(operation: &'static str, path: &Path, error: io::Error) -> io::Error {
+  io::Error::new(
+    error.kind(),
+    Failure {
+      operation,
+      path: path.to_path_buf(),
+      error,
+    },
+  )
+}
+
+/// An I/O error, with what was being done and the path it was done to.
+#[derive(Debug)]
+struct Failure {
+  operation: &'static str,
+  path: PathBuf,
+  error: io::Error,
+}
+
+impl fmt::Display for Failure {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "could not {} {}: {}",
+      self.operation,
+      self.path.display(),
+      self.error
+    )
+  }
+}
+
+impl core::error::Error for Failure {
+  fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+    Some(&self.error)
+  }
 }

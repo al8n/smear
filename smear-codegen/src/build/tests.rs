@@ -260,6 +260,43 @@ fn a_symlinked_directory_is_not_followed() {
 }
 
 #[test]
+fn a_directory_that_cannot_be_listed_names_its_path() {
+  let scratch = Scratch::new("unlisted");
+  let missing = scratch.0.join("nowhere");
+  let error = Directory::read("app", &missing, Layout::Flat, Tier::Std).unwrap_err();
+  assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+  let text = error.to_string();
+  assert!(
+    text.starts_with(&format!(
+      "could not list the directory {}: ",
+      missing.display()
+    )),
+    "{text}"
+  );
+  // The operating system's error is kept as the source.
+  let source = core::error::Error::source(&error).expect("the source");
+  assert!(text.ends_with(&source.to_string()), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_symlink_names_its_path() {
+  let scratch = Scratch::new("dangling");
+  let link = scratch.0.join("dangling.graphqlx");
+  std::os::unix::fs::symlink(scratch.0.join("missing.graphqlx"), &link).unwrap();
+  let error = Directory::read("app", &scratch.0, Layout::Flat, Tier::Std).unwrap_err();
+  assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+  let text = error.to_string();
+  assert!(
+    text.starts_with(&format!(
+      "could not follow the symlink {}: ",
+      link.display()
+    )),
+    "{text}"
+  );
+}
+
+#[test]
 fn a_file_that_is_not_utf8_names_its_path() {
   let scratch = Scratch::new("utf8");
   fs::write(scratch.0.join("bad.graphqlx"), [0xff, 0xfe]).unwrap();
