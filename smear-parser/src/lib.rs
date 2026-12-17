@@ -262,8 +262,8 @@ pub mod __features {
   pub const MATERIALIZED_NUMBERS: bool = cfg!(feature = "materialized-numbers");
   /// `rowan_0_17`, as this crate resolved it.
   pub const ROWAN_0_17: bool = cfg!(feature = "rowan_0_17");
-  /// `smol-bytes_0_2`, as this crate resolved it.
-  pub const SMOL_BYTES_0_2: bool = cfg!(feature = "smol-bytes_0_2");
+  /// `packvec_0_1`, as this crate resolved it.
+  pub const PACKVEC_0_1: bool = cfg!(feature = "packvec_0_1");
   /// `std`, as this crate resolved it.
   pub const STD: bool = cfg!(feature = "std");
   /// `test-support`, as this crate resolved it.

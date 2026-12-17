@@ -126,31 +126,31 @@ mod every_source_gives_the_outline_str_gives {
     assert_eq!(outline!(&bytes), over_str());
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   #[test]
-  fn shared_bytes() {
-    let source = smol_bytes_0_2::shared::Bytes::from(DOC);
+  fn default_budget_bytes() {
+    let source = crate::PackBytes::copy_from_slice(DOC.as_bytes());
     assert_eq!(outline!(&source), over_str());
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   #[test]
-  fn compact_bytes() {
-    let source = smol_bytes_0_2::compact::Bytes::from(DOC);
+  fn zero_budget_bytes() {
+    let source = crate::PackHeapBytes::copy_from_slice(DOC.as_bytes());
     assert_eq!(outline!(&source), over_str());
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   #[test]
-  fn shared_utf8_bytes() {
-    let source = smol_bytes_0_2::Utf8Bytes::from(DOC);
+  fn default_budget_utf8() {
+    let source = crate::PackText::copy_from_str(DOC);
     assert_eq!(outline!(&source), over_str());
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   #[test]
-  fn compact_utf8_bytes() {
-    let source = smol_bytes_0_2::compact::Utf8Bytes::from(DOC);
+  fn zero_budget_utf8() {
+    let source = crate::PackHeapText::copy_from_str(DOC);
     assert_eq!(outline!(&source), over_str());
   }
 }
@@ -756,3 +756,31 @@ mod both_dialects {
     assert!(schema.is_valid() && query.is_valid());
   }
 }
+
+// The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
+// the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
+// inline and so reads everything from shared storage.
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackBytes = packvec_0_1::Vec<u8>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackText = packvec_0_1::Utf8Bytes;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;

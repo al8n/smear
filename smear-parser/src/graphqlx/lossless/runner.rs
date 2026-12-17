@@ -210,7 +210,7 @@ pub type Parse = crate::lossless::runner::Parse<crate::graphqlx::kinds::GraphQLx
 /// # Holding something that is not a `&str`
 ///
 /// [`parse_document_from`] is this door over any [`LosslessSource`] — `&[u8]`, `bytes::Bytes`,
-/// `bstr::BStr`, `HipStr`, `HipByt`, the smol-bytes forms — and answers byte-identically to this
+/// `bstr::BStr`, `HipStr`, `HipByt`, the packvec forms — and answers byte-identically to this
 /// one over the same bytes. It is a sibling rather than this signature because a generic parameter
 /// cannot be inferred where a `&str` could be coerced; that door's own note says why.
 ///
@@ -277,7 +277,7 @@ pub fn parse_document_with_limits(src: &str, limits: LosslessLimits) -> Parse {
 /// [`parse_document`] over any source [`LosslessSource`] admits.
 ///
 /// `&str`, `&[u8]`, and every backing this crate ships an integration for: `bytes::Bytes`,
-/// `bstr::BStr`, `HipStr`, `HipByt` and the smol-bytes forms, plus `String`, `Vec<u8>`, a `Cow`, a
+/// `bstr::BStr`, `HipStr`, `HipByt` and the packvec forms, plus `String`, `Vec<u8>`, a `Cow`, a
 /// `Box`, an `Rc`, an `Arc` and a reference to any of them.
 ///
 /// # Why this is a sibling and not the door itself
