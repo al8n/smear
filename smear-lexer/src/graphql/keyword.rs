@@ -499,39 +499,42 @@ mod tests {
     );
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   #[test]
-  fn classifies_smol_bytes_sources() {
+  fn classifies_packvec_sources() {
+    use packvec_0_1::{DefaultSize, Utf8Vec, Vec as PackVec, typenum::U0};
+
+    // The default budget keeps these inline, and a zero budget keeps nothing inline.
     assert_contextual_keyword(
-      smol_bytes_0_2::shared::Bytes::from_static(b"query"),
+      PackVec::<u8, DefaultSize>::copy_from_slice(b"query"),
       ContextualKeyword::Query,
     );
     assert_contextual_keyword(
-      smol_bytes_0_2::shared::Bytes::from_static(b"QUERY"),
+      PackVec::<u8, DefaultSize>::copy_from_slice(b"QUERY"),
       ContextualKeyword::QueryLocation,
     );
     assert_contextual_keyword(
-      smol_bytes_0_2::compact::Bytes::from_static(b"query"),
+      PackVec::<u8, U0>::copy_from_slice(b"query"),
       ContextualKeyword::Query,
     );
     assert_contextual_keyword(
-      smol_bytes_0_2::compact::Bytes::from_static(b"QUERY"),
+      PackVec::<u8, U0>::copy_from_slice(b"QUERY"),
       ContextualKeyword::QueryLocation,
     );
     assert_contextual_keyword(
-      smol_bytes_0_2::Utf8Bytes::from_static("query"),
+      Utf8Vec::<DefaultSize>::copy_from_str("query"),
       ContextualKeyword::Query,
     );
     assert_contextual_keyword(
-      smol_bytes_0_2::Utf8Bytes::from_static("QUERY"),
+      Utf8Vec::<DefaultSize>::copy_from_str("QUERY"),
       ContextualKeyword::QueryLocation,
     );
     assert_contextual_keyword(
-      smol_bytes_0_2::compact::Utf8Bytes::from_static("query"),
+      Utf8Vec::<U0>::copy_from_str("query"),
       ContextualKeyword::Query,
     );
     assert_contextual_keyword(
-      smol_bytes_0_2::compact::Utf8Bytes::from_static("QUERY"),
+      Utf8Vec::<U0>::copy_from_str("QUERY"),
       ContextualKeyword::QueryLocation,
     );
   }

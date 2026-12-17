@@ -121,7 +121,7 @@
 //! **What it does not do is check the assertion, and that residual is the caller's in both of its
 //! forms.** One is a false `impl Leaf for Mine {}`. The other is smuggling a value tree into a
 //! backing this crate does support — `bytes::Bytes::from_owner` retains an arbitrary owner and
-//! drops it through a vtable, and `smol-bytes`' shared form forwards to it — which is the same act
+//! drops it through a vtable, and `packvec`'s `from_owner` does the same through its shared storage — which is the same act
 //! by a different keystroke: the holder stating something about their own drop glue that is not
 //! true. The impls here assert that a backing's *ordinary* values own no tree, which is what those
 //! types are for; they do not assert that a holder cannot force one in. Neither form is
@@ -643,8 +643,8 @@ pub(crate) use sealed::Sealed;
 ///
 /// It is not a claim that such a type is *incapable* of holding a tree, and two of the backings
 /// hand their holder a door that can: `bytes::Bytes::from_owner` moves an arbitrary caller value
-/// into the `Bytes` and drops it through a vtable, and `smol-bytes`' shared form forwards to it
-/// while the others can adopt a value built through it. Each impl below names its own door.
+/// into the `Bytes` and drops it through a vtable, and `packvec`'s `Vec::from_owner` and `Utf8Vec::from_owner` do the
+/// same through shared storage. Each impl below names its own door.
 ///
 /// A caller who puts a value tree inside such an owner and then seats the result has broken the
 /// obligation with their own hands — the same residual as writing a false impl, reached by a
@@ -1130,11 +1130,11 @@ impl<T: Leaf> Leaf for core::ops::Range<T> {}
 //     (bytes-1.12.1 `src/bytes.rs:254`) moves an arbitrary caller value into the `Bytes` and drops
 //     it through a vtable slot — `drop: owned_drop::<T>` at `src/bytes.rs:1110` — and `slice`,
 //     `split_off`, `split_to` and `clone` all inherit that vtable.
-//   * `smol_bytes::shared::Bytes::from_owner` forwards straight to it (smol-bytes-0.2.1
-//     `src/bytes/strategy/shared.rs:270`), and every other smol-bytes form can adopt an existing
-//     `bytes::Bytes` whole — `From<bytes::Bytes>` at `strategy/compact.rs:303` and
-//     `strategy/shared.rs:280`, and, for the two UTF-8 forms, `TryFrom<bytes::Bytes>` at
-//     `utf8_bytes/from.rs:116` or `TryFrom<RawBytes<S>>` at `utf8_bytes/from.rs:76`.
+//   * `packvec::Vec::from_owner<O>(owner: O) where O: AsRef<[T]> + Send + 'static` (and
+//     `try_from_owner`, and `packvec::Utf8Vec::from_owner` over `AsRef<str>`) moves an arbitrary
+//     caller value into shared storage and drops it with that storage, on a budget of three
+//     machine words or more and a target with pointer-width atomics. Every clone and slice shares
+//     it.
 //
 // A caller who puts a value tree inside such an owner and then seats the result has broken the
 // obligation with their own hands, and the type system cannot tell that value from a fresh one.
@@ -1173,26 +1173,19 @@ impl Leaf for hipstr_0_8::HipStr<'_> {}
 #[cfg_attr(docsrs, doc(cfg(feature = "hipstr_0_8")))]
 impl Leaf for hipstr_0_8::HipByt<'_> {}
 
-/// Four owned slice types, which is why this backing needs four lines: `smol-bytes` splits shared
-/// from compact and bytes from UTF-8, and `Source` is implemented for each.
+/// Two owned slice types, each generic over its inline budget: `packvec`'s byte vector and its
+/// UTF-8 twin, and `Source` is implemented for both.
 ///
-/// The shared form forwards `bytes`' owner-erasing constructor and the other three can adopt a
-/// value built through it; that door is the holder's, as it is for `bytes` itself.
-#[cfg(feature = "smol-bytes_0_2")]
-#[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-impl Leaf for smol_bytes_0_2::shared::Bytes {}
+/// Both can adopt a caller's owner through `from_owner` and `try_from_owner`, and move it into
+/// shared storage that drops it through its own glue; that door is the holder's, as it is for
+/// `bytes` itself.
+#[cfg(feature = "packvec_0_1")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
+impl<S: packvec_0_1::InlineSize> Leaf for packvec_0_1::Vec<u8, S> {}
 
-#[cfg(feature = "smol-bytes_0_2")]
-#[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-impl Leaf for smol_bytes_0_2::compact::Bytes {}
-
-#[cfg(feature = "smol-bytes_0_2")]
-#[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-impl Leaf for smol_bytes_0_2::Utf8Bytes {}
-
-#[cfg(feature = "smol-bytes_0_2")]
-#[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-impl Leaf for smol_bytes_0_2::compact::Utf8Bytes {}
+#[cfg(feature = "packvec_0_1")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
+impl<S: packvec_0_1::InlineSize> Leaf for packvec_0_1::Utf8Vec<S> {}
 
 // The scalars, which are the part of a `Copy` blanket that collides with nothing. A source
 // representation is often an interned handle rather than text, and a handle is an integer; these

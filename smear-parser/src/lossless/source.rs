@@ -19,7 +19,7 @@
 //!
 //! [`LosslessSource`] borrows a source as [`LosslessView::Text`] or [`LosslessView::Bytes`]
 //! without a copy, and every backing this crate ships an integration for reaches a `_from` door
-//! that way: `bytes::Bytes`, `bstr::BStr`, `HipStr`, `HipByt`, the smol-bytes forms, `String`,
+//! that way: `bytes::Bytes`, `bstr::BStr`, `HipStr`, `HipByt`, the packvec forms, `String`,
 //! `Vec<u8>`, a `[u8; N]` array (so a `b"…"` literal), a `Cow`, a `Box`, an `Rc`, an `Arc` and a
 //! reference to any of them. What a byte backing pays is one length comparison and one UTF-8
 //! validation, the second of which [`CstText`](tokora::cst::CstText) would have charged at
@@ -469,25 +469,13 @@ viewed_as!(
 );
 
 viewed_as!(
-  #[cfg(feature = "smol-bytes_0_2")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-  smol_bytes_0_2::shared::Bytes => |s| &s[..]
+  #[cfg(feature = "packvec_0_1")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
+  [S: packvec_0_1::InlineSize] packvec_0_1::Vec<u8, S> => |s| s.as_slice()
 );
 
 viewed_as!(
-  #[cfg(feature = "smol-bytes_0_2")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-  smol_bytes_0_2::compact::Bytes => |s| &s[..]
-);
-
-viewed_as!(
-  #[cfg(feature = "smol-bytes_0_2")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-  smol_bytes_0_2::Utf8Bytes => |s| s.as_str()
-);
-
-viewed_as!(
-  #[cfg(feature = "smol-bytes_0_2")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-  smol_bytes_0_2::compact::Utf8Bytes => |s| s.as_str()
+  #[cfg(feature = "packvec_0_1")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
+  [S: packvec_0_1::InlineSize] packvec_0_1::Utf8Vec<S> => |s| s.as_str()
 );

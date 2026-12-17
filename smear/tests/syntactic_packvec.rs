@@ -1,13 +1,14 @@
 #![cfg(all(
-  feature = "smol-bytes_0_2",
+  feature = "packvec_0_1",
   any(feature = "std", feature = "alloc"),
   any(feature = "graphql", feature = "graphqlx")
 ))]
 
-//! Both dialects' syntactic lexers and parsers take smol-bytes' four types as sources.
+//! Both dialects' syntactic lexers and parsers take packvec's byte vector and UTF-8 handle as
+//! sources, each at two budgets.
 //!
-//! `shared::Bytes` and `compact::Bytes` are byte sources, `Utf8Bytes` and `compact::Utf8Bytes` are
-//! text sources, and each is a `Source` of its own rather than a view the test took first. A
+//! The default and the zero budget of `Vec<u8>` are byte sources, those of `Utf8Vec` are text
+//! sources, and each is a `Source` of its own rather than a view the test took first. A
 //! document must lex and parse through every one of them to what the same text gives as `&str`,
 //! and a byte source must refuse the strings and comments that are not well-formed UTF-8 exactly
 //! as `&[u8]` does, which is the rule `DelegateStringError::UTF8` selects (smear#246, smear#251).
@@ -83,10 +84,10 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
       }};
     }
 
-    lexes_like_str!(smol_bytes_0_2::shared::Bytes, "shared Bytes");
-    lexes_like_str!(smol_bytes_0_2::compact::Bytes, "compact Bytes");
-    lexes_like_str!(smol_bytes_0_2::Utf8Bytes, "shared Utf8Bytes");
-    lexes_like_str!(smol_bytes_0_2::compact::Utf8Bytes, "compact Utf8Bytes");
+    lexes_like_str!(crate::PackBytes, "default-budget Vec<u8>");
+    lexes_like_str!(crate::PackHeapBytes, "zero-budget Vec<u8>");
+    lexes_like_str!(crate::PackText, "default-budget Utf8Vec");
+    lexes_like_str!(crate::PackHeapText, "zero-budget Utf8Vec");
   }
 
   #[test]
@@ -94,19 +95,17 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
     for doc in ILL_FORMED {
       let want = refusal!(SyntacticLexer::<[u8]>::new(doc));
 
-      let owned = smol_bytes_0_2::shared::Bytes::from(doc);
+      let owned = crate::PackBytes::copy_from_slice(doc.as_bytes());
       assert_eq!(
-        refusal!(SyntacticLexer::<smol_bytes_0_2::shared::Bytes>::new(&owned)),
+        refusal!(SyntacticLexer::<crate::PackBytes>::new(&owned)),
         want,
         "shared Bytes: {}",
         doc.escape_ascii()
       );
 
-      let owned = smol_bytes_0_2::compact::Bytes::from(doc);
+      let owned = crate::PackHeapBytes::copy_from_slice(doc.as_bytes());
       assert_eq!(
-        refusal!(SyntacticLexer::<smol_bytes_0_2::compact::Bytes>::new(
-          &owned
-        )),
+        refusal!(SyntacticLexer::<crate::PackHeapBytes>::new(&owned)),
         want,
         "compact Bytes: {}",
         doc.escape_ascii()
@@ -168,26 +167,10 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
       );
       assert_eq!(want.2, 4, "a type, a query, a fragment and an extension");
 
-      assert_eq!(
-        outline!(smol_bytes_0_2::shared::Bytes),
-        want,
-        "shared Bytes"
-      );
-      assert_eq!(
-        outline!(smol_bytes_0_2::compact::Bytes),
-        want,
-        "compact Bytes"
-      );
-      assert_eq!(
-        outline!(smol_bytes_0_2::Utf8Bytes),
-        want,
-        "shared Utf8Bytes"
-      );
-      assert_eq!(
-        outline!(smol_bytes_0_2::compact::Utf8Bytes),
-        want,
-        "compact Utf8Bytes"
-      );
+      assert_eq!(outline!(crate::PackBytes), want, "default-budget Vec<u8>");
+      assert_eq!(outline!(crate::PackHeapBytes), want, "zero-budget Vec<u8>");
+      assert_eq!(outline!(crate::PackText), want, "default-budget Utf8Vec");
+      assert_eq!(outline!(crate::PackHeapText), want, "zero-budget Utf8Vec");
     }
   }
 }
@@ -228,10 +211,10 @@ extend type User<String> { displayName: String }
       }};
     }
 
-    lexes_like_str!(smol_bytes_0_2::shared::Bytes, "shared Bytes");
-    lexes_like_str!(smol_bytes_0_2::compact::Bytes, "compact Bytes");
-    lexes_like_str!(smol_bytes_0_2::Utf8Bytes, "shared Utf8Bytes");
-    lexes_like_str!(smol_bytes_0_2::compact::Utf8Bytes, "compact Utf8Bytes");
+    lexes_like_str!(crate::PackBytes, "default-budget Vec<u8>");
+    lexes_like_str!(crate::PackHeapBytes, "zero-budget Vec<u8>");
+    lexes_like_str!(crate::PackText, "default-budget Utf8Vec");
+    lexes_like_str!(crate::PackHeapText, "zero-budget Utf8Vec");
   }
 
   #[test]
@@ -239,19 +222,17 @@ extend type User<String> { displayName: String }
     for doc in ILL_FORMED {
       let want = refusal!(SyntacticLexer::<[u8]>::new(doc));
 
-      let owned = smol_bytes_0_2::shared::Bytes::from(doc);
+      let owned = crate::PackBytes::copy_from_slice(doc.as_bytes());
       assert_eq!(
-        refusal!(SyntacticLexer::<smol_bytes_0_2::shared::Bytes>::new(&owned)),
+        refusal!(SyntacticLexer::<crate::PackBytes>::new(&owned)),
         want,
         "shared Bytes: {}",
         doc.escape_ascii()
       );
 
-      let owned = smol_bytes_0_2::compact::Bytes::from(doc);
+      let owned = crate::PackHeapBytes::copy_from_slice(doc.as_bytes());
       assert_eq!(
-        refusal!(SyntacticLexer::<smol_bytes_0_2::compact::Bytes>::new(
-          &owned
-        )),
+        refusal!(SyntacticLexer::<crate::PackHeapBytes>::new(&owned)),
         want,
         "compact Bytes: {}",
         doc.escape_ascii()
@@ -313,26 +294,34 @@ extend type User<String> { displayName: String }
       );
       assert_eq!(want.2, 4, "a `use` item, a type, a query and an extension");
 
-      assert_eq!(
-        outline!(smol_bytes_0_2::shared::Bytes),
-        want,
-        "shared Bytes"
-      );
-      assert_eq!(
-        outline!(smol_bytes_0_2::compact::Bytes),
-        want,
-        "compact Bytes"
-      );
-      assert_eq!(
-        outline!(smol_bytes_0_2::Utf8Bytes),
-        want,
-        "shared Utf8Bytes"
-      );
-      assert_eq!(
-        outline!(smol_bytes_0_2::compact::Utf8Bytes),
-        want,
-        "compact Utf8Bytes"
-      );
+      assert_eq!(outline!(crate::PackBytes), want, "default-budget Vec<u8>");
+      assert_eq!(outline!(crate::PackHeapBytes), want, "zero-budget Vec<u8>");
+      assert_eq!(outline!(crate::PackText), want, "default-budget Utf8Vec");
+      assert_eq!(outline!(crate::PackHeapText), want, "zero-budget Utf8Vec");
     }
   }
 }
+
+// The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
+// the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
+// inline and so reads everything from shared storage.
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackBytes = packvec_0_1::Vec<u8>;
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackText = packvec_0_1::Utf8Bytes;
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;

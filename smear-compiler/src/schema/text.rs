@@ -4,9 +4,9 @@
 //! # Why one seam, and why here
 //!
 //! A text the workspace builds once and then clones with its owner — a map key, an error's
-//! message — is cheapest as smol-bytes 0.2's shared `Utf8Bytes`: up to 62 bytes inline, and one
-//! reference-counted buffer past that, so a clone copies a few words or bumps a counter and never
-//! allocates. That buffer needs pointer-width atomics, which `thumbv6m-none-eabi` and its kind do
+//! message — is cheapest as packvec's UTF-8 handle at a 64-byte budget: up to 62 bytes inline, and
+//! one reference-counted buffer past that, so a clone copies a few words or bumps a counter and
+//! never allocates. That buffer needs pointer-width atomics, which `thumbv6m-none-eabi` and its kind do
 //! not have. So the choice of representation is a function of the target, and it is made **once**,
 //! here, rather than in every crate that holds such a text.
 //!
@@ -17,7 +17,7 @@
 //!
 //! | target | [`FrozenStr`] | [`StrBuf`] | a clone |
 //! |---|---|---|---|
-//! | `target_has_atomic = "ptr"` | smol-bytes' shared `Utf8Bytes` | smol-bytes' `Utf8BytesMut` | inline copy or a counter bump |
+//! | `target_has_atomic = "ptr"` | packvec's `Utf8BytesN<64>` | packvec's `Utf8BytesMutN<64>` | inline copy or a counter bump |
 //! | otherwise | `Box<str>` | `String` | a copy of the text |
 //!
 //! Equality, ordering and hashing are the text's in both arms, written through `as_str` rather
@@ -40,15 +40,31 @@ use core::{
   ops::Deref,
 };
 
+// The budget is the whole handle in bytes, and the handle gives 62 of them to the text: 64 less the
+// two it keeps for its tag and its length. That is the capacity this seam has always had, where
+// the default budget holds 30 on a 64-bit target and would send every name and message between 31
+// and 62 bytes to the heap. The assertions below pin both halves of the claim.
 #[cfg(all(target_has_atomic = "ptr", not(smear_seam_fallback)))]
-type Frozen = smol_bytes_0_2::Utf8Bytes;
+type Frozen = packvec_0_1::Utf8BytesN<64>;
 #[cfg(any(not(target_has_atomic = "ptr"), smear_seam_fallback))]
 type Frozen = std::boxed::Box<str>;
 
 #[cfg(all(target_has_atomic = "ptr", not(smear_seam_fallback)))]
-type Buf = smol_bytes_0_2::Utf8BytesMut;
+type Buf = packvec_0_1::Utf8BytesMutN<64>;
 #[cfg(any(not(target_has_atomic = "ptr"), smear_seam_fallback))]
 type Buf = std::string::String;
+
+/// The inline capacity of the seam's text, in bytes: what a text of up to this length costs no
+/// allocation to build, hold or clone.
+#[cfg(all(target_has_atomic = "ptr", not(smear_seam_fallback)))]
+const INLINE_BYTES: usize = 62;
+
+#[cfg(all(target_has_atomic = "ptr", not(smear_seam_fallback)))]
+const _: () = {
+  assert!(Frozen::INLINE_CAPACITY >= INLINE_BYTES);
+  assert!(Buf::INLINE_CAPACITY >= INLINE_BYTES);
+  assert!(core::mem::size_of::<Frozen>() == 64);
+};
 
 /// Hands a finished buffer over as frozen text: the same allocation, where the target has atomics.
 #[cfg(all(target_has_atomic = "ptr", not(smear_seam_fallback)))]
@@ -65,10 +81,41 @@ fn frozen(buf: Buf) -> Frozen {
   buf.into_boxed_str()
 }
 
+/// Copies `text` into frozen text: inline when it fits, one shared buffer otherwise.
+#[cfg(all(target_has_atomic = "ptr", not(smear_seam_fallback)))]
+#[inline]
+fn frozen_from_str(text: &str) -> Frozen {
+  Frozen::copy_from_str(text)
+}
+
+/// Copies `text` into frozen text: a `Box<str>`.
+#[cfg(any(not(target_has_atomic = "ptr"), smear_seam_fallback))]
+#[inline]
+fn frozen_from_str(text: &str) -> Frozen {
+  Frozen::from(text)
+}
+
+/// Hands `text` over as frozen text: copied inline when it fits, and otherwise the same
+/// allocation, which the handle adopts without a copy.
+#[cfg(all(target_has_atomic = "ptr", not(smear_seam_fallback)))]
+#[inline]
+fn frozen_from_string(text: std::string::String) -> Frozen {
+  // A 64-byte handle holds an external buffer, so the refusal is not reachable; the copy keeps
+  // the conversion total all the same.
+  Frozen::try_from_string(text).unwrap_or_else(|text| Frozen::copy_from_str(&text))
+}
+
+/// Hands `text` over as frozen text: `String::into_boxed_str`.
+#[cfg(any(not(target_has_atomic = "ptr"), smear_seam_fallback))]
+#[inline]
+fn frozen_from_string(text: std::string::String) -> Frozen {
+  Frozen::from(text)
+}
+
 /// Owned, immutable text.
 ///
-/// smol-bytes 0.2's shared `Utf8Bytes` where the target has pointer-width atomics: up to 62 bytes
-/// inline, and a shared reference-counted buffer past that. A `Box<str>` where it has not. The
+/// packvec's `Utf8BytesN<64>` where the target has pointer-width atomics: up to 62 bytes inline,
+/// and a shared reference-counted buffer past that. A `Box<str>` where it has not. The
 /// module header has why the choice is the target's and why it is made here.
 #[derive(Clone)]
 pub struct FrozenStr(Frozen);
@@ -97,14 +144,14 @@ impl FrozenStr {
 impl From<&str> for FrozenStr {
   #[inline]
   fn from(text: &str) -> Self {
-    Self(Frozen::from(text))
+    Self(frozen_from_str(text))
   }
 }
 
 impl From<std::string::String> for FrozenStr {
   #[inline]
   fn from(text: std::string::String) -> Self {
-    Self(Frozen::from(text))
+    Self(frozen_from_string(text))
   }
 }
 
@@ -178,7 +225,7 @@ impl fmt::Display for FrozenStr {
 
 /// A text being built, which [`freeze`](StrBuf::freeze) turns into a [`FrozenStr`].
 ///
-/// smol-bytes 0.2's `Utf8BytesMut` where the target has pointer-width atomics, and the freeze
+/// packvec's `Utf8BytesMutN<64>` where the target has pointer-width atomics, and the freeze
 /// hands its buffer over without a copy. A `String` where it has not.
 pub struct StrBuf(Buf);
 

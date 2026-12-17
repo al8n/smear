@@ -395,13 +395,13 @@ fn graphql_syntactic_simd_low_recursion_parity() {
 // The owned/shared sources are covered too (each feature-gated), driven
 // through the same lockstep comparison. They split by the primitive Logos
 // scans (see `ScanSource` in `graphql/simd.rs`): `Bytes`/`BStr`/`HipByt` and
-// smol-bytes' two `Bytes` scan `[u8]` (`Char = u8`), so they reuse
+// packvec's `Vec<u8>` at two budgets scan `[u8]` (`Char = u8`), so they reuse
 // `same_lexer_errors` (u8-vs-char) exactly like `<[u8]>`; `HipStr` and
-// smol-bytes' two `Utf8Bytes` scan `str` (`Char = char`), so their errors are
+// packvec's `Utf8Vec` at two budgets scan `str` (`Char = char`), so their errors are
 // the *same* concrete type as the `<str>` reference's and compare by plain
 // `==`. Tokens compare via `same_token` for all of them — it is generic over
 // any `AsBytes` slice, so it handles `Bytes`, `&[u8]`, and `HipStr`/`HipByt`
-// and the smol-bytes types alike.
+// and the packvec types alike.
 
 // Dialect-agnostic: shared by the GraphQL comparators below and the GraphQLx
 // ones further down, so this stays ungated (needed whenever either dialect
@@ -838,32 +838,32 @@ fn graphql_syntactic_simd_source_matrix_hipbyt() {
   }
 }
 
-#[cfg(all(feature = "graphql", feature = "smol-bytes_0_2"))]
+#[cfg(all(feature = "graphql", feature = "packvec_0_1"))]
 #[test]
-fn graphql_syntactic_simd_source_matrix_smol_bytes() {
+fn graphql_syntactic_simd_source_matrix_packvec_bytes() {
   for (name, src) in CORPUS.iter().chain(MALFORMED).chain(EDGES) {
-    let owned = smol_bytes_0_2::shared::Bytes::copy_from_slice(src.as_bytes());
+    let owned = PackBytes::copy_from_slice(src.as_bytes());
     assert_matches_str_stream!(
-      "shared Bytes",
+      "default-budget Vec<u8>",
       name,
-      SyntacticLexer::<smol_bytes_0_2::shared::Bytes>::new(&owned),
+      SyntacticLexer::<PackBytes>::new(&owned),
       src,
       same_lexer_errors
     );
-    let owned = smol_bytes_0_2::compact::Bytes::copy_from_slice(src.as_bytes());
+    let owned = PackHeapBytes::copy_from_slice(src.as_bytes());
     assert_matches_str_stream!(
-      "compact Bytes",
+      "zero-budget Vec<u8>",
       name,
-      SyntacticLexer::<smol_bytes_0_2::compact::Bytes>::new(&owned),
+      SyntacticLexer::<PackHeapBytes>::new(&owned),
       src,
       same_lexer_errors
     );
   }
 }
 
-#[cfg(all(feature = "graphql", feature = "smol-bytes_0_2"))]
+#[cfg(all(feature = "graphql", feature = "packvec_0_1"))]
 #[test]
-fn graphql_syntactic_simd_source_matrix_smol_utf8_bytes() {
+fn graphql_syntactic_simd_source_matrix_packvec_utf8() {
   // Both `Utf8Bytes` forms scan `str`, so their errors are
   // `SyntacticLexerErrors<char>` — the exact type the `<str>` reference
   // produces — and compare by `==`.
@@ -871,19 +871,19 @@ fn graphql_syntactic_simd_source_matrix_smol_utf8_bytes() {
     byte == str_
   }
   for (name, src) in CORPUS.iter().chain(MALFORMED).chain(EDGES) {
-    let owned = smol_bytes_0_2::Utf8Bytes::from(*src);
+    let owned = PackText::copy_from_str(*src);
     assert_matches_str_stream!(
-      "shared Utf8Bytes",
+      "default-budget Utf8Vec",
       name,
-      SyntacticLexer::<smol_bytes_0_2::Utf8Bytes>::new(&owned),
+      SyntacticLexer::<PackText>::new(&owned),
       src,
       eq_char
     );
-    let owned = smol_bytes_0_2::compact::Utf8Bytes::from(*src);
+    let owned = PackHeapText::copy_from_str(*src);
     assert_matches_str_stream!(
-      "compact Utf8Bytes",
+      "zero-budget Utf8Vec",
       name,
-      SyntacticLexer::<smol_bytes_0_2::compact::Utf8Bytes>::new(&owned),
+      SyntacticLexer::<PackHeapText>::new(&owned),
       src,
       eq_char
     );
@@ -1350,30 +1350,30 @@ fn graphqlx_syntactic_simd_source_matrix_bytes() {
   }
 }
 
-#[cfg(all(feature = "graphqlx", feature = "smol-bytes_0_2"))]
+#[cfg(all(feature = "graphqlx", feature = "packvec_0_1"))]
 #[test]
-fn graphqlx_syntactic_simd_source_matrix_smol_bytes() {
+fn graphqlx_syntactic_simd_source_matrix_packvec_bytes() {
   for (name, src) in GRAPHQLX_EXTRA.iter().chain(GRAPHQLX_SIMD_EXTRA) {
-    let owned = smol_bytes_0_2::shared::Bytes::copy_from_slice(src.as_bytes());
+    let owned = PackBytes::copy_from_slice(src.as_bytes());
     assert_gx_matches_str_stream!(
-      "shared Bytes",
+      "default-budget Vec<u8>",
       name,
-      GxSimd::<smol_bytes_0_2::shared::Bytes>::new(&owned),
+      GxSimd::<PackBytes>::new(&owned),
       src
     );
-    let owned = smol_bytes_0_2::compact::Bytes::copy_from_slice(src.as_bytes());
+    let owned = PackHeapBytes::copy_from_slice(src.as_bytes());
     assert_gx_matches_str_stream!(
-      "compact Bytes",
+      "zero-budget Vec<u8>",
       name,
-      GxSimd::<smol_bytes_0_2::compact::Bytes>::new(&owned),
+      GxSimd::<PackHeapBytes>::new(&owned),
       src
     );
   }
 }
 
-#[cfg(all(feature = "graphqlx", feature = "smol-bytes_0_2"))]
+#[cfg(all(feature = "graphqlx", feature = "packvec_0_1"))]
 #[test]
-fn graphqlx_syntactic_simd_source_matrix_smol_utf8_bytes() {
+fn graphqlx_syntactic_simd_source_matrix_packvec_utf8() {
   // Both `Utf8Bytes` forms scan `str`, so their errors are the exact type the
   // `<str>` reference produces and compare by `==`.
   fn eq_char(
@@ -1383,19 +1383,19 @@ fn graphqlx_syntactic_simd_source_matrix_smol_utf8_bytes() {
     byte == str_
   }
   for (name, src) in GRAPHQLX_EXTRA.iter().chain(GRAPHQLX_SIMD_EXTRA) {
-    let owned = smol_bytes_0_2::Utf8Bytes::from(*src);
+    let owned = PackText::copy_from_str(*src);
     assert_gx_matches_str_stream!(
-      "shared Utf8Bytes",
+      "default-budget Utf8Vec",
       name,
-      GxSimd::<smol_bytes_0_2::Utf8Bytes>::new(&owned),
+      GxSimd::<PackText>::new(&owned),
       src,
       eq_char
     );
-    let owned = smol_bytes_0_2::compact::Utf8Bytes::from(*src);
+    let owned = PackHeapText::copy_from_str(*src);
     assert_gx_matches_str_stream!(
-      "compact Utf8Bytes",
+      "zero-budget Utf8Vec",
       name,
-      GxSimd::<smol_bytes_0_2::compact::Utf8Bytes>::new(&owned),
+      GxSimd::<PackHeapText>::new(&owned),
       src,
       eq_char
     );
@@ -1413,3 +1413,31 @@ fn graphqlx_lossless_oracle() {
   }
   assert_no_mismatches(&mismatches);
 }
+
+// The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
+// the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
+// inline and so reads everything from shared storage.
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackBytes = packvec_0_1::Vec<u8>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackText = packvec_0_1::Utf8Bytes;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;

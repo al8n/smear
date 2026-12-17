@@ -225,7 +225,7 @@ jobs:
   # Check that no public entry has narrowed the source type to a concrete one, and that no public
   # error type has slipped out of the diagnostic contract
   #
-  # The crate ships `bstr`, `bytes`, `hipstr` and `smol-bytes` integrations so that a
+  # The crate ships `bstr`, `bytes`, `hipstr` and `packvec` integrations so that a
   # consumer picks its own source representation, and §3, syntactic §5 and §6/§7 all honour that
   # with `S: AsRef<[u8]>`. Nothing failed when three public entries did not: they compile, they
   # pass every test, they read naturally, and the narrowing is discovered by a consumer at a call
@@ -566,7 +566,7 @@ jobs:
         run: rustup update stable && rustup default stable
       # The same tier claim from the crate's own side, and it is a CELL rather than a sentence.
       # `smear-compiler`'s runtime layer, its `schema` module, is `core` + `alloc` with `tokora` and
-      # `derive_more` as its dependencies, plus smol-bytes where the target has pointer-width
+      # `derive_more` as its dependencies, plus packvec where the target has pointer-width
       # atomics — the owned-text seam's buffer, which both tiers turn on and nothing else does —
       # and it needs `std` or `alloc`: with no tier feature the crate keeps only
       # `schema::diagnostic` and `schema::builtin`. This cell is the runtime layer without the
@@ -660,7 +660,7 @@ jobs:
           # parser. Every feature that does not imply `parser` is on, so this also fails if
           # `smear/graphqlx` is ever wired to the compiler's capability of the same name.
           NO_PARSER="$(tree -p smear --no-default-features \
-            --features alloc,std,graphql,graphqlx,serde,bytes_1,bstr_1,hipstr_0_8,smol-bytes_0_2,test-support)"
+            --features alloc,std,graphql,graphqlx,serde,bytes_1,bstr_1,hipstr_0_8,packvec_0_1,test-support)"
           if grep -E '^smear-parser ' <<<"$NO_PARSER"; then
             echo "::error::a smear without \`parser\` pulls smear-parser"
             exit 1
@@ -727,7 +727,7 @@ jobs:
       - name: no package in the alloc-tier graph has `std` on
         run: |
           set -euo pipefail
-          F=alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,smol-bytes_0_2,bytes_1,hipstr_0_8
+          F=alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_1,bytes_1,hipstr_0_8
           graph() {
             cargo tree -p smear --no-default-features --features "$1" --target thumbv7em-none-eabihf \
               -e normal,no-proc-macro --prefix none --format '{p} [{f}]'
@@ -743,7 +743,7 @@ jobs:
       - name: the alloc tier builds on thumbv7em-none-eabihf
         run: >-
           cargo build -p smear --no-default-features
-          --features alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,smol-bytes_0_2,bytes_1,hipstr_0_8
+          --features alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_1,bytes_1,hipstr_0_8
           --target thumbv7em-none-eabihf
       - name: the core tier links no allocator
         run: bash ci/noalloc.sh
@@ -790,18 +790,18 @@ jobs:
         # Pass 1 — the core tier: no tier feature, so no allocator. The rows that name a tier
         # (`alloc`, `std`, `default`, `--all-features`) are above it; no other feature implies one.
         #
-        # `bytes`, `bstr`, `hipstr`, `smol-bytes` and `rowan` are pure aliases of the
+        # `bytes`, `bstr`, `hipstr`, `packvec` and `rowan` are pure aliases of the
         # versioned features, so their rows would build what the versioned rows build and double
         # the matrix: they are excluded here and in every pass below. `--exclude-features` also
         # drops cargo-hack's `--all-features` row, so that row is asked for by name.
-        cargo hack build --each-feature --exclude-features bytes,bstr,hipstr,smol-bytes,rowan
+        cargo hack build --each-feature --exclude-features bytes,bstr,hipstr,packvec,rowan
         cargo hack build --all-features
         # Pass 2 — the alloc tier, which is what pass 1 covered until `alloc` became a feature.
         # `alloc` is not in the exclude list: cargo-hack refuses a feature named by both flags.
         # `rowan_0_17` and `lossless-coverage` imply no tier, so with `alloc` each is a row of its
         # own: the rowan crate built, and the tower, whose tier is `std`, compiled out.
         cargo hack build --each-feature --features alloc --ignore-unknown-features \
-          --exclude-features std,default,rowan,bytes,bstr,hipstr,smol-bytes \
+          --exclude-features std,default,rowan,bytes,bstr,hipstr,packvec \
           --exclude-all-features
         # Pass 3 — the pairwise isolation cells the crate split used to provide by accident.
         # `smear-parser`'s own `--each-feature` run was implicitly "parser x feature", because its
@@ -827,7 +827,7 @@ jobs:
         # Eight cells, one per remaining feature, and a feature added to the manifest later joins
         # them without anyone editing this file.
         cargo hack build -p smear --each-feature --features parser,alloc \
-          --exclude-features rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,analysis,default,std,bytes,bstr,hipstr,smol-bytes \
+          --exclude-features rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,analysis,default,std,bytes,bstr,hipstr,packvec \
           --exclude-no-default-features --exclude-all-features
         # Pass 3b — the same lesson for `smear-compiler`, which is one crate where it was four, as
         # `ci/hack.sh` has it and for its reasons. A single-crate `--each-feature` builds each
@@ -835,10 +835,10 @@ jobs:
         # with `graphql`, with `test-support` and with each source feature, on `alloc`; `graphqlx`
         # alone and with each source feature, on `std`; and `graphql` and `introspection`, on `std`.
         cargo hack build -p smear-compiler --each-feature --features alloc,graphqlx \
-          --exclude-features std,default,introspection,bytes,bstr,hipstr,smol-bytes \
+          --exclude-features std,default,introspection,bytes,bstr,hipstr,packvec \
           --exclude-no-default-features --exclude-all-features
         cargo hack build -p smear-compiler --each-feature --features std,graphqlx \
-          --exclude-features alloc,default,graphql,introspection,test-support,bytes,bstr,hipstr,smol-bytes \
+          --exclude-features alloc,default,graphql,introspection,test-support,bytes,bstr,hipstr,packvec \
           --exclude-all-features
         cargo hack build -p smear-compiler --each-feature --features std \
           --include-features graphql,introspection \
@@ -847,7 +847,7 @@ jobs:
         # as `ci/hack.sh` has it and for its reasons. `rowan_0_17` and `lossless-coverage` are NOT
         # excluded: theirs are the rows that build the tower on its own, with only the tier it needs.
         cargo hack build --each-feature --features std --ignore-unknown-features \
-          --exclude-features default,bytes,bstr,hipstr,smol-bytes,rowan,graphql,graphqlx,parser,validator,proto,introspection,analysis,materialized-numbers,test-support \
+          --exclude-features default,bytes,bstr,hipstr,packvec,rowan,graphql,graphqlx,parser,validator,proto,introspection,analysis,materialized-numbers,test-support \
           --exclude-no-default-features --exclude-all-features
         # Pass 5 — the six criterion benches, which NOTHING ELSE IN CI COMPILES.
         #

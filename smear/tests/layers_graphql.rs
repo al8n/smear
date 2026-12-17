@@ -160,35 +160,35 @@ mod every_source_gives_the_outline_str_gives {
     assert_eq!(outlines!(&sdl, &query), over_str());
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   #[test]
-  fn shared_bytes() {
-    let sdl = smol_bytes_0_2::shared::Bytes::from(SDL);
-    let query = smol_bytes_0_2::shared::Bytes::from(QUERY);
+  fn default_budget_bytes() {
+    let sdl = crate::PackBytes::copy_from_slice(SDL.as_bytes());
+    let query = crate::PackBytes::copy_from_slice(QUERY.as_bytes());
     assert_eq!(outlines!(&sdl, &query), over_str());
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   #[test]
-  fn compact_bytes() {
-    let sdl = smol_bytes_0_2::compact::Bytes::from(SDL);
-    let query = smol_bytes_0_2::compact::Bytes::from(QUERY);
+  fn zero_budget_bytes() {
+    let sdl = crate::PackHeapBytes::copy_from_slice(SDL.as_bytes());
+    let query = crate::PackHeapBytes::copy_from_slice(QUERY.as_bytes());
     assert_eq!(outlines!(&sdl, &query), over_str());
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   #[test]
-  fn shared_utf8_bytes() {
-    let sdl = smol_bytes_0_2::Utf8Bytes::from(SDL);
-    let query = smol_bytes_0_2::Utf8Bytes::from(QUERY);
+  fn default_budget_utf8() {
+    let sdl = crate::PackText::copy_from_str(SDL);
+    let query = crate::PackText::copy_from_str(QUERY);
     assert_eq!(outlines!(&sdl, &query), over_str());
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   #[test]
-  fn compact_utf8_bytes() {
-    let sdl = smol_bytes_0_2::compact::Utf8Bytes::from(SDL);
-    let query = smol_bytes_0_2::compact::Utf8Bytes::from(QUERY);
+  fn zero_budget_utf8() {
+    let sdl = crate::PackHeapText::copy_from_str(SDL);
+    let query = crate::PackHeapText::copy_from_str(QUERY);
     assert_eq!(outlines!(&sdl, &query), over_str());
   }
 }
@@ -650,19 +650,19 @@ mod validator {
       let query = hipstr_0_8::HipByt::from(MISTAKEN.as_bytes());
       assert_eq!(findings!(&sdl, &query), expected);
     }
-    #[cfg(feature = "smol-bytes_0_2")]
+    #[cfg(feature = "packvec_0_1")]
     {
-      let sdl = smol_bytes_0_2::shared::Bytes::from(SDL);
-      let query = smol_bytes_0_2::shared::Bytes::from(MISTAKEN);
+      let sdl = crate::PackBytes::copy_from_slice(SDL.as_bytes());
+      let query = crate::PackBytes::copy_from_slice(MISTAKEN.as_bytes());
       assert_eq!(findings!(&sdl, &query), expected);
-      let sdl = smol_bytes_0_2::compact::Bytes::from(SDL);
-      let query = smol_bytes_0_2::compact::Bytes::from(MISTAKEN);
+      let sdl = crate::PackHeapBytes::copy_from_slice(SDL.as_bytes());
+      let query = crate::PackHeapBytes::copy_from_slice(MISTAKEN.as_bytes());
       assert_eq!(findings!(&sdl, &query), expected);
-      let sdl = smol_bytes_0_2::Utf8Bytes::from(SDL);
-      let query = smol_bytes_0_2::Utf8Bytes::from(MISTAKEN);
+      let sdl = crate::PackText::copy_from_str(SDL);
+      let query = crate::PackText::copy_from_str(MISTAKEN);
       assert_eq!(findings!(&sdl, &query), expected);
-      let sdl = smol_bytes_0_2::compact::Utf8Bytes::from(SDL);
-      let query = smol_bytes_0_2::compact::Utf8Bytes::from(MISTAKEN);
+      let sdl = crate::PackHeapText::copy_from_str(SDL);
+      let query = crate::PackHeapText::copy_from_str(MISTAKEN);
       assert_eq!(findings!(&sdl, &query), expected);
     }
   }
@@ -743,3 +743,31 @@ mod validator {
     }
   }
 }
+
+// The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
+// the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
+// inline and so reads everything from shared storage.
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackBytes = packvec_0_1::Vec<u8>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackText = packvec_0_1::Utf8Bytes;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;

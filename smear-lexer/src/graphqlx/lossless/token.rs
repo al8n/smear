@@ -5,6 +5,7 @@ macro_rules! token {
       $mod [$lt] [$lt]
       ($slice, $char, $handlers, $utf8, $comment, $slice)
       {s => s}
+      []
     );
   };
   // Borrowed-with-conversion: $slice uses lifetime $lt but differs from logos slice
@@ -13,22 +14,25 @@ macro_rules! token {
       $mod [$lt] [$lt]
       ($slice, $char, $handlers, $utf8, $comment, $logos_slice)
       {s => s.into_equivalent()}
+      []
     );
   };
   // Owned byte-slice
-  ($mod:ident ($slice: ty, $char: ty, $handlers:ident, false, $comment:tt $(,)?)) => {
+  ($mod:ident $([$($gen:tt)*])? ($slice: ty, $char: ty, $handlers:ident, false, $comment:tt $(,)?)) => {
     $crate::graphqlx::lossless::token_impl!(
       $mod ['s] []
       ($slice, $char, $handlers, false, $comment, &'s [u8])
       {s => s.into_equivalent()}
+      [$($($gen)*)?]
     );
   };
   // Owned str
-  ($mod:ident ($slice: ty, $char: ty, $handlers:ident, true, $comment:tt $(,)?)) => {
+  ($mod:ident $([$($gen:tt)*])? ($slice: ty, $char: ty, $handlers:ident, true, $comment:tt $(,)?)) => {
     $crate::graphqlx::lossless::token_impl!(
       $mod ['s] []
       ($slice, $char, $handlers, true, $comment, &'s str)
       {s => s.into_equivalent()}
+      [$($($gen)*)?]
     );
   };
 }
@@ -39,6 +43,7 @@ macro_rules! token_impl {
     $mod:ident [$logos_lt:lifetime] [$slice_lt:lifetime]
     ($slice:ty, $char:ty, $handlers:ident, $utf8:tt, $comment:tt, $logos_slice:ty)
     {$val:ident => $convert:expr}
+    [$($gen:tt)*]
   ) => {
     mod $mod {
       #[allow(unused_imports)]
@@ -353,6 +358,7 @@ macro_rules! token_impl {
     $mod:ident [$logos_lt:lifetime] []
     ($slice:ty, $char:ty, $handlers:ident, $utf8:tt, $comment:tt, $logos_slice:ty)
     {$val:ident => $convert:expr}
+    [$($gen:tt)*]
   ) => {
     mod $mod {
       #[allow(unused_imports)]
@@ -384,7 +390,7 @@ macro_rules! token_impl {
       type TokenErrors = LexerErrors<$char, LimitExceeded>;
       type TokenErrorOnlyResult = Result<(), TokenError>;
 
-      impl tokora::Token<'_> for LosslessToken<$slice> {
+      impl<$($gen)*> tokora::Token<'_> for LosslessToken<$slice> {
         type Kind = LosslessTokenKind;
         type Error = TokenErrors;
 
@@ -603,7 +609,7 @@ macro_rules! token_impl {
         LitBlockStr(LitBlockStr<$logos_slice>),
       }
 
-      impl<$logos_lt> From<Token<$logos_lt>> for LosslessToken<$slice> {
+      impl<$logos_lt, $($gen)*> From<Token<$logos_lt>> for LosslessToken<$slice> {
         #[inline(always)]
         fn from(value: Token<$logos_lt>) -> Self {
           match value {
@@ -652,7 +658,7 @@ macro_rules! token_impl {
         }
       }
 
-      impl<'b> tokora::lexer::FromLogos<'b> for LosslessToken<$slice> {
+      impl<'b, $($gen)*> tokora::lexer::FromLogos<'b> for LosslessToken<$slice> {
         type Logos = Token<'b>;
 
         #[inline(always)]

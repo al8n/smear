@@ -4,6 +4,25 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-lexer`!, `smear-parser`!, `smear-compiler`! and `smear`!: smol-bytes support is removed.
+  The features `smol-bytes` and `smol-bytes_0_2`, the dependency, and the four source types
+  `smol_bytes::shared::Bytes`, `smol_bytes::compact::Bytes`, `smol_bytes::Utf8Bytes` and
+  `smol_bytes::compact::Utf8Bytes` go in every member, with the `SMOL_BYTES_0_2` witness of each
+  `__features`. A source held in one of them moves to packvec; see the next entry.
+- `smear-lexer`, `smear-parser`, `smear-compiler` and `smear`: packvec 0.1 is a source, under the
+  features `packvec_0_1` and its alias `packvec`, which forward to `tokora/packvec_0_1` as the
+  smol-bytes features did. Its byte vector `packvec::Vec<u8, S>` is a byte source and its UTF-8
+  handle `packvec::Utf8Vec<S>` a text source, each at every inline budget `S`, so the default
+  `packvec::Vec<u8>` and `packvec::Utf8Bytes` are two of the many sources it reads. The syntactic
+  layers, the lossless sources and the analyzer's `SourceText` read them, and both lexers
+  tokenize them.
+- `smear-compiler`: the owned text behind `FrozenStr` and `StrBuf`, where the target has
+  pointer-width atomics, is packvec's `Utf8BytesN<64>` and `Utf8BytesMutN<64>` in place of
+  smol-bytes 0.2's `Utf8Bytes` and `Utf8BytesMut`. It keeps 62 bytes inline, pinned by a
+  compile-time assertion, and a clone past that still shares one buffer. The `Box<str>` arm for
+  targets without the atomics is unchanged.
+- Until tokora 0.14 ships, the workspace patches `tokora` to the head of its `feat/packvec-0.1`
+  branch, which holds the `packvec_0_1` feature these features forward to.
 - `graphql-proto` and `smear`: the draft §7.2.1 JSON writer moves from `smear` into
   `graphql-proto` as `graphql_proto::json`, and `smear::json` re-exports it whole, so every
   `smear::json` path is unchanged. `WriteJson`, `write_response` and `write_request_error_result`

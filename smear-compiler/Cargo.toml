@@ -44,24 +44,24 @@ default = ["std"]
 # Each forwards weakly to the two front ends and to the optional source crates, so a tier never
 # turns a compiler or a source crate on.
 #
-# Both tiers turn smol-bytes on: it is the owned-text seam's buffer (`src/schema/text.rs`), which
+# Both tiers turn packvec on: it is the owned-text seam's buffer (`src/schema/text.rs`), which
 # only heap code uses, so the core tier compiles neither it nor `bytes`. `dep:` creates no feature
-# of its own, so a tier does not set the `smol-bytes_0_2` switch below: that one is the analyzer's
+# of its own, so a tier does not set the `packvec_0_1` switch below: that one is the analyzer's
 # source feature, and only a consumer turns it on.
 alloc = [
   "tokora/alloc",
   "smear-lexer?/alloc",
   "smear-parser?/alloc",
-  "dep:smol-bytes_0_2",
-  "smol-bytes_0_2?/alloc",
+  "dep:packvec_0_1",
+  "packvec_0_1?/alloc",
   "bstr_1?/alloc",
 ]
 std = [
   "tokora/std",
   "smear-lexer?/std",
   "smear-parser?/std",
-  "dep:smol-bytes_0_2",
-  "smol-bytes_0_2?/std",
+  "dep:packvec_0_1",
+  "packvec_0_1?/std",
   "bytes_1?/std",
   "bstr_1?/std",
   "hipstr_0_8?/std",
@@ -103,15 +103,15 @@ graphqlx = ["dep:smear-lexer", "dep:smear-parser", "smear-parser/graphqlx"]
 #
 # Each also turns on this crate's own edge to the source crate, because `SourceText` is implemented
 # here for that crate's type and the orphan rule puts the impl here or nowhere: no member re-exports
-# `bytes`, `bstr`, `hipstr` or `smol-bytes`, so naming the type needs the dependency.
+# `bytes`, `bstr`, `hipstr` or `packvec`, so naming the type needs the dependency.
 bytes = ["bytes_1"]
 bytes_1 = ["dep:bytes_1", "smear-parser?/bytes_1"]
 bstr = ["bstr_1"]
 bstr_1 = ["dep:bstr_1", "smear-parser?/bstr_1"]
 hipstr = ["hipstr_0_8"]
 hipstr_0_8 = ["dep:hipstr_0_8", "smear-parser?/hipstr_0_8"]
-smol-bytes = ["smol-bytes_0_2"]
-smol-bytes_0_2 = ["dep:smol-bytes_0_2", "smear-parser?/smol-bytes_0_2"]
+packvec = ["packvec_0_1"]
+packvec_0_1 = ["dep:packvec_0_1", "smear-parser?/packvec_0_1"]
 
 # Compiles `graphqlx::test_support`, the door through which `smear`'s integration tests build small
 # models with the crate-private model builder, and the part of the builder only that door calls
@@ -145,11 +145,11 @@ bytes_1 = { workspace = true, optional = true }
 hipstr_0_8 = { package = "hipstr", version = "0.8", default-features = false, optional = true }
 
 # One declaration for two users. The owned-text seam's shared buffer needs pointer-width
-# compare-and-swap, and both tiers turn it on; the analyzer's `smol-bytes_0_2` source feature turns
+# compare-and-swap, and both tiers turn it on; the analyzer's `packvec_0_1` source feature turns
 # it on as well. A target without those atomics never resolves the edge: `src/schema/text.rs` gives
 # the seam a `Box<str>` instead, and nothing that needs the parser builds there.
 [target.'cfg(target_has_atomic = "ptr")'.dependencies]
-smol-bytes_0_2 = { workspace = true, optional = true }
+packvec_0_1 = { workspace = true, optional = true }
 
 [lints]
 workspace = true

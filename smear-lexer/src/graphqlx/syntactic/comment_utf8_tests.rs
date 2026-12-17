@@ -354,11 +354,20 @@ fn a_lossless_hipbyt_lexer_keeps_well_formed_comments() {
   }
 }
 
-/// Both forms of smol-bytes' `Bytes` in the lossless lexer keep every well-formed comment as
+#[cfg(feature = "packvec_0_1")]
+type PackBytes = packvec_0_1::Vec<u8>;
+#[cfg(feature = "packvec_0_1")]
+type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_1")]
+type PackText = packvec_0_1::Utf8Bytes;
+#[cfg(feature = "packvec_0_1")]
+type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+
+/// Both budgets of packvec's `Vec<u8>` in the lossless lexer keep every well-formed comment as
 /// before.
-#[cfg(feature = "smol-bytes_0_2")]
+#[cfg(feature = "packvec_0_1")]
 #[test]
-fn a_lossless_smol_bytes_lexer_keeps_well_formed_comments() {
+fn a_lossless_packvec_bytes_lexer_keeps_well_formed_comments() {
   macro_rules! keeps_comments {
     ($source:ty) => {
       for (doc, end, _) in VALID {
@@ -379,8 +388,8 @@ fn a_lossless_smol_bytes_lexer_keeps_well_formed_comments() {
     };
   }
 
-  keeps_comments!(smol_bytes_0_2::shared::Bytes);
-  keeps_comments!(smol_bytes_0_2::compact::Bytes);
+  keeps_comments!(PackBytes);
+  keeps_comments!(PackHeapBytes);
 }
 
 /// A text source's comments are unchanged, through the lossless `&str` instantiation and the
@@ -435,11 +444,11 @@ fn a_hipstr_source_keeps_its_comments() {
   }
 }
 
-/// Both forms of smol-bytes' `Utf8Bytes` keep their comments, through the lossless instantiation
+/// Both budgets of packvec's `Utf8Vec` keep their comments, through the lossless instantiation
 /// and the syntactic lexer.
-#[cfg(feature = "smol-bytes_0_2")]
+#[cfg(feature = "packvec_0_1")]
 #[test]
-fn a_smol_utf8_source_keeps_its_comments() {
+fn a_packvec_utf8_source_keeps_its_comments() {
   macro_rules! keeps_comments {
     ($source:ty) => {
       for (doc, end, next) in VALID {
@@ -465,8 +474,8 @@ fn a_smol_utf8_source_keeps_its_comments() {
     };
   }
 
-  keeps_comments!(smol_bytes_0_2::Utf8Bytes);
-  keeps_comments!(smol_bytes_0_2::compact::Utf8Bytes);
+  keeps_comments!(PackText);
+  keeps_comments!(PackHeapText);
 }
 
 /// The refusal a byte source's lexer must give for [`ILL_FORMED`], as its first item.
@@ -529,27 +538,27 @@ fn a_hipbyt_source_refuses_an_ill_formed_comment() {
   );
 }
 
-/// Both forms of smol-bytes' `Bytes` refuse through both lexers.
-#[cfg(feature = "smol-bytes_0_2")]
+/// Both budgets of packvec's `Vec<u8>` refuse through both lexers.
+#[cfg(feature = "packvec_0_1")]
 #[test]
-fn a_smol_bytes_source_refuses_an_ill_formed_comment() {
-  let owned = smol_bytes_0_2::shared::Bytes::copy_from_slice(ILL_FORMED);
+fn a_packvec_bytes_source_refuses_an_ill_formed_comment() {
+  let owned = PackBytes::copy_from_slice(ILL_FORMED);
   assert_refused(
-    SyntacticLexer::<smol_bytes_0_2::shared::Bytes>::new(&owned).lex(),
-    "shared Bytes",
+    SyntacticLexer::<PackBytes>::new(&owned).lex(),
+    "default-budget Vec<u8>",
   );
   assert_refused(
-    LosslessLexer::<smol_bytes_0_2::shared::Bytes>::new(ILL_FORMED).lex(),
+    LosslessLexer::<PackBytes>::new(ILL_FORMED).lex(),
     "lossless shared Bytes",
   );
 
-  let owned = smol_bytes_0_2::compact::Bytes::copy_from_slice(ILL_FORMED);
+  let owned = PackHeapBytes::copy_from_slice(ILL_FORMED);
   assert_refused(
-    SyntacticLexer::<smol_bytes_0_2::compact::Bytes>::new(&owned).lex(),
-    "compact Bytes",
+    SyntacticLexer::<PackHeapBytes>::new(&owned).lex(),
+    "zero-budget Vec<u8>",
   );
   assert_refused(
-    LosslessLexer::<smol_bytes_0_2::compact::Bytes>::new(ILL_FORMED).lex(),
+    LosslessLexer::<PackHeapBytes>::new(ILL_FORMED).lex(),
     "lossless compact Bytes",
   );
 }
@@ -694,29 +703,29 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
     );
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   {
     let ill_formed_end = line_end(LONG_ILL_FORMED_COMMENT);
     assert_ceiling_refusal(
-      LosslessLexer::<smol_bytes_0_2::shared::Bytes>::with_state(LONG_ILL_FORMED_COMMENT, spent),
+      LosslessLexer::<PackBytes>::with_state(LONG_ILL_FORMED_COMMENT, spent),
       0,
       0..ill_formed_end,
       "shared Bytes ill-formed spent",
     );
     assert_ceiling_refusal(
-      LosslessLexer::<smol_bytes_0_2::compact::Bytes>::with_state(LONG_ILL_FORMED_COMMENT, spent),
+      LosslessLexer::<PackHeapBytes>::with_state(LONG_ILL_FORMED_COMMENT, spent),
       0,
       0..ill_formed_end,
       "compact Bytes ill-formed spent",
     );
     assert_ceiling_refusal(
-      LosslessLexer::<smol_bytes_0_2::Utf8Bytes>::with_state(text, spent),
+      LosslessLexer::<PackText>::with_state(text, spent),
       0,
       0..end,
       "shared Utf8Bytes spent",
     );
     assert_ceiling_refusal(
-      LosslessLexer::<smol_bytes_0_2::compact::Utf8Bytes>::with_state(text, spent),
+      LosslessLexer::<PackHeapText>::with_state(text, spent),
       0,
       0..end,
       "compact Utf8Bytes spent",
