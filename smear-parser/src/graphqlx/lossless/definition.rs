@@ -143,7 +143,7 @@ lossless_production! {
   /// is a plain `Name` and **not** a [`DefinitionName`](K::DefinitionName): a member declares no
   /// generics, and `input_value_definition` reaches `take_name` rather than `definition_name`
   /// (`definition/input_value.rs:20`).
-  fn input_value_definition<'inp, Src, Ctx>(inp) {
+  fn input_value_definition<'inp, Src, Ctx>(inp, konst: Constness, member: Member) {
     node(
       K::InputValueDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
@@ -190,8 +190,9 @@ lossless_production! {
             Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
               return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
             }
+            // A member of a list that closes with `)`.
             Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) => {
-              input_value_definition::<Src, Ctx>(inp)?
+              input_value_definition::<Src, Ctx>(inp, konst, Member::InParens)?
             }
             // The head is checked here rather than left to the member's own `expect`, because that
             // `expect` would return `Err` and abort the whole list.
@@ -288,8 +289,9 @@ lossless_production! {
           }
           match peek_kind::<Src, Ctx>(inp)? {
             None => return recover::unclosed_object::<Src, Ctx>(inp, open),
+            // A member of a list that closes with `}`.
             Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) => {
-              input_value_definition::<Src, Ctx>(inp)?
+              input_value_definition::<Src, Ctx>(inp, konst, Member::InBraces)?
             }
             Some(_) => recover::unexpected::<Src, Ctx>(inp, DESCRIBED_MEMBER_HEADS)?,
           }
@@ -1037,8 +1039,12 @@ lossless_drivers! {
   /// for `tests/lossless_x_definition.rs`.
   mod test_support;
 
-  /// `super::input_value_definition` over `src`.
-  fn parse_input_value_definition => input_value_definition;
+  /// `super::input_value_definition` over `src`, as an input object's field, whose list closes
+  /// with `}`.
+  fn parse_input_value_definition => input_value_definition [
+    Constness::SCHEMA,
+    crate::graphqlx::lossless::value::Member::InBraces,
+  ];
 
   /// `super::arguments_definition` over `src`.
   fn parse_arguments_definition => arguments_definition;

@@ -56,6 +56,16 @@
 //! nothing, and a list, a set, a map, an object and the typed forms, each of whose members is an
 //! `Expression` of its own, with a `Separator` between two.
 //!
+//! **8. Outside a block, an expression is refused at its first token,** against the block it
+//! offers: an operator's token or a `(` at a schema value's head, and an operator's token, a `>`,
+//! a `^`, a `(` or a number written with `-` after a value where no second value may follow. One
+//! report, and then the run reads on in one forward pass, into the node the refusal stands in. It
+//! builds a value only where one read can finish it and cannot be wrong, a scalar, a complete path
+//! or a block, and one `Error` for every other operand; it matches its brackets by kind, on a stack
+//! of its own; and it leaves the next member's `name :`, a closer it did not open and a map entry's
+//! `=>` to the productions that read them. In a list of members that closes with `)` the next
+//! member's name ends a `(` of the run only once the run has taken a closer that answers nothing,
+//! so a group the text closes is read to its own `)`. Nothing it reads is read again.
 //!
 //! What did **not** widen: an `ObjectField`'s key is still a plain `Name` (`object_field` in
 //! `graphqlx/syntactic/value.rs`, `name then_ignore(colon) then(value)`). Only the value side
@@ -90,7 +100,7 @@ use super::{
     CONST_VALUE_HEADS, LIST_CLOSER_HEADS, OBJECT_FIELD_HEADS, VALUE_HEADS, closes_enclosing_block,
     is_closer, opener_span, starts_value,
   },
-  trivia::{eat_if, expect, peek_as, peek_kind},
+  trivia::{eat_if, expect, peek_as, peek_kind, peek_second_kind, peek_signed_number},
   ty::{path, path_tail},
 };
 
@@ -153,6 +163,69 @@ pub(crate) enum Opener {
   Block,
 }
 
+/// Whether a value is a member's, and what closes the list of members it stands in: what a run of
+/// an expression at the value leaves to that list, and where the next member's name ends a `(` the
+/// run has open (see `run_group`).
+///
+/// No variant is a default, and there is no `Default`: every production that reads a value at a
+/// member position states what closes its own list, and one that is added has to choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Member {
+  /// No member's: a list's element, a set's member, a map entry's key or value, or the one value a
+  /// typed value holds.
+  No,
+  /// A member of a list that closes with `}`: an object's field, an input object's field and its
+  /// default, or a field definition's default.
+  InBraces,
+  /// A member of a list that closes with `)`: a directive's argument, or an argument definition and
+  /// its default.
+  InParens,
+}
+/// Where a schema position's run of an expression outside a block begins, which decides what the
+/// run reads first and what it leaves: see `expression_run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunAt {
+  /// At a value's head, in the value's place.
+  Value,
+  /// At the head of a member's value, in the value's place: an argument's, an object field's, or a
+  /// member's default, in the list of members the [`Member`] names. The next member's name, which
+  /// a `:` follows, is the member loop's, and where it ends a `(` of the run is `run_group`'s. At an
+  /// item's end, the next item's name, a definition's start, is the item loop's.
+  MemberValue(Member),
+  /// At a map entry's key, in the key's place.
+  Key,
+  /// After a map entry's key, from which the run reads on to the entry's `=>`.
+  AfterKey,
+  /// After a value at a member position: an argument's, an object field's, or a member's default,
+  /// in the list of members the [`Member`] names. The next member's name, which a `:` follows, is
+  /// the member loop's, and where it ends a `(` of the run is `run_group`'s. At an item's end, the
+  /// next item's name, a definition's start, is the item loop's.
+  AfterMember(Member),
+  /// After the one value a typed value holds, in front of its `)`.
+  AfterValue,
+}
+
+impl RunAt {
+  /// Whether the run's first token directly follows a value.
+  const fn after_value(self) -> bool {
+    !matches!(self, Self::Value | Self::MemberValue(_) | Self::Key)
+  }
+
+  /// Whether the run stands in a map entry's key, whose `=>` is the entry's.
+  const fn at_key(self) -> bool {
+    matches!(self, Self::Key | Self::AfterKey)
+  }
+
+  /// Whether the run stands in a list of members, whose next member's `name :` it leaves, and what
+  /// closes that list.
+  const fn at_member(self) -> Member {
+    match self {
+      Self::MemberValue(member) | Self::AfterMember(member) => member,
+      Self::Value | Self::Key | Self::AfterKey | Self::AfterValue => Member::No,
+    }
+  }
+}
+
 /// What a look-ahead at an item's end asks of the head behind the trivia in front of it: see
 /// `item_end_follows`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +281,121 @@ pub(crate) mod item_end {
   #[cfg(debug_assertions)]
   pub(crate) fn widen(on: bool) {
     WIDENED.with(|c| c.set(on));
+  }
+}
+
+/// What a read of the run stopped in front of: see `expression_run`.
+///
+/// Each read of the run hands it up, and a frame that is handed anything but
+/// [`Nothing`](Self::Nothing) returns without reading the head again, so the run ends there and a
+/// name a read asked about is asked once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Left {
+  /// Nothing: the read ended where its operand ends, and the run goes on.
+  Nothing,
+  /// The next member's name, which a `:` follows, where it ends the read: outside every brace the
+  /// read has open, and inside a `(` of it only where `run_group` says. At an item's end, the next
+  /// item's name, outside every brace the read has open.
+  Member,
+  /// A map entry's `=>`, in its key, outside every brace the read has open.
+  Arrow,
+  /// A closer the read did not open: a `}` while none of its braces is open, and there a `)` or a
+  /// `]` while none of its kind is open.
+  Closer,
+  /// The end of input.
+  End,
+}
+
+/// The `(`, `[` and `<` one group of the run has open, innermost last, each with how many of the
+/// group's braces were open when it opened, and beside them how many `(` and how many `[` there
+/// are: see `run_group`.
+///
+/// A closer asks the count of its kind and never searches the stack. Where none of its kind is
+/// open that is the whole answer; where one is, entries come off the top down to the nearest of its
+/// kind, that one included. Every entry goes on once and comes off at most once, so what the group
+/// spends on its brackets is linear in the tokens it takes, however its closers fall.
+#[derive(Debug, Default)]
+struct OpenBrackets {
+  /// The `(`, `[` and `<` open, innermost last, each with the braces open when it opened.
+  stack: std::vec::Vec<(Kind, usize)>,
+  /// How many `(` the stack holds.
+  parens: usize,
+  /// How many `[` the stack holds.
+  brackets: usize,
+}
+
+impl OpenBrackets {
+  /// Opens `opener`, a `(`, a `[` or a `<`, with `braces` of the group's braces open.
+  fn open(&mut self, opener: Kind, braces: usize) {
+    match opener {
+      Kind::LParen => self.parens += 1,
+      Kind::LBracket => self.brackets += 1,
+      _ => {}
+    }
+    self.stack.push((opener, braces));
+  }
+
+  /// Closes the innermost entry, and answers its kind.
+  fn close_innermost(&mut self) -> Option<Kind> {
+    let (opener, _) = self.stack.pop()?;
+    match opener {
+      Kind::LParen => self.parens -= 1,
+      Kind::LBracket => self.brackets -= 1,
+      _ => {}
+    }
+    Some(opener)
+  }
+
+  /// Whether `closer`, a `)` or a `]`, has an entry of its kind to close.
+  fn answers(&self, closer: Kind) -> bool {
+    match closer {
+      Kind::RParen => self.parens > 0,
+      Kind::RBracket => self.brackets > 0,
+      _ => false,
+    }
+  }
+
+  /// What `closer`, a `)` or a `]`, closes: the nearest open entry of its kind, and every entry
+  /// opened after it. Answers whether it closed anything: where none of its kind is open, it closes
+  /// nothing.
+  fn close(&mut self, closer: Kind) -> bool {
+    let opener = match closer {
+      Kind::RParen if self.parens > 0 => Kind::LParen,
+      Kind::RBracket if self.brackets > 0 => Kind::LBracket,
+      _ => return false,
+    };
+    while let Some(closed) = self.close_innermost() {
+      if closed == opener {
+        break;
+      }
+    }
+    true
+  }
+
+  /// What a `}` that leaves `braces` of the group's braces open closes: every entry opened with
+  /// more of them open, which is what was opened inside the brace it closes.
+  fn close_inside(&mut self, braces: usize) {
+    while self.stack.last().is_some_and(|&(_, at)| at > braces) {
+      self.close_innermost();
+    }
+  }
+
+  /// What a `>` closes: the innermost entry, where it is a `<`, and nothing else. Answers whether
+  /// it closed one.
+  fn close_angle(&mut self) -> bool {
+    let closes = self
+      .stack
+      .last()
+      .is_some_and(|&(opener, _)| opener == Kind::LAngle);
+    if closes {
+      self.close_innermost();
+    }
+    closes
+  }
+
+  /// Whether nothing is open.
+  fn is_empty(&self) -> bool {
+    self.stack.is_empty()
   }
 }
 
@@ -416,6 +604,7 @@ lossless_production! {
             && (continues_an_expression(head)
               || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
         {
+          expression_run::<Src, Ctx>(inp, RunAt::AfterMember(Member::InBraces))?
         }
         // The head is checked here rather than left to `object_field`'s own `expect`, because
         // that `expect` would return `Err` and abort the whole value — the list's recovery
@@ -437,6 +626,12 @@ lossless_production! {
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         expect::<Src, Ctx>(inp, Kind::Colon)?;
+        required_value::<Src, Ctx>(inp, konst, Member::InBraces)
+      },
+    )
+    .parse_input(inp)
+  }
+
         required_value::<Src, Ctx>(inp, konst)
       },
     )
@@ -447,11 +642,30 @@ lossless_production! {
   ///
   /// GraphQLx only; there is no GraphQL production to port. The key is not restricted to a name, so
   /// `map!{ [1] => "a" }` is well-formed.
+  ///
+  /// # An entry an expression stands in does not raise
+  ///
+  /// In a schema position a key that begins with an operator's token or a `(`, and a key that an
+  /// operator's token follows, is an expression the block is offered for, and its run has reported
+  /// it. A `=>` that run does not reach then ends the entry with what it has, rather than returning
+  /// `Err` for the `=>` and costing the definition around the map: the refusal is already the
+  /// run's, and the map's loop reads on. Any other key whose `=>` is missing returns `Err` from the
+  /// `expect`, as main's entry does.
   fn map_entry<'inp, Src, Ctx>(inp, konst: Constness) {
     node(
       K::MapEntry.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
-        value::<Src, Ctx>(inp, konst)?;
+        // A schema key that begins with an operator's token or a `(` is an expression the block is
+        // offered for, and its run reads a `(` to its own `)`, so the entry keeps its `=>` and its
+        // value.
+        let ran = konst.is_schema()
+          && peek_kind::<Src, Ctx>(inp)?
+            .is_some_and(|head| is_operator(head) || head == Kind::LParen);
+        if ran {
+          expression_run::<Src, Ctx>(inp, RunAt::Key)?;
+        } else {
+          value::<Src, Ctx>(inp, konst)?;
+        }
         expect::<Src, Ctx>(inp, Kind::FatArrow)?;
         required_value::<Src, Ctx>(inp, konst)
       },
@@ -497,6 +711,10 @@ lossless_production! {
               // from doing the same, which is the same trade `object_value` makes.
               Collection::Map => map_entry::<Src, Ctx>(inp, konst)?,
             },
+            // A member in a schema position: an operator's token or a `(` begins an expression,
+            // which `value` offers a block for, and its run consumes. A map's member is an entry
+            // whose key the expression is, so the entry keeps its `=>` and its value, and a `=>`
+            // the run does not reach ends the entry: see `map_entry`.
             Some(head)
               match collection {
                 Collection::Set => value::<Src, Ctx>(inp, konst)?,
@@ -665,6 +883,7 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::LParen)?;
         let open = opener_span(inp.span().end());
         let open_at: usize = inp.state().brace_depth();
+        required_value::<Src, Ctx>(inp, konst, Member::No)?;
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RParen)? {
             return Ok(());
@@ -681,6 +900,7 @@ lossless_production! {
                 && (continues_an_expression(head)
                   || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
             {
+              expression_run::<Src, Ctx>(inp, RunAt::AfterValue)?
             }
             // `unexpected` reports and consumes, so every turn returns or consumes.
             Some(_) => recover::unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS)?,
@@ -1322,11 +1542,12 @@ lossless_production! {
   /// variable's an executable document's [`Const`](Constness::Const) one. So the flavour is the
   /// call site's, as every other value position's is, and so is `member`, what closes the list of
   /// members the default's member stands in.
+  fn default_value<'inp, Src, Ctx>(inp, konst: Constness, member: Member) {
     node(
       K::DefaultValue.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Equal)?;
-        required_value::<Src, Ctx>(inp, Constness::Const)
+        required_value::<Src, Ctx>(inp, konst, member)
       },
     )
     .parse_input(inp)
@@ -1336,11 +1557,31 @@ lossless_production! {
   /// field, after a map entry's `=>`, after a default's `=`. Opens no node of its own.
   ///
   /// A closing delimiter at the head is the closer of the block this position stands in: it is
-  /// reported and left, and the block closes on it. Every other head is [`value`]'s.
+  /// reported and left, and the block closes on it. Every other head is [`value`]'s, but for one:
+  /// where `member` says the value is a member's, an argument's, an object field's or a member's
+  /// default, in a schema position the run of an expression at its head stands in a list of
+  /// members, so it leaves the next member's `name :` to the member loop, and `member` tells it
+  /// what closes that list. Outside a schema position no run reads anything, and `member` changes
+  /// nothing.
   ///
   /// A list and a set call [`value`] itself and must: their loops end only because its recovery
   /// consumes, so a member position that left its head would never end.
-  fn required_value<'inp, Src, Ctx>(inp, konst: Constness) {
+  fn required_value<'inp, Src, Ctx>(inp, konst: Constness, member: Member) {
+    match peek_kind::<Src, Ctx>(inp)? {
+      Some(head) if is_closer(head) => {
+        recover::report_unexpected::<Src, Ctx>(inp, konst.value_heads())
+      }
+      Some(head)
+        if member != Member::No
+          && konst.is_schema()
+          && (is_operator(head) || head == Kind::LParen) =>
+      {
+        expression_run::<Src, Ctx>(inp, RunAt::MemberValue(member))
+      }
+      _ => value::<Src, Ctx>(inp, konst),
+    }
+  }
+
   /// `= ItemValue`: a constant's value or a definition's default, at an item's end, in the
   /// flavour `konst` names, `items` saying what the root around the item reads.
   ///
@@ -1561,7 +1802,6 @@ lossless_production! {
         recover::leave_or_skip::<Src, Ctx>(inp, items)
       }
     }
-    value::<Src, Ctx>(inp, konst)
   }
 
   /// Dispatch on the value head. Opens **no** node of its own; the chosen production opens its own.
@@ -1622,11 +1862,63 @@ lossless_production! {
       },
       // In a schema position an operator's token or a `(` at a value's head begins an expression,
       // which only a `const { … }` block reads: the block is offered, and the run reads on.
+        expression_run::<Src, Ctx>(inp, RunAt::Value)
       _ => recover::unexpected::<Src, Ctx>(inp, konst.value_heads()),
     }
   }
 
+  /// An expression written outside a block, at the token a schema position's reader found instead
+  /// of a value or of what follows one: reported once there, against a `const { … }` block, and read
+  /// on in one forward pass, into the node its caller has open, for as long as the text goes on
+  /// being an expression. It takes its tokens in order, and gives none back to be read again.
+  ///
+  /// `at` says where the run began, and whether that token directly follows a value. The run
+  /// takes an expression's tokens, an operator's, a `>`, and a `^` after a value, into one `Error`
+  /// with no report of its own, and an operand where a value may stand, by [`run_operand`]: a
+  /// scalar, a complete path or a block as the value it is, and any other operand as one `Error`
+  /// of junk. A number whose token begins with `-` is a value wherever it stands, as in `HOUR-1`.
+  /// Any other value that follows a value ends the run, a `(` among them, so in a list it is the
+  /// next element, and so does a token that is neither an expression's nor an operand's.
+  ///
+  /// A `(` that begins the run is read as the position has it. In a map entry's key it is the
+  /// run's first operand, read as an operand in brackets is, so the entry keeps its `=>`.
+  /// Anywhere else it is the shared balanced skip's, as junk at those positions was taken before
+  /// the block was offered, so a member list keeps the members and the `)` that skip leaves it.
+  ///
+  /// What the run stops in front of is the production's that reads it next, and the run takes none
+  /// of it: at a member position, at the head of a member's value or after it, the next member's
+  /// name, which a `:` follows, wherever no brace the run opened is open, and inside a `(` it
+  /// opened where `run_group` says; a closer it did not open; in a map entry's key, the entry's
+  /// `=>`, wherever no brace the run opened is open; and the end of input. `at` says what closes
+  /// the list of members, which decides the name inside a `(`: in a list that closes with `)`, a
+  /// group the text closes is read to its own `)`, which the list would otherwise take for its
+  /// own. Telling the next member's name apart takes a second token, and that read happens only
+  /// there, outside a block, in a run that has already reported, once for each name.
+  ///
+  /// Nothing the run reads fails in a way the parse survives: a scalar's production expects the
+  /// kind just peeked, a block ends at its own `}` with every recoverable failure caught inside it,
+  /// and junk is tokens. So the run catches nothing, and a failure that ends the document is
+  /// returned as it comes. Nor does it begin a run inside itself, since nothing it calls can.
+  fn expression_run<'inp, Src, Ctx>(inp, at: RunAt) {
+    let (member, at_key) = (at.at_member(), at.at_key());
+    let mut after_value = at.after_value();
+    let leading_group = peek_kind::<Src, Ctx>(inp)? == Some(Kind::LParen);
+    if leading_group && !at_key {
+      recover::unexpected::<Src, Ctx>(inp, CONST_BLOCK_HEADS)?;
+      after_value = true;
+    } else {
+      recover::report_unexpected::<Src, Ctx>(inp, CONST_BLOCK_HEADS)?;
+      if leading_group {
+        let mut left = Left::Nothing;
+        run_operand::<Src, Ctx>(inp, member, at_key, &mut left)?;
+        if left != Left::Nothing {
+          return Ok(());
+        }
         after_value = true;
+      }
+    }
+    // Every turn takes a token or returns: the tokens' arm and the number's take the head they
+    // peeked, and an operand takes at least its head.
     loop {
       match peek_kind::<Src, Ctx>(inp)? {
         Some(head)
@@ -1637,7 +1929,16 @@ lossless_production! {
         }
         // A number written with a `-` is a value wherever it stands in the run.
         Some(head) if is_number(head) && peek_signed_number::<Src, Ctx>(inp)? => {
+          match head {
+            Kind::Float => float_value::<Src, Ctx>(inp)?,
+            _ => int_value::<Src, Ctx>(inp)?,
+          }
+          after_value = true;
         }
+        // A value that follows a value ends the run.
+        Some(_) if after_value => return Ok(()),
+        // The next member's name, which a `:` follows, is the member loop's.
+        Some(Kind::Identifier)
           if matches!(member, Member::InBraces | Member::InParens)
             && peek_second_kind::<Src, Ctx>(inp)? == Some(Kind::Colon) =>
         {
@@ -1651,9 +1952,18 @@ lossless_production! {
             return Ok(());
           }
           after_value = true;
+        Some(head) if starts_value(head) || head == Kind::LParen => {
+          let mut left = Left::Nothing;
+          run_operand::<Src, Ctx>(inp, member, at_key, &mut left)?;
+          if left != Left::Nothing {
+            return Ok(());
+          }
+          after_value = true;
+        }
         _ => return Ok(()),
       }
     }
+  }
 
   /// A run of an expression's tokens at the head, its first token any of them and every later one
   /// an operator's or a `>`, into one `Error` node, built as a skipped token's is and reported by no
@@ -1672,13 +1982,303 @@ lossless_production! {
     Ok(())
   }
 
+  /// One operand of the run, at a value's head or a `(`: read as the value it is where one read can
+  /// finish it and cannot be wrong, and as junk everywhere else.
+  ///
+  /// - **A value:** a scalar, by its own production, which expects the kind just peeked; a
+  ///   `const { … }` block, by [`block_braces`], which reads it in the block's mode to its own `}`;
+  ///   and a complete path that no `<`, `{` or `(` follows, an [`EnumValue`](K::EnumValue) over its
+  ///   [`Path`](K::Path), the tree [`collection_or_enum`] builds for one.
+  /// - **Junk,** one `Error` from a mark minted before the head, holding tokens alone and reported
+  ///   by no one, since the run reported once: a variable, its `$` and its name; a list, an object
+  ///   or a parenthesis, read by [`run_group`]; a `set!` or a `map!`, its `{` read the same way
+  ///   where it has one; a typed form, its type arguments and its body read the same way; and a
+  ///   path that broke, which is still the operand, so the next value ends the run.
+  ///
+  /// At a member position the next member's name, which a `:` follows, ends the operand, its `left`
+  /// [`Left::Member`]: a `$`'s name is asked here, a path's in [`run_path`], and a group's in
+  /// [`run_group`], which asks it outside its braces and, inside a `(` in a list that closes with
+  /// `)`, only once it has taken a closer that answers nothing. `left` names whatever ended a group
+  /// before its own end, and stays [`Left::Nothing`] where the operand ends where it does.
+  ///
+  /// The order is [`value`]'s, so a well-formed operand has the extent `value` gives it: the three
+  /// reserved spellings first, `set` and `map` before their `!`, which is the operand's and not an
+  /// operator's, `const` before its `{`, and a path that `<`, `{` or `(` makes a typed form's type.
+  /// The head is always taken, so the run makes progress.
+  fn run_operand<'inp, Src, Ctx>(inp, member: Member, at_key: bool, left: &mut Left) {
+    let Some(head) = peek_kind::<Src, Ctx>(inp)? else {
+      *left = Left::End;
+      return Ok(());
+    };
+    let keyword = match head {
+      Kind::Int => return int_value::<Src, Ctx>(inp),
+      Kind::Float => return float_value::<Src, Ctx>(inp),
+      Kind::InlineString | Kind::BlockString => return string_value::<Src, Ctx>(inp),
+      Kind::Char => return char_value::<Src, Ctx>(inp),
+      Kind::Identifier => match peek_as::<Src, Ctx, Keyword>(inp)? {
+        Some(Keyword::True | Keyword::False) => return boolean_value::<Src, Ctx>(inp),
+        Some(Keyword::Null) => return null_value::<Src, Ctx>(inp),
+        keyword => keyword,
+      },
+      _ => None,
+    };
+    // Before the head, whose leading trivia the peek crossed: the outer mark becomes the operand's
+    // `Error`, its block or its `EnumValue`, and the inner one the `Path` inside an `EnumValue`. A
+    // mark that is not spent is nothing.
+    let outer = inp.cst_mark();
+    let inner = inp.cst_mark();
+    'junk: {
+      let mut first_taken = false;
+      match (head, keyword) {
+        (Kind::Dollar, _) => {
+          expect::<Src, Ctx>(inp, Kind::Dollar)?;
+          if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Identifier) {
             if matches!(member, Member::InBraces | Member::InParens)
               && peek_second_kind::<Src, Ctx>(inp)? == Some(Kind::Colon)
             {
+              *left = Left::Member;
+            } else {
+              expect::<Src, Ctx>(inp, Kind::Identifier)?;
+            }
+          }
+          break 'junk;
+        }
+        (Kind::LParen | Kind::LBracket | Kind::LBrace, _) => {
+          run_group::<Src, Ctx>(inp, member, at_key, false, left)?;
+          break 'junk;
+        }
+        // The block's mark is the one before `const`, as `collection_or_enum` spends it, and the
+        // `{` was only peeked, so nothing behind it is lexed before the block switches the mode.
+        (Kind::Identifier, Some(Keyword::Const)) => {
+          expect::<Src, Ctx>(inp, Kind::Identifier)?;
+          if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
+            return block_braces::<Src, Ctx>(inp, outer, true);
+          }
+          first_taken = true;
+        }
+        (Kind::Identifier, Some(Keyword::Set | Keyword::Map)) => {
+          expect::<Src, Ctx>(inp, Kind::Identifier)?;
+          if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Bang) {
+            expect::<Src, Ctx>(inp, Kind::Bang)?;
+            if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
+              run_group::<Src, Ctx>(inp, member, at_key, false, left)?;
+            }
+            break 'junk;
+          }
+          first_taken = true;
+        }
+        (Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret, _) => {}
+        // No caller hands it another head. One would be taken alone, so the head is always taken.
+        _ => {
+          inp.try_expect_or_stop(|_| true)?;
+          break 'junk;
+        }
+      }
+      let mut complete = false;
+      run_path::<Src, Ctx>(inp, member, first_taken, &mut complete, left)?;
+      if !complete {
+        break 'junk;
+      }
+      match peek_kind::<Src, Ctx>(inp)? {
+        Some(Kind::LAngle) => {
+          run_group::<Src, Ctx>(inp, member, at_key, true, left)?;
+          if *left == Left::Nothing
+            && matches!(peek_kind::<Src, Ctx>(inp)?, Some(Kind::LBrace | Kind::LParen))
+          {
+            run_group::<Src, Ctx>(inp, member, at_key, false, left)?;
+          }
+        }
+        Some(Kind::LBrace | Kind::LParen) => {
+          run_group::<Src, Ctx>(inp, member, at_key, false, left)?;
+        }
+        // The path's own probe for `::` crossed the trivia after it, so that trivia is the path's,
+        // as it is wherever a path ends.
+        _ => {
+          node_at(
+            inner,
+            K::Path.raw(),
+            |_: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<(), GraphqlxLosslessError<'inp, Src, Ctx>> { Ok(()) },
+          )
+          .parse_input(inp)?;
+          return node_at(
+            outer,
+            K::EnumValue.raw(),
+            |_: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<(), GraphqlxLosslessError<'inp, Src, Ctx>> { Ok(()) },
+          )
+          .parse_input(inp);
+        }
+      }
+    }
+    inp.cst_start_at(outer, K::Error.raw());
+    inp.cst_finish(K::Error.raw());
+    Ok(())
+  }
+
+  /// A path read forward, as [`path_root`], a name and [`path_tail`] read one, with a peek where
+  /// they `expect`: it ends complete, or broken where one of them would raise, and it never takes
+  /// the next member's name.
+  ///
+  /// With `first_taken` the first name, a `set`, `map` or `const` that opened nothing, is taken
+  /// already, and only the tail is read. Otherwise the root comes first, `~ ::`, `^ ::`, or `.. ::`
+  /// once for each level, and then the first name. A relative path's first name was asked about
+  /// before the operand was read. A rooted path's, and each name of the tail, is asked about here
+  /// with `member`, and one that a `:` follows is never taken: the path breaks in front of it and
+  /// `left` is [`Left::Member`]. A path that breaks anywhere else leaves [`Left::Nothing`], as a
+  /// complete one does, and `complete` tells the two apart.
+  ///
+  /// Each probe for a `::` crosses the trivia in front of the next token, so the trivia after a
+  /// complete path is read here, inside it.
+  fn run_path<'inp, Src, Ctx>(
+    inp,
+    member: Member,
+    first_taken: bool,
+    complete: &mut bool,
+    left: &mut Left,
+  ) {
+    if !first_taken {
+      let mut rooted = false;
+      if eat_if::<Src, Ctx>(inp, Kind::Tilde)? || eat_if::<Src, Ctx>(inp, Kind::Caret)? {
+        rooted = true;
+        if !eat_if::<Src, Ctx>(inp, Kind::PathSeparator)? {
+          return Ok(());
+        }
+      } else {
+        while eat_if::<Src, Ctx>(inp, Kind::DotDot)? {
+          rooted = true;
+          if !eat_if::<Src, Ctx>(inp, Kind::PathSeparator)? {
+            return Ok(());
+          }
+        }
+      }
+      if peek_kind::<Src, Ctx>(inp)? != Some(Kind::Identifier) {
+        return Ok(());
+      }
+      if rooted
+        && matches!(member, Member::InBraces | Member::InParens)
+        && peek_second_kind::<Src, Ctx>(inp)? == Some(Kind::Colon)
+      {
+        *left = Left::Member;
+        return Ok(());
+      }
+      expect::<Src, Ctx>(inp, Kind::Identifier)?;
+    }
+    while eat_if::<Src, Ctx>(inp, Kind::PathSeparator)? {
+      if peek_kind::<Src, Ctx>(inp)? != Some(Kind::Identifier) {
+        return Ok(());
+      }
       if matches!(member, Member::InBraces | Member::InParens)
         && peek_second_kind::<Src, Ctx>(inp)? == Some(Kind::Colon)
       {
+        *left = Left::Member;
+        return Ok(());
       }
+      expect::<Src, Ctx>(inp, Kind::Identifier)?;
+    }
+    *complete = true;
+    Ok(())
+  }
+
+  /// What the opener at the head opens, read by the kinds of its brackets alone, into the
+  /// operand's `Error`: a `(`, a `[` or a `{`, or with `angle` the `<` of type arguments behind a
+  /// path's last name. It ends once all it opened is closed, its `left` [`Left::Nothing`], or in
+  /// front of what `left` names.
+  ///
+  /// - **A brace is as written.** A `{` is closed by the `}` that balances it, whatever stands
+  ///   between: a name and its `:`, a `=>`, a closer of another kind, each of which is the brace's
+  ///   junk. A `}` closes what was opened inside its brace with it, and a `}` while none of its
+  ///   braces is open is a closer it did not open.
+  /// - **A `(` and a `[` are closed by their own closer:** the nearest open one of its kind,
+  ///   through any brace opened after it, and with it everything opened after it. Where none of its
+  ///   kind is open such a closer is its brace's junk inside a brace, and outside every brace a
+  ///   closer the group did not open.
+  /// - **A `<` opens type arguments only behind a name,** and a `>` closes them only where they are
+  ///   the innermost thing open. Every other `>`, `<` and operator's token is taken and moves
+  ///   nothing.
+  /// - **Outside every brace,** with `at_key` a `=>` is the map entry's, and the group ends in
+  ///   front of it. At a member position the next member's name, which a `:` follows, is the
+  ///   member loop's, and the group ends in front of it too, with one exception, which `member`
+  ///   decides. Where the list of members closes with `)`, a name inside a `(` of the group is the
+  ///   group's until the group has taken a closer that answers nothing: a `>` that closes no `<`,
+  ///   or a `)` or a `]` that is its brace's junk. So a group that is well formed so far is read to
+  ///   its own `)`, which the list would otherwise take for its own, ending one `)` early. A closer
+  ///   astray is evidence against the group, and once one is taken the name ends the group as
+  ///   anywhere else. Where the list closes with `}`, a `)` the group leaves behind is a stray to
+  ///   it, and the name ends the group inside a `(` too.
+  ///
+  /// What it has open is counted by kind beside its stack, [`OpenBrackets`], so no closer searches
+  /// the stack and the read is linear in what it takes. It is a loop and not a recursion, so it
+  /// takes no level of nesting, and every turn takes a token or returns.
+  fn run_group<'inp, Src, Ctx>(
+    inp,
+    member: Member,
+    at_key: bool,
+    angle: bool,
+    left: &mut Left,
+  ) {
+    let mut stack = OpenBrackets::default();
+    // The `{` this group has taken and not closed, counted by its own tokens.
+    let mut braces = 0_usize;
+    // Whether the token taken last is a name, behind which a `<` opens type arguments.
+    let mut behind_name = angle;
+    // Whether the group has taken a closer that answers nothing: a `>` that closes no `<`, or a `)`
+    // or a `]` that is its brace's junk. Set by a token the group takes, and never cleared.
+    let mut astray = false;
+    loop {
+      let Some(head) = peek_kind::<Src, Ctx>(inp)? else {
+        *left = Left::End;
+        return Ok(());
+      };
+      // Whether the next member's name may end the group here, asked before the probe so that a
+      // name that cannot is not probed: outside its braces, at a member position, and inside a
+      // `(` only where the list closes with `}` or the group has taken a closer astray.
+      let a_name_ends_it = braces == 0
+        && match member {
+          Member::No => false,
+          Member::InBraces | Member::Item(_) => true,
+          Member::InParens => astray || !stack.answers(Kind::RParen),
+        };
+      let stop = match head {
+        Kind::RBrace if braces == 0 => Some(Left::Closer),
+        Kind::RParen | Kind::RBracket if braces == 0 && !stack.answers(head) => Some(Left::Closer),
+        Kind::FatArrow if at_key && braces == 0 => Some(Left::Arrow),
+        Kind::Identifier
+          if a_name_ends_it && peek_second_kind::<Src, Ctx>(inp)? == Some(Kind::Colon) =>
+        {
+          Some(Left::Member)
+        }
+        _ => None,
+      };
+      if let Some(stop) = stop {
+        *left = stop;
+        return Ok(());
+      }
+      // The head was peeked, so it is taken; a take that finds nothing is the end of input, and
+      // nothing is counted for it.
+      if inp.try_expect_or_stop(|_| true)?.is_none() {
+        *left = Left::End;
+        return Ok(());
+      }
+      match head {
+        Kind::LBrace => braces += 1,
+        Kind::RBrace => {
+          braces -= 1;
+          stack.close_inside(braces);
+        }
+        Kind::LParen | Kind::LBracket => stack.open(head, braces),
+        Kind::LAngle if behind_name => stack.open(head, braces),
+        // One that closes nothing came this far only inside a brace of the group: that brace's
+        // junk, and a closer astray.
+        Kind::RParen | Kind::RBracket => astray |= !stack.close(head),
+        Kind::RAngle => astray |= !stack.close_angle(),
+        _ => {}
+      }
+      behind_name = head == Kind::Identifier;
+      if braces == 0 && stack.is_empty() {
+        *left = Left::Nothing;
+        return Ok(());
+      }
+    }
+  }
 }
 
 lossless_drivers! {
@@ -1699,8 +2299,12 @@ lossless_drivers! {
   /// SDL directive argument reach.
   fn parse_schema_value => value [Constness::SCHEMA];
 
-  /// `super::default_value` over `src` — the one value production `value` cannot reach.
-  fn parse_default_value => default_value;
+  /// `super::default_value` over `src`, in a const position — the one value production `value`
+  /// cannot reach — as a variable's default, whose list of definitions closes with `)`.
+  fn parse_default_value => default_value [
+    Constness::Const,
+    crate::graphqlx::lossless::value::Member::InParens,
+  ];
 
   /// `super::map_entry` over `src`, on its own: the production a malformed `map` body would
   /// otherwise only be observable through.
