@@ -1,7 +1,7 @@
 //! SDL directive definition and location parsing.
 
 use super::*;
-use crate::combinator::{pipe, try_pipe};
+use crate::combinator::try_pipe;
 
 /// Maps a location keyword onto its [`Location`], or `None` when the keyword names none.
 ///
@@ -55,6 +55,33 @@ pub(crate) fn classify_location(keyword: ContextualKeyword, span: SimpleSpan) ->
   })
 }
 
+#[inline]
+fn is_location_keyword(keyword: ContextualKeyword) -> bool {
+  matches!(
+    keyword,
+    ContextualKeyword::QueryLocation
+      | ContextualKeyword::MutationLocation
+      | ContextualKeyword::SubscriptionLocation
+      | ContextualKeyword::FieldLocation
+      | ContextualKeyword::FragmentDefinitionLocation
+      | ContextualKeyword::FragmentSpreadLocation
+      | ContextualKeyword::InlineFragmentLocation
+      | ContextualKeyword::VariableDefinitionLocation
+      | ContextualKeyword::SchemaLocation
+      | ContextualKeyword::ScalarLocation
+      | ContextualKeyword::ObjectLocation
+      | ContextualKeyword::FieldDefinitionLocation
+      | ContextualKeyword::ArgumentDefinitionLocation
+      | ContextualKeyword::InterfaceLocation
+      | ContextualKeyword::UnionLocation
+      | ContextualKeyword::EnumLocation
+      | ContextualKeyword::EnumValueLocation
+      | ContextualKeyword::InputObjectLocation
+      | ContextualKeyword::InputFieldDefinitionLocation
+      | ContextualKeyword::DirectiveDefinitionLocation
+  )
+}
+
 definition_parser!(
   /// Parses one GraphQL directive location.
   ///
@@ -92,30 +119,55 @@ definition_parser!(
   /// Parses a nonempty SDL directive-locations list.
   ///
   /// A leading `|` is accepted; a trailing `|` fails where the next location
-  /// would stand.
+  /// would stand, and an adjacent location without `|` reports a missing `|`
+  /// through the emitter while leaving unrelated following tokens unread.
   /// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
   pub directive_locations,
   inp,
   DirectiveLocations<Location>,
   [contextual],
   {
+    let mut locations = Vec::new();
     let leading = try_pipe(inp)?;
     let first = location(inp)?;
     let start = match leading {
       ParseAttempt::Accept(pipe) => pipe.span().start(),
       ParseAttempt::Decline => first.span().start(),
     };
-    let locations: Vec<Location> = pipe
-      .ignore_then(location)
-      .repeated_while::<_, U1>(decide_pipe_tail::<Src, Ctx>)
-      .collect_with(Vec::from([first]))
-      .parse_input(inp)?;
+    locations.push(first);
+    loop {
+      match try_pipe(inp)? {
+        ParseAttempt::Accept(_) => {
+          locations.push(location(inp)?);
+        }
+        ParseAttempt::Decline => {
+          let missing_pipe = inp
+            .peek_head_map(|token| {
+              token
+                .data
+                .downcast_ref()
+                .is_some_and(is_location_keyword)
+                .then_some((*token.span, token.data.kind()))
+            })?
+            .flatten();
+          let Some((span, kind)) = missing_pipe else {
+            break;
+          };
+          let err = DialectGraphqlError::unexpected_token(kind, Expectation::Pipe, span).into();
+          inp.emit_error(Spanned::new(span, err))?;
+          locations.push(location(inp)?);
+        }
+      }
+    }
     let end = locations
       .last()
       .expect("directive location lists contain their first location")
       .span()
       .end();
-    Ok(DirectiveLocations::new(SimpleSpan::new(start, end), locations))
+    Ok(DirectiveLocations::new(
+      SimpleSpan::new(start, end),
+      locations,
+    ))
   }
 );
 

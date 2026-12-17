@@ -684,7 +684,7 @@ mod lossless {
       );
       assert_eq!(
         first_error_span(&parse_document(text)),
-        Some(at.clone()),
+        Some(at),
         "mixed lossless: {text}"
       );
       assert_eq!(
@@ -716,7 +716,7 @@ mod lossless {
       );
       assert_eq!(
         first_error_span(&parse_document(text)),
-        Some(at.clone()),
+        Some(at),
         "mixed lossless: {text}"
       );
       assert_eq!(

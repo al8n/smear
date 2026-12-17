@@ -812,7 +812,7 @@ executable_parser!(
       .spanned_trimmed()
       .parse_input(inp)?;
     if definitions.is_empty() {
-      return refuse_empty_document(inp, Expectation::ExecutableDefinition);
+      refuse_empty_document(inp, Expectation::ExecutableDefinition)?;
     }
     Ok(ExecutableDocument::new(span, definitions))
   }

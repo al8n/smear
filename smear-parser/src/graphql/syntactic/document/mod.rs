@@ -439,10 +439,10 @@ document_parser!(
       .spanned_trimmed()
       .parse_input(inp)?;
     if definitions.is_empty() {
-      return refuse_empty_document(
+      refuse_empty_document(
         inp,
         Expectation::Production("a definition or an extension"),
-      );
+      )?;
     }
     Ok(Document::new(span, definitions))
   }

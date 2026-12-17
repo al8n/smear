@@ -589,7 +589,8 @@ selection_parser!(
       .collect_with(Default::default())
       .spanned_trimmed()
       .parse_input(inp)?;
-    if data.as_slice().is_empty() {
+    let set = SelectionSet::new(span, data);
+    if set.selections().is_empty() {
       refuse_empty_delimited(
         inp,
         span,
@@ -597,7 +598,7 @@ selection_parser!(
         Expectation::Selection,
       )?;
     }
-    Ok(SelectionSet::new(span, data))
+    Ok(set)
   }
 );
 

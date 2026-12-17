@@ -1501,12 +1501,18 @@ fn a_rejected_definition_head_names_the_production_it_expected() {
   }
 }
 
-/// Under an accepting (`Verbose`) emitter, an empty delimited collection still reports its closer
-/// as an unexpected token, while an unclosed opener (`{`) or a bare closer (`}`) keeps tokora's
-/// primary diagnostic without fabricating a closer token at the opener's span.
+/// Under an accepting (`Verbose`) emitter, normalized empty-collection and empty-document errors
+/// flow through `inp.emit_error`: recovery continues past empty bodies, earlier lexer errors stay
+/// first in emission order, and unclosed openers / bare closers keep their primary diagnostic
+/// without fabricating a closer token.
 #[test]
-fn empty_delimited_under_verbose_emitter_refuses_only_closed_empty_pairs() {
-  use tokora::{ParserContext, cache::DefaultCache, emitter::Verbose};
+fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
+  use smear_lexer::SyntaxErrorKind;
+  use tokora::{
+    ParserContext,
+    cache::DefaultCache,
+    emitter::{DiagnosticKind, Verbose},
+  };
 
   type Lx<'inp> = GraphqlLexer<'inp, str>;
   type Vx<'inp> = ParserContext<
@@ -1518,40 +1524,119 @@ fn empty_delimited_under_verbose_emitter_refuses_only_closed_empty_pairs() {
   >;
 
   fn drive_verbose<'inp, O>(
-    f: impl for<'c> FnMut(
+    mut f: impl for<'c> FnMut(
       &mut GraphqlInput<'inp, 'c, str, Vx<'inp>>,
     ) -> Result<O, GraphqlErrors<&'inp str>>,
     src: &'inp str,
-  ) -> Result<O, GraphqlErrors<&'inp str>> {
-    Parser::with_parser_and_context::<'inp, Lx<'inp>, O, Vx<'inp>, _, GraphQL>(
-      f,
+  ) -> (O, Vec<(SimpleSpan, SyntaxErrorKind)>) {
+    Parser::with_parser_and_context::<'inp, Lx<'inp>, _, Vx<'inp>, _, GraphQL>(
+      |inp: &mut GraphqlInput<'inp, '_, str, Vx<'inp>>| {
+        let out = f(inp)?;
+        let mut recorded = Vec::new();
+        for diag in inp.emitter_ref().diagnostics() {
+          if let DiagnosticKind::Error(errs) = diag.kind() {
+            for err in errs.iter() {
+              recorded.push((err.span(), err.kind()));
+            }
+          }
+        }
+        Ok((out, recorded))
+      },
       ParserContext::of(Verbose::default()),
     )
     .parse_str(src)
+    .expect("Verbose emitter recovers without returning Err")
   }
 
-  // Closed empty pair `{}`: refused at `}` (`1..2`).
-  let err = drive_verbose(|inp| FieldsDefinition::<_>::graphql(inp).map(|_| ()), "{}")
-    .expect_err("empty `{}` must still fail under Verbose");
-  let first = err.iter().next().expect("one error");
-  assert_eq!(first.span(), SimpleSpan::new(1, 2));
-  assert!(matches!(
-    first.data(),
-    ErrorData::UnexpectedToken(token)
-      if token.found() == Some(&SyntacticTokenKind::RBrace)
-        && token.expected() == &Expectation::Name
-  ));
+  // Empty `{}` inside a multi-definition document records `UnexpectedToken` at `}` and continues
+  // to parse the following definition.
+  let (doc, diags) = drive_verbose(
+    TypeSystemDocument::<_>::graphql,
+    "type A {} type B { f: Int }",
+  );
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(8, 9), SyntaxErrorKind::UnexpectedToken)]
+  );
 
-  // Unclosed `{` and bare `}`: tokora already records `Unclosed` / unexpected-opener in `Verbose`,
-  // and `refuse_empty_delimited` must not fabricate a closer error at `0..1`.
-  for source in ["{", "   {", "}", "   }"] {
-    let parsed = drive_verbose(
-      |inp| FieldsDefinition::<_>::graphql(inp).map(|_| ()),
-      source,
-    );
-    assert!(
-      parsed.is_ok(),
-      "{source:?}: Verbose must keep its recorded diagnostic rather than fabricating a closer error"
+  // `{?}` preserves the lexer error at `1..2` ahead of the empty-collection diagnostic at `2..3`.
+  let (_, diags) = drive_verbose(FieldsDefinition::<_>::graphql, "{?}");
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(1, 2), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(2, 3), SyntaxErrorKind::UnexpectedToken),
+    ]
+  );
+
+  // `?` at a document root preserves the lexer error ahead of the empty-document diagnostic.
+  let (doc, diags) = drive_verbose(TypeSystemDocument::<_>::graphql, "?");
+  assert!(doc.definitions().is_empty());
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(0, 0), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+
+  // Unclosed `{` and bare `}` keep tokora's primary diagnostic without fabricating a closer error.
+  for (source, expected) in [
+    (
+      "{",
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnclosedDelimiter),
+    ),
+    (
+      "   {",
+      (SimpleSpan::new(3, 4), SyntaxErrorKind::UnclosedDelimiter),
+    ),
+    (
+      "}",
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnexpectedToken),
+    ),
+    (
+      "   }",
+      (SimpleSpan::new(3, 4), SyntaxErrorKind::UnexpectedToken),
+    ),
+  ] {
+    let (_, diags) = drive_verbose(FieldsDefinition::<_>::graphql, source);
+    assert_eq!(
+      diags,
+      [expected],
+      "{source:?}: Verbose must keep only its primary diagnostic"
     );
   }
+
+  // Adjacent directive locations without `|` are rejected under Fatal and recovered under Verbose,
+  // while a following type definition is left unread.
+  assert_unexpected(
+    drive_str(
+      |inp| DirectiveLocations::<Location>::graphql(inp).map(|_| ()),
+      "FIELD QUERY",
+    ),
+    Expectation::Pipe,
+    Some(SyntacticTokenKind::Identifier),
+  );
+  assert_unexpected(
+    drive_str(
+      |inp| DirectiveDefinition::<_>::graphql(inp).map(|_| ()),
+      "directive @d on FIELD QUERY",
+    ),
+    Expectation::Pipe,
+    Some(SyntacticTokenKind::Identifier),
+  );
+  let (locs, diags) = drive_verbose(DirectiveLocations::<Location>::graphql, "FIELD QUERY");
+  assert_eq!(locs.locations().len(), 2);
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 11));
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(6, 11), SyntaxErrorKind::UnexpectedToken)]
+  );
+  let doc = drive_str(
+    TypeSystemDocument::<_>::graphql,
+    "directive @d on FIELD\ntype T { f: Int }",
+  )
+  .expect("directive followed by a type definition parses cleanly");
+  assert_eq!(doc.definitions().len(), 2);
 }

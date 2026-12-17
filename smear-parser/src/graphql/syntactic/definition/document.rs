@@ -310,10 +310,10 @@ definition_parser!(
       .spanned_trimmed()
       .parse_input(inp)?;
     if definitions.is_empty() {
-      return refuse_empty_document(
+      refuse_empty_document(
         inp,
         Expectation::Production("a type-system definition or an extension"),
-      );
+      )?;
     }
     Ok(TypeSystemDocument::new(span, definitions))
   }
