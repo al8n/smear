@@ -2042,4 +2042,95 @@ mod lossless {
       );
     }
   }
+
+  /// The errors each layer lends for `text` read as an executable document under a nesting ceiling
+  /// of `ceiling`, as `(code, span)`: the lossless layer's, and the syntactic layer's.
+  #[allow(clippy::type_complexity)]
+  fn executable_lent(
+    text: &str,
+    ceiling: usize,
+  ) -> (Vec<(String, Range<usize>)>, Vec<(String, Range<usize>)>) {
+    use smear::{
+      lexer::limits::SyntacticLimits,
+      parser::graphql::{Syntactic, error::GraphqlError},
+    };
+
+    fn shown<E: Diagnose>(errors: &[E]) -> Vec<(String, Range<usize>)> {
+      errors
+        .iter()
+        .map(|error| {
+          let span = error.primary().span();
+          (
+            error.code().as_str().to_string(),
+            span.map_or(0, |span| span.start())..span.map_or(0, |span| span.end()),
+          )
+        })
+        .collect()
+    }
+    let mut lossless: Vec<GraphqlLosslessErrorValue<&str>> = Vec::new();
+    let _ = Lossless::with_limits(LosslessLimits::with_max_nesting_depth(ceiling))
+      .executable_document(text, &mut lossless)
+      .expect("short enough for a tree");
+    let mut syntactic: Vec<GraphqlError<&str>> = Vec::new();
+    let _ = Syntactic::with_limits(SyntacticLimits::with_max_nesting_depth(ceiling))
+      .executable_document(text, &mut syntactic);
+    (shown(&lossless), shown(&syntactic))
+  }
+
+  /// Codex #323 R14, found in this dialect by the class audit of the same defect: an inline
+  /// fragment with no selection set, in the innermost of the most selection sets the ceiling
+  /// allows, is refused where its `{` belongs, `unexpected-token` at the `}`, in both layers. The
+  /// lossless layer took the frame the body would have held before it asked for the `{`, and at
+  /// the ceiling refused that frame as the nesting limit, which ends the document.
+  #[test]
+  fn a_fragment_with_no_selection_set_at_the_ceiling_is_refused_at_the_brace_in_both_layers() {
+    use smear::lexer::limits::MAX_NESTING_DEPTH;
+
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+    for open in [1, 2, MAX_NESTING_DEPTH - 1, MAX_NESTING_DEPTH] {
+      // The two heads of an inline fragment that read a selection set behind them: a type
+      // condition and a directive.
+      for tail in [" ... on X", " ... @d"] {
+        let text = format!(
+          "{{{}{tail}{} query Later {{ a }}",
+          " f {".repeat(open - 1),
+          "}".repeat(open),
+        );
+        let at = text.find('}').expect("the first closer");
+        let (ours, theirs) = executable_lent(&text, MAX_NESTING_DEPTH);
+        assert_eq!(
+          theirs.first(),
+          Some(&(String::from(UNEXPECTED), at..at + 1)),
+          "{open} open, {tail}: the syntactic layer: {theirs:?}"
+        );
+        assert_eq!(
+          ours.first(),
+          Some(&(String::from(UNEXPECTED), at..at + 1)),
+          "{open} open, {tail}: the lossless layer: {ours:?}"
+        );
+      }
+    }
+  }
+
+  /// The converse: a `{` that is there, the one past the ceiling, is still refused as a depth in
+  /// both layers, the syntactic layer's tally as a `resource-limit` and the lossless layer's parser
+  /// frame as the `nesting-limit`.
+  #[test]
+  fn a_brace_past_the_ceiling_is_still_refused_in_both_layers() {
+    use smear::lexer::limits::MAX_NESTING_DEPTH;
+
+    let depth = MAX_NESTING_DEPTH + 1;
+    let text = format!("{}{}", "{ f ".repeat(depth), "}".repeat(depth));
+    let (ours, theirs) = executable_lent(&text, MAX_NESTING_DEPTH);
+    assert_eq!(
+      theirs.first().map(|(code, _)| code.as_str()),
+      Some("smear::syntax::resource-limit"),
+      "the syntactic layer: {theirs:?}"
+    );
+    assert_eq!(
+      ours.first().map(|(code, _)| code.as_str()),
+      Some("smear::syntax::nesting-limit"),
+      "the lossless layer: {ours:?}"
+    );
+  }
 }
