@@ -21,6 +21,7 @@ use vitrina_codegen::{ItemModel, ModelError, Target};
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, RustType, TypeInfo,
   base::{self, Lookups, RustAttrs},
+  print,
   tree::{self, Tree},
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
@@ -516,8 +517,10 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
 
 /// Emits `item`, which a hook returned for `owner`, into `out`, as the items syn parses its tokens
 /// back into: a `syn::Item`'s own, and a vitrina model's through `emit_item`. A model vitrina
-/// refuses, or tokens that do not parse as items at all, are `smear::codegen::model-error`, and
-/// emit nothing.
+/// refuses, tokens that do not parse as items at all, or an item no source can spell, one that
+/// holds a group with no delimiter among tokens syn keeps as written, are
+/// `smear::codegen::model-error`, and emit nothing; an expression's or a type's such group is made
+/// explicit parentheses ([`print::materialize`](crate::print::materialize)).
 ///
 /// What parses is printed through [`print::item`](crate::print::item), the one boundary every item
 /// crosses, which keeps an item prettyplease cannot print faithfully as written: no valid item is
@@ -531,39 +534,47 @@ fn emit(
 ) {
   let model = cx.model();
   let origin = item.origin();
-  let (at, message) = match item.into_body() {
-    ItemBody::Syn(item) => match parse_items(item.to_token_stream()) {
-      Ok(items) => {
-        out.extend(items);
-        return;
-      }
-      Err(error) => (
+  let parsed = match item.into_body() {
+    ItemBody::Syn(item) => parse_items(item.to_token_stream()).map_err(|error| {
+      (
         definition(model, owner, origin),
         format!("the tokens of this item do not parse as Rust items: {error}"),
-      ),
-    },
+      )
+    }),
     ItemBody::Model(model_item) => {
       let emitted = match &model_item {
         ItemModel::Struct(model_item) => model_item.emit_item(),
         ItemModel::Enum(model_item) => model_item.emit_item(),
       };
       match emitted {
-        Ok(tokens) => match parse_items(tokens) {
-          Ok(items) => {
-            out.extend(items);
-            return;
-          }
-          Err(error) => (
+        Ok(tokens) => parse_items(tokens).map_err(|error| {
+          (
             definition(model, owner, origin),
             format!("the tokens vitrina emitted for this item do not parse as Rust items: {error}"),
-          ),
-        },
-        Err(error) => (
+          )
+        }),
+        Err(error) => Err((
           site(model, tables, owner, origin, &error),
           format!("vitrina refused the model of this item: {error}"),
-        ),
+        )),
       }
     }
+  };
+  let (at, message) = match parsed {
+    Ok(mut items) => {
+      if items.iter_mut().all(print::materialize) {
+        out.extend(items);
+        return;
+      }
+      (
+        definition(model, owner, origin),
+        String::from(
+          "this item holds a group with no delimiter among tokens syn keeps as written, a macro's \
+           or another's, which no source spells: its text would read them ungrouped",
+        ),
+      )
+    }
+    Err(refusal) => refusal,
   };
   let kind = DiagnosticKind::ModelError;
   cx.report(

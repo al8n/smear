@@ -580,3 +580,130 @@ fn growth_is_refused_under_its_own_code() {
   );
   assert!(output.file().is_none());
 }
+
+/// The value of `expr`: an arithmetic of integer literals, sums, products, parentheses and the
+/// last expression of a block.
+fn value(expr: &syn::Expr) -> u64 {
+  match expr {
+    syn::Expr::Lit(syn::ExprLit {
+      lit: syn::Lit::Int(int),
+      ..
+    }) => int.base10_parse().expect("an integer"),
+    syn::Expr::Paren(paren) => value(&paren.expr),
+    syn::Expr::Binary(binary) => match binary.op {
+      syn::BinOp::Add(_) => value(&binary.left) + value(&binary.right),
+      syn::BinOp::Mul(_) => value(&binary.left) * value(&binary.right),
+      _ => panic!("no such operator"),
+    },
+    syn::Expr::Block(block) => match block.block.stmts.last() {
+      Some(syn::Stmt::Expr(expr, None)) => value(expr),
+      _ => panic!("no last expression"),
+    },
+    _ => panic!("not arithmetic: {}", quote::ToTokens::to_token_stream(expr)),
+  }
+}
+
+/// The value of the `const X` of the `pub mod app` of `output`'s file.
+fn x_of(output: &Output) -> u64 {
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  let parsed = syn::parse_file(file).expect("the file parses");
+  let items = parsed
+    .items
+    .iter()
+    .find_map(|item| match item {
+      syn::Item::Mod(module) if module.ident == "app" => module.content.as_ref(),
+      _ => None,
+    })
+    .expect("a `pub mod app`");
+  items
+    .1
+    .iter()
+    .find_map(|item| match item {
+      syn::Item::Const(constant) if constant.ident == "X" => Some(value(&constant.expr)),
+      _ => None,
+    })
+    .expect("a `const X`")
+}
+
+#[test]
+fn a_group_with_no_delimiter_is_written_as_parentheses() {
+  // A hook's expression that holds `1 + 2` in a group with no delimiter, as a macro's `$e:expr`
+  // leaves it: syn reads it grouped, so `4 * (1 + 2)`, 12, printed by prettyplease and kept as
+  // written alike.
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  for item in [
+    (|| {
+      let group = proc_macro2::Group::new(proc_macro2::Delimiter::None, quote::quote!(1 + 2));
+      parse_quote!(
+        const X: u32 = 4 * #group;
+      )
+    }) as fn() -> syn::Item,
+    || {
+      // The grouped import keeps the item as written.
+      let group = proc_macro2::Group::new(proc_macro2::Delimiter::None, quote::quote!(1 + 2));
+      parse_quote!(
+        const X: u32 = {
+          use {::core::fmt, ::core::mem};
+          4 * #group
+        };
+      )
+    },
+  ] {
+    let output = generate_with(
+      &Hooked {
+        options: waive_query_root(),
+        item,
+      },
+      &analysis,
+    );
+    assert_eq!(x_of(&output), 12, "{}", output.file().unwrap_or_default());
+  }
+
+  // A type's, likewise.
+  let output = generate_with(
+    &Hooked {
+      options: waive_query_root(),
+      item: || {
+        let group =
+          proc_macro2::Group::new(proc_macro2::Delimiter::None, quote::quote!(dyn Send + Sync));
+        parse_quote!(
+          pub type T = &'static #group;
+        )
+      },
+    },
+    &analysis,
+  );
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  assert!(
+    file.contains("pub type T = &'static (dyn Send + Sync);"),
+    "{file}"
+  );
+
+  // Among a macro's tokens no source spells it: the item is refused at its definition.
+  let output = generate_with(
+    &Hooked {
+      options: waive_query_root(),
+      item: || {
+        let group = proc_macro2::Group::new(proc_macro2::Delimiter::None, quote::quote!(1 + 2));
+        parse_quote!(
+          const Y: u32 = m!(4 * #group);
+        )
+      },
+    },
+    &analysis,
+  );
+  assert!(
+    reports(
+      &output,
+      DiagnosticKind::ModelError.code(),
+      type_location(&analysis, "S")
+    ),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_none());
+}

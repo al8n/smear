@@ -29,20 +29,23 @@
 //! The default panic hook writes a caught panic's message to stderr before the fallback runs, and a
 //! build that sets `panic = "abort"` loses the fallback with the process.
 
-use std::panic::{self, AssertUnwindSafe};
+use std::{
+  mem,
+  panic::{self, AssertUnwindSafe},
+};
 
-use proc_macro2::{Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use smear_compiler::graphqlx::Limits;
 use syn::{
-  AngleBracketedGenericArguments, Arm, AssocConst, AssocType, BoundLifetimes, Constraint,
-  ExprArray, ExprCall, ExprClosure, ExprMethodCall, ExprPath, ExprStruct, ExprTuple, FieldsNamed,
-  FieldsUnnamed, ForeignItem, Generics, Ident, ImplItem, Item, ItemEnum, ItemImpl, ItemMod,
-  ItemTrait, ItemTraitAlias, LifetimeParam, Lit, LitByteStr, LitCStr, LitStr,
+  AngleBracketedGenericArguments, Arm, AssocConst, AssocType, BoundLifetimes, Constraint, Expr,
+  ExprArray, ExprCall, ExprClosure, ExprMethodCall, ExprParen, ExprPath, ExprStruct, ExprTuple,
+  FieldsNamed, FieldsUnnamed, ForeignItem, Generics, Ident, ImplItem, Item, ItemEnum, ItemImpl,
+  ItemMod, ItemTrait, ItemTraitAlias, LifetimeParam, Lit, LitByteStr, LitCStr, LitStr,
   ParenthesizedGenericArguments, Pat, PatOr, PatSlice, PatStruct, PatTuple, PatTupleStruct, Path,
   PathArguments, PathSegment, PreciseCapture, PredicateLifetime, PredicateType, QSelf, Signature,
   TraitBound, TraitItem, TraitItemType, Type, TypeFnPtr, TypeImplTrait, TypeParam, TypeParamBound,
-  TypePath, TypeTraitObject, TypeTuple, UseGroup, Visibility,
+  TypeParen, TypePath, TypeTraitObject, TypeTuple, UseGroup, Visibility,
   visit::Visit,
   visit_mut::{self, VisitMut},
 };
@@ -63,6 +66,65 @@ pub(crate) const MAX_DEPTH: usize = 1 + Limits::new().max_module_depth() as usiz
 /// profile: prettyplease's printing, the text parsed back, and the drops, as the `fragment`
 /// module's measurement runs them. 33 026 on aarch64 macOS, rounded up to 33 KiB.
 pub(crate) const MODULE_FRAME: usize = 33 << 10;
+
+/// Makes `item` writable as source, before it is printed and whatever prints it: each group with no
+/// delimiter syn holds as a node, an expression's or a type's, which a macro's `$e:expr` leaves,
+/// becomes explicit parentheses, which read the same. `false` when such a group is left among
+/// tokens syn keeps as written, a macro's or another's: no source spells it, and the text would
+/// read its tokens as ungrouped.
+pub(crate) fn materialize(item: &mut Item) -> bool {
+  Materialize.visit_item_mut(item);
+  !holds_invisible(item.to_token_stream())
+}
+
+/// The walk of [`materialize`].
+struct Materialize;
+
+impl VisitMut for Materialize {
+  fn visit_expr_mut(&mut self, node: &mut Expr) {
+    if matches!(node, Expr::Group(_))
+      && let Expr::Group(group) = mem::replace(node, Expr::Verbatim(TokenStream::new()))
+    {
+      *node = Expr::Paren(ExprParen {
+        attrs: group.attrs,
+        paren_token: Default::default(),
+        expr: group.expr,
+      });
+    }
+    visit_mut::visit_expr_mut(self, node);
+  }
+
+  fn visit_type_mut(&mut self, node: &mut Type) {
+    if matches!(node, Type::Group(_))
+      && let Type::Group(group) = mem::replace(node, Type::Verbatim(TokenStream::new()))
+    {
+      *node = Type::Paren(TypeParen {
+        attrs: group.attrs,
+        paren_token: Default::default(),
+        elem: group.elem,
+      });
+    }
+    visit_mut::visit_type_mut(self, node);
+  }
+}
+
+/// Whether `tokens` hold a group with no delimiter, at any depth, found with an explicit stack.
+fn holds_invisible(tokens: TokenStream) -> bool {
+  let mut stack = vec![tokens.into_iter()];
+  while let Some(mut trees) = stack.pop() {
+    while let Some(tree) = trees.next() {
+      if let TokenTree::Group(group) = tree {
+        if group.delimiter() == Delimiter::None {
+          return true;
+        }
+        stack.push(trees);
+        stack.push(group.stream().into_iter());
+        break;
+      }
+    }
+  }
+  false
+}
 
 /// `item`'s text, standing `depth` modules below the file's root: prettyplease's when that is safe
 /// and faithful, and otherwise its tokens as written, as the module's docs say. Each line but a
