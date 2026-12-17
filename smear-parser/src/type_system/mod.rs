@@ -4,9 +4,10 @@
 //! dialect. GraphQL and GraphQLx bind their own name, type, value, and directive
 //! nodes through aliases in their AST modules.
 //!
-//! The scalar, enum, union and input object carriers are GraphQL's alone and compile only with
-//! `graphql`: GraphQLx's four kinds take an `implements` clause and bind carriers of their own from
-//! `crate::generic`.
+//! The scalar, enum, union and input object carriers and the field and interface definitions' are
+//! GraphQL's alone and compile only with `graphql`: GraphQLx's four kinds take an `implements`
+//! clause, and its field and its interface a default, and it binds carriers of its own for them
+//! from `crate::generic`.
 
 use core::marker::PhantomData;
 
@@ -337,29 +338,6 @@ impl<Name, Container, Span> ImplementInterfaces<Name, Container, Span> {
   }
 }
 
-/// An interface type definition.
-pub struct InterfaceTypeDefinition<Name, Implements, Directives, Fields, Span = SimpleSpan> {
-  implements: Option<Implements>,
-  fields_definition: Option<Fields>,
-  InterfaceTypeDefinition<Name, Implements, Directives, Fields, Span>,
-  InterfaceTypeDefinitionComponents,
-  (Span, Name, Option<Implements>, Option<Directives>, Option<Fields>),
-  (span, name, implements, directives, fields_definition),
-  [Name, Implements, Directives, Fields, Span]
-impl<Name, Implements, Directives, Fields, Span>
-  InterfaceTypeDefinition<Name, Implements, Directives, Fields, Span>
-  /// Creates an interface type definition in source order.
-    implements: Option<Implements>,
-    fields_definition: Option<Fields>,
-      implements,
-      fields_definition,
-  /// Returns the interface name.
-  /// Returns the optional implements clause.
-  pub const fn implements(&self) -> Option<&Implements> {
-    self.implements.as_ref()
-  /// Returns the optional fields definition.
-  pub const fn fields_definition(&self) -> Option<&Fields> {
-    self.fields_definition.as_ref()
 /// A root operation type definition in a schema definition.
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
 pub struct RootOperationTypeDefinition<Name, OperationType, Span = SimpleSpan> {

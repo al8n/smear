@@ -308,19 +308,20 @@ pub enum SyntaxKind {
   RootOperationTypesDefinition,
   /// `OperationType : TypePath`.
   RootOperationTypeDefinition,
-  /// `scalar DefinitionName ImplementInterfaces? Directives? WhereClause?`.
+  /// `scalar DefinitionName ImplementInterfaces? Directives? WhereClause? DefaultValue?`.
   ScalarTypeDefinition,
   /// `type DefinitionName ImplementInterfaces? Directives? WhereClause? FieldsDefinition?`.
   ObjectTypeDefinition,
-  /// The `interface` form of the same shape.
+  /// The `interface` form of the same shape, and `DefaultValue?` after it.
   InterfaceTypeDefinition,
-  /// `union DefinitionName ImplementInterfaces? Directives? UnionMemberTypes? WhereClause?`.
+  /// `union DefinitionName ImplementInterfaces? Directives? (UnionMemberTypes WhereClause?
+  /// DefaultValue?)?`.
   ///
   /// The clause comes **after** the members and requires them —
   /// `graphqlx/syntactic/definition/union.rs:87-95` parses `try_union_members` and then
   /// `try_where_clause`, which is the reverse of every other `where` site.
   UnionTypeDefinition,
-  /// `enum DefinitionName ImplementInterfaces? Directives? EnumValuesDefinition?`.
+  /// `enum DefinitionName ImplementInterfaces? Directives? EnumValuesDefinition? DefaultValue?`.
   EnumTypeDefinition,
   /// `input DefinitionName ImplementInterfaces? Directives? WhereClause? InputFieldsDefinition?`.
   InputObjectTypeDefinition,

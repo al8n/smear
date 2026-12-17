@@ -709,6 +709,7 @@ const STRICT_DELETIONS: &[(&str, usize)] = &[
   ("ModDefinition Name media", 3),
   ("ModDefinition Name outer", 3),
   ("ModDefinition Name x", 3),
+  ("ScalarTypeDefinition InlineString \"d\"", 1),
   ("UseTree Asterisk *", 2),
   ("UseTree Name b", 3),
   ("UseTree Name c", 3),

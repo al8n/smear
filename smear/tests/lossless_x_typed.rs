@@ -1124,7 +1124,7 @@ wrapper_table! {
   RootOperationTypesDefinition { many root_operation_type_definitions }
   ScalarTypeDefinition {
     tok_any description, opt definition_name, opt implement_interfaces, opt directives,
-    opt where_clause,
+    opt where_clause, opt default_value,
   }
   ObjectTypeDefinition {
     tok_any description, opt definition_name, opt implement_interfaces, opt directives,
@@ -1132,15 +1132,15 @@ wrapper_table! {
   }
   InterfaceTypeDefinition {
     tok_any description, opt definition_name, opt implement_interfaces, opt directives,
-    opt where_clause, opt fields_definition,
+    opt where_clause, opt fields_definition, opt default_value,
   }
   UnionTypeDefinition {
     tok_any description, opt definition_name, opt implement_interfaces, opt directives,
-    opt union_member_types, opt where_clause,
+    opt union_member_types, opt where_clause, opt default_value,
   }
   EnumTypeDefinition {
     tok_any description, opt definition_name, opt implement_interfaces, opt directives,
-    opt enum_values_definition,
+    opt enum_values_definition, opt default_value,
   }
   InputObjectTypeDefinition {
     tok_any description, opt definition_name, opt implement_interfaces, opt directives,
@@ -2099,7 +2099,7 @@ fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
 
 /// Every getter the shared corpus alone calls but never gives anything to project.
 ///
-/// The census behind [`FIXTURES`], and the reason each of those six exists. It is pinned rather
+/// The census behind [`FIXTURES`], and the reason each of those eight exists. It is pinned rather
 /// than described because the alternative is a comment: a corpus entry added later that happens to
 /// write a set of floats would make one fixture redundant, and nothing would say so —
 /// [`every_added_source_earns_its_place`] is the other half of that guard.
@@ -2123,7 +2123,6 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("DefaultValue", "float_value"),
   ("DefaultValue", "null_value"),
   ("DefaultValue", "set_value"),
-  ("DefaultValue", "string_value"),
   ("DefinitionTypeParam", "list_type"),
   ("DirectiveDefinition", "description"),
   ("DirectiveDefinition", "directives"),
@@ -2172,7 +2171,6 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("ObjectField", "set_value"),
   ("ObjectField", "variable_value"),
   ("OperationDefinition", "directives"),
-  ("ScalarTypeDefinition", "description"),
   ("SchemaDefinition", "description"),
   ("SetValue", "boolean_values"),
   ("SetValue", "const_blocks"),

@@ -268,7 +268,7 @@ where
     Some(DocumentHead::TypeSystem(keyword)) => {
       let span =
         take_classified_identifier(inp, Expectation::Production("a type-system definition"))?;
-      type_system_definition_after_keyword(inp, keyword, span.start())
+      type_system_definition_after_keyword::<Src, Ctx, true>(inp, keyword, span.start())
         .map(Definition::TypeSystem)?
     }
     Some(DocumentHead::Executable(
@@ -339,7 +339,7 @@ document_parser!(
         let keyword = type_system_keyword
           .expect("type-system document branch retains its classified keyword");
         let span = take_classified_identifier(inp, Expectation::Production("a type-system definition"))?;
-        type_system_definition_after_keyword(inp, keyword, span.start()).map(|definition| {
+        type_system_definition_after_keyword::<Src, Ctx, true>(inp, keyword, span.start()).map(|definition| {
           DocumentItem::Definition(described_definition(
             None,
             Definition::TypeSystem(definition),

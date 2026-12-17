@@ -217,8 +217,10 @@ ast_node!(
     implement_interfaces: opt ImplementInterfaces,
     /// The definition's directives, if it was given any.
     directives: opt Directives,
-    /// The scalar's `where` clause, if it has one — the last thing in the definition.
+    /// The scalar's `where` clause, if it has one.
     where_clause: opt WhereClause,
+    /// The scalar's default, if it has one — the last thing in the definition.
+    default_value: opt DefaultValue,
   }
 );
 
@@ -248,8 +250,8 @@ ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
   /// An interface type definition.
   ///
-  /// [`ObjectTypeDefinition`]'s shape keyword for keyword; the two grammars are identical after
-  /// their keyword.
+  /// [`ObjectTypeDefinition`]'s shape keyword for keyword, and a default after its fields; the two
+  /// grammars are identical after their keyword up to the default.
   InterfaceTypeDefinition => K::InterfaceTypeDefinition {
     /// The definition's description, if it was given one.
     description: tok_any K::InlineString | K::BlockString,
@@ -263,6 +265,8 @@ ast_node!(
     where_clause: opt WhereClause,
     /// The interface's fields, if it declares any.
     fields_definition: opt FieldsDefinition,
+    /// The interface's default, if it has one — the last thing in the definition.
+    default_value: opt DefaultValue,
   }
 );
 
@@ -286,6 +290,8 @@ ast_node!(
     union_member_types: opt UnionMemberTypes,
     /// The union's `where` clause, if it has one.
     where_clause: opt WhereClause,
+    /// The union's default, if it has one — the last thing in the definition, after its members.
+    default_value: opt DefaultValue,
   }
 );
 
@@ -305,6 +311,8 @@ ast_node!(
     directives: opt Directives,
     /// The enum's values, if it declares any.
     enum_values_definition: opt EnumValuesDefinition,
+    /// The enum's default, if it has one — the last thing in the definition.
+    default_value: opt DefaultValue,
   }
 );
 
@@ -336,8 +344,8 @@ ast_node!(
   /// is what a consumer wanting it must do. Unlike in GraphQL, its optionality costs nothing else:
   /// the directive's own name is a [`DefinitionName`] node, so no index shifts behind it.
   ///
-  /// This and [`ScalarTypeDefinition`] are the two definitions the grammar ends on a `where`
-  /// clause, which forces nothing after it.
+  /// This is the one definition the grammar ends on a `where` clause, which forces nothing after it;
+  /// a [`ScalarTypeDefinition`]'s may be followed by its default.
   DirectiveDefinition => K::DirectiveDefinition {
     /// The definition's description, if it was given one.
     description: tok_any K::InlineString | K::BlockString,

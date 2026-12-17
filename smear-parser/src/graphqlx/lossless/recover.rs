@@ -345,6 +345,40 @@ pub(crate) const OPERATOR_OR_SEPARATOR_HEADS: &[Kind] = &[
 /// has the contents of.
 pub(crate) const CONST_BLOCK_HEADS: &[Kind] = &[Kind::Identifier, Kind::LBrace];
 
+/// A `const { … }` block around a typed object at an item's end, `const` and `{`, what a constant's
+/// value and a definition's default report where a `{` follows the path at their top: no typed object
+/// may stand at an item's end. A report through this set renders as
+/// [`BlockAtItemEnd`](crate::graphqlx::error::Expectation::BlockAtItemEnd).
+///
+/// The `{` is named twice so that no other set of this module has these contents: a set is read by
+/// what it holds, and [`CONST_BLOCK_HEADS`] holds the two tokens once each.
+pub(crate) const ITEM_END_BLOCK_HEADS: &[Kind] = &[Kind::Identifier, Kind::LBrace, Kind::LBrace];
+
+/// The next item, what an object or an input object reports where an `=` follows its body: the
+/// default of either is derived from its fields. A report through this set renders as
+/// [`DerivedDefault`](crate::graphqlx::error::Expectation::DerivedDefault).
+///
+/// The `=` is named twice so that no other set of this module has these contents: a set is read by
+/// what it holds, and [`UNION_MEMBERS_HEADS`] holds the `=` once, rendering nothing.
+pub(crate) const DERIVED_DEFAULT_HEADS: &[Kind] = &[Kind::Equal, Kind::Equal];
+
+/// The `:` after a constant's name, what a constant reports where a `<` follows its name: a
+/// constant takes no type parameter. A report through this set renders as
+/// [`ConstantColon`](crate::graphqlx::error::Expectation::ConstantColon).
+///
+/// The `:` is named twice so that no other set of this module has these contents: a set is read by
+/// what it holds, and [`COLON_HEADS`] holds the `:` once.
+pub(crate) const CONSTANT_COLON_HEADS: &[Kind] = &[Kind::Colon, Kind::Colon];
+
+/// The `=` before a constant's value, what a constant reports where its `=` is missing. A report
+/// through this set renders as [`Equal`](crate::graphqlx::error::Expectation::Equal), as a declined
+/// `expect` of the `=` does.
+///
+/// The `=` is named three times so that no other set of this module has these contents: a set is
+/// read by what it holds, [`UNION_MEMBERS_HEADS`] holds the `=` once and renders nothing, and
+/// [`DERIVED_DEFAULT_HEADS`] holds it twice.
+pub(crate) const EQUAL_HEADS: &[Kind] = &[Kind::Equal, Kind::Equal, Kind::Equal];
+
 /// The `{` a set's or a map's members open with after its `!`: what one inside a block reports
 /// where the `{` is missing, since the form reads it rather than expects it. A report through this
 /// set renders as [`LBrace`](crate::graphqlx::error::Expectation::LBrace), as a declined `expect` of
@@ -875,6 +909,28 @@ lossless_production! {
   }
 }
   expressions;
+
+    Ok(())
+
+  /// Behind a report a part of an item made at the head without consuming it, where nothing of the
+  /// item reads that head: the head is left where the loop around the item takes it without a
+  /// report of its own, and skipped everywhere else, so that no token carries two reports.
+  ///
+  fn leave_or_skip<'inp, Src, Ctx>(inp, items: impl Items) {
+    let (exhausted, _) = crate::lossless::recover::allowances(
+      inp.token_budget(),
+      inp.state().token().tokens(),
+    );
+    let left = match peek_kind::<Src, Ctx>(inp)? {
+      None => true,
+      Some(Kind::RBrace) => inp.state().brace_depth() > 0,
+      Some(_) => false,
+    };
+    if left {
+      return Ok(());
+    }
+    skip_unexpected::<Src, Ctx>(inp, exhausted)
+  }
 
   /// Only malformed input asks it: a `{` behind delimiters left open. The query behind `depth`
   /// lists left open is read ahead once in all, at any depth, and at most [`LOOK_AHEAD_CAP`] tokens

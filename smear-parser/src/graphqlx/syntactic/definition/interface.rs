@@ -2,7 +2,9 @@
 
 use super::*;
 
-pub(super) fn interface_after_keyword<'inp, Src, Ctx>(
+/// An interface's tail after its `interface`, its default read at an item's end, `QUERIES` saying
+/// whether a query may begin after it.
+pub(super) fn interface_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
 ) -> Result<InterfaceTypeDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -46,19 +48,21 @@ where
     }
     (None, ParseAttempt::Decline) => None,
   };
+  let default_value = optional_definition_default::<Src, Ctx, QUERIES>(inp)?;
   Ok(InterfaceTypeDefinition::new(
     SimpleSpan::new(start, inp.span().end()),
     name,
     implements,
     directives,
     fields_definition,
+    default_value,
   ))
 }
 
 definition_parser!(
   /// Parses a GraphQLx interface type definition.
   ///
-  /// GraphQLx adds generic headers, qualified paths, and `where` clauses.
+  /// GraphQLx adds generic headers, qualified paths, `where` clauses and a default at the end.
   ///
   /// See the [GraphQL Interface Type Definition specification](https://spec.graphql.org/draft/#InterfaceTypeDefinition).
   pub interface_type_definition,
@@ -67,14 +71,14 @@ definition_parser!(
   [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Interface)?.start();
-    interface_after_keyword(inp, start)
+    interface_after_keyword::<Src, Ctx, true>(inp, start)
   }
 );
 
 impl_definition_api!(
   /// Parses a GraphQLx interface type definition.
   ///
-  /// GraphQLx adds generic headers, qualified paths, and `where` clauses.
+  /// GraphQLx adds generic headers, qualified paths, `where` clauses and a default at the end.
   ///
   /// See the [GraphQL Interface Type Definition specification](https://spec.graphql.org/draft/#InterfaceTypeDefinition).
   S,
