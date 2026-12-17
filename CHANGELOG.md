@@ -386,8 +386,14 @@ All notable changes to Smear are documented in this file.
   bits: a state built from one above 4,294,967,295, `SyntacticLimits::unlimited()`'s among them,
   refuses past 4,294,967,295 open brackets, and its `limits()`, which now answers the limits by
   value, reads back 4,294,967,295 as the ceiling.
+- `smear-lexer`!, `smear-parser`!, `smear-compiler`! and `smear`!: smol-bytes support is removed.
+  The features `smol-bytes` and `smol-bytes_0_2`, the dependency, and the four source types
+  `smol_bytes::shared::Bytes`, `smol_bytes::compact::Bytes`, `smol_bytes::Utf8Bytes` and
+  `smol_bytes::compact::Utf8Bytes` go in every member, with the `SMOL_BYTES_0_2` witness of each
+  `__features`. A source held in one of them moves to packvec; see the next entry.
 - `smear-lexer`, `smear-parser`, `smear-compiler` and `smear`: packvec 0.1 is a source, under the
-  features `packvec_0_1` and its alias `packvec`, which forward to `tokora/packvec_0_1`. Its byte vector `packvec::Vec<u8, S>` is a byte source and its UTF-8
+  features `packvec_0_1` and its alias `packvec`, which forward to `tokora/packvec_0_1` as the
+  smol-bytes features did. Its byte vector `packvec::Vec<u8, S>` is a byte source and its UTF-8
   handle `packvec::Utf8Vec<S>` a text source, each at every inline budget `S`, so the default
   `packvec::Vec<u8>` and `packvec::Utf8Bytes` are two of the many sources it reads. The syntactic
   layers, the lossless sources and the analyzer's `SourceText` read them, and both lexers
@@ -395,7 +401,8 @@ All notable changes to Smear are documented in this file.
   are `packvec::SharedSize`, which hold a token of any length: a one-word budget such as
   `Utf8BytesN<8>` is refused at compile time, in both dialects, and does not panic on a long token.
 - `smear-compiler`: the owned text behind `FrozenStr` and `StrBuf`, where the target has
-  pointer-width atomics, is packvec's `Utf8BytesN<64>` and `Utf8BytesMutN<64>`. It keeps 62 bytes inline, pinned by a
+  pointer-width atomics, is packvec's `Utf8BytesN<64>` and `Utf8BytesMutN<64>` in place of
+  smol-bytes 0.2's `Utf8Bytes` and `Utf8BytesMut`. It keeps 62 bytes inline, pinned by a
   compile-time assertion, and a clone past that still shares one buffer. The `Box<str>` arm for
   targets without the atomics is unchanged.
 - Until tokora 0.14 ships, the workspace depends on `tokora` by git, on its `main` branch, which
@@ -452,7 +459,7 @@ All notable changes to Smear are documented in this file.
     with them.
   - **Features.** `smear-schema/build` is `smear-compiler/graphql`, which compiles the draft §3
     builder and the draft §5 validator, and `introspection` implies it. `graphqlx` compiles the
-    analyzer; its source features `bytes_1`, `bstr_1`, `hipstr_0_8` and `packvec_0_1`, their
+    analyzer; its source features `bytes_1`, `bstr_1` and `hipstr_0_8`, their
     aliases and `test-support` keep their names, and each source feature forwards `smear-parser`'s
     weakly. No feature implies a tier, and the parser and the lexer are in the graph only with
     `graphql` or `graphqlx`, so `graphql-proto`, which takes the crate with no feature, gets the
@@ -934,15 +941,14 @@ All notable changes to Smear are documented in this file.
     door to the crate-private model builder for smear's own tests; it is not API, and its
     `type_arguments` is gone, `Application::ty_args` answering what it answered.
   - The module's documentation is the reference for every phase, rule, code and limit.
-- `smear`!, `smear-lexer`! and `smear-parser`!: the four features
-  that enable an optional dependency are versioned, as tokora's are, and the
-  dependency is named with its version. `bytes`, `bstr`, `hipstr` and `rowan`
-  become `bytes_1`, `bstr_1`, `hipstr_0_8` and `rowan_0_17`; the unversioned names remain as aliases that float with the
-  current major, each enabling its versioned feature and nothing else, so code
-  gated on them is unaffected. The optional dependencies are keyed by the
-  versioned name too (`bytes_1`, `bstr_1`, `hipstr_0_8`,
-  `rowan_0_17`), so a downstream crate that named smear's optional dependency by
-  its old key (`smear/dep:bytes` style, or a `[patch]`) must respell it.
+- `smear`!, `smear-lexer`! and `smear-parser`!: the four features that enable an optional dependency
+  are versioned, as tokora's are, and the dependency is named with its version. `bytes`, `bstr`,
+  `hipstr` and `rowan` become `bytes_1`, `bstr_1`, `hipstr_0_8` and `rowan_0_17`; the unversioned
+  names remain as aliases that float with the current major, each enabling its versioned feature and
+  nothing else, so code gated on them is unaffected. The optional dependencies are keyed by the
+  versioned name too (`bytes_1`, `bstr_1`, `hipstr_0_8`, `rowan_0_17`), so a downstream crate that
+  named smear's optional dependency by its old key (`smear/dep:bytes` style, or a `[patch]`) must
+  respell it.
 - `smear-lexer`: string literals in byte sources (`[u8]`, `Bytes`, `BStr`,
   `HipByt`) must be well-formed UTF-8. Ill-formed content is refused with
   `StringError::UnsupportedCharacter`, carrying each sequence's span, for the
@@ -965,9 +971,9 @@ All notable changes to Smear are documented in this file.
   directives included. An extension that adds directives alone still builds.
 - `smear-compiler`: `SchemaErrorKind::UnreadableText` is no longer reachable from
   a parsed document. The kind is kept.
-- Builds on tokora, which the workspace depends on by git, on its `main` branch (tokora#384, #388, #389, #390, #393, #394 and #399
-  merged there), until tokora 0.14.0 is published. Paths through the `smear::lexer::tokora`
-  re-export follow the layout tokora adopted in 0.12. Supersedes #235.
+- Builds on tokora, which the workspace depends on by git, on its `main` branch (tokora#384, #388,
+  #389, #390, #393, #394 and #399 merged there), until tokora 0.14.0 is published. Paths through the
+  `smear::lexer::tokora` re-export follow the layout tokora adopted in 0.12. Supersedes #235.
 - `smear-parser`!: the token-extent span vocabulary leaves `combinator`: `extent_start`,
   `extent_end`, `extent_since`, `TokenSpanned` and `TokenSpannedExt`. tokora 0.13.2's trimmed
   spans give the same answers, and the parsers now use them: `ParseInput::spanned_trimmed` for
