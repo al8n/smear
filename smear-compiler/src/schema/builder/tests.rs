@@ -1795,3 +1795,96 @@ fn interface_and_implementor_preflight_handles_duplicates_unresolved_and_limits(
     assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
   }
 }
+
+/// Bounded field and directive arguments are counted beside input-object fields in
+/// `check_table_limits` before `validate()` runs, while individually refused argument lists
+/// (`Args::Refused`) keep their `TooManyFieldArguments` / `TooManyDirectiveArguments` diagnostics
+/// and `flatten` still checks the synthetic `__type(name:)` argument.
+#[test]
+fn argument_totals_preflight_refuses_before_validate_and_preserves_refused_list_errors() {
+  // Count built-in inputs from a minimal schema (`minimal_inputs - 1` declared built-in inputs,
+  // split into directive arguments vs field arguments, plus 1 synthetic `__type(name:)` arg).
+  let minimal_doc = parse("type Query { ok: Int }");
+  let minimal_schema = Schema::build(&minimal_doc).expect("minimal schema builds");
+  let minimal_inputs = u32::try_from(minimal_schema.inputs.len()).expect("small fixture");
+  let built_in_declared_inputs = minimal_inputs - 1;
+  let built_in_directive_args: u32 = minimal_schema
+    .directives()
+    .iter()
+    .map(|directive| directive.args().len())
+    .sum();
+  let built_in_field_args = built_in_declared_inputs - built_in_directive_args;
+
+  // 1. Bounded field arguments alone exceeding a reduced `inputs` ceiling refuse before
+  // `validate()` runs (suppressing `DuplicateFieldName`).
+  let field_args_invalid = parse("type Query { a(x: Int, y: Int): Int a: Int }");
+  let mut base = SchemaBuilder::new();
+  base.document(&field_args_invalid);
+  assert!(
+    base
+      .finish()
+      .expect_err("duplicate field fails validation")
+      .contains_kind(SchemaErrorKind::DuplicateFieldName)
+  );
+  let mut capped = SchemaBuilder::new();
+  capped.document(&field_args_invalid);
+  let err = capped
+    .finish_within(TableLimits {
+      inputs: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("bounded field arguments past inputs limit must refuse before validate");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 2. Mixed input-object field (1) + field arguments (1 + built-ins) fit the ceiling, and
+  // directive arguments (`@tag(y: Int)`) cross it inside `check_input_limits` before `validate()`
+  // runs (suppressing `DuplicateFieldName`).
+  let mixed_invalid = parse(
+    "type Query { a(x: Int): Int a: Int }
+     input In { p: Int }
+     directive @tag(y: Int) on OBJECT",
+  );
+  let mut mixed = SchemaBuilder::new();
+  mixed.document(&mixed_invalid);
+  let err = mixed
+    .finish_within(TableLimits {
+      inputs: 1 + 1 + built_in_field_args,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("mixed input fields, field args, and directive args past limit must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 3. An individually over-limit field argument list (`MAX_FIELD_ARGUMENTS + 1`) is `Args::Refused`
+  // and contributes 0 in preflight, so `validate()` still reports `TooManyFieldArguments` when all
+  // bounded inputs fit.
+  let wide_args = (0..=MAX_FIELD_ARGUMENTS)
+    .map(|i| std::format!("a{i}: Int"))
+    .collect::<Vec<_>>()
+    .join(", ");
+  let refused_list_sdl = std::format!("type Query {{ wide({wide_args}): Int }}");
+  let refused_doc = parse(&refused_list_sdl);
+
+  let mut refused_builder = SchemaBuilder::new();
+  refused_builder.document(&refused_doc);
+  let err = refused_builder
+    .finish_within(TableLimits {
+      inputs: built_in_declared_inputs,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("over-wide field argument list must still report TooManyFieldArguments");
+  assert!(err.contains_kind(SchemaErrorKind::TooManyFieldArguments));
+  assert!(!err.contains_kind(SchemaErrorKind::TooManyNames));
+
+  // 4. Synthetic `__type(name: String!)` pushes `minimal_doc` from `built_in_declared_inputs` to
+  // `minimal_inputs`, so `built_in_declared_inputs` passes `check_table_limits` and refuses in
+  // `flatten`.
+  let mut synth_builder = SchemaBuilder::new();
+  synth_builder.document(&minimal_doc);
+  let synth_err = synth_builder
+    .finish_within(TableLimits {
+      inputs: built_in_declared_inputs,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("synthetic __type argument pushing past limit must refuse in flatten");
+  assert_eq!(synth_err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+}

@@ -4239,10 +4239,11 @@ impl SchemaBuilder {
   /// - each type's merged `fields`, `input_fields`, and `enum_values` list has length at most
   ///   `u32::MAX`, so validation indices (`Positions`, `DeclaredNames`, `required_input_fields`,
   ///   `coverable`, and `supplied_here`) never wrap a position or collide with `Positions::ABSENT`;
-  /// - schemas whose merged fields, input-object fields, enum values, resolved union members,
-  ///   implemented interfaces, or object implementor pairs already exceed their limits refuse before
-  ///   validation allocates tables proportional to those totals (`compute_closures`,
-  ///   `index_union_members`, `finite_input_objects`, and `validate_input_object_default_cycles`).
+  /// - schemas whose merged fields, input values (input-object fields plus bounded field and
+  ///   directive arguments), enum values, resolved union members, implemented interfaces, or object
+  ///   implementor pairs already exceed their limits refuse before validation or flattening
+  ///   allocates tables proportional to those totals (`compute_closures`, `index_union_members`,
+  ///   `finite_input_objects`, `validate_input_object_default_cycles`, and `flatten`).
   ///
   /// [`SchemaBuilder::flatten`] still checks every final table — including injected meta-fields,
   /// field arguments, the synthetic `__type(name:)` argument, directive arguments, interfaces,
@@ -4280,10 +4281,46 @@ impl SchemaBuilder {
         }
       }
     }
+    let max_inputs = input_fields
+      .saturating_add(fields.saturating_mul(u64::from(MAX_FIELD_ARGUMENTS)))
+      .saturating_add(
+        u64::try_from(self.directives.len())
+          .unwrap_or(u64::MAX)
+          .saturating_mul(u64::from(MAX_DIRECTIVE_ARGUMENTS)),
+      );
+    if max_inputs > u64::from(limits.inputs) {
+      self.check_input_limits(input_fields, limits.inputs)?;
+    }
     if raw_interfaces > u64::from(limits.interfaces)
       || raw_implementors > u64::from(limits.implementors)
     {
       self.check_interface_limits(limits)?;
+    }
+    Ok(())
+  }
+
+  /// Counts bounded field and directive arguments beside `input_fields`, refusing past `limit`
+  /// before validation and flattening allocate tables for an already oversized `inputs` table.
+  ///
+  /// Refused argument lists (`Args::Refused`) contribute zero here so an individually over-limit
+  /// list still reaches validation and reports `TooManyFieldArguments` or
+  /// `TooManyDirectiveArguments` when the bounded rows fit.
+  #[cold]
+  #[inline(never)]
+  fn check_input_limits(&self, mut total: u64, limit: u32) -> Result<(), SchemaErrors> {
+    for raw in &self.types {
+      for field in &raw.fields {
+        if let Args::Bounded(declared) = field.args.read() {
+          total = total.saturating_add(u64::try_from(declared.len()).unwrap_or(u64::MAX));
+          row_index(total, limit)?;
+        }
+      }
+    }
+    for raw in &self.directives {
+      if let Args::Bounded(declared) = raw.args.read() {
+        total = total.saturating_add(u64::try_from(declared.len()).unwrap_or(u64::MAX));
+        row_index(total, limit)?;
+      }
     }
     Ok(())
   }
