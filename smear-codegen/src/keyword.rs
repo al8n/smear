@@ -3,11 +3,13 @@
 //!
 //! A name the base makes is written raw past such a keyword. A name a caller or a schema gives in
 //! Rust syntax is refused where its parsed tree holds one bare, in an identifier position or as a
-//! lifetime's name. A macro's body, which syn keeps as tokens and its walk never reads, is not
-//! judged: what a macro makes of its tokens is the macro's, and `stringify!(gen)` is valid Rust
-//! 2024.
+//! lifetime's name, and where syntax syn does not model, which it keeps as tokens, holds one: there
+//! every identifier is read as a name. A macro's body and an attribute's tokens are not judged,
+//! in a parsed tree or among such tokens: what a macro makes of its tokens is the macro's, and
+//! `stringify!(gen)` is valid Rust 2024.
 
-use syn::{Expr, ExprPath, Ident, Lifetime, Path, Type, visit::Visit};
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use syn::{Expr, ExprPath, Ident, Lifetime, Macro, MetaList, Path, Type, visit::Visit};
 
 /// Rust 2024's strict keywords, then its reserved ones: an identifier is spelled as none of them
 /// but raw.
@@ -100,21 +102,90 @@ pub(crate) fn bare<T: Names + ?Sized>(node: &T) -> Option<Bare> {
 /// The walk of [`bare`]: syn's own, which visits a macro's path and keeps its body as tokens.
 pub(crate) struct Finder(Option<Bare>);
 
-impl<'ast> Visit<'ast> for Finder {
-  fn visit_ident(&mut self, ident: &'ast Ident) {
+impl Finder {
+  /// Notes `ident` when it is such a keyword, as a lifetime's name when `lifetime` says so.
+  fn name(&mut self, ident: &Ident, lifetime: bool) {
     if self.0.is_none() {
       let word = ident.to_string();
       if unread(&word) {
-        self.0 = Some(Bare::Ident(word));
+        self.0 = Some(if lifetime {
+          Bare::Lifetime(word)
+        } else {
+          Bare::Ident(word)
+        });
       }
     }
   }
+}
+
+impl<'ast> Visit<'ast> for Finder {
+  fn visit_ident(&mut self, ident: &'ast Ident) {
+    self.name(ident, false);
+  }
 
   fn visit_lifetime(&mut self, lifetime: &'ast Lifetime) {
-    if self.0.is_none() {
-      let word = lifetime.ident.to_string();
-      if unread(&word) {
-        self.0 = Some(Bare::Lifetime(word));
+    self.name(&lifetime.ident, true);
+  }
+
+  /// A macro's path is a name, and its body the macro's.
+  fn visit_macro(&mut self, node: &'ast Macro) {
+    self.visit_path(&node.path);
+  }
+
+  /// An attribute's path is a name, and its tokens the attribute's.
+  fn visit_meta_list(&mut self, node: &'ast MetaList) {
+    self.visit_path(&node.path);
+  }
+
+  /// The tokens of syntax syn does not model, a grouped import's among them: each identifier, and
+  /// each lifetime's name, but a macro invocation's body and an attribute's tokens, found with an
+  /// explicit stack.
+  fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+    let mut stack: Vec<Vec<TokenTree>> = vec![tokens.clone().into_iter().collect()];
+    while let Some(trees) = stack.pop() {
+      let mut at = 0;
+      while let Some(tree) = trees.get(at) {
+        at += 1;
+        match tree {
+          // `'name`: a lifetime.
+          TokenTree::Punct(punct)
+            if punct.as_char() == '\'' && punct.spacing() == Spacing::Joint =>
+          {
+            if let Some(TokenTree::Ident(ident)) = trees.get(at) {
+              self.name(ident, true);
+              at += 1;
+            }
+          }
+          // `#[…]` and `#![…]`: an attribute, whose tokens are its own.
+          TokenTree::Punct(punct) if punct.as_char() == '#' => {
+            if matches!(trees.get(at), Some(TokenTree::Punct(bang)) if bang.as_char() == '!') {
+              at += 1;
+            }
+            let bracketed = matches!(
+              trees.get(at),
+              Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Bracket
+            );
+            if bracketed {
+              at += 1;
+            }
+          }
+          TokenTree::Ident(ident) => {
+            self.name(ident, false);
+            // `name!(…)`, and `macro_rules! name {…}`: a macro's body, which is the macro's.
+            if matches!(trees.get(at), Some(TokenTree::Punct(bang)) if bang.as_char() == '!') {
+              at += 1;
+              if let Some(TokenTree::Ident(defined)) = trees.get(at) {
+                self.name(defined, false);
+                at += 1;
+              }
+              if matches!(trees.get(at), Some(TokenTree::Group(_))) {
+                at += 1;
+              }
+            }
+          }
+          TokenTree::Group(group) => stack.push(group.stream().into_iter().collect()),
+          _ => {}
+        }
       }
     }
   }

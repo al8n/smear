@@ -276,6 +276,40 @@ fn gen_is_judged_where_a_name_stands_and_not_in_a_macros_body() {
 }
 
 #[test]
+fn gen_is_judged_among_the_tokens_syn_keeps_as_written() {
+  // syn keeps a grouped import of absolute paths, and an unsafe binder type, as tokens: each
+  // identifier among them is a name, each lifetime's too, but a macro invocation's body.
+  let run = Run::new(
+    "type Query {\n\
+       a: Int @rust(default: \"{ use {::core::mem::size_of as gen}; 0 }\")\n\
+       b: Int @rust(default: \"{ use {::core::mem::size_of as r#gen}; 0 }\")\n\
+     }\n\
+     scalar S @extern(lang: \"rust\", type: \"s::S\") \
+       @rust(view: \"unsafe<'a> &'a [u8; n!(gen)]\", via: \"s::view\")\n\
+     scalar T @extern(lang: \"rust\", type: \"t::T\") \
+       @rust(view: \"unsafe<'gen> &'gen u8\", via: \"t::view\")\n",
+  );
+  assert_eq!(
+    run.spots(DiagnosticKind::InvalidRustType),
+    [
+      run.at("default: \"{ use {::core::mem::size_of as gen}"),
+      run.arg("scalar T", "view")
+    ]
+  );
+  assert_eq!(run.reported.len(), 2, "{:#?}", run.reported);
+  let messages: Vec<String> = run.reported.iter().map(ToString::to_string).collect();
+  assert!(messages[0].contains("`r#gen`"), "{}", messages[0]);
+  assert!(messages[1].contains("names no lifetime"), "{}", messages[1]);
+  assert!(
+    run
+      .tables
+      .rust_attrs()
+      .default(run.member("Query", "b"))
+      .is_some()
+  );
+}
+
+#[test]
 fn view_and_via_go_together_on_a_scalar_with_a_rust_extern() {
   let run = Run::new(
     "type Query { a: Int }\n\
