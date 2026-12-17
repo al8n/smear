@@ -128,3 +128,77 @@ fn punctuation_prettyplease_lays_out_is_no_difference() {
     "impl S {\n    fn f(&self) -> (u8,) {\n        (1,)\n    }\n}\n"
   );
 }
+
+#[test]
+fn a_macros_and_an_attributes_tokens_are_compared_exactly() {
+  // prettyplease reads `dbg!` by its name and drops the trailing comma of a short call, which a
+  // `dbg` of the schema's own may read otherwise: `(1,)` and `(1)` are two of its rules. The item
+  // is kept as written.
+  let call: Item = parse_quote!(
+    const X: u8 = dbg!(1,);
+  );
+  assert_eq!(item(&call, 0), format!("{}\n", call.to_token_stream()));
+
+  // An attribute's tokens, a comma that closes a nested group among them, likewise.
+  let attributed: Item = parse_quote!(
+    #[custom((1,))]
+    pub struct S;
+  );
+  assert_eq!(
+    item(&attributed, 0),
+    format!("{}\n", attributed.to_token_stream())
+  );
+
+  // A macro's tokens prettyplease prints as they are, printed.
+  let unchanged: Item = parse_quote!(
+    const Y: u8 = mine!(1, 2);
+  );
+  assert_eq!(item(&unchanged, 0), "const Y: u8 = mine!(1, 2);\n");
+}
+
+#[test]
+fn a_turbofish_is_no_difference_only_where_the_grammar_drops_it() {
+  // In a type, a bound and a qualified path's trait, prettyplease writes no `::` before generic
+  // arguments; the item is printed all the same. In an expression the `::` stays as written.
+  let typed: Item = parse_quote!(
+    pub type T = Vec<u8>;
+  );
+  assert_eq!(item(&typed, 0), "pub type T = Vec<u8>;\n");
+  let bound: Item = parse_quote!(
+    pub fn f<I: Iterator<Item = u8>>(_: I) {}
+  );
+  assert_eq!(
+    item(&bound, 0),
+    "pub fn f<I: Iterator<Item = u8>>(_: I) {}\n"
+  );
+  let qualified: Item = parse_quote!(
+    pub const X: u8 = <u8 as Into<u8>>::into(1);
+  );
+  assert_eq!(
+    item(&qualified, 0),
+    "pub const X: u8 = <u8 as Into<u8>>::into(1);\n"
+  );
+  let expression: Item = parse_quote!(
+    pub const V: Vec<u8> = Vec::<u8>::new();
+  );
+  assert_eq!(
+    item(&expression, 0),
+    "pub const V: Vec<u8> = Vec::<u8>::new();\n"
+  );
+}
+
+#[test]
+fn an_expressions_turbofish_is_compared() {
+  // In an expression the `::` before generic arguments tells a call from a comparison, so the
+  // comparison keeps it; in a type it means nothing, and is set aside.
+  let call: Item = parse_quote!(
+    pub const V: u8 = f::<u8>(1);
+  );
+  let unlaid = super::unlaid(&call).to_string();
+  assert!(unlaid.contains("f :: < u8 >"), "{unlaid}");
+  let typed: Item = parse_quote!(
+    pub type T = Vec<u8>;
+  );
+  let unlaid = super::unlaid(&typed).to_string();
+  assert!(unlaid.contains("Vec < u8 >"), "{unlaid}");
+}

@@ -7,13 +7,14 @@
 //! - an item that holds a `Verbatim` node anywhere, which syn keeps as tokens for syntax it does
 //!   not model, is kept as written, since prettyplease reads such tokens again and panics on some;
 //! - any other is printed by prettyplease, with its panic caught, and the text is parsed back and
-//!   its tokens compared with the item's, but for the punctuation prettyplease lays out: the
-//!   trailing `,` or `+` of a list, which it writes where it breaks the list over lines and leaves
-//!   out where it does not, the `,` after a match arm, an or-pattern's leading `|`, a `,` that
-//!   closes a group of an attribute's or a macro's tokens, the `::` before a path's generic
-//!   arguments, which it writes only where an expression or a pattern needs it, and an empty `<>`.
-//!   syn writes back the `,` a one-element tuple needs, so a tuple that lost it is still a
-//!   difference;
+//!   its tokens compared with the item's, but for what prettyplease lays out where the grammar of a
+//!   typed node makes it mean nothing: the trailing `,` or `+` of a list, which it writes where it
+//!   breaks the list over lines and leaves out where it does not, the `,` after a match arm, an
+//!   or-pattern's leading `|`, the `::` before the generic arguments of a path in a type, a bound
+//!   or an impl's trait, an empty `<>`, and the spelling of a string literal, which a doc comment's
+//!   text changes. syn writes back the `,` a one-element tuple needs, so a tuple that lost it is
+//!   still a difference. A macro's tokens and an attribute's are compared exactly: what they mean
+//!   is the macro's, whose name may be another's;
 //! - a panic, a text that does not parse back, or tokens that differ keep the item as written. A
 //!   `macro_rules!` whose rules prettyplease cannot read, or a `thread_local!` whose last
 //!   declaration prettyplease drops for want of a `;`, is so kept, and so is a doc comment whose
@@ -28,22 +29,20 @@
 //! The default panic hook writes a caught panic's message to stderr before the fallback runs, and a
 //! build that sets `panic = "abort"` loses the fallback with the process.
 
-use std::{
-  mem,
-  panic::{self, AssertUnwindSafe},
-};
+use std::panic::{self, AssertUnwindSafe};
 
-use proc_macro2::{Group, Literal, Span, TokenStream, TokenTree};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use smear_compiler::graphqlx::Limits;
 use syn::{
-  AngleBracketedGenericArguments, Arm, BoundLifetimes, Constraint, ExprArray, ExprCall,
-  ExprClosure, ExprMethodCall, ExprStruct, ExprTuple, FieldsNamed, FieldsUnnamed, ForeignItem,
-  Generics, Ident, ImplItem, Item, ItemEnum, ItemMod, ItemTrait, ItemTraitAlias, LifetimeParam,
-  Lit, Macro, MetaList, ParenthesizedGenericArguments, Pat, PatOr, PatSlice, PatStruct, PatTuple,
-  PatTupleStruct, PathArguments, PathSegment, PreciseCapture, PredicateLifetime, PredicateType,
-  Signature, TraitItem, TraitItemType, Type, TypeFnPtr, TypeImplTrait, TypeParam, TypeParamBound,
-  TypeTraitObject, TypeTuple, UseGroup, Visibility,
+  AngleBracketedGenericArguments, Arm, AssocConst, AssocType, BoundLifetimes, Constraint,
+  ExprArray, ExprCall, ExprClosure, ExprMethodCall, ExprPath, ExprStruct, ExprTuple, FieldsNamed,
+  FieldsUnnamed, ForeignItem, Generics, Ident, ImplItem, Item, ItemEnum, ItemImpl, ItemMod,
+  ItemTrait, ItemTraitAlias, LifetimeParam, Lit, LitByteStr, LitCStr, LitStr,
+  ParenthesizedGenericArguments, Pat, PatOr, PatSlice, PatStruct, PatTuple, PatTupleStruct, Path,
+  PathArguments, PathSegment, PreciseCapture, PredicateLifetime, PredicateType, QSelf, Signature,
+  TraitBound, TraitItem, TraitItemType, Type, TypeFnPtr, TypeImplTrait, TypeParam, TypeParamBound,
+  TypePath, TypeTraitObject, TypeTuple, UseGroup, Visibility,
   visit::Visit,
   visit_mut::{self, VisitMut},
 };
@@ -173,7 +172,6 @@ impl VisitMut for Unlay {
     visit_expr_array_mut(ExprArray) => elems;
     visit_expr_call_mut(ExprCall) => args;
     visit_expr_closure_mut(ExprClosure) => inputs;
-    visit_expr_struct_mut(ExprStruct) => fields;
     visit_expr_tuple_mut(ExprTuple) => elems;
     visit_generics_mut(Generics) => params;
     visit_bound_lifetimes_mut(BoundLifetimes) => lifetimes;
@@ -190,10 +188,7 @@ impl VisitMut for Unlay {
     visit_use_group_mut(UseGroup) => items;
     visit_signature_mut(Signature) => inputs;
     visit_pat_slice_mut(PatSlice) => elems;
-    visit_pat_struct_mut(PatStruct) => fields;
     visit_pat_tuple_mut(PatTuple) => elems;
-    visit_pat_tuple_struct_mut(PatTupleStruct) => elems;
-    visit_constraint_mut(Constraint) => bounds;
     visit_parenthesized_generic_arguments_mut(ParenthesizedGenericArguments) => inputs;
     visit_type_fn_ptr_mut(TypeFnPtr) => inputs;
     visit_type_impl_trait_mut(TypeImplTrait) => bounds;
@@ -229,8 +224,94 @@ impl VisitMut for Unlay {
     node: &mut AngleBracketedGenericArguments,
   ) {
     node.args.pop_punct();
-    node.colon2_token = None;
     visit_mut::visit_angle_bracketed_generic_arguments_mut(self, node);
+  }
+
+  // prettyplease writes the `::` before generic arguments only where an expression or a pattern
+  // needs it: not in a type, a bound, an impl's trait, the trait of a qualified path, or the
+  // arguments of an associated type, constant or constraint.
+
+  fn visit_type_path_mut(&mut self, node: &mut TypePath) {
+    untype(&mut node.path, usize::MAX);
+    visit_mut::visit_type_path_mut(self, node);
+  }
+
+  fn visit_trait_bound_mut(&mut self, node: &mut TraitBound) {
+    untype(&mut node.path, usize::MAX);
+    visit_mut::visit_trait_bound_mut(self, node);
+  }
+
+  fn visit_item_impl_mut(&mut self, node: &mut ItemImpl) {
+    if let Some((path, _)) = &mut node.trait_ {
+      untype(path, usize::MAX);
+    }
+    visit_mut::visit_item_impl_mut(self, node);
+  }
+
+  fn visit_expr_path_mut(&mut self, node: &mut ExprPath) {
+    untype(&mut node.path, qualified(node.qself.as_ref()));
+    visit_mut::visit_expr_path_mut(self, node);
+  }
+
+  fn visit_expr_struct_mut(&mut self, node: &mut ExprStruct) {
+    node.fields.pop_punct();
+    untype(&mut node.path, qualified(node.qself.as_ref()));
+    visit_mut::visit_expr_struct_mut(self, node);
+  }
+
+  fn visit_pat_struct_mut(&mut self, node: &mut PatStruct) {
+    node.fields.pop_punct();
+    untype(&mut node.path, qualified(node.qself.as_ref()));
+    visit_mut::visit_pat_struct_mut(self, node);
+  }
+
+  fn visit_pat_tuple_struct_mut(&mut self, node: &mut PatTupleStruct) {
+    node.elems.pop_punct();
+    untype(&mut node.path, qualified(node.qself.as_ref()));
+    visit_mut::visit_pat_tuple_struct_mut(self, node);
+  }
+
+  fn visit_assoc_type_mut(&mut self, node: &mut AssocType) {
+    if let Some(generics) = &mut node.generics {
+      generics.colon2_token = None;
+    }
+    visit_mut::visit_assoc_type_mut(self, node);
+  }
+
+  fn visit_assoc_const_mut(&mut self, node: &mut AssocConst) {
+    if let Some(generics) = &mut node.generics {
+      generics.colon2_token = None;
+    }
+    visit_mut::visit_assoc_const_mut(self, node);
+  }
+
+  fn visit_constraint_mut(&mut self, node: &mut Constraint) {
+    node.bounds.pop_punct();
+    if let Some(generics) = &mut node.generics {
+      generics.colon2_token = None;
+    }
+    visit_mut::visit_constraint_mut(self, node);
+  }
+
+  // A string literal's spelling: a doc comment's text comes back escaped, whatever its attribute
+  // held, so each is compared by its value, rewritten in one spelling. A suffix is kept as written.
+
+  fn visit_lit_str_mut(&mut self, node: &mut LitStr) {
+    if node.suffix().is_empty() {
+      *node = LitStr::new(&node.value(), node.span());
+    }
+  }
+
+  fn visit_lit_byte_str_mut(&mut self, node: &mut LitByteStr) {
+    if node.suffix().is_empty() {
+      *node = LitByteStr::new(&node.value(), node.span());
+    }
+  }
+
+  fn visit_lit_cstr_mut(&mut self, node: &mut LitCStr) {
+    if node.suffix().is_empty() {
+      *node = LitCStr::new(&node.value(), node.span());
+    }
   }
 
   fn visit_arm_mut(&mut self, node: &mut Arm) {
@@ -242,39 +323,24 @@ impl VisitMut for Unlay {
     node.leading_vert = None;
     visit_mut::visit_pat_or_mut(self, node);
   }
+}
 
-  fn visit_macro_mut(&mut self, node: &mut Macro) {
-    node.tokens = unclosed(mem::take(&mut node.tokens));
-    visit_mut::visit_macro_mut(self, node);
-  }
-
-  fn visit_meta_list_mut(&mut self, node: &mut MetaList) {
-    node.tokens = unclosed(mem::take(&mut node.tokens));
-    visit_mut::visit_meta_list_mut(self, node);
+/// `path` with the `::` before the generic arguments of its first `count` segments taken off.
+fn untype(path: &mut Path, count: usize) {
+  for segment in path.segments.iter_mut().take(count) {
+    if let PathArguments::AngleBracketed(arguments) = &mut segment.arguments {
+      arguments.colon2_token = None;
+    }
   }
 }
 
-/// `tokens` without the `,` that closes them, or closes a group in them.
-fn unclosed(tokens: TokenStream) -> TokenStream {
-  let mut trees: Vec<TokenTree> = tokens
-    .into_iter()
-    .map(|tree| match tree {
-      TokenTree::Group(group) => {
-        let mut inner = Group::new(group.delimiter(), unclosed(group.stream()));
-        inner.set_span(group.span());
-        TokenTree::Group(inner)
-      }
-      tree => tree,
-    })
-    .collect();
-  if matches!(trees.last(), Some(TokenTree::Punct(punct)) if punct.as_char() == ',') {
-    trees.pop();
-  }
-  trees.into_iter().collect()
+/// How many segments of a path whose qualified self is `qself` name its trait: none without one.
+fn qualified(qself: Option<&QSelf>) -> usize {
+  qself.map_or(0, |qself| qself.position)
 }
 
 /// Whether two token streams hold the same tokens: identifiers by their spelling, punctuation by
-/// its character and spacing, literals as [`same_literal`] says, and groups by their delimiter and
+/// its character and spacing, literals by their text, and groups by their delimiter and
 /// their tokens, compared with an explicit stack, so that no depth of nesting deepens the call
 /// stack.
 fn same(left: TokenStream, right: TokenStream) -> bool {
@@ -295,33 +361,12 @@ fn same(left: TokenStream, right: TokenStream) -> bool {
         (Some(TokenTree::Punct(one)), Some(TokenTree::Punct(other)))
           if one.as_char() == other.as_char() && one.spacing() == other.spacing() => {}
         (Some(TokenTree::Literal(one)), Some(TokenTree::Literal(other)))
-          if same_literal(&one, &other) => {}
+          if one.to_string() == other.to_string() => {}
         _ => return false,
       }
     }
   }
   true
-}
-
-/// Whether two literals are one: by their text, or, for two strings, two byte strings or two C
-/// strings, by their value and suffix. A doc comment that `quote!` carries is a raw string,
-/// `r" text"`, which prettyplease prints as `/// text` and the lexer reads back as `" text"`.
-fn same_literal(one: &Literal, other: &Literal) -> bool {
-  if one.to_string() == other.to_string() {
-    return true;
-  }
-  match (Lit::new(one.clone()), Lit::new(other.clone())) {
-    (Lit::Str(one), Lit::Str(other)) => {
-      one.value() == other.value() && one.suffix() == other.suffix()
-    }
-    (Lit::ByteStr(one), Lit::ByteStr(other)) => {
-      one.value() == other.value() && one.suffix() == other.suffix()
-    }
-    (Lit::CStr(one), Lit::CStr(other)) => {
-      one.value() == other.value() && one.suffix() == other.suffix()
-    }
-    _ => false,
-  }
 }
 
 /// Whether `item` holds a `Verbatim` node anywhere syn's walk reaches: an item, a foreign, trait or
