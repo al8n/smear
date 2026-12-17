@@ -1,0 +1,145 @@
+Root@0..141
+  Document@0..141
+    InputObjectTypeDefinition@0..140
+      Name@0..5 "input"
+      Space@5..6 " "
+      DefinitionName@6..17
+        Name@6..16 "TypedForms"
+        Space@16..17 " "
+      InputFieldsDefinition@17..140
+        LBrace@17..18 "{"
+        Newline@18..19 "\n"
+        Space@19..20 " "
+        Space@20..21 " "
+        InputValueDefinition@21..69
+          Name@21..25 "pair"
+          Colon@25..26 ":"
+          Space@26..27 " "
+          DefinitionTypePath@27..29
+            Path@27..29
+              Name@27..28 "T"
+              Space@28..29 " "
+          DefaultValue@29..66
+            Equal@29..30 "="
+            Space@30..31 " "
+            ConstBlock@31..66
+              Name@31..36 "const"
+              Space@36..37 " "
+              LBrace@37..38 "{"
+              Space@38..39 " "
+              Expression@39..65
+                TypedObjectValue@39..64
+                  TypePath@39..49
+                    Path@39..43
+                      Name@39..43 "Pair"
+                    TypeGenerics@43..49
+                      LAngle@43..44 "<"
+                      DefinitionTypePath@44..47
+                        Path@44..47
+                          Name@44..45 "A"
+                          Comma@45..46 ","
+                          Space@46..47 " "
+                      DefinitionTypePath@47..48
+                        Path@47..48
+                          Name@47..48 "B"
+                      RAngle@48..49 ">"
+                  Space@49..50 " "
+                  LBrace@50..51 "{"
+                  Space@51..52 " "
+                  ObjectField@52..56
+                    Name@52..53 "x"
+                    Colon@53..54 ":"
+                    Space@54..55 " "
+                    Expression@55..56
+                      IntValue@55..56
+                        Int@55..56 "1"
+                  Separator@56..57 ","
+                  Space@57..58 " "
+                  ObjectField@58..63
+                    Name@58..59 "y"
+                    Colon@59..60 ":"
+                    Space@60..61 " "
+                    Expression@61..63
+                      IntValue@61..62
+                        Int@61..62 "2"
+                      Space@62..63 " "
+                  RBrace@63..64 "}"
+                Space@64..65 " "
+              RBrace@65..66 "}"
+          Newline@66..67 "\n"
+          Space@67..68 " "
+          Space@68..69 " "
+        InputValueDefinition@69..99
+          Name@69..72 "url"
+          Colon@72..73 ":"
+          Space@73..74 " "
+          DefinitionTypePath@74..76
+            Path@74..76
+              Name@74..75 "T"
+              Space@75..76 " "
+          DefaultValue@76..96
+            Equal@76..77 "="
+            Space@77..78 " "
+            ConstBlock@78..96
+              Name@78..83 "const"
+              Space@83..84 " "
+              LBrace@84..85 "{"
+              Space@85..86 " "
+              Expression@86..95
+                TypedValue@86..94
+                  TypePath@86..89
+                    Path@86..89
+                      Name@86..89 "Url"
+                  LParen@89..90 "("
+                  Expression@90..93
+                    StringValue@90..93
+                      InlineString@90..93 "\"x\""
+                  RParen@93..94 ")"
+                Space@94..95 " "
+              RBrace@95..96 "}"
+          Newline@96..97 "\n"
+          Space@97..98 " "
+          Space@98..99 " "
+        InputValueDefinition@99..139
+          Name@99..106 "wrapped"
+          Colon@106..107 ":"
+          Space@107..108 " "
+          DefinitionTypePath@108..110
+            Path@108..110
+              Name@108..109 "T"
+              Space@109..110 " "
+          DefaultValue@110..138
+            Equal@110..111 "="
+            Space@111..112 " "
+            ConstBlock@112..138
+              Name@112..117 "const"
+              Space@117..118 " "
+              LBrace@118..119 "{"
+              Space@119..120 " "
+              Expression@120..137
+                TypedValue@120..136
+                  TypePath@120..133
+                    Path@120..124
+                      Name@120..124 "Wrap"
+                    TypeGenerics@124..133
+                      LAngle@124..125 "<"
+                      DefinitionTypePath@125..132
+                        Path@125..128
+                          Name@125..128 "Box"
+                        TypeGenerics@128..132
+                          LAngle@128..129 "<"
+                          DefinitionTypePath@129..131
+                            Path@129..131
+                              Name@129..131 "u8"
+                          RAngle@131..132 ">"
+                      RAngle@132..133 ">"
+                  LParen@133..134 "("
+                  Expression@134..135
+                    IntValue@134..135
+                      Int@134..135 "1"
+                  RParen@135..136 ")"
+                Space@136..137 " "
+              RBrace@137..138 "}"
+          Newline@138..139 "\n"
+        RBrace@139..140 "}"
+    Newline@140..141 "\n"
