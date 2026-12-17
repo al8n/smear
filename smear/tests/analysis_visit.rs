@@ -100,7 +100,7 @@ fn def(
   extent: Location,
   origin: Origin,
 ) -> DefId {
-  let name: Sym = b.intern(name);
+  let name: Sym = b.intern(name).expect("name fits");
   let id = b.push_def(module, kind, name, location, origin);
   assert_eq!(b.push_contribution(id, location, extent), 0);
   id
@@ -134,7 +134,7 @@ fn application(
   name: &str,
   path: Location,
 ) -> ApplicationId {
-  let segment: Sym = b.intern(name);
+  let segment: Sym = b.intern(name).expect("name fits");
   b.push_application(location, PathRoot::Relative, &[segment], path)
 }
 
@@ -172,18 +172,30 @@ fn fixture() -> Model {
   b.push_dependency(APP, GEO);
 
   // Modules: every package's root module, and `app::inner`.
-  assert_eq!(b.push_module(CORE, None, None, ModuleKind::Root), CORE_ROOT);
+  assert_eq!(
+    b.push_module(CORE, None, None, ModuleKind::Root),
+    Some(CORE_ROOT)
+  );
   assert_eq!(
     b.push_module(ALLOC, None, None, ModuleKind::Root),
-    ALLOC_ROOT
+    Some(ALLOC_ROOT)
   );
-  assert_eq!(b.push_module(STD, None, None, ModuleKind::Root), STD_ROOT);
-  assert_eq!(b.push_module(APP, None, None, ModuleKind::Root), APP_ROOT);
+  assert_eq!(
+    b.push_module(STD, None, None, ModuleKind::Root),
+    Some(STD_ROOT)
+  );
+  assert_eq!(
+    b.push_module(APP, None, None, ModuleKind::Root),
+    Some(APP_ROOT)
+  );
   assert_eq!(
     b.push_module(APP, Some(APP_ROOT), Some("inner"), ModuleKind::Directory),
-    INNER
+    Some(INNER)
   );
-  assert_eq!(b.push_module(GEO, None, None, ModuleKind::Root), GEO_ROOT);
+  assert_eq!(
+    b.push_module(GEO, None, None, ModuleKind::Root),
+    Some(GEO_ROOT)
+  );
 
   // Definitions, by module, then source, then position, each with its own contribution and then
   // the extensions `app` writes for it.
@@ -302,7 +314,7 @@ fn fixture() -> Model {
   );
 
   // Type parameters: `Page`'s `T` and `@cache`'s `T`.
-  let t: Sym = b.intern("T");
+  let t: Sym = b.intern("T").expect("name fits");
   assert_eq!(b.push_type_param(PAGE, t, at(APP_SCHEMA, 410, 411)), 0);
   assert_eq!(b.push_type_param(CACHE, t, at(APP_SCHEMA, 617, 618)), 0);
 
@@ -346,13 +358,13 @@ fn fixture() -> Model {
     ),
   ];
   for (owner, contribution, kind, name, location, extent, expected) in members {
-    let name: Sym = b.intern(name);
+    let name: Sym = b.intern(name).expect("name fits");
     assert_eq!(
       b.push_member(owner, contribution, kind, name, location, extent),
       expected
     );
   }
-  let id: Sym = b.intern("id");
+  let id: Sym = b.intern("id").expect("name fits");
   assert_eq!(
     b.push_argument(
       QUERY_NODE,
@@ -446,13 +458,12 @@ fn fixture() -> Model {
     ),
   ];
   for (owner, contribution, kind, name, location, extent, expected) in members {
-    let name: Sym = b.intern(name);
+    let name: Sym = b.intern(name).expect("name fits");
     assert_eq!(
       b.push_member(owner, contribution, kind, name, location, extent),
       expected
     );
   }
-
   // The walk, definition by definition. `string`: the extension's `@deprecated(reason: "old")`.
   assert_eq!(
     application(

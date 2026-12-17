@@ -169,13 +169,14 @@ pub(crate) struct Binding {
 
 /// Numbers every module of `collected`'s tree and every definition it found, appending them to
 /// `builder`, which holds every package and nothing else yet, and checks each module's names,
-/// reporting into `reporter`; answers what the later phases read.
+/// reporting into `reporter`; answers what the later phases read, or `None` when the name arena
+/// refused a spelling.
 pub(crate) fn declarations<'d, 'a>(
   collected: Collected<'d, 'a>,
   sources: &SourceMap,
   builder: &mut ModelBuilder,
   reporter: &mut Reporter,
-) -> Declarations<'d, 'a> {
+) -> Option<Declarations<'d, 'a>> {
   let Collected {
     tree,
     items,
@@ -185,12 +186,12 @@ pub(crate) fn declarations<'d, 'a>(
     schemas,
     mut written,
   } = collected;
-  let modules: Vec<ModuleId> = tree.push(builder);
+  let modules: Vec<ModuleId> = tree.push(builder)?;
   let ModuleTables {
     entries,
     children,
     roots,
-  } = module_tables(&tree, &modules, builder);
+  } = module_tables(&tree, &modules, builder)?;
   definitions.sort_by_key(|found: &Found<'d>| order(&modules, found));
 
   // The built-in packages' root modules' definitions, by package, namespace and name, the first
@@ -244,7 +245,7 @@ pub(crate) fn declarations<'d, 'a>(
   let mut materialised: BTreeMap<Rank, DefId> = BTreeMap::new();
   let mut primitive_defs: Vec<(Primitive, DefId)> = Vec::with_capacity(written.len());
   for (&rank, &primitive) in &written {
-    let name = builder.intern(&spelled(primitive));
+    let name = builder.intern(&spelled(primitive))?;
     let def = match primitives.get(&rank) {
       Some(&at) => {
         let root_found = &definitions[at];
@@ -315,7 +316,7 @@ pub(crate) fn declarations<'d, 'a>(
       Some(by) => &definitions[by],
       None => found,
     };
-    let name = builder.intern(&String::from_utf8_lossy(found.name));
+    let name = builder.intern(&String::from_utf8_lossy(found.name))?;
     let def = builder.push_def(module, found.kind, name, declaring.location, origin);
     describe(builder, def, declaring.description, &mut text);
     if package < ROOT {
@@ -347,7 +348,7 @@ pub(crate) fn declarations<'d, 'a>(
     };
     if let Some(def) = def {
       let module = modules[tree.root_of(package) as usize];
-      let name = builder.intern(alias);
+      let name = builder.intern(alias)?;
       builder.push_alias(module, name, def);
       names.push(Binding {
         module,
@@ -373,15 +374,11 @@ pub(crate) fn declarations<'d, 'a>(
     // What each definition is named by in its module: its namespace and its interned name. Two
     // definitions with one key are two declarations of one name, whatever their kinds; and one
     // name has one symbol, so comparing keys reads no spelling again.
-    let keys: Vec<(u8, Sym)> = run
-      .iter()
-      .map(|found: &Found<'d>| {
-        (
-          namespace(found.kind),
-          builder.intern(&String::from_utf8_lossy(found.name)),
-        )
-      })
-      .collect();
+    let mut keys: Vec<(u8, Sym)> = Vec::with_capacity(run.len());
+    for found in run {
+      let sym = builder.intern(&String::from_utf8_lossy(found.name))?;
+      keys.push((namespace(found.kind), sym));
+    }
     let mut duplicates = Duplicates::over(run.len(), |at: usize| keys[at]);
     for (offset, found) in run.iter().enumerate() {
       let (space, name) = keys[offset];
@@ -437,7 +434,7 @@ pub(crate) fn declarations<'d, 'a>(
     }
   }
 
-  Declarations {
+  Some(Declarations {
     items,
     defs,
     names,
@@ -448,7 +445,7 @@ pub(crate) fn declarations<'d, 'a>(
     uses: placed_entries(&modules, uses),
     extensions: placed_entries(&modules, extensions),
     schemas: placed_entries(&modules, schemas),
-  }
+  })
 }
 
 /// The tables name resolution reads of the modules: [`module_tables`]'s answer.
@@ -467,7 +464,11 @@ struct ModuleTables {
 ///
 /// A module's name was interned when it was numbered, so interning it again finds its symbol and
 /// adds none.
-fn module_tables(tree: &Tree<'_>, ids: &[ModuleId], builder: &mut ModelBuilder) -> ModuleTables {
+fn module_tables(
+  tree: &Tree<'_>,
+  ids: &[ModuleId],
+  builder: &mut ModelBuilder,
+) -> Option<ModuleTables> {
   let unset = ModuleEntry {
     package: 0,
     parent: None,
@@ -483,8 +484,10 @@ fn module_tables(tree: &Tree<'_>, ids: &[ModuleId], builder: &mut ModelBuilder) 
   for (node, row) in tree.nodes().iter().enumerate() {
     let id = ids[node];
     let parent: Option<ModuleId> = row.parent.map(|up: u32| ids[up as usize]);
-    let name: Option<Sym> =
-      parent.map(|_: ModuleId| builder.intern(&String::from_utf8_lossy(row.name)));
+    let name: Option<Sym> = match parent {
+      Some(_) => Some(builder.intern(&String::from_utf8_lossy(row.name))?),
+      None => None,
+    };
     entries[id.get() as usize] = ModuleEntry {
       package: row.package,
       parent,
@@ -502,11 +505,11 @@ fn module_tables(tree: &Tree<'_>, ids: &[ModuleId], builder: &mut ModelBuilder) 
     }
   }
   children.sort_by_key(|child: &Child| (child.parent, child.name));
-  ModuleTables {
+  Some(ModuleTables {
     entries,
     children,
     roots,
-  }
+  })
 }
 
 /// A definition's place in the `DefId` order: its module, its source, then its position, which its

@@ -11,8 +11,10 @@ use smear_parser::{
 use tokora::diagnostic::Location;
 
 use super::{
-  bind, check, coerce, collect, declare,
-  diagnostic::{Diagnostics, Reporter},
+  bind, check,
+  code::DiagnosticKind,
+  coerce, collect, declare,
+  diagnostic::{Diagnostic, Diagnostics, Reporter},
   id::{PackageId, SourceId},
   implement, instantiate,
   limits::Limits,
@@ -384,9 +386,9 @@ impl Analysis {
 ///   of a copy is a value of [`Limits::max_values`] as well, a copy's values charged with its
 ///   steps, all or none and the steps asked first: past that bound the application, or the object
 ///   literal, is starved as past the steps, the report naming the bound. Last,
-///   names and texts
-///   past what the model's `u32` offsets address, which only a [`Limits::max_source_bytes`] far
-///   above its default admits, are reported at the root package's package source.
+///   a name interner refusal at the arena's stated limit stops the analysis immediately without
+///   committing any placeholder, and text past what the model's `u32` offsets address is reported
+///   after coercion, each as `resource-limit` at the root package's package source.
 /// - Binds each scalar a supplied package defines to its host types: each application of `core`'s
 ///   `@extern` its own package writes on it, in its definition or in an extension of its own, told
 ///   by what the application resolved to, is one of its externs, in application order, a `lang`
@@ -789,6 +791,23 @@ fn finish<'a>(
   limits: &Limits,
   options: &Options,
 ) -> Analysis {
+  let builder = builder_of(
+    &prepared.packages,
+    &prepared.sources,
+    &prepared.dependencies,
+  );
+  finish_with(prepared, documents, limits, options, builder)
+}
+
+/// Runs the post-parse phases over `builder`, stopping at the first name interner refusal with a
+/// resource diagnostic and the paths committed before it.
+fn finish_with<'a>(
+  prepared: Prepared<'a>,
+  documents: &Documents<'a>,
+  limits: &Limits,
+  options: &Options,
+  mut builder: ModelBuilder,
+) -> Analysis {
   let Prepared {
     packages,
     mut reporter,
@@ -805,9 +824,11 @@ fn finish<'a>(
   // `analyze_with`.
   sources.note_read(documents);
 
-  let mut builder = builder_of(&packages, &sources, &dependencies);
   let collected = collect::items(&packages, &sources, documents, limits, &mut reporter);
-  let declarations = declare::declarations(collected, &sources, &mut builder, &mut reporter);
+  let Some(declarations) = declare::declarations(collected, &sources, &mut builder, &mut reporter)
+  else {
+    return refuse_arenas(builder, sources, reporter, limits, options);
+  };
   let scopes = resolve::scopes(
     &packages,
     &sources,
@@ -817,6 +838,9 @@ fn finish<'a>(
     &mut builder,
     &mut reporter,
   );
+  if builder.names_refused() {
+    return refuse_arenas(builder, sources, reporter, limits, options);
+  }
   let raw = lower::lower(
     &packages,
     &declarations,
@@ -826,6 +850,9 @@ fn finish<'a>(
     &mut reporter,
     limits,
   );
+  if builder.names_refused() {
+    return refuse_arenas(builder, sources, reporter, limits, options);
+  }
   let mut types = Types::new(*limits, *options);
   instantiate::instantiate(
     &declarations,
@@ -846,6 +873,11 @@ fn finish<'a>(
     &mut builder,
     &mut reporter,
   );
+  report_arenas(
+    &builder,
+    &mut reporter,
+    Location::entire(sources.package_sources(ROOT).start()),
+  );
   bind::bind(&declarations, &sources, &mut builder);
   implement::implement(
     &declarations,
@@ -864,6 +896,54 @@ fn finish<'a>(
     options,
     &mut Rules::of(options),
   )
+}
+
+/// Ends an analysis after a terminal name-arena refusal: reports the resource diagnostic, finishes
+/// the model with the rows committed before the refusal, and skips the later phases and rules.
+fn refuse_arenas(
+  builder: ModelBuilder,
+  sources: SourceMap,
+  mut reporter: Reporter,
+  limits: &Limits,
+  options: &Options,
+) -> Analysis {
+  report_arenas(
+    &builder,
+    &mut reporter,
+    Location::entire(sources.package_sources(ROOT).start()),
+  );
+  let mut model = builder.finish();
+  let (diagnostics, marks) = reporter.finish();
+  model.mark(&marks);
+  Analysis {
+    model,
+    diagnostics,
+    sources,
+    limits: *limits,
+    options: *options,
+  }
+}
+
+/// Reports, once and at `at`, when either model arena reached its stated limit.
+fn report_arenas(builder: &ModelBuilder, reporter: &mut Reporter, at: Location) {
+  if !builder.arenas_overflowed() {
+    return;
+  }
+  let kind = DiagnosticKind::ResourceLimit;
+  let message = if builder.names_refused() {
+    "the names the model keeps pass the name arena's limit, so analysis stopped"
+  } else {
+    "the texts the model keeps pass the four gigabytes its `u32` offsets address, so some of the \
+     spellings it answers are not the ones written"
+  };
+  reporter.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(message)
+      .primary_label(kind.title())
+      .help("lower `Limits::max_source_bytes`, or supply less source")
+      .build(),
+  );
 }
 
 /// The model of `root` beside `dependencies` as name resolution leaves it, before lowering, and
@@ -899,7 +979,7 @@ pub(crate) fn resolve_door<S: SourceText>(
   } = prepared;
   let mut builder = builder_of(&packages, &sources, &resolved);
   let collected = collect::items(&packages, &sources, &documents, &limits, &mut reporter);
-  let declarations = declare::declarations(collected, &sources, &mut builder, &mut reporter);
+  let declarations = declare::declarations(collected, &sources, &mut builder, &mut reporter)?;
   let scopes = resolve::scopes(
     &packages,
     &sources,
@@ -909,6 +989,9 @@ pub(crate) fn resolve_door<S: SourceText>(
     &mut builder,
     &mut reporter,
   );
+  if builder.names_refused() {
+    return None;
+  }
   let at = scopes.module_at(&builder, module)?;
   let answer = scopes.door(&builder, at, params, path);
   Some((builder.finish(), answer))
@@ -1111,3 +1194,6 @@ fn builder_of(
   }
   builder
 }
+
+#[cfg(test)]
+mod tests;

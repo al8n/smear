@@ -151,9 +151,14 @@ impl<'d> Tree<'d> {
 
   /// Appends every module to `builder` in `ModuleId` order: the packages in id order, and each
   /// package's modules in pre-order, each module's children in bytewise order of their names, with
-  /// an explicit stack; answers each node's id. The builder must hold every package already, and no
-  /// module yet.
-  pub(crate) fn push(&self, builder: &mut ModelBuilder) -> Vec<ModuleId> {
+  /// an explicit stack; answers each node's id, or `None` when the name arena refused a module's
+  /// name. The builder must hold every package already, and no module yet.
+  ///
+  /// When the name arena refuses a module's name, neither that module nor any later named module
+  /// is pushed, so every committed path keeps its real spelling and stays in path order. Remaining
+  /// packages still receive their root modules, which intern no name, so every package holds its
+  /// root module in the finished model.
+  pub(crate) fn push(&self, builder: &mut ModelBuilder) -> Option<Vec<ModuleId>> {
     // The children map is ordered by parent, then name, so each node's children are one run of
     // `order`, from `starts[node]` to `starts[node + 1]`, in bytewise order of their names.
     let mut starts: Vec<u32> = vec![0; self.nodes.len() + 1];
@@ -178,7 +183,10 @@ impl<'d> Tree<'d> {
         let package = PackageId::new(dense(row.package));
         let parent: Option<ModuleId> = row.parent.map(|parent: u32| ids[parent as usize]);
         let name = row.parent.map(|_: u32| String::from_utf8_lossy(row.name));
-        let id = builder.push_module(package, parent, name.as_deref(), row.kind);
+        let Some(id) = builder.push_module(package, parent, name.as_deref(), row.kind) else {
+          stack.clear();
+          break;
+        };
         ids[node as usize] = id;
         if let Some(declared) = row.declared {
           builder.set_module_declaration(id, declared.location, declared.extent);
@@ -190,6 +198,9 @@ impl<'d> Tree<'d> {
             }
           }
         }
+        if builder.names_refused() {
+          continue;
+        }
         // Its children, the last first, so that the first in bytewise order is numbered next, and
         // all of its descendants before its next sibling.
         let index = node as usize;
@@ -197,7 +208,7 @@ impl<'d> Tree<'d> {
         stack.extend(children.iter().rev());
       }
     }
-    ids
+    (!builder.names_refused()).then_some(ids)
   }
 
   /// Adds the module `name` of `kind` inside `parent`; answers its node.
