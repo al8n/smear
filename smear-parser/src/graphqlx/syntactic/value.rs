@@ -36,7 +36,8 @@ use super::{
 };
 use crate::{
   combinator::{
-  combinator::{ParseCtx, bang, colon, dollar, fat_arrow, try_equal},
+    FromExpressionRefusals, ParseCtx, bang, colon, dollar, fat_arrow, lbrace, lbracket, lparen,
+    try_comma, try_equal, try_rbrace, try_rparen,
   },
   graphqlx::{
     GraphQLx,
@@ -95,6 +96,24 @@ macro_rules! value_parser {
       $body
     );
   };
+  // A `[complex]` production that can reach a `const { … }` block, whose expression is read by
+  // tokora's flat driver: its error converts the driver's four refusals too.
+  ($(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, [complex, expressions], $body:block) => {
+    value_parser!(
+      @impl $(#[$meta])* $visibility $name,
+      $input,
+      $output,
+      [
+        GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+        GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+      ],
+      $body
+    );
+  };
+  // A body written once for an executable document's constant positions and a schema position's,
+  // generic over the constant that says which: `false` for the first, `true` for the second. Its
+  // schema instance can reach a `const { … }` block, and the body is checked once for both, so
+  // each instance's error converts the four refusals of the block's expression driver.
   (@schema_generic $(#[$meta:meta])* $name:ident, $input:ident, $output:ty, $body:block) => {
     $(#[$meta])*
     fn $name<'inp, Src, Ctx, const SCHEMA: bool>(
@@ -771,7 +790,7 @@ value_parser!(
   pub const_list_value,
   inp,
   ConstList<GraphqlxSlice<'inp, Src>>,
-  [complex],
+  [complex, expressions],
   { const_list_body::<Src, Ctx, false>(inp) }
 );
 
@@ -833,7 +852,7 @@ value_parser!(
   pub const_object_field,
   inp,
   ConstObjectField<GraphqlxSlice<'inp, Src>>,
-  [complex],
+  [complex, expressions],
   { const_object_field_body::<Src, Ctx, false>(inp) }
 );
 
@@ -895,7 +914,7 @@ value_parser!(
   pub const_object_value,
   inp,
   ConstObject<GraphqlxSlice<'inp, Src>>,
-  [complex],
+  [complex, expressions],
   { const_object_body::<Src, Ctx, false>(inp) }
 );
 
@@ -958,7 +977,7 @@ value_parser!(
   pub const_map_entry,
   inp,
   ConstMapEntry<GraphqlxSlice<'inp, Src>>,
-  [complex],
+  [complex, expressions],
   { const_map_entry_body::<Src, Ctx, false>(inp) }
 );
 
@@ -1128,6 +1147,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   collection_bang(inp)?;
   (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| const_member::<Src, Ctx, SCHEMA>(inp))
@@ -1189,6 +1209,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   collection_bang(inp)?;
   (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| const_entry_member::<Src, Ctx, SCHEMA>(inp))
@@ -1323,7 +1344,7 @@ value_parser!(
   pub const_value,
   inp,
   ConstInputValue<GraphqlxSlice<'inp, Src>>,
-  [complex],
+  [complex, expressions],
   ///
   #[inline(always)]
   const_value_body,
@@ -1604,6 +1625,8 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
   inp.state_mut().enter_const_block();
     Ok((value, end)) => {
       inp.state_mut().leave_const_block();
@@ -1615,6 +1638,7 @@ where
       }
       Err(error)
     }
+}
 
 /// A block's expression and its `}`, inside the block: the value, and where the `}` ends.
 #[inline(always)]
@@ -1667,7 +1691,10 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
   Ok(ConstBlock::new(SimpleSpan::new(start, end), value))
+}
 
 value_parser!(
   /// Parses a committed `const { … }` block in a schema position, switching the lexer into the
@@ -1703,6 +1730,8 @@ value_parser!(
   pub block_expression,
   inp,
   ConstInputValue<GraphqlxSlice<'inp, Src>>,
+  [complex, expressions],
+  {
     match super::peek_kind(inp)? {
       None
       | Some(
@@ -1714,6 +1743,7 @@ value_parser!(
       ) => Ok(value),
       Some(_) => unexpected_here(inp, Expectation::OperatorOrSeparator),
     }
+  }
 );
 
 value_parser!(
@@ -1728,6 +1758,7 @@ value_parser!(
   pub block_operand,
   inp,
   ConstInputValue<GraphqlxSlice<'inp, Src>>,
+  [complex, expressions],
 );
 value_parser!(
   /// A name at an operand's head inside a block: `true`, `false` and `null`; a block inside the
@@ -1877,6 +1908,8 @@ value_parser!(
   block_list_value,
   inp,
   ConstList<GraphqlxSlice<'inp, Src>>,
+  [complex, expressions],
+  {
     let mut values: Nested<ConstInputValue<GraphqlxSlice<'inp, Src>>> = Nested::empty();
     let end = block_members(
       inp,
@@ -1889,6 +1922,7 @@ value_parser!(
       },
     )?;
     Ok(ConstList::new(SimpleSpan::new(start, end), values))
+  }
 );
 
 value_parser!(
@@ -1896,6 +1930,9 @@ value_parser!(
   block_object_value,
   inp,
   ConstObject<GraphqlxSlice<'inp, Src>>,
+  [complex, expressions],
+  {
+  }
 );
   #[inline(always)]
   block_object_fields,
@@ -1916,6 +1953,9 @@ value_parser!(
   block_object_field,
   inp,
   ConstObjectField<GraphqlxSlice<'inp, Src>>,
+  [complex, expressions],
+  {
+  }
 /// The `! { … }` of a set inside a block, its elements each an expression.
 fn block_set_after_keyword<'inp, Src, Ctx>(
   start: usize,
@@ -1996,6 +2036,9 @@ value_parser!(
   block_map_entry,
   inp,
   ConstMapEntry<GraphqlxSlice<'inp, Src>>,
+  [complex, expressions],
+  {
+  }
 );
 /// Parses a committed GraphQLx value in a schema position: a constant position of a type-system
 /// definition or extension, which is a member's default and an argument of each directive such a
@@ -2024,6 +2067,9 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+}
 /// Attempts an optional GraphQLx default assignment without consuming when
 /// `=` is absent. Once the assignment opener is present, its constant value is
 /// committed and receives the normal constant-value diagnostic.
@@ -2050,6 +2096,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   try_default_body::<Src, Ctx, false>(inp)
 }
@@ -2101,6 +2148,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   try_default_value(inp).map(Into::into)
 }
@@ -2128,7 +2176,10 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
   try_default_body::<Src, Ctx, true>(inp)
+}
 
 /// Parses an optional GraphQLx default assignment in a schema position, a member's default.
 ///
@@ -2193,6 +2244,16 @@ macro_rules! graphqlx_value_api {
       ]
     );
   };
+  ($(#[$meta:meta])* $node:ty, $parse:ident, [complex, expressions]) => {
+    graphqlx_value_api!(
+      @impl graphqlx; $(#[$meta])* $node,
+      $parse,
+      [
+        GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+        GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+      ]
+    );
+  };
   // A schema position's twin of a `[complex]` production, under the method name `graphqlx_schema`.
   (@schema $(#[$meta:meta])* $node:ty, $parse:ident) => {
     graphqlx_value_api!(
@@ -2200,6 +2261,7 @@ macro_rules! graphqlx_value_api {
       $parse,
       [
         GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+        GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
       ]
     );
   };
@@ -2313,7 +2375,7 @@ graphqlx_value_api!(
   /// See [`const_list_value`] and the [GraphQL List Value specification](https://spec.graphql.org/draft/#sec-List-Value).
   ConstList<S>,
   const_list_value,
-  [complex]
+  [complex, expressions]
 );
 graphqlx_value_api!(
   /// Parses a committed executable GraphQLx set value.
@@ -2331,7 +2393,7 @@ graphqlx_value_api!(
   /// GraphQL draft production.
   ConstSet<S>,
   const_set_value,
-  [complex]
+  [complex, expressions]
 );
 graphqlx_value_api!(
   /// Parses a committed executable GraphQLx map entry.
@@ -2349,7 +2411,7 @@ graphqlx_value_api!(
   /// corresponding GraphQL draft production.
   ConstMapEntry<S>,
   const_map_entry,
-  [complex]
+  [complex, expressions]
 );
 graphqlx_value_api!(
   /// Parses a committed executable GraphQLx map value.
@@ -2367,7 +2429,7 @@ graphqlx_value_api!(
   /// GraphQL draft production.
   ConstMap<S>,
   const_map_value,
-  [complex]
+  [complex, expressions]
 );
 graphqlx_value_api!(
   /// Parses a committed executable GraphQLx input-object field.
@@ -2383,7 +2445,7 @@ graphqlx_value_api!(
   /// See [`const_object_field`] and the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
   ConstObjectField<S>,
   const_object_field,
-  [complex]
+  [complex, expressions]
 );
 graphqlx_value_api!(
   /// Parses a committed executable GraphQLx input-object value.
@@ -2399,7 +2461,7 @@ graphqlx_value_api!(
   /// See [`const_object_value`] and the [GraphQL Input Object Values specification](https://spec.graphql.org/draft/#sec-Input-Object-Values).
   ConstObject<S>,
   const_object_value,
-  [complex]
+  [complex, expressions]
 );
 graphqlx_value_api!(
   /// Parses a committed executable GraphQLx input value.
@@ -2421,13 +2483,15 @@ graphqlx_value_api!(
   /// See [`const_value`] and the [GraphQL Input Values specification](https://spec.graphql.org/draft/#sec-Input-Values).
   ConstInputValue<S>,
   const_value,
+  [complex, expressions]
+);
 graphqlx_value_api!(
   /// Parses a committed `const { … }` block in a schema position, outside any block.
   ///
   /// See [`const_block`].
   ConstBlock<S>,
   const_block,
-  [complex]
+  [complex, expressions]
 );
 graphqlx_value_api!(
   @schema
@@ -2466,6 +2530,7 @@ impl<S> DefaultInputValue<S> {
       >,
     Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
     GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<S>>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
   {
     default_value(inp)
   }
@@ -2494,6 +2559,7 @@ impl<S> DefaultInputValue<S> {
       >,
     Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
     GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<S>>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
   {
     try_default_value(inp)
   }
@@ -2589,7 +2655,7 @@ value_parser!(
   pub const_set_value,
   inp,
   ConstSet<GraphqlxSlice<'inp, Src>>,
-  [complex],
+  [complex, expressions],
   {
     match inp.next_or_stop()? {
       Some(Spanned { span, data: token }) if keyword_of(&token) == Some(ContextualKeyword::Set) => {
@@ -2639,7 +2705,7 @@ value_parser!(
   pub const_map_value,
   inp,
   ConstMap<GraphqlxSlice<'inp, Src>>,
-  [complex],
+  [complex, expressions],
   {
     match inp.next_or_stop()? {
       Some(Spanned { span, data: token }) if keyword_of(&token) == Some(ContextualKeyword::Map) => {

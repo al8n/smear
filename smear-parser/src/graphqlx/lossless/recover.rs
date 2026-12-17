@@ -650,6 +650,7 @@ use crate::lossless::lossless_production;
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// A list ran to end of input before its `]` arrived. [`crate::lossless::recover::unclosed`]
   /// with this pair's marker.
@@ -809,3 +810,5 @@ lossless_production! {
     Ok(())
   }
 }
+  expressions;
+

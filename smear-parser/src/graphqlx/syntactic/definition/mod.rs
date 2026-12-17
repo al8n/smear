@@ -25,7 +25,7 @@ use super::{
   value::schema_default_value,
 };
 use crate::{
-  combinator::{ParseCtx, try_at, try_colon, try_equal},
+  combinator::{FromExpressionRefusals, ParseCtx, try_at, try_colon, try_equal},
   graphqlx::{
     GraphQLx,
     ast::{
@@ -65,6 +65,22 @@ macro_rules! definition_parser {
       $body
     );
   };
+  // A production that can reach a `const { … }` block, whose expression tokora's flat driver
+  // reads: its error converts the driver's four refusals too.
+  ($(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, [contextual, expressions], $body:block) => {
+    definition_parser!(
+      @impl
+      $(#[$meta])*
+      $visibility $name,
+      $input,
+      $output,
+      [
+        GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+        GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+      ],
+      $body
+    );
+  };
   (@impl $(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, [$($bounds:tt)*], $body:block) => {
     $(#[$meta])*
     $visibility fn $name<'inp, Src, Ctx>(
@@ -101,6 +117,19 @@ macro_rules! impl_definition_api {
       $node,
       $parser,
       [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+    );
+  };
+  ($(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, [contextual, expressions]) => {
+    impl_definition_api!(
+      @impl
+      $(#[$meta])*
+      $slice,
+      $node,
+      $parser,
+      [
+        GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+        GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+      ]
     );
   };
   (@impl $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident, [$($bounds:tt)*]) => {

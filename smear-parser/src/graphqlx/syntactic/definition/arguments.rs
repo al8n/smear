@@ -58,7 +58,7 @@ definition_parser!(
   pub arguments_definition,
   inp,
   ArgumentsDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     input_value_definition
       .repeated_while::<_, U1>(decide_paren_tail::<Src, Ctx>)
@@ -78,7 +78,7 @@ definition_parser!(
   pub try_arguments_definition,
   inp,
   ParseAttempt<ArgumentsDefinition<GraphqlxSlice<'inp, Src>>>,
-  [contextual],
+  [contextual, expressions],
   {
     arguments_definition
       .peek_then_try::<_, U1>(decide_lparen_opener::<Src, Ctx>)
@@ -93,5 +93,5 @@ impl_definition_api!(
   S,
   ArgumentsDefinition<S>,
   arguments_definition,
-  [contextual]
+  [contextual, expressions]
 );

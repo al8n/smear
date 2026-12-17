@@ -28,7 +28,7 @@ use super::{
   use_tree::use_definition_after_keyword,
 };
 use crate::{
-  combinator::ParseCtx,
+  combinator::{FromExpressionRefusals, ParseCtx},
   graphqlx::{
     GraphQLx,
     ast::{Definition, Described, Document, DocumentItem, StringValue},
@@ -36,6 +36,9 @@ use crate::{
   },
 };
 
+// Every production of a complete document can reach a `const { … }` block, through a definition's
+// constant positions or a variable's default, so each error converts the four refusals of the
+// block's expression driver too.
 macro_rules! document_parser {
   ($(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, $body:block) => {
     $(#[$meta])*
@@ -58,6 +61,7 @@ macro_rules! document_parser {
       >,
       Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
       GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+      GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
     $body
   };
 }
@@ -253,6 +257,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let definition = match classify_document_head(inp)? {
     Some(DocumentHead::Mod) => {
@@ -435,6 +440,7 @@ macro_rules! impl_document_api {
         >,
         Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
         GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<$slice>>,
+        GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
       {
         $parser(inp)
       }
