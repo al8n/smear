@@ -46,13 +46,48 @@ pub type ImplementInterfaces<
   Container = DefaultVec<TypePath<S, Span, Ty>>,
 > = crate::type_system::ImplementInterfaces<TypePath<S, Span, Ty>, Container, Span>;
 
-/// A GraphQLx union-member clause whose members are generic-capable paths.
-pub type UnionMemberTypes<
-  S,
-  Span = SimpleSpan,
-  Ty = Type<S, Span>,
-  Container = DefaultVec<TypePath<S, Span, Ty>>,
-> = crate::type_system::UnionMemberTypes<TypePath<S, Span, Ty>, Container, Span>;
+/// A GraphQLx union-member clause whose members are types: a generic-capable path, a list, and
+/// either written with `!`.
+///
+/// It holds [`Type`], as `TypeGenerics` does, and takes no `Ty`: a member is a type and nothing
+/// else, so `S` would name nothing in a clause over another one. A union generic over its type
+/// holds [`UnionMemberTypesOf`], the clause over that type.
+pub type UnionMemberTypes<S, Span = SimpleSpan, Container = DefaultVec<Type<S, Span>>> =
+  UnionMemberTypesOf<Type<S, Span>, Span, Container>;
+
+/// A union-member clause over any member type `Ty`, which [`UnionTypeDefinition`] and
+/// [`UnionTypeExtension`] hold where their `Ty` is not [`Type`]: a consumer that stands a type of
+/// its own in for `Ty` builds the clause of a union over it here, from its span and its members.
+///
+/// [`UnionMemberTypes`] is this clause over [`Type`], the one a parser of this dialect reads, and
+/// the name to reach for unless `Ty` is another type.
+///
+/// ```
+/// use smear_parser::graphqlx::ast::{
+///   Constrained, DefinitionName, Name, UnionMemberTypesOf, UnionTypeDefinition,
+/// };
+/// use tokora::SimpleSpan;
+///
+/// // A union over a member type of the caller's own, as a GraphQLx-only consumer builds one.
+/// let members: UnionMemberTypesOf<u32> =
+///   UnionMemberTypesOf::new(SimpleSpan::new(8, 12), std::vec![1, 2]);
+/// assert_eq!(members.members(), [1, 2]);
+///
+/// let at = SimpleSpan::new(6, 7);
+/// let name = DefinitionName::new(at, Name::new(at, "U"), None);
+/// let union: UnionTypeDefinition<&str, SimpleSpan, u32> = UnionTypeDefinition::new(
+///   SimpleSpan::new(0, 12),
+///   name,
+///   None,
+///   None,
+///   Some(Constrained::new(SimpleSpan::new(8, 12), None, members)),
+///   None,
+/// );
+/// let clause = union.member_types().expect("the clause");
+/// assert_eq!(clause.target().members(), [1, 2]);
+/// ```
+pub type UnionMemberTypesOf<Ty, Span = SimpleSpan, Container = DefaultVec<Ty>> =
+  crate::type_system::UnionMemberTypes<Ty, Container, Span>;
 
 /// Definition of the arguments accepted by a field or directive.
 pub type ArgumentsDefinition<
@@ -183,7 +218,7 @@ pub type UnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
-    Constrained<UnionMemberTypes<S, Span, Ty>, WhereClause<S, Span, Ty>, Span>,
+    Constrained<UnionMemberTypesOf<Ty, Span>, WhereClause<S, Span, Ty>, Span>,
     DefaultInputValue<S, Span>,
     Span,
   >;
@@ -307,7 +342,7 @@ pub type UnionTypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
     ExtensionName<S, Span>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
-    Constrained<UnionMemberTypes<S, Span, Ty>, WhereClause<S, Span, Ty>, Span>,
+    Constrained<UnionMemberTypesOf<Ty, Span>, WhereClause<S, Span, Ty>, Span>,
     Span,
   >;
 

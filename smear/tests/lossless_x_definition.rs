@@ -493,19 +493,57 @@ fn an_implements_clause_holds_type_paths_not_bare_names() {
   );
 }
 
+/// A union's members are types: a path is a `DefinitionTypePath`, a list a `ListType`, and either
+/// holds its own `!`.
 #[test]
-fn a_union_member_clause_holds_type_paths() {
+fn a_union_member_clause_holds_types() {
   assert_eq!(
     kinds!(parse_union_member_types, "= | A | ns::B"),
     vec![
       K::Root,
       K::UnionMemberTypes,
-      K::TypePath,
+      K::DefinitionTypePath,
       K::Path,
-      K::TypePath,
+      K::DefinitionTypePath,
       K::Path
     ]
   );
+  assert_eq!(
+    kinds!(parse_union_member_types, "= [A] | B!"),
+    vec![
+      K::Root,
+      K::UnionMemberTypes,
+      K::ListType,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefinitionTypePath,
+      K::Path
+    ]
+  );
+  assert!(!parse_union_member_types("= [A] | B!").has_errors());
+  assert_eq!(
+    node_text!(parse_union_member_types, "= [A] | B!", K::ListType).as_deref(),
+    Some("[A] ")
+  );
+  // The whole definition, members and default, through the definition driver.
+  assert_eq!(
+    kinds!(parse_type_system_definition, "union U = [A] | B! = A"),
+    vec![
+      K::Root,
+      K::UnionTypeDefinition,
+      K::DefinitionName,
+      K::UnionMemberTypes,
+      K::ListType,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefaultValue,
+      K::EnumValue,
+      K::Path
+    ]
+  );
+  assert!(!parse_type_system_definition("union U = [A] | B! = A").has_errors());
 }
 
 #[test]

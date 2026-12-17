@@ -1116,7 +1116,7 @@ wrapper_table! {
   FieldsDefinition { many field_definitions }
   InputFieldsDefinition { many input_value_definitions }
   ImplementInterfaces { many type_paths }
-  UnionMemberTypes { many type_paths }
+  UnionMemberTypes { many definition_type_paths, many list_types }
   DirectiveLocations { toks locations }
   EnumValueDefinition { tok_any description, tok name, opt directives }
   EnumValuesDefinition { many enum_value_definitions }
@@ -2268,8 +2268,8 @@ fn every_fixture_is_a_document_the_suite_accepts() {
 ///   at putting an `Error` in front of a definition's name. Both fail for the same structural
 ///   reason, which [`a_hole_in_front_of_a_definitions_name_costs_the_whole_definition`] pins: a
 ///   definition that fails outside its body unwinds past its own mark, so the tree keeps sibling
-///   `Error`s at document level and loses the enclosing node entirely. Those wrappers are in
-///   [`UNDISCRIMINATED`].
+///   `Error`s at document level and loses the enclosing node entirely. Those wrappers but
+///   `UnionMemberTypes`, whose members are a path or a list, are in [`UNDISCRIMINATED`].
 ///
 /// One of the six is worth a line on its own. `type T { a: Int ! b: Int }` — the shape the
 /// GraphQL twin uses for this — **parses clean here**, because `Int !` is a non-null marker and the
@@ -2420,10 +2420,11 @@ fn every_recovery_fixture_really_is_malformed() {
 ///   first token" and "the `Name` token" are the same token in every tree the grammar builds.
 /// - **The node holds exactly one token, and the getter wants it, 8.** `IntValue`, `FloatValue`,
 ///   `StringValue`, `BooleanValue`, `NullValue`, `CharValue`, `BytesValue`, `IdValue`.
-/// - **Every child the node can have is of the projected kind, 5.** `Directives`,
-///   `ImplementInterfaces`, `UnionMemberTypes`, `WhereClause` and `WherePredicate`, whose parents
-///   admit exactly one child kind each and which recovery cannot be made to violate — see
-///   [`RECOVERY_FIXTURES`].
+/// - **Every child the node can have is of the projected kind, 4.** `Directives`,
+///   `ImplementInterfaces`, `WhereClause` and `WherePredicate`, whose parents admit exactly one
+///   child kind each and which recovery cannot be made to violate — see [`RECOVERY_FIXTURES`]. A
+///   union's members are a path or a list, so each of its two getters is separated by the members
+///   of the other kind.
 ///
 /// # The finding: this census is **larger** than the GraphQL twin's, and the design predicted the
 /// opposite
