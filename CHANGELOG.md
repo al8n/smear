@@ -973,8 +973,8 @@ All notable changes to Smear are documented in this file.
   directives included. An extension that adds directives alone still builds.
 - `smear-compiler`: `SchemaErrorKind::UnreadableText` is no longer reachable from
   a parsed document. The kind is kept.
-- Builds on tokora, pinned by git to `main` at `34ed789e` (tokora#384, #388, #389, #390, #393, #394 and #399 merged) until tokora 0.14.0
-  is published, and on smol-bytes 0.2. Paths through the `smear::lexer::tokora`
+- Builds on tokora, which the workspace depends on by git, on its `main` branch (tokora#384, #388, #389, #390, #393, #394 and #399
+  merged there), until tokora 0.14.0 is published, and on smol-bytes 0.2. Paths through the `smear::lexer::tokora`
   re-export follow the layout tokora adopted in 0.12. The `smol-bytes` feature
   of `smear`, `smear-lexer` and `smear-parser` now enables tokora's
   `smol-bytes_0_2` integration instead of `smol_bytes_0_1`, so the four
@@ -984,7 +984,7 @@ All notable changes to Smear are documented in this file.
   spans give the same answers, and the parsers now use them: `ParseInput::spanned_trimmed` for
   `.token_spanned()`, `InputRef::cursor_trimmed` and `InputRef::span_since_trimmed` for the start
   and the span, and `InputRef::span().end()` for `extent_end`. Every span the parsers report is
-  unchanged. The workspace pins tokora to `main` at `34ed789e` by git until 0.14.0.
+  unchanged. The workspace depends on tokora by git, on its `main` branch, until 0.14.0.
 - **Diagnostics follow tokora 0.13: label and help text is borrowed from the
   diagnostic.** `Diagnose::label` on every smear error type returns
   `Option<Label<'_>>`; `primary_label` and `help` are unchanged in what they
