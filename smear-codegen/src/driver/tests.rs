@@ -9,7 +9,7 @@ use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, StructModel, StructShap
 
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items, Output,
-  test_support::{Markers, analyze, generate, generate_with},
+  test_support::{Markers, analyze, generate, generate_with, walk},
 };
 
 /// The options that waive the query root a library has not.
@@ -296,6 +296,36 @@ fn a_model_error_is_reported_at_the_definition() {
     output.diagnostics()
   );
   assert!(output.file().is_none());
+}
+
+#[test]
+fn every_unresolved_shape_is_reported_where_it_stands() {
+  // An analysis that is not ok, walked as a waiver that let it through would leave it: each
+  // unresolved type, value and directive is `unresolved`, on a scalar and on a directive definition
+  // too, which emit no item and reach no hook of the base; a tree that holds an unresolved type is
+  // reported at that type alone.
+  let text = "type Query { ok: Int }\n\
+              scalar Token<T = [Missing]>\n\
+              directive @tag(x: Int = \"bad\") on OBJECT\n\
+              scalar Tagged @nowhere\n";
+  let analysis = analyze(&[("schema.graphqlx", text)]);
+  let reported = walk(&analysis, &waive_query_root());
+  let spots: Vec<usize> = reported
+    .iter()
+    .filter(|diagnostic| diagnostic.code() == DiagnosticKind::Unresolved.code())
+    .map(|diagnostic| {
+      diagnostic
+        .primary()
+        .span()
+        .map_or(usize::MAX, |span| span.start())
+    })
+    .collect();
+  let at = |needle: &str| text.find(needle).expect("in the schema");
+  assert_eq!(
+    spots,
+    [at("Missing"), at("\"bad\""), at("nowhere")],
+    "{reported:#?}"
+  );
 }
 
 #[test]

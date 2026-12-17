@@ -49,6 +49,15 @@ pub(crate) fn begin(analysis: &Analysis, options: &CodegenOptions) -> (Tables, D
   (tables, reported)
 }
 
+/// The base's walk under `options`, run as `generate` runs it once the precondition holds, whatever
+/// the analysis reports: what it reported, as a waiver that let the analysis through would leave
+/// it.
+pub(crate) fn walk(analysis: &Analysis, options: &CodegenOptions) -> Diagnostics {
+  let base = Base::new(options.clone());
+  let mut driver = Driver::new(&base, base.options(), analysis);
+  visit(analysis, Packages::Supplied, &mut driver)
+}
+
 /// A visitor whose `begin` is the visitor's it holds, and whose every other hook does nothing.
 struct BeginOnly<'v, V>(&'v mut V);
 

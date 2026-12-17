@@ -2,9 +2,12 @@
 //! the tables, calls the hooks, and prints the tree.
 
 use proc_macro2::TokenStream;
+use std::collections::BTreeSet;
+
 use smear_compiler::graphqlx::{
-  Analysis, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, Packages,
-  UnboundedInstantiation, Visitor, visit,
+  Analysis, ApplicationId, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, Packages,
+  Resolution, TyKind, TypeExpr, TypeExprId, TypeExprKind, UnboundedInstantiation, ValueId,
+  ValueKind, Visitor, visit,
 };
 use syn::{
   Ident, Type,
@@ -31,9 +34,10 @@ use crate::{
 ///
 /// Then it walks the root package and every supplied dependency, composed with smear's
 /// [`UnboundedInstantiation`]: it builds the tables, calls each definition's hooks in id order, and
-/// prints the tree with prettyplease. The file is dropped when the walk found an error, a hook's
-/// or the rule's; a warning keeps it. Nothing in the output depends on a hasher or on the order the
-/// caller passed the packages in.
+/// prints the tree with prettyplease. Each unresolved type, value or directive the walk reaches is
+/// `smear::codegen::unresolved`, where it stands, on a definition that emits no item too. The file
+/// is dropped when the walk found an error, a hook's or the rule's; a warning keeps it. Nothing in
+/// the output depends on a hasher or on the order the caller passed the packages in.
 ///
 /// `texts` are the analysis's sources bound to the packages it was made from
 /// ([`SourceMap::bind`](crate::graphqlx::SourceMap::bind)). This release reads none of them.
@@ -270,6 +274,9 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   filed: Vec<Vec<Filed>>,
   /// The printed file, once `end` has run.
   file: Option<String>,
+  /// Each location an unresolved shape was reported at, so that the copies of one default report
+  /// it once.
+  unresolved: BTreeSet<(u32, Option<(usize, usize)>)>,
 }
 
 impl<'g, G: Generator + ?Sized> Driver<'g, G> {
@@ -283,7 +290,30 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       tables: None,
       filed: Vec::new(),
       file: None,
+      unresolved: BTreeSet::new(),
     }
+  }
+
+  /// Reports `smear::codegen::unresolved` at `at`, with `message`, unless it was reported there.
+  fn report_unresolved(&mut self, cx: &mut Cx<'_>, at: Location, message: &'static str) {
+    let key = (
+      at.source(),
+      at.span().map(|span| (span.start(), span.end())),
+    );
+    if !self.unresolved.insert(key) {
+      return;
+    }
+    let kind = DiagnosticKind::Unresolved;
+    cx.report(
+      Diagnostic::builder(kind.code(), at)
+        .severity(kind.severity())
+        .message(message)
+        .help(
+          "the analysis refused it under a code this run waives, and smear-codegen writes no Rust \
+           for what did not resolve: correct the schema and analyze again",
+        )
+        .build(),
+    );
   }
 
   /// The tables `begin` built.
@@ -309,6 +339,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     });
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
     self.file = None;
+    self.unresolved = BTreeSet::new();
   }
 
   fn enter_def(&mut self, cx: &mut Cx<'_>, id: DefId) {
@@ -368,6 +399,41 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         owner: Some(id),
         item,
       }));
+    }
+  }
+
+  // Each unresolved shape the walk reaches, wherever it stands: a waived code that left one in a
+  // definition no hook reads, a scalar's or a directive's, would leave it unread otherwise.
+
+  fn type_expr(&mut self, cx: &mut Cx<'_>, ty: TypeExprId) {
+    let model = cx.model();
+    let occurrence = model.type_expr(ty);
+    // A tree that holds an unresolved occurrence has the unresolved type all the way up, so an
+    // occurrence that resolved is reported only when nothing written in it has that type.
+    let unresolved = |ty| matches!(model.ty(ty).kind(), TyKind::Unresolved);
+    let own = matches!(occurrence.kind(), TypeExprKind::Unresolved)
+      || (unresolved(occurrence.ty())
+        && !written_in(occurrence).any(|child| unresolved(model.type_expr(child).ty())));
+    if own {
+      self.report_unresolved(cx, occurrence.location(), "this type did not resolve");
+    }
+  }
+
+  fn value(&mut self, cx: &mut Cx<'_>, value: ValueId) {
+    let value = cx.model().value(value);
+    if matches!(value.kind(), ValueKind::Unresolved) {
+      self.report_unresolved(cx, value.location(), "this value did not resolve");
+    }
+  }
+
+  fn application(&mut self, cx: &mut Cx<'_>, application: ApplicationId) {
+    let application = cx.model().application(application);
+    if matches!(application.directive(), Resolution::Unresolved) {
+      self.report_unresolved(
+        cx,
+        application.path_location(),
+        "this directive did not resolve",
+      );
     }
   }
 
@@ -447,6 +513,15 @@ fn emit(
       )
       .build(),
   );
+}
+
+/// The occurrences written in `occurrence`: its arguments as written, or a list's element.
+fn written_in(occurrence: TypeExpr<'_>) -> impl Iterator<Item = TypeExprId> + '_ {
+  let element = match occurrence.kind() {
+    TypeExprKind::List(element) => Some(element),
+    _ => None,
+  };
+  occurrence.written_args().iter().copied().chain(element)
 }
 
 /// `tokens` as the items they spell, in order.
