@@ -573,7 +573,7 @@ fn repr_on_the_schema_names_its_type_with_for() {
   );
 
   let analysis = analyze_text(
-    "schema @repr(for: bytes, lang: \"rust\", type: \"smol_bytes::Bytes\") {\n  query: Query\n}\n\
+    "schema @repr(for: bytes, lang: \"rust\", type: \"packvec::Vec<u8>\") {\n  query: Query\n}\n\
      type Query {\n  x: Int\n}\nextend schema @repr(for: string, lang: \"rust\", type: \"String\")\n",
   );
   assert!(
@@ -674,7 +674,7 @@ fn the_schemas_for_and_lang_are_written_once() {
 #[test]
 fn repr_is_read_off_its_applications() {
   let analysis = analyze_text(
-    "schema @repr(for: bytes, lang: \"rust\", type: \"smol_bytes::Bytes\") {\n  query: Query\n}\n\
+    "schema @repr(for: bytes, lang: \"rust\", type: \"packvec::Vec<u8>\") {\n  query: Query\n}\n\
      type Query {\n  x: Int @repr(lang: \"rust\", type: \"i64\")\n}\n",
   );
   assert!(
@@ -706,11 +706,7 @@ fn repr_is_read_off_its_applications() {
   );
   assert_eq!(
     shown_arguments(model, on_schema),
-    [
-      "lang: \"rust\"",
-      "type: \"smol_bytes::Bytes\"",
-      "for: bytes"
-    ]
+    ["lang: \"rust\"", "type: \"packvec::Vec<u8>\"", "for: bytes"]
   );
 }
 

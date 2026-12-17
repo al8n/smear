@@ -12,7 +12,7 @@ Blazing fast, zero-copy lexer for GraphQL and GraphQL-like DSLs.
 
 - **True Zero-Copy**: All tokens hold slices into the original source—no string allocations
 - **Dual Token Streams**: Choose `SyntacticToken` (fast, skips trivia) for servers or `LosslessToken` (complete, preserves formatting) for tooling
-- **Generic Over Source Types**: Works with `&str`, `&[u8]`, `bytes::Bytes`, `hipstr::{HipStr, HipByt}`, smol-bytes 0.2's `Bytes` and `Utf8Bytes`, and custom types
+- **Generic Over Source Types**: Works with `&str`, `&[u8]`, `bytes::Bytes`, `hipstr::{HipStr, HipByt}`, packvec 0.1's `Vec<u8, S>` and `Utf8Vec<S>`, and custom types
 - **Draft Spec Compliant**: Fully implements GraphQL draft specification lexical grammar
 - **GraphQLx Support**: Extended tokens for generics, `use` items, namespacing, and more
 - **`no_std` Compatible**: Two independent tiers, `std` and `alloc`. With neither the crate still compiles and keeps `hints`, `keywords`, `limits` and `punctuator`; the lexers need `std` or `alloc`
@@ -101,7 +101,7 @@ let tokens = Lexer::<&str>::new(source);
 
 ### Byte Slices (`&[u8]`)
 
-For binary protocols, or input not yet known to be UTF-8. A byte source is not validated as UTF-8 wholesale, but its string literals and comments must be well-formed UTF-8: an inline or block string literal that is not is refused with `StringError::UnsupportedCharacter`, a comment with `LexerErrorData::UnknownLexeme`, one error per ill-formed sequence, at that sequence's span, up to sixteen. Past sixteen, one `StringError::Omitted` in a literal's record and one `LexerErrorData::Omitted` in a comment's count the rest. `bytes::Bytes`, `bstr::BStr`, `hipstr::HipByt` and smol-bytes' two `Bytes` are byte sources too and follow the same rule.
+For binary protocols, or input not yet known to be UTF-8. A byte source is not validated as UTF-8 wholesale, but its string literals and comments must be well-formed UTF-8: an inline or block string literal that is not is refused with `StringError::UnsupportedCharacter`, a comment with `LexerErrorData::UnknownLexeme`, one error per ill-formed sequence, at that sequence's span, up to sixteen. Past sixteen, one `StringError::Omitted` in a literal's record and one `LexerErrorData::Omitted` in a comment's count the rest. `bytes::Bytes`, `bstr::BStr`, `hipstr::HipByt` and packvec's `Vec<u8, S>` are byte sources too and follow the same rule.
 
 ```rust,ignore
 use smear_lexer::graphql::syntactic::Lexer;
@@ -145,20 +145,20 @@ let source = HipStr::from("{ field }");
 let tokens = Lexer::<HipStr>::new(source);
 ```
 
-### `smol-bytes` Types
+### `packvec` Types
 
-Enable the `smol-bytes_0_2` feature for smol-bytes 0.2's inline-optimized buffers, `Bytes` and `Utf8Bytes`, each in a shared and a compact form (`smol_bytes::shared::Bytes`, `smol_bytes::compact::Bytes`, `smol_bytes::Utf8Bytes`, `smol_bytes::compact::Utf8Bytes`). The two `Utf8Bytes` are text sources; the two `Bytes` are byte sources and follow the UTF-8 rule above.
+Enable the `packvec_0_1` feature for packvec 0.1's inline-optimized handles, `Vec<u8, S>` and `Utf8Vec<S>`, where `S` is the inline budget in bytes (`packvec::Vec<u8>` and `packvec::Utf8Bytes` are the default budget). `Utf8Vec<S>` is a text source at every budget; `Vec<u8, S>` is a byte source at every budget and follows the UTF-8 rule above. The lossless lexer copies each token into the handle, so it takes the budgets that are `packvec::SharedSize`, which hold a token of any length; a one-word budget such as `Utf8BytesN<8>` is refused at compile time.
 
 ```toml
 [dependencies]
-smear-lexer = { version = "0.0.1", default-features = false, features = ["std", "graphql", "smol-bytes_0_2"] }
+smear-lexer = { version = "0.0.1", default-features = false, features = ["std", "graphql", "packvec_0_1"] }
 ```
 
 ```rust,ignore
 use smear_lexer::graphql::syntactic::Lexer;
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
-let source = Utf8Bytes::from("{ field }");
+let source = Utf8Bytes::copy_from_str("{ field }");
 let tokens = Lexer::<Utf8Bytes>::new(source);
 ```
 
@@ -249,14 +249,14 @@ belong to the layers above (`parser`, `validator`, `proto`, `rowan_0_17`, …).
 | `bytes_1` | Support `bytes::Bytes` source type, from `bytes` 1. Implies no tier | |
 | `bstr_1` | Support `bstr::BStr` source type, from `bstr` 1. Implies no tier | |
 | `hipstr_0_8` | Support `hipstr::{HipStr, HipByt}` source type, from `hipstr` 0.8. Implies no tier | |
-| `smol-bytes_0_2` | Support smol-bytes 0.2 `smol_bytes::{Bytes, Utf8Bytes}` and `smol_bytes::compact::{Bytes, Utf8Bytes}` source types. Implies no tier | |
+| `packvec_0_1` | Support packvec 0.1 `packvec::{Vec<u8, S>, Utf8Vec<S>}` source types, at any inline budget. Implies no tier | |
 
 No feature but `default` switches a tier on, neither a capability (`graphql`, `graphqlx`) nor a
 dependency feature, so a `default-features = false` consumer names `std` or `alloc` itself.
 
 The four dependency features carry the major of the crate they enable, and the dependency is named
 the same way, so a second major of one of them can be added beside it. The unversioned names —
-`bytes`, `bstr`, `hipstr` and `smol-bytes` — are aliases for the current version: each enables
+`bytes`, `bstr`, `hipstr` and `packvec` — are aliases for the current version: each enables
 its versioned feature and nothing else.
 
 ## Performance Characteristics

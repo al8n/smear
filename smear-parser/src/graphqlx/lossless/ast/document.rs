@@ -7,8 +7,8 @@
 //! # A document sorts its entries by kind
 //!
 //! `apollo-parser` gives a document one `definitions()` over a generated `Definition` union enum.
-//! This layer has no union, so a document exposes one iterator per entry kind — twenty for the
-//! mixed root, eighteen for the SDL-only one, and the same eighteen for a module's body. Complete
+//! This layer has no union, so a document exposes one iterator per entry kind — twenty-two for
+//! the mixed root, twenty for the SDL-only one, and the same twenty for a module's body. Complete
 //! and checkable, but it loses document order **across** kinds; a formatter walks
 //! [`syntax`](Document::syntax)`().children()` instead. See `ast/value.rs`'s module docs for the
 //! same ruling and the same Phase B answer.
@@ -30,9 +30,9 @@ use crate::{
     kinds::SyntaxKind as K,
     lossless::ast::{
       definition::{
-        DirectiveDefinition, EnumTypeDefinition, InputObjectTypeDefinition,
+        ConstDefinition, DirectiveDefinition, EnumTypeDefinition, InputObjectTypeDefinition,
         InterfaceTypeDefinition, ObjectTypeDefinition, ScalarTypeDefinition, SchemaDefinition,
-        UnionTypeDefinition,
+        TypeAliasDefinition, UnionTypeDefinition,
       },
       executable::{FragmentDefinition, OperationDefinition},
       extension::{
@@ -91,6 +91,10 @@ ast_node!(
     schema_extensions: many SchemaExtension,
     /// Every directive extension in the body, in order.
     directive_extensions: many DirectiveExtension,
+    /// Every constant the body defines, in order.
+    const_definitions: many ConstDefinition,
+    /// Every type alias the body defines, in order.
+    type_alias_definitions: many TypeAliasDefinition,
   }
 );
 
@@ -139,6 +143,10 @@ ast_node!(
     schema_extensions: many SchemaExtension,
     /// Every directive extension in the document, in order.
     directive_extensions: many DirectiveExtension,
+    /// Every constant the document defines, in order.
+    const_definitions: many ConstDefinition,
+    /// Every type alias the document defines, in order.
+    type_alias_definitions: many TypeAliasDefinition,
   }
 );
 
@@ -188,5 +196,9 @@ ast_node!(
     schema_extensions: many SchemaExtension,
     /// Every directive extension in the document, in order.
     directive_extensions: many DirectiveExtension,
+    /// Every constant the document defines, in order.
+    const_definitions: many ConstDefinition,
+    /// Every type alias the document defines, in order.
+    type_alias_definitions: many TypeAliasDefinition,
   }
 );

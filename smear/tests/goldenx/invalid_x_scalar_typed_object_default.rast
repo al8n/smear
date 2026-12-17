@@ -1,0 +1,27 @@
+Root@0..22
+  Document@0..22
+    ScalarTypeDefinition@0..13
+      Name@0..6 "scalar"
+      Space@6..7 " "
+      DefinitionName@7..9
+        Name@7..8 "S"
+        Space@8..9 " "
+      DefaultValue@9..13
+        Equal@9..10 "="
+        Space@10..11 " "
+        EnumValue@11..13
+          Path@11..13
+            Name@11..12 "A"
+            Space@12..13 " "
+    LBrace@13..14 "{"
+    Space@14..15 " "
+    Alias@15..17
+      Name@15..16 "x"
+      Colon@16..17 ":"
+    Space@17..18 " "
+    Error@18..19
+      Int@18..19 "1"
+    Space@19..20 " "
+    Error@20..21
+      RBrace@20..21 "}"
+    Newline@21..22 "\n"

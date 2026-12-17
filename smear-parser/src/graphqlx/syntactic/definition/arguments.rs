@@ -9,8 +9,15 @@ fn decide_paren_tail<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   Ok(match peeked.pop_front() {
@@ -27,8 +34,15 @@ fn decide_lparen_opener<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   Ok(match peeked.pop_front() {
@@ -44,8 +58,10 @@ definition_parser!(
   pub arguments_definition,
   inp,
   ArgumentsDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
+    // `()` is refused at its `)`, where the lossless layer reports it.
+    refuse_empty_delimited(inp, Delimiters::Parens, Expectation::Name)?;
     input_value_definition
       .repeated_while::<_, U1>(decide_paren_tail::<Src, Ctx>)
       .at_least(1)
@@ -64,7 +80,7 @@ definition_parser!(
   pub try_arguments_definition,
   inp,
   ParseAttempt<ArgumentsDefinition<GraphqlxSlice<'inp, Src>>>,
-  [contextual],
+  [contextual, expressions],
   {
     arguments_definition
       .peek_then_try::<_, U1>(decide_lparen_opener::<Src, Ctx>)
@@ -79,5 +95,5 @@ impl_definition_api!(
   S,
   ArgumentsDefinition<S>,
   arguments_definition,
-  [contextual]
+  [contextual, expressions]
 );

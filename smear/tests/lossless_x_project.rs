@@ -250,6 +250,39 @@ fn boundaries(src: &str) -> Vec<usize> {
   out
 }
 
+/// `src` with `pad` at `marks`: at every one, but that **a comma is no padding inside a block** —
+/// between an outermost `const { … }` block's braces the lexer reads it as a separator.
+fn pad_at(src: &str, marks: &[usize], pad: &str) -> String {
+  if pad != "," {
+    return inject(src, marks, pad);
+  }
+  let blocks: Vec<(usize, usize)> = parse_document(src)
+    .syntax()
+    .descendants()
+    .filter(|node| {
+      node.kind() == K::ConstBlock
+        && !node
+          .ancestors()
+          .skip(1)
+          .any(|ancestor| ancestor.kind() == K::ConstBlock)
+    })
+    .map(|node| {
+      let range = node.text_range();
+      (usize::from(range.start()), usize::from(range.end()))
+    })
+    .collect();
+  let kept: Vec<usize> = marks
+    .iter()
+    .copied()
+    .filter(|&mark| {
+      !blocks
+        .iter()
+        .any(|&(start, end)| start < mark && mark < end)
+    })
+    .collect();
+  inject(src, &kept, pad)
+}
+
 /// Every node type named in a `Debug` rendering, as `tests/support/span_extent.rs` reads them.
 fn owners(dump: &str) -> BTreeSet<String> {
   extent::owners(&extent::spans_of(dump))
@@ -293,7 +326,7 @@ fn the_projection_equals_the_parse_over_the_shared_corpus() {
     for (form, source) in std::iter::once(("compact", src.clone())).chain(
       ALPHABET
         .iter()
-        .map(|(form, pad)| (*form, inject(src, &marks, pad))),
+        .map(|(form, pad)| (*form, pad_at(src, &marks, pad))),
     ) {
       let expected = oracle(&source).unwrap_or_else(|e| {
         panic!("{name} ({form}): the syntactic parser rejects a valid corpus entry: {e:?}")
@@ -362,7 +395,7 @@ fn the_executable_projection_equals_the_parse_over_the_shared_corpus() {
     for (form, source) in std::iter::once(("compact", src.clone())).chain(
       ALPHABET
         .iter()
-        .map(|(form, pad)| (*form, inject(src, &marks, pad))),
+        .map(|(form, pad)| (*form, pad_at(src, &marks, pad))),
     ) {
       let expected = executable_oracle(&source).unwrap_or_else(|e| {
         panic!("{name} ({form}): the syntactic parser rejects an executable corpus entry: {e:?}")
@@ -433,7 +466,7 @@ fn the_type_system_projection_equals_the_parse_over_the_shared_corpus() {
     for (form, source) in std::iter::once(("compact", src.clone())).chain(
       ALPHABET
         .iter()
-        .map(|(form, pad)| (*form, inject(src, &marks, pad))),
+        .map(|(form, pad)| (*form, pad_at(src, &marks, pad))),
     ) {
       let expected = type_system_oracle(&source).unwrap_or_else(|e| {
         panic!("{name} ({form}): the syntactic parser rejects a type-system corpus entry: {e:?}")
@@ -1034,6 +1067,41 @@ fn a_field_definition_keeps_its_description_inside_its_own_span() {
   );
 }
 
+/// A field's default projects between its type and its directives, spanning from its `=`, and
+/// the projection equals the parse wherever a field writes one.
+#[test]
+fn a_field_definitions_default_projects_between_its_type_and_its_directives() {
+  for src in [
+    "type T { f: Int = 1 @d }",
+    "type T { f: Shape = Circle { r: 1 } g: Int }",
+    "type T { f(a: Int = 1): Int = 2 }",
+  ] {
+    let projected = project(&parse_document(src), src).expect("projects");
+    assert_eq!(projected, oracle(src).expect("parses"), "{src}");
+  }
+
+  let src = "type T { f: Int = 1 @d }";
+  let projected = project(&parse_document(src), src).expect("projects");
+  let object = projected.definitions()[0]
+    .try_unwrap_definition_ref()
+    .expect("a definition")
+    .node()
+    .try_unwrap_type_system_ref()
+    .expect("a type-system definition")
+    .try_unwrap_type_ref()
+    .expect("a type definition")
+    .try_unwrap_object_ref()
+    .expect("an object type");
+  let field = &object
+    .fields_definition()
+    .expect("a fields definition")
+    .target()
+    .field_definitions()[0];
+  let default = field.default_value().expect("a default");
+  assert_eq!((default.span().start(), default.span().end()), (16, 19));
+  assert!(field.directives().is_some());
+}
+
 #[test]
 fn a_variable_definition_hoists_where_a_field_definition_does_not() {
   // The fourth described node below document level, and the one that follows the *document*
@@ -1436,25 +1504,25 @@ fn a_gap_token_is_a_hole_the_scan_sees() {
   for (what, src, parent, at) in [
     (
       "beside a complete definition",
-      "type T { f: Int } %",
+      "type T { f: Int } ?",
       K::Document,
       18..19,
     ),
     (
       "inside a fields block",
-      "type T { % f: Int }",
+      "type T { ? f: Int }",
       K::FieldsDefinition,
       9..10,
     ),
     (
       "inside an argument list",
-      "type T @d(a: 1 %) { f: Int }",
+      "type T @d(a: 1 ?) { f: Int }",
       K::Arguments,
       15..16,
     ),
     (
       "inside a list value",
-      "type T @d(a: [1 %]) { f: Int }",
+      "type T @d(a: [1 ?]) { f: Int }",
       K::ListValue,
       16..17,
     ),
@@ -1488,8 +1556,8 @@ fn a_gap_token_is_a_hole_the_scan_sees() {
 
   // A gap the parser leaves beside the *document node* is a child of `Root`, which is the shape
   // smear #57 produces and the reason the scan starts at the root rather than at the document.
-  let parse = parse_executable_document("%");
-  let refusal = project_executable_document(&parse, "%")
+  let parse = parse_executable_document("?");
+  let refusal = project_executable_document(&parse, "?")
     .map(|_| ())
     .expect_err("a gap under the root is still a hole");
   assert_eq!(
@@ -2043,6 +2111,96 @@ fn a_module_in_an_executable_document_refuses() {
   }
 }
 
+/// Whether `parse`'s tree is whole: no `Error` and no `Gap` in it, so that what the walk refuses is
+/// the shape the parser built, and not a hole the preflight refuses first.
+fn whole(parse: &smear::parser::graphqlx::lossless::Parse) -> bool {
+  !parse
+    .syntax()
+    .descendants_with_tokens()
+    .any(|element| matches!(element.kind(), K::Error | K::Gap))
+}
+
+#[test]
+fn a_default_an_object_or_an_input_object_writes_refuses() {
+  // Neither writes a default: each derives its own from its fields. The lossless production
+  // reports the `=` and reads the default whole, into a `DefaultValue` as the definition's last
+  // child, so the walk meets a child the definition has no place for and refuses it there.
+  for (src, owner) in [
+    ("type T { a: Int } = x", K::ObjectTypeDefinition),
+    ("type A @d = B", K::ObjectTypeDefinition),
+    ("input I { a: Int } = {}", K::InputObjectTypeDefinition),
+  ] {
+    let parse = parse_document(src);
+    assert!(
+      parse.has_errors(),
+      "{src}: the lossless parser must report it"
+    );
+    assert!(
+      oracle(src).is_err(),
+      "{src}: the syntactic parser must refuse it"
+    );
+    assert!(whole(&parse), "{src}: the default must be read whole");
+    assert_eq!(
+      refuse(src),
+      ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(owner, K::DefaultValue)),
+      "{src}"
+    );
+  }
+}
+
+#[test]
+fn a_typed_object_at_an_items_end_refuses() {
+  // No typed object stands at the top of an item's value, since its `{` is where the next item may
+  // begin. Where no query may begin, at a type-system root, the parser reports the `{` and reads
+  // the typed object whole, so the walk meets one under the `DefaultValue` and refuses it there.
+  for src in [
+    "scalar S = Circle { r: 1 }",
+    "\"d\" scalar S = A { x: 1 }",
+    "enum E { A } = Box<i32> { v: 1 }",
+    "union U = A | B = A { x: 1 }",
+    "interface I { a: Int } = Impl { a: 1 }",
+  ] {
+    let parse = parse_type_system_document(src);
+    assert!(
+      parse.has_errors(),
+      "{src}: the lossless parser must report it"
+    );
+    assert!(
+      type_system_oracle(src).is_err(),
+      "{src}: the syntactic parser must refuse it"
+    );
+    assert!(whole(&parse), "{src}: the typed object must be read whole");
+    let kind = project_type_system_document(&parse, src)
+      .map(|_| ())
+      .expect_err("the projection was expected to refuse")
+      .kind()
+      .clone();
+    assert_eq!(
+      kind,
+      ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::DefaultValue, K::TypedObjectValue)),
+      "{src}"
+    );
+  }
+  // Type arguments in front of the `{` are refused at the mixed root too.
+  assert_eq!(
+    refuse("scalar S = Box<i32> { v: 1 }"),
+    ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::DefaultValue, K::TypedObjectValue))
+  );
+  // Where a query may begin, a bare path's `{` is the next item's: the path is the default.
+  let src = "scalar S = A\n{ x }";
+  assert!(project(&parse_document(src), src).is_ok(), "{src}");
+  // Inside a block or an aggregate, a typed object is a member's, and projects.
+  for src in [
+    "scalar S = const { Circle { r: 1 } }",
+    "scalar S = [Circle { r: 1 }]",
+    "scalar S = { a: Circle { r: 1 } }",
+  ] {
+    let parse = parse_type_system_document(src);
+    assert!(!parse.has_errors(), "{src}");
+    assert!(project_type_system_document(&parse, src).is_ok(), "{src}");
+  }
+}
+
 #[test]
 fn a_where_clause_with_nothing_to_constrain_refuses() {
   // The AST can only hold a `where` inside a `Constrained`, so a clause whose target the tree does
@@ -2055,6 +2213,45 @@ fn a_where_clause_with_nothing_to_constrain_refuses() {
       "the fields a where clause constrains"
     ))
   );
+}
+
+/// A union's default with no members in front of it is a tree no syntactic parse makes, since the
+/// first `=` after a union's name opens its members. The projection refuses it as it refuses a
+/// `where` clause with no members, and the same default behind members projects.
+#[test]
+fn a_union_default_with_no_members_refuses() {
+  let mut tree = Tree::new();
+  tree.open(K::Document);
+  tree.open(K::UnionTypeDefinition);
+  tree.token(K::Name, "union").token(K::Space, " ");
+  tree
+    .open(K::DefinitionName)
+    .token(K::Name, "U")
+    .token(K::Space, " ")
+    .close();
+  tree.open(K::DefaultValue);
+  tree.token(K::Equal, "=").token(K::Space, " ");
+  tree.open(K::IntValue).token(K::Int, "1").close();
+  tree.close();
+  tree.close();
+  tree.close();
+  let node = tree.finish();
+  let text = node.text().to_string();
+  let error = DocumentNode::cast_node(node)
+    .expect("a Document")
+    .to_ast(&text)
+    .map(|_| ())
+    .expect_err(&text);
+  assert_eq!(
+    error.kind(),
+    &ProjectErrorKind::MissingChild(MissingChild::new(
+      K::UnionTypeDefinition,
+      "the members a default follows"
+    )),
+    "{text}"
+  );
+  let src = "union U = A = 1";
+  assert!(project(&parse_document(src), src).is_ok(), "{src}");
 }
 
 #[test]
@@ -2416,8 +2613,8 @@ fn the_recovering_projector_refuses_a_pair_it_is_not_a_projection_of() {
 #[test]
 fn a_gap_beside_the_document_node_is_counted() {
   for (what, src, projected, skipped) in [
-    ("a gap beside an empty document node", "%", 0, 1),
-    ("a gap inside the document node", "{ a } %", 1, 1),
+    ("a gap beside an empty document node", "?", 0, 1),
+    ("a gap inside the document node", "{ a } ?", 1, 1),
     ("no document node at all", "{ a }\nquery Bad(", 1, 3),
     ("only trivia", "# nothing\n", 0, 0),
     ("nothing at all", "", 0, 0),
@@ -2440,8 +2637,8 @@ fn a_gap_beside_the_document_node_is_counted() {
 
   // The SDL door is the same walk with a different root kind, so it is the same defect and the
   // same repair; a gate that proved it of one root would be proving it of half the code.
-  let parse = parse_type_system_document("%");
-  let (ast, recovery) = project_type_system_document_recovered(&parse, "%")
+  let parse = parse_type_system_document("?");
+  let (ast, recovery) = project_type_system_document_recovered(&parse, "?")
     .expect("a parse projects against its own text");
   assert_eq!(ast.definitions().len(), 0);
   assert_eq!(recovery, Recovery::new(0, 1));
@@ -2685,7 +2882,7 @@ fn a_stray_token_a_shape_does_not_spell_refuses() {
 
 #[test]
 fn a_name_token_spelled_as_a_number_refuses() {
-  // The leaf table's fourth row. The range comes from a token the *tree* labelled `Name`, so the
+  // The leaf table's `Name` row. The range comes from a token the *tree* labelled `Name`, so the
   // bytes under it are whatever the caller wrote; `Name("1")` is a value no source produces, and
   // `smear_lexer::graphqlx::identifier` — the shipped scanner, whole-slice — is what says so.
   let text = "scalar 1";
@@ -2729,13 +2926,219 @@ fn a_null_value_over_another_identifier_refuses() {
 
 #[test]
 fn a_string_leaf_without_its_quotes_refuses() {
-  // The leaf table's third row, measured rather than assumed: `LitStr::try_from` is the string
+  // The leaf table's string row, measured rather than assumed: `LitStr::try_from` is the string
   // sub-lexer, and an image with no quotes is not a string literal to it.
   let (node, text) = scalar_with_literal(K::StringValue, K::InlineString, "abc");
   assert_eq!(
     refuse_tree(node, &text),
     ProjectErrorKind::MalformedToken(K::InlineString),
     "the decoder refuses a malformed image rather than trusting the node's label"
+  );
+}
+
+#[test]
+fn a_char_leaf_that_spells_two_characters_refuses() {
+  // The leaf table's `Char` row: `LitChar::try_from` is the shipped scanner, whole-slice, and a
+  // literal of two characters is no `char` literal to it, whatever kind the tree labels it.
+  let (node, text) = scalar_with_literal(K::CharValue, K::Char, "'ab'");
+  assert_eq!(
+    refuse_tree(node, &text),
+    ProjectErrorKind::MalformedToken(K::Char),
+    "a char literal is re-cooked through the lexer's own door"
+  );
+
+  // A literal the scanner reads projects to the parse, its escape applied.
+  let src = "scalar S @d(n: '\\n')";
+  assert_eq!(
+    project(&parse_document(src), src).expect("a char argument projects"),
+    oracle(src).expect("and the parser agrees")
+  );
+}
+
+#[test]
+fn a_typed_form_named_what_the_value_head_reads_otherwise_refuses() {
+  // The tree of `Point {}` with its type spelled `const`: both parsers read those bytes as an
+  // empty block, so a typed object named `const` is no value either builds.
+  let typed_object = |ty: &str| {
+    let text = std::format!("scalar S@d(n:{ty}{{}})");
+    let mut tree = Tree::new();
+    tree.open(K::Document);
+    tree.open(K::ScalarTypeDefinition);
+    tree.token(K::Name, "scalar").token(K::Space, " ");
+    tree.open(K::DefinitionName).token(K::Name, "S").close();
+    tree.one_argument("n", |tree| {
+      tree.open(K::TypedObjectValue);
+      tree.open(K::TypePath).path(ty).close();
+      tree.token(K::LBrace, "{").token(K::RBrace, "}");
+      tree.close();
+    });
+    tree.close();
+    tree.close();
+    (tree.finish(), text)
+  };
+  let (tree, text) = typed_object("const");
+  assert_eq!(
+    refuse_tree(tree, &text),
+    ProjectErrorKind::SemanticRule("a bare `const` before `{` opens a block, not a typed object")
+  );
+  let (tree, text) = typed_object("true");
+  assert_eq!(
+    refuse_tree(tree, &text),
+    ProjectErrorKind::SemanticRule(
+      "a typed form's type may not begin with `true`, `false` or `null`"
+    )
+  );
+  // The control: a type the value head reads as a path is a typed object.
+  let (tree, text) = typed_object("Point");
+  assert!(
+    DocumentNode::cast_node(tree)
+      .expect("the synthetic root is a Document")
+      .to_ast(&text)
+      .is_ok(),
+    "{text}"
+  );
+}
+
+#[test]
+fn a_signed_number_inside_a_block_refuses() {
+  // Inside a block the scanner reads no sign into a number, so neither parser builds a block whose
+  // operand is `-1`; a tree that puts one there is refused at the leaf.
+  let block = |node: K, token: K, literal: &str| {
+    let text = std::format!("scalar S@d(n:const{{{literal}}})");
+    let mut tree = Tree::new();
+    tree.open(K::Document);
+    tree.open(K::ScalarTypeDefinition);
+    tree.token(K::Name, "scalar").token(K::Space, " ");
+    tree.open(K::DefinitionName).token(K::Name, "S").close();
+    tree.one_argument("n", |tree| {
+      tree.open(K::ConstBlock);
+      tree.token(K::Name, "const").token(K::LBrace, "{");
+      tree.open(K::Expression);
+      tree.open(node).token(token, literal).close();
+      tree.close();
+      tree.token(K::RBrace, "}");
+      tree.close();
+    });
+    tree.close();
+    tree.close();
+    (tree.finish(), text)
+  };
+  let (tree, text) = block(K::IntValue, K::Int, "-1");
+  assert_eq!(
+    refuse_tree(tree, &text),
+    ProjectErrorKind::MalformedToken(K::Int)
+  );
+  let (tree, text) = block(K::FloatValue, K::Float, "-1.5");
+  assert_eq!(
+    refuse_tree(tree, &text),
+    ProjectErrorKind::MalformedToken(K::Float)
+  );
+  // The control: an unsigned operand is the block's, and outside a block a signed one projects.
+  let (tree, text) = block(K::IntValue, K::Int, "1");
+  assert!(
+    DocumentNode::cast_node(tree)
+      .expect("the synthetic root is a Document")
+      .to_ast(&text)
+      .is_ok(),
+    "{text}"
+  );
+  let (tree, text) = scalar_with_literal(K::IntValue, K::Int, "-1");
+  assert!(
+    DocumentNode::cast_node(tree)
+      .expect("the synthetic root is a Document")
+      .to_ast(&text)
+      .is_ok(),
+    "{text}"
+  );
+}
+
+#[test]
+fn a_path_and_an_object_after_it_are_one_typed_object_outside_a_block() {
+  // A caller can split `RED {x: 1}` into two members of a schema list, or into an entry's value
+  // and the next entry's key. Outside a block the `,` is trivia and an object right after a path
+  // makes it a typed object's type, so both parsers build one typed object and neither shape.
+  let in_argument = |text: &str, value: &dyn Fn(&mut Tree)| {
+    let mut tree = Tree::new();
+    tree.open(K::Document);
+    tree.open(K::ScalarTypeDefinition);
+    tree.token(K::Name, "scalar").token(K::Space, " ");
+    tree.open(K::DefinitionName).token(K::Name, "S").close();
+    tree.one_argument("n", |tree| value(tree));
+    tree.close();
+    tree.close();
+    (tree.finish(), text.to_string())
+  };
+  let object = |tree: &mut Tree| {
+    tree.open(K::ObjectValue).token(K::LBrace, "{");
+    tree
+      .open(K::ObjectField)
+      .token(K::Name, "x")
+      .token(K::Colon, ":");
+    tree.open(K::IntValue).token(K::Int, "1").close();
+    tree.close();
+    tree.token(K::RBrace, "}").close();
+  };
+  let path = |tree: &mut Tree| {
+    tree.open(K::EnumValue).path("RED").close();
+  };
+  let one = |tree: &mut Tree| {
+    tree.open(K::IntValue).token(K::Int, "1").close();
+  };
+
+  let (tree, text) = in_argument("scalar S@d(n:[RED,{x:1}])", &|tree: &mut Tree| {
+    tree.open(K::ListValue).token(K::LBracket, "[");
+    path(tree);
+    tree.token(K::Comma, ",");
+    object(tree);
+    tree.token(K::RBracket, "]").close();
+  });
+  assert!(
+    matches!(
+      refuse_tree(tree, &text),
+      ProjectErrorKind::UnexpectedChild(_)
+    ),
+    "{text}"
+  );
+  let (tree, text) = in_argument("scalar S@d(n:map!{1=>RED,{x:1}=>1})", &|tree: &mut Tree| {
+    tree.open(K::MapValue);
+    tree
+      .token(K::Name, "map")
+      .token(K::Bang, "!")
+      .token(K::LBrace, "{");
+    tree.open(K::MapEntry);
+    one(tree);
+    tree.token(K::FatArrow, "=>");
+    path(tree);
+    tree.close();
+    tree.token(K::Comma, ",");
+    tree.open(K::MapEntry);
+    object(tree);
+    tree.token(K::FatArrow, "=>");
+    one(tree);
+    tree.close();
+    tree.token(K::RBrace, "}").close();
+  });
+  assert!(
+    matches!(
+      refuse_tree(tree, &text),
+      ProjectErrorKind::UnexpectedChild(_)
+    ),
+    "{text}"
+  );
+  // The control: a path and a member that is no object are two members.
+  let (tree, text) = in_argument("scalar S@d(n:[RED,1])", &|tree: &mut Tree| {
+    tree.open(K::ListValue).token(K::LBracket, "[");
+    path(tree);
+    tree.token(K::Comma, ",");
+    one(tree);
+    tree.token(K::RBracket, "]").close();
+  });
+  assert!(
+    DocumentNode::cast_node(tree)
+      .expect("the synthetic root is a Document")
+      .to_ast(&text)
+      .is_ok(),
+    "{text}"
   );
 }
 
@@ -3522,10 +3925,12 @@ enum Absent {
 /// `recover::unclosed_*::<…>` one), a probe that reaches it with a hole-free tree, the root, what
 /// the projection answers, and what the site leaves out.
 ///
-/// One site builds no hole and still has no hole-free probe, and its row answers `hole`: see the
-/// `executable.rs` report row for a variables definition. A `hole` measures nothing of the site
-/// itself, so what holds its arm is `recovery_graphqlx.rs`'s
-/// `an_unclosed_variables_definition_leaves_the_operation_after_the_brace`.
+/// Two sites build no hole and still have no hole-free probe, and their rows answer `hole`: the
+/// `executable.rs` report row for a variables definition, and the `definition.rs` report row for a
+/// field's arguments definition. A `hole` measures nothing of the site itself, so what holds their
+/// arms is `recovery_graphqlx.rs`'s
+/// `an_unclosed_variables_definition_leaves_the_operation_after_the_brace` and
+/// `an_unclosed_arguments_definition_leaves_the_definition_after_the_brace`.
 type Site = (
   &'static str,
   &'static str,
@@ -3887,8 +4292,35 @@ const SITES: &[Site] = &[
     "UnexpectedChild Document Name",
     Absent::Token(K::ArgumentsDefinition, ")"),
   ),
-  // A field wants its `:` after the list and fails without one, so the hole-free probe is the
-  // other definition that takes arguments: a directive's, inside a module for the brace.
+  // No hole-free text reaches this site. The list is a field's, and a field fails for want of its
+  // `:` once the list has stopped, so the definition is lost and the `}` the list left is the
+  // root's. A directive definition's own list is a header's, the rows after.
+  (
+    "definition.rs",
+    "report",
+    "type T { f(a: Int }",
+    Root::Mixed,
+    "hole",
+    Absent::Token(K::ArgumentsDefinition, ")"),
+  ),
+  // A directive definition's own list, on its header: the empty list, the end of input and the
+  // brace of a module around it.
+  (
+    "definition.rs",
+    "report",
+    "directive @d() on FIELD",
+    Root::Mixed,
+    "MissingChild ArgumentsDefinition",
+    Absent::Imaged,
+  ),
+  (
+    "definition.rs",
+    "unclosed",
+    "directive @d(a: Int",
+    Root::Mixed,
+    "MissingChild DirectiveDefinition",
+    Absent::Token(K::ArgumentsDefinition, ")"),
+  ),
   (
     "definition.rs",
     "report",
@@ -4049,6 +4481,44 @@ const SITES: &[Site] = &[
     "MissingChild SchemaDefinition",
     Absent::Imaged,
   ),
+  // A default after an object's or an input object's body, which neither writes: reported once at
+  // the `=`, and read whole into a `DefaultValue` the definition may not hold.
+  (
+    "definition.rs",
+    "report",
+    "type T { a: Int } = x",
+    Root::Mixed,
+    "UnexpectedChild ObjectTypeDefinition DefaultValue",
+    Absent::Not,
+  ),
+  // An alias missing its type: reported where the type should be, and the alias ends there.
+  (
+    "definition.rs",
+    "report",
+    "type A =",
+    Root::Mixed,
+    "MissingChild TypeAliasDefinition",
+    Absent::Imaged,
+  ),
+  // A constant's missing part, reported through its own set at the one site the four parts share:
+  // its `:`, whose token has no image, so the constant projects as the parser reads it.
+  (
+    "definition.rs",
+    "report",
+    "const X T = 1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ConstDefinition, ":"),
+  ),
+  // A constant's name with generics, refused at the `<` and read whole.
+  (
+    "definition.rs",
+    "report",
+    "const X<T>: T = 1",
+    Root::Mixed,
+    "UnexpectedChild DefinitionName DefinitionTypeGenerics",
+    Absent::Not,
+  ),
   (
     "extension.rs",
     "report",
@@ -4153,6 +4623,183 @@ const SITES: &[Site] = &[
     "Ok",
     Absent::Token(K::SetValue, "}"),
   ),
+  // A schema position's typed forms: type arguments that open neither bracket, and a typed value
+  // whose `)` is missing at the end of input and in front of the `}` of the definition around it.
+  // A typed object's body is an object's, so its unclosed `}` is the object's site, in `SHARED`.
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = Box<i32> }",
+    Root::Mixed,
+    "MissingChild TypedObjectValue",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = U(1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::TypedValue, ")"),
+  ),
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = U(1 }",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::TypedValue, ")"),
+  ),
+  // A block's: a `$` reported and still built, an expression with no operand, and a
+  // parenthesis's `)` missing in front of the block's `}` and at the end of input, and the
+  // block's own `}` missing there.
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { $v } }",
+    Root::Mixed,
+    "UnexpectedChild Expression VariableValue",
+    Absent::Not,
+  ),
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { } }",
+    Root::Mixed,
+    "MissingChild Expression",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const {",
+    Root::Mixed,
+    "MissingChild Expression",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { (1 } }",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ParenValue, ")"),
+  ),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = const { 1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ConstBlock, "}"),
+  ),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = const { (1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ParenValue, ")"),
+  ),
+  // A block's list and object: the list's `]` missing in front of the block's `}` and at the end
+  // of input, and the object's `}` missing there.
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { [1 } }",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ListValue, "]"),
+  ),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = const { [1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ListValue, "]"),
+  ),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = const { {b: 1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ObjectValue, "}"),
+  ),
+  // A block reads a field's `:`, a map entry's `=>` and a collection's `{` rather than expects
+  // them: each is reported where it is missing, and the member ends with what it has. And a map's
+  // own `,` at a member's head is a member missing, reported there and taken.
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { {b, c: 1} } }",
+    Root::Mixed,
+    "MissingChild ObjectField",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { map!{1, 2 => 3} } }",
+    Root::Mixed,
+    "MissingChild MapEntry",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { set! } }",
+    Root::Mixed,
+    "MissingChild SetValue",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { map!{1 => 2,, 3 => 4} } }",
+    Root::Mixed,
+    "UnexpectedChild MapValue Separator",
+    Absent::Imaged,
+  ),
+  // An expression outside a block: the block is offered at its first token, and the run keeps the
+  // operator as an `Error`, so the probe leaves a hole.
+  (
+    "value.rs",
+    "report",
+    "input I { a: u32 = HOUR - 1 }",
+    Root::Mixed,
+    "hole",
+    Absent::Not,
+  ),
+  // An item's end. A module's `}` where the value should be is reported and left for the body; a
+  // `{` behind a path where no query may begin is reported, and the typed object read whole; and
+  // type arguments that open neither bracket are reported where the bracket should be, the typed
+  // object built with no body at the top of the item's value.
+  (
+    "value.rs",
+    "report",
+    "mod m { scalar S = }",
+    Root::Mixed,
+    "MissingChild DefaultValue",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "report",
+    "scalar S = Circle { r: 1 }",
+    Root::TypeSystem,
+    "UnexpectedChild DefaultValue TypedObjectValue",
+    Absent::Not,
+  ),
+  (
+    "value.rs",
+    "report",
+    "scalar S = Box<i32>",
+    Root::Mixed,
+    "UnexpectedChild DefaultValue TypedObjectValue",
+    Absent::Imaged,
+  ),
   (
     "directive.rs",
     "unclosed",
@@ -4165,6 +4812,24 @@ const SITES: &[Site] = &[
     "directive.rs",
     "report",
     "{ f(a: 1 }",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::Arguments, ")"),
+  ),
+  // A directive's list on a definition's header: the end of input and the brace of a module around
+  // it.
+  (
+    "directive.rs",
+    "unclosed",
+    "scalar S @k(a: 1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::Arguments, ")"),
+  ),
+  (
+    "directive.rs",
+    "report",
+    "mod m { scalar S @k(a: 1 }",
     Root::Mixed,
     "Ok",
     Absent::Token(K::Arguments, ")"),
@@ -4211,9 +4876,10 @@ const SITES: &[Site] = &[
   ),
 ];
 
-/// The second node kind two shared sites build: `angle_name_list` serves both bare-name generic
-/// lists, and `collection_body` both keyword containers. One probe per kind, so the derivation
-/// below sees every `(node, token)` a site can leave.
+/// The second node kind three shared sites build: `angle_name_list` serves both bare-name generic
+/// lists, `collection_body` both keyword containers, and `object_fields` an object's body and a
+/// typed object's. One probe per kind, so the derivation below sees every `(node, token)` a site
+/// can leave.
 const SHARED: &[(&str, &str, Absent)] = &[
   (
     "generic.rs",
@@ -4224,6 +4890,11 @@ const SHARED: &[(&str, &str, Absent)] = &[
     "value.rs",
     "{ f(a: map!{1 => 2",
     Absent::Token(K::MapValue, "}"),
+  ),
+  (
+    "value.rs",
+    "input I { a: T = P { x: 1",
+    Absent::Token(K::TypedObjectValue, "}"),
   ),
 ];
 
@@ -4394,7 +5065,7 @@ fn every_report_and_build_site_has_a_measured_answer() {
   };
   assert_eq!(
     (total("report"), total("unclosed")),
-    (66, 17),
+    (88, 24),
     "the two families' populations"
   );
 
@@ -4466,17 +5137,18 @@ fn every_report_and_build_site_has_a_measured_answer() {
 }
 
 /// How many of [`SITES`]' probes project.
-const PROJECTING_SITES: usize = 21;
+const PROJECTING_SITES: usize = 32;
 
 /// Image-less tokens a site can leave out whose probe is **not** a witness.
 ///
-/// One: the `)` of a variables definition that stops at a `}` open before it. No block of the
-/// grammar stands around an operation, so that probe's tree always carries the `Error` the root
-/// makes of the stray `}`. The pair is in the header's table all the same, witnessed by the site
-/// that leaves the same `)` out at the end of input: even the three closers whose definition is
-/// lost there leave their list in the tree, an orphan child of the document, which is a hole-free
-/// witness by the criterion's letter.
-const UNWITNESSED: &[(&str, &str)] = &[("VariablesDefinition", ")")];
+/// Two: the `)` of a field's arguments definition and of a variables definition, each where the
+/// list stops at a `}` open before it. The field then fails for want of its `:`, and no block of
+/// the grammar stands around an operation, so each probe's tree carries the `Error` the root makes
+/// of the stray `}`. Both pairs are in the header's table all the same, witnessed by the sites that
+/// leave the same `)` out at the end of input, or at a module's `}` on a directive definition's
+/// header: even the three closers whose definition is lost there leave their list in the tree, an
+/// orphan child of the document, which is a hole-free witness by the criterion's letter.
+const UNWITNESSED: &[(&str, &str)] = &[("ArgumentsDefinition", ")"), ("VariablesDefinition", ")")];
 
 // ---------------------------------------------------------------------------------------------
 // the separated atoms, and where they refuse
@@ -4671,12 +5343,13 @@ fn the_separated_atoms_refuse_at_the_obstruction() {
       )),
       "B",
     ),
+    // A union's members are types, so its member here is a type's node.
     (
       K::UnionMemberTypes,
       |tree| {
-        type_path_named(tree, "A");
+        tree.named_type("A");
         tree.token(K::Pipe, "|").token(K::Pipe, "|");
-        type_path_named(tree, "B");
+        tree.named_type("B");
       },
       ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::UnionMemberTypes, K::Pipe)),
       "|B",
@@ -4944,7 +5617,7 @@ fn every_walk_is_a_transcription() {
     1,
     "the cursor's trivia skip, and nothing else"
   );
-  assert_eq!(count("Cursor::new("), 74, "the walks, one cursor each");
+  assert_eq!(count("Cursor::new("), 83, "the walks, one cursor each");
 }
 
 #[test]

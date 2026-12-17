@@ -4,8 +4,8 @@
 //!
 //! Each of these would be a function, a trait or an `impl` if it could be. None of them can:
 //!
-//! - `lossless_production!` declares a **signature**, not a value — six where-predicates carrying
-//!   fifteen trait bounds, spelled over seven of the eight names a dialect owes it. A generic
+//! - `lossless_production!` declares a **signature**, not a value — eight where-predicates carrying
+//!   seventeen trait bounds, spelled over seven of the eight names a dialect owes it. A generic
 //!   function cannot stand in for a signature its caller writes bodies against.
 //! - `lossless_drivers!` declares a module of `fn(&str) -> Parse` entry points whose closure
 //!   parameter types must be **spelled out**: a closure's parameter is not inferred through a
@@ -68,15 +68,38 @@
 /// ceiling lives — through `inp.state()`. Without the equality the projection has nothing to
 /// normalize against over a generic `Src`, exactly as `Kind =` does not for the token.
 ///
+/// # The `expressions;` line
+///
+/// A dialect that reads an expression through tokora's flat driver writes `expressions;` after
+/// its `dialect =` header, and each production it declares carries one bound more,
+/// [`FromExpressionRefusals`](crate::combinator::FromExpressionRefusals) over the dialect's
+/// `Brand`: the driver's `parse_into` bounds the error by a conversion from each of its four
+/// refusals, and a production that can reach an expression carries them as it carries every other
+/// conversion of the bundle. A dialect that writes no such line expands exactly as it did before
+/// the line existed, and its container converts none of the four.
+///
+/// The one such dialect, GraphQLx, also reads paths, and the line carries the one conversion that
+/// gives: its `FromLeadingSeparator`, by which a type position refuses a path that starts with
+/// `::` as its syntactic layer does. The dialect names the trait at the path the other names are
+/// reached by.
+///
+/// The line is matched by two public arms that hand the productions, one at a time, to one
+/// internal arm, with the extra bound as tokens or as none. `macro_rules!` transcribes a fragment
+/// only at the depth of repetition it was matched at, so an optional header written beside the
+/// repetition over the productions could not be transcribed inside it. The recursion is as deep as
+/// one invocation has productions, well under the default limit.
+///
 /// # Why the bundle is one block, and why it is here rather than per dialect
 ///
-/// The bundle is **six where-predicates carrying fifteen trait bounds**, and not one of them is
-/// optional once a production both opens a node and goes through the atom set — which is every
-/// production in either suite. Written out per function it is ~150 lines of boilerplate across
-/// `value.rs` alone, and the failure mode of drifting copies is a compile error a hundred lines
-/// from its cause. Written out per *dialect* it is the same six predicates twice, and the failure
-/// mode is worse: the two copies drift and the second dialect's productions accept a bound the
-/// first rejects.
+/// The bundle is **eight where-predicates carrying seventeen trait bounds**. Six of them are
+/// needed by every production that both opens a node and goes through the atom set — which is
+/// every production in either suite. The second one written is one dialect's need, and the
+/// seventh the need of the productions that make a header's look-ahead; every production carries
+/// both because the bundle is one block. Written out per function it is ~150 lines
+/// of boilerplate across `value.rs` alone, and the failure mode of drifting copies is a compile
+/// error a hundred lines from its cause. Written out per *dialect* it is the same seven predicates
+/// twice, and the failure mode is worse: the two copies drift and the second dialect's productions
+/// accept a bound the first rejects.
 ///
 /// # The predicates, and what each bound buys
 ///
@@ -88,6 +111,10 @@
 /// - **`Src: Source<usize> + ?Sized`** — the source stays the caller's representation rather than
 ///   this crate's, and the `?Sized` relaxation is what lets `str` itself be the `Src` every
 ///   driver passes. Two entries, and only `Source<usize>` is a trait bound.
+/// - **`<Src::Slice<'inp> as Slice<'inp>>::Char: IsAsciiChar`** — a token's first character can
+///   be compared with an ASCII one. GraphQLx reads a number's sign through it, after a value where
+///   no second value may follow, as in `HOUR-1`; every source a lossless parse reads has `char` or
+///   `u8` characters, which satisfy it.
 /// - **`Token<'inp, Src>: Token<'inp, Kind = TokenKind> + FromLogos<'inp> + Clone +
 ///   DowncastRef<Keyword>`** — four bounds.
 ///   - `Token<'inp, Kind = TokenKind>` — a dialect's lossless `Token` impl is macro-generated
@@ -99,7 +126,8 @@
 ///   - `FromLogos<'inp>` — `LogosLexer<'inp, T>` carries it on its struct definition, so without
 ///     it the lexer alias is ill-formed rather than merely unbounded.
 ///   - `Clone` — `UnexpectedToken::with_found` takes the token by value, and a declined token is
-///     only ever borrowed (it stays unconsumed, on purpose).
+///     only ever borrowed (it stays unconsumed, on purpose). A look-ahead's copy of the cache
+///     window copies the tokens in it, too.
 ///   - `DowncastRef<Keyword>` — `true`/`false`/`null` and every other contextual keyword arrive
 ///     as identifier tokens; the value dispatcher tells them apart on their spelling.
 /// - **`Lexer<'inp, Src>: Lexer<'inp, Token = …, Span = …, Offset = …, State = …>`** — one bound
@@ -108,9 +136,15 @@
 ///   pin described under the eight names.
 /// - **`Ctx: ParseContext<'inp, Lexer, Brand>`** — the context the parse runs under. It is what
 ///   makes `Input<'inp, '_, Src, Ctx>`, the `inp` every body takes, a well-formed `InputRef` at
-///   all, and what the next predicate projects `Emitter` out of.
+///   all, and what the next two predicates project `Emitter` and `Cache` out of.
 /// - **`Ctx::Emitter: CstEmitter<'inp, Lexer, Brand>`** — the structural gate on the whole `node`
 ///   family.
+/// - **`Ctx::Cache: Clone`** — [`InputRef::look_ahead`](tokora::InputRef::look_ahead) copies the
+///   cache window when it begins and installs the copy once its rollback has returned, which is
+///   what lets a header's look-ahead be given back without the read after it lexing that window
+///   again. Its other bound, `Token: Clone`, is the token predicate's. Every context this crate
+///   builds holds tokora's `DefaultCache`, a ring that is `Clone` when its entries are, and a
+///   generic caller of a production outside this macro needs the same line.
 /// - **`Error<'inp, Src, Ctx>: From<UnexpectedEot> + From<UnexpectedToken> + FromUnclosed +
 ///   From<RecursionLimitReached> + FromNestingLimit + FromTokenBudget + MaybeTerminal`** — seven
 ///   bounds. The first
@@ -131,7 +165,7 @@
 ///
 /// # The predicate that used to be here and is not
 ///
-/// A seventh predicate, `<Lexer as Lexer<'inp>>::State: Clone`, rode along documented as
+/// A further predicate, `<Lexer as Lexer<'inp>>::State: Clone`, rode along documented as
 /// *"`InputRef::sync_balanced` lives in an impl block that requires it; nothing else in this suite
 /// does"*. The first half is true (`tokora/src/input/input_ref/sync_balanced.rs:153-157`) and the
 /// conclusion does not follow: `Lexer::State: State` and `trait State: Debug + Clone`
@@ -150,13 +184,35 @@
 macro_rules! lossless_production {
   (
     dialect = $dm:ident::$dl:ident;
-    $(
-      $(#[$meta:meta])*
-      fn $name:ident<$lt:lifetime, $src:ident, $ctx:ident>(
-        $inp:ident $(, $arg:ident : $argty:ty)* $(,)?
-      ) $body:block
-    )*
-  ) => {$(
+    expressions;
+    $($production:tt)*
+  ) => {
+    $crate::lossless::lossless_production! {
+      @each [$dm $dl] [
+        + $crate::combinator::FromExpressionRefusals<$crate::$dm::$dl::Brand>
+        + $crate::$dm::$dl::FromLeadingSeparator
+      ]
+      $($production)*
+    }
+  };
+  (
+    dialect = $dm:ident::$dl:ident;
+    $($production:tt)*
+  ) => {
+    $crate::lossless::lossless_production! {
+      @each [$dm $dl] []
+      $($production)*
+    }
+  };
+  (@each [$dm:ident $dl:ident] [$($expressions:tt)*]) => {};
+  (
+    @each [$dm:ident $dl:ident] [$($expressions:tt)*]
+    $(#[$meta:meta])*
+    fn $name:ident<$lt:lifetime, $src:ident, $ctx:ident>(
+      $inp:ident $(, $arg:ident : $argty:ty)* $(,)?
+    ) $body:block
+    $($rest:tt)*
+  ) => {
     $(#[$meta])*
     pub(crate) fn $name<$lt, $src, $ctx>(
       $inp: &mut $crate::$dm::$dl::Input<$lt, '_, $src, $ctx>,
@@ -164,6 +220,8 @@ macro_rules! lossless_production {
     ) -> ::core::result::Result<(), $crate::$dm::$dl::Error<$lt, $src, $ctx>>
     where
       $src: ::tokora::Source<usize> + ?Sized,
+      <<$src as ::tokora::Source<usize>>::Slice<$lt> as ::tokora::Slice<$lt>>::Char:
+        ::tokora::utils::IsAsciiChar,
       $crate::$dm::$dl::Token<$lt, $src>: ::tokora::Token<
           $lt,
           Kind = $crate::$dm::$dl::TokenKind,
@@ -187,6 +245,7 @@ macro_rules! lossless_production {
         $crate::$dm::$dl::Lexer<$lt, $src>,
         $crate::$dm::$dl::Brand,
       >,
+      $ctx::Cache: ::core::clone::Clone,
       $crate::$dm::$dl::Error<$lt, $src, $ctx>:
         ::core::convert::From<
             ::tokora::error::UnexpectedEot<usize, $crate::$dm::$dl::Brand>,
@@ -210,9 +269,15 @@ macro_rules! lossless_production {
           >
           + $crate::lossless::depth::FromNestingLimit
           + $crate::lossless::depth::FromTokenBudget
-          + ::tokora::error::MaybeTerminal,
+          + ::tokora::error::MaybeTerminal
+          $($expressions)*,
     $body
-  )*};
+
+    $crate::lossless::lossless_production! {
+      @each [$dm $dl] [$($expressions)*]
+      $($rest)*
+    }
+  };
 }
 
 /// Declares a production module's `test_support` drivers: `fn(&str) -> Parse`, one per named

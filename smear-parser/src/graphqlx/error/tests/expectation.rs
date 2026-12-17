@@ -66,6 +66,24 @@ fn every_expectation_renders_as_the_object_of_expected() {
       "a type extension",
     ),
     (Expectation::Unspecified, ""),
+    (Expectation::OperatorOrSeparator, "an operator or `,`"),
+    (
+      Expectation::ConstBlock,
+      "a `const { … }` block around the expression",
+    ),
+    (
+      Expectation::BlockAtItemEnd,
+      "a `const { … }` block around a typed object at an item's end",
+    ),
+    (
+      Expectation::DerivedDefault,
+      "the next item, since the default of an object or an input object is derived from its \
+       fields",
+    ),
+    (
+      Expectation::ConstantColon,
+      "`:`, since a constant takes no type parameter",
+    ),
   ] {
     assert_eq!(expectation.to_string(), text, "{expectation:?}");
   }

@@ -494,35 +494,33 @@ fn every_text_type_gives_the_same_ids_diagnostics_and_texts() {
     );
   }
 
-  #[cfg(feature = "smol-bytes_0_2")]
+  #[cfg(feature = "packvec_0_1")]
   {
     assert_eq!(
       summary(&files(|text: &'static str| {
-        smol_bytes_0_2::shared::Bytes::from(text)
+        PackBytes::copy_from_slice(text.as_bytes())
       })),
       baseline,
-      "shared::Bytes"
+      "packvec::Vec<u8>"
     );
     assert_eq!(
       summary(&files(|text: &'static str| {
-        smol_bytes_0_2::compact::Bytes::from(text)
+        PackHeapBytes::copy_from_slice(text.as_bytes())
       })),
       baseline,
-      "compact::Bytes"
+      "packvec::Vec<u8, U0>"
     );
     assert_eq!(
-      summary(&files(
-        |text: &'static str| smol_bytes_0_2::Utf8Bytes::from(text)
-      )),
+      summary(&files(|text: &'static str| PackText::copy_from_str(text))),
       baseline,
-      "Utf8Bytes"
+      "packvec::Utf8Bytes"
     );
     assert_eq!(
       summary(&files(|text: &'static str| {
-        smol_bytes_0_2::compact::Utf8Bytes::from(text)
+        PackHeapText::copy_from_str(text)
       })),
       baseline,
-      "compact::Utf8Bytes"
+      "packvec::Utf8Vec<U0>"
     );
   }
 }
@@ -676,3 +674,31 @@ fn a_consumer_reports_at_its_own_sources_past_the_analysis() {
   assert_eq!(all.iter().next_back(), Some(&mine));
   assert_eq!(all.error_count(), analysis.diagnostics().error_count() + 1);
 }
+
+// The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
+// the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
+// inline and so reads everything from shared storage.
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackBytes = packvec_0_1::Vec<u8>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackText = packvec_0_1::Utf8Bytes;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
