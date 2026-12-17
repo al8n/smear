@@ -338,11 +338,17 @@
 //! | an enum value is not a relative `true…`, `false…` or `null…` | `value.rs`'s `enum_value` (the enum production, `Expectation::EnumValue`), and the value dispatch that reads those spellings as a boolean or a null in both grammars — the identifier arms of `value` and `const_value` | `path_except` in `enum_value`, shared by both value grammars |
 //! | an enum value definition is not named `true`, `false` or `null` | `definition/enum_type.rs:21-22` (`Expectation::EnumValue`) | `name_except` in `enum_value_definition` |
 //!
+//! A fifth position has no refusal of its own and is the dispatch's alone: **a typed form's type
+//! is not a relative `true…`, `false…` or `null…`, nor a bare `const` before `{`**, since the value
+//! head reads those as a boolean, a null and a block, in a block and out of one. It answers
+//! `SemanticRule` from `typed_form_type`, and `~::const {}`, `const<T> {}` and `const(1)` stay typed
+//! forms.
+//!
 //! Each answers [`SemanticRule`](ProjectErrorKind::SemanticRule) at the offending segment, and a
 //! path rule reads only the first segment of a relative path, one with no root — `^::on`, `..::on`,
 //! `ns::on`, `~::true` and `x::true` are the parser's too. The two path rules are invisible to the
 //! mutation law: a tree the parser builds never holds them, and a retexted one re-parses to a
-//! different skeleton. Hand-built cells pin all four. Beside them, two shapes rather than rules:
+//! different skeleton. Hand-built cells pin all four. Beside them, three shapes rather than rules:
 //!
 //! - **A variable has no place in a constant position.** The AST's own type system forbids it —
 //!   [`ConstInputValue`] has no `Variable` variant — so it is
@@ -351,6 +357,11 @@
 //! - **A `use` source must be an inline string.** [`UsePrefix::Source`] holds an
 //!   [`InlineStringValue`], so a block string there is a shape the AST cannot store, and the
 //!   refusal names the token.
+//! - **A path and an object right after it are one typed object** in a schema position outside a
+//!   block, where a `,` is trivia: a list or a set that holds them as two members, or a map whose
+//!   entry's value is the path and whose next entry's key is the object, is no value either parser
+//!   builds there, and is [`UnexpectedChild`](ProjectErrorKind::UnexpectedChild) at the object. An
+//!   executable position, and a block, whose `,` separates, keep two members.
 //!
 //! The fragment-name rule is the draft's `FragmentName : Name but not on`, the same rule the
 //! vanilla dialect carries; this dialect accepted the spelling in both suites until
@@ -627,7 +638,7 @@
 //! per cycle plus one per GraphQLx-only carrier.
 
 use core::num::NonZeroUsize;
-use std::vec::Vec;
+use std::{boxed::Box, vec::Vec};
 
 use rowan_0_17::{NodeOrToken, TextRange, TextSize};
 use tokora::SimpleSpan;
@@ -3166,6 +3177,42 @@ fn type_path<'src>(node: Node<'_>, source: &'src str) -> Out<(TypePath<&'src str
   type_path_except(node, source, &[], "")
 }
 
+/// The type a typed form names, read by the rules the value head reads its path by, in a block
+/// and out of one.
+///
+/// A relative path whose first segment is `true`, `false` or `null` is a boolean or a null there,
+/// and a bare `const` before `{`, with no root, no second segment and no type arguments, opens a
+/// block: neither names a typed form, so `object` says whether the form is a typed object. Each is
+/// [`SemanticRule`](ProjectErrorKind::SemanticRule). `~::const {}`, `const<T> {}`, `const(1)` and
+/// `x::true {}` are typed forms the parser builds.
+fn typed_form_type<'src>(
+  node: Node<'_>,
+  source: &'src str,
+  object: bool,
+) -> Out<(TypePath<&'src str>, TextRange)> {
+  let (ty, extent) = type_path_except(
+    node,
+    source,
+    &[
+      ContextualKeyword::True,
+      ContextualKeyword::False,
+      ContextualKeyword::Null,
+    ],
+    "a typed form's type may not begin with `true`, `false` or `null`",
+  )?;
+  let bare_const = object
+    && ty.type_generics().is_none()
+    && ty.path().root().is_relative()
+    && matches!(ty.path().segments(), [only] if *only.source() == "const");
+  if bare_const {
+    return Err(ProjectError::new(
+      ProjectErrorKind::SemanticRule("a bare `const` before `{` opens a block, not a typed object"),
+      to_range(extent),
+    ));
+  }
+  Ok((ty, extent))
+}
+
 /// [`type_path`] whose path is read through [`path_except`] — a fragment spread's target.
 fn type_path_except<'src>(
   node: Node<'_>,
@@ -3646,6 +3693,8 @@ const VALUE_KINDS: [SyntaxKind; 11] = [
   K::MapValue,
   K::ObjectValue,
   K::CharValue,
+  K::TypedObjectValue,
+  K::TypedValue,
 ];
 
 /// A leaf value's slice, its **token's** span and the node's extent.
@@ -3824,6 +3873,21 @@ trait ValueGrammar<'src> {
   fn object(span: SimpleSpan, fields: Vec<Self::Field>) -> Self::Value;
   fn field(span: SimpleSpan, name: Name<&'src str>, value: Self::Value) -> Self::Field;
   fn entry(span: SimpleSpan, key: Self::Value, value: Self::Value) -> Self::Entry;
+  /// A typed object. `None` in a grammar that reads no typed form, which the walk never asks: it
+  /// refuses the node before it reads it.
+  fn typed_object(
+    span: SimpleSpan,
+    ty: TypePath<&'src str>,
+    fields: Vec<Self::Field>,
+  ) -> Option<Self::Value>;
+
+  /// A typed value, on the terms of [`typed_object`](Self::typed_object).
+  fn typed(span: SimpleSpan, ty: TypePath<&'src str>, value: Self::Value) -> Option<Self::Value>;
+
+  /// Whether `value` is an enum value: a path, which in a schema position outside a block an object
+  /// right after it makes a typed object's type. The walk asks it only where
+  /// [`SCHEMA_FORMS`](Self::SCHEMA_FORMS) holds.
+  fn is_enum(value: &Self::Value) -> bool;
 }
 
 /// A value position that admits a variable — an argument, a collection member, or an object field
@@ -3868,6 +3932,10 @@ impl<'src> ValueGrammar<'src> for Executable {
     InputValue::Enum(value)
   }
 
+  fn is_enum(value: &Self::Value) -> bool {
+    matches!(value, InputValue::Enum(_))
+  }
+
   fn list(span: SimpleSpan, values: Vec<Self::Value>) -> Self::Value {
     InputValue::List(List::new(span, values.into()))
   }
@@ -3891,6 +3959,18 @@ impl<'src> ValueGrammar<'src> for Executable {
   fn entry(span: SimpleSpan, key: Self::Value, value: Self::Value) -> Self::Entry {
     MapEntry::new(span, key, value)
   }
+  fn typed_object(
+    _: SimpleSpan,
+    _: TypePath<&'src str>,
+    _: Vec<Self::Field>,
+  ) -> Option<Self::Value> {
+    None
+  }
+
+  fn typed(_: SimpleSpan, _: TypePath<&'src str>, _: Self::Value) -> Option<Self::Value> {
+    None
+  }
+
 }
 
 /// A constant value position, where the AST's own type system forbids a variable.
@@ -3937,6 +4017,10 @@ impl<'src> ValueGrammar<'src> for Constant {
     ConstInputValue::Enum(value)
   }
 
+  fn is_enum(value: &Self::Value) -> bool {
+    matches!(value, ConstInputValue::Enum(_))
+  }
+
   fn list(span: SimpleSpan, values: Vec<Self::Value>) -> Self::Value {
     ConstInputValue::List(ConstList::new(span, values.into()))
   }
@@ -3960,6 +4044,18 @@ impl<'src> ValueGrammar<'src> for Constant {
   fn entry(span: SimpleSpan, key: Self::Value, value: Self::Value) -> Self::Entry {
     ConstMapEntry::new(span, key, value)
   }
+  fn typed_object(
+    _: SimpleSpan,
+    _: TypePath<&'src str>,
+    _: Vec<Self::Field>,
+  ) -> Option<Self::Value> {
+    None
+  }
+
+  fn typed(_: SimpleSpan, _: TypePath<&'src str>, _: Self::Value) -> Option<Self::Value> {
+    None
+  }
+
 /// A schema position: a constant position of a type-system definition or extension, which is a
 /// member's default and an argument of each directive such a definition applies.
 ///
@@ -4008,6 +4104,10 @@ impl<'src> ValueGrammar<'src> for Schema {
     <Constant as ValueGrammar<'src>>::enumeration(value)
   }
 
+  fn is_enum(value: &Self::Value) -> bool {
+    <Constant as ValueGrammar<'src>>::is_enum(value)
+  }
+
   fn list(span: SimpleSpan, values: Vec<Self::Value>) -> Self::Value {
     <Constant as ValueGrammar<'src>>::list(span, values)
   }
@@ -4030,6 +4130,22 @@ impl<'src> ValueGrammar<'src> for Schema {
 
   fn entry(span: SimpleSpan, key: Self::Value, value: Self::Value) -> Self::Entry {
     <Constant as ValueGrammar<'src>>::entry(span, key, value)
+  }
+
+  fn typed_object(
+    span: SimpleSpan,
+    ty: TypePath<&'src str>,
+    fields: Vec<Self::Field>,
+  ) -> Option<Self::Value> {
+    Some(ConstInputValue::TypedObject(Box::new(
+      TypedObjectValue::new(span, ty, Nested::new(fields)),
+    )))
+  }
+
+  fn typed(span: SimpleSpan, ty: TypePath<&'src str>, value: Self::Value) -> Option<Self::Value> {
+    Some(ConstInputValue::Typed(Nest::new(TypedValue::new(
+      span, ty, value,
+    ))))
   }
 
 }
@@ -4117,6 +4233,19 @@ enum Built<'g, 'src, G: ValueGrammar<'src>> {
   Object(BuiltObject<'g, 'src, G>),
   /// A `MapValue`'s finished entries, and the entry one of whose halves is being built below.
   Map(BuiltMap<'g, 'src, G>),
+  /// A `TypedObjectValue`'s type path, its finished fields, and the field whose value is being
+  /// built below.
+  TypedObject(BuiltTypedObject<'g, 'src, G>),
+  /// A `TypedValue`'s type path, while its one value is built below.
+  Typed(TypePath<&'src str>),
+/// A `TypedObjectValue`'s accumulator: [`Built::TypedObject`]'s payload.
+struct BuiltTypedObject<'g, 'src, G: ValueGrammar<'src>> {
+  /// The type path the object is of, read before the first field.
+  ty: TypePath<&'src str>,
+  /// The fields finished so far, in document order.
+  fields: Vec<G::Field>,
+  /// The field whose value is being built below.
+  open: OpenField<'g, 'src>,
 }
 
 /// An `ObjectValue`'s accumulator: [`Built::Object`]'s payload.
@@ -4312,6 +4441,52 @@ fn open_value_chain<'g, 'src, G: ValueGrammar<'src>>(
         let (value, extent) = enum_value(node, source)?;
         return Ok((G::enumeration(value), extent));
       }
+      // A schema position's forms. Under any other grammar the node falls to the refusal below.
+      K::TypedObjectValue if G::SCHEMA_FORMS => {
+        // `TypePath { ObjectField* }` — the type path read whole, then a field list as an
+        // object's is, each field's value one descent.
+        let mut cursor = Cursor::new(node);
+        let ty_node = cursor.node(K::TypePath, "the type a typed object names")?;
+        let ty = cursor.keep(typed_form_type(ty_node, source, true)?);
+        cursor.token(K::LBrace, "the `{` a typed object opens with")?;
+        match next_field(&mut cursor, source, in_block)? {
+          Some(open) => {
+            let (owner, first) = (open.node, open.pending);
+            frames.push(ValueFrame {
+              cursor,
+              built: Built::TypedObject(BuiltTypedObject {
+                ty,
+                fields: Vec::new(),
+                open,
+              }),
+              in_block,
+            });
+            parent = owner;
+            node = first;
+          }
+          None => {
+            let range = close_container(&mut cursor)?;
+            let built = G::typed_object(to_span(range), ty, Vec::new())
+              .ok_or_else(|| unexpected(parent, K::TypedObjectValue, node.text_range()))?;
+            return Ok((built, range));
+          }
+        }
+      }
+      K::TypedValue if G::SCHEMA_FORMS => {
+        // `TypePath ( Value )` — the type path read whole, then the one value, one descent.
+        let mut cursor = Cursor::new(node);
+        let ty_node = cursor.node(K::TypePath, "the type a typed value names")?;
+        let ty = cursor.keep(typed_form_type(ty_node, source, false)?);
+        cursor.token(K::LParen, "the `(` a typed value opens with")?;
+        let first = cursor.one_of(member_kinds(in_block), "the value a typed value holds")?;
+        frames.push(ValueFrame {
+          cursor,
+          built: Built::Typed(ty),
+          in_block,
+        });
+        parent = node;
+        node = first;
+      }
       K::ListValue | K::SetValue | K::ObjectValue | K::MapValue => {
         // `[ Value* ]`, `set!{ Value* }`, `{ ObjectField* }`, `map!{ MapEntry* }` — the opener
         // here, each member one descent, and the closer when the members run out.
@@ -4408,8 +4583,17 @@ fn resume_value<'g, 'src, G: ValueGrammar<'src>>(
   Ok(match built {
     Built::Values(mut values) => {
       cursor.extent.cover(piece);
+      let after_a_path = G::SCHEMA_FORMS && !in_block && G::is_enum(&value);
       values.push(value);
       match cursor.opt_one_of(&VALUE_KINDS) {
+      // A path and an object right after it are one typed object in a schema position outside a
+      // block, where no `,` separates them, so both parsers build no list of the two.
+      if let Some(next) = next
+        && after_a_path
+        && next.kind() == K::ObjectValue
+      {
+        return Err(unexpected(node, K::ObjectValue, next.text_range()));
+      }
         Some(next) => {
           frames.push(ValueFrame {
             cursor,
@@ -4453,6 +4637,45 @@ fn resume_value<'g, 'src, G: ValueGrammar<'src>>(
         }
       }
     }
+    Built::TypedObject(BuiltTypedObject {
+      ty,
+      mut fields,
+      open,
+    }) => {
+      let (field, range) = close_field::<G>(open, value, piece)?;
+      cursor.extent.cover(range);
+      fields.push(field);
+        Some(next) => {
+          let (parent, pending) = (next.node, next.pending);
+          frames.push(ValueFrame {
+            cursor,
+            built: Built::TypedObject(BuiltTypedObject {
+              ty,
+              fields,
+              open: next,
+            }),
+            in_block,
+          });
+          ResumedValue::Descend(NextValue {
+            dispatch: parent,
+            value: pending,
+          })
+        }
+        None => {
+          let range = close_container(&mut cursor)?;
+          let built = G::typed_object(to_span(range), ty, fields)
+            .ok_or_else(|| unexpected(node, K::TypedObjectValue, range))?;
+          ResumedValue::Done((built, range))
+        }
+    }
+    // The one value came back, and the `)` is all that is left.
+    Built::Typed(ty) => {
+      cursor.extent.cover(piece);
+      let range = close_container(&mut cursor)?;
+      let built = G::typed(to_span(range), ty, value)
+        .ok_or_else(|| unexpected(node, K::TypedValue, range))?;
+      ResumedValue::Done((built, range))
+    }
     Built::Map(BuiltMap { mut entries, open }) => match open {
       // The key came back. It rides on the frame while the value half is built.
       OpenEntry::Key(OpenKey {
@@ -4489,9 +4712,22 @@ fn resume_value<'g, 'src, G: ValueGrammar<'src>>(
       }) => {
         inner.cover(piece);
         let range = inner.range(entry, "a token")?;
+        let after_a_path = G::SCHEMA_FORMS && !in_block && G::is_enum(&value);
         entries.push(G::entry(to_span(range), key, value));
         cursor.extent.cover(range);
         match next_entry::<G>(&mut cursor)? {
+        // An entry's value that is a path, and the next entry's key that is an object, are one
+        // typed object outside a block: both parsers read the entry's value on through the object.
+        if let Some(next) = &next
+          && after_a_path
+          && next.pending().kind() == K::ObjectValue
+        {
+          return Err(unexpected(
+            next.node(),
+            K::ObjectValue,
+            next.pending().text_range(),
+          ));
+        }
           Some(next) => {
             let (parent, pending) = (next.node(), next.pending());
             frames.push(ValueFrame {

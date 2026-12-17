@@ -2759,6 +2759,140 @@ fn a_char_leaf_that_spells_two_characters_refuses() {
 }
 
 #[test]
+fn a_typed_form_named_what_the_value_head_reads_otherwise_refuses() {
+  // The tree of `Point {}` with its type spelled `const`: both parsers read those bytes as an
+  // empty block, so a typed object named `const` is no value either builds.
+  let typed_object = |ty: &str| {
+    let text = std::format!("scalar S@d(n:{ty}{{}})");
+    let mut tree = Tree::new();
+    tree.open(K::Document);
+    tree.open(K::ScalarTypeDefinition);
+    tree.token(K::Name, "scalar").token(K::Space, " ");
+    tree.open(K::DefinitionName).token(K::Name, "S").close();
+    tree.one_argument("n", |tree| {
+      tree.open(K::TypedObjectValue);
+      tree.open(K::TypePath).path(ty).close();
+      tree.token(K::LBrace, "{").token(K::RBrace, "}");
+      tree.close();
+    });
+    tree.close();
+    tree.close();
+    (tree.finish(), text)
+  };
+  let (tree, text) = typed_object("const");
+  assert_eq!(
+    refuse_tree(tree, &text),
+    ProjectErrorKind::SemanticRule("a bare `const` before `{` opens a block, not a typed object")
+  );
+  let (tree, text) = typed_object("true");
+  assert_eq!(
+    refuse_tree(tree, &text),
+    ProjectErrorKind::SemanticRule(
+      "a typed form's type may not begin with `true`, `false` or `null`"
+    )
+  );
+  // The control: a type the value head reads as a path is a typed object.
+  let (tree, text) = typed_object("Point");
+  assert!(
+    DocumentNode::cast_node(tree)
+      .expect("the synthetic root is a Document")
+      .to_ast(&text)
+      .is_ok(),
+    "{text}"
+  );
+}
+
+#[test]
+fn a_path_and_an_object_after_it_are_one_typed_object_outside_a_block() {
+  // A caller can split `RED {x: 1}` into two members of a schema list, or into an entry's value
+  // and the next entry's key. Outside a block the `,` is trivia and an object right after a path
+  // makes it a typed object's type, so both parsers build one typed object and neither shape.
+  let in_argument = |text: &str, value: &dyn Fn(&mut Tree)| {
+    let mut tree = Tree::new();
+    tree.open(K::Document);
+    tree.open(K::ScalarTypeDefinition);
+    tree.token(K::Name, "scalar").token(K::Space, " ");
+    tree.open(K::DefinitionName).token(K::Name, "S").close();
+    tree.one_argument("n", |tree| value(tree));
+    tree.close();
+    tree.close();
+    (tree.finish(), text.to_string())
+  };
+  let object = |tree: &mut Tree| {
+    tree.open(K::ObjectValue).token(K::LBrace, "{");
+    tree
+      .open(K::ObjectField)
+      .token(K::Name, "x")
+      .token(K::Colon, ":");
+    tree.open(K::IntValue).token(K::Int, "1").close();
+    tree.close();
+    tree.token(K::RBrace, "}").close();
+  };
+  let path = |tree: &mut Tree| {
+    tree.open(K::EnumValue).path("RED").close();
+  };
+  let one = |tree: &mut Tree| {
+    tree.open(K::IntValue).token(K::Int, "1").close();
+  };
+
+  let (tree, text) = in_argument("scalar S@d(n:[RED,{x:1}])", &|tree: &mut Tree| {
+    tree.open(K::ListValue).token(K::LBracket, "[");
+    path(tree);
+    tree.token(K::Comma, ",");
+    object(tree);
+    tree.token(K::RBracket, "]").close();
+  });
+  assert!(
+    matches!(
+      refuse_tree(tree, &text),
+      ProjectErrorKind::UnexpectedChild(_)
+    ),
+    "{text}"
+  );
+  let (tree, text) = in_argument("scalar S@d(n:map!{1=>RED,{x:1}=>1})", &|tree: &mut Tree| {
+    tree.open(K::MapValue);
+    tree
+      .token(K::Name, "map")
+      .token(K::Bang, "!")
+      .token(K::LBrace, "{");
+    tree.open(K::MapEntry);
+    one(tree);
+    tree.token(K::FatArrow, "=>");
+    path(tree);
+    tree.close();
+    tree.token(K::Comma, ",");
+    tree.open(K::MapEntry);
+    object(tree);
+    tree.token(K::FatArrow, "=>");
+    one(tree);
+    tree.close();
+    tree.token(K::RBrace, "}").close();
+  });
+  assert!(
+    matches!(
+      refuse_tree(tree, &text),
+      ProjectErrorKind::UnexpectedChild(_)
+    ),
+    "{text}"
+  );
+  // The control: a path and a member that is no object are two members.
+  let (tree, text) = in_argument("scalar S@d(n:[RED,1])", &|tree: &mut Tree| {
+    tree.open(K::ListValue).token(K::LBracket, "[");
+    path(tree);
+    tree.token(K::Comma, ",");
+    one(tree);
+    tree.token(K::RBracket, "]").close();
+  });
+  assert!(
+    DocumentNode::cast_node(tree)
+      .expect("the synthetic root is a Document")
+      .to_ast(&text)
+      .is_ok(),
+    "{text}"
+  );
+}
+
+#[test]
 fn a_tree_that_splits_a_token_projects_the_tree_it_was_handed() {
   // **A decision, not a defect** — see the module header's *what a tree the parser did not build is
   // promised*. Over `[-12]` a caller can build two adjacent `IntValue` tokens; each slice is one
@@ -4172,6 +4306,33 @@ const SITES: &[Site] = &[
     "Ok",
     Absent::Token(K::SetValue, "}"),
   ),
+  // A schema position's typed forms: type arguments that open neither bracket, and a typed value
+  // whose `)` is missing at the end of input and in front of the `}` of the definition around it.
+  // A typed object's body is an object's, so its unclosed `}` is the object's site, in `SHARED`.
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = Box<i32> }",
+    Root::Mixed,
+    "MissingChild TypedObjectValue",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = U(1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::TypedValue, ")"),
+  ),
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = U(1 }",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::TypedValue, ")"),
+  ),
   (
     "directive.rs",
     "unclosed",
@@ -4230,9 +4391,10 @@ const SITES: &[Site] = &[
   ),
 ];
 
-/// The second node kind two shared sites build: `angle_name_list` serves both bare-name generic
-/// lists, and `collection_body` both keyword containers. One probe per kind, so the derivation
-/// below sees every `(node, token)` a site can leave.
+/// The second node kind three shared sites build: `angle_name_list` serves both bare-name generic
+/// lists, `collection_body` both keyword containers, and `object_fields` an object's body and a
+/// typed object's. One probe per kind, so the derivation below sees every `(node, token)` a site
+/// can leave.
 const SHARED: &[(&str, &str, Absent)] = &[
   (
     "generic.rs",
@@ -4243,6 +4405,11 @@ const SHARED: &[(&str, &str, Absent)] = &[
     "value.rs",
     "{ f(a: map!{1 => 2",
     Absent::Token(K::MapValue, "}"),
+  ),
+  (
+    "value.rs",
+    "input I { a: T = P { x: 1",
+    Absent::Token(K::TypedObjectValue, "}"),
   ),
 ];
 

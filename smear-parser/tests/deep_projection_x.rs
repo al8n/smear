@@ -315,6 +315,26 @@ fn a_map_values_key_half_projects_flat() {
   });
 }
 
+/// `U(U( … ))` — a typed value in a typed value, a schema position's own, whose frame holds the
+/// type path while the one value is built below.
+#[test]
+fn a_typed_value_projects_flat() {
+  assert_projection_is_flat("const_value / typed value", false, |depth| {
+    constant(&nested_value(depth, |inner| std::format!("U({inner})")))
+  });
+}
+
+/// `P {a: P {a: … }}` — a typed object as a typed object's field, a schema position's own, whose
+/// frame holds the type path and the fields finished so far.
+#[test]
+fn a_typed_object_projects_flat() {
+  assert_projection_is_flat("const_value / typed object", false, |depth| {
+    constant(&nested_value(depth, |inner| {
+      std::format!("P {{a: {inner}}}")
+    }))
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // the type cycle — two shapes, one of them GraphQLx-only
 // ---------------------------------------------------------------------------------------------
