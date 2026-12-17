@@ -36,6 +36,10 @@ use crate::simd::{
 // derived, and with the type whose `Default` actually delivers it.
 pub use crate::limits::{MAX_NESTING_DEPTH, SyntacticLimits};
 
+pub use state::SyntacticState;
+
+mod state;
+
 use super::{
   super::{LitBlockStr, LitInlineStr},
   ContextualKeyword, LitFloat, LitInt, error,
@@ -720,7 +724,7 @@ pub struct SyntacticLexer<'inp, S: ?Sized = str> {
   last_span: SimpleSpan,
   /// Span of the most recently returned error token, if any.
   last_error_span: Option<SimpleSpan>,
-  state: SyntacticLimits,
+  state: SyntacticState,
 }
 
 impl<'inp, S> Lexer<'inp> for SyntacticLexer<'inp, S>
@@ -744,7 +748,7 @@ where
     Token<'inp, Error = LexerErrors<<S::Slice<'inp> as Slice<'inp>>::Char, RecursionLimitExceeded>>,
   <S::Slice<'inp> as Slice<'inp>>::Char: CharLen,
 {
-  type State = SyntacticLimits;
+  type State = SyntacticState;
 
   type Source = S;
 
