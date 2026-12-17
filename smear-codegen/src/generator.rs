@@ -21,6 +21,12 @@ use crate::{CodegenOptions, GenCx, Items, RustType};
 /// nothing, and an error anywhere writes no file. A hook never panics on a model a waiver let
 /// through.
 ///
+/// A hook's items are the build script's own code: smear-codegen parses their tokens back and
+/// prints them as they are, and how deep they nest is the hook's to bound, as with any code a build
+/// script runs. smear-codegen bounds the schema's data it parses itself, `@rust`'s strings. A hook
+/// that turns a schema's strings into Rust, an `@extern` type or a description among them, parses
+/// them with [`fragment::parse`](crate::fragment::parse), under that limit.
+///
 /// The trait has no generic method, so `&dyn Generator<Options = O>` works.
 pub trait Generator {
   /// The downstream's options. The base's defaults read their part through `AsRef`.

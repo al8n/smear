@@ -13,14 +13,13 @@ use smear_compiler::graphqlx::{
   Application, ApplicationArgument, ApplicationId, Cx, Def, DefId, DefKind, Diagnostic,
   DirectiveLocation, MemberId, MemberKind, Model, PackageKind, Resolution, SourceMap, ValueKind,
 };
-use syn::{Expr, ExprPath, Ident, Type, parse::Parse};
+use syn::{Expr, ExprPath, Ident, Type};
 use tokora::diagnostic::Location;
 
 use super::Lookups;
 use crate::{
   DiagnosticKind,
-  fragment::{self, Refused},
-  keyword::Names,
+  fragment::{self, Fragment, Refused},
 };
 
 /// Where an `@rust` stands: a definition, or a member of one.
@@ -637,11 +636,7 @@ fn refuse(
 /// `text`, the string `one` gives, parsed as a `T`, which `what` names, through the one door a
 /// Rust fragment is parsed through; or where a refusal stands, and why. A fragment past the limit
 /// is refused at its string, and any other at the argument's name.
-fn parse<T: Parse + Names>(
-  one: &Given<'_>,
-  text: &str,
-  what: &str,
-) -> Result<T, (Location, String)> {
+fn parse<T: Fragment>(one: &Given<'_>, text: &str, what: &str) -> Result<T, (Location, String)> {
   let name = one.name;
   fragment::parse::<T>(text).map_err(|refused| match refused {
     Refused::TooLong(length) => (

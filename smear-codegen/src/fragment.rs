@@ -1,5 +1,11 @@
-//! The Rust fragments a schema embeds, `@rust`'s strings, and the one door through which they are
-//! parsed: a stated size limit, syn's parse, and the check for a keyword of Rust 2024 written bare.
+//! The Rust fragments a schema embeds, `@rust`'s strings, and the one door through which
+//! smear-codegen parses them: a stated size limit, syn's parse, and the check for a keyword of Rust
+//! 2024 written bare.
+//!
+//! A hook's items are the build script's own code, which smear-codegen prints as they are: how deep
+//! they nest is the hook's to bound. A hook that turns a schema's strings into Rust, an `@extern`
+//! type among them, parses them through [`parse`], under the limit smear-codegen holds its own
+//! strings to.
 //!
 //! # The limit
 //!
@@ -23,27 +29,41 @@
 //! | nested generics, `A<A<u8>>`, and in a path, `a::<a::<a>>` | 45 100 |
 //! | nested closures, `\|\| \|\| x` | 13 530 |
 //!
-//! [`FRAME`] is the largest, rounded up. [`LIMIT`] times [`FRAME`], times 4, with the share of the
+//! The largest, rounded up to 45 KiB a level, times [`LIMIT`], times 4, with the share of the
 //! modules an item is printed inside and smear's own 2 MiB, fits in
 //! [`STACK`](crate::build::STACK), the stack the build helper runs on, as a constant assertion
-//! there checks.
+//! there checks. A thread of fewer bytes holds less: [`parse`] runs on the caller's.
 
-use syn::parse::Parse;
+use core::fmt;
 
-use crate::keyword::{self, Bare, Names};
+use syn::{Expr, ExprPath, Ident, Path, Type, parse::Parse};
+
+pub use crate::keyword::Bare;
+use crate::keyword::{self, Names};
 
 /// The most bytes a Rust fragment may hold: 256, which no type, path or expression of the kind
 /// `@rust` takes nears, and a longer one can stand in Rust behind a path.
-pub(crate) const LIMIT: usize = 256;
+pub const LIMIT: usize = 256;
 
 /// The most stack one level of a fragment's nesting was measured to cost, in bytes, in the debug
 /// profile, over the shapes the module's docs name: 45 100 for nested generics, rounded up to 45
 /// KiB.
 pub(crate) const FRAME: usize = 45 << 10;
 
-/// Why a fragment is refused.
+/// The syntax a fragment is parsed as: an identifier, a path, an expression's path, a type or an
+/// expression. smear-codegen implements it for these alone.
+pub trait Fragment: Parse + Names {}
+
+impl Fragment for Ident {}
+impl Fragment for Path {}
+impl Fragment for ExprPath {}
+impl Fragment for Type {}
+impl Fragment for Expr {}
+
+/// Why [`parse`] refused a fragment.
 #[derive(Debug)]
-pub(crate) enum Refused {
+#[non_exhaustive]
+pub enum Refused {
   /// It holds more than [`LIMIT`] bytes: this many.
   TooLong(usize),
   /// syn does not parse it as what was asked for.
@@ -52,9 +72,53 @@ pub(crate) enum Refused {
   Keyword(Bare),
 }
 
+impl fmt::Display for Refused {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::TooLong(length) => write!(
+        f,
+        "the fragment holds {length} bytes, past the {LIMIT} a Rust fragment may hold"
+      ),
+      Self::Syntax(error) => write!(f, "{error}"),
+      Self::Keyword(bare) => write!(
+        f,
+        "it names `{}`, a keyword of Rust 2024: {}",
+        bare.word(),
+        bare.advice()
+      ),
+    }
+  }
+}
+
+impl core::error::Error for Refused {
+  fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+    match self {
+      Self::Syntax(error) => Some(error),
+      _ => None,
+    }
+  }
+}
+
 /// `text` parsed as a `T`, once it is checked to hold at most [`LIMIT`] bytes, and the parsed tree
-/// to name no keyword of Rust 2024, the output's edition, bare.
-pub(crate) fn parse<T: Parse + Names>(text: &str) -> Result<T, Refused> {
+/// to name no keyword of Rust 2024, the output's edition, bare: where the tree holds a name, and
+/// among the tokens of syntax syn keeps as written, but in a macro's body or an attribute's tokens.
+///
+/// # Errors
+///
+/// [`Refused`], saying which of the three it failed.
+///
+/// # Examples
+///
+/// ```
+/// use smear_codegen::{fragment::{self, Refused}, syn::Type};
+///
+/// let view: Type = fragment::parse("&'static str").expect("a type");
+/// assert!(matches!(fragment::parse::<Type>("&'gen str"), Err(Refused::Keyword(_))));
+/// let deep = "&".repeat(fragment::LIMIT) + "u8";
+/// assert!(matches!(fragment::parse::<Type>(&deep), Err(Refused::TooLong(_))));
+/// # let _ = view;
+/// ```
+pub fn parse<T: Fragment>(text: &str) -> Result<T, Refused> {
   if text.len() > LIMIT {
     return Err(Refused::TooLong(text.len()));
   }

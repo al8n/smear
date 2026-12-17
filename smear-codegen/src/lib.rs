@@ -26,7 +26,9 @@
 //! tree whose tier is `Alloc`.
 //!
 //! The [`build`] module is the `build.rs` helper: it reads a directory of schema files, adds the
-//! base's directives, runs smear's analyzer and this generator, and writes the file.
+//! base's directives, runs smear's analyzer and this generator, and writes the file. The
+//! [`fragment`] module is the door a schema's Rust strings are parsed through, under a stated
+//! limit, which smear-codegen uses for its own and a hook uses for the schema strings it reads.
 //!
 //! # Features and the `analysis` fence
 //!
@@ -49,6 +51,7 @@
 #![deny(missing_docs)]
 
 pub mod build;
+pub mod fragment;
 
 pub use code::DiagnosticKind;
 pub use cx::GenCx;
@@ -70,7 +73,6 @@ mod code;
 mod cx;
 mod driver;
 mod facts;
-mod fragment;
 mod generator;
 mod items;
 mod keyword;

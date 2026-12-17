@@ -27,10 +27,11 @@ pub(crate) fn unread(word: &str) -> bool {
   KEYWORDS.contains(&word) && syn::parse_str::<Ident>(word).is_ok()
 }
 
-/// A keyword of Rust 2024 that syn reads as an identifier, written bare where a parsed tree holds
-/// a name.
+/// A keyword of Rust 2024 that syn reads as an identifier, `gen`, written bare where a parsed tree
+/// holds a name.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Bare {
+#[non_exhaustive]
+pub enum Bare {
   /// In an identifier position, where its raw form, `r#gen`, names what was meant.
   Ident(String),
   /// As a lifetime's or a label's name, which Rust 2024 refuses.
@@ -39,14 +40,14 @@ pub(crate) enum Bare {
 
 impl Bare {
   /// The keyword.
-  pub(crate) fn word(&self) -> &str {
+  pub fn word(&self) -> &str {
     match self {
       Self::Ident(word) | Self::Lifetime(word) => word,
     }
   }
 
   /// What to write in its place.
-  pub(crate) fn advice(&self) -> String {
+  pub fn advice(&self) -> String {
     match self {
       Self::Ident(word) => format!("write it raw, `r#{word}`"),
       Self::Lifetime(word) => format!("`'{word}` names no lifetime there, so give it another name"),
@@ -55,7 +56,7 @@ impl Bare {
 }
 
 /// A parsed value whose names [`bare`] reads: its syn tree, walked.
-pub(crate) trait Names {
+pub trait Names {
   /// Walks the value with `finder`.
   fn walk(&self, finder: &mut Finder);
 }
@@ -100,7 +101,7 @@ pub(crate) fn bare<T: Names + ?Sized>(node: &T) -> Option<Bare> {
 }
 
 /// The walk of [`bare`]: syn's own, which visits a macro's path and keeps its body as tokens.
-pub(crate) struct Finder(Option<Bare>);
+pub struct Finder(Option<Bare>);
 
 impl Finder {
   /// Notes `ident` when it is such a keyword, as a lifetime's name when `lifetime` says so.

@@ -185,3 +185,24 @@ fn the_door_refuses_past_the_limit_and_names_a_bare_keyword() {
     .join()
     .expect("the checks pass");
 }
+
+#[test]
+fn a_refusal_says_what_it_refused() {
+  let long = Refused::TooLong(LIMIT + 44);
+  assert_eq!(
+    long.to_string(),
+    format!(
+      "the fragment holds {} bytes, past the {LIMIT} a Rust fragment may hold",
+      LIMIT + 44
+    )
+  );
+  assert!(core::error::Error::source(&long).is_none());
+  let keyword = parse::<Type>("&'gen str").unwrap_err();
+  assert_eq!(
+    keyword.to_string(),
+    "it names `gen`, a keyword of Rust 2024: `'gen` names no lifetime there, so give it another \
+     name"
+  );
+  let syntax = parse::<Expr>("1 +").unwrap_err();
+  assert!(core::error::Error::source(&syntax).is_some());
+}

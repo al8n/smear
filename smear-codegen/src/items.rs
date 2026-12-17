@@ -125,7 +125,9 @@ impl Item {
   }
 
   /// The item `item`, printed as it is, which came from `origin`: a trait, an impl, an alias or a
-  /// constant, what vitrina does not model.
+  /// constant, what vitrina does not model. It is the build script's own code, whose depth is its
+  /// author's to bound; Rust a schema's strings spell is parsed through
+  /// [`fragment::parse`](crate::fragment::parse) first.
   #[inline]
   pub const fn syn(origin: Location, item: syn::Item) -> Self {
     Self {
