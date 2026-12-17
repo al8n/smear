@@ -1,7 +1,7 @@
 //! The `build.rs` helper (design §14): packages in, one Rust file out.
 //!
 //! The helper is Sans-I/O as smear is, but for [`Directory`], which reads a directory, and
-//! [`write`], which writes the file. A [`Schema`] is made from the generator and the packages. It
+//! [`write()`], which writes the file. A [`Schema`] is made from the generator and the packages. It
 //! adds the base's directives in the form and under the names that generator's options say, so that
 //! the form, the names and the generation have one source (design §2.4).
 //!
@@ -167,7 +167,7 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
     analysis.sources().bind(&self.root, &self.dependencies)
   }
 
-  /// Generates `analysis`'s file with the generator: [`generate`](crate::generate).
+  /// Generates `analysis`'s file with the generator: [`generate`].
   pub fn generate(&self, analysis: &Analysis) -> Output {
     generate(self.generator, analysis, &self.bind(analysis))
   }
@@ -410,7 +410,7 @@ fn counted(count: usize, noun: &str) -> String {
   }
 }
 
-/// What [`write`] returns when the build fails: the errors, rendered.
+/// What [`write()`] returns when the build fails: the errors, rendered.
 ///
 /// `Display` writes the rendering, and so does `Debug`: `unwrap` and a `main` that returns a
 /// `Result` print the error with `Debug`, and a build log should show the rendering and not a
