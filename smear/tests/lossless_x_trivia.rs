@@ -61,7 +61,7 @@
 //! Both exception sets are **derived**, not hand-listed. [`node_kinds`] takes the kind space minus
 //! its image prefix and minus the bookkeeping triple the [`KindSpace`] trait names, so a kind added
 //! anywhere in the node block defaults into the must-be-covered set — the safe direction — and a
-//! seventy-seventh node kind nobody reaches is a failure rather than an omission.
+//! seventy-eighth node kind nobody reaches is a failure rather than an omission.
 //!
 //! And the counter has a blind spot of its own, which the plan does not name and a mutation found:
 //! a **loop that runs exactly once** reports full coverage while its continuation test is dead.
