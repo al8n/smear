@@ -81,12 +81,13 @@ pub type InputFieldsDefinition<
   Container = DefaultVec<InputValueDefinition<S, Span, Ty>>,
 > = crate::type_system::InputFieldsDefinition<InputValueDefinition<S, Span, Ty>, Container, Span>;
 
-/// A described GraphQLx field definition.
+/// A described GraphQLx field definition, with a default between its type and its directives.
 pub type FieldDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> = Described<
-  crate::type_system::FieldDefinition<
+  crate::generic::FieldDefinition<
     Name<S, Span>,
     ArgumentsDefinition<S, Span, Ty>,
     Ty,
+    DefaultInputValue<S, Span>,
     ConstDirectives<S, Span>,
     Span,
   >,

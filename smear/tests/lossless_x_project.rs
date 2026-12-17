@@ -1067,6 +1067,41 @@ fn a_field_definition_keeps_its_description_inside_its_own_span() {
   );
 }
 
+/// A field's default projects between its type and its directives, spanning from its `=`, and
+/// the projection equals the parse wherever a field writes one.
+#[test]
+fn a_field_definitions_default_projects_between_its_type_and_its_directives() {
+  for src in [
+    "type T { f: Int = 1 @d }",
+    "type T { f: Shape = Circle { r: 1 } g: Int }",
+    "type T { f(a: Int = 1): Int = 2 }",
+  ] {
+    let projected = project(&parse_document(src), src).expect("projects");
+    assert_eq!(projected, oracle(src).expect("parses"), "{src}");
+  }
+
+  let src = "type T { f: Int = 1 @d }";
+  let projected = project(&parse_document(src), src).expect("projects");
+  let object = projected.definitions()[0]
+    .try_unwrap_definition_ref()
+    .expect("a definition")
+    .node()
+    .try_unwrap_type_system_ref()
+    .expect("a type-system definition")
+    .try_unwrap_type_ref()
+    .expect("a type definition")
+    .try_unwrap_object_ref()
+    .expect("an object type");
+  let field = &object
+    .fields_definition()
+    .expect("a fields definition")
+    .target()
+    .field_definitions()[0];
+  let default = field.default_value().expect("a default");
+  assert_eq!((default.span().start(), default.span().end()), (16, 19));
+  assert!(field.directives().is_some());
+}
+
 #[test]
 fn a_variable_definition_hoists_where_a_field_definition_does_not() {
   // The fourth described node below document level, and the one that follows the *document*

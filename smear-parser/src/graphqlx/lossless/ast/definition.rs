@@ -75,7 +75,7 @@ ast_node!(
 
 ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
-  /// One field definition, `name(args) : T @directives`.
+  /// One field definition, `name(args) : T = default @directives`.
   FieldDefinition => K::FieldDefinition {
     /// The definition's description, if it was given one.
     description: tok_any K::InlineString | K::BlockString,
@@ -88,6 +88,8 @@ ast_node!(
     definition_type_path: opt DefinitionTypePath,
     /// The field's type, when it is a list.
     list_type: opt ListType,
+    /// The field's default, if it was given one.
+    default_value: opt DefaultValue,
     /// The definition's directives, if it was given any.
     directives: opt Directives,
   }

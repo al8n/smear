@@ -7,8 +7,8 @@ use super::{
   ArgumentsDefinition, DirectiveDefinition, DirectiveDefinitionComponents, DirectiveExtension,
   DirectiveExtensionComponents, DirectiveLocations, ExecutableDirectiveLocation,
   ExecutableDirectiveLocationComponents, ExtensionDirectives, ExtensionFields, ExtensionOperations,
-  FieldDefinition, InputValueDefinition, InputValueDefinitionComponents, Location,
-  ObjectTypeDefinition, ObjectTypeExtensionData, SchemaExtensionData, TypeSystemDirectiveLocation,
+  InputValueDefinition, InputValueDefinitionComponents, Location, ObjectTypeDefinition,
+  ObjectTypeExtensionData, SchemaExtensionData, TypeSystemDirectiveLocation,
   TypeSystemDirectiveLocationComponents, TypeSystemExtension,
 };
 
@@ -21,6 +21,25 @@ impl<T, const N: usize> AsRef<[T]> for ArrayBacked<T, N> {
   fn as_ref(&self) -> &[T] {
     &self.0
   }
+}
+
+/// GraphQL's field carrier, which compiles with `graphql` alone: GraphQLx's field holds a default
+/// and is `crate::generic`'s.
+#[cfg(feature = "graphql")]
+#[test]
+fn the_field_carrier_supports_a_custom_span() {
+  use super::FieldDefinition;
+
+  let field = FieldDefinition::<_, _, _, _, CustomSpan>::new(
+    CustomSpan(2),
+    "users",
+    Some("(limit: Int)"),
+    "[User!]!",
+    None::<&str>,
+  );
+  assert_eq!(field.arguments_definition(), Some(&"(limit: Int)"));
+  assert_eq!(field.directives(), None);
+  assert_eq!(field.into_span(), CustomSpan(2));
 }
 
 #[test]
@@ -47,17 +66,6 @@ fn carriers_support_custom_spans_and_components() {
       directives: Some("@range")
     }
   );
-
-  let field = FieldDefinition::<_, _, _, _, CustomSpan>::new(
-    CustomSpan(2),
-    "users",
-    Some("(limit: Int)"),
-    "[User!]!",
-    None::<&str>,
-  );
-  assert_eq!(field.arguments_definition(), Some(&"(limit: Int)"));
-  assert_eq!(field.directives(), None);
-  assert_eq!(field.into_span(), CustomSpan(2));
 
   let object = ObjectTypeDefinition::<_, _, _, _, CustomSpan>::new(
     CustomSpan(3),
