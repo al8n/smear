@@ -319,7 +319,7 @@ dependencies = [
 [[package]]
 name = "tokora"
 version = "0.13.2"
-source = "git+https://github.com/al8n/tokora?rev=34ed789e72e7da868f788ad20c9af89ea358e24b#34ed789e72e7da868f788ad20c9af89ea358e24b"
+source = "git+https://github.com/al8n/tokora?branch=main#238bf7edef51ad27dea4011625793beadc8eef80"
 dependencies = [
  "ascii",
  "cower",

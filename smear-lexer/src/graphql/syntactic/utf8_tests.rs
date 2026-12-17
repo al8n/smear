@@ -364,21 +364,30 @@ fn a_hipbyt_source_refuses_ill_formed_text() {
   }
 }
 
-#[cfg(feature = "smol-bytes_0_2")]
+#[cfg(feature = "packvec_0_1")]
+type PackBytes = packvec_0_1::Vec<u8>;
+#[cfg(feature = "packvec_0_1")]
+type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_1")]
+type PackText = packvec_0_1::Utf8Bytes;
+#[cfg(feature = "packvec_0_1")]
+type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+
+#[cfg(feature = "packvec_0_1")]
 #[test]
-fn a_smol_bytes_source_refuses_ill_formed_text() {
+fn a_packvec_bytes_source_refuses_ill_formed_text() {
   for (doc, at) in ILL_FORMED {
-    let owned = smol_bytes_0_2::shared::Bytes::copy_from_slice(doc);
+    let owned = PackBytes::copy_from_slice(doc);
     assert_refused(
-      SyntacticLexer::<smol_bytes_0_2::shared::Bytes>::new(&owned).lex(),
+      SyntacticLexer::<PackBytes>::new(&owned).lex(),
       &at,
-      "shared Bytes",
+      "default-budget Vec<u8>",
     );
-    let owned = smol_bytes_0_2::compact::Bytes::copy_from_slice(doc);
+    let owned = PackHeapBytes::copy_from_slice(doc);
     assert_refused(
-      SyntacticLexer::<smol_bytes_0_2::compact::Bytes>::new(&owned).lex(),
+      SyntacticLexer::<PackHeapBytes>::new(&owned).lex(),
       &at,
-      "compact Bytes",
+      "zero-budget Vec<u8>",
     );
   }
 }
@@ -433,13 +442,13 @@ fn a_hipstr_source_accepts_valid_text() {
   }
 }
 
-#[cfg(feature = "smol-bytes_0_2")]
+#[cfg(feature = "packvec_0_1")]
 #[test]
-fn a_smol_utf8_source_accepts_valid_text() {
+fn a_packvec_utf8_source_accepts_valid_text() {
   macro_rules! accepts_valid_text {
     ($source:ty, $label:literal) => {
       for doc in valid_text() {
-        let owned = <$source>::from(doc.as_str());
+        let owned = <$source>::copy_from_str(doc.as_str());
         let mut lexer = SyntacticLexer::<$source>::new(&owned);
         match lexer.lex() {
           Some(Ok(SyntacticToken::LitInlineStr(_) | SyntacticToken::LitBlockStr(_))) => {}
@@ -460,8 +469,8 @@ fn a_smol_utf8_source_accepts_valid_text() {
     };
   }
 
-  accepts_valid_text!(smol_bytes_0_2::Utf8Bytes, "shared Utf8Bytes");
-  accepts_valid_text!(smol_bytes_0_2::compact::Utf8Bytes, "compact Utf8Bytes");
+  accepts_valid_text!(PackText, "default-budget Utf8Vec");
+  accepts_valid_text!(PackHeapText, "zero-budget Utf8Vec");
 }
 
 /// The lossless byte lexer reaches the same Logos path through `Lexable`, and refuses alike.

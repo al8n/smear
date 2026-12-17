@@ -17,8 +17,11 @@ pub(crate) use private::View;
 /// | `bytes::Bytes` | bytes | `bytes_1` |
 /// | `hipstr::HipStr<'_>` | text | `hipstr_0_8` |
 /// | `hipstr::HipByt<'_>` | bytes | `hipstr_0_8` |
-/// | `smol_bytes::shared::Bytes`, `smol_bytes::compact::Bytes` | bytes | `smol-bytes_0_2` |
-/// | `smol_bytes::Utf8Bytes`, `smol_bytes::compact::Utf8Bytes` | text | `smol-bytes_0_2` |
+/// | `packvec::Vec<u8, S>` | bytes | `packvec_0_1` |
+/// | `packvec::Utf8Vec<S>` | text | `packvec_0_1` |
+///
+/// `S` is packvec's inline budget, and every budget is a source: `packvec::Vec<u8>` and
+/// `packvec::Utf8Bytes` are the default one.
 ///
 /// # Bytes that are text
 ///
@@ -140,48 +143,24 @@ impl private::Sealed for hipstr_0_8::HipByt<'_> {
   }
 }
 
-#[cfg(feature = "smol-bytes_0_2")]
-#[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-impl SourceText for smol_bytes_0_2::shared::Bytes {}
+#[cfg(feature = "packvec_0_1")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
+impl<S: packvec_0_1::InlineSize> SourceText for packvec_0_1::Vec<u8, S> {}
 
-#[cfg(feature = "smol-bytes_0_2")]
-impl private::Sealed for smol_bytes_0_2::shared::Bytes {
+#[cfg(feature = "packvec_0_1")]
+impl<S: packvec_0_1::InlineSize> private::Sealed for packvec_0_1::Vec<u8, S> {
   #[inline]
   fn view(&self) -> View<'_> {
-    View::Bytes(&self[..])
+    View::Bytes(self.as_slice())
   }
 }
 
-#[cfg(feature = "smol-bytes_0_2")]
-#[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-impl SourceText for smol_bytes_0_2::compact::Bytes {}
+#[cfg(feature = "packvec_0_1")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
+impl<S: packvec_0_1::InlineSize> SourceText for packvec_0_1::Utf8Vec<S> {}
 
-#[cfg(feature = "smol-bytes_0_2")]
-impl private::Sealed for smol_bytes_0_2::compact::Bytes {
-  #[inline]
-  fn view(&self) -> View<'_> {
-    View::Bytes(&self[..])
-  }
-}
-
-#[cfg(feature = "smol-bytes_0_2")]
-#[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-impl SourceText for smol_bytes_0_2::Utf8Bytes {}
-
-#[cfg(feature = "smol-bytes_0_2")]
-impl private::Sealed for smol_bytes_0_2::Utf8Bytes {
-  #[inline]
-  fn view(&self) -> View<'_> {
-    View::Text(self.as_str())
-  }
-}
-
-#[cfg(feature = "smol-bytes_0_2")]
-#[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-impl SourceText for smol_bytes_0_2::compact::Utf8Bytes {}
-
-#[cfg(feature = "smol-bytes_0_2")]
-impl private::Sealed for smol_bytes_0_2::compact::Utf8Bytes {
+#[cfg(feature = "packvec_0_1")]
+impl<S: packvec_0_1::InlineSize> private::Sealed for packvec_0_1::Utf8Vec<S> {
   #[inline]
   fn view(&self) -> View<'_> {
     View::Text(self.as_str())

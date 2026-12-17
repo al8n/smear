@@ -135,7 +135,7 @@ const LOSSLESS_DOOR: &str = "Concrete BY DESIGN, and beside a wide sibling that 
    generic parameter cannot be inferred where `&str` could be coerced, and the same argument \
    reaches `&String`, `&Box<str>`, `&Cow<str>` and every other deref. So the capability the issue \
    asked for is `<this door>_from`, one per door, taking any `smear::parser::lossless::\
-   LosslessSource` — `&[u8]`, `bytes::Bytes`, `bstr::BStr`, `HipStr`, `HipByt`, the smol-bytes \
+   LosslessSource` — `&[u8]`, `bytes::Bytes`, `bstr::BStr`, `HipStr`, `HipByt`, the packvec \
    forms — and answering byte-identically over the same bytes. This parameter stays `&str` so \
    that every existing call still compiles, which is the one thing widening it in place cannot \
    do. The two signatures also differ in their RETURN type, and that is the same fact stated \
