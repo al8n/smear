@@ -822,6 +822,182 @@ fn braces(kind: &Kind) -> Balance<u8> {
   }
 }
 
+/// Where a run's production stands behind the tokens of a head [`takes`] has taken, which decides
+/// what the next token may be: a run of types, of parameters or of values each has the one step
+/// below, and none reads what another does.
+///
+/// Read against the syntactic layer's own productions: a type is `Path TypeGenerics? !?` or
+/// `[ Type ] !?` (`syntactic/ty.rs`), a path is `(Root ::)* Name (:: Name)*` with a root's `::`
+/// required and a `..` the only root that repeats (`syntactic/mod.rs`'s `path` and `path_root`), a
+/// parameter is `Name (= Type)?` (`syntactic/generic/mod.rs`), and a value is a literal, a path, a
+/// rooted path or a collection constructor, in a schema position, which every run of values is
+/// (`syntactic/value.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+  /// A type or a value begins: at the head of a run of types or values, and behind what completes
+  /// one and goes no further, a literal, or a type's `!`.
+  Fresh,
+  /// A parameter's name must begin: at the head of a run of parameters, and behind a default's
+  /// last type.
+  Names,
+  /// A parameter's name was read: another name begins, or the `=` of its default.
+  Name,
+  /// The `=` of a parameter's default was read: a type begins.
+  Default,
+  /// A path's name was read: its `::` goes on with it, a collection's `!` follows `set` or `map`
+  /// alone, and what completes a type or a value begins another, or, in a run of parameters, the
+  /// next parameter's name.
+  Path {
+    /// Whether the path is the one name `set` or `map`, which a `!` turns into a collection.
+    collection: bool,
+  },
+  /// A root's sigil was read, `~`, `^` or `..`: its `::` is the one token that follows.
+  Rooted {
+    /// Whether the root is a `..`, which another `..` may follow behind its `::`.
+    parent: bool,
+  },
+  /// A `::` was read: a name follows, and behind a `..`'s a `..` may.
+  Joined {
+    /// Whether the `::` stands behind a `..`.
+    parent: bool,
+  },
+  /// A collection's `!` was read: its `{` is the one token that follows, which no run reads on
+  /// past.
+  Closed,
+}
+
+impl Flow {
+  /// Where the run `goes` names stands at its head.
+  const fn start(goes: Goes) -> Self {
+    match goes {
+      Goes::Run(Of::Params) => Self::Names,
+      _ => Self::Fresh,
+    }
+  }
+
+  /// Where a type, a value or a path begins with a token of `kind`, spelled `spelled`: a name, a
+  /// root's sigil, and in a run of values a literal. A `true`, a `false` and a `null` are values,
+  /// not names, where they begin one.
+  const fn begins(of: Of, kind: Kind, spelled: Option<Keyword>) -> Option<Self> {
+    match kind {
+      Kind::Identifier => Some(if matches!(of, Of::Values) {
+        match spelled {
+          Some(Keyword::True | Keyword::False | Keyword::Null) => Self::Fresh,
+          Some(Keyword::Set | Keyword::Map) => Self::Path { collection: true },
+          _ => Self::Path { collection: false },
+        }
+      } else {
+        Self::Path { collection: false }
+      }),
+      Kind::Tilde | Kind::Caret => Some(Self::Rooted { parent: false }),
+      Kind::DotDot => Some(Self::Rooted { parent: true }),
+      Kind::Int | Kind::Float | Kind::InlineString | Kind::BlockString | Kind::Char
+        if matches!(of, Of::Values) =>
+      {
+        Some(Self::Fresh)
+      }
+      _ => None,
+    }
+  }
+
+  /// Where the run `of` stands behind a token of `kind`, spelled `spelled`, read from `self`:
+  /// `None` where its production cannot take the token there.
+  const fn step(self, of: Of, kind: Kind, spelled: Option<Keyword>) -> Option<Self> {
+    match self {
+      Self::Closed => None,
+      Self::Fresh => Self::begins(of, kind, spelled),
+      Self::Names => match kind {
+        Kind::Identifier => Some(Self::Name),
+        _ => None,
+      },
+      Self::Name => match kind {
+        Kind::Identifier => Some(Self::Name),
+        Kind::Equal => Some(Self::Default),
+        _ => None,
+      },
+      Self::Default => Self::begins(of, kind, spelled),
+      Self::Rooted { parent } => match kind {
+        Kind::PathSeparator => Some(Self::Joined { parent }),
+        _ => None,
+      },
+      Self::Joined { parent } => match kind {
+        Kind::Identifier => Some(Self::Path { collection: false }),
+        Kind::DotDot if parent => Some(Self::Rooted { parent: true }),
+        _ => None,
+      },
+      Self::Path { collection } => match (of, kind) {
+        (_, Kind::PathSeparator) => Some(Self::Joined { parent: false }),
+        (Of::Types, Kind::Bang) => Some(Self::Fresh),
+        (Of::Params, Kind::Bang) => Some(Self::Names),
+        (Of::Values, Kind::Bang) if collection => Some(Self::Closed),
+        (Of::Params, Kind::Identifier) => Some(Self::Name),
+        (Of::Params, _) | (_, Kind::Bang) => None,
+        (_, _) => Self::begins(of, kind, spelled),
+      },
+    }
+  }
+}
+
+impl Of {
+  /// Whether `kind` is a token the run's production is written with, which it takes at some
+  /// position: where it cannot take one at this position the token violates the production, and a
+  /// recovery leaves it to the production, which reports it. A token written with none of them is
+  /// where the run may end.
+  const fn written_with(self, kind: Kind) -> bool {
+    match self {
+      Self::Types => matches!(
+        kind,
+        Kind::Identifier
+          | Kind::Tilde
+          | Kind::DotDot
+          | Kind::Caret
+          | Kind::PathSeparator
+          | Kind::Bang
+      ),
+      Self::Params => matches!(kind, Kind::Equal) || Self::Types.written_with(kind),
+      Self::Values => starts_value(kind) || continues_a_value(kind),
+    }
+  }
+}
+
+/// Whether the production `goes` names takes the `at`-th token of a head that is no trivia, of
+/// `kind`, spelled `spelled`: `Some(true)` where it takes it and the next token decides,
+/// `Some(false)` where it cannot take it and the run may end there, and `None` where it goes on
+/// past what a head can decide: a member written whole, a key that goes on as a path or a typed
+/// form, a bracket a run or a key opens, a run's closer, and, in a run, a token its production is
+/// written with that it cannot take there. The last is a token that violates the production, which
+/// the production reports where it reads it, so no item starts at the head: a `::` behind a
+/// literal, a `!` behind a parameter's name, an operator behind a value.
+///
+/// `flow` is where a run stands behind the tokens taken, which a taken token moves; it is
+/// [`Flow::start`] at the head, and a member's or a closer's does not move.
+      kind => run_takes(of, kind, spelled, flow),
+    Goes::Run(of @ Of::Values) => match kind {
+      kind => run_takes(of, kind, spelled, flow),
+    },
+
+/// [`takes`] for a run of `of`, past the brackets: where `flow` goes on with the token, it takes
+/// it; where the production is written with the token and cannot take it there, the token violates
+/// it and the answer is `None`; where it is written with no such token, the run may end there.
+fn run_takes(of: Of, kind: Kind, spelled: Option<Keyword>, flow: &mut Flow) -> Option<bool> {
+  match flow.step(of, kind, spelled) {
+    Some(next) => {
+      *flow = next;
+      Some(true)
+    }
+    None if of.written_with(kind) => None,
+    None => Some(false),
+  }
+}
+
+    &mut Flow::Fresh,
+  /// Where the production stands behind the tokens read: what the next token follows.
+  flow: Flow,
+
+    let mut flow = Flow::start(goes);
+    let stopped = !takes(goes, 0, kind, spelled, &mut flow)?;
+      flow,
+
 // ---------------------------------------------------------------------------------------------
 // The wrappers. Each one binds this dialect's tables to `crate::lossless::recover`'s logic and adds
 // nothing else; the `lossless_production!` bundle is what makes them nameable from a production
@@ -1010,6 +1186,9 @@ lossless_production! {
 }
   expressions;
 
+    let mut flow = Flow::start(goes);
+    let mut stop = match takes(goes, 0, head, keyword, &mut flow) {
+    };
     Ok(())
 
   /// Behind a report a part of an item made at the head without consuming it, where nothing of the
@@ -1039,3 +1218,5 @@ lossless_production! {
   /// innermost reuse it and read nothing again. The lists of one type share the one closer and
   /// policy, so the kept answer is the one each would have read. The test
   /// `nested_open_lists_ask_a_shorthand_query_once_in_total` holds it (al8n/smear#326).
+#[cfg(test)]
+mod tests;

@@ -53,7 +53,7 @@ use super::{
   },
   trivia::{eat_if, expect, peek_kind, peek_signed_number},
   ty::type_path,
-  value::{Constness, required_value},
+  value::{Constness, Member, RunAt, expression_run, required_value},
 };
 
 use crate::lossless::{lossless_drivers, lossless_production};
@@ -115,6 +115,7 @@ lossless_production! {
                 && (continues_an_expression(head)
                   || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
             {
+              expression_run::<Src, Ctx>(inp, RunAt::AfterMember(Member::InParens))?
             }
             Some(_) => recover::unexpected::<Src, Ctx>(inp, ARGUMENT_HEADS)?,
           }
