@@ -824,10 +824,25 @@ fn finish_with<'a>(
   // `analyze_with`.
   sources.note_read(documents);
 
+  let already_refused = builder.names_refused();
   let collected = collect::items(&packages, &sources, documents, limits, &mut reporter);
-  let Some(declarations) = declare::declarations(collected, &sources, &mut builder, &mut reporter)
-  else {
-    return refuse_arenas(builder, sources, reporter, limits, options);
+  let declarations = match declare::declarations(collected, &sources, &mut builder, &mut reporter) {
+    declare::DeclaredOutcome::Ready(declarations) => declarations,
+    declare::DeclaredOutcome::Refused => {
+      return refuse_name_arena(builder, sources, reporter, limits, options);
+    }
+    declare::DeclaredOutcome::EarlyRefusal(early) => {
+      let mut fallback = builder_of(&packages, &sources, &dependencies);
+      #[cfg(test)]
+      fallback.copy_name_limits(&builder);
+      declare::rebuild_with_builtins(
+        &early.tree,
+        &early.definitions,
+        already_refused,
+        &mut fallback,
+      );
+      return refuse_name_arena(fallback, sources, reporter, limits, options);
+    }
   };
   let scopes = resolve::scopes(
     &packages,
@@ -839,7 +854,7 @@ fn finish_with<'a>(
     &mut reporter,
   );
   if builder.names_refused() {
-    return refuse_arenas(builder, sources, reporter, limits, options);
+    return refuse_name_arena(builder, sources, reporter, limits, options);
   }
   let raw = lower::lower(
     &packages,
@@ -851,7 +866,7 @@ fn finish_with<'a>(
     limits,
   );
   if builder.names_refused() {
-    return refuse_arenas(builder, sources, reporter, limits, options);
+    return refuse_name_arena(builder, sources, reporter, limits, options);
   }
   let mut types = Types::new(*limits, *options);
   instantiate::instantiate(
@@ -873,11 +888,13 @@ fn finish_with<'a>(
     &mut builder,
     &mut reporter,
   );
-  report_arenas(
-    &builder,
-    &mut reporter,
-    Location::entire(sources.package_sources(ROOT).start()),
-  );
+  if builder.arenas_overflowed() {
+    report_arena_limit(
+      false,
+      &mut reporter,
+      Location::entire(sources.package_sources(ROOT).start()),
+    );
+  }
   bind::bind(&declarations, &sources, &mut builder);
   implement::implement(
     &declarations,
@@ -900,15 +917,15 @@ fn finish_with<'a>(
 
 /// Ends an analysis after a terminal name-arena refusal: reports the resource diagnostic, finishes
 /// the model with the rows committed before the refusal, and skips the later phases and rules.
-fn refuse_arenas(
+fn refuse_name_arena(
   builder: ModelBuilder,
   sources: SourceMap,
   mut reporter: Reporter,
   limits: &Limits,
   options: &Options,
 ) -> Analysis {
-  report_arenas(
-    &builder,
+  report_arena_limit(
+    true,
     &mut reporter,
     Location::entire(sources.package_sources(ROOT).start()),
   );
@@ -924,13 +941,11 @@ fn refuse_arenas(
   }
 }
 
-/// Reports, once and at `at`, when either model arena reached its stated limit.
-fn report_arenas(builder: &ModelBuilder, reporter: &mut Reporter, at: Location) {
-  if !builder.arenas_overflowed() {
-    return;
-  }
+/// Reports, once and at `at`, that the name arena (`name_arena == true`) or the text arena reached
+/// its stated limit.
+fn report_arena_limit(name_arena: bool, reporter: &mut Reporter, at: Location) {
   let kind = DiagnosticKind::ResourceLimit;
-  let message = if builder.names_refused() {
+  let message = if name_arena {
     "the names the model keeps pass the name arena's limit, so analysis stopped"
   } else {
     "the texts the model keeps pass the four gigabytes its `u32` offsets address, so some of the \
@@ -979,7 +994,11 @@ pub(crate) fn resolve_door<S: SourceText>(
   } = prepared;
   let mut builder = builder_of(&packages, &sources, &resolved);
   let collected = collect::items(&packages, &sources, &documents, &limits, &mut reporter);
-  let declarations = declare::declarations(collected, &sources, &mut builder, &mut reporter)?;
+  let declare::DeclaredOutcome::Ready(declarations) =
+    declare::declarations(collected, &sources, &mut builder, &mut reporter)
+  else {
+    return None;
+  };
   let scopes = resolve::scopes(
     &packages,
     &sources,

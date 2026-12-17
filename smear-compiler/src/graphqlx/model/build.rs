@@ -75,9 +75,9 @@ pub(crate) struct Bytes(Run);
 
 use std::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
-use crate::kernel::interner::{
-  Interner, InternerParts, MAX_ARENA_BYTES, MAX_ARENA_SYMBOLS, Symbol,
-};
+use crate::kernel::interner::{Interner, InternerParts, Symbol};
+#[cfg(test)]
+use crate::kernel::interner::{MAX_ARENA_BYTES, MAX_ARENA_SYMBOLS};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
@@ -130,9 +130,11 @@ pub struct ModelBuilder {
   names: Interner<Sym>,
   /// The most bytes the name arena may hold: [`MAX_ARENA_BYTES`], lowered only by tests standing
   /// at the boundary.
+  #[cfg(test)]
   name_max_bytes: u32,
   /// The most distinct spellings the name arena may hold: [`MAX_ARENA_SYMBOLS`], lowered only by
   /// tests standing at the boundary.
+  #[cfg(test)]
   name_max_symbols: u32,
   /// Every type interned so far, keyed by its shape as words: see `intern_type`.
   types: BTreeMap<Box<[u32]>, TyId>,
@@ -152,7 +154,9 @@ impl Default for ModelBuilder {
     Self {
       model: Model::empty(),
       names: Interner::default(),
+      #[cfg(test)]
       name_max_bytes: MAX_ARENA_BYTES,
+      #[cfg(test)]
       name_max_symbols: MAX_ARENA_SYMBOLS,
       types: BTreeMap::new(),
       instantiations: Vec::new(),
@@ -304,6 +308,9 @@ impl ModelBuilder {
     if self.names.refused().is_some() {
       return None;
     }
+    #[cfg(not(test))]
+    let sym = self.names.intern(name.as_bytes());
+    #[cfg(test)]
     let sym = self
       .names
       .intern_within(name.as_bytes(), self.name_max_bytes, self.name_max_symbols);
@@ -321,6 +328,13 @@ impl ModelBuilder {
   pub(crate) fn set_name_limits(&mut self, max_bytes: u32, max_symbols: u32) {
     self.name_max_bytes = max_bytes;
     self.name_max_symbols = max_symbols;
+  }
+
+  /// Copies the test-configured name arena ceilings from `other` into this builder.
+  #[cfg(test)]
+  pub(crate) fn copy_name_limits(&mut self, other: &Self) {
+    self.name_max_bytes = other.name_max_bytes;
+    self.name_max_symbols = other.name_max_symbols;
   }
 
   /// Marks the name arena as refused with symbol 0, as a full `u32` symbol space does.
@@ -1288,7 +1302,20 @@ impl ModelBuilder {
     let ModelBuilder {
       mut model, names, ..
     } = self;
-    let InternerParts { bytes, spans, .. } = names.into_parts();
+    // An ordinary interner refusal appends an unregistered empty span slot at the end of `spans`;
+    // a full-symbol-space refusal reuses genuine symbol 0, which stays registered in the map.
+    // Drop only an unregistered trailing refusal slot so no placeholder enters `model.spans`.
+    let drop_placeholder = names
+      .refused()
+      .filter(|&sym: &Sym| names.lookup(names.bytes(sym)) != Some(sym));
+    let InternerParts {
+      bytes, mut spans, ..
+    } = names.into_parts();
+    if let Some(sym) = drop_placeholder
+      && spans.len().checked_sub(1) == Some(sym.index() as usize)
+    {
+      spans.pop();
+    }
     // Every spelling was interned from a `&str`, so the arena is UTF-8 and every span falls on a
     // character boundary.
     model.names = String::from_utf8(bytes).unwrap_or_default();
@@ -1474,6 +1501,13 @@ impl ModelBuilder {
 }
 
 impl Model {
+  /// How many name spans the finished model keeps, for unit tests verifying no refusal
+  /// placeholder span remains.
+  #[cfg(test)]
+  pub(crate) fn name_count(&self) -> usize {
+    self.spans.len()
+  }
+
   /// Marks every contribution and member whose extent holds one of `marks`, the locations errors
   /// were reported at; a definition one of whose contributions is marked has errors.
   ///

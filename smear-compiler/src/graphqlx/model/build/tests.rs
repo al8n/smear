@@ -106,10 +106,35 @@ fn refused_module_name_at_byte_ceiling_commits_no_placeholder_and_preserves_orde
 
   let model = builder.finish();
   assert_modules_ordered_without_placeholders(&model);
+  assert_eq!(
+    model.name_count(),
+    1,
+    "finished span table must exclude the unregistered refusal placeholder"
+  );
+  assert_eq!(model.name(Sym::new(0)), "alpha");
   assert_eq!(model.module_by_path("^::app::alpha"), Some(alpha));
   assert_eq!(model.module_by_path("^::app::beta"), None);
   assert_eq!(model.module_by_path("^::app::"), None);
   assert_eq!(model.module_by_path("^::dep"), Some(dep_root));
+
+  // Model equality must match a model built with only the accepted prefix and no refusal attempt.
+  let (mut clean, clean_app, clean_root, clean_dep) = base_builder();
+  clean
+    .push_module(
+      clean_app,
+      Some(clean_root),
+      Some("alpha"),
+      ModuleKind::Directory,
+    )
+    .expect("alpha fits");
+  clean
+    .push_module(clean_dep, None, None, ModuleKind::Root)
+    .expect("dep root");
+  assert_eq!(
+    model,
+    clean.finish(),
+    "a refused push must leave no observable placeholder in the finished model"
+  );
 }
 
 /// A module name past the symbol ceiling is refused without committing a placeholder.
@@ -134,6 +159,11 @@ fn refused_module_name_at_symbol_ceiling_commits_no_placeholder() {
     .expect("root module interns no name");
   let model = builder.finish();
   assert_modules_ordered_without_placeholders(&model);
+  assert_eq!(
+    model.name_count(),
+    1,
+    "finished span table must exclude the unregistered refusal placeholder"
+  );
   assert_eq!(model.module_by_path("^::app::alpha"), Some(alpha));
   assert_eq!(model.module_by_path("^::app::beta"), None);
 }
@@ -179,6 +209,12 @@ fn full_symbol_space_symbol_zero_placeholder_commits_no_alias() {
     .expect("root module interns no name");
   let model = builder.finish();
   assert_modules_ordered_without_placeholders(&model);
+  assert_eq!(
+    model.name_count(),
+    1,
+    "a full-symbol-space refusal aliasing symbol 0 must preserve genuine symbol 0"
+  );
+  assert_eq!(model.name(Sym::new(0)), "alpha");
   assert_eq!(model.module_by_path("^::app::alpha"), Some(alpha));
   assert_eq!(model.module_by_path("^::app::alpha::alpha"), None);
   assert_eq!(model.module_by_path("^::app::beta"), None);
@@ -275,7 +311,49 @@ fn module_names_at_exact_ceilings_succeed_and_one_past_refuses() {
     .expect("root module interns no name");
   let model = builder.finish();
   assert_modules_ordered_without_placeholders(&model);
+  assert_eq!(model.name_count(), 2);
   assert_eq!(model.module_by_path("^::app::alpha"), Some(alpha));
   assert_eq!(model.module_by_path("^::app::beta"), Some(beta));
   assert_eq!(model.module_by_path("^::app::c"), None);
+}
+
+/// Even if an empty spelling was legitimately interned earlier as symbol 0, a later ordinary
+/// refusal removes only its own unregistered trailing placeholder span and preserves symbol 0.
+#[test]
+fn ordinary_refusal_drops_only_unregistered_placeholder_even_when_empty_was_interned() {
+  let (mut builder, _app, _app_root, dep) = base_builder();
+  builder.set_name_limits(0, MAX_ARENA_SYMBOLS);
+  assert_eq!(builder.intern(""), Some(Sym::new(0)));
+  assert_eq!(builder.intern("nonempty"), None);
+  assert!(builder.names_refused());
+
+  builder
+    .push_module(dep, None, None, ModuleKind::Root)
+    .expect("dep root");
+  let model = builder.finish();
+  assert_eq!(
+    model.name_count(),
+    1,
+    "genuine symbol 0 (`\"\"`) is preserved while the unregistered refusal slot is dropped"
+  );
+  assert_eq!(model.name(Sym::new(0)), "");
+}
+
+/// Refusing the very first spelling on an empty arena leaves zero spans in the finished model.
+#[test]
+fn refusing_the_first_spelling_leaves_no_placeholder_span() {
+  let (mut builder, app, app_root, dep) = base_builder();
+  builder.set_name_limits(0, MAX_ARENA_SYMBOLS);
+  assert_eq!(
+    builder.push_module(app, Some(app_root), Some("alpha"), ModuleKind::Directory),
+    None
+  );
+  assert!(builder.names_refused());
+
+  builder
+    .push_module(dep, None, None, ModuleKind::Root)
+    .expect("dep root");
+  let model = builder.finish();
+  assert_modules_ordered_without_placeholders(&model);
+  assert_eq!(model.name_count(), 0);
 }
