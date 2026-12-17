@@ -8,8 +8,9 @@
 //! - A slot at `u32::MAX` has no generation left, so its release retires it, and a retired slot is
 //!   never handed out again. Wrapping would mint generation 0 a second time, and an answer still
 //!   held for the op that first carried it would land in whichever op carries it now.
-//! - A new slot takes the next index. A table that has taken every `u32` index refuses a
-//!   reservation rather than wrap the index.
+//! - A new slot takes the next index, and the slab never holds more than its stated limit (below),
+//!   which keeps every index inside the `u32` space. At the limit a reservation is refused rather
+//!   than wrap the index.
 //!
 //! So an id goes stale when its op ends, and stays stale for the table's whole life. The session
 //! keeps one table for its connection's whole life, so an answer queued for an op of the HTTP
@@ -46,6 +47,16 @@
 //! parsed. While the op is reserved or open, a second reservation of the same key is refused, and
 //! the op's release frees the key. A reserved op counts toward `max_ops` as an open one does. The
 //! keys are a `BTreeMap`, so nothing the session does depends on a hasher.
+//!
+//! # Growth
+//!
+//! The slab states its limit, `Slots::LIMIT`: the smaller of the `u32` index space and the slots
+//! one allocation holds, `isize::MAX` bytes. `reserve` refuses at the limit with `Full`, before it
+//! writes anything. Below it the slab grows by doubling, as `Vec` does, but toward a capacity
+//! capped by the limit, with an infallible reserve, so `Vec`'s own doubling never asks for more
+//! than one allocation holds. On a 32-bit target that doubling would otherwise overflow `Vec`'s
+//! capacity while the slab was still under its limit. A failed allocation goes to
+//! `handle_alloc_error`, as it does for every `Vec` in the crate.
 
 use core::{fmt, mem};
 use std::{boxed::Box, collections::BTreeMap, vec::Vec};
@@ -58,6 +69,9 @@ use crate::{
 /// The process's session brands, counted from zero: a counter of their own, apart from the
 /// holders'.
 static BRANDS: BrandCounter = BrandCounter::new(0);
+
+/// The capacity the slab takes for its first slot, as `Vec` gives an element of up to 1 KiB.
+const FIRST_CAPACITY: usize = 4;
 
 #[cfg(all(test, feature = "std"))]
 mod tests;
@@ -136,8 +150,8 @@ impl ResolveToken {
 pub enum ReserveRefusal {
   /// An op of the session, reserved or open, already holds the key.
   Duplicate,
-  /// The session holds as many ops, reserved and open together, as its `max_ops` allows, or it has
-  /// taken every slot index there is.
+  /// The session holds as many ops, reserved and open together, as its `max_ops` allows, or its
+  /// slab is at its limit: the smaller of the `u32` index space and the slots one allocation holds.
   Full,
 }
 
@@ -175,6 +189,10 @@ pub(crate) struct Slots<T> {
   max_ops: u32,
   /// This table's brand, which every id it mints carries.
   brand: Brand,
+  /// A test's own limit on the slab, below [`LIMIT`](Self::LIMIT), so that a case can reach it.
+  /// A build that is not a test has no such field, and its limit is `LIMIT`.
+  #[cfg(all(test, feature = "std"))]
+  limit: usize,
 }
 
 struct Slot<T> {
@@ -210,6 +228,27 @@ impl<T> State<T> {
 }
 
 impl<T> Slots<T> {
+  /// The most slots the slab holds: the smaller of the `u32` index space and what one allocation
+  /// holds.
+  ///
+  /// A `Vec` holds at most `isize::MAX` bytes. Past this limit a new slot's index would not fit a
+  /// `u32`, or the slab would not fit one allocation, so [`reserve`](Self::reserve) refuses there.
+  /// On a 64-bit target the index space is the limit for any slot under 2 GiB; on a 32-bit target
+  /// one allocation is.
+  const LIMIT: usize = {
+    // `u32::MAX` + 1 slots, or as many as `usize` counts where that is fewer.
+    let by_index = match 1_usize.checked_shl(u32::BITS) {
+      Some(slots) => slots,
+      None => usize::MAX,
+    };
+    let by_allocation = isize::MAX as usize / mem::size_of::<Slot<T>>();
+    if by_index < by_allocation {
+      by_index
+    } else {
+      by_allocation
+    }
+  };
+
   /// An empty table that admits `max_ops` live ops, under a brand no other table of the process
   /// has.
   ///
@@ -233,11 +272,13 @@ impl<T> Slots<T> {
       live: 0,
       max_ops,
       brand,
+      #[cfg(all(test, feature = "std"))]
+      limit: Self::LIMIT,
     }
   }
 
   /// Sets how many live ops [`reserve`](Self::reserve) admits. The ops already live stay, even
-  /// past a lower limit; a reservation is refused until fewer are live than it allows.
+  /// past a lower maximum; a reservation is refused until fewer are live than it allows.
   pub(crate) fn set_max(&mut self, max_ops: u32) {
     self.max_ops = max_ops;
   }
@@ -250,7 +291,8 @@ impl<T> Slots<T> {
   /// # Errors
   ///
   /// [`Duplicate`](ReserveRefusal::Duplicate) when a live op holds `key`, which is checked first,
-  /// and [`Full`](ReserveRefusal::Full) when `max_ops` ops are live or every slot index is taken.
+  /// and [`Full`](ReserveRefusal::Full) when `max_ops` ops are live, or when no slot is free and
+  /// the slab is at its [`LIMIT`](Self::LIMIT).
   pub(crate) fn reserve(&mut self, key: Option<&[u8]>) -> Result<OpId, ReserveRefusal> {
     if key.is_some_and(|key| self.keys.contains_key(key)) {
       return Err(ReserveRefusal::Duplicate);
@@ -273,9 +315,15 @@ impl<T> Slots<T> {
         }
       }
       None => {
-        // A new slot at the next index. With every `u32` index taken there is none, and the
-        // index is never wrapped.
-        let index = u32::try_from(self.slab.len()).map_err(|_| ReserveRefusal::Full)?;
+        // A new slot at the next index, under the slab's limit, which is checked before anything
+        // is written. Under it the index fits a `u32`; it is converted all the same, never cast.
+        let len = self.slab.len();
+        let limit = self.limit();
+        if len >= limit {
+          return Err(ReserveRefusal::Full);
+        }
+        let index = u32::try_from(len).map_err(|_| ReserveRefusal::Full)?;
+        self.grow(limit);
         self.slab.push(Slot {
           generation: 0,
           state: State::reserved(key),
@@ -435,6 +483,34 @@ impl<T> Slots<T> {
       id.brand == self.brand,
       "session: an op id minted by one session was used on another"
     );
+  }
+
+  /// The most slots the slab may hold: [`LIMIT`](Self::LIMIT).
+  #[cfg(not(all(test, feature = "std")))]
+  fn limit(&self) -> usize {
+    Self::LIMIT
+  }
+
+  /// The most slots the slab may hold: `LIMIT`, or a test's lower limit.
+  #[cfg(all(test, feature = "std"))]
+  fn limit(&self) -> usize {
+    self.limit
+  }
+
+  /// Makes room in the slab for one more slot, which the caller has checked is under `limit`.
+  ///
+  /// `Vec` grows by doubling, and a doubled capacity can pass what one allocation holds while the
+  /// slab is still under its limit: on a 32-bit target `push` would then panic with a capacity
+  /// overflow. So the slab grows itself, by doubling as `Vec` does, toward a capacity capped by
+  /// `limit`, and reserves exactly that, so that `push` never grows it. The reserve is infallible,
+  /// as `Vec`'s own is: a failed allocation goes to `handle_alloc_error`.
+  fn grow(&mut self, limit: usize) {
+    let len = self.slab.len();
+    if len < self.slab.capacity() {
+      return;
+    }
+    let target = len.saturating_mul(2).max(FIRST_CAPACITY).min(limit);
+    self.slab.reserve_exact(target - len);
   }
 
   /// The live op `id` names.

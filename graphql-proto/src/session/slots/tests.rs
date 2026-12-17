@@ -451,6 +451,76 @@ fn no_id_is_minted_twice() {
   }
 }
 
+/// An op large enough that one allocation, not the `u32` index space, bounds the slab: over 2 GiB
+/// on a 64-bit target, and 4 KiB on a 32-bit one.
+#[cfg(target_pointer_width = "64")]
+type Large = [u8; 1 << 32];
+#[cfg(not(target_pointer_width = "64"))]
+type Large = [u8; 4096];
+
+/// The slab's limit is the smaller of the `u32` index space and what one allocation holds: the slab
+/// at its limit fits one allocation, and every index under it fits a `u32`.
+#[test]
+fn the_slab_states_its_limit() {
+  fn limit_and_size<T>() -> (usize, usize) {
+    (Slots::<T>::LIMIT, core::mem::size_of::<Slot<T>>())
+  }
+  let fits = |slots: usize, size: usize| {
+    slots
+      .checked_mul(size)
+      .is_some_and(|bytes| bytes <= isize::MAX as usize)
+  };
+
+  let (limit, size) = limit_and_size::<Value>();
+  assert!(fits(limit, size), "a small op's slab fits one allocation");
+  assert!(
+    u32::try_from(limit - 1).is_ok(),
+    "and every index under the limit fits a `u32`"
+  );
+  #[cfg(target_pointer_width = "64")]
+  assert_eq!(
+    limit,
+    1 << 32,
+    "on a 64-bit target, the whole `u32` index space"
+  );
+
+  let (limit, size) = limit_and_size::<Large>();
+  assert!(fits(limit, size), "a large op's slab fits one allocation");
+  assert!(
+    !fits(limit + 1, size),
+    "and one more slot would not: the allocation is the limit"
+  );
+  assert!(u32::try_from(limit).is_ok(), "below the `u32` index space");
+}
+
+/// At its limit the slab refuses with `Full`, before writing anything, though `max_ops` is not
+/// reached; its growth stops there, short of `Vec`'s doubling; and a freed slot is still reused.
+#[test]
+fn the_slab_refuses_at_its_limit_and_grows_no_further() {
+  let mut slots = Slots::<Value>::new(8);
+  slots.limit = 3;
+  let ids: Vec<OpId> = (0..3)
+    .map(|_| slots.reserve(None).expect("under the limit"))
+    .collect();
+  assert!(slots.slab.capacity() <= 3, "the growth stops at the limit");
+
+  assert_eq!(slots.reserve(Some(b"k")), Err(ReserveRefusal::Full));
+  assert_eq!(
+    (slots.slab.len(), slots.live()),
+    (3, 3),
+    "the refusal took no slot and no count"
+  );
+  assert_eq!(slots.by_key(b"k"), None, "and no key");
+
+  assert_eq!(slots.release(ids[1]), Some(None));
+  let again = slots
+    .reserve(Some(b"k"))
+    .expect("a freed slot is reused at the limit");
+  assert_eq!(again.index(), 1);
+  assert!(slots.slab.capacity() <= 3);
+  check(&slots);
+}
+
 /// Two tables that hold one open op each, at the same index and generation, under two brands.
 fn two_sessions() -> (Slots<Value>, OpId, Slots<Value>, OpId) {
   let mut a = Slots::new(1);
