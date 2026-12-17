@@ -7318,13 +7318,15 @@ mod lossless {
 
   /// The control of [`a_token_a_run_refuses_is_the_first_error_in_both_layers`]: where the token
   /// behind a keyword and its name is no part of the run, the run ends in front of the item that
-  /// starts there, its closer reported missing at that token, as it was.
+  /// starts there, and the token it cannot go on at is its first error. A parameter list takes the
+  /// `= T` behind a name as the parameter's default, so one that reaches the end of the input
+  /// unclosed reports its `<`, where an unclosed delimiter is reported, in both layers.
   #[test]
   fn a_run_that_cannot_go_on_still_ends_in_front_of_an_item() {
     for (text, token) in [
       ("type A<type B { f:T }", "{"),
-      ("type A<type B = T", "="),
-      ("type A<T type B = T", "="),
+      ("type A<type B = T", "<"),
+      ("type A<T type B = T", "<"),
       ("const X:T = [type B : T]", ":"),
       ("const X:T = [type B = 1]", "="),
       ("const X:T = set!{type B : T}", ":"),
@@ -7335,6 +7337,11 @@ mod lossless {
         errors.first().map(|(_, span)| span.clone()),
         Some(at..at + token.len()),
         "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text).map(|(_, span)| span),
+        Some(at..at + token.len()),
+        "{text}"
       );
     }
   }
