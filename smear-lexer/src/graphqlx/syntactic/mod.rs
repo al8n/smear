@@ -519,6 +519,32 @@ where
     matches!(self, Self::LitBlockStr(_))
   }
 
+  // `'a'`.
+  #[inline(always)]
+  fn is_char_literal(&self) -> bool {
+    matches!(self, Self::LitChar(_))
+  }
+
+  // Only the `b` prefix. The `i` prefix makes an id, which is not a byte string and, as tokora
+  // keeps the plain strings apart from their sibling families, not a plain string either.
+  #[inline(always)]
+  fn is_byte_string_literal(&self) -> bool {
+    matches!(self, Self::LitPrefixedStr(lit) if matches!(lit.prefix(), StrPrefix::Bytes))
+  }
+
+  // Tokora has no predicate for an id string `i"…"`, so `is_literal` names it here, beside what
+  // the trait's default names, which it must still answer for.
+  #[inline(always)]
+  fn is_literal(&self) -> bool {
+    matches!(self, Self::LitPrefixedStr(_))
+      || self.is_numeric_literal()
+      || self.is_string_literal()
+      || self.is_char_literal()
+      || self.is_byte_string_literal()
+      || self.is_boolean_literal()
+      || self.is_null_literal()
+  }
+
   #[inline(always)]
   fn is_true_literal(&self) -> bool {
     self.downcast_ref() == Some(ContextualKeyword::True)
