@@ -62,7 +62,7 @@
 //! | Collection | Each package's module tree, from its directories and its inline `mod`s, and every item each module declares | `smear::graphqlx`: `invalid-directory-name`, `module-defined-twice`, `unknown-item`, `resource-limit` |
 //! | Declaration | Every module and every definition, numbered, the built-in library's and the primitives the program writes included; a GraphQL built-in the root package's root module defines again, replaced; each module's names | `smear::schema`: `duplicate-type-name`, `duplicate-directive-definition`, `reserved-type-name`, `reserved-directive-name`, `redefined-built-in-type`; `smear::graphqlx`: `module-type-collision` |
 //! | Name resolution | Every module's scope, its `use` items resolved to a fixpoint; and each path, resolved where it stands for the phases after it | `smear::schema`: `undefined-type`, `undefined-directive`, `undefined-extension-target`, `undefined-implements-interface`, `undefined-union-member`, `undefined-root-operation-type`; `smear::graphqlx`: `unknown-package`, `unresolved-path`, `ambiguous-glob`, `url-unsupported`, `file-path-use`, `use-resolution-changed`, `use-declaration-collision`, `use-name-collision`, `shadowed-primitive`, `unknown-item`, `resource-limit` |
-//! | Lowering | What each definition holds beyond its identity: its contributions, its type parameters and bounds, a directive's locations, and its members; every type occurrence and application, its path resolved where it is written; every value, as written; and the schema's contributions and roots | `smear::schema`: `extension-kind-mismatch`, `undefined-extension-target`, `undefined-directive-argument`, `duplicate-root-operation-type`; `smear::graphqlx`: `generic-arity`, `invalid-bound`, `unresolved-path`, `unknown-item`, `resource-limit` |
+//! | Lowering | What each definition holds beyond its identity: its contributions, its type parameters and bounds, a directive's locations, and its members; every type occurrence and application, its path resolved where it is written; every value, as written (including suffixed integer widths); and the schema's contributions and roots | `smear::schema`: `extension-kind-mismatch`, `undefined-extension-target`, `undefined-directive-argument`, `undefined-type`, `duplicate-root-operation-type`; `smear::graphqlx`: `generic-arity`, `invalid-bound`, `unresolved-path`, `unknown-item`, `resource-limit` |
 //! | Instantiation | Each definition's built-in meaning and its defaults; every occurrence's type, each type interned once; each application's complete type arguments; the bounds of every instantiation the program writes; and, last, which generic definitions grow | `smear::graphqlx`: `generic-arity`, `generic-default`, `unsatisfied-bound`, `resource-limit` |
 //! | Coercion | Every value, by the type expected where it stands, an argument or a field left out filled from its default; and a generic definition's values, at each closed instantiation of it a supplied package writes, and at each one such an instantiation derives through the definitions that do not grow | `smear::schema`: `invalid-default-value`, `invalid-directive-argument-value`, `missing-required-directive-argument`, `undefined-input-object-field`, `missing-required-input-object-field`, `input-object-default-value-cycle`; `smear::graphqlx`: `width-overflow`, `nonzero-zero`, `collection-literal`, `resource-limit` |
 //! | Binding | Each scalar's host types, from the `@extern`s its own package writes on it | none |
@@ -117,11 +117,14 @@
 //!
 //! [`Model::value`] answers each value, a [`Value`], coerced to the type expected where it stands,
 //! each nested value one of its own: a [`ValueKind`], with its location, its type, the path a
-//! value written as a path writes, and whether the author wrote it or a default filled it. An input
-//! object's fields are found by name, a set's elements and a map's entries are each coerced against
-//! their collection's types, a `TypeRef` value is the definition its path names, and a value of a
-//! custom scalar that is no collection but `null`, of a type that still names a type parameter, or
-//! of a type that can take none is kept as written, a [`ValueKind::Literal`], and, under
+//! value written as a path writes, and whether the author wrote it or a default filled it. Suffixed
+//! numbers match their exact type (or `NonZero` of it) without widening and keep their suffix in
+//! [`IntValue::text`] and [`FloatValue::text`]; `char` takes a `char` literal (`ValueKind::Char`)
+//! or, under [`Options::char_from_string`], a one-character string. An input object's fields are
+//! found by name, a set's elements and a map's entries are each coerced against their collection's
+//! types, a `TypeRef` value is the definition its path names, and a value of a custom scalar that
+//! is no collection but `null`, of a type that still names a type parameter, or of a type that can
+//! take none is kept as written, a [`ValueKind::Literal`], and, under
 //! [`Options::extern_collections_as_written`], so is an extern collection's literal that is not its
 //! own, but a whole `null` at a type that still names a type parameter and that no instantiation
 //! takes, which is refused and [`ValueKind::Unresolved`].
