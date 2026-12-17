@@ -25,20 +25,22 @@
 //!   `Arc` pointees (the schema, the document and the source), or into `'static` data. `store`
 //!   takes an owned reference, and an owned reference is built only here: from the three roots
 //!   (the schema, the document, and the source's checked view, which `capture` derives from the
-//!   source through `as_ref` and `core::str::from_utf8`), from `load`, and through the
-//!   projections.
+//!   source through `as_ref` and `core::str::from_utf8`), from `load`, through the projections,
+//!   and by `each`, one for each element of a lent slice.
 //!
 //!   A projection's closure is higher-ranked, `for<'x> FnOnce(&'x T) -> &'x U`, but it does not
-//!   answer for every `'x`. `&'x T` is well formed only when `T: 'x`, so when `T` carries a
-//!   lifetime `'q`, the implied bound `'q: 'x` lets the closure answer only for each `'x` below
-//!   `'q`, and it may then return a capture that lives for `'q`: a reference into the caller's
-//!   frame, which `store` would keep past its life. What closes that is the owned family's `'h`,
-//!   pinned at `'static`. `Owned<S>` implements `Hold` and `Raw` at `'static` alone, so every `T`
-//!   and `U` it lends, projects or stores is `'static`. A `'static` `T` grants the closure no
-//!   bound, so it must answer for every `'x`, and what it returns is reachable from its input
-//!   under a shared borrow, or is `'static` itself, which is never freed. So `store` erases no
-//!   lifetime shorter than `'static`. Data that is not `'static` is held by [`Borrowed`] instead,
-//!   whose every kept reference is a plain `&'a T` that the borrow checker sees.
+//!   answer for every `'x`. `&'x T` is well formed only when `T: 'x`, and `&'x U` only when
+//!   `U: 'x`, so when either carries a lifetime `'q`, the implied bound `'q: 'x` lets the closure
+//!   answer only for each `'x` below `'q`, and it may then return a capture that lives for `'q`:
+//!   a reference into the caller's frame, which `store` would keep past its life. What closes
+//!   that is the owned family's `'h`, pinned at `'static`. `Owned<S>` implements `Hold` and `Raw`
+//!   at `'static` alone, so every `T` and `U` it lends, projects or stores is `'static`. A
+//!   `'static` `T` and a `'static` `U` grant the closure no bound, so it must answer for every
+//!   `'x`, and what it returns is reachable from its input under a shared borrow, or is `'static`
+//!   itself, which is never freed. So the only lifetime `store` erases is the lend's own `'r`, and
+//!   no pointer rests on it: the pointee is the holder's, which `load`'s borrow of the holder keeps
+//!   alive, or it is `'static`. Data that is not `'static` is held by [`Borrowed`] instead, whose
+//!   every kept reference is a plain `&'a T` that the borrow checker sees.
 //! - **P2, the loading holder is the storing holder.** Every owned reference and every stored
 //!   pointer carries the brand of the holder that lent it: a value of a process-wide counter that
 //!   no two holders of a process are given. `load` asserts, in every build, that the brand it is
@@ -604,10 +606,10 @@ impl Brand {
 /// A reference the owned holder lends for `'r`.
 ///
 /// It dereferences to `T`. Its field is private and only this module builds one: from the
-/// holder's three roots, from a load and through the projections. A projection's closure can
-/// return data its input does not reach only if that data is `'static`, because the owned family
-/// is pinned at `'static` (the module's P1). So no code can have the holder keep a reference into
-/// data that may be freed before the holder is.
+/// holder's three roots, from a load, through the projections and by `each`. A projection's
+/// closure can return data its input does not reach only if that data is `'static`, because the
+/// owned family is pinned at `'static` (the module's P1). So no code can have the holder keep a
+/// reference into data that may be freed before the holder is.
 #[cfg(target_has_atomic = "ptr")]
 pub struct OwnedRef<'r, T: ?Sized> {
   r: &'r T,
@@ -756,8 +758,8 @@ impl<S: 'static> Raw<'static, S> for Owned<S> {
       // - P2, checked on the line above in every build: `stored` carries this holder's brand,
       //   which no other holder of the process is given. So `stored` was made by `store` from an
       //   `OwnedRef` this holder lent, whatever the caller did with it in between.
-      // - P1: such an `OwnedRef` is built only from this holder's three roots, by a load, or
-      //   through the projections. This impl is at `'static` alone, so every `T` and `U` a
+      // - P1: such an `OwnedRef` is built only from this holder's three roots, by a load, through
+      //   the projections, or by `each`. This impl is at `'static` alone, so every `T` and `U` a
       //   projection runs over is `'static`: its closure is granted no implied bound to return a
       //   shorter-lived capture under, and returns data its input reaches, or `'static` data. So
       //   `stored` points into data one of this holder's `Arc`s owns, or into data that is never

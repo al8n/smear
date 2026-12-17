@@ -226,7 +226,9 @@ jobs:
               ;;
             check)
               export RUSTFLAGS="-Dwarnings $PLANT_CFG"
-              cmd=(cargo check -p graphql-proto --lib)
+              # `--color never`: the workflow forces colour, which puts escape codes between a
+              # diagnostic's code and its message, and the patterns below read plain text.
+              cmd=(cargo check --color never -p graphql-proto --lib)
               ;;
             *)
               echo "::error::unknown lane '$LANE'"
@@ -251,8 +253,10 @@ jobs:
             exit 1
           fi
           if [ "$LANE" = check ]; then
-            # The plant's build must fail for its own reason: one error, at the capture.
-            if ! grep -q 'aborting due to 1 previous error' "$LOG"; then
+            # The plant's build must fail for its own reason: one error, at the capture. The count
+            # is cargo's summary, ``could not compile `graphql-proto` (lib) due to 1 previous
+            # error``: cargo does not print rustc's own `aborting due to` line.
+            if ! grep -q 'due to 1 previous error' "$LOG"; then
               echo "::error::the plant's build failed, but not on exactly one error"
               exit 1
             fi
