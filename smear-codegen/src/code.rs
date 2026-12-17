@@ -51,7 +51,8 @@ pub enum DiagnosticKind {
   ValueEnumRequired,
   /// An interface getter the dyn trait cannot carry (design §7.6). A warning.
   GetterLeftOut,
-  /// vitrina refused a model (design §3.3).
+  /// vitrina refused a model, or the tokens of an item a hook returned do not parse back as Rust
+  /// items (design §3.3).
   ModelError,
 }
 

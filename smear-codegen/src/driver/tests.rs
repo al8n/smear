@@ -328,6 +328,122 @@ fn every_unresolved_shape_is_reported_where_it_stands() {
   );
 }
 
+/// A generator whose `extra_items` returns, for each scalar, the item `item` makes.
+struct Hooked {
+  options: CodegenOptions,
+  item: fn() -> syn::Item,
+}
+
+impl Generator for Hooked {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.options
+  }
+
+  fn extra_items(&self, _cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    Items::new().with(Item::syn(def.location(), (self.item)()))
+  }
+}
+
+#[test]
+fn an_item_syn_holds_as_verbatim_is_printed() {
+  // syn 3 keeps a grouped import of absolute paths as `Item::Verbatim`, which prettyplease prints
+  // through its `verbatim` feature, and panics on without it.
+  let item = || -> syn::Item {
+    parse_quote!(
+      use {::core::fmt, ::core::mem};
+    )
+  };
+  assert!(matches!(item(), syn::Item::Verbatim(_)), "{:?}", item());
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  let generator = Hooked {
+    options: waive_query_root(),
+    item,
+  };
+  let output = generate_with(&generator, &analysis);
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  assert!(
+    file.contains("::core::fmt") && file.contains("::core::mem"),
+    "{file}"
+  );
+  syn::parse_file(file).expect("the file parses");
+}
+
+#[test]
+fn an_item_whose_tokens_do_not_parse_is_refused_at_its_definition() {
+  // A hook may build a `Verbatim` node of any tokens, which prettyplease would panic on: it is
+  // refused before the file is printed.
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  let generator = Hooked {
+    options: waive_query_root(),
+    item: || syn::Item::Verbatim(quote::quote!(this is not an item)),
+  };
+  let output = generate_with(&generator, &analysis);
+  assert!(
+    reports(
+      &output,
+      DiagnosticKind::ModelError.code(),
+      type_location(&analysis, "S")
+    ),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_none());
+}
+
+#[test]
+fn rules_prettyplease_cannot_print_are_refused_at_their_definition() {
+  // syn parses a `macro_rules!` whatever its braces hold, here one nested in a function, and
+  // prettyplease panics on rules it cannot read: the item is refused before the file is printed.
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  let generator = Hooked {
+    options: waive_query_root(),
+    item: || {
+      parse_quote!(
+        mod nested {
+          fn f() {
+            macro_rules! m { x }
+          }
+        }
+      )
+    },
+  };
+  let output = generate_with(&generator, &analysis);
+  assert!(
+    reports(
+      &output,
+      DiagnosticKind::ModelError.code(),
+      type_location(&analysis, "S")
+    ),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_none());
+
+  // Rules as rustc reads them are printed.
+  let generator = Hooked {
+    options: waive_query_root(),
+    item: || {
+      parse_quote!(
+        macro_rules! m {
+          () => {};
+          ($x:expr) => {
+            $x
+          };
+        }
+      )
+    },
+  };
+  let output = generate_with(&generator, &analysis);
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  assert!(file.contains("macro_rules! m"), "{file}");
+}
+
 #[test]
 fn growth_is_refused_under_its_own_code() {
   let analysis = analyze(&[(

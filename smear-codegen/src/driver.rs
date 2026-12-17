@@ -1,7 +1,8 @@
 //! The driver (design §3.5): `generate`, the precondition it checks first, and the walk that builds
 //! the tables, calls the hooks, and prints the tree.
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Spacing, TokenStream, TokenTree};
+use quote::ToTokens;
 use std::collections::BTreeSet;
 
 use smear_compiler::graphqlx::{
@@ -10,8 +11,9 @@ use smear_compiler::graphqlx::{
   ValueKind, Visitor, visit,
 };
 use syn::{
-  Ident, Type,
+  Ident, ItemMacro, Type,
   parse::{ParseStream, Parser},
+  visit::{self, Visit},
 };
 use tokora::diagnostic::{Diagnose, Location, Severity};
 use vitrina_codegen::{ItemModel, ModelError, Target};
@@ -463,9 +465,16 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
   }
 }
 
-/// Emits `item`, which a hook returned for `owner`, into `out`: a `syn::Item` as it is, and a
-/// vitrina model through `emit_item`, its tokens parsed as items at once. A model vitrina refuses,
-/// or whose tokens do not parse, is `smear::codegen::model-error`, and emits nothing.
+/// Emits `item`, which a hook returned for `owner`, into `out`, as the items syn parses its tokens
+/// back into: a `syn::Item`'s own, and a vitrina model's through `emit_item`. A model vitrina
+/// refuses, or tokens that do not parse, are `smear::codegen::model-error`, and emit nothing.
+///
+/// prettyplease prints, through its `verbatim` feature, every node syn makes of the Rust it
+/// parses, a `Verbatim` one among them such as `use {::core::fmt, ::core::mem};`, and panics on a
+/// `Verbatim` node built of tokens it cannot read, and on a `macro_rules!` whose rules it cannot
+/// read. Parsing a hook's item back means that every item the file is printed from is one syn
+/// parsed, and a hook's item that no parse makes, or that defines such rules at any depth, is
+/// refused before the file is printed.
 fn emit(
   cx: &mut Cx<'_>,
   tables: &Tables,
@@ -475,32 +484,48 @@ fn emit(
 ) {
   let model = cx.model();
   let origin = item.origin();
-  let model_item = match item.into_body() {
-    ItemBody::Syn(item) => {
-      out.push(item);
-      return;
-    }
-    ItemBody::Model(model_item) => model_item,
-  };
-  let emitted = match &model_item {
-    ItemModel::Struct(model_item) => model_item.emit_item(),
-    ItemModel::Enum(model_item) => model_item.emit_item(),
-  };
-  let (at, message) = match emitted {
-    Ok(tokens) => match parse_items(tokens) {
-      Ok(items) => {
-        out.extend(items);
-        return;
-      }
+  let (at, message) = match item.into_body() {
+    ItemBody::Syn(item) => match parse_items(item.to_token_stream()) {
+      Ok(items) => match items.iter().find_map(unprintable_rules) {
+        None => {
+          out.extend(items);
+          return;
+        }
+        Some(name) => (
+          definition(model, owner, origin),
+          format!(
+            "this item defines `macro_rules! {name}` with rules that are not `(…) => {{…}}` apart \
+             by `;`, which prettyplease cannot print"
+          ),
+        ),
+      },
       Err(error) => (
         definition(model, owner, origin),
-        format!("the tokens vitrina emitted for this item do not parse as Rust items: {error}"),
+        format!("the tokens of this item do not parse as Rust items: {error}"),
       ),
     },
-    Err(error) => (
-      site(model, tables, owner, origin, &error),
-      format!("vitrina refused the model of this item: {error}"),
-    ),
+    ItemBody::Model(model_item) => {
+      let emitted = match &model_item {
+        ItemModel::Struct(model_item) => model_item.emit_item(),
+        ItemModel::Enum(model_item) => model_item.emit_item(),
+      };
+      match emitted {
+        Ok(tokens) => match parse_items(tokens) {
+          Ok(items) => {
+            out.extend(items);
+            return;
+          }
+          Err(error) => (
+            definition(model, owner, origin),
+            format!("the tokens vitrina emitted for this item do not parse as Rust items: {error}"),
+          ),
+        },
+        Err(error) => (
+          site(model, tables, owner, origin, &error),
+          format!("vitrina refused the model of this item: {error}"),
+        ),
+      }
+    }
   };
   let kind = DiagnosticKind::ModelError;
   cx.report(
@@ -508,11 +533,77 @@ fn emit(
       .severity(kind.severity())
       .message(message)
       .help(
-        "a hook returned the model: one the base's defaults build is smear-codegen's to correct, and \
+        "a hook returned the item: one the base's defaults build is smear-codegen's to correct, and \
          one an override builds is that generator's",
       )
       .build(),
   );
+}
+
+/// The name of the first `macro_rules!` that `item` defines, at any depth, whose rules
+/// prettyplease cannot print; `None` when it defines none.
+///
+/// syn parses a `macro_rules!` whatever its braces hold, and prettyplease prints its rules only as
+/// rustc reads them, each a group, `=>` and a group, apart by `;`, and panics on anything else.
+fn unprintable_rules(item: &syn::Item) -> Option<Ident> {
+  /// The first `macro_rules!` with rules prettyplease cannot print.
+  struct Rules(Option<Ident>);
+
+  impl<'ast> Visit<'ast> for Rules {
+    fn visit_item_macro(&mut self, item: &'ast ItemMacro) {
+      if self.0.is_none()
+        && item.mac.path.is_ident("macro_rules")
+        && let Some(name) = &item.ident
+        && !printable_rules(item.mac.tokens.clone())
+      {
+        self.0 = Some(name.clone());
+      }
+      visit::visit_item_macro(self, item);
+    }
+  }
+
+  let mut rules = Rules(None);
+  rules.visit_item(item);
+  rules.0
+}
+
+/// Whether prettyplease's printer of rules reads `tokens` without a panic: a group, `=>` and a
+/// group, then `;` before the next rule, as rustc reads rules, and it stops anywhere.
+fn printable_rules(tokens: TokenStream) -> bool {
+  /// Where in a rule the walk stands, as prettyplease's printer of rules counts.
+  #[derive(Clone, Copy)]
+  enum State {
+    Start,
+    Matcher,
+    Equal,
+    Greater,
+    Expander,
+  }
+
+  let mut state = State::Start;
+  for tree in tokens {
+    state = match (state, &tree) {
+      (State::Start, TokenTree::Group(_)) => State::Matcher,
+      (State::Matcher, TokenTree::Punct(punct))
+        if punct.as_char() == '=' && punct.spacing() == Spacing::Joint =>
+      {
+        State::Equal
+      }
+      (State::Equal, TokenTree::Punct(punct))
+        if punct.as_char() == '>' && punct.spacing() == Spacing::Alone =>
+      {
+        State::Greater
+      }
+      (State::Greater, TokenTree::Group(_)) => State::Expander,
+      (State::Expander, TokenTree::Punct(punct))
+        if punct.as_char() == ';' && punct.spacing() == Spacing::Alone =>
+      {
+        State::Start
+      }
+      _ => return false,
+    };
+  }
+  true
 }
 
 /// The occurrences written in `occurrence`: its arguments as written, or a list's element.

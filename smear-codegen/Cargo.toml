@@ -13,10 +13,10 @@ publish = false
 smear-compiler = { workspace = true, features = ["std", "graphqlx"] }
 tokora = { workspace = true }
 vitrina-codegen = "0.1"
-syn = { version = "3", features = ["full", "extra-traits"] }
+syn = { version = "3", features = ["full", "extra-traits", "visit"] }
 quote = "1"
 proc-macro2 = "1"
-prettyplease = "0.3"
+prettyplease = { version = "0.3", features = ["verbatim"] }
 heck = "0.5"
 
 [lints]
