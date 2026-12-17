@@ -131,10 +131,31 @@ impl Delimiters {
 pub(crate) fn refuse_empty_delimited<'inp, Src, Ctx>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   delimiters: Delimiters,
+  expected: Expectation,
+) -> Result<(), GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
   let opener = delimiters.opener();
   let closer = delimiters.closer();
+    window
+      .pop_front()
       .is_some_and(|token| token.token().kind() == opener)
     return Err(DialectGraphqlxError::unexpected_token(closer, expected, span).into());
+  Ok(())
+}
+
 /// Refuses an angle-delimited list that holds nothing, `<>`, at its `>`: the unexpected token
 /// against `expected`, which is what the lossless layer reports there, rather than the failed
 /// minimum of the list's repetition. Every GraphQLx angle list asks it first, type arguments at
@@ -161,7 +182,8 @@ where
   refuse_empty_delimited(inp, Delimiters::Angles, expected)
 }
 
-/// Parses one nonempty angle-delimited GraphQLx type-argument list.
+/// Parses one nonempty angle-delimited GraphQLx type-argument list, refusing `<>` at its `>` by
+/// [`refuse_empty_angles`].
 ///
 /// This helper is shared by GraphQLx productions that attach optional type
 /// arguments to a path, rather than duplicating recursive type parsing.
@@ -183,6 +205,7 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
+  refuse_empty_angles(inp, Expectation::Type)?;
   (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| ty(inp))
     .repeated_while::<_, U1>(decide_type_head::<_, Ctx>)
     .at_least(1)

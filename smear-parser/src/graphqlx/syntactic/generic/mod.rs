@@ -307,11 +307,14 @@ generic_parser!(
 
 generic_parser!(
   /// Parses one nonempty angle-delimited GraphQLx definition generic list.
+  ///
+  /// `<>` is refused at its `>`, against a name, by `ty.rs`'s `refuse_empty_angles`.
   pub definition_type_generics,
   inp,
   DefinitionTypeGenerics<GraphqlxSlice<'inp, Src>>,
   token_bounds = [];
   {
+    super::ty::refuse_empty_angles(inp, Expectation::Name)?;
     (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| definition_type_param(inp))
       .repeated_while::<_, U1>(decide_angle_member::<Src, Ctx>)
       .at_least(1)
@@ -337,11 +340,14 @@ generic_parser!(
 
 generic_parser!(
   /// Parses one nonempty angle-delimited GraphQLx extension generic list.
+  ///
+  /// `<>` is refused at its `>`, against a name, by `ty.rs`'s `refuse_empty_angles`.
   pub extension_type_generics,
   inp,
   ExtensionTypeGenerics<GraphqlxSlice<'inp, Src>>,
   token_bounds = [];
   {
+    super::ty::refuse_empty_angles(inp, Expectation::Name)?;
     (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| extension_type_param(inp))
       .repeated_while::<_, U1>(decide_angle_member::<Src, Ctx>)
       .at_least(1)
@@ -355,11 +361,14 @@ generic_parser!(
 
 generic_parser!(
   /// Parses one nonempty angle-delimited GraphQLx executable generic list.
+  ///
+  /// `<>` is refused at its `>`, against a name, by `ty.rs`'s `refuse_empty_angles`.
   pub executable_definition_type_generics,
   inp,
   ExecutableDefinitionTypeGenerics<GraphqlxSlice<'inp, Src>>,
   token_bounds = [];
   {
+    super::ty::refuse_empty_angles(inp, Expectation::Name)?;
     (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| take_name(inp))
       .repeated_while::<_, U1>(decide_angle_member::<Src, Ctx>)
       .at_least(1)

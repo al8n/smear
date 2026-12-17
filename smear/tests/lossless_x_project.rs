@@ -2215,6 +2215,45 @@ fn a_where_clause_with_nothing_to_constrain_refuses() {
   );
 }
 
+/// A union's default with no members in front of it is a tree no syntactic parse makes, since the
+/// first `=` after a union's name opens its members. The projection refuses it as it refuses a
+/// `where` clause with no members, and the same default behind members projects.
+#[test]
+fn a_union_default_with_no_members_refuses() {
+  let mut tree = Tree::new();
+  tree.open(K::Document);
+  tree.open(K::UnionTypeDefinition);
+  tree.token(K::Name, "union").token(K::Space, " ");
+  tree
+    .open(K::DefinitionName)
+    .token(K::Name, "U")
+    .token(K::Space, " ")
+    .close();
+  tree.open(K::DefaultValue);
+  tree.token(K::Equal, "=").token(K::Space, " ");
+  tree.open(K::IntValue).token(K::Int, "1").close();
+  tree.close();
+  tree.close();
+  tree.close();
+  let node = tree.finish();
+  let text = node.text().to_string();
+  let error = DocumentNode::cast_node(node)
+    .expect("a Document")
+    .to_ast(&text)
+    .map(|_| ())
+    .expect_err(&text);
+  assert_eq!(
+    error.kind(),
+    &ProjectErrorKind::MissingChild(MissingChild::new(
+      K::UnionTypeDefinition,
+      "the members a default follows"
+    )),
+    "{text}"
+  );
+  let src = "union U = A = 1";
+  assert!(project(&parse_document(src), src).is_ok(), "{src}");
+}
+
 #[test]
 fn a_mismatched_source_refuses() {
   let src = "type T { f: Int }";
@@ -5098,7 +5137,7 @@ fn every_report_and_build_site_has_a_measured_answer() {
 }
 
 /// How many of [`SITES`]' probes project.
-const PROJECTING_SITES: usize = 21;
+const PROJECTING_SITES: usize = 32;
 
 /// Image-less tokens a site can leave out whose probe is **not** a witness.
 ///
@@ -5304,12 +5343,13 @@ fn the_separated_atoms_refuse_at_the_obstruction() {
       )),
       "B",
     ),
+    // A union's members are types, so its member here is a type's node.
     (
       K::UnionMemberTypes,
       |tree| {
-        type_path_named(tree, "A");
+        tree.named_type("A");
         tree.token(K::Pipe, "|").token(K::Pipe, "|");
-        type_path_named(tree, "B");
+        tree.named_type("B");
       },
       ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::UnionMemberTypes, K::Pipe)),
       "|B",

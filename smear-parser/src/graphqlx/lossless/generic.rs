@@ -65,7 +65,9 @@ use super::coverage::node;
 
 use super::{
   GraphqlxLosslessInput, Keyword, recover,
-  recover::{ANGLE_CLOSER_HEADS, NAME_HEADS, PATH_HEADS, closes_enclosing_block, opener_span},
+  recover::{
+    ANGLE_CLOSER_HEADS, Goes, NAME_HEADS, Of, PATH_HEADS, closes_enclosing_block, opener_span,
+  },
   trivia::{eat_if, expect, peek_as, peek_kind, peek_second_kind},
   ty::{TypeAt, path, type_path, type_ref},
 };
@@ -101,7 +103,8 @@ lossless_production! {
 
   /// `< DefinitionTypeParam+ >` — the parameters a definition declares.
   ///
-  /// Nonempty (`generic/mod.rs:263` is `.at_least(1)`), and the empty spelling is reported with
+  /// Nonempty: the syntactic layer's `refuse_empty_angles` refuses `<>` at its `>`, an unexpected
+  /// token, and the empty spelling is reported at the same `>`, with
   /// [`crate::lossless::recover::report_unexpected`] rather than
   /// [`crate::lossless::recover::unexpected`]: the report consumes nothing, so the `>` is still
   /// the loop's to eat and `<>` closes on its own delimiter. Reaching for the consuming form here
@@ -120,6 +123,7 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::LAngle)?;
         let open = opener_span(inp.span().end());
         let open_at: usize = inp.state().brace_depth();
+        let opened: usize = inp.state().depth();
         // `<>` is reported here rather than after the loop, where the diagnostic would point past
         // the closer it is about.
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::RAngle) {
@@ -134,6 +138,29 @@ lossless_production! {
             Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
               return recover::report_unexpected::<Src, Ctx>(inp, ANGLE_CLOSER_HEADS);
             }
+            // In a schema position the parameters end in front of an item's head where they
+            // cannot go on, their `>` reported missing where they cannot.
+              let mut ends = false;
+              if let Some(policy) = at.policy() {
+                recover::ends_at_item::<Src, Ctx>(
+                  inp,
+                  policy,
+                  Goes::Run(Of::Params),
+                  Kind::RAngle,
+                  ANGLE_CLOSER_HEADS,
+                  opened,
+                  &mut frontier,
+                  &mut ends,
+                )?;
+              }
+              if ends {
+                return Ok(());
+              }
+              if head == Kind::Identifier {
+                definition_type_param::<Src, Ctx>(inp, at)?
+              } else {
+                recover::unexpected::<Src, Ctx>(inp, NAME_HEADS)?
+              }
             Some(Kind::Identifier) => definition_type_param::<Src, Ctx>(inp, at)?,
             Some(_) => recover::unexpected::<Src, Ctx>(inp, NAME_HEADS)?,
           }

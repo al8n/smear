@@ -2112,8 +2112,8 @@ fn a_scalar_ends_on_its_where_clause_and_the_next_entry_is_its_own() {
 fn a_path_missing_its_head_or_a_segment_is_refused_by_what_it_takes() {
   // Every position that takes a path refuses a missing first name as a missing path, at the token
   // standing in its place, whether the path has a root or not: an interface after `implements` or
-  // `&`, each type a `where` predicate names, a union member, a type condition, a root operation
-  // type, an extension's name, and a rooted spread, type or enum value.
+  // `&`, each type a `where` predicate names, a type condition, a root operation type, an
+  // extension's name, and a rooted spread, type or enum value.
   for (src, found) in [
     ("scalar S implements 5", Some(SyntacticTokenKind::Int)),
     (
@@ -2128,8 +2128,6 @@ fn a_path_missing_its_head_or_a_segment_is_refused_by_what_it_takes() {
     ("scalar S where 5", Some(SyntacticTokenKind::Int)),
     ("scalar S<A> where A: 5", Some(SyntacticTokenKind::Int)),
     ("scalar S<A> where A: B & 5", Some(SyntacticTokenKind::Int)),
-    ("union U = 5", Some(SyntacticTokenKind::Int)),
-    ("union U = A | 5", Some(SyntacticTokenKind::Int)),
     ("fragment F on 5 { f }", Some(SyntacticTokenKind::Int)),
     ("{ ... on 5 { f } }", Some(SyntacticTokenKind::Int)),
     ("schema { query: 5 }", Some(SyntacticTokenKind::Int)),
@@ -2143,6 +2141,16 @@ fn a_path_missing_its_head_or_a_segment_is_refused_by_what_it_takes() {
       src,
       Expectation::Path,
       found,
+    );
+  }
+
+  // A union member is a type, so a missing one is refused as a missing type.
+  for src in ["union U = 5", "union U = A | 5"] {
+    assert_unexpected(
+      |inp| ast::Document::graphqlx(inp).map(|_| ()),
+      src,
+      Expectation::Type,
+      Some(SyntacticTokenKind::Int),
     );
   }
 
@@ -2425,6 +2433,45 @@ fn a_constant_missing_its_colon_in_front_of_an_item_probes_the_items_once() {
   assert!(times <= 1, "the last token is read {times} times: {read:?}");
 }
 
+/// Nested list types left unclosed unwind at the one head of the item behind them, and each asks
+/// whether it ends there. The decision is read once and shared, so the comment behind the `scalar
+/// scalar` run is read no more times behind eight lists than behind one.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn nested_unclosed_list_types_decide_where_the_item_starts_once() {
+  use super::lossless::{parse_document, recover::relex};
+
+  let comment = format!("# {}", "x".repeat(200));
+  let mut reads: std::vec::Vec<(usize, usize)> = std::vec::Vec::new();
+  for depth in [1usize, 2, 4, 8] {
+    let text = format!(
+      "type A = {}T {}{comment}",
+      "[".repeat(depth),
+      "scalar scalar ".repeat(3)
+    );
+    let _ = relex::take();
+    let tree = parse_document(&text);
+    let read = relex::take();
+    assert!(
+      !tree.diagnostics().is_empty(),
+      "{depth} open lists: the missing `]` is reported"
+    );
+    let at = text.rfind('#').expect("the comment");
+    let times = read
+      .iter()
+      .filter(|(_, from, to)| *from <= at && at + comment.len() <= *to)
+      .count();
+    reads.push((depth, times));
+  }
+  let first = reads[0].1;
+  for (depth, times) in &reads {
+    assert!(
+      *times <= first,
+      "{depth} open lists read the comment {times} times, one list {first}: {reads:?}"
+    );
+  }
+}
+
 /// Each valid entry of the GraphQLx corpus, `smear/tests/corpusx`, as `(name, text)`, in name
 /// order.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -2638,6 +2685,8 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
   for pin in [
     "input I { a: Int = const {-1} }",
     "input I { a: [Int] = [const { 1 + 2 }, 3] }",
+    // At an item's end: the `-1` behind the `{` lexes one way in a block and another outside.
+    "const X: i32 = const {-1}",
   ]
   .into_iter()
   .chain(LOOKS_AHEAD_BESIDE_A_BLOCK.iter().map(|(_, block)| *block))
