@@ -13,6 +13,7 @@
 //! | `graphql_proto_plant_cross_holder` and `graphql_proto_plant_unchecked_load` | the load's brand check, removed | Miri (both models), ASan | a read of a freed allocation |
 //! | `graphql_proto_plant_rederive_source` | `source()` reading the source again | `cargo test` | the text's equality assertion |
 //! | `graphql_proto_plant_capture_before_arc` | the capture taken before `Arc::new` | Miri (both models) | a pointer into a dead stack slot |
+//! | `graphql_proto_plant_projection_capture` | nothing: a function whose projection returns a capture of its own frame, which `store` would keep | `cargo check` | `E0597` at the capture, the build's only error |
 //!
 //! Tree Borrows leaves a reference retagged by a typed move `Reserved` under foreign reads, so the
 //! boxed source is green there and runs on Stacked Borrows alone. No sanitizer sees a re-derived
@@ -23,6 +24,13 @@
 //! must fail on the same assertion, which shows that the check runs before the pointer is read.
 //! With the check planted away, the same test reads the first holder's freed source, which is
 //! what the check exists to stop.
+//!
+//! The projection plant is the one whose defect is a program rather than a swapped piece: the
+//! module's P1 says a projection cannot return a capture of its caller's, and the compiler is what
+//! holds that, through the owned family's pin at `'static`. So its build must fail, with `E0597`
+//! at the capture and no other error. Its control is the test module's
+//! `a_projection_to_static_data_is_kept_and_loaded`, the same function without the capture, which
+//! builds and runs.
 
 /// The capture of [`capture`](super::capture), over a value wherever it is: the piece the inline,
 /// boxed and early-capture plants need, because their source is not in an `Arc`.
@@ -31,7 +39,7 @@
   graphql_proto_plant_box_holder,
   graphql_proto_plant_capture_before_arc
 ))]
-fn capture_in_place<S: AsRef<[u8]>>(
+fn capture_in_place<S: AsRef<[u8]> + 'static>(
   source: &S,
   brand: super::Brand,
 ) -> Result<super::StoredPtr<str>, super::NotUtf8> {
@@ -56,7 +64,7 @@ pub struct Owned<S> {
 }
 
 #[cfg(graphql_proto_plant_inline_holder)]
-impl<S: AsRef<[u8]>> Owned<S> {
+impl<S: AsRef<[u8]> + 'static> Owned<S> {
   /// Creates the holder with its source inline and nothing captured yet.
   ///
   /// A capture here would point into this call's own frame, which is gone when it returns, so
@@ -105,7 +113,7 @@ pub struct Owned<S> {
 }
 
 #[cfg(graphql_proto_plant_box_holder)]
-impl<S: AsRef<[u8]>> Owned<S> {
+impl<S: AsRef<[u8]> + 'static> Owned<S> {
   /// Creates the holder with its source in a `Box`, captured at once: the `Box`'s allocation
   /// does not move, but its pointer is retagged when the holder is moved by value.
   ///
@@ -131,7 +139,7 @@ impl<S: AsRef<[u8]>> Owned<S> {
 }
 
 #[cfg(graphql_proto_plant_capture_before_arc)]
-impl<S: AsRef<[u8]>> super::Owned<S> {
+impl<S: AsRef<[u8]> + 'static> super::Owned<S> {
   /// The holder of the real design, with the capture taken before the source is in its `Arc`: the
   /// pointer is into this call's parameter, which `Arc::new` moves out of and the return frees.
   ///
@@ -163,7 +171,7 @@ impl<S> super::Owned<S> {
 }
 
 #[cfg(graphql_proto_plant_rederive_source)]
-impl<S: AsRef<[u8]>> super::Owned<S> {
+impl<S: AsRef<[u8]> + 'static> super::Owned<S> {
   /// The holder of the real design, with a `source` that asks the source for its bytes again on
   /// every read instead of loading what `new` checked.
   pub fn source(&self) -> &str {
@@ -172,6 +180,31 @@ impl<S: AsRef<[u8]>> super::Owned<S> {
     core::str::from_utf8(<S as AsRef<[u8]>>::as_ref(&self.source))
       .expect("the plant's texts are UTF-8")
   }
+}
+
+/// The projection plant: `keep` projects a capture of its own frame and stores it, so the stored
+/// pointer would outlive `boxed`. The owned family's pin at `'static` must refuse it, with `E0597`
+/// at the capture. `rustfmt::skip` keeps the function exactly as written.
+#[cfg(graphql_proto_plant_projection_capture)]
+#[allow(dead_code)]
+#[rustfmt::skip]
+mod projection_capture {
+  use std::boxed::Box;
+
+  use super::super::{Owned, Raw, StoredPtr, TOKEN};
+
+  type H = Owned<&'static str>;
+  static ZERO: u8 = 0;
+  static ANCHOR: &u8 = &ZERO;
+
+  fn keep(holder: &H) -> StoredPtr<u8> {
+    let boxed = Box::new(7_u8);
+    let local: &u8 = &boxed;
+    let root = <H as Raw<'_, &str>>::schema(holder, TOKEN);
+    let anchor = <H as Raw<'_, &str>>::project(root, |_| &ANCHOR, TOKEN);    // U = &'q u8
+    let lent = <H as Raw<'_, &str>>::project(anchor, move |_| local, TOKEN); // T = &'q u8 grants 'q: 'x
+    <H as Raw<'_, &str>>::store(lent, TOKEN)
+  } // `boxed` is freed; then `holder.load(kept, TOKEN)` passes the brand check
 }
 
 #[cfg(all(test, feature = "std", graphql_proto_plant_inline_holder))]

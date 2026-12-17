@@ -22,12 +22,23 @@
 //! reference is valid because six premises hold:
 //!
 //! - **P1, provenance.** Every stored pointer points into data reachable from the holder's three
-//!   `Arc` pointees (the schema, the document and the source), or into data that outlives `'h`.
-//!   `store` takes an owned reference, and an owned reference is built only here: from the three
-//!   roots (the schema, the document, and the source's checked view, which `capture` derives from
-//!   the source through `as_ref` and `core::str::from_utf8`), from `load`, and through the
-//!   projections. A projection is a `for<'x> FnOnce(&'x T) -> &'x U`, which can return only what
-//!   is reachable from its input under a shared borrow, or data that outlives every `'x`.
+//!   `Arc` pointees (the schema, the document and the source), or into `'static` data. `store`
+//!   takes an owned reference, and an owned reference is built only here: from the three roots
+//!   (the schema, the document, and the source's checked view, which `capture` derives from the
+//!   source through `as_ref` and `core::str::from_utf8`), from `load`, and through the
+//!   projections.
+//!
+//!   A projection's closure is higher-ranked, `for<'x> FnOnce(&'x T) -> &'x U`, but it does not
+//!   answer for every `'x`. `&'x T` is well formed only when `T: 'x`, so when `T` carries a
+//!   lifetime `'q`, the implied bound `'q: 'x` lets the closure answer only for each `'x` below
+//!   `'q`, and it may then return a capture that lives for `'q`: a reference into the caller's
+//!   frame, which `store` would keep past its life. What closes that is the owned family's `'h`,
+//!   pinned at `'static`. `Owned<S>` implements `Hold` and `Raw` at `'static` alone, so every `T`
+//!   and `U` it lends, projects or stores is `'static`. A `'static` `T` grants the closure no
+//!   bound, so it must answer for every `'x`, and what it returns is reachable from its input
+//!   under a shared borrow, or is `'static` itself, which is never freed. So `store` erases no
+//!   lifetime shorter than `'static`. Data that is not `'static` is held by [`Borrowed`] instead,
+//!   whose every kept reference is a plain `&'a T` that the borrow checker sees.
 //! - **P2, the loading holder is the storing holder.** Every owned reference and every stored
 //!   pointer carries the brand of the holder that lent it: a value of a process-wide counter that
 //!   no two holders of a process are given. `load` asserts, in every build, that the brand it is
@@ -79,7 +90,10 @@
 //! - a pointer loaded through a second holder after the first is dropped
 //!   (`graphql_proto_plant_cross_holder`), which the brand check must stop in every build;
 //! - the same load with the brand check planted away (`graphql_proto_plant_unchecked_load`), which
-//!   must then read freed memory.
+//!   must then read freed memory;
+//! - a projection whose closure returns a capture of the caller's
+//!   (`graphql_proto_plant_projection_capture`), which P1's pin at `'static` must refuse to
+//!   compile. That plant has no test: the build is what must fail.
 
 use core::marker::PhantomData;
 
@@ -109,6 +123,7 @@ use brand::{Brand, BrandCounter};
   graphql_proto_plant_rederive_source,
   graphql_proto_plant_capture_before_arc,
   graphql_proto_plant_unchecked_load,
+  graphql_proto_plant_projection_capture,
 ))]
 mod plants;
 
@@ -120,7 +135,10 @@ mod tests;
 /// Where an executor's schema and document live.
 ///
 /// Implemented by [`Borrowed`], which lends what its caller holds, and by [`Owned`], which keeps
-/// them behind `Arc`s so that an executor can outlive the call that built it. The trait is sealed:
+/// them behind `Arc`s so that an executor can outlive the call that built it. `Borrowed<'a, S>`
+/// implements it at its borrow, `'a`. `Owned<S>` implements it at `'static` alone, because it owns
+/// what it lends, and every pointer it keeps must then point into its own data or into data that
+/// is never freed (the module's P1). The trait is sealed:
 /// no other type implements it, and no code outside this crate can call what it carries, because
 /// every one of those methods takes a token that only this crate can name.
 ///
@@ -251,8 +269,9 @@ mod sealed {
     /// What a lend carries.
     fn lend(&self, _: Token) -> Self::Lend<'_>;
 
-    /// Keeps a lent reference across calls. It takes an `Out`, so nothing is kept that was not
-    /// derived from a root.
+    /// Keeps a lent reference across calls. It takes an `Out`, so it keeps only what the family
+    /// lent: for `Owned`, data its roots reach or `'static` data, because the owned family is
+    /// pinned at `'static` and a projection can return nothing shorter-lived (the module's P1).
     fn store<'r, T: ?Sized + 'h>(
       out: Self::Out<'r, T>,
       _: Token,
@@ -585,8 +604,10 @@ impl Brand {
 /// A reference the owned holder lends for `'r`.
 ///
 /// It dereferences to `T`. Its field is private and only this module builds one: from the
-/// holder's three roots, from a load and through the projections. So no other code can turn a
-/// `&T` into one and have the holder keep it.
+/// holder's three roots, from a load and through the projections. A projection's closure can
+/// return data its input does not reach only if that data is `'static`, because the owned family
+/// is pinned at `'static` (the module's P1). So no code can have the holder keep a reference into
+/// data that may be freed before the holder is.
 #[cfg(target_has_atomic = "ptr")]
 pub struct OwnedRef<'r, T: ?Sized> {
   r: &'r T,
@@ -666,15 +687,15 @@ pub struct Owned<S> {
 pub use plants::Owned;
 
 #[cfg(target_has_atomic = "ptr")]
-impl<'h, S: 'h> Hold<'h, S> for Owned<S> {}
+impl<S: 'static> Hold<'static, S> for Owned<S> {}
 
 #[cfg(target_has_atomic = "ptr")]
-impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
-  type Out<'r, T: ?Sized + 'h>
+impl<S: 'static> Raw<'static, S> for Owned<S> {
+  type Out<'r, T: ?Sized + 'static>
     = OwnedRef<'r, T>
   where
     Self: 'r,
-    'h: 'r;
+    'static: 'r;
   type Store = Ptr;
   type Lend<'r>
     = &'r Self
@@ -684,7 +705,7 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   #[inline]
   fn schema<'r>(&'r self, _: Token) -> OwnedRef<'r, Schema>
   where
-    'h: 'r,
+    'static: 'r,
   {
     OwnedRef {
       r: &self.schema,
@@ -695,7 +716,7 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   #[inline]
   fn document<'r>(&'r self, _: Token) -> OwnedRef<'r, ExecutableDocument<S>>
   where
-    'h: 'r,
+    'static: 'r,
   {
     OwnedRef {
       r: &self.document,
@@ -711,10 +732,10 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   /// The brand stored is the reference's, which is that of the holder it was lent by, so a
   /// reference lent by one holder and stored through another still fails the other's `load`.
   #[inline]
-  fn store<'r, T: ?Sized + 'h>(out: OwnedRef<'r, T>, _: Token) -> StoredPtr<T>
+  fn store<'r, T: ?Sized + 'static>(out: OwnedRef<'r, T>, _: Token) -> StoredPtr<T>
   where
     Self: 'r,
-    'h: 'r,
+    'static: 'r,
   {
     StoredPtr {
       ptr: NonNull::from(out.r),
@@ -723,9 +744,9 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   }
 
   #[inline]
-  fn load<'r, T: ?Sized + 'h>(&'r self, stored: StoredPtr<T>, _: Token) -> OwnedRef<'r, T>
+  fn load<'r, T: ?Sized + 'static>(&'r self, stored: StoredPtr<T>, _: Token) -> OwnedRef<'r, T>
   where
-    'h: 'r,
+    'static: 'r,
   {
     self.check_brand(stored.brand);
     OwnedRef {
@@ -736,8 +757,11 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
       //   which no other holder of the process is given. So `stored` was made by `store` from an
       //   `OwnedRef` this holder lent, whatever the caller did with it in between.
       // - P1: such an `OwnedRef` is built only from this holder's three roots, by a load, or
-      //   through the projections, so `stored` points into data one of this holder's `Arc`s owns,
-      //   or into data that outlives `'h`, which outlives `'r` by this method's bound.
+      //   through the projections. This impl is at `'static` alone, so every `T` and `U` a
+      //   projection runs over is `'static`: its closure is granted no implied bound to return a
+      //   shorter-lived capture under, and returns data its input reaches, or `'static` data. So
+      //   `stored` points into data one of this holder's `Arc`s owns, or into data that is never
+      //   freed.
       // - P3: `&'r self` keeps this holder, and with it its `Arc`s, alive for `'r`.
       // - P4: the holder never mutably borrows, writes, moves or drops a pointee while it lives,
       //   and a pointee's own interior mutability cannot reach what it has lent.
@@ -748,14 +772,14 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   }
 
   #[inline]
-  fn project<'r, T: ?Sized + 'h, U: ?Sized + 'h>(
+  fn project<'r, T: ?Sized + 'static, U: ?Sized + 'static>(
     o: OwnedRef<'r, T>,
     f: impl for<'x> FnOnce(&'x T) -> &'x U,
     _: Token,
   ) -> OwnedRef<'r, U>
   where
     Self: 'r,
-    'h: 'r,
+    'static: 'r,
   {
     OwnedRef {
       r: f(o.r),
@@ -764,27 +788,27 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   }
 
   #[inline]
-  fn project_opt<'r, T: ?Sized + 'h, U: ?Sized + 'h>(
+  fn project_opt<'r, T: ?Sized + 'static, U: ?Sized + 'static>(
     o: OwnedRef<'r, T>,
     f: impl for<'x> FnOnce(&'x T) -> Option<&'x U>,
     _: Token,
   ) -> Option<OwnedRef<'r, U>>
   where
     Self: 'r,
-    'h: 'r,
+    'static: 'r,
   {
     f(o.r).map(|r| OwnedRef { r, brand: o.brand })
   }
 
   #[inline]
-  fn project_slice<'r, T: ?Sized + 'h, U: 'h>(
+  fn project_slice<'r, T: ?Sized + 'static, U: 'static>(
     o: OwnedRef<'r, T>,
     f: impl for<'x> FnOnce(&'x T) -> &'x [U],
     _: Token,
   ) -> OwnedRef<'r, [U]>
   where
     Self: 'r,
-    'h: 'r,
+    'static: 'r,
   {
     OwnedRef {
       r: f(o.r),
@@ -793,25 +817,28 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   }
 
   #[inline]
-  fn each<'r, U: 'h>(o: OwnedRef<'r, [U]>, _: Token) -> impl Iterator<Item = OwnedRef<'r, U>> + 'r
+  fn each<'r, U: 'static>(
+    o: OwnedRef<'r, [U]>,
+    _: Token,
+  ) -> impl Iterator<Item = OwnedRef<'r, U>> + 'r
   where
     Self: 'r,
-    'h: 'r,
+    'static: 'r,
   {
     let brand = o.brand;
     o.r.iter().map(move |r| OwnedRef { r, brand })
   }
 
   #[inline]
-  fn same<T: ?Sized + 'h>(a: StoredPtr<T>, b: StoredPtr<T>, _: Token) -> bool {
+  fn same<T: ?Sized + 'static>(a: StoredPtr<T>, b: StoredPtr<T>, _: Token) -> bool {
     core::ptr::eq(a.ptr.as_ptr(), b.ptr.as_ptr())
   }
 
   #[inline]
-  fn get<'r, T: ?Sized + 'h>(o: OwnedRef<'r, T>, _: Token) -> &'r T
+  fn get<'r, T: ?Sized + 'static>(o: OwnedRef<'r, T>, _: Token) -> &'r T
   where
     Self: 'r,
-    'h: 'r,
+    'static: 'r,
   {
     o.r
   }
@@ -833,7 +860,7 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
     graphql_proto_plant_capture_before_arc
   ))
 ))]
-fn capture<S: AsRef<[u8]>>(
+fn capture<S: AsRef<[u8]> + 'static>(
   source: &Arc<S>,
   brands: &BrandCounter,
 ) -> Result<(StoredPtr<str>, Brand), NotUtf8> {
@@ -844,7 +871,7 @@ fn capture<S: AsRef<[u8]>>(
 }
 
 #[cfg(target_has_atomic = "ptr")]
-impl<S: AsRef<[u8]>> Owned<S> {
+impl<S: AsRef<[u8]> + 'static> Owned<S> {
   /// Creates the holder over a validated document, the schema it was validated against, and the
   /// source text it was parsed from.
   ///
@@ -852,6 +879,9 @@ impl<S: AsRef<[u8]>> Owned<S> {
   /// UTF-8 once, here: [`source`](Self::source) lends that checked view without reading the source
   /// again. That the text is the one the document was parsed from is the caller's to keep. Another
   /// text gives wrong lines and columns in a response, and nothing worse.
+  ///
+  /// `S` is `'static`: the holder owns its source, as it owns its schema and its document. A
+  /// document over borrowed text is held by [`Borrowed`].
   ///
   /// # Errors
   ///

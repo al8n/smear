@@ -17,6 +17,13 @@ name: Plants
 #   3. the log has the expected kind: a Miri undefined-behaviour report, ASan's
 #      `heap-use-after-free`, or one of two assertions' panics. Never a compile error.
 #
+# One plant is a program, not a swapped piece: `graphql_proto_plant_projection_capture` is a
+# projection whose closure returns a capture of its own frame, which the owned family's pin at
+# `'static` must refuse to compile. Its lane is `check`, and it inverts step 2: the build itself
+# must fail, on exactly one error, `E0597`, at the capture. Its control is `hold`'s test
+# `a_projection_to_static_data_is_kept_and_loaded`, the same function without the capture, which
+# `hold-controls` builds and runs.
+#
 # No other workflow sets these `cfg`s: the Miri scripts and every `RUSTFLAGS` elsewhere leave them
 # out, so no other build compiles a plant. The `MIRIFLAGS` are `ci/miri_sb.sh`'s and
 # `ci/miri_tb.sh`'s, so a plant reaches the interpreter as the controls do in `miri.yml`.
@@ -147,6 +154,14 @@ jobs:
             cfg: --cfg graphql_proto_plant_capture_before_arc
             test: hold::plants::a_capture_before_the_arc_points_into_a_dead_frame
             expect: 'Undefined Behavior:.*(has been freed|use-after-free|dangling)'
+          # The build is the verdict: no test runs. `at` is the line of the diagnostic that names
+          # the capture, matched as a fixed string.
+          - plant: projection-capture
+            lane: check
+            cfg: --cfg graphql_proto_plant_projection_capture
+            test: ''
+            expect: 'error\[E0597\]: `boxed` does not live long enough'
+            at: 'returning this value requires that `boxed` is borrowed for `''static`'
     steps:
       - uses: actions/checkout@v7
       # The registry only. `RUSTFLAGS` differs in every cell and is in every unit's fingerprint, so a
@@ -172,7 +187,7 @@ jobs:
             asan)
               rustup toolchain install nightly --profile minimal --no-self-update
               ;;
-            test|test-release)
+            test|test-release|check)
               rustup update stable --no-self-update && rustup default stable
               ;;
           esac
@@ -182,6 +197,7 @@ jobs:
           PLANT_CFG: ${{ matrix.cfg }}
           PLANT_TEST: ${{ matrix.test }}
           EXPECT: ${{ matrix.expect }}
+          AT: ${{ matrix.at }}
         run: |
           # The test is expected to fail, so `-e`, which the `bash` shell sets, is off.
           set +e -uo pipefail
@@ -208,6 +224,10 @@ jobs:
               export RUSTFLAGS="-Dwarnings $PLANT_CFG"
               cmd=(cargo test --release -p graphql-proto --lib)
               ;;
+            check)
+              export RUSTFLAGS="-Dwarnings $PLANT_CFG"
+              cmd=(cargo check -p graphql-proto --lib)
+              ;;
             *)
               echo "::error::unknown lane '$LANE'"
               exit 1
@@ -215,13 +235,32 @@ jobs:
           esac
           echo "RUSTFLAGS=$RUSTFLAGS"
           LOG="$(mktemp)"
-          "${cmd[@]}" -- --exact "$PLANT_TEST" 2>&1 | tee "$LOG"
-          STATUS=${PIPESTATUS[0]}
+          if [ "$LANE" = check ]; then
+            "${cmd[@]}" 2>&1 | tee "$LOG"
+            STATUS=${PIPESTATUS[0]}
+          else
+            "${cmd[@]}" -- --exact "$PLANT_TEST" 2>&1 | tee "$LOG"
+            STATUS=${PIPESTATUS[0]}
+          fi
           if [ "$STATUS" -eq 0 ]; then
-            echo "::error::the plant's test passed on $LANE; the lane no longer sees this defect"
+            if [ "$LANE" = check ]; then
+              echo "::error::the plant built; the compiler accepts the defect it must refuse"
+            else
+              echo "::error::the plant's test passed on $LANE; the lane no longer sees this defect"
+            fi
             exit 1
           fi
-          if ! grep -q 'running 1 test' "$LOG"; then
+          if [ "$LANE" = check ]; then
+            # The plant's build must fail for its own reason: one error, at the capture.
+            if ! grep -q 'aborting due to 1 previous error' "$LOG"; then
+              echo "::error::the plant's build failed, but not on exactly one error"
+              exit 1
+            fi
+            if ! grep -qF "$AT" "$LOG"; then
+              echo "::error::the plant's build failed, but not at the capture: '$AT'"
+              exit 1
+            fi
+          elif ! grep -q 'running 1 test' "$LOG"; then
             echo "::error::'$PLANT_TEST' never ran (a build error, or a filter that matched nothing), so its failure says nothing about the plant"
             exit 1
           fi
