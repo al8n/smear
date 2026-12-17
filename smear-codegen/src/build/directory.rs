@@ -1,7 +1,8 @@
 //! `Directory`: a package read from a directory of `.graphqlx` and `.graphql` files.
 
 use std::{
-  fmt, fs, io,
+  fmt, fs,
+  io::{self, Write},
   path::{Path, PathBuf},
 };
 
@@ -122,11 +123,31 @@ impl Directory {
     &self.watched
   }
 
-  /// Prints one `cargo:rerun-if-changed=<path>` line for each [`watched`](Self::watched) path.
-  pub fn rerun_if_changed(&self) {
+  /// Prints one `cargo:rerun-if-changed=<path>` line for each [`watched`](Self::watched) path, to
+  /// stdout, where cargo reads a build script's directives.
+  ///
+  /// # Errors
+  ///
+  /// The I/O error of a write to stdout, of the kind the operating system gave, whose message says
+  /// that the lines could not be written there. It never panics.
+  pub fn rerun_if_changed(&self) -> io::Result<()> {
+    self.write_rerun_lines(&mut io::stdout())
+  }
+
+  /// Writes the lines [`rerun_if_changed`](Self::rerun_if_changed) prints to `out`, which is
+  /// stdout's place.
+  pub(crate) fn write_rerun_lines(&self, out: &mut dyn Write) -> io::Result<()> {
+    let wrote = |error| {
+      failed(
+        "write `cargo:rerun-if-changed` lines to",
+        Path::new("stdout"),
+        error,
+      )
+    };
     for line in self.rerun_lines() {
-      println!("{line}");
+      writeln!(out, "{line}").map_err(wrote)?;
     }
+    out.flush().map_err(wrote)
   }
 
   /// The lines [`rerun_if_changed`](Self::rerun_if_changed) prints.

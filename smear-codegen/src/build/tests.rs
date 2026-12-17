@@ -702,3 +702,96 @@ fn warnings_print_as_cargo_warnings() {
     ]
   );
 }
+
+/// A stdout whose reader has gone: every write fails.
+struct Closed;
+
+impl std::io::Write for Closed {
+  fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+    Err(std::io::Error::new(
+      std::io::ErrorKind::BrokenPipe,
+      "the pipe is closed",
+    ))
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+#[test]
+fn a_write_to_stdout_that_fails_is_returned() {
+  let scratch = Scratch::new("stdout");
+  // A warning to print, and no error: the file is not written, and the failure names stdout.
+  let generator = library();
+  let root = package(
+    "app",
+    &[(
+      "schema.graphqlx",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\n",
+    )],
+    &[],
+  );
+  let schema = Schema::new(&generator, &root, &[]);
+  let failed = write_lines_into(
+    &scratch.0,
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    "out.rs",
+    &mut Closed,
+  )
+  .unwrap_err();
+  assert_eq!(
+    failed.io_error().map(std::io::Error::kind),
+    Some(std::io::ErrorKind::BrokenPipe)
+  );
+  assert!(failed.rendered().contains("stdout"), "{failed}");
+  assert!(!scratch.0.join("out.rs").exists());
+
+  // An error and a warning: the schema's error stands first, and the failure of stdout after it.
+  let generator = Base::new(CodegenOptions::new());
+  let root = package(
+    "app",
+    &[(
+      "schema.graphqlx",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ntype Query { ok: Int }\n",
+    )],
+    &[],
+  );
+  let schema = Schema::new(&generator, &root, &[]);
+  let failed = write_lines_into(
+    &scratch.0,
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    "out.rs",
+    &mut Closed,
+  )
+  .unwrap_err();
+  let text = failed.to_string();
+  assert!(
+    text.starts_with("warning[smear::codegen::left-out]"),
+    "{text}"
+  );
+  assert!(
+    text.contains("error[smear::codegen::unsupported]"),
+    "{text}"
+  );
+  assert!(
+    text.ends_with("error: could not write the warnings to stdout: the pipe is closed"),
+    "{text}"
+  );
+
+  // `cargo:rerun-if-changed` lines too.
+  scratch.write("a.graphqlx", "scalar A\n");
+  let directory = Directory::read("app", &scratch.0, Layout::Flat, Tier::Std).unwrap();
+  let error = directory.write_rerun_lines(&mut Closed).unwrap_err();
+  assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+  assert!(
+    error
+      .to_string()
+      .starts_with("could not write `cargo:rerun-if-changed` lines to stdout: "),
+    "{error}"
+  );
+}

@@ -17,7 +17,9 @@
 //! fn main() -> Result<(), build::Failed> {
 //!   let directory = Directory::read("app", "schema", Layout::Flat, Tier::Std)
 //!     .expect("the schema directory is readable");
-//!   directory.rerun_if_changed();
+//!   directory
+//!     .rerun_if_changed()
+//!     .expect("cargo reads the build script's stdout");
 //!
 //!   // A library has no query root, so that analysis error is waived.
 //!   let options = CodegenOptions::new()
@@ -62,7 +64,7 @@
 use std::{
   ffi::OsString,
   fmt, fs,
-  io::{self, Write as _},
+  io::{self, Write},
   path::{Path, PathBuf},
   sync::atomic::{AtomicUsize, Ordering},
 };
@@ -207,13 +209,27 @@ pub fn write<G: Generator + ?Sized>(
 ///
 /// # Errors
 ///
-/// [`Failed`], holding the errors rendered with [`render()`], or the I/O error of the write.
+/// [`Failed`], holding the errors rendered with [`render()`]; or an I/O error, which
+/// [`Failed::io_error`] answers and its rendering names with what failed and where: a line cargo
+/// reads that could not be written to stdout, or the file.
 pub fn write_into<G: Generator + ?Sized>(
   dir: &Path,
   schema: &Schema<'_, G>,
   limits: &Limits,
   options: &Options,
   file_name: &str,
+) -> Result<PathBuf, Failed> {
+  write_lines_into(dir, schema, limits, options, file_name, &mut io::stdout())
+}
+
+/// [`write_into`]'s work, the lines cargo reads written to `out`.
+pub(crate) fn write_lines_into<G: Generator + ?Sized>(
+  dir: &Path,
+  schema: &Schema<'_, G>,
+  limits: &Limits,
+  options: &Options,
+  file_name: &str,
+  out: &mut dyn Write,
 ) -> Result<PathBuf, Failed> {
   let analysis = schema.analyze(limits, options);
   let output = schema.generate(&analysis);
@@ -244,9 +260,6 @@ pub fn write_into<G: Generator + ?Sized>(
 
   let texts = schema.bind(&analysis);
   let Some(file) = file else {
-    for line in warning_lines(&diagnostics, &texts, model) {
-      println!("{line}");
-    }
     let mut rendered = render(&diagnostics, &texts, model);
     if let Some(omitted) = omitted {
       if !rendered.is_empty() {
@@ -254,21 +267,47 @@ pub fn write_into<G: Generator + ?Sized>(
       }
       rendered.push_str(&omitted);
     }
-    return Err(Failed::new(rendered));
+    // The schema's errors stand first, whatever stdout does.
+    return Err(
+      match print_lines(out, warning_lines(&diagnostics, &texts, model)) {
+        Ok(()) => Failed::new(rendered),
+        Err(error) => Failed::io(
+          format!("{rendered}\nerror: could not write the warnings to stdout: {error}"),
+          error,
+        ),
+      },
+    );
   };
   let lines = warning_lines(&diagnostics, &texts, model)
     .into_iter()
     .chain(omitted.iter().flat_map(|omitted| cargo_warnings(omitted)));
-  for line in lines {
-    println!("{line}");
-  }
+  print_lines(out, lines).map_err(|error| {
+    Failed::io(
+      format!(
+        "error: could not write the warnings to stdout, so {} is not written: {error}",
+        path.display()
+      ),
+      error,
+    )
+  })?;
   write_whole(&path, file.as_bytes()).map_err(|error| {
-    Failed::new(format!(
-      "error: the file {} could not be written: {error}",
-      path.display()
-    ))
+    Failed::io(
+      format!(
+        "error: the file {} could not be written: {error}",
+        path.display()
+      ),
+      error,
+    )
   })?;
   Ok(path)
+}
+
+/// Writes each of `lines` to `out`, one to a line, and flushes it.
+fn print_lines(out: &mut dyn Write, lines: impl IntoIterator<Item = String>) -> io::Result<()> {
+  for line in lines {
+    writeln!(out, "{line}")?;
+  }
+  out.flush()
 }
 
 /// Writes `bytes` to `path` whole or not at all: into a new file beside it, synced to the disk,
@@ -414,25 +453,44 @@ fn counted(count: usize, noun: &str) -> String {
   }
 }
 
-/// What [`write()`] returns when the build fails: the errors, rendered.
+/// What [`write()`] returns when the build fails: the errors, rendered, and the I/O error the build
+/// failed on, when it did.
 ///
 /// `Display` writes the rendering, and so does `Debug`: `unwrap` and a `main` that returns a
 /// `Result` print the error with `Debug`, and a build log should show the rendering and not a
-/// struct.
-#[derive(Clone, PartialEq, Eq)]
+/// struct. The I/O error is its [`source`](core::error::Error::source).
 pub struct Failed {
   rendered: String,
+  cause: Option<io::Error>,
 }
 
 impl Failed {
   fn new(rendered: String) -> Self {
-    Self { rendered }
+    Self {
+      rendered,
+      cause: None,
+    }
+  }
+
+  /// A failure on `cause`, rendered as `rendered`, which names what failed and where.
+  fn io(rendered: String, cause: io::Error) -> Self {
+    Self {
+      rendered,
+      cause: Some(cause),
+    }
   }
 
   /// The rendered errors, as `Display` writes them.
   #[inline]
   pub fn rendered(&self) -> &str {
     &self.rendered
+  }
+
+  /// The I/O error the build failed on, when it failed on one: a line that could not be written to
+  /// stdout, or the file.
+  #[inline]
+  pub fn io_error(&self) -> Option<&io::Error> {
+    self.cause.as_ref()
   }
 }
 
@@ -448,7 +506,14 @@ impl fmt::Debug for Failed {
   }
 }
 
-impl core::error::Error for Failed {}
+impl core::error::Error for Failed {
+  fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+    self
+      .cause
+      .as_ref()
+      .map(|cause| cause as &(dyn core::error::Error + 'static))
+  }
+}
 
 #[cfg(test)]
 mod tests;
