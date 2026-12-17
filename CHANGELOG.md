@@ -110,6 +110,10 @@ All notable changes to Smear are documented in this file.
     `!` as a field's type does, and a list member a `ListType`. The lossless layer's
     `UnionMemberTypes` wrapper trades `type_paths` for `definition_type_paths` and `list_types`, and
     a member missing behind a `|` is reported against a type's heads.
+  - **A union over a type of its own.** `graphqlx::ast::UnionMemberTypesOf<Ty, Span, Container>` is
+    the clause over any member type, which `UnionTypeDefinition` and `UnionTypeExtension` hold, so a
+    GraphQLx-only consumer builds a non-empty clause for a `Ty` that is not `Type`.
+    `UnionMemberTypes` is that clause over `Type`, as before.
 - `smear-compiler`: a GraphQLx union member that is a list, or that is written with `!`, is reported
   as `smear::graphqlx::unknown-item`, once for a file, at the member, and lowered not at all until
   the analyzer gives it its meaning. A path member written with no `!` is lowered as before.
