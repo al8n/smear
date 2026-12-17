@@ -1,0 +1,12 @@
+input Aggregates {
+  pair: T = const { [KB, KB] }
+  trailing: T = const { [1, 2,] }
+  members: T = const { set!{ 1, 2 } }
+  table: T = const { map!{ "a" => 1, "b" => 2 } }
+  point: T = const { { x: 1, y: 2 } }
+  mixed: T = const { [RED, {a: 1}] }
+  rooted: T = const { [A, ^::b::C] }
+  named: T = const { [const, {a: 1}] }
+  blobs: T = const { [b"x", b"y"] }
+  inner: T = const { [const { 1 }, (2)] }
+}
