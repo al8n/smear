@@ -86,12 +86,15 @@ use super::coverage::{node, node_at};
 use super::{
   GraphqlxLosslessInput, Keyword, recover,
   recover::{
+    BLOCK_OPERAND_HEADS, BRACE_CLOSER_HEADS, COLLECTION_BODY_HEADS, COLON_HEADS, CONST_BLOCK_HEADS,
     CONST_VALUE_HEADS, LIST_CLOSER_HEADS, OBJECT_FIELD_HEADS, VALUE_HEADS, closes_enclosing_block,
     is_closer, opener_span, starts_value,
   },
   trivia::{eat_if, expect, peek_as, peek_kind},
   ty::{path, path_tail},
 };
+
+use crate::lossless::depth::{self, JudgedTurn, RootTurn};
 
 /// The spec's `[Const]` grammar parameter, as an argument, and the schema position beside it.
 ///
@@ -513,6 +516,10 @@ lossless_production! {
   /// `opener` names the keyword at the head, when the head is `set`, `map` or `const`; with none,
   /// the head is a name or a root's sigil, which the path production reads.
   ///
+  /// With `block` the head is an operand's inside a `const { … }` block, which the productions it
+  /// names read next, and what it opens is the block's own: a set's and a map's members are
+  /// expressions and a `,` separates them, a typed form holds the block's members, and a block
+  /// after `const` is a block inside the block, which switches nothing.
   ///
   /// # Why this needs a retro-wrap and not a two-token peek
   ///
@@ -544,6 +551,8 @@ lossless_production! {
     inp,
     konst: Constness,
     opener: Option<Opener>,
+    block: Option<Owners>,
+  ) {
     // Before the head: the enclosing node is still the innermost one open, so the leading trivia
     // the peek in `value` already crossed sits outside whatever this opens.
     let outer = inp.cst_mark();
@@ -573,6 +582,7 @@ lossless_production! {
         )
         .parse_input(inp)?;
       }
+  }
     let opens_a_typed_form = match konst {
       Constness::Schema(_) => matches!(
         peek_kind::<Src, Ctx>(inp)?,
@@ -613,12 +623,20 @@ lossless_production! {
       },
     )
     .parse_input(inp)?;
+    match (peek_kind::<Src, Ctx>(inp)?, block) {
+      (Some(Kind::LBrace), Some(_)) => block_typed_object_body::<Src, Ctx>(inp, value),
+      (Some(Kind::LParen), Some(owners)) => {
+        block_typed_value_body::<Src, Ctx>(inp, value, owners)
+      }
+      (Some(Kind::LBrace), None) => typed_object_body::<Src, Ctx>(inp, value, konst),
+      (Some(Kind::LParen), None) => typed_value_body::<Src, Ctx>(inp, value, konst),
         recover::report_unexpected::<Src, Ctx>(inp, TYPED_FORM_HEADS)?;
         node_at(
           value,
           K::TypedObjectValue.raw(),
           |_: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<(), GraphqlxLosslessError<'inp, Src, Ctx>> { Ok(()) },
         )
+    }
   }
   /// `{ ObjectField* }` after a typed object's type path, its loop [`object_value`]'s.
   fn typed_object_body<'inp, Src, Ctx>(inp, mark: tokora::cst::EventMark, konst: Constness) {
@@ -685,6 +703,23 @@ lossless_production! {
   /// first thing lexed out of the mode; and the node is the mark's. A terminal stop writes no
   /// state, so the stop stays one.
   ///
+  /// # Whether a stop is latched, not where
+  ///
+  /// An error is judged a stop by its own mark, by a stop on record at the cursor, or by the
+  /// witness: a trip recorded while the body ran with a stop still latched, wherever it latched.
+  /// `state_mut` re-keys the input, which drops a latched stop, and `at_scanner_stop` is blind to
+  /// one latched ahead of the cursor by a read past the staged head; the witness, its baseline
+  /// taken before the body, is not, so a read of any width inside the block can never have its
+  /// stop cleared by the leave. Under a rejecting emitter it still answers: the trip is counted
+  /// and its boundary latched before the diagnostic is offered.
+  ///
+  /// Under the emitter every door installs, which records a report and goes on, nothing but a
+  /// terminal error leaves the body: its expression catches every recoverable error its operand
+  /// raises, and every other recovery inside it reports and reads on. So the mode is left at the
+  /// block's `}` or at the end of input, with nothing staged. An emitter that refused a report
+  /// would send that report's `Err` out of the body, and the lexer leaves the block before it is
+  /// returned, so nothing after it is lexed in the mode.
+  ///
   /// Without `switch` it is a block inside a block, whose lexer is in the mode already: it reads
   /// the same tokens and touches no state.
   fn block_braces<'inp, Src, Ctx>(inp, mark: tokora::cst::EventMark, switch: bool) {
@@ -706,6 +741,11 @@ lossless_production! {
         if switch {
           let stopped = match &body {
             Ok(()) => false,
+            Err(error) => {
+              error.is_terminal()
+                || inp.at_scanner_stop()
+                || inp.scanner_stopped_during_attempt(scan)
+            }
           };
           if !stopped {
             inp.state_mut().leave_const_block();
@@ -717,11 +757,54 @@ lossless_production! {
     .parse_input(inp)
   }
 
+  /// A block's inside, from the expression to its `}`: an object value's loop around the one
+  /// expression.
+  ///
+  /// # Where the body ends
+  ///
+  /// `floor` is the lexer's count of open braces once the block's `{` is committed, and a `}` at
+  /// the head with exactly `floor` open is the block's own: the head is only peeked, so it is not
+  /// in the count yet. That is a module's body's rule, and every production of a block delimited by
+  /// braces ends by it, an object, a typed object, a set and a map too: at its own `}` or at the
+  /// end of input, and at nothing else. Two arms guard it, and no text reaches either, since inside
+  /// a block no production takes a `}` it does not own: a bracket is read by the production that
+  /// looks for its closer, and any other junk is a token at a time. With more braces open, a `}`
+  /// closes one that something inside left open, and is one junk token; with fewer, the block's
+  /// own was taken, and the block ends where it stands.
+  ///
+  /// The end of input leaves the block unclosed at its `{`. Anything else, what ended the
+  /// expression without being the block's, is reported against the `}` and skipped as
+  /// [`block_junk`] skips, so every turn returns or consumes.
+  #[inline(always)]
+  fn block_body<'inp, Src, Ctx>(inp, open: tokora::SimpleSpan, floor: usize) {
+    block_expression::<Src, Ctx>(inp, Owners::NONE)?;
     loop {
       match peek_kind::<Src, Ctx>(inp)? {
         None => return recover::unclosed_object::<Src, Ctx>(inp, open),
+        Some(Kind::RBrace) => {
+          let now: usize = inp.state().brace_depth();
+          if now == floor {
+            return expect::<Src, Ctx>(inp, Kind::RBrace);
+          }
+          if now < floor {
+            return Ok(());
+          }
+          block_stray_brace::<Src, Ctx>(inp)?;
+        }
+        Some(_) => block_junk::<Src, Ctx>(inp, BRACE_CLOSER_HEADS, Owners::NONE)?,
       }
     }
+  }
+
+  /// A `}` at the head of a production of a block delimited by braces, with more braces open than
+  /// the production's own count: it closes one that something inside left open, and is one junk
+  /// token, reported and taken into an `Error`. No text reaches it: see [`block_body`].
+  fn block_stray_brace<'inp, Src, Ctx>(inp) {
+    // Through the substrate's door, as every skip's report is: what is skipped is a hole.
+    crate::lossless::recover::report_unexpected(inp, &[])?;
+    recover::skip_one::<Src, Ctx>(inp)
+  }
+
   /// The expression a block, a parenthesis or a block's member holds,
   /// `PrefixOp* Operand (BinaryOp PrefixOp* Operand)*`: one [`Expression`](K::Expression) node
   /// around it, always, a lone operand's too, read by tokora's flat driver.
@@ -736,6 +819,13 @@ lossless_production! {
   /// `,`, a closer, a `=>`, a token `owners` holds or the end of input ends it, and anything else
   /// is reported once, against an operator or a `,`, and skipped as [`block_junk`] skips, beside
   /// the node, in its caller's.
+  ///
+  /// `owners` names what the productions around the expression read next, as far out as the
+  /// nearest one delimited by braces: a missing operand in front of one is reported and leaves it
+  /// to that production, as it leaves a closer.
+  ///
+  /// # The operand is the net
+  ///
   /// The driver's operand declines at a `-` or a `!`, which the driver then takes as a prefix
   /// operator. At every other head it reads the operand as a module's body judges an item, through
   /// `depth::judge_turn`. A failure that ends the document is returned, and nothing is written.
@@ -744,6 +834,7 @@ lossless_production! {
   /// then accepts where the failure left the input. So no recoverable error leaves a block, no
   /// definition is lost to a mistake between a block's braces, and the driver's own refusal of a
   /// missing operand is never raised.
+  fn block_expression<'inp, Src, Ctx>(inp, owners: Owners) {
     peek_kind::<Src, Ctx>(inp)?;
     node(
       K::Expression.raw(),
@@ -777,11 +868,16 @@ lossless_production! {
       | Some(
         Kind::Separator | Kind::RBrace | Kind::RBracket | Kind::RParen | Kind::FatArrow,
       ) => Ok(()),
+      Some(head) if owners.owns(head) => Ok(()),
+      Some(_) => block_junk::<Src, Ctx>(inp, OPERATOR_OR_SEPARATOR_HEADS, owners),
     }
+  }
+
   /// One operand inside a block, read wherever it stands and reported through
   /// [`BLOCK_OPERAND_HEADS`] where none begins. An operand has no prefix operator: the expression's
   /// driver reads those before it is asked.
   ///
+  fn block_operand<'inp, Src, Ctx>(inp, owners: Owners) {
     match peek_kind::<Src, Ctx>(inp)? {
       Some(Kind::Dollar) => {
         recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)?;
@@ -792,15 +888,19 @@ lossless_production! {
       Some(Kind::InlineString | Kind::BlockString) => string_value::<Src, Ctx>(inp),
       Some(Kind::Char) => char_value::<Src, Ctx>(inp),
       Some(Kind::PrefixedString) => prefixed_string_value::<Src, Ctx>(inp),
+      Some(Kind::LParen) => paren_value::<Src, Ctx>(inp, owners),
+      Some(Kind::LBracket) => block_list_value::<Src, Ctx>(inp, owners),
       Some(Kind::LBrace) => block_object_value::<Src, Ctx>(inp),
       Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => {
       }
+      Some(Kind::Identifier) => block_name::<Src, Ctx>(inp, owners),
       None => recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS),
       Some(head) if head == Kind::RBrace || owners.owns(head) || is_binary_only(head) => {
         recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)
       }
       Some(_) => block_junk::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS, owners.with_operators()),
     }
+  }
 
   /// A name at an operand's head inside a block: `true`, `false`, `null`, a block inside the
   /// block when `const` is followed by `{`, a set or a map when `set` or `map` is followed by `!`,
@@ -844,6 +944,9 @@ lossless_production! {
     let inp = &mut *frame;
     node(
       K::ParenValue.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        parenthesized::<Src, Ctx>(inp, owners)
+      },
     )
     .parse_input(inp)
   }
@@ -851,6 +954,16 @@ lossless_production! {
   /// `( Expression )` inside whichever node its caller opened: a parenthesis's, and a typed value's
   /// inside a block. Opens no node, and is always inlined.
   ///
+  /// A parenthesis is not delimited by braces, so it leaves what the productions around it read
+  /// next: a `}`, which is never a parenthesis's own inside a block, and a token `owners` holds.
+  /// In front of either it reports its `)` missing and returns. Anything else before the `)` is
+  /// reported once, against the `)`, and skipped as [`block_junk`] skips.
+  #[inline(always)]
+  fn parenthesized<'inp, Src, Ctx>(inp, owners: Owners) {
+    expect::<Src, Ctx>(inp, Kind::LParen)?;
+    let open = opener_span(inp.span().end());
+    let inside = owners.with(Kind::RParen);
+    block_expression::<Src, Ctx>(inp, inside)?;
     loop {
       if eat_if::<Src, Ctx>(inp, Kind::RParen)? {
         return Ok(());
@@ -860,12 +973,23 @@ lossless_production! {
         Some(head) if head == Kind::RBrace || owners.owns(head) => {
           return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
         }
-  /// call site.
+        // The head is none of what the skip leaves, so it consumes, and every turn returns or
+        // consumes.
+        Some(_) => block_junk::<Src, Ctx>(inp, PARENS_CLOSER_HEADS, inside)?,
       }
     }
+  }
+
   /// `[ Expression (, Expression)* ,? ]` inside a block: each element one expression, and a `,`
   /// between two.
   ///
+  /// A list is not delimited by braces: in front of a `}` and of a token `owners` holds it reports
+  /// its `]` missing and returns, as a parenthesis does. Its own `,` and `]` are asked first, so a
+  /// `,` at an element's head is an element missing, which the operand reports, and the turn after
+  /// takes the `,`. After an element a `,` goes on and the `]` ends the list; anything else ended
+  /// the element's expression without being the list's own, and is reported once, against the
+  /// `]`, and skipped as [`block_junk`] skips. So every turn returns or consumes.
+  fn block_list_value<'inp, Src, Ctx>(inp, owners: Owners) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -873,6 +997,7 @@ lossless_production! {
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::LBracket)?;
         let open = opener_span(inp.span().end());
+        let inside = owners.with(Kind::Separator).with(Kind::RBracket);
         let mut at_element = true;
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RBracket)? {
@@ -884,7 +1009,11 @@ lossless_production! {
           }
           match peek_kind::<Src, Ctx>(inp)? {
             None => return recover::unclosed_list::<Src, Ctx>(inp, open),
+            Some(head)
+              if head == Kind::RBrace || (head != Kind::Separator && owners.owns(head)) =>
+            {
               return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
+            }
             Some(_) if at_element => {
               block_expression::<Src, Ctx>(inp, inside)?;
               at_element = false;
@@ -898,6 +1027,7 @@ lossless_production! {
       },
     )
     .parse_input(inp)
+  }
 
   /// `{ ObjectField (, ObjectField)* ,? }` inside a block: each field's value one expression.
   fn block_object_value<'inp, Src, Ctx>(inp) {
@@ -916,30 +1046,80 @@ lossless_production! {
   fn block_object_fields<'inp, Src, Ctx>(inp) {
     expect::<Src, Ctx>(inp, Kind::LBrace)?;
     let open = opener_span(inp.span().end());
+    // Read once the object's own `{` is committed, so it counts that brace.
+    let floor: usize = inp.state().brace_depth();
+    block_brace_members::<Src, Ctx>(inp, open, floor, None)
   }
+
+  /// `Name : Expression` — an object field inside a block, its value an expression.
+  ///
+  /// The `:` is read, not expected. Where it stands it is taken; elsewhere it is reported once, and
+  /// what stands in front of it is skipped as [`block_junk`] skips, with no report more, up to the
+  /// `:`, or up to what the object reads next, its `,` or its `}`, or the end of input. There the
+  /// field ends with what it has: a `:` that is missing costs the field its value, and never the
+  /// object or the definition around it.
   fn block_object_field<'inp, Src, Ctx>(inp) {
     node(
       K::ObjectField.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
+        if !eat_if::<Src, Ctx>(inp, Kind::Colon)? {
+          recover::report_unexpected::<Src, Ctx>(inp, COLON_HEADS)?;
+          block_skip_to::<Src, Ctx>(inp, Kind::Colon, Owners::MEMBERS)?;
+          if !eat_if::<Src, Ctx>(inp, Kind::Colon)? {
+            return Ok(());
+          }
+        }
+        block_expression::<Src, Ctx>(inp, Owners::MEMBERS)
       },
     )
     .parse_input(inp)
   }
 
   /// `Expression => Expression` — a map entry inside a block, both halves expressions.
+  ///
+  /// The key leaves the `=>` and the map's `,`. The `=>` is read as a field's `:` is, see
+  /// [`block_object_field`]: where it is missing the entry ends with its key.
   fn block_map_entry<'inp, Src, Ctx>(inp) {
     node(
       K::MapEntry.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        block_expression::<Src, Ctx>(inp, Owners::MEMBERS.with(Kind::FatArrow))?;
+        if !eat_if::<Src, Ctx>(inp, Kind::FatArrow)? {
+          recover::report_unexpected::<Src, Ctx>(inp, FAT_ARROW_HEADS)?;
+          block_skip_to::<Src, Ctx>(inp, Kind::FatArrow, Owners::MEMBERS)?;
+          if !eat_if::<Src, Ctx>(inp, Kind::FatArrow)? {
+            return Ok(());
+          }
+        }
+        block_expression::<Src, Ctx>(inp, Owners::MEMBERS)
       },
     )
     .parse_input(inp)
   }
 
+  /// What stands in front of a part a production inside a block reads, `part`, skipped as
+  /// [`block_junk`] skips and reported by no one: the production has reported the part missing
+  /// once. It stops in front of the part, and in front of what it must leave, the end of input, a
+  /// `}` and a token `owners` holds, so every turn consumes or returns; a bracket it reads leaves
+  /// the part too.
+  fn block_skip_to<'inp, Src, Ctx>(inp, part: Kind, owners: Owners) {
+    let leaves = owners.with(part);
+    loop {
+      match peek_kind::<Src, Ctx>(inp)? {
+        None => return Ok(()),
+        Some(head) if head == Kind::RBrace || leaves.owns(head) => return Ok(()),
+        Some(_) => block_skip::<Src, Ctx>(inp, leaves)?,
+      }
+    }
+  }
+
   /// The `! { … }` body of a `set` or a `map` inside a block, retro-wrapped from the mark
   /// [`collection_or_enum`] minted before the keyword, as [`collection_body`] is: a set's members
   /// are expressions and a map's are entries, and a `,` separates two.
+  ///
+  /// The `{` is read, not expected: where it is missing it is reported where it should be, and the
+  /// form ends with no body.
   ///
   /// The level of nesting the body costs is taken once its `{` is there, and held through its
   /// members, as the syntactic layer counts it: a `set!` or a `map!` with no `{` is refused at the
@@ -966,6 +1146,9 @@ lossless_production! {
         let inp = &mut *frame;
         expect::<Src, Ctx>(inp, Kind::LBrace)?;
         let open = opener_span(inp.span().end());
+        // Read once the form's own `{` is committed, so it counts that brace.
+        let floor: usize = inp.state().brace_depth();
+        block_brace_members::<Src, Ctx>(inp, open, floor, Some(collection))
       },
     )
     .parse_input(inp)
@@ -983,18 +1166,37 @@ lossless_production! {
     .parse_input(inp)
   }
 
+  /// `( Expression )` after a typed value's type path inside a block: one expression, as a
+  /// parenthesis holds, and what `owners` holds left as a parenthesis leaves it.
+  fn block_typed_value_body<'inp, Src, Ctx>(
+    inp,
+    mark: tokora::cst::EventMark,
+    owners: Owners,
+  ) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node_at(
       mark,
       K::TypedValue.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        parenthesized::<Src, Ctx>(inp, owners)
+      },
     )
     .parse_input(inp)
+  }
 
   /// The members of a set, a map, an object or a typed object inside a block, its `{` consumed and
   /// up to its `}`: a set's expressions or a map's entries, as `collection` names, or with none an
   /// object's fields, and a `,` between two.
   ///
+  /// The `}` is the one the lexer's count gives the aggregate, by `floor`, as [`block_body`] reads
+  /// the block's. After a member a `,` goes on; anything else ended the member without being the
+  /// aggregate's own, and is reported once, against the `}`, and skipped as [`block_junk`] skips.
+  /// The end of input leaves the aggregate unclosed at its `{`. A `,` at a member's head is the
+  /// aggregate's own: a set's missing member is its operand's report, and a map's or an object's
+  /// is reported here, and the `,` is taken, so the next member is read. A field's head is a name
+  /// and a map entry's is never a closer: anything else there is skipped, as an object's is outside
+  /// a block. So every turn returns or consumes.
   #[inline(always)]
   fn block_brace_members<'inp, Src, Ctx>(
     inp,
@@ -1004,19 +1206,113 @@ lossless_production! {
   ) {
     let mut at_member = true;
     loop {
+      let Some(head) = peek_kind::<Src, Ctx>(inp)? else {
+        return recover::unclosed_object::<Src, Ctx>(inp, open);
+      };
+      match head {
+        Kind::RBrace => {
+          let now: usize = inp.state().brace_depth();
+          if now == floor {
+            return expect::<Src, Ctx>(inp, Kind::RBrace);
+          }
+          if now < floor {
+            return Ok(());
+          }
+          block_stray_brace::<Src, Ctx>(inp)?;
+        }
+        Kind::Separator if !at_member => {
+          expect::<Src, Ctx>(inp, Kind::Separator)?;
+          at_member = true;
+        }
+        Kind::Separator if collection != Some(Collection::Set) => {
+          let heads = match collection {
+            Some(_) => BLOCK_OPERAND_HEADS,
+            None => OBJECT_FIELD_HEADS,
+          };
+          recover::report_unexpected::<Src, Ctx>(inp, heads)?;
+          expect::<Src, Ctx>(inp, Kind::Separator)?;
+        }
+        _ if at_member => {
+          match collection {
+            Some(Collection::Set) => block_expression::<Src, Ctx>(inp, Owners::MEMBERS)?,
+            Some(Collection::Map) if is_closer(head) => {
+              block_junk::<Src, Ctx>(inp, BRACE_CLOSER_HEADS, Owners::MEMBERS)?;
               continue;
+            }
             Some(Collection::Map) => block_map_entry::<Src, Ctx>(inp)?,
             None if head == Kind::Identifier => block_object_field::<Src, Ctx>(inp)?,
             None => {
               block_junk::<Src, Ctx>(inp, OBJECT_FIELD_HEADS, Owners::MEMBERS)?;
               continue;
             }
+          }
           at_member = false;
+        }
         _ => {
           block_junk::<Src, Ctx>(inp, BRACE_CLOSER_HEADS, Owners::MEMBERS)?;
           at_member = true;
         }
+      }
     }
+  }
+
+  /// A token nobody asked for, inside a `const { … }` block: the one recovery a production makes
+  /// while the lexer is in the block's mode. Reported once, against `expected`, at the first token
+  /// of the run, and then skipped as [`block_skip`] skips, with `owners`.
+  ///
+  /// Every caller has asked about what the skip leaves before it calls, the end of input, a `}`
+  /// and a token `owners` holds, so here the skip consumes: a caller's loop turns once for each
+  /// run or group it is handed, and returns at what it leaves. Nothing is counted and nothing is
+  /// read twice.
+  fn block_junk<'inp, Src, Ctx>(inp, expected: &'static [Kind], owners: Owners) {
+    // Through the substrate's door, as every skip's report is: what is skipped is a hole.
+    crate::lossless::recover::report_unexpected(inp, expected)?;
+    block_skip::<Src, Ctx>(inp, owners)
+  }
+
+  /// One run of junk inside a block, into an `Error` node, reported by no one.
+  ///
+  /// It takes nothing at the end of input, at a `}`, or at a token `owners` holds, which a
+  /// production around it reads next. A `(`, `[` or `{` is read by that bracket's own production,
+  /// [`paren_value`], [`block_list_value`] or [`block_object_value`], with `owners`, so a group is
+  /// closed by the production that looks for its closer, and that production leaves an owned token
+  /// as every other does. Any other token is taken, and after it every token that neither begins an
+  /// operand nor closes or separates anything, nor is held by `owners`: a `:`, a lone `<`, and an
+  /// operator where `owners` does not hold the operators. So after an expression has ended a run of
+  /// operators is one node and one report, and where an operand stands a run stops in front of the
+  /// operator after it.
+  ///
+  /// The `Error` node may hold a node, a parenthesis, a list or an object read as junk. It is
+  /// opened from a mark once the run is in hand, as a skipped token's is.
+  fn block_skip<'inp, Src, Ctx>(inp, owners: Owners) {
+    let Some(head) = peek_kind::<Src, Ctx>(inp)? else {
+      return Ok(());
+    };
+    if head == Kind::RBrace || owners.owns(head) {
+      return Ok(());
+    }
+    let mark = inp.cst_mark();
+    match head {
+      Kind::LParen => paren_value::<Src, Ctx>(inp, owners)?,
+      Kind::LBracket => block_list_value::<Src, Ctx>(inp, owners)?,
+      Kind::LBrace => block_object_value::<Src, Ctx>(inp)?,
+      _ => {
+        inp.try_expect_or_stop(|_| true)?;
+        while let Some(next) = peek_kind::<Src, Ctx>(inp)? {
+          if begins_block_operand(next)
+            || is_closer(next)
+            || matches!(next, Kind::Separator | Kind::FatArrow)
+            || owners.owns(next)
+          {
+            break;
+          }
+          inp.try_expect_or_stop(|_| true)?;
+        }
+      }
+    }
+    inp.cst_start_at(mark, K::Error.raw());
+    inp.cst_finish(K::Error.raw());
+    Ok(())
   }
 
   /// `= Value[Const]`, in the flavour `konst` names.
@@ -1308,10 +1604,11 @@ lossless_production! {
           inp,
           konst,
           Some(Opener::Collection(Collection::Map)),
+          None,
         ),
         // A schema position's block, before `{`; everywhere else `const` is a name.
         Some(Keyword::Const) => match konst {
-          collection_or_enum::<Src, Ctx>(inp, konst, Collection::Map)
+            collection_or_enum::<Src, Ctx>(inp, konst, Some(Opener::Block), None)
         }
           Constness::Const | Constness::NonConst => enum_value::<Src, Ctx>(inp),
         },
@@ -1329,6 +1626,7 @@ lossless_production! {
     }
   }
 
+        after_value = true;
     loop {
       match peek_kind::<Src, Ctx>(inp)? {
         Some(head)

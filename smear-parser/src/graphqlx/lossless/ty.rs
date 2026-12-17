@@ -110,6 +110,7 @@ lossless_production! {
   /// A `}` of a block around the list ends it unclosed, by [`closes_enclosing_block`]:
   /// `type T { f: Box<Int }` keeps the fields' brace for the fields, and the definitions after
   /// `T` with it.
+  ///
   fn type_generics<'inp, Src, Ctx>(inp) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
@@ -128,7 +129,11 @@ lossless_production! {
           }
           match peek_kind::<Src, Ctx>(inp)? {
             None => return recover::unclosed_angle::<Src, Ctx>(inp, open),
-            Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
+            Some(head)
+              if (head == Kind::RBrace
+                && closes_enclosing_block(open_at, inp.state().brace_depth()))
+                || block.is_some_and(|owners| owners.owns(head)) =>
+            {
               return recover::report_unexpected::<Src, Ctx>(inp, ANGLE_CLOSER_HEADS);
             }
             Some(head) if starts_type(head) => type_ref::<Src, Ctx>(inp)?,
@@ -187,8 +192,9 @@ lossless_production! {
   /// may sit *between* the element and the closer: it consumes nothing on the well-formed path, and
   /// on the malformed one it attributes each junk region to an `Error` node until the `]`, a `}`
   /// of a block around the list ([`closes_enclosing_block`]) or end of input arrives. Every turn
-  /// returns or reaches `unexpected`, which consumes at least one token whenever input remains:
-  /// that is this loop's whole termination argument.
+  /// returns or reaches a skip that consumes at least one token whenever input remains: that is
+  /// this loop's whole termination argument.
+  ///
   fn list_type<'inp, Src, Ctx>(inp) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
@@ -206,10 +212,15 @@ lossless_production! {
           }
           match peek_kind::<Src, Ctx>(inp)? {
             None => return recover::unclosed_list::<Src, Ctx>(inp, open),
-            Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
+            Some(head)
+              if (head == Kind::RBrace
+                && closes_enclosing_block(open_at, inp.state().brace_depth()))
+                || block.is_some_and(|owners| owners.owns(head)) =>
+            {
               return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
             }
-            Some(_) => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
+              None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
+              Some(inside) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, inside)?,
           }
         }
       },
@@ -222,6 +233,7 @@ lossless_production! {
   /// **Five heads, against GraphQL's two** (`graphqlx/syntactic/ty.rs:38-49`): a path's name, one of
   /// its three root sigils `~`, `..` and `^`, or a list's `[`. Opens no node of its own — the chosen
   /// production opens, and closes, its own, `!` included.
+  ///
   fn type_ref<'inp, Src, Ctx>(inp) {
     // The head peek first, so the leading trivia it crosses is committed BEFORE any node opens and
     // therefore lands outside it.
@@ -229,15 +241,17 @@ lossless_production! {
       Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
         definition_type_path::<Src, Ctx>(inp)
       }
-      Some(Kind::LBracket) => list_type::<Src, Ctx>(inp),
       // No type starts here, and the head closes a block: the block this position stands in.
       // Reported and left, so that block closes on it and what follows the block is still parsed.
       // Every caller has consumed a token of its own before it asks for a type, and goes on to a
       // loop that tests its closer first, so leaving the head costs no progress.
-      Some(head) if is_closer(head) => recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS),
+        recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS)
       // No type starts here. Report and consume, exactly as `value`'s dispatcher does: an `Err`
       // would abort every enclosing production.
-      _ => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS),
+      _ => match block {
+        None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS),
+        Some(owners) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, owners),
+      },
     }
   }
 
