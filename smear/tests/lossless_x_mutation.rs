@@ -644,7 +644,7 @@ const TRIED: &[((&str, &str), usize)] = &[
 const TRIED_TOTAL: usize = 250_781;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 108_406;
+const UNFAITHFUL: usize = 228_283;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
 const EQUAL: usize = 16_591;
@@ -653,10 +653,10 @@ const EQUAL: usize = 16_591;
 const BOTH_REFUSE: usize = 5035;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
-const LENIENT_EQUAL: usize = 459;
+const LENIENT_EQUAL: usize = 663;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 130;
+const LENIENT_BOTH_REFUSE: usize = 209;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
@@ -698,7 +698,7 @@ const LENIENT_BOTH_REFUSE: usize = 130;
 /// constant's `:`, is reached by every faithful deletion of it, since a constant goes on from its
 /// type where its `:` is missing.
 const LENIENT_HITS: [usize; 26] = [
-  98, 96, 10, 6, 6, 89, 15, 12, 0, 9, 0, 66, 2, 34, 0, 0, 0, 0, 0, 0, 64,
+  102, 102, 38, 6, 6, 98, 15, 12, 0, 9, 1, 67, 7, 61, 2, 0, 0, 0, 6, 0, 64, 0, 8, 5, 112, 14,
 ];
 
 /// How many restorations each row contributed to [`LENIENT_BOTH_REFUSE`] — restored texts the
@@ -706,7 +706,7 @@ const LENIENT_HITS: [usize; 26] = [
 /// either list is a position no one-child mutation of this corpus reaches, and its witness is its
 /// report-and-build probe alone.
 const LENIENT_REFUSED_HITS: [usize; 26] = [
-  8, 29, 4, 6, 4, 10, 2, 4, 2, 15, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 43,
+  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 1, 6, 0, 4, 2, 0, 0, 0, 2, 0, 43, 7, 2, 0, 8, 25,
 ];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as

@@ -2164,6 +2164,9 @@ where
     Some(SyntacticTokenKind::LParen) => paren_value(inp).map(ConstInputValue::Paren),
     Some(SyntacticTokenKind::LBracket) => block_list_value(inp).map(ConstInputValue::List),
     Some(SyntacticTokenKind::LBrace) => block_object_value(inp).map(ConstInputValue::Object),
+    // A `::` roots nothing, and is refused as at every value's head, `leading-path-separator`,
+    // which the lossless layer reports there too.
+    Some(SyntacticTokenKind::PathSeparator) => leading_path_separator(inp),
     // A missing operand at the end of input is refused where the input ends.
     None => at_the_end(inp, Expectation::ConstInputValue),
     _ => unexpected_here(inp, Expectation::ConstInputValue),

@@ -94,7 +94,7 @@ use crate::graphqlx::{
 use super::coverage::{node, node_at};
 
 use super::{
-  GraphqlxLosslessInput, Keyword, recover,
+  Brand, GraphqlxLosslessError, GraphqlxLosslessInput, GraphqlxLosslessToken, Keyword, recover,
   recover::{
     BLOCK_OPERAND_HEADS, BRACE_CLOSER_HEADS, COLLECTION_BODY_HEADS, COLON_HEADS, CONST_BLOCK_HEADS,
     CONST_VALUE_HEADS, FAT_ARROW_HEADS, Goes, ITEM_END_BLOCK_HEADS, Items, LIST_CLOSER_HEADS,
@@ -214,6 +214,23 @@ pub(crate) enum Opener {
   Collection(Collection),
   /// `const`, which opens a block.
   Block,
+}
+
+/// The three anchors `collection_or_enum` mints in front of a value's head, which every answer
+/// behind the head opens its node at: the value's own, a typed form's type path, and the path.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NameMarks {
+  outer: tokora::cst::EventMark,
+  typed: tokora::cst::EventMark,
+  inner: tokora::cst::EventMark,
+}
+
+/// What `key_head`'s speculation kept of a map's key: the anchor the entry opens at, and for a key
+/// that is a name, the anchors its value opens at and what its spelling opens.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeyHead {
+  entry: tokora::cst::EventMark,
+  name: Option<(NameMarks, Option<Opener>)>,
 }
 
 /// Whether a value is a member's, and what closes the list of members it stands in: what a run of
@@ -623,6 +640,7 @@ lossless_production! {
         let open = opener_span(inp.span().end());
         let open_at: usize = inp.state().brace_depth();
         let opened: usize = inp.state().depth();
+        let mut frontier = recover::Frontier::default();
         while !eat_if::<Src, Ctx>(inp, Kind::RBracket)? {
           match peek_kind::<Src, Ctx>(inp)? {
             // Unterminated at end of input: report and return `Ok`, so the enclosing `node` still
@@ -686,12 +704,30 @@ lossless_production! {
     expect::<Src, Ctx>(inp, Kind::LBrace)?;
     let open = opener_span(inp.span().end());
     let opened: usize = inp.state().depth();
+    let mut frontier = recover::Frontier::default();
     loop {
       if eat_if::<Src, Ctx>(inp, Kind::RBrace)? {
         return Ok(());
       }
       match peek_kind::<Src, Ctx>(inp)? {
         None => return recover::unclosed_object::<Src, Ctx>(inp, open),
+        Some(
+          head @ (Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace),
+        ) if konst.is_schema() =>
+        {
+          // Valid input first: a field named like an item's keyword whose `:` stands behind its
+          // name is read whole by the speculation that sees the `:`, and nothing it read is lexed
+          // again. Only where no `:` stands there is the head asked whether an item starts at it.
+          let mut asks = false;
+          recover::names_an_item::<Src, Ctx>(inp, konst.policy(), &mut asks)?;
+          if asks {
+            let mut mark = None;
+            recover::name_wanted::<Src, Ctx>(inp, Kind::Colon, &mut frontier, &mut mark)?;
+            if let Some(mark) = mark {
+              object_field_after_name::<Src, Ctx>(inp, mark, konst)?;
+              continue;
+            }
+          }
           let mut ends = false;
           recover::ends_at_item::<Src, Ctx>(
             inp,
@@ -714,6 +750,7 @@ lossless_production! {
           } else {
             recover::unexpected::<Src, Ctx>(inp, OBJECT_FIELD_HEADS)?
           }
+        }
         Some(Kind::Identifier) => object_field::<Src, Ctx>(inp, konst)?,
         // At a schema position's member position, what goes on with an expression offers a block,
         // and the run consumes, up to the next field's name. The fields close with `}`.
@@ -750,7 +787,19 @@ lossless_production! {
     .parse_input(inp)
   }
 
-        required_value::<Src, Ctx>(inp, konst)
+  /// [`object_field`] behind its name, which a speculation took in front of `mark` with its `:`
+  /// seen behind it: the node opens at `mark`.
+  fn object_field_after_name<'inp, Src, Ctx>(
+    inp,
+    mark: tokora::cst::EventMark,
+    konst: Constness,
+  ) {
+    node_at(
+      mark,
+      K::ObjectField.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::Colon)?;
+        required_value::<Src, Ctx>(inp, konst, Member::InBraces)
       },
     )
     .parse_input(inp)
@@ -784,8 +833,150 @@ lossless_production! {
         } else {
           value::<Src, Ctx>(inp, konst)?;
         }
-        expect::<Src, Ctx>(inp, Kind::FatArrow)?;
-        required_value::<Src, Ctx>(inp, konst)
+        map_entry_behind_key::<Src, Ctx>(inp, konst, ran)
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// [`map_entry`] behind its key, into the entry's node: what goes on with an expression, the
+  /// `=>` and the value. `ran` says an expression's run read the key, which then ends the entry
+  /// where no `=>` stands.
+  #[inline(always)]
+  fn map_entry_behind_key<'inp, Src, Ctx>(inp, konst: Constness, ran: bool) {
+    let mut ran = ran;
+    // After a schema position's key, what goes on with an expression offers a block, and the run
+    // reads on to the `=>`. The read is the one `expect` makes, in the same node.
+    if konst.is_schema()
+      && let Some(head) = peek_kind::<Src, Ctx>(inp)?
+      && (continues_an_expression(head)
+        || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?))
+    {
+      expression_run::<Src, Ctx>(inp, RunAt::AfterKey)?;
+      ran = true;
+    }
+    if ran {
+      if !eat_if::<Src, Ctx>(inp, Kind::FatArrow)? {
+        return Ok(());
+      }
+    } else {
+      expect::<Src, Ctx>(inp, Kind::FatArrow)?;
+    }
+    required_value::<Src, Ctx>(inp, konst, Member::No)
+  }
+
+  /// The decision prefix of a map's key that an item's head may stand at, a name spelled like an
+  /// item's keyword or a string, read by a speculation that covers it alone: the key's first token,
+  /// taken, and the token behind it, peeked. Where that token settles the entry, the `=>` or a
+  /// token a value goes on with, as [`recover::settles_key`] says, no item starts at the key, and
+  /// the speculation keeps what it read: `key` holds the anchors the entry and the key's value open
+  /// at, behind which [`map_entry_behind_head`] reads on, committed. Everywhere else it is given
+  /// back, `key` is `None`, and the head is asked whether an item starts at it.
+  ///
+  /// It spans no value. A key's path, its typed form and the body of either are read behind it,
+  /// where an error in them is the entry's, as main's is: a speculation that read them would read
+  /// them again behind every enclosing key whose own read failed, which is exponential in the
+  /// depth. Where it is given back, what it read is handed to the probe at the key through
+  /// `frontier`, the map's loop's: the key's first token and the token behind it, and behind a
+  /// string, which may be a description, the token behind that one too, all the probe asks of. So
+  /// valid input lexes nothing twice here, and invalid input lexes what the speculation read once
+  /// more, by the parse, and nothing else again. A lexical error among them is the end of what is
+  /// handed over, and its report goes back with the speculation, to be made where the parse reads
+  /// it.
+  fn key_head<'inp, Src, Ctx>(
+    inp,
+    frontier: &mut recover::Frontier<GraphqlxLosslessToken<'inp, Src>>,
+    key: &mut Option<KeyHead>,
+  ) {
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
+    *key = inp.attempt(|inp| {
+      let entry = inp.cst_mark();
+      let mut head = None;
+      recover::head_seen::<Src, Ctx>(inp, &mut head).ok()?;
+      let name = match peek_kind::<Src, Ctx>(inp).ok()? {
+        Some(Kind::InlineString | Kind::BlockString) => {
+          string_value::<Src, Ctx>(inp).ok()?;
+          None
+        }
+        Some(Kind::Identifier) => {
+          // What `value` opens at the name in a schema position: a block at `const`, and a path
+          // at every other spelling an item's keyword has.
+          let opener = match peek_as::<Src, Ctx, Keyword>(inp).ok()? {
+            Some(Keyword::Const) => Some(Opener::Block),
+            _ => None,
+          };
+          let outer = inp.cst_mark();
+          let typed = inp.cst_mark();
+          let inner = inp.cst_mark();
+          expect::<Src, Ctx>(inp, Kind::Identifier).ok()?;
+          Some((
+            NameMarks {
+              outer,
+              typed,
+              inner,
+            },
+            opener,
+          ))
+        }
+        _ => return None,
+      };
+      let mut behind = None;
+      let mut lexical = false;
+      let peeked =
+        recover::peek_kind_lexed::<Src, Ctx>(inp, &mut behind, &mut lexical).is_ok();
+      let settles = peeked && behind.is_some_and(recover::settles_key);
+      if !settles {
+        let mut first = None;
+        let mut second = None;
+        let mut ended = if lexical {
+          recover::Ended::Lexical
+        } else if !peeked
+          || recover::head_seen::<Src, Ctx>(inp, &mut first).is_err()
+          || first.is_none()
+        {
+          recover::Ended::Input
+        } else {
+          recover::Ended::Read
+        };
+        // Behind a string, which may be a description, the probe asks of the token behind the
+        // keyword too.
+        if name.is_none() && ended == recover::Ended::Read {
+          let mut next = None;
+          let mut lexical = false;
+          ended = if !matches!(inp.try_expect_or_stop(|_| true), Ok(Some(_)))
+            || recover::peek_kind_lexed::<Src, Ctx>(inp, &mut next, &mut lexical).is_err()
+          {
+            recover::Ended::Input
+          } else if lexical {
+            recover::Ended::Lexical
+          } else if recover::head_seen::<Src, Ctx>(inp, &mut second).is_err() || second.is_none() {
+            recover::Ended::Input
+          } else {
+            recover::Ended::Read
+          };
+        }
+        frontier.hand(&[head, first, second], ended);
+        #[cfg(all(test, feature = "std"))]
+        super::recover::relex::record("key", from, *inp.offset());
+      }
+      settles.then_some(KeyHead { entry, name })
+    });
+    Ok(())
+  }
+
+  /// A map's entry behind the first token of its key, which [`key_head`] took and kept: the key
+  /// read on from there, a name's path and what goes on with it, and then the entry behind its
+  /// key, all into the entry's node, which opens at the anchor in front of the key.
+  fn map_entry_behind_head<'inp, Src, Ctx>(inp, key: KeyHead, konst: Constness) {
+    node_at(
+      key.entry,
+      K::MapEntry.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        if let Some((marks, opener)) = key.name {
+          collection_or_enum_behind_name::<Src, Ctx>(inp, marks, konst, opener, None)?;
+        }
+        map_entry_behind_key::<Src, Ctx>(inp, konst, false)
       },
     )
     .parse_input(inp)
@@ -799,6 +990,11 @@ lossless_production! {
   /// that began at the `{` would lose the only token that says which collection it is. The `!` is
   /// consumed inside the wrap too, so it is a child of the node, and any trivia between the keyword,
   /// the `!` and the `{` lands between the node's own tokens.
+  ///
+  /// The level of nesting the body costs is taken once its `{` is there, and held through its
+  /// members, as the syntactic layer counts it and [`block_collection_body`] takes it: a `set!` or
+  /// a `map!` with no `{` is refused at the `{` it is missing, whatever the ceiling, and never at
+  /// the depth.
   fn collection_body<'inp, Src, Ctx>(
     inp,
     mark: tokora::cst::EventMark,
@@ -814,9 +1010,15 @@ lossless_production! {
       kind.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Bang)?;
+        if peek_kind::<Src, Ctx>(inp)? != Some(Kind::LBrace) {
+          return expect::<Src, Ctx>(inp, Kind::LBrace);
+        }
+        let mut frame = super::descend::<Src, Ctx>(inp)?;
+        let inp = &mut *frame;
         expect::<Src, Ctx>(inp, Kind::LBrace)?;
         let open = opener_span(inp.span().end());
         let opened: usize = inp.state().depth();
+        let mut frontier = recover::Frontier::default();
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RBrace)? {
             return Ok(());
@@ -828,6 +1030,24 @@ lossless_production! {
             // key, as the entry there would report it; a set's run of values, its `}` reported
             // missing where they cannot go on. A key that goes on as a path, `type::K`, is one.
             Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) if konst.is_schema() => {
+              // Valid input first: a map's key the head of an item may stand at, a name spelled
+              // like an item's keyword or a string, is read by a speculation over its first token
+              // and the token behind it, which keeps them where that token settles the entry, and
+              // the entry is read on from there, committed: nothing valid input reads is lexed
+              // again, and no speculation spans the key's value. Only where the token settles
+              // nothing is the head asked whether an item starts at it.
+              if matches!(collection, Collection::Map) {
+                let mut asks = false;
+                recover::key_asks::<Src, Ctx>(inp, konst.policy(), &mut asks)?;
+                if asks {
+                  let mut key = None;
+                  key_head::<Src, Ctx>(inp, &mut frontier, &mut key)?;
+                  if let Some(key) = key {
+                    map_entry_behind_head::<Src, Ctx>(inp, key, konst)?;
+                    continue;
+                  }
+                }
+              }
               let (goes, wanted) = match collection {
                 Collection::Map => (
                   Goes::Member {
@@ -939,17 +1159,17 @@ lossless_production! {
     let outer = inp.cst_mark();
     let typed = inp.cst_mark();
     let inner = inp.cst_mark();
-    expect::<Src, Ctx>(inp, Kind::Identifier)?;
-
-    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Bang) {
-      return collection_body::<Src, Ctx>(inp, outer, konst, collection);
-    }
-
-    // An ordinary enum value whose first segment happens to spell `set` or `map`. The path may
-    // continue — `set::Thing` is one path of two segments — and `path_tail` is `path`'s loop with
-    // the first name already consumed.
-    node_at(
+    let marks = NameMarks {
       outer,
+      typed,
+      inner,
+    };
+
+    match opener {
+      Some(_) => {
+        expect::<Src, Ctx>(inp, Kind::Identifier)?;
+        collection_or_enum_behind_name::<Src, Ctx>(inp, marks, konst, opener, block)
+      }
       None => {
         // `path`'s body, under the mark rather than a node of its own.
         node_at(
@@ -962,8 +1182,63 @@ lossless_production! {
           },
         )
         .parse_input(inp)?;
+        enum_or_typed_form::<Src, Ctx>(inp, marks, konst, block)
       }
+    }
   }
+
+  /// [`collection_or_enum`] behind its head's name, taken behind the anchors `marks`, which were
+  /// minted in front of it: what `opener` opens where its own token stands behind the name, and
+  /// everywhere else the path the name begins, `path`'s loop with the first name already
+  /// consumed, and what goes on behind it. A map's key named like an item's keyword is read on
+  /// from here behind the speculation that took its name, [`key_head`].
+  #[inline(always)]
+  fn collection_or_enum_behind_name<'inp, Src, Ctx>(
+    inp,
+    marks: NameMarks,
+    konst: Constness,
+    opener: Option<Opener>,
+    block: Option<Owners>,
+  ) {
+    if let Some(opener) = opener {
+      match (opener, peek_kind::<Src, Ctx>(inp)?) {
+        (Opener::Collection(collection), Some(Kind::Bang)) => {
+          return if block.is_some() {
+            block_collection_body::<Src, Ctx>(inp, marks.outer, collection)
+          } else {
+            collection_body::<Src, Ctx>(inp, marks.outer, konst, collection)
+          };
+        }
+        // The block's mark is the one before `const`, so the keyword and the trivia the peek
+        // just crossed are the block's own first children. Only a block outside a block
+        // switches the lexer's mode.
+        (Opener::Block, Some(Kind::LBrace)) => {
+          return block_braces::<Src, Ctx>(inp, marks.outer, block.is_none());
+        }
+        _ => {}
+      }
+    }
+    // A path whose first segment is the name: one that happens to spell `set`, `map` or `const`,
+    // or a key's. It may continue — `set::Thing` is one path of two segments — and `path_tail` is
+    // `path`'s loop with the first name already consumed.
+    node_at(
+      marks.inner,
+      K::Path.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| path_tail::<Src, Ctx>(inp),
+    )
+    .parse_input(inp)?;
+    enum_or_typed_form::<Src, Ctx>(inp, marks, konst, block)
+  }
+
+  /// Behind a schema value's path, read under `marks`: a typed form where its bracket stands, and
+  /// everywhere else the enum value the path is.
+  #[inline(always)]
+  fn enum_or_typed_form<'inp, Src, Ctx>(
+    inp,
+    marks: NameMarks,
+    konst: Constness,
+    block: Option<Owners>,
+  ) {
     let opens_a_typed_form = match konst {
       Constness::Schema(_) => matches!(
         peek_kind::<Src, Ctx>(inp)?,
@@ -980,6 +1255,7 @@ lossless_production! {
       |_: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<(), GraphqlxLosslessError<'inp, Src, Ctx>> { Ok(()) },
     )
     .parse_input(inp)
+  }
 
   /// A typed form after the path that names its type: `Point { x: 1 }`, `Box<i32> {}` or
   /// `Url("x")`, wrapped from the marks [`collection_or_enum`] minted before the path.
@@ -1068,6 +1344,7 @@ lossless_production! {
         let open_at: usize = inp.state().brace_depth();
         let opened: usize = inp.state().depth();
         required_value::<Src, Ctx>(inp, konst, Member::No)?;
+        let mut frontier = recover::Frontier::default();
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RParen)? {
             return Ok(());
@@ -1089,6 +1366,9 @@ lossless_production! {
             // Behind its one value, a schema position's form ends in front of an item's head, its
             // `)` reported missing there, and the root reads the item: no form that closes holds a
             // second value.
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
+              if konst.is_schema() =>
+            {
               let mut ends = false;
               recover::ends_at_item::<Src, Ctx>(
                 inp,
@@ -1104,6 +1384,7 @@ lossless_production! {
                 return Ok(());
               }
               recover::unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS)?
+            }
             // `unexpected` reports and consumes, so every turn returns or consumes.
             Some(_) => recover::unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS)?,
           }
@@ -1326,6 +1607,16 @@ lossless_production! {
         collection_or_enum::<Src, Ctx>(inp, Constness::SCHEMA, None, Some(owners))
       }
       Some(Kind::Identifier) => block_name::<Src, Ctx>(inp, owners),
+      // A `::` at an operand's head, as at a value's: `leading-path-separator`, the `::` alone in
+      // an `Error` node, and the operand behind it read in its place.
+      Some(Kind::PathSeparator) => {
+        recover::report_leading_separator::<Src, Ctx>(inp)?;
+        recover::skip_one::<Src, Ctx>(inp)?;
+        match peek_kind::<Src, Ctx>(inp)? {
+          Some(Kind::Identifier) => block_name::<Src, Ctx>(inp, owners),
+          _ => Ok(()),
+        }
+      }
       None => recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS),
       Some(head) if head == Kind::RBrace || owners.owns(head) || is_binary_only(head) => {
         recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)
@@ -2070,7 +2361,19 @@ lossless_production! {
       Some(Kind::Char) => char_value::<Src, Ctx>(inp),
       Some(Kind::LBracket) => list_value::<Src, Ctx>(inp, konst),
       Some(Kind::LBrace) => object_value::<Src, Ctx>(inp, konst),
-      // GraphQLx only: a root's sigil opens a rooted enum value. A `::` opens nothing and falls to
+      // A `::` roots nothing: refused as the syntactic layer's value refuses it,
+      // `leading-path-separator` at the `::`, taken alone into an `Error` node, and the value
+      // behind it read in its place.
+      Some(Kind::PathSeparator) => {
+        recover::report_leading_separator::<Src, Ctx>(inp)?;
+        recover::skip_one::<Src, Ctx>(inp)?;
+        match peek_kind::<Src, Ctx>(inp)? {
+          Some(Kind::Identifier) => value::<Src, Ctx>(inp, konst),
+          _ => Ok(()),
+        }
+      }
+      // GraphQLx only: a root's sigil opens a rooted enum value, or in a schema position a typed
+      // form's type as well.
       Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => match konst {
         Constness::Schema(_) => collection_or_enum::<Src, Ctx>(inp, konst, None, None),
         Constness::Const | Constness::NonConst => enum_value::<Src, Ctx>(inp),
@@ -2195,6 +2498,14 @@ lossless_production! {
         Some(Kind::Identifier) if member.item().is_some() => {
           let mut start = Start::No;
           if let Some(policy) = member.item() {
+            recover::item_start::<Src, Ctx>(
+              inp,
+              policy,
+              Goes::Closer,
+              true,
+              &mut recover::Frontier::single(),
+              &mut start,
+            )?;
           }
           if matches!(start, Start::At { .. }) {
             return Ok(());
@@ -2499,6 +2810,14 @@ lossless_production! {
         Kind::Identifier if a_name_ends_it && member.item().is_some() => {
           let mut start = Start::No;
           if let Some(policy) = member.item() {
+            recover::item_start::<Src, Ctx>(
+              inp,
+              policy,
+              Goes::Closer,
+              true,
+              &mut recover::Frontier::single(),
+              &mut start,
+            )?;
           }
           matches!(start, Start::At { .. }).then_some(Left::Member)
         }

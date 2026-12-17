@@ -57,8 +57,10 @@ definition_parser!(
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Type)?.start();
     let name = definition_name(inp)?;
+    alias_after_name::<Src, Ctx, true>(inp, start, name)
   }
 );
+
 impl_definition_api!(
   /// Parses a GraphQLx type alias, `type Name TypeParams? = Type WhereClause?`.
   S,

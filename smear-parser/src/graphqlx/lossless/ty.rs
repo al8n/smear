@@ -89,7 +89,28 @@ impl TypeAt {
     }
   }
 
+  /// Whether an executable definition may start behind the definition whose type is read here: at
+  /// an executable document's root, and at a mixed root outside a module's body. Only there may a
+  /// name spelled like an operation's or a fragment's keyword, with a `<` behind it, behind a
+  /// `where` clause's predicate, head the item behind the clause.
+  pub(crate) const fn executable_follows(self) -> bool {
+    match self {
+      Self::Executable => true,
+      Self::Schema(policy) => policy.executable_follows(),
+      Self::Block(_) => false,
+    }
+  }
+
+  /// This position where no item starts: a schema's, under its policy inside a body, which every
+  /// recovery inside it reads as no item's head.
+  pub(crate) const fn without_items(self) -> Self {
+    match self {
+      Self::Schema(policy) => Self::Schema(policy.in_body()),
+      other => other,
+    }
+  }
 }
+
 lossless_production! {
   dialect = graphqlx::lossless;
   expressions;
@@ -130,9 +151,23 @@ lossless_production! {
   /// `Tilde`, a `Caret` or a `DotDot`. That is why there is no separate node for the root — a node
   /// whose entire content is the root's two tokens says nothing the tokens do not.
   ///
-  /// **A `::` is not a head.** It only joins two segments, so a path never starts with one, and a
-  /// caller that dispatches here on a `::` gets the `expect`'s refusal of a missing name.
+  /// **A `::` is not a head.** It only joins two segments, so a path never starts with one. A
+  /// caller that dispatches here on a `::` gets it refused as the syntactic layer's `path_root`
+  /// refuses it, `leading-path-separator` at the `::`, which is taken alone into an `Error` node in
+  /// front of the path, and the path behind it read; with no name or root behind it the path is not
+  /// read at all. So every path position, a bound, an interface, a directive's name, a type
+  /// condition and an extension's target among them, has one code at a leading `::`.
   fn path<'inp, Src, Ctx>(inp) {
+    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::PathSeparator) {
+      recover::report_leading_separator::<Src, Ctx>(inp)?;
+      recover::skip_one::<Src, Ctx>(inp)?;
+      if !matches!(
+        peek_kind::<Src, Ctx>(inp)?,
+        Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret)
+      ) {
+        return Ok(());
+      }
+    }
     peek_kind::<Src, Ctx>(inp)?;
     node(
       K::Path.raw(),
@@ -184,6 +219,30 @@ lossless_production! {
         let opened: usize = inp.state().depth();
         let block = at.owners();
         let inside = at.with(Kind::RAngle);
+        let mut frontier = recover::Frontier::default();
+        // In a schema position the list ends in front of an item's head before its first type as
+        // behind any other, where its types cannot go on: `Box<type B = T` keeps the alias `B`.
+        if let Some(policy) = at.policy()
+          && matches!(
+            peek_kind::<Src, Ctx>(inp)?,
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
+          )
+        {
+          let mut ends = false;
+          recover::ends_at_item::<Src, Ctx>(
+            inp,
+            policy,
+            Goes::Run(Of::Types),
+            Kind::RAngle,
+            ANGLE_CLOSER_HEADS,
+            opened,
+            &mut frontier,
+            &mut ends,
+          )?;
+          if ends {
+            return Ok(());
+          }
+        }
         // The mandatory first argument. `type_ref` reports a closer that stands where a type
         // should and leaves it, so an empty `<>` reports here and the list closes on its own `>`.
         // A `::` is no argument's head: the syntactic layer's repetition finds no type there and
@@ -217,7 +276,9 @@ lossless_production! {
               if let Some(policy) = at.policy()
                 && matches!(
                   head,
+                  Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace
                 )
+              {
                 let mut ends = false;
                 recover::ends_at_item::<Src, Ctx>(
                   inp,
@@ -232,6 +293,7 @@ lossless_production! {
                 if ends {
                   return Ok(());
                 }
+              }
               // A type argument behind the first is asked by the syntactic layer's repetition,
               // which reads no `::`: there the token is the list's junk.
               if starts_type(head) && head != Kind::PathSeparator {

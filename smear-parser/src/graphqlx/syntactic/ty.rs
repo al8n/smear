@@ -149,10 +149,22 @@ where
 {
   let opener = delimiters.opener();
   let closer = delimiters.closer();
+  let opens = inp.peek_map::<U1, _, _>(|mut window| {
     window
       .pop_front()
       .is_some_and(|token| token.token().kind() == opener)
+  })?;
+  if opens
+    && let Some(span) = inp.peek_map::<U2, _, _>(|mut window| {
+      window.pop_front()?;
+      window
+        .pop_front()
+        .filter(|token| token.token().kind() == closer)
+        .map(|token| *token.span())
+    })?
+  {
     return Err(DialectGraphqlxError::unexpected_token(closer, expected, span).into());
+  }
   Ok(())
 }
 

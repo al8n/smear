@@ -2230,6 +2230,11 @@ fn gqlx_scalars(src: &str) -> Vec<String> {
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 type LabelledScalars = (&'static str, fn(&str) -> Vec<String>);
 
+/// A type's header whose list makes two look-aheads, `errors` lexer errors in front of what the
+/// second would find. The first, at the `{`, reads the body and the string behind it, then the run,
+/// and runs out of its 256 tokens in the blanks behind the run; in GraphQLx a run stops it in front
+/// of those blanks once it has lexed the run, a lexical error ahead. The second, at the string, is
+/// a hundred and three tokens nearer the scalar and reaches it.
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 fn two_look_aheads(errors: usize) -> String {
   [
@@ -2246,6 +2251,14 @@ fn two_look_aheads(errors: usize) -> String {
 /// Where what the look-aheads have lexed passes `8 * committed + 4096`, the meter is shut and no
 /// look-ahead is made: the list reads its head as main reads it.
 ///
+/// The first look-ahead lexes the run and finds nothing. With no run the meter stays open, the
+/// second look-ahead finds `scalar S` behind the string, and the list ends in front of it, so the
+/// string is the scalar's description; a run of one error behind the string would leave that
+/// look-ahead no evidence in GraphQLx, where a look-ahead decides nothing behind a lexical error.
+/// With a run of eight thousand, the first look-ahead's share passes the meter's figure while the
+/// parse has committed about a hundred and ten items: the guard is open, since the share is left
+/// out of it, and the meter is shut. So the string is reported and skipped as main skips it, the
+/// list ends at `scalar` by the test of the name, and the scalar has no description.
 #[test]
 #[cfg(any(feature = "graphql", feature = "graphqlx"))]
 #[allow(clippy::vec_init_then_push)]
