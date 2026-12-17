@@ -6318,6 +6318,10 @@ impl<'p> Coercion<'_, 'p, '_> {
               Collection::Set => ("set", "a set is written `set!{ … }`"),
               Collection::Map => ("map", "a map is written `map!{ key => value }`"),
             };
+            let message = format!(
+              "`{literal}` is no value of `{name}`, a {kind_name}, which takes a {kind_name} \
+               literal"
+            );
             let help = match self.literal_suffix(refused.node, source) {
               Some(actual) => self.suffix_mismatch_help(
                 literal,
@@ -6327,13 +6331,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               ),
               None => String::from(syntax),
             };
-            (
-              format!(
-                "`{literal}` is no value of `{name}`, a {kind_name}, which takes a {kind_name} \
-                 literal"
-              ),
-              Some(help),
-            )
+            (message, Some(help))
           }
           None if matches!(raw.kind, RawKind::Set) => (
             format!("`{literal}` is a set literal, and `{name}` is no set"),
