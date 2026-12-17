@@ -279,9 +279,17 @@ impl BaseNames {
   }
 
   /// The same names, with `@rust` named `name`.
+  ///
+  /// # Panics
+  ///
+  /// If `name` is one of GraphQL's specified directives: `deprecated`, `specifiedBy`, `oneOf`,
+  /// `skip` or `include`. A GraphQL schema's root module that defines a directive of such a name
+  /// replaces smear's own, which keeps its place in `core`, so in the File form the base would find
+  /// no `@rust` of its own and read none of its applications. The names do not know the form, so
+  /// the name is refused in both.
   #[must_use]
   pub fn with_rust(mut self, name: impl Into<String>) -> Self {
-    self.rust = name.into();
+    self.rust = unspecified(name.into(), "with_rust");
     self.render();
     self
   }
@@ -293,9 +301,13 @@ impl BaseNames {
   }
 
   /// The same names, with `@default` named `name`.
+  ///
+  /// # Panics
+  ///
+  /// If `name` is one of GraphQL's specified directives, as [`with_rust`](Self::with_rust) says.
   #[must_use]
   pub fn with_default_directive(mut self, name: impl Into<String>) -> Self {
-    self.default = name.into();
+    self.default = unspecified(name.into(), "with_default_directive");
     self.render();
     self
   }
@@ -307,12 +319,54 @@ impl BaseNames {
   }
 
   /// The same names, with `DefaultLiteral` named `name`.
+  ///
+  /// # Panics
+  ///
+  /// If `name` is one of GraphQL's built-in scalars: `Int`, `Float`, `String`, `Boolean` or `ID`.
+  /// In the File form a scalar of such a name replaces GraphQL's own, and gives it the base's
+  /// description. In the Package form `String` and `Boolean` would name the base's scalar wherever
+  /// the base's own text writes them, as the types of `@rust`'s arguments, whose values would then
+  /// be kept as written, and read as nothing. The names do not know the form, so the name is
+  /// refused in both.
   #[must_use]
   pub fn with_default_literal(mut self, name: impl Into<String>) -> Self {
-    self.default_literal = name.into();
+    let name = name.into();
+    assert!(
+      !BUILT_IN_SCALARS.contains(&name.as_str()),
+      "`BaseNames::with_default_literal(\"{name}\")`: `{name}` is one of GraphQL's built-in \
+       scalars, which a scalar of the base's of that name would replace or hide; give the base's \
+       scalar another name"
+    );
+    self.default_literal = name;
     self.render();
     self
   }
+}
+
+/// GraphQL's specified directives. A directive of one of these names that a GraphQL schema's root
+/// module defines replaces smear's own (`smear-compiler`'s `SPECIFIED_DIRECTIVES`), and
+/// `base::tests` reads the list off the analyzer.
+pub(crate) const SPECIFIED_DIRECTIVES: [&str; 5] =
+  ["deprecated", "specifiedBy", "oneOf", "skip", "include"];
+
+/// GraphQL's built-in scalars. A scalar of one of these names that a GraphQL schema's root module
+/// defines replaces smear's own, and `base::tests` reads the list off the analyzer.
+pub(crate) const BUILT_IN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
+
+/// `name`, which the setter `setter` was given for one of the base's directives, once it is checked
+/// to name none of GraphQL's specified directives.
+///
+/// # Panics
+///
+/// If it names one, as [`BaseNames::with_rust`] says.
+fn unspecified(name: String, setter: &str) -> String {
+  assert!(
+    !SPECIFIED_DIRECTIVES.contains(&name.as_str()),
+    "`BaseNames::{setter}(\"{name}\")`: `@{name}` is one of GraphQL's specified directives, and \
+     a directive of that name in a GraphQL schema's root module replaces smear's own, so the base's \
+     would never be found and its applications never read; give the base's directive another name"
+  );
+  name
 }
 
 /// The base's text under the design's names: design §9's code block, byte for byte.
