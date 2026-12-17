@@ -23,6 +23,12 @@ use crate::limits::SyntacticLimits;
 /// [`leave_const_block`](Self::leave_const_block).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyntacticState {
+  /// The nesting ceiling in the low half, and the block's word in the high half: zero outside a
+  /// block, and inside one, one more than the count of open `<`. So outside a block the word is
+  /// the ceiling itself, and [`plain`](Self::plain) compares the depth with the whole word. The
+  /// two are halves of one `u64` and not two `u32` fields so that no field of the state is
+  /// narrower than a word, and the copy of the state that tokora makes into each token it caches
+  /// moves whole words.
   packed: u64,
   /// The count of open brackets.
   depth: usize,
@@ -83,11 +89,32 @@ impl SyntacticState {
   /// The nesting ceiling: the packed word's low half.
   #[inline(always)]
   const fn ceiling(&self) -> usize {
+    (self.packed & LOW_HALF) as usize
   }
+
+  /// The block's word: the packed word's high half.
+  #[inline(always)]
+  const fn block(&self) -> u32 {
+    (self.packed >> HIGH_HALF) as u32
+  }
+
   /// Writes the block's word, and leaves the ceiling as it is.
   #[inline(always)]
   const fn set_block(&mut self, block: u32) {
+    self.packed = (self.packed & LOW_HALF) | ((block as u64) << HIGH_HALF);
   }
+
+  /// Whether the lexer is outside a `const { … }` block with the brackets open within the
+  /// ceiling. The lexing loop asks it once for each item, and on a yes runs the instance that asks
+  /// the state nothing more but the check after a bracket that opens.
+  ///
+  /// The word is at most [`LOW_HALF`] exactly outside a block, and there it is the ceiling: so the
+  /// depth at most the word, and the word at most [`LOW_HALF`], is the answer.
+  #[inline(always)]
+  pub(crate) const fn plain(&self) -> bool {
+    self.depth as u64 <= self.packed && self.packed <= LOW_HALF
+  }
+
   /// Whether the lexer is inside a `const { … }` block, where a comma is a token, `-` is always an
   /// operator, `>>` is a shift where no `<` is open, and a name touching a quote is a prefix.
   #[inline(always)]
