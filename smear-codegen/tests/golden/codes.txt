@@ -1,0 +1,14 @@
+AnalysisNotOk smear::codegen::analysis-not-ok error
+Unresolved smear::codegen::unresolved error
+Unsupported smear::codegen::unsupported error
+UnmappedType smear::codegen::unmapped-type error
+InvalidRustType smear::codegen::invalid-rust-type error
+RustMisuse smear::codegen::rust-misuse error
+FactConflict smear::codegen::fact-conflict error
+NameCollision smear::codegen::name-collision error
+MethodDropped smear::codegen::method-dropped warning
+LeftOut smear::codegen::left-out warning
+UnloweredValue smear::codegen::unlowered-value error
+ValueEnumRequired smear::codegen::value-enum-required error
+GetterLeftOut smear::codegen::getter-left-out warning
+ModelError smear::codegen::model-error error

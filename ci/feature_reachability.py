@@ -191,6 +191,8 @@ UMBRELLA = "smear"
 # adding one is a visible decision, whereas a per-feature exemption that grew a package's worth of
 # entries would not be.
 EXEMPT_MEMBERS = {
+  "smear-codegen": "declares no Cargo feature: every generation switch is a runtime option "
+  "(design §12), and `smear` does not depend on it",
   "smear-noatomic": "compiles the schema representation for a core with no atomics by "
   "`#[path]`-including `smear`'s own files; it has an empty `[dependencies]` table, which CI "
   "asserts, so there is no edge for a feature to travel",

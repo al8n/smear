@@ -1,0 +1,23 @@
+[package]
+name = "smear-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "The shared Rust code generator for GraphQL and GraphQLx schemas"
+publish = false
+
+[dependencies]
+smear-compiler = { workspace = true, features = ["std", "graphqlx"] }
+tokora = { workspace = true }
+vitrina-codegen = "0.1"
+syn = { version = "3", features = ["full", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"
+prettyplease = "0.3"
+heck = "0.5"
+
+[lints]
+workspace = true
