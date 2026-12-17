@@ -143,6 +143,11 @@ lossless_production! {
   /// is a plain `Name` and **not** a [`DefinitionName`](K::DefinitionName): a member declares no
   /// generics, and `input_value_definition` reaches `take_name` rather than `definition_name`
   /// (`definition/input_value.rs:20`).
+  ///
+  /// `konst` is the grammar its default and its directives read, and its type is read where
+  /// `konst` says: see [`type_system_definition_at`]. Only a schema position's default offers a
+  /// block for an expression after it. `member` is what closes the list the member stands in,
+  /// which its caller states and a run in or after its default leaves to that list.
   fn input_value_definition<'inp, Src, Ctx>(inp, konst: Constness, member: Member) {
     node(
       K::InputValueDefinition.raw(),
@@ -169,7 +174,7 @@ lossless_production! {
   /// `arguments`' loop with a different member and the opposite emptiness ruling: `syntactic/`
   /// accepts the lenient `()` for `Arguments` and rejects it here. It leaves a `}` of a block
   /// around it as `arguments` does.
-  fn arguments_definition<'inp, Src, Ctx>(inp) {
+  fn arguments_definition<'inp, Src, Ctx>(inp, konst: Constness) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -209,7 +214,7 @@ lossless_production! {
   /// A field's default is [`input_value_definition`]'s, read by the same three steps after the
   /// type: the default, the run of an expression after it in a schema position, and the
   /// directives. A field stands in a list that closes with `}`.
-  fn field_definition<'inp, Src, Ctx>(inp) {
+  fn field_definition<'inp, Src, Ctx>(inp, konst: Constness) {
     node(
       K::FieldDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
@@ -218,10 +223,10 @@ lossless_production! {
         }
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LParen) {
-          arguments_definition::<Src, Ctx>(inp)?;
+          arguments_definition::<Src, Ctx>(inp, konst)?;
         }
         expect::<Src, Ctx>(inp, Kind::Colon)?;
-        type_ref::<Src, Ctx>(inp)?;
+        type_ref::<Src, Ctx>(inp, konst.type_at())?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal) {
           default_value::<Src, Ctx>(inp, konst, Member::InBraces)?;
           if konst.is_schema()
@@ -232,14 +237,14 @@ lossless_production! {
             expression_run::<Src, Ctx>(inp, RunAt::AfterMember(Member::InBraces))?;
           }
         }
-        directives::<Src, Ctx>(inp, Constness::Const)
+        directives::<Src, Ctx>(inp, konst)
       },
     )
     .parse_input(inp)
   }
 
   /// `{ FieldDefinition+ }`
-  fn fields_definition<'inp, Src, Ctx>(inp) {
+  fn fields_definition<'inp, Src, Ctx>(inp, konst: Constness) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -257,7 +262,7 @@ lossless_production! {
           match peek_kind::<Src, Ctx>(inp)? {
             None => return recover::unclosed_object::<Src, Ctx>(inp, open),
             Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) => {
-              field_definition::<Src, Ctx>(inp)?
+              field_definition::<Src, Ctx>(inp, konst)?
             }
             Some(_) => recover::unexpected::<Src, Ctx>(inp, DESCRIBED_MEMBER_HEADS)?,
           }
@@ -272,7 +277,7 @@ lossless_production! {
   /// [`fields_definition`]'s loop with the input-object member. A separate node kind rather than a
   /// shared one, because the two blocks admit different members and a typed accessor that had to
   /// distinguish them at run time would be paying for a difference the grammar already makes.
-  fn input_fields_definition<'inp, Src, Ctx>(inp) {
+  fn input_fields_definition<'inp, Src, Ctx>(inp, konst: Constness) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -311,7 +316,7 @@ lossless_production! {
   ///
   /// An undelimited repetition, so the trailing-trivia law applies: the loop's terminating `&` peek
   /// crosses whatever follows while the node is still open.
-  fn implements_interfaces<'inp, Src, Ctx>(inp) {
+  fn implements_interfaces<'inp, Src, Ctx>(inp, konst: Constness) {
     node(
       K::ImplementInterfaces.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
@@ -327,7 +332,7 @@ lossless_production! {
             // whatever is here belongs to the next component.
             return recover::report_unexpected::<Src, Ctx>(inp, PATH_HEADS);
           }
-          type_path::<Src, Ctx>(inp)?;
+          type_path::<Src, Ctx>(inp, konst.type_at())?;
           // Each turn consumes an `&` before it can loop again, which is the termination argument.
           if !eat_if::<Src, Ctx>(inp, Kind::Ampersand)? {
             return Ok(());
@@ -343,7 +348,7 @@ lossless_production! {
   /// **Precondition: the head is `=`.** [`implements_interfaces`]'s shape with a different opener
   /// and separator, and the same trailing-trivia law. Each member is a type, a path or a list, and
   /// either with its `!`.
-  fn union_member_types<'inp, Src, Ctx>(inp) {
+  fn union_member_types<'inp, Src, Ctx>(inp, konst: Constness) {
     node(
       K::UnionMemberTypes.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
@@ -420,7 +425,7 @@ lossless_production! {
   ///
   /// `true`, `false` and `null` are refused, and the token is still consumed for the reason
   /// [`directive_location`] records.
-  fn enum_value_definition<'inp, Src, Ctx>(inp) {
+  fn enum_value_definition<'inp, Src, Ctx>(inp, konst: Constness) {
     node(
       K::EnumValueDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
@@ -434,14 +439,14 @@ lossless_production! {
           recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS)?;
         }
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        directives::<Src, Ctx>(inp, Constness::Const)
+        directives::<Src, Ctx>(inp, konst)
       },
     )
     .parse_input(inp)
   }
 
   /// `{ EnumValueDefinition+ }`
-  fn enum_values_definition<'inp, Src, Ctx>(inp) {
+  fn enum_values_definition<'inp, Src, Ctx>(inp, konst: Constness) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -459,7 +464,7 @@ lossless_production! {
           match peek_kind::<Src, Ctx>(inp)? {
             None => return recover::unclosed_object::<Src, Ctx>(inp, open),
             Some(Kind::Identifier | Kind::InlineString | Kind::BlockString) => {
-              enum_value_definition::<Src, Ctx>(inp)?
+              enum_value_definition::<Src, Ctx>(inp, konst)?
             }
             Some(_) => recover::unexpected::<Src, Ctx>(inp, DESCRIBED_MEMBER_HEADS)?,
           }
@@ -477,7 +482,7 @@ lossless_production! {
   ///
   /// The target is a [`TypePath`](K::TypePath), not a bare name — `schema.rs:53` calls
   /// `type_path` — so `query: ns::Q` is one root operation type.
-  fn root_operation_type_definition<'inp, Src, Ctx>(inp) {
+  fn root_operation_type_definition<'inp, Src, Ctx>(inp, konst: Constness) {
     node(
       K::RootOperationTypeDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
@@ -489,14 +494,14 @@ lossless_production! {
         }
         operation_type::<Src, Ctx>(inp)?;
         expect::<Src, Ctx>(inp, Kind::Colon)?;
-        type_path::<Src, Ctx>(inp)
+        type_path::<Src, Ctx>(inp, konst.type_at())
       },
     )
     .parse_input(inp)
   }
 
   /// `{ RootOperationTypeDefinition+ }`
-  fn root_operation_types_definition<'inp, Src, Ctx>(inp) {
+  fn root_operation_types_definition<'inp, Src, Ctx>(inp, konst: Constness) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -513,7 +518,7 @@ lossless_production! {
           }
           match peek_kind::<Src, Ctx>(inp)? {
             None => return recover::unclosed_object::<Src, Ctx>(inp, open),
-            Some(Kind::Identifier) => root_operation_type_definition::<Src, Ctx>(inp)?,
+            Some(Kind::Identifier) => root_operation_type_definition::<Src, Ctx>(inp, konst)?,
             Some(_) => recover::unexpected::<Src, Ctx>(inp, OPERATION_TYPE_HEADS)?,
           }
         }
@@ -529,14 +534,14 @@ lossless_production! {
   /// because a rule stated at N sites is a rule that holds at N-1 of them after the next edit.
   /// The parameter says which block production closes it; the *constraint* is the same either way,
   /// which is why the two share this function rather than a copy each.
-  fn constrained_fields<'inp, Src, Ctx>(inp, input_object: bool) {
+  fn constrained_fields<'inp, Src, Ctx>(inp, input_object: bool, konst: Constness) {
     let constrained = peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Where);
-    optional_where_clause::<Src, Ctx>(inp)?;
+    optional_where_clause::<Src, Ctx>(inp, konst.type_at())?;
     if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
       return if input_object {
-        input_fields_definition::<Src, Ctx>(inp)
+        input_fields_definition::<Src, Ctx>(inp, konst)
       } else {
-        fields_definition::<Src, Ctx>(inp)
+        fields_definition::<Src, Ctx>(inp, konst)
       };
     }
     if constrained {
@@ -569,8 +574,8 @@ lossless_production! {
       K::ScalarTypeDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        definition_name::<Src, Ctx>(inp)?;
-        optional_implements::<Src, Ctx>(inp)?;
+        definition_name::<Src, Ctx>(inp, konst.type_at())?;
+        optional_implements::<Src, Ctx>(inp, konst)?;
         directives::<Src, Ctx>(inp, Constness::Const)?;
         optional_where_clause::<Src, Ctx>(inp, konst.type_at())?;
         optional_item_default::<Src, Ctx>(inp, konst, items)
@@ -745,7 +750,7 @@ lossless_production! {
       K::InterfaceTypeDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        definition_name::<Src, Ctx>(inp)?;
+        definition_name::<Src, Ctx>(inp, konst.type_at())?;
         object_body::<Src, Ctx>(inp, konst)?;
         optional_item_default::<Src, Ctx>(inp, konst, items)
       },
@@ -783,20 +788,20 @@ lossless_production! {
 
   /// `ImplementInterfaces?` — the clause every type definition and every type extension may write
   /// after its name and generics. Opens no node when the clause is absent.
-  fn optional_implements<'inp, Src, Ctx>(inp) {
+  fn optional_implements<'inp, Src, Ctx>(inp, konst: Constness) {
     // `implements` is contextual, so the head kind cannot decide this and the spelling must.
     if peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Implements) {
-      implements_interfaces::<Src, Ctx>(inp)?;
+      implements_interfaces::<Src, Ctx>(inp, konst)?;
     }
     Ok(())
   }
 
   /// `ImplementInterfaces? Directives[Const]? WhereClause? FieldsDefinition?` — the tail an object
   /// type and an interface type share, verbatim. Opens no node of its own.
-  fn object_body<'inp, Src, Ctx>(inp) {
-    optional_implements::<Src, Ctx>(inp)?;
-    directives::<Src, Ctx>(inp, Constness::Const)?;
-    constrained_fields::<Src, Ctx>(inp, false)
+  fn object_body<'inp, Src, Ctx>(inp, konst: Constness) {
+    optional_implements::<Src, Ctx>(inp, konst)?;
+    header_directives::<Src, Ctx>(inp, konst, FieldsHeader)?;
+    constrained_fields::<Src, Ctx>(inp, false, konst)
   }
 
   /// `Description? union DefinitionName ImplementInterfaces? Directives[Const]? UnionMemberTypes?
@@ -827,8 +832,8 @@ lossless_production! {
       K::UnionTypeDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        definition_name::<Src, Ctx>(inp)?;
-        optional_implements::<Src, Ctx>(inp)?;
+        definition_name::<Src, Ctx>(inp, konst.type_at())?;
+        optional_implements::<Src, Ctx>(inp, konst)?;
         directives::<Src, Ctx>(inp, Constness::Const)?;
         constrained_union_members::<Src, Ctx>(inp, konst)?;
         optional_item_default::<Src, Ctx>(inp, konst, items)
@@ -847,16 +852,16 @@ lossless_production! {
   /// the tell that the constraint is real and not a tidy-up.
   ///
   /// Written once and reached by both sites for the reason [`constrained_fields`] records.
-  fn constrained_union_members<'inp, Src, Ctx>(inp) {
+  fn constrained_union_members<'inp, Src, Ctx>(inp, konst: Constness) {
     let members = peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal);
     if members {
-      union_member_types::<Src, Ctx>(inp)?;
+      union_member_types::<Src, Ctx>(inp, konst)?;
     }
     if peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Where) {
       if !members {
         recover::report_unexpected::<Src, Ctx>(inp, UNION_MEMBERS_HEADS)?;
       }
-      optional_where_clause::<Src, Ctx>(inp)?;
+      optional_where_clause::<Src, Ctx>(inp, konst.type_at())?;
     }
     Ok(())
   }
@@ -877,11 +882,11 @@ lossless_production! {
       K::EnumTypeDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        definition_name::<Src, Ctx>(inp)?;
-        optional_implements::<Src, Ctx>(inp)?;
+        definition_name::<Src, Ctx>(inp, konst.type_at())?;
+        optional_implements::<Src, Ctx>(inp, konst)?;
         directives::<Src, Ctx>(inp, Constness::Const)?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
-          enum_values_definition::<Src, Ctx>(inp)?;
+          enum_values_definition::<Src, Ctx>(inp, konst)?;
         }
         optional_item_default::<Src, Ctx>(inp, konst, items)
       },
@@ -906,8 +911,8 @@ lossless_production! {
       K::InputObjectTypeDefinition.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        definition_name::<Src, Ctx>(inp)?;
-        optional_implements::<Src, Ctx>(inp)?;
+        definition_name::<Src, Ctx>(inp, konst.type_at())?;
+        optional_implements::<Src, Ctx>(inp, konst)?;
         directives::<Src, Ctx>(inp, Constness::Const)?;
         constrained_fields::<Src, Ctx>(inp, true, konst)?;
         refused_default::<Src, Ctx>(inp, konst, items)
@@ -934,7 +939,7 @@ lossless_production! {
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         expect::<Src, Ctx>(inp, Kind::At)?;
-        definition_name::<Src, Ctx>(inp)?;
+        definition_name::<Src, Ctx>(inp, konst.type_at())?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LParen) {
           arguments_definition::<Src, Ctx>(inp)?;
         }
@@ -959,7 +964,7 @@ lossless_production! {
           Some(Kind::Pipe | Kind::Identifier) => directive_locations::<Src, Ctx>(inp)?,
           _ => recover::report_unexpected::<Src, Ctx>(inp, NAME_HEADS)?,
         }
-        optional_where_clause::<Src, Ctx>(inp)
+        optional_where_clause::<Src, Ctx>(inp, konst.type_at())
       },
     )
     .parse_input(inp)
@@ -970,7 +975,7 @@ lossless_production! {
   /// The block is **not** optional — `schema_after_keyword` calls `root_operation_types_definition`
   /// directly rather than through a `try_` wrapper — so an absent one is reported. There is no
   /// `where` clause on a schema.
-  fn schema_definition<'inp, Src, Ctx>(inp, mark: EventMark) {
+  fn schema_definition<'inp, Src, Ctx>(inp, mark: EventMark, konst: Constness) {
     node_at(
       mark,
       K::SchemaDefinition.raw(),
@@ -978,7 +983,7 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::Identifier)?;
         directives::<Src, Ctx>(inp, Constness::Const)?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
-          root_operation_types_definition::<Src, Ctx>(inp)
+          root_operation_types_definition::<Src, Ctx>(inp, konst)
         } else {
           recover::report_unexpected::<Src, Ctx>(inp, ROOT_OPERATION_TYPES_HEADS)
         }
@@ -1010,6 +1015,12 @@ lossless_production! {
   /// The split is what lets `document.rs`'s three entry dispatchers share this: each of them has
   /// already read the description — it is the thing divergence 22 makes them branch on — and each
   /// minted its own mark before it.
+  ///
+  /// `konst` is the grammar every definition here hands down to its constant positions and its
+  /// types: [`Schema`](Constness::Schema) wherever a definition stands in its own document, and
+  /// [`Const`](Constness::Const) in a module an executable document refuses, which reads as that
+  /// document's own constant positions read. See `document.rs`'s `mod_definition`. `items` is what
+  /// the root around the definition reads, which the location rule asks.
   fn type_system_definition_at<'inp, Src, Ctx>(inp, mark: EventMark) {
     match peek_as::<Src, Ctx, Keyword>(inp)? {
       Some(Keyword::Scalar) => scalar_type_definition::<Src, Ctx>(inp, mark, konst, items),
@@ -1020,7 +1031,7 @@ lossless_production! {
       Some(Keyword::Input) => {
         input_object_type_definition::<Src, Ctx>(inp, mark, konst, items)
       }
-      Some(Keyword::Schema) => schema_definition::<Src, Ctx>(inp, mark),
+      Some(Keyword::Schema) => schema_definition::<Src, Ctx>(inp, mark, konst),
       Some(Keyword::Directive) => directive_definition::<Src, Ctx>(inp, mark),
       Some(Keyword::Const) => const_definition::<Src, Ctx>(inp, mark, konst, items),
       // A name that is none of the nine, or no name at all. Reported and skipped — `unexpected`
