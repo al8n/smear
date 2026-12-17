@@ -18,6 +18,7 @@
 /// |---|---|---|---|
 /// | [`extern_collections_as_written`](Self::extern_collections_as_written) | relaxes | A collection takes its own literal or `null`, an extern one as any other; any other literal is `smear::graphqlx::collection-literal` | An extern collection keeps a literal that is neither `set!{…}`, `map!{…}` nor `null` as written |
 /// | [`judged_metadata`](Self::judged_metadata) | tightens | The tier rule judges no compile-time metadata: the types a directive definition writes, every application's type arguments, written or left to a default, and the definitions `Def::is_metadata` marks | The tier rule judges them as it judges any other use, `@heap` on a directive's argument included, and never a value |
+/// | [`char_from_string`](Self::char_from_string) | relaxes | A `char` takes a `char` literal alone; a string is refused | A string of one character fits where `char` itself is expected |
 ///
 /// [`Limits`](crate::graphqlx::Limits) is the other half of an analysis's configuration: it bounds
 /// what the analysis spends and the shapes it admits, where these switches relax or tighten what
@@ -34,17 +35,24 @@
 ///
 /// const MINE: Options = Options::new()
 ///   .with_extern_collections_as_written(true)
-///   .with_judged_metadata(true);
+///   .with_judged_metadata(true)
+///   .with_char_from_string(true);
 ///
-/// assert!(MINE.extern_collections_as_written() && MINE.judged_metadata());
+/// assert!(
+///   MINE.extern_collections_as_written()
+///     && MINE.judged_metadata()
+///     && MINE.char_from_string()
+/// );
 /// assert_eq!(Options::new(), Options::default());
 /// assert!(!Options::new().extern_collections_as_written());
 /// assert!(!Options::new().judged_metadata());
+/// assert!(!Options::new().char_from_string());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Options {
   extern_collections_as_written: bool,
   judged_metadata: bool,
+  char_from_string: bool,
 }
 
 impl Default for Options {
@@ -63,6 +71,7 @@ impl Options {
     Self {
       extern_collections_as_written: false,
       judged_metadata: false,
+      char_from_string: false,
     }
   }
 
@@ -129,6 +138,26 @@ impl Options {
   #[must_use]
   pub const fn with_judged_metadata(mut self, judge: bool) -> Self {
     self.judged_metadata = judge;
+    self
+  }
+
+  /// Whether a string of one character is a `char`, where `char` itself is expected.
+  ///
+  /// Off, `char` takes a `char` literal alone (`'a'`), and every string is refused. On, a string
+  /// literal whose cooked text holds exactly one Unicode scalar value fits where `char` itself is
+  /// expected, giving [`ValueKind::Char`](crate::graphqlx::ValueKind::Char); an empty string or a
+  /// string of two or more characters stays refused. It adds `char` to no union's members: there a
+  /// `char` is written `'a'`. A `char` literal fits `string` nowhere, whatever this switch says.
+  #[inline]
+  pub const fn char_from_string(&self) -> bool {
+    self.char_from_string
+  }
+
+  /// The same options with [`char_from_string`](Self::char_from_string) set to `allow`.
+  #[inline]
+  #[must_use]
+  pub const fn with_char_from_string(mut self, allow: bool) -> Self {
+    self.char_from_string = allow;
     self
   }
 }

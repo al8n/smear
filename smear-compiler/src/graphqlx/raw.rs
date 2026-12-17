@@ -42,6 +42,7 @@ pub(crate) enum Radix {
 pub(crate) enum RawKind {
   Null,
   Boolean(bool),
+  Char(char),
   Int(Radix),
   /// A float literal, hexadecimal when `hex`.
   Float(FloatSpelling),
@@ -55,10 +56,10 @@ pub(crate) enum RawKind {
   /// the next row.
   Object(u32),
   /// A value lowering did not read: one with its literals past `Limits::max_values`, as the one
-  /// node of its tree, where the whole value is written; or a number with a suffix, a `char`
-  /// literal, a typed form or a `const { … }` block, each of which lowering reports as an item of a
-  /// kind it does not know, a typed form and a block as one node whatever they hold. Coercion makes it one unresolved row, and
-  /// says nothing, lowering having said why.
+  /// node of its tree, where the whole value is written; or a number with a suffix, a typed form
+  /// or a `const { … }` block, each of which lowering reports as an item of a kind it does not
+  /// know, a typed form and a block as one node whatever they hold. Coercion makes it one
+  /// unresolved row, and says nothing, lowering having said why.
   Refused,
 }
 

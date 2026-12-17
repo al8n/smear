@@ -82,10 +82,10 @@ pub enum DiagnosticKind {
   /// bound twice is no error.
   UseNameCollision,
   /// A supplied package declares a type with the name of a primitive of the prelude: `bool`,
-  /// `f32`, `f64`, `iN`, `uN`, `string`, `bytes`, `NonZeroIN` or `NonZeroUN`. Within its module
-  /// the name then names the declaration. A warning: GraphQL schemas declare such names freely. A
-  /// root package's definition that replaces a GraphQL built-in shadows nothing, and is not
-  /// reported.
+  /// `char`, `f32`, `f64`, `iN`, `uN`, `string`, `bytes`, `NonZeroIN` or `NonZeroUN`. Within its
+  /// module the name then names the declaration. A warning: GraphQL schemas declare such names
+  /// freely. A root package's definition that replaces a GraphQL built-in shadows nothing, and is
+  /// not reported.
   ShadowedPrimitive,
 
   // -- Lowering ----------------------------------------------------------------------------------

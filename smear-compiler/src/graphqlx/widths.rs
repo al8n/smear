@@ -24,8 +24,8 @@
 //!
 //! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
 //! also where a form with no meaning yet is found: a definition's or a field's default, a union
-//! member that is a list or written with `!`, and a suffixed number, a `char` literal, a typed form
-//! or a block among the values. The first of an item's, by where it starts, is what
+//! member that is a list or written with `!`, and a suffixed number, a typed form or a block
+//! among the values. The first of an item's, by where it starts, is what
 //! [`Widths::interim`] answers, so that the walk reports it where it is written whether or not the
 //! item's extension finds its target, or its schema definition gives the schema anything.
 
@@ -414,8 +414,8 @@ impl<'p> Widths<'p> {
   }
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
-  /// `TypeRef` argument's does. A suffixed number, a `char` literal, a typed form and a block have
-  /// no meaning yet: each is noted, and nothing a form or a block holds is read.
+  /// `TypeRef` argument's does. A suffixed number, a typed form and a block have no meaning yet:
+  /// each is noted, and nothing a form or a block holds is read.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
     let mut stack: Vec<&ConstInputValue<S>> = vec![value];
     while let Some(value) = stack.pop() {
@@ -426,8 +426,7 @@ impl<'p> Widths<'p> {
         ConstInputValue::Float(float) if float.source().suffix().is_some() => {
           self.form(*value.as_span());
         }
-        ConstInputValue::Char(_)
-        | ConstInputValue::TypedObject(_)
+        ConstInputValue::TypedObject(_)
         | ConstInputValue::Typed(_)
         | ConstInputValue::Block(_)
         | ConstInputValue::Paren(_)
@@ -449,6 +448,7 @@ impl<'p> Widths<'p> {
           }
         }
         ConstInputValue::Boolean(_)
+        | ConstInputValue::Char(_)
         | ConstInputValue::String(_)
         | ConstInputValue::Float(_)
         | ConstInputValue::Int(_)

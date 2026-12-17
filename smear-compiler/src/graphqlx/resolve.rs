@@ -2155,7 +2155,7 @@ fn kind_of(target: Target) -> &'static str {
 fn unavailable(primitive: Primitive) -> String {
   let width = match primitive {
     Primitive::Int(IntPrimitive { width, .. }) => width,
-    Primitive::Bool | Primitive::F32 | Primitive::F64 => 0,
+    Primitive::Bool | Primitive::Char | Primitive::F32 | Primitive::F64 => 0,
   };
   format!(
     "`core` gives the integer widths 8, 16, 32, 64 and 128; a width of {width} needs an integer \
@@ -2164,8 +2164,9 @@ fn unavailable(primitive: Primitive) -> String {
 }
 
 /// The help of a type named `name` that shadows a primitive of the prelude, which says how the
-/// primitive is still reached; `None` when `name` names no primitive: neither `bool`, `f32`, `f64`,
-/// `iN` or `uN` of `core`, nor `string` or `bytes` of `alloc`, nor `NonZeroIN` or `NonZeroUN`.
+/// primitive is still reached; `None` when `name` names no primitive: neither `bool`, `char`,
+/// `f32`, `f64`, `iN` or `uN` of `core`, nor `string` or `bytes` of `alloc`, nor `NonZeroIN` or
+/// `NonZeroUN`.
 fn shadowing(name: &[u8]) -> Option<String> {
   let shown = Excerpt(name);
   let package = if intrinsic(name).is_some() {

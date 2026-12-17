@@ -1895,12 +1895,7 @@ impl Lowering<'_, '_, '_> {
           ))
         }
         ConstInputValue::Null(_) => RawKind::Null,
-        // A `char` literal is a value lowering does not read yet: reported once for the source,
-        // at the literal, and lowered as the one refused node it counts as.
-        ConstInputValue::Char(_) => {
-          self.unknown(source, span);
-          RawKind::Refused
-        }
+        ConstInputValue::Char(ch) => RawKind::Char(ch.value().value()),
         // A typed form is a value lowering does not read yet either: reported once for the source,
         // at the form, and lowered as one refused node whatever it holds. What it holds is not in
         // the model, so `held` answers none for it and nothing of it is entered.

@@ -591,6 +591,7 @@ pub(crate) fn coerce(
     scratch: String::new(),
     octets: Vec::new(),
     byte_strings: BTreeMap::new(),
+    char_strings: BTreeMap::new(),
     stack: Vec::new(),
     items: Vec::new(),
     idents: Vec::new(),
@@ -1056,6 +1057,7 @@ const ID_RANGE: Range = Range {
 #[derive(Clone, Copy)]
 enum Base {
   Bool,
+  Char,
   /// An integer primitive, or `NonZero` of one.
   Int(Range),
   /// `f32` when `single`, and `f64` otherwise.
@@ -1232,6 +1234,7 @@ struct Refused {
 #[derive(Clone, Copy)]
 enum Ident {
   Bool(bool),
+  Char(char),
   /// An integer: its sign, kept for a magnitude that is not zero alone, so that `-0` is `0`, and
   /// its magnitude, a run of the phase's own.
   Int(Digits),
@@ -1576,6 +1579,9 @@ struct Coercion<'c, 'p, 'x> {
   /// Each node read as a `bytes` value, by its index: its bytes in the model's byte pool, or why
   /// it is none.
   byte_strings: BTreeMap<u32, Result<Bytes, Refused>>,
+  /// Each string node read as a `char` under `Options::char_from_string`, by its index: the one
+  /// character it decodes to, or `None` for any other length or a spelling the decoder refuses.
+  char_strings: BTreeMap<u32, Option<char>>,
   /// What making the current tree has still to do.
   stack: Vec<Task>,
   /// The rows made of the values that are open, lists, sets, maps and input objects, each one's
@@ -3302,6 +3308,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   fn rendered_len(&self, ident: Ident) -> usize {
     match ident {
       Ident::Bool(_) => 1,
+      Ident::Char(_) => 4,
       Ident::Int(Digits { len, .. }) => (len as usize).saturating_add(1),
       // An `id`'s integer is in `i32`'s range: a sign and at most ten digits.
       Ident::Decimal(_) => 11,
@@ -4179,12 +4186,16 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Appends `ident`'s canonical bytes to the buffer of keys: a boolean as one byte; an integer as
-  /// its sign and its magnitude; an `id`'s integer as its decimal digits, `-` first below zero;
-  /// a float as its bits; a text or a byte string as its bytes; an enum value as its member.
+  /// Appends `ident`'s canonical bytes to the buffer of keys: a boolean as one byte; a character
+  /// as its four-byte scalar value; an integer as its sign and its magnitude; an `id`'s integer as
+  /// its decimal digits, `-` first below zero; a float as its bits; a text or a byte string as its
+  /// bytes; an enum value as its member.
   fn render(&mut self, ident: Ident) {
     match ident {
       Ident::Bool(flag) => self.key_bytes.push(u8::from(flag)),
+      Ident::Char(ch) => self
+        .key_bytes
+        .extend_from_slice(&u32::from(ch).to_le_bytes()),
       Ident::Int(Digits {
         negative,
         start,
@@ -4872,6 +4883,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Some(primitive) = self.primitive(def) {
       return Some(match primitive {
         Primitive::Bool => Base::Bool,
+        Primitive::Char => Base::Char,
         Primitive::F32 => Base::Float(FloatBase { single: true }),
         Primitive::F64 => Base::Float(FloatBase { single: false }),
         Primitive::Int(IntPrimitive { signed, width }) => Base::Int(Range {
@@ -4965,6 +4977,19 @@ impl<'p> Coercion<'_, 'p, '_> {
           self.builder.set_bool(id, flag);
         }
         Ok(Some(Ident::Bool(flag)))
+      }
+      (Base::Char, RawKind::Char(ch)) => {
+        if let Some(id) = id {
+          self.builder.set_char(id, ch);
+        }
+        Ok(Some(Ident::Char(ch)))
+      }
+      (Base::Char, RawKind::String) if self.types.options().char_from_string() => {
+        let ch = self.single_char(node, source).ok_or(refused(Why::Kind))?;
+        if let Some(id) = id {
+          self.builder.set_char(id, ch);
+        }
+        Ok(Some(Ident::Char(ch)))
       }
       (Base::String | Base::Id, RawKind::String) => {
         let text = self.cooked(node, source).ok_or(refused(Why::Kind))?;
@@ -5494,6 +5519,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         let kind = match kind {
           RawKind::Null => LiteralKind::Null,
           RawKind::Boolean(_) => LiteralKind::Boolean,
+          RawKind::Char(_) => LiteralKind::Char,
           RawKind::Int(_) => LiteralKind::Int,
           RawKind::Float(_) => LiteralKind::Float,
           RawKind::String => LiteralKind::String,
@@ -5561,6 +5587,42 @@ impl<'p> Coercion<'_, 'p, '_> {
       };
     self.update(slot, |kept: &mut Kept| kept.cooked = Some(cooked));
     cooked
+  }
+
+  /// The one character `node`, a string literal in `source`, decodes to, when it decodes to
+  /// exactly one Unicode scalar value: `None` for any other length, or for a spelling the decoder
+  /// refuses. Kept by node so a string read under `Options::char_from_string` is decoded at most
+  /// once across repeated instantiations, without keeping its text in the model's text arena.
+  fn single_char(&mut self, node: u32, source: u32) -> Option<char> {
+    if let Some(&ch) = self.char_strings.get(&node) {
+      return ch;
+    }
+    let ch = self.read_single_char(node, source);
+    self.char_strings.insert(node, ch);
+    ch
+  }
+
+  /// Reads the one character of `node`, a string literal in `source`, as
+  /// [`single_char`](Self::single_char) keeps it.
+  fn read_single_char(&mut self, node: u32, source: u32) -> Option<char> {
+    if let Some(raw) = self.raw.nodes.get(node as usize)
+      && raw.kept != UNREAD
+      && let Some(cooked) = self.read(raw.kept as usize).cooked
+    {
+      let text = cooked?;
+      let mut chars = self.builder.kept_text(text).chars();
+      return match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+      };
+    }
+    self.scratch.clear();
+    decode_string_value_to_string(self.written(node, source), &mut self.scratch).ok()?;
+    let mut chars = self.scratch.chars();
+    match (chars.next(), chars.next()) {
+      (Some(ch), None) => Some(ch),
+      _ => None,
+    }
   }
 
   /// `node`, an integer of `radix`, as scanned, kept.
@@ -5760,11 +5822,28 @@ impl<'p> Coercion<'_, 'p, '_> {
         String::from("`null` is given where a non-null value is expected"),
         None,
       ),
-      Why::Kind => (
-        Coded::Site,
-        format!("`{literal}` is no value of `{name}`"),
-        None,
-      ),
+      Why::Kind => {
+        let expects_char = ty.and_then(|ty: TyId| match self.builder.ty_shape(ty) {
+          Some(Shape::Named(def)) => self.primitive(def),
+          _ => None,
+        }) == Some(Primitive::Char);
+        let help = if expects_char && matches!(raw.kind, RawKind::String) {
+          Some(String::from(if self.types.options().char_from_string() {
+            "a string given for `char` under `Options::char_from_string` must contain exactly one \
+             character"
+          } else {
+            "a `char` literal uses single quotes, such as `'a'`; a one-character string fits only \
+             under `Options::char_from_string`"
+          }))
+        } else {
+          None
+        };
+        (
+          Coded::Site,
+          format!("`{literal}` is no value of `{name}`"),
+          help,
+        )
+      }
       Why::Range(range) => (
         if range.signed && range.width == 32 {
           Coded::Site
