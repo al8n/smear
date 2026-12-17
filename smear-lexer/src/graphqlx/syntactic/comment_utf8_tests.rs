@@ -461,7 +461,7 @@ fn a_packvec_utf8_source_keeps_its_comments() {
         }
         assert_eq!(lexer.span(), SimpleSpan::new(0, end), "{label}");
 
-        let owned = <$source>::from(doc);
+        let owned = <$source>::copy_from_str(doc);
         let mut lexer = SyntacticLexer::<$source>::new(&owned);
         match (next, lexer.lex()) {
           (None, None) => {}

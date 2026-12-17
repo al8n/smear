@@ -75,7 +75,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
 
     macro_rules! lexes_like_str {
       ($source:ty, $label:literal) => {{
-        let owned = <$source>::from(DOC);
+        let owned = <$source as crate::Make>::make(DOC);
         assert_eq!(
           lex_all!(SyntacticLexer::<$source>::new(&owned)),
           want,
@@ -131,7 +131,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
     /// source type `$source`.
     macro_rules! outline {
       ($source:ty) => {{
-        let owned = <$source>::from(DOC);
+        let owned = <$source as crate::Make>::make(DOC);
         let parsed = Parser::with_parser::<
           GraphqlLexer<'_, $source>,
           Document<$source>,
@@ -202,7 +202,7 @@ extend type User<String> { displayName: String }
 
     macro_rules! lexes_like_str {
       ($source:ty, $label:literal) => {{
-        let owned = <$source>::from(DOC);
+        let owned = <$source as crate::Make>::make(DOC);
         assert_eq!(
           lex_all!(SyntacticLexer::<$source>::new(&owned)),
           want,
@@ -258,7 +258,7 @@ extend type User<String> { displayName: String }
     /// source type `$source`.
     macro_rules! outline {
       ($source:ty) => {{
-        let owned = <$source>::from(DOC);
+        let owned = <$source as crate::Make>::make(DOC);
         let parsed = Parser::with_parser::<
           GraphqlxLexer<'_, $source>,
           Document<$source>,
@@ -325,3 +325,33 @@ type PackText = packvec_0_1::Utf8Bytes;
   reason = "each test target names the aliases its own cells use"
 )]
 type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;
+
+/// A source built from text, which the four of them take by a constructor of their own: the
+/// handle's budget decides which `From` impls it has.
+trait Make {
+  fn make(text: &str) -> Self;
+}
+
+impl Make for PackBytes {
+  fn make(text: &str) -> Self {
+    Self::copy_from_slice(text.as_bytes())
+  }
+}
+
+impl Make for PackHeapBytes {
+  fn make(text: &str) -> Self {
+    Self::copy_from_slice(text.as_bytes())
+  }
+}
+
+impl Make for PackText {
+  fn make(text: &str) -> Self {
+    Self::copy_from_str(text)
+  }
+}
+
+impl Make for PackHeapText {
+  fn make(text: &str) -> Self {
+    Self::copy_from_str(text)
+  }
+}
