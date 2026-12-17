@@ -96,6 +96,12 @@ use smear_parser::graphql::ast::ExecutableDocument;
 pub(crate) use sealed::{DefaultAt, Ptr, StoredPtr};
 pub(crate) use sealed::{Raw, Store, TOKEN, Token};
 
+// The brand mechanism, which the session's op ids share.
+#[cfg(target_has_atomic = "ptr")]
+pub(crate) mod brand;
+#[cfg(target_has_atomic = "ptr")]
+use brand::{Brand, BrandCounter};
+
 #[cfg(any(
   graphql_proto_plant_inline_holder,
   graphql_proto_plant_box_holder,
@@ -554,55 +560,25 @@ impl<'h> Store<'h> for Ptr {
   type Default = DefaultAt;
 }
 
-/// A holder's identity: a value of a process-wide counter, taken once a construction is sure to
-/// succeed, and checked by every load, in every build. Never an address, which the allocator can
-/// reuse, and never a value twice: the counter refuses to wrap, and at 64 bits on every target no
-/// process runs it out.
-#[cfg(target_has_atomic = "ptr")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Brand(u64);
-
-/// The brand counter: the target's own 64-bit atomic where it has one, and elsewhere
-/// `portable-atomic`'s, which builds one from the pointer-width atomics the target does have.
-#[cfg(all(target_has_atomic = "ptr", target_has_atomic = "64"))]
-type BrandCounter = core::sync::atomic::AtomicU64;
-#[cfg(all(target_has_atomic = "ptr", not(target_has_atomic = "64")))]
-type BrandCounter = portable_atomic::AtomicU64;
-
-/// The process's holder brands, counted from zero.
+/// The process's holder brands, counted from zero. A holder's brand is taken once its construction
+/// is sure to succeed, and every load checks it, in every build. Sessions count on a counter of
+/// their own.
 #[cfg(target_has_atomic = "ptr")]
 static BRANDS: BrandCounter = BrandCounter::new(0);
 
 #[cfg(target_has_atomic = "ptr")]
 impl Brand {
-  /// Takes `counter`'s value and moves it on by one, without wrapping.
-  ///
-  /// A wrapped counter would give a later holder an earlier one's brand, and a pointer kept
-  /// through the earlier holder would then pass the later one's check. So the last value is never
-  /// handed out, and the call that would need it panics instead: fail closed, after 2⁶⁴ − 1
-  /// holders, which no process builds. `Relaxed`: the counter orders nothing else, and the
-  /// compare-and-swap alone makes each value unique. The loop is written out because `load`,
-  /// `compare_exchange_weak` and `new` are what the two counter types share.
+  /// Takes a holder's brand from `counter`.
   ///
   /// # Panics
   ///
-  /// When `counter` holds the last value.
+  /// When `counter` holds the last value: a holder's identity is never reused, so the count runs
+  /// out rather than wraps, after 2⁶⁴ − 1 holders, which no process builds.
   fn next(counter: &BrandCounter) -> Self {
-    let mut value = counter.load(core::sync::atomic::Ordering::Relaxed);
-    loop {
-      let Some(following) = value.checked_add(1) else {
-        panic!("hold: every holder brand of this process has been handed out");
-      };
-      match counter.compare_exchange_weak(
-        value,
-        following,
-        core::sync::atomic::Ordering::Relaxed,
-        core::sync::atomic::Ordering::Relaxed,
-      ) {
-        Ok(_) => return Self(value),
-        Err(current) => value = current,
-      }
-    }
+    let Some(brand) = Self::take(counter) else {
+      panic!("hold: every holder brand of this process has been handed out");
+    };
+    brand
   }
 }
 
