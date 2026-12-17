@@ -1,6 +1,8 @@
 //! `CodegenOptions`: every switch of a generation run, held as plain values and text, so that
 //! options cross threads.
 
+use std::borrow::Cow;
+
 use quote::ToTokens;
 use smear_compiler::graphqlx::Tier;
 use syn::{Ident, Path, parse::Parse};
@@ -191,6 +193,9 @@ pub struct BaseNames {
   rust: String,
   default: String,
   default_literal: String,
+  /// The base's text under these names, rendered again by each setter that changes one it holds.
+  /// `Cow`, so that the names stay `Send` and `Sync` and the default text is the file itself.
+  text: Cow<'static, str>,
 }
 
 impl BaseNames {
@@ -203,7 +208,41 @@ impl BaseNames {
       rust: String::from("rust"),
       default: String::from("default"),
       default_literal: String::from("DefaultLiteral"),
+      text: Cow::Borrowed(DEFAULT_TEXT),
     }
+  }
+
+  /// The base's text under these names: the definitions `@rust`, `@default` and the scalar of
+  /// `@default`'s argument, in GraphQL's spellings, which both dialects read (design §9).
+  ///
+  /// For the design's names it is the file `codegen.graphqlx` itself. Under other names it is
+  /// rendered from the same text with only the three names changed: `@rust`'s own argument
+  /// `default` is never renamed with `@default`. Each `with_*` that changes a name renders it
+  /// again.
+  #[inline]
+  pub fn text(&self) -> &str {
+    &self.text
+  }
+
+  /// Renders the text again, once a name it holds has changed.
+  fn render(&mut self) {
+    let defaults = [
+      (&self.rust, "rust"),
+      (&self.default, "default"),
+      (&self.default_literal, "DefaultLiteral"),
+    ];
+    self.text = if defaults.iter().all(|(name, default)| name == default) {
+      Cow::Borrowed(DEFAULT_TEXT)
+    } else {
+      Cow::Owned(fill(
+        TEMPLATE,
+        &[
+          ("RUST", &self.rust),
+          ("DEFAULT", &self.default),
+          ("DEFAULT_LITERAL", &self.default_literal),
+        ],
+      ))
+    };
   }
 
   /// The name of the base's package, in the package form.
@@ -243,6 +282,7 @@ impl BaseNames {
   #[must_use]
   pub fn with_rust(mut self, name: impl Into<String>) -> Self {
     self.rust = name.into();
+    self.render();
     self
   }
 
@@ -256,6 +296,7 @@ impl BaseNames {
   #[must_use]
   pub fn with_default_directive(mut self, name: impl Into<String>) -> Self {
     self.default = name.into();
+    self.render();
     self
   }
 
@@ -269,8 +310,45 @@ impl BaseNames {
   #[must_use]
   pub fn with_default_literal(mut self, name: impl Into<String>) -> Self {
     self.default_literal = name.into();
+    self.render();
     self
   }
+}
+
+/// The base's text under the design's names: design §9's code block, byte for byte.
+const DEFAULT_TEXT: &str = include_str!("base/codegen.graphqlx");
+
+/// The same text with the three names as placeholders: `$RUST$`, `$DEFAULT$` and
+/// `$DEFAULT_LITERAL$`.
+const TEMPLATE: &str = include_str!("base/template.graphqlx");
+
+/// `template`, with each `$NAME$` that `names` holds replaced by its value, in one pass, so that
+/// a value is never read as a placeholder.
+fn fill(template: &str, names: &[(&str, &str)]) -> String {
+  let mut out = String::with_capacity(template.len());
+  let mut rest = template;
+  while let Some(start) = rest.find('$') {
+    out.push_str(&rest[..start]);
+    let after = &rest[start + 1..];
+    let found = after.find('$').and_then(|end| {
+      names
+        .iter()
+        .find(|(name, _)| *name == &after[..end])
+        .map(|(_, value)| (end, *value))
+    });
+    match found {
+      Some((end, value)) => {
+        out.push_str(value);
+        rest = &after[end + 1..];
+      }
+      None => {
+        out.push('$');
+        rest = after;
+      }
+    }
+  }
+  out.push_str(rest);
+  out
 }
 
 impl Default for BaseNames {

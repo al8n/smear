@@ -15,6 +15,7 @@ use vitrina_codegen::{ItemModel, ModelError, Target};
 
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, RustType, TypeInfo,
+  base::{Lookups, RustAttrs},
   tree::{self, Tree},
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
@@ -197,6 +198,8 @@ fn precondition(analysis: &Analysis, options: &CodegenOptions) -> Option<Diagnos
 ///
 /// The tables hold ids and owned values only, never a view of the model, so they have no lifetime.
 pub(crate) struct Tables {
+  /// Stage 1: what `@rust` says.
+  rust_attrs: RustAttrs,
   /// Stage 3: each definition's disposition, by id.
   dispositions: Vec<Disposition>,
   /// Stage 5: the tree.
@@ -204,6 +207,11 @@ pub(crate) struct Tables {
 }
 
 impl Tables {
+  /// What `@rust` says.
+  pub(crate) const fn rust_attrs(&self) -> &RustAttrs {
+    &self.rust_attrs
+  }
+
   /// `def`'s disposition.
   pub(crate) fn disposition(&self, def: DefId) -> Disposition {
     // The dispositions are built for every definition of the model the walk reads.
@@ -283,11 +291,17 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
 impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
   fn begin(&mut self, cx: &mut Cx<'_>) {
     let model = cx.model();
+    // 1. `@rust` and `@default`.
+    let rust_attrs = RustAttrs::read(cx, Lookups::find(model, self.options));
     // 3. Each definition's disposition.
     let dispositions = walk::dispositions(model);
     // 5. The tree: its tier, and the names of its modules and items.
     let tree = Tree::build(model, &dispositions, self.options);
-    self.tables = Some(Tables { dispositions, tree });
+    self.tables = Some(Tables {
+      rust_attrs,
+      dispositions,
+      tree,
+    });
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
     self.file = None;
   }

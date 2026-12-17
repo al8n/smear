@@ -270,15 +270,14 @@ impl<'w, 'a> GenCx<'w, 'a> {
     None
   }
 
-  /// The base's singular for `field`'s element, entry or member.
+  /// The base's singular for `field`'s element, entry or member: `@rust(item:)`, never inferred.
   pub fn default_singular<G: Generator + ?Sized>(
     &mut self,
     g: &G,
     field: Member<'_>,
   ) -> Option<Ident> {
     let _ = g;
-    self.unsupported(field.location(), "a singular is not read by this release");
-    None
+    self.tables.rust_attrs().item(field.id()).cloned()
   }
 
   /// Reports `smear::codegen::unsupported` at `at`.

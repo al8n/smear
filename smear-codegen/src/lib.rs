@@ -52,6 +52,7 @@ pub use syn;
 pub use tokora::diagnostic;
 pub use vitrina_codegen;
 
+mod base;
 mod code;
 mod cx;
 mod driver;

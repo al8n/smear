@@ -1,0 +1,460 @@
+//! What `@rust` says (design §9): every application a supplied package writes is judged, and the
+//! arguments that Part 1 reads are kept parsed.
+
+use std::collections::BTreeMap;
+
+use smear_compiler::graphqlx::{
+  Application, ApplicationArgument, ApplicationId, Cx, Def, DefId, DefKind, Diagnostic, MemberId,
+  MemberKind, Model, PackageKind, Resolution, SourceMap, ValueKind,
+};
+use syn::{Expr, ExprPath, Ident, Type};
+use tokora::diagnostic::Location;
+
+use super::Lookups;
+use crate::DiagnosticKind;
+
+/// Where an `@rust` stands: a definition, or a member of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Place {
+  /// A definition.
+  Def(DefId),
+  /// A field, an input field or an enum value.
+  Member(MemberId),
+}
+
+/// What `@rust` says, by place: the names, the singulars and the defaults that Part 1 reads, and
+/// Part 2's arguments, judged and kept parsed.
+///
+/// It has no `Default` impl, so that `default(member)` hides nothing.
+pub(crate) struct RustAttrs {
+  names: BTreeMap<Place, Ident>,
+  items: BTreeMap<MemberId, Ident>,
+  defaults: BTreeMap<MemberId, Expr>,
+  /// Part 2 reads a scalar's view, literal constructor and collection fact.
+  scalars: BTreeMap<DefId, ScalarFacts>,
+}
+
+/// Part 2's arguments of one scalar's `@rust`, parsed.
+#[derive(Default)]
+struct ScalarFacts {
+  view: Option<Type>,
+  via: Option<ExprPath>,
+  via_const: bool,
+  copy: bool,
+  literal: Option<ExprPath>,
+  literal_const: bool,
+  collection: bool,
+}
+
+impl RustAttrs {
+  /// The Rust name `@rust(name:)` gives `place`.
+  #[cfg_attr(not(test), expect(dead_code, reason = "B1 reads the names"))]
+  pub(crate) fn name(&self, place: Place) -> Option<&Ident> {
+    self.names.get(&place)
+  }
+
+  /// The singular `@rust(item:)` gives the field or input field `member`.
+  pub(crate) fn item(&self, member: MemberId) -> Option<&Ident> {
+    self.items.get(&member)
+  }
+
+  /// The expression `@rust(default:)` gives the field or input field `member`.
+  #[cfg_attr(not(test), expect(dead_code, reason = "C4 reads the defaults"))]
+  pub(crate) fn default(&self, member: MemberId) -> Option<&Expr> {
+    self.defaults.get(&member)
+  }
+
+  /// Stage 1: judges every `@rust` a supplied package writes, reporting what is refused, and
+  /// reports every application of `@default`, which this release does not read.
+  pub(crate) fn read(cx: &mut Cx<'_>, lookups: Lookups) -> Self {
+    let mut attrs = Self {
+      names: BTreeMap::new(),
+      items: BTreeMap::new(),
+      defaults: BTreeMap::new(),
+      scalars: BTreeMap::new(),
+    };
+    if lookups.rust.is_none() && lookups.default.is_none() {
+      return attrs;
+    }
+    let (model, sources) = (cx.model(), cx.sources());
+    for id in model.defs() {
+      let def = model.def(id);
+      let subject = Subject::of_def(def);
+      for &application in def.applications() {
+        attrs.read_application(
+          cx,
+          lookups,
+          (model, sources),
+          Place::Def(id),
+          &subject,
+          application,
+        );
+      }
+      let one_of_owner = is_one_of(model, sources, def);
+      let members = def
+        .fields()
+        .into_iter()
+        .chain(def.input_fields())
+        .chain(def.enum_values());
+      for id in members {
+        let member = model.member(id);
+        let subject = Subject::Member {
+          kind: member.kind(),
+          one_of_owner,
+        };
+        for &application in member.applications() {
+          attrs.read_application(
+            cx,
+            lookups,
+            (model, sources),
+            Place::Member(id),
+            &subject,
+            application,
+          );
+        }
+      }
+    }
+    attrs
+  }
+
+  fn read_application(
+    &mut self,
+    cx: &mut Cx<'_>,
+    lookups: Lookups,
+    (model, sources): (&Model, &SourceMap),
+    place: Place,
+    subject: &Subject,
+    id: ApplicationId,
+  ) {
+    let application = model.application(id);
+    let Resolution::Resolved(directive) = application.directive() else {
+      return;
+    };
+    let is_rust = Some(directive) == lookups.rust;
+    let is_default = Some(directive) == lookups.default;
+    if !(is_rust || is_default) || !supplied(model, sources, &application) {
+      return;
+    }
+    if is_default {
+      let kind = DiagnosticKind::Unsupported;
+      cx.report(
+        Diagnostic::builder(kind.code(), application.location())
+          .severity(kind.severity())
+          .message("`@default` is not read by this release")
+          .help(
+            "the default is read once smear's analysis option for `@default` and Z4 part 1 land \
+             (design §8.1, §16), so that no written default is dropped in silence: write the \
+             field's default as `@rust(default: \"…\")`, or leave it out",
+          )
+          .build(),
+      );
+      return;
+    }
+
+    let given = given(model, &application);
+    for one in &given {
+      if let Some(reason) = misuse(subject, one, &given) {
+        refuse(cx, DiagnosticKind::RustMisuse, one, reason);
+        continue;
+      }
+      if let Err(message) = self.keep(place, one) {
+        refuse(cx, DiagnosticKind::InvalidRustType, one, message);
+      }
+    }
+  }
+
+  /// Parses `one`, which applies at `place`, and keeps what it says.
+  fn keep(&mut self, place: Place, one: &Given<'_>) -> Result<(), String> {
+    let member = match place {
+      Place::Member(member) => Some(member),
+      Place::Def(_) => None,
+    };
+    match (one.name, &one.value) {
+      ("name", Value::Text(text)) => {
+        self.names.insert(place, ident(one.name, text)?);
+      }
+      ("item", Value::Text(text)) => {
+        let item = ident(one.name, text)?;
+        if let Some(member) = member {
+          self.items.insert(member, item);
+        }
+      }
+      ("default", Value::Text(text)) => {
+        let expr = parse::<Expr>(one.name, text, "an expression")?;
+        if let Some(member) = member {
+          self.defaults.insert(member, expr);
+        }
+      }
+      ("view", Value::Text(text)) => {
+        let view = parse::<Type>(one.name, text, "a type")?;
+        self.scalar(place).view = Some(view);
+      }
+      ("via", Value::Text(text)) => {
+        let via = parse::<ExprPath>(one.name, text, "a path")?;
+        self.scalar(place).via = Some(via);
+      }
+      ("literal", Value::Text(text)) => {
+        let literal = parse::<ExprPath>(one.name, text, "a path")?;
+        self.scalar(place).literal = Some(literal);
+      }
+      ("viaConst", Value::Flag(flag)) => self.scalar(place).via_const = *flag,
+      ("copy", Value::Flag(flag)) => self.scalar(place).copy = *flag,
+      ("literalConst", Value::Flag(flag)) => self.scalar(place).literal_const = *flag,
+      ("collection", Value::Flag(flag)) => self.scalar(place).collection = *flag,
+      _ => {}
+    }
+    Ok(())
+  }
+
+  /// The facts of the scalar at `place`.
+  fn scalar(&mut self, place: Place) -> &mut ScalarFacts {
+    // Only a scalar's argument reaches a fact, and a scalar is a definition.
+    let Place::Def(def) = place else {
+      unreachable!("a scalar's fact is kept for a definition")
+    };
+    self.scalars.entry(def).or_default()
+  }
+}
+
+/// What an application stands on.
+enum Subject {
+  /// A scalar: whether it has an `@extern(lang: "rust")` of its own, and whether it is a `@map` or
+  /// `@set` scalar.
+  Scalar { rust_extern: bool, collection: bool },
+  /// An object, an interface, a union, an enum or an input object.
+  Type,
+  /// A member: its kind, and whether its owner is a `@oneOf` input object.
+  Member {
+    kind: MemberKind,
+    one_of_owner: bool,
+  },
+  /// A kind of definition that `@rust` is not written on.
+  Other,
+}
+
+impl Subject {
+  fn of_def(def: Def<'_>) -> Self {
+    match def.kind() {
+      DefKind::Scalar => Self::Scalar {
+        rust_extern: def.externs().any(|found| found.lang() == "rust"),
+        collection: def.collection().is_some(),
+      },
+      DefKind::Object
+      | DefKind::Interface
+      | DefKind::Union
+      | DefKind::Enum
+      | DefKind::InputObject => Self::Type,
+      _ => Self::Other,
+    }
+  }
+}
+
+/// An argument's value, as `@rust` reads it.
+enum Value<'a> {
+  Text(&'a str),
+  Flag(bool),
+  /// Anything else: smear judges the argument's type.
+  Other,
+}
+
+/// One argument the author wrote, that says something: not `null`, and not a value smear refused.
+struct Given<'a> {
+  name: &'a str,
+  at: Location,
+  value: Value<'a>,
+}
+
+/// The arguments `application` writes.
+fn given<'a>(model: &'a Model, application: &Application<'a>) -> Vec<Given<'a>> {
+  application
+    .arguments()
+    .iter()
+    .filter_map(|argument: &ApplicationArgument| {
+      let at = argument.name_location()?;
+      let value = match model.value(argument.value()).kind() {
+        ValueKind::String(text) => Value::Text(text),
+        ValueKind::Bool(flag) => Value::Flag(flag),
+        ValueKind::Null | ValueKind::Unresolved => return None,
+        _ => Value::Other,
+      };
+      Some(Given {
+        name: model.member(argument.argument()).name(),
+        at,
+        value,
+      })
+    })
+    .collect()
+}
+
+/// Why `one` does not apply on `subject`, or `None` when it does (design §9's table).
+fn misuse(subject: &Subject, one: &Given<'_>, all: &[Given<'_>]) -> Option<&'static str> {
+  let has = |name: &str| all.iter().any(|other| other.name == name);
+  let rust_scalar = matches!(
+    subject,
+    Subject::Scalar {
+      rust_extern: true,
+      ..
+    }
+  );
+  let fine = match one.name {
+    "name" => match subject {
+      Subject::Type => true,
+      Subject::Member { kind, .. } => matches!(
+        kind,
+        MemberKind::Field | MemberKind::InputField | MemberKind::EnumValue
+      ),
+      Subject::Scalar { .. } | Subject::Other => false,
+    },
+    "item" => matches!(
+      subject,
+      Subject::Member {
+        kind: MemberKind::Field | MemberKind::InputField,
+        ..
+      }
+    ),
+    "default" => match subject {
+      Subject::Member {
+        kind: MemberKind::Field | MemberKind::InputField,
+        one_of_owner,
+      } => {
+        if *one_of_owner {
+          return Some(
+            "a `@oneOf` input object has no `new`, so a field of it has no default to write",
+          );
+        }
+        true
+      }
+      _ => false,
+    },
+    "view" => {
+      if rust_scalar && !has("via") {
+        return Some("`view` goes with `via`: the function that makes the view");
+      }
+      rust_scalar
+    }
+    "via" => {
+      if rust_scalar && !has("view") {
+        return Some("`via` goes with `view`: the type of the view it makes");
+      }
+      rust_scalar
+    }
+    "viaConst" => {
+      if rust_scalar && !(has("view") && has("via")) {
+        return Some("`viaConst` goes with `view` and `via`");
+      }
+      rust_scalar
+    }
+    "copy" => {
+      if rust_scalar && (has("view") || has("via")) {
+        return Some("`copy` views by value, so it excludes `view` and `via`");
+      }
+      rust_scalar
+    }
+    "literal" => rust_scalar,
+    "literalConst" => {
+      if rust_scalar && !has("literal") {
+        return Some("`literalConst` goes with `literal`");
+      }
+      rust_scalar
+    }
+    "collection" => {
+      if matches!(
+        subject,
+        Subject::Scalar {
+          rust_extern: true,
+          collection: false
+        }
+      ) {
+        return Some("`collection` needs a scalar that applies `@map` or `@set`");
+      }
+      rust_scalar
+    }
+    // An argument a later base adds: smear judges the directive's own arguments.
+    _ => true,
+  };
+  if fine {
+    None
+  } else {
+    Some(match one.name {
+      "name" => "`name` is the Rust name of an item, a field or a variant, and a scalar has none",
+      "item" | "default" => "`item` and `default` apply to a field or an input field",
+      _ if matches!(subject, Subject::Scalar { .. }) => {
+        "this argument records a fact of the Rust type of a scalar that has an \
+         `@extern(lang: \"rust\")` of its own"
+      }
+      _ => "this argument applies to a scalar that has an `@extern(lang: \"rust\")` of its own",
+    })
+  }
+}
+
+/// Reports `kind` at `one`'s argument.
+fn refuse(
+  cx: &mut Cx<'_>,
+  kind: DiagnosticKind,
+  one: &Given<'_>,
+  message: impl Into<std::borrow::Cow<'static, str>>,
+) {
+  let name = one.name;
+  let message = message.into();
+  let text = match kind {
+    DiagnosticKind::RustMisuse => format!("`@rust({name}:)` does not apply here: {message}"),
+    _ => message.into_owned(),
+  };
+  cx.report(
+    Diagnostic::builder(kind.code(), one.at)
+      .severity(kind.severity())
+      .message(text)
+      .build(),
+  );
+}
+
+/// `text` parsed as the identifier `@rust`'s `name` or `item` is.
+fn ident(name: &str, text: &str) -> Result<Ident, String> {
+  parse(name, text, "a Rust identifier")
+}
+
+/// `text` parsed as a `T`, which `what` names.
+fn parse<T: syn::parse::Parse>(name: &str, text: &str, what: &str) -> Result<T, String> {
+  syn::parse_str::<T>(text).map_err(|error| {
+    format!(
+      "`@rust({name}:)` is not {what}: `{}` ({error})",
+      excerpt(text)
+    )
+  })
+}
+
+/// The first 64 characters of `text`, so that a message about a long value is bounded.
+fn excerpt(text: &str) -> String {
+  let mut chars = text.chars();
+  let head: String = chars.by_ref().take(64).collect();
+  if chars.next().is_some() {
+    format!("{head}…")
+  } else {
+    head
+  }
+}
+
+/// Whether a supplied package wrote `application`: a built-in package's own applications are none
+/// of `@rust`'s to judge.
+fn supplied(model: &Model, sources: &SourceMap, application: &Application<'_>) -> bool {
+  sources
+    .written_by(application.path_location())
+    .is_some_and(|package| model.package(package).kind() != PackageKind::BuiltIn)
+}
+
+/// Whether `def` is an input object that its own package marks `@oneOf`.
+fn is_one_of(model: &Model, sources: &SourceMap, def: Def<'_>) -> bool {
+  if def.kind() != DefKind::InputObject {
+    return false;
+  }
+  let one_of = model.builtins().one_of();
+  let writer = model.module(def.module()).package();
+  def.applications().iter().any(|&id| {
+    let application = model.application(id);
+    matches!(application.directive(), Resolution::Resolved(found) if found == one_of)
+      && sources.written_by(application.path_location()) == Some(writer)
+  })
+}
+
+#[cfg(test)]
+mod tests;
