@@ -37,7 +37,7 @@ use tokora::{
   combinator::parens,
   pratt::{PrattHandler, PrattInfix, Precedenced, flat},
   span::{AsSpan, Spanned},
-  utils::{DowncastRef, typenum::U1},
+  utils::{DowncastRef, IntoComponents, typenum::U1},
 };
 
 use smear_lexer::graphqlx::{ContextualKeyword, StrPrefix, syntactic::SyntacticTokenKind};
