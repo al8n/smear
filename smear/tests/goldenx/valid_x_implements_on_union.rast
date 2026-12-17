@@ -16,13 +16,13 @@ Root@0..34
       UnionMemberTypes@26..34
         Equal@26..27 "="
         Space@27..28 " "
-        TypePath@28..30
+        DefinitionTypePath@28..30
           Path@28..30
             Name@28..29 "A"
             Space@29..30 " "
         Pipe@30..31 "|"
         Space@31..32 " "
-        TypePath@32..34
+        DefinitionTypePath@32..34
           Path@32..34
             Name@32..33 "B"
             Newline@33..34 "\n"

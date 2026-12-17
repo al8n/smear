@@ -12,9 +12,10 @@
 //! twelve tree doors keep the ceiling they run under.
 //!
 //! At the default limits there is no produce-event ceiling to reach. What bounds the lexing a
-//! text can buy there is the scan allowance, `8T + 4 096` events and one scan for a text of `T`
-//! items: `resync_allowance.rs` gates it and `resync_cost.rs` measures it, and nothing here
-//! repeats them.
+//! text can buy there is the scan allowance and the look-ahead meter beside it: `16T + 8 192`
+//! events, one scan and one look-ahead for a text of `T` items whose definition headers make
+//! look-aheads, and `8T + 4 096` events and one scan for one that makes none.
+//! `resync_allowance.rs` gates it and `resync_cost.rs` measures it, and nothing here repeats them.
 
 // The instrument the memory cell reads: `support/counting.rs`, whose header says why it is a file
 // and which targets include it. It is this binary's `#[global_allocator]`, so it is included once,
@@ -71,7 +72,7 @@ macro_rules! dialect {
       #[test]
       fn a_text_nested_past_the_ceiling_ends_at_it_in_each_layer() {
         // Past every ceiling below: the lexers' default, `MAX_NESTING_DEPTH`, and the deepest a
-        // lossless parse descends, `HARD_MAX`.
+        // lossless parse descends, `HARD_MAX`, or GraphQLx's lower `HARD_MAX_GRAPHQLX`.
         let text = nested(300);
 
         let mut lent: Vec<$error<&str>> = Vec::new();
@@ -93,7 +94,7 @@ macro_rules! dialect {
         #[cfg(all(feature = "rowan_0_17", feature = "std"))]
         {
           // The lexer's tally is lifted over the text's depth, so that what refuses is the parse,
-          // whose ceiling a door clamps at `HARD_MAX`. `nesting_depth.rs` holds that such a
+          // whose ceiling a door clamps at its dialect's wall. `nesting_depth.rs` holds that such a
           // refusal is one diagnostic, at every document root.
           let limits = LosslessLimits::with_max_nesting_depth(MAX_NESTING_DEPTH * 64);
           let mut lent: Vec<$lent<&str>> = Vec::new();

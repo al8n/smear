@@ -109,13 +109,13 @@ Root@0..253
       UnionMemberTypes@148..164
         Equal@148..149 "="
         Space@149..150 " "
-        TypePath@150..156
+        DefinitionTypePath@150..156
           Path@150..156
             Name@150..155 "Query"
             Space@155..156 " "
         Pipe@156..157 "|"
         Space@157..158 " "
-        TypePath@158..164
+        DefinitionTypePath@158..164
           Path@158..164
             Name@158..162 "Node"
             Newline@162..163 "\n"

@@ -23,7 +23,7 @@
 //!
 //! - **`Identifier` becomes [`Name`](SyntaxKind::Name).** GraphQLx's grammar calls this token a
 //!   name — `graphqlx::syntactic::name` builds `graphqlx::ast::Name` — and every contextual
-//!   keyword (`query`, `on`, `use`, `where`, `set`, `map`, `true`, …, forty-five of them) is
+//!   keyword (`query`, `on`, `use`, `where`, `set`, `map`, `true`, …, forty-six of them) is
 //!   *also* this image, told apart on its spelling and never on its kind.
 //! - **The three line terminators fold onto one [`Newline`](SyntaxKind::Newline).** `\n`, `\r` and
 //!   `\r\n` are three spellings of one lexical concept; the lexer splits them because it must match
@@ -35,11 +35,18 @@
 //!
 //! # What GraphQLx has that a GraphQL-shaped space would not predict
 //!
-//! Ten images (`<`, `>`, `::`, `~`, `..`, `^`, `=>`, `*`, `+`, `-`) and, among the nodes, the whole
+//! Seventeen images (`<`, `>`, `::`, `~`, `..`, `^`, `=>`, `*`, `+`, `-`, `/`, `%`, `<<`, `>>`,
+//! the separating `,`, the character literal and the prefixed string) and, among the nodes, the
+//! whole
 //! `use`, module and generic families,
 //! [`SetValue`](SyntaxKind::SetValue)/[`MapValue`](SyntaxKind::MapValue)/
-//! [`MapEntry`](SyntaxKind::MapEntry), [`Path`](SyntaxKind::Path),
-//! [`TypePath`](SyntaxKind::TypePath) and [`TypeGenerics`](SyntaxKind::TypeGenerics).
+//! [`MapEntry`](SyntaxKind::MapEntry), [`CharValue`](SyntaxKind::CharValue),
+//! [`TypedObjectValue`](SyntaxKind::TypedObjectValue), [`TypedValue`](SyntaxKind::TypedValue),
+//! [`ConstBlock`](SyntaxKind::ConstBlock), [`ParenValue`](SyntaxKind::ParenValue),
+//! [`BytesValue`](SyntaxKind::BytesValue), [`IdValue`](SyntaxKind::IdValue),
+//! [`Expression`](SyntaxKind::Expression),
+//! [`Path`](SyntaxKind::Path), [`TypePath`](SyntaxKind::TypePath) and
+//! [`TypeGenerics`](SyntaxKind::TypeGenerics).
 //!
 //! And what it *lacks*: GraphQLx has no non-null node. `graphqlx::syntactic::ty` folds a trailing
 //! `!` into the type node it follows — `DefinitionTypePath` and `ListType` each carry their own
@@ -71,25 +78,25 @@ use crate::lossless::KindSpace;
 ///
 /// # Layout
 ///
-/// The discriminants are the default `0..114` and [`ALL`](Self::ALL) is in declaration order, so
+/// The discriminants are the default `0..131` and [`ALL`](Self::ALL) is in declaration order, so
 /// [`raw`](Self::raw) is an index and [`from_raw`](Self::from_raw) is a bounds check. Four blocks,
 /// in this order:
 ///
 /// | range | block |
 /// |---|---|
-/// | `0..29` | the twenty-nine non-trivia images, in `LosslessTokenKind`'s declaration order |
-/// | `29..35` | the six trivia images, in the same order, with the line terminators folded |
-/// | `35..111` | the seventy-six node kinds |
-/// | `111..114` | [`Error`](Self::Error), [`Gap`](Self::Gap), [`Root`](Self::Root) |
+/// | `0..36` | the thirty-six non-trivia images, in `LosslessTokenKind`'s declaration order |
+/// | `36..42` | the six trivia images, in the same order, with the line terminators folded |
+/// | `42..128` | the eighty-six node kinds |
+/// | `128..131` | [`Error`](Self::Error), [`Gap`](Self::Gap), [`Root`](Self::Root) |
 ///
 /// **Nothing may be appended after [`Root`](Self::Root)** — the shared runner is parameterised over
-/// the last three positions, and the ten images GraphQL lacks therefore live *inside* the image
+/// the last three positions, and the seventeen images GraphQL lacks therefore live *inside* the image
 /// block rather than on the tail.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
 pub enum SyntaxKind {
   // ---- token images, non-trivia: `LosslessTokenKind` in declaration order ----
-  /// `*` — a `use` glob.
+  /// `*` — a `use` glob, and inside a `const { … }` block the multiplication operator.
   Asterisk,
   /// `@` — a directive marker.
   At,
@@ -119,16 +126,21 @@ pub enum SyntaxKind {
   LBrace,
   /// `}` — the matching closer.
   RBrace,
-  /// `|` — a union member separator.
+  /// `|` — a union member separator, and inside a `const { … }` block the bitwise or.
   Pipe,
-  /// `!` — the non-null modifier, a token child of the type it modifies, and the token after the
-  /// keyword of a [`SetValue`](Self::SetValue) or a [`MapValue`](Self::MapValue).
+  /// `!` — the non-null modifier, a token child of the type it modifies, the token after the
+  /// keyword of a [`SetValue`](Self::SetValue) or a [`MapValue`](Self::MapValue), and inside a
+  /// `const { … }` block the prefix not.
   Bang,
-  /// `&` — an `implements` and a `where`-bound separator.
+  /// `&` — an `implements` and a `where`-bound separator, and inside a `const { … }` block the
+  /// bitwise and.
   Ampersand,
-  /// `+` — no GraphQLx production consumes it; it reaches the tree through recovery.
+  /// `+` — the addition operator inside a `const { … }` block; anywhere else it reaches the tree
+  /// through recovery.
   Plus,
-  /// `-` — a bare hyphen, distinct from a negative numeric literal; recovery-only, as `+` is.
+  /// `-` — a bare hyphen, distinct from a negative numeric literal: inside a `const { … }` block
+  /// the prefix negation at a term's head and the subtraction after an operand, and anywhere else
+  /// recovery-only, as `+` is.
   Minus,
   /// `::` — a path separator, and the token that ends each of a path's roots.
   PathSeparator,
@@ -137,9 +149,10 @@ pub enum SyntaxKind {
   /// `..` — the parent-module root's sigil, `..::` once per level, leading token children of the
   /// [`Path`](Self::Path).
   DotDot,
-  /// `^` — the dependency root's sigil, `^::`, a leading token child of the [`Path`](Self::Path).
+  /// `^` — the dependency root's sigil, `^::`, a leading token child of the [`Path`](Self::Path),
+  /// and after an operand inside a `const { … }` block the bitwise exclusive or.
   Caret,
-  /// An identifier: every GraphQLx name, and every one of the forty-five contextual keywords.
+  /// An identifier: every GraphQLx name, and every one of the forty-six contextual keywords.
   ///
   /// The lexer calls this image `Identifier`; the tree calls it what GraphQLx's grammar calls it.
   Name,
@@ -151,6 +164,21 @@ pub enum SyntaxKind {
   InlineString,
   /// A `"""…"""` string literal.
   BlockString,
+  /// `/` — the division operator.
+  Slash,
+  /// `%` — the remainder operator.
+  Percent,
+  /// `<<` — the shift-left operator, one token wherever it is written.
+  Shl,
+  /// A `'…'` character literal.
+  Char,
+  /// `>>` — the shift-right operator, which a lexer makes inside a `const { … }` block alone.
+  Shr,
+  /// `,` where it separates, inside a `const { … }` block: a token, where everywhere else a comma
+  /// is the trivia [`Comma`](Self::Comma).
+  Separator,
+  /// A `b"…"` or `i"…"` prefixed string, which a lexer makes inside a `const { … }` block alone.
+  PrefixedString,
 
   // ---- token images, trivia: `LosslessToken::is_trivia`, same declaration order ----
   /// A byte-order mark.
@@ -203,6 +231,23 @@ pub enum SyntaxKind {
   ObjectField,
   /// `= Value`.
   DefaultValue,
+  /// A `'…'` character literal's value — GraphQLx only.
+  CharValue,
+  /// `TypePath { ObjectField* }`, a typed object — GraphQLx only, in a schema position.
+  TypedObjectValue,
+  /// `TypePath ( Value )`, a typed value — GraphQLx only, in a schema position.
+  TypedValue,
+  /// `const { Expression }`, a block — GraphQLx only, in a schema position and inside a block.
+  ConstBlock,
+  /// `( Expression )`, a parenthesis — GraphQLx only, inside a block.
+  ParenValue,
+  /// `b"…"`, a bytes value — GraphQLx only, inside a block.
+  BytesValue,
+  /// `i"…"`, an id value — GraphQLx only, inside a block.
+  IdValue,
+  /// The expression a block, a parenthesis or a block's member holds — GraphQLx only, inside a
+  /// block. One node around every expression, a lone operand's too.
+  Expression,
 
   // ---- type references, paths, arguments, directives ----
   /// `PathRoot? Name (:: Name)*`, the root being `~ ::`, `^ ::` or `.. ::` repeated, kept as the
@@ -263,22 +308,25 @@ pub enum SyntaxKind {
   RootOperationTypesDefinition,
   /// `OperationType : TypePath`.
   RootOperationTypeDefinition,
-  /// `scalar DefinitionName ImplementInterfaces? Directives? WhereClause?`.
+  /// `scalar DefinitionName ImplementInterfaces? Directives? WhereClause? DefaultValue?`.
   ScalarTypeDefinition,
   /// `type DefinitionName ImplementInterfaces? Directives? WhereClause? FieldsDefinition?`.
   ObjectTypeDefinition,
-  /// The `interface` form of the same shape.
+  /// The `interface` form of the same shape, and `DefaultValue?` after it.
   InterfaceTypeDefinition,
-  /// `union DefinitionName ImplementInterfaces? Directives? UnionMemberTypes? WhereClause?`.
+  /// `union DefinitionName ImplementInterfaces? Directives? (UnionMemberTypes WhereClause?
+  /// DefaultValue?)?`.
   ///
   /// The clause comes **after** the members and requires them —
   /// `graphqlx/syntactic/definition/union.rs:87-95` parses `try_union_members` and then
   /// `try_where_clause`, which is the reverse of every other `where` site.
   UnionTypeDefinition,
-  /// `enum DefinitionName ImplementInterfaces? Directives? EnumValuesDefinition?`.
+  /// `enum DefinitionName ImplementInterfaces? Directives? EnumValuesDefinition? DefaultValue?`.
   EnumTypeDefinition,
   /// `input DefinitionName ImplementInterfaces? Directives? WhereClause? InputFieldsDefinition?`.
   InputObjectTypeDefinition,
+  /// `type DefinitionName = Type WhereClause?` — GraphQLx only.
+  TypeAliasDefinition,
   /// `directive @ DefinitionName ArgumentsDefinition? Directives? repeatable? on
   /// DirectiveLocations WhereClause?`.
   DirectiveDefinition,
@@ -288,7 +336,7 @@ pub enum SyntaxKind {
   UnionMemberTypes,
   /// `{ FieldDefinition+ }`.
   FieldsDefinition,
-  /// `Description? Name ArgumentsDefinition? : Type Directives?`.
+  /// `Description? Name ArgumentsDefinition? : Type DefaultValue? Directives?`.
   FieldDefinition,
   /// `( InputValueDefinition+ )`.
   ArgumentsDefinition,
@@ -337,10 +385,13 @@ pub enum SyntaxKind {
   /// or `:: { UseTree+ }`. A group's trees are its direct children.
   UseTree,
 
-  // ---- inline modules: GraphQLx only, no GraphQL counterpart at all ----
+  // ---- inline modules and constants: GraphQLx only, no GraphQL counterpart at all ----
   /// `Description? mod Name { ModItem* }`. The description, the keyword, the name and the braces
   /// are its own tokens and its items are its direct children: the body has no node of its own.
   ModDefinition,
+  /// `Description? const DefinitionName : Type DefaultValue` — GraphQLx only. The name is a
+  /// [`DefinitionName`](Self::DefinitionName) whose generics a constant may not write.
+  ConstDefinition,
 
   // ---- generics: GraphQLx only, no GraphQL counterpart at all ----
   /// `Name (= Type)?` inside a [`DefinitionTypeGenerics`](Self::DefinitionTypeGenerics).
@@ -383,7 +434,7 @@ pub enum SyntaxKind {
 impl SyntaxKind {
   /// Every kind, in declaration order, so the index is the raw value.
   pub const ALL: &'static [Self] = &[
-    // images, non-trivia (0..29)
+    // images, non-trivia (0..36)
     Self::Asterisk,
     Self::At,
     Self::Dollar,
@@ -413,14 +464,21 @@ impl SyntaxKind {
     Self::Int,
     Self::InlineString,
     Self::BlockString,
-    // images, trivia (29..35)
+    Self::Slash,
+    Self::Percent,
+    Self::Shl,
+    Self::Char,
+    Self::Shr,
+    Self::Separator,
+    Self::PrefixedString,
+    // images, trivia (36..42)
     Self::Bom,
     Self::Comma,
     Self::Space,
     Self::Tab,
     Self::Newline,
     Self::Comment,
-    // values (35..49)
+    // values (42..64)
     Self::IntValue,
     Self::FloatValue,
     Self::StringValue,
@@ -435,7 +493,15 @@ impl SyntaxKind {
     Self::ObjectValue,
     Self::ObjectField,
     Self::DefaultValue,
-    // types, paths, arguments, directives (49..58)
+    Self::CharValue,
+    Self::TypedObjectValue,
+    Self::TypedValue,
+    Self::ConstBlock,
+    Self::ParenValue,
+    Self::BytesValue,
+    Self::IdValue,
+    Self::Expression,
+    // types, paths, arguments, directives (64..73)
     Self::Path,
     Self::TypeGenerics,
     Self::DefinitionTypePath,
@@ -445,7 +511,7 @@ impl SyntaxKind {
     Self::Arguments,
     Self::Directive,
     Self::Directives,
-    // selections and executable definitions (58..68)
+    // selections and executable definitions (73..83)
     Self::Alias,
     Self::Field,
     Self::FragmentSpread,
@@ -456,7 +522,7 @@ impl SyntaxKind {
     Self::VariablesDefinition,
     Self::OperationDefinition,
     Self::FragmentDefinition,
-    // SDL definitions (68..88)
+    // SDL definitions (83..104)
     Self::SchemaDefinition,
     Self::RootOperationTypesDefinition,
     Self::RootOperationTypeDefinition,
@@ -466,6 +532,7 @@ impl SyntaxKind {
     Self::UnionTypeDefinition,
     Self::EnumTypeDefinition,
     Self::InputObjectTypeDefinition,
+    Self::TypeAliasDefinition,
     Self::DirectiveDefinition,
     Self::ImplementInterfaces,
     Self::UnionMemberTypes,
@@ -477,7 +544,7 @@ impl SyntaxKind {
     Self::EnumValuesDefinition,
     Self::EnumValueDefinition,
     Self::DirectiveLocations,
-    // SDL extensions (88..96)
+    // SDL extensions (104..112)
     Self::SchemaExtension,
     Self::ScalarTypeExtension,
     Self::ObjectTypeExtension,
@@ -486,12 +553,13 @@ impl SyntaxKind {
     Self::EnumTypeExtension,
     Self::InputObjectTypeExtension,
     Self::DirectiveExtension,
-    // `use` items (96..98)
+    // `use` items (112..114)
     Self::UseDefinition,
     Self::UseTree,
-    // inline modules (98..99)
+    // inline modules and constants (114..116)
     Self::ModDefinition,
-    // generics (99..108)
+    Self::ConstDefinition,
+    // generics (116..125)
     Self::DefinitionTypeParam,
     Self::DefinitionTypeGenerics,
     Self::ExtensionTypeGenerics,
@@ -501,11 +569,11 @@ impl SyntaxKind {
     Self::ExecutableDefinitionName,
     Self::WherePredicate,
     Self::WhereClause,
-    // documents (108..111)
+    // documents (125..128)
     Self::Document,
     Self::ExecutableDocument,
     Self::TypeSystemDocument,
-    // bookkeeping (111..114)
+    // bookkeeping (128..131)
     Self::Error,
     Self::Gap,
     Self::Root,
@@ -513,11 +581,11 @@ impl SyntaxKind {
 
   /// How many of [`ALL`](Self::ALL)'s leading entries are token images.
   ///
-  /// Twenty-nine non-trivia plus six trivia. The images are a **prefix** because the bookkeeping
-  /// triple owns the tail, so the ten images GraphQL has no counterpart for had nowhere else to
+  /// Thirty-six non-trivia plus six trivia. The images are a **prefix** because the bookkeeping
+  /// triple owns the tail, so the seventeen images GraphQL has no counterpart for had nowhere else to
   /// go — and that is why a space derived from GraphQLx's lexer cannot agree with GraphQL's
   /// through the end of either image block.
-  pub const IMAGE_BLOCK: usize = 35;
+  pub const IMAGE_BLOCK: usize = 42;
 
   /// The raw `u16` the event channel and the sink speak: the declaration index.
   #[inline]
