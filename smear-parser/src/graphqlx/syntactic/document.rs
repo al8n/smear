@@ -24,7 +24,7 @@ use super::{
     type_system_extension_after_extend,
   },
   executable::{ExecutableDefinitionHead, OperationHead, executable_definition_after_head},
-  keyword_of, unexpected_here,
+  keyword_of, peek_kind, unexpected_here,
   use_tree::use_definition_after_keyword,
 };
 use crate::{
@@ -422,6 +422,15 @@ document_parser!(
   inp,
   Document<GraphqlxSlice<'inp, Src>>,
   {
+    // An empty input holds no entry to count against the repetition's minimum: it is refused at the
+    // end where the first would stand, as the lossless layer reports it and as `document_item`
+    // refuses the end of input behind nothing.
+    if peek_kind(inp)?.is_none() {
+      return unexpected_here(
+        inp,
+        Expectation::Production("a use item, a module, a definition or an extension"),
+      );
+    }
     let Spanned { span, data: entries }: Spanned<
       Vec<DocumentItem<GraphqlxSlice<'inp, Src>>>,
       SimpleSpan,

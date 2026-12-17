@@ -1632,8 +1632,11 @@ where
     Some(SyntacticTokenKind::LBrace) if IN_BLOCK => {
       let (fields, braces) = block_object_fields(inp)?;
       Ok(ConstInputValue::TypedObject(Box::new(
+        TypedObjectValue::new(SimpleSpan::new(start, braces.end()), ty, fields),
       )))
     }
+    Some(SyntacticTokenKind::LParen) if IN_BLOCK => {
+      let open = *lparen(inp)?.span();
       let value = block_expression(inp)?;
       match try_rparen(inp)? {
         ParseAttempt::Accept(close) => Ok(ConstInputValue::Typed(Nest::new(TypedValue::new(
@@ -1641,7 +1644,9 @@ where
           ty,
           value,
         )))),
+        ParseAttempt::Decline => unclosed_or_unexpected(inp, open, Expectation::RParen),
       }
+    }
     Some(SyntacticTokenKind::LBrace) => {
       (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| schema_object_field(inp))
         .repeated_while::<_, U1>(decide_field_member::<_, Ctx, true>)
@@ -1668,6 +1673,10 @@ where
           ConstInputValue<GraphqlxSlice<'inp, Src>>,
           GraphqlxError<'inp, Src, Ctx>,
         > {
+          // A value missing at the end of input is refused where the input ends.
+          if super::peek_kind(inp)?.is_none() {
+            return at_the_end(inp, Expectation::ConstInputValue);
+          }
           let value = schema_value(inp)?;
           refuse_expression_after(inp)?;
           Ok(value)
@@ -1681,6 +1690,10 @@ where
         value,
       ))))
     }
+    None => at_the_end(
+      inp,
+      Expectation::Production("`{` or `(` after the type arguments"),
+    ),
     _ => unexpected_here(
       inp,
       Expectation::Production("`{` or `(` after the type arguments"),
@@ -1733,8 +1746,10 @@ where
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
   GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
+  let open = *lbrace(inp)?.span();
   inp.state_mut().enter_const_block();
   let scan = inp.scanner_trip_snapshot();
+  match block_inside(inp, open) {
     Ok((value, end)) => {
       inp.state_mut().leave_const_block();
       Ok(ConstBlock::new(SimpleSpan::new(start, end), value))
@@ -1745,6 +1760,7 @@ where
       }
       Err(error)
     }
+  }
 }
 
 /// A block's expression and its `}`, inside the block: the value, and where the `}` ends.
@@ -1773,8 +1789,10 @@ where
   let value = block_expression(inp)?;
   match try_rbrace(inp)? {
     ParseAttempt::Accept(close) => Ok((value, close.span().end())),
+    ParseAttempt::Decline => unclosed_or_unexpected(inp, open, Expectation::RBrace),
   }
 }
+
 /// A block inside a block, its `const` consumed and its `{` staged. The lexer is in the mode
 /// already, so this switches nothing: it reads the `{`, the expression and the `}`, as a
 /// parenthesis would.
@@ -1800,6 +1818,8 @@ where
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
   GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
+  let open = *lbrace(inp)?.span();
+  let (value, end) = block_inside(inp, open)?;
   Ok(ConstBlock::new(SimpleSpan::new(start, end), value))
 }
 
@@ -2235,9 +2255,11 @@ value_parser!(
         SimpleSpan::new(open.span().start(), close.span().end()),
         value,
       )),
+      ParseAttempt::Decline => unclosed_or_unexpected(inp, *open.span(), Expectation::RParen),
     }
   }
 );
+
 /// The members of an aggregate inside a block, after its opener and up to its `closer`, each read
 /// by `member`. Answers where the closer ends.
 ///
@@ -2273,15 +2295,91 @@ where
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
   loop {
+    match super::peek_kind(inp)? {
+      Some(kind) if kind == closer => break,
+      None => return unclosed_or_unexpected(inp, open, expected),
+      Some(_) => {}
+    }
     member(inp)?;
     if let ParseAttempt::Accept(_) = try_comma(inp)? {
       continue;
+    }
+    match super::peek_kind(inp)? {
+      Some(kind) if kind == closer => break,
+      _ => return unclosed_or_unexpected(inp, open, expected),
     }
   }
   match inp.next_or_stop()? {
     Some(Spanned { span, .. }) => Ok(span.end()),
     None => unexpected_here(inp, expected),
   }
+}
+
+/// A closer that is missing inside a block: at the end of input the aggregate `open` begins is
+/// unclosed there, its kind by the closer `expected` names, as the lossless layer reports it; at any
+/// other token that token is refused, against `expected`. A scanner's stop stays terminal, through
+/// the peek.
+fn unclosed_or_unexpected<'inp, Src, Ctx, T>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  open: SimpleSpan,
+  expected: Expectation,
+) -> Result<T, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  match super::peek_kind(inp)? {
+    None => Err(
+      match expected {
+        Expectation::RBracket => DialectGraphqlxError::unclosed_list(open),
+        Expectation::RParen => DialectGraphqlxError::unclosed_parentheses(open),
+        _ => DialectGraphqlxError::unclosed_object(open),
+      }
+      .into(),
+    ),
+    Some(_) => unexpected_here(inp, expected),
+  }
+}
+
+/// A part of a schema position's form missing at the end of input, refused where the input ends:
+/// past its last trivia, which is where the lossless layer, having read across that trivia, meets
+/// the end. Reached only from a peek that answered no token, which a scanner's stop never does.
+fn at_the_end<'inp, Src, Ctx, T>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  expected: Expectation,
+) -> Result<T, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  let end = inp.source().len();
+  Err(
+    DialectGraphqlxError::maybe_unexpected_token(None, expected, SimpleSpan::new(end, end)).into(),
+  )
 }
 
 value_parser!(
@@ -2291,6 +2389,8 @@ value_parser!(
   ConstList<GraphqlxSlice<'inp, Src>>,
   [complex, expressions],
   {
+    let open = *lbracket(inp)?.span();
+    let start = open.start();
     let mut values: Nested<ConstInputValue<GraphqlxSlice<'inp, Src>>> = Nested::empty();
     let end = block_members(
       inp,
@@ -2313,13 +2413,24 @@ value_parser!(
   ConstObject<GraphqlxSlice<'inp, Src>>,
   [complex, expressions],
   {
+    let (fields, span) = block_object_fields(inp)?;
+    Ok(ConstObject::new(span, fields))
   }
 );
+
+value_parser!(
+  /// The fields of an object or a typed object inside a block: the `{`, each field a name, `:` and
+  /// an expression, and then the `}`. Answers the fields and the span from the `{` to the `}`.
   #[inline(always)]
   block_object_fields,
   inp,
   (
+    Nested<ConstObjectField<GraphqlxSlice<'inp, Src>>>,
+    SimpleSpan
   ),
+  [complex, expressions],
+  {
+    let open = *lbrace(inp)?.span();
     let mut fields: Nested<ConstObjectField<GraphqlxSlice<'inp, Src>>> = Nested::empty();
     let end = block_members(
       inp,
@@ -2331,12 +2442,34 @@ value_parser!(
         Ok(())
       },
     )?;
+    Ok((fields, SimpleSpan::new(open.start(), end)))
+  }
+);
+
+value_parser!(
+  /// A field of an object or a typed object inside a block: a name, `:`, and an expression. A `:`
+  /// missing at the end of input is refused where the input ends, as the lossless layer's read for
+  /// it meets the end.
   block_object_field,
   inp,
   ConstObjectField<GraphqlxSlice<'inp, Src>>,
   [complex, expressions],
   {
+    let node_start = inp.cursor_trimmed()?;
+    let name = super::name(inp)?;
+    if super::peek_kind(inp)?.is_none() {
+      return at_the_end(inp, Expectation::Colon);
+    }
+    colon(inp)?;
+    let value = block_expression(inp)?;
+    Ok(ConstObjectField::new(
+      inp.span_since_trimmed(&node_start),
+      name,
+      value,
+    ))
   }
+);
+
 /// The `! { … }` of a set inside a block, its elements each an expression.
 fn block_set_after_keyword<'inp, Src, Ctx>(
   start: usize,
@@ -2414,13 +2547,29 @@ where
 }
 
 value_parser!(
+  /// A map entry inside a block: a key, `=>`, and a value, each an expression. A `=>` missing at the
+  /// end of input is refused where the input ends, as the lossless layer's read for it meets the
+  /// end.
   block_map_entry,
   inp,
   ConstMapEntry<GraphqlxSlice<'inp, Src>>,
   [complex, expressions],
   {
+    let node_start = inp.cursor_trimmed()?;
+    let key = block_expression(inp)?;
+    if super::peek_kind(inp)?.is_none() {
+      return at_the_end(inp, Expectation::FatArrow);
+    }
+    fat_arrow(inp)?;
+    let value = block_expression(inp)?;
+    Ok(ConstMapEntry::new(
+      inp.span_since_trimmed(&node_start),
+      key,
+      value,
+    ))
   }
 );
+
 /// Parses a committed GraphQLx value in a schema position: a constant position of a type-system
 /// definition or extension, which is a member's default and an argument of each directive such a
 /// definition applies.
