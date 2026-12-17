@@ -4239,10 +4239,10 @@ impl SchemaBuilder {
   /// - each type's merged `fields`, `input_fields`, and `enum_values` list has length at most
   ///   `u32::MAX`, so validation indices (`Positions`, `DeclaredNames`, `required_input_fields`,
   ///   `coverable`, and `supplied_here`) never wrap a position or collide with `Positions::ABSENT`;
-  /// - schemas whose merged fields, input-object fields, enum values, or resolved union members
-  ///   already exceed their limits refuse before validation allocates tables proportional to those
-  ///   totals (`index_union_members`, `finite_input_objects`, and
-  ///   `validate_input_object_default_cycles`).
+  /// - schemas whose merged fields, input-object fields, enum values, resolved union members,
+  ///   implemented interfaces, or object implementor pairs already exceed their limits refuse before
+  ///   validation allocates tables proportional to those totals (`compute_closures`,
+  ///   `index_union_members`, `finite_input_objects`, and `validate_input_object_default_cycles`).
   ///
   /// [`SchemaBuilder::flatten`] still checks every final table — including injected meta-fields,
   /// field arguments, the synthetic `__type(name:)` argument, directive arguments, interfaces,
@@ -4252,6 +4252,8 @@ impl SchemaBuilder {
     let mut input_fields: u64 = 0;
     let mut enum_values: u64 = 0;
     let mut members: u64 = 0;
+    let mut raw_interfaces: u64 = 0;
+    let mut raw_implementors: u64 = 0;
     for raw in &self.types {
       fields = fields.saturating_add(u64::try_from(raw.fields.len()).unwrap_or(u64::MAX));
       row_index(fields, limits.fields)?;
@@ -4269,6 +4271,54 @@ impl SchemaBuilder {
           .count();
         members = members.saturating_add(u64::try_from(resolved).unwrap_or(u64::MAX));
         row_index(members, limits.members)?;
+      }
+      if !raw.implements.is_empty() {
+        let count = u64::try_from(raw.implements.len()).unwrap_or(u64::MAX);
+        raw_interfaces = raw_interfaces.saturating_add(count);
+        if raw.kind == TypeKind::Object {
+          raw_implementors = raw_implementors.saturating_add(count);
+        }
+      }
+    }
+    if raw_interfaces > u64::from(limits.interfaces)
+      || raw_implementors > u64::from(limits.implementors)
+    {
+      self.check_interface_limits(limits)?;
+    }
+    Ok(())
+  }
+
+  /// Counts distinct resolved `implements` entries per owner using one reusable scratch buffer,
+  /// refusing past `limits.interfaces` or `limits.implementors` before `compute_closures` retains
+  /// every owner's closure.
+  #[cold]
+  #[inline(never)]
+  fn check_interface_limits(&self, limits: TableLimits) -> Result<(), SchemaErrors> {
+    let mut interfaces: u64 = 0;
+    let mut implementors: u64 = 0;
+    let mut scratch: Vec<u32> = Vec::new();
+    for (index, raw) in self.types.iter().enumerate() {
+      if raw.implements.is_empty() {
+        continue;
+      }
+      scratch.clear();
+      let self_id = (raw.kind == TypeKind::Interface).then_some(index as u32);
+      for declared in &raw.implements {
+        if let Some(target) = self.type_index(declared.sym) {
+          let target = target as u32;
+          if self_id != Some(target) {
+            scratch.push(target);
+          }
+        }
+      }
+      scratch.sort_unstable();
+      scratch.dedup();
+      let count = u64::try_from(scratch.len()).unwrap_or(u64::MAX);
+      interfaces = interfaces.saturating_add(count);
+      row_index(interfaces, limits.interfaces)?;
+      if raw.kind == TypeKind::Object {
+        implementors = implementors.saturating_add(count);
+        row_index(implementors, limits.implementors)?;
       }
     }
     Ok(())

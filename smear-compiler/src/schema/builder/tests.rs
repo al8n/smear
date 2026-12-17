@@ -1695,3 +1695,103 @@ fn pre_validation_table_limits_refuse_before_validate_runs() {
   assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
   assert_eq!(dst, std::vec![1, 2, 3]);
 }
+
+/// The interface and implementor preflight in `check_table_limits` deduplicates resolved targets,
+/// ignores unresolved and self-implementing interface targets, tracks object implementors
+/// separately from interface-to-interface edges, and refuses over-limit schemas before `validate`.
+#[test]
+fn interface_and_implementor_preflight_handles_duplicates_unresolved_and_limits() {
+  // Duplicate and unresolved `implements` entries trip the raw fast-path threshold (`3 > 1`),
+  // but the distinct resolved count is `1 <= 1`, so `validate()` still runs and reports them.
+  let dup_and_missing = parse(
+    "interface Node { id: ID! }
+     type Query implements Node & Node & Missing { id: ID! }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.document(&dup_and_missing);
+  let err = builder
+    .finish_within(TableLimits {
+      interfaces: 1,
+      implementors: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("duplicate and missing interfaces fail validation");
+  assert!(err.contains_kind(SchemaErrorKind::DuplicateImplementsInterface));
+  assert!(err.contains_kind(SchemaErrorKind::UndefinedImplementsInterface));
+  assert!(!err.contains_kind(SchemaErrorKind::TooManyNames));
+
+  // A self-implementing interface is stripped by `compute_closures`, so preflight skips it too
+  // and lets `validate()` report `SelfImplementingInterface`.
+  let self_impl = parse("interface Loop implements Loop { id: ID! }\ntype Query { ok: Int }");
+  let mut builder = SchemaBuilder::new();
+  builder.document(&self_impl);
+  let err = builder
+    .finish_within(TableLimits {
+      interfaces: 0,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("self-implementing interface fails validation");
+  assert!(err.contains_kind(SchemaErrorKind::SelfImplementingInterface));
+  assert!(!err.contains_kind(SchemaErrorKind::TooManyNames));
+
+  // Separate `interfaces` (3: B->A, Human->A, Human->B) and `implementors` (2: Human->A, Human->B)
+  // counts on a valid schema.
+  let valid = parse(
+    "interface A { a: Int }
+     interface B implements A { a: Int }
+     type Human implements A & B { a: Int }
+     type Query { ok: Int }",
+  );
+  let build_valid = |interfaces: u32, implementors: u32| {
+    let mut b = SchemaBuilder::new();
+    b.document(&valid);
+    b.finish_within(TableLimits {
+      interfaces,
+      implementors,
+      ..TableLimits::DEFAULT
+    })
+  };
+  assert!(build_valid(3, 2).is_ok());
+  assert_eq!(
+    build_valid(2, 2)
+      .expect_err("interfaces past limit must refuse")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+  assert_eq!(
+    build_valid(3, 1)
+      .expect_err("implementors past limit must refuse")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Over-limit interfaces or implementors refuse before `validate()` runs (suppressing
+  // `DuplicateFieldName`).
+  let invalid = parse(
+    "interface A { a: Int }
+     interface B implements A { a: Int }
+     type Bad implements A & B { a: Int a: Int }
+     type Query { ok: Int }",
+  );
+  let mut base = SchemaBuilder::new();
+  base.document(&invalid);
+  assert!(
+    base
+      .finish()
+      .expect_err("duplicate field fails validation")
+      .contains_kind(SchemaErrorKind::DuplicateFieldName)
+  );
+
+  for (interfaces, implementors) in [(2, 2), (3, 1)] {
+    let mut b = SchemaBuilder::new();
+    b.document(&invalid);
+    let err = b
+      .finish_within(TableLimits {
+        interfaces,
+        implementors,
+        ..TableLimits::DEFAULT
+      })
+      .expect_err("over-limit implements must refuse before validate");
+    assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  }
+}
