@@ -1,0 +1,294 @@
+use core::cell::RefCell;
+
+use quote::format_ident;
+use smear_compiler::graphqlx::{
+  Analysis, Def, DefId, Layout, Limits, Model, Namespace, Options, Package, SourceFile, Tier,
+  analyze as analyze_packages, schema,
+};
+use syn::{Attribute, Expr, Lit, Meta, Visibility, parse_quote};
+
+use crate::{
+  CodegenOptions, GenCx, Generator, Items, Output,
+  test_support::{Markers, analyze, generate, generate_with},
+};
+
+/// The options that waive the query root a library has not.
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+/// `output`'s file, which must have been written, parsed.
+fn parsed(output: &Output) -> syn::File {
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  syn::parse_file(file).expect("the file parses")
+}
+
+/// The `pub mod` among `items` named `name`.
+fn module<'f>(items: &'f [syn::Item], name: &str) -> &'f syn::ItemMod {
+  items
+    .iter()
+    .find_map(|item| match item {
+      syn::Item::Mod(module) if module.ident == name => Some(module),
+      _ => None,
+    })
+    .unwrap_or_else(|| panic!("no `pub mod {name}`"))
+}
+
+/// What a module holds.
+fn content(module: &syn::ItemMod) -> &[syn::Item] {
+  module
+    .content
+    .as_ref()
+    .map_or(&[], |(_, items)| items.as_slice())
+}
+
+/// What each of `items` is, as `kind name`.
+fn shapes(items: &[syn::Item]) -> Vec<String> {
+  items
+    .iter()
+    .map(|item| match item {
+      syn::Item::Enum(item) => format!("enum {}", item.ident),
+      syn::Item::Mod(item) => format!("mod {}", item.ident),
+      syn::Item::Struct(item) => format!("struct {}", item.ident),
+      other => panic!("an unexpected item: {other:?}"),
+    })
+    .collect()
+}
+
+/// The doc lines of `attrs`, each as its attribute holds it.
+fn docs(attrs: &[Attribute]) -> Vec<String> {
+  attrs
+    .iter()
+    .filter_map(|attr| match &attr.meta {
+      Meta::NameValue(pair) if pair.path.is_ident("doc") => match &pair.value {
+        Expr::Lit(literal) => match &literal.lit {
+          Lit::Str(text) => Some(text.value()),
+          _ => None,
+        },
+        _ => None,
+      },
+      _ => None,
+    })
+    .collect()
+}
+
+/// The docs of `attrs` as prose: the words of every line, one space apart.
+fn prose(attrs: &[Attribute]) -> String {
+  docs(attrs)
+    .iter()
+    .flat_map(|line| line.split_whitespace())
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// The docs of the scope marker named `scope`, as prose: design §10.1's text.
+fn scope_docs(scope: &str) -> String {
+  format!(
+    "The scope of this tree's `vitrina::Nullness` impls. A type that Rust code passes to a \
+     parameter this schema reads as `T!`, and that this tree does not implement, takes \
+     `impl vitrina::Nullness<{scope}> for MyType {{ type NonNull = Self; }}` in this crate, or in \
+     the crate that defines `MyType`."
+  )
+}
+
+#[test]
+fn scope_opens_every_tree() {
+  let analysis = analyze(&[("schema.graphqlx", "scalar Money\n")]);
+  for (options, name) in [
+    (waive_query_root(), "Scope"),
+    (
+      waive_query_root().with_scope(format_ident!("Universe")),
+      "Universe",
+    ),
+  ] {
+    let file = parsed(&generate(&analysis, &options));
+    let Some(syn::Item::Enum(scope)) = file.items.first() else {
+      panic!("the tree does not open with an enum: {:#?}", file.items);
+    };
+    assert_eq!(scope.ident, name);
+    assert!(matches!(scope.vis, Visibility::Public(_)));
+    assert!(scope.variants.is_empty(), "the marker is uninhabited");
+    assert!(scope.generics.params.is_empty());
+    assert_eq!(prose(&scope.attrs), scope_docs(name));
+    // `vitrina::Nullness` is in code font, never an intra-doc link.
+    assert!(
+      docs(&scope.attrs).iter().all(|line| !line.contains('[')),
+      "{:#?}",
+      docs(&scope.attrs)
+    );
+  }
+}
+
+#[test]
+fn a_package_or_module_with_no_item_is_not_written() {
+  let app: Package<&str> = Package::new("app", Layout::Directory, Tier::Std)
+    .with_files([
+      SourceFile::new("a/x.graphqlx", "scalar X\n"),
+      SourceFile::new("b/y.graphqlx", "scalar Y\n"),
+    ])
+    .with_dependencies(["geo"]);
+  let geo: Package<&str> = Package::new("geo", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("geo.graphqlx", "scalar G\n")]);
+  let analysis = analyze_packages(&app, &[geo], &Limits::new(), &Options::new());
+  let markers = Markers::marking(waive_query_root(), |def: Def<'_>| def.name() == "X");
+  let file = parsed(&generate_with(&markers, &analysis));
+
+  // `app` holds no item of its own, and is written for `a`, below it.
+  assert_eq!(shapes(&file.items), ["enum Scope", "mod app"]);
+  let app = module(&file.items, "app");
+  assert_eq!(shapes(content(app)), ["mod a"]);
+  assert_eq!(
+    shapes(content(module(content(app), "a"))),
+    ["struct XMarker"]
+  );
+}
+
+/// What one hook asked of the context: where it stood, and the paths it was answered.
+#[derive(Debug, PartialEq)]
+struct Asked {
+  hook: String,
+  module: Option<String>,
+  paths: Vec<Option<syn::Path>>,
+  scope: syn::Path,
+}
+
+/// A generator that emits nothing, reports nothing, and asks the context for paths: from the root
+/// module in `program`, and from each object's module in `object`.
+struct Paths {
+  options: CodegenOptions,
+  asked: RefCell<Vec<Asked>>,
+}
+
+impl Paths {
+  /// The definitions each hook asks for: by canonical name, each in the type namespace.
+  fn targets(hook: &str) -> &'static [&'static str] {
+    match hook {
+      "program" => &["^::app::User", "^::app::Probe"],
+      "User" => &["^::app::User"],
+      "Order" => &["^::geo::Point", "^::app::models::Order"],
+      "Point" => &["^::app::models::Order"],
+      _ => &[],
+    }
+  }
+
+  /// Records what the hook `hook` is answered for its targets, at `cx`'s module.
+  fn ask(&self, cx: &GenCx<'_, '_>, hook: &str) {
+    let model = cx.model();
+    let def = |canonical: &str| -> DefId {
+      model
+        .lookup(Namespace::Type, canonical)
+        .unwrap_or_else(|| panic!("no type `{canonical}`"))
+    };
+    // The module as a path from its package: `app`, `app::models`.
+    let module = cx.module().map(|module| {
+      let module = model.module(module);
+      let mut named = model.package(module.package()).name().to_owned();
+      for segment in module.path() {
+        named.push_str("::");
+        named.push_str(model.name(*segment));
+      }
+      named
+    });
+    self.asked.borrow_mut().push(Asked {
+      hook: hook.to_owned(),
+      module,
+      paths: Self::targets(hook)
+        .iter()
+        .map(|canonical| cx.path_to(def(canonical)))
+        .collect(),
+      scope: cx.scope_path(),
+    });
+  }
+}
+
+impl Generator for Paths {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.options
+  }
+
+  fn object(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    self.ask(cx, def.name());
+    Items::new()
+  }
+
+  fn program(&self, cx: &mut GenCx<'_, '_>, _model: &Model) -> Items {
+    self.ask(cx, "program");
+    Items::new()
+  }
+}
+
+#[test]
+fn paths_climb_to_the_root_and_go_down() {
+  let app: Package<&str> = Package::new("app", Layout::Directory, Tier::Std)
+    .with_files([
+      SourceFile::new("schema.graphqlx", "type User { id: ID }\nscalar Probe\n"),
+      SourceFile::new("models/order.graphqlx", "type Order { id: ID }\n"),
+    ])
+    .with_dependencies(["geo"]);
+  let geo: Package<&str> = Package::new("geo", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("geo.graphqlx", "type Point { x: Float }\n")]);
+  let analysis: Analysis = analyze_packages(&app, &[geo], &Limits::new(), &Options::new());
+  let generator = Paths {
+    options: waive_query_root(),
+    asked: RefCell::new(Vec::new()),
+  };
+  let output = generate_with(&generator, &analysis);
+  assert!(
+    output.diagnostics().is_empty(),
+    "{:#?}",
+    output.diagnostics()
+  );
+
+  // Each object in id order, the root's first and then each dependency's, then `program`.
+  let asked = generator.asked.into_inner();
+  let expected = [
+    Asked {
+      hook: "User".into(),
+      module: Some("app".into()),
+      paths: vec![Some(parse_quote!(super::app::User))],
+      scope: parse_quote!(super::Scope),
+    },
+    Asked {
+      hook: "Order".into(),
+      module: Some("app::models".into()),
+      paths: vec![
+        Some(parse_quote!(super::super::geo::Point)),
+        Some(parse_quote!(super::super::app::models::Order)),
+      ],
+      scope: parse_quote!(super::super::Scope),
+    },
+    Asked {
+      hook: "Point".into(),
+      module: Some("geo".into()),
+      paths: vec![Some(parse_quote!(super::app::models::Order))],
+      scope: parse_quote!(super::Scope),
+    },
+    Asked {
+      hook: "program".into(),
+      module: None,
+      // A scalar has no Rust item, so no path reaches one.
+      paths: vec![Some(parse_quote!(self::app::User)), None],
+      scope: parse_quote!(self::Scope),
+    },
+  ];
+  assert_eq!(asked, expected);
+}
+
+#[test]
+fn a_modules_description_is_its_docs() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "\"\"\"\nMoney things.\nAnd more.\n\"\"\"\nmod money {\n  scalar Money\n}\n",
+  )]);
+  let file = parsed(&generate_with(&Markers::new(waive_query_root()), &analysis));
+  let app = module(&file.items, "app");
+  let money = module(content(app), "money");
+  assert_eq!(docs(&money.attrs), [" Money things.", " And more."]);
+  assert_eq!(shapes(content(money)), ["struct MoneyMarker"]);
+  // A package's module, and a module no `mod` declares, has no description.
+  assert!(docs(&app.attrs).is_empty());
+}

@@ -8,6 +8,15 @@
 //! A hook's default returns an editable vitrina model, which a downstream changes, adds to or
 //! drops before the base prints every model it holds, once, at the end.
 //!
+//! # Generating
+//!
+//! [`generate`] walks an analysis with a [`Generator`]: [`Base`] is the base's own, and a
+//! downstream implements the trait and overrides the hooks it needs. It runs only on an analysis
+//! with no error left but those of the codes [`CodegenOptions::with_waived`] waives, and it honours
+//! a waiver only of a code whose refusal keeps in the model what it refuses: a library analyzed as
+//! the root package waives its missing query root. An error a hook or a rule reports during the
+//! walk writes no file either, and the [`Output`] then holds the diagnostics alone.
+//!
 //! # Features and the `analysis` fence
 //!
 //! The crate declares no Cargo feature: every generation switch is a runtime option. It turns
@@ -29,11 +38,30 @@
 #![deny(missing_docs)]
 
 pub use code::DiagnosticKind;
+pub use cx::GenCx;
+pub use driver::{Output, generate};
+pub use facts::TypeInfo;
+pub use generator::{Base, Generator, Position};
+pub use items::{Item, ItemBody, Items};
+pub use options::{BaseForm, BaseNames, CodegenOptions, Derives};
 pub use proc_macro2;
 pub use quote;
+pub use rust_type::{Role, RoleView, RustType, Shape};
 pub use smear_compiler::graphqlx;
 pub use syn;
 pub use tokora::diagnostic;
 pub use vitrina_codegen;
 
 mod code;
+mod cx;
+mod driver;
+mod facts;
+mod generator;
+mod items;
+mod options;
+mod rust_type;
+#[cfg(test)]
+mod test_support;
+mod tree;
+mod waivers;
+mod walk;

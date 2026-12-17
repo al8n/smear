@@ -1,0 +1,290 @@
+use quote::format_ident;
+use smear_compiler::graphqlx::{
+  Analysis, Def, DiagnosticKind as SmearKind, Layout, Limits, Namespace, Options, Package,
+  SourceFile, Tier, analyze as analyze_packages, schema,
+};
+use syn::parse_quote;
+use tokora::diagnostic::{Code, Diagnose, Location, Severity};
+use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, StructModel, StructShape};
+
+use crate::{
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items, Output,
+  test_support::{Markers, analyze, generate, generate_with},
+};
+
+/// The options that waive the query root a library has not.
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+/// The whole of the root package's package source: where `analysis-not-ok` stands.
+fn root_package_source(analysis: &Analysis) -> Location {
+  let model = analysis.model();
+  let source = model
+    .package(model.root_package())
+    .sources()
+    .into_iter()
+    .next()
+    .expect("every package has its package source");
+  Location::entire(source.get())
+}
+
+/// The location of the root package's type `name`.
+fn type_location(analysis: &Analysis, name: &str) -> Location {
+  let model = analysis.model();
+  let def = model
+    .lookup(Namespace::Type, format!("^::app::{name}"))
+    .unwrap_or_else(|| panic!("no type `{name}`"));
+  model.def(def).location()
+}
+
+/// The one diagnostic `output` holds, which must be `analysis-not-ok` at the root package's
+/// package source, with no file: its help.
+fn refused(analysis: &Analysis, output: &Output) -> String {
+  assert!(output.file().is_none(), "a file was written");
+  let listed: Vec<_> = output.diagnostics().iter().collect();
+  assert_eq!(listed.len(), 1, "{listed:#?}");
+  let diagnostic = listed[0];
+  assert_eq!(diagnostic.code(), DiagnosticKind::AnalysisNotOk.code());
+  assert_eq!(diagnostic.severity(), Severity::Error);
+  assert_eq!(diagnostic.primary(), root_package_source(analysis));
+  diagnostic.help().expect("a help").to_owned()
+}
+
+/// Whether `output` holds a diagnostic of `code` at `at`.
+fn reports(output: &Output, code: Code, at: Location) -> bool {
+  output
+    .diagnostics()
+    .iter()
+    .any(|diagnostic| diagnostic.code() == code && diagnostic.primary() == at)
+}
+
+#[test]
+fn an_unwaived_error_is_analysis_not_ok_and_writes_nothing() {
+  let analysis = analyze(&[("schema.graphqlx", "type Query { a: Missing }\n")]);
+  let help = refused(&analysis, &generate(&analysis, &CodegenOptions::new()));
+  assert!(help.contains("smear::schema::undefined-type"), "{help}");
+  assert!(help.contains("CodegenOptions::with_waived"), "{help}");
+}
+
+#[test]
+fn a_library_without_a_query_root_generates_once_the_code_is_waived() {
+  let analysis = analyze(&[("schema.graphqlx", "scalar Money\n")]);
+  let help = refused(&analysis, &generate(&analysis, &CodegenOptions::new()));
+  assert!(
+    help.contains("smear::schema::missing-query-root-operation-type"),
+    "{help}"
+  );
+  assert!(help.contains("CodegenOptions::with_waived"), "{help}");
+
+  let output = generate(&analysis, &waive_query_root());
+  assert!(
+    output.diagnostics().is_empty(),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_some());
+}
+
+#[test]
+fn a_generator_runs_as_a_trait_object() {
+  // The trait has no generic method, so a downstream may hold its generator as `dyn Generator`.
+  let analysis = analyze(&[("schema.graphqlx", "scalar Money\n")]);
+  let base = crate::Base::new(waive_query_root());
+  let generator: &dyn Generator<Options = CodegenOptions> = &base;
+  assert!(generate_with(generator, &analysis).file().is_some());
+}
+
+#[test]
+fn a_waived_non_object_union_member_reaches_a_report_not_a_panic() {
+  let analysis = analyze(&[("schema.graphqlx", "input In { a: Int }\nunion U = In\n")]);
+  assert!(
+    analysis
+      .diagnostics()
+      .iter()
+      .any(|diagnostic| diagnostic.code() == schema::UNION_MEMBER_NOT_OBJECT),
+    "{:#?}",
+    analysis.diagnostics()
+  );
+  let options = CodegenOptions::new().with_waived([
+    schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
+    schema::UNION_MEMBER_NOT_OBJECT,
+  ]);
+  let output = generate(&analysis, &options);
+  assert!(output.file().is_none());
+  assert!(
+    reports(
+      &output,
+      DiagnosticKind::Unsupported.code(),
+      type_location(&analysis, "U")
+    ),
+    "{:#?}",
+    output.diagnostics()
+  );
+}
+
+#[test]
+fn a_truncated_list_is_analysis_not_ok_whatever_is_waived() {
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", "scalar Money\n")]);
+  let limits = Limits::new().with_max_diagnostics(0);
+  let analysis = analyze_packages(&root, &[], &limits, &Options::new());
+  assert!(analysis.diagnostics().truncated());
+  assert!(analysis.diagnostics().is_empty());
+
+  // Every code of smear's catalogue waived, the dropped one among them.
+  let every = SmearKind::ALL
+    .iter()
+    .map(SmearKind::code)
+    .chain(schema::ALL.iter().copied());
+  let options = CodegenOptions::new().with_waived(every);
+  let help = refused(&analysis, &generate(&analysis, &options));
+  assert!(help.contains("Limits::max_diagnostics"), "{help}");
+}
+
+/// Waives every code `analysis` reports, generates, and asserts that the waiver of `code` was not
+/// honoured.
+fn not_honoured(analysis: &Analysis, code: Code) {
+  assert!(
+    analysis
+      .diagnostics()
+      .iter()
+      .any(|diagnostic| diagnostic.code() == code),
+    "the analysis does not report `{code}`: {:#?}",
+    analysis.diagnostics()
+  );
+  let options =
+    CodegenOptions::new().with_waived(analysis.diagnostics().iter().map(Diagnose::code));
+  let help = refused(analysis, &generate(analysis, &options));
+  assert!(help.contains(code.as_str()), "{help}");
+  assert!(help.contains("honours no waiver"), "{help}");
+}
+
+#[test]
+fn a_code_outside_the_waivable_class_cannot_be_waived() {
+  // A syntax error: the parser's family, whatever its rule.
+  let analysis = analyze(&[("schema.graphqlx", "type Query {\n")]);
+  let syntax = analysis
+    .diagnostics()
+    .iter()
+    .map(Diagnose::code)
+    .find(|code| code.as_str().starts_with("smear::syntax::"))
+    .expect("a syntax error");
+  not_honoured(&analysis, syntax);
+
+  // A directory that is no Name: what its files declare is not collected.
+  let root: Package<&str> = Package::new("app", Layout::Directory, Tier::Std)
+    .with_files([SourceFile::new("my-dir/a.graphqlx", "scalar A\n")]);
+  let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
+  not_honoured(&analysis, SmearKind::InvalidDirectoryName.code());
+
+  // A bound passed: nothing after the first definition past it is collected.
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", "scalar A\nscalar B\n")]);
+  let limits = Limits::new().with_max_definitions(1);
+  let analysis = analyze_packages(&root, &[], &limits, &Options::new());
+  not_honoured(&analysis, SmearKind::ResourceLimit.code());
+}
+
+#[test]
+fn generation_is_deterministic() {
+  let app: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", "scalar App\n")])
+    .with_dependencies(["geo", "units"]);
+  let geo: Package<&str> = Package::new("geo", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("geo.graphqlx", "scalar Point\n")]);
+  let units: Package<&str> = Package::new("units", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("units.graphqlx", "scalar Meter\n")]);
+  let markers = Markers::new(waive_query_root());
+
+  let file = |dependencies: &[Package<&str>]| -> String {
+    let analysis = analyze_packages(&app, dependencies, &Limits::new(), &Options::new());
+    let output = generate_with(&markers, &analysis);
+    output
+      .file()
+      .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()))
+      .to_owned()
+  };
+  let first = file(&[geo.clone(), units.clone()]);
+  assert_eq!(file(&[geo.clone(), units.clone()]), first, "a second run");
+  assert_eq!(file(&[units, geo]), first, "the dependencies permuted");
+  for module in ["pub mod app", "pub mod geo", "pub mod units"] {
+    assert!(first.contains(module), "no `{module}` in:\n{first}");
+  }
+}
+
+#[test]
+fn an_error_anywhere_writes_no_file() {
+  let analysis = analyze(&[("schema.graphqlx", "interface Node { id: ID }\n")]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(
+    reports(
+      &output,
+      DiagnosticKind::Unsupported.code(),
+      type_location(&analysis, "Node")
+    ),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_none());
+}
+
+/// A generator whose `extra_items` returns, for each scalar, a struct with a field vitrina
+/// reserves the name of.
+struct Reserved {
+  options: CodegenOptions,
+}
+
+impl Generator for Reserved {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.options
+  }
+
+  fn extra_items(&self, _cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    let model = StructModel::new(format_ident!("{}Extra", def.name()), StructShape::Named)
+      .with_field(FieldModel::new(
+        FieldIdent::Named(format_ident!("__vitrina_x")),
+        parse_quote!(u8),
+      ));
+    Items::new().with(Item::model(def.location(), ItemModel::Struct(model)))
+  }
+}
+
+#[test]
+fn a_model_error_is_reported_at_the_definition() {
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  let generator = Reserved {
+    options: waive_query_root(),
+  };
+  let output = generate_with(&generator, &analysis);
+  assert!(
+    reports(
+      &output,
+      DiagnosticKind::ModelError.code(),
+      type_location(&analysis, "S")
+    ),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_none());
+}
+
+#[test]
+fn growth_is_refused_under_its_own_code() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Nest<T> { v: T\n  deeper: Nest<[T]> }\n",
+  )]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(
+    output
+      .diagnostics()
+      .iter()
+      .any(|diagnostic| diagnostic.code() == SmearKind::UnboundedInstantiation.code()),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_none());
+}

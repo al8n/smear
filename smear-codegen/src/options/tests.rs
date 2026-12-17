@@ -1,0 +1,142 @@
+use proc_macro2::Span;
+use quote::format_ident;
+use smear_compiler::graphqlx::{Tier, schema};
+use syn::{Ident, Path, parse_quote};
+
+use super::{BaseForm, BaseNames, CodegenOptions, Derives};
+use crate::{Base, Generator};
+
+/// `names` as paths, each parsed from its text.
+fn paths(names: &[&str]) -> Vec<Path> {
+  names
+    .iter()
+    .map(|name| syn::parse_str(name).expect("a path"))
+    .collect()
+}
+
+#[test]
+fn defaults_are_the_designs() {
+  let options = CodegenOptions::new();
+  assert_eq!(options.base_form(), BaseForm::Package);
+  assert_eq!(options.scope(), Ident::new("Scope", Span::call_site()));
+  let vitrina: Path = parse_quote!(::vitrina);
+  assert_eq!(options.vitrina(), vitrina);
+  assert_eq!(options.tier(), None);
+  assert!(options.waived().is_empty());
+
+  let names = options.base_names();
+  assert_eq!(names.package(), "codegen");
+  assert_eq!(names.file(), "codegen.graphqlx");
+  assert_eq!(names.rust(), "rust");
+  assert_eq!(names.default_directive(), "default");
+  assert_eq!(names.default_literal(), "DefaultLiteral");
+
+  let derives = options.derives();
+  assert_eq!(derives.structs(), paths(&["Debug", "Clone"]));
+  assert_eq!(
+    derives.unit_enums(),
+    paths(&["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"])
+  );
+  assert_eq!(derives.value_enums(), paths(&["Debug", "Clone"]));
+
+  // `Default` is `new` in every type that has both.
+  assert_eq!(
+    format!("{:?}", CodegenOptions::default()),
+    format!("{options:?}")
+  );
+  assert_eq!(BaseNames::default(), BaseNames::new());
+  assert_eq!(Derives::default(), Derives::new());
+  assert_eq!(BaseForm::default(), BaseForm::Package);
+}
+
+#[test]
+fn each_with_sets_its_own_option() {
+  let names = BaseNames::new()
+    .with_package("cg")
+    .with_file("cg.graphqlx")
+    .with_rust("rs")
+    .with_default_directive("dflt")
+    .with_default_literal("Lit");
+  assert_eq!(
+    [
+      names.package(),
+      names.file(),
+      names.rust(),
+      names.default_directive(),
+      names.default_literal(),
+    ],
+    ["cg", "cg.graphqlx", "rs", "dflt", "Lit"]
+  );
+
+  let derives = Derives::new()
+    .with_structs(paths(&["Debug"]))
+    .with_unit_enums(paths(&["Copy", "Clone"]))
+    .with_value_enums(paths(&["::serde::Serialize"]));
+  assert_eq!(derives.structs(), paths(&["Debug"]));
+  assert_eq!(derives.unit_enums(), paths(&["Copy", "Clone"]));
+  assert_eq!(derives.value_enums(), paths(&["::serde::Serialize"]));
+
+  let vitrina: Path = parse_quote!(crate::runtime::vitrina);
+  let options = CodegenOptions::new()
+    .with_base_form(BaseForm::File)
+    .with_base_names(names.clone())
+    .with_scope(format_ident!("Universe"))
+    .with_vitrina(vitrina.clone())
+    .with_tier(Some(Tier::Alloc))
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+    .with_derives(derives.clone());
+  assert_eq!(options.base_form(), BaseForm::File);
+  assert_eq!(options.base_names(), &names);
+  assert_eq!(options.scope(), "Universe");
+  assert_eq!(options.vitrina(), vitrina);
+  assert_eq!(options.tier(), Some(Tier::Alloc));
+  assert_eq!(
+    options.waived(),
+    [schema::MISSING_QUERY_ROOT_OPERATION_TYPE]
+  );
+  assert_eq!(options.derives(), &derives);
+
+  // A second list of waived codes takes the first one's place.
+  let options = options.with_waived([schema::UNDEFINED_TYPE]);
+  assert_eq!(options.waived(), [schema::UNDEFINED_TYPE]);
+}
+
+#[test]
+fn options_are_their_own_as_ref() {
+  let options = CodegenOptions::new().with_scope(format_ident!("Tree"));
+  let as_ref: &CodegenOptions = options.as_ref();
+  assert!(core::ptr::eq(as_ref, &options));
+
+  let base = Base::new(options);
+  assert_eq!(base.options().as_ref().scope(), "Tree");
+}
+
+#[test]
+fn options_and_base_are_send_and_sync() {
+  fn assert<T: Send + Sync>() {}
+  assert::<CodegenOptions>();
+  assert::<BaseNames>();
+  assert::<Derives>();
+  assert::<Base>();
+}
+
+#[test]
+fn a_raw_identifier_survives_its_text() {
+  let raw: Ident = parse_quote!(r#type);
+  let options = CodegenOptions::new().with_scope(raw.clone());
+  assert_eq!(options.scope(), raw);
+  assert_eq!(options.scope().to_string(), "r#type");
+
+  let path: Path = parse_quote!(::r#type::vitrina);
+  assert_eq!(
+    CodegenOptions::new().with_vitrina(path.clone()).vitrina(),
+    path
+  );
+}
+
+#[test]
+#[should_panic(expected = "does not parse back")]
+fn an_identifier_rust_cannot_name_an_item_with_is_refused_where_it_is_given() {
+  // `Ident::new` accepts a keyword, which no item can be named.
+  let _ = CodegenOptions::new().with_scope(Ident::new("type", Span::call_site()));
+}
