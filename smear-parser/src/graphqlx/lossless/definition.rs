@@ -302,10 +302,11 @@ lossless_production! {
     .parse_input(inp)
   }
 
-  /// `= |? TypePath (| TypePath)*`
+  /// `= |? Type (| Type)*`
   ///
   /// **Precondition: the head is `=`.** [`implements_interfaces`]'s shape with a different opener
-  /// and separator, and the same trailing-trivia law.
+  /// and separator, and the same trailing-trivia law. Each member is a type, a path or a list, and
+  /// either with its `!`.
   fn union_member_types<'inp, Src, Ctx>(inp) {
     node(
       K::UnionMemberTypes.raw(),
@@ -319,7 +320,7 @@ lossless_production! {
           ) {
             return recover::report_unexpected::<Src, Ctx>(inp, PATH_HEADS);
           }
-          type_path::<Src, Ctx>(inp)?;
+          type_ref::<Src, Ctx>(inp, konst.type_at())?;
           if !eat_if::<Src, Ctx>(inp, Kind::Pipe)? {
             return Ok(());
           }
