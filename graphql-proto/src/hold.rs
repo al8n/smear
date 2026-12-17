@@ -63,6 +63,16 @@
 //!   on the holder's `Arc`s, and no `&mut` to a pointee leaves the holder.
 //! - No `from_utf8_unchecked`, here or anywhere in the crate.
 //! - An owned reference's field is private, so no code outside this module turns a `&T` into one.
+//!
+//! # The plants
+//!
+//! Each of the defects these premises exclude is planted behind a `cfg` of its own, which swaps
+//! the one piece of this module the defect names, and the plant's test in `hold/plants.rs` must
+//! fail on its named lane: an inline source (`graphql_proto_plant_inline_holder`), a boxed source
+//! (`graphql_proto_plant_box_holder`), a pointer loaded through a second holder
+//! (`graphql_proto_plant_cross_holder`, beside `graphql_proto_unbranded`, which compiles the brand
+//! out), a source text re-derived on every read (`graphql_proto_plant_rederive_source`) and a
+//! capture taken before the source is in its `Arc` (`graphql_proto_plant_capture_before_arc`).
 
 use core::marker::PhantomData;
 
@@ -78,6 +88,20 @@ use smear_parser::graphql::ast::ExecutableDocument;
 #[cfg(target_has_atomic = "ptr")]
 pub(crate) use sealed::{DefaultAt, Ptr, StoredPtr};
 pub(crate) use sealed::{Raw, Store, TOKEN, Token};
+
+#[cfg(any(
+  graphql_proto_plant_inline_holder,
+  graphql_proto_plant_box_holder,
+  graphql_proto_plant_cross_holder,
+  graphql_proto_plant_rederive_source,
+  graphql_proto_plant_capture_before_arc,
+))]
+mod plants;
+
+// `std` as well as `test`: the cases build schemas from SDL and move holders through `Vec`s, and the
+// controls name `std`'s `Mutex` and `Rc`.
+#[cfg(all(test, feature = "std"))]
+mod tests;
 
 /// Where an executor's schema and document live.
 ///
@@ -605,7 +629,10 @@ impl core::error::Error for NotUtf8 {}
 ///
 /// Neither inline nor in a `Box`: an `Arc`'s pointee stays where it is when the holder moves,
 /// which is what keeps a pointer into it valid. No `Clone`.
-#[cfg(target_has_atomic = "ptr")]
+#[cfg(all(
+  target_has_atomic = "ptr",
+  not(any(graphql_proto_plant_inline_holder, graphql_proto_plant_box_holder))
+))]
 pub struct Owned<S> {
   schema: Arc<Schema>,
   document: Arc<ExecutableDocument<S>>,
@@ -618,6 +645,9 @@ pub struct Owned<S> {
   #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
   brand: Brand,
 }
+
+#[cfg(any(graphql_proto_plant_inline_holder, graphql_proto_plant_box_holder))]
+pub use plants::Owned;
 
 #[cfg(target_has_atomic = "ptr")]
 impl<'h, S: 'h> Hold<'h, S> for Owned<S> {}
@@ -797,7 +827,14 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
 /// address: the order is this signature's. It is the family's own safe code: the root reference to
 /// the source, stamped with the holder's brand; one projection through `as_ref`, the one call of it
 /// for this holder's life; one through `core::str::from_utf8`; and a store.
-#[cfg(target_has_atomic = "ptr")]
+#[cfg(all(
+  target_has_atomic = "ptr",
+  not(any(
+    graphql_proto_plant_inline_holder,
+    graphql_proto_plant_box_holder,
+    graphql_proto_plant_capture_before_arc
+  ))
+))]
 fn capture<S: AsRef<[u8]>>(
   source: &Arc<S>,
   #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))] brand: Brand,
@@ -827,6 +864,11 @@ impl<S: AsRef<[u8]>> Owned<S> {
   /// # Errors
   ///
   /// [`NotUtf8`] when the source's bytes are not UTF-8.
+  #[cfg(not(any(
+    graphql_proto_plant_inline_holder,
+    graphql_proto_plant_box_holder,
+    graphql_proto_plant_capture_before_arc
+  )))]
   pub fn new(
     schema: Arc<Schema>,
     document: Arc<ExecutableDocument<S>>,
@@ -857,6 +899,7 @@ impl<S: AsRef<[u8]>> Owned<S> {
   ///
   /// Debug and Miri builds check the bytes are still UTF-8, a premise the holder already proves;
   /// release builds do not.
+  #[cfg(not(graphql_proto_plant_rederive_source))]
   pub fn source(&self) -> &str {
     let text = <Self as Raw<'_, S>>::get(<Self as Raw<'_, S>>::load(self, self.text, TOKEN), TOKEN);
     #[cfg(any(debug_assertions, miri))]

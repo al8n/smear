@@ -97,6 +97,14 @@ zmij = { version = "1", default-features = false, optional = true }
 # targets that need dev-dependencies, so `cargo tree -p graphql-proto` is unaffected.
 smear-compiler = { workspace = true, features = ["graphql"] }
 
+# `hold`'s controls: an owned holder's source text kept by each first-class backing, two of them
+# short enough to stay inside their own handle, where a move of the handle would move the bytes.
+# `bytes` writes its handle when it is cloned. Test-only, like the schema builder above; `alloc` is
+# the tier that gives `smol-bytes` its `Bytes`.
+bytes_1 = { workspace = true }
+hipstr_0_8 = { package = "hipstr", version = "0.8", default-features = false }
+smol-bytes_0_2 = { workspace = true, features = ["alloc"] }
+
 [lints]
 workspace = true
 
