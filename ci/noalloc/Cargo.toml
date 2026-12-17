@@ -40,9 +40,3 @@ smear = { path = "../../smear", default-features = false, features = [
   "packvec",
   "packvec_0_1",
 ] }
-
-# This manifest is its own workspace root, so the root `[patch.crates-io]` does not reach it. The
-# same patch, at the same `rev`, so that `tokora/packvec_0_1` exists until tokora 0.14 ships.
-# Move the three `rev` rows together: here, in the other `ci/` fixture and in the root manifest.
-[patch.crates-io]
-tokora = { git = "https://github.com/al8n/tokora", rev = "818229dbfd40076d5bee79931bbe7b5907fafda7" }

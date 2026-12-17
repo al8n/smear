@@ -20,15 +20,15 @@ use tokora::{
 use super::{
   GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken,
   definition::{
-    mod_definition_after_keyword, type_system_definition_after_keyword,
+    const_item_after_keyword, mod_definition_after_keyword, type_system_definition_after_keyword,
     type_system_extension_after_extend,
   },
   executable::{ExecutableDefinitionHead, OperationHead, executable_definition_after_head},
-  keyword_of, unexpected_here,
+  keyword_of, peek_kind, unexpected_here,
   use_tree::use_definition_after_keyword,
 };
 use crate::{
-  combinator::ParseCtx,
+  combinator::{FromExpressionRefusals, ParseCtx},
   graphqlx::{
     GraphQLx,
     ast::{Definition, Described, Document, DocumentItem, StringValue},
@@ -36,6 +36,9 @@ use crate::{
   },
 };
 
+// Every production of a complete document can reach a `const { … }` block, through a definition's
+// constant positions or a variable's default, so each error converts the four refusals of the
+// block's expression driver too.
 macro_rules! document_parser {
   ($(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty, $body:block) => {
     $(#[$meta])*
@@ -45,6 +48,7 @@ macro_rules! document_parser {
     where
       Src: Source<usize> + ?Sized,
       GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+      <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
       GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>
         + DowncastRef<ContextualKeyword>,
       GraphqlxLexer<'inp, Src>: Lexer<
@@ -53,9 +57,11 @@ macro_rules! document_parser {
         Token = GraphqlxToken<'inp, Src>,
         Span = SimpleSpan,
         Offset = usize,
+        State = smear_lexer::graphqlx::syntactic::SyntacticState,
       >,
       Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
       GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+      GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
     $body
   };
 }
@@ -66,6 +72,7 @@ enum DocumentHead {
   Description,
   Use,
   Mod,
+  Const,
   Extension,
   TypeSystem(ContextualKeyword),
   Executable(ExecutableDefinitionHead),
@@ -94,9 +101,16 @@ fn classify_document_head<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   // `peek_head_map`, not a raw `peek`: this classifier's `None` is its word for "the document ended
@@ -113,6 +127,7 @@ where
         token => match keyword_of(token) {
           Some(ContextualKeyword::Use) => Some(DocumentHead::Use),
           Some(ContextualKeyword::Mod) => Some(DocumentHead::Mod),
+          Some(ContextualKeyword::Const) => Some(DocumentHead::Const),
           Some(ContextualKeyword::Extend) => Some(DocumentHead::Extension),
           Some(keyword) if is_type_system_keyword(keyword) => {
             Some(DocumentHead::TypeSystem(keyword))
@@ -144,8 +159,15 @@ fn take_classified_description<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -174,8 +196,15 @@ fn take_classified_identifier<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -218,11 +247,19 @@ fn entry_after_description<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let definition = match classify_document_head(inp)? {
     Some(DocumentHead::Mod) => {
@@ -230,10 +267,19 @@ where
       let start = description.span().start();
       return mod_definition_after_keyword(inp, start, Some(description)).map(DocumentItem::Mod);
     }
+    Some(DocumentHead::Const) => {
+      take_classified_identifier(inp, Expectation::Keyword("const"))?;
+      let start = description.span().start();
+      return const_item_after_keyword::<Src, Ctx, DocumentItem<GraphqlxSlice<'inp, Src>>, true>(
+        inp,
+        start,
+        Some(description),
+      );
+    }
     Some(DocumentHead::TypeSystem(keyword)) => {
       let span =
         take_classified_identifier(inp, Expectation::Production("a type-system definition"))?;
-      type_system_definition_after_keyword(inp, keyword, span.start())
+      type_system_definition_after_keyword::<Src, Ctx, true>(inp, keyword, span.start())
         .map(Definition::TypeSystem)?
     }
     Some(DocumentHead::Executable(
@@ -268,7 +314,7 @@ document_parser!(
   {
     let mut type_system_keyword = None;
     let mut executable_head = None;
-    let branch: Branch<5> = match classify_document_head(inp)? {
+    let branch: Branch<6> = match classify_document_head(inp)? {
       Some(DocumentHead::Description) => Branch::B0,
       Some(DocumentHead::Use) => Branch::B1,
       Some(DocumentHead::Extension) => Branch::B2,
@@ -281,6 +327,7 @@ document_parser!(
         Branch::B4
       }
       Some(DocumentHead::Mod) => Branch::B5,
+      Some(DocumentHead::Const) => Branch::B6,
       None => return unexpected_here(
         inp,
         Expectation::Production("a use item, a module, a definition or an extension"),
@@ -297,14 +344,14 @@ document_parser!(
       },
       |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
         let span = take_classified_identifier(inp, Expectation::Keyword("extend"))?;
-        type_system_extension_after_extend(inp, span.start())
+        type_system_extension_after_extend::<Src, Ctx, true>(inp, span.start())
           .map(DocumentItem::Extension)
       },
       |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
         let keyword = type_system_keyword
           .expect("type-system document branch retains its classified keyword");
         let span = take_classified_identifier(inp, Expectation::Production("a type-system definition"))?;
-        type_system_definition_after_keyword(inp, keyword, span.start()).map(|definition| {
+        type_system_definition_after_keyword::<Src, Ctx, true>(inp, keyword, span.start()).map(|definition| {
           DocumentItem::Definition(described_definition(
             None,
             Definition::TypeSystem(definition),
@@ -324,6 +371,14 @@ document_parser!(
         let span = take_classified_identifier(inp, Expectation::Mod)?;
         mod_definition_after_keyword(inp, span.start(), None).map(DocumentItem::Mod)
       },
+      |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+        let span = take_classified_identifier(inp, Expectation::Keyword("const"))?;
+        const_item_after_keyword::<Src, Ctx, DocumentItem<GraphqlxSlice<'inp, Src>>, true>(
+          inp,
+          span.start(),
+          None,
+        )
+      },
     );
     tails.parse_choice(inp, &branch)
   }
@@ -336,8 +391,15 @@ fn decide_document_tail<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   Ok(if peeked.pop_front().is_some() {
@@ -360,6 +422,15 @@ document_parser!(
   inp,
   Document<GraphqlxSlice<'inp, Src>>,
   {
+    // An empty input holds no entry to count against the repetition's minimum: it is refused at the
+    // end where the first would stand, as the lossless layer reports it and as `document_item`
+    // refuses the end of input behind nothing.
+    if peek_kind(inp)?.is_none() {
+      return unexpected_here(
+        inp,
+        Expectation::Production("a use item, a module, a definition or an extension"),
+      );
+    }
     let Spanned { span, data: entries }: Spanned<
       Vec<DocumentItem<GraphqlxSlice<'inp, Src>>>,
       SimpleSpan,
@@ -385,6 +456,7 @@ macro_rules! impl_document_api {
       where
         Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
         $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
+        <$slice as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
         GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>
           + DowncastRef<ContextualKeyword>,
         GraphqlxLexer<'inp, Src>: Lexer<
@@ -393,9 +465,11 @@ macro_rules! impl_document_api {
           Token = GraphqlxToken<'inp, Src>,
           Span = SimpleSpan,
           Offset = usize,
+          State = smear_lexer::graphqlx::syntactic::SyntacticState,
         >,
         Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
         GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<$slice>>,
+        GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
       {
         $parser(inp)
       }

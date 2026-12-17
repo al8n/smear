@@ -90,7 +90,14 @@ bytes_1 = { package = "bytes", version = "1", default-features = false }
 packvec_0_1 = { package = "packvec", version = "0.1", default-features = false }
 derive_more = { version = "2", default-features = false, features = ["unwrap", "is_variant", "try_unwrap", "from", "into", "deref", "deref_mut", "as_ref", "display"] }
 
-tokora = { version = "0.13.2", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
+# tokora at a fixed commit, the head of its `feat/packvec-0.1` branch (a descendant of main's
+# 34ed789e) that holds the unreleased `packvec_0_1` feature, until a tokora release that contains it
+# is on crates.io; this
+# row then returns to a registry `version`. No `version` key sits beside `git`, on purpose: with
+# one, `cargo publish` would drop the git source and verify each package against the registry
+# release that key names, not the commit every build here uses. Without one, it refuses to
+# package, which is right while the pin stands.
+tokora = { git = "https://github.com/al8n/tokora", rev = "818229dbfd40076d5bee79931bbe7b5907fafda7", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
 
 paste = "1"
 thiserror = { version = "2", default-features = false }
@@ -101,13 +108,6 @@ smear-lexer = { path = "smear-lexer", version = "0.0.1", default-features = fals
 smear-parser = { path = "smear-parser", version = "0.0.1", default-features = false }
 smear-compiler = { path = "smear-compiler", version = "0.0.1", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive"] }
-
-# tokora's `packvec_0_1` feature is unreleased: smear builds against the head of tokora's
-# `feat/packvec-0.1` until tokora 0.14 ships, and a follow-up replaces this patch with the version
-# bump. A patch whose version does not match the requirement above is ignored with a warning, so
-# `cargo tree -i tokora -e features` must show the git source and the `packvec_0_1` feature.
-[patch.crates-io]
-tokora = { git = "https://github.com/al8n/tokora", rev = "818229dbfd40076d5bee79931bbe7b5907fafda7" }
 
 [workspace.lints.rust]
 # `priority = -1` because `unused_extern_crates` below is a MEMBER of this group, and cargo
