@@ -201,11 +201,13 @@ pub fn write<G: Generator + Sync + ?Sized>(
 /// Analyzes and generates `schema`, prints each warning as `cargo:warning=` lines, and writes the
 /// file to `<dir>/<file_name>`, returning its path.
 ///
-/// The whole of it runs on a thread it starts with a stack of [`STACK`] bytes: the analysis, the
+/// The computation runs on a thread it starts with a stack of [`STACK`] bytes: the analysis, the
 /// generation, which parses each `@rust` string and prints each item, and the drops of what they
 /// made. So every platform's build script meets smear's own calibration, Windows', whose main
 /// thread has 1 MiB, included. The generator is shared with that thread, and so is `Sync`. A panic
-/// on that thread is resumed on the caller's.
+/// on that thread is resumed on the caller's. That thread answers owned text, the lines cargo reads
+/// and the file's, and the caller's thread writes them, to stdout and to the file: a build script
+/// that holds stdout's lock meanwhile still writes, since the lock is its own thread's.
 ///
 /// The file is written only when none is refused: the analysis's errors the generator waives, and
 /// honours, are passed over, and any other error, the analysis's or the walk's, writes nothing.
@@ -228,7 +230,9 @@ pub fn write_into<G: Generator + Sync + ?Sized>(
   options: &Options,
   file_name: &str,
 ) -> Result<PathBuf, Failed> {
-  on_stack(|| write_lines_into(dir, schema, limits, options, file_name, &mut io::stdout()))
+  let path = dir.join(file_name);
+  let built = on_stack(|| Ok(build(schema, limits, options, &path)))?;
+  publish(built, path, &mut io::stdout())
 }
 
 /// The stack of the build helper's thread, in bytes: 64 MiB. It holds smear's analysis, calibrated
@@ -270,24 +274,30 @@ fn on_stack<T: Send>(work: impl FnOnce() -> Result<T, Failed> + Send) -> Result<
   })
 }
 
-/// [`write_into`]'s work, on the caller's thread, the lines cargo reads written to `out`.
-pub(crate) fn write_lines_into<G: Generator + ?Sized>(
-  dir: &Path,
+/// What the build's thread answers: owned text, for the caller's thread to write.
+pub(crate) struct Built {
+  /// The lines cargo reads, `cargo:warning=` lines, in order.
+  lines: Vec<String>,
+  /// The file's text, or, when the build fails, the errors rendered.
+  file: Result<String, String>,
+}
+
+/// [`write_into`]'s computation, on the build's thread: the analysis, the generation, and the text
+/// of every line and of the file, the file's path, `path`, named in them.
+pub(crate) fn build<G: Generator + ?Sized>(
   schema: &Schema<'_, G>,
   limits: &Limits,
   options: &Options,
-  file_name: &str,
-  out: &mut dyn Write,
-) -> Result<PathBuf, Failed> {
+  path: &Path,
+) -> Built {
   let analysis = schema.analyze(limits, options);
   let output = schema.generate(&analysis);
   let warning_count = output.warning_count();
   let (file, walked) = output.into_parts();
-  let path = dir.join(file_name);
   let model = analysis.model();
   let omitted = Omitted::of(&walked, warning_count).map(|omitted| {
     omitted.block(
-      &path,
+      path,
       model.package(model.root_package()).name(),
       limits.max_diagnostics(),
     )
@@ -307,29 +317,48 @@ pub(crate) fn write_lines_into<G: Generator + ?Sized>(
   diagnostics.merge(walked);
 
   let texts = schema.bind(&analysis);
-  let Some(file) = file else {
-    let mut rendered = render(&diagnostics, &texts, model);
-    if let Some(omitted) = omitted {
-      if !rendered.is_empty() {
-        rendered.push('\n');
+  let lines = warning_lines(&diagnostics, &texts, model);
+  match file {
+    None => {
+      let mut rendered = render(&diagnostics, &texts, model);
+      if let Some(omitted) = omitted {
+        if !rendered.is_empty() {
+          rendered.push('\n');
+        }
+        rendered.push_str(&omitted);
       }
-      rendered.push_str(&omitted);
+      Built {
+        lines,
+        file: Err(rendered),
+      }
     }
+    Some(file) => Built {
+      lines: lines
+        .into_iter()
+        .chain(omitted.iter().flat_map(|omitted| cargo_warnings(omitted)))
+        .collect(),
+      file: Ok(file),
+    },
+  }
+}
+
+/// [`write_into`]'s writes, on the caller's thread: `built`'s lines to `out`, then, when the build
+/// did not fail, its file to `path`.
+pub(crate) fn publish(built: Built, path: PathBuf, out: &mut dyn Write) -> Result<PathBuf, Failed> {
+  let file = match built.file {
     // The schema's errors stand first, whatever stdout does.
-    return Err(
-      match print_lines(out, warning_lines(&diagnostics, &texts, model)) {
+    Err(rendered) => {
+      return Err(match print_lines(out, built.lines) {
         Ok(()) => Failed::new(rendered),
         Err(error) => Failed::io(
           format!("{rendered}\nerror: could not write the warnings to stdout: {error}"),
           error,
         ),
-      },
-    );
+      });
+    }
+    Ok(file) => file,
   };
-  let lines = warning_lines(&diagnostics, &texts, model)
-    .into_iter()
-    .chain(omitted.iter().flat_map(|omitted| cargo_warnings(omitted)));
-  print_lines(out, lines).map_err(|error| {
+  print_lines(out, built.lines).map_err(|error| {
     Failed::io(
       format!(
         "error: could not write the warnings to stdout, so {} is not written: {error}",

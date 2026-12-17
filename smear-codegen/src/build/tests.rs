@@ -733,15 +733,9 @@ fn a_write_to_stdout_that_fails_is_returned() {
     &[],
   );
   let schema = Schema::new(&generator, &root, &[]);
-  let failed = write_lines_into(
-    &scratch.0,
-    &schema,
-    &Limits::new(),
-    &Options::new(),
-    "out.rs",
-    &mut Closed,
-  )
-  .unwrap_err();
+  let path = scratch.0.join("out.rs");
+  let built = build(&schema, &Limits::new(), &Options::new(), &path);
+  let failed = publish(built, path, &mut Closed).unwrap_err();
   assert_eq!(
     failed.io_error().map(std::io::Error::kind),
     Some(std::io::ErrorKind::BrokenPipe)
@@ -760,15 +754,9 @@ fn a_write_to_stdout_that_fails_is_returned() {
     &[],
   );
   let schema = Schema::new(&generator, &root, &[]);
-  let failed = write_lines_into(
-    &scratch.0,
-    &schema,
-    &Limits::new(),
-    &Options::new(),
-    "out.rs",
-    &mut Closed,
-  )
-  .unwrap_err();
+  let path = scratch.0.join("out.rs");
+  let built = build(&schema, &Limits::new(), &Options::new(), &path);
+  let failed = publish(built, path, &mut Closed).unwrap_err();
   let text = failed.to_string();
   assert!(
     text.starts_with("warning[smear::codegen::left-out]"),
@@ -1019,4 +1007,64 @@ fn an_item_at_the_deepest_depth_prints_on_the_builds_stack() {
     past,
     format!("{}pub struct Unit ;\n", INDENT.repeat(MAX_DEPTH + 1))
   );
+}
+
+/// The variable that makes a run of this binary the build of
+/// [`a_build_that_holds_stdout_completes`], into the directory it names.
+const HELD: &str = "SMEAR_CODEGEN_STDOUT_HELD";
+
+#[test]
+fn a_build_that_holds_stdout_completes() {
+  if let Some(dir) = std::env::var_os(HELD) {
+    // A build script that holds stdout's lock across the build, which writes a warning to it.
+    let guard = std::io::stdout().lock();
+    let generator = library();
+    let root = package(
+      "app",
+      &[(
+        "schema.graphqlx",
+        "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\n",
+      )],
+      &[],
+    );
+    let schema = Schema::new(&generator, &root, &[]);
+    write_into(
+      Path::new(&dir),
+      &schema,
+      &Limits::new(),
+      &Options::new(),
+      "out.rs",
+    )
+    .expect("the build writes the file");
+    drop(guard);
+    return;
+  }
+  // Run in a child of this binary, which a build that waits on the lock would never let end.
+  let scratch = Scratch::new("held");
+  let mut child = std::process::Command::new(std::env::current_exe().expect("this binary"))
+    .args([
+      "--exact",
+      "build::tests::a_build_that_holds_stdout_completes",
+      "--nocapture",
+      "--test-threads=1",
+    ])
+    .env(HELD, &scratch.0)
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .expect("the child starts");
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+  let status = loop {
+    if let Some(status) = child.try_wait().expect("the child is waited on") {
+      break status;
+    }
+    if std::time::Instant::now() > deadline {
+      let _ = child.kill();
+      let _ = child.wait();
+      panic!("the build that holds stdout's lock did not end in 60 seconds");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+  };
+  assert!(status.success(), "{status}");
+  assert!(scratch.0.join("out.rs").exists());
 }
