@@ -971,10 +971,18 @@ impl Of {
 ///
 /// `flow` is where a run stands behind the tokens taken, which a taken token moves; it is
 /// [`Flow::start`] at the head, and a member's or a closer's does not move.
+fn takes(
+  goes: Goes,
+  at: usize,
+  kind: Kind,
+  spelled: Option<Keyword>,
+  flow: &mut Flow,
+) -> Option<bool> {
       kind => run_takes(of, kind, spelled, flow),
     Goes::Run(of @ Of::Values) => match kind {
       kind => run_takes(of, kind, spelled, flow),
     },
+}
 
 /// [`takes`] for a run of `of`, past the brackets: where `flow` goes on with the token, it takes
 /// it; where the production is written with the token and cannot take it there, the token violates
@@ -990,14 +998,30 @@ fn run_takes(of: Of, kind: Kind, spelled: Option<Keyword>, flow: &mut Flow) -> O
   }
 }
 
+    None,
     &mut Flow::Fresh,
+    behind
+      .iter()
+      .any(|token| !settles.reads_on(token.kind, token.spelled))
+      || self.ended != Ended::Read
+
   /// Where the production stands behind the tokens read: what the next token follows.
   flow: Flow,
 
+  /// The decision of a head of `kind`, spelled `spelled`, a description's where `described`,
+  /// against `goes`, before a token behind it is read: `None` where the production goes on past
+  /// the head itself, which settles it with nothing read.
+  fn new(goes: Goes, kind: Kind, spelled: Option<Keyword>, described: bool) -> Option<Self> {
     let mut flow = Flow::start(goes);
     let stopped = !takes(goes, 0, kind, spelled, &mut flow)?;
       flow,
+  }
 
+  /// Whether the decision reads on behind a token of `kind`, spelled `spelled`, the next it reads,
+  /// as the loop in [`item_start`] does: not at a token the production goes on past, which decides
+  /// it, and behind a token it stops at, only to the token behind the keyword.
+  fn reads_on(&mut self, kind: Kind, spelled: Option<Keyword>) -> bool {
+  }
 // ---------------------------------------------------------------------------------------------
 // The wrappers. Each one binds this dialect's tables to `crate::lossless::recover`'s logic and adds
 // nothing else; the `lossless_production!` bundle is what makes them nameable from a production

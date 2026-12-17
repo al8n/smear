@@ -3621,6 +3621,47 @@ mod lossless {
     }
   }
 
+  /// A `::` behind a value that completes and is no path, a `true`, a `false`, a `null` or a
+  /// string, starts a value, and both layers refuse it at the `::` as `leading-path-separator`. The
+  /// lossless layer's look-ahead behind a keyword read as a value took that `::` for the
+  /// continuation of a path, read on to the `=`, and began an item at the keyword, so the first
+  /// error it lent was an unexpected token at the `=`.
+  #[test]
+  fn a_separator_behind_a_literal_is_one_code_in_both_layers() {
+    const LEADING: &str = "smear::syntax::leading-path-separator";
+    for text in [
+      "const X:T=[type true::=]",
+      "const X:T=[type false::=]",
+      "const X:T=[type null::=]",
+      "const X:T=[use\"\"::=]",
+    ] {
+      let at = text.find("::").expect("the separator");
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first(),
+        Some(&(String::from(LEADING), at..at + 2)),
+        "{text}: {errors:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(LEADING), at..at + 2)),
+        "{text}"
+      );
+    }
+  }
+
+  /// The control of [`a_separator_behind_a_literal_is_one_code_in_both_layers`]: a `::` behind a
+  /// path's name goes on with the path, so a keyword read as a value in front of one is no item,
+  /// and neither layer reports anything.
+  #[test]
+  fn a_separator_behind_a_path_goes_on_with_it() {
+    for text in ["const X:T=[type a::b]", "const X:T=[type a::b::c]"] {
+      let errors = lent(&Lossless::new(), text);
+      assert!(errors.is_empty(), "{text}: {errors:?}");
+      assert_eq!(syntactic_first(text), None, "{text}");
+    }
+  }
+
   /// A token a run's production is written with and cannot take where it stands is the run's first
   /// error in both layers, at that token. The lossless layer's look-ahead behind a keyword read it
   /// as the continuation of the type arguments the run reads, took the token, read on to the one
