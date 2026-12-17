@@ -1,12 +1,11 @@
-use ::fulmar::proto::h1::{Connection, General, Item, Server};
+use ::fulmar::proto::h1::{BodyPlan, Connection, General, Item, Server};
 
 use super::{ExchangeId, PartId, UploadId};
 
-/// The ids of the exchanges one server connection reads from a pipelined pair of requests.
-/// `ExchangeId` has no public constructor, so a real connection is the only source.
-fn exchanges() -> Vec<ExchangeId> {
-  let input = b"GET / HTTP/1.1\r\nHost: h\r\n\r\nGET /2 HTTP/1.1\r\nHost: h\r\n\r\n";
-  let mut connection = Connection::<Server, General>::new();
+const LENGTH_0: &[(&str, &[u8])] = &[("Content-Length", b"0")];
+
+/// Feeds `input` and returns the exchanges whose head it yielded, and how many bytes were consumed.
+fn heads(connection: &mut Connection<Server, General>, input: &[u8]) -> (Vec<ExchangeId>, usize) {
   let mut items = connection.handle(input);
   let mut seen = Vec::new();
   while let Some(item) = items.next().unwrap() {
@@ -14,7 +13,43 @@ fn exchanges() -> Vec<ExchangeId> {
       seen.push(exchange);
     }
   }
-  seen
+  (seen, items.consumed())
+}
+
+/// The ids of the first two exchanges one server connection reads. `ExchangeId` has no public
+/// constructor, so a real connection is the only source.
+///
+/// h1-proto keeps a pipelined request unconsumed until the response before it is written (RFC 9112
+/// §9.3.2), so the second head comes from offering the held bytes again after a response.
+fn exchanges() -> [ExchangeId; 2] {
+  let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  let pipelined = [request.as_slice(), request.as_slice()].concat();
+  let mut connection = Connection::<Server, General>::new();
+
+  let (first, consumed) = heads(&mut connection, &pipelined);
+  assert_eq!(
+    first.len(),
+    1,
+    "expected the first request's head alone, with the pipelined one held back until a response"
+  );
+  assert_eq!(
+    consumed,
+    request.len(),
+    "expected exactly the first request consumed, and the second left in the buffer"
+  );
+
+  let mut out = [0u8; 64];
+  connection
+    .send_response(200, b"OK", LENGTH_0, BodyPlan::None, &mut out)
+    .unwrap();
+
+  let (second, _) = heads(&mut connection, pipelined.get(consumed..).unwrap());
+  assert_eq!(
+    second.len(),
+    1,
+    "expected the held request's head once the response before it was written"
+  );
+  [first[0], second[0]]
 }
 
 #[test]
