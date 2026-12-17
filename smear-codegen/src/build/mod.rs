@@ -60,8 +60,11 @@
 //! The module holds nothing else: the generated items reach one another through it.
 
 use std::{
-  fmt,
+  ffi::OsString,
+  fmt, fs,
+  io::{self, Write as _},
   path::{Path, PathBuf},
+  sync::atomic::{AtomicUsize, Ordering},
 };
 
 use smear_compiler::graphqlx::{
@@ -259,13 +262,75 @@ pub fn write_into<G: Generator + ?Sized>(
   for line in lines {
     println!("{line}");
   }
-  std::fs::write(&path, file).map_err(|error| {
+  write_whole(&path, file.as_bytes()).map_err(|error| {
     Failed::new(format!(
       "error: the file {} could not be written: {error}",
       path.display()
     ))
   })?;
   Ok(path)
+}
+
+/// Writes `bytes` to `path` whole or not at all: into a new file beside it, renamed over it once
+/// every byte is written, so that a write that fails, on a full disk among others, leaves the file
+/// that was there as it was. The new file is removed when either step fails.
+fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+  write_whole_with(path, |file| file.write_all(bytes))
+}
+
+/// [`write_whole`], with `fill` writing the new file.
+fn write_whole_with(
+  path: &Path,
+  fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+  let (temporary, mut file) = beside(path)?;
+  let written = fill(&mut file).map_err(|error| directory::failed("write", &temporary, error));
+  drop(file);
+  let done = written.and_then(|()| {
+    fs::rename(&temporary, path)
+      .map_err(|error| directory::failed("rename the new file over", path, error))
+  });
+  if done.is_err() {
+    let _ = fs::remove_file(&temporary);
+  }
+  done
+}
+
+/// A new file in `path`'s directory, named for `path`'s file and for this process, created so that
+/// it takes no file that is there: its path, and the file, open to write.
+fn beside(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+  /// The tries a name taken already is passed over for.
+  const TRIES: usize = 64;
+  /// Numbers the new files of this process, so that two writes never pick one name.
+  static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+  let Some(name) = path.file_name() else {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidInput,
+      format!("the path {} names no file", path.display()),
+    ));
+  };
+  let directory = path.parent().unwrap_or_else(|| Path::new(""));
+  let mut tries = 0;
+  loop {
+    let mut temporary = OsString::from(".");
+    temporary.push(name);
+    temporary.push(format!(
+      ".{}.{}.tmp",
+      std::process::id(),
+      NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary = directory.join(temporary);
+    match fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .open(&temporary)
+    {
+      Ok(file) => return Ok((temporary, file)),
+      Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tries < TRIES => tries += 1,
+      Err(error) => return Err(directory::failed("create", &temporary, error)),
+    }
+  }
 }
 
 /// The warnings of `diagnostics`, rendered, as the lines `cargo:warning=<line>` that cargo prints

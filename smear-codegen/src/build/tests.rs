@@ -352,6 +352,57 @@ fn write_into_writes_only_without_errors() {
   assert!(!scratch.0.join("bad.rs").exists());
 }
 
+/// The names of the entries of `dir`, sorted.
+fn entries(dir: &std::path::Path) -> Vec<String> {
+  let mut names: Vec<String> = fs::read_dir(dir)
+    .unwrap()
+    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+    .collect();
+  names.sort();
+  names
+}
+
+#[test]
+fn the_file_is_written_whole_or_not_at_all() {
+  let scratch = Scratch::new("whole");
+  let path = scratch.0.join("out.rs");
+  fs::write(&path, "the previous output\n").unwrap();
+
+  // A write that fails partway, as on a full disk, leaves the previous file, and nothing beside it.
+  let error = write_whole_with(&path, |file| {
+    std::io::Write::write_all(file, b"half of the ")?;
+    Err(std::io::Error::new(
+      std::io::ErrorKind::StorageFull,
+      "the disk is full",
+    ))
+  })
+  .unwrap_err();
+  assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+  assert!(error.to_string().starts_with("could not write "), "{error}");
+  assert_eq!(fs::read_to_string(&path).unwrap(), "the previous output\n");
+  assert_eq!(entries(&scratch.0), ["out.rs"]);
+
+  // One that succeeds replaces the file, and leaves nothing beside it.
+  let generator = library();
+  let root = package("app", &[("schema.graphqlx", "scalar Money\n")], &[]);
+  let schema = Schema::new(&generator, &root, &[]);
+  let written = write_into(
+    &scratch.0,
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    "out.rs",
+  )
+  .unwrap();
+  assert_eq!(written, path);
+  assert!(
+    fs::read_to_string(&path)
+      .unwrap()
+      .contains("pub enum Scope {}")
+  );
+  assert_eq!(entries(&scratch.0), ["out.rs"]);
+}
+
 #[test]
 fn waived_errors_are_not_rendered_beside_a_walk_error() {
   let scratch = Scratch::new("waived");
