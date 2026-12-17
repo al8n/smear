@@ -876,3 +876,10 @@ lossless_production! {
 }
   expressions;
 
+  /// Only malformed input asks it: a `{` behind delimiters left open. The query behind `depth`
+  /// lists left open is read ahead once in all, at any depth, and at most [`LOOK_AHEAD_CAP`] tokens
+  /// that are no trivia: the lists unwind at the one head one after another, and the answer at that
+  /// head is kept by its offset (`list_ends_at_item`'s `decided`), so the lists enclosing the
+  /// innermost reuse it and read nothing again. The lists of one type share the one closer and
+  /// policy, so the kept answer is the one each would have read. The test
+  /// `nested_open_lists_ask_a_shorthand_query_once_in_total` holds it (al8n/smear#326).

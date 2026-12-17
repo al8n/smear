@@ -141,7 +141,7 @@ use tokora::SimpleSpan;
 ///
 /// | bound | from | value |
 /// |---|---|---|
-/// | lower: the deepest tree the doors were measured to produce | `WORST_DOOR_GREEN_TREE` | **516** |
+/// | lower: the deepest clean tree the doors produce | `WORST_DOOR_GREEN_TREE` | **771** |
 /// | upper: none | — | — |
 ///
 /// The assertion below keeps `WORST_DOOR_GREEN_TREE` under this constant, and `MAX_DOOR_BRACKETS`
@@ -184,6 +184,19 @@ pub const MAX_GREEN_DEPTH: usize = 1024;
 /// | map `map!{ k => map!{ k => … } }` | 254 | **771** | 3.024 |
 /// | list `[[…]]`, set, parenthesis, a block inside the block | 254 | 517 | 2.024 |
 ///
+/// GraphQLx's doors now clamp a ceiling below `HARD_MAX`, to a maximum of the dialect's own, so its
+/// rows here are what its chains build at `HARD_MAX`'s ceiling: deeper than its doors produce, and
+/// a bound on them from above.
+///
+/// **These tables are of clean parses, and 771 is the worst clean tree, not the worst tree.** A
+/// parse that recovers can build deeper. Inside a GraphQLx `const { … }` block a `{` that stands
+/// where a type argument should is read as an object inside an `Error`, and one turn of that path,
+/// `A<{a: …` left open, opens seven nodes (`TypedObjectValue`, `TypePath`, `TypeGenerics`,
+/// `Error`, `ObjectValue`, `ObjectField` and `Expression`) for two levels of the parse's budget:
+/// 3.5 levels a bracket, about 900 at `HARD_MAX`'s 256 and about 340 at GraphQLx's own wall.
+/// That is counted from the productions and not run, and no other place a block wraps a bracket in
+/// an `Error` was found above 3.5. It is `GREEN_LEVELS_PER_BRACKET` that bounds a recovered tree,
+/// and not the 771.
 ///
 /// **The number is recorded rather than computed.** The assertions use `GREEN_LEVELS_PER_BRACKET`,
 /// an integer above every row of these tables, rather than a formula fitted to one row.
@@ -191,8 +204,9 @@ const WORST_DOOR_GREEN_TREE: usize = 771;
 
 /// Green levels one open bracket can add to the tree.
 ///
-/// Three, where the worst row of `WORST_DOOR_GREEN_TREE`'s table measures 2.020. It is the
-/// coefficient the crate root's assertion uses through `MAX_DOOR_BRACKETS`.
+/// Four, where the worst row of `WORST_DOOR_GREEN_TREE`'s tables per bracket is 3.024 and the
+/// recovered path it describes reaches 3.5. It is the coefficient the crate root's assertion uses
+/// through `MAX_DOOR_BRACKETS`.
 const GREEN_LEVELS_PER_BRACKET: usize = 4;
 
 /// The deepest bracket ceiling a lossless door may clamp to and still produce a tree these walks
