@@ -1439,6 +1439,11 @@ const FIXTURES: &[(&str, &str)] = &[
      m: T = set!{ P { x: 1 } U(1) } n: T = map!{ P { x: 1 } => U(1) } \
      }",
   ),
+  // A block that holds a float and a boolean, and a block in a set, in an object's field and in a
+  // typed value: the corpus's blocks hold the other operands, the six forms whose members are
+  // expressions there among them, and stand only in a default, a list, a map entry and a
+  // directive's argument.
+  (
     "a_block_in_every_position_and_every_operand_the_corpus_leaves_out",
     "input I { \
      a: T = const { 1.5 } b: T = const { true } c: T = set!{ const { 1 } } \
@@ -1446,6 +1451,7 @@ const FIXTURES: &[(&str, &str)] = &[
      f: T = const { [1, 2] } g: T = const { set!{ 1 } } h: T = const { map!{ 1 => 2 } } \
      i: T = const { { x: 1 } } j: T = const { P { x: 1 } } k: T = const { U(1) } \
      }",
+  ),
   // Every item kind a module's body holds and the corpus never puts in one — four type
   // definitions, a directive definition, a schema, and seven of the eight extensions — beside a
   // scalar, which the corpus writes in a module only as its one item. The corpus writes a module's

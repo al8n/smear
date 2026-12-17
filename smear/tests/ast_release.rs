@@ -345,6 +345,22 @@ fn a_deep_typed_object_is_released() {
   });
 }
 
+/// A `const { … }` block holds one value, which may be a block inside it, and its constructor is
+/// public, so a caller nests one however deep with a loop and no parser in sight. The value stands
+/// in place in its node, behind the `Nest` the node holds it in, which is what releases it.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_deep_const_block_is_released() {
+  on_a_small_stack(|| {
+    let mut value: x::ConstInputValue<&str> =
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+    for _ in 0..DEPTH {
+      value = x::ConstInputValue::Block(x::ConstBlock::new(span(), value));
+    }
+    release(value);
+  });
+}
+
 /// A field's optional nested set, which is how a query nests.
 #[cfg(feature = "graphql")]
 #[test]
