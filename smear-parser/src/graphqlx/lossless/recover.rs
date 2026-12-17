@@ -618,8 +618,8 @@ fn is_sync_point(kind: Kind) -> bool {
 
 /// Where a document loop is willing to restart after an entry failed: the head of another entry.
 ///
-/// **Fifteen spellings against GraphQL's thirteen** — `use` and `mod` are the extra two, and the
-/// absence of either would cost every such entry after a broken definition. `extend` is in the set
+/// **Sixteen spellings against GraphQL's thirteen** — `use`, `mod` and `const` are the extra three,
+/// and the absence of any would cost every such entry after a broken definition. `extend` is in the set
 /// for the reason GraphQL's is: an extension is an entry even though it is not a definition. The
 /// set is shared by the three roots, so the executable root restarts at a `mod` too, and reports
 /// it there.
@@ -651,6 +651,9 @@ fn is_definition_start(kind: Kind, keyword: Option<Keyword>) -> bool {
   }
 }
 
+/// Whether `keyword` is one of the sixteen spellings [`is_definition_start`] restarts a root at.
+        | Keyword::Const
+
 /// GraphQLx's **four** delimiter pairs, for the recovery scans' depth counting.
 ///
 /// The pair identity is a `u8` rather than a bespoke enum because a scan asks it one thing:
@@ -675,8 +678,8 @@ fn delimiters(kind: &Kind) -> Balance<u8> {
   }
 }
 
-/// Whether `keyword` opens an item of a module's body: a `use` item, a module, a type-system
-/// definition or an extension.
+/// Whether `keyword` opens an item of a module's body: a `use` item, a module, a constant, a
+/// type-system definition or an extension.
 ///
 /// The SDL root's entries, which is what a body holds. An executable definition's keyword is not
 /// among them, so a query or a fragment in a body is junk between two items.
@@ -687,6 +690,7 @@ pub(crate) const fn starts_mod_item(keyword: Option<Keyword>) -> bool {
     Some(
       Keyword::Use
         | Keyword::Mod
+        | Keyword::Const
         | Keyword::Extend
         | Keyword::Schema
         | Keyword::Directive

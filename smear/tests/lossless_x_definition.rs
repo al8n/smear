@@ -251,6 +251,48 @@ fn a_definition_holds_its_default_behind_its_last_part() {
   );
 }
 
+/// A constant and a type alias, each one definition: a constant's name is a `DefinitionName`, and
+/// its value a `DefaultValue`; an alias's type follows its `=` directly.
+#[test]
+fn a_constant_and_an_alias_are_definitions() {
+  assert_eq!(
+    kinds!(parse_type_system_definition, "const KB: u32 = 1024"),
+    vec![
+      K::Root,
+      K::ConstDefinition,
+      K::DefinitionName,
+      K::DefinitionTypePath,
+      K::Path,
+      K::DefaultValue,
+      K::IntValue
+    ]
+  );
+  assert!(!parse_type_system_definition("const KB: u32 = 1024").has_errors());
+  assert_eq!(
+    kinds!(parse_type_system_definition, "type Ids = [id!]"),
+    vec![
+      K::Root,
+      K::TypeAliasDefinition,
+      K::DefinitionName,
+      K::ListType,
+      K::DefinitionTypePath,
+      K::Path
+    ]
+  );
+  assert!(!parse_type_system_definition("type Ids = [id!]").has_errors());
+  // A constant's generics are refused once and read whole; a missing part is reported once.
+  for src in [
+    "const MAX<T>: T = 1",
+    "const X = 1",
+    "const X T = 1",
+    "type A =",
+  ] {
+    let tree = parse_type_system_definition(src);
+    assert_eq!(tree.diagnostics().len(), 1, "{src:?}");
+    assert_eq!(text!(parse_type_system_definition, src), src);
+  }
+}
+
 /// The kinds of the document's children at the mixed root, nodes and tokens.
 fn document_children(src: &str) -> Vec<K> {
   parse_document(src)
