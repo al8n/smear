@@ -24,6 +24,7 @@ const ZERO: &str = "smear::graphqlx::nonzero-zero";
 const COLLECTION: &str = "smear::graphqlx::collection-literal";
 const NON_ZERO_ARG: &str = "smear::graphqlx::nonzero-argument";
 const SHADOWED: &str = "smear::graphqlx::shadowed-primitive";
+const LIMIT: &str = "smear::graphqlx::resource-limit";
 const NO_QUERY_ROOT: &str = "smear::schema::missing-query-root-operation-type";
 
 fn analyze_with_options(text: &str, options: &Options) -> Analysis {
@@ -662,18 +663,79 @@ input Use @tag<u8> {
     other => panic!("expected Literal, got {other:?}"),
   }
 
-  for text in [
-    "input Box<T> { x: T = 1u8 }\ninput Use { a: Box<u16> }\n",
-    "input Box<T> { x: T = 1u8 }\ninput Use { a: Box<f64> }\n",
-    "input Box<T> { x: T = 1u8 }\ninput Use { a: Box<i8> }\n",
-    "input BoxC<T> { c: T = 'a' }\ninput Use { a: BoxC<string> }\n",
-    "directive @tag<T>(v: T = 1u8) on INPUT_OBJECT\ninput Use @tag<u16> { a: i32 }\n",
+  for (text, actual, expected) in [
+    (
+      "input Box<T = u8> { x: T = 1u8 }\ninput Use { a: Box<u16> }\n",
+      "u8",
+      "u16",
+    ),
+    (
+      "input Box<T> { x: T = 1u8 }\ninput Use { a: Box<f64> }\n",
+      "u8",
+      "f64",
+    ),
+    (
+      "input Box<T> { x: T = 1u8 }\ninput Use { a: Box<NonZero<u16>> }\n",
+      "u8",
+      "NonZero<u16>",
+    ),
+    (
+      "input Box<T> { xs: [T] = [1u8, 2u32] }\ninput Use { a: Box<u16> }\n",
+      "u8",
+      "u16",
+    ),
+    (
+      "input Box<T> { x: T = [1u8, 2u16] }\ninput Use { a: Box<bytes> }\n",
+      "u16",
+      "u8",
+    ),
+    (
+      "directive @tag<T = u8>(v: T = 1u8) on INPUT_OBJECT\ninput Use @tag<u16> { a: i32 }\n",
+      "u8",
+      "u16",
+    ),
+    (
+      "input Box<T> { x: T = 1u8 }\ninput Wrap<U> { b: Box<U> }\ninput Use { w: Wrap<u16> }\n",
+      "u8",
+      "u16",
+    ),
+    (
+      "input Box<T> { x: T = 1u8 }\ndirective @d<T>(b: Box<T>) on INPUT_OBJECT\n\
+       input Use @d<u16>(b: {}) { a: i32 }\n",
+      "u8",
+      "u16",
+    ),
   ] {
     let analysis = analyze_text(text);
     let list = reported(&analysis);
     assert_eq!(list.len(), 1, "{text}: {list:#?}");
     assert_eq!(list[0].code().as_str(), DEFAULT, "{text}");
+    let help = list[0].help().expect("generic mismatch help");
+    assert!(
+      help.contains(actual) && help.contains(expected),
+      "{text}: help `{help}` must name `{actual}` and `{expected}`"
+    );
   }
+
+  let char_mismatch = "input BoxC<T> { c: T = 'a' }\ninput Use { a: BoxC<string> }\n";
+  let list = reported(&analyze_text(char_mismatch));
+  assert_eq!(list.len(), 1);
+  assert_eq!(list[0].code().as_str(), DEFAULT);
+
+  // Shadowing enum with a primitive's name qualifies the primitive in the mismatch help.
+  let shadowed_enum = "enum u8 { A }\ninput I { x: u8 = 1u8 }\n";
+  let analysis = analyze_text(shadowed_enum);
+  let list: Vec<&Diagnostic> = reported(&analysis)
+    .into_iter()
+    .filter(|d: &&Diagnostic| d.severity() == Severity::Error)
+    .collect();
+  assert_eq!(list.len(), 1, "{list:#?}");
+  assert_eq!(list[0].code().as_str(), DEFAULT);
+  let help = list[0].help().expect("shadowed primitive help");
+  assert!(
+    help.contains("^::core::u8") && help.contains("`u8`"),
+    "help `{help}` must qualify `^::core::u8`"
+  );
 
   let direct_arg =
     "directive @tag<T>(v: T = 1u8) on INPUT_OBJECT\ninput Use @tag<u8>(v: 2u16) { a: i32 }\n";
@@ -951,6 +1013,51 @@ input I {
     found(&analysis),
     [(UNDEFINED_TYPE, after(schema, root_text, "1", "u7"))]
   );
+
+  // Nested suffixes consume `Limits::max_definitions` in source order: with one primitive slot
+  // left, `u8` (first) is retained, `u16` (second) is dropped, and `resource-limit` points at
+  // `2u16`.
+  let base_defs = analyze_text("scalar Any\ninput I { a: Any = 1 }\n")
+    .model()
+    .defs()
+    .len();
+  let tight = Limits::new().with_max_definitions(base_defs + 1);
+  for (text, before) in [
+    ("scalar Any\ninput I { a: Any = [1u8, 2u16] }\n", "1u8, "),
+    (
+      "scalar Any\ninput I { a: Any = set!{ 1u8, 2u16 } }\n",
+      "1u8, ",
+    ),
+    (
+      "scalar Any\ninput I { a: Any = map!{ 1u8 => 2u16 } }\n",
+      "1u8 => ",
+    ),
+    (
+      "scalar Any\ninput I { a: Any = { a: 1u8, b: 2u16 } }\n",
+      "b: ",
+    ),
+  ] {
+    let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+      .with_files([SourceFile::new("schema.graphqlx", text)]);
+    let analysis = analyze(&root, &[], &tight, &Options::new());
+    let schema = schema_file(&analysis);
+    let builtins = analysis.model().builtins();
+    assert!(
+      builtins.primitive(Primitive::unsigned(8)).is_some(),
+      "{text}: u8 must be retained first"
+    );
+    assert_eq!(
+      builtins.primitive(Primitive::unsigned(16)),
+      None,
+      "{text}: u16 must be dropped over limit"
+    );
+    assert_eq!(
+      found(&analysis),
+      [(LIMIT, after(schema, text, before, "2u16"))],
+      "{text}: {:#?}",
+      reported(&analysis)
+    );
+  }
 }
 
 /// `char` literals decode escapes and surrogate pairs into `ValueKind::Char`, fit `string` and

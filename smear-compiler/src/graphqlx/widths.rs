@@ -342,7 +342,7 @@ impl<'p> Widths<'p> {
           // `UsePrefix` is `#[non_exhaustive]`: counted, as an unknown definition is.
           _ => self.unknown = self.unknown.saturating_add(1),
         },
-        UseTreeKind::Group(trees) => stack.extend(trees.as_slice()),
+        UseTreeKind::Group(trees) => stack.extend(trees.as_slice().iter().rev()),
         // A glob binds the names its module has, each written where it is used.
         UseTreeKind::Glob => {}
         // `UseTreeKind` is `#[non_exhaustive]`: counted, as an unknown definition is.
@@ -415,7 +415,7 @@ impl<'p> Widths<'p> {
         Type::Path(path) => {
           self.path(path.path());
           if let Some(arguments) = path.type_generics() {
-            stack.extend(arguments.params());
+            stack.extend(arguments.params().iter().rev());
           }
         }
         Type::List(list) => stack.push(list.ty()),
@@ -459,16 +459,16 @@ impl<'p> Widths<'p> {
         | ConstInputValue::Id(_)
         | ConstInputValue::Expression(_) => self.form(*value.as_span()),
         ConstInputValue::Enum(path) => self.path(path.source()),
-        ConstInputValue::List(list) => stack.extend(list.values()),
-        ConstInputValue::Set(set) => stack.extend(set.values()),
+        ConstInputValue::List(list) => stack.extend(list.values().iter().rev()),
+        ConstInputValue::Set(set) => stack.extend(set.values().iter().rev()),
         ConstInputValue::Map(map) => {
-          for entry in map.entries() {
-            stack.push(entry.key());
+          for entry in map.entries().iter().rev() {
             stack.push(entry.value());
+            stack.push(entry.key());
           }
         }
         ConstInputValue::Object(object) => {
-          for field in object.fields() {
+          for field in object.fields().iter().rev() {
             stack.push(field.value());
           }
         }

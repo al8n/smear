@@ -615,6 +615,7 @@ pub(crate) fn coerce(
     runs: Vec::new(),
     counts: BTreeMap::new(),
     unfit: BTreeSet::new(),
+    mismatches: BTreeMap::new(),
     counting: Vec::new(),
     frames: Vec::new(),
     met: false,
@@ -840,11 +841,35 @@ struct OmittedArgument {
 enum Checked {
   /// Each holds.
   Fits,
-  /// The recorded row at this index, the first in the walk's order, does not hold: a value that
-  /// does not fit, or an argument left out that the arguments make required.
-  Unfit(u32),
+  /// The recorded row at `row`, the first in the walk's order, does not hold under `ty`: a value
+  /// that does not fit `ty`, or an argument left out that the arguments make required.
+  Unfit(UnfitRow),
   /// A limit stopped the check before it was known.
   Stopped(Stop),
+}
+
+/// A recorded row that does not hold under an instantiation's arguments: [`Checked::Unfit`]'s
+/// payload.
+#[derive(Clone, Copy)]
+struct UnfitRow {
+  /// The recorded row's index.
+  row: u32,
+  /// The row's type rebuilt under the instantiation's arguments.
+  ty: TyId,
+}
+
+/// The first suffixed number mismatch a judged count met: kept beside [`Coercion::unfit`] so a
+/// generic instantiation or omitted-default report can name both types in its help.
+#[derive(Clone, Copy)]
+struct SuffixedMismatch {
+  /// The failing suffixed literal node.
+  node: u32,
+  /// The source `node` is written in.
+  source: u32,
+  /// The type expected at `node`.
+  expected: Option<TyId>,
+  /// Whether `node` failed as an element of a `bytes` list (expected `u8`).
+  byte: bool,
 }
 
 /// A default's count: how many rows a copy of it makes, or why no copy is made.
@@ -932,6 +957,7 @@ struct Frame {
   rows: u32,
   judged: bool,
   fits: bool,
+  mismatch: Option<SuffixedMismatch>,
   poisoned: bool,
   owned: bool,
 }
@@ -1623,6 +1649,9 @@ struct Coercion<'c, 'p, 'x> {
   /// The counts, by the same key, made under a type their default is not written against whose
   /// copy does not fit it.
   unfit: BTreeSet<CountKey>,
+  /// For each judged count in `unfit` whose failure met a suffixed number mismatch, the earliest
+  /// failing suffixed literal and its expected type, so generic reports carry the wrong-type help.
+  mismatches: BTreeMap<CountKey, SuffixedMismatch>,
   /// What the count being made has still to count: nodes, and reads of other counts.
   counting: Vec<Counted>,
   /// The defaults the count being made is counting: the one asked for first, and each later one
@@ -2049,7 +2078,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     match verdict {
       Checked::Fits => {}
-      Checked::Unfit(row) => self.report_unfit(at, def, row),
+      Checked::Unfit(unfit) => self.report_unfit(at, def, unfit),
       Checked::Stopped(stop) => self.report_unchecked(at, def, stop),
     }
   }
@@ -2079,7 +2108,10 @@ impl<'p> Coercion<'_, 'p, '_> {
         // Required where the arguments make its type non-null.
         Owed::Omitted(_) => {
           if self.builder.ty_non_null(under) {
-            return Checked::Unfit(dense(row));
+            return Checked::Unfit(UnfitRow {
+              row: dense(row),
+              ty: under,
+            });
           }
           continue;
         }
@@ -2090,7 +2122,10 @@ impl<'p> Coercion<'_, 'p, '_> {
             tree,
             ty: Some(under),
           }) {
-            return Checked::Unfit(dense(row));
+            return Checked::Unfit(UnfitRow {
+              row: dense(row),
+              ty: under,
+            });
           }
         }
         Count::Past => return Checked::Stopped(Stop::Steps),
@@ -2117,13 +2152,13 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// the code of the site it is written at, labelled at the value; or an argument an application
   /// leaves out that they make required, labelled at the application and at the argument's
   /// declaration.
-  fn report_unfit(&mut self, at: Location, def: DefId, row: u32) {
-    let Some(recorded) = self.recorded.get(row as usize).copied() else {
+  fn report_unfit(&mut self, at: Location, def: DefId, unfit: UnfitRow) {
+    let Some(recorded) = self.recorded.get(unfit.row as usize).copied() else {
       return;
     };
     let used = self.used(def);
     match recorded.owed {
-      Owed::Value(OwedValue { tree, site }) => self.report_value(at, &used, tree, site),
+      Owed::Value(OwedValue { tree, site }) => self.report_value(at, &used, tree, unfit.ty, site),
       Owed::Omitted(OmittedArgument {
         application,
         argument,
@@ -2132,9 +2167,9 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Reports, at `at`, a use `used` says begins the report with, that the value of the tree
-  /// `tree`, written at `site`, does not fit the type the use's type arguments give it: with the
-  /// site's code, labelled at the value.
-  fn report_value(&mut self, at: Location, used: &str, tree: u32, site: Site) {
+  /// `tree`, written at `site`, does not fit `ty`, the type the use's type arguments give it: with
+  /// the site's code, labelled at the value.
+  fn report_value(&mut self, at: Location, used: &str, tree: u32, ty: TyId, site: Site) {
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
     };
@@ -2147,13 +2182,14 @@ impl<'p> Coercion<'_, 'p, '_> {
       Excerpt(self.raw.text(source, node.span))
     );
     let (code, label) = site.refusal();
-    self.reporter.report(
-      Diagnostic::builder(code, at)
-        .message(message)
-        .primary_label(label)
-        .label(Location::new(source, node.span), "this value")
-        .build(),
-    );
+    let mut report = Diagnostic::builder(code, at)
+      .message(message)
+      .primary_label(label)
+      .label(Location::new(source, node.span), "this value");
+    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty: Some(ty) }) {
+      report = report.help(help);
+    }
+    self.reporter.report(report.build());
   }
 
   /// Reports, at `at`, a use `used` says begins the report with, that `argument`, which the
@@ -2445,7 +2481,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     if !fits && !*reported && !owned {
       *reported = true;
-      self.unfit_default(at, left.argument, tree);
+      self.unfit_default(at, left.argument, tree, ty);
       // The report owns each count beneath the default's that does not fit, whether or not a copy
       // is made (W:979); the default's own count is this application's omission alone.
       self.claim_beneath(CountKey { tree, ty });
@@ -2709,18 +2745,16 @@ impl<'p> Coercion<'_, 'p, '_> {
         } else {
           Count::Rows(frame.rows)
         };
-        self.counts.insert(
-          CountKey {
-            tree: frame.tree,
-            ty: frame.ty,
-          },
-          done,
-        );
+        let key = CountKey {
+          tree: frame.tree,
+          ty: frame.ty,
+        };
+        self.counts.insert(key, done);
         if !frame.fits {
-          self.unfit.insert(CountKey {
-            tree: frame.tree,
-            ty: frame.ty,
-          });
+          self.unfit.insert(key);
+          if let Some(mismatch) = frame.mismatch {
+            self.mismatches.insert(key, mismatch);
+          }
         }
         if self.frames.is_empty() {
           return done;
@@ -2728,10 +2762,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         // A copy that holds one that does not fit does not fit, but for one whose declaration
         // refuses it, which owns that.
         if !frame.fits && !frame.owned {
-          self.misfit_by(CountKey {
-            tree: frame.tree,
-            ty: frame.ty,
-          });
+          self.misfit_by(key);
         }
         // One that holds a copy of itself is poisoned.
         if frame.poisoned {
@@ -2830,6 +2861,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       rows: 0,
       judged,
       fits: true,
+      mismatch: None,
       poisoned: false,
       owned,
     });
@@ -2874,10 +2906,29 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
+  /// Records `mismatch` on the judged frame on top, keeping the earliest failing node within the
+  /// same source.
+  fn record_mismatch(&mut self, mismatch: SuffixedMismatch) {
+    let Some(frame) = self.frames.last_mut() else {
+      return;
+    };
+    if !frame.judged {
+      return;
+    }
+    let replace = match frame.mismatch {
+      None => true,
+      Some(prev) => prev.source == mismatch.source && mismatch.node < prev.node,
+    };
+    if replace {
+      frame.mismatch = Some(mismatch);
+    }
+  }
+
   /// The copy of the default counted on top does not fit because the one `child` counts does not,
   /// when it is judged: as [`misfit`](Self::misfit), and `child` kept beneath it, so that a report
   /// that owns the top one owns `child` too. Each read is kept once: a count is made once.
   fn misfit_by(&mut self, child: CountKey) {
+    let child_mismatch = self.mismatches.get(&child).copied();
     let Some(frame) = self.frames.last_mut() else {
       return;
     };
@@ -2885,6 +2936,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       return;
     }
     frame.fits = false;
+    if let Some(mismatch) = child_mismatch {
+      let replace = match frame.mismatch {
+        None => true,
+        Some(prev) => prev.source == mismatch.source && mismatch.node < prev.node,
+      };
+      if replace {
+        frame.mismatch = Some(mismatch);
+      }
+    }
     let parent = CountKey {
       tree: frame.tree,
       ty: frame.ty,
@@ -3061,7 +3121,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       Class::NotNull => self.misfit(),
       Class::Leaf(base) => {
         if judged {
-          self.judge_leaf(node, base, slot)?;
+          self.judge_leaf(node, ty, base, slot)?;
         }
       }
       Class::List(element) => {
@@ -3170,7 +3230,13 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// it and writing no row: one it refuses does not fit, but for a node lowering reported, as
   /// [`reported_by_lowering`](Self::reported_by_lowering) says. A conversion the budget cannot pay
   /// for is past it. Its identity, an element's or a key's, goes in `slot`.
-  fn judge_leaf(&mut self, node: u32, base: Base, slot: Option<u32>) -> Result<(), Count> {
+  fn judge_leaf(
+    &mut self,
+    node: u32,
+    ty: Option<TyId>,
+    base: Base,
+    slot: Option<u32>,
+  ) -> Result<(), Count> {
     let tree = self
       .frames
       .last()
@@ -3193,6 +3259,21 @@ impl<'p> Coercion<'_, 'p, '_> {
       Err(refused) => {
         if !self.reported_by_lowering(refused.node) {
           self.misfit();
+          let byte = match refused.why {
+            Why::Kind => Some(false),
+            Why::Byte => Some(true),
+            _ => None,
+          };
+          if let Some(byte) = byte
+            && self.literal_suffix(refused.node, tree.source).is_some()
+          {
+            self.record_mismatch(SuffixedMismatch {
+              node: refused.node,
+              source: tree.source,
+              expected: ty,
+              byte,
+            });
+          }
         }
       }
     }
@@ -3746,7 +3827,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// Reports, at the object literal `at` that leaves `field` out, whose type a rebuild under type
   /// arguments made, that the copy of its default, whose tree is `tree`, does not fit the type
   /// those arguments give it, labelled at the default: the one diagnostic of that copy.
-  fn unfit_field(&mut self, at: Location, field: MemberId, tree: u32) {
+  fn unfit_field(&mut self, at: Location, field: MemberId, tree: u32, ty: Option<TyId>) {
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
     };
@@ -3764,19 +3845,20 @@ impl<'p> Coercion<'_, 'p, '_> {
       Excerpt(self.raw.text(source, node.span))
     );
     let (code, label) = Site::Default.refusal();
-    self.reporter.report(
-      Diagnostic::builder(code, at)
-        .message(message)
-        .primary_label(label)
-        .label(Location::new(source, node.span), "this default")
-        .build(),
-    );
+    let mut report = Diagnostic::builder(code, at)
+      .message(message)
+      .primary_label(label)
+      .label(Location::new(source, node.span), "this default");
+    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty }) {
+      report = report.help(help);
+    }
+    self.reporter.report(report.build());
   }
 
   /// Reports, at the path `at` of an application that leaves `argument` out, that the copy of its
-  /// default, whose tree is `tree`, does not fit the type the application's type arguments give
-  /// it, labelled at the default: the one diagnostic of that copy.
-  fn unfit_default(&mut self, at: Location, argument: MemberId, tree: u32) {
+  /// default, whose tree is `tree`, does not fit `ty`, the type the application's type arguments
+  /// give it, labelled at the default: the one diagnostic of that copy.
+  fn unfit_default(&mut self, at: Location, argument: MemberId, tree: u32, ty: Option<TyId>) {
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
     };
@@ -3794,13 +3876,14 @@ impl<'p> Coercion<'_, 'p, '_> {
       Excerpt(self.raw.text(source, node.span))
     );
     let (code, label) = Site::Default.refusal();
-    self.reporter.report(
-      Diagnostic::builder(code, at)
-        .message(message)
-        .primary_label(label)
-        .label(Location::new(source, node.span), "this default")
-        .build(),
-    );
+    let mut report = Diagnostic::builder(code, at)
+      .message(message)
+      .primary_label(label)
+      .label(Location::new(source, node.span), "this default");
+    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty }) {
+      report = report.help(help);
+    }
+    self.reporter.report(report.build());
   }
 
   /// The argument `argument` of the application `applying` says, as written: its value coerced
@@ -4414,7 +4497,7 @@ impl<'p> Coercion<'_, 'p, '_> {
             && *written.get_or_insert_with(|| self.checked_where_written(making.ty, def));
           if !left {
             met = true;
-            self.unfit_field(at, field, default);
+            self.unfit_field(at, field, default, ty);
             // The literal owns the default's count, and each one beneath it that does not fit
             // (W:979).
             self.claim(CountKey { tree: default, ty });
@@ -5729,6 +5812,47 @@ impl<'p> Coercion<'_, 'p, '_> {
     format!("{}", Excerpt(self.builder.def_name(def)))
   }
 
+  /// The wrong-type help for a suffixed number literal `literal` of primitive type `actual` given
+  /// where `expected` (or a byte element of `bytes` when `byte`) is expected. Qualifies the
+  /// primitive with `^::core::` when a shadowing type shares its spelling.
+  fn suffix_mismatch_help(
+    &self,
+    literal: Excerpt<'_>,
+    actual: Primitive,
+    expected: Option<TyId>,
+    byte: bool,
+  ) -> String {
+    let actual_name = spelled(actual);
+    if byte {
+      return format!(
+        "`{literal}` has type `{actual_name}`, which does not match `u8`; a byte is an integer \
+         from 0 to 2^8 - 1"
+      );
+    }
+    let expected = self.expected_name(expected);
+    if actual_name == expected {
+      format!(
+        "`{literal}` has primitive type `^::core::{actual_name}`, which does not match \
+         `{expected}`; typed literals do not widen or convert"
+      )
+    } else {
+      format!(
+        "`{literal}` has type `{actual_name}`, which does not match `{expected}`; typed literals \
+         do not widen or convert"
+      )
+    }
+  }
+
+  /// The wrong-type help for a judged count `key` whose failure met a suffixed number mismatch, if
+  /// any.
+  fn suffixed_mismatch_help(&self, key: CountKey) -> Option<String> {
+    let mismatch = *self.mismatches.get(&key)?;
+    let raw = self.raw.nodes.get(mismatch.node as usize).copied()?;
+    let actual = self.literal_suffix(mismatch.node, mismatch.source)?;
+    let literal = Excerpt(self.raw.text(mismatch.source, raw.span));
+    Some(self.suffix_mismatch_help(literal, actual, mismatch.expected, mismatch.byte))
+  }
+
   /// `node`, an integer of `radix`, as scanned, kept.
   fn scanned(&mut self, node: u32, source: u32, radix: Radix) -> Option<Scanned> {
     let slot = self.slot(node);
@@ -5932,15 +6056,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       ),
       Why::Kind => {
         if let Some(actual) = self.literal_suffix(refused.node, source) {
-          let actual_name = spelled(actual);
           let expected = self.expected_name(ty);
           (
             Coded::Site,
             format!("`{literal}` is no value of `{expected}`"),
-            Some(format!(
-              "`{literal}` has type `{actual_name}`, which does not match `{expected}`; typed \
-               literals do not widen or convert"
-            )),
+            Some(self.suffix_mismatch_help(literal, actual, ty, false)),
           )
         } else {
           let expects_char = ty.and_then(|ty: TyId| match self.builder.ty_shape(ty) {
@@ -6014,10 +6134,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               "each element of a list given for `{name}` is a byte (`u8`), and `{literal}` has \
                type `{actual_name}`"
             ),
-            Some(format!(
-              "`{literal}` has type `{actual_name}`, which does not match `u8`; a byte is an \
-               integer from 0 to 2^8 - 1"
-            )),
+            Some(self.suffix_mismatch_help(literal, actual, ty, true)),
           )
         } else {
           (
