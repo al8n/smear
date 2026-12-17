@@ -72,6 +72,8 @@ definition_parser!(
   EnumValuesDefinition<GraphqlxSlice<'inp, Src>>,
   [contextual, expressions],
   {
+    // `{}` is refused at its `}`, where the lossless layer reports it.
+    refuse_empty_delimited(inp, Delimiters::Braces, Expectation::EnumValue)?;
     enum_value_definition
       .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
       .at_least(1)

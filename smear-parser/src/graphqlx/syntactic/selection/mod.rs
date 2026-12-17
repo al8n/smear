@@ -20,7 +20,7 @@ use super::{
   argument::committed_arguments,
   directive::{directives, directives_after_at},
   keyword_of, leading_path_separator, path_after_first,
-  ty::try_type_generics,
+  ty::{Delimiters, refuse_empty_delimited, try_type_generics},
   unexpected_here,
 };
 use crate::{
@@ -738,6 +738,9 @@ selection_parser!(
   SelectionSet<GraphqlxSlice<'inp, Src>>,
   [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
   {
+    // `{}` is refused at its `}`, where the lossless layer reports it, ahead of the repetition's
+    // minimum. A selection is asked for as `selection` asks, by a name.
+    refuse_empty_delimited(inp, Delimiters::Braces, Expectation::Name)?;
     selection
       .repeated_while::<_, U1>(decide_selection_set_tail::<Src, Ctx>)
       .at_least(1)
