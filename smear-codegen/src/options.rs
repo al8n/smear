@@ -8,7 +8,7 @@ use smear_compiler::graphqlx::Tier;
 use syn::{Ident, Path, parse::Parse};
 use tokora::diagnostic::Code;
 
-use crate::keyword;
+use crate::keyword::{self, Names};
 
 /// The base's switches for one run: where its directives come from, the names of the tree's
 /// runtime paths and scope marker, its tier, the waived codes and the derives (design §11, §12).
@@ -531,24 +531,25 @@ impl Default for Derives {
 }
 
 /// `value` printed, as an option holds it, once its text is checked to parse back as a `T` and to
-/// hold no keyword of Rust 2024, the output's edition, written bare.
+/// hold, where its tree holds a name, no keyword of Rust 2024, the output's edition, written bare.
 ///
 /// # Panics
 ///
 /// If the text does not parse back: a value built from tokens no source spells, such as a keyword
-/// that `Ident::new` made. Or if it holds a keyword of Rust 2024 that syn reads as an identifier,
-/// `gen`, written bare. `what` names the value in the message.
-fn printed<T: Parse + ToTokens>(value: &T, what: &str) -> String {
+/// that `Ident::new` made. Or if it names `gen`, a keyword of Rust 2024 that syn reads as an
+/// identifier, written bare. `what` names the value in the message.
+fn printed<T: Parse + ToTokens + Names>(value: &T, what: &str) -> String {
   let text = value.to_token_stream().to_string();
   assert!(
     syn::parse_str::<T>(&text).is_ok(),
     "{what} `{text}` does not parse back from its text: a keyword made with `Ident::new` names \
      nothing, so write it raw"
   );
-  if let Some(word) = keyword::bare(value.to_token_stream()) {
+  if let Some(bare) = keyword::bare(value) {
     panic!(
-      "{what} `{text}` holds `{word}`, a keyword of Rust 2024, the output's edition, which names \
-       nothing there: write it raw, `r#{word}`"
+      "{what} `{text}` names `{}`, a keyword of Rust 2024, the output's edition: {}",
+      bare.word(),
+      bare.advice()
     );
   }
   text

@@ -228,3 +228,11 @@ fn the_template_is_filled_in_one_pass() {
     "$B$ and b and $C$"
   );
 }
+
+#[test]
+#[should_panic(expected = "write it raw")]
+fn gen_is_refused_in_a_derive() {
+  let mut path: Path = parse_quote!(serde::Serialize);
+  path.segments[0].ident = Ident::new("gen", Span::call_site());
+  let _ = Derives::new().with_structs([path]);
+}

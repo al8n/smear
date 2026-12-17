@@ -9,16 +9,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Application, ApplicationArgument, ApplicationId, Cx, Def, DefId, DefKind, Diagnostic,
   DirectiveLocation, MemberId, MemberKind, Model, PackageKind, Resolution, SourceMap, ValueKind,
 };
-use syn::{Expr, ExprPath, Ident, Type};
+use syn::{Expr, ExprPath, Ident, Type, parse::Parse};
 use tokora::diagnostic::Location;
 
 use super::Lookups;
-use crate::{DiagnosticKind, keyword};
+use crate::{
+  DiagnosticKind,
+  keyword::{self, Names},
+};
 
 /// Where an `@rust` stands: a definition, or a member of one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -622,20 +624,23 @@ fn ident(name: &str, text: &str) -> Result<Ident, String> {
   parse(name, text, "a Rust identifier")
 }
 
-/// `text` parsed as a `T`, which `what` names, and holding no keyword of Rust 2024, the output's
-/// edition, written bare: syn reads `gen` as an identifier, and rustc refuses it.
-fn parse<T: syn::parse::Parse + ToTokens>(name: &str, text: &str, what: &str) -> Result<T, String> {
+/// `text` parsed as a `T`, which `what` names, and naming no keyword of Rust 2024, the output's
+/// edition, bare where its tree holds a name: syn reads `gen` as an identifier, and rustc refuses
+/// it. A macro's body is the macro's, and is not judged.
+fn parse<T: Parse + Names>(name: &str, text: &str, what: &str) -> Result<T, String> {
   let parsed = syn::parse_str::<T>(text).map_err(|error| {
     format!(
       "`@rust({name}:)` is not {what}: `{}` ({error})",
       excerpt(text)
     )
   })?;
-  match keyword::bare(parsed.to_token_stream()) {
-    Some(word) => Err(format!(
-      "`@rust({name}:)` is not {what} in Rust 2024, the output's edition: `{}` holds `{word}`, a \
-       keyword there, so write it raw, `r#{word}`",
-      excerpt(text)
+  match keyword::bare(&parsed) {
+    Some(bare) => Err(format!(
+      "`@rust({name}:)` is not {what} in Rust 2024, the output's edition: `{}` names `{}`, a \
+       keyword there: {}",
+      excerpt(text),
+      bare.word(),
+      bare.advice()
     )),
     None => Ok(parsed),
   }

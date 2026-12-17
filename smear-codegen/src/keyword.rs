@@ -1,11 +1,13 @@
 //! Rust 2024's keywords: the output's edition reserves each, and syn 3, which holds to the 2021
 //! edition's list, reads `gen` as an identifier.
 //!
-//! A name the base makes is written raw past such a keyword, and a name a caller or a schema gives
-//! as text is refused unless it is written raw: `r#gen`.
+//! A name the base makes is written raw past such a keyword. A name a caller or a schema gives in
+//! Rust syntax is refused where its parsed tree holds one bare, in an identifier position or as a
+//! lifetime's name. A macro's body, which syn keeps as tokens and its walk never reads, is not
+//! judged: what a macro makes of its tokens is the macro's, and `stringify!(gen)` is valid Rust
+//! 2024.
 
-use proc_macro2::{TokenStream, TokenTree};
-use syn::Ident;
+use syn::{Expr, ExprPath, Ident, Lifetime, Path, Type, visit::Visit};
 
 /// Rust 2024's strict keywords, then its reserved ones: an identifier is spelled as none of them
 /// but raw.
@@ -23,25 +25,97 @@ pub(crate) fn unread(word: &str) -> bool {
   KEYWORDS.contains(&word) && syn::parse_str::<Ident>(word).is_ok()
 }
 
-/// The first identifier `tokens` spell that is such a keyword written bare, at any depth.
-///
-/// syn parsed `tokens` already, so each such word stands where syn read an identifier: a raw one
-/// is spelled with its `r#`, and so is no such word.
-pub(crate) fn bare(tokens: TokenStream) -> Option<String> {
-  let mut stack: Vec<TokenStream> = vec![tokens];
-  while let Some(stream) = stack.pop() {
-    for tree in stream {
-      match tree {
-        TokenTree::Ident(ident) => {
-          let word = ident.to_string();
-          if unread(&word) {
-            return Some(word);
-          }
-        }
-        TokenTree::Group(group) => stack.push(group.stream()),
-        TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+/// A keyword of Rust 2024 that syn reads as an identifier, written bare where a parsed tree holds
+/// a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Bare {
+  /// In an identifier position, where its raw form, `r#gen`, names what was meant.
+  Ident(String),
+  /// As a lifetime's or a label's name, which Rust 2024 refuses.
+  Lifetime(String),
+}
+
+impl Bare {
+  /// The keyword.
+  pub(crate) fn word(&self) -> &str {
+    match self {
+      Self::Ident(word) | Self::Lifetime(word) => word,
+    }
+  }
+
+  /// What to write in its place.
+  pub(crate) fn advice(&self) -> String {
+    match self {
+      Self::Ident(word) => format!("write it raw, `r#{word}`"),
+      Self::Lifetime(word) => format!("`'{word}` names no lifetime there, so give it another name"),
+    }
+  }
+}
+
+/// A parsed value whose names [`bare`] reads: its syn tree, walked.
+pub(crate) trait Names {
+  /// Walks the value with `finder`.
+  fn walk(&self, finder: &mut Finder);
+}
+
+impl Names for Ident {
+  fn walk(&self, finder: &mut Finder) {
+    finder.visit_ident(self);
+  }
+}
+
+impl Names for Path {
+  fn walk(&self, finder: &mut Finder) {
+    finder.visit_path(self);
+  }
+}
+
+impl Names for Type {
+  fn walk(&self, finder: &mut Finder) {
+    finder.visit_type(self);
+  }
+}
+
+impl Names for ExprPath {
+  fn walk(&self, finder: &mut Finder) {
+    finder.visit_expr_path(self);
+  }
+}
+
+impl Names for Expr {
+  fn walk(&self, finder: &mut Finder) {
+    finder.visit_expr(self);
+  }
+}
+
+/// The first keyword of Rust 2024 that syn reads as an identifier that `node`'s tree holds bare
+/// where it holds a name: an identifier, a lifetime or a label. A macro's path is read, and its
+/// body is not.
+pub(crate) fn bare<T: Names + ?Sized>(node: &T) -> Option<Bare> {
+  let mut finder = Finder(None);
+  node.walk(&mut finder);
+  finder.0
+}
+
+/// The walk of [`bare`]: syn's own, which visits a macro's path and keeps its body as tokens.
+pub(crate) struct Finder(Option<Bare>);
+
+impl<'ast> Visit<'ast> for Finder {
+  fn visit_ident(&mut self, ident: &'ast Ident) {
+    if self.0.is_none() {
+      let word = ident.to_string();
+      if unread(&word) {
+        self.0 = Some(Bare::Ident(word));
       }
     }
   }
-  None
+
+  fn visit_lifetime(&mut self, lifetime: &'ast Lifetime) {
+    if self.0.is_none() {
+      let word = lifetime.ident.to_string();
+      if unread(&word) {
+        self.0 = Some(Bare::Lifetime(word));
+      }
+    }
+  }
 }

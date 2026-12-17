@@ -240,6 +240,42 @@ fn a_keyword_of_rust_2024_must_be_written_raw() {
 }
 
 #[test]
+fn gen_is_judged_where_a_name_stands_and_not_in_a_macros_body() {
+  // `stringify!(gen)` is valid Rust 2024, since the macro's body is its own, and `r#gen` would
+  // change the string it makes. A lifetime named `gen` is refused, and not told to be written raw.
+  let run = Run::new(
+    "type Query {\n\
+       a: String @rust(default: \"String::from(stringify!(gen))\")\n\
+       b: Int @rust(default: \"gen!(1)\")\n\
+       c: Int @rust(default: \"x.gen\")\n\
+     }\n\
+     scalar S @extern(lang: \"rust\", type: \"s::S\") \
+       @rust(view: \"&'gen str\", via: \"s::view\")\n",
+  );
+  assert_eq!(
+    run.spots(DiagnosticKind::InvalidRustType),
+    [
+      run.at("default: \"gen!"),
+      run.at("default: \"x.gen"),
+      run.arg("scalar S", "view"),
+    ]
+  );
+  assert_eq!(run.reported.len(), 3, "{:#?}", run.reported);
+  let messages: Vec<String> = run.reported.iter().map(ToString::to_string).collect();
+  assert!(messages[0].contains("`r#gen`"), "{}", messages[0]);
+  assert!(messages[1].contains("`r#gen`"), "{}", messages[1]);
+  assert!(!messages[2].contains("r#gen"), "{}", messages[2]);
+  assert!(messages[2].contains("names no lifetime"), "{}", messages[2]);
+  assert!(
+    run
+      .tables
+      .rust_attrs()
+      .default(run.member("Query", "a"))
+      .is_some()
+  );
+}
+
+#[test]
 fn view_and_via_go_together_on_a_scalar_with_a_rust_extern() {
   let run = Run::new(
     "type Query { a: Int }\n\
