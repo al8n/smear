@@ -70,6 +70,7 @@ mod code;
 mod cx;
 mod driver;
 mod facts;
+mod fragment;
 mod generator;
 mod items;
 mod keyword;

@@ -65,8 +65,10 @@ use std::{
   ffi::OsString,
   fmt, fs,
   io::{self, Write},
+  panic,
   path::{Path, PathBuf},
   sync::atomic::{AtomicUsize, Ordering},
+  thread,
 };
 
 use smear_compiler::graphqlx::{
@@ -169,7 +171,8 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
     analysis.sources().bind(&self.root, &self.dependencies)
   }
 
-  /// Generates `analysis`'s file with the generator: [`generate`].
+  /// Generates `analysis`'s file with the generator: [`generate`], on the caller's thread, which
+  /// needs the stack that function's docs state.
   pub fn generate(&self, analysis: &Analysis) -> Output {
     generate(self.generator, analysis, &self.bind(analysis))
   }
@@ -181,7 +184,7 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
 /// # Errors
 ///
 /// [`Failed`], as [`write_into`] says; and when `OUT_DIR` is not set.
-pub fn write<G: Generator + ?Sized>(
+pub fn write<G: Generator + Sync + ?Sized>(
   schema: &Schema<'_, G>,
   limits: &Limits,
   options: &Options,
@@ -198,6 +201,12 @@ pub fn write<G: Generator + ?Sized>(
 /// Analyzes and generates `schema`, prints each warning as `cargo:warning=` lines, and writes the
 /// file to `<dir>/<file_name>`, returning its path.
 ///
+/// The whole of it runs on a thread it starts with a stack of [`STACK`] bytes: the analysis, the
+/// generation, which parses each `@rust` string and prints each item, and the drops of what they
+/// made. So every platform's build script meets smear's own calibration, Windows', whose main
+/// thread has 1 MiB, included. The generator is shared with that thread, and so is `Sync`. A panic
+/// on that thread is resumed on the caller's.
+///
 /// The file is written only when none is refused: the analysis's errors the generator waives, and
 /// honours, are passed over, and any other error, the analysis's or the walk's, writes nothing.
 /// The diagnostics are the analysis's merged with the walk's.
@@ -210,19 +219,58 @@ pub fn write<G: Generator + ?Sized>(
 /// # Errors
 ///
 /// [`Failed`], holding the errors rendered with [`render()`]; or an I/O error, which
-/// [`Failed::io_error`] answers and its rendering names with what failed and where: a line cargo
-/// reads that could not be written to stdout, or the file.
-pub fn write_into<G: Generator + ?Sized>(
+/// [`Failed::io_error`] answers and its rendering names with what failed and where: the thread
+/// that could not start, a line cargo reads that could not be written to stdout, or the file.
+pub fn write_into<G: Generator + Sync + ?Sized>(
   dir: &Path,
   schema: &Schema<'_, G>,
   limits: &Limits,
   options: &Options,
   file_name: &str,
 ) -> Result<PathBuf, Failed> {
-  write_lines_into(dir, schema, limits, options, file_name, &mut io::stdout())
+  on_stack(|| write_lines_into(dir, schema, limits, options, file_name, &mut io::stdout()))
 }
 
-/// [`write_into`]'s work, the lines cargo reads written to `out`.
+/// The stack of the build helper's thread, in bytes: 64 MiB. It holds smear's analysis, calibrated
+/// to 2 MiB, and four times over what the generation was measured to cost at its stated limits, in
+/// the debug profile a build script compiles in: a Rust fragment of the most bytes smear-codegen
+/// reads, 256, each byte a level of nesting at 45 KiB, in an item printed inside the most modules
+/// an item is printed inside, 65, at 33 KiB each. That is 2 MiB and 4 × 13.3 MiB, 55.4 MiB.
+pub const STACK: usize = 64 << 20;
+
+// The rule the limits were chosen by, which a change to any of them must keep.
+const _: () = assert!(
+  (2 << 20)
+    + 4
+      * (crate::fragment::LIMIT * crate::fragment::FRAME
+        + crate::print::MAX_DEPTH * crate::print::MODULE_FRAME)
+    <= STACK
+);
+
+/// Runs `work` on a thread of [`STACK`] bytes, and answers what it returns. A thread that cannot
+/// start is a [`Failed`] that holds its I/O error, and a panic on it is resumed here.
+fn on_stack<T: Send>(work: impl FnOnce() -> Result<T, Failed> + Send) -> Result<T, Failed> {
+  thread::scope(|scope| {
+    let started = thread::Builder::new()
+      .name(String::from("smear-codegen"))
+      .stack_size(STACK)
+      .spawn_scoped(scope, work);
+    match started {
+      Ok(handle) => handle
+        .join()
+        .unwrap_or_else(|payload| panic::resume_unwind(payload)),
+      Err(error) => Err(Failed::io(
+        format!(
+          "error: could not start the thread smear-codegen generates on, with a stack of {STACK} \
+           bytes: {error}"
+        ),
+        error,
+      )),
+    }
+  })
+}
+
+/// [`write_into`]'s work, on the caller's thread, the lines cargo reads written to `out`.
 pub(crate) fn write_lines_into<G: Generator + ?Sized>(
   dir: &Path,
   schema: &Schema<'_, G>,
@@ -486,8 +534,8 @@ impl Failed {
     &self.rendered
   }
 
-  /// The I/O error the build failed on, when it failed on one: a line that could not be written to
-  /// stdout, or the file.
+  /// The I/O error the build failed on, when it failed on one: a thread that could not start, a
+  /// line that could not be written to stdout, or the file.
   #[inline]
   pub fn io_error(&self) -> Option<&io::Error> {
     self.cause.as_ref()

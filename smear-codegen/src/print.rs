@@ -20,8 +20,10 @@
 //!   trailing spaces it trims.
 //!
 //! An item is printed at the depth it stands at, inside as many modules, so that prettyplease
-//! indents it, a literal's lines and a comment's untouched. An item kept as written is one line of
-//! tokens, which a literal of more lines continues.
+//! indents it, a literal's lines and a comment's untouched. Printing recurses once for each of
+//! those modules, so an item deeper than [`MAX_DEPTH`], which smear's default limits never place,
+//! is kept as written. An item kept as written is one line of tokens, which a literal of more lines
+//! continues.
 //!
 //! The default panic hook writes a caught panic's message to stderr before the fallback runs, and a
 //! build that sets `panic = "abort"` loses the fallback with the process.
@@ -33,6 +35,7 @@ use std::{
 
 use proc_macro2::{Group, Literal, Span, TokenStream, TokenTree};
 use quote::ToTokens;
+use smear_compiler::graphqlx::Limits;
 use syn::{
   AngleBracketedGenericArguments, Arm, BoundLifetimes, Constraint, ExprArray, ExprCall,
   ExprClosure, ExprMethodCall, ExprStruct, ExprTuple, FieldsNamed, FieldsUnnamed, ForeignItem,
@@ -51,11 +54,23 @@ const WRAPPER: &str = "__smear_codegen_print";
 /// One level of indentation, as prettyplease writes it.
 pub(crate) const INDENT: &str = "    ";
 
+/// The deepest an item is printed at: smear's default
+/// [`max_module_depth`](smear_compiler::graphqlx::Limits::max_module_depth), 64, and one more, for
+/// the items of a module that deep. Under limits a caller raised, an item deeper than this is kept
+/// as written, at the cost of its formatting and never of the stack.
+pub(crate) const MAX_DEPTH: usize = 1 + Limits::new().max_module_depth() as usize;
+
+/// The most stack one module an item is printed inside was measured to cost, in bytes, in the debug
+/// profile: prettyplease's printing, the text parsed back, and the drops, as the `fragment`
+/// module's measurement runs them. 33 026 on aarch64 macOS, rounded up to 33 KiB.
+pub(crate) const MODULE_FRAME: usize = 33 << 10;
+
 /// `item`'s text, standing `depth` modules below the file's root: prettyplease's when that is safe
 /// and faithful, and otherwise its tokens as written, as the module's docs say. Each line but a
 /// literal's continuation is indented for `depth`, and the text ends in a newline.
 pub(crate) fn item(item: &Item, depth: usize) -> String {
-  if !holds_verbatim(item)
+  if depth <= MAX_DEPTH
+    && !holds_verbatim(item)
     && let Some(text) = pretty(item, depth)
   {
     return text;
@@ -71,7 +86,7 @@ fn written(item: &Item, depth: usize) -> String {
 /// prettyplease's text of `item`, printed inside `depth` modules and those modules' lines taken
 /// off; `None` when prettyplease panics, when the text does not parse back, or when what it parses
 /// back to differs from `item` in more than the punctuation prettyplease lays out.
-fn pretty(item: &Item, depth: usize) -> Option<String> {
+pub(crate) fn pretty(item: &Item, depth: usize) -> Option<String> {
   let mut wrapped = item.clone();
   for _ in 0..depth {
     wrapped = Item::Mod(wrapper(wrapped));

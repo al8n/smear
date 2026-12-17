@@ -19,7 +19,8 @@ use tokora::diagnostic::Location;
 use super::Lookups;
 use crate::{
   DiagnosticKind,
-  keyword::{self, Names},
+  fragment::{self, Refused},
+  keyword::Names,
 };
 
 /// Where an `@rust` stands: a definition, or a member of one.
@@ -266,44 +267,53 @@ impl RustAttrs {
         );
         continue;
       }
-      if let Err(message) = self.keep(place, one) {
-        refuse(cx, DiagnosticKind::InvalidRustType, one, message);
+      if let Err((at, message)) = self.keep(place, one) {
+        let kind = DiagnosticKind::InvalidRustType;
+        cx.report(
+          Diagnostic::builder(kind.code(), at)
+            .severity(kind.severity())
+            .message(message)
+            .build(),
+        );
       }
     }
   }
 
-  /// Parses `one`, which applies at `place`, and keeps what it says.
-  fn keep(&mut self, place: Place, one: &Given<'_>) -> Result<(), String> {
+  /// Parses `one`, which applies at `place` and holds the kind of value its argument takes, and
+  /// keeps what it says; or where a refusal stands, and why.
+  fn keep(&mut self, place: Place, one: &Given<'_>) -> Result<(), (Location, String)> {
     let member = match place {
       Place::Member(member) => Some(member),
       Place::Def(_) => None,
     };
     match (one.name, &one.value) {
       ("name", Value::Text(text)) => {
-        self.names.insert(place, ident(one.name, text)?);
+        self
+          .names
+          .insert(place, parse::<Ident>(one, text, "a Rust identifier")?);
       }
       ("item", Value::Text(text)) => {
-        let item = ident(one.name, text)?;
+        let item = parse::<Ident>(one, text, "a Rust identifier")?;
         if let Some(member) = member {
           self.items.insert(member, item);
         }
       }
       ("default", Value::Text(text)) => {
-        let expr = parse::<Expr>(one.name, text, "an expression")?;
+        let expr = parse::<Expr>(one, text, "an expression")?;
         if let Some(member) = member {
           self.defaults.insert(member, expr);
         }
       }
       ("view", Value::Text(text)) => {
-        let view = parse::<Type>(one.name, text, "a type")?;
+        let view = parse::<Type>(one, text, "a type")?;
         self.scalar(place).view = Some(view);
       }
       ("via", Value::Text(text)) => {
-        let via = parse::<ExprPath>(one.name, text, "a path")?;
+        let via = parse::<ExprPath>(one, text, "a path")?;
         self.scalar(place).via = Some(via);
       }
       ("literal", Value::Text(text)) => {
-        let literal = parse::<ExprPath>(one.name, text, "a path")?;
+        let literal = parse::<ExprPath>(one, text, "a path")?;
         self.scalar(place).literal = Some(literal);
       }
       ("viaConst", Value::Flag(flag)) => self.scalar(place).via_const = *flag,
@@ -453,7 +463,10 @@ fn takes(name: &str) -> Option<Takes> {
 /// One argument the author wrote, that says something: not `null`, and not a value smear refused.
 struct Given<'a> {
   name: &'a str,
+  /// Where its name is written.
   at: Location,
+  /// Where its value is written.
+  value_at: Location,
   value: Value<'a>,
 }
 
@@ -464,7 +477,8 @@ fn given<'a>(model: &'a Model, application: &Application<'a>) -> Vec<Given<'a>> 
     .iter()
     .filter_map(|argument: &ApplicationArgument| {
       let at = argument.name_location()?;
-      let value = match model.value(argument.value()).kind() {
+      let written = model.value(argument.value());
+      let value = match written.kind() {
         ValueKind::String(text) => Value::Text(text),
         ValueKind::Bool(flag) => Value::Flag(flag),
         ValueKind::Null | ValueKind::Unresolved => return None,
@@ -479,6 +493,7 @@ fn given<'a>(model: &'a Model, application: &Application<'a>) -> Vec<Given<'a>> 
       Some(Given {
         name: model.member(argument.argument()).name(),
         at,
+        value_at: written.location(),
         value,
       })
     })
@@ -619,31 +634,43 @@ fn refuse(
   );
 }
 
-/// `text` parsed as the identifier `@rust`'s `name` or `item` is.
-fn ident(name: &str, text: &str) -> Result<Ident, String> {
-  parse(name, text, "a Rust identifier")
-}
-
-/// `text` parsed as a `T`, which `what` names, and naming no keyword of Rust 2024, the output's
-/// edition, bare where its tree holds a name: syn reads `gen` as an identifier, and rustc refuses
-/// it. A macro's body is the macro's, and is not judged.
-fn parse<T: Parse + Names>(name: &str, text: &str, what: &str) -> Result<T, String> {
-  let parsed = syn::parse_str::<T>(text).map_err(|error| {
-    format!(
-      "`@rust({name}:)` is not {what}: `{}` ({error})",
-      excerpt(text)
-    )
-  })?;
-  match keyword::bare(&parsed) {
-    Some(bare) => Err(format!(
-      "`@rust({name}:)` is not {what} in Rust 2024, the output's edition: `{}` names `{}`, a \
-       keyword there: {}",
-      excerpt(text),
-      bare.word(),
-      bare.advice()
-    )),
-    None => Ok(parsed),
-  }
+/// `text`, the string `one` gives, parsed as a `T`, which `what` names, through the one door a
+/// Rust fragment is parsed through; or where a refusal stands, and why. A fragment past the limit
+/// is refused at its string, and any other at the argument's name.
+fn parse<T: Parse + Names>(
+  one: &Given<'_>,
+  text: &str,
+  what: &str,
+) -> Result<T, (Location, String)> {
+  let name = one.name;
+  fragment::parse::<T>(text).map_err(|refused| match refused {
+    Refused::TooLong(length) => (
+      one.value_at,
+      format!(
+        "`@rust({name}:)` holds {length} bytes, past the {} a Rust fragment may hold: each level \
+         of nesting costs stack to parse and print, so write a longer one in Rust, behind a path \
+         this string names",
+        fragment::LIMIT
+      ),
+    ),
+    Refused::Syntax(error) => (
+      one.at,
+      format!(
+        "`@rust({name}:)` is not {what}: `{}` ({error})",
+        excerpt(text)
+      ),
+    ),
+    Refused::Keyword(bare) => (
+      one.at,
+      format!(
+        "`@rust({name}:)` is not {what} in Rust 2024, the output's edition: `{}` names `{}`, a \
+         keyword there: {}",
+        excerpt(text),
+        bare.word(),
+        bare.advice()
+      ),
+    ),
+  })
 }
 
 /// The first 64 characters of `text`, so that a message about a long value is bounded.

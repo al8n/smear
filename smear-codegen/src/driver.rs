@@ -45,6 +45,14 @@ use crate::{
 /// `texts` are the analysis's sources bound to the packages it was made from
 /// ([`SourceMap::bind`](crate::graphqlx::SourceMap::bind)). This release reads none of them.
 ///
+/// # Stack
+///
+/// The generation parses each `@rust` string, which nests up to a level a byte to its stated limit,
+/// and prints each item, which recurses as deep: in the debug profile a build script compiles in,
+/// more than a thread's usual 2 MiB. [`build::write_into`](crate::build::write_into) runs it on a
+/// thread of [`build::STACK`](crate::build::STACK) bytes, and a caller of this function gives it as
+/// much.
+///
 /// # Examples
 ///
 /// A library has no query root, so its analysis is not ok until that code is waived:

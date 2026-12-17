@@ -8,7 +8,7 @@ use smear_compiler::graphqlx::{
 };
 use tokora::{
   SimpleSpan,
-  diagnostic::{Location, Severity},
+  diagnostic::{Code, Location, Severity},
 };
 
 use super::*;
@@ -793,5 +793,230 @@ fn a_write_to_stdout_that_fails_is_returned() {
       .to_string()
       .starts_with("could not write `cargo:rerun-if-changed` lines to stdout: "),
     "{error}"
+  );
+}
+
+/// A generator that records the name of the thread its `program` hook runs on, and panics there
+/// when it is asked to.
+struct OnThread {
+  options: CodegenOptions,
+  name: std::sync::Mutex<Option<String>>,
+  panics: bool,
+}
+
+impl crate::Generator for OnThread {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.options
+  }
+
+  fn program(&self, _cx: &mut crate::GenCx<'_, '_>, _model: &Model) -> crate::Items {
+    assert!(!self.panics, "the generator panicked on purpose");
+    *self.name.lock().unwrap() = std::thread::current().name().map(str::to_owned);
+    crate::Items::new()
+  }
+}
+
+#[test]
+fn the_build_runs_on_a_thread_of_its_own() {
+  let scratch = Scratch::new("thread");
+  let generator = OnThread {
+    options: CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]),
+    name: std::sync::Mutex::new(None),
+    panics: false,
+  };
+  let root = package("app", &[("schema.graphqlx", "scalar Money\n")], &[]);
+  let schema = Schema::new(&generator, &root, &[]);
+  write_into(
+    &scratch.0,
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    "out.rs",
+  )
+  .unwrap();
+  assert_eq!(
+    generator.name.lock().unwrap().as_deref(),
+    Some("smear-codegen")
+  );
+}
+
+#[test]
+#[should_panic(expected = "the generator panicked on purpose")]
+fn a_panic_on_the_builds_thread_is_resumed_on_the_callers() {
+  let scratch = Scratch::new("panic");
+  let generator = OnThread {
+    options: CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]),
+    name: std::sync::Mutex::new(None),
+    panics: true,
+  };
+  let root = package("app", &[("schema.graphqlx", "scalar Money\n")], &[]);
+  let schema = Schema::new(&generator, &root, &[]);
+  let _ = write_into(
+    &scratch.0,
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    "out.rs",
+  );
+}
+
+/// Each shape that nests deepest for its bytes, `length` bytes long, padded with spaces to that
+/// length: its name, the argument of `@rust` it is given to, and its text.
+fn shapes(length: usize) -> Vec<(&'static str, &'static str, String)> {
+  // `levels` levels of `open`, then `core`, then `levels` of `close`, as many levels as fit.
+  let nest = |open: &str, core: &str, close: &str| -> String {
+    let levels = (length - core.len()) / (open.len() + close.len());
+    let mut text = format!("{}{core}{}", open.repeat(levels), close.repeat(levels));
+    text.push_str(&" ".repeat(length - text.len()));
+    text
+  };
+  vec![
+    ("a unary chain", "default", nest("!", "true", "")),
+    ("a `&` chain in a type", "view", nest("&", "u8", "")),
+    ("a `*` chain in a type", "view", nest("*const ", "u8", "")),
+    ("nested parentheses", "default", nest("(", "x", ")")),
+    ("nested brackets", "default", nest("[", "x", "]")),
+    ("nested blocks", "default", nest("{", "x", "}")),
+    ("nested generics in a type", "view", nest("A<", "u8", ">")),
+    (
+      "nested generics in a path",
+      "literal",
+      nest("a::<", "a", ">"),
+    ),
+    ("nested closures", "default", nest("||", "x", "")),
+  ]
+}
+
+/// The schema that gives `text` to `@rust`'s `argument`: a field's default, or a scalar's view or
+/// literal constructor.
+fn giving(argument: &str, text: &str) -> String {
+  let uses = "use ^::codegen::rust\n";
+  match argument {
+    "default" => format!("{uses}input In {{ f: Int @rust(default: \"{text}\") }}\n"),
+    "view" => format!(
+      "{uses}scalar S @extern(lang: \"rust\", type: \"s::S\") \
+       @rust(view: \"{text}\", via: \"s::v\")\n"
+    ),
+    _ => {
+      format!("{uses}scalar S @extern(lang: \"rust\", type: \"s::S\") @rust(literal: \"{text}\")\n")
+    }
+  }
+}
+
+/// What the generation of `schema` reports, on the build's own thread: each diagnostic's code,
+/// where it starts, and its message.
+fn reported_on_stack(schema: &str) -> Vec<(Code, Option<usize>, String)> {
+  let generator = library();
+  let root = package("app", &[("schema.graphqlx", schema)], &[]);
+  let built = Schema::new(&generator, &root, &[]);
+  on_stack(|| {
+    let analysis = built.analyze(&Limits::new(), &Options::new());
+    let output = built.generate(&analysis);
+    Ok(
+      output
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+          (
+            diagnostic.code(),
+            diagnostic.primary().span().map(|span| span.start()),
+            diagnostic.to_string(),
+          )
+        })
+        .collect(),
+    )
+  })
+  .unwrap()
+}
+
+#[test]
+fn a_fragment_at_the_limit_is_read_and_one_byte_longer_is_refused() {
+  for (shape, argument, text) in shapes(crate::fragment::LIMIT) {
+    assert_eq!(text.len(), crate::fragment::LIMIT, "{shape}");
+    let schema = giving(argument, &text);
+    let reported = reported_on_stack(&schema);
+    assert!(
+      !reported
+        .iter()
+        .any(|(code, ..)| *code == DiagnosticKind::InvalidRustType.code()),
+      "{shape} at the limit: {reported:#?}"
+    );
+  }
+  for (shape, argument, text) in shapes(crate::fragment::LIMIT + 1) {
+    let schema = giving(argument, &text);
+    let reported: Vec<_> = reported_on_stack(&schema)
+      .into_iter()
+      .filter(|(code, ..)| *code == DiagnosticKind::InvalidRustType.code())
+      .collect();
+    let [(_, at, message)] = reported.as_slice() else {
+      panic!("{shape} one byte over the limit: {reported:#?}");
+    };
+    // At the string, which starts at its quote.
+    assert_eq!(*at, schema.find(&format!("\"{text}")), "{shape}");
+    assert!(
+      message.contains(&format!(
+        "holds {} bytes, past the {}",
+        text.len(),
+        crate::fragment::LIMIT
+      )),
+      "{shape}: {message}"
+    );
+  }
+}
+
+#[test]
+fn a_fragment_at_the_limit_prints_on_the_builds_stack() {
+  // What a later part does with a fragment, in an item it emits: printed through the one boundary
+  // at the deepest depth an item is printed at, its text parsed back and its tokens compared, and
+  // dropped, on the build's thread. Each shape is printed by prettyplease, not kept as written.
+  use crate::print::{INDENT, MAX_DEPTH};
+  for (shape, argument, text) in shapes(crate::fragment::LIMIT) {
+    let (printed, written) = on_stack(|| {
+      let item: syn::Item = match argument {
+        "view" => {
+          let ty: syn::Type = syn::parse_str(&text).expect("a type");
+          syn::parse_quote!(pub type T = #ty;)
+        }
+        _ => {
+          let expr: syn::Expr = syn::parse_str(&text).expect("an expression");
+          syn::parse_quote!(pub const _: () = { let _ = #expr; };)
+        }
+      };
+      let written = format!(
+        "{}{}\n",
+        INDENT.repeat(MAX_DEPTH),
+        quote::ToTokens::to_token_stream(&item)
+      );
+      Ok((crate::print::item(&item, MAX_DEPTH), written))
+    })
+    .unwrap();
+    assert!(printed.starts_with(&INDENT.repeat(MAX_DEPTH)), "{shape}");
+    assert_ne!(printed, written, "{shape} is kept as written");
+  }
+}
+
+#[test]
+fn an_item_at_the_deepest_depth_prints_on_the_builds_stack() {
+  use crate::print::{INDENT, MAX_DEPTH};
+  let (at, past) = on_stack(|| {
+    let unit: syn::Item = syn::parse_quote!(
+      pub struct Unit;
+    );
+    Ok((
+      crate::print::item(&unit, MAX_DEPTH),
+      crate::print::item(&unit, MAX_DEPTH + 1),
+    ))
+  })
+  .unwrap();
+  assert_eq!(
+    at,
+    format!("{}pub struct Unit;\n", INDENT.repeat(MAX_DEPTH))
+  );
+  // One deeper, it is kept as written: its tokens, which their `Display` spaces apart.
+  assert_eq!(
+    past,
+    format!("{}pub struct Unit ;\n", INDENT.repeat(MAX_DEPTH + 1))
   );
 }
