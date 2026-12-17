@@ -167,8 +167,10 @@ fn module_name_refusal_at_byte_ceiling_stops_analysis_with_resource_limit() {
   let dep = Package::new("dep", Layout::Directory, Tier::Std)
     .with_files([SourceFile::new("sub/d.graphqlx", "scalar D")]);
 
+  let deps = [dep];
+
   // Control: with default ceilings the program analyzes cleanly.
-  let ok = analyze_with_builder(&root, &[dep.clone()], |_| {});
+  let ok = analyze_with_builder(&root, &deps, |_| {});
   assert!(ok.is_ok(), "{:#?}", ok.diagnostics());
   assert!(ok.model().module_by_path("^::app::alpha").is_some());
   assert!(
@@ -180,7 +182,7 @@ fn module_name_refusal_at_byte_ceiling_stops_analysis_with_resource_limit() {
   assert!(ok.model().module_by_path("^::dep::sub").is_some());
 
   // 2000 bytes fits all built-ins and "alpha", and refuses the 4096-byte sibling directory.
-  let analysis = analyze_with_builder(&root, &[dep], |builder| {
+  let analysis = analyze_with_builder(&root, &deps, |builder| {
     builder.set_name_limits(2000, MAX_ARENA_SYMBOLS);
   });
   assert_refused_cleanly(&analysis);
