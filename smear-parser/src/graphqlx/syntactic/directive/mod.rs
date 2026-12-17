@@ -310,15 +310,48 @@ directive_parser!(
   }
 );
 
+/// Parses one committed GraphQLx `Directive` production in a schema position: a directive that a
+/// type-system definition or extension applies.
+///
+/// Every directive [`const_directive`] reads is one here, and its arguments are
+/// [`schema_arguments`].
+pub fn schema_directive<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstDirective<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+/// Parses a GraphQLx `Directives` collection in a schema position: the directives a type-system
+/// definition or extension applies.
+///
+/// If `@` is absent, this returns an empty zero-width collection without consuming input. Every
+/// collection [`const_directives`] reads is one here, and each directive is a
+/// [`schema_directive`].
+pub fn schema_directives<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstDirectives<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 macro_rules! impl_directive_api {
   (
     $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident;
+  ) => {
+  };
   ) => {
     impl<$slice> $node {
       $(#[$meta])*
       ///
       /// The lexer source is inferred from `inp`.
-      pub fn graphqlx<'inp, Src, Ctx>(
+      pub fn $method<'inp, Src, Ctx>(
         inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
       ) -> Result<Self, GraphqlxError<'inp, Src, Ctx>>
       where
@@ -385,6 +418,23 @@ impl_directive_api!(
   S,
   ConstDirectives<S>,
   const_directives;
+);
+impl_directive_api!(
+  /// Parses one committed GraphQLx directive in a schema position.
+  ///
+  /// See [`schema_directive`] and the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
+  S,
+  ConstDirective<S>,
+  schema_directive as graphqlx_schema;
+);
+impl_directive_api!(
+  /// Parses GraphQLx directives in a schema position, returning an empty zero-width list without
+  /// consuming input when `@` is absent.
+  ///
+  /// See [`schema_directives`] and the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
+  S,
+  ConstDirectives<S>,
+  schema_directives as graphqlx_schema;
 );
 
 #[cfg(test)]
