@@ -1323,22 +1323,22 @@ fn row_index_and_row_range_accept_at_u32_max_and_refuse_one_past() {
     "u32::MAX is the largest representable row count"
   );
 
-  let past = row_index(u64::from(u32::MAX) + 1, MAX_TABLE_ROWS)
-    .expect_err("u32::MAX + 1 must refuse instead of wrapping to 0");
+  let past = SchemaErrors::from(
+    row_index(u64::from(u32::MAX) + 1, MAX_TABLE_ROWS)
+      .expect_err("u32::MAX + 1 must refuse instead of wrapping to 0"),
+  );
   assert_eq!(past.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
   assert_eq!(past.len(), 1);
   assert!(past.is_exhaustive());
   assert_eq!(past.errors()[0].subject(), "schema");
 
   let max_u64 = row_index(u64::MAX, MAX_TABLE_ROWS).expect_err("u64::MAX must refuse");
-  assert_eq!(max_u64.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  assert_eq!(max_u64, TableLimitExceeded);
 
   assert_eq!(row_index(10, 10), Ok(10));
   assert_eq!(
-    row_index(11, 10)
-      .expect_err("one past a reduced limit must refuse")
-      .kinds(),
-    std::vec![SchemaErrorKind::TooManyNames]
+    row_index(11, 10).expect_err("one past a reduced limit must refuse"),
+    TableLimitExceeded
   );
 
   let max_usize = u32::MAX as usize;
@@ -1351,29 +1351,22 @@ fn row_index_and_row_range_accept_at_u32_max_and_refuse_one_past() {
     Ok(Range32::new(u32::MAX - 2, u32::MAX))
   );
   assert_eq!(
-    row_range(max_usize, 1, MAX_TABLE_ROWS)
-      .expect_err("exclusive end u32::MAX + 1 must refuse")
-      .kinds(),
-    std::vec![SchemaErrorKind::TooManyNames]
+    row_range(max_usize, 1, MAX_TABLE_ROWS).expect_err("exclusive end u32::MAX + 1 must refuse"),
+    TableLimitExceeded
   );
   assert_eq!(
-    row_range(max_usize - 2, 3, MAX_TABLE_ROWS)
-      .expect_err("group crossing u32::MAX must refuse")
-      .kinds(),
-    std::vec![SchemaErrorKind::TooManyNames]
+    row_range(max_usize - 2, 3, MAX_TABLE_ROWS).expect_err("group crossing u32::MAX must refuse"),
+    TableLimitExceeded
   );
   assert_eq!(
     row_range(usize::MAX, usize::MAX, MAX_TABLE_ROWS)
-      .expect_err("saturated addition must refuse rather than overflow")
-      .kinds(),
-    std::vec![SchemaErrorKind::TooManyNames]
+      .expect_err("saturated addition must refuse rather than overflow"),
+    TableLimitExceeded
   );
   assert_eq!(row_range(3, 4, 7), Ok(Range32::new(3, 7)));
   assert_eq!(
-    row_range(3, 5, 7)
-      .expect_err("group crossing a reduced limit must refuse")
-      .kinds(),
-    std::vec![SchemaErrorKind::TooManyNames]
+    row_range(3, 5, 7).expect_err("group crossing a reduced limit must refuse"),
+    TableLimitExceeded
   );
 }
 
@@ -1392,7 +1385,7 @@ fn implementor_prefix_sum_accepts_at_u32_max_and_refuses_overflow() {
   let mut wraps_to_zero = [0, 1u32 << 31, 1u32 << 31];
   let err = implementor_prefix_sum(&mut wraps_to_zero, MAX_TABLE_ROWS)
     .expect_err("2^32 total must refuse rather than wrapping to 0");
-  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  assert_eq!(err, TableLimitExceeded);
 
   // 65,536 interfaces each implemented by 65,536 objects = 2^32 pairs (smear#304).
   let mut exact_grid = std::vec![65_536u32; 65_537];
@@ -1408,7 +1401,7 @@ fn implementor_prefix_sum_accepts_at_u32_max_and_refuses_overflow() {
   overflow_grid[0] = 0;
   let err = implementor_prefix_sum(&mut overflow_grid, MAX_TABLE_ROWS)
     .expect_err("65,536 * 65,536 = 2^32 pairs must refuse");
-  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  assert_eq!(err, TableLimitExceeded);
 
   // Reduced limit boundary.
   let mut small = [0, 2, 3];
@@ -1417,9 +1410,8 @@ fn implementor_prefix_sum_accepts_at_u32_max_and_refuses_overflow() {
   let mut small_past = [0, 2, 3];
   assert_eq!(
     implementor_prefix_sum(&mut small_past, 4)
-      .expect_err("one past a reduced implementor limit must refuse")
-      .kinds(),
-    std::vec![SchemaErrorKind::TooManyNames]
+      .expect_err("one past a reduced implementor limit must refuse"),
+    TableLimitExceeded
   );
 }
 
@@ -1692,7 +1684,7 @@ fn pre_validation_table_limits_refuse_before_validate_runs() {
   assert_eq!(dst, std::vec![1, 2, 3]);
   let err =
     extend_within(&mut dst, std::vec![4], 3).expect_err("extending one past the limit must refuse");
-  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  assert_eq!(err, TableLimitExceeded);
   assert_eq!(dst, std::vec![1, 2, 3]);
 }
 
