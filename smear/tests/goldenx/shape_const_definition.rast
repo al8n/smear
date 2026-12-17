@@ -1,0 +1,18 @@
+Root@0..20
+  Document@0..20
+    ConstDefinition@0..20
+      Name@0..5 "const"
+      Space@5..6 " "
+      DefinitionName@6..8
+        Name@6..8 "KB"
+      Colon@8..9 ":"
+      Space@9..10 " "
+      DefinitionTypePath@10..14
+        Path@10..14
+          Name@10..13 "u32"
+          Space@13..14 " "
+      DefaultValue@14..20
+        Equal@14..15 "="
+        Space@15..16 " "
+        IntValue@16..20
+          Int@16..20 "1024"

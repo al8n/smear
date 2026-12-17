@@ -1,0 +1,24 @@
+Root@0..24
+  Document@0..24
+    ConstDefinition@0..23
+      Name@0..5 "const"
+      Space@5..6 " "
+      DefinitionName@6..13
+        Name@6..9 "MAX"
+        DefinitionTypeGenerics@9..13
+          LAngle@9..10 "<"
+          DefinitionTypeParam@10..12
+            Name@10..12 "u8"
+          RAngle@12..13 ">"
+      Colon@13..14 ":"
+      Space@14..15 " "
+      DefinitionTypePath@15..18
+        Path@15..18
+          Name@15..17 "u8"
+          Space@17..18 " "
+      DefaultValue@18..23
+        Equal@18..19 "="
+        Space@19..20 " "
+        IntValue@20..23
+          Int@20..23 "255"
+    Newline@23..24 "\n"

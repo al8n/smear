@@ -1,0 +1,1 @@
+union U = A | B = A { x: 1 }
