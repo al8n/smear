@@ -1581,11 +1581,7 @@ fn each_aggregate_table_accepts_at_its_limit_and_refuses_one_row_past() {
   assert_eq!(synthetic_type_args, Range32::new(2, 3));
   assert_eq!(filter_fields, Range32::new(3, 5));
 
-  for (label, limit) in [
-    ("field arguments", 1),
-    ("synthetic __type argument", 2),
-    ("input-object fields", 4),
-  ] {
+  for (label, limit) in [("synthetic __type argument", 2), ("input-object fields", 4)] {
     let err = build(TableLimits {
       inputs: limit,
       ..TableLimits::DEFAULT
@@ -1597,4 +1593,105 @@ fn each_aggregate_table_accepts_at_its_limit_and_refuses_one_row_past() {
       "{label}: expected TooManyNames, got {err}"
     );
   }
+
+  // Pin `flatten`'s field-arguments append site on a schema with zero input-object fields so
+  // `check_table_limits` lets the build reach `flatten`.
+  let field_args_doc = parse("type Query { lookup(first: Int, second: Int): Int }");
+  let mut field_args_builder = SchemaBuilder::new();
+  field_args_builder.document(&field_args_doc);
+  let field_args_err = field_args_builder
+    .finish_within(TableLimits {
+      inputs: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("field arguments past inputs limit must refuse in flatten");
+  assert_eq!(
+    field_args_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+}
+
+/// Pre-validation capacity checks refuse oversized merged fields, input-object fields, enum
+/// values, and union members before `validate()` runs, so validation never wraps a merged
+/// declaration position or allocates giant validation tables for an over-limit schema.
+#[test]
+fn pre_validation_table_limits_refuse_before_validate_runs() {
+  // Invalid schema with a circular non-null input object: under DEFAULT it reports
+  // `CircularNonNullInputField`, while under `inputs: 1` `check_table_limits` refuses before
+  // `validate()` runs.
+  let cyclic_input = parse("type Query { ok: Int }\ninput Loop { a: Loop! b: Int }");
+  let mut baseline = SchemaBuilder::new();
+  baseline.document(&cyclic_input);
+  let baseline_err = baseline
+    .finish()
+    .expect_err("cyclic input fails validation");
+  assert!(baseline_err.contains_kind(SchemaErrorKind::CircularNonNullInputField));
+
+  let mut capped_input = SchemaBuilder::new();
+  capped_input.document(&cyclic_input);
+  let capped_input_err = capped_input
+    .finish_within(TableLimits {
+      inputs: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("over-limit input fields must refuse before validate");
+  assert_eq!(
+    capped_input_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Duplicate field on an object: refused by `check_table_limits` before `validate()` runs.
+  let dup_field = parse("type Query { a: Int a: Int }");
+  let mut capped_fields = SchemaBuilder::new();
+  capped_fields.document(&dup_field);
+  let capped_fields_err = capped_fields
+    .finish_within(TableLimits {
+      fields: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("over-limit fields must refuse before validate");
+  assert_eq!(
+    capped_fields_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Duplicate enum value: refused by `check_table_limits` before `validate()` runs.
+  let dup_enum = parse("type Query { ok: Int }\nenum E { A A }");
+  let mut capped_enum = SchemaBuilder::new();
+  capped_enum.document(&dup_enum);
+  let capped_enum_err = capped_enum
+    .finish_within(TableLimits {
+      enum_values: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("over-limit enum values must refuse before validate");
+  assert_eq!(
+    capped_enum_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Extension merging refuses before growing a type's raw declaration list past its limit.
+  let ext_doc = parse("type Query { a: Int }\nextend type Query { b: Int c: Int }");
+  let mut capped_ext = SchemaBuilder::new();
+  capped_ext.document(&ext_doc);
+  let capped_ext_err = capped_ext
+    .finish_within(TableLimits {
+      fields: 2,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("merging an extension past the fields limit must refuse");
+  assert_eq!(
+    capped_ext_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Direct `extend_within` boundary: accepts at exact cap and refuses one past without modifying
+  // the destination vector.
+  let mut dst = std::vec![1u32];
+  assert!(extend_within(&mut dst, std::vec![2, 3], 3).is_ok());
+  assert_eq!(dst, std::vec![1, 2, 3]);
+  let err =
+    extend_within(&mut dst, std::vec![4], 3).expect_err("extending one past the limit must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  assert_eq!(dst, std::vec![1, 2, 3]);
 }
