@@ -107,7 +107,7 @@ serde = { version = "1", default-features = false, features = ["derive"] }
 # bump. A patch whose version does not match the requirement above is ignored with a warning, so
 # `cargo tree -i tokora -e features` must show the git source and the `packvec_0_1` feature.
 [patch.crates-io]
-tokora = { git = "https://github.com/al8n/tokora", rev = "fc637a8166cc46945e21d48b47968a23377fd690" }
+tokora = { git = "https://github.com/al8n/tokora", rev = "818229dbfd40076d5bee79931bbe7b5907fafda7" }
 
 [workspace.lints.rust]
 # `priority = -1` because `unused_extern_crates` below is a MEMBER of this group, and cargo

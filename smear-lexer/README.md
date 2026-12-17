@@ -147,7 +147,7 @@ let tokens = Lexer::<HipStr>::new(source);
 
 ### `packvec` Types
 
-Enable the `packvec_0_1` feature for packvec 0.1's inline-optimized handles, `Vec<u8, S>` and `Utf8Vec<S>`, where `S` is the inline budget in bytes (`packvec::Vec<u8>` and `packvec::Utf8Bytes` are the default budget). `Utf8Vec<S>` is a text source at every budget; `Vec<u8, S>` is a byte source at every budget and follows the UTF-8 rule above.
+Enable the `packvec_0_1` feature for packvec 0.1's inline-optimized handles, `Vec<u8, S>` and `Utf8Vec<S>`, where `S` is the inline budget in bytes (`packvec::Vec<u8>` and `packvec::Utf8Bytes` are the default budget). `Utf8Vec<S>` is a text source at every budget; `Vec<u8, S>` is a byte source at every budget and follows the UTF-8 rule above. The lossless lexer copies each token into the handle, so it takes the budgets that are `packvec::SharedSize`, which hold a token of any length; a one-word budget such as `Utf8BytesN<8>` is refused at compile time.
 
 ```toml
 [dependencies]

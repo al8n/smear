@@ -15,7 +15,9 @@ All notable changes to Smear are documented in this file.
   handle `packvec::Utf8Vec<S>` a text source, each at every inline budget `S`, so the default
   `packvec::Vec<u8>` and `packvec::Utf8Bytes` are two of the many sources it reads. The syntactic
   layers, the lossless sources and the analyzer's `SourceText` read them, and both lexers
-  tokenize them.
+  tokenize them. The lossless lexer copies each token into the handle, so it takes the budgets that
+  are `packvec::SharedSize`, which hold a token of any length: a one-word budget such as
+  `Utf8BytesN<8>` is refused at compile time, in both dialects, and does not panic on a long token.
 - `smear-compiler`: the owned text behind `FrozenStr` and `StrBuf`, where the target has
   pointer-width atomics, is packvec's `Utf8BytesN<64>` and `Utf8BytesMutN<64>` in place of
   smol-bytes 0.2's `Utf8Bytes` and `Utf8BytesMut`. It keeps 62 bytes inline, pinned by a
