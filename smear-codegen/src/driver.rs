@@ -76,7 +76,7 @@ pub fn generate<G: Generator + ?Sized>(
 
   let mut walk = (
     UnboundedInstantiation::default(),
-    Driver::new(generator, options),
+    Driver::new(generator, options, analysis),
   );
   let diagnostics = visit(analysis, Packages::Supplied, &mut walk);
   let (_, driver) = walk;
@@ -261,6 +261,9 @@ struct Filed {
 pub(crate) struct Driver<'g, G: ?Sized> {
   generator: &'g G,
   options: &'g CodegenOptions,
+  /// The input objects that can hold a `TypeRef` value, in id order: smear's answer, which stage 3
+  /// reads.
+  holders: Vec<(DefId, MemberId)>,
   /// Built in `begin`.
   tables: Option<Tables>,
   /// The items filed under each module, by module id, in the order they are printed.
@@ -270,11 +273,13 @@ pub(crate) struct Driver<'g, G: ?Sized> {
 }
 
 impl<'g, G: Generator + ?Sized> Driver<'g, G> {
-  /// The driver of a run of `generator`, under `options`, its options' `CodegenOptions`.
-  pub(crate) fn new(generator: &'g G, options: &'g CodegenOptions) -> Self {
+  /// The driver of a run of `generator` over `analysis`, under `options`, its options'
+  /// `CodegenOptions`.
+  pub(crate) fn new(generator: &'g G, options: &'g CodegenOptions, analysis: &Analysis) -> Self {
     Self {
       generator,
       options,
+      holders: analysis.type_ref_holders(),
       tables: None,
       filed: Vec::new(),
       file: None,
@@ -294,7 +299,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // 1. `@rust` and `@default`.
     let rust_attrs = RustAttrs::read(cx, Lookups::find(model, self.options));
     // 3. Each definition's disposition.
-    let dispositions = walk::dispositions(model);
+    let dispositions = walk::dispositions(model, &self.holders);
     // 5. The tree: its tier, and the names of its modules and items.
     let tree = Tree::build(model, &dispositions, self.options);
     self.tables = Some(Tables {

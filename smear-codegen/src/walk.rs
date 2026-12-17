@@ -1,8 +1,10 @@
 //! What the generator makes of each definition: design §4's table, read once for the whole model.
+//!
+//! Which input objects can hold a `TypeRef` value is smear's answer,
+//! [`Analysis::type_ref_holders`](smear_compiler::graphqlx::Analysis::type_ref_holders), the graph
+//! `typeref-misuse` reads: the generator does not follow the types with rules of its own.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use smear_compiler::graphqlx::{Def, DefId, DefKind, Model, Origin, TyId, TyKind};
+use smear_compiler::graphqlx::{Def, DefId, DefKind, MemberId, Model, Origin};
 
 /// What design §4's table makes of one definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,19 +59,19 @@ pub(crate) enum Kind {
   Other,
 }
 
-/// Each definition's disposition, by id.
-pub(crate) fn dispositions(model: &Model) -> Vec<Disposition> {
-  let holders = typeref_holders(model);
+/// Each definition's disposition, by id; `holders` are the input objects that can hold a `TypeRef`
+/// value, in id order, as `Analysis::type_ref_holders` answers them.
+pub(crate) fn dispositions(model: &Model, holders: &[(DefId, MemberId)]) -> Vec<Disposition> {
   model
     .defs()
     .into_iter()
-    .map(|id| disposition(model.def(id), &holders))
+    .map(|id| disposition(model.def(id), holders))
     .collect()
 }
 
 /// What design §4's table makes of `def`, its rows read in order; `holders` are the input objects
-/// that can hold a `TypeRef` value.
-fn disposition(def: Def<'_>, holders: &BTreeSet<DefId>) -> Disposition {
+/// that can hold a `TypeRef` value, in id order.
+fn disposition(def: Def<'_>, holders: &[(DefId, MemberId)]) -> Disposition {
   match def.origin() {
     // A definition of `core`, `alloc` or `std`, even when a supplied package extends it: a
     // position maps it.
@@ -91,100 +93,16 @@ fn disposition(def: Def<'_>, holders: &BTreeSet<DefId>) -> Disposition {
     DefKind::Union => Kind::Union,
     _ => return Disposition::Emit(Kind::Other),
   };
-  if holders.contains(&def.id()) {
+  if holders
+    .binary_search_by_key(&def.id(), |&(holder, _)| holder)
+    .is_ok()
+  {
     return Disposition::LeftOut(LeftOut::TypeRef);
   }
   if def.type_params().next().is_some() {
     return Disposition::Unsupported(Refusal::Generic);
   }
   Disposition::Emit(kind)
-}
-
-/// A node of the `TypeRef` reach: an input object, or a type.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Node {
-  Def(DefId),
-  Ty(TyId),
-}
-
-/// The input objects that can hold a `TypeRef` value: through an input field's type, a list's
-/// element, a type argument, or another input object that can, at any depth.
-///
-/// Each type is read once, however many positions share it, and the reach runs on explicit
-/// stacks, so neither the work nor the call stack grows with how deeply the types nest.
-fn typeref_holders(model: &Model) -> BTreeSet<DefId> {
-  let type_ref = model.builtins().type_ref();
-  // Each node, with the nodes that can hold a `TypeRef` value once it can.
-  let mut holders_of: BTreeMap<Node, Vec<Node>> = BTreeMap::new();
-  let mut types: Vec<TyId> = Vec::new();
-  for id in model.defs() {
-    let def = model.def(id);
-    if def.kind() != DefKind::InputObject {
-      continue;
-    }
-    for field in def.input_fields() {
-      if let Some(written) = model.member(field).ty() {
-        let ty = model.type_expr(written).ty();
-        holders_of
-          .entry(Node::Ty(ty))
-          .or_default()
-          .push(Node::Def(id));
-        types.push(ty);
-      }
-    }
-  }
-
-  let mut read: BTreeSet<TyId> = BTreeSet::new();
-  let mut found: Vec<Node> = Vec::new();
-  while let Some(ty) = types.pop() {
-    if !read.insert(ty) {
-      continue;
-    }
-    match model.ty(ty).kind() {
-      TyKind::Named(named) => {
-        if named.def() == type_ref {
-          found.push(Node::Ty(ty));
-        }
-        holders_of
-          .entry(Node::Def(named.def()))
-          .or_default()
-          .push(Node::Ty(ty));
-        for &argument in named.args() {
-          holders_of
-            .entry(Node::Ty(argument))
-            .or_default()
-            .push(Node::Ty(ty));
-          types.push(argument);
-        }
-      }
-      TyKind::List(element) => {
-        holders_of
-          .entry(Node::Ty(element))
-          .or_default()
-          .push(Node::Ty(ty));
-        types.push(element);
-      }
-      // A type parameter, which a type argument fills where it is instantiated, and the
-      // unresolved type, which holds nothing.
-      _ => {}
-    }
-  }
-
-  let mut holds: BTreeSet<Node> = BTreeSet::new();
-  while let Some(node) = found.pop() {
-    if holds.insert(node)
-      && let Some(next) = holders_of.get(&node)
-    {
-      found.extend(next.iter().copied());
-    }
-  }
-  holds
-    .into_iter()
-    .filter_map(|node| match node {
-      Node::Def(def) => Some(def),
-      Node::Ty(_) => None,
-    })
-    .collect()
 }
 
 #[cfg(test)]

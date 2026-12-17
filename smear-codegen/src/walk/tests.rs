@@ -1,6 +1,6 @@
 use smear_compiler::graphqlx::{
-  Analysis, Def, Layout, Limits, Model, Namespace, Options, Package, SourceFile, Tier,
-  analyze as analyze_packages, schema,
+  Analysis, Def, DefId, DefKind, Layout, Limits, Model, Namespace, Options, Origin, Package,
+  SourceFile, Tier, analyze as analyze_packages, schema,
 };
 use syn::parse_quote;
 use tokora::diagnostic::{Diagnose, Location, Severity};
@@ -141,6 +141,77 @@ fn an_input_object_that_can_hold_a_typeref_is_left_out_with_a_warning() {
   assert_eq!(left_out, [with_ref.location(), outer.location()]);
   assert_eq!(markers.called(), ["d", "e"]);
   assert!(output.file().is_some(), "a warning stops no file");
+}
+
+#[test]
+fn what_can_hold_a_typeref_is_smears_reach() {
+  // A scalar that is no collection hides its arguments, so `Filter` holds no `TypeRef`, though
+  // `Binding` does: it is emitted, and refused as unsupported in this release, never left out with
+  // a warning. Its neighbours: a list's element, a collection's argument and an input object's
+  // argument that its values hold reach `Binding`; an argument only a directive applied to the
+  // input object names does not.
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "input Binding { t: TypeRef }\n\
+     scalar Token<T>\n\
+     input Filter { value: Token<Binding> }\n\
+     input Outer { f: Filter }\n\
+     input Listed { b: [Binding] }\n\
+     input Mapped { m: HashMap<string, Binding> }\n\
+     input Wrap<T> { v: T }\n\
+     input Wrapped { w: Wrap<Binding> }\n\
+     directive @tag<T> on INPUT_OBJECT\n\
+     input Empty<T> @tag<T> { n: Int }\n\
+     input Phantom { e: Empty<Binding> }\n",
+  )]);
+  let reported: Vec<_> = analysis
+    .diagnostics()
+    .iter()
+    .map(|diagnostic| diagnostic.code())
+    .collect();
+  assert_eq!(reported, [schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  let model = analysis.model();
+  let (tables, _) = begin(&analysis, &waive_query_root());
+  let left_out = |name: &str| {
+    let def = type_def(model, &format!("^::app::{name}"));
+    tables.disposition(def.id()) == Disposition::LeftOut(LeftOut::TypeRef)
+  };
+  for name in ["Binding", "Listed", "Mapped", "Wrapped"] {
+    assert!(left_out(name), "`{name}` can hold a `TypeRef`");
+  }
+  for name in ["Filter", "Outer", "Phantom", "Wrap", "Empty"] {
+    assert!(!left_out(name), "`{name}` holds no `TypeRef`");
+  }
+
+  // Each input object is left out exactly when smear's answer holds it.
+  let holders: Vec<DefId> = analysis
+    .type_ref_holders()
+    .into_iter()
+    .map(|(def, _)| def)
+    .collect();
+  for id in model.defs() {
+    let def = model.def(id);
+    if def.kind() == DefKind::InputObject && def.origin() == Origin::User {
+      assert_eq!(
+        tables.disposition(id) == Disposition::LeftOut(LeftOut::TypeRef),
+        holders.contains(&id),
+        "`{}`",
+        def.name()
+      );
+    }
+  }
+
+  // `Filter` reaches its hook, which refuses it, and no warning stands in for that error.
+  let output = generate(&analysis, &waive_query_root());
+  let filter = type_def(model, "^::app::Filter").location();
+  assert!(
+    output.diagnostics().iter().any(|diagnostic| {
+      diagnostic.code() == DiagnosticKind::Unsupported.code() && diagnostic.primary() == filter
+    }),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_none());
 }
 
 #[test]

@@ -43,7 +43,7 @@ pub(crate) fn analyze_with_base(files: &[(&str, &str)], options: &CodegenOptions
 /// what it reported.
 pub(crate) fn begin(analysis: &Analysis, options: &CodegenOptions) -> (Tables, Diagnostics) {
   let base = Base::new(options.clone());
-  let mut driver = Driver::new(&base, base.options());
+  let mut driver = Driver::new(&base, base.options(), analysis);
   let reported = visit(analysis, Packages::Supplied, &mut BeginOnly(&mut driver));
   let tables = driver.into_tables().expect("`begin` builds the tables");
   (tables, reported)
