@@ -1023,23 +1023,27 @@ wrapper_table! {
     many variable_values, many int_values, many float_values, many string_values,
     many boolean_values, many null_values, many enum_values, many list_values, many set_values,
     many map_values, many object_values, many char_values, many typed_object_values,
+    many typed_values, many const_blocks, many expressions,
   }
   SetValue {
     many variable_values, many int_values, many float_values, many string_values,
     many boolean_values, many null_values, many enum_values, many list_values, many set_values,
     many map_values, many object_values, many char_values, many typed_object_values,
+    many typed_values, many const_blocks, many expressions,
   }
   MapValue { many map_entries }
   MapEntry {
     many variable_values, many int_values, many float_values, many string_values,
     many boolean_values, many null_values, many enum_values, many list_values, many set_values,
     many map_values, many object_values, many char_values, many typed_object_values,
+    many typed_values, many const_blocks, many expressions,
   }
   ObjectValue { many object_fields }
   ObjectField {
     tok name, opt variable_value, opt int_value, opt float_value, opt string_value,
     opt boolean_value, opt null_value, opt enum_value, opt list_value, opt set_value,
     opt map_value, opt object_value, opt char_value, opt typed_object_value, opt typed_value,
+    opt const_block, opt expression,
   }
   DefaultValue {
     opt variable_value, opt int_value, opt float_value, opt string_value, opt boolean_value,
@@ -1052,6 +1056,7 @@ wrapper_table! {
     opt type_path, opt variable_value, opt int_value, opt float_value, opt string_value,
     opt boolean_value, opt null_value, opt enum_value, opt list_value, opt set_value,
     opt map_value, opt object_value, opt char_value, opt typed_object_value, opt typed_value,
+    opt const_block, opt expression,
   }
   ConstBlock { opt expression }
   ParenValue { opt expression }
@@ -1060,6 +1065,8 @@ wrapper_table! {
   Expression {
     many variable_values, many int_values, many float_values, many string_values,
     many bytes_values, many id_values, many char_values, many boolean_values, many null_values,
+    many enum_values, many paren_values, many const_blocks, many list_values, many set_values,
+    many map_values, many object_values, many typed_object_values, many typed_values,
   }
   Path { toks names, toks separators, tok tilde_token, tok caret_token, toks dot_dot_tokens }
   TypeGenerics { many definition_type_paths, many list_types }
@@ -1752,7 +1759,7 @@ fn listed<T: core::fmt::Debug>(items: impl IntoIterator<Item = T>) -> String {
 /// **Receiver-elided, one.** `Path::separators` projects `K::PathSeparator` and drops the word the
 /// receiver already says; `Path::path_separators` would stutter. It is here rather than in a rule
 /// because a rule that let any getter drop its wrapper's name as a prefix would be a rule invented
-/// for one getter, and it would weaken the check for the other 318.
+/// for one getter, and it would weaken the check for the other 388.
 ///
 /// Every entry carries its projection, so a getter re-aimed at another kind reds here rather than
 /// slipping through as a pinned exception.

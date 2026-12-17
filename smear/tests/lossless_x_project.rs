@@ -4462,6 +4462,32 @@ const SITES: &[Site] = &[
     "Ok",
     Absent::Token(K::ParenValue, ")"),
   ),
+  // A block's list and object: the list's `]` missing in front of the block's `}` and at the end
+  // of input, and the object's `}` missing there.
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { [1 } }",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ListValue, "]"),
+  ),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = const { [1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ListValue, "]"),
+  ),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = const { {b: 1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ObjectValue, "}"),
+  ),
   (
     "directive.rs",
     "unclosed",

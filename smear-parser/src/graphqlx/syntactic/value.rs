@@ -1242,6 +1242,8 @@ value_parser!(
   {
     // A path a name began is decided in a schema position by the token after it. Every other value
     // the dispatch built is the value.
+    ParseAttempt::Accept(ConstInputValue::Enum(value)) if SCHEMA => {
+    }
     ParseAttempt::Accept(value) => Ok(value),
     ParseAttempt::Decline => match super::peek_kind(inp)? {
       Some(SyntacticTokenKind::LBracket) => {
@@ -1270,6 +1272,9 @@ value_parser!(
   }
 );
 
+/// A path at the head of a schema value, or of an operand inside a block when `IN_BLOCK` holds,
+/// decided by the one token after it: `<`, `{` and `(` open a typed form, and anything else leaves
+/// the path the value.
 ///
 /// The path's own loop ended on a declined `::`, which left that token staged, so this reads the
 /// staged token and lexes nothing. Inlined into the schema dispatch, and the typed forms are out of
@@ -1330,6 +1335,19 @@ where
     .map_or(path_end, |generics| generics.span().end());
   let ty = TypePath::new(SimpleSpan::new(start, end), path, generics);
   match super::peek_kind(inp)? {
+    Some(SyntacticTokenKind::LBrace) if IN_BLOCK => {
+      let (fields, braces) = block_object_fields(inp)?;
+      Ok(ConstInputValue::TypedObject(Box::new(
+      )))
+    }
+      let value = block_expression(inp)?;
+      match try_rparen(inp)? {
+        ParseAttempt::Accept(close) => Ok(ConstInputValue::Typed(Nest::new(TypedValue::new(
+          SimpleSpan::new(start, close.span().end()),
+          ty,
+          value,
+        )))),
+      }
     Some(SyntacticTokenKind::LBrace) => {
       (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| schema_object_field(inp))
         .repeated_while::<_, U1>(decide_field_member::<_, Ctx, true>)
@@ -1512,6 +1530,11 @@ value_parser!(
 );
 
 value_parser!(
+  /// Parses one operand inside a `const { … }` block: a number, which carries no sign there; a
+  /// string; a prefixed string, `b"…"` bytes and `i"…"` an id; a `char` literal; `true`, `false`
+  /// or `null`; a block, when `const` is followed by `{`; a parenthesis; a list, a set, a map or an
+  /// object, whose members a `,` separates and each of which is an expression; or a path, from a
+  /// name or a root's sigil, which `<`, `{` or `(` after it makes the type of a typed form.
   ///
   ///
   /// **Called inside a block alone:** outside one the lexer hands it another token stream.
@@ -1540,6 +1563,23 @@ value_parser!(
           }
           (GraphqlxToken::<'inp, Src>::Identifier(source), Some(ContextualKeyword::Null)) => {
             Ok(ConstInputValue::Null(NullValue::new(span, source)))
+          }
+          (GraphqlxToken::<'inp, Src>::Identifier(source), keyword) => {
+            match (keyword, super::peek_kind(inp)?) {
+              (Some(ContextualKeyword::Const), Some(SyntacticTokenKind::LBrace)) => {
+                nested_block_after_keyword(span.start(), inp).map(ConstInputValue::Block)
+              }
+              (Some(ContextualKeyword::Set), Some(SyntacticTokenKind::Bang)) => {
+                block_set_after_keyword(span.start(), inp).map(ConstInputValue::Set)
+              }
+              (Some(ContextualKeyword::Map), Some(SyntacticTokenKind::Bang)) => {
+                block_map_after_keyword(span.start(), inp).map(ConstInputValue::Map)
+              }
+              _ => {
+                let value =
+                  enum_after_first(span.start(), super::ast::Name::new(span, source), inp)?;
+              }
+            }
           }
           (token, _) => {
             unexpected_after_consumed::<Src, Ctx, _>(token, span, Expectation::ConstInputValue)
@@ -1598,6 +1638,177 @@ value_parser!(
       )),
     }
   }
+);
+/// The members of an aggregate inside a block, after its opener and up to its `closer`, each read
+/// by `member`. Answers where the closer ends.
+///
+/// After a member a `,` goes on, and the closer may follow it, so one trailing separator is
+/// allowed; the closer ends the members. Anything else ended the member's expression without being
+/// the aggregate's own, and is refused at the token found, against `expected`, the closer. A member
+/// that no separator follows was refused before this sees it, by the expression's own test of what
+/// ends it.
+#[inline(always)]
+fn block_members<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  closer: SyntacticTokenKind,
+  expected: Expectation,
+  open: SimpleSpan,
+  mut member: impl FnMut(
+    &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  ) -> Result<(), GraphqlxError<'inp, Src, Ctx>>,
+) -> Result<usize, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  loop {
+    member(inp)?;
+    if let ParseAttempt::Accept(_) = try_comma(inp)? {
+      continue;
+    }
+  }
+  match inp.next_or_stop()? {
+    Some(Spanned { span, .. }) => Ok(span.end()),
+    None => unexpected_here(inp, expected),
+  }
+}
+
+value_parser!(
+  /// A list inside a block: `[`, its elements, each an expression, and `]`.
+  block_list_value,
+  inp,
+  ConstList<GraphqlxSlice<'inp, Src>>,
+    let mut values: Nested<ConstInputValue<GraphqlxSlice<'inp, Src>>> = Nested::empty();
+    let end = block_members(
+      inp,
+      SyntacticTokenKind::RBracket,
+      Expectation::RBracket,
+      open,
+      |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+        values.push(block_expression(inp)?);
+        Ok(())
+      },
+    )?;
+    Ok(ConstList::new(SimpleSpan::new(start, end), values))
+);
+
+value_parser!(
+  /// An object inside a block: `{`, its fields, each holding an expression, and `}`.
+  block_object_value,
+  inp,
+  ConstObject<GraphqlxSlice<'inp, Src>>,
+);
+  #[inline(always)]
+  block_object_fields,
+  inp,
+  (
+  ),
+    let mut fields: Nested<ConstObjectField<GraphqlxSlice<'inp, Src>>> = Nested::empty();
+    let end = block_members(
+      inp,
+      SyntacticTokenKind::RBrace,
+      Expectation::RBrace,
+      open,
+      |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+        fields.push(block_object_field(inp)?);
+        Ok(())
+      },
+    )?;
+  block_object_field,
+  inp,
+  ConstObjectField<GraphqlxSlice<'inp, Src>>,
+/// The `! { … }` of a set inside a block, its elements each an expression.
+fn block_set_after_keyword<'inp, Src, Ctx>(
+  start: usize,
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstSet<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  collection_bang(inp)?;
+  let open = *lbrace(inp)?.span();
+  let mut values: Nested<ConstInputValue<GraphqlxSlice<'inp, Src>>> = Nested::empty();
+  let end = block_members(
+    inp,
+    SyntacticTokenKind::RBrace,
+    Expectation::RBrace,
+    open,
+    |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+      values.push(block_expression(inp)?);
+      Ok(())
+    },
+  )?;
+  Ok(ConstSet::new(SimpleSpan::new(start, end), values))
+}
+
+/// The `! { … }` of a map inside a block, its entries each two expressions.
+fn block_map_after_keyword<'inp, Src, Ctx>(
+  start: usize,
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstMap<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  collection_bang(inp)?;
+  let open = *lbrace(inp)?.span();
+  let mut entries: Nested<ConstMapEntry<GraphqlxSlice<'inp, Src>>> = Nested::empty();
+  let end = block_members(
+    inp,
+    SyntacticTokenKind::RBrace,
+    Expectation::RBrace,
+    open,
+    |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+      entries.push(block_map_entry(inp)?);
+      Ok(())
+    },
+  )?;
+  Ok(ConstMap::new(SimpleSpan::new(start, end), entries))
+}
+
+value_parser!(
+  block_map_entry,
+  inp,
+  ConstMapEntry<GraphqlxSlice<'inp, Src>>,
 );
 /// Parses a committed GraphQLx value in a schema position: a constant position of a type-system
 /// definition or extension, which is a member's default and an argument of each directive such a
