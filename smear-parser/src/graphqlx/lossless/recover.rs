@@ -1460,9 +1460,16 @@ const fn heads_item(
 /// Whether the production `goes` names takes the `at`-th token of a head that is no trivia, of
 /// `kind`: `Some(true)` where it takes it and the next token decides, `Some(false)` where it
 /// cannot take it, and `None` where it goes on past what a head can decide: a member written
-/// whole, a key that goes on as a path or a typed form, a bracket a run or a key opens, and a
-/// run's closer.
-fn takes(goes: Goes, at: usize, kind: Kind) -> Option<bool> {
+/// whole, a key that goes on as a path or a typed form, a bracket a run or a key opens, a run's
+/// closer, and, in a run of values, a `::` behind a token that completes a value and is no path.
+/// `after` is the token before this one, its kind and the keyword it spells, and `None` at the
+/// head itself.
+fn takes(
+  goes: Goes,
+  at: usize,
+  kind: Kind,
+  after: Option<(Kind, Option<Keyword>)>,
+) -> Option<bool> {
   match goes {
     Goes::Closer => Some(false),
     Goes::Member { keyed, wanted } => {
@@ -1498,8 +1505,30 @@ fn takes(goes: Goes, at: usize, kind: Kind) -> Option<bool> {
       | Kind::RBrace
       | Kind::RParen
       | Kind::RAngle => None,
+      // A `::` goes on with a path alone. Behind a boolean, a `null`, a string, a number or a
+      // character the value is complete and the `::` starts one, which the value reads and refuses
+      // as the syntactic layer's does, `leading-path-separator`: no item starts at the head.
+      Kind::PathSeparator
+        if after.is_some_and(|(before, spelled)| !continues_a_path(before, spelled)) =>
+      {
+        None
+      }
       kind => Some(starts_value(kind) || continues_a_value(kind)),
     },
+  }
+}
+
+/// Whether a `::` behind a token of `kind`, spelled `spelled`, goes on with a path: the token is a
+/// path's name or its root's sigil, or the `::` in front of the next name. A `true`, a `false` and
+/// a `null` are values, not names, wherever they stand.
+const fn continues_a_path(kind: Kind, spelled: Option<Keyword>) -> bool {
+  match kind {
+    Kind::Identifier => !matches!(
+      spelled,
+      Some(Keyword::True | Keyword::False | Keyword::Null)
+    ),
+    Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::PathSeparator => true,
+    _ => false,
   }
 }
 
@@ -1515,6 +1544,7 @@ pub(crate) fn settles_key(kind: Kind) -> bool {
     },
     1,
     kind,
+    None,
   )
   .is_none()
 }
@@ -1768,7 +1798,10 @@ impl<T> Frontier<T> {
   /// decision.
   fn settles(&self, behind: &[Behind<T>], first: Settles) -> bool {
     let mut settles = first;
-    behind.iter().any(|token| !settles.reads_on(token.kind)) || self.ended != Ended::Read
+    behind
+      .iter()
+      .any(|token| !settles.reads_on(token.kind, token.spelled))
+      || self.ended != Ended::Read
   }
 
   /// Empties it for a read from a new head.
@@ -1806,33 +1839,37 @@ pub(crate) struct Settles {
   keyword_at: usize,
   /// Whether the production stopped at a token read already.
   stopped: bool,
+  /// The token read last, its kind and the keyword it spells: what the next token follows.
+  last: (Kind, Option<Keyword>),
 }
 
 impl Settles {
-  /// The decision of a head of `kind`, a description's where `described`, against `goes`, before
-  /// a token behind it is read: `None` where the production goes on past the head itself, which
-  /// settles it with nothing read.
-  fn new(goes: Goes, kind: Kind, described: bool) -> Option<Self> {
-    let stopped = !takes(goes, 0, kind)?;
+  /// The decision of a head of `kind`, spelled `spelled`, a description's where `described`,
+  /// against `goes`, before a token behind it is read: `None` where the production goes on past
+  /// the head itself, which settles it with nothing read.
+  fn new(goes: Goes, kind: Kind, spelled: Option<Keyword>, described: bool) -> Option<Self> {
+    let stopped = !takes(goes, 0, kind, None)?;
     Some(Self {
       goes,
       read: 1,
       keyword_at: usize::from(described),
       stopped,
+      last: (kind, spelled),
     })
   }
 
-  /// Whether the decision reads on behind a token of `kind`, the next it reads, as the loop in
-  /// [`item_start`] does: not at a token the production goes on past, which decides it, and behind
-  /// a token it stops at, only to the token behind the keyword.
-  fn reads_on(&mut self, kind: Kind) -> bool {
+  /// Whether the decision reads on behind a token of `kind`, spelled `spelled`, the next it reads,
+  /// as the loop in [`item_start`] does: not at a token the production goes on past, which decides
+  /// it, and behind a token it stops at, only to the token behind the keyword.
+  fn reads_on(&mut self, kind: Kind, spelled: Option<Keyword>) -> bool {
     if !self.stopped {
-      match takes(self.goes, self.read, kind) {
+      match takes(self.goes, self.read, kind, Some(self.last)) {
         None => return false,
         Some(false) => self.stopped = true,
         Some(true) => {}
       }
     }
+    self.last = (kind, spelled);
     self.read += 1;
     (!self.stopped && self.read < HEAD_TOKENS) || self.read <= self.keyword_at + 1
   }
@@ -1871,6 +1908,7 @@ impl Reads {
       read: 1,
       keyword_at: 0,
       stopped: true,
+      last: (Kind::Identifier, None),
     };
     Self::new(Goes::Closer, Policy::SCHEMA, first, false)
   }
@@ -1885,7 +1923,7 @@ impl Reads {
   fn read(&mut self, kind: Kind, spelled: Option<Keyword>) {
     for slot in &mut self.undecided {
       if let Some(settles) = slot
-        && !settles.reads_on(kind)
+        && !settles.reads_on(kind, spelled)
       {
         *slot = None;
       }
@@ -1895,7 +1933,7 @@ impl Reads {
       described || (kind == Kind::Identifier && dispatches(spelled, self.policy.executable));
     if self.chain
       && head
-      && let Some(settles) = Settles::new(self.goes, kind, described)
+      && let Some(settles) = Settles::new(self.goes, kind, spelled, described)
       && let Some(slot) = self.undecided.iter_mut().find(|slot| slot.is_none())
     {
       *slot = Some(settles);
@@ -2428,7 +2466,7 @@ lossless_production! {
     // The head's tokens that are no trivia, as far as they are read: each one's kind and the
     // keyword it spells.
     let mut tokens: [(Kind, Option<Keyword>); HEAD_TOKENS] = [(head, keyword); HEAD_TOKENS];
-    let mut stop = match takes(goes, 0, head) {
+    let mut stop = match takes(goes, 0, head, None) {
       None => return Ok(()),
       Some(false) => Some(None),
       Some(true) => None,
@@ -2450,6 +2488,7 @@ lossless_production! {
       read: 1,
       keyword_at,
       stopped: stop.is_some(),
+      last: (head, keyword),
     };
     // The loop's frontier: where the last probe that read read this head and what this decision
     // asks of, the decision reads it there and nothing is lexed. Anywhere else this probe reads
@@ -2478,7 +2517,7 @@ lossless_production! {
       };
       tokens[read] = (token.kind, token.spelled);
       if stop.is_none() {
-        match takes(goes, read, token.kind) {
+        match takes(goes, read, token.kind, Some(tokens[read - 1])) {
           None => return Ok(()),
           Some(false) => stop = Some(Some(token.found.clone())),
           Some(true) => {}
