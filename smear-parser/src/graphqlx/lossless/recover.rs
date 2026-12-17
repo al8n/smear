@@ -289,6 +289,10 @@ pub(crate) const ANGLE_CLOSER_HEADS: &[Kind] = &[Kind::RAngle];
 /// neither.
 pub(crate) const TYPED_FORM_HEADS: &[Kind] = &[Kind::LBrace, Kind::LParen];
 
+/// The `}` a `const { … }` block closes with: what its body reports as expected where something
+/// ended the expression without being the block's own, a `,` among them. A set, a map, an object
+/// and a typed object inside a block report the same where something ended a member without being
+/// their own.
 pub(crate) const BRACE_CLOSER_HEADS: &[Kind] = &[Kind::RBrace];
 
   Kind::Int,
@@ -302,6 +306,9 @@ pub(crate) const BRACE_CLOSER_HEADS: &[Kind] = &[Kind::RBrace];
   Kind::DotDot,
   Kind::Caret,
   Kind::LParen,
+  Kind::LBracket,
+  Kind::LBrace,
+
 /// What may follow an operand inside a `const { … }` block and go on with the expression: one of
 /// the ten operators, or a `,`. A report through this set renders as
 /// [`OperatorOrSeparator`](crate::graphqlx::error::Expectation::OperatorOrSeparator), which no other
@@ -319,6 +326,16 @@ pub(crate) const OPERATOR_OR_SEPARATOR_HEADS: &[Kind] = &[
   Kind::Pipe,
   Kind::Separator,
 ];
+
+/// The `{` a set's or a map's members open with after its `!`: what one inside a block reports
+/// where the `{` is missing, since the form reads it rather than expects it. A report through this
+/// set renders as [`LBrace`](crate::graphqlx::error::Expectation::LBrace), as a declined `expect` of
+/// the `{` does.
+///
+/// The `{` is named twice so that no other set of this module has these contents. A set is read by
+/// what it holds, and three others hold the `{` alone and render with no expectation: a module's
+/// body, a schema's operation types and a definition's fields, whose messages stay as they are.
+pub(crate) const COLLECTION_BODY_HEADS: &[Kind] = &[Kind::LBrace, Kind::LBrace];
 
 /// Whether `kind` can begin a value.
 ///

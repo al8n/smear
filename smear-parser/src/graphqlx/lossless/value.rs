@@ -399,8 +399,6 @@ lossless_production! {
     konst: Constness,
     collection: Collection,
   ) {
-    let mut frame = super::descend::<Src, Ctx>(inp)?;
-    let inp = &mut *frame;
     let kind = match collection {
       Collection::Set => K::SetValue,
       Collection::Map => K::MapValue,
@@ -425,6 +423,10 @@ lossless_production! {
               // from doing the same, which is the same trade `object_value` makes.
               Collection::Map => map_entry::<Src, Ctx>(inp, konst)?,
             },
+              match collection {
+                Collection::Set => value::<Src, Ctx>(inp, konst)?,
+                Collection::Map => map_entry::<Src, Ctx>(inp, konst)?,
+              }
             Some(_) => recover::unexpected::<Src, Ctx>(inp, VALUE_HEADS)?,
           }
         }
@@ -668,11 +670,28 @@ lossless_production! {
       Some(Kind::InlineString | Kind::BlockString) => string_value::<Src, Ctx>(inp),
       Some(Kind::Char) => char_value::<Src, Ctx>(inp),
       Some(Kind::PrefixedString) => prefixed_string_value::<Src, Ctx>(inp),
+      Some(Kind::LBrace) => block_object_value::<Src, Ctx>(inp),
+      Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => {
+      }
       None => recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS),
       Some(head) if head == Kind::RBrace || owners.owns(head) || is_binary_only(head) => {
         recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)
       }
     }
+  /// A name at an operand's head inside a block: `true`, `false`, `null`, a block inside the
+  /// block when `const` is followed by `{`, a set or a map when `set` or `map` is followed by `!`,
+  /// and otherwise a path, which `<`, `{` or `(` after it makes the type of a typed form. All but
+  /// the first three are [`collection_or_enum`]'s, as at a schema value's head, with `owners`.
+  fn block_name<'inp, Src, Ctx>(inp, owners: Owners) {
+    let opener = match peek_as::<Src, Ctx, Keyword>(inp)? {
+      Some(Keyword::True | Keyword::False) => return boolean_value::<Src, Ctx>(inp),
+      Some(Keyword::Null) => return null_value::<Src, Ctx>(inp),
+      Some(Keyword::Set) => Some(Opener::Collection(Collection::Set)),
+      Some(Keyword::Map) => Some(Opener::Collection(Collection::Map)),
+      Some(Keyword::Const) => Some(Opener::Block),
+      _ => None,
+    };
+  }
   /// `b"…"` or `i"…"`: one token, whose node is [`BytesValue`](K::BytesValue) or
   /// [`IdValue`](K::IdValue) by the literal's prefix.
   fn prefixed_string_value<'inp, Src, Ctx>(inp) {
@@ -702,12 +721,180 @@ lossless_production! {
     node(
       K::ParenValue.raw(),
     )
+    .parse_input(inp)
   }
+
+  /// `( Expression )` inside whichever node its caller opened: a parenthesis's, and a typed value's
+  /// inside a block. Opens no node, and is always inlined.
+  ///
+    loop {
+      if eat_if::<Src, Ctx>(inp, Kind::RParen)? {
+        return Ok(());
+      }
+      match peek_kind::<Src, Ctx>(inp)? {
+        None => return recover::unclosed_parens::<Src, Ctx>(inp, open),
+        Some(head) if head == Kind::RBrace || owners.owns(head) => {
+          return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
+        }
   /// call site.
+      }
+    }
+  /// `[ Expression (, Expression)* ,? ]` inside a block: each element one expression, and a `,`
+  /// between two.
+  ///
+    let mut frame = super::descend::<Src, Ctx>(inp)?;
+    let inp = &mut *frame;
+    node(
+      K::ListValue.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::LBracket)?;
         let open = opener_span(inp.span().end());
+        let mut at_element = true;
+        loop {
+          if eat_if::<Src, Ctx>(inp, Kind::RBracket)? {
+            return Ok(());
+          }
+          if !at_element && eat_if::<Src, Ctx>(inp, Kind::Separator)? {
+            at_element = true;
+            continue;
+          }
+          match peek_kind::<Src, Ctx>(inp)? {
+            None => return recover::unclosed_list::<Src, Ctx>(inp, open),
+              return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
+            Some(_) if at_element => {
+              block_expression::<Src, Ctx>(inp, inside)?;
+              at_element = false;
+            }
+            Some(_) => {
+              block_junk::<Src, Ctx>(inp, LIST_CLOSER_HEADS, inside)?;
+              at_element = true;
+            }
+          }
+        }
+      },
+    )
     .parse_input(inp)
 
-  fn default_value<'inp, Src, Ctx>(inp) {
+  /// `{ ObjectField (, ObjectField)* ,? }` inside a block: each field's value one expression.
+  fn block_object_value<'inp, Src, Ctx>(inp) {
+    let mut frame = super::descend::<Src, Ctx>(inp)?;
+    let inp = &mut *frame;
+    node(
+      K::ObjectValue.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| block_object_fields::<Src, Ctx>(inp),
+    )
+    .parse_input(inp)
+  }
+
+  /// The `{`, the fields and the `}` of an object or a typed object inside a block, inside
+  /// whichever node its caller opened. Opens no node, and is always inlined.
+  #[inline(always)]
+  fn block_object_fields<'inp, Src, Ctx>(inp) {
+    expect::<Src, Ctx>(inp, Kind::LBrace)?;
+    let open = opener_span(inp.span().end());
+  }
+  fn block_object_field<'inp, Src, Ctx>(inp) {
+    node(
+      K::ObjectField.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::Identifier)?;
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// `Expression => Expression` — a map entry inside a block, both halves expressions.
+  fn block_map_entry<'inp, Src, Ctx>(inp) {
+    node(
+      K::MapEntry.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// The `! { … }` body of a `set` or a `map` inside a block, retro-wrapped from the mark
+  /// [`collection_or_enum`] minted before the keyword, as [`collection_body`] is: a set's members
+  /// are expressions and a map's are entries, and a `,` separates two.
+  ///
+  /// The level of nesting the body costs is taken once its `{` is there, and held through its
+  /// members, as the syntactic layer counts it: a `set!` or a `map!` with no `{` is refused at the
+  /// `{` it is missing, whatever the ceiling, and never at the depth.
+  fn block_collection_body<'inp, Src, Ctx>(
+    inp,
+    mark: tokora::cst::EventMark,
+    collection: Collection,
+  ) {
+    let kind = match collection {
+      Collection::Set => K::SetValue,
+      Collection::Map => K::MapValue,
+    };
+    node_at(
+      mark,
+      kind.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        // The `!` the caller peeked.
+        expect::<Src, Ctx>(inp, Kind::Bang)?;
+        if peek_kind::<Src, Ctx>(inp)? != Some(Kind::LBrace) {
+          return recover::report_unexpected::<Src, Ctx>(inp, COLLECTION_BODY_HEADS);
+        }
+        let mut frame = super::descend::<Src, Ctx>(inp)?;
+        let inp = &mut *frame;
+        expect::<Src, Ctx>(inp, Kind::LBrace)?;
+        let open = opener_span(inp.span().end());
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// `{ ObjectField* }` after a typed object's type path inside a block, its fields a block's.
+  fn block_typed_object_body<'inp, Src, Ctx>(inp, mark: tokora::cst::EventMark) {
+    let mut frame = super::descend::<Src, Ctx>(inp)?;
+    let inp = &mut *frame;
+    node_at(
+      mark,
+      K::TypedObjectValue.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| block_object_fields::<Src, Ctx>(inp),
+    )
+    .parse_input(inp)
+  }
+
+    let mut frame = super::descend::<Src, Ctx>(inp)?;
+    let inp = &mut *frame;
+    node_at(
+      mark,
+      K::TypedValue.raw(),
+    )
+    .parse_input(inp)
+
+  /// The members of a set, a map, an object or a typed object inside a block, its `{` consumed and
+  /// up to its `}`: a set's expressions or a map's entries, as `collection` names, or with none an
+  /// object's fields, and a `,` between two.
+  ///
+  #[inline(always)]
+  fn block_brace_members<'inp, Src, Ctx>(
+    inp,
+    open: tokora::SimpleSpan,
+    floor: usize,
+    collection: Option<Collection>,
+  ) {
+    let mut at_member = true;
+    loop {
+              continue;
+            Some(Collection::Map) => block_map_entry::<Src, Ctx>(inp)?,
+            None if head == Kind::Identifier => block_object_field::<Src, Ctx>(inp)?,
+            None => {
+              block_junk::<Src, Ctx>(inp, OBJECT_FIELD_HEADS, Owners::MEMBERS)?;
+              continue;
+            }
+          at_member = false;
+        _ => {
+          block_junk::<Src, Ctx>(inp, BRACE_CLOSER_HEADS, Owners::MEMBERS)?;
+          at_member = true;
+        }
+    }
+  }
+
   /// `= Value[Const]`, in the flavour `konst` names.
   ///
   /// A default is constant in both positions the grammar puts it in, and the two read different
@@ -770,10 +957,18 @@ lossless_production! {
       Some(Kind::Identifier) => match peek_as::<Src, Ctx, Keyword>(inp)? {
         Some(Keyword::True | Keyword::False) => boolean_value::<Src, Ctx>(inp),
         Some(Keyword::Null) => null_value::<Src, Ctx>(inp),
-        Some(Keyword::Set) => {
-          collection_or_enum::<Src, Ctx>(inp, konst, Collection::Set)
+        Some(Keyword::Set) => collection_or_enum::<Src, Ctx>(
+          inp,
+          konst,
+          Some(Opener::Collection(Collection::Set)),
+          None,
+        ),
+        Some(Keyword::Map) => collection_or_enum::<Src, Ctx>(
+          inp,
+          konst,
+          Some(Opener::Collection(Collection::Map)),
+        ),
         // A schema position's block, before `{`; everywhere else `const` is a name.
-        }
         Some(Keyword::Const) => match konst {
           collection_or_enum::<Src, Ctx>(inp, konst, Collection::Map)
         }

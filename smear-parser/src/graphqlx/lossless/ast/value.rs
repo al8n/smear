@@ -165,6 +165,8 @@ ast_node!(
     typed_values: many TypedValue,
     /// Every block in the list.
     const_blocks: many ConstBlock,
+    /// Every element of a list inside a block, each the expression that holds it.
+    expressions: many Expression,
   }
 );
 
@@ -207,6 +209,8 @@ ast_node!(
     typed_values: many TypedValue,
     /// Every block in the set.
     const_blocks: many ConstBlock,
+    /// Every element of a set inside a block, each the expression that holds it.
+    expressions: many Expression,
   }
 );
 
@@ -255,6 +259,8 @@ ast_node!(
     typed_values: many TypedValue,
     /// Every half of the entry that is a block.
     const_blocks: many ConstBlock,
+    /// Both halves of an entry inside a block, each the expression that holds it.
+    expressions: many Expression,
   }
 );
 
@@ -307,6 +313,8 @@ ast_node!(
     typed_value: opt TypedValue,
     /// The field's value, when it is a block.
     const_block: opt ConstBlock,
+    /// The expression that holds the field's value, inside a block.
+    expression: opt Expression,
   }
 );
 
@@ -417,8 +425,11 @@ ast_node!(
     typed_value: opt TypedValue,
     /// The value, when it is a block.
     const_block: opt ConstBlock,
+    /// The expression that holds the value, inside a block.
+    expression: opt Expression,
   }
 );
+
 ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
   /// A `const { … }` block — GraphQLx only, in a schema position and inside a block.
@@ -488,5 +499,17 @@ ast_node!(
     paren_values: many ParenValue,
     /// Every operand that is a block inside the block.
     const_blocks: many ConstBlock,
+    /// Every operand that is a list.
+    list_values: many ListValue,
+    /// Every operand that is a set.
+    set_values: many SetValue,
+    /// Every operand that is a map.
+    map_values: many MapValue,
+    /// Every operand that is an object.
+    object_values: many ObjectValue,
+    /// Every operand that is a typed object.
+    typed_object_values: many TypedObjectValue,
+    /// Every operand that is a typed value.
+    typed_values: many TypedValue,
   }
 );
