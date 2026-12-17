@@ -107,7 +107,7 @@ fn move_about<S>(holder: Owned<S>, check: impl Fn(&Owned<S>)) -> Owned<S> {
 
 /// Builds a holder over `source`, lets `after_construction` look at it, moves it about, and checks
 /// at every place that it lends `text`.
-fn moved<S: AsRef<[u8]>>(
+fn moved<S: AsRef<[u8]> + 'static>(
   source: S,
   text: &str,
   after_construction: impl FnOnce(&Owned<S>),

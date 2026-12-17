@@ -31,7 +31,7 @@
   graphql_proto_plant_box_holder,
   graphql_proto_plant_capture_before_arc
 ))]
-fn capture_in_place<S: AsRef<[u8]>>(
+fn capture_in_place<S: AsRef<[u8]> + 'static>(
   source: &S,
   brand: super::Brand,
 ) -> Result<super::StoredPtr<str>, super::NotUtf8> {
@@ -56,7 +56,7 @@ pub struct Owned<S> {
 }
 
 #[cfg(graphql_proto_plant_inline_holder)]
-impl<S: AsRef<[u8]>> Owned<S> {
+impl<S: AsRef<[u8]> + 'static> Owned<S> {
   /// Creates the holder with its source inline and nothing captured yet.
   ///
   /// A capture here would point into this call's own frame, which is gone when it returns, so
@@ -105,7 +105,7 @@ pub struct Owned<S> {
 }
 
 #[cfg(graphql_proto_plant_box_holder)]
-impl<S: AsRef<[u8]>> Owned<S> {
+impl<S: AsRef<[u8]> + 'static> Owned<S> {
   /// Creates the holder with its source in a `Box`, captured at once: the `Box`'s allocation
   /// does not move, but its pointer is retagged when the holder is moved by value.
   ///
@@ -131,7 +131,7 @@ impl<S: AsRef<[u8]>> Owned<S> {
 }
 
 #[cfg(graphql_proto_plant_capture_before_arc)]
-impl<S: AsRef<[u8]>> super::Owned<S> {
+impl<S: AsRef<[u8]> + 'static> super::Owned<S> {
   /// The holder of the real design, with the capture taken before the source is in its `Arc`: the
   /// pointer is into this call's parameter, which `Arc::new` moves out of and the return frees.
   ///
@@ -163,7 +163,7 @@ impl<S> super::Owned<S> {
 }
 
 #[cfg(graphql_proto_plant_rederive_source)]
-impl<S: AsRef<[u8]>> super::Owned<S> {
+impl<S: AsRef<[u8]> + 'static> super::Owned<S> {
   /// The holder of the real design, with a `source` that asks the source for its bytes again on
   /// every read instead of loading what `new` checked.
   pub fn source(&self) -> &str {
