@@ -1,9 +1,13 @@
 use std::{fmt::Write as _, path::PathBuf};
 
-use smear_compiler::graphqlx::{DiagnosticKind, schema};
-use tokora::diagnostic::Code;
+use smear_compiler::graphqlx::{
+  Analysis, Cx, DiagnosticKind, Namespace, Packages, TyKind, TypeExprId, TypeExprKind, ValueId,
+  ValueKind, Visitor, schema, visit,
+};
+use tokora::diagnostic::{Code, Diagnose};
 
 use super::{WAIVABLE, waivable};
+use crate::test_support::analyze;
 
 // The helper is shared by every golden test of this crate, and this one uses `check` alone.
 #[allow(dead_code)]
@@ -52,13 +56,12 @@ fn every_waivable_code_is_in_smears_catalogue() {
 }
 
 #[test]
-fn the_class_is_the_six() {
+fn the_class_is_the_five() {
   assert_eq!(
     WAIVABLE,
     [
       schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
       schema::UNION_MEMBER_NOT_OBJECT,
-      schema::UNDEFINED_TYPE,
       DiagnosticKind::GenericEnum.code(),
       schema::ONE_OF_FIELD_NOT_NULLABLE,
       schema::INVALID_DEFAULT_VALUE,
@@ -69,4 +72,61 @@ fn the_class_is_the_six() {
   }
   // Denied by default: a code outside the catalogue is no member either.
   assert!(!waivable(Code::new("smear::syntax::unexpected-token")));
+}
+
+/// The unresolved shapes a walk of what the supplied packages wrote reaches: the type occurrences
+/// that did not resolve or have the unresolved type, and the unresolved values.
+#[derive(Default)]
+struct Unresolved {
+  types: usize,
+  values: usize,
+}
+
+impl Visitor for Unresolved {
+  fn type_expr(&mut self, cx: &mut Cx<'_>, ty: TypeExprId) {
+    let model = cx.model();
+    let occurrence = model.type_expr(ty);
+    if matches!(occurrence.kind(), TypeExprKind::Unresolved)
+      || matches!(model.ty(occurrence.ty()).kind(), TyKind::Unresolved)
+    {
+      self.types += 1;
+    }
+  }
+
+  fn value(&mut self, cx: &mut Cx<'_>, value: ValueId) {
+    if matches!(cx.model().value(value).kind(), ValueKind::Unresolved) {
+      self.values += 1;
+    }
+  }
+}
+
+/// What `analysis` holds unresolved, as a walk over the supplied packages reaches it.
+fn unresolved(analysis: &Analysis) -> (usize, usize) {
+  let mut found = Unresolved::default();
+  let _ = visit(analysis, Packages::Supplied, &mut found);
+  (found.types, found.values)
+}
+
+/// The codes `analysis` reports, in its list's order.
+fn codes(analysis: &Analysis) -> Vec<Code> {
+  analysis.diagnostics().iter().map(Diagnose::code).collect()
+}
+
+#[test]
+fn undefined_type_can_drop_a_bound_and_keep_no_occurrence_of_it() {
+  // Why `undefined-type` is denied: the where-predicate whose left side names nothing is dropped
+  // whole, so the scalar keeps no bound and the model no unresolved occurrence, and a walk of the
+  // model finds nothing refused. Once smear keeps an occurrence for it, or reports it under a code
+  // of its own, this test fails, and the code may be classified again.
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Query { ok: Int }\nscalar Token<T> where Missing: MapKey\n",
+  )]);
+  assert_eq!(codes(&analysis), [schema::UNDEFINED_TYPE]);
+  let model = analysis.model();
+  let token = model
+    .lookup(Namespace::Type, "^::app::Token")
+    .expect("`Token` is defined");
+  assert!(model.def(token).bounds().is_empty(), "the bound is kept");
+  assert_eq!(unresolved(&analysis), (0, 0));
 }

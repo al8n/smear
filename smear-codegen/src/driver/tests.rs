@@ -61,9 +61,23 @@ fn reports(output: &Output, code: Code, at: Location) -> bool {
 
 #[test]
 fn an_unwaived_error_is_analysis_not_ok_and_writes_nothing() {
+  // A code outside the class: the help says to correct the schema.
   let analysis = analyze(&[("schema.graphqlx", "type Query { a: Missing }\n")]);
   let help = refused(&analysis, &generate(&analysis, &CodegenOptions::new()));
   assert!(help.contains("smear::schema::undefined-type"), "{help}");
+  assert!(help.contains("correct the schema"), "{help}");
+  assert!(!help.contains("CodegenOptions::with_waived"), "{help}");
+
+  // A code of the class, not waived: the help names the waiver.
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Query { ok: Int }\ninput In { a: Int }\nunion U = In\n",
+  )]);
+  let help = refused(&analysis, &generate(&analysis, &CodegenOptions::new()));
+  assert!(
+    help.contains("smear::schema::union-member-not-object"),
+    "{help}"
+  );
   assert!(help.contains("CodegenOptions::with_waived"), "{help}");
 }
 
@@ -184,6 +198,11 @@ fn a_code_outside_the_waivable_class_cannot_be_waived() {
   let limits = Limits::new().with_max_definitions(1);
   let analysis = analyze_packages(&root, &[], &limits, &Options::new());
   not_honoured(&analysis, SmearKind::ResourceLimit.code());
+
+  // A where-predicate whose left side names nothing: name resolution drops it whole, and keeps no
+  // occurrence of it, so the generic scalar would generate as if it had no bound.
+  let analysis = analyze(&[("schema.graphqlx", "scalar Token<T> where Missing: MapKey\n")]);
+  not_honoured(&analysis, schema::UNDEFINED_TYPE);
 }
 
 #[test]

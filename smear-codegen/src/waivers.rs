@@ -11,6 +11,10 @@
 //! A code joins the class only with a test of what the model keeps for it, and the golden
 //! `tests/golden/waivers.txt` lists every code of the catalogue with its class, so a code smear adds
 //! fails that test until it is classified.
+//!
+//! `undefined-type` is denied: name resolution drops a whole where-predicate whose left side names
+//! nothing, as in `scalar Token<T> where Missing: MapKey`, and keeps no occurrence of it, so the
+//! model does not show what the code refused.
 
 use smear_compiler::graphqlx::{DiagnosticKind, schema};
 use tokora::diagnostic::Code;
@@ -24,9 +28,6 @@ pub(crate) const WAIVABLE: &[Code] = &[
   // Keeps the union and its members, a member that is no object type included. Pinned by
   // `a_waived_non_object_union_member_reaches_a_report_not_a_panic`.
   schema::UNION_MEMBER_NOT_OBJECT,
-  // Keeps the position, as `TypeExprKind::Unresolved`. Pinned by
-  // `a_waived_undefined_type_is_unresolved_not_a_panic`.
-  schema::UNDEFINED_TYPE,
   // Keeps the enum and its type parameters. Pinned by `a_waived_generic_enum_is_unsupported`.
   DiagnosticKind::GenericEnum.code(),
   // Keeps the field, written non-null. Pinned by

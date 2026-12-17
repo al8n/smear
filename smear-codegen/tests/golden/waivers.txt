@@ -42,7 +42,7 @@ smear::schema::duplicate-directive-definition denied
 smear::schema::reserved-type-name denied
 smear::schema::redefined-built-in-type denied
 smear::schema::reserved-directive-name denied
-smear::schema::undefined-type waivable
+smear::schema::undefined-type denied
 smear::schema::undefined-directive denied
 smear::schema::undefined-extension-target denied
 smear::schema::undefined-implements-interface denied
