@@ -5974,6 +5974,45 @@ mod lossless {
     ))
   }
 
+  /// The syntactic layer's first error for `text` at the executable root, as
+  /// [`syntactic_first_mixed`] reads the mixed one: its code and its primary span.
+  fn syntactic_first_executable(text: &str) -> Option<(String, Range<usize>)> {
+    use smear::parser::graphqlx::{
+      GraphQLx,
+      ast::ExecutableDocument,
+      error::GraphqlxErrors,
+      syntactic::{GraphqlxLexer, executable_document},
+    };
+    use tokora::{Parse as _, Parser};
+
+    let parsed: Result<ExecutableDocument<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
+      '_,
+      GraphqlxLexer<'_, str>,
+      ExecutableDocument<&str>,
+      GraphqlxErrors<&str>,
+      _,
+      GraphQLx,
+    >(executable_document)
+    .parse_str(text);
+    let errors = parsed.err()?;
+    let error = errors.iter().next()?;
+    let span = error.primary().span();
+    Some((
+      error.code().as_str().to_string(),
+      span.map_or(0, |span| span.start())..span.map_or(0, |span| span.end()),
+    ))
+  }
+
+  /// The span of the first error diagnostic of `parse`, in the order it holds them: all a root
+  /// that lends no typed error can say of its first error.
+  fn first_error_span(parse: &Parse) -> Option<Range<usize>> {
+    parse
+      .diagnostics()
+      .iter()
+      .find(|diagnostic| diagnostic.severity() == Severity::Error)
+      .map(|diagnostic| diagnostic.span())
+  }
+
   /// Whether `tree` holds a node of `kind` anywhere.
   fn holds(tree: &SyntaxNode, kind: K) -> bool {
     tree
@@ -6679,6 +6718,134 @@ mod lossless {
         syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
         Some((String::from(UNEXPECTED), at)),
         "{text}"
+      );
+    }
+  }
+
+  /// Every GraphQLx collection the grammar requires to hold something is refused at its closer as
+  /// an unexpected token in both layers when it holds nothing (Codex #323 R15), where the syntactic
+  /// layer's repetition reported its failed minimum as `invalid-syntax` over the delimiters: a
+  /// definition's body and an extension's, an arguments definition, a use group, a selection set
+  /// and a variables definition. The lossless layer's own code is read at the type-system root; the
+  /// mixed root lends none, so the texts only it reads are held by the span of its first error and
+  /// the syntactic layer's code.
+  #[test]
+  fn an_empty_required_collection_is_one_code_in_both_layers() {
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+    // What both roots read: the type-system root gives the lossless layer's code, the mixed root
+    // its span.
+    for (text, at) in [
+      ("type T {}", 8..9),
+      ("interface A {}", 13..14),
+      ("interface A {} = 1", 13..14),
+      ("enum E {}", 8..9),
+      ("enum E {} = V", 8..9),
+      ("input I {}", 9..10),
+      ("schema {}", 8..9),
+      ("extend type T {}", 15..16),
+      ("extend interface A {}", 20..21),
+      ("extend enum E {}", 15..16),
+      ("extend input I {}", 16..17),
+      ("extend schema {}", 15..16),
+      ("type T { f(): Int }", 11..12),
+      ("directive @d() on FIELD", 13..14),
+      ("use a::{}", 8..9),
+      ("use \"m\"::{ }", 11..12),
+    ] {
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(String::from(UNEXPECTED), at.clone())),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(UNEXPECTED), at.clone())),
+        "{text}"
+      );
+      assert_eq!(
+        first_error_span(&parse_at("mixed", text)),
+        Some(at.clone()),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(UNEXPECTED), at)),
+        "{text}"
+      );
+    }
+    // What only the mixed root reads: a selection set wherever one stands, at an item's end among
+    // them, and a variables definition.
+    for (text, at) in [
+      ("const C: T = RED {}", 18..19),
+      ("const C: T = RED { f {} }", 22..23),
+      ("{}", 1..2),
+      ("{ f {} }", 5..6),
+      ("query {}", 7..8),
+      ("query Q {}", 9..10),
+      ("fragment F on T {}", 17..18),
+      ("query { ... on T {} }", 18..19),
+      ("query { ... {} }", 13..14),
+      ("query { ... @d {} }", 16..17),
+      ("query Q() { f }", 8..9),
+    ] {
+      assert_eq!(
+        first_error_span(&parse_at("mixed", text)),
+        Some(at.clone()),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(UNEXPECTED), at)),
+        "{text}"
+      );
+    }
+  }
+
+  /// A text with no definition is refused as an unexpected end of input in both layers (Codex #323
+  /// R15), at every root, where the syntactic layer's repetition reported its failed minimum as
+  /// `invalid-syntax`. Where the text is empty both layers say it at the same offset; where it is
+  /// trivia alone the lossless layer says it past the trivia and the syntactic layer, which reads
+  /// none, where its last token ended.
+  #[test]
+  fn an_empty_document_is_one_code_in_both_layers() {
+    const END: &str = "smear::syntax::unexpected-end-of-input";
+    assert_eq!(
+      lent(&Lossless::new(), "").first(),
+      Some(&(String::from(END), 0..0))
+    );
+    assert_eq!(syntactic_first(""), Some((String::from(END), 0..0)));
+    assert_eq!(
+      syntactic_first_mixed("").map(|(code, span, _)| (code, span)),
+      Some((String::from(END), 0..0))
+    );
+    assert_eq!(
+      syntactic_first_executable(""),
+      Some((String::from(END), 0..0))
+    );
+    assert_eq!(first_error_span(&parse_at("mixed", "")), Some(0..0));
+    assert_eq!(first_error_span(&parse_executable_document("")), Some(0..0));
+
+    for text in ["# c\n", "  \n"] {
+      let end = text.len();
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(String::from(END), end..end)),
+        "{text:?}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(END), 0..0)),
+        "{text:?}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(END), 0..0)),
+        "{text:?}"
+      );
+      assert_eq!(
+        syntactic_first_executable(text),
+        Some((String::from(END), 0..0)),
+        "{text:?}"
       );
     }
   }

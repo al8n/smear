@@ -579,6 +579,15 @@ definition_parser!(
   TypeSystemDocument<GraphqlxSlice<'inp, Src>>,
   [contextual, expressions],
   {
+    // An empty input holds no entry to count against the repetition's minimum: it is refused at
+    // the end where the first would stand, as the lossless layer reports it and as
+    // `type_system_item` refuses the end of input behind nothing (Codex #323 R15).
+    if super::super::peek_kind(inp)?.is_none() {
+      return unexpected_here(
+        inp,
+        Expectation::Production("a use item, a module, a type-system definition or an extension"),
+      );
+    }
     let Spanned { span, data: entries } = type_system_item
       .repeated_while::<_, U1>(decide_document_head::<Src, Ctx>)
       .at_least(1)
