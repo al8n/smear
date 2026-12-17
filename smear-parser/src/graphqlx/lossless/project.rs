@@ -231,6 +231,26 @@
 //! | `value.rs` | report | `{ f(a: [1 }` | `]` of `ListValue` — **no image** | **projects** |
 //! | `value.rs` | unclosed | `{ f(a: {b: 1` | `}` of `ObjectValue` — **no image** | **projects** |
 //! | `value.rs` | unclosed | `{ f(a: set!{1` | `}` of `SetValue` — **no image** | **projects** |
+//! | `value.rs` | report | `input I { a: T = Box<i32> }` | a constituent with an image | `MissingChild(TypedObjectValue)` |
+//! | `value.rs` | unclosed | `input I { a: T = U(1` | `)` of `TypedValue` — **no image** | **projects** |
+//! | `value.rs` | report | `input I { a: T = U(1 }` | `)` of `TypedValue` — **no image** | **projects** |
+//! | `value.rs` | report | `input I { a: T = const { $v } }` | nothing — a present token is refused | `UnexpectedChild(Expression, VariableValue)` |
+//! | `value.rs` | report | `input I { a: T = const { } }` | a constituent with an image | `MissingChild(Expression)` |
+//! | `value.rs` | report | `input I { a: T = const {` | a constituent with an image | `MissingChild(Expression)` |
+//! | `value.rs` | report | `input I { a: T = const { (1 } }` | `)` of `ParenValue` — **no image** | **projects** |
+//! | `value.rs` | unclosed | `input I { a: T = const { 1` | `}` of `ConstBlock` — **no image** | **projects** |
+//! | `value.rs` | unclosed | `input I { a: T = const { (1` | `)` of `ParenValue` — **no image** | **projects** |
+//! | `value.rs` | report | `input I { a: T = const { [1 } }` | `]` of `ListValue` — **no image** | **projects** |
+//! | `value.rs` | unclosed | `input I { a: T = const { [1` | `]` of `ListValue` — **no image** | **projects** |
+//! | `value.rs` | unclosed | `input I { a: T = const { {b: 1` | `}` of `ObjectValue` — **no image** | **projects** |
+//! | `value.rs` | report | `input I { a: T = const { {b, c: 1} } }` | a constituent with an image — the value, behind the `:` | `MissingChild(ObjectField)` |
+//! | `value.rs` | report | `input I { a: T = const { map!{1, 2 => 3} } }` | a constituent with an image — the value, behind the `=>` | `MissingChild(MapEntry)` |
+//! | `value.rs` | report | `input I { a: T = const { set! } }` | a constituent with an image — the body | `MissingChild(SetValue)` |
+//! | `value.rs` | report | `input I { a: T = const { map!{1 => 2,, 3 => 4} } }` | a constituent with an image — a member | `UnexpectedChild(MapValue, Separator)` |
+//! | `value.rs` | report | `input I { a: u32 = HOUR - 1 }` | nothing — a present token is refused | **a hole** — the run keeps the `-` as an `Error` |
+//! | `value.rs` | report | `mod m { scalar S = }` | a constituent with an image | `MissingChild(DefaultValue)` |
+//! | `value.rs` | report | `scalar S = Circle { r: 1 }` (SDL root) | nothing — a present typed object is refused | `UnexpectedChild(DefaultValue, TypedObjectValue)` |
+//! | `value.rs` | report | `scalar S = Box<i32>` | a constituent with an image — and the typed object stands at an item's end | `UnexpectedChild(DefaultValue, TypedObjectValue)` |
 //! | `directive.rs` | unclosed | `{ f(a: 1` | `)` of `Arguments` — **no image** | **projects** |
 //! | `directive.rs` | report | `{ f(a: 1 }` | `)` of `Arguments` — **no image** | **projects** |
 //! | `ty.rs` | unclosed | `type T { f: A<B` | `>` of `TypeGenerics` — **no image** | **projects** |
@@ -295,6 +315,10 @@
 //! | [`ObjectValue`](SyntaxKind::ObjectValue) | `}` | `value.rs` unclosed — `{ f(a: {b: 1` |
 //! | [`SetValue`](SyntaxKind::SetValue) | `}` | `value.rs` unclosed — `{ f(a: set!{1` |
 //! | [`MapValue`](SyntaxKind::MapValue) | `}` | `value.rs` unclosed — `{ f(a: map!{1 => 2` |
+//! | [`TypedObjectValue`](SyntaxKind::TypedObjectValue) | `}` | `value.rs` unclosed — `input I { a: T = P { x: 1` |
+//! | [`TypedValue`](SyntaxKind::TypedValue) | `)` | `value.rs` unclosed — `input I { a: T = U(1` |
+//! | [`ConstBlock`](SyntaxKind::ConstBlock) | `}` | `value.rs` unclosed — `input I { a: T = const { 1` |
+//! | [`ParenValue`](SyntaxKind::ParenValue) | `)` | `value.rs` unclosed — `input I { a: T = const { (1` |
 //! | [`VariablesDefinition`](SyntaxKind::VariablesDefinition) | `)` | `executable.rs` unclosed — `query Q($a: Int`; refuses either way, the operation being lost |
 //! | [`ArgumentsDefinition`](SyntaxKind::ArgumentsDefinition) | `)` | `definition.rs` unclosed — `type T { f(a: Int`; refuses either way, the definition being lost |
 //! | [`ExecutableDefinitionTypeGenerics`](SyntaxKind::ExecutableDefinitionTypeGenerics) | `>` | `generic.rs` unclosed — `fragment <T`; refuses either way, the fragment being lost |
@@ -646,7 +670,8 @@ use tokora::SimpleSpan;
 use smear_lexer::{
   LitStr,
   graphqlx::{
-  graphqlx::{ContextualKeyword, LitFloat, LitInt, identifier, keyword::contextual_keyword},
+    ContextualKeyword, LitChar, LitFloat, LitInt, LitPrefixedStr, StrPrefix, float_in_block,
+    identifier, int_in_block, keyword::contextual_keyword,
   },
 };
 
@@ -1760,8 +1785,17 @@ fn inline_string_value<'src>(
 /// grammar. A refusal here means the tree labelled `Int` a slice the scanner will not read back as
 /// one — [`MalformedToken`](ProjectErrorKind::MalformedToken), reachable from a caller-minted tree
 /// and never from a parse, whose number tokens come from that scanner.
-fn int_lit(text: &str, span: SimpleSpan) -> Out<LitInt<&str>> {
-  LitInt::try_from(text).map_err(|_| {
+///
+/// Inside a `const { … }` block, where `in_block` holds, the slice is scanned as the scanner reads
+/// it there, from a state that has entered one: a number carries no sign in a block, so a tree that
+/// puts `-1` under a block's `IntValue` is refused, as no parse builds it.
+fn int_lit(text: &str, span: SimpleSpan, in_block: bool) -> Out<LitInt<&str>> {
+  let lit = if in_block {
+    int_in_block(text)
+  } else {
+    LitInt::try_from(text)
+  };
+  lit.map_err(|_| {
     ProjectError::new(
       ProjectErrorKind::MalformedToken(K::Int),
       span.start()..span.end(),
@@ -1774,9 +1808,15 @@ fn int_lit(text: &str, span: SimpleSpan) -> Out<LitInt<&str>> {
 ///
 /// The two doors do not coerce into each other: `LitFloat::try_from("0x1")` refuses rather than
 /// widening an integer, which is what makes a `Float`-labelled integer token a refusal here
-/// instead of a wrongly classified AST literal.
-fn float_lit(text: &str, span: SimpleSpan) -> Out<LitFloat<&str>> {
-  LitFloat::try_from(text).map_err(|_| {
+/// instead of a wrongly classified AST literal. Inside a block, `in_block`, it is scanned as
+/// [`int_lit`] scans there.
+fn float_lit(text: &str, span: SimpleSpan, in_block: bool) -> Out<LitFloat<&str>> {
+  let lit = if in_block {
+    float_in_block(text)
+  } else {
+    LitFloat::try_from(text)
+  };
+  lit.map_err(|_| {
     ProjectError::new(
       ProjectErrorKind::MalformedToken(K::Float),
       span.start()..span.end(),
@@ -1791,6 +1831,17 @@ fn char_lit(text: &str, span: SimpleSpan) -> Out<LitChar<&str>> {
   LitChar::try_from(text).map_err(|_| {
     ProjectError::new(
       ProjectErrorKind::MalformedToken(K::Char),
+      span.start()..span.end(),
+    )
+  })
+}
+
+/// A prefixed string's literal, read again through the lexer's door from a state inside a block,
+/// the only place one is lexed.
+fn prefixed_lit(text: &str, span: SimpleSpan) -> Out<LitPrefixedStr<&str>> {
+  LitPrefixedStr::try_from(text).map_err(|_| {
+    ProjectError::new(
+      ProjectErrorKind::MalformedToken(K::PrefixedString),
       span.start()..span.end(),
     )
   })
@@ -3678,9 +3729,12 @@ where
 // values
 // ---------------------------------------------------------------------------------------------
 
-/// The eleven value node kinds — GraphQL's nine plus [`SetValue`](SyntaxKind::SetValue) and
-/// [`MapValue`](SyntaxKind::MapValue).
-const VALUE_KINDS: [SyntaxKind; 11] = [
+/// The fifteen value node kinds — GraphQL's nine plus [`SetValue`](SyntaxKind::SetValue),
+/// [`MapValue`](SyntaxKind::MapValue) and [`CharValue`](SyntaxKind::CharValue), and a schema
+/// position's [`TypedObjectValue`](SyntaxKind::TypedObjectValue),
+/// [`TypedValue`](SyntaxKind::TypedValue) and [`ConstBlock`](SyntaxKind::ConstBlock), which every
+/// other grammar refuses where it meets one.
+const VALUE_KINDS: [SyntaxKind; 15] = [
   K::VariableValue,
   K::IntValue,
   K::FloatValue,
@@ -3695,8 +3749,21 @@ const VALUE_KINDS: [SyntaxKind; 11] = [
   K::CharValue,
   K::TypedObjectValue,
   K::TypedValue,
+  K::ConstBlock,
 ];
 
+  K::VariableValue,
+  K::IntValue,
+  K::FloatValue,
+  K::StringValue,
+  K::BytesValue,
+  K::IdValue,
+  K::CharValue,
+  K::BooleanValue,
+  K::NullValue,
+  K::EnumValue,
+  K::ParenValue,
+  K::ConstBlock,
 /// A leaf value's slice, its **token's** span and the node's extent.
 ///
 /// The span is the token's rather than the node's, which is what the syntactic parser builds: every
@@ -3873,6 +3940,12 @@ trait ValueGrammar<'src> {
   fn object(span: SimpleSpan, fields: Vec<Self::Field>) -> Self::Value;
   fn field(span: SimpleSpan, name: Name<&'src str>, value: Self::Value) -> Self::Field;
   fn entry(span: SimpleSpan, key: Self::Value, value: Self::Value) -> Self::Entry;
+
+  /// Whether this grammar reads a schema position's own forms: the typed forms, `Point { x: 1 }`
+  /// and `Url("x")`, and a `const { … }` block with what only a block holds. Elsewhere such a
+  /// node is refused where the walk meets it.
+  const SCHEMA_FORMS: bool;
+
   /// A typed object. `None` in a grammar that reads no typed form, which the walk never asks: it
   /// refuses the node before it reads it.
   fn typed_object(
@@ -3883,6 +3956,18 @@ trait ValueGrammar<'src> {
 
   /// A typed value, on the terms of [`typed_object`](Self::typed_object).
   fn typed(span: SimpleSpan, ty: TypePath<&'src str>, value: Self::Value) -> Option<Self::Value>;
+
+  /// A `const { … }` block, on the terms of [`typed_object`](Self::typed_object).
+  fn block(span: SimpleSpan, value: Self::Value) -> Option<Self::Value>;
+
+  /// A parenthesis inside a block, on the terms of [`typed_object`](Self::typed_object).
+  fn paren(span: SimpleSpan, value: Self::Value) -> Option<Self::Value>;
+
+  /// A bytes value inside a block, on the terms of [`typed_object`](Self::typed_object).
+  fn bytes(value: BytesValue<&'src str>) -> Option<Self::Value>;
+
+  /// An id value inside a block, on the terms of [`typed_object`](Self::typed_object).
+  fn id(value: IdValue<&'src str>) -> Option<Self::Value>;
 
   /// Whether `value` is an enum value: a path, which in a schema position outside a block an object
   /// right after it makes a typed object's type. The walk asks it only where
@@ -3959,6 +4044,9 @@ impl<'src> ValueGrammar<'src> for Executable {
   fn entry(span: SimpleSpan, key: Self::Value, value: Self::Value) -> Self::Entry {
     MapEntry::new(span, key, value)
   }
+
+  const SCHEMA_FORMS: bool = false;
+
   fn typed_object(
     _: SimpleSpan,
     _: TypePath<&'src str>,
@@ -3968,6 +4056,22 @@ impl<'src> ValueGrammar<'src> for Executable {
   }
 
   fn typed(_: SimpleSpan, _: TypePath<&'src str>, _: Self::Value) -> Option<Self::Value> {
+    None
+  }
+
+  fn block(_: SimpleSpan, _: Self::Value) -> Option<Self::Value> {
+    None
+  }
+
+  fn paren(_: SimpleSpan, _: Self::Value) -> Option<Self::Value> {
+    None
+  }
+
+  fn bytes(_: BytesValue<&'src str>) -> Option<Self::Value> {
+    None
+  }
+
+  fn id(_: IdValue<&'src str>) -> Option<Self::Value> {
     None
   }
 
@@ -4044,6 +4148,9 @@ impl<'src> ValueGrammar<'src> for Constant {
   fn entry(span: SimpleSpan, key: Self::Value, value: Self::Value) -> Self::Entry {
     ConstMapEntry::new(span, key, value)
   }
+
+  const SCHEMA_FORMS: bool = false;
+
   fn typed_object(
     _: SimpleSpan,
     _: TypePath<&'src str>,
@@ -4053,6 +4160,22 @@ impl<'src> ValueGrammar<'src> for Constant {
   }
 
   fn typed(_: SimpleSpan, _: TypePath<&'src str>, _: Self::Value) -> Option<Self::Value> {
+    None
+  }
+
+  fn block(_: SimpleSpan, _: Self::Value) -> Option<Self::Value> {
+    None
+  }
+
+  fn paren(_: SimpleSpan, _: Self::Value) -> Option<Self::Value> {
+    None
+  }
+
+  fn bytes(_: BytesValue<&'src str>) -> Option<Self::Value> {
+    None
+  }
+
+  fn id(_: IdValue<&'src str>) -> Option<Self::Value> {
     None
   }
 
@@ -4132,6 +4255,8 @@ impl<'src> ValueGrammar<'src> for Schema {
     <Constant as ValueGrammar<'src>>::entry(span, key, value)
   }
 
+  const SCHEMA_FORMS: bool = true;
+
   fn typed_object(
     span: SimpleSpan,
     ty: TypePath<&'src str>,
@@ -4146,6 +4271,22 @@ impl<'src> ValueGrammar<'src> for Schema {
     Some(ConstInputValue::Typed(Nest::new(TypedValue::new(
       span, ty, value,
     ))))
+  }
+
+  fn block(span: SimpleSpan, value: Self::Value) -> Option<Self::Value> {
+    Some(ConstInputValue::Block(ConstBlock::new(span, value)))
+  }
+
+  fn paren(span: SimpleSpan, value: Self::Value) -> Option<Self::Value> {
+    Some(ConstInputValue::Paren(ParenValue::new(span, value)))
+  }
+
+  fn bytes(value: BytesValue<&'src str>) -> Option<Self::Value> {
+    Some(ConstInputValue::Bytes(value))
+  }
+
+  fn id(value: IdValue<&'src str>) -> Option<Self::Value> {
+    Some(ConstInputValue::Id(value))
   }
 
 }
@@ -4394,7 +4535,7 @@ fn open_value_chain<'g, 'src, G: ValueGrammar<'src>>(
           span,
           range: extent,
         } = leaf(node, source, K::Int, "an integer literal")?;
-        return Ok((G::int(span, int_lit(text, span)?), extent));
+        return Ok((G::int(span, int_lit(text, span, in_block)?), extent));
       }
       K::FloatValue => {
         let LeafText {
@@ -4402,7 +4543,8 @@ fn open_value_chain<'g, 'src, G: ValueGrammar<'src>>(
           span,
           range: extent,
         } = leaf(node, source, K::Float, "a float literal")?;
-        return Ok((G::float(span, float_lit(text, span)?), extent));
+        return Ok((G::float(span, float_lit(text, span, in_block)?), extent));
+      }
       K::CharValue => {
         let LeafText {
           text,
@@ -4487,6 +4629,46 @@ fn open_value_chain<'g, 'src, G: ValueGrammar<'src>>(
         parent = node;
         node = first;
       }
+      K::ConstBlock if G::SCHEMA_FORMS => {
+        // `const { Expression }` — the keyword and the brace, and then the one expression, one
+        // descent: its operand where it holds no operator, and its own value where it does.
+        let mut cursor = Cursor::new(node);
+        cursor.keyword(ContextualKeyword::Const, "the `const` a block opens with")?;
+        cursor.token(K::LBrace, "the `{` after a block's `const`")?;
+        let expression = cursor.node(K::Expression, "the expression a block holds")?;
+        frames.push(ValueFrame {
+          cursor,
+          built: Built::Block,
+        });
+      }
+        let mut cursor = Cursor::new(node);
+        cursor.token(K::LParen, "the `(` a parenthesis opens with")?;
+        let expression = cursor.node(K::Expression, "the expression a parenthesis holds")?;
+        frames.push(ValueFrame {
+          cursor,
+          built: Built::Paren,
+        });
+        let LeafText {
+          text,
+          span,
+          range: extent,
+        } = leaf(node, source, K::PrefixedString, "a prefixed string")?;
+        let literal = prefixed_lit(text, span)?;
+        // The node's kind and the literal's prefix say the same thing, or the tree holds a
+        // literal its production never put under that node.
+        let built = match (node.kind(), literal.prefix()) {
+          (K::BytesValue, StrPrefix::Bytes) => G::bytes(BytesValue::new(span, literal)),
+          (K::IdValue, StrPrefix::Id) => G::id(IdValue::new(span, literal)),
+          _ => {
+            return Err(ProjectError::new(
+              ProjectErrorKind::MalformedToken(K::PrefixedString),
+              to_range(node.text_range()),
+            ));
+          }
+        };
+        return built
+          .map(|value| (value, extent))
+          .ok_or_else(|| unexpected(parent, node.kind(), node.text_range()));
       K::ListValue | K::SetValue | K::ObjectValue | K::MapValue => {
         // `[ Value* ]`, `set!{ Value* }`, `{ ObjectField* }`, `map!{ MapEntry* }` — the opener
         // here, each member one descent, and the closer when the members run out.
@@ -4558,12 +4740,14 @@ fn open_value_chain<'g, 'src, G: ValueGrammar<'src>>(
   }
 }
 
-/// The closer of a container value whose members have run out: `]` for a list, `}` for the
-/// other three — **lenient**, because `unclosed_list` and `unclosed_object` build each of the four
-/// hole-free without it and the closer has no AST image — and then nothing left over.
+/// The closer of a container value whose members have run out: `]` for a list, `)` for a typed
+/// value and a parenthesis, `}` for the other five — **lenient**, because `unclosed_list`,
+/// `unclosed_parens` and `unclosed_object` build each of the eight hole-free without it and the
+/// closer has no AST image — and then nothing left over.
 fn close_container(cursor: &mut Cursor<'_>) -> Out<TextRange> {
   match cursor.node.kind() {
     K::ListValue => cursor.opt_token(K::RBracket),
+    K::TypedValue | K::ParenValue => cursor.opt_token(K::RParen),
     _ => cursor.opt_token(K::RBrace),
   };
   cursor.finish("a token")
@@ -4667,6 +4851,20 @@ fn resume_value<'g, 'src, G: ValueGrammar<'src>>(
             .ok_or_else(|| unexpected(node, K::TypedObjectValue, range))?;
           ResumedValue::Done((built, range))
         }
+    }
+    Built::Block => {
+      cursor.extent.cover(piece);
+      let range = close_container(&mut cursor)?;
+      let built =
+        G::block(to_span(range), value).ok_or_else(|| unexpected(node, K::ConstBlock, range))?;
+      ResumedValue::Done((built, range))
+    }
+    Built::Paren => {
+      cursor.extent.cover(piece);
+      let range = close_container(&mut cursor)?;
+      let built =
+        G::paren(to_span(range), value).ok_or_else(|| unexpected(node, K::ParenValue, range))?;
+      ResumedValue::Done((built, range))
     }
     // The one value came back, and the `)` is all that is left.
     Built::Typed(ty) => {

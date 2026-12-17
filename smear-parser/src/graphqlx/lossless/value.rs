@@ -9,7 +9,7 @@
 //! `Value[Const]` is **threaded** through a private `Constness` argument rather than duplicated
 //! into a second set of productions.
 //!
-//! # The four places GraphQLx's value grammar is not GraphQL's
+//! # The seven places GraphQLx's value grammar is not GraphQL's
 //!
 //! **1. An enum value is a whole path.** `graphqlx/syntactic/value.rs`'s `enum_after_first` builds
 //! `EnumValue::new(span, path)`, so `^::ns::Colour` and `Colour` are both enum values and the node
@@ -44,6 +44,18 @@
 //! token decides, whatever trivia stands before it, so `[RED {a: 1}]` is one typed object there.
 //! An executable document reads neither, and there the same texts are a path and an object.
 //!
+//! **7. A schema position reads a `const { … }` block,** when `const` is followed by `{`. Its
+//! production moves the lexer into the block's mode at the `{` and back at the `}`, so a comma
+//! between the braces is a [`Separator`](crate::graphqlx::kinds::SyntaxKind::Separator) and a
+//! number carries no sign. It holds one
+//! [`Expression`](crate::graphqlx::kinds::SyntaxKind::Expression), a lone operand's too, whose
+//! leading trivia is its caller's and whose trailing trivia is its own: `PrefixOp* Operand
+//! (BinaryOp PrefixOp* Operand)*`, read by tokora's flat driver, each operator one token child of
+//! the node in written order. Inside it stand a
+//! parenthesis, the prefixed strings `b"…"` and `i"…"`, a block inside the block, which switches
+//! nothing, and a list, a set, a map, an object and the typed forms, each of whose members is an
+//! `Expression` of its own, with a `Separator` between two.
+//!
 //! What did **not** widen: an `ObjectField`'s key is still a plain `Name` (`object_field` in
 //! `graphqlx/syntactic/value.rs`, `name then_ignore(colon) then(value)`). Only the value side
 //! moved.
@@ -53,7 +65,10 @@
 //! The rejection is a diagnostic, not a refusal to parse, exactly as in GraphQL: every byte is
 //! kept, `tree.text() == source` still holds, and the node a diagnostic wants to point at is there.
 
-use smear_lexer::graphqlx::lossless::LosslessTokenKind as Kind;
+use smear_lexer::graphqlx::{
+  StrPrefix,
+  lossless::{LosslessToken, LosslessTokenKind as Kind},
+};
 use tokora::ParseInput as _;
 
 use crate::graphqlx::kinds::SyntaxKind as K;
@@ -118,6 +133,17 @@ pub(crate) enum Collection {
   Set,
   /// `map!{ MapEntry* }`.
   Map,
+}
+
+/// The contextual keyword at a schema value's head that opens something when the next token is
+/// its own: `set` and `map` before `!`, and `const` before `{`. Before anything else each is a
+/// path's first segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opener {
+  /// `set` or `map`, and the collection each opens.
+  Collection(Collection),
+  /// `const`, which opens a block.
+  Block,
 }
 
 use crate::lossless::{lossless_drivers, lossless_production};
@@ -410,6 +436,9 @@ lossless_production! {
   /// `set`/`map` as a collection constructor or as an ordinary path segment, and in a schema
   /// position every path at a value's head, which may be the type of a typed form.
   ///
+  /// `opener` names the keyword at the head, when the head is `set`, `map` or `const`; with none,
+  /// the head is a name or a root's sigil, which the path production reads.
+  ///
   ///
   /// # Why this needs a retro-wrap and not a two-token peek
   ///
@@ -440,6 +469,7 @@ lossless_production! {
   fn collection_or_enum<'inp, Src, Ctx>(
     inp,
     konst: Constness,
+    opener: Option<Opener>,
     // Before the head: the enclosing node is still the innermost one open, so the leading trivia
     // the peek in `value` already crossed sits outside whatever this opens.
     let outer = inp.cst_mark();
@@ -561,9 +591,122 @@ lossless_production! {
     .parse_input(inp)
   }
 
-  /// `= Value[Const]`
+  /// `{ Expression }` after a block's `const`, retro-wrapped from the mark minted before the
+  /// keyword so the keyword is the block's first child.
   ///
+  /// With `switch`, this is the one production that moves the lexer into a block's mode and back:
+  /// a schema position's block. Seven steps, written out so that no read crosses a switch. The
+  /// caller's peek found the `{` and crossed the trivia after `const`, which is inside the node.
+  /// The `{` is taken by `expect`, with nothing cached behind it; the lexer enters the block; the
+  /// expression's first peek is the first lex in the mode, so the trivia after the `{` is lexed in
+  /// it; the body runs to its `}`; the lexer leaves the block, so the trivia after the `}` is the
+  /// first thing lexed out of the mode; and the node is the mark's. A terminal stop writes no
+  /// state, so the stop stays one.
+  ///
+  /// Without `switch` it is a block inside a block, whose lexer is in the mode already: it reads
+  /// the same tokens and touches no state.
+  fn block_braces<'inp, Src, Ctx>(inp, mark: tokora::cst::EventMark, switch: bool) {
+    let mut frame = super::descend::<Src, Ctx>(inp)?;
+    let inp = &mut *frame;
+    node_at(
+      mark,
+      K::ConstBlock.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::LBrace)?;
+        let open = opener_span(inp.span().end());
+        // Read once the block's own `{` is committed, so it counts that brace.
+        let floor: usize = inp.state().brace_depth();
+        if switch {
+          inp.state_mut().enter_const_block();
+        }
+        let scan = inp.scanner_trip_snapshot();
+        let body = block_body::<Src, Ctx>(inp, open, floor);
+        if switch {
+          let stopped = match &body {
+            Ok(()) => false,
+          };
+          if !stopped {
+            inp.state_mut().leave_const_block();
+          }
+        }
+        body
+      },
+    )
+    .parse_input(inp)
+  }
+
+    loop {
+      match peek_kind::<Src, Ctx>(inp)? {
+        None => return recover::unclosed_object::<Src, Ctx>(inp, open),
+      }
+    }
+  ///
+    peek_kind::<Src, Ctx>(inp)?;
+    node(
+      K::Expression.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+      },
+    )
+    .parse_input(inp)?;
+    match peek_kind::<Src, Ctx>(inp)? {
+      None
+      | Some(
+        Kind::Separator | Kind::RBrace | Kind::RBracket | Kind::RParen | Kind::FatArrow,
+      ) => Ok(()),
+    }
+  /// One operand inside a block, read wherever it stands and reported through
+  /// [`BLOCK_OPERAND_HEADS`] where none begins. An operand has no prefix operator: the expression's
+  /// driver reads those before it is asked.
+  ///
+    match peek_kind::<Src, Ctx>(inp)? {
+      Some(Kind::Dollar) => {
+        recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)?;
+        variable::<Src, Ctx>(inp)
+      }
+      Some(Kind::Int) => int_value::<Src, Ctx>(inp),
+      Some(Kind::Float) => float_value::<Src, Ctx>(inp),
+      Some(Kind::InlineString | Kind::BlockString) => string_value::<Src, Ctx>(inp),
+      Some(Kind::Char) => char_value::<Src, Ctx>(inp),
+      Some(Kind::PrefixedString) => prefixed_string_value::<Src, Ctx>(inp),
+      None => recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS),
+      Some(head) if head == Kind::RBrace || owners.owns(head) || is_binary_only(head) => {
+        recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)
+      }
+    }
+  /// `b"…"` or `i"…"`: one token, whose node is [`BytesValue`](K::BytesValue) or
+  /// [`IdValue`](K::IdValue) by the literal's prefix.
+  fn prefixed_string_value<'inp, Src, Ctx>(inp) {
+    let prefix = inp.peek_head_map(|token| match token.data {
+      LosslessToken::LitPrefixedStr(literal) => Some(literal.prefix()),
+      _ => None,
+    })?;
+    let kind = match prefix.flatten() {
+      Some(StrPrefix::Id) => K::IdValue,
+      // The lexer makes `b` and `i` alone; every other letter before a string is refused.
+      _ => K::BytesValue,
+    };
+    node(
+      kind.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::PrefixedString)
+      },
+    )
+    .parse_input(inp)
+  }
+
+  /// `( Expression )` inside a block: one expression, and its closer tested as a list's is. A
+  /// separator is not its own, so `(1,)` is one report, at the comma, against the `)`.
+  fn paren_value<'inp, Src, Ctx>(inp, owners: Owners) {
+    let mut frame = super::descend::<Src, Ctx>(inp)?;
+    let inp = &mut *frame;
+    node(
+      K::ParenValue.raw(),
+    )
+  }
   /// call site.
+        let open = opener_span(inp.span().end());
+    .parse_input(inp)
+
   fn default_value<'inp, Src, Ctx>(inp) {
   /// `= Value[Const]`, in the flavour `konst` names.
   ///
@@ -629,10 +772,13 @@ lossless_production! {
         Some(Keyword::Null) => null_value::<Src, Ctx>(inp),
         Some(Keyword::Set) => {
           collection_or_enum::<Src, Ctx>(inp, konst, Collection::Set)
+        // A schema position's block, before `{`; everywhere else `const` is a name.
         }
-        Some(Keyword::Map) => {
+        Some(Keyword::Const) => match konst {
           collection_or_enum::<Src, Ctx>(inp, konst, Collection::Map)
         }
+          Constness::Const | Constness::NonConst => enum_value::<Src, Ctx>(inp),
+        },
         // Every other spelling — including the SDL keywords and the directive-location spellings
         // `ContextualKeyword` also carries — is a perfectly good first path segment, and in a
         // schema position the type a typed form may name.

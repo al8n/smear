@@ -133,6 +133,10 @@ const LENIENT: [(K, K, &str); 21] = [
   // object's site, and a typed value's `)` is tested as a list's closer is.
   (K::TypedObjectValue, K::RBrace, "}"),
   (K::TypedValue, K::RParen, ")"),
+  // A block's `}`, missing at the end of input, and a parenthesis's `)`, tested as a list's closer
+  // is, in front of the `}` of the block around it too.
+  (K::ConstBlock, K::RBrace, "}"),
+  (K::ParenValue, K::RParen, ")"),
 ];
 
 fn raw(kind: K) -> rowan::SyntaxKind {

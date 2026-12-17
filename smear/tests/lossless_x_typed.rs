@@ -46,17 +46,17 @@ use smear::parser::graphqlx::{
     GraphQLxLang, SyntaxNode, SyntaxToken,
     ast::{
       Alias, Argument, Arguments, ArgumentsDefinition, AstChildren, AstTokens, BooleanValue,
-      CastNode, DefaultValue, DefinitionName, DefinitionTypeGenerics, DefinitionTypeParam,
-      DefinitionTypePath, Directive, DirectiveDefinition, DirectiveExtension, DirectiveLocations,
-      Directives, Document, EnumTypeDefinition, EnumTypeExtension, EnumValue, EnumValueDefinition,
-      EnumValuesDefinition, ExecutableDefinitionName, ExecutableDefinitionTypeGenerics,
-      ExecutableDocument, ExtensionName, ExtensionTypeGenerics, Field, FieldDefinition,
-      FieldsDefinition, FloatValue, FragmentDefinition, FragmentSpread, ImplementInterfaces,
-      InlineFragment, InputFieldsDefinition, InputObjectTypeDefinition, InputObjectTypeExtension,
+      DefinitionTypeGenerics, DefinitionTypeParam, DefinitionTypePath, Directive,
+      DirectiveDefinition, DirectiveExtension, DirectiveLocations, Directives, Document,
+      EnumTypeDefinition, EnumTypeExtension, EnumValue, EnumValueDefinition, EnumValuesDefinition,
+      ExecutableDefinitionName, ExecutableDefinitionTypeGenerics, ExecutableDocument, Expression,
+      ExtensionName, ExtensionTypeGenerics, Field, FieldDefinition, FieldsDefinition, FloatValue,
+      FragmentDefinition, FragmentSpread, IdValue, ImplementInterfaces, InlineFragment,
+      InputFieldsDefinition, InputObjectTypeDefinition, InputObjectTypeExtension,
       InputValueDefinition, IntValue, InterfaceTypeDefinition, InterfaceTypeExtension, ListType,
       ListValue, MapEntry, MapValue, ModDefinition, NullValue, ObjectField, ObjectTypeDefinition,
-      ObjectTypeExtension, ObjectValue, OperationDefinition, Path, RootOperationTypeDefinition,
-      RootOperationTypesDefinition, ScalarTypeDefinition, ScalarTypeExtension, SchemaDefinition,
+      ObjectTypeExtension, ObjectValue, OperationDefinition, ParenValue, Path,
+      RootOperationTypeDefinition, RootOperationTypesDefinition, ScalarTypeDefinition,
       ScalarTypeExtension, SchemaDefinition, SchemaExtension, SelectionSet, SetValue, StringValue,
       TypeSystemDocument, UnionMemberTypes, UnionTypeDefinition, UnionTypeExtension, UseDefinition,
       UseTree, VariableDefinition, VariableValue, VariablesDefinition, WhereClause, WherePredicate,
@@ -1044,6 +1044,8 @@ wrapper_table! {
   DefaultValue {
     opt variable_value, opt int_value, opt float_value, opt string_value, opt boolean_value,
     opt null_value, opt enum_value, opt list_value, opt set_value, opt map_value,
+    opt object_value, opt char_value, opt typed_object_value, opt typed_value, opt const_block,
+  }
   CharValue { tok char_token }
   TypedObjectValue { opt type_path, many object_fields }
   TypedValue {
@@ -1051,6 +1053,13 @@ wrapper_table! {
     opt boolean_value, opt null_value, opt enum_value, opt list_value, opt set_value,
     opt map_value, opt object_value, opt char_value, opt typed_object_value, opt typed_value,
   }
+  ConstBlock { opt expression }
+  ParenValue { opt expression }
+  BytesValue { tok prefixed_string_token }
+  IdValue { tok prefixed_string_token }
+  Expression {
+    many variable_values, many int_values, many float_values, many string_values,
+    many bytes_values, many id_values, many char_values, many boolean_values, many null_values,
   }
   Path { toks names, toks separators, tok tilde_token, tok caret_token, toks dot_dot_tokens }
   TypeGenerics { many definition_type_paths, many list_types }
@@ -1061,6 +1070,7 @@ wrapper_table! {
     tok name, opt variable_value, opt int_value, opt float_value, opt string_value,
     opt boolean_value, opt null_value, opt enum_value, opt list_value, opt set_value,
     opt map_value, opt object_value, opt char_value, opt typed_object_value, opt typed_value,
+    opt const_block,
   }
   Arguments { many arguments }
   Directive { opt type_path, opt arguments }
@@ -1422,6 +1432,13 @@ const FIXTURES: &[(&str, &str)] = &[
      m: T = set!{ P { x: 1 } U(1) } n: T = map!{ P { x: 1 } => U(1) } \
      }",
   ),
+    "a_block_in_every_position_and_every_operand_the_corpus_leaves_out",
+    "input I { \
+     a: T = const { 1.5 } b: T = const { true } c: T = set!{ const { 1 } } \
+     d: T = { x: const { 1 } } e: T = W(const { 1 }) \
+     f: T = const { [1, 2] } g: T = const { set!{ 1 } } h: T = const { map!{ 1 => 2 } } \
+     i: T = const { { x: 1 } } j: T = const { P { x: 1 } } k: T = const { U(1) } \
+     }",
   // Every item kind a module's body holds and the corpus never puts in one — four type
   // definitions, a directive definition, a schema, and seven of the eight extensions — beside a
   // scalar, which the corpus writes in a module only as its one item. The corpus writes a module's
@@ -2091,7 +2108,6 @@ fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
 const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("DefaultValue", "enum_value"),
   ("DefaultValue", "float_value"),
-  ("DefaultValue", "map_value"),
   ("DefaultValue", "null_value"),
   ("DefaultValue", "set_value"),
   ("DefaultValue", "string_value"),
@@ -2099,6 +2115,9 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("DirectiveDefinition", "description"),
   ("DirectiveDefinition", "directives"),
   ("EnumTypeDefinition", "description"),
+  ("Expression", "boolean_values"),
+  ("Expression", "float_values"),
+  ("Expression", "variable_values"),
   ("InputObjectTypeDefinition", "description"),
   ("InputObjectTypeExtension", "where_clause"),
   ("InputValueDefinition", "list_type"),
@@ -2132,7 +2151,7 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("ModDefinition", "union_type_definitions"),
   ("ModDefinition", "union_type_extensions"),
   ("ObjectField", "boolean_value"),
-  ("ObjectField", "enum_value"),
+  ("ObjectField", "const_block"),
   ("ObjectField", "float_value"),
   ("ObjectField", "list_value"),
   ("ObjectField", "map_value"),
@@ -2143,6 +2162,7 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("ScalarTypeDefinition", "description"),
   ("SchemaDefinition", "description"),
   ("SetValue", "boolean_values"),
+  ("SetValue", "const_blocks"),
   ("SetValue", "float_values"),
   ("SetValue", "list_values"),
   ("SetValue", "map_values"),
@@ -2218,7 +2238,10 @@ fn every_fixture_is_a_document_the_suite_accepts() {
 /// A list wrapper's children are all of one kind by construction — a `FieldsDefinition` holds
 /// `FieldDefinition`s and nothing else — so on every valid document `field_definitions()` and "hand
 /// back every child node" are the same function. Recovery is the only thing that ever puts a
-/// foreign child in such a list, and these eight are where it does.
+/// foreign child in such a list, and these six are where it does. A seventh and an eighth are
+/// malformed for another property: a variable in a typed value and in a block, which a schema
+/// position reports and still builds, so the typed value's `variable_value` and the expression's
+/// `variable_values` have something to answer.
 ///
 /// **They are eight and not twenty-three because that is what was measured**, and
 /// [`every_added_source_earns_its_place`] re-measures it every run. Twenty-three malformed shapes
@@ -2270,6 +2293,9 @@ const RECOVERY_FIXTURES: &[(&str, &str)] = &[
   // Not a hole: a variable in a typed value, which a schema position reports and still builds, so
   // the one getter no valid document can answer has a tree to answer from.
   ("a_variable_in_a_typed_value", "input I { a: T = W($v) }"),
+  // Not a hole either: a variable in a block, reported and built the same way, for the
+  // expression's `variable_values`.
+  ("a_variable_in_a_block", "input I { a: T = const { $v } }"),
 ];
 
 #[test]
@@ -2374,14 +2400,15 @@ fn every_recovery_fixture_really_is_malformed() {
 ///
 /// The 46 fall into four shapes, and none of them is a weak fixture:
 ///
-/// - **The wanted child is always the node's first, 28.** Every `definition_name`, every
-///   `extension_name`, every `type_path` and every `path` opens its parent, and a `use` item's tree
-///   is the only node it holds. See the finding below.
+/// - **The wanted child is always the node's first, 34.** Every `definition_name`, every
+///   `extension_name`, every `type_path` and every `path` opens its parent — a typed form's type
+///   path among them — a `use` item's tree is the only node it holds, and so is the expression of
+///   a block and of a parenthesis. See the finding below.
 /// - **The wanted token is always the node's first, 8.** An `Alias` is `name :`, an `Argument` is
 ///   `name : value`, a `DefinitionName` is `Name <A>`, a `UseDefinition` is `use UseTree`. "The
 ///   first token" and "the `Name` token" are the same token in every tree the grammar builds.
-/// - **The node holds exactly one token, and the getter wants it, 5.** `IntValue`, `FloatValue`,
-///   `StringValue`, `BooleanValue`, `NullValue`.
+/// - **The node holds exactly one token, and the getter wants it, 8.** `IntValue`, `FloatValue`,
+///   `StringValue`, `BooleanValue`, `NullValue`, `CharValue`, `BytesValue`, `IdValue`.
 /// - **Every child the node can have is of the projected kind, 5.** `Directives`,
 ///   `ImplementInterfaces`, `UnionMemberTypes`, `WhereClause` and `WherePredicate`, whose parents
 ///   admit exactly one child kind each and which recovery cannot be made to violate — see
@@ -2413,6 +2440,9 @@ const UNDISCRIMINATED: &[(&str, &str)] = &[
   ("Alias", "name"),
   ("Argument", "name"),
   ("BooleanValue", "name"),
+  ("BytesValue", "prefixed_string_token"),
+  ("CharValue", "char_token"),
+  ("ConstBlock", "expression"),
   ("DefinitionName", "definition_type_generics"),
   ("DefinitionName", "name"),
   ("DefinitionTypeParam", "name"),
@@ -2433,6 +2463,7 @@ const UNDISCRIMINATED: &[(&str, &str)] = &[
   ("ExtensionName", "path"),
   ("FloatValue", "float_token"),
   ("FragmentSpread", "type_path"),
+  ("IdValue", "prefixed_string_token"),
   ("ImplementInterfaces", "type_paths"),
   ("InputObjectTypeDefinition", "definition_name"),
   ("InputObjectTypeExtension", "extension_name"),
@@ -2443,6 +2474,7 @@ const UNDISCRIMINATED: &[(&str, &str)] = &[
   ("ObjectField", "name"),
   ("ObjectTypeDefinition", "definition_name"),
   ("ObjectTypeExtension", "extension_name"),
+  ("ParenValue", "expression"),
   ("RootOperationTypeDefinition", "operation_type"),
   ("RootOperationTypeDefinition", "type_path"),
   ("ScalarTypeDefinition", "definition_name"),

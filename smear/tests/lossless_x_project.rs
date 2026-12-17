@@ -250,6 +250,39 @@ fn boundaries(src: &str) -> Vec<usize> {
   out
 }
 
+/// `src` with `pad` at `marks`: at every one, but that **a comma is no padding inside a block** —
+/// between an outermost `const { … }` block's braces the lexer reads it as a separator.
+fn pad_at(src: &str, marks: &[usize], pad: &str) -> String {
+  if pad != "," {
+    return inject(src, marks, pad);
+  }
+  let blocks: Vec<(usize, usize)> = parse_document(src)
+    .syntax()
+    .descendants()
+    .filter(|node| {
+      node.kind() == K::ConstBlock
+        && !node
+          .ancestors()
+          .skip(1)
+          .any(|ancestor| ancestor.kind() == K::ConstBlock)
+    })
+    .map(|node| {
+      let range = node.text_range();
+      (usize::from(range.start()), usize::from(range.end()))
+    })
+    .collect();
+  let kept: Vec<usize> = marks
+    .iter()
+    .copied()
+    .filter(|&mark| {
+      !blocks
+        .iter()
+        .any(|&(start, end)| start < mark && mark < end)
+    })
+    .collect();
+  inject(src, &kept, pad)
+}
+
 /// Every node type named in a `Debug` rendering, as `tests/support/span_extent.rs` reads them.
 fn owners(dump: &str) -> BTreeSet<String> {
   extent::owners(&extent::spans_of(dump))
@@ -293,7 +326,7 @@ fn the_projection_equals_the_parse_over_the_shared_corpus() {
     for (form, source) in std::iter::once(("compact", src.clone())).chain(
       ALPHABET
         .iter()
-        .map(|(form, pad)| (*form, inject(src, &marks, pad))),
+        .map(|(form, pad)| (*form, pad_at(src, &marks, pad))),
     ) {
       let expected = oracle(&source).unwrap_or_else(|e| {
         panic!("{name} ({form}): the syntactic parser rejects a valid corpus entry: {e:?}")
@@ -362,7 +395,7 @@ fn the_executable_projection_equals_the_parse_over_the_shared_corpus() {
     for (form, source) in std::iter::once(("compact", src.clone())).chain(
       ALPHABET
         .iter()
-        .map(|(form, pad)| (*form, inject(src, &marks, pad))),
+        .map(|(form, pad)| (*form, pad_at(src, &marks, pad))),
     ) {
       let expected = executable_oracle(&source).unwrap_or_else(|e| {
         panic!("{name} ({form}): the syntactic parser rejects an executable corpus entry: {e:?}")
@@ -433,7 +466,7 @@ fn the_type_system_projection_equals_the_parse_over_the_shared_corpus() {
     for (form, source) in std::iter::once(("compact", src.clone())).chain(
       ALPHABET
         .iter()
-        .map(|(form, pad)| (*form, inject(src, &marks, pad))),
+        .map(|(form, pad)| (*form, pad_at(src, &marks, pad))),
     ) {
       let expected = type_system_oracle(&source).unwrap_or_else(|e| {
         panic!("{name} ({form}): the syntactic parser rejects a type-system corpus entry: {e:?}")
@@ -2803,6 +2836,59 @@ fn a_typed_form_named_what_the_value_head_reads_otherwise_refuses() {
 }
 
 #[test]
+fn a_signed_number_inside_a_block_refuses() {
+  // Inside a block the scanner reads no sign into a number, so neither parser builds a block whose
+  // operand is `-1`; a tree that puts one there is refused at the leaf.
+  let block = |node: K, token: K, literal: &str| {
+    let text = std::format!("scalar S@d(n:const{{{literal}}})");
+    let mut tree = Tree::new();
+    tree.open(K::Document);
+    tree.open(K::ScalarTypeDefinition);
+    tree.token(K::Name, "scalar").token(K::Space, " ");
+    tree.open(K::DefinitionName).token(K::Name, "S").close();
+    tree.one_argument("n", |tree| {
+      tree.open(K::ConstBlock);
+      tree.token(K::Name, "const").token(K::LBrace, "{");
+      tree.open(K::Expression);
+      tree.open(node).token(token, literal).close();
+      tree.close();
+      tree.token(K::RBrace, "}");
+      tree.close();
+    });
+    tree.close();
+    tree.close();
+    (tree.finish(), text)
+  };
+  let (tree, text) = block(K::IntValue, K::Int, "-1");
+  assert_eq!(
+    refuse_tree(tree, &text),
+    ProjectErrorKind::MalformedToken(K::Int)
+  );
+  let (tree, text) = block(K::FloatValue, K::Float, "-1.5");
+  assert_eq!(
+    refuse_tree(tree, &text),
+    ProjectErrorKind::MalformedToken(K::Float)
+  );
+  // The control: an unsigned operand is the block's, and outside a block a signed one projects.
+  let (tree, text) = block(K::IntValue, K::Int, "1");
+  assert!(
+    DocumentNode::cast_node(tree)
+      .expect("the synthetic root is a Document")
+      .to_ast(&text)
+      .is_ok(),
+    "{text}"
+  );
+  let (tree, text) = scalar_with_literal(K::IntValue, K::Int, "-1");
+  assert!(
+    DocumentNode::cast_node(tree)
+      .expect("the synthetic root is a Document")
+      .to_ast(&text)
+      .is_ok(),
+    "{text}"
+  );
+}
+
+#[test]
 fn a_path_and_an_object_after_it_are_one_typed_object_outside_a_block() {
   // A caller can split `RED {x: 1}` into two members of a schema list, or into an entry's value
   // and the next entry's key. Outside a block the `,` is trivia and an object right after a path
@@ -4332,6 +4418,49 @@ const SITES: &[Site] = &[
     Root::Mixed,
     "Ok",
     Absent::Token(K::TypedValue, ")"),
+  ),
+  // A block's: a `$` reported and still built, an expression with no operand, and a
+  // parenthesis's `)` missing in front of the block's `}` and at the end of input, and the
+  // block's own `}` missing there.
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { $v } }",
+    Root::Mixed,
+    "UnexpectedChild Expression VariableValue",
+    Absent::Not,
+  ),
+  (
+    "value.rs",
+    "report",
+    "input I { a: T = const { } }",
+    Root::Mixed,
+    "MissingChild Expression",
+    Absent::Imaged,
+  ),
+  (
+  ),
+    "value.rs",
+    "report",
+    "input I { a: T = const { (1 } }",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ParenValue, ")"),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = const { 1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ConstBlock, "}"),
+  ),
+  (
+    "value.rs",
+    "unclosed",
+    "input I { a: T = const { (1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ParenValue, ")"),
   ),
   (
     "directive.rs",
