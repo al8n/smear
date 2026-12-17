@@ -4,6 +4,10 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: `Analysis::type_ref_holders` answers the input objects a value of which can
+  hold a `TypeRef`, every package's, in id order, each with the input field of that type a value
+  reaches first: the graph `typeref-misuse` reads, so a backend that leaves such input objects out
+  does not follow the types again with rules of its own. A call computes it; nothing is stored.
 - `graphql-proto` and `smear`: the draft §7.2.1 JSON writer moves from `smear` into
   `graphql-proto` as `graphql_proto::json`, and `smear::json` re-exports it whole, so every
   `smear::json` path is unchanged. `WriteJson`, `write_response` and `write_request_error_result`
