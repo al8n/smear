@@ -2110,8 +2110,10 @@ mod lossless {
   }
 
   /// The converse: a `{` that is there, the one past the ceiling, is still refused as a depth in
-  /// both layers, the syntactic layer's tally as a `resource-limit` and the lossless layer's parser
-  /// frame as the `nesting-limit`.
+  /// both layers, and as the same `resource-limit`. The bracket past the budget fails its lex, in
+  /// the lossless layer as in the syntactic one, before a parser frame is taken for it, so the
+  /// lossless layer's refusal is the lexer's trip and not the frame's `nesting-limit`, which a
+  /// nesting that no bracket pays for reaches.
   #[test]
   fn a_brace_past_the_ceiling_is_still_refused_in_both_layers() {
     use smear::lexer::limits::MAX_NESTING_DEPTH;
@@ -2126,7 +2128,7 @@ mod lossless {
     );
     assert_eq!(
       ours.first().map(|(code, _)| code.as_str()),
-      Some("smear::syntax::nesting-limit"),
+      Some("smear::syntax::resource-limit"),
       "the lossless layer: {ours:?}"
     );
   }
