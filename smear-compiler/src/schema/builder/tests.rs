@@ -1305,3 +1305,296 @@ fn a_wide_default_formats_as_its_shape() {
     "the tables still say how large they are: {wide}"
   );
 }
+
+// ---------------------------------------------------------------------------------------------
+// aggregate table row limits
+// ---------------------------------------------------------------------------------------------
+
+/// `row_index` and `row_range` accept offsets up to `u32::MAX` and refuse one row past it with
+/// `SchemaErrorKind::TooManyNames` without wrapping or panicking.
+#[test]
+fn row_index_and_row_range_accept_at_u32_max_and_refuse_one_past() {
+  assert_eq!(MAX_TABLE_ROWS, u32::MAX);
+
+  assert_eq!(row_index(0, MAX_TABLE_ROWS), Ok(0));
+  assert_eq!(
+    row_index(u64::from(u32::MAX), MAX_TABLE_ROWS),
+    Ok(u32::MAX),
+    "u32::MAX is the largest representable row count"
+  );
+
+  let past = row_index(u64::from(u32::MAX) + 1, MAX_TABLE_ROWS)
+    .expect_err("u32::MAX + 1 must refuse instead of wrapping to 0");
+  assert_eq!(past.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  assert_eq!(past.len(), 1);
+  assert!(past.is_exhaustive());
+  assert_eq!(past.errors()[0].subject(), "schema");
+
+  let max_u64 = row_index(u64::MAX, MAX_TABLE_ROWS).expect_err("u64::MAX must refuse");
+  assert_eq!(max_u64.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  assert_eq!(row_index(10, 10), Ok(10));
+  assert_eq!(
+    row_index(11, 10)
+      .expect_err("one past a reduced limit must refuse")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  let max_usize = u32::MAX as usize;
+  assert_eq!(
+    row_range(max_usize, 0, MAX_TABLE_ROWS),
+    Ok(Range32::new(u32::MAX, u32::MAX))
+  );
+  assert_eq!(
+    row_range(max_usize - 2, 2, MAX_TABLE_ROWS),
+    Ok(Range32::new(u32::MAX - 2, u32::MAX))
+  );
+  assert_eq!(
+    row_range(max_usize, 1, MAX_TABLE_ROWS)
+      .expect_err("exclusive end u32::MAX + 1 must refuse")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+  assert_eq!(
+    row_range(max_usize - 2, 3, MAX_TABLE_ROWS)
+      .expect_err("group crossing u32::MAX must refuse")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+  assert_eq!(
+    row_range(usize::MAX, usize::MAX, MAX_TABLE_ROWS)
+      .expect_err("saturated addition must refuse rather than overflow")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+  assert_eq!(row_range(3, 4, 7), Ok(Range32::new(3, 7)));
+  assert_eq!(
+    row_range(3, 5, 7)
+      .expect_err("group crossing a reduced limit must refuse")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+}
+
+/// The implementor prefix sum routes every running total through `row_index`, accepting totals up
+/// to `u32::MAX` and refusing `u32::MAX + 1` — including the 65,536 × 65,536 pair count that
+/// wrapped to zero in `u32`.
+#[test]
+fn implementor_prefix_sum_accepts_at_u32_max_and_refuses_overflow() {
+  let mut at_max = [0, 1u32 << 31, (1u32 << 31) - 1];
+  assert!(
+    implementor_prefix_sum(&mut at_max, MAX_TABLE_ROWS).is_ok(),
+    "exact u32::MAX total fits"
+  );
+  assert_eq!(at_max, [0, 1 << 31, u32::MAX]);
+
+  let mut wraps_to_zero = [0, 1u32 << 31, 1u32 << 31];
+  let err = implementor_prefix_sum(&mut wraps_to_zero, MAX_TABLE_ROWS)
+    .expect_err("2^32 total must refuse rather than wrapping to 0");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 65,536 interfaces each implemented by 65,536 objects = 2^32 pairs (smear#304).
+  let mut exact_grid = std::vec![65_536u32; 65_537];
+  exact_grid[0] = 0;
+  exact_grid[65_536] = 65_535;
+  assert!(
+    implementor_prefix_sum(&mut exact_grid, MAX_TABLE_ROWS).is_ok(),
+    "65,535 * 65,536 + 65,535 = u32::MAX fits"
+  );
+  assert_eq!(exact_grid[65_536], u32::MAX);
+
+  let mut overflow_grid = std::vec![65_536u32; 65_537];
+  overflow_grid[0] = 0;
+  let err = implementor_prefix_sum(&mut overflow_grid, MAX_TABLE_ROWS)
+    .expect_err("65,536 * 65,536 = 2^32 pairs must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // Reduced limit boundary.
+  let mut small = [0, 2, 3];
+  assert!(implementor_prefix_sum(&mut small, 5).is_ok());
+  assert_eq!(small, [0, 2, 5]);
+  let mut small_past = [0, 2, 3];
+  assert_eq!(
+    implementor_prefix_sum(&mut small_past, 4)
+      .expect_err("one past a reduced implementor limit must refuse")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+}
+
+/// Every flat aggregate table in `flatten` — fields, interfaces, union members, enum values,
+/// implementor pairs, and all four `inputs` append sites (field arguments, the synthetic `__type`
+/// argument, input-object fields, and directive arguments) — accepts at its exact end and refuses
+/// one row past it with `SchemaErrorKind::TooManyNames`.
+#[test]
+fn each_aggregate_table_accepts_at_its_limit_and_refuses_one_row_past() {
+  const SDL: &str = "
+    type Query {
+      lookup(first: Int, second: Int): Search
+    }
+    input Filter {
+      min: Int
+      max: Int
+    }
+    interface Node { id: ID! }
+    interface Named { name: String! }
+    type Human implements Node & Named { id: ID! name: String! }
+    type Droid implements Node { id: ID! }
+    union Search = Human | Droid
+    enum Episode { NEWHOPE EMPIRE JEDI }
+    directive @tag(label: String, level: Int) on FIELD_DEFINITION
+  ";
+  let doc = parse(SDL);
+
+  let build = |limits: TableLimits| {
+    let mut builder = SchemaBuilder::new();
+    builder.document(&doc);
+    builder.finish_within(limits)
+  };
+
+  let schema = build(TableLimits::DEFAULT).expect("baseline schema builds");
+
+  let total_fields = u32::try_from(schema.fields.len()).expect("small fixture");
+  let total_inputs = u32::try_from(schema.inputs.len()).expect("small fixture");
+  let total_interfaces = u32::try_from(schema.interfaces.len()).expect("small fixture");
+  let total_members = u32::try_from(schema.members.len()).expect("small fixture");
+  let total_enum_values = u32::try_from(schema.enum_values.len()).expect("small fixture");
+  // Human implements Node & Named (2) + Droid implements Node (1); built-ins implement none.
+  assert_eq!(total_interfaces, 3);
+  // Search = Human | Droid (2); built-ins declare no unions.
+  assert_eq!(total_members, 2);
+  // Directive arguments sit at the tail of `inputs`, so `total_inputs - 1` hits that site.
+  assert!(
+    schema
+      .directives()
+      .iter()
+      .any(|directive| directive.args().end() == total_inputs),
+    "expected a directive's arguments to end at total_inputs"
+  );
+
+  // Pin each of the six aggregate tables at exact acceptance and one-row-past refusal.
+  let table_cases: [(&str, TableLimits, TableLimits); 6] = [
+    (
+      "fields",
+      TableLimits {
+        fields: total_fields,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        fields: total_fields - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "inputs (directive arguments at tail)",
+      TableLimits {
+        inputs: total_inputs,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        inputs: total_inputs - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "interfaces",
+      TableLimits {
+        interfaces: total_interfaces,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        interfaces: total_interfaces - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "members",
+      TableLimits {
+        members: total_members,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        members: total_members - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "enum_values",
+      TableLimits {
+        enum_values: total_enum_values,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        enum_values: total_enum_values - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "implementors",
+      TableLimits {
+        implementors: total_interfaces,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        implementors: total_interfaces - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+  ];
+
+  for (name, exact, one_short) in table_cases {
+    assert!(
+      build(exact).is_ok(),
+      "{name}: schema must build at its exact row count"
+    );
+    let err = build(one_short).expect_err("schema one row past the limit must refuse");
+    assert_eq!(
+      err.kinds(),
+      std::vec![SchemaErrorKind::TooManyNames],
+      "{name}: expected TooManyNames, got {err}"
+    );
+  }
+
+  // Pin the other three `inputs` append sites individually by verifying their exact Range32
+  // layout in document order:
+  //   1. `Query.lookup` field arguments: `[0, 2)`
+  //   2. `Query.__type` synthetic `name: String!` argument: `[2, 3)`
+  //   3. `Filter` input-object fields: `[3, 5)`
+  let (query_id, _) = schema.type_by_name(b"Query").expect("Query exists");
+  let lookup_sym = schema.sym(b"lookup").expect("lookup interned");
+  let type_sym = schema
+    .sym(builtin::TYPE_FIELD.as_bytes())
+    .expect("__type interned");
+  let lookup_args = schema
+    .field(query_id, lookup_sym)
+    .expect("Query.lookup exists")
+    .args();
+  let synthetic_type_args = schema
+    .field(query_id, type_sym)
+    .expect("Query.__type exists")
+    .args();
+  let (_, filter_def) = schema.type_by_name(b"Filter").expect("Filter exists");
+  let filter_fields = filter_def.fields();
+
+  assert_eq!(lookup_args, Range32::new(0, 2));
+  assert_eq!(synthetic_type_args, Range32::new(2, 3));
+  assert_eq!(filter_fields, Range32::new(3, 5));
+
+  for (label, limit) in [
+    ("field arguments", 1),
+    ("synthetic __type argument", 2),
+    ("input-object fields", 4),
+  ] {
+    let err = build(TableLimits {
+      inputs: limit,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("schema must refuse at this inputs append site");
+    assert_eq!(
+      err.kinds(),
+      std::vec![SchemaErrorKind::TooManyNames],
+      "{label}: expected TooManyNames, got {err}"
+    );
+  }
+}
