@@ -2,6 +2,7 @@
 //! modules a type-system entry may be.
 
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
+use std::boxed::Box;
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
@@ -9,7 +10,7 @@ use tokora::{
 };
 
 use super::{
-  ConstInputValue, DefaultVec, Described, DescribedExecutableDefinition,
+  ConstInputValue, DefaultInputValue, DefaultVec, Described, DescribedExecutableDefinition,
   DescribedTypeSystemDefinition, ExecutableDefinition, Leaf, Name, Nested, StringValue, Type,
   TypeSystemDefinition, TypeSystemExtension, UseDefinition, UseTree,
 };
@@ -52,6 +53,8 @@ pub enum TypeSystemItem<S, Span = SimpleSpan, Ty = Type<S, Span>> {
   Use(UseDefinition<S, Span>),
   /// An inline module, `mod name { … }`.
   Mod(ModDefinition<S, Span, Ty>),
+  /// A constant, `const Name : Type = Value`, an item as a module is.
+  Const(Box<ConstDefinition<S, Span, Ty>>),
   /// A described type-system definition.
   Definition(DescribedTypeSystemDefinition<S, Span, Ty>),
   /// A type-system extension.
@@ -65,6 +68,7 @@ impl<S, Span, Ty> TypeSystemItem<S, Span, Ty> {
     match self {
       Self::Use(item) => item.span(),
       Self::Mod(module) => module.span(),
+      Self::Const(constant) => constant.span(),
       Self::Definition(definition) => definition.span(),
       Self::Extension(extension) => extension.span(),
     }
@@ -84,6 +88,7 @@ impl<S, Span, Ty> IntoSpan<Span> for TypeSystemItem<S, Span, Ty> {
     match self {
       Self::Use(item) => item.into_span(),
       Self::Mod(module) => module.into_span(),
+      Self::Const(constant) => constant.into_span(),
       Self::Definition(definition) => definition.into_span(),
       Self::Extension(extension) => extension.into_span(),
     }
@@ -140,7 +145,7 @@ impl<S, Span, Ty> Nestable for TypeSystemItem<S, Span, Ty> {
     match self {
       // These arms hold no item, so they are released here. What they hold is a leaf or a node of
       // a lower-ranked tree, which is what the assertions above check.
-      Self::Use(_) | Self::Definition(_) | Self::Extension(_) => {}
+      Self::Use(_) | Self::Const(_) | Self::Definition(_) | Self::Extension(_) => {}
       // span, description, name — dropped in place, all three leaves.
       Self::Mod(module) => worklist.adopt(module.into_items().into_vec()),
     }
@@ -266,6 +271,122 @@ impl<S, Span, Ty> IntoComponents for ModDefinition<S, Span, Ty> {
   }
 }
 
+/// A constant, `Description? const Name : Type = Value`: an item as a module is, whose value is a
+/// schema value at an item's end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> {
+  span: Span,
+  description: Option<StringValue<S, Span>>,
+  name: Name<S, Span>,
+  ty: Ty,
+  value: DefaultInputValue<S, Span>,
+}
+
+impl<S, Span, Ty> ConstDefinition<S, Span, Ty> {
+  /// Creates a constant from its complete span, its description, its name, its type and its value,
+  /// from the `=` to the value's end.
+  ///
+  /// `S` and `Span` are [`Leaf`], as a default's are: the value is released by a loop that drops
+  /// every name and span in place.
+  #[inline]
+  pub const fn new(
+    span: Span,
+    description: Option<StringValue<S, Span>>,
+    name: Name<S, Span>,
+    ty: Ty,
+    value: DefaultInputValue<S, Span>,
+  ) -> Self
+  where
+    S: Leaf,
+    Span: Leaf,
+  {
+    Self {
+      span,
+      description,
+      name,
+      ty,
+      value,
+    }
+  }
+
+  /// Returns the complete constant span, from its description or its `const` to its value's end.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the constant's description, if one was written.
+  #[inline]
+  pub const fn description(&self) -> Option<&StringValue<S, Span>> {
+    self.description.as_ref()
+  }
+
+  /// Returns the constant's name.
+  #[inline]
+  pub const fn name(&self) -> &Name<S, Span> {
+    &self.name
+  }
+
+  /// Returns the constant's type.
+  #[inline]
+  pub const fn ty(&self) -> &Ty {
+    &self.ty
+  }
+
+  /// Returns the constant's value, from its `=` to the value's end.
+  ///
+  /// It is written at an item's end, so no typed object stands at its top: the value at its top is
+  /// never a typed object, though one may stand inside a block or an aggregate it holds.
+  #[inline]
+  pub const fn value(&self) -> &DefaultInputValue<S, Span> {
+    &self.value
+  }
+}
+
+impl<S, Span, Ty> AsSpan<Span> for ConstDefinition<S, Span, Ty> {
+  #[inline]
+  fn as_span(&self) -> &Span {
+    self.span()
+  }
+}
+
+impl<S, Span, Ty> IntoSpan<Span> for ConstDefinition<S, Span, Ty> {
+  #[inline]
+  fn into_span(self) -> Span {
+    self.span
+  }
+}
+
+/// `ConstDefinition` taken apart: every field, in the order it is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstDefinitionComponents<S, Span, Ty> {
+  /// The complete constant span, from its description or its `const` to its value's end.
+  pub span: Span,
+  /// The constant's description, if one was written.
+  pub description: Option<StringValue<S, Span>>,
+  /// The constant's name.
+  pub name: Name<S, Span>,
+  /// The constant's type.
+  pub ty: Ty,
+  /// The constant's value, from its `=` to the value's end.
+  pub value: DefaultInputValue<S, Span>,
+}
+
+impl<S, Span, Ty> IntoComponents for ConstDefinition<S, Span, Ty> {
+  type Components = ConstDefinitionComponents<S, Span, Ty>;
+
+  #[inline]
+  fn into_components(self) -> Self::Components {
+    ConstDefinitionComponents {
+      span: self.span,
+      description: self.description,
+      name: self.name,
+      ty: self.ty,
+      value: self.value,
+    }
+  }
+}
+
 /// A top-level GraphQLx executable entry: a `use` item or an executable definition.
 ///
 /// An executable document holds no module: `mod` is not one of its heads.
@@ -319,6 +440,8 @@ pub enum DocumentItem<S, Span = SimpleSpan, Ty = Type<S, Span>> {
   Use(UseDefinition<S, Span>),
   /// An inline module, `mod name { … }`, whose body holds type-system items only.
   Mod(ModDefinition<S, Span, Ty>),
+  /// A constant, `const Name : Type = Value`, an item as a module is.
+  Const(Box<ConstDefinition<S, Span, Ty>>),
   /// A described executable or type-system definition.
   Definition(DescribedDefinition<S, Span, Ty>),
   /// A type-system extension.
@@ -332,6 +455,7 @@ impl<S, Span, Ty> DocumentItem<S, Span, Ty> {
     match self {
       Self::Use(item) => item.span(),
       Self::Mod(module) => module.span(),
+      Self::Const(constant) => constant.span(),
       Self::Definition(definition) => definition.span(),
       Self::Extension(extension) => extension.span(),
     }
@@ -351,6 +475,7 @@ impl<S, Span, Ty> IntoSpan<Span> for DocumentItem<S, Span, Ty> {
     match self {
       Self::Use(item) => item.into_span(),
       Self::Mod(module) => module.into_span(),
+      Self::Const(constant) => constant.into_span(),
       Self::Definition(definition) => definition.into_span(),
       Self::Extension(extension) => extension.into_span(),
     }

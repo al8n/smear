@@ -4423,6 +4423,34 @@ const SITES: &[Site] = &[
     "UnexpectedChild ObjectTypeDefinition DefaultValue",
     Absent::Not,
   ),
+  // An alias missing its type: reported where the type should be, and the alias ends there.
+  (
+    "definition.rs",
+    "report",
+    "type A =",
+    Root::Mixed,
+    "MissingChild TypeAliasDefinition",
+    Absent::Imaged,
+  ),
+  // A constant's missing part, reported through its own set at the one site the four parts share:
+  // its `:`, whose token has no image, so the constant projects as the parser reads it.
+  (
+    "definition.rs",
+    "report",
+    "const X T = 1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ConstDefinition, ":"),
+  ),
+  // A constant's name with generics, refused at the `<` and read whole.
+  (
+    "definition.rs",
+    "report",
+    "const X<T>: T = 1",
+    Root::Mixed,
+    "UnexpectedChild DefinitionName DefinitionTypeGenerics",
+    Absent::Not,
+  ),
   (
     "extension.rs",
     "report",
@@ -4916,7 +4944,7 @@ fn every_report_and_build_site_has_a_measured_answer() {
   };
   assert_eq!(
     (total("report"), total("unclosed")),
-    (66, 17),
+    (88, 24),
     "the two families' populations"
   );
 
@@ -5466,7 +5494,7 @@ fn every_walk_is_a_transcription() {
     1,
     "the cursor's trivia skip, and nothing else"
   );
-  assert_eq!(count("Cursor::new("), 74, "the walks, one cursor each");
+  assert_eq!(count("Cursor::new("), 83, "the walks, one cursor each");
 }
 
 #[test]

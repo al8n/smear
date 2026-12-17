@@ -46,6 +46,7 @@ use smear::parser::graphqlx::{
     GraphQLxLang, SyntaxNode, SyntaxToken,
     ast::{
       Alias, Argument, Arguments, ArgumentsDefinition, AstChildren, AstTokens, BooleanValue,
+      BytesValue, CastNode, CharValue, ConstBlock, ConstDefinition, DefaultValue, DefinitionName,
       DefinitionTypeGenerics, DefinitionTypeParam, DefinitionTypePath, Directive,
       DirectiveDefinition, DirectiveExtension, DirectiveLocations, Directives, Document,
       EnumTypeDefinition, EnumTypeExtension, EnumValue, EnumValueDefinition, EnumValuesDefinition,
@@ -58,8 +59,10 @@ use smear::parser::graphqlx::{
       ObjectTypeExtension, ObjectValue, OperationDefinition, ParenValue, Path,
       RootOperationTypeDefinition, RootOperationTypesDefinition, ScalarTypeDefinition,
       ScalarTypeExtension, SchemaDefinition, SchemaExtension, SelectionSet, SetValue, StringValue,
-      TypeSystemDocument, UnionMemberTypes, UnionTypeDefinition, UnionTypeExtension, UseDefinition,
-      UseTree, VariableDefinition, VariableValue, VariablesDefinition, WhereClause, WherePredicate,
+      TypeAliasDefinition, TypeCondition, TypeGenerics, TypePath, TypeSystemDocument,
+      TypedObjectValue, TypedValue, UnionMemberTypes, UnionTypeDefinition, UnionTypeExtension,
+      UseDefinition, UseTree, VariableDefinition, VariableValue, VariablesDefinition, WhereClause,
+      WherePredicate,
     },
     generic::test_support::{
       parse_definition_type_generics, parse_executable_definition_type_generics,
@@ -857,7 +860,7 @@ impl Projection {
   }
 }
 
-/// Something a getter can project — one of the 76 wrappers, or a token.
+/// Something a getter can project — one of the 86 wrappers, or a token.
 ///
 /// The trait exists for its two associated functions: an element type knows whether its getters
 /// look at a node's *children* or at its *tokens*, and therefore what the kind-blind rival on that
@@ -899,12 +902,12 @@ impl Element for SyntaxToken {
   }
 }
 
-/// The node-side rival for [`Element::rival_one`], shared by all 76 wrappers.
+/// The node-side rival for [`Element::rival_one`], shared by all 86 wrappers.
 fn first_child_node(parent: &SyntaxNode) -> Projection {
   Projection::One(parent.children().next().map(|n| span_of(n.text_range())))
 }
 
-/// The node-side rival for [`Element::rival_many`], shared by all 76 wrappers.
+/// The node-side rival for [`Element::rival_many`], shared by all 86 wrappers.
 fn all_child_nodes(parent: &SyntaxNode) -> Projection {
   let spans: Vec<Span> = parent.children().map(|n| span_of(n.text_range())).collect();
   Projection::Many(spans.len(), spans.first().copied())
@@ -1146,6 +1149,14 @@ wrapper_table! {
     tok_any description, opt definition_name, opt implement_interfaces, opt directives,
     opt where_clause, opt input_fields_definition,
   }
+  TypeAliasDefinition {
+    tok_any description, opt definition_name, opt definition_type_path, opt list_type,
+    opt where_clause,
+  }
+  ConstDefinition {
+    tok_any description, opt definition_name, opt definition_type_path, opt list_type,
+    opt default_value,
+  }
   DirectiveDefinition {
     tok_any description, opt definition_name, opt arguments_definition, opt directives,
     opt directive_locations, opt where_clause,
@@ -1283,7 +1294,7 @@ impl Registry {
 
   /// Parse one source through all three roots and probe every tree.
   ///
-  /// All three, because `parse_document` reaches 74 of the 76 wrappers structurally:
+  /// All three, because `parse_document` reaches 84 of the 86 wrappers structurally:
   /// [`ExecutableDocument`] and [`TypeSystemDocument`] are *roots*, and a parse has one. Driving
   /// the other two over the same bytes is what gate 3 does for the same reason.
   fn sweep_source(&mut self, src: &str) {
@@ -1364,8 +1375,10 @@ fn corpus() -> Vec<(String, String)> {
 /// The corpus reaches **every one of the 76 wrappers** on its own and calls all 319 getters, but 61
 /// of those getters had nothing to project from it: a getter is only exercised by a document that
 /// writes the shape it reaches for, and no corpus entry writes a float inside a set, a map on both
-/// halves of a map entry, a description on a scalar, a `where` on an extension, a directive
-/// definition's own directives, or most kinds of item inside a module. These six are that
+/// halves of a map entry, a description on an interface, a `where` on an extension, a directive
+/// definition's own directives, most kinds of item inside a module, or a block that holds a float,
+/// a boolean or a variable, or stands in a set, an object or a typed value, a description on an
+/// alias, or a list as a constant's type. These nine are that
 /// complement and nothing else — they were written against the measured list in
 /// [`CORPUS_CANNOT_PROJECT`], which is what keeps them honest, and
 /// [`every_added_source_earns_its_place`] leaves each of them out in turn to check it is still the
@@ -1466,6 +1479,11 @@ const FIXTURES: &[(&str, &str)] = &[
      extend input In @d extend schema @d extend directive @dd @d \
      }",
   ),
+  // A described alias and a constant whose type is a list, which no corpus entry writes.
+  (
+    "a_described_alias_and_a_list_typed_constant",
+    "\"d\" type A = [B]\nconst L: [Int] = [1]",
+  ),
 ];
 
 /// Every source this gate adds on top of the corpus, valid and malformed alike.
@@ -1520,7 +1538,7 @@ struct SourceGetter {
   target: String,
 }
 
-/// The ten files the 76 `ast_node!` invocations live in.
+/// The ten files the 86 `ast_node!` invocations live in.
 ///
 /// Ten and not the GraphQL twin's seven: this dialect puts the eight type-system extensions in
 /// `extension.rs` and the generic machinery in `generic.rs`, and adds `use_tree.rs` for a
@@ -1752,8 +1770,8 @@ fn listed<T: core::fmt::Debug>(items: impl IntoIterator<Item = T>) -> String {
 ///
 /// Twenty-one of 319, in two classes.
 ///
-/// **Role-named, twenty.** Each names a position the grammar has and the kind space does not.
-/// Fifteen are `description`: divergence 12 removed GraphQL's `Description` node, so a description
+/// **Role-named, twenty-two.** Each names a position the grammar has and the kind space does not.
+/// Seventeen are `description`: divergence 12 removed GraphQL's `Description` node, so a description
 /// here is a bare `K::InlineString` or `K::BlockString` token hanging off the definition, and a
 /// getter called `string_token` would say what it holds while saying nothing about which of a
 /// definition's several string-shaped positions it is. The two `operation_type`s and
@@ -1776,6 +1794,7 @@ fn listed<T: core::fmt::Debug>(items: impl IntoIterator<Item = T>) -> String {
 ///   smear::parser::graphqlx::lossless::ast::UseDefinition::use_token
 /// [`UseTree::source`]: smear::parser::graphqlx::lossless::ast::UseTree::source
 const NAME_EXCEPTIONS: &[(&str, &str, &str, &str)] = &[
+  ("ConstDefinition", "description", "tok_any", "String"),
   ("DirectiveDefinition", "description", "tok_any", "String"),
   ("EnumTypeDefinition", "description", "tok_any", "String"),
   ("EnumValueDefinition", "description", "tok_any", "String"),
@@ -1799,6 +1818,7 @@ const NAME_EXCEPTIONS: &[(&str, &str, &str, &str)] = &[
   ("OperationDefinition", "description", "tok_any", "String"),
   ("ScalarTypeDefinition", "description", "tok_any", "String"),
   ("SchemaDefinition", "description", "tok_any", "String"),
+  ("TypeAliasDefinition", "description", "tok_any", "String"),
   ("UnionTypeDefinition", "description", "tok_any", "String"),
   ("VariableDefinition", "description", "tok_any", "String"),
   ("DirectiveLocations", "locations", "toks", "Name"),
@@ -1826,9 +1846,9 @@ fn the_probe_table_is_exactly_the_shipped_inventory() {
     "the wrapper sources should declare 319 getters"
   );
   let shipped_wrappers: BTreeSet<&str> = shipped.iter().map(|g| g.wrapper.as_str()).collect();
-  assert_eq!(shipped_wrappers.len(), 76, "…over 76 wrappers");
-  assert_eq!(DECLARED.len(), 319, "the table declares 319 getters");
-  assert_eq!(TABLE_WRAPPERS.len(), 76, "…over 76 wrappers");
+  assert_eq!(shipped_wrappers.len(), 86, "…over 86 wrappers");
+  assert_eq!(DECLARED.len(), 411, "the table declares 411 getters");
+  assert_eq!(TABLE_WRAPPERS.len(), 86, "…over 86 wrappers");
 
   let table: BTreeSet<(&str, &str, &str)> = DECLARED.iter().copied().collect();
   assert_eq!(table.len(), DECLARED.len(), "the table repeats an entry");
@@ -2027,7 +2047,7 @@ fn every_wrapper_casts_from_a_real_parse() {
      their kind being misspelled:{}",
     listed(reg.uncast())
   );
-  assert_eq!(reg.casts.len(), 76);
+  assert_eq!(reg.casts.len(), 86);
 }
 
 #[test]
@@ -2050,7 +2070,7 @@ fn every_getter_is_called_and_projects_something() {
 #[test]
 fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
   // The near-neighbour decline, made total. The shaped half above asserts it for the sharpest pairs
-  // by hand; this asserts it for every kind against all 76 wrappers at once, and it is the check a
+  // by hand; this asserts it for every kind against all 86 wrappers at once, and it is the check a
   // wrapper pointed at a *neighbouring* kind fails — that wrapper then accepts a node another
   // wrapper already answers for, and the row carries two names instead of one.
   let reg = sweep_everything();
@@ -2093,8 +2113,8 @@ fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
     "no Gap token occurred in the whole sweep, so the assertion above is about nothing"
   );
 
-  // 76 wrappers plus `Root` and `Error`; `Gap` is excluded by the assertion above.
-  assert_eq!(checked, 78);
+  // 86 wrappers plus `Root` and `Error`; `Gap` is excluded by the assertion above.
+  assert_eq!(checked, 88);
 }
 
 /// Every getter the shared corpus alone calls but never gives anything to project.
@@ -2119,7 +2139,7 @@ fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
 /// 13 are item kinds no corpus module holds: four type definitions, a directive definition, a
 /// schema, and every extension but an object type's.
 const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
-  ("DefaultValue", "enum_value"),
+  ("ConstDefinition", "list_type"),
   ("DefaultValue", "float_value"),
   ("DefaultValue", "null_value"),
   ("DefaultValue", "set_value"),
@@ -2343,7 +2363,7 @@ fn every_added_source_earns_its_place() {
      already have — either the corpus grew into their shape or they were never needed:{}",
     listed(freeloaders)
   );
-  assert_eq!(sources.len(), 14);
+  assert_eq!(sources.len(), 17);
 }
 
 #[test]
@@ -2409,7 +2429,7 @@ fn every_recovery_fixture_really_is_malformed() {
 /// first child", and a suite built out of fixtures like that reports full coverage of a layer it
 /// never tested.
 ///
-/// The 46 fall into four shapes, and none of them is a weak fixture:
+/// The 54 fall into four shapes, and none of them is a weak fixture:
 ///
 /// - **The wanted child is always the node's first, 34.** Every `definition_name`, every
 ///   `extension_name`, every `type_path` and every `path` opens its parent — a typed form's type
@@ -2455,6 +2475,7 @@ const UNDISCRIMINATED: &[(&str, &str)] = &[
   ("BytesValue", "prefixed_string_token"),
   ("CharValue", "char_token"),
   ("ConstBlock", "expression"),
+  ("ConstDefinition", "definition_name"),
   ("DefinitionName", "definition_type_generics"),
   ("DefinitionName", "name"),
   ("DefinitionTypeParam", "name"),
@@ -2493,6 +2514,7 @@ const UNDISCRIMINATED: &[(&str, &str)] = &[
   ("ScalarTypeExtension", "extension_name"),
   ("SchemaExtension", "directives"),
   ("StringValue", "string_token"),
+  ("TypeAliasDefinition", "definition_name"),
   ("TypeCondition", "type_path"),
   ("TypePath", "path"),
   ("TypedObjectValue", "type_path"),

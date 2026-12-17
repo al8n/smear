@@ -20,7 +20,7 @@ use tokora::{
 use super::{
   GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken,
   definition::{
-    mod_definition_after_keyword, type_system_definition_after_keyword,
+    const_item_after_keyword, mod_definition_after_keyword, type_system_definition_after_keyword,
     type_system_extension_after_extend,
   },
   executable::{ExecutableDefinitionHead, OperationHead, executable_definition_after_head},
@@ -72,6 +72,7 @@ enum DocumentHead {
   Description,
   Use,
   Mod,
+  Const,
   Extension,
   TypeSystem(ContextualKeyword),
   Executable(ExecutableDefinitionHead),
@@ -126,6 +127,7 @@ where
         token => match keyword_of(token) {
           Some(ContextualKeyword::Use) => Some(DocumentHead::Use),
           Some(ContextualKeyword::Mod) => Some(DocumentHead::Mod),
+          Some(ContextualKeyword::Const) => Some(DocumentHead::Const),
           Some(ContextualKeyword::Extend) => Some(DocumentHead::Extension),
           Some(keyword) if is_type_system_keyword(keyword) => {
             Some(DocumentHead::TypeSystem(keyword))
@@ -265,6 +267,15 @@ where
       let start = description.span().start();
       return mod_definition_after_keyword(inp, start, Some(description)).map(DocumentItem::Mod);
     }
+    Some(DocumentHead::Const) => {
+      take_classified_identifier(inp, Expectation::Keyword("const"))?;
+      let start = description.span().start();
+      return const_item_after_keyword::<Src, Ctx, DocumentItem<GraphqlxSlice<'inp, Src>>, true>(
+        inp,
+        start,
+        Some(description),
+      );
+    }
     Some(DocumentHead::TypeSystem(keyword)) => {
       let span =
         take_classified_identifier(inp, Expectation::Production("a type-system definition"))?;
@@ -303,7 +314,7 @@ document_parser!(
   {
     let mut type_system_keyword = None;
     let mut executable_head = None;
-    let branch: Branch<5> = match classify_document_head(inp)? {
+    let branch: Branch<6> = match classify_document_head(inp)? {
       Some(DocumentHead::Description) => Branch::B0,
       Some(DocumentHead::Use) => Branch::B1,
       Some(DocumentHead::Extension) => Branch::B2,
@@ -316,6 +327,7 @@ document_parser!(
         Branch::B4
       }
       Some(DocumentHead::Mod) => Branch::B5,
+      Some(DocumentHead::Const) => Branch::B6,
       None => return unexpected_here(
         inp,
         Expectation::Production("a use item, a module, a definition or an extension"),
@@ -358,6 +370,14 @@ document_parser!(
       |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
         let span = take_classified_identifier(inp, Expectation::Mod)?;
         mod_definition_after_keyword(inp, span.start(), None).map(DocumentItem::Mod)
+      },
+      |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+        let span = take_classified_identifier(inp, Expectation::Keyword("const"))?;
+        const_item_after_keyword::<Src, Ctx, DocumentItem<GraphqlxSlice<'inp, Src>>, true>(
+          inp,
+          span.start(),
+          None,
+        )
       },
     );
     tails.parse_choice(inp, &branch)

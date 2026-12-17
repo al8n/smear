@@ -485,6 +485,11 @@ fn restorations(root: &SyntaxNode) -> Vec<(usize, usize)> {
             .find(|child| child.kind() == before)
             .and_then(|child| after(usize::from(child.text_range().start())))
         }
+        // A constant's `:` stands behind its name, in front of its type.
+        K::Colon => node
+          .children()
+          .find(|child| child.kind() == K::DefinitionName)
+          .and_then(|child| after(usize::from(child.text_range().end()))),
         _ => after(usize::from(node.text_range().end())),
       };
       if let Some(offset) = anchor {
@@ -611,7 +616,7 @@ const PAIRS: usize = 358;
 
 /// Of [`PAIRS`], the ones whose unmutated tree already lacks a lenient token — every mutation of
 /// them is compared against a restored text.
-const LENIENT_BASES: usize = 9;
+const LENIENT_BASES: usize = 15;
 
 /// Mutations tried, per door, per operation — the population, cell by cell.
 const TRIED: &[((&str, &str), usize)] = &[
@@ -642,7 +647,7 @@ const UNFAITHFUL: usize = 108_406;
 const EQUAL: usize = 10_764;
 
 /// Skeleton-faithful, nothing lenient missing, and both refusing.
-const BOTH_REFUSE: usize = 3413;
+const BOTH_REFUSE: usize = 5035;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
 const LENIENT_EQUAL: usize = 459;
