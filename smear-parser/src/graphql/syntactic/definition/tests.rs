@@ -1720,4 +1720,62 @@ fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
     diags,
     [(SimpleSpan::new(2, 3), SyntaxErrorKind::UnexpectedToken)]
   );
+
+  // Bounded Verbose recovery must not re-probe malformed EOF suffixes and trip a tight TokenBudget.
+  fn drive_bounded<'inp>(
+    src: &'inp str,
+    budget: usize,
+  ) -> (
+    DirectiveLocations<Location>,
+    Vec<(SimpleSpan, SyntaxErrorKind)>,
+  ) {
+    Parser::with_parser_and_context::<'inp, Lx<'inp>, _, Vx<'inp>, _, GraphQL>(
+      |inp: &mut GraphqlInput<'inp, '_, str, Vx<'inp>>| {
+        let out = DirectiveLocations::<Location>::graphql(inp)?;
+        let mut recorded = Vec::new();
+        for diag in inp.emitter_ref().diagnostics() {
+          if let DiagnosticKind::Error(errs) = diag.kind() {
+            for err in errs.iter() {
+              recorded.push((err.span(), err.kind()));
+            }
+          }
+        }
+        Ok((out, recorded))
+      },
+      ParserContext::of(Verbose::default())
+        .with_token_budget(tokora::input::TokenBudget::with_limitation(budget)),
+    )
+    .parse_str(src)
+    .expect("tight TokenBudget recovers without re-probing EOF")
+  }
+  let (locs, diags) = drive_bounded("|?", 3);
+  assert!(locs.locations().is_empty());
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 1));
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(1, 2), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(1, 1), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+  let (locs, diags) = drive_bounded("FIELD | ?", 3);
+  assert_eq!(locs.locations().len(), 1);
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 7));
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(8, 9), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(7, 7), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+  let (locs, diags) = drive_bounded("?", 1);
+  assert!(locs.locations().is_empty());
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 0));
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(0, 0), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
 }

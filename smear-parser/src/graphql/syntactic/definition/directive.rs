@@ -1,7 +1,6 @@
 //! SDL directive definition and location parsing.
 
 use super::*;
-use crate::combinator::try_pipe;
 
 /// Maps a location keyword onto its [`Location`], or `None` when the keyword names none.
 ///
@@ -88,14 +87,36 @@ definition_parser!(
   }
 );
 
-/// Consumes and classifies the next token only when it names a GraphQL directive location.
-///
-/// Non-location tokens and genuine end of input return `Ok(None)` without consuming input;
-/// terminal scanner stops propagate unchanged.
+/// First-token probe for [`directive_locations`]: consumes a leading `|` or
+/// first location in one scan, or reports the unread head / genuine EOF without re-lexing.
+enum LeadingStep {
+  Pipe(SimpleSpan),
+  Location(Location),
+  Unexpected(SimpleSpan, SyntacticTokenKind),
+  Eof,
+}
+
+/// Probe for a required directive location: consumes a recognized location in
+/// one scan, or reports the unread head / genuine EOF without re-lexing.
+enum LocationProbe {
+  Location(Location),
+  Unexpected(SimpleSpan, SyntacticTokenKind),
+  Eof,
+}
+
+/// Tail-step probe for [`directive_locations`]: consumes `|`, identifies an
+/// adjacent location missing its `|` without consuming it, or ends the list in one scan.
+enum NextLocationStep {
+  Pipe(SimpleSpan),
+  MissingPipe(SimpleSpan, SyntacticTokenKind),
+  End,
+}
+
+/// Probes the first token of a directive-locations list in a single scan.
 #[inline]
-fn try_location<'inp, Src, Ctx>(
+fn probe_leading<'inp, Src, Ctx>(
   inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<Option<Location>, GraphqlError<'inp, Src, Ctx>>
+) -> Result<LeadingStep, GraphqlError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
@@ -105,24 +126,125 @@ where
   Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
   GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
 {
-  Ok(
-    inp
-      .try_expect_map_or_stop(|token| {
-        token
-          .data
-          .downcast_ref()
-          .and_then(|keyword| classify_location(keyword, *token.span))
-      })?
-      .map(|(location, _)| location),
-  )
+  enum Matched {
+    Pipe(SimpleSpan),
+    Location(Location),
+  }
+
+  let mut rejected = None;
+  if let Some((matched, _)) = inp.try_expect_map_or_stop(|token| {
+    if token.data.is_pipe() {
+      Some(Matched::Pipe(*token.span))
+    } else if let Some(location) = token
+      .data
+      .downcast_ref()
+      .and_then(|keyword| classify_location(keyword, *token.span))
+    {
+      Some(Matched::Location(location))
+    } else {
+      rejected = Some((*token.span, token.data.kind()));
+      None
+    }
+  })? {
+    return Ok(match matched {
+      Matched::Pipe(span) => LeadingStep::Pipe(span),
+      Matched::Location(location) => LeadingStep::Location(location),
+    });
+  }
+  Ok(match rejected {
+    Some((span, kind)) => LeadingStep::Unexpected(span, kind),
+    None => LeadingStep::Eof,
+  })
 }
 
-/// Emits a missing-location diagnostic through the emitter without consuming the head token.
+/// Consumes and classifies the next token only when it names a GraphQL directive location.
+///
+/// Non-location tokens remain unread at the head and are returned in
+/// [`LocationProbe::Unexpected`] without re-lexing; genuine end of input
+/// returns [`LocationProbe::Eof`]; terminal scanner stops propagate unchanged.
+#[inline]
+fn probe_location<'inp, Src, Ctx>(
+  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+) -> Result<LocationProbe, GraphqlError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+  GraphqlLexer<'inp, Src>:
+    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
+  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
+{
+  let mut rejected = None;
+  if let Some((location, _)) = inp.try_expect_map_or_stop(|token| {
+    if let Some(location) = token
+      .data
+      .downcast_ref()
+      .and_then(|keyword| classify_location(keyword, *token.span))
+    {
+      Some(location)
+    } else {
+      rejected = Some((*token.span, token.data.kind()));
+      None
+    }
+  })? {
+    return Ok(LocationProbe::Location(location));
+  }
+  Ok(match rejected {
+    Some((span, kind)) => LocationProbe::Unexpected(span, kind),
+    None => LocationProbe::Eof,
+  })
+}
+
+/// Probes the separator slot of a directive-locations list in a single scan.
+#[inline]
+fn probe_next_location_step<'inp, Src, Ctx>(
+  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+) -> Result<NextLocationStep, GraphqlError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+  GraphqlLexer<'inp, Src>:
+    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
+  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
+{
+  let mut missing_pipe = None;
+  if let Some((span, _)) = inp.try_expect_map_or_stop(|token| {
+    if token.data.is_pipe() {
+      return Some(*token.span);
+    }
+    if token
+      .data
+      .downcast_ref()
+      .and_then(|keyword| classify_location(keyword, *token.span))
+      .is_some()
+    {
+      missing_pipe = Some((*token.span, token.data.kind()));
+    }
+    None
+  })? {
+    return Ok(NextLocationStep::Pipe(span));
+  }
+  Ok(match missing_pipe {
+    Some((span, kind)) => NextLocationStep::MissingPipe(span, kind),
+    None => NextLocationStep::End,
+  })
+}
+
+/// Emits a missing-location diagnostic through the emitter without consuming or
+/// re-lexing the head token.
+///
+/// Returns `Ok(true)` only when the emitter accepted the diagnostic and the
+/// unread head is another `|`, so recovery advances across consecutive pipes
+/// without re-probing EOF or unrelated trailing tokens.
 #[cold]
 #[inline(never)]
 fn emit_missing_location<'inp, Src, Ctx>(
   inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
-) -> Result<(), GraphqlError<'inp, Src, Ctx>>
+  found: Option<(SimpleSpan, SyntacticTokenKind)>,
+) -> Result<bool, GraphqlError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
@@ -131,10 +253,11 @@ where
   Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
   GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
 {
-  let (span, err) = match inp.peek_head_map(|token| (*token.span, token.data.kind()))? {
+  let (span, err, is_pipe) = match found {
     Some((span, kind)) => (
       span,
       DialectGraphqlError::unexpected_token(kind, Expectation::DirectiveLocation, span).into(),
+      kind == SyntacticTokenKind::Pipe,
     ),
     None => {
       let offset = inp.span().end();
@@ -143,10 +266,12 @@ where
         span,
         DialectGraphqlError::maybe_unexpected_token(None, Expectation::DirectiveLocation, span)
           .into(),
+        false,
       )
     }
   };
-  inp.emit_error(Spanned::new(span, err))
+  inp.emit_error(Spanned::new(span, err))?;
+  Ok(is_pipe)
 }
 
 definition_parser!(
@@ -162,53 +287,73 @@ definition_parser!(
   [contextual],
   {
     let mut locations = Vec::new();
-    let (mut start, mut end) = match try_pipe(inp)? {
-      ParseAttempt::Accept(pipe) => (Some(pipe.span().start()), Some(pipe.span().end())),
-      ParseAttempt::Decline => (None, None),
-    };
-    if let Some(first) = try_location(inp)? {
-      start.get_or_insert(first.span().start());
-      end = Some(first.span().end());
-      locations.push(first);
-    } else {
-      emit_missing_location(inp)?;
-    }
-    loop {
-      match try_pipe(inp)? {
-        ParseAttempt::Accept(pipe) => {
-          start.get_or_insert(pipe.span().start());
-          end = Some(pipe.span().end());
-          if let Some(next) = try_location(inp)? {
-            end = Some(next.span().end());
-            locations.push(next);
-          } else {
-            emit_missing_location(inp)?;
+    let (mut start, mut end) = (None, None);
+    let mut keep_going = true;
+
+    match probe_leading(inp)? {
+      LeadingStep::Pipe(pipe_span) => {
+        start = Some(pipe_span.start());
+        end = Some(pipe_span.end());
+        match probe_location(inp)? {
+          LocationProbe::Location(first) => {
+            end = Some(first.span().end());
+            locations.push(first);
+          }
+          LocationProbe::Unexpected(span, kind) => {
+            keep_going = emit_missing_location(inp, Some((span, kind)))?;
+          }
+          LocationProbe::Eof => {
+            keep_going = emit_missing_location(inp, None)?;
           }
         }
-        ParseAttempt::Decline => {
-          let missing_pipe = inp
-            .peek_head_map(|token| {
-              token
-                .data
-                .downcast_ref()
-                .and_then(|keyword| classify_location(keyword, *token.span))
-                .map(|_| (*token.span, token.data.kind()))
-            })?
-            .flatten();
-          let Some((span, kind)) = missing_pipe else {
-            break;
-          };
-          let err = DialectGraphqlError::unexpected_token(kind, Expectation::Pipe, span).into();
-          inp.emit_error(Spanned::new(span, err))?;
-          let Some(next) = try_location(inp)? else {
-            break;
-          };
-          start.get_or_insert(next.span().start());
-          end = Some(next.span().end());
-          locations.push(next);
-        }
+      }
+      LeadingStep::Location(first) => {
+        start = Some(first.span().start());
+        end = Some(first.span().end());
+        locations.push(first);
+      }
+      LeadingStep::Unexpected(span, kind) => {
+        keep_going = emit_missing_location(inp, Some((span, kind)))?;
+      }
+      LeadingStep::Eof => {
+        keep_going = emit_missing_location(inp, None)?;
       }
     }
+
+    while keep_going {
+      match probe_next_location_step(inp)? {
+        NextLocationStep::Pipe(pipe_span) => {
+          start.get_or_insert(pipe_span.start());
+          end = Some(pipe_span.end());
+          match probe_location(inp)? {
+            LocationProbe::Location(next) => {
+              end = Some(next.span().end());
+              locations.push(next);
+            }
+            LocationProbe::Unexpected(span, kind) => {
+              keep_going = emit_missing_location(inp, Some((span, kind)))?;
+            }
+            LocationProbe::Eof => {
+              keep_going = emit_missing_location(inp, None)?;
+            }
+          }
+        }
+        NextLocationStep::MissingPipe(span, kind) => {
+          let err = DialectGraphqlError::unexpected_token(kind, Expectation::Pipe, span).into();
+          inp.emit_error(Spanned::new(span, err))?;
+          match probe_location(inp)? {
+            LocationProbe::Location(next) => {
+              start.get_or_insert(next.span().start());
+              end = Some(next.span().end());
+              locations.push(next);
+            }
+            LocationProbe::Unexpected(_, _) | LocationProbe::Eof => break,
+          }
+        }
+        NextLocationStep::End => break,
+      }
+    }
+
     let span = match (start, end) {
       (Some(start), Some(end)) => SimpleSpan::new(start, end),
       _ => {
