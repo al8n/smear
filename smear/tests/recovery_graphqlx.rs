@@ -7283,6 +7283,84 @@ mod lossless {
     );
   }
 
+  /// Codex #323 R16: a token a run's production is written with and cannot take where it stands is
+  /// the run's first error in both layers, at that token. The lossless layer's look-ahead behind a
+  /// keyword read it as the continuation of the type arguments the run reads, took the token, read
+  /// on to the one that ends the head, and began an item there, so its first error stood at the
+  /// token behind: a `!`, a `::` or a root behind a parameter's name is refused, where a type's are
+  /// taken, and an operator behind a value is refused at itself, where a path's `::` is not.
+  #[test]
+  fn a_token_a_run_refuses_is_the_first_error_in_both_layers() {
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+    for (text, token) in [
+      // A definition's type parameters: names, each with a default behind its `=`.
+      ("type A<type B! { f:T }", "!"),
+      ("type A<type B:: { f:T }", "::"),
+      ("type A<type B~ { f:T }", "~"),
+      ("type A<type B^ { f:T }", "^"),
+      ("type A<type B.. { f:T }", ".."),
+      ("type A<T type B! { f:T }", "!"),
+      ("interface A<type B! { f:T }", "!"),
+      ("type A<scalar B! = 1", "!"),
+      // A value list's values, and a set's members: no operator, and no `!` but a collection's.
+      ("const X:T = [type B + :]", "+"),
+      ("const X:T = [type B - :]", "-"),
+      ("const X:T = [type B * :]", "*"),
+      ("const X:T = [type B / :]", "/"),
+      ("const X:T = [type B % :]", "%"),
+      ("const X:T = [type B & :]", "&"),
+      ("const X:T = [type B | :]", "|"),
+      ("const X:T = [type B ! :]", "!"),
+      ("const X:T = set!{type B + :}", "+"),
+    ] {
+      let at = text.find(token).expect("the token");
+      let span = at..at + token.len();
+      assert_eq!(
+        lent(&Lossless::new(), text).first(),
+        Some(&(String::from(UNEXPECTED), span.clone())),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first(text),
+        Some((String::from(UNEXPECTED), span.clone())),
+        "{text}"
+      );
+      assert_eq!(
+        first_error_span(&parse_at("mixed", text)),
+        Some(span.clone()),
+        "{text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text).map(|(code, span, _)| (code, span)),
+        Some((String::from(UNEXPECTED), span)),
+        "{text}"
+      );
+    }
+  }
+
+  /// The control of [`a_token_a_run_refuses_is_the_first_error_in_both_layers`]: where the token
+  /// behind a keyword and its name is no part of the run, the run ends in front of the item that
+  /// starts there, its closer reported missing at that token, as it was.
+  #[test]
+  fn a_run_that_cannot_go_on_still_ends_in_front_of_an_item() {
+    for (text, token) in [
+      ("type A<type B { f:T }", "{"),
+      ("type A<type B = T", "="),
+      ("type A<T type B = T", "="),
+      ("const X:T = [type B : T]", ":"),
+      ("const X:T = [type B = 1]", "="),
+      ("const X:T = set!{type B : T}", ":"),
+    ] {
+      let at = text.rfind(token).expect("the token");
+      let errors = lent(&Lossless::new(), text);
+      assert_eq!(
+        errors.first().map(|(_, span)| span.clone()),
+        Some(at..at + token.len()),
+        "{text}: {errors:?}"
+      );
+    }
+  }
+
   /// Codex #323 R6: a `use` item whose tree begins with `::` is refused at the `::`,
   /// `leading-path-separator`, through both documents' doors in both layers, and the lossless
   /// tree keeps the `::` and the path behind it inside the item.

@@ -1389,6 +1389,144 @@ pub(crate) enum Of {
   Values,
 }
 
+/// Where a run's production stands behind the tokens of a head [`takes`] has taken, which decides
+/// what the next token may be: a run of types, of parameters or of values each has the one step
+/// below, and none reads what another does (Codex #323 R16).
+///
+/// Read against the syntactic layer's own productions: a type is `Path TypeGenerics? !?` or
+/// `[ Type ] !?` (`syntactic/ty.rs`), a path is `(Root ::)* Name (:: Name)*` with a root's `::`
+/// required and a `..` the only root that repeats (`syntactic/mod.rs`'s `path` and `path_root`), a
+/// parameter is `Name (= Type)?` (`syntactic/generic/mod.rs`), and a value is a literal, a path, a
+/// rooted path or a collection constructor, in a schema position, which every run of values is
+/// (`syntactic/value.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+  /// A type or a value begins: at the head of a run of types or values, and behind what completes
+  /// one and goes no further, a literal, or a type's `!`.
+  Fresh,
+  /// A parameter's name must begin: at the head of a run of parameters, and behind a default's
+  /// last type.
+  Names,
+  /// A parameter's name was read: another name begins, or the `=` of its default.
+  Name,
+  /// The `=` of a parameter's default was read: a type begins.
+  Default,
+  /// A path's name was read: its `::` goes on with it, a collection's `!` follows `set` or `map`
+  /// alone, and what completes a type or a value begins another, or, in a run of parameters, the
+  /// next parameter's name.
+  Path {
+    /// Whether the path is the one name `set` or `map`, which a `!` turns into a collection.
+    collection: bool,
+  },
+  /// A root's sigil was read, `~`, `^` or `..`: its `::` is the one token that follows.
+  Rooted {
+    /// Whether the root is a `..`, which another `..` may follow behind its `::`.
+    parent: bool,
+  },
+  /// A `::` was read: a name follows, and behind a `..`'s a `..` may.
+  Joined {
+    /// Whether the `::` stands behind a `..`.
+    parent: bool,
+  },
+  /// A collection's `!` was read: its `{` is the one token that follows, which no run reads on
+  /// past.
+  Closed,
+}
+
+impl Flow {
+  /// Where the run `goes` names stands at its head.
+  const fn start(goes: Goes) -> Self {
+    match goes {
+      Goes::Run(Of::Params) => Self::Names,
+      _ => Self::Fresh,
+    }
+  }
+
+  /// Where a type, a value or a path begins with a token of `kind`, spelled `spelled`: a name, a
+  /// root's sigil, and in a run of values a literal. A `true`, a `false` and a `null` are values,
+  /// not names, where they begin one.
+  const fn begins(of: Of, kind: Kind, spelled: Option<Keyword>) -> Option<Self> {
+    match kind {
+      Kind::Identifier => Some(if matches!(of, Of::Values) {
+        match spelled {
+          Some(Keyword::True | Keyword::False | Keyword::Null) => Self::Fresh,
+          Some(Keyword::Set | Keyword::Map) => Self::Path { collection: true },
+          _ => Self::Path { collection: false },
+        }
+      } else {
+        Self::Path { collection: false }
+      }),
+      Kind::Tilde | Kind::Caret => Some(Self::Rooted { parent: false }),
+      Kind::DotDot => Some(Self::Rooted { parent: true }),
+      Kind::Int | Kind::Float | Kind::InlineString | Kind::BlockString | Kind::Char
+        if matches!(of, Of::Values) =>
+      {
+        Some(Self::Fresh)
+      }
+      _ => None,
+    }
+  }
+
+  /// Where the run `of` stands behind a token of `kind`, spelled `spelled`, read from `self`:
+  /// `None` where its production cannot take the token there.
+  const fn step(self, of: Of, kind: Kind, spelled: Option<Keyword>) -> Option<Self> {
+    match self {
+      Self::Closed => None,
+      Self::Fresh => Self::begins(of, kind, spelled),
+      Self::Names => match kind {
+        Kind::Identifier => Some(Self::Name),
+        _ => None,
+      },
+      Self::Name => match kind {
+        Kind::Identifier => Some(Self::Name),
+        Kind::Equal => Some(Self::Default),
+        _ => None,
+      },
+      Self::Default => Self::begins(of, kind, spelled),
+      Self::Rooted { parent } => match kind {
+        Kind::PathSeparator => Some(Self::Joined { parent }),
+        _ => None,
+      },
+      Self::Joined { parent } => match kind {
+        Kind::Identifier => Some(Self::Path { collection: false }),
+        Kind::DotDot if parent => Some(Self::Rooted { parent: true }),
+        _ => None,
+      },
+      Self::Path { collection } => match (of, kind) {
+        (_, Kind::PathSeparator) => Some(Self::Joined { parent: false }),
+        (Of::Types, Kind::Bang) => Some(Self::Fresh),
+        (Of::Params, Kind::Bang) => Some(Self::Names),
+        (Of::Values, Kind::Bang) if collection => Some(Self::Closed),
+        (Of::Params, Kind::Identifier) => Some(Self::Name),
+        (Of::Params, _) | (_, Kind::Bang) => None,
+        (_, _) => Self::begins(of, kind, spelled),
+      },
+    }
+  }
+}
+
+impl Of {
+  /// Whether `kind` is a token the run's production is written with, which it takes at some
+  /// position: where it cannot take one at this position the token violates the production, and a
+  /// recovery leaves it to the production, which reports it. A token written with none of them is
+  /// where the run may end.
+  const fn written_with(self, kind: Kind) -> bool {
+    match self {
+      Self::Types => matches!(
+        kind,
+        Kind::Identifier
+          | Kind::Tilde
+          | Kind::DotDot
+          | Kind::Caret
+          | Kind::PathSeparator
+          | Kind::Bang
+      ),
+      Self::Params => matches!(kind, Kind::Equal) || Self::Types.written_with(kind),
+      Self::Values => starts_value(kind) || continues_a_value(kind),
+    }
+  }
+}
+
 /// The answer of the last [`list_ends_at_item`] probe and the head it was asked at, in bytes.
 #[allow(type_alias_bounds)]
 pub(crate) type Decided<'inp, Src: tokora::Source<usize> + ?Sized> =
@@ -1458,17 +1596,22 @@ const fn heads_item(
 }
 
 /// Whether the production `goes` names takes the `at`-th token of a head that is no trivia, of
-/// `kind`: `Some(true)` where it takes it and the next token decides, `Some(false)` where it
-/// cannot take it, and `None` where it goes on past what a head can decide: a member written
-/// whole, a key that goes on as a path or a typed form, a bracket a run or a key opens, a run's
-/// closer, and, in a run of values, a `::` behind a token that completes a value and is no path.
-/// `after` is the token before this one, its kind and the keyword it spells, and `None` at the
-/// head itself.
+/// `kind`, spelled `spelled`: `Some(true)` where it takes it and the next token decides,
+/// `Some(false)` where it cannot take it and the run may end there, and `None` where it goes on
+/// past what a head can decide: a member written whole, a key that goes on as a path or a typed
+/// form, a bracket a run or a key opens, a run's closer, and, in a run, a token its production is
+/// written with that it cannot take there. The last is a token that violates the production, which
+/// the production reports where it reads it, so no item starts at the head: a `::` behind a
+/// literal, a `!` behind a parameter's name, an operator behind a value (Codex #323 R14, R16).
+///
+/// `flow` is where a run stands behind the tokens taken, which a taken token moves; it is
+/// [`Flow::start`] at the head, and a member's or a closer's does not move.
 fn takes(
   goes: Goes,
   at: usize,
   kind: Kind,
-  after: Option<(Kind, Option<Keyword>)>,
+  spelled: Option<Keyword>,
+  flow: &mut Flow,
 ) -> Option<bool> {
   match goes {
     Goes::Closer => Some(false),
@@ -1485,18 +1628,11 @@ fn takes(
         Some(false)
       }
     }
-    Goes::Run(Of::Types | Of::Params) => match kind {
+    Goes::Run(of @ (Of::Types | Of::Params)) => match kind {
       Kind::LBracket | Kind::LAngle | Kind::RBracket | Kind::RAngle => None,
-      Kind::Identifier
-      | Kind::Tilde
-      | Kind::DotDot
-      | Kind::Caret
-      | Kind::PathSeparator
-      | Kind::Bang => Some(true),
-      Kind::Equal => Some(goes == Goes::Run(Of::Params)),
-      _ => Some(false),
+      kind => run_takes(of, kind, spelled, flow),
     },
-    Goes::Run(Of::Values) => match kind {
+    Goes::Run(of @ Of::Values) => match kind {
       Kind::LBracket
       | Kind::LBrace
       | Kind::LParen
@@ -1505,30 +1641,22 @@ fn takes(
       | Kind::RBrace
       | Kind::RParen
       | Kind::RAngle => None,
-      // A `::` goes on with a path alone. Behind a boolean, a `null`, a string, a number or a
-      // character the value is complete and the `::` starts one, which the value reads and refuses
-      // as the syntactic layer's does, `leading-path-separator`: no item starts at the head.
-      Kind::PathSeparator
-        if after.is_some_and(|(before, spelled)| !continues_a_path(before, spelled)) =>
-      {
-        None
-      }
-      kind => Some(starts_value(kind) || continues_a_value(kind)),
+      kind => run_takes(of, kind, spelled, flow),
     },
   }
 }
 
-/// Whether a `::` behind a token of `kind`, spelled `spelled`, goes on with a path: the token is a
-/// path's name or its root's sigil, or the `::` in front of the next name. A `true`, a `false` and
-/// a `null` are values, not names, wherever they stand.
-const fn continues_a_path(kind: Kind, spelled: Option<Keyword>) -> bool {
-  match kind {
-    Kind::Identifier => !matches!(
-      spelled,
-      Some(Keyword::True | Keyword::False | Keyword::Null)
-    ),
-    Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::PathSeparator => true,
-    _ => false,
+/// [`takes`] for a run of `of`, past the brackets: where `flow` goes on with the token, it takes
+/// it; where the production is written with the token and cannot take it there, the token violates
+/// it and the answer is `None`; where it is written with no such token, the run may end there.
+fn run_takes(of: Of, kind: Kind, spelled: Option<Keyword>, flow: &mut Flow) -> Option<bool> {
+  match flow.step(of, kind, spelled) {
+    Some(next) => {
+      *flow = next;
+      Some(true)
+    }
+    None if of.written_with(kind) => None,
+    None => Some(false),
   }
 }
 
@@ -1545,6 +1673,7 @@ pub(crate) fn settles_key(kind: Kind) -> bool {
     1,
     kind,
     None,
+    &mut Flow::Fresh,
   )
   .is_none()
 }
@@ -1839,8 +1968,8 @@ pub(crate) struct Settles {
   keyword_at: usize,
   /// Whether the production stopped at a token read already.
   stopped: bool,
-  /// The token read last, its kind and the keyword it spells: what the next token follows.
-  last: (Kind, Option<Keyword>),
+  /// Where the production stands behind the tokens read: what the next token follows.
+  flow: Flow,
 }
 
 impl Settles {
@@ -1848,13 +1977,14 @@ impl Settles {
   /// against `goes`, before a token behind it is read: `None` where the production goes on past
   /// the head itself, which settles it with nothing read.
   fn new(goes: Goes, kind: Kind, spelled: Option<Keyword>, described: bool) -> Option<Self> {
-    let stopped = !takes(goes, 0, kind, None)?;
+    let mut flow = Flow::start(goes);
+    let stopped = !takes(goes, 0, kind, spelled, &mut flow)?;
     Some(Self {
       goes,
       read: 1,
       keyword_at: usize::from(described),
       stopped,
-      last: (kind, spelled),
+      flow,
     })
   }
 
@@ -1863,13 +1993,12 @@ impl Settles {
   /// it, and behind a token it stops at, only to the token behind the keyword.
   fn reads_on(&mut self, kind: Kind, spelled: Option<Keyword>) -> bool {
     if !self.stopped {
-      match takes(self.goes, self.read, kind, Some(self.last)) {
+      match takes(self.goes, self.read, kind, spelled, &mut self.flow) {
         None => return false,
         Some(false) => self.stopped = true,
         Some(true) => {}
       }
     }
-    self.last = (kind, spelled);
     self.read += 1;
     (!self.stopped && self.read < HEAD_TOKENS) || self.read <= self.keyword_at + 1
   }
@@ -1908,7 +2037,7 @@ impl Reads {
       read: 1,
       keyword_at: 0,
       stopped: true,
-      last: (Kind::Identifier, None),
+      flow: Flow::Fresh,
     };
     Self::new(Goes::Closer, Policy::SCHEMA, first, false)
   }
@@ -2466,7 +2595,8 @@ lossless_production! {
     // The head's tokens that are no trivia, as far as they are read: each one's kind and the
     // keyword it spells.
     let mut tokens: [(Kind, Option<Keyword>); HEAD_TOKENS] = [(head, keyword); HEAD_TOKENS];
-    let mut stop = match takes(goes, 0, head, None) {
+    let mut flow = Flow::start(goes);
+    let mut stop = match takes(goes, 0, head, keyword, &mut flow) {
       None => return Ok(()),
       Some(false) => Some(None),
       Some(true) => None,
@@ -2488,7 +2618,7 @@ lossless_production! {
       read: 1,
       keyword_at,
       stopped: stop.is_some(),
-      last: (head, keyword),
+      flow,
     };
     // The loop's frontier: where the last probe that read read this head and what this decision
     // asks of, the decision reads it there and nothing is lexed. Anywhere else this probe reads
@@ -2517,7 +2647,7 @@ lossless_production! {
       };
       tokens[read] = (token.kind, token.spelled);
       if stop.is_none() {
-        match takes(goes, read, token.kind, Some(tokens[read - 1])) {
+        match takes(goes, read, token.kind, token.spelled, &mut flow) {
           None => return Ok(()),
           Some(false) => stop = Some(Some(token.found.clone())),
           Some(true) => {}
@@ -4947,3 +5077,6 @@ lossless_production! {
     Ok(())
   }
 }
+
+#[cfg(test)]
+mod tests;

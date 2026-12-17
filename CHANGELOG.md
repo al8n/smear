@@ -89,6 +89,11 @@ All notable changes to Smear are documented in this file.
   depth, and the parameters of a definition, an extension and an executable definition. The
   syntactic layer refused it as `smear::syntax::invalid-syntax`, over the `<>`, but in a typed
   form's arguments.
+- `smear-parser`: the GraphQLx lossless layer's look-ahead for an item behind an unclosed list reads
+  each run by its own production: a parameter's name takes no `!`, `::` or root, a type's `!`
+  completes it once, and a value takes no operator, `$` or `!` but a collection's. A token a run
+  refuses is that run's first error, in both layers, where the look-ahead read past it and the
+  error stood at the token behind.
 - `smear-parser`: GraphQLx refuses every other collection that must hold something, when it holds
   nothing, as the lossless layer does: `smear::syntax::unexpected-token` at the closer, in both
   layers. That is a selection set, `{}`, a fields, input fields, enum values or root operation
