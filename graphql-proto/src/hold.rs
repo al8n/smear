@@ -59,9 +59,9 @@
 //! # The module's rules
 //!
 //! - `as_ref` is called on the source at one site, in `capture`.
-//! - Nothing here calls `get_mut`, `make_mut`, `try_unwrap`, `into_inner` or `get_mut_unchecked`
-//!   on the holder's `Arc`s, and no `&mut` to a pointee leaves the holder.
-//! - No `from_utf8_unchecked`, here or anywhere in the crate.
+//! - Nothing here asks the holder's `Arc`s for exclusive access or for their value back, and no
+//!   `&mut` to a pointee leaves the holder.
+//! - No unchecked UTF-8 conversion, here or anywhere in the crate.
 //! - An owned reference's field is private, so no code outside this module turns a `&T` into one.
 //!
 //! # The plants
