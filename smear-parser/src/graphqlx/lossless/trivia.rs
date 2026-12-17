@@ -14,9 +14,12 @@
 //! `tests/lossless_x_trivia_atoms.rs` pins that by behaviour, form by form, rather than by this
 //! sentence.
 //!
-//! **The comma is trivia, not punctuation**, here as in GraphQL. It is not a separator any
-//! production may require or count — and GraphQLx's generic lists, `where` clauses and `use`
-//! groups are all comma-*tolerant* rather than comma-separated for exactly that reason.
+//! **The comma is trivia, not punctuation**, here as in GraphQL, everywhere but between the braces
+//! of a `const { … }` block. It is not a separator any production may require or count outside a
+//! block — and GraphQLx's generic lists, `where` clauses and `use` groups are all comma-*tolerant*
+//! rather than comma-separated for exactly that reason. Inside a block the lexer, which the block's
+//! production has switched into the block's mode, makes a comma the token `Separator` while no `<`
+//! is open, and the block's own grammar reads it.
 //!
 //! # The kind vocabulary here is the lexer's, not the tree's
 //!
@@ -27,17 +30,19 @@
 //! `\r`, `\n` and `\r\n` apart where the tree's folds all three, but **no atom here can expose
 //! that difference**, because every atom skips trivia before it answers.
 
+use smear_lexer::graphqlx::lossless::LosslessToken;
 use tokora::{
-  Lexer, ParseAttempt, SimpleSpan, Source, Token,
+  Lexer, ParseAttempt, SimpleSpan, Slice, Source, Token,
   error::{UnexpectedEot, UnexpectedToken},
   lexer::FromLogos,
-  utils::DowncastRef,
+  utils::{DowncastRef, IsAsciiChar},
 };
 
 use crate::graphqlx::GraphQLx;
 
 use super::{
-  GraphqlxLosslessError, GraphqlxLosslessInput, GraphqlxLosslessLexer, GraphqlxLosslessToken,
+  GraphqlxLosslessError, GraphqlxLosslessInput, GraphqlxLosslessLexer, GraphqlxLosslessSlice,
+  GraphqlxLosslessToken,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -81,6 +86,35 @@ where
   crate::lossless::trivia::peek_kind(inp)
 }
 
+/// Whether the head is a number whose token begins with `-`: after a value where no second value
+/// may follow, the one number an expression goes on with, as in `HOUR-1`, and inside the run that
+/// reads that expression a value wherever it stands. The caller has peeked the head, so this reads
+/// the cache and lexes nothing, and a token's first character is read only where it is a number.
+#[inline]
+pub(crate) fn peek_signed_number<'inp, Src, Ctx>(
+  inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>,
+) -> Result<bool, GraphqlxLosslessError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  <GraphqlxLosslessSlice<'inp, Src> as Slice<'inp>>::Char: IsAsciiChar,
+  GraphqlxLosslessToken<'inp, Src>: Token<'inp> + FromLogos<'inp>,
+  GraphqlxLosslessLexer<'inp, Src>:
+    Lexer<'inp, Token = GraphqlxLosslessToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  Ctx: tokora::ParseContext<'inp, GraphqlxLosslessLexer<'inp, Src>, GraphQLx>,
+  GraphqlxLosslessError<'inp, Src, Ctx>: From<UnexpectedEot<usize, GraphQLx>>,
+{
+  peek_kind::<Src, Ctx>(inp)?;
+  Ok(
+    inp
+      .peek_head_map(|t| match t.data {
+        LosslessToken::LitInt(lit) => crate::graphqlx::begins_with_minus(lit.source_ref()),
+        LosslessToken::LitFloat(lit) => crate::graphqlx::begins_with_minus(lit.source_ref()),
+        _ => false,
+      })?
+      .unwrap_or(false),
+  )
+}
+
 /// Commit any leading trivia, then report the kind of the **second significant** token — the one
 /// after the head — without consuming either, unless the scan stops at the second (see *A stop two
 /// tokens ahead is met twice*).
@@ -89,14 +123,13 @@ where
 ///
 /// Every other atom answers about the head, and that is deliberate: over a trivia-surfacing stream
 /// a fixed `peek::<U2>()` answers about *trivia*, which is the trap Task 10's `set`/`map` dispatch
-/// recorded and worked around by consuming the keyword and peeking again. **One GraphQLx
-/// production cannot use that workaround.** A `where` clause's continuation test is
-/// `(Identifier, Colon | PathSeparator | LAngle) | (Tilde | Caret | DotDot, PathSeparator)`
-/// (`graphqlx/syntactic/generic/mod.rs:481-507`), and on the *decline* branch the head belongs to
-/// the next definition — `directive @d on FIELD where A: B` followed by `type X { f: Int }` ends
-/// its clause at `B`, and a one-token test would read `type` as another predicate's bounded type,
-/// consume it, and lose the whole `ObjectTypeDefinition`. There is no retro-wrap for a token that
-/// must not be consumed at all.
+/// recorded and worked around by consuming the keyword and peeking again. **A GraphQLx production
+/// that must not consume its head cannot use that workaround.** A `use` path's tail goes on at a
+/// `::` with a name behind it, and leaves a `::` with none behind it to the tree, which reads it as
+/// the way into a glob or a group; an expression's run outside a block ends at the next member's
+/// name, a name with a `:` behind it. There is no retro-wrap for a token that must not be consumed
+/// at all. A `where` clause's continuation test asked it too, until it came to need the token
+/// behind a type's arguments as well: `generic.rs`'s `where_goes_on` reads both in one look-ahead.
 ///
 /// # Why this is the sink's own discipline and not a second buffering layer
 ///
@@ -149,6 +182,8 @@ where
     return Ok(None);
   }
   let mut answer = Ok(None);
+  #[cfg(all(test, feature = "std"))]
+  let from = *inp.offset();
   inp.attempt(|inp| {
     // `_or_stop`, for the reason the paragraph above gives about the inner peek: folding a stop
     // into `None` would let it pass for end of input, and this read is the step over the head that
@@ -160,6 +195,8 @@ where
       Ok(None) => Ok(None),
       Err(err) => Err(err),
     };
+    #[cfg(all(test, feature = "std"))]
+    super::recover::relex::record("second token", from, *inp.offset());
     // Always. The whole point is that nothing here survives.
     None::<()>
   });

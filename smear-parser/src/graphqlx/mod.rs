@@ -18,10 +18,13 @@
 //! So every valid GraphQL document lexes and parses as GraphQL parses it, through all three
 //! document roots and every production entry point.
 
-/// GraphQLx AST aliases and dialect-specific `use` and `mod` nodes.
+/// GraphQLx AST aliases and dialect-specific value, `use` and `mod` nodes.
 pub mod ast;
 /// GraphQLx parser errors and Tokora conversion glue.
 pub mod error;
+// The operator table a `const { … }` block's expression is read by, for both layers. Its header
+// carries the account; no `///` here, for the reason `kinds` below gives.
+mod expression;
 // No `///` here, and that is deliberate. `kinds.rs` carries its own `//!` header, and when a
 // module has doc fragments from both places rustdoc resolves the intra-doc links in *all* of them
 // against the scope of the *first* — this file's — where `SyntaxKind` is not in scope. Fifteen
@@ -58,6 +61,39 @@ pub use crate::layer::{Parsed, ParsedComponents, Recovery, Rejected, Report};
 /// This is a type-level tag used to brand AST carriers and parser contexts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GraphQLx(());
+
+/// Whether a name spelled `keyword` heads an item where a `<` stands behind it: an operation's
+/// keyword and a fragment's, whose type parameters stand there. Behind a `where` clause's
+/// predicate a name with a `<` behind it heads another predicate, or that item, and both layers'
+/// clauses ask this of the name: only behind these does the token behind the arguments decide,
+/// and every other name heads a predicate.
+#[inline]
+pub(crate) const fn heads_an_item_with_angles(
+  keyword: Option<smear_lexer::graphqlx::ContextualKeyword>,
+) -> bool {
+  use smear_lexer::graphqlx::ContextualKeyword as Keyword;
+  matches!(
+    keyword,
+    Some(Keyword::Query | Keyword::Mutation | Keyword::Subscription | Keyword::Fragment)
+  )
+}
+
+/// Whether a number's token, `source`, begins with `-`, read from its first character.
+///
+/// After a value where no second value may follow, a number written with a `-` goes on with an
+/// expression: `HOUR-1` is `HOUR` and the literal `-1`. Both layers ask it there, and only of a
+/// token whose kind is a number's.
+#[inline]
+pub(crate) fn begins_with_minus<'source, S>(source: &S) -> bool
+where
+  S: tokora::Slice<'source>,
+  S::Char: tokora::utils::IsAsciiChar,
+{
+  source
+    .iter()
+    .next()
+    .is_some_and(|first| tokora::utils::IsAsciiChar::is_ascii_char(&first, ascii::AsciiChar::Minus))
+}
 
 #[cfg(test)]
 mod tests;

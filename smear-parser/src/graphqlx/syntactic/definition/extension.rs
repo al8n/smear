@@ -8,31 +8,59 @@ use crate::graphqlx::ast::{
 };
 
 macro_rules! extension_tail {
+  // Every tail reads the extension's directives, a schema position whose values can hold a
+  // `const { … }` block, so its error converts the four refusals of the block's expression driver.
   ($name:ident, $output:ty, [contextual], |$input:ident, $start:ident| $body:block) => {
     extension_tail!(
       @impl
       $name,
+      [],
       $output,
       $input,
       $start,
-      [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+      [
+        GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+        GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+      ],
       $body
     );
   };
-  (@impl $name:ident, $output:ty, $input:ident, $start:ident, [$($bounds:tt)*], $body:block) => {
-    fn $name<'inp, Src, Ctx>(
+  // A tail whose `where` clause reads behind the extension, `QUERIES` saying whether an
+  // executable definition may start there, as it says of a query.
+  ($name:ident, $output:ty, [contextual, queries], |$input:ident, $start:ident| $body:block) => {
+    extension_tail!(
+      @impl
+      $name,
+      [const QUERIES: bool],
+      $output,
+      $input,
+      $start,
+      [
+        GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+        GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+      ],
+      $body
+    );
+  };
+  (
+    @impl $name:ident, [$($queries:tt)*], $output:ty, $input:ident, $start:ident,
+    [$($bounds:tt)*], $body:block
+  ) => {
+    fn $name<'inp, Src, Ctx, $($queries)*>(
       $input: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
       $start: usize,
     ) -> Result<$output, GraphqlxError<'inp, Src, Ctx>>
     where
       Src: Source<usize> + ?Sized,
       GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+      <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
       GraphqlxLexer<'inp, Src>: Lexer<
         'inp,
         Source = Src,
         Token = GraphqlxToken<'inp, Src>,
         Span = SimpleSpan,
         Offset = usize,
+        State = smear_lexer::graphqlx::syntactic::SyntacticState,
       >,
       Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
       $($bounds)*
@@ -96,7 +124,7 @@ extension_tail!(
   }
 );
 
-fn constrained_extension_fields<'inp, Src, Ctx>(
+fn constrained_extension_fields<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<
   Option<
@@ -107,13 +135,21 @@ fn constrained_extension_fields<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
-  let where_clause = match try_where_clause(inp)? {
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
     ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };
@@ -135,13 +171,13 @@ where
 extension_tail!(
   object_extension_after_keyword,
   ObjectTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, queries],
   |inp, start| {
     let name = extension_name(inp)?;
     let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
       try_implements(inp)?.into();
     let directives = optional_const_directives(inp)?;
-    let fields_definition = constrained_extension_fields(inp)?;
+    let fields_definition = constrained_extension_fields::<Src, Ctx, QUERIES>(inp)?;
     let end = fields_definition.as_ref().map_or_else(
       || {
         directives.as_ref().map_or_else(
@@ -181,13 +217,13 @@ extension_tail!(
 extension_tail!(
   interface_extension_after_keyword,
   InterfaceTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, queries],
   |inp, start| {
     let name = extension_name(inp)?;
     let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
       try_implements(inp)?.into();
     let directives = optional_const_directives(inp)?;
-    let fields_definition = constrained_extension_fields(inp)?;
+    let fields_definition = constrained_extension_fields::<Src, Ctx, QUERIES>(inp)?;
     let end = fields_definition.as_ref().map_or_else(
       || {
         directives.as_ref().map_or_else(
@@ -224,7 +260,7 @@ extension_tail!(
   }
 );
 
-fn constrained_extension_members<'inp, Src, Ctx>(
+fn constrained_extension_members<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<
   Option<
@@ -235,20 +271,26 @@ fn constrained_extension_members<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
   let members = try_union_members(inp)?;
-  let where_clause = match try_where_clause(inp)? {
-    ParseAttempt::Accept(where_clause) => {
-      if matches!(&members, ParseAttempt::Decline) {
-        return expected_definition_phase(inp, Expectation::Equal);
-      }
-      Some(where_clause)
-    }
+  // A clause no members precede is refused at its keyword, before it is read.
+  if matches!(&members, ParseAttempt::Decline) && at_where(inp)? {
+    return expected_definition_phase(inp, Expectation::Equal);
+  }
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
+    ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };
   match (members, where_clause) {
@@ -269,13 +311,13 @@ where
 extension_tail!(
   union_extension_after_keyword,
   UnionTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, queries],
   |inp, start| {
     let name = extension_name(inp)?;
     let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
       try_implements(inp)?.into();
     let directives = optional_const_directives(inp)?;
-    let member_types = constrained_extension_members(inp)?;
+    let member_types = constrained_extension_members::<Src, Ctx, QUERIES>(inp)?;
     let end = member_types.as_ref().map_or_else(
       || {
         directives.as_ref().map_or_else(
@@ -359,7 +401,7 @@ extension_tail!(
   }
 );
 
-fn constrained_extension_input_fields<'inp, Src, Ctx>(
+fn constrained_extension_input_fields<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
 ) -> Result<
   Option<
@@ -373,13 +415,21 @@ fn constrained_extension_input_fields<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
-  let where_clause = match try_where_clause(inp)? {
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
     ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };
@@ -401,13 +451,13 @@ where
 extension_tail!(
   input_object_extension_after_keyword,
   InputObjectTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, queries],
   |inp, start| {
     let name = extension_name(inp)?;
     let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
       try_implements(inp)?.into();
     let directives = optional_const_directives(inp)?;
-    let fields_definition = constrained_extension_input_fields(inp)?;
+    let fields_definition = constrained_extension_input_fields::<Src, Ctx, QUERIES>(inp)?;
     let end = fields_definition.as_ref().map_or_else(
       || {
         directives.as_ref().map_or_else(
@@ -479,7 +529,7 @@ extension_tail!(
 
 /// Enters a named extension tail after both `extend` and its shape keyword
 /// were consumed by fused dispatch.
-pub(super) fn type_extension_after_keyword<'inp, Src, Ctx>(
+pub(super) fn type_extension_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   keyword: ContextualKeyword,
   start: usize,
@@ -487,26 +537,38 @@ pub(super) fn type_extension_after_keyword<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   match keyword {
     ContextualKeyword::Scalar => {
       scalar_extension_after_keyword(inp, start).map(TypeExtension::Scalar)
     }
     ContextualKeyword::Type => {
-      object_extension_after_keyword(inp, start).map(TypeExtension::Object)
+      object_extension_after_keyword::<Src, Ctx, QUERIES>(inp, start).map(TypeExtension::Object)
     }
     ContextualKeyword::Interface => {
-      interface_extension_after_keyword(inp, start).map(TypeExtension::Interface)
+      interface_extension_after_keyword::<Src, Ctx, QUERIES>(inp, start)
+        .map(TypeExtension::Interface)
     }
-    ContextualKeyword::Union => union_extension_after_keyword(inp, start).map(TypeExtension::Union),
+    ContextualKeyword::Union => {
+      union_extension_after_keyword::<Src, Ctx, QUERIES>(inp, start).map(TypeExtension::Union)
+    }
     ContextualKeyword::Enum => enum_extension_after_keyword(inp, start).map(TypeExtension::Enum),
     ContextualKeyword::Input => {
-      input_object_extension_after_keyword(inp, start).map(TypeExtension::InputObject)
+      input_object_extension_after_keyword::<Src, Ctx, QUERIES>(inp, start)
+        .map(TypeExtension::InputObject)
     }
     _ => expected_definition_phase(inp, Expectation::Production("a type extension")),
   }
@@ -514,18 +576,26 @@ where
 
 /// Consumes and classifies the extension shape after an already consumed
 /// `extend` keyword.
-pub(super) fn type_extension_after_extend<'inp, Src, Ctx>(
+pub(super) fn type_extension_after_extend<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
 ) -> Result<TypeExtension<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let identifier_head =
     |Spanned { span, data: token }: Spanned<GraphqlxToken<'inp, Src>, SimpleSpan>,
@@ -541,7 +611,7 @@ where
             | ContextualKeyword::Union
             | ContextualKeyword::Enum
             | ContextualKeyword::Input),
-          ) => type_extension_after_keyword(inp, keyword, start),
+          ) => type_extension_after_keyword::<Src, Ctx, QUERIES>(inp, keyword, start),
           _ => Err(
             DialectGraphqlxError::unexpected_token(
               kind,
@@ -567,18 +637,26 @@ where
 
 /// Enters a type-system-extension tail after a fused dispatcher consumed
 /// `extend` exactly once.
-pub(crate) fn type_system_extension_after_extend<'inp, Src, Ctx>(
+pub(crate) fn type_system_extension_after_extend<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
 ) -> Result<TypeSystemExtension<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let identifier_head = |Spanned { span, data: token }: Spanned<
     GraphqlxToken<'inp, Src>,
@@ -602,7 +680,8 @@ where
           | ContextualKeyword::Union
           | ContextualKeyword::Enum
           | ContextualKeyword::Input),
-        ) => type_extension_after_keyword(inp, keyword, start).map(TypeSystemExtension::Type),
+        ) => type_extension_after_keyword::<Src, Ctx, QUERIES>(inp, keyword, start)
+          .map(TypeSystemExtension::Type),
         _ => Err(
           DialectGraphqlxError::unexpected_token(
             kind,
@@ -633,7 +712,7 @@ definition_parser!(
   pub scalar_type_extension,
   inp,
   ScalarTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
     take_contextual_keyword(inp, ContextualKeyword::Scalar)?;
@@ -649,11 +728,11 @@ definition_parser!(
   pub object_type_extension,
   inp,
   ObjectTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
     take_contextual_keyword(inp, ContextualKeyword::Type)?;
-    object_extension_after_keyword(inp, start)
+    object_extension_after_keyword::<Src, Ctx, true>(inp, start)
   }
 );
 definition_parser!(
@@ -665,11 +744,11 @@ definition_parser!(
   pub interface_type_extension,
   inp,
   InterfaceTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
     take_contextual_keyword(inp, ContextualKeyword::Interface)?;
-    interface_extension_after_keyword(inp, start)
+    interface_extension_after_keyword::<Src, Ctx, true>(inp, start)
   }
 );
 definition_parser!(
@@ -681,11 +760,11 @@ definition_parser!(
   pub union_type_extension,
   inp,
   UnionTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
     take_contextual_keyword(inp, ContextualKeyword::Union)?;
-    union_extension_after_keyword(inp, start)
+    union_extension_after_keyword::<Src, Ctx, true>(inp, start)
   }
 );
 definition_parser!(
@@ -697,7 +776,7 @@ definition_parser!(
   pub enum_type_extension,
   inp,
   EnumTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
     take_contextual_keyword(inp, ContextualKeyword::Enum)?;
@@ -713,11 +792,11 @@ definition_parser!(
   pub input_object_type_extension,
   inp,
   InputObjectTypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
     take_contextual_keyword(inp, ContextualKeyword::Input)?;
-    input_object_extension_after_keyword(inp, start)
+    input_object_extension_after_keyword::<Src, Ctx, true>(inp, start)
   }
 );
 definition_parser!(
@@ -727,7 +806,7 @@ definition_parser!(
   pub schema_extension,
   inp,
   SchemaExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
     take_contextual_keyword(inp, ContextualKeyword::Schema)?;
@@ -743,7 +822,7 @@ definition_parser!(
   pub directive_extension,
   inp,
   DirectiveExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
     take_contextual_keyword(inp, ContextualKeyword::Directive)?;
@@ -757,10 +836,10 @@ definition_parser!(
   pub type_extension,
   inp,
   TypeExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    type_extension_after_extend(inp, start)
+    type_extension_after_extend::<Src, Ctx, true>(inp, start)
   }
 );
 definition_parser!(
@@ -770,10 +849,10 @@ definition_parser!(
   pub type_system_extension,
   inp,
   TypeSystemExtension<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Extend)?.start();
-    type_system_extension_after_extend(inp, start)
+    type_system_extension_after_extend::<Src, Ctx, true>(inp, start)
   }
 );
 
@@ -784,7 +863,7 @@ impl_definition_api!(
   S,
   ScalarTypeExtension<S>,
   scalar_type_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx object type extension.
@@ -795,7 +874,7 @@ impl_definition_api!(
   S,
   ObjectTypeExtension<S>,
   object_type_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx interface type extension.
@@ -806,7 +885,7 @@ impl_definition_api!(
   S,
   InterfaceTypeExtension<S>,
   interface_type_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx union type extension.
@@ -817,7 +896,7 @@ impl_definition_api!(
   S,
   UnionTypeExtension<S>,
   union_type_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx enum type extension.
@@ -828,7 +907,7 @@ impl_definition_api!(
   S,
   EnumTypeExtension<S>,
   enum_type_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx input object type extension.
@@ -839,7 +918,7 @@ impl_definition_api!(
   S,
   InputObjectTypeExtension<S>,
   input_object_type_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx schema extension.
@@ -848,7 +927,7 @@ impl_definition_api!(
   S,
   SchemaExtension<S>,
   schema_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx directive extension.
@@ -857,7 +936,7 @@ impl_definition_api!(
   S,
   DirectiveExtension<S>,
   directive_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx named type extension.
@@ -866,7 +945,7 @@ impl_definition_api!(
   S,
   TypeExtension<S>,
   type_extension,
-  [contextual]
+  [contextual, expressions]
 );
 impl_definition_api!(
   /// Parses a GraphQLx type-system extension.
@@ -875,5 +954,5 @@ impl_definition_api!(
   S,
   TypeSystemExtension<S>,
   type_system_extension,
-  [contextual]
+  [contextual, expressions]
 );

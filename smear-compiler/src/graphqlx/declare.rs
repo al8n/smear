@@ -91,6 +91,9 @@ pub(crate) struct Declarations<'d, 'a> {
   pub(crate) extensions: Vec<Entry>,
   /// Every schema definition and extension, by module, then source, then position.
   pub(crate) schemas: Vec<Entry>,
+  /// The sources the collect walk reported an item of a kind it does not know in, or of a kind
+  /// whose meaning the analyzer does not give yet: lowering reports nothing more in them.
+  pub(crate) reported: Vec<u32>,
 }
 
 /// Where a definition is declared: what lowering appends the definition's own contribution from,
@@ -204,6 +207,7 @@ pub(crate) fn declarations<'d, 'a>(
     extensions,
     schemas,
     mut written,
+    reported,
   } = collected;
   let Some(modules) = tree.push(builder) else {
     return DeclaredOutcome::EarlyRefusal(EarlyRefusal { tree, definitions });
@@ -481,6 +485,7 @@ pub(crate) fn declarations<'d, 'a>(
     uses: placed_entries(&modules, uses),
     extensions: placed_entries(&modules, extensions),
     schemas: placed_entries(&modules, schemas),
+    reported,
   })
 }
 

@@ -13,6 +13,7 @@ use super::{
   UnionTypeExtensionData, WhereClause, WherePredicate,
 };
 use crate::type_system::{ExtensionDirectives, ExtensionFields};
+use std::boxed::Box;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CustomSpan(u8);
@@ -99,10 +100,12 @@ fn the_four_kinds_carry_their_interfaces_beside_their_directives() {
     Some("Node"),
     None::<&str>,
     Some("where T: Key"),
+    Some(Box::new("= \"x\"")),
   );
   assert_eq!(scalar.implements(), Some(&"Node"));
   assert!(scalar.directives().is_none());
   assert_eq!(scalar.where_clause(), Some(&"where T: Key"));
+  assert_eq!(scalar.default_value(), Some(&"= \"x\""));
   assert_eq!(
     scalar.into_components(),
     ScalarTypeDefinitionComponents {
@@ -110,7 +113,8 @@ fn the_four_kinds_carry_their_interfaces_beside_their_directives() {
       name: "Url",
       implements: Some("Node"),
       directives: None,
-      where_clause: Some("where T: Key")
+      where_clause: Some("where T: Key"),
+      default_value: Some(Box::new("= \"x\"")),
     }
   );
 

@@ -1,0 +1,257 @@
+Root@0..269
+  Document@0..269
+    ObjectTypeDefinition@0..103
+      Name@0..4 "type"
+      Space@4..5 " "
+      DefinitionName@5..10
+        Name@5..9 "User"
+        Space@9..10 " "
+      FieldsDefinition@10..103
+        LBrace@10..11 "{"
+        Newline@11..12 "\n"
+        Space@12..13 " "
+        Space@13..14 " "
+        FieldDefinition@14..50
+          Name@14..18 "name"
+          Colon@18..19 ":"
+          Space@19..20 " "
+          DefinitionTypePath@20..27
+            Path@20..27
+              Name@20..26 "string"
+              Space@26..27 " "
+          DefaultValue@27..35
+            Equal@27..28 "="
+            Space@28..29 " "
+            StringValue@29..35
+              InlineString@29..35 "\"anon\""
+          Space@35..36 " "
+          Directives@36..50
+            Directive@36..50
+              At@36..37 "@"
+              TypePath@37..50
+                Path@37..50
+                  Name@37..47 "deprecated"
+                  Newline@47..48 "\n"
+                  Space@48..49 " "
+                  Space@49..50 " "
+        FieldDefinition@50..79
+          Name@50..51 "f"
+          Colon@51..52 ":"
+          Space@52..53 " "
+          DefinitionTypePath@53..59
+            Path@53..59
+              Name@53..58 "Shape"
+              Space@58..59 " "
+          DefaultValue@59..76
+            Equal@59..60 "="
+            Space@60..61 " "
+            TypedObjectValue@61..76
+              TypePath@61..68
+                Path@61..68
+                  Name@61..67 "Circle"
+                  Space@67..68 " "
+              LBrace@68..69 "{"
+              Space@69..70 " "
+              ObjectField@70..74
+                Name@70..71 "r"
+                Colon@71..72 ":"
+                Space@72..73 " "
+                IntValue@73..74
+                  Int@73..74 "1"
+              Space@74..75 " "
+              RBrace@75..76 "}"
+          Newline@76..77 "\n"
+          Space@77..78 " "
+          Space@78..79 " "
+        FieldDefinition@79..102
+          Name@79..80 "g"
+          ArgumentsDefinition@80..92
+            LParen@80..81 "("
+            InputValueDefinition@81..91
+              Name@81..82 "a"
+              Colon@82..83 ":"
+              Space@83..84 " "
+              DefinitionTypePath@84..88
+                Path@84..88
+                  Name@84..87 "Int"
+                  Space@87..88 " "
+              DefaultValue@88..91
+                Equal@88..89 "="
+                Space@89..90 " "
+                IntValue@90..91
+                  Int@90..91 "1"
+            RParen@91..92 ")"
+          Colon@92..93 ":"
+          Space@93..94 " "
+          DefinitionTypePath@94..98
+            Path@94..98
+              Name@94..97 "Int"
+              Space@97..98 " "
+          DefaultValue@98..101
+            Equal@98..99 "="
+            Space@99..100 " "
+            IntValue@100..101
+              Int@100..101 "2"
+          Newline@101..102 "\n"
+        RBrace@102..103 "}"
+    Newline@103..104 "\n"
+    Newline@104..105 "\n"
+    EnumTypeDefinition@105..137
+      Name@105..109 "enum"
+      Space@109..110 " "
+      DefinitionName@110..116
+        Name@110..115 "Color"
+        Space@115..116 " "
+      EnumValuesDefinition@116..129
+        LBrace@116..117 "{"
+        Space@117..118 " "
+        EnumValueDefinition@118..122
+          Name@118..121 "RED"
+          Space@121..122 " "
+        EnumValueDefinition@122..128
+          Name@122..127 "GREEN"
+          Space@127..128 " "
+        RBrace@128..129 "}"
+      Space@129..130 " "
+      DefaultValue@130..137
+        Equal@130..131 "="
+        Space@131..132 " "
+        EnumValue@132..137
+          Path@132..137
+            Name@132..135 "RED"
+            Newline@135..136 "\n"
+            Newline@136..137 "\n"
+    ScalarTypeDefinition@137..166
+      Name@137..143 "scalar"
+      Space@143..144 " "
+      DefinitionName@144..148
+        Name@144..145 "D"
+        DefinitionTypeGenerics@145..148
+          LAngle@145..146 "<"
+          DefinitionTypeParam@146..147
+            Name@146..147 "T"
+          RAngle@147..148 ">"
+      Space@148..149 " "
+      Directives@149..152
+        Directive@149..152
+          At@149..150 "@"
+          TypePath@150..152
+            Path@150..152
+              Name@150..151 "x"
+              Space@151..152 " "
+      WhereClause@152..163
+        Name@152..157 "where"
+        Space@157..158 " "
+        WherePredicate@158..163
+          TypePath@158..159
+            Path@158..159
+              Name@158..159 "T"
+          Colon@159..160 ":"
+          Space@160..161 " "
+          TypePath@161..163
+            Path@161..163
+              Name@161..162 "I"
+              Space@162..163 " "
+      DefaultValue@163..166
+        Equal@163..164 "="
+        Space@164..165 " "
+        IntValue@165..166
+          Int@165..166 "0"
+    Newline@166..167 "\n"
+    Newline@167..168 "\n"
+    ScalarTypeDefinition@168..187
+      Name@168..174 "scalar"
+      Space@174..175 " "
+      DefinitionName@175..177
+        Name@175..176 "S"
+        Space@176..177 " "
+      DefaultValue@177..187
+        Equal@177..178 "="
+        Space@178..179 " "
+        ObjectValue@179..187
+          LBrace@179..180 "{"
+          Space@180..181 " "
+          ObjectField@181..185
+            Name@181..182 "a"
+            Colon@182..183 ":"
+            Space@183..184 " "
+            IntValue@184..185
+              Int@184..185 "1"
+          Space@185..186 " "
+          RBrace@186..187 "}"
+    Newline@187..188 "\n"
+    Newline@188..189 "\n"
+    InterfaceTypeDefinition@189..220
+      Name@189..198 "interface"
+      Space@198..199 " "
+      DefinitionName@199..201
+        Name@199..200 "I"
+        Space@200..201 " "
+      FieldsDefinition@201..211
+        LBrace@201..202 "{"
+        Space@202..203 " "
+        FieldDefinition@203..210
+          Name@203..204 "a"
+          Colon@204..205 ":"
+          Space@205..206 " "
+          DefinitionTypePath@206..210
+            Path@206..210
+              Name@206..209 "i32"
+              Space@209..210 " "
+        RBrace@210..211 "}"
+      Space@211..212 " "
+      DefaultValue@212..220
+        Equal@212..213 "="
+        Space@213..214 " "
+        EnumValue@214..220
+          Path@214..220
+            Name@214..218 "Impl"
+            Newline@218..219 "\n"
+            Newline@219..220 "\n"
+    InterfaceTypeDefinition@220..268
+      Name@220..229 "interface"
+      Space@229..230 " "
+      DefinitionName@230..232
+        Name@230..231 "J"
+        Space@231..232 " "
+      FieldsDefinition@232..242
+        LBrace@232..233 "{"
+        Space@233..234 " "
+        FieldDefinition@234..241
+          Name@234..235 "a"
+          Colon@235..236 ":"
+          Space@236..237 " "
+          DefinitionTypePath@237..241
+            Path@237..241
+              Name@237..240 "i32"
+              Space@240..241 " "
+        RBrace@241..242 "}"
+      Space@242..243 " "
+      DefaultValue@243..268
+        Equal@243..244 "="
+        Space@244..245 " "
+        ConstBlock@245..268
+          Name@245..250 "const"
+          Space@250..251 " "
+          LBrace@251..252 "{"
+          Space@252..253 " "
+          Expression@253..267
+            TypedObjectValue@253..266
+              TypePath@253..258
+                Path@253..258
+                  Name@253..257 "Impl"
+                  Space@257..258 " "
+              LBrace@258..259 "{"
+              Space@259..260 " "
+              ObjectField@260..265
+                Name@260..261 "a"
+                Colon@261..262 ":"
+                Space@262..263 " "
+                Expression@263..265
+                  IntValue@263..264
+                    Int@263..264 "1"
+                  Space@264..265 " "
+              RBrace@265..266 "}"
+            Space@266..267 " "
+          RBrace@267..268 "}"
+    Newline@268..269 "\n"
