@@ -330,11 +330,10 @@ impl ModelBuilder {
     self.name_max_symbols = max_symbols;
   }
 
-  /// Copies the test-configured name arena ceilings from `other` into this builder.
+  /// The test-configured name arena byte and symbol ceilings.
   #[cfg(test)]
-  pub(crate) fn copy_name_limits(&mut self, other: &Self) {
-    self.name_max_bytes = other.name_max_bytes;
-    self.name_max_symbols = other.name_max_symbols;
+  pub(crate) fn name_limits(&self) -> (u32, u32) {
+    (self.name_max_bytes, self.name_max_symbols)
   }
 
   /// Marks the name arena as refused with symbol 0, as a full `u32` symbol space does.

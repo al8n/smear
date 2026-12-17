@@ -832,15 +832,19 @@ fn finish_with<'a>(
       return refuse_name_arena(builder, sources, reporter, limits, options);
     }
     declare::DeclaredOutcome::EarlyRefusal(early) => {
+      #[cfg(test)]
+      let (max_bytes, max_symbols) = builder.name_limits();
+      drop(builder);
       let mut fallback = builder_of(&packages, &sources, &dependencies);
       #[cfg(test)]
-      fallback.copy_name_limits(&builder);
+      fallback.set_name_limits(max_bytes, max_symbols);
       declare::rebuild_with_builtins(
         &early.tree,
         &early.definitions,
         already_refused,
         &mut fallback,
       );
+      drop(early);
       return refuse_name_arena(fallback, sources, reporter, limits, options);
     }
   };
@@ -854,6 +858,8 @@ fn finish_with<'a>(
     &mut reporter,
   );
   if builder.names_refused() {
+    drop(scopes);
+    drop(declarations);
     return refuse_name_arena(builder, sources, reporter, limits, options);
   }
   let raw = lower::lower(
@@ -866,6 +872,9 @@ fn finish_with<'a>(
     limits,
   );
   if builder.names_refused() {
+    drop(raw);
+    drop(scopes);
+    drop(declarations);
     return refuse_name_arena(builder, sources, reporter, limits, options);
   }
   let mut types = Types::new(*limits, *options);
