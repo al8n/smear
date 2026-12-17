@@ -56,7 +56,7 @@ fn every_waivable_code_is_in_smears_catalogue() {
 }
 
 #[test]
-fn the_class_is_the_five() {
+fn the_class_is_the_four() {
   assert_eq!(
     WAIVABLE,
     [
@@ -64,7 +64,6 @@ fn the_class_is_the_five() {
       schema::UNION_MEMBER_NOT_OBJECT,
       DiagnosticKind::GenericEnum.code(),
       schema::ONE_OF_FIELD_NOT_NULLABLE,
-      schema::INVALID_DEFAULT_VALUE,
     ]
   );
   for code in catalogue() {
@@ -128,5 +127,20 @@ fn undefined_type_can_drop_a_bound_and_keep_no_occurrence_of_it() {
     .lookup(Namespace::Type, "^::app::Token")
     .expect("`Token` is defined");
   assert!(model.def(token).bounds().is_empty(), "the bound is kept");
+  assert_eq!(unresolved(&analysis), (0, 0));
+}
+
+#[test]
+fn invalid_default_value_at_an_instantiation_keeps_no_unresolved_value() {
+  // Why `invalid-default-value` is denied: judged at `Range<String>`, the default `10` does not fit,
+  // and is reported at the occurrence, in the directive's argument. The default stays its
+  // definition's `Literal`, so the model holds no unresolved value; and the error marks the
+  // directive's contribution, where every rule then says nothing, its second argument `r` included.
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Query { ok: Int }\ninput Range<T = Int> { max: T = 10 }\n\
+     directive @d(r: Range<String>, r: Int) on OBJECT\n",
+  )]);
+  assert_eq!(codes(&analysis), [schema::INVALID_DEFAULT_VALUE]);
   assert_eq!(unresolved(&analysis), (0, 0));
 }

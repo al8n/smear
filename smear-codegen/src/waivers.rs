@@ -12,9 +12,25 @@
 //! `tests/golden/waivers.txt` lists every code of the catalogue with its class, so a code smear adds
 //! fails that test until it is classified.
 //!
-//! `undefined-type` is denied: name resolution drops a whole where-predicate whose left side names
-//! nothing, as in `scalar Token<T> where Missing: MapKey`, and keeps no occurrence of it, so the
-//! model does not show what the code refused.
+//! # Only the rules' codes
+//!
+//! Each code of the class is one that smear's rules alone report. A rule reads the finished model
+//! and writes nothing to it, so what it refuses stays in the model as it was written; and the rules'
+//! errors mark the model only once every rule has walked, so no rule says less for another's.
+//!
+//! A phase's code is neither. A phase builds the model, and may leave out what it refuses; and its
+//! error marks the contribution it points into before the rules walk, and every rule then says
+//! nothing within that contribution. So two codes that keep most of what they refuse are denied
+//! all the same, for what they do not keep:
+//!
+//! - `undefined-type`, name resolution's: it drops a whole where-predicate whose left side names
+//!   nothing, as in `scalar Token<T> where Missing: MapKey`, and keeps no occurrence of it;
+//! - `invalid-default-value`, coercion's: a default judged at an instantiation it does not fit, as
+//!   `input Range<T = Int> { max: T = 10 }` is at `Range<String>`, keeps no unresolved value, and
+//!   the error, at the occurrence, silences every rule in that occurrence's contribution.
+//!
+//! al8n/smear#339 asks smear to keep a trace of what each drops; `waivers::tests` pins both shapes,
+//! and fails once smear keeps one, when the code may be classified again.
 
 use smear_compiler::graphqlx::{DiagnosticKind, schema};
 use tokora::diagnostic::Code;
@@ -33,9 +49,6 @@ pub(crate) const WAIVABLE: &[Code] = &[
   // Keeps the field, written non-null. Pinned by
   // `a_waived_non_null_one_of_field_is_unsupported`.
   schema::ONE_OF_FIELD_NOT_NULLABLE,
-  // Keeps the default, as `ValueKind::Unresolved`. Pinned by
-  // `a_waived_invalid_default_value_is_unresolved`.
-  schema::INVALID_DEFAULT_VALUE,
 ];
 
 /// Whether a waiver of `code` is honoured: whether `code` is in the waivable class.

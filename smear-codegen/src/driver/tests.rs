@@ -203,6 +203,14 @@ fn a_code_outside_the_waivable_class_cannot_be_waived() {
   // occurrence of it, so the generic scalar would generate as if it had no bound.
   let analysis = analyze(&[("schema.graphqlx", "scalar Token<T> where Missing: MapKey\n")]);
   not_honoured(&analysis, schema::UNDEFINED_TYPE);
+
+  // A default an instantiation does not fit: it keeps no unresolved value, so a metadata input
+  // object and a directive would generate as if nothing were refused.
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "input Range<T = Int> { max: T = 10 }\ndirective @d(r: Range<String>) on OBJECT\n",
+  )]);
+  not_honoured(&analysis, schema::INVALID_DEFAULT_VALUE);
 }
 
 #[test]
