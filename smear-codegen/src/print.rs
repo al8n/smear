@@ -1,0 +1,371 @@
+//! The one printing boundary every item crosses: a hook's, vitrina's and the base's own, each of
+//! which can carry a schema's Rust syntax, through `@rust` and `@extern` strings among others.
+//!
+//! An item is printed by prettyplease when that is safe and faithful, and otherwise kept as
+//! written, its tokens unformatted, so that valid input is never refused for its formatting:
+//!
+//! - an item that holds a `Verbatim` node anywhere, which syn keeps as tokens for syntax it does
+//!   not model, is kept as written, since prettyplease reads such tokens again and panics on some;
+//! - any other is printed by prettyplease, with its panic caught, and the text is parsed back and
+//!   its tokens compared with the item's, but for the punctuation prettyplease lays out: the
+//!   trailing `,` or `+` of a list, which it writes where it breaks the list over lines and leaves
+//!   out where it does not, the `,` after a match arm, an or-pattern's leading `|`, a `,` that
+//!   closes a group of an attribute's or a macro's tokens, the `::` before a path's generic
+//!   arguments, which it writes only where an expression or a pattern needs it, and an empty `<>`.
+//!   syn writes back the `,` a one-element tuple needs, so a tuple that lost it is still a
+//!   difference;
+//! - a panic, a text that does not parse back, or tokens that differ keep the item as written. A
+//!   `macro_rules!` whose rules prettyplease cannot read, or a `thread_local!` whose last
+//!   declaration prettyplease drops for want of a `;`, is so kept, and so is a doc comment whose
+//!   trailing spaces it trims.
+//!
+//! An item is printed at the depth it stands at, inside as many modules, so that prettyplease
+//! indents it, a literal's lines and a comment's untouched. An item kept as written is one line of
+//! tokens, which a literal of more lines continues.
+//!
+//! The default panic hook writes a caught panic's message to stderr before the fallback runs, and a
+//! build that sets `panic = "abort"` loses the fallback with the process.
+
+use std::{
+  mem,
+  panic::{self, AssertUnwindSafe},
+};
+
+use proc_macro2::{Group, Literal, Span, TokenStream, TokenTree};
+use quote::ToTokens;
+use syn::{
+  AngleBracketedGenericArguments, Arm, BoundLifetimes, Constraint, ExprArray, ExprCall,
+  ExprClosure, ExprMethodCall, ExprStruct, ExprTuple, FieldsNamed, FieldsUnnamed, ForeignItem,
+  Generics, Ident, ImplItem, Item, ItemEnum, ItemMod, ItemTrait, ItemTraitAlias, LifetimeParam,
+  Lit, Macro, MetaList, ParenthesizedGenericArguments, Pat, PatOr, PatSlice, PatStruct, PatTuple,
+  PatTupleStruct, PathArguments, PathSegment, PreciseCapture, PredicateLifetime, PredicateType,
+  Signature, TraitItem, TraitItemType, Type, TypeFnPtr, TypeImplTrait, TypeParam, TypeParamBound,
+  TypeTraitObject, TypeTuple, UseGroup, Visibility,
+  visit::Visit,
+  visit_mut::{self, VisitMut},
+};
+
+/// The name of the modules an item is printed inside, which no item of the output has.
+const WRAPPER: &str = "__smear_codegen_print";
+
+/// One level of indentation, as prettyplease writes it.
+pub(crate) const INDENT: &str = "    ";
+
+/// `item`'s text, standing `depth` modules below the file's root: prettyplease's when that is safe
+/// and faithful, and otherwise its tokens as written, as the module's docs say. Each line but a
+/// literal's continuation is indented for `depth`, and the text ends in a newline.
+pub(crate) fn item(item: &Item, depth: usize) -> String {
+  if !holds_verbatim(item)
+    && let Some(text) = pretty(item, depth)
+  {
+    return text;
+  }
+  written(item, depth)
+}
+
+/// `item`'s tokens as written, on one line indented for `depth`.
+fn written(item: &Item, depth: usize) -> String {
+  format!("{}{}\n", INDENT.repeat(depth), item.to_token_stream())
+}
+
+/// prettyplease's text of `item`, printed inside `depth` modules and those modules' lines taken
+/// off; `None` when prettyplease panics, when the text does not parse back, or when what it parses
+/// back to differs from `item` in more than the punctuation prettyplease lays out.
+fn pretty(item: &Item, depth: usize) -> Option<String> {
+  let mut wrapped = item.clone();
+  for _ in 0..depth {
+    wrapped = Item::Mod(wrapper(wrapped));
+  }
+  let file = syn::File {
+    shebang: None,
+    frontmatter: None,
+    attrs: Vec::new(),
+    items: vec![wrapped],
+  };
+  let text = panic::catch_unwind(AssertUnwindSafe(|| prettyplease::unparse(&file))).ok()?;
+
+  // The text parses back to the same item, inside the same modules.
+  let back = syn::parse_file(&text).ok()?;
+  let mut items = back.items;
+  for _ in 0..depth {
+    let [Item::Mod(module)] = <[Item; 1]>::try_from(items).ok()? else {
+      return None;
+    };
+    if module.ident != WRAPPER {
+      return None;
+    }
+    items = module.content?.1;
+  }
+  let [inner] = <[Item; 1]>::try_from(items).ok()?;
+  if !same(unlaid(&inner), unlaid(item)) {
+    return None;
+  }
+
+  // The modules' lines off: an opening line at each depth before, and a closing one after.
+  let mut start = 0;
+  let mut end = text.len();
+  for level in 0..depth {
+    let open = format!("{}mod {WRAPPER} {{\n", INDENT.repeat(level));
+    start += text
+      .get(start..)?
+      .starts_with(&open)
+      .then_some(open.len())?;
+    let close = format!("{}}}\n", INDENT.repeat(level));
+    end -= text.get(..end)?.ends_with(&close).then_some(close.len())?;
+  }
+  text.get(start..end).map(str::to_owned)
+}
+
+/// The module an item is printed inside: `mod __smear_codegen_print { item }`.
+fn wrapper(item: Item) -> ItemMod {
+  ItemMod {
+    attrs: Vec::new(),
+    vis: Visibility::Inherited,
+    unsafety: None,
+    mod_token: Default::default(),
+    ident: Ident::new(WRAPPER, Span::call_site()),
+    content: Some((Default::default(), vec![item])),
+    semi: None,
+  }
+}
+
+/// `item`'s tokens without the punctuation prettyplease lays out, as the module's docs list it.
+fn unlaid(item: &Item) -> TokenStream {
+  let mut copy = item.clone();
+  Unlay.visit_item_mut(&mut copy);
+  copy.to_token_stream()
+}
+
+/// The walk of [`unlaid`], which takes the punctuation prettyplease lays out off each node.
+struct Unlay;
+
+/// Each `visit_*_mut` that takes the trailing punctuation off the node's list, then walks it.
+macro_rules! untrail {
+  ($($visit:ident($node:ty) => $field:ident;)*) => {
+    $(
+      fn $visit(&mut self, node: &mut $node) {
+        node.$field.pop_punct();
+        visit_mut::$visit(self, node);
+      }
+    )*
+  };
+}
+
+impl VisitMut for Unlay {
+  untrail! {
+    visit_fields_named_mut(FieldsNamed) => named;
+    visit_fields_unnamed_mut(FieldsUnnamed) => unnamed;
+    visit_expr_array_mut(ExprArray) => elems;
+    visit_expr_call_mut(ExprCall) => args;
+    visit_expr_closure_mut(ExprClosure) => inputs;
+    visit_expr_struct_mut(ExprStruct) => fields;
+    visit_expr_tuple_mut(ExprTuple) => elems;
+    visit_generics_mut(Generics) => params;
+    visit_bound_lifetimes_mut(BoundLifetimes) => lifetimes;
+    visit_precise_capture_mut(PreciseCapture) => params;
+    visit_where_clause_mut(syn::WhereClause) => predicates;
+    visit_lifetime_param_mut(LifetimeParam) => bounds;
+    visit_type_param_mut(TypeParam) => bounds;
+    visit_predicate_lifetime_mut(PredicateLifetime) => bounds;
+    visit_predicate_type_mut(PredicateType) => bounds;
+    visit_item_enum_mut(ItemEnum) => variants;
+    visit_item_trait_mut(ItemTrait) => supertraits;
+    visit_item_trait_alias_mut(ItemTraitAlias) => bounds;
+    visit_trait_item_type_mut(TraitItemType) => bounds;
+    visit_use_group_mut(UseGroup) => items;
+    visit_signature_mut(Signature) => inputs;
+    visit_pat_slice_mut(PatSlice) => elems;
+    visit_pat_struct_mut(PatStruct) => fields;
+    visit_pat_tuple_mut(PatTuple) => elems;
+    visit_pat_tuple_struct_mut(PatTupleStruct) => elems;
+    visit_constraint_mut(Constraint) => bounds;
+    visit_parenthesized_generic_arguments_mut(ParenthesizedGenericArguments) => inputs;
+    visit_type_fn_ptr_mut(TypeFnPtr) => inputs;
+    visit_type_impl_trait_mut(TypeImplTrait) => bounds;
+    visit_type_trait_object_mut(TypeTraitObject) => bounds;
+    visit_type_tuple_mut(TypeTuple) => elems;
+  }
+
+  fn visit_expr_method_call_mut(&mut self, node: &mut ExprMethodCall) {
+    node.args.pop_punct();
+    if node
+      .turbofish
+      .as_ref()
+      .is_some_and(|turbofish| turbofish.args.is_empty())
+    {
+      node.turbofish = None;
+    }
+    visit_mut::visit_expr_method_call_mut(self, node);
+  }
+
+  fn visit_path_segment_mut(&mut self, node: &mut PathSegment) {
+    let empty = matches!(
+      &node.arguments,
+      PathArguments::AngleBracketed(arguments) if arguments.args.is_empty()
+    );
+    if empty {
+      node.arguments = PathArguments::None;
+    }
+    visit_mut::visit_path_segment_mut(self, node);
+  }
+
+  fn visit_angle_bracketed_generic_arguments_mut(
+    &mut self,
+    node: &mut AngleBracketedGenericArguments,
+  ) {
+    node.args.pop_punct();
+    node.colon2_token = None;
+    visit_mut::visit_angle_bracketed_generic_arguments_mut(self, node);
+  }
+
+  fn visit_arm_mut(&mut self, node: &mut Arm) {
+    node.comma = None;
+    visit_mut::visit_arm_mut(self, node);
+  }
+
+  fn visit_pat_or_mut(&mut self, node: &mut PatOr) {
+    node.leading_vert = None;
+    visit_mut::visit_pat_or_mut(self, node);
+  }
+
+  fn visit_macro_mut(&mut self, node: &mut Macro) {
+    node.tokens = unclosed(mem::take(&mut node.tokens));
+    visit_mut::visit_macro_mut(self, node);
+  }
+
+  fn visit_meta_list_mut(&mut self, node: &mut MetaList) {
+    node.tokens = unclosed(mem::take(&mut node.tokens));
+    visit_mut::visit_meta_list_mut(self, node);
+  }
+}
+
+/// `tokens` without the `,` that closes them, or closes a group in them.
+fn unclosed(tokens: TokenStream) -> TokenStream {
+  let mut trees: Vec<TokenTree> = tokens
+    .into_iter()
+    .map(|tree| match tree {
+      TokenTree::Group(group) => {
+        let mut inner = Group::new(group.delimiter(), unclosed(group.stream()));
+        inner.set_span(group.span());
+        TokenTree::Group(inner)
+      }
+      tree => tree,
+    })
+    .collect();
+  if matches!(trees.last(), Some(TokenTree::Punct(punct)) if punct.as_char() == ',') {
+    trees.pop();
+  }
+  trees.into_iter().collect()
+}
+
+/// Whether two token streams hold the same tokens: identifiers by their spelling, punctuation by
+/// its character and spacing, literals as [`same_literal`] says, and groups by their delimiter and
+/// their tokens, compared with an explicit stack, so that no depth of nesting deepens the call
+/// stack.
+fn same(left: TokenStream, right: TokenStream) -> bool {
+  let mut stack = vec![(left.into_iter(), right.into_iter())];
+  while let Some((mut left, mut right)) = stack.pop() {
+    loop {
+      match (left.next(), right.next()) {
+        (None, None) => break,
+        (Some(TokenTree::Group(one)), Some(TokenTree::Group(other))) => {
+          if one.delimiter() != other.delimiter() {
+            return false;
+          }
+          stack.push((left, right));
+          stack.push((one.stream().into_iter(), other.stream().into_iter()));
+          break;
+        }
+        (Some(TokenTree::Ident(one)), Some(TokenTree::Ident(other))) if one == other => {}
+        (Some(TokenTree::Punct(one)), Some(TokenTree::Punct(other)))
+          if one.as_char() == other.as_char() && one.spacing() == other.spacing() => {}
+        (Some(TokenTree::Literal(one)), Some(TokenTree::Literal(other)))
+          if same_literal(&one, &other) => {}
+        _ => return false,
+      }
+    }
+  }
+  true
+}
+
+/// Whether two literals are one: by their text, or, for two strings, two byte strings or two C
+/// strings, by their value and suffix. A doc comment that `quote!` carries is a raw string,
+/// `r" text"`, which prettyplease prints as `/// text` and the lexer reads back as `" text"`.
+fn same_literal(one: &Literal, other: &Literal) -> bool {
+  if one.to_string() == other.to_string() {
+    return true;
+  }
+  match (Lit::new(one.clone()), Lit::new(other.clone())) {
+    (Lit::Str(one), Lit::Str(other)) => {
+      one.value() == other.value() && one.suffix() == other.suffix()
+    }
+    (Lit::ByteStr(one), Lit::ByteStr(other)) => {
+      one.value() == other.value() && one.suffix() == other.suffix()
+    }
+    (Lit::CStr(one), Lit::CStr(other)) => {
+      one.value() == other.value() && one.suffix() == other.suffix()
+    }
+    _ => false,
+  }
+}
+
+/// Whether `item` holds a `Verbatim` node anywhere syn's walk reaches: an item, a foreign, trait or
+/// impl item, an expression, a pattern, a type, a bound or a literal syn keeps as tokens.
+fn holds_verbatim(item: &Item) -> bool {
+  let mut found = Verbatim(false);
+  found.visit_item(item);
+  found.0
+}
+
+/// The walk of [`holds_verbatim`].
+struct Verbatim(bool);
+
+impl<'ast> Visit<'ast> for Verbatim {
+  fn visit_item(&mut self, node: &'ast Item) {
+    self.0 |= matches!(node, Item::Verbatim(_));
+    syn::visit::visit_item(self, node);
+  }
+
+  fn visit_foreign_item(&mut self, node: &'ast ForeignItem) {
+    self.0 |= matches!(node, ForeignItem::Verbatim(_));
+    syn::visit::visit_foreign_item(self, node);
+  }
+
+  fn visit_trait_item(&mut self, node: &'ast TraitItem) {
+    self.0 |= matches!(node, TraitItem::Verbatim(_));
+    syn::visit::visit_trait_item(self, node);
+  }
+
+  fn visit_impl_item(&mut self, node: &'ast ImplItem) {
+    self.0 |= matches!(node, ImplItem::Verbatim(_));
+    syn::visit::visit_impl_item(self, node);
+  }
+
+  fn visit_expr(&mut self, node: &'ast syn::Expr) {
+    self.0 |= matches!(node, syn::Expr::Verbatim(_));
+    syn::visit::visit_expr(self, node);
+  }
+
+  fn visit_pat(&mut self, node: &'ast Pat) {
+    self.0 |= matches!(node, Pat::Verbatim(_));
+    syn::visit::visit_pat(self, node);
+  }
+
+  fn visit_type(&mut self, node: &'ast Type) {
+    self.0 |= matches!(node, Type::Verbatim(_));
+    syn::visit::visit_type(self, node);
+  }
+
+  fn visit_type_param_bound(&mut self, node: &'ast TypeParamBound) {
+    self.0 |= matches!(node, TypeParamBound::Verbatim(_));
+    syn::visit::visit_type_param_bound(self, node);
+  }
+
+  fn visit_lit(&mut self, node: &'ast Lit) {
+    self.0 |= matches!(node, Lit::Verbatim(_));
+    syn::visit::visit_lit(self, node);
+  }
+}
+
+#[cfg(test)]
+mod tests;

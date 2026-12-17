@@ -346,10 +346,31 @@ impl Generator for Hooked {
   }
 }
 
+/// The items of the `pub mod app` of `output`'s file, which must have been written, each as its
+/// tokens' text.
+fn app_items(output: &Output) -> Vec<String> {
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  let parsed = syn::parse_file(file).expect("the file parses");
+  parsed
+    .items
+    .iter()
+    .find_map(|item| match item {
+      syn::Item::Mod(module) if module.ident == "app" => module.content.as_ref(),
+      _ => None,
+    })
+    .expect("a `pub mod app`")
+    .1
+    .iter()
+    .map(|item| quote::ToTokens::to_token_stream(item).to_string())
+    .collect()
+}
+
 #[test]
-fn an_item_syn_holds_as_verbatim_is_printed() {
-  // syn 3 keeps a grouped import of absolute paths as `Item::Verbatim`, which prettyplease prints
-  // through its `verbatim` feature, and panics on without it.
+fn an_item_syn_holds_as_verbatim_is_kept_as_written() {
+  // syn 3 keeps a grouped import of absolute paths as `Item::Verbatim`: the item is kept as its
+  // tokens, unformatted, and the file holds it whole.
   let item = || -> syn::Item {
     parse_quote!(
       use {::core::fmt, ::core::mem};
@@ -362,14 +383,73 @@ fn an_item_syn_holds_as_verbatim_is_printed() {
     item,
   };
   let output = generate_with(&generator, &analysis);
-  let file = output
-    .file()
-    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
+  let written = quote::ToTokens::to_token_stream(&item()).to_string();
+  assert_eq!(app_items(&output), std::slice::from_ref(&written));
+  let file = output.file().expect("a file");
+  assert!(file.contains(&format!("    {written}\n")), "{file}");
+}
+
+#[test]
+fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
+  // `unsafe<'a> &'a u8` is a `Type::Verbatim`, which prettyplease 0.3.0 panics on, in a hook's
+  // item and in a vitrina model's field alike.
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  let generator = Hooked {
+    options: waive_query_root(),
+    item: || {
+      parse_quote!(
+        type T = unsafe<'a> &'a u8;
+      )
+    },
+  };
+  let output = generate_with(&generator, &analysis);
+  assert_eq!(app_items(&output).len(), 1, "{:#?}", output.diagnostics());
+  let file = output.file().expect("a file");
   assert!(
-    file.contains("::core::fmt") && file.contains("::core::mem"),
+    file.contains("\n    type T = unsafe < 'a > & 'a u8 ;\n"),
     "{file}"
   );
-  syn::parse_file(file).expect("the file parses");
+
+  // vitrina's struct, and each item that names the field's type, are kept as written, each on one
+  // line; its impls that do not name it are printed.
+  let output = generate_with(
+    &Modelled {
+      options: waive_query_root(),
+    },
+    &analysis,
+  );
+  let file = output.file().expect("a file");
+  assert!(
+    file.contains("\n    struct SHeld { held : unsafe <'a > &'a u8 , }\n"),
+    "{file}"
+  );
+  assert!(
+    file.contains("\n    impl ::vitrina::Viewable for SHeld {\n"),
+    "{file}"
+  );
+}
+
+/// A generator whose `extra_items` returns, for each scalar, a vitrina struct with a field of a
+/// type syn keeps as `Verbatim`.
+struct Modelled {
+  options: CodegenOptions,
+}
+
+impl Generator for Modelled {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.options
+  }
+
+  fn extra_items(&self, _cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    let model = StructModel::new(format_ident!("{}Held", def.name()), StructShape::Named)
+      .with_field(FieldModel::new(
+        FieldIdent::Named(format_ident!("held")),
+        syn::parse_str("unsafe<'a> &'a u8").expect("a type"),
+      ));
+    Items::new().with(Item::model(def.location(), ItemModel::Struct(model)))
+  }
 }
 
 #[test]
@@ -395,13 +475,24 @@ fn an_item_whose_tokens_do_not_parse_is_refused_at_its_definition() {
 }
 
 #[test]
-fn rules_prettyplease_cannot_print_are_refused_at_their_definition() {
-  // syn parses a `macro_rules!` whatever its braces hold, here one nested in a function, and
-  // prettyplease panics on rules it cannot read: the item is refused before the file is printed.
+fn an_item_prettyplease_panics_on_is_kept_as_written() {
+  // No node of the item is `Verbatim`, since syn keeps a macro's body as tokens, and prettyplease
+  // reads `vec!`'s body again, meets rules it cannot print, and panics. The panic is
+  // caught, and the item kept as written; so is a `macro_rules!` whose rules prettyplease cannot
+  // read, at any depth.
   let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
-  let generator = Hooked {
-    options: waive_query_root(),
-    item: || {
+  for item in [
+    (|| {
+      parse_quote!(
+        fn f() -> Vec<i32> {
+          vec![{
+            macro_rules! bad { oops }
+            0
+          }]
+        }
+      )
+    }) as fn() -> syn::Item,
+    || {
       parse_quote!(
         mod nested {
           fn f() {
@@ -410,38 +501,66 @@ fn rules_prettyplease_cannot_print_are_refused_at_their_definition() {
         }
       )
     },
-  };
-  let output = generate_with(&generator, &analysis);
-  assert!(
-    reports(
-      &output,
-      DiagnosticKind::ModelError.code(),
-      type_location(&analysis, "S")
-    ),
-    "{:#?}",
-    output.diagnostics()
-  );
-  assert!(output.file().is_none());
+  ] {
+    let output = generate_with(
+      &Hooked {
+        options: waive_query_root(),
+        item,
+      },
+      &analysis,
+    );
+    let written = quote::ToTokens::to_token_stream(&item()).to_string();
+    assert_eq!(app_items(&output), [written]);
+  }
+}
 
-  // Rules as rustc reads them are printed.
-  let generator = Hooked {
-    options: waive_query_root(),
-    item: || {
-      parse_quote!(
-        macro_rules! m {
-          () => {};
-          ($x:expr) => {
-            $x
-          };
-        }
-      )
+#[test]
+fn an_item_prettyplease_prints_unfaithfully_is_kept_as_written() {
+  // prettyplease drops a `thread_local!`'s last declaration when it has no `;`, so the text it
+  // prints parses back to other tokens, and the item is kept as written, `K` with it.
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  let item = || -> syn::Item { parse_quote!(std::thread_local! { pub static K: u32 = 1 }) };
+  let output = generate_with(
+    &Hooked {
+      options: waive_query_root(),
+      item,
     },
-  };
-  let output = generate_with(&generator, &analysis);
-  let file = output
-    .file()
-    .unwrap_or_else(|| panic!("no file: {:#?}", output.diagnostics()));
-  assert!(file.contains("macro_rules! m"), "{file}");
+    &analysis,
+  );
+  let written = quote::ToTokens::to_token_stream(&item()).to_string();
+  assert_eq!(app_items(&output), [written]);
+  assert!(output.file().expect("a file").contains("static K"));
+}
+
+#[test]
+fn an_item_prettyplease_prints_faithfully_is_printed_at_its_depth() {
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  let output = generate_with(
+    &Hooked {
+      options: waive_query_root(),
+      item: || {
+        parse_quote!(
+          pub struct Pair {
+            pub a: u8,
+            pub b: &'static str,
+          }
+        )
+      },
+    },
+    &analysis,
+  );
+  let file = output.file().expect("a file");
+  assert!(
+    file.contains(concat!(
+      "pub mod app {\n",
+      "    pub struct Pair {\n",
+      "        pub a: u8,\n",
+      "        pub b: &'static str,\n",
+      "    }\n",
+      "}\n",
+    )),
+    "{file}"
+  );
 }
 
 #[test]

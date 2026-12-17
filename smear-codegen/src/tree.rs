@@ -4,18 +4,16 @@
 use std::collections::BTreeMap;
 
 use heck::ToSnakeCase;
-use proc_macro2::Span;
-use smear_compiler::graphqlx::{
-  Cx, DefId, Description, Diagnostic, Model, ModuleId, PackageId, Tier,
-};
+use proc_macro2::{Literal, Span};
+use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Model, ModuleId, PackageId, Tier};
 use syn::{
-  AttrStyle, Attribute, Expr, ExprLit, Ident, ItemEnum, ItemMod, Lit, LitStr, Meta, MetaNameValue,
-  Path, Visibility,
+  AttrStyle, Attribute, Expr, ExprLit, Ident, ItemEnum, Lit, LitStr, Meta, MetaNameValue, Path,
+  Visibility,
 };
 use tokora::diagnostic::Location;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, keyword,
+  CodegenOptions, DiagnosticKind, keyword, print,
   walk::{Disposition, Kind},
 };
 
@@ -103,20 +101,25 @@ impl Tree {
     Some(path(segments))
   }
 
-  /// Assembles the tree (design §10.1). Its root module holds the scope marker; then the identity
-  /// impls, of which this release writes none; then each package's module that is written, in
-  /// package order; then the `program` items. `modules` holds each module's items by id, in the
+  /// Assembles and prints the tree (design §10.1). Its root module holds the scope marker; then the
+  /// identity impls, of which this release writes none; then each package's module that is written,
+  /// in package order; then the `program` items. `modules` holds each module's items by id, in the
   /// order they are printed, and `program` the root module's own.
   ///
   /// A module is written when it holds an item, or a module below it does. A module this release
   /// cannot name is `smear::codegen::unsupported` at it, and is not written.
+  ///
+  /// Each item, the scope marker's included, crosses the one printing boundary,
+  /// [`print::item`](crate::print::item), at the depth it stands at. A module's own lines, its
+  /// description's doc comments, its `pub mod` line and its closing brace, are the base's, and are
+  /// written here.
   pub(crate) fn assemble(
     &self,
     cx: &mut Cx<'_>,
     options: &CodegenOptions,
     mut modules: Vec<Vec<syn::Item>>,
     program: Vec<syn::Item>,
-  ) -> syn::File {
+  ) -> String {
     let model = cx.model();
     let count = model.modules().len() as usize;
 
@@ -135,7 +138,8 @@ impl Tree {
       }
     }
 
-    let mut built: Vec<Option<ItemMod>> = (0..count).map(|_| None).collect();
+    // Each written module's text, built after every module below it, at its depth.
+    let mut built: Vec<Option<String>> = (0..count).map(|_| None).collect();
     for module in model.modules().into_iter().rev() {
       let index = module.get() as usize;
       if !written[index] {
@@ -155,36 +159,48 @@ impl Tree {
         );
         continue;
       };
-      let mut items = modules
+      let depth = view.path().len();
+      let indent = print::INDENT.repeat(depth);
+      let mut text = String::new();
+      if let Some(description) = view.description() {
+        for line in description.text().lines() {
+          text.push_str(&doc_line(&indent, line));
+        }
+      }
+      let mut body = String::new();
+      let items = modules
         .get_mut(index)
         .map(core::mem::take)
         .unwrap_or_default();
+      for item in &items {
+        body.push_str(&print::item(item, depth + 1));
+      }
       for child in view.children() {
         if let Some(child) = built[child.get() as usize].take() {
-          items.push(syn::Item::Mod(child));
+          body.push_str(&child);
         }
       }
-      built[index] = Some(module_item(
-        name.clone(),
-        description_docs(view.description()),
-        items,
-      ));
+      // A module whose every child this release cannot name holds nothing, and is written on one
+      // line, as prettyplease writes an empty module.
+      if body.is_empty() {
+        text.push_str(&format!("{indent}pub mod {name} {{}}\n"));
+      } else {
+        text.push_str(&format!("{indent}pub mod {name} {{\n{body}{indent}}}\n"));
+      }
+      built[index] = Some(text);
     }
 
-    let mut items = vec![syn::Item::Enum(scope_item(options))];
+    let mut out = print::item(&syn::Item::Enum(scope_item(options)), 0);
     for package in model.packages() {
       let root = model.package(package).root_module();
       if let Some(module) = built[root.get() as usize].take() {
-        items.push(syn::Item::Mod(module));
+        out.push_str(&module);
       }
     }
-    items.extend(program);
-    syn::File {
-      shebang: None,
-      frontmatter: None,
-      attrs: Vec::new(),
-      items,
+    for item in &program {
+      out.push_str(&print::item(item, 0));
     }
+    out
   }
 }
 
@@ -236,24 +252,20 @@ fn identifier(text: &str) -> Option<Ident> {
   syn::parse_str::<Ident>(text).ok().or_else(raw)
 }
 
-/// `pub mod name { items }`, with `attrs`.
-fn module_item(name: Ident, attrs: Vec<Attribute>, items: Vec<syn::Item>) -> ItemMod {
-  ItemMod {
-    attrs,
-    vis: Visibility::Public(Default::default()),
-    unsafety: None,
-    mod_token: Default::default(),
-    ident: name,
-    content: Some((Default::default(), items)),
-    semi: None,
+/// One line of a module's description as a doc comment at `indent`, as prettyplease writes a doc
+/// attribute: `/// line`, or `#[doc = "…"]` for a line that holds a carriage return, which no line
+/// comment may.
+fn doc_line(indent: &str, line: &str) -> String {
+  let value = if line.is_empty() {
+    String::new()
+  } else {
+    format!(" {line}")
+  };
+  if value.contains('\r') {
+    format!("{indent}#[doc = {}]\n", Literal::string(&value))
+  } else {
+    format!("{indent}///{value}\n")
   }
-}
-
-/// A module's description, as its docs: one doc line for each of its lines.
-fn description_docs(description: Option<Description<'_>>) -> Vec<Attribute> {
-  description.map_or_else(Vec::new, |description| {
-    description.text().lines().map(doc).collect()
-  })
 }
 
 /// The scope marker, `pub enum Scope {}` under the name `options` give it, with design §10.1's

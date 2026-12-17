@@ -74,6 +74,7 @@ mod generator;
 mod items;
 mod keyword;
 mod options;
+mod print;
 mod rust_type;
 #[cfg(test)]
 mod test_support;

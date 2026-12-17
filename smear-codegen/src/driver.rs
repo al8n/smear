@@ -4,7 +4,7 @@
 use core::cell::Cell;
 use std::collections::BTreeSet;
 
-use proc_macro2::{Spacing, TokenStream, TokenTree};
+use proc_macro2::TokenStream;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Analysis, ApplicationId, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, Packages,
@@ -12,9 +12,8 @@ use smear_compiler::graphqlx::{
   ValueKind, Visitor, visit,
 };
 use syn::{
-  Ident, ItemMacro, Type,
+  Ident, Type,
   parse::{ParseStream, Parser},
-  visit::{self, Visit},
 };
 use tokora::diagnostic::{Diagnose, Location, Severity};
 use vitrina_codegen::{ItemModel, ModelError, Target};
@@ -37,7 +36,8 @@ use crate::{
 ///
 /// Then it walks the root package and every supplied dependency, composed with smear's
 /// [`UnboundedInstantiation`]: it builds the tables, calls each definition's hooks in id order, and
-/// prints the tree with prettyplease. Each unresolved type, value or directive the walk reaches is
+/// prints the tree, each item through one printing boundary that keeps an item prettyplease cannot
+/// print faithfully as written. Each unresolved type, value or directive the walk reaches is
 /// `smear::codegen::unresolved`, where it stands, on a definition that emits no item too. The file
 /// is dropped when the walk found an error, a hook's or the rule's; a warning keeps it. Nothing in
 /// the output depends on a hasher or on the order the caller passed the packages in.
@@ -490,21 +490,18 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       emit(cx, tables, None, item, &mut root);
     }
 
-    let tree = tables.tree().assemble(cx, options, modules, root);
-    self.file = Some(prettyplease::unparse(&tree));
+    self.file = Some(tables.tree().assemble(cx, options, modules, root));
   }
 }
 
 /// Emits `item`, which a hook returned for `owner`, into `out`, as the items syn parses its tokens
 /// back into: a `syn::Item`'s own, and a vitrina model's through `emit_item`. A model vitrina
-/// refuses, or tokens that do not parse, are `smear::codegen::model-error`, and emit nothing.
+/// refuses, or tokens that do not parse as items at all, are `smear::codegen::model-error`, and
+/// emit nothing.
 ///
-/// prettyplease prints, through its `verbatim` feature, every node syn makes of the Rust it
-/// parses, a `Verbatim` one among them such as `use {::core::fmt, ::core::mem};`, and panics on a
-/// `Verbatim` node built of tokens it cannot read, and on a `macro_rules!` whose rules it cannot
-/// read. Parsing a hook's item back means that every item the file is printed from is one syn
-/// parsed, and a hook's item that no parse makes, or that defines such rules at any depth, is
-/// refused before the file is printed.
+/// What parses is printed through [`print::item`](crate::print::item), the one boundary every item
+/// crosses, which keeps an item prettyplease cannot print faithfully as written: no valid item is
+/// refused for its formatting.
 fn emit(
   cx: &mut Cx<'_>,
   tables: &Tables,
@@ -516,19 +513,10 @@ fn emit(
   let origin = item.origin();
   let (at, message) = match item.into_body() {
     ItemBody::Syn(item) => match parse_items(item.to_token_stream()) {
-      Ok(items) => match items.iter().find_map(unprintable_rules) {
-        None => {
-          out.extend(items);
-          return;
-        }
-        Some(name) => (
-          definition(model, owner, origin),
-          format!(
-            "this item defines `macro_rules! {name}` with rules that are not `(…) => {{…}}` apart \
-             by `;`, which prettyplease cannot print"
-          ),
-        ),
-      },
+      Ok(items) => {
+        out.extend(items);
+        return;
+      }
       Err(error) => (
         definition(model, owner, origin),
         format!("the tokens of this item do not parse as Rust items: {error}"),
@@ -568,72 +556,6 @@ fn emit(
       )
       .build(),
   );
-}
-
-/// The name of the first `macro_rules!` that `item` defines, at any depth, whose rules
-/// prettyplease cannot print; `None` when it defines none.
-///
-/// syn parses a `macro_rules!` whatever its braces hold, and prettyplease prints its rules only as
-/// rustc reads them, each a group, `=>` and a group, apart by `;`, and panics on anything else.
-fn unprintable_rules(item: &syn::Item) -> Option<Ident> {
-  /// The first `macro_rules!` with rules prettyplease cannot print.
-  struct Rules(Option<Ident>);
-
-  impl<'ast> Visit<'ast> for Rules {
-    fn visit_item_macro(&mut self, item: &'ast ItemMacro) {
-      if self.0.is_none()
-        && item.mac.path.is_ident("macro_rules")
-        && let Some(name) = &item.ident
-        && !printable_rules(item.mac.tokens.clone())
-      {
-        self.0 = Some(name.clone());
-      }
-      visit::visit_item_macro(self, item);
-    }
-  }
-
-  let mut rules = Rules(None);
-  rules.visit_item(item);
-  rules.0
-}
-
-/// Whether prettyplease's printer of rules reads `tokens` without a panic: a group, `=>` and a
-/// group, then `;` before the next rule, as rustc reads rules, and it stops anywhere.
-fn printable_rules(tokens: TokenStream) -> bool {
-  /// Where in a rule the walk stands, as prettyplease's printer of rules counts.
-  #[derive(Clone, Copy)]
-  enum State {
-    Start,
-    Matcher,
-    Equal,
-    Greater,
-    Expander,
-  }
-
-  let mut state = State::Start;
-  for tree in tokens {
-    state = match (state, &tree) {
-      (State::Start, TokenTree::Group(_)) => State::Matcher,
-      (State::Matcher, TokenTree::Punct(punct))
-        if punct.as_char() == '=' && punct.spacing() == Spacing::Joint =>
-      {
-        State::Equal
-      }
-      (State::Equal, TokenTree::Punct(punct))
-        if punct.as_char() == '>' && punct.spacing() == Spacing::Alone =>
-      {
-        State::Greater
-      }
-      (State::Greater, TokenTree::Group(_)) => State::Expander,
-      (State::Expander, TokenTree::Punct(punct))
-        if punct.as_char() == ';' && punct.spacing() == Spacing::Alone =>
-      {
-        State::Start
-      }
-      _ => return false,
-    };
-  }
-  true
 }
 
 /// The occurrences written in `occurrence`: its arguments as written, or a list's element.
