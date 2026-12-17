@@ -90,7 +90,10 @@
 //! - a pointer loaded through a second holder after the first is dropped
 //!   (`graphql_proto_plant_cross_holder`), which the brand check must stop in every build;
 //! - the same load with the brand check planted away (`graphql_proto_plant_unchecked_load`), which
-//!   must then read freed memory.
+//!   must then read freed memory;
+//! - a projection whose closure returns a capture of the caller's
+//!   (`graphql_proto_plant_projection_capture`), which P1's pin at `'static` must refuse to
+//!   compile. That plant has no test: the build is what must fail.
 
 use core::marker::PhantomData;
 
@@ -114,6 +117,7 @@ pub(crate) use sealed::{Raw, Store, TOKEN, Token};
   graphql_proto_plant_rederive_source,
   graphql_proto_plant_capture_before_arc,
   graphql_proto_plant_unchecked_load,
+  graphql_proto_plant_projection_capture,
 ))]
 mod plants;
 

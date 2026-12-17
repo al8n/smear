@@ -324,6 +324,31 @@ fn every_holder_has_a_brand_of_its_own() {
   assert!(first.brand != second.brand);
 }
 
+/// The projection plant's control: the plant's `keep` without its capture. The second projection
+/// returns the `'static` anchor rather than a local, so the function builds, and the plant's build
+/// fails on the capture alone. The pointer it keeps names a static, so it loads back after `keep`
+/// has returned.
+#[test]
+fn a_projection_to_static_data_is_kept_and_loaded() {
+  type H = Owned<&'static str>;
+  static ZERO: u8 = 0;
+  static ANCHOR: &u8 = &ZERO;
+
+  fn keep(holder: &H) -> StoredPtr<u8> {
+    let root = <H as Raw<'_, &str>>::schema(holder, TOKEN);
+    let anchor = <H as Raw<'_, &str>>::project(root, |_| &ANCHOR, TOKEN);
+    let lent = <H as Raw<'_, &str>>::project(anchor, |_| ANCHOR, TOKEN);
+    <H as Raw<'_, &str>>::store(lent, TOKEN)
+  }
+
+  let holder = Owned::new(schema(), document(), TEXT).expect("the text is UTF-8");
+  let kept = keep(&holder);
+  assert_eq!(
+    *<H as Raw<'_, &str>>::get(holder.load(kept, TOKEN), TOKEN),
+    0
+  );
+}
+
 #[test]
 fn the_borrowed_family_is_the_identity() {
   type H<'a> = Borrowed<'a, &'static str>;

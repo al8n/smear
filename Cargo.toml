@@ -142,5 +142,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(graphql_proto_plant_rederive_source)',
   'cfg(graphql_proto_plant_capture_before_arc)',
   'cfg(graphql_proto_plant_unchecked_load)',
+  'cfg(graphql_proto_plant_projection_capture)',
 ] }
 
