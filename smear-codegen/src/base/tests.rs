@@ -282,7 +282,7 @@ fn the_bases_argument_types_are_paths_no_scope_shadows() {
       "use ^::codegen::rust\ntype Query @rust(name: \"Root\") { a: Int }\n",
     )])
     .with_dependencies(["codegen"]);
-  let codegen: Package<&str> = Package::new("codegen", Layout::Flat, Tier::Core)
+  let codegen: Package<&str> = Package::new("codegen", Layout::Flat, Tier::Alloc)
     .with_files([SourceFile::new("codegen.graphqlx", text.as_str())]);
   let analysis = analyze_packages(&root, &[codegen], &Limits::new(), &Options::new());
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());

@@ -179,12 +179,17 @@ impl AsRef<CodegenOptions> for CodegenOptions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BaseForm {
-  /// A package of its own, `codegen`, `Flat` and `Core`, which every given package declares:
+  /// A package of its own, `codegen`, `Flat` and `Alloc`, which every given package declares:
   /// GraphQLx's form.
   #[default]
   Package,
   /// One more file of the root package, `codegen.graphqlx`: GraphQL's form, which has no package
   /// but the root.
+  ///
+  /// The base's text then joins the root package, so a tier rule that judges metadata
+  /// ([`Options::with_judged_metadata`](crate::graphqlx::Options::with_judged_metadata)) judges
+  /// its arguments, each `^::alloc::string` or `^::core::bool`, against the root's tier: a root
+  /// below `Alloc` takes the Package form there.
   File,
 }
 

@@ -4,7 +4,7 @@ use std::{
 };
 
 use smear_compiler::graphqlx::{
-  Diagnostic, Layout, Limits, Namespace, Options, Package, SourceFile, Tier, schema,
+  Diagnostic, Layout, Limits, Namespace, Options, Package, SourceFile, SourceId, Tier, schema,
 };
 use tokora::{
   SimpleSpan,
@@ -97,7 +97,7 @@ fn the_base_joins_as_a_package_that_every_package_declares() {
   );
   assert_eq!(base.name(), b"codegen");
   assert_eq!(base.layout(), Layout::Flat);
-  assert_eq!(base.tier(), Tier::Core);
+  assert_eq!(base.tier(), Tier::Alloc);
   assert_eq!(declared(base), Vec::<String>::new());
   let [file] = base.files() else {
     panic!("the base is one file");
@@ -1067,4 +1067,86 @@ fn a_build_that_holds_stdout_completes() {
   };
   assert!(status.success(), "{status}");
   assert!(scratch.0.join("out.rs").exists());
+}
+
+#[test]
+fn the_base_holds_under_judged_metadata() {
+  // A tier rule that judges metadata judges the base's directive arguments, `^::alloc::string`
+  // among them, against the tier of the package that defines them. The base's own package is
+  // `Alloc`, so a `Core` root applies them all the same.
+  let judged = Options::new().with_judged_metadata(true);
+  let text =
+    "scalar Money @extern(lang: \"rust\", type: \"m::Money\") @rust(literal: \"m::parse\")\n";
+  let codes = |analysis: &Analysis| -> Vec<(Code, Option<SourceId>)> {
+    analysis
+      .diagnostics()
+      .iter()
+      .map(|diagnostic| {
+        (
+          diagnostic.code(),
+          Some(SourceId::new(diagnostic.primary().source())),
+        )
+      })
+      .collect()
+  };
+  for (form, tier) in [
+    (BaseForm::Package, Tier::Core),
+    (BaseForm::Package, Tier::Alloc),
+    (BaseForm::Package, Tier::Std),
+    (BaseForm::File, Tier::Alloc),
+    (BaseForm::File, Tier::Std),
+  ] {
+    let scratch = Scratch::new(&format!("judged-{form:?}-{tier:?}"));
+    let generator = Base::new(
+      CodegenOptions::new()
+        .with_base_form(form)
+        .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]),
+    );
+    let uses = match form {
+      BaseForm::Package => "use ^::codegen::rust\n",
+      _ => "",
+    };
+    let file = format!("{uses}{text}");
+    let root = Package::new("app", Layout::Flat, tier)
+      .with_files([SourceFile::new("schema.graphqlx", file.as_str())]);
+    let schema = Schema::new(&generator, &root, &[]);
+    let analysis = schema.analyze(&Limits::new(), &judged);
+    assert_eq!(
+      codes(&analysis)
+        .into_iter()
+        .map(|(code, _)| code)
+        .collect::<Vec<_>>(),
+      [schema::MISSING_QUERY_ROOT_OPERATION_TYPE],
+      "{form:?}, {tier:?}: {:#?}",
+      analysis.diagnostics()
+    );
+    write_into(&scratch.0, &schema, &Limits::new(), &judged, "out.rs")
+      .unwrap_or_else(|failed| panic!("{form:?}, {tier:?}: {failed}"));
+  }
+
+  // In the File form the base joins the root, so a `Core` root is refused at the base's own
+  // arguments, each a `^::alloc::string`, as `BaseForm::File` says.
+  let generator = Base::new(
+    CodegenOptions::new()
+      .with_base_form(BaseForm::File)
+      .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]),
+  );
+  let root = Package::new("app", Layout::Flat, Tier::Core)
+    .with_files([SourceFile::new("schema.graphqlx", text)]);
+  let schema = Schema::new(&generator, &root, &[]);
+  let analysis = schema.analyze(&Limits::new(), &judged);
+  let base = analysis
+    .model()
+    .package(analysis.model().root_package())
+    .sources()
+    .into_iter()
+    .find(|&source| analysis.sources().source(source).path() == "codegen.graphqlx")
+    .expect("the base's file");
+  let tier = smear_compiler::graphqlx::DiagnosticKind::Tier.code();
+  let refused: Vec<_> = codes(&analysis)
+    .into_iter()
+    .filter(|(code, _)| *code == tier)
+    .collect();
+  assert_eq!(refused.len(), 6, "{:#?}", analysis.diagnostics());
+  assert!(refused.iter().all(|&(_, at)| at == Some(base)));
 }

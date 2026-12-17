@@ -86,7 +86,7 @@ pub use render::render;
 
 /// The packages of one build, with the base added in the generator's own form and names.
 ///
-/// The Package form adds the package named `codegen` (`Flat`, `Core`, one file), and makes every
+/// The Package form adds the package named `codegen` (`Flat`, `Alloc`, one file), and makes every
 /// given package declare it: a dependency writes `@rust` on its own types, so the root alone would
 /// be too few. The File form adds one more file to the root package.
 ///
@@ -118,7 +118,10 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
           }
           package.clone().with_dependencies(names_declared)
         };
-        let base = Package::new(names.package(), Layout::Flat, Tier::Core)
+        // `Alloc`: the base's directives take `^::alloc::string`, which a tier rule that judges
+        // metadata judges against the base's own tier, and not against the tiers of the packages
+        // that apply them.
+        let base = Package::new(names.package(), Layout::Flat, Tier::Alloc)
           .with_files([SourceFile::new(names.file(), names.text())]);
         let mut all: Vec<Package<&'t str>> = dependencies.iter().map(declaring).collect();
         all.push(base);
