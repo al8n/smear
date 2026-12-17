@@ -295,9 +295,8 @@ impl BaseNames {
   ///
   /// If `name` is one of GraphQL's specified directives: `deprecated`, `specifiedBy`, `oneOf`,
   /// `skip` or `include`. A GraphQL schema's root module that defines a directive of such a name
-  /// replaces smear's own, which keeps its place in `core`, so in the File form the base would find
-  /// no `@rust` of its own and read none of its applications. The names do not know the form, so
-  /// the name is refused in both.
+  /// replaces smear's own, so in the File form the base's directive would take GraphQL's place in
+  /// the schema it is given to. The names do not know the form, so the name is refused in both.
   #[must_use]
   pub fn with_rust(mut self, name: impl Into<String>) -> Self {
     self.rust = unspecified(one_name(name.into(), "with_rust"), "with_rust");
@@ -341,10 +340,8 @@ impl BaseNames {
   ///
   /// If `name` is one of GraphQL's built-in scalars: `Int`, `Float`, `String`, `Boolean` or `ID`.
   /// In the File form a scalar of such a name replaces GraphQL's own, and gives it the base's
-  /// description. In the Package form `String` and `Boolean` would name the base's scalar wherever
-  /// the base's own text writes them, as the types of `@rust`'s arguments, whose values would then
-  /// be kept as written, and read as nothing. The names do not know the form, so the name is
-  /// refused in both.
+  /// description, and in the Package form it hides GraphQL's within the base's package. The names
+  /// do not know the form, so the name is refused in both.
   #[must_use]
   pub fn with_default_literal(mut self, name: impl Into<String>) -> Self {
     let name = one_name(name.into(), "with_default_literal");
@@ -406,7 +403,9 @@ fn unspecified(name: String, setter: &str) -> String {
   name
 }
 
-/// The base's text under the design's names: design §9's code block, byte for byte.
+/// The base's text under the design's names: design §9's code block, with its arguments' types
+/// written as the paths of the built-ins they name, `^::alloc::string` and `^::core::bool`, which
+/// no scope shadows.
 const DEFAULT_TEXT: &str = include_str!("base/codegen.graphqlx");
 
 /// The same text with the three names as placeholders: `$RUST$`, `$DEFAULT$` and

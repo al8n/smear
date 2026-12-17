@@ -32,8 +32,8 @@ pub enum DiagnosticKind {
   /// path is `Option` (design §5.1, §9; CG7).
   InvalidRustType,
   /// An `@rust` argument where it does not apply, `default` on a field written bare `T` included,
-  /// or given twice; an `@rust` where its definition lists no location, or a second one at one
-  /// place (design §9; CG2).
+  /// given twice, or given a value of another kind than its type takes; an `@rust` where its
+  /// definition lists no location, or a second one at one place (design §9; CG2).
   RustMisuse,
   /// Two different records of one fact for one Rust type: two views, two literal constructors
   /// (design §3.4). Its help names a newtype for each scalar (T11).
@@ -52,7 +52,8 @@ pub enum DiagnosticKind {
   /// An interface getter the dyn trait cannot carry (design §7.6). A warning.
   GetterLeftOut,
   /// vitrina refused a model, or the tokens of an item a hook returned do not parse back as Rust
-  /// items (design §3.3).
+  /// items (design §3.3); or an argument of the base's own `@rust` or `@default` names another
+  /// definition in place of the type the base wrote.
   ModelError,
 }
 

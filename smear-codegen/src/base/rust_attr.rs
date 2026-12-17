@@ -241,6 +241,29 @@ impl RustAttrs {
         refuse(cx, DiagnosticKind::RustMisuse, one, reason);
         continue;
       }
+      // The argument's own type takes one kind of value, which smear coerced the value to: a value
+      // of another kind means a type the base did not write, and is refused, never kept.
+      if let Some(takes) = takes(one.name)
+        && !one.value.is(takes)
+      {
+        let kind = DiagnosticKind::RustMisuse;
+        cx.report(
+          Diagnostic::builder(kind.code(), one.at)
+            .severity(kind.severity())
+            .message(format!(
+              "`@rust({}:)` takes {}, and its value here is {}",
+              one.name,
+              takes.what(),
+              one.value.what()
+            ))
+            .help(
+              "the argument's type is not the one the base wrote: its definition names another \
+               type in its place, which `smear::codegen::model-error` reports",
+            )
+            .build(),
+        );
+        continue;
+      }
       if let Err(message) = self.keep(place, one) {
         refuse(cx, DiagnosticKind::InvalidRustType, one, message);
       }
@@ -373,8 +396,56 @@ impl Subject {
 enum Value<'a> {
   Text(&'a str),
   Flag(bool),
-  /// Anything else: smear judges the argument's type.
-  Other,
+  /// Any other kind, which no argument of the base's takes, named for a message.
+  Other(&'static str),
+}
+
+impl Value<'_> {
+  /// Whether it is of the kind `takes` says.
+  fn is(&self, takes: Takes) -> bool {
+    matches!(
+      (self, takes),
+      (Self::Text(_), Takes::Text) | (Self::Flag(_), Takes::Flag)
+    )
+  }
+
+  /// What it is, for a message.
+  fn what(&self) -> &'static str {
+    match self {
+      Self::Text(_) => "a string",
+      Self::Flag(_) => "a boolean",
+      Self::Other(what) => what,
+    }
+  }
+}
+
+/// The kind of value an argument of `@rust` takes.
+#[derive(Clone, Copy)]
+enum Takes {
+  /// A string: `name`, `item`, `view`, `via`, `literal` and `default`.
+  Text,
+  /// A boolean: `viaConst`, `copy`, `literalConst` and `collection`.
+  Flag,
+}
+
+impl Takes {
+  /// What it is, for a message.
+  fn what(self) -> &'static str {
+    match self {
+      Self::Text => "a string",
+      Self::Flag => "a boolean",
+    }
+  }
+}
+
+/// The kind of value the argument `name` of `@rust` takes, as the base writes its type; `None` for
+/// a name the base does not write.
+fn takes(name: &str) -> Option<Takes> {
+  match name {
+    "name" | "item" | "view" | "via" | "literal" | "default" => Some(Takes::Text),
+    "viaConst" | "copy" | "literalConst" | "collection" => Some(Takes::Flag),
+    _ => None,
+  }
 }
 
 /// One argument the author wrote, that says something: not `null`, and not a value smear refused.
@@ -395,7 +466,13 @@ fn given<'a>(model: &'a Model, application: &Application<'a>) -> Vec<Given<'a>> 
         ValueKind::String(text) => Value::Text(text),
         ValueKind::Bool(flag) => Value::Flag(flag),
         ValueKind::Null | ValueKind::Unresolved => return None,
-        _ => Value::Other,
+        ValueKind::Literal(_) => Value::Other("a value kept as written"),
+        ValueKind::Int(_) => Value::Other("an integer"),
+        ValueKind::Float(_) => Value::Other("a float"),
+        ValueKind::Enum(_) => Value::Other("an enum value"),
+        ValueKind::List(_) => Value::Other("a list"),
+        ValueKind::Object(_) => Value::Other("an input object"),
+        _ => Value::Other("a value of another kind"),
       };
       Some(Given {
         name: model.member(argument.argument()).name(),

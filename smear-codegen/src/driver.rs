@@ -21,7 +21,7 @@ use vitrina_codegen::{ItemModel, ModelError, Target};
 
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, RustType, TypeInfo,
-  base::{Lookups, RustAttrs},
+  base::{self, Lookups, RustAttrs},
   tree::{self, Tree},
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
@@ -351,8 +351,11 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
 impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
   fn begin(&mut self, cx: &mut Cx<'_>) {
     let model = cx.model();
-    // 1. `@rust` and `@default`.
-    let rust_attrs = RustAttrs::read(cx, Lookups::find(model, self.options));
+    // 1. `@rust` and `@default`: the base's definitions, by identity, checked to mean what the base
+    // wrote, then every application of them.
+    let lookups = Lookups::find(model, cx.sources(), self.options);
+    base::verify(cx, lookups);
+    let rust_attrs = RustAttrs::read(cx, lookups);
     // 3. Each definition's disposition.
     let dispositions = walk::dispositions(model, &self.holders);
     // 5. The tree: its tier, and the names of its modules and items.
