@@ -802,6 +802,51 @@ mod lossless {
     }
   }
 
+  /// A union, or a union extension, with no members and a `where` behind its header, at the end of
+  /// input: both layers refuse the missing `=` at the `where`, before the clause is read, so that
+  /// their first error is the same code at the same span.
+  #[test]
+  fn a_memberless_union_before_where_is_refused_at_the_where_in_both_layers() {
+    for (text, at) in [
+      ("union U where T: B", "8..13"),
+      ("extend union U where T: B", "15..20"),
+    ] {
+      let (lossless, syntactic) = lent(text);
+      let expected = format!("smear::syntax::unexpected-token at {at}");
+      assert_eq!(
+        syntactic.first(),
+        Some(&expected),
+        "{text}: the syntactic layer: {syntactic:?}"
+      );
+      assert_eq!(
+        lossless.first(),
+        Some(&expected),
+        "{text}: the lossless layer: {lossless:?}"
+      );
+    }
+  }
+
+  /// A union extension with no members and a `where` behind its header: its one error is the one at
+  /// the `where`, in both layers, at the end of input and in front of a following definition. The
+  /// clause is read on behind that report, and the tail it leaves is no empty one, which would
+  /// report again, at the end or at the next definition's keyword. A bare `extend union U` is still
+  /// reported, once, by both layers alike.
+  #[test]
+  fn a_memberless_union_extension_before_where_reports_once() {
+    for text in [
+      "extend union U where T: B",
+      "extend union U where T: B scalar S",
+    ] {
+      let (lossless, syntactic) = lent(text);
+      let expected = vec![String::from("smear::syntax::unexpected-token at 15..20")];
+      assert_eq!(syntactic, expected, "{text}: the syntactic layer");
+      assert_eq!(lossless, expected, "{text}: the lossless layer");
+    }
+    let (lossless, syntactic) = lent("extend union U");
+    assert_eq!(syntactic.len(), 1, "the syntactic layer: {syntactic:?}");
+    assert_eq!(lossless, syntactic, "a bare union extension");
+  }
+
   /// An executable definition's type arguments cut off right behind the `<`: both layers report the
   /// `<` unclosed first, at the same span.
   #[test]
