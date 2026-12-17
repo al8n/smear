@@ -2010,3 +2010,103 @@ fn admit_raw_list_accepts_at_ceiling_and_records_terminal_refusal_one_past() {
     std::vec![SchemaErrorKind::TooManyInternedBytes]
   );
 }
+
+/// Raw-list refusal propagates immediately out of the enclosing definition or extension — including
+/// nested field arguments — skipping remaining directives, fields, type/extension registration,
+/// and later definitions while returning only `TooManyNames`.
+#[test]
+fn raw_list_refusal_stops_ingest_immediately_for_enclosing_definition_and_extension() {
+  // 1. Over-limit `implements` on an object stops before reading its directives, fields, or
+  // subsequent types.
+  let mut obj_builder = SchemaBuilder::new();
+  obj_builder.raw_list_limit = Some(1);
+  obj_builder.document(&parse(
+    "type Query implements A & B @skippedDir(x: 1) { skippedField: Int }
+     type LaterType { laterField: Int }",
+  ));
+  assert!(obj_builder.table_refused);
+  assert!(obj_builder.types.is_empty());
+  assert!(obj_builder.errors.is_empty());
+  assert!(obj_builder.interner.lookup(b"skippedDir").is_none());
+  assert!(obj_builder.interner.lookup(b"skippedField").is_none());
+  assert!(obj_builder.interner.lookup(b"LaterType").is_none());
+  let err = obj_builder
+    .finish()
+    .expect_err("over-limit implements must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 2. Over-limit nested field arguments stop before reading that field's directives, later fields,
+  // or subsequent types.
+  let mut arg_builder = SchemaBuilder::new();
+  arg_builder.raw_list_limit = Some(2);
+  arg_builder.document(&parse(
+    "type Query {
+       first(a: Int, b: Int, c: Int): Int @afterFirst
+       second: Int
+     }
+     type LaterType { laterField: Int }",
+  ));
+  assert!(arg_builder.table_refused);
+  assert!(arg_builder.types.is_empty());
+  assert!(arg_builder.errors.is_empty());
+  assert!(arg_builder.interner.lookup(b"afterFirst").is_none());
+  assert!(arg_builder.interner.lookup(b"second").is_none());
+  assert!(arg_builder.interner.lookup(b"LaterType").is_none());
+  let err = arg_builder
+    .finish()
+    .expect_err("over-limit nested field arguments must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 3. Over-limit `members` on a union stops before reading its directives or recording the union.
+  let mut union_builder = SchemaBuilder::new();
+  union_builder.raw_list_limit = Some(1);
+  union_builder.document(&parse(
+    "union U @skippedUnionDir = A | B
+     type LaterType { laterField: Int }",
+  ));
+  assert!(union_builder.table_refused);
+  assert!(union_builder.types.is_empty());
+  assert!(union_builder.interner.lookup(b"skippedUnionDir").is_none());
+  assert!(union_builder.interner.lookup(b"LaterType").is_none());
+  let err = union_builder
+    .finish()
+    .expect_err("over-limit union members must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 4. Over-limit extension `implements` stops before reading its directives, fields, or pushing
+  // the extension.
+  let mut ext_builder = SchemaBuilder::new();
+  ext_builder.raw_list_limit = Some(1);
+  ext_builder.document(&parse(
+    "type Query { ok: Int }
+     extend type Query implements A & B @skippedExtDir { skippedExtField: Int }
+     type LaterType { laterField: Int }",
+  ));
+  assert!(ext_builder.table_refused);
+  assert_eq!(ext_builder.types.len(), 1);
+  assert!(ext_builder.extensions.is_empty());
+  assert!(ext_builder.interner.lookup(b"skippedExtDir").is_none());
+  assert!(ext_builder.interner.lookup(b"skippedExtField").is_none());
+  assert!(ext_builder.interner.lookup(b"LaterType").is_none());
+  let err = ext_builder
+    .finish()
+    .expect_err("over-limit extension implements must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 5. Over-limit directive arguments stop before reading the directive's own directives or
+  // recording the directive.
+  let mut dir_builder = SchemaBuilder::new();
+  dir_builder.raw_list_limit = Some(1);
+  dir_builder.document(&parse(
+    "directive @d(a: Int, b: Int) @skippedMeta on OBJECT
+     type LaterType { laterField: Int }",
+  ));
+  assert!(dir_builder.table_refused);
+  assert!(dir_builder.directives.is_empty());
+  assert!(dir_builder.interner.lookup(b"skippedMeta").is_none());
+  assert!(dir_builder.interner.lookup(b"LaterType").is_none());
+  let err = dir_builder
+    .finish()
+    .expect_err("over-limit directive arguments must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+}

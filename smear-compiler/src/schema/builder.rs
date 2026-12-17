@@ -2668,6 +2668,10 @@ pub struct SchemaBuilder {
   /// 32-bit target, past what one allocation of its raw rows can hold), and read by
   /// [`SchemaBuilder::finish`] as [`SchemaErrorKind::TooManyNames`].
   table_refused: bool,
+  /// Optional test-only override capping [`SchemaBuilder::admit_raw_list`] so unit tests can
+  /// exercise raw-list short-circuiting without multi-million-element AST fixtures.
+  #[cfg(test)]
+  raw_list_limit: Option<u32>,
   /// The `schema` definition's description, decoded into [`SchemaBuilder::texts`].
   schema_description: Text,
   /// Every declared default's values. See [`DefaultTables`].
@@ -2827,6 +2831,10 @@ impl SchemaBuilder {
       return false;
     }
     let cap = limit.min(max_table_rows(core::mem::size_of::<T>()));
+    #[cfg(test)]
+    let cap = self
+      .raw_list_limit
+      .map_or(cap, |override_cap| cap.min(override_cap));
     if row_index(u64::try_from(len).unwrap_or(u64::MAX), cap).is_err() {
       self.table_refused = true;
       return false;
@@ -3214,13 +3222,15 @@ impl SchemaBuilder {
   ) where
     S: AsRef<[u8]>,
   {
-    let mut raw = match definition {
-      TypeDefinition::Scalar(def) => self.scalar(def, built_in),
+    let Some(mut raw) = (match definition {
+      TypeDefinition::Scalar(def) => Some(self.scalar(def, built_in)),
       TypeDefinition::Object(def) => self.object(def, built_in),
       TypeDefinition::Interface(def) => self.interface(def, built_in),
       TypeDefinition::Union(def) => self.union(def, built_in),
       TypeDefinition::Enum(def) => self.enumeration(def, built_in),
       TypeDefinition::InputObject(def) => self.input_object(def, built_in),
+    }) else {
+      return;
     };
     raw.description = self.describe(description, Head::Named(raw.name.sym));
     self.record_type(raw);
@@ -3280,61 +3290,112 @@ impl SchemaBuilder {
     raw
   }
 
-  fn object<S>(&mut self, def: &ObjectTypeDefinition<S>, built_in: bool) -> RawType
+  fn object<S>(&mut self, def: &ObjectTypeDefinition<S>, built_in: bool) -> Option<RawType>
   where
     S: AsRef<[u8]>,
   {
+    if let Some(list) = def.implements()
+      && !self.admit_raw_list::<Located>(list.interfaces().len(), MAX_TABLE_ROWS)
+    {
+      return None;
+    }
+    if let Some(fields) = def.fields_definition()
+      && !self.admit_raw_list::<RawField>(
+        fields.field_definitions().len(),
+        TableLimits::DEFAULT.fields,
+      )
+    {
+      return None;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::Object, built_in);
-    raw.implements = self.implements(def.implements());
+    raw.implements = self.implements(def.implements())?;
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Object);
-    raw.fields = self.fields(def.fields_definition());
-    raw
+    raw.fields = self.fields(def.fields_definition())?;
+    Some(raw)
   }
 
-  fn interface<S>(&mut self, def: &InterfaceTypeDefinition<S>, built_in: bool) -> RawType
+  fn interface<S>(&mut self, def: &InterfaceTypeDefinition<S>, built_in: bool) -> Option<RawType>
   where
     S: AsRef<[u8]>,
   {
+    if let Some(list) = def.implements()
+      && !self.admit_raw_list::<Located>(list.interfaces().len(), MAX_TABLE_ROWS)
+    {
+      return None;
+    }
+    if let Some(fields) = def.fields_definition()
+      && !self.admit_raw_list::<RawField>(
+        fields.field_definitions().len(),
+        TableLimits::DEFAULT.fields,
+      )
+    {
+      return None;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::Interface, built_in);
-    raw.implements = self.implements(def.implements());
+    raw.implements = self.implements(def.implements())?;
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Interface);
-    raw.fields = self.fields(def.fields_definition());
-    raw
+    raw.fields = self.fields(def.fields_definition())?;
+    Some(raw)
   }
 
-  fn union<S>(&mut self, def: &UnionTypeDefinition<S>, built_in: bool) -> RawType
+  fn union<S>(&mut self, def: &UnionTypeDefinition<S>, built_in: bool) -> Option<RawType>
   where
     S: AsRef<[u8]>,
   {
+    if let Some(list) = def.member_types()
+      && !self.admit_raw_list::<Located>(list.members().len(), MAX_TABLE_ROWS)
+    {
+      return None;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::Union, built_in);
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Union);
-    raw.members = self.members(def.member_types());
-    raw
+    raw.members = self.members(def.member_types())?;
+    Some(raw)
   }
 
-  fn enumeration<S>(&mut self, def: &EnumTypeDefinition<S>, built_in: bool) -> RawType
+  fn enumeration<S>(&mut self, def: &EnumTypeDefinition<S>, built_in: bool) -> Option<RawType>
   where
     S: AsRef<[u8]>,
   {
+    if let Some(values) = def.enum_values_definition()
+      && !self.admit_raw_list::<RawEnumValue>(
+        values.enum_value_definitions().len(),
+        TableLimits::DEFAULT.enum_values,
+      )
+    {
+      return None;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::Enum, built_in);
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Enum);
-    raw.enum_values = self.enum_values(def.enum_values_definition());
-    raw
+    raw.enum_values = self.enum_values(def.enum_values_definition())?;
+    Some(raw)
   }
 
-  fn input_object<S>(&mut self, def: &InputObjectTypeDefinition<S>, built_in: bool) -> RawType
+  fn input_object<S>(
+    &mut self,
+    def: &InputObjectTypeDefinition<S>,
+    built_in: bool,
+  ) -> Option<RawType>
   where
     S: AsRef<[u8]>,
   {
+    if let Some(fields) = def.fields_definition()
+      && !self.admit_raw_list::<RawInput>(
+        fields.input_value_definitions().len(),
+        TableLimits::DEFAULT.inputs,
+      )
+    {
+      return None;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::InputObject, built_in);
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::InputObject);
-    raw.input_fields = self.input_fields(def.fields_definition());
-    raw
+    raw.input_fields = self.input_fields(def.fields_definition())?;
+    Some(raw)
   }
 
   fn directive_definition<S>(
@@ -3345,13 +3406,26 @@ impl SchemaBuilder {
   ) where
     S: AsRef<[u8]>,
   {
+    if let Some(arguments) = def.arguments_definition()
+      && !self.admit_raw_list::<RawInput>(
+        arguments.input_value_definitions().len(),
+        TableLimits::DEFAULT.inputs,
+      )
+    {
+      return;
+    }
     let name = self.located(def.name());
     let description = self.describe(description, Head::Named(name.sym));
     let args = match def.arguments_definition() {
-      Some(arguments) => self.input_values(
-        arguments.input_value_definitions(),
-        DirectiveLocation::ArgumentDefinition,
-      ),
+      Some(arguments) => {
+        let Some(args) = self.input_values(
+          arguments.input_value_definitions(),
+          DirectiveLocation::ArgumentDefinition,
+        ) else {
+          return;
+        };
+        args
+      }
       None => Vec::new(),
     };
     let directives = self.directive_uses(def.directives(), DirectiveLocation::DirectiveDefinition);
@@ -3441,62 +3515,69 @@ impl SchemaBuilder {
   fn implements<S, C>(
     &mut self,
     implements: Option<&ImplementInterfaces<Name<S>, C>>,
-  ) -> Vec<Located>
+  ) -> Option<Vec<Located>>
   where
     S: AsRef<[u8]>,
     C: AsRef<[Name<S>]>,
   {
     let Some(list) = implements else {
-      return Vec::new();
+      return Some(Vec::new());
     };
     let entries = list.interfaces();
     if !self.admit_raw_list::<Located>(entries.len(), MAX_TABLE_ROWS) {
-      return Vec::new();
+      return None;
     }
-    entries
-      .iter()
-      .map(|name| {
-        // Interned from the borrowed slice: `to_owned()` stood here, which is an allocation and
-        // a copy of a caller-sized name per interface written, and the interner copies what it
-        // keeps anyway. The borrow is the argument's and not `self`'s, so nothing needed it.
-        let span = *name.as_span();
-        let document = self.document;
-        let sym = self.intern_name(name.source().as_ref());
-        Located {
-          sym,
-          span,
-          document,
-        }
-      })
-      .collect()
+    Some(
+      entries
+        .iter()
+        .map(|name| {
+          // Interned from the borrowed slice: `to_owned()` stood here, which is an allocation and
+          // a copy of a caller-sized name per interface written, and the interner copies what it
+          // keeps anyway. The borrow is the argument's and not `self`'s, so nothing needed it.
+          let span = *name.as_span();
+          let document = self.document;
+          let sym = self.intern_name(name.source().as_ref());
+          Located {
+            sym,
+            span,
+            document,
+          }
+        })
+        .collect(),
+    )
   }
 
-  fn members<S, C>(&mut self, members: Option<&UnionMemberTypes<Name<S>, C>>) -> Vec<Located>
+  fn members<S, C>(
+    &mut self,
+    members: Option<&UnionMemberTypes<Name<S>, C>>,
+  ) -> Option<Vec<Located>>
   where
     S: AsRef<[u8]>,
     C: AsRef<[Name<S>]>,
   {
     let Some(list) = members else {
-      return Vec::new();
+      return Some(Vec::new());
     };
     let entries = list.members();
     if !self.admit_raw_list::<Located>(entries.len(), MAX_TABLE_ROWS) {
-      return Vec::new();
+      return None;
     }
-    entries
-      .iter()
-      .map(|name| {
-        // The same removal as [`SchemaBuilder::implements`]'s, for the same reason.
-        let span = *name.as_span();
-        let document = self.document;
-        let sym = self.intern_name(name.source().as_ref());
-        Located {
-          sym,
-          span,
-          document,
-        }
-      })
-      .collect()
+    Some(
+      entries
+        .iter()
+        .map(|name| {
+          // The same removal as [`SchemaBuilder::implements`]'s, for the same reason.
+          let span = *name.as_span();
+          let document = self.document;
+          let sym = self.intern_name(name.source().as_ref());
+          Located {
+            sym,
+            span,
+            document,
+          }
+        })
+        .collect(),
+    )
   }
 
   /// Converts a directive list to owned form, tagging each usage with the position it was written
@@ -3822,53 +3903,59 @@ impl SchemaBuilder {
     answer.expect("the walk folds exactly one value into the answer")
   }
 
-  fn fields<S>(&mut self, fields: Option<&FieldsDefinition<S>>) -> Vec<RawField>
+  fn fields<S>(&mut self, fields: Option<&FieldsDefinition<S>>) -> Option<Vec<RawField>>
   where
     S: AsRef<[u8]>,
   {
     let Some(fields) = fields else {
-      return Vec::new();
+      return Some(Vec::new());
     };
     let entries = fields.field_definitions();
     if !self.admit_raw_list::<RawField>(entries.len(), TableLimits::DEFAULT.fields) {
-      return Vec::new();
+      return None;
     }
-    entries
-      .iter()
-      .map(|field| {
-        let name = self.located(field.name());
-        let description = self.describe(field.description(), Head::Named(name.sym));
-        let ty = self.type_ref(field.ty());
-        let args = match field.arguments_definition() {
-          Some(arguments) => self.input_values(
-            arguments.input_value_definitions(),
-            DirectiveLocation::ArgumentDefinition,
-          ),
-          None => Vec::new(),
-        };
-        let directives =
-          self.directive_uses(field.directives(), DirectiveLocation::FieldDefinition);
-        let deprecated = is_deprecated(&self.interner, &directives);
-        let deprecation = self.deprecation(field.directives(), name.sym);
-        RawField {
-          name,
-          ty,
-          args: args.into(),
-          directives,
-          deprecated,
-          description,
-          deprecation,
-        }
-      })
-      .collect()
+    let mut out = Vec::with_capacity(entries.len());
+    for field in entries {
+      if let Some(arguments) = field.arguments_definition()
+        && !self.admit_raw_list::<RawInput>(
+          arguments.input_value_definitions().len(),
+          TableLimits::DEFAULT.inputs,
+        )
+      {
+        return None;
+      }
+      let name = self.located(field.name());
+      let description = self.describe(field.description(), Head::Named(name.sym));
+      let ty = self.type_ref(field.ty());
+      let args = match field.arguments_definition() {
+        Some(arguments) => self.input_values(
+          arguments.input_value_definitions(),
+          DirectiveLocation::ArgumentDefinition,
+        )?,
+        None => Vec::new(),
+      };
+      let directives = self.directive_uses(field.directives(), DirectiveLocation::FieldDefinition);
+      let deprecated = is_deprecated(&self.interner, &directives);
+      let deprecation = self.deprecation(field.directives(), name.sym);
+      out.push(RawField {
+        name,
+        ty,
+        args: args.into(),
+        directives,
+        deprecated,
+        description,
+        deprecation,
+      });
+    }
+    Some(out)
   }
 
-  fn input_fields<S>(&mut self, fields: Option<&InputFieldsDefinition<S>>) -> Vec<RawInput>
+  fn input_fields<S>(&mut self, fields: Option<&InputFieldsDefinition<S>>) -> Option<Vec<RawInput>>
   where
     S: AsRef<[u8]>,
   {
     match fields {
-      None => Vec::new(),
+      None => Some(Vec::new()),
       Some(fields) => self.input_values(
         fields.input_value_definitions(),
         DirectiveLocation::InputFieldDefinition,
@@ -3885,74 +3972,81 @@ impl SchemaBuilder {
     &mut self,
     values: &[InputValueDefinition<S>],
     location: DirectiveLocation,
-  ) -> Vec<RawInput>
+  ) -> Option<Vec<RawInput>>
   where
     S: AsRef<[u8]>,
   {
     if !self.admit_raw_list::<RawInput>(values.len(), TableLimits::DEFAULT.inputs) {
-      return Vec::new();
+      return None;
     }
-    values
-      .iter()
-      .map(|value| {
-        let name = self.located(value.name());
-        let description = self.describe(value.description(), Head::Named(name.sym));
-        let ty = self.type_ref(value.ty());
-        let default_value = value
-          .default_value()
-          .map(|default| self.const_value(value.name(), default.value()));
-        let (default_text, default_root) = match value.default_value() {
-          Some(default) => self.print_default(default.value(), name.sym),
-          None => (Text::NONE, NO_DEFAULT),
-        };
-        let default = match &default_value {
-          None => DefaultKind::Absent,
-          Some(value) if matches!(value.shape, RawShape::Null) => DefaultKind::Null,
-          Some(_) => DefaultKind::NonNull,
-        };
-        let directives = self.directive_uses(value.directives(), location);
-        let deprecation = self.deprecation(value.directives(), name.sym);
-        RawInput {
-          name,
-          ty,
-          default,
-          default_value,
-          directives,
-          description,
-          deprecation,
-          default_text,
-          default_root,
-        }
-      })
-      .collect()
+    Some(
+      values
+        .iter()
+        .map(|value| {
+          let name = self.located(value.name());
+          let description = self.describe(value.description(), Head::Named(name.sym));
+          let ty = self.type_ref(value.ty());
+          let default_value = value
+            .default_value()
+            .map(|default| self.const_value(value.name(), default.value()));
+          let (default_text, default_root) = match value.default_value() {
+            Some(default) => self.print_default(default.value(), name.sym),
+            None => (Text::NONE, NO_DEFAULT),
+          };
+          let default = match &default_value {
+            None => DefaultKind::Absent,
+            Some(value) if matches!(value.shape, RawShape::Null) => DefaultKind::Null,
+            Some(_) => DefaultKind::NonNull,
+          };
+          let directives = self.directive_uses(value.directives(), location);
+          let deprecation = self.deprecation(value.directives(), name.sym);
+          RawInput {
+            name,
+            ty,
+            default,
+            default_value,
+            directives,
+            description,
+            deprecation,
+            default_text,
+            default_root,
+          }
+        })
+        .collect(),
+    )
   }
 
-  fn enum_values<S>(&mut self, values: Option<&EnumValuesDefinition<S>>) -> Vec<RawEnumValue>
+  fn enum_values<S>(
+    &mut self,
+    values: Option<&EnumValuesDefinition<S>>,
+  ) -> Option<Vec<RawEnumValue>>
   where
     S: AsRef<[u8]>,
   {
     let Some(values) = values else {
-      return Vec::new();
+      return Some(Vec::new());
     };
     let entries = values.enum_value_definitions();
     if !self.admit_raw_list::<RawEnumValue>(entries.len(), TableLimits::DEFAULT.enum_values) {
-      return Vec::new();
+      return None;
     }
-    entries
-      .iter()
-      .map(|value| {
-        let name = self.located(value.value());
-        let description = self.describe(value.description(), Head::Named(name.sym));
-        let directives = self.directive_uses(value.directives(), DirectiveLocation::EnumValue);
-        let deprecation = self.deprecation(value.directives(), name.sym);
-        RawEnumValue {
-          name,
-          directives,
-          description,
-          deprecation,
-        }
-      })
-      .collect()
+    Some(
+      entries
+        .iter()
+        .map(|value| {
+          let name = self.located(value.value());
+          let description = self.describe(value.description(), Head::Named(name.sym));
+          let directives = self.directive_uses(value.directives(), DirectiveLocation::EnumValue);
+          let deprecation = self.deprecation(value.directives(), name.sym);
+          RawEnumValue {
+            name,
+            directives,
+            description,
+            deprecation,
+          }
+        })
+        .collect(),
+    )
   }
 
   /// Flattens a type reference into a base name plus a wrapper word.
@@ -4058,36 +4152,104 @@ impl SchemaBuilder {
           raw.specified_by = self.specified_by(Some(def.directives()), target.sym);
         }
         TypeExtension::Object(def) => {
+          if let Some(list) = def.implements()
+            && !self.admit_raw_list::<Located>(list.interfaces().len(), MAX_TABLE_ROWS)
+          {
+            return;
+          }
+          if let Some(fields) = def.fields_definition()
+            && !self.admit_raw_list::<RawField>(
+              fields.field_definitions().len(),
+              TableLimits::DEFAULT.fields,
+            )
+          {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::Object);
-          raw.implements = self.implements(def.implements());
+          let Some(implements) = self.implements(def.implements()) else {
+            return;
+          };
+          raw.implements = implements;
           raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Object);
-          raw.fields = self.fields(def.fields_definition());
+          let Some(fields) = self.fields(def.fields_definition()) else {
+            return;
+          };
+          raw.fields = fields;
         }
         TypeExtension::Interface(def) => {
+          if let Some(list) = def.implements()
+            && !self.admit_raw_list::<Located>(list.interfaces().len(), MAX_TABLE_ROWS)
+          {
+            return;
+          }
+          if let Some(fields) = def.fields_definition()
+            && !self.admit_raw_list::<RawField>(
+              fields.field_definitions().len(),
+              TableLimits::DEFAULT.fields,
+            )
+          {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::Interface);
-          raw.implements = self.implements(def.implements());
+          let Some(implements) = self.implements(def.implements()) else {
+            return;
+          };
+          raw.implements = implements;
           raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Interface);
-          raw.fields = self.fields(def.fields_definition());
+          let Some(fields) = self.fields(def.fields_definition()) else {
+            return;
+          };
+          raw.fields = fields;
         }
         TypeExtension::Union(def) => {
+          if let Some(list) = def.member_types()
+            && !self.admit_raw_list::<Located>(list.members().len(), MAX_TABLE_ROWS)
+          {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::Union);
           raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Union);
-          raw.members = self.members(def.member_types());
+          let Some(members) = self.members(def.member_types()) else {
+            return;
+          };
+          raw.members = members;
         }
         TypeExtension::Enum(def) => {
+          if let Some(values) = def.enum_values_definition()
+            && !self.admit_raw_list::<RawEnumValue>(
+              values.enum_value_definitions().len(),
+              TableLimits::DEFAULT.enum_values,
+            )
+          {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::Enum);
           raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Enum);
-          raw.enum_values = self.enum_values(def.enum_values_definition());
+          let Some(enum_values) = self.enum_values(def.enum_values_definition()) else {
+            return;
+          };
+          raw.enum_values = enum_values;
         }
         TypeExtension::InputObject(def) => {
+          if let Some(fields) = def.fields_definition()
+            && !self.admit_raw_list::<RawInput>(
+              fields.input_value_definitions().len(),
+              TableLimits::DEFAULT.inputs,
+            )
+          {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::InputObject);
           raw.directives = self.directive_uses(def.directives(), DirectiveLocation::InputObject);
-          raw.input_fields = self.input_fields(def.fields_definition());
+          let Some(input_fields) = self.input_fields(def.fields_definition()) else {
+            return;
+          };
+          raw.input_fields = input_fields;
         }
       },
       TypeSystemExtension::Directive(def) => {
