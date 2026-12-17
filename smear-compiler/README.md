@@ -48,13 +48,13 @@ its `rowan_0_17` and `std` features; this crate declares no feature for it.
 | `bytes_1` | The analyzer reads `bytes::Bytes` sources, from `bytes` 1. Implies no tier and no compiler | |
 | `bstr_1` | The analyzer reads `bstr::BStr` sources, from `bstr` 1. Implies no tier and no compiler | |
 | `hipstr_0_8` | The analyzer reads the `hipstr::{HipStr, HipByt}` sources, from `hipstr` 0.8. Implies no tier and no compiler | |
-| `smol-bytes_0_2` | The analyzer reads the smol-bytes 0.2 sources. Implies no tier and no compiler | |
+| `packvec_0_1` | The analyzer reads the packvec 0.1 sources. Implies no tier and no compiler | |
 | `test-support` | `graphqlx::test_support`: a hidden door to the crate-private model builder, and to analyses of the models it builds, for `smear`'s own tests. Not API; `smear`'s `test-support` forwards it | |
 
 No feature but `default` switches a tier on, so a `default-features = false` consumer names `std`
 or `alloc` itself. Each source feature forwards `smear-parser`'s of the same name weakly: it pulls
 no parser of its own, and without `graphqlx` it compiles nothing more. `bytes`, `bstr`, `hipstr` and
-`smol-bytes` are aliases for the current version: each enables its versioned feature and nothing
+`packvec` are aliases for the current version: each enables its versioned feature and nothing
 else.
 
 What each combination compiles:
@@ -62,7 +62,7 @@ What each combination compiles:
 | Features | Compiled | Dependencies beyond `tokora` and `derive_more` |
 |---|---|---|
 | none | `schema::diagnostic` and `schema::builtin` | none |
-| a tier | adds the schema representation and its owned text | smol-bytes, where the target has pointer-width atomics |
+| a tier | adds the schema representation and its owned text | packvec, and `typenum` under it, where the target has pointer-width atomics |
 | a tier and `graphql` | adds the builder and the validator | `smear-parser`, and `smear-lexer` under it |
 | a tier and `introspection` | adds `schema::introspection` as well | the same |
 | a tier and `graphqlx` | adds the analyzer | `smear-lexer` and `smear-parser` |
@@ -76,7 +76,7 @@ Three consumers, and they do not want the same thing:
 - **`graphql-proto` reads one** at execution time, and **`smear-derive` will generate from one**.
   Neither needs a front end, so both depend on this crate with `default-features = false` and a
   tier, `std` or `alloc`, and get a `core` + `alloc` representation with `tokora` as its
-  dependency, plus smol-bytes on a target with pointer-width atomics, for the owned text the crate
+  dependency, plus packvec on a target with pointer-width atomics, for the owned text the crate
   shares with `graphql-proto`.
 
 The representation needs nothing but `core` and `alloc`, and that is a build rather than a claim:

@@ -386,6 +386,27 @@ All notable changes to Smear are documented in this file.
   bits: a state built from one above 4,294,967,295, `SyntacticLimits::unlimited()`'s among them,
   refuses past 4,294,967,295 open brackets, and its `limits()`, which now answers the limits by
   value, reads back 4,294,967,295 as the ceiling.
+- `smear-lexer`!, `smear-parser`!, `smear-compiler`! and `smear`!: smol-bytes support is removed.
+  The features `smol-bytes` and `smol-bytes_0_2`, the dependency, and the four source types
+  `smol_bytes::shared::Bytes`, `smol_bytes::compact::Bytes`, `smol_bytes::Utf8Bytes` and
+  `smol_bytes::compact::Utf8Bytes` go in every member, with the `SMOL_BYTES_0_2` witness of each
+  `__features`. A source held in one of them moves to packvec; see the next entry.
+- `smear-lexer`, `smear-parser`, `smear-compiler` and `smear`: packvec 0.1 is a source, under the
+  features `packvec_0_1` and its alias `packvec`, which forward to `tokora/packvec_0_1` as the
+  smol-bytes features did. Its byte vector `packvec::Vec<u8, S>` is a byte source and its UTF-8
+  handle `packvec::Utf8Vec<S>` a text source, each at every inline budget `S`, so the default
+  `packvec::Vec<u8>` and `packvec::Utf8Bytes` are two of the many sources it reads. The syntactic
+  layers, the lossless sources and the analyzer's `SourceText` read them, and both lexers
+  tokenize them. The lossless lexer copies each token into the handle, so it takes the budgets that
+  are `packvec::SharedSize`, which hold a token of any length: a one-word budget such as
+  `Utf8BytesN<8>` is refused at compile time, in both dialects, and does not panic on a long token.
+- `smear-compiler`: the owned text behind `FrozenStr` and `StrBuf`, where the target has
+  pointer-width atomics, is packvec's `Utf8BytesN<64>` and `Utf8BytesMutN<64>` in place of
+  smol-bytes 0.2's `Utf8Bytes` and `Utf8BytesMut`. It keeps 62 bytes inline, pinned by a
+  compile-time assertion, and a clone past that still shares one buffer. The `Box<str>` arm for
+  targets without the atomics is unchanged.
+- Until tokora 0.14 ships, the workspace depends on `tokora` by git, on its `main` branch, which
+  holds the `packvec_0_1` feature these features forward to.
 - `graphql-proto` and `smear`: the draft §7.2.1 JSON writer moves from `smear` into
   `graphql-proto` as `graphql_proto::json`, and `smear::json` re-exports it whole, so every
   `smear::json` path is unchanged. `WriteJson`, `write_response` and `write_request_error_result`
@@ -438,7 +459,7 @@ All notable changes to Smear are documented in this file.
     with them.
   - **Features.** `smear-schema/build` is `smear-compiler/graphql`, which compiles the draft §3
     builder and the draft §5 validator, and `introspection` implies it. `graphqlx` compiles the
-    analyzer; its source features `bytes_1`, `bstr_1`, `hipstr_0_8` and `smol-bytes_0_2`, their
+    analyzer; its source features `bytes_1`, `bstr_1` and `hipstr_0_8`, their
     aliases and `test-support` keep their names, and each source feature forwards `smear-parser`'s
     weakly. No feature implies a tier, and the parser and the lexer are in the graph only with
     `graphql` or `graphqlx`, so `graphql-proto`, which takes the crate with no feature, gets the
@@ -466,7 +487,7 @@ All notable changes to Smear are documented in this file.
   refused, so a misspelt one cannot leave a default in place. `smear/serde` forwards it, and
   implies neither `proto` nor a tier.
 - `graphql-proto` and `smear-compiler`: a tier brings dependencies. `graphql-proto` depends on
-  `indexmap` with either tier and on foldhash with `alloc`, and `smear-compiler` on smol-bytes 0.2
+  `indexmap` with either tier and on foldhash with `alloc`, and `smear-compiler` on packvec 0.1
   with either tier where the target has pointer-width atomics. A build with no tier compiles none
   of them.
 - `smear-lexer`!: `BracedUnicodeEscapeError::TooManyDigits` carries a `TooManyDigits`, exported with
@@ -605,7 +626,7 @@ All notable changes to Smear are documented in this file.
   `SyntaxTree`: no other crate implements them. Each dialect names its two layers `Syntactic` and
   `Lossless` and gives them the trait's methods as inherent methods. The syntactic layer reads
   exactly the sources its lexer reads: `str`, `[u8]`, and behind their features `BStr`, `Bytes`,
-  `HipStr`, `HipByt` and the four smol-bytes forms, and `&str` as the source itself is not one. It
+  `HipStr`, `HipByt` and the packvec forms, and `&str` as the source itself is not one. It
   lends each error of a text it rejects. The lossless layer reads `str`, and answers `Refused`
   before any scan for a text past `Refused::MAX_SOURCE_LEN`. It lends every error its tree keeps
   at error severity but a token-budget member the grammar wrote, one `invalid-syntax` error for
@@ -920,16 +941,14 @@ All notable changes to Smear are documented in this file.
     door to the crate-private model builder for smear's own tests; it is not API, and its
     `type_arguments` is gone, `Application::ty_args` answering what it answered.
   - The module's documentation is the reference for every phase, rule, code and limit.
-- `smear`!, `smear-lexer`! and `smear-parser`!: the five features
-  that enable an optional dependency are versioned, as tokora's are, and the
-  dependency is named with its version. `bytes`, `bstr`, `hipstr`, `smol-bytes`
-  and `rowan` become `bytes_1`, `bstr_1`, `hipstr_0_8`, `smol-bytes_0_2` and
-  `rowan_0_17`; the unversioned names remain as aliases that float with the
-  current major, each enabling its versioned feature and nothing else, so code
-  gated on them is unaffected. The optional dependencies are keyed by the
-  versioned name too (`bytes_1`, `bstr_1`, `hipstr_0_8`, `smol-bytes_0_2`,
-  `rowan_0_17`), so a downstream crate that named smear's optional dependency by
-  its old key (`smear/dep:bytes` style, or a `[patch]`) must respell it.
+- `smear`!, `smear-lexer`! and `smear-parser`!: the four features that enable an optional dependency
+  are versioned, as tokora's are, and the dependency is named with its version. `bytes`, `bstr`,
+  `hipstr` and `rowan` become `bytes_1`, `bstr_1`, `hipstr_0_8` and `rowan_0_17`; the unversioned
+  names remain as aliases that float with the current major, each enabling its versioned feature and
+  nothing else, so code gated on them is unaffected. The optional dependencies are keyed by the
+  versioned name too (`bytes_1`, `bstr_1`, `hipstr_0_8`, `rowan_0_17`), so a downstream crate that
+  named smear's optional dependency by its old key (`smear/dep:bytes` style, or a `[patch]`) must
+  respell it.
 - `smear-lexer`: string literals in byte sources (`[u8]`, `Bytes`, `BStr`,
   `HipByt`) must be well-formed UTF-8. Ill-formed content is refused with
   `StringError::UnsupportedCharacter`, carrying each sequence's span, for the
@@ -952,29 +971,20 @@ All notable changes to Smear are documented in this file.
   directives included. An extension that adds directives alone still builds.
 - `smear-compiler`: `SchemaErrorKind::UnreadableText` is no longer reachable from
   a parsed document. The kind is kept.
-- Builds on tokora, pinned by git to `main` at `34ed789e` (tokora#384, #388, #389, #390, #393, #394 and #399 merged) until tokora 0.14.0
-  is published, and on smol-bytes 0.2. Paths through the `smear::lexer::tokora`
-  re-export follow the layout tokora adopted in 0.12. The `smol-bytes` feature
-  of `smear`, `smear-lexer` and `smear-parser` now enables tokora's
-  `smol-bytes_0_2` integration instead of `smol_bytes_0_1`, so the four
-  smol-bytes source types are smol-bytes 0.2's. Supersedes #235.
+- Builds on tokora, which the workspace depends on by git, on its `main` branch (tokora#384, #388,
+  #389, #390, #393, #394 and #399 merged there), until tokora 0.14.0 is published. Paths through the
+  `smear::lexer::tokora` re-export follow the layout tokora adopted in 0.12. Supersedes #235.
 - `smear-parser`!: the token-extent span vocabulary leaves `combinator`: `extent_start`,
   `extent_end`, `extent_since`, `TokenSpanned` and `TokenSpannedExt`. tokora 0.13.2's trimmed
   spans give the same answers, and the parsers now use them: `ParseInput::spanned_trimmed` for
   `.token_spanned()`, `InputRef::cursor_trimmed` and `InputRef::span_since_trimmed` for the start
   and the span, and `InputRef::span().end()` for `extent_end`. Every span the parsers report is
-  unchanged. The workspace pins tokora to `main` at `34ed789e` by git until 0.14.0.
+  unchanged. The workspace depends on tokora by git, on its `main` branch, until 0.14.0.
 - **Diagnostics follow tokora 0.13: label and help text is borrowed from the
   diagnostic.** `Diagnose::label` on every smear error type returns
   `Option<Label<'_>>`; `primary_label` and `help` are unchanged in what they
   return, and no smear diagnostic composes a label or help text yet. A caller
   that named the type `Label` writes `Label<'_>`.
-- `smear-lexer`, `smear-parser` and `smear`: under `smol-bytes`, the four
-  smol-bytes 0.2 types (`Bytes` and `Utf8Bytes`, each shared and compact) are
-  now accepted as sources by both dialects' syntactic lexers and parsers, and as
-  slice types by both dialects' lossless lexers. The two `Bytes` are byte
-  sources and are held to the UTF-8 rule for string literals and comments; the
-  two `Utf8Bytes` are text sources, like `str` and `HipStr`.
 - `smear-compiler`: `Rule::NoSchemaIntrospection`, an opt-in policy rule that
   refuses every `__schema` and `__type` field selection an operation reaches,
   at the field's name. It is the policy graphql-js ships as
@@ -1256,8 +1266,8 @@ All notable changes to Smear are documented in this file.
   `introspection`, …) never switches a tier on, so such a consumer names `std`
   or `alloc` itself; with neither the build compiles and lacks those items.
 - `smear`!, `smear-lexer` and `smear-parser`!: a feature
-  that enables an optional dependency implies no tier. `bytes_1`, `hipstr_0_8`
-  and `smol-bytes_0_2` do not imply `alloc`, although each of those crates
+  that enables an optional dependency implies no tier. `bytes_1` and `hipstr_0_8`
+  do not imply `alloc`, although each of those crates
   links `alloc` itself, and `rowan_0_17` no longer implies `std`. So a
   `default-features = false` consumer names `std` or `alloc` beside a source
   feature, and `std` beside `rowan_0_17`: the lossless tower is gated on `std`.
