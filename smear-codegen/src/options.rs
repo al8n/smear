@@ -279,9 +279,28 @@ impl BaseNames {
   }
 
   /// The same names, with the base's file at `path`.
+  ///
+  /// # Panics
+  ///
+  /// If `path` does not name a `.graphqlx` file: a name before the extension, `.graphqlx` itself,
+  /// and nothing after it. The base's text is GraphQLx, which writes its built-ins as paths such as
+  /// `^::alloc::string`, and a `.graphql` name would call it GraphQL. smear reads every file of a
+  /// package as GraphQLx, so the name decides nothing in the analysis; it is refused so that the
+  /// file says what it holds.
   #[must_use]
   pub fn with_file(mut self, path: impl Into<String>) -> Self {
-    self.file = path.into();
+    let path = path.into();
+    let named = path
+      .rsplit('/')
+      .next()
+      .and_then(|name| name.strip_suffix(".graphqlx"))
+      .is_some_and(|stem| !stem.is_empty());
+    assert!(
+      named,
+      "`BaseNames::with_file({path:?})`: the base's file is a `.graphqlx` file, since its text is \
+       GraphQLx: give it a name that ends in `.graphqlx`"
+    );
+    self.file = path;
     self
   }
 

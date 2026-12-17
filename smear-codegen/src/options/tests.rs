@@ -236,3 +236,26 @@ fn gen_is_refused_in_a_derive() {
   path.segments[0].ident = Ident::new("gen", Span::call_site());
   let _ = Derives::new().with_structs([path]);
 }
+
+#[test]
+fn the_bases_file_is_a_graphqlx_file() {
+  // smear reads a `.graphql` file as GraphQLx all the same, but the base's text is GraphQLx, and a
+  // file's name says what it holds.
+  for path in [
+    "codegen.graphql",
+    "codegen",
+    ".graphqlx",
+    "sub/.graphqlx",
+    "codegen.graphqlx.bak",
+    "codegen.GRAPHQLX",
+    "",
+  ] {
+    assert!(
+      catch_unwind(|| BaseNames::new().with_file(path)).is_err(),
+      "`with_file({path:?})` is accepted"
+    );
+  }
+  for path in ["codegen.graphqlx", "sub/codegen.graphqlx", "a.b.graphqlx"] {
+    assert_eq!(BaseNames::new().with_file(path).file(), path);
+  }
+}
