@@ -303,13 +303,18 @@ definition_parser!(
       SimpleSpan,
     > = type_system_definition_or_extension
       .repeated_while::<_, U1>(decide_type_system_definition_or_extension_head::<Src, Ctx>)
-      .at_least(1)
       .collect_with(Vec::new())
       .map(
         |definitions: Vec<TypeSystemDefinitionOrExtension<GraphqlSlice<'inp, Src>>>| definitions,
       )
       .spanned_trimmed()
       .parse_input(inp)?;
+    if definitions.is_empty() {
+      return refuse_empty_document(
+        inp,
+        Expectation::Production("a type-system definition or an extension"),
+      );
+    }
     Ok(TypeSystemDocument::new(span, definitions))
   }
 );

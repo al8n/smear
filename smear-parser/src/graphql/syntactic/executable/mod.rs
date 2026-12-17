@@ -28,7 +28,7 @@ use tokora::{
 use super::{
   GraphqlError, GraphqlInput, GraphqlLexer, GraphqlSlice, GraphqlToken,
   directive::{const_directives, directives},
-  fragment_name, peeks_where,
+  fragment_name, peeks_where, refuse_empty_document,
   selection::{selection_set, type_condition},
   ty::ty,
   value::default_value,
@@ -807,11 +807,13 @@ executable_parser!(
       SimpleSpan,
     > = executable_definition
       .repeated_while::<_, U1>(decide_executable_definition_head::<Src, Ctx>)
-      .at_least(1)
       .collect_with(Vec::new())
       .map(|definitions: Vec<DescribedExecutableDefinition<GraphqlSlice<'inp, Src>>>| definitions)
       .spanned_trimmed()
       .parse_input(inp)?;
+    if definitions.is_empty() {
+      return refuse_empty_document(inp, Expectation::ExecutableDefinition);
+    }
     Ok(ExecutableDocument::new(span, definitions))
   }
 );

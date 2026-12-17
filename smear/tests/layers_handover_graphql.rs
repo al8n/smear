@@ -98,7 +98,7 @@ fn the_syntactic_layer_lends_what_it_rejects() {
 
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 mod lossless {
-  use core::ops::ControlFlow;
+  use core::ops::{ControlFlow, Range};
   use std::path::PathBuf;
 
   use smear::{
@@ -106,14 +106,16 @@ mod lossless {
     lexer::{SyntaxErrorKind, limits::LosslessLimits},
     parser::{
       graphql::{
-        Lossless, Syntactic,
-        error::GraphqlError,
-        lossless::{GraphqlLosslessErrorValue, Parse},
+        GraphQL, Lossless, Syntactic,
+        ast::Document,
+        error::{GraphqlError, GraphqlErrors},
+        lossless::{GraphqlLosslessErrorValue, Parse, parse_document},
+        syntactic::{GraphqlLexer, document},
       },
       layer::from_fn,
     },
   };
-  use tokora::emitter::Severity;
+  use tokora::{Parse as _, Parser, emitter::Severity};
 
   use super::corpus;
 
@@ -602,6 +604,205 @@ mod lossless {
       "what the layers say about a single mistake moved; read each row that differs before \
        recording it in tests/golden/layers_census.txt"
     );
+  }
+
+  /// The syntactic layer's first error for `text` at the mixed document root: its code and its
+  /// primary span.
+  fn syntactic_first_mixed(text: &str) -> Option<(String, Range<usize>)> {
+    let parsed: Result<Document<&str>, GraphqlErrors<&str>> = Parser::with_parser::<
+      '_,
+      GraphqlLexer<'_, str>,
+      Document<&str>,
+      GraphqlErrors<&str>,
+      _,
+      GraphQL,
+    >(document)
+    .parse_str(text);
+    let errors = parsed.err()?;
+    let error = errors.iter().next()?;
+    let span = error.primary().span();
+    Some((
+      error.code().as_str().to_string(),
+      span.map_or(0, |span| span.start())..span.map_or(0, |span| span.end()),
+    ))
+  }
+
+  /// The span of the first error diagnostic of `parse`, in the order it holds them.
+  fn first_error_span(parse: &Parse) -> Option<Range<usize>> {
+    parse
+      .diagnostics()
+      .iter()
+      .find(|diagnostic| diagnostic.severity() == Severity::Error)
+      .map(|diagnostic| diagnostic.span())
+  }
+
+  /// The code and primary span of the first error by position in `errors`.
+  fn first_code_and_span<E: Diagnose>(errors: &[E]) -> Option<(String, Range<usize>)> {
+    first(errors).map(|seen| (seen.code, seen.start..seen.end))
+  }
+
+  /// Every plain GraphQL collection the grammar requires to hold something reports the same first
+  /// error code and span in both layers when empty (or missing its first directive location):
+  /// arguments definition, fields definition, input fields definition, enum values definition,
+  /// root operation types, directive locations, and selection set.
+  #[test]
+  fn an_empty_required_collection_is_one_code_in_both_layers() {
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+    const END: &str = "smear::syntax::unexpected-end-of-input";
+
+    // Type-system productions (also checked at the mixed root).
+    for (text, code, at) in [
+      ("type T {\n  f(): Int\n}", UNEXPECTED, 13..14),
+      ("directive @d() on FIELD", UNEXPECTED, 13..14),
+      ("type T {}", UNEXPECTED, 8..9),
+      ("type T { }", UNEXPECTED, 9..10),
+      ("interface I {}", UNEXPECTED, 13..14),
+      ("extend type T {}", UNEXPECTED, 15..16),
+      ("extend interface I {}", UNEXPECTED, 20..21),
+      ("input I {}", UNEXPECTED, 9..10),
+      ("extend input I {}", UNEXPECTED, 16..17),
+      ("enum E {}", UNEXPECTED, 8..9),
+      ("extend enum E {}", UNEXPECTED, 15..16),
+      ("schema {}", UNEXPECTED, 8..9),
+      ("extend schema {}", UNEXPECTED, 15..16),
+      ("directive @d on NOWHERE", UNEXPECTED, 16..23),
+      ("directive @d on | NOWHERE", UNEXPECTED, 18..25),
+      ("directive @d on {", UNEXPECTED, 16..17),
+      ("directive @d on", END, 15..15),
+      ("directive @d on |", END, 17..17),
+      ("directive @d on FIELD |", END, 23..23),
+    ] {
+      let (lossless, _, _, _, _) = answer!(type_system_document, text);
+      let mut syntactic: Vec<GraphqlError<&str>> = Vec::new();
+      let _ = Syntactic::new().type_system_document(text, &mut syntactic);
+      let expected = Some((String::from(code), at.clone()));
+      assert_eq!(first_code_and_span(&lossless), expected, "lossless: {text}");
+      assert_eq!(
+        first_code_and_span(&syntactic),
+        expected,
+        "syntactic: {text}"
+      );
+      assert_eq!(
+        first_error_span(&parse_document(text)),
+        Some(at.clone()),
+        "mixed lossless: {text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text),
+        expected,
+        "mixed syntactic: {text}"
+      );
+    }
+
+    // Executable selection-set witnesses (also checked at the mixed root).
+    for (text, at) in [
+      ("{}", 1..2),
+      ("{ }", 2..3),
+      ("query { f {} }", 11..12),
+      ("query {}", 7..8),
+      ("fragment F on T {}", 17..18),
+      ("query { ... on T {} }", 18..19),
+      ("query { ... {} }", 13..14),
+    ] {
+      let (lossless, _, _, _, _) = answer!(executable_document, text);
+      let mut syntactic: Vec<GraphqlError<&str>> = Vec::new();
+      let _ = Syntactic::new().executable_document(text, &mut syntactic);
+      let expected = Some((String::from(UNEXPECTED), at.clone()));
+      assert_eq!(first_code_and_span(&lossless), expected, "lossless: {text}");
+      assert_eq!(
+        first_code_and_span(&syntactic),
+        expected,
+        "syntactic: {text}"
+      );
+      assert_eq!(
+        first_error_span(&parse_document(text)),
+        Some(at.clone()),
+        "mixed lossless: {text}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text),
+        expected,
+        "mixed syntactic: {text}"
+      );
+    }
+  }
+
+  /// An empty document reports `unexpected-end-of-input` in both layers at all three plain
+  /// GraphQL roots (`document`, `type_system_document`, `executable_document`). On empty text both
+  /// layers also agree on `0..0`; on trivia-only text the lossless layer points past the trivia
+  /// while the syntactic layer points at its last committed end (`0..0`).
+  #[test]
+  fn an_empty_document_is_one_code_in_both_layers() {
+    const END: &str = "smear::syntax::unexpected-end-of-input";
+
+    let (lossless_schema, _, _, _, _) = answer!(type_system_document, "");
+    let mut syntactic_schema: Vec<GraphqlError<&str>> = Vec::new();
+    let _ = Syntactic::new().type_system_document("", &mut syntactic_schema);
+    assert_eq!(
+      first_code_and_span(&lossless_schema),
+      Some((String::from(END), 0..0))
+    );
+    assert_eq!(
+      first_code_and_span(&syntactic_schema),
+      Some((String::from(END), 0..0))
+    );
+
+    let (lossless_query, _, _, _, _) = answer!(executable_document, "");
+    let mut syntactic_query: Vec<GraphqlError<&str>> = Vec::new();
+    let _ = Syntactic::new().executable_document("", &mut syntactic_query);
+    assert_eq!(
+      first_code_and_span(&lossless_query),
+      Some((String::from(END), 0..0))
+    );
+    assert_eq!(
+      first_code_and_span(&syntactic_query),
+      Some((String::from(END), 0..0))
+    );
+
+    assert_eq!(first_error_span(&parse_document("")), Some(0..0));
+    assert_eq!(syntactic_first_mixed(""), Some((String::from(END), 0..0)));
+
+    for text in ["# comment\n", "  \n"] {
+      let end = text.len();
+      let (lossless_schema, _, _, _, _) = answer!(type_system_document, text);
+      let mut syntactic_schema: Vec<GraphqlError<&str>> = Vec::new();
+      let _ = Syntactic::new().type_system_document(text, &mut syntactic_schema);
+      assert_eq!(
+        first_code_and_span(&lossless_schema),
+        Some((String::from(END), end..end)),
+        "{text:?}"
+      );
+      assert_eq!(
+        first_code_and_span(&syntactic_schema),
+        Some((String::from(END), 0..0)),
+        "{text:?}"
+      );
+
+      let (lossless_query, _, _, _, _) = answer!(executable_document, text);
+      let mut syntactic_query: Vec<GraphqlError<&str>> = Vec::new();
+      let _ = Syntactic::new().executable_document(text, &mut syntactic_query);
+      assert_eq!(
+        first_code_and_span(&lossless_query),
+        Some((String::from(END), end..end)),
+        "{text:?}"
+      );
+      assert_eq!(
+        first_code_and_span(&syntactic_query),
+        Some((String::from(END), 0..0)),
+        "{text:?}"
+      );
+
+      assert_eq!(
+        first_error_span(&parse_document(text)),
+        Some(end..end),
+        "{text:?}"
+      );
+      assert_eq!(
+        syntactic_first_mixed(text),
+        Some((String::from(END), 0..0)),
+        "{text:?}"
+      );
+    }
   }
 
   // ── The message bound ──────────────────────────────────────────────────────────────────────

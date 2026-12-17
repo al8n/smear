@@ -13,7 +13,7 @@
 
 use smear_lexer::graphql::{
   ContextualKeyword,
-  syntactic::{SyntacticLexer, SyntacticToken},
+  syntactic::{SyntacticLexer, SyntacticToken, SyntacticTokenKind},
 };
 use tokora::{
   ErrorOf, InputRef, Lexer, ParseAttempt, ParseContext, SimpleSpan, Slice, Source,
@@ -254,4 +254,62 @@ where
   F: Fn(&GraphqlToken<'inp, Src>) -> bool,
 {
   inp.head_satisfies(pred)
+}
+
+/// Refuses an empty delimited collection on the failure path, reporting its closer as an
+/// unexpected token against `expected` — the code and span the lossless layer reports there.
+///
+/// Called only after an unbounded delimited repetition returns zero elements, so valid input pays
+/// no upfront lookahead. When `inp.span().start() <= span.start()`, either the opener or the
+/// closer was absent (reachable only under an accepting emitter after tokora has already recorded
+/// a wrong-opener or unclosed-delimiter diagnostic); no closer exists to blame, so this returns
+/// `Ok(())`.
+#[cold]
+#[inline(never)]
+fn refuse_empty_delimited<'inp, Src, Ctx>(
+  inp: &GraphqlInput<'inp, '_, Src, Ctx>,
+  span: SimpleSpan,
+  closer: SyntacticTokenKind,
+  expected: Expectation,
+) -> Result<(), GraphqlError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlLexer<'inp, Src>:
+    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
+  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
+{
+  let closer_span = inp.span();
+  if closer_span.start() > span.start() {
+    return Err(DialectGraphqlError::unexpected_token(closer, expected, closer_span).into());
+  }
+  Ok(())
+}
+
+/// Refuses an empty document root on the failure path, reporting an unexpected end of input
+/// against `expected` where the first definition would stand — the code the lossless layer
+/// reports there.
+///
+/// Called only after the root repetition returns zero definitions, so valid input pays no upfront
+/// lookahead.
+#[cold]
+#[inline(never)]
+fn refuse_empty_document<'inp, Src, Ctx, T>(
+  inp: &GraphqlInput<'inp, '_, Src, Ctx>,
+  expected: Expectation,
+) -> Result<T, GraphqlError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlLexer<'inp, Src>:
+    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
+  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
+{
+  let offset = *inp.offset();
+  Err(
+    DialectGraphqlError::maybe_unexpected_token(None, expected, SimpleSpan::new(offset, offset))
+      .into(),
+  )
 }

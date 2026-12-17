@@ -1500,3 +1500,58 @@ fn a_rejected_definition_head_names_the_production_it_expected() {
     assert_eq!(rendered, expected, "{what}");
   }
 }
+
+/// Under an accepting (`Verbose`) emitter, an empty delimited collection still reports its closer
+/// as an unexpected token, while an unclosed opener (`{`) or a bare closer (`}`) keeps tokora's
+/// primary diagnostic without fabricating a closer token at the opener's span.
+#[test]
+fn empty_delimited_under_verbose_emitter_refuses_only_closed_empty_pairs() {
+  use tokora::{ParserContext, cache::DefaultCache, emitter::Verbose};
+
+  type Lx<'inp> = GraphqlLexer<'inp, str>;
+  type Vx<'inp> = ParserContext<
+    'inp,
+    Lx<'inp>,
+    Verbose<GraphqlErrors<&'inp str>, SimpleSpan, GraphQL>,
+    DefaultCache<'inp, Lx<'inp>>,
+    GraphQL,
+  >;
+
+  fn drive_verbose<'inp, O>(
+    f: impl for<'c> FnMut(
+      &mut GraphqlInput<'inp, 'c, str, Vx<'inp>>,
+    ) -> Result<O, GraphqlErrors<&'inp str>>,
+    src: &'inp str,
+  ) -> Result<O, GraphqlErrors<&'inp str>> {
+    Parser::with_parser_and_context::<'inp, Lx<'inp>, O, Vx<'inp>, _, GraphQL>(
+      f,
+      ParserContext::of(Verbose::default()),
+    )
+    .parse_str(src)
+  }
+
+  // Closed empty pair `{}`: refused at `}` (`1..2`).
+  let err = drive_verbose(|inp| FieldsDefinition::<_>::graphql(inp).map(|_| ()), "{}")
+    .expect_err("empty `{}` must still fail under Verbose");
+  let first = err.iter().next().expect("one error");
+  assert_eq!(first.span(), SimpleSpan::new(1, 2));
+  assert!(matches!(
+    first.data(),
+    ErrorData::UnexpectedToken(token)
+      if token.found() == Some(&SyntacticTokenKind::RBrace)
+        && token.expected() == &Expectation::Name
+  ));
+
+  // Unclosed `{` and bare `}`: tokora already records `Unclosed` / unexpected-opener in `Verbose`,
+  // and `refuse_empty_delimited` must not fabricate a closer error at `0..1`.
+  for source in ["{", "   {", "}", "   }"] {
+    let parsed = drive_verbose(
+      |inp| FieldsDefinition::<_>::graphql(inp).map(|_| ()),
+      source,
+    );
+    assert!(
+      parsed.is_ok(),
+      "{source:?}: Verbose must keep its recorded diagnostic rather than fabricating a closer error"
+    );
+  }
+}

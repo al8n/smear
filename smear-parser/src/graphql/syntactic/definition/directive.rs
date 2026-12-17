@@ -1,6 +1,7 @@
 //! SDL directive definition and location parsing.
 
 use super::*;
+use crate::combinator::{pipe, try_pipe};
 
 /// Maps a location keyword onto its [`Location`], or `None` when the keyword names none.
 ///
@@ -54,58 +55,6 @@ pub(crate) fn classify_location(keyword: ContextualKeyword, span: SimpleSpan) ->
   })
 }
 
-#[inline]
-fn is_location_keyword(keyword: ContextualKeyword) -> bool {
-  matches!(
-    keyword,
-    ContextualKeyword::QueryLocation
-      | ContextualKeyword::MutationLocation
-      | ContextualKeyword::SubscriptionLocation
-      | ContextualKeyword::FieldLocation
-      | ContextualKeyword::FragmentDefinitionLocation
-      | ContextualKeyword::FragmentSpreadLocation
-      | ContextualKeyword::InlineFragmentLocation
-      | ContextualKeyword::VariableDefinitionLocation
-      | ContextualKeyword::SchemaLocation
-      | ContextualKeyword::ScalarLocation
-      | ContextualKeyword::ObjectLocation
-      | ContextualKeyword::FieldDefinitionLocation
-      | ContextualKeyword::ArgumentDefinitionLocation
-      | ContextualKeyword::InterfaceLocation
-      | ContextualKeyword::UnionLocation
-      | ContextualKeyword::EnumLocation
-      | ContextualKeyword::EnumValueLocation
-      | ContextualKeyword::InputObjectLocation
-      | ContextualKeyword::InputFieldDefinitionLocation
-      | ContextualKeyword::DirectiveDefinitionLocation
-  )
-}
-
-fn decide_directive_location_tail<'inp, Src, Ctx>(
-  mut peeked: Peeked<'_, 'inp, GraphqlLexer<'inp, Src>, U1>,
-  _: EmitterView<'_, 'inp, GraphqlLexer<'inp, Src>, Ctx::Emitter, GraphQL>,
-) -> Result<Action, GraphqlError<'inp, Src, Ctx>>
-where
-  Src: Source<usize> + ?Sized,
-  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
-  GraphqlLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
-  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
-{
-  Ok(match peeked.pop_front() {
-    Some(token)
-      if token
-        .token()
-        .downcast_ref()
-        .is_some_and(is_location_keyword) =>
-    {
-      Action::Continue
-    }
-    Some(_) | None => Action::Stop,
-  })
-}
-
 definition_parser!(
   /// Parses one GraphQL directive location.
   ///
@@ -142,26 +91,31 @@ definition_parser!(
 definition_parser!(
   /// Parses a nonempty SDL directive-locations list.
   ///
-  /// A leading `|` is accepted; a trailing `|` remains a separator diagnostic.
+  /// A leading `|` is accepted; a trailing `|` fails where the next location
+  /// would stand.
   /// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
   pub directive_locations,
   inp,
   DirectiveLocations<Location>,
   [contextual],
   {
-    let Spanned {
-      span,
-      data: locations,
-    } = location
-      .separated_while::<Pipe<(), (), GraphQL>, _, U1>(
-        decide_directive_location_tail::<Src, Ctx>,
-      )
-      .allow_leading()
-      .at_least(1)
-      .collect_with(Vec::new())
-      .spanned_trimmed()
+    let leading = try_pipe(inp)?;
+    let first = location(inp)?;
+    let start = match leading {
+      ParseAttempt::Accept(pipe) => pipe.span().start(),
+      ParseAttempt::Decline => first.span().start(),
+    };
+    let locations: Vec<Location> = pipe
+      .ignore_then(location)
+      .repeated_while::<_, U1>(decide_pipe_tail::<Src, Ctx>)
+      .collect_with(Vec::from([first]))
       .parse_input(inp)?;
-    Ok(DirectiveLocations::new(span, locations))
+    let end = locations
+      .last()
+      .expect("directive location lists contain their first location")
+      .span()
+      .end();
+    Ok(DirectiveLocations::new(SimpleSpan::new(start, end), locations))
   }
 );
 
