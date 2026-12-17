@@ -1,11 +1,17 @@
-//! What `@rust` says (design §9): every application a supplied package writes is judged, and the
-//! arguments that Part 1 reads are kept parsed.
+//! What `@rust` says (design §9): every application a supplied package writes is judged, wherever
+//! it stands, and the arguments that Part 1 reads are kept parsed.
+//!
+//! An application stands on a definition, on a member, a field's argument and a directive
+//! definition's argument among them, or on the schema. Each is judged here whether or not smear's
+//! own rules judged it: a rule says nothing within a contribution a phase refused something in, so
+//! an `@rust` where its definition lists no location, a second `@rust` at one place, and an argument
+//! given twice are each refused here too, as `smear::codegen::rust-misuse`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use smear_compiler::graphqlx::{
-  Application, ApplicationArgument, ApplicationId, Cx, Def, DefId, DefKind, Diagnostic, MemberId,
-  MemberKind, Model, PackageKind, Resolution, SourceMap, ValueKind,
+  Application, ApplicationArgument, ApplicationId, Cx, Def, DefId, DefKind, Diagnostic,
+  DirectiveLocation, MemberId, MemberKind, Model, PackageKind, Resolution, SourceMap, ValueKind,
 };
 use syn::{Expr, ExprPath, Ident, Type};
 use tokora::diagnostic::Location;
@@ -32,6 +38,8 @@ pub(crate) struct RustAttrs {
   defaults: BTreeMap<MemberId, Expr>,
   /// Part 2 reads a scalar's view, literal constructor and collection fact.
   scalars: BTreeMap<DefId, ScalarFacts>,
+  /// Each place an `@rust` was read at: a second one there is refused.
+  read: BTreeSet<Place>,
 }
 
 /// Part 2's arguments of one scalar's `@rust`, parsed.
@@ -64,14 +72,19 @@ impl RustAttrs {
     self.defaults.get(&member)
   }
 
-  /// Stage 1: judges every `@rust` a supplied package writes, reporting what is refused, and
-  /// reports every application of `@default`, which this release does not read.
+  /// Stage 1: judges every `@rust` a supplied package writes, wherever it stands, reporting what
+  /// is refused, and reports every application of `@default`, which this release does not read.
+  ///
+  /// It reads each definition's applications, then each of its members', a directive definition's
+  /// arguments among them, with each field's arguments after the field's, and last the schema's:
+  /// every place smear's walk reaches an application at.
   pub(crate) fn read(cx: &mut Cx<'_>, lookups: Lookups) -> Self {
     let mut attrs = Self {
       names: BTreeMap::new(),
       items: BTreeMap::new(),
       defaults: BTreeMap::new(),
       scalars: BTreeMap::new(),
+      read: BTreeSet::new(),
     };
     if lookups.rust.is_none() && lookups.default.is_none() {
       return attrs;
@@ -85,7 +98,7 @@ impl RustAttrs {
           cx,
           lookups,
           (model, sources),
-          Place::Def(id),
+          Some(Place::Def(id)),
           &subject,
           application,
         );
@@ -95,34 +108,62 @@ impl RustAttrs {
         .fields()
         .into_iter()
         .chain(def.input_fields())
-        .chain(def.enum_values());
+        .chain(def.enum_values())
+        .chain(def.arguments());
       for id in members {
-        let member = model.member(id);
-        let subject = Subject::Member {
-          kind: member.kind(),
-          one_of_owner,
-        };
-        for &application in member.applications() {
-          attrs.read_application(
-            cx,
-            lookups,
-            (model, sources),
-            Place::Member(id),
-            &subject,
-            application,
-          );
+        attrs.read_member(cx, lookups, (model, sources), id, one_of_owner);
+        for argument in model.member(id).arguments() {
+          attrs.read_member(cx, lookups, (model, sources), argument, false);
         }
       }
+    }
+    for &application in model.schema().applications() {
+      attrs.read_application(
+        cx,
+        lookups,
+        (model, sources),
+        None,
+        &Subject::Schema,
+        application,
+      );
     }
     attrs
   }
 
+  /// Judges the applications on the member `id`, whose owner is a `@oneOf` input object when
+  /// `one_of_owner` says so.
+  fn read_member(
+    &mut self,
+    cx: &mut Cx<'_>,
+    lookups: Lookups,
+    (model, sources): (&Model, &SourceMap),
+    id: MemberId,
+    one_of_owner: bool,
+  ) {
+    let member = model.member(id);
+    let subject = Subject::Member {
+      kind: member.kind(),
+      one_of_owner,
+    };
+    for &application in member.applications() {
+      self.read_application(
+        cx,
+        lookups,
+        (model, sources),
+        Some(Place::Member(id)),
+        &subject,
+        application,
+      );
+    }
+  }
+
+  /// Judges the application `id` at `place`, `None` for the schema, which stands on `subject`.
   fn read_application(
     &mut self,
     cx: &mut Cx<'_>,
     lookups: Lookups,
     (model, sources): (&Model, &SourceMap),
-    place: Place,
+    place: Option<Place>,
     subject: &Subject,
     id: ApplicationId,
   ) {
@@ -151,8 +192,50 @@ impl RustAttrs {
       return;
     }
 
+    // Where `@rust`'s definition lists no location for the place, the application says nothing
+    // that applies, whatever it gives.
+    let listed = subject
+      .location()
+      .filter(|(location, _)| model.def(directive).locations().contains(location));
+    let (Some(_), Some(place)) = (listed, place) else {
+      let what = subject.location().map_or("this place", |(_, what)| what);
+      refuse_application(
+        cx,
+        &application,
+        format!(
+          "`@rust` does not apply to {what}: it applies to a type, a field, an input field or an \
+           enum value"
+        ),
+      );
+      return;
+    };
+    if !self.read.insert(place) {
+      refuse_application(
+        cx,
+        &application,
+        String::from("`@rust` is not repeatable: one `@rust` stands at each place"),
+      );
+      return;
+    }
+
     let given = given(model, &application);
-    for one in &given {
+    for (index, one) in given.iter().enumerate() {
+      if given[..index]
+        .iter()
+        .any(|earlier| earlier.name == one.name)
+      {
+        let kind = DiagnosticKind::RustMisuse;
+        cx.report(
+          Diagnostic::builder(kind.code(), one.at)
+            .severity(kind.severity())
+            .message(format!(
+              "`@rust({}:)` is given twice: an application gives each argument once",
+              one.name
+            ))
+            .build(),
+        );
+        continue;
+      }
       if let Some(reason) = misuse(subject, one, &given) {
         refuse(cx, DiagnosticKind::RustMisuse, one, reason);
         continue;
@@ -221,15 +304,18 @@ enum Subject {
   /// A scalar: whether it has an `@extern(lang: "rust")` of its own, and whether it is a `@map` or
   /// `@set` scalar.
   Scalar { rust_extern: bool, collection: bool },
-  /// An object, an interface, a union, an enum or an input object.
-  Type,
+  /// An object, an interface, a union, an enum or an input object, of this kind.
+  Type(DefKind),
   /// A member: its kind, and whether its owner is a `@oneOf` input object.
   Member {
     kind: MemberKind,
     one_of_owner: bool,
   },
-  /// A kind of definition that `@rust` is not written on.
-  Other,
+  /// The schema.
+  Schema,
+  /// A kind of definition that `@rust` is not written on: a directive definition, or a kind this
+  /// release does not know.
+  Other(DefKind),
 }
 
 impl Subject {
@@ -239,12 +325,45 @@ impl Subject {
         rust_extern: def.externs().any(|found| found.lang() == "rust"),
         collection: def.collection().is_some(),
       },
-      DefKind::Object
+      kind @ (DefKind::Object
       | DefKind::Interface
       | DefKind::Union
       | DefKind::Enum
-      | DefKind::InputObject => Self::Type,
-      _ => Self::Other,
+      | DefKind::InputObject) => Self::Type(kind),
+      kind => Self::Other(kind),
+    }
+  }
+
+  /// The directive location an application on it stands at, with what it is, for a message; `None`
+  /// for a kind of definition this release does not know.
+  fn location(&self) -> Option<(DirectiveLocation, &'static str)> {
+    let kind = match self {
+      Self::Scalar { .. } => return Some((DirectiveLocation::Scalar, "a scalar")),
+      Self::Schema => return Some((DirectiveLocation::Schema, "the schema")),
+      Self::Member { kind, .. } => {
+        return match kind {
+          MemberKind::Field => Some((DirectiveLocation::FieldDefinition, "a field")),
+          MemberKind::Argument => Some((DirectiveLocation::ArgumentDefinition, "an argument")),
+          MemberKind::InputField => {
+            Some((DirectiveLocation::InputFieldDefinition, "an input field"))
+          }
+          MemberKind::EnumValue => Some((DirectiveLocation::EnumValue, "an enum value")),
+          _ => None,
+        };
+      }
+      Self::Type(kind) | Self::Other(kind) => kind,
+    };
+    match kind {
+      DefKind::Object => Some((DirectiveLocation::Object, "an object type")),
+      DefKind::Interface => Some((DirectiveLocation::Interface, "an interface")),
+      DefKind::Union => Some((DirectiveLocation::Union, "a union")),
+      DefKind::Enum => Some((DirectiveLocation::Enum, "an enum")),
+      DefKind::InputObject => Some((DirectiveLocation::InputObject, "an input object")),
+      DefKind::Directive => Some((
+        DirectiveLocation::DirectiveDefinition,
+        "a directive definition",
+      )),
+      _ => None,
     }
   }
 }
@@ -298,12 +417,12 @@ fn misuse(subject: &Subject, one: &Given<'_>, all: &[Given<'_>]) -> Option<&'sta
   );
   let fine = match one.name {
     "name" => match subject {
-      Subject::Type => true,
+      Subject::Type(_) => true,
       Subject::Member { kind, .. } => matches!(
         kind,
         MemberKind::Field | MemberKind::InputField | MemberKind::EnumValue
       ),
-      Subject::Scalar { .. } | Subject::Other => false,
+      Subject::Scalar { .. } | Subject::Schema | Subject::Other(_) => false,
     },
     "item" => matches!(
       subject,
@@ -385,6 +504,18 @@ fn misuse(subject: &Subject, one: &Given<'_>, all: &[Given<'_>]) -> Option<&'sta
       _ => "this argument applies to a scalar that has an `@extern(lang: \"rust\")` of its own",
     })
   }
+}
+
+/// Reports `smear::codegen::rust-misuse` at `application`'s path, with `message`: the whole
+/// application says nothing that applies.
+fn refuse_application(cx: &mut Cx<'_>, application: &Application<'_>, message: String) {
+  let kind = DiagnosticKind::RustMisuse;
+  cx.report(
+    Diagnostic::builder(kind.code(), application.path_location())
+      .severity(kind.severity())
+      .message(message)
+      .build(),
+  );
 }
 
 /// Reports `kind` at `one`'s argument.

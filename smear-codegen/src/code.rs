@@ -31,8 +31,9 @@ pub enum DiagnosticKind {
   /// An `@extern`, `@repr` or `@rust` string that does not parse, or a type string whose outer
   /// path is `Option` (design §5.1, §9; CG7).
   InvalidRustType,
-  /// An `@rust` argument where it does not apply, `default` on a field written bare `T` included
-  /// (design §9; CG2).
+  /// An `@rust` argument where it does not apply, `default` on a field written bare `T` included,
+  /// or given twice; an `@rust` where its definition lists no location, or a second one at one
+  /// place (design §9; CG2).
   RustMisuse,
   /// Two different records of one fact for one Rust type: two views, two literal constructors
   /// (design §3.4). Its help names a newtype for each scalar (T11).

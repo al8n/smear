@@ -1,12 +1,12 @@
 use core::cell::RefCell;
 
 use quote::ToTokens;
-use smear_compiler::graphqlx::{Analysis, Def, Diagnostics, MemberId, Model, Namespace};
+use smear_compiler::graphqlx::{Analysis, Def, Diagnostics, MemberId, Model, Namespace, schema};
 use tokora::diagnostic::Diagnose;
 
 use super::*;
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Items,
+  BaseForm, CodegenOptions, DiagnosticKind, GenCx, Generator, Items,
   driver::Tables,
   test_support::{analyze_with_base, begin, generate_with},
 };
@@ -26,10 +26,17 @@ impl Run {
   /// `schema`, after `USES`. The analysis must be ok: a test of `@rust` is not about smear's own
   /// refusals.
   fn new(schema: &str) -> Self {
+    let run = Self::any(schema);
+    assert!(run.analysis.is_ok(), "{:#?}", run.analysis.diagnostics());
+    run
+  }
+
+  /// `schema`, after `USES`, whatever smear reports for it: stage 1 judges what it reads whether
+  /// or not smear's own rules judged it.
+  fn any(schema: &str) -> Self {
     let text = format!("{USES}{schema}");
     let options = CodegenOptions::new();
     let analysis = analyze_with_base(&[("schema.graphqlx", text.as_str())], &options);
-    assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
     let (tables, reported) = begin(&analysis, &options);
     Self {
       text,
@@ -370,6 +377,124 @@ fn default_applications_are_unsupported_until_part_2() {
   assert_eq!(&run.text[span.start()..span.end()], "@default(value: 1)");
   let help = diagnostic.help().expect("a help");
   assert!(help.contains("Z4"), "{help}");
+}
+
+#[test]
+fn rust_is_judged_wherever_an_application_stands() {
+  // smear's own rule reports each of these too, as `unsupported-directive-location`, but it says
+  // nothing within a contribution a phase refused something in, so stage 1 judges each itself: one
+  // report at each application's path, and nothing kept.
+  let run = Run::any(
+    "schema @rust(name: \"S\") { query: Query }\n\
+     type Query { f(a: Int @rust(name: \"A\")): Int }\n\
+     directive @tag(x: Int @rust(item: \"x\")) @rust(name: \"T\") on OBJECT\n",
+  );
+  // The path follows the `@`.
+  let path = |needle: &str| run.at(needle) + 1;
+  assert_eq!(
+    run.spots(DiagnosticKind::RustMisuse),
+    [
+      path("@rust(name: \"S\")"),
+      path("@rust(name: \"A\")"),
+      path("@rust(item: \"x\")"),
+      path("@rust(name: \"T\")"),
+    ]
+  );
+  assert_eq!(run.reported.len(), 4, "{:#?}", run.reported);
+  let messages: Vec<String> = run.reported.iter().map(ToString::to_string).collect();
+  for (message, what) in messages.iter().zip([
+    "the schema",
+    "an argument",
+    "an argument",
+    "a directive definition",
+  ]) {
+    assert!(message.contains(what), "{message}");
+  }
+}
+
+#[test]
+fn rust_is_judged_where_smears_rule_says_nothing() {
+  // The argument's default does not fit, so smear's rules say nothing within the directive's
+  // contribution: the `@rust` on the argument is refused by stage 1 alone.
+  let options = CodegenOptions::new().with_base_form(BaseForm::File);
+  let text = "directive @tag(x: Int = \"bad\" @rust(name: \"X\")) on OBJECT\n";
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
+  let codes: Vec<_> = analysis
+    .diagnostics()
+    .iter()
+    .map(|diagnostic| diagnostic.code())
+    .collect();
+  assert!(codes.contains(&schema::INVALID_DEFAULT_VALUE), "{codes:?}");
+  assert!(
+    !codes.contains(&schema::UNSUPPORTED_DIRECTIVE_LOCATION),
+    "{codes:?}"
+  );
+  let (_, reported) = begin(&analysis, &options);
+  let found: Vec<_> = reported
+    .iter()
+    .map(|diagnostic| {
+      (
+        diagnostic.code(),
+        diagnostic.primary().span().map(|span| span.start()),
+      )
+    })
+    .collect();
+  let path = text.find("@rust").expect("the application") + 1;
+  assert_eq!(found, [(DiagnosticKind::RustMisuse.code(), Some(path))]);
+}
+
+#[test]
+fn a_second_rust_at_one_place_is_refused() {
+  // `@rust` is not repeatable: smear's rule reports the second, and stage 1 keeps the first alone.
+  let run = Run::any("type Query @rust(name: \"A\") @rust(name: \"B\") { ok: Int }\n");
+  assert_eq!(
+    run.spots(DiagnosticKind::RustMisuse),
+    [run.at("@rust(name: \"B\")") + 1]
+  );
+  assert_eq!(run.reported.len(), 1, "{:#?}", run.reported);
+  assert_eq!(
+    run
+      .tables
+      .rust_attrs()
+      .name(run.def("Query"))
+      .map(ToString::to_string),
+    Some(String::from("A"))
+  );
+}
+
+#[test]
+fn an_argument_given_twice_is_refused() {
+  let run = Run::any("type Query @rust(name: \"A\", name: \"B\") { ok: Int }\n");
+  assert_eq!(
+    run.spots(DiagnosticKind::RustMisuse),
+    [run.at("name: \"B\"")]
+  );
+  assert_eq!(run.reported.len(), 1, "{:#?}", run.reported);
+  assert_eq!(
+    run
+      .tables
+      .rust_attrs()
+      .name(run.def("Query"))
+      .map(ToString::to_string),
+    Some(String::from("A"))
+  );
+}
+
+#[test]
+fn default_is_judged_wherever_an_application_stands() {
+  // Every `@default` is refused in this release, on an argument and on the schema too.
+  let run = Run::any(
+    "schema @default(value: 1) { query: Query }\n\
+     type Query { f(a: Int @default(value: 1)): Int }\n",
+  );
+  assert_eq!(
+    run.spots(DiagnosticKind::Unsupported),
+    [
+      run.at("@default(value: 1) {"),
+      run.at("@default(value: 1))"),
+    ]
+  );
+  assert_eq!(run.reported.len(), 2, "{:#?}", run.reported);
 }
 
 #[test]
