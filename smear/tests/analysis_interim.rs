@@ -1,10 +1,9 @@
-//! A number with a suffix, a `char` literal, a typed form, a `const { … }` block, a field's default,
-//! a definition's, and a union member that is a list or written with `!`, before the analyzer gives
-//! each its meaning: lowering reports each as an item of a kind it does not know, once for a file
-//! and at the form. A value form it lowers as one refused node, of which coercion says nothing, and
-//! a default or such a member it lowers not at all. A typed form and a block are each one node
-//! whatever they hold. A custom scalar keeps a list with one inside it whole, and the list's
-//! refused node is never read.
+//! A typed form, a `const { … }` block, a field's default, a definition's, and a union member
+//! that is a list or written with `!`, before the analyzer gives each its meaning: lowering
+//! reports each as an item of a kind it does not know, once for a file and at the form. A value
+//! form it lowers as one refused node, of which coercion says nothing, and a default or such a
+//! member it lowers not at all. A typed form and a block are each one node whatever they hold. A
+//! custom scalar keeps a list with one inside it whole, and the list's refused node is never read.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -62,70 +61,29 @@ fn found(analysis: &Analysis) -> Vec<(&'static str, Location)> {
     .collect()
 }
 
-/// One `unknown-item` at the number, and nothing else: an arm that reported and still lowered
-/// the number would add `invalid-default-value` from coercion.
-#[test]
-fn a_suffixed_number_is_an_unknown_item_and_nothing_more() {
-  for (text, before, literal) in [
-    ("input I { n: u8 = 1u8 }\n", "n: u8 = ", "1u8"),
-    ("input F { x: f32 = 1.5f32 }\n", "x: f32 = ", "1.5f32"),
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(UNKNOWN_ITEM, after(schema, text, before, literal))],
-      "{text:?}"
-    );
-    assert!(!analysis.is_ok(), "{text:?}: a reported number is an error");
-  }
-}
-
-/// Two suffixed numbers in one file are one report, at the first, and the second reaches no
+/// Two interim value forms in one file are one report, at the first, and the second reaches no
 /// coercion that could report it.
 #[test]
 fn the_report_is_once_for_a_file() {
-  let text = "input I {\n  a: u8 = 1u8\n  b: f32 = 2.5f32\n}\n";
+  let text = "input I {\n  a: u8 = u8(1)\n  b: u8 = const { 2 }\n}\n";
   let analysis = analyze_text(text);
   let schema = schema_file(&analysis);
   assert_eq!(
     found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "a: u8 = ", "1u8"))]
+    [(UNKNOWN_ITEM, after(schema, text, "a: u8 = ", "u8(1)"))]
   );
 }
 
-/// A suffixed number inside a list is still one node, so the count lowering charged holds and
-/// nothing panics. A custom scalar keeps the list whole, and its refused node is never read.
-#[test]
-fn a_nested_suffixed_number_keeps_the_count() {
-  for (text, before, literal) in [
-    ("input L { xs: [u8] = [1, 2u8, 3] }\n", "[1, ", "2u8"),
-    (
-      "scalar Json\ninput J { s: Json = [1, 2u8] }\n",
-      "[1, ",
-      "2u8",
-    ),
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(UNKNOWN_ITEM, after(schema, text, before, literal))],
-      "{text:?}"
-    );
-  }
-}
-
-/// A suffixed number inside a `bytes` list is reported once, by lowering. The list's reading meets
+/// An interim form inside a `bytes` list is reported once, by lowering. The list's reading meets
 /// the refused element without asking what it is, and says nothing of it, where the default is
 /// written and where an instantiation judges it: the value is left unresolved, and no
 /// `invalid-default-value` joins the report. An element that is no byte keeps its report.
 #[test]
-fn a_suffixed_byte_is_reported_once() {
+fn a_typed_form_in_bytes_is_reported_once() {
   for (text, before) in [
-    ("input I { data: bytes = [1u8] }\n", "data: bytes = ["),
+    ("input I { data: bytes = [u8(1)] }\n", "data: bytes = ["),
     (
-      "type Query {\n  f(b: Box<bytes>): Int\n}\ninput Box<T> {\n  v: T = [1u8]\n}\n",
+      "type Query {\n  f(b: Box<bytes>): Int\n}\ninput Box<T> {\n  v: T = [u8(1)]\n}\n",
       "v: T = [",
     ),
   ] {
@@ -133,67 +91,23 @@ fn a_suffixed_byte_is_reported_once() {
     let schema = schema_file(&analysis);
     assert_eq!(
       found(&analysis),
-      [(UNKNOWN_ITEM, after(schema, text, before, "1u8"))],
+      [(UNKNOWN_ITEM, after(schema, text, before, "u8(1)"))],
       "{text:?}"
     );
   }
 
-  let text = "input I { data: bytes = [1u8, \"a\"] }\n";
+  let text = "input I { data: bytes = [u8(1), \"a\"] }\n";
   let analysis = analyze_text(text);
   let schema = schema_file(&analysis);
   assert_eq!(
     found(&analysis),
     [
-      (UNKNOWN_ITEM, after(schema, text, "[", "1u8")),
+      (UNKNOWN_ITEM, after(schema, text, "[", "u8(1)")),
       (
         "smear::schema::invalid-default-value",
-        after(schema, text, "1u8, ", "\"a\"")
+        after(schema, text, "u8(1), ", "\"a\"")
       ),
     ]
-  );
-}
-
-/// One `unknown-item` at the `char` literal, and nothing else: an arm that reported and still
-/// lowered the literal would add `invalid-default-value` from coercion.
-#[test]
-fn a_char_literal_is_an_unknown_item_and_nothing_more() {
-  let text = "input I { c: u8 = 'a' }\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "c: u8 = ", "'a'"))]
-  );
-  assert!(!analysis.is_ok(), "a reported literal is an error");
-}
-
-/// A list of `char` literals is one node for each, so the count lowering charged holds and nothing
-/// panics. A custom scalar keeps the list whole, and its refused nodes are never read.
-#[test]
-fn a_list_of_char_literals_keeps_the_count() {
-  for text in [
-    "input L { cs: [u8] = ['a', 'b'] }\n",
-    "scalar Json\ninput J { s: Json = ['a', 'b'] }\n",
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(UNKNOWN_ITEM, after(schema, text, "[", "'a'"))],
-      "{text:?}"
-    );
-  }
-}
-
-/// A `char` literal and a suffixed number in one file are one report, at the first.
-#[test]
-fn a_char_and_a_suffixed_number_are_one_report() {
-  let text = "input I {\n  a: u8 = 'a'\n  b: u8 = 1u8\n}\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "a: u8 = ", "'a'"))]
   );
 }
 
@@ -247,10 +161,10 @@ fn a_typed_form_in_a_list_keeps_the_count() {
   }
 }
 
-/// A typed form and a `char` literal in one file are one report, at the first.
+/// A typed form and a block in one file are one report, at the first.
 #[test]
-fn a_typed_form_and_a_char_are_one_report() {
-  let text = "input I {\n  a: u8 = u8(1)\n  b: u8 = 'a'\n}\n";
+fn a_typed_form_and_a_block_are_one_report() {
+  let text = "input I {\n  a: u8 = u8(1)\n  b: u8 = const { 1 + 2 }\n}\n";
   let analysis = analyze_text(text);
   let schema = schema_file(&analysis);
   assert_eq!(
@@ -296,10 +210,10 @@ fn a_block_in_a_list_keeps_the_count() {
   );
 }
 
-/// A block and a `char` literal in one file are one report, at the first.
+/// A block and a typed form in one file are one report, at the first.
 #[test]
-fn a_block_and_a_char_are_one_report() {
-  let text = "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = 'a'\n}\n";
+fn a_block_and_a_typed_form_are_one_report() {
+  let text = "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = u8(1)\n}\n";
   let analysis = analyze_text(text);
   let schema = schema_file(&analysis);
   assert_eq!(
@@ -398,7 +312,7 @@ fn a_list_or_non_null_union_member_is_an_unknown_item() {
 /// A constant and a type alias are one `unknown-item` each, at the item, from the collect walk,
 /// which declares nothing of either. The walk finds every other form with no meaning yet too, so a
 /// file holding one and then a constant has its one report at the form, the first: a field's
-/// default, or a suffixed number.
+/// default, or a typed form.
 #[test]
 fn a_constant_or_an_alias_is_an_unknown_item() {
   for (text, at) in [
@@ -407,7 +321,7 @@ fn a_constant_or_an_alias_is_an_unknown_item() {
     ("mod m { const X: i32 = 1 }\n", (8, 24)),
     ("type Ids = [id!]\n", (0, 16)),
     ("type T { f: Int = 1 }\nconst X: i32 = 1\n", (16, 19)),
-    ("input I { n: u8 = 1u8 }\nconst X: i32 = 1\n", (18, 21)),
+    ("input I { n: u8 = u8(1) }\nconst X: i32 = 1\n", (18, 23)),
   ] {
     let analysis = analyze_text(text);
     let schema = schema_file(&analysis);
@@ -433,11 +347,14 @@ fn a_form_lowering_never_reaches_is_still_reported() {
     ("extend type Missing { f: Int = 1 }\n", (29, 32)),
     ("extend interface Missing { f: Int = 1 }\n", (34, 37)),
     ("extend union Missing = [A]\n", (23, 26)),
-    ("extend input Missing { a: u8 = 1u8 }\n", (31, 34)),
-    ("extend type Missing { f(a: u8 = 'c'): Int }\n", (32, 35)),
+    ("extend input Missing { a: u8 = u8(1) }\n", (31, 36)),
     (
-      "type Q { a: Int }\nschema { query: Q }\nschema @d(x: 1u8) { query: Q }\n",
-      (51, 54),
+      "extend type Missing { f(a: u8 = const { 1 }): Int }\n",
+      (32, 43),
+    ),
+    (
+      "type Q { a: Int }\nschema { query: Q }\nschema @d(x: u8(1)) { query: Q }\n",
+      (51, 56),
     ),
   ] {
     let analysis = analyze_text(text);
@@ -456,31 +373,26 @@ fn a_form_lowering_never_reaches_is_still_reported() {
   }
 }
 
-/// The two parser layers lower a suffixed number, a `char` literal, a typed form and a block
-/// alike: the same codes at the same places.
+/// The two parser layers lower a typed form, a block, a default, a list or non-null union member,
+/// a constant and a type alias alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn both_layers_agree() {
   use smear::{analysis::graphqlx::analyze_with, parser::graphqlx::Lossless};
 
   for text in [
-    "input I { n: u8 = 1u8 }\n",
-    "input I {\n  a: u8 = 1u8\n  b: f32 = 2.5f32\n}\n",
-    "input L { xs: [u8] = [1, 2u8, 3] }\n",
-    "input I { data: bytes = [1u8] }\n",
-    "input I { c: u8 = 'a' }\n",
-    "input L { cs: [u8] = ['a', 'b'] }\n",
-    "input I {\n  a: u8 = 'a'\n  b: u8 = 1u8\n}\n",
+    "input I {\n  a: u8 = u8(1)\n  b: u8 = const { 2 }\n}\n",
+    "input I { data: bytes = [u8(1)] }\n",
     "input P { x: u8 }\ninput I { p: P = P { x: 1 } }\n",
     "input I { u: u8 = u8(1) }\n",
     "input L { xs: [u8] = [1, u8(2), 3] }\n",
-    "input I {\n  a: u8 = u8(1)\n  b: u8 = 'a'\n}\n",
+    "input I {\n  a: u8 = u8(1)\n  b: u8 = const { 1 + 2 }\n}\n",
     "input I { n: u8 = const { 1 } }\n",
     "input I { n: u8 = const { 1 + 2 } }\n",
     "input I { n: u8 = const { -1 } }\n",
     "input I { b: bytes = const { b\"x\" } }\n",
     "input L { xs: [u8] = [1, const { 2 * 3 }, 3] }\n",
-    "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = 'a'\n}\n",
+    "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = u8(1)\n}\n",
     "type T { f: Int = 1 }\n",
     "type T { f: Int = 1 g: Int = 2 }\n",
     "scalar S = 0\n",
@@ -495,13 +407,13 @@ fn both_layers_agree() {
     "mod m { const X: i32 = 1 }\n",
     "type Ids = [id!]\n",
     "type T { f: Int = 1 }\nconst X: i32 = 1\n",
-    "input I { n: u8 = 1u8 }\nconst X: i32 = 1\n",
+    "input I { n: u8 = u8(1) }\nconst X: i32 = 1\n",
     "extend type Missing { f: Int = 1 }\n",
     "extend interface Missing { f: Int = 1 }\n",
     "extend union Missing = [A]\n",
-    "extend input Missing { a: u8 = 1u8 }\n",
-    "extend type Missing { f(a: u8 = 'c'): Int }\n",
-    "type Q { a: Int }\nschema { query: Q }\nschema @d(x: 1u8) { query: Q }\n",
+    "extend input Missing { a: u8 = u8(1) }\n",
+    "extend type Missing { f(a: u8 = const { 1 }): Int }\n",
+    "type Q { a: Int }\nschema { query: Q }\nschema @d(x: u8(1)) { query: Q }\n",
   ] {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
