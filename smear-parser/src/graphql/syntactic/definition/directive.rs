@@ -131,13 +131,13 @@ where
   Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
   GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
 {
-  let offset = *inp.offset();
   let (span, err) = match inp.peek_head_map(|token| (*token.span, token.data.kind()))? {
     Some((span, kind)) => (
       span,
       DialectGraphqlError::unexpected_token(kind, Expectation::DirectiveLocation, span).into(),
     ),
     None => {
+      let offset = inp.span().end();
       let span = SimpleSpan::new(offset, offset);
       (
         span,
@@ -212,7 +212,7 @@ definition_parser!(
     let span = match (start, end) {
       (Some(start), Some(end)) => SimpleSpan::new(start, end),
       _ => {
-        let offset = *inp.offset();
+        let offset = inp.span().end();
         SimpleSpan::new(offset, offset)
       }
     };

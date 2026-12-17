@@ -312,7 +312,7 @@ where
   Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
   GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
 {
-  let offset = *inp.offset();
+  let offset = inp.span().end();
   let span = SimpleSpan::new(offset, offset);
   let err = DialectGraphqlError::maybe_unexpected_token(None, expected, span).into();
   inp.emit_error(Spanned::new(span, err))

@@ -1641,12 +1641,20 @@ fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
   assert_eq!(doc.definitions().len(), 2);
 
   // Trailing `|` or missing first location under Verbose leaves a following definition unread
-  // and recovers both definitions in the document.
+  // and recovers both definitions in the document with disjoint spans.
   let (doc, diags) = drive_verbose(
     TypeSystemDocument::<_>::graphql,
     "directive @d on FIELD | type B { f: Int }",
   );
   assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    *doc.definitions()[0].span::<SimpleSpan>(),
+    SimpleSpan::new(0, 23)
+  );
+  assert_eq!(
+    *doc.definitions()[1].span::<SimpleSpan>(),
+    SimpleSpan::new(24, 41)
+  );
   assert_eq!(
     diags,
     [(SimpleSpan::new(24, 28), SyntaxErrorKind::UnexpectedToken)]
@@ -1656,6 +1664,14 @@ fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
     "directive @d on type B { f: Int }",
   );
   assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    *doc.definitions()[0].span::<SimpleSpan>(),
+    SimpleSpan::new(0, 15)
+  );
+  assert_eq!(
+    *doc.definitions()[1].span::<SimpleSpan>(),
+    SimpleSpan::new(16, 33)
+  );
   assert_eq!(
     diags,
     [(SimpleSpan::new(16, 20), SyntaxErrorKind::UnexpectedToken)]
