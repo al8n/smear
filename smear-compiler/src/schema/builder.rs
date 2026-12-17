@@ -2757,7 +2757,7 @@ impl SchemaBuilder {
       return Err(refusal);
     }
 
-    self.check_table_limits(limits)?;
+    let preflight = self.check_table_limits(limits)?;
 
     self.validate();
 
@@ -2773,7 +2773,7 @@ impl SchemaBuilder {
         SchemaErrors::new(self.errors)
       });
     }
-    self.flatten(limits)
+    self.flatten(limits, preflight)
   }
 
   /// The one diagnostic a build whose arena stopped growing can honestly make.
@@ -4233,7 +4233,8 @@ impl SchemaBuilder {
   }
 
   /// Checks aggregate row-count lower bounds once extensions are merged, before
-  /// [`SchemaBuilder::validate`] runs.
+  /// [`SchemaBuilder::validate`] runs, and records whether synthetic meta-fields or the synthetic
+  /// `__type(name:)` argument can cross their limits during flattening.
   ///
   /// Running this pass up front guarantees two invariants for validation:
   /// - each type's merged `fields`, `input_fields`, and `enum_values` list has length at most
@@ -4245,11 +4246,13 @@ impl SchemaBuilder {
   ///   allocates tables proportional to those totals (`compute_closures`, `index_union_members`,
   ///   `finite_input_objects`, `validate_input_object_default_cycles`, and `flatten`).
   ///
-  /// [`SchemaBuilder::flatten`] still checks every final table — including injected meta-fields,
-  /// field arguments, the synthetic `__type(name:)` argument, directive arguments, interfaces,
-  /// union members, and implementor pairs — through the same [`row_index`] helper.
-  fn check_table_limits(&self, limits: TableLimits) -> Result<(), SchemaErrors> {
+  /// When the upper bound including synthetic rows (`__typename`, `__schema`, `__type`, and
+  /// `__type(name:)`) can cross `limits.fields` or `limits.inputs`, [`SchemaBuilder::flatten`]
+  /// runs an exact pre-allocation count before allocating any flat table, while retaining every
+  /// final [`row_range`] guard.
+  fn check_table_limits(&self, limits: TableLimits) -> Result<TablePreflight, SchemaErrors> {
     let mut fields: u64 = 0;
+    let mut composite_types: u64 = 0;
     let mut input_fields: u64 = 0;
     let mut enum_values: u64 = 0;
     let mut members: u64 = 0;
@@ -4258,6 +4261,9 @@ impl SchemaBuilder {
     for raw in &self.types {
       fields = fields.saturating_add(u64::try_from(raw.fields.len()).unwrap_or(u64::MAX));
       row_index(fields, limits.fields)?;
+      if raw.kind.is_composite() {
+        composite_types = composite_types.saturating_add(1);
+      }
       input_fields =
         input_fields.saturating_add(u64::try_from(raw.input_fields.len()).unwrap_or(u64::MAX));
       row_index(input_fields, limits.inputs)?;
@@ -4281,13 +4287,15 @@ impl SchemaBuilder {
         }
       }
     }
+    let max_fields = fields.saturating_add(composite_types).saturating_add(2);
     let max_inputs = input_fields
       .saturating_add(fields.saturating_mul(u64::from(MAX_FIELD_ARGUMENTS)))
       .saturating_add(
         u64::try_from(self.directives.len())
           .unwrap_or(u64::MAX)
           .saturating_mul(u64::from(MAX_DIRECTIVE_ARGUMENTS)),
-      );
+      )
+      .saturating_add(1);
     if max_inputs > u64::from(limits.inputs) {
       self.check_input_limits(input_fields, limits.inputs)?;
     }
@@ -4296,7 +4304,10 @@ impl SchemaBuilder {
     {
       self.check_interface_limits(limits)?;
     }
-    Ok(())
+    Ok(TablePreflight {
+      check_synthetic_fields: max_fields > u64::from(limits.fields),
+      check_synthetic_inputs: max_inputs > u64::from(limits.inputs),
+    })
   }
 
   /// Counts bounded field and directive arguments beside `input_fields`, refusing past `limit`
@@ -7708,7 +7719,7 @@ impl SchemaBuilder {
 
   // -- flattening -------------------------------------------------------------------------------
 
-  fn flatten(self, limits: TableLimits) -> Result<Schema, SchemaErrors> {
+  fn flatten(self, limits: TableLimits, preflight: TablePreflight) -> Result<Schema, SchemaErrors> {
     let limits = limits.clamped();
     // The interner's map is released last of everything `flatten` owns, which is why its slot is
     // declared first. Releasing a `RawValue` allocates, so where the map sits in that teardown is
@@ -7738,6 +7749,45 @@ impl SchemaBuilder {
     };
     if symbol_count > MAX_SYMBOLS {
       return Err(too_many_names());
+    }
+
+    let string_id = interner
+      .lookup(b"String")
+      .and_then(id_of)
+      .unwrap_or(UNRESOLVED);
+    let schema_type_id = interner
+      .lookup(b"__Schema")
+      .and_then(id_of)
+      .unwrap_or(UNRESOLVED);
+    let type_type_id = interner
+      .lookup(b"__Type")
+      .and_then(id_of)
+      .unwrap_or(UNRESOLVED);
+    let typename_sym = interner.lookup(builtin::TYPENAME_FIELD.as_bytes());
+    let schema_field_sym = interner.lookup(builtin::SCHEMA_FIELD.as_bytes());
+    let type_field_sym = interner.lookup(builtin::TYPE_FIELD.as_bytes());
+    let type_arg_sym = interner.lookup(builtin::TYPE_FIELD_ARGUMENT.as_bytes());
+
+    let query_root = raw_roots[RootOperation::Query.index()]
+      .and_then(|root| id_of(root.sym))
+      .unwrap_or(UNRESOLVED);
+
+    if preflight.check_synthetic_fields || preflight.check_synthetic_inputs {
+      check_final_row_totals(
+        &raw_types,
+        &raw_directives,
+        limits,
+        &SyntheticSymbols {
+          query_root,
+          string_id,
+          schema_type_id,
+          type_type_id,
+          typename_sym,
+          schema_field_sym,
+          type_field_sym,
+          type_arg_sym,
+        },
+      )?;
     }
 
     // Object ordinals, in type-id order.
@@ -7853,27 +7903,6 @@ impl SchemaBuilder {
         }
       }
     }
-
-    let string_id = interner
-      .lookup(b"String")
-      .and_then(id_of)
-      .unwrap_or(UNRESOLVED);
-    let schema_type_id = interner
-      .lookup(b"__Schema")
-      .and_then(id_of)
-      .unwrap_or(UNRESOLVED);
-    let type_type_id = interner
-      .lookup(b"__Type")
-      .and_then(id_of)
-      .unwrap_or(UNRESOLVED);
-    let typename_sym = interner.lookup(builtin::TYPENAME_FIELD.as_bytes());
-    let schema_field_sym = interner.lookup(builtin::SCHEMA_FIELD.as_bytes());
-    let type_field_sym = interner.lookup(builtin::TYPE_FIELD.as_bytes());
-    let type_arg_sym = interner.lookup(builtin::TYPE_FIELD_ARGUMENT.as_bytes());
-
-    let query_root = raw_roots[RootOperation::Query.index()]
-      .and_then(|root| id_of(root.sym))
-      .unwrap_or(UNRESOLVED);
 
     let mut types: Vec<TypeDef> = Vec::with_capacity(raw_types.len());
     let mut type_meta: Vec<TypeMeta> = Vec::with_capacity(raw_types.len());
@@ -8312,6 +8341,96 @@ impl SchemaBuilder {
       default_of: default_of.into_boxed_slice(),
     })
   }
+}
+
+/// Whether synthetic rows injected during [`SchemaBuilder::flatten`] (`__typename`, `__schema`,
+/// `__type`, and `__type(name:)`) can cross `limits.fields` or `limits.inputs` and therefore need
+/// an exact pre-allocation total check before `flatten` allocates its tables.
+#[derive(Debug, Clone, Copy)]
+struct TablePreflight {
+  check_synthetic_fields: bool,
+  check_synthetic_inputs: bool,
+}
+
+/// Resolved built-in symbols and roots that decide which synthetic fields and arguments
+/// [`SchemaBuilder::flatten`] injects.
+#[derive(Debug, Clone, Copy)]
+struct SyntheticSymbols {
+  query_root: TypeId,
+  string_id: TypeId,
+  schema_type_id: TypeId,
+  type_type_id: TypeId,
+  typename_sym: Option<Sym>,
+  schema_field_sym: Option<Sym>,
+  type_field_sym: Option<Sym>,
+  type_arg_sym: Option<Sym>,
+}
+
+/// Computes the exact final `fields` and `inputs` row counts — including synthetic `__typename`,
+/// `__schema`, `__type`, and `__type(name:)` rows — before [`SchemaBuilder::flatten`] allocates
+/// any flat table.
+#[cold]
+#[inline(never)]
+fn check_final_row_totals(
+  raw_types: &[RawType],
+  raw_directives: &[RawDirectiveDef],
+  limits: TableLimits,
+  synth: &SyntheticSymbols,
+) -> Result<(), SchemaErrors> {
+  let mut total_fields: u64 = 0;
+  let mut total_inputs: u64 = 0;
+  for (index, raw) in raw_types.iter().enumerate() {
+    let id = TypeId::new(index as u32);
+    match raw.kind {
+      TypeKind::Object | TypeKind::Interface | TypeKind::Union => {
+        let mut group_fields = u64::try_from(raw.fields.len()).unwrap_or(u64::MAX);
+        for field in &raw.fields {
+          if let Args::Bounded(declared) = field.args.read() {
+            total_inputs =
+              total_inputs.saturating_add(u64::try_from(declared.len()).unwrap_or(u64::MAX));
+            row_index(total_inputs, limits.inputs)?;
+          }
+        }
+        if let (Some(typename), true) = (synth.typename_sym, synth.string_id != UNRESOLVED)
+          && !raw.fields.iter().any(|field| field.name.sym == typename)
+        {
+          group_fields = group_fields.saturating_add(1);
+        }
+        if id == synth.query_root {
+          if let (Some(name), true) = (synth.schema_field_sym, synth.schema_type_id != UNRESOLVED)
+            && !raw.fields.iter().any(|field| field.name.sym == name)
+          {
+            group_fields = group_fields.saturating_add(1);
+          }
+          if let (Some(name), Some(_), true) = (
+            synth.type_field_sym,
+            synth.type_arg_sym,
+            synth.type_type_id != UNRESOLVED && synth.string_id != UNRESOLVED,
+          ) && !raw.fields.iter().any(|field| field.name.sym == name)
+          {
+            group_fields = group_fields.saturating_add(1);
+            total_inputs = total_inputs.saturating_add(1);
+            row_index(total_inputs, limits.inputs)?;
+          }
+        }
+        total_fields = total_fields.saturating_add(group_fields);
+        row_index(total_fields, limits.fields)?;
+      }
+      TypeKind::InputObject => {
+        total_inputs =
+          total_inputs.saturating_add(u64::try_from(raw.input_fields.len()).unwrap_or(u64::MAX));
+        row_index(total_inputs, limits.inputs)?;
+      }
+      _ => {}
+    }
+  }
+  for raw in raw_directives {
+    if let Args::Bounded(declared) = raw.args.read() {
+      total_inputs = total_inputs.saturating_add(u64::try_from(declared.len()).unwrap_or(u64::MAX));
+      row_index(total_inputs, limits.inputs)?;
+    }
+  }
+  Ok(())
 }
 
 /// The typed refusal shared by [`MAX_SYMBOLS`] and the flat aggregate tables' row limits.

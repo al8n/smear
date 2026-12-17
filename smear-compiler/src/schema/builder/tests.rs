@@ -1876,8 +1876,8 @@ fn argument_totals_preflight_refuses_before_validate_and_preserves_refused_list_
   assert!(!err.contains_kind(SchemaErrorKind::TooManyNames));
 
   // 4. Synthetic `__type(name: String!)` pushes `minimal_doc` from `built_in_declared_inputs` to
-  // `minimal_inputs`, so `built_in_declared_inputs` passes `check_table_limits` and refuses in
-  // `flatten`.
+  // `minimal_inputs`, so `built_in_declared_inputs` passes `check_table_limits` and refuses before
+  // `flatten` allocates its flat tables.
   let mut synth_builder = SchemaBuilder::new();
   synth_builder.document(&minimal_doc);
   let synth_err = synth_builder
@@ -1885,6 +1885,34 @@ fn argument_totals_preflight_refuses_before_validate_and_preserves_refused_list_
       inputs: built_in_declared_inputs,
       ..TableLimits::DEFAULT
     })
-    .expect_err("synthetic __type argument pushing past limit must refuse in flatten");
+    .expect_err("synthetic __type argument pushing past limit must refuse");
   assert_eq!(synth_err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 5. Synthetic meta-fields (`__typename`, `__schema`, `__type`) pushing past `fields` refuse
+  // before `flatten` allocates its flat tables, while exact `minimal_fields` accepts.
+  let minimal_fields = u32::try_from(minimal_schema.fields.len()).expect("small fixture");
+  let mut exact_fields_builder = SchemaBuilder::new();
+  exact_fields_builder.document(&minimal_doc);
+  assert!(
+    exact_fields_builder
+      .finish_within(TableLimits {
+        fields: minimal_fields,
+        ..TableLimits::DEFAULT
+      })
+      .is_ok(),
+    "exact field total including synthetic meta-fields must build"
+  );
+
+  let mut synth_fields_builder = SchemaBuilder::new();
+  synth_fields_builder.document(&minimal_doc);
+  let synth_fields_err = synth_fields_builder
+    .finish_within(TableLimits {
+      fields: minimal_fields - 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("synthetic meta-fields pushing past limit must refuse");
+  assert_eq!(
+    synth_fields_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
 }
