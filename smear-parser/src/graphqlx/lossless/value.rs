@@ -150,6 +150,64 @@ pub(crate) enum Opener {
   Block,
 }
 
+/// What a look-ahead at an item's end asks of the head behind the trivia in front of it: see
+/// `item_end_follows`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemEnd {
+  /// An `=` behind a definition's last part: its default.
+  Default,
+  /// What goes on with an expression behind an item's value: an operator's token, or a number
+  /// whose token begins with `-`.
+  Expression,
+}
+
+/// What the look-ahead at an item's end lexes, read by this crate's own tests: see
+/// `item_end_follows`.
+///
+/// A test that holds what a parse lexes past its lexemes to one constant subtracts this, and only
+/// this: the look-ahead's debug assertion holds it to the trivia in front of the head and the
+/// head, so what is subtracted is never a block's text, and every other look-ahead still counts.
+/// Thread-local, as `crate::lossless::recover::scan_allowance` is, so that each reading belongs to
+/// the parses of the test that made it.
+#[cfg(all(test, feature = "std"))]
+pub(crate) mod item_end {
+  use core::cell::Cell;
+
+  std::thread_local! {
+    static SPENT: Cell<usize> = const { Cell::new(0) };
+  }
+
+  // The plant's switch, in a debug test build alone: it proves the debug assertion, which no other
+  // build has.
+  #[cfg(debug_assertions)]
+  std::thread_local! {
+    static WIDENED: Cell<bool> = const { Cell::new(false) };
+  }
+
+  /// Adds what one look-ahead at an item's end lexed.
+  pub(crate) fn record(spent: usize) {
+    SPENT.with(|c| c.set(c.get().saturating_add(spent)));
+  }
+
+  /// What the look-aheads at an item's end lexed on this thread since the last take.
+  pub(crate) fn take() -> usize {
+    SPENT.with(|c| c.replace(0))
+  }
+
+  /// Whether the look-ahead reads one token more than it may: the plant its debug assertion is
+  /// proved against.
+  #[cfg(debug_assertions)]
+  pub(crate) fn widened() -> bool {
+    WIDENED.with(Cell::get)
+  }
+
+  /// Sets [`widened`] for the parses this thread makes until it is set again.
+  #[cfg(debug_assertions)]
+  pub(crate) fn widen(on: bool) {
+    WIDENED.with(|c| c.set(on));
+  }
+}
+
 use crate::lossless::{lossless_drivers, lossless_production};
 
 lossless_production! {
@@ -987,8 +1045,225 @@ lossless_production! {
   /// A list and a set call [`value`] itself and must: their loops end only because its recovery
   /// consumes, so a member position that left its head would never end.
   fn required_value<'inp, Src, Ctx>(inp, konst: Constness) {
-    if peek_kind::<Src, Ctx>(inp)?.is_some_and(is_closer) {
-      return recover::report_unexpected::<Src, Ctx>(inp, konst.value_heads());
+  /// `= ItemValue`: a constant's value or a definition's default, at an item's end, in the
+  /// flavour `konst` names, `items` saying what the root around the item reads.
+  ///
+  /// [`default_value`]'s node around [`item_value`], and then, in a schema position, the run of an
+  /// expression after a written value, where what follows goes on with one, beside the node in the
+  /// item's own, as an input value's default has it. What follows the run is the next item.
+  fn item_default_value<'inp, Src, Ctx>(inp, konst: Constness, items: impl Items) {
+    node(
+      K::DefaultValue.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        expect::<Src, Ctx>(inp, Kind::Equal)?;
+        item_value::<Src, Ctx>(inp, konst, items)
+      },
+    )
+    .parse_input(inp)?;
+    if konst.is_schema() {
+      let mut goes_on = false;
+      item_end_follows::<Src, Ctx>(inp, ItemEnd::Expression, &mut goes_on)?;
+      if goes_on {
+      }
+    }
+    Ok(())
+  }
+
+  /// Whether what `behind` names stands at the head behind the trivia in front of it, decided by a
+  /// look-ahead that is given back; where it does, that trivia is committed here, into the item's
+  /// node.
+  ///
+  /// Trivia is committed into an item's node only between two children it separates: a
+  /// definition's last part and its default, or an item's value and the run of an expression behind
+  /// it. Behind the item's last child it stays outside the node, left to what reads next. A peek
+  /// commits the trivia it crosses into the node open around it, and neither a definition's last
+  /// part, a `}` above all, nor a value that ends on its own token ends on a probe of its own: a
+  /// committing peek there would close the item on its trailing trivia. And a default's node would
+  /// take the trivia in front of its `=`, were it left to the default's own read.
+  ///
+  /// The look-ahead is not metered, unlike recovery's: it crosses the trivia in front of the head
+  /// and any run of lexer errors in it, and reads the head, all of which the parse reads next. So
+  /// each is lexed at most twice, here and by the read that commits it, which is linear in the
+  /// document. What it lexes is still counted in the look-ahead meter, as every look-ahead's is,
+  /// and this crate's tests read it apart, through [`item_end`].
+  fn item_end_follows<'inp, Src, Ctx>(inp, behind: ItemEnd, follows: &mut bool) {
+    #[cfg(all(test, feature = "std"))]
+    let before = inp.token_budget().look_ahead_spent();
+    #[cfg(all(test, feature = "std"))]
+    let from = *inp.offset();
+    let (ahead, head, crossed) = inp.look_ahead(|inp| {
+      // The plant: a look-ahead that reads one token more than it may, which the assertion below
+      // must refuse. A debug test build alone has it.
+      #[cfg(all(test, feature = "std", debug_assertions))]
+      if item_end::widened() {
+        let _ = peek_kind::<Src, Ctx>(inp);
+        let _ = inp.try_expect_or_stop(|_| true);
+      }
+      let head = peek_kind::<Src, Ctx>(inp).ok().flatten();
+      let found = match (behind, head) {
+        (_, None) => false,
+        (ItemEnd::Default, Some(head)) => head == Kind::Equal,
+        (ItemEnd::Expression, Some(head)) => {
+          continues_an_expression(head)
+            || (is_number(head) && matches!(peek_signed_number::<Src, Ctx>(inp), Ok(true)))
+        }
+      };
+      #[cfg(all(test, feature = "std"))]
+      super::recover::relex::record("item end", from, *inp.offset());
+      (found, head, inp.span().end())
+    });
+    #[cfg(all(test, feature = "std"))]
+    item_end::record(inp.token_budget().look_ahead_spent().saturating_sub(before));
+    if ahead {
+      let read = peek_kind::<Src, Ctx>(inp)?;
+      // The look-ahead crossed the trivia this read crosses and read the head it reads, and
+      // nothing else.
+      debug_assert!(
+        read == head && inp.span().end() == crossed,
+        "the look-ahead at an item's end read more than the trivia in front of the head and the \
+         head"
+      );
+    }
+    *follows = ahead;
+    Ok(())
+  }
+
+  /// The value at an item's end, where the grammar requires exactly one: [`required_value`]'s
+  /// dispatch, with a path's head in a schema position read by [`item_path_value`], since no typed
+  /// object stands at an item's end. Opens no node of its own.
+  ///
+  /// A `}` at the head while a brace is open closes the module's body the item stands in: it is
+  /// reported and left, and the body closes on it. Any other closer closes nothing an item stands
+  /// in, so it is reported and skipped, which leaves nothing for the loop around the item to report
+  /// a second time. In a schema position an operator's token or a `(` at the head begins an
+  /// expression, whose run stops in front of the next item, and a `::` is refused as [`value`]
+  /// refuses it, with the value behind it read here again.
+  fn item_value<'inp, Src, Ctx>(inp, konst: Constness, items: impl Items) {
+    match peek_kind::<Src, Ctx>(inp)? {
+      Some(Kind::RBrace) if inp.state().brace_depth() > 0 => {
+        recover::report_unexpected::<Src, Ctx>(inp, konst.value_heads())
+      }
+      Some(head) if is_closer(head) => recover::unexpected::<Src, Ctx>(inp, konst.value_heads()),
+        match peek_as::<Src, Ctx, Keyword>(inp)? {
+          Some(Keyword::True | Keyword::False | Keyword::Null) => value::<Src, Ctx>(inp, konst),
+          _ => item_path_value::<Src, Ctx>(inp, konst, items),
+        }
+      Some(Kind::Tilde | Kind::DotDot | Kind::Caret) if konst.is_schema() => {
+        item_path_value::<Src, Ctx>(inp, konst, items)
+      }
+      _ => value::<Src, Ctx>(inp, konst),
+    }
+  }
+
+  /// A path at an item's end, in a schema position: [`collection_or_enum`]'s head, written again,
+  /// and then what decides it there, since no typed object stands at an item's end.
+  ///
+  /// The same three marks, `set` and `map` before `!` opening their collection, and `const` before
+  /// `{` its block. After the path:
+  ///
+  /// - a `(`, or type arguments and then a `(`: a typed value, read by [`typed_form`]'s own steps;
+  /// - a `{` behind no type arguments where `items` reads a shorthand query: the path is the value,
+  ///   an [`EnumValue`](K::EnumValue), and the `{` is the next item's;
+  /// - a `{` anywhere else, behind type arguments or not: reported once, against a block around the
+  ///   typed object, and the typed object is read whole;
+  /// - type arguments and then neither bracket: reported where the bracket should be, and built as
+  ///   a typed object with no body, as [`typed_form`] builds one, the head then left or skipped by
+  ///   [`recover::leave_or_skip`];
+  /// - anything else: an [`EnumValue`](K::EnumValue).
+  ///
+  /// Never inlined: an item's end is entered once for each item, and the frame it holds is no frame
+  /// of a value's nesting, which [`collection_or_enum`] and [`typed_form`] stand on unchanged.
+  #[inline(never)]
+  fn item_path_value<'inp, Src, Ctx>(inp, konst: Constness, items: impl Items) {
+    let opener = match peek_as::<Src, Ctx, Keyword>(inp)? {
+      Some(Keyword::Set) => Some(Opener::Collection(Collection::Set)),
+      Some(Keyword::Map) => Some(Opener::Collection(Collection::Map)),
+      Some(Keyword::Const) => Some(Opener::Block),
+      _ => None,
+    };
+    let outer = inp.cst_mark();
+    let typed = inp.cst_mark();
+    let inner = inp.cst_mark();
+    match opener {
+      Some(opener) => {
+        expect::<Src, Ctx>(inp, Kind::Identifier)?;
+        match (opener, peek_kind::<Src, Ctx>(inp)?) {
+          (Opener::Collection(collection), Some(Kind::Bang)) => {
+            return collection_body::<Src, Ctx>(inp, outer, konst, collection);
+          }
+          (Opener::Block, Some(Kind::LBrace)) => {
+            return block_braces::<Src, Ctx>(inp, outer, true);
+          }
+          _ => {}
+        }
+        node_at(
+          inner,
+          K::Path.raw(),
+          |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| path_tail::<Src, Ctx>(inp),
+        )
+        .parse_input(inp)?;
+      }
+      None => {
+        node_at(
+          inner,
+          K::Path.raw(),
+          |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+            path_root::<Src, Ctx>(inp)?;
+            expect::<Src, Ctx>(inp, Kind::Identifier)?;
+            path_tail::<Src, Ctx>(inp)
+          },
+        )
+        .parse_input(inp)?;
+      }
+    }
+
+    let head = peek_kind::<Src, Ctx>(inp)?;
+    let opens_a_form = match head {
+      Some(Kind::LBrace) => !executable(items),
+      Some(Kind::LAngle | Kind::LParen) => true,
+      _ => false,
+    };
+    if !opens_a_form {
+      return node_at(
+        outer,
+        K::EnumValue.raw(),
+        |_: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<(), GraphqlxLosslessError<'inp, Src, Ctx>> { Ok(()) },
+      )
+      .parse_input(inp);
+    }
+    let has_arguments = head == Some(Kind::LAngle);
+    let before: usize = inp.state().depth();
+    node_at(
+      typed,
+      K::TypePath.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        if has_arguments {
+          type_generics::<Src, Ctx>(inp, TypeAt::Schema(konst.policy()))
+        } else {
+          Ok(())
+        }
+      },
+    )
+    .parse_input(inp)?;
+    match peek_kind::<Src, Ctx>(inp)? {
+      Some(Kind::LParen) => typed_value_body::<Src, Ctx>(inp, outer, konst),
+      // Reached behind no type arguments only where no query may begin after the item.
+      Some(Kind::LBrace) => {
+        recover::report_unexpected::<Src, Ctx>(inp, ITEM_END_BLOCK_HEADS)?;
+        typed_object_body::<Src, Ctx>(inp, outer, konst)
+      }
+      // The typed object is built over what was written, and then the head is left for the loop
+      // around the item or skipped, outside the node.
+      _ => {
+        recover::report_unexpected::<Src, Ctx>(inp, TYPED_FORM_HEADS)?;
+        node_at(
+          outer,
+          K::TypedObjectValue.raw(),
+          |_: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<(), GraphqlxLosslessError<'inp, Src, Ctx>> { Ok(()) },
+        )
+        .parse_input(inp)?;
+        recover::leave_or_skip::<Src, Ctx>(inp, items)
+      }
     }
     value::<Src, Ctx>(inp, konst)
   }
@@ -1065,6 +1340,19 @@ lossless_production! {
         // A number written with a `-` is a value wherever it stands in the run.
         Some(head) if is_number(head) && peek_signed_number::<Src, Ctx>(inp)? => {
         }
+          if matches!(member, Member::InBraces | Member::InParens)
+            && peek_second_kind::<Src, Ctx>(inp)? == Some(Kind::Colon) =>
+        {
+          return Ok(());
+        }
+        // At an item's end, the next item's name is the item loop's; any other name is an operand.
+            return Ok(());
+          let mut left = Left::Nothing;
+          run_operand::<Src, Ctx>(inp, member, at_key, &mut left)?;
+          if left != Left::Nothing {
+            return Ok(());
+          }
+          after_value = true;
         _ => return Ok(()),
       }
     }
@@ -1086,6 +1374,13 @@ lossless_production! {
     Ok(())
   }
 
+            if matches!(member, Member::InBraces | Member::InParens)
+              && peek_second_kind::<Src, Ctx>(inp)? == Some(Kind::Colon)
+            {
+      if matches!(member, Member::InBraces | Member::InParens)
+        && peek_second_kind::<Src, Ctx>(inp)? == Some(Kind::Colon)
+      {
+      }
 }
 
 lossless_drivers! {

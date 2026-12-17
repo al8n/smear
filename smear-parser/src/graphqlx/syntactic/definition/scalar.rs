@@ -2,7 +2,9 @@
 
 use super::*;
 
-pub(super) fn scalar_after_keyword<'inp, Src, Ctx>(
+/// A scalar's tail after its `scalar`, its default read at an item's end, `QUERIES` saying whether
+/// a query may begin after it.
+pub(super) fn scalar_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
 ) -> Result<ScalarTypeDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -32,20 +34,22 @@ where
     ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };
+  let default_value = optional_definition_default::<Src, Ctx, QUERIES>(inp)?;
   Ok(ScalarTypeDefinition::new(
     SimpleSpan::new(start, inp.span().end()),
     name,
     implements,
     directives,
     where_clause,
+    default_value,
   ))
 }
 
 definition_parser!(
   /// Parses a GraphQLx scalar type definition.
   ///
-  /// An `implements` clause after the name and a `where` clause at the end are GraphQLx
-  /// extensions.
+  /// An `implements` clause after the name, a `where` clause after the directives and a default
+  /// at the end are GraphQLx extensions.
   ///
   /// See the [GraphQL Scalar Type Definition specification](https://spec.graphql.org/draft/#ScalarTypeDefinition).
   pub scalar_type_definition,
@@ -54,15 +58,15 @@ definition_parser!(
   [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Scalar)?.start();
-    scalar_after_keyword(inp, start)
+    scalar_after_keyword::<Src, Ctx, true>(inp, start)
   }
 );
 
 impl_definition_api!(
   /// Parses a GraphQLx scalar type definition.
   ///
-  /// An `implements` clause after the name and a `where` clause at the end are GraphQLx
-  /// extensions.
+  /// An `implements` clause after the name, a `where` clause after the directives and a default
+  /// at the end are GraphQLx extensions.
   ///
   /// See the [GraphQL Scalar Type Definition specification](https://spec.graphql.org/draft/#ScalarTypeDefinition).
   S,

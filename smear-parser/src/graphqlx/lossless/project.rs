@@ -275,6 +275,8 @@
 //! | an unknown directive location | `MalformedToken` | `an_unknown_directive_location_refuses` |
 //! | a `where` clause with no block to constrain | `MissingChild` | `a_where_clause_with_nothing_to_constrain_refuses` |
 //! | a `mod` in an executable document | `UnexpectedChild(ExecutableDocument, ModDefinition)` | `a_module_in_an_executable_document_refuses` |
+//! | a default after an object's or an input object's body | `UnexpectedChild(ObjectTypeDefinition, DefaultValue)`, `UnexpectedChild(InputObjectTypeDefinition, DefaultValue)` | `a_default_an_object_or_an_input_object_writes_refuses` |
+//! | a typed object at the top of an item's value | `UnexpectedChild(DefaultValue, TypedObjectValue)` | `a_typed_object_at_an_items_end_refuses` |
 //! | a block string as a `use` source | `UnexpectedChild` | `a_use_source_that_is_a_block_string_refuses` |
 //! | a root or a string source in front of a group's tree | `UnexpectedChild` at the root's sigil or at the string | `a_group_member_with_a_root_or_a_source_refuses` |
 //! | an empty `use` group | `MissingChild` | `a_present_but_empty_required_container_refuses` |
@@ -3757,6 +3759,27 @@ const VALUE_KINDS: [SyntaxKind; 15] = [
   K::ConstBlock,
 ];
 
+/// [`VALUE_KINDS`] but for [`TypedObjectValue`](SyntaxKind::TypedObjectValue): what may stand at
+/// the top of a value at an item's end, a constant's value or a definition's default, where the
+/// `{` of a typed object is where the next item may begin. A typed object there is refused as a
+/// child its default may not hold.
+const ITEM_VALUE_KINDS: [SyntaxKind; 14] = [
+  K::VariableValue,
+  K::IntValue,
+  K::FloatValue,
+  K::StringValue,
+  K::BooleanValue,
+  K::NullValue,
+  K::EnumValue,
+  K::ListValue,
+  K::SetValue,
+  K::MapValue,
+  K::ObjectValue,
+  K::CharValue,
+  K::TypedValue,
+  K::ConstBlock,
+];
+
 /// The operand kinds an [`Expression`](SyntaxKind::Expression) holds, each after its operators: a
 /// block's own grammar, in which a parenthesis, bytes and an id stand and nowhere else, and whose
 /// lists, sets, maps, objects and typed forms hold expressions. A variable is built there and
@@ -5327,6 +5350,24 @@ where
   )))
 }
 
+/// `= ItemValue`, a definition's default at its end, read by the grammar `G` names: a default's
+/// shape, whose value is no typed object at its top. A typed object there is
+/// [`UnexpectedChild`](ProjectErrorKind::UnexpectedChild) of the `DefaultValue`, as the AST's own
+/// invariant on an item's value has it: the parser reports one there and reads it whole.
+fn optional_item_default_value<'src, G>(
+  default: Option<Node<'_>>,
+  source: &'src str,
+) -> Out<Option<(DefaultInputValue<&'src str>, TextRange)>>
+where
+  G: ValueGrammar<'src, Value = ConstInputValue<&'src str>>,
+{
+}
+  let mut cursor = Cursor::new(default);
+  cursor.token(K::Equal, "the `=` a default opens with")?;
+  let value_node = cursor.one_of(&ITEM_VALUE_KINDS, "a value")?;
+  cursor.end()?;
+  let value = cursor.keep(const_value::<G>(default, value_node, source)?);
+  let extent = cursor.range("a token")?;
 // ---------------------------------------------------------------------------------------------
 // selections
 // ---------------------------------------------------------------------------------------------
@@ -6270,6 +6311,7 @@ fn scalar_type_definition<'src>(
   let implements_node = cursor.opt_node(K::ImplementInterfaces);
   let directives_node = cursor.opt_node(K::Directives);
   let where_node = cursor.opt_node(K::WhereClause);
+  let default_node = cursor.opt_node(K::DefaultValue);
   cursor.end()?;
 
   let (description, described) = hoisted_description(description_token, source)?;
@@ -6280,6 +6322,7 @@ fn scalar_type_definition<'src>(
     source,
   )?);
   let where_clause = cursor.keep_opt(optional_where_clause(where_node, source)?);
+  let default_value = cursor.keep_opt(optional_item_default_value::<Schema>(default_node, source)?);
 
   let (outer, inner) = described_extents(node, cursor.extent, described)?;
   Ok(HoistedDefinition {
@@ -6290,6 +6333,7 @@ fn scalar_type_definition<'src>(
       implements,
       directives,
       where_clause,
+      default_value.map(Box::new),
     ),
     range: outer,
   })
@@ -6354,6 +6398,7 @@ fn interface_type_definition<'src>(
   let directives_node = cursor.opt_node(K::Directives);
   let where_node = cursor.opt_node(K::WhereClause);
   let fields_node = cursor.opt_node(K::FieldsDefinition);
+  let default_node = cursor.opt_node(K::DefaultValue);
   cursor.end()?;
 
   let (description, described) = hoisted_description(description_token, source)?;
@@ -6370,6 +6415,7 @@ fn interface_type_definition<'src>(
     "the fields a where clause constrains",
   )?;
   let fields_definition = cursor.keep_opt(fields);
+  let default_value = cursor.keep_opt(optional_item_default_value::<Schema>(default_node, source)?);
 
   let (outer, inner) = described_extents(node, cursor.extent, described)?;
   Ok(HoistedDefinition {
@@ -6380,6 +6426,7 @@ fn interface_type_definition<'src>(
       implements,
       directives,
       fields_definition,
+      default_value.map(Box::new),
     ),
     range: outer,
   })
@@ -6399,6 +6446,7 @@ fn union_type_definition<'src>(
   let directives_node = cursor.opt_node(K::Directives);
   let members_node = cursor.opt_node(K::UnionMemberTypes);
   let where_node = cursor.opt_node(K::WhereClause);
+  let default_node = cursor.opt_node(K::DefaultValue);
   cursor.end()?;
 
   let (description, described) = hoisted_description(description_token, source)?;
@@ -6415,6 +6463,7 @@ fn union_type_definition<'src>(
     "the members a where clause constrains",
   )?;
   let member_types = cursor.keep_opt(members);
+  let default_value = cursor.keep_opt(optional_item_default_value::<Schema>(default_node, source)?);
 
   let (outer, inner) = described_extents(node, cursor.extent, described)?;
   Ok(HoistedDefinition {
@@ -6425,6 +6474,7 @@ fn union_type_definition<'src>(
       implements,
       directives,
       member_types,
+      default_value.map(Box::new),
     ),
     range: outer,
   })
@@ -6443,6 +6493,7 @@ fn enum_type_definition<'src>(
   let implements_node = cursor.opt_node(K::ImplementInterfaces);
   let directives_node = cursor.opt_node(K::Directives);
   let values_node = cursor.opt_node(K::EnumValuesDefinition);
+  let default_node = cursor.opt_node(K::DefaultValue);
   cursor.end()?;
 
   let (description, described) = hoisted_description(description_token, source)?;
@@ -6453,11 +6504,19 @@ fn enum_type_definition<'src>(
     source,
   )?);
   let values = cursor.keep_opt(optional_enum_values(values_node, source)?);
+  let default_value = cursor.keep_opt(optional_item_default_value::<Schema>(default_node, source)?);
 
   let (outer, inner) = described_extents(node, cursor.extent, described)?;
   Ok(HoistedDefinition {
     description,
-    definition: EnumTypeDefinition::new(to_span(inner), name, implements, directives, values),
+    definition: EnumTypeDefinition::new(
+      to_span(inner),
+      name,
+      implements,
+      directives,
+      values,
+      default_value.map(Box::new),
+    ),
     range: outer,
   })
 }

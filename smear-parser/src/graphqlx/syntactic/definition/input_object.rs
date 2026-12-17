@@ -81,6 +81,7 @@ where
     }
     (None, ParseAttempt::Decline) => None,
   };
+  refuse_derived_default(inp)?;
   Ok(InputObjectTypeDefinition::new(
     SimpleSpan::new(start, inp.span().end()),
     name,
