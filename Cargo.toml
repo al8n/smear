@@ -141,8 +141,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(graphql_proto_plant_cross_holder)',
   'cfg(graphql_proto_plant_rederive_source)',
   'cfg(graphql_proto_plant_capture_before_arc)',
-  # `graphql-proto/src/hold.rs`: compiles the owned holder's debug brand out, so that a load through
-  # the wrong holder reaches memory instead of the brand's assertion.
-  'cfg(graphql_proto_unbranded)',
+  'cfg(graphql_proto_plant_unchecked_load)',
 ] }
 

@@ -15,7 +15,7 @@ name: Plants
 #      filter that matched nothing (cargo then exits 0 with `running 0 tests`), is not a plant
 #      failing;
 #   3. the log has the expected kind: a Miri undefined-behaviour report, ASan's
-#      `heap-use-after-free`, or one of two panics. Never a compile error.
+#      `heap-use-after-free`, or one of two assertions' panics. Never a compile error.
 #
 # No other workflow sets these `cfg`s: the Miri scripts and every `RUSTFLAGS` elsewhere leave them
 # out, so no other build compiles a plant. The `MIRIFLAGS` are `ci/miri_sb.sh`'s and
@@ -23,9 +23,11 @@ name: Plants
 #
 # The boxed source runs on Stacked Borrows alone. Its pointer is retagged by a typed move of the
 # holder, and Tree Borrows leaves that tag `Reserved` under foreign reads, so a green Tree Borrows
-# run there is expected and proves nothing. The cross-holder plant runs twice over: with the brand
-# compiled out (`graphql_proto_unbranded`), where Miri and ASan must see the freed load, and with
-# the brand in, in a debug `cargo test`, where the brand's assertion must stop the load first.
+# run there is expected and proves nothing. The holder's brand check is an `assert!` in every
+# build, so the cross-holder plant must fail on that assertion in a debug and a release
+# `cargo test` alike, and under Miri too, where an undefined-behaviour report in its place would
+# mean the pointer was read before the check. With the check planted away
+# (`graphql_proto_plant_unchecked_load`), Miri and ASan must see the freed load it exists to stop.
 #
 # `hold-controls` is the other half of each verdict: `hold`'s own tests, with no plant, under the
 # same `MIRIFLAGS` and both models, must pass. A lane that failed the controls as well would say
@@ -98,26 +100,36 @@ jobs:
             cfg: --cfg graphql_proto_plant_box_holder
             test: hold::plants::a_boxed_source_is_retagged_by_a_typed_move
             expect: 'Undefined Behavior:.*does not exist in the borrow stack'
-          - plant: cross-holder-unbranded
-            lane: miri-sb
-            cfg: --cfg graphql_proto_plant_cross_holder --cfg graphql_proto_unbranded
-            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
-            expect: 'Undefined Behavior:.*(has been freed|use-after-free)'
-          - plant: cross-holder-unbranded
-            lane: miri-tb
-            cfg: --cfg graphql_proto_plant_cross_holder --cfg graphql_proto_unbranded
-            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
-            expect: 'Undefined Behavior:.*(has been freed|use-after-free)'
-          - plant: cross-holder-unbranded
-            lane: asan
-            cfg: --cfg graphql_proto_plant_cross_holder --cfg graphql_proto_unbranded
-            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
-            expect: 'AddressSanitizer: heap-use-after-free'
-          - plant: cross-holder-branded
+          - plant: cross-holder
             lane: test
             cfg: --cfg graphql_proto_plant_cross_holder
             test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
             expect: 'hold: a reference kept through one holder was loaded through another'
+          - plant: cross-holder
+            lane: test-release
+            cfg: --cfg graphql_proto_plant_cross_holder
+            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
+            expect: 'hold: a reference kept through one holder was loaded through another'
+          - plant: cross-holder
+            lane: miri-sb
+            cfg: --cfg graphql_proto_plant_cross_holder
+            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
+            expect: 'hold: a reference kept through one holder was loaded through another'
+          - plant: unchecked-load
+            lane: miri-sb
+            cfg: --cfg graphql_proto_plant_cross_holder --cfg graphql_proto_plant_unchecked_load
+            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
+            expect: 'Undefined Behavior:.*(has been freed|use-after-free)'
+          - plant: unchecked-load
+            lane: miri-tb
+            cfg: --cfg graphql_proto_plant_cross_holder --cfg graphql_proto_plant_unchecked_load
+            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
+            expect: 'Undefined Behavior:.*(has been freed|use-after-free)'
+          - plant: unchecked-load
+            lane: asan
+            cfg: --cfg graphql_proto_plant_cross_holder --cfg graphql_proto_plant_unchecked_load
+            test: hold::plants::a_reference_kept_by_one_holder_is_loaded_through_another
+            expect: 'AddressSanitizer: heap-use-after-free'
           - plant: rederive-source
             lane: test
             cfg: --cfg graphql_proto_plant_rederive_source
@@ -158,7 +170,7 @@ jobs:
             asan)
               rustup toolchain install nightly --profile minimal --no-self-update
               ;;
-            test)
+            test|test-release)
               rustup update stable --no-self-update && rustup default stable
               ;;
           esac
@@ -189,6 +201,10 @@ jobs:
             test)
               export RUSTFLAGS="-Dwarnings $PLANT_CFG"
               cmd=(cargo test -p graphql-proto --lib)
+              ;;
+            test-release)
+              export RUSTFLAGS="-Dwarnings $PLANT_CFG"
+              cmd=(cargo test --release -p graphql-proto --lib)
               ;;
             *)
               echo "::error::unknown lane '$LANE'"

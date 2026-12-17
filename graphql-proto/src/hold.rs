@@ -27,12 +27,14 @@
 //!   from `load`, and through the projections. A projection is a `for<'x> FnOnce(&'x T) -> &'x U`,
 //!   which can return only what is reachable from its input under a shared borrow, or data that
 //!   outlives every `'x`.
-//! - **P2, the loading holder is the storing holder.** Only this crate can load, and every caller
-//!   must load a pointer through the holder that kept it. Here, the source text's pointer is a
-//!   private field of the holder that loads it. An executor meets it by keeping one holder that it
-//!   never replaces, a rule its field privacy holds it to. In debug and Miri builds every owned
-//!   reference and every stored pointer carries its holder's brand, and `load` asserts that the
-//!   brand is its own.
+//! - **P2, the loading holder is the storing holder.** Every owned reference and every stored
+//!   pointer carries the brand of the holder that lent it: a value of a process-wide counter that
+//!   no two holders of a process are given. `load` asserts, in every build, that the brand it is
+//!   handed is its own, so a pointer kept through one holder and loaded through another panics
+//!   instead of being read. Equal brands make P1 and P3 facts about the loading holder: the pointer
+//!   is into this holder's data, and the loading borrow keeps that data alive. The callers keep P2
+//!   as well, by construction: the source text's pointer is a private field of the holder that
+//!   loads it, and an executor keeps one holder that it never replaces.
 //! - **P3, the pointees live for `'r`.** `load` borrows the holder for `'r`, and the holder owns
 //!   its three `Arc`s for its whole life.
 //! - **P4, nothing writes, moves or drops a pointee while the holder lives.** The holder never
@@ -68,11 +70,15 @@
 //!
 //! Each of the defects these premises exclude is planted behind a `cfg` of its own, which swaps
 //! the one piece of this module the defect names, and the plant's test in `hold/plants.rs` must
-//! fail on its named lane: an inline source (`graphql_proto_plant_inline_holder`), a boxed source
-//! (`graphql_proto_plant_box_holder`), a pointer loaded through a second holder
-//! (`graphql_proto_plant_cross_holder`, beside `graphql_proto_unbranded`, which compiles the brand
-//! out), a source text re-derived on every read (`graphql_proto_plant_rederive_source`) and a
-//! capture taken before the source is in its `Arc` (`graphql_proto_plant_capture_before_arc`).
+//! fail on its named lane:
+//! - an inline source (`graphql_proto_plant_inline_holder`);
+//! - a boxed source (`graphql_proto_plant_box_holder`);
+//! - a source text re-derived on every read (`graphql_proto_plant_rederive_source`);
+//! - a capture taken before the source is in its `Arc` (`graphql_proto_plant_capture_before_arc`);
+//! - a pointer loaded through a second holder after the first is dropped
+//!   (`graphql_proto_plant_cross_holder`), which the brand check must stop in every build;
+//! - the same load with the brand check planted away (`graphql_proto_plant_unchecked_load`), which
+//!   must then read freed memory.
 
 use core::marker::PhantomData;
 
@@ -95,6 +101,7 @@ pub(crate) use sealed::{Raw, Store, TOKEN, Token};
   graphql_proto_plant_cross_holder,
   graphql_proto_plant_rederive_source,
   graphql_proto_plant_capture_before_arc,
+  graphql_proto_plant_unchecked_load,
 ))]
 mod plants;
 
@@ -248,6 +255,10 @@ mod sealed {
       'h: 'r;
 
     /// Lends a kept reference again, for the borrow of the holder that kept it.
+    ///
+    /// # Panics
+    ///
+    /// The owned holder panics, in every build, when `stored` was kept through another holder.
     fn load<'r, T: ?Sized + 'h>(
       &'r self,
       stored: <Self::Store as Store<'h>>::Stored<T>,
@@ -311,7 +322,7 @@ mod sealed {
   }
 
   /// A kept reference of the owned holder: the pointer of the `OwnedRef` it was stored from, and
-  /// in debug and Miri builds that reference's brand.
+  /// that reference's brand, which `load` checks.
   ///
   /// `pub` so that a value type's storage parameter can name it in a projection, and unnameable,
   /// because this module is private. Only the parent module builds or reads one, and its `Debug`
@@ -319,7 +330,6 @@ mod sealed {
   #[cfg(target_has_atomic = "ptr")]
   pub struct StoredPtr<T: ?Sized> {
     pub(super) ptr: NonNull<T>,
-    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
     pub(super) brand: super::Brand,
   }
 
@@ -348,8 +358,9 @@ mod sealed {
   // follows the rule `&T` follows: `Send` when `T: Sync`. Nothing reads through the pointer except
   // `Owned`'s `load`, which lends `&T` and never `&mut T`, so moving a `StoredPtr` to another thread
   // gives that thread shared access to a `T` at most, and `T: Sync` makes shared access from
-  // several threads sound. A `StoredPtr` alone cannot be read at all: `load` takes the holder that
-  // stored it, borrowed for the lend, so sending the pointer does not let the pointee outlive it.
+  // several threads sound. A `StoredPtr` alone cannot be read at all: `load` reads it only through
+  // the holder whose brand it carries, borrowed for the lend, so sending the pointer does not let
+  // the pointee outlive it.
   #[cfg(target_has_atomic = "ptr")]
   unsafe impl<T: ?Sized + Sync> Send for StoredPtr<T> {}
 
@@ -542,27 +553,56 @@ impl<'h> Store<'h> for Ptr {
   type Default = DefaultAt;
 }
 
-/// A holder's identity in debug and Miri builds: the next value of a process-wide counter, taken
-/// by [`Owned::new`]. Never an address, which the allocator can reuse.
-#[cfg(all(
-  target_has_atomic = "ptr",
-  any(debug_assertions, miri),
-  not(graphql_proto_unbranded)
-))]
+/// A holder's identity: the next value of a process-wide counter, taken by [`Owned::new`] (a
+/// refused one spends a value too) and checked by every load, in every build. Never an address,
+/// which the allocator can reuse, and never a value twice: the counter refuses to wrap.
+#[cfg(target_has_atomic = "ptr")]
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Brand(usize);
+struct Brand(BrandWord);
 
-#[cfg(all(
-  target_has_atomic = "ptr",
-  any(debug_assertions, miri),
-  not(graphql_proto_unbranded)
-))]
+/// The brand counter's word: 64 bits wherever the target has 64-bit atomics, so that no process
+/// runs out, and the pointer's width on a target whose atomics stop there.
+#[cfg(all(target_has_atomic = "ptr", target_has_atomic = "64"))]
+type BrandWord = u64;
+#[cfg(all(target_has_atomic = "ptr", target_has_atomic = "64"))]
+type BrandCounter = core::sync::atomic::AtomicU64;
+#[cfg(all(target_has_atomic = "ptr", not(target_has_atomic = "64")))]
+type BrandWord = usize;
+#[cfg(all(target_has_atomic = "ptr", not(target_has_atomic = "64")))]
+type BrandCounter = core::sync::atomic::AtomicUsize;
+
+#[cfg(target_has_atomic = "ptr")]
 impl Brand {
-  /// A brand no other holder of this process has had. `Relaxed`: the counter orders nothing
-  /// else, and only the uniqueness of each value is read.
+  /// A brand no other holder of this process has had or will have.
+  ///
+  /// # Panics
+  ///
+  /// When the process has handed out every brand, as [`Brand::next`] says.
   fn mint() -> Self {
-    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    Self(NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
+    static NEXT: BrandCounter = BrandCounter::new(0);
+    Self::next(&NEXT)
+  }
+
+  /// Takes `counter`'s value and moves it on by one, without wrapping.
+  ///
+  /// A wrapped counter would give a later holder an earlier one's brand, and a pointer kept
+  /// through the earlier holder would then pass the later one's check. So the last value is never
+  /// handed out, and the call that would need it panics instead: fail closed. A 64-bit counter
+  /// does not get there. `Relaxed`: the counter orders nothing else, and the read-modify-write
+  /// alone makes each value unique.
+  ///
+  /// # Panics
+  ///
+  /// When `counter` holds its type's last value.
+  fn next(counter: &BrandCounter) -> Self {
+    match counter.try_update(
+      core::sync::atomic::Ordering::Relaxed,
+      core::sync::atomic::Ordering::Relaxed,
+      |value| value.checked_add(1),
+    ) {
+      Ok(value) => Self(value),
+      Err(_) => panic!("hold: every holder brand of this process has been handed out"),
+    }
   }
 }
 
@@ -575,7 +615,6 @@ impl Brand {
 pub struct OwnedRef<'r, T: ?Sized> {
   r: &'r T,
   /// The brand of the holder this reference was lent by.
-  #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
   brand: Brand,
 }
 
@@ -642,7 +681,8 @@ pub struct Owned<S> {
   source: Arc<S>,
   /// The checked view of the source's bytes, captured once by [`Owned::new`].
   text: StoredPtr<str>,
-  #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+  /// This holder's identity, which every reference it lends and every pointer kept from one
+  /// carries.
   brand: Brand,
 }
 
@@ -672,7 +712,6 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   {
     OwnedRef {
       r: &self.schema,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand: self.brand,
     }
   }
@@ -684,7 +723,6 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   {
     OwnedRef {
       r: &self.document,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand: self.brand,
     }
   }
@@ -704,7 +742,6 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   {
     StoredPtr {
       ptr: NonNull::from(out.r),
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand: out.brand,
     }
   }
@@ -714,28 +751,22 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   where
     'h: 'r,
   {
-    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
-    assert!(
-      stored.brand == self.brand,
-      "hold: a reference kept through one holder was loaded through another"
-    );
+    self.check_brand(stored.brand);
     OwnedRef {
       // SAFETY: `NonNull::as_ref` needs a pointer to a live, initialised `T` that nothing mutates,
       // and nothing mutably borrows, for `'r`.
       //
-      // - P1: `stored` was made by `store` from an `OwnedRef`, and an `OwnedRef` is built only
-      //   from this holder's three roots, by a load, or through the projections. So it points
-      //   into data one of this holder's `Arc`s owns, or into data that outlives `'h`, which
-      //   outlives `'r` by this method's bound.
-      // - P2: it was kept through this holder, which every caller must ensure and only this crate
-      //   can call. For the source text it is this holder's own private field; an executor keeps
-      //   one holder and never replaces it. Debug and Miri builds assert it above, by the brand.
+      // - P2, checked on the line above in every build: `stored` carries this holder's brand,
+      //   which no other holder of the process is given. So `stored` was made by `store` from an
+      //   `OwnedRef` this holder lent, whatever the caller did with it in between.
+      // - P1: such an `OwnedRef` is built only from this holder's three roots, by a load, or
+      //   through the projections, so `stored` points into data one of this holder's `Arc`s owns,
+      //   or into data that outlives `'h`, which outlives `'r` by this method's bound.
       // - P3: `&'r self` keeps this holder, and with it its `Arc`s, alive for `'r`.
       // - P4: the holder never mutably borrows, writes, moves or drops a pointee while it lives,
       //   and a pointee's own interior mutability cannot reach what it has lent.
       // - P5: an `Arc`'s pointee does not move, and is not retagged, when the holder moves.
       r: unsafe { stored.ptr.as_ref() },
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand: self.brand,
     }
   }
@@ -752,7 +783,6 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   {
     OwnedRef {
       r: f(o.r),
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand: o.brand,
     }
   }
@@ -767,11 +797,7 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
     Self: 'r,
     'h: 'r,
   {
-    f(o.r).map(|r| OwnedRef {
-      r,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
-      brand: o.brand,
-    })
+    f(o.r).map(|r| OwnedRef { r, brand: o.brand })
   }
 
   #[inline]
@@ -786,7 +812,6 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   {
     OwnedRef {
       r: f(o.r),
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand: o.brand,
     }
   }
@@ -797,13 +822,8 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
     Self: 'r,
     'h: 'r,
   {
-    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
     let brand = o.brand;
-    o.r.iter().map(move |r| OwnedRef {
-      r,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
-      brand,
-    })
+    o.r.iter().map(move |r| OwnedRef { r, brand })
   }
 
   #[inline]
@@ -835,13 +855,9 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
     graphql_proto_plant_capture_before_arc
   ))
 ))]
-fn capture<S: AsRef<[u8]>>(
-  source: &Arc<S>,
-  #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))] brand: Brand,
-) -> Result<StoredPtr<str>, NotUtf8> {
+fn capture<S: AsRef<[u8]>>(source: &Arc<S>, brand: Brand) -> Result<StoredPtr<str>, NotUtf8> {
   let root = OwnedRef {
     r: &**source,
-    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
     brand,
   };
   let bytes = <Owned<S> as Raw<'_, S>>::project(root, <S as AsRef<[u8]>>::as_ref, TOKEN);
@@ -864,6 +880,12 @@ impl<S: AsRef<[u8]>> Owned<S> {
   /// # Errors
   ///
   /// [`NotUtf8`] when the source's bytes are not UTF-8.
+  ///
+  /// # Panics
+  ///
+  /// When the process has already called `new` 2⁶⁴ − 1 times, refusals included, or 2³² − 1 times
+  /// on a target without 64-bit atomics. A holder's identity is never reused, so the count runs out
+  /// instead of wrapping.
   #[cfg(not(any(
     graphql_proto_plant_inline_holder,
     graphql_proto_plant_box_holder,
@@ -874,22 +896,16 @@ impl<S: AsRef<[u8]>> Owned<S> {
     document: Arc<ExecutableDocument<S>>,
     source: S,
   ) -> Result<Self, NotUtf8> {
-    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
     let brand = Brand::mint();
     // Into its `Arc` first, then the capture: a pointer into the value can only be taken once the
     // value is where it stays.
     let source = Arc::new(source);
-    let text = capture(
-      &source,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
-      brand,
-    )?;
+    let text = capture(&source, brand)?;
     Ok(Self {
       schema,
       document,
       source,
       text,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand,
     })
   }
@@ -927,5 +943,20 @@ impl<S> Owned<S> {
   #[inline]
   pub fn document(&self) -> &ExecutableDocument<S> {
     &self.document
+  }
+
+  /// Refuses, in every build, a pointer kept through another holder.
+  ///
+  /// Equal brands say the pointer was kept from a reference this holder lent, so it points into
+  /// this holder's own data, and the caller's borrow of this holder keeps that data alive: the
+  /// identity and the liveness `load` needs. No two holders of a process share a brand, so a
+  /// dropped holder's pointer matches no holder built after it.
+  #[cfg(not(graphql_proto_plant_unchecked_load))]
+  #[inline]
+  fn check_brand(&self, brand: Brand) {
+    assert!(
+      brand == self.brand,
+      "hold: a reference kept through one holder was loaded through another"
+    );
   }
 }

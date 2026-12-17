@@ -9,13 +9,20 @@
 //! |---|---|---|---|
 //! | `graphql_proto_plant_inline_holder` | the source kept inline, with no `Arc` | Miri (both models), ASan | a read of the freed slab buffer |
 //! | `graphql_proto_plant_box_holder` | the source in a `Box` | Miri, Stacked Borrows | a tag missing from the borrow stack |
-//! | `graphql_proto_plant_cross_holder` | nothing: the test loads through a second holder | Miri (both models) and ASan with `graphql_proto_unbranded`; `cargo test` with the brand in | a read of a freed allocation; the brand's assertion |
+//! | `graphql_proto_plant_cross_holder` | nothing: the test loads through a second holder after the first is dropped | `cargo test`, debug and release; Miri, Stacked Borrows | the brand's assertion, and nothing before it |
+//! | `graphql_proto_plant_cross_holder` and `graphql_proto_plant_unchecked_load` | the load's brand check, removed | Miri (both models), ASan | a read of a freed allocation |
 //! | `graphql_proto_plant_rederive_source` | `source()` reading the source again | `cargo test` | the text's equality assertion |
 //! | `graphql_proto_plant_capture_before_arc` | the capture taken before `Arc::new` | Miri (both models) | a pointer into a dead stack slot |
 //!
 //! Tree Borrows leaves a reference retagged by a typed move `Reserved` under foreign reads, so the
 //! boxed source is green there and runs on Stacked Borrows alone. No sanitizer sees a re-derived
 //! text that is still UTF-8: only an assertion on the text does.
+//!
+//! The brand check holds in every build, so a load through the wrong holder is a panic, and the
+//! cross-holder plant fails on the assertion in a release build as in a debug one. Under Miri it
+//! must fail on the same assertion, which shows that the check runs before the pointer is read.
+//! With the check planted away, the same test reads the first holder's freed source, which is
+//! what the check exists to stop.
 
 /// The capture of [`capture`](super::capture), over a value wherever it is: the piece the inline,
 /// boxed and early-capture plants need, because their source is not in an `Arc`.
@@ -26,15 +33,11 @@
 ))]
 fn capture_in_place<S: AsRef<[u8]>>(
   source: &S,
-  #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))] brand: super::Brand,
+  brand: super::Brand,
 ) -> Result<super::StoredPtr<str>, super::NotUtf8> {
   use super::{Owned, OwnedRef, Raw, TOKEN};
 
-  let root = OwnedRef {
-    r: source,
-    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
-    brand,
-  };
+  let root = OwnedRef { r: source, brand };
   let bytes = <Owned<S> as Raw<'_, S>>::project(root, <S as AsRef<[u8]>>::as_ref, TOKEN);
   let text =
     <Owned<S> as Raw<'_, S>>::project_opt(bytes, |bytes| core::str::from_utf8(bytes).ok(), TOKEN)
@@ -49,7 +52,6 @@ pub struct Owned<S> {
   pub(super) document: super::Arc<smear_parser::graphql::ast::ExecutableDocument<S>>,
   pub(super) source: S,
   pub(super) text: super::StoredPtr<str>,
-  #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
   pub(super) brand: super::Brand,
 }
 
@@ -69,11 +71,9 @@ impl<S: AsRef<[u8]>> Owned<S> {
     document: super::Arc<smear_parser::graphql::ast::ExecutableDocument<S>>,
     source: S,
   ) -> Result<Self, super::NotUtf8> {
-    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
     let brand = super::Brand::mint();
     let empty = super::StoredPtr {
       ptr: core::ptr::NonNull::from(""),
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand,
     };
     Ok(Self {
@@ -81,7 +81,6 @@ impl<S: AsRef<[u8]>> Owned<S> {
       document,
       source,
       text: empty,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand,
     })
   }
@@ -89,12 +88,7 @@ impl<S: AsRef<[u8]>> Owned<S> {
   /// Captures the source where the holder now sits. The next move of the holder leaves the
   /// pointer behind.
   pub(crate) fn settle(&mut self) {
-    self.text = capture_in_place(
-      &self.source,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
-      self.brand,
-    )
-    .expect("the plant's text is UTF-8");
+    self.text = capture_in_place(&self.source, self.brand).expect("the plant's text is UTF-8");
   }
 }
 
@@ -107,7 +101,6 @@ pub struct Owned<S> {
   #[allow(dead_code)]
   pub(super) source: std::boxed::Box<S>,
   pub(super) text: super::StoredPtr<str>,
-  #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
   pub(super) brand: super::Brand,
 }
 
@@ -124,20 +117,14 @@ impl<S: AsRef<[u8]>> Owned<S> {
     document: super::Arc<smear_parser::graphql::ast::ExecutableDocument<S>>,
     source: S,
   ) -> Result<Self, super::NotUtf8> {
-    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
     let brand = super::Brand::mint();
     let source = std::boxed::Box::new(source);
-    let text = capture_in_place(
-      &*source,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
-      brand,
-    )?;
+    let text = capture_in_place(&*source, brand)?;
     Ok(Self {
       schema,
       document,
       source,
       text,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand,
     })
   }
@@ -156,23 +143,23 @@ impl<S: AsRef<[u8]>> super::Owned<S> {
     document: super::Arc<smear_parser::graphql::ast::ExecutableDocument<S>>,
     source: S,
   ) -> Result<Self, super::NotUtf8> {
-    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
     let brand = super::Brand::mint();
-    let text = capture_in_place(
-      &source,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
-      brand,
-    )?;
+    let text = capture_in_place(&source, brand)?;
     let source = super::Arc::new(source);
     Ok(Self {
       schema,
       document,
       source,
       text,
-      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
       brand,
     })
   }
+}
+
+#[cfg(graphql_proto_plant_unchecked_load)]
+impl<S> super::Owned<S> {
+  /// The plant: the brand check, removed. `load` then trusts whatever pointer it is handed.
+  pub(super) fn check_brand(&self, _: super::Brand) {}
 }
 
 #[cfg(graphql_proto_plant_rederive_source)]

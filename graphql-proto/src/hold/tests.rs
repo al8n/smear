@@ -35,7 +35,9 @@ use smear_parser::{
 use smol_bytes_0_2::Bytes as SmolBytes;
 use tokora::SimpleSpan;
 
-use super::{Borrowed, Hold, NotUtf8, Owned, Raw, Store, StoredPtr, TOKEN};
+use super::{
+  Borrowed, Brand, BrandCounter, BrandWord, Hold, NotUtf8, Owned, Raw, Store, StoredPtr, TOKEN,
+};
 
 /// The source text of most cases: short enough to be inline in every inline backing, an inline
 /// `hipstr` on a 32-bit target included, where the inline capacity is 11 bytes.
@@ -267,16 +269,35 @@ fn a_kept_reference_into_the_document_survives_every_move() {
   });
 }
 
-/// The brand refuses a reference kept through one holder and loaded through another, before it is
-/// read. Both holders are alive here, so the reference would still be valid; the plant drops the
-/// first.
-#[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+/// The brand refuses a reference kept through one holder and loaded through another, in every
+/// build, before it is read. Both holders are alive here, so the reference would still be valid;
+/// the cross-holder plant drops the first.
 #[test]
 #[should_panic = "hold: a reference kept through one holder was loaded through another"]
 fn the_brand_refuses_a_reference_kept_through_another_holder() {
   let first = Owned::new(schema(), document(), TEXT).expect("the text is UTF-8");
   let second = Owned::new(schema(), document(), OTHER).expect("the text is UTF-8");
   let _ = second.load(first.text, TOKEN);
+}
+
+/// The brand counter hands out the last value it may and then refuses, rather than wrap to a value
+/// an earlier holder had. Run on a counter of its own, set to that last value.
+#[test]
+#[should_panic = "hold: every holder brand of this process has been handed out"]
+fn the_brand_counter_fails_closed_instead_of_wrapping() {
+  let counter = BrandCounter::new(BrandWord::MAX - 1);
+  assert!(Brand::next(&counter) == Brand(BrandWord::MAX - 1));
+  let _ = Brand::next(&counter);
+}
+
+/// Two holders never share a brand, a refused construction included.
+#[test]
+fn every_holder_has_a_brand_of_its_own() {
+  let first = Owned::new(schema(), document(), TEXT).expect("the text is UTF-8");
+  let refused = Owned::new(schema(), document(), &b"\xff"[..]);
+  assert_eq!(refused.err(), Some(NotUtf8));
+  let second = Owned::new(schema(), document(), TEXT).expect("the text is UTF-8");
+  assert!(first.brand != second.brand);
 }
 
 #[test]
