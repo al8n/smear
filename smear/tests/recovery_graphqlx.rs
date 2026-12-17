@@ -3775,6 +3775,135 @@ mod lossless {
     }
   }
 
+  /// The syntactic layer's first error for `text` at the mixed root under a nesting ceiling of
+  /// `ceiling`, as its code and its primary span, read on a thread of its own: the layer is the
+  /// heavier of the two per level, and a text at the lossless layer's wall is past what a test
+  /// thread's stack holds in a debug build.
+  fn syntactic_first_mixed_under(text: &str, ceiling: usize) -> Option<(String, Range<usize>)> {
+    use smear::{
+      lexer::{graphqlx::syntactic::SyntacticState, limits::SyntacticLimits},
+      parser::graphqlx::{
+        GraphQLx,
+        ast::Document,
+        error::GraphqlxErrors,
+        syntactic::{GraphqlxLexer, document},
+      },
+    };
+    use tokora::{Parse as _, Parser};
+
+    std::thread::scope(|scope| {
+      std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn_scoped(scope, || {
+          let parsed: Result<Document<&str>, GraphqlxErrors<&str>> = Parser::with_parser::<
+            '_,
+            GraphqlxLexer<'_, str>,
+            Document<&str>,
+            GraphqlxErrors<&str>,
+            _,
+            GraphQLx,
+          >(document)
+          .parse_str_with_state(
+            text,
+            SyntacticState::new(SyntacticLimits::with_max_nesting_depth(ceiling)),
+          );
+          let errors = parsed.err()?;
+          let error = errors.iter().next()?;
+          let span = error.primary().span();
+          Some((
+            error.code().as_str().to_string(),
+            span.map_or(0, |span| span.start())..span.map_or(0, |span| span.end()),
+          ))
+        })
+        .expect("the thread starts")
+        .join()
+        .expect("the parse returns")
+    })
+  }
+
+  /// The lossless layer's first error diagnostic for `text` at the mixed root under a requested
+  /// nesting ceiling of `ceiling`: its span, which is zero-width where the parse refuses a depth.
+  fn lossless_first_mixed_under(text: &str, ceiling: usize) -> Option<Range<usize>> {
+    let parse = parse_document_with_limits(text, LosslessLimits::with_max_nesting_depth(ceiling));
+    assert_eq!(
+      parse.syntax().text().to_string(),
+      text,
+      "the tree spells its text"
+    );
+    parse
+      .diagnostics()
+      .iter()
+      .find(|diagnostic| diagnostic.severity() == Severity::Error)
+      .map(|diagnostic| diagnostic.span())
+  }
+
+  /// An inline fragment with no selection set, in the innermost of the most selection sets the
+  /// parse's wall allows, is refused where its `{` belongs, as the syntactic layer refuses it,
+  /// `unexpected-token` at the `}`. The lossless layer took the frame the body would have held
+  /// before it asked for the `{`, and at the wall refused that frame as the nesting limit, which
+  /// ends the document. The cells are a requested ceiling of 112 against a wall of 96, and the
+  /// depths either side of it.
+  #[test]
+  fn a_fragment_with_no_selection_set_at_the_wall_is_refused_at_the_brace_in_both_layers() {
+    use smear::lexer::limits::HARD_MAX_GRAPHQLX;
+
+    const UNEXPECTED: &str = "smear::syntax::unexpected-token";
+    /// `open` selection sets open, an inline fragment with no body in the innermost, and a
+    /// definition behind them.
+    fn witness(open: usize, tail: &str) -> String {
+      format!(
+        "{{{}{tail}{} scalar Later",
+        " f {".repeat(open - 1),
+        "}".repeat(open)
+      )
+    }
+    for open in [1, 2, HARD_MAX_GRAPHQLX - 1, HARD_MAX_GRAPHQLX] {
+      // The two heads of an inline fragment that read a selection set behind them: a type
+      // condition and a directive.
+      for tail in [" ... on X", " ... @d"] {
+        let text = witness(open, tail);
+        let at = text.find('}').expect("the first closer");
+        assert_eq!(
+          syntactic_first_mixed_under(&text, 112),
+          Some((String::from(UNEXPECTED), at..at + 1)),
+          "{open} open, {tail}: the syntactic layer"
+        );
+        assert_eq!(
+          lossless_first_mixed_under(&text, 112),
+          Some(at..at + 1),
+          "{open} open, {tail}: the lossless layer's first error stands at the `}}`, and no depth is refused"
+        );
+      }
+    }
+  }
+
+  /// The converse of
+  /// [`a_fragment_with_no_selection_set_at_the_wall_is_refused_at_the_brace_in_both_layers`]: a
+  /// `{` that is there, the one past the wall, is still refused as a depth in both layers. The
+  /// syntactic layer is given the wall as its ceiling and the lossless layer the 112 it clamps to
+  /// it. The syntactic layer trips its lexer's tally, a `resource-limit`, where the lossless layer
+  /// refuses a parser frame, the `nesting-limit` of a zero-width span where no token stands.
+  #[test]
+  fn a_brace_past_the_wall_is_still_refused_in_both_layers() {
+    use smear::lexer::limits::HARD_MAX_GRAPHQLX;
+
+    const RESOURCE: &str = "smear::syntax::resource-limit";
+    let wall = HARD_MAX_GRAPHQLX;
+    let text = format!("{}{}", "{ f ".repeat(wall + 1), "}".repeat(wall + 1));
+    assert_eq!(
+      syntactic_first_mixed_under(&text, wall).map(|(code, _)| code),
+      Some(String::from(RESOURCE)),
+      "the syntactic layer"
+    );
+    // Four bytes a level, so the refusal entering level `wall + 1` stands at `wall * 4`, where no
+    // token is, and no `}` was the report.
+    assert_eq!(
+      lossless_first_mixed_under(&text, 112),
+      Some(wall * 4..wall * 4),
+      "the lossless layer"
+    );
+  }
+
   /// A token a run's production is written with and cannot take where it stands is the run's first
   /// error in both layers, at that token. The lossless layer's look-ahead behind a keyword read it
   /// as the continuation of the type arguments the run reads, took the token, read on to the one

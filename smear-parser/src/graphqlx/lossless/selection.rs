@@ -144,7 +144,7 @@ lossless_production! {
         }
         directives::<Src, Ctx>(inp, Constness::NonConst)?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
-          selection_set::<Src, Ctx>(inp)?;
+          open_selection_set::<Src, Ctx>(inp)?;
         }
         Ok(())
       },
@@ -233,12 +233,37 @@ lossless_production! {
     }
   }
 
+  /// `{ Selection+ }`, with the `{` asked for before a level is taken for it.
+  ///
+  /// An inline fragment's, an operation's and a fragment's body is reached with nothing known of
+  /// the head, and a head that is no `{` has no body to take a frame for. At the parse's wall a
+  /// frame taken for it is refused as the nesting limit, which ends the document, where the
+  /// syntactic layer reports the missing `{` as the unexpected token it is. So the opener is asked
+  /// first, and a head that is none gets what [`open_selection_set`]'s own `expect` gives it, with
+  /// no level behind it: the same report, the same `Err`, the same node.
+  ///
+  /// A caller that has peeked the `{` itself calls [`open_selection_set`], which spares the second
+  /// peek on a field's body.
+  fn selection_set<'inp, Src, Ctx>(inp) {
+    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
+      return open_selection_set::<Src, Ctx>(inp);
+    }
+    node(
+      K::SelectionSet.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| expect::<Src, Ctx>(inp, Kind::LBrace),
+    )
+    .parse_input(inp)
+  }
+
   /// `{ Selection+ }`
+  ///
+  /// **Precondition: the head is a `{`.** The caller has peeked it, so the level this takes is
+  /// taken for a body that is there; [`selection_set`] is the door for a head nobody has asked.
   ///
   /// The loop terminates because every arm consumes at least one token whenever input remains:
   /// [`selection`] dispatches only on heads its arms consume, and `unexpected` guarantees progress
   /// on everything else.
-  fn selection_set<'inp, Src, Ctx>(inp) {
+  fn open_selection_set<'inp, Src, Ctx>(inp) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
