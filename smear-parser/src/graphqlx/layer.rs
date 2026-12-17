@@ -30,9 +30,9 @@ use crate::{
 ///
 /// It stops at a document's first syntax error and keeps nothing beside the document. It reads
 /// the sources the GraphQLx syntactic lexer reads, and answers the AST over that source's own
-/// slice: `str` and `[u8]`, and behind their features `BStr`, `Bytes`, `HipStr`, `HipByt` and the
-/// four smol-bytes forms. It has one [`Layer`] impl for each of them and no other, so a reference
-/// to one, such as `&str` as the source itself, is not a source it reads.
+/// slice: `str` and `[u8]`, and behind their features `BStr`, `Bytes`, `HipStr`, `HipByt` and
+/// packvec's two forms, each at every budget. It has one [`Layer`] impl for each of them and no
+/// other, so a reference to one, such as `&str` as the source itself, is not a source it reads.
 pub type Syntactic = crate::layer::Syntactic<GraphQLx>;
 
 /// The lossless layer of GraphQLx.
@@ -47,8 +47,8 @@ pub type Lossless = crate::layer::Lossless<GraphQLx>;
 /// One of smear's two parser layers, reading GraphQLx from a `Src`.
 ///
 /// Which sources a layer reads is which impls exist. The syntactic layer has one for each source
-/// its lexer reads: `str`, `[u8]`, `BStr`, `Bytes`, `HipStr`, `HipByt` and the four smol-bytes
-/// forms, each of the last eight behind its feature. The lossless layer has one, for `str`. A
+/// its lexer reads: `str`, `[u8]`, `BStr`, `Bytes`, `HipStr`, `HipByt` and packvec's two
+/// forms, each of the last six behind its feature. The lossless layer has one, for `str`. A
 /// reference form, `&str` or `&[u8]` as the source itself, is not among them.
 ///
 /// The trait is sealed for each layer and source: no other crate can implement it, for a layer of
@@ -86,9 +86,9 @@ pub trait Layer<'src, Src: ?Sized = str>: sealed::Sealed<'src, Src> {
 
 /// Implements [`Layer`] for [`Syntactic`] over each source of a list, and seals each impl.
 ///
-/// An entry is the attributes that gate its source, the impl's generics, and the source. Both
-/// items of an entry carry its attributes and its generics, so a seal holds exactly where its
-/// impl does.
+/// An entry is the attributes that gate its source, the impl's lifetimes, an optional braced list
+/// of type parameters, and the source. Both items of an entry carry its attributes and its
+/// generics, so a seal holds exactly where its impl does.
 ///
 /// The entry names the text's lifetime, and this macro only repeats the name it is given: the
 /// source's type is the entry's, so a lifetime written here would not be the one that type
@@ -96,7 +96,7 @@ pub trait Layer<'src, Src: ?Sized = str>: sealed::Sealed<'src, Src> {
 macro_rules! syntactic_layer {
   ($(
     $(#[$gate:meta])*
-    <$src:lifetime $(, $held:lifetime : $outlived:lifetime)*> $source:ty;
+    <$src:lifetime $(, $held:lifetime : $outlived:lifetime)*> $({$($tparam:tt)*})? $source:ty;
   )*) => {$(
     $(#[$gate])*
     #[allow(
@@ -105,10 +105,10 @@ macro_rules! syntactic_layer {
       reason = "the seal has its `Layer` impl's generics, so the two cannot differ: a lifetime \
                 that impl names many times is named once here"
     )]
-    impl<$src $(, $held: $outlived)*> sealed::Sealed<$src, $source> for Syntactic {}
+    impl<$src $(, $held: $outlived)* $(, $($tparam)*)?> sealed::Sealed<$src, $source> for Syntactic {}
 
     $(#[$gate])*
-    impl<$src $(, $held: $outlived)*> Layer<$src, $source> for Syntactic {
+    impl<$src $(, $held: $outlived)* $(, $($tparam)*)?> Layer<$src, $source> for Syntactic {
       type Error = error::GraphqlxError<GraphqlxSlice<$src, $source>>;
       type Failure = Rejected;
       type Tree = ();
@@ -150,18 +150,12 @@ syntactic_layer! {
   #[cfg(feature = "hipstr_0_8")]
   #[cfg_attr(docsrs, doc(cfg(feature = "hipstr_0_8")))]
   <'src, 'h: 'src> hipstr_0_8::HipByt<'h>;
-  #[cfg(feature = "smol-bytes_0_2")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-  <'src> smol_bytes_0_2::shared::Bytes;
-  #[cfg(feature = "smol-bytes_0_2")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-  <'src> smol_bytes_0_2::compact::Bytes;
-  #[cfg(feature = "smol-bytes_0_2")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-  <'src> smol_bytes_0_2::Utf8Bytes;
-  #[cfg(feature = "smol-bytes_0_2")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "smol-bytes_0_2")))]
-  <'src> smol_bytes_0_2::compact::Utf8Bytes;
+  #[cfg(feature = "packvec_0_1")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
+  <'src> {S: packvec_0_1::InlineSize} packvec_0_1::Vec<u8, S>;
+  #[cfg(feature = "packvec_0_1")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "packvec_0_1")))]
+  <'src> {S: packvec_0_1::InlineSize} packvec_0_1::Utf8Vec<S>;
 }
 
 /// The lossless layer is sealed over `str` alone, the one source it reads.

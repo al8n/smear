@@ -612,8 +612,8 @@ pub(crate) trait DelegateStringError {
   /// The source's slices are already well-formed UTF-8, so string literals and
   /// comments need no validation.
   ///
-  /// `true` for `str`, `HipStr` and smol-bytes' `Utf8Bytes`, whose types guarantee
-  /// it. `false` for `[u8]`, `Bytes`, `BStr`, `HipByt` and smol-bytes' `Bytes`,
+  /// `true` for `str`, `HipStr` and packvec's `Utf8Vec`, whose types guarantee
+  /// it. `false` for `[u8]`, `Bytes`, `BStr`, `HipByt` and packvec's `Vec<u8, _>`,
   /// whose string literals (smear#246) and comments (smear#251) the fast path
   /// checks for UTF-8 on the way past. Both dialects'
   /// SIMD lexers read it to pick `CHECK_UTF8` for `skip_inline_str_simd`,
@@ -744,46 +744,23 @@ const _: () = {
 };
 
 #[cfg(all(
-  feature = "smol-bytes_0_2",
+  feature = "packvec_0_1",
   any(feature = "graphql", feature = "graphqlx")
 ))]
 const _: () = {
-  impl DelegateStringError for smol_bytes_0_2::shared::Bytes {
+  impl<S: packvec_0_1::InlineSize> DelegateStringError for packvec_0_1::Vec<u8, S> {
     const UTF8: bool = false;
 
     type Char = u8;
 
     #[inline]
     fn delegate_string_error(&self, token_start: usize, block: bool) -> DelegatedRefusal<u8> {
-      let s: &[u8] = &self[..];
+      let s: &[u8] = self.as_slice();
       s.delegate_string_error(token_start, block)
     }
   }
 
-  impl DelegateStringError for smol_bytes_0_2::compact::Bytes {
-    const UTF8: bool = false;
-
-    type Char = u8;
-
-    #[inline]
-    fn delegate_string_error(&self, token_start: usize, block: bool) -> DelegatedRefusal<u8> {
-      let s: &[u8] = &self[..];
-      s.delegate_string_error(token_start, block)
-    }
-  }
-
-  impl DelegateStringError for smol_bytes_0_2::Utf8Bytes {
-    const UTF8: bool = true;
-
-    type Char = char;
-
-    #[inline]
-    fn delegate_string_error(&self, token_start: usize, block: bool) -> DelegatedRefusal<char> {
-      self.as_str().delegate_string_error(token_start, block)
-    }
-  }
-
-  impl DelegateStringError for smol_bytes_0_2::compact::Utf8Bytes {
+  impl<S: packvec_0_1::InlineSize> DelegateStringError for packvec_0_1::Utf8Vec<S> {
     const UTF8: bool = true;
 
     type Char = char;

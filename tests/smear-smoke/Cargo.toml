@@ -45,8 +45,8 @@ smear = { path = "../../smear", default-features = false, features = [
   "bstr_1",
   "hipstr",
   "hipstr_0_8",
-  "smol-bytes",
-  "smol-bytes_0_2",
+  "packvec",
+  "packvec_0_1",
   "rowan",
   "rowan_0_17",
   "lossless-coverage",
@@ -60,7 +60,7 @@ smear = { path = "../../smear", default-features = false, features = [
 bstr_1 = { workspace = true }
 bytes_1 = { workspace = true }
 hipstr_0_8 = { package = "hipstr", version = "0.8", default-features = false }
-smol-bytes_0_2 = { workspace = true }
+packvec_0_1 = { workspace = true }
 # `serde`'s probe names the two traits `Limits` implements, through `serde`'s own crate as a
 # dependent does. The workspace entry has no default features, which no tier needs here.
 serde = { workspace = true }
