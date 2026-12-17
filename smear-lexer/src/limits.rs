@@ -504,11 +504,23 @@ impl SyntacticLimits {
   /// document and the native stack: it is for a parse whose input is trusted or whose depth is
   /// bounded before it arrives.
   ///
+  /// GraphQLx's syntactic lexer is the exception: its state holds a ceiling in 32 bits and holds
+  /// this one as 4,294,967,295, so there the tally trips past that many open brackets.
+  ///
   /// It is deliberately not spelled "unbounded". See [`MAX_NESTING_DEPTH`] for the second counter
   /// and where it does and does not still apply.
   #[inline(always)]
   pub const fn unlimited() -> Self {
     Self(RecursionLimiter::unlimited())
+  }
+
+  /// The budget `limiter` is, its ceiling and its depth: [`From`]'s answer, as a `const fn`, for a
+  /// state that keeps the two numbers apart and answers them as a budget in a const context. Its
+  /// one caller is GraphQLx's syntactic state, so it is compiled where that module is.
+  #[cfg(all(any(feature = "std", feature = "alloc"), feature = "graphqlx"))]
+  #[inline(always)]
+  pub(crate) const fn from_limiter(limiter: RecursionLimiter) -> Self {
+    Self(limiter)
   }
 
   /// The ceiling this budget refuses past.

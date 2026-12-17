@@ -1105,7 +1105,7 @@ where
       ($this:ident: $token_start:expr, $expr:expr) => {{
         $this.cursor += 1;
         $this.last_span = SimpleSpan::new($token_start, $this.cursor);
-        $this.state_mut().decrease();
+        $this.state.decrease_depth();
         finish!($this, $expr)
       }};
     }
@@ -1114,7 +1114,7 @@ where
       ($this:ident: $token_start:expr, $expr:expr) => {{
         $this.cursor += 1;
         let span = SimpleSpan::new($token_start, $this.cursor);
-        $this.state_mut().increase();
+        $this.state.increase_depth();
         match $this.state.check() {
           Ok(()) => {
             $this.last_span = span;
@@ -1655,7 +1655,9 @@ where
   /// anomaly (leading `0x`/`0o`/`0b` with no digits, an illegal suffix, an empty
   /// fraction/exponent, a `.`-led float missing its integer part, ...) returns
   /// the exact error. `NumberLexerToken`'s `Error` is this lexer's error type,
-  /// so the [`Delegated::Error`] arm needs no conversion.
+  /// so the [`Delegated::Error`] arm needs no conversion. The sub-lexer is lent the limits and
+  /// `in_block`, a flag, never the block's word, and only the limits' depth is folded back: nothing
+  /// it runs moves the ceiling.
   // The return type mirrors `Lexer::lex`'s own `Option<Result<Token, Error>>`
   // shape; clippy can't see through the associated-type projections, so silence
   // its type-complexity lint here.
@@ -1674,14 +1676,14 @@ where
     match crate::simd::delegate_to_logos::<NumberLexerToken<<S::Slice<'inp> as Slice<'inp>>::Char>>(
       self.src.as_ref(),
       self.cursor,
-      self.state,
+      NumberState::new(self.state.limits(), in_block),
     )? {
       Delegated::Token(LexedToken { token, end, state }) => {
         let number = token.into_number_token();
         let slice = self.src.slice(&token_start..&end)?;
         self.cursor = end;
         self.last_span = SimpleSpan::new(token_start, end);
-        self.state = state;
+        self.state.set_depth(state.limits().depth());
         Some(Ok(number.into_syntactic_token(slice)))
       }
       Delegated::Error(LexFailure { error, span }) => {
