@@ -84,7 +84,7 @@ use super::{
     PARENS_CLOSER_HEADS, PATH_HEADS, ROOT_OPERATION_TYPES_HEADS, TYPE_SYSTEM_DEFINITION_HEADS,
     UNION_MEMBERS_HEADS, closes_enclosing_block, opener_span, starts_description,
   },
-  trivia::{eat_if, expect, peek_as, peek_kind},
+  trivia::{eat_if, expect, peek_as, peek_kind, peek_signed_number},
   ty::{type_path, type_ref},
   value::{Constness, default_value},
 };

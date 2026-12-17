@@ -128,12 +128,14 @@
 //! `every_report_and_build_site_has_a_measured_answer` holds the same rows, asserts their count
 //! per file and family against the source's own spelling of each call, and measures every answer.
 //!
-//! **One site has no hole-free probe**, and its row says so. A `(`, `[` or `<` list that meets a
+//! **Two sites have no hole-free probe**, and each row says so. A `(`, `[` or `<` list that meets a
 //! `}` closing a brace that was open before the list reports its own closer as missing and leaves
 //! the brace to the block around it — eight sites, one per list. Seven of them stand inside a
 //! block of the grammar, whose loop then takes the brace. A variables definition stands inside
 //! none: the brace open in front of it is one a failed definition left, and the `}` it leaves is a
-//! stray the root takes into an `Error`.
+//! stray the root takes into an `Error`. The other is the refusal of an expression written outside
+//! a `const { … }` block: the run that recovers it keeps the expression's tokens as an `Error`, so
+//! every text that reaches it leaves a hole.
 //!
 //! **The "what the site leaves out" column is where the lenient set comes from.** A site either
 //! leaves out one token with **no AST image** (a closer, `on`), leaves out a constituent
@@ -146,7 +148,7 @@
 //! **Twenty-one project; sixty-two refuse.** The twenty-one are the lenient rows a site can leave
 //! with a well-formed value. The others refuse either the shape the site built, or — for the
 //! unclosed sites whose definition the parser cannot finish at end of input — the rubble the
-//! document is left holding, or, for the one row above, the hole.
+//! document is left holding, or, for the two rows above, the hole.
 //!
 //! **A refusal in the last column is its variant and the kinds its payload names, in field order.**
 //! `UnexpectedChild(Document, InlineString)` reads "parent `Document`, found `InlineString`";

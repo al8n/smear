@@ -134,6 +134,7 @@ macro_rules! value_parser {
     where
       Src: Source<usize> + ?Sized,
       GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+      <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
       GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
       GraphqlxLexer<'inp, Src>: Lexer<
         'inp,
@@ -332,6 +333,7 @@ fn enum_after_first<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
@@ -454,6 +456,7 @@ fn variable_after_dollar<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
@@ -518,6 +521,7 @@ fn decide_value_head<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
       Source = Src,
@@ -534,13 +538,17 @@ where
   })
 }
 
-fn decide_const_value_head<'inp, Src, Ctx>(
+/// The member test of a constant list: a value's head goes on, and in a schema position, where
+/// `SCHEMA` holds, so does an operator's token or a `(`, which the value's own dispatch then refuses
+/// for the block it offers.
+fn decide_const_value_head<'inp, Src, Ctx, const SCHEMA: bool>(
   mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U1>,
   _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
 ) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
       Source = Src,
@@ -553,6 +561,7 @@ where
 {
   Ok(match peeked.pop_front() {
     Some(token) if const_value_head(token.token()) => Action::Continue,
+    Some(token) if SCHEMA && begins_an_expression(token.token().kind()) => Action::Continue,
     _ => Action::Stop,
   })
 }
@@ -564,6 +573,7 @@ fn decide_brace_member<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
       Source = Src,
@@ -579,6 +589,154 @@ where
     Some(_) => Action::Continue,
     None => Action::Stop,
   })
+}
+
+/// The member test of a constant object and of a typed object: a `}` ends the fields, and in a
+/// schema position, where `SCHEMA` holds, what goes on with an expression is refused at the token
+/// the test peeked, against the block it offers.
+fn decide_field_member<'inp, Src, Ctx, const SCHEMA: bool>(
+  mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U1>,
+  _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
+) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  match peeked.pop_front() {
+    Some(token) if matches!(token.token(), GraphqlxToken::<'inp, Src>::RBrace) => Ok(Action::Stop),
+    Some(token)
+      if SCHEMA && goes_on_with_an_expression::<Src>(token.token().kind(), token.token()) =>
+    {
+      Err(expression_refused::<Src, Ctx>(
+        token.token().kind(),
+        *token.span(),
+      ))
+    }
+    Some(_) => Ok(Action::Continue),
+    None => Ok(Action::Stop),
+  }
+}
+
+/// Whether `kind` is one of the nine tokens an expression's operator is written with outside a
+/// block: `+`, `-`, `*`, `/`, `%`, `<<`, `&`, `|` and `!`.
+pub(super) const fn is_operator(kind: SyntacticTokenKind) -> bool {
+  matches!(
+    kind,
+    SyntacticTokenKind::Plus
+      | SyntacticTokenKind::Minus
+      | SyntacticTokenKind::Asterisk
+      | SyntacticTokenKind::Slash
+      | SyntacticTokenKind::Percent
+      | SyntacticTokenKind::Shl
+      | SyntacticTokenKind::Ampersand
+      | SyntacticTokenKind::Pipe
+      | SyntacticTokenKind::Bang
+  )
+}
+
+/// Whether `kind`, at a value's head in a schema position, begins an expression: an operator's
+/// token, or a `(`.
+const fn begins_an_expression(kind: SyntacticTokenKind) -> bool {
+  is_operator(kind) || matches!(kind, SyntacticTokenKind::LParen)
+}
+
+/// Whether `kind`, directly after a value where no second value may follow, can only go on with an
+/// expression: an operator's token, a `>`, which closes nothing there, a `^`, or a `(`.
+const fn continues_an_expression(kind: SyntacticTokenKind) -> bool {
+  is_operator(kind)
+    || matches!(
+      kind,
+      SyntacticTokenKind::RAngle | SyntacticTokenKind::Caret | SyntacticTokenKind::LParen
+    )
+}
+
+/// Whether `token`, of kind `kind`, directly after a value where no second value may follow, can
+/// only go on with an expression: one of `continues_an_expression`'s kinds, or a number whose
+/// token begins with `-`, as in `HOUR-1`. The number's first character is read only where the token
+/// is a number.
+#[inline]
+pub(super) fn goes_on_with_an_expression<'inp, Src>(
+  kind: SyntacticTokenKind,
+  token: &GraphqlxToken<'inp, Src>,
+) -> bool
+where
+  Src: Source<usize> + ?Sized,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+{
+  continues_an_expression(kind)
+    || match token {
+      GraphqlxToken::<'inp, Src>::LitInt(lit) => {
+        crate::graphqlx::begins_with_minus(lit.source_ref())
+      }
+      GraphqlxToken::<'inp, Src>::LitFloat(lit) => {
+        crate::graphqlx::begins_with_minus(lit.source_ref())
+      }
+      _ => false,
+    }
+}
+
+/// The refusal of an expression's token in a schema position: what was found, where it was found,
+/// against a `const { … }` block around the expression.
+pub(super) fn expression_refused<'inp, Src, Ctx>(
+  kind: SyntacticTokenKind,
+  span: SimpleSpan,
+) -> GraphqlxError<'inp, Src, Ctx>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  DialectGraphqlxError::unexpected_token(kind, Expectation::ConstBlock, span).into()
+}
+
+/// After a value where no second value may follow, in a schema position: what goes on with an
+/// expression is refused at the token found, against the block it offers, and anything else is
+/// left for the reader that comes next. One read of the staged head, and no lex.
+pub(super) fn refuse_expression_after<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<(), GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  match inp
+    .peek_head_map(|token| goes_on_with_an_expression::<Src>(token.data.kind(), token.data))?
+  {
+    Some(true) => unexpected_here(inp, Expectation::ConstBlock),
+    _ => Ok(()),
+  }
 }
 
 value_parser!(
@@ -626,7 +784,7 @@ value_parser!(
   ConstList<GraphqlxSlice<'inp, Src>>,
   {
   (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| const_member::<Src, Ctx, SCHEMA>(inp))
-    .repeated_while::<_, U1>(decide_const_value_head::<_, Ctx>)
+    .repeated_while::<_, U1>(decide_const_value_head::<_, Ctx, SCHEMA>)
     .delimited_by_brackets()
     .collect_with(Default::default())
     .spanned_trimmed()
@@ -750,7 +908,7 @@ value_parser!(
   ConstObject<GraphqlxSlice<'inp, Src>>,
   {
   (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| const_field_member::<Src, Ctx, SCHEMA>(inp))
-    .repeated_while::<_, U1>(decide_brace_member::<_, Ctx>)
+    .repeated_while::<_, U1>(decide_field_member::<_, Ctx, SCHEMA>)
     .delimited_by_braces()
     .collect_with(Default::default())
     .spanned_trimmed()
@@ -812,7 +970,18 @@ value_parser!(
   inp,
   ConstMapEntry<GraphqlxSlice<'inp, Src>>,
   {
-    const_value
+    // In a schema position a key that an expression's token follows is refused there, against
+    // the block it offers, rather than at the missing `=>`.
+    (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| -> Result<
+      ConstInputValue<GraphqlxSlice<'inp, Src>>,
+      GraphqlxError<'inp, Src, Ctx>,
+    > {
+      let key = const_member::<Src, Ctx, SCHEMA>(inp)?;
+      if SCHEMA {
+        refuse_expression_after(inp)?;
+      }
+      Ok(key)
+    })
       .then_ignore(fat_arrow)
       .then(const_member::<Src, Ctx, SCHEMA>)
       .spanned_trimmed()
@@ -890,6 +1059,7 @@ fn collection_bang<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
       Source = Src,
@@ -915,6 +1085,7 @@ fn set_after_keyword<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
@@ -945,6 +1116,7 @@ fn const_set_after_keyword<'inp, Src, Ctx, const SCHEMA: bool>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
@@ -974,6 +1146,7 @@ fn map_after_keyword<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
@@ -1004,6 +1177,7 @@ fn const_map_after_keyword<'inp, Src, Ctx, const SCHEMA: bool>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
@@ -1266,6 +1440,11 @@ value_parser!(
         }
       }
       Some(SyntacticTokenKind::PathSeparator) => leading_path_separator(inp),
+      // In a schema position an operator's token or a `(` at a value's head begins an expression,
+      // which only a `const { … }` block reads: the block is offered.
+      Some(kind) if SCHEMA && begins_an_expression(kind) => {
+        unexpected_here(inp, Expectation::ConstBlock)
+      }
       _ => unexpected_here(inp, Expectation::ConstInputValue),
     },
   }
@@ -1370,6 +1549,14 @@ where
       // The one value, and then what goes on with an expression is refused where it stands,
       // against the block it offers, rather than at the missing `)`.
       let parsed = parens::<_, _, _, _, ConstInputValue<GraphqlxSlice<'inp, Src>>, _>(
+        |inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| -> Result<
+          ConstInputValue<GraphqlxSlice<'inp, Src>>,
+          GraphqlxError<'inp, Src, Ctx>,
+        > {
+          let value = schema_value(inp)?;
+          refuse_expression_after(inp)?;
+          Ok(value)
+        },
       )(inp)?;
       let (_, _, _, value) = parsed.into_components();
       let end = inp.span_since_trimmed(&node_start).end();
@@ -1851,6 +2038,7 @@ pub fn try_default_value<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
@@ -1901,6 +2089,7 @@ pub fn default_value<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
@@ -2024,6 +2213,7 @@ macro_rules! graphqlx_value_api {
       where
         Src: Source<usize, Slice<'inp> = S> + ?Sized,
         S: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+        <S as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
         GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
         GraphqlxLexer<'inp, Src>: Lexer<
             'inp,
@@ -2263,6 +2453,7 @@ impl<S> DefaultInputValue<S> {
   where
     Src: Source<usize, Slice<'inp> = S> + ?Sized,
     S: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+    <S as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
     GraphqlxToken<'inp, Src>:
       Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
     GraphqlxLexer<'inp, Src>: Lexer<
@@ -2290,6 +2481,7 @@ impl<S> DefaultInputValue<S> {
   where
     Src: Source<usize, Slice<'inp> = S> + ?Sized,
     S: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+    <S as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
     GraphqlxToken<'inp, Src>:
       Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
     GraphqlxLexer<'inp, Src>: Lexer<

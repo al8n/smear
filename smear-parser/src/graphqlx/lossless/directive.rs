@@ -47,8 +47,11 @@ use super::coverage::node;
 
 use super::{
   GraphqlxLosslessInput, recover,
-  recover::{ARGUMENT_HEADS, PARENS_CLOSER_HEADS, closes_enclosing_block, opener_span},
-  trivia::{eat_if, expect, peek_kind},
+  recover::{
+    ARGUMENT_HEADS, Header, PARENS_CLOSER_HEADS, closes_enclosing_block, continues_an_expression,
+    is_number, opener_span,
+  },
+  trivia::{eat_if, expect, peek_kind, peek_signed_number},
   ty::type_path,
   value::{Constness, required_value},
 };
@@ -104,6 +107,14 @@ lossless_production! {
               return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
             }
             Some(Kind::Identifier) => argument::<Src, Ctx>(inp, konst)?,
+            // At a schema position's member position, what goes on with an expression offers a
+            // block, and the run consumes. The arguments close with `)`.
+            Some(head)
+              if konst.is_schema()
+                && (continues_an_expression(head)
+                  || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
+            {
+            }
             Some(_) => recover::unexpected::<Src, Ctx>(inp, ARGUMENT_HEADS)?,
           }
         }
