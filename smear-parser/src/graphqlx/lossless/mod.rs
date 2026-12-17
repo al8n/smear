@@ -333,6 +333,10 @@ fn expectation_of(expected: Option<Expected<'_, LosslessTokenKind>>) -> Expectat
     Some(Expected::OneOf(set)) if set.as_slice() == recover::CONST_BLOCK_HEADS => {
       Expectation::ConstBlock
     }
+    Some(Expected::OneOf(set)) if set.as_slice() == recover::COLON_HEADS => Expectation::Colon,
+    Some(Expected::OneOf(set)) if set.as_slice() == recover::FAT_ARROW_HEADS => {
+      Expectation::FatArrow
+    }
     Some(Expected::OneOf(set)) if set.as_slice() == recover::COLLECTION_BODY_HEADS => {
       Expectation::LBrace
     }

@@ -345,6 +345,16 @@ pub(crate) const OPERATOR_OR_SEPARATOR_HEADS: &[Kind] = &[
 /// has the contents of.
 pub(crate) const CONST_BLOCK_HEADS: &[Kind] = &[Kind::Identifier, Kind::LBrace];
 
+/// The `:` between an object field's name and its value: what a field inside a block reports where
+/// the `:` is missing, since the field reads it rather than expects it. A report through this set
+/// renders as [`Colon`](crate::graphqlx::error::Expectation::Colon), as a declined `expect` of the
+/// `:` does, and no other set of this module has the contents of.
+pub(crate) const COLON_HEADS: &[Kind] = &[Kind::Colon];
+
+/// The `=>` between a map entry's key and its value, reported as [`COLON_HEADS`] is, and rendering
+/// as [`FatArrow`](crate::graphqlx::error::Expectation::FatArrow).
+pub(crate) const FAT_ARROW_HEADS: &[Kind] = &[Kind::FatArrow];
+
 /// A `const { … }` block around a typed object at an item's end, `const` and `{`, what a constant's
 /// value and a definition's default report where a `{` follows the path at their top: no typed object
 /// may stand at an item's end. A report through this set renders as
@@ -389,14 +399,52 @@ pub(crate) const EQUAL_HEADS: &[Kind] = &[Kind::Equal, Kind::Equal, Kind::Equal]
 /// body, a schema's operation types and a definition's fields, whose messages stay as they are.
 pub(crate) const COLLECTION_BODY_HEADS: &[Kind] = &[Kind::LBrace, Kind::LBrace];
 
+/// What the productions around one inside a `const { … }` block read next, as far out as the
+/// nearest production delimited by braces: a set over `,`, `=>`, `)`, `]`, `>` and `:`, and the ten
+/// binary operators' tokens as one.
+///
+/// Inside a block every token is an operand's, a delimiter, or junk, and each delimiter is the
+/// next read of exactly one production. A brace-delimited production — the block, an object, a
+/// typed object, a set and a map — ends at its own `}` or at the end of input, so nothing outside
+/// it reads past it, and the set its inside is handed starts again: [`Owners::MEMBERS`], the `,`
+/// its members are separated by, with the `=>` beside it while a map entry's key is read. Every
+/// other production adds what it reads itself: a parenthesis and a typed value their `)`, a list
+/// its `]` and its `,`, type arguments their `>`, and a list type its `]`. A field reading on to
+/// its `:` adds that `:`. A production that is not brace-delimited leaves a token of the set it was
+/// handed to the production that reads it, and reports its own closer missing in front of it; the
+/// innermost production that reads a token takes it, so a list reads its own `,` and `]` before it
+/// asks the set.
+///
 /// The operators are an expression's own, and only an operand's junk is handed them, through
 /// [`with_operators`](Self::with_operators): the run where an operand stands stops in front of the
 /// operator after it, which the expression reads next. No production an operand reads is handed
 /// them, since inside a parenthesis or a list the operators are that inner expression's.
 ///
+/// `Copy` and passed by value, one byte, so handing it down costs what the `&'static [Kind]` it
+/// replaces did, which held the caller's delimiter and no one else's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Owners(u8);
+
+impl Owners {
+  /// What the expression a block holds is handed: nothing, since the block's `}` ends it and it has
+  /// no members.
+  pub(crate) const NONE: Self = Self(0);
+
+  /// What a member of an object, a typed object, a set or a map is handed: the `,` between two.
+  pub(crate) const MEMBERS: Self = Self(Self::bit(Kind::Separator));
+
   /// The one bit the ten binary operators' tokens share.
   const OPERATORS: u8 = 1 << 6;
 
+  /// The one bit `kind` has in the set, or none for a kind no production around another reads.
+  const fn bit(kind: Kind) -> u8 {
+    match kind {
+      Kind::Separator => 1,
+      Kind::FatArrow => 1 << 1,
+      Kind::RParen => 1 << 2,
+      Kind::RBracket => 1 << 3,
+      Kind::RAngle => 1 << 4,
+      Kind::Colon => 1 << 5,
       Kind::Asterisk
       | Kind::Slash
       | Kind::Percent
@@ -407,12 +455,29 @@ pub(crate) const COLLECTION_BODY_HEADS: &[Kind] = &[Kind::LBrace, Kind::LBrace];
       | Kind::Ampersand
       | Kind::Caret
       | Kind::Pipe => Self::OPERATORS,
+      _ => 0,
+    }
+  }
+
+  /// This set and `kind`, which the production handing the set down reads next.
+  #[inline]
+  pub(crate) const fn with(self, kind: Kind) -> Self {
+    Self(self.0 | Self::bit(kind))
+  }
+
   /// This set and the ten binary operators' tokens: what an operand's junk is handed, so that its
   /// run stops in front of the operator the expression reads next.
   #[inline]
   pub(crate) const fn with_operators(self) -> Self {
     Self(self.0 | Self::OPERATORS)
   }
+
+  /// Whether a production around the one holding this set reads `kind` next.
+  #[inline]
+  pub(crate) const fn owns(self, kind: Kind) -> bool {
+    self.0 & Self::bit(kind) != 0
+  }
+}
 
 /// Whether `kind` begins an operand inside a `const { … }` block: the operand heads of
 /// [`BLOCK_OPERAND_HEADS`], without its two prefix operators, and the `$` of a variable, which a
@@ -421,6 +486,27 @@ pub(crate) const COLLECTION_BODY_HEADS: &[Kind] = &[Kind::LBrace, Kind::LBrace];
 /// A run of junk stops in front of an operand and not in front of a `-` or a `!`: after an
 /// expression has ended, a prefix operator taken alone would only be reported again by the block's
 /// body, so `1 @ -2` is two reports and not three.
+#[inline]
+pub(crate) const fn begins_block_operand(kind: Kind) -> bool {
+  matches!(
+    kind,
+    Kind::Dollar
+      | Kind::Int
+      | Kind::Float
+      | Kind::InlineString
+      | Kind::BlockString
+      | Kind::Char
+      | Kind::PrefixedString
+      | Kind::Identifier
+      | Kind::Tilde
+      | Kind::DotDot
+      | Kind::Caret
+      | Kind::LParen
+      | Kind::LBracket
+      | Kind::LBrace
+  )
+}
+
 /// Whether `kind` is written only as a binary operator inside a `const { … }` block: `*`, `/`,
 /// `%`, `+`, `<<`, `>>`, `&` and `|`. At an operand's head it begins no term, so an operand is
 /// missing in front of it, and the expression's driver takes it as the operator after the hole.
@@ -796,7 +882,17 @@ lossless_production! {
   /// Nothing that could start one of `expected` is here, and there is still input.
   /// [`crate::lossless::recover::unexpected`] with this dialect's four pairs and its restart
   /// predicate.
+  ///
+  /// Inside a `const { … }` block, where the lexer's state says it is, this is a guard that no
+  /// text reaches: every production there recovers through `value.rs`'s `block_junk`, which reads
+  /// a bracket through the production that owns its closer. Here it reports and takes one token,
+  /// so the shared scan, whose one depth over every pair reads past what a block's productions
+  /// read next, never runs in the block's mode.
   fn unexpected<'inp, Src, Ctx>(inp, expected: &'static [Kind]) {
+    if inp.state().in_const_block() {
+      crate::lossless::recover::report_unexpected(inp, expected)?;
+      return skip_one::<Src, Ctx>(inp);
+    }
     // #168's scan allowance. Read here rather than inside the substrate helper because the
     // committed side is `smear-lexer`'s token tally and `crate::lossless::recover` may not name
     // that crate — `lossless_isolation.rs` enforces it. **Both numbers are produce-events**, and
