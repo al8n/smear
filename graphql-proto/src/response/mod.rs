@@ -970,6 +970,7 @@ fn traversals() -> u64 {
 struct Counting;
 
 #[cfg(all(test, feature = "std"))]
+#[allow(unsafe_code)]
 // SAFETY: every method forwards to `System` with the layout it was given, unchanged, and returns
 // exactly what `System` returned — or, when this thread has armed a refusal at or below the
 // requested size, returns null without calling `System` at all, which `GlobalAlloc` defines as the
