@@ -305,7 +305,11 @@ const OPENS_ON_LEADING_TRIVIA: &[&str] = &["Root > Document"];
 const CLOSES_ON_TRAILING_TRIVIA: &[&str] = &[
   "Argument > ListValue",
   "Arguments > Argument",
+  "Arguments > Error",
   "ArgumentsDefinition > InputValueDefinition",
+  "ConstBlock > Error",
+  "ConstBlock > Expression",
+  "DefaultValue > TypedObjectValue",
   "DefinitionTypeGenerics > DefinitionTypeParam",
   "DefinitionTypePath > Path",
   "DirectiveDefinition > DefinitionName",
@@ -338,6 +342,7 @@ const CLOSES_ON_TRAILING_TRIVIA: &[&str] = &[
   "ObjectTypeDefinition > Directives",
   "ObjectTypeExtension > Directives",
   "OperationDefinition > DefinitionName",
+  "ParenValue > Expression",
   "Root > Document",
   "ScalarTypeDefinition > DefinitionName",
   "ScalarTypeDefinition > Directives",
@@ -350,6 +355,7 @@ const CLOSES_ON_TRAILING_TRIVIA: &[&str] = &[
   "UnionTypeDefinition > DefinitionName",
   "UseDefinition > UseTree",
   "UseTree > Path",
+  "VariablesDefinition > Error",
   "VariablesDefinition > VariableDefinition",
   "WhereClause > WherePredicate",
 ];
@@ -468,6 +474,20 @@ const SHAPE_CASES: &[(&str, &str)] = &[
   (
     "qualified_path_nesting",
     "type T { f: [^::ns::Inner<Int>!]! }",
+  ),
+  // ---- The `const { … }` block ----
+  //
+  // The `Expression` node's extent: the trivia before the operand is the block's, and the trivia
+  // after it is the expression's own, crossed by the read that finds whether it goes on.
+  (
+    "const_block_one_value",
+    "input I { a: Int = const { 1 } }\n",
+  ),
+  // What follows an operand and ends no expression is skipped into an `Error` beside the
+  // `Expression`, in the block, and the block still closes on its own `}`.
+  (
+    "const_block_two_operands",
+    "input I { a: Int = const { 1 2 } }\n",
   ),
 ];
 
