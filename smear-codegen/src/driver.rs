@@ -1,10 +1,11 @@
 //! The driver (design §3.5): `generate`, the precondition it checks first, and the walk that builds
 //! the tables, calls the hooks, and prints the tree.
 
-use proc_macro2::{Spacing, TokenStream, TokenTree};
-use quote::ToTokens;
+use core::cell::Cell;
 use std::collections::BTreeSet;
 
+use proc_macro2::{Spacing, TokenStream, TokenTree};
+use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Analysis, ApplicationId, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, Packages,
   Resolution, TyKind, TypeExpr, TypeExprId, TypeExprKind, UnboundedInstantiation, ValueId,
@@ -77,6 +78,7 @@ pub fn generate<G: Generator + ?Sized>(
     return Output {
       file: None,
       diagnostics: core::iter::once(refusal).collect(),
+      warnings: 0,
     };
   }
 
@@ -91,7 +93,11 @@ pub fn generate<G: Generator + ?Sized>(
   } else {
     driver.file
   };
-  Output { file, diagnostics }
+  Output {
+    file,
+    diagnostics,
+    warnings: driver.warnings.get(),
+  }
 }
 
 /// What [`generate`] answers: the printed file, when no error was found, and the walk's
@@ -99,10 +105,17 @@ pub fn generate<G: Generator + ?Sized>(
 ///
 /// The analysis's own diagnostics are not among them: a caller that renders both merges them with
 /// [`Diagnostics::merge`].
+///
+/// The walk's list keeps as many diagnostics as the analysis's ceiling,
+/// [`Limits::max_diagnostics`](crate::graphqlx::Limits::max_diagnostics), lets it. When it dropped
+/// one, [`Diagnostics::truncated`] says so, [`Diagnostics::error_count`] counts every error kept or
+/// dropped, and [`warning_count`](Self::warning_count) every warning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
   file: Option<String>,
   diagnostics: Diagnostics,
+  /// The warnings the walk reported, kept or dropped.
+  warnings: usize,
 }
 
 impl Output {
@@ -117,6 +130,13 @@ impl Output {
   #[inline]
   pub const fn diagnostics(&self) -> &Diagnostics {
     &self.diagnostics
+  }
+
+  /// How many warnings the walk reported, those its list dropped included: none for an analysis
+  /// that is not ok, which is not walked.
+  #[inline]
+  pub const fn warning_count(&self) -> usize {
+    self.warnings
   }
 
   /// The file and the diagnostics.
@@ -279,6 +299,8 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   /// Each location an unresolved shape was reported at, so that the copies of one default report
   /// it once.
   unresolved: BTreeSet<(u32, Option<(usize, usize)>)>,
+  /// The warnings the walk reported, which every hook's context counts.
+  warnings: Cell<usize>,
 }
 
 impl<'g, G: Generator + ?Sized> Driver<'g, G> {
@@ -293,6 +315,7 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       filed: Vec::new(),
       file: None,
       unresolved: BTreeSet::new(),
+      warnings: Cell::new(0),
     }
   }
 
@@ -342,6 +365,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
     self.file = None;
     self.unresolved = BTreeSet::new();
+    self.warnings.set(0);
   }
 
   fn enter_def(&mut self, cx: &mut Cx<'_>, id: DefId) {
@@ -350,7 +374,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       return;
     };
     let def = cx.model().def(id);
-    let mut cx = GenCx::new(cx, tables, options, Some(def.module()));
+    let mut cx = GenCx::new(cx, tables, options, Some(def.module()), &self.warnings);
     let mut items = match tables.disposition(id) {
       Disposition::Skip | Disposition::LeftOut(LeftOut::Metadata) => return,
       Disposition::LeftOut(LeftOut::TypeRef) => {
@@ -445,7 +469,10 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       return;
     };
     let model = cx.model();
-    let program = generator.program(&mut GenCx::new(cx, tables, options, None), model);
+    let program = generator.program(
+      &mut GenCx::new(cx, tables, options, None, &self.warnings),
+      model,
+    );
 
     let mut modules: Vec<Vec<syn::Item>> = Vec::with_capacity(self.filed.len());
     for items in core::mem::take(&mut self.filed) {

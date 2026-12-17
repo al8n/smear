@@ -1,4 +1,7 @@
-use std::{fs, path::PathBuf};
+use std::{
+  fs,
+  path::{Path, PathBuf},
+};
 
 use smear_compiler::graphqlx::{
   Diagnostic, Layout, Limits, Namespace, Options, Package, SourceFile, Tier, schema,
@@ -337,6 +340,101 @@ fn waived_errors_are_not_rendered_beside_a_walk_error() {
   let text = failed.to_string();
   assert!(text.contains("smear::codegen::rust-misuse"), "{text}");
   assert!(!text.contains("missing-query-root"), "{text}");
+}
+
+#[test]
+fn a_truncated_walk_says_what_it_dropped() {
+  let scratch = Scratch::new("truncated");
+
+  // The query root's object is unsupported in this release: one error, which a ceiling of 0 drops,
+  // so the failure holds the block alone, and is never blank.
+  let generator = Base::new(CodegenOptions::new());
+  let root = package(
+    "app",
+    &[("schema.graphqlx", "type Query { ok: Int }\n")],
+    &[],
+  );
+  let schema = Schema::new(&generator, &root, &[]);
+  let limits = Limits::new().with_max_diagnostics(0);
+  let failed = write_into(&scratch.0, &schema, &limits, &Options::new(), "out.rs").unwrap_err();
+  let text = failed.to_string();
+  let target = scratch.0.join("out.rs");
+  assert_eq!(
+    text,
+    format!(
+      "error: 1 error and 0 warnings of the generation of {} from the package `app` are not \
+       shown: the diagnostic ceiling, `Limits::max_diagnostics`, is 0\n  = help: raise \
+       `Limits::max_diagnostics` and build again to see every diagnostic\n",
+      target.display()
+    )
+  );
+  assert!(!target.exists());
+
+  // A ceiling of one keeps the warning, which sorts first, and drops the error.
+  let root = package(
+    "app",
+    &[(
+      "schema.graphqlx",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ntype Query { ok: Int }\n",
+    )],
+    &[],
+  );
+  let schema = Schema::new(&generator, &root, &[]);
+  let limits = Limits::new().with_max_diagnostics(1);
+  let failed = write_into(&scratch.0, &schema, &limits, &Options::new(), "out.rs").unwrap_err();
+  let text = failed.to_string();
+  assert!(
+    text.starts_with("warning[smear::codegen::left-out]"),
+    "{text}"
+  );
+  assert!(
+    text.contains("\n\nerror: 1 error and 0 warnings of the generation of "),
+    "{text}"
+  );
+  assert!(!target.exists());
+}
+
+#[test]
+fn a_written_file_says_what_warnings_were_dropped() {
+  // Two input objects left out, each a warning, under a ceiling of one: the file is written, and
+  // one warning is not shown.
+  let generator = library();
+  let root = package(
+    "app",
+    &[(
+      "schema.graphqlx",
+      "directive @d(a: A, b: B) on FIELD\ninput A { t: TypeRef }\ninput B { t: TypeRef }\n",
+    )],
+    &[],
+  );
+  let schema = Schema::new(&generator, &root, &[]);
+  let limits = Limits::new().with_max_diagnostics(1);
+  let analysis = schema.analyze(&limits, &Options::new());
+  let output = schema.generate(&analysis);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+  assert_eq!(output.warning_count(), 2);
+  let omitted = Omitted::of(output.diagnostics(), output.warning_count());
+  assert_eq!(
+    omitted,
+    Some(Omitted {
+      errors: 0,
+      warnings: 1
+    })
+  );
+  let block = omitted
+    .expect("a warning is dropped")
+    .block(Path::new("out.rs"), "app", 1);
+  assert!(
+    block.starts_with(
+      "warning: 0 errors and 1 warning of the generation of out.rs from the package `app` are not \
+       shown"
+    ),
+    "{block}"
+  );
+
+  let scratch = Scratch::new("warned");
+  let path = write_into(&scratch.0, &schema, &limits, &Options::new(), "out.rs").unwrap();
+  assert!(path.exists());
 }
 
 #[test]

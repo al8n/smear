@@ -1,10 +1,12 @@
 //! `GenCx`, the context every hook is handed (design §3.2), and the base's default hooks.
 
+use core::cell::Cell;
+
 use smear_compiler::graphqlx::{
   Cx, Def, DefId, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap, TypeExpr,
 };
 use syn::{Ident, Path, Type};
-use tokora::diagnostic::Location;
+use tokora::diagnostic::{Diagnose, Location, Severity};
 use vitrina_codegen::{FieldModel, VariantModel};
 
 use crate::{
@@ -16,27 +18,34 @@ use crate::{
 /// definition was emitted, the generator's options, and the module being emitted.
 ///
 /// It wraps smear's [`Cx`] and buffers nothing: a report goes through [`Cx::report`] at once, so
-/// the analysis's diagnostic ceiling bounds the walk's list however much a hook reports.
+/// the analysis's diagnostic ceiling bounds the walk's list however much a hook reports. It counts
+/// each warning, kept or dropped, which [`Output::warning_count`](crate::Output::warning_count)
+/// answers.
 pub struct GenCx<'w, 'a> {
   cx: &'w mut Cx<'a>,
   tables: &'w Tables,
   options: &'w CodegenOptions,
   module: Option<ModuleId>,
+  /// The warnings the walk reported so far, every hook's.
+  warnings: &'w Cell<usize>,
 }
 
 impl<'w, 'a> GenCx<'w, 'a> {
-  /// The context of a hook that emits into `module`, `None` for the tree's root module.
+  /// The context of a hook that emits into `module`, `None` for the tree's root module, counting
+  /// its warnings into `warnings`.
   pub(crate) fn new(
     cx: &'w mut Cx<'a>,
     tables: &'w Tables,
     options: &'w CodegenOptions,
     module: Option<ModuleId>,
+    warnings: &'w Cell<usize>,
   ) -> Self {
     Self {
       cx,
       tables,
       options,
       module,
+      warnings,
     }
   }
 
@@ -57,6 +66,9 @@ impl<'w, 'a> GenCx<'w, 'a> {
   /// [`Cx::report`]. An error anywhere means no file is written.
   #[inline]
   pub fn report(&mut self, diagnostic: Diagnostic) {
+    if diagnostic.severity() == Severity::Warning {
+      self.warnings.set(self.warnings.get().saturating_add(1));
+    }
     self.cx.report(diagnostic);
   }
 

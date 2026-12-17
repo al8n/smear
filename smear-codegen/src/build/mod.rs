@@ -197,6 +197,11 @@ pub fn write<G: Generator + ?Sized>(
 /// honours, are passed over, and any other error, the analysis's or the walk's, writes nothing.
 /// The diagnostics are the analysis's merged with the walk's.
 ///
+/// When the walk's diagnostics passed the analysis's ceiling,
+/// [`Limits::max_diagnostics`](crate::graphqlx::Limits::max_diagnostics), a block after them says
+/// how many errors and warnings are not shown, of which file and package, and how to see them: in
+/// the failure when it fails, and as `cargo:warning=` lines when it writes the file.
+///
 /// # Errors
 ///
 /// [`Failed`], holding the errors rendered with [`render()`], or the I/O error of the write.
@@ -208,7 +213,18 @@ pub fn write_into<G: Generator + ?Sized>(
   file_name: &str,
 ) -> Result<PathBuf, Failed> {
   let analysis = schema.analyze(limits, options);
-  let (file, walked) = schema.generate(&analysis).into_parts();
+  let output = schema.generate(&analysis);
+  let warning_count = output.warning_count();
+  let (file, walked) = output.into_parts();
+  let path = dir.join(file_name);
+  let model = analysis.model();
+  let omitted = Omitted::of(&walked, warning_count).map(|omitted| {
+    omitted.block(
+      &path,
+      model.package(model.root_package()).name(),
+      limits.max_diagnostics(),
+    )
+  });
   let waived = schema.generator().options().as_ref().waived();
 
   // The analysis's own errors that the run waived are not the user's to read.
@@ -224,14 +240,25 @@ pub fn write_into<G: Generator + ?Sized>(
   diagnostics.merge(walked);
 
   let texts = schema.bind(&analysis);
-  let model = analysis.model();
-  for line in warning_lines(&diagnostics, &texts, model) {
+  let Some(file) = file else {
+    for line in warning_lines(&diagnostics, &texts, model) {
+      println!("{line}");
+    }
+    let mut rendered = render(&diagnostics, &texts, model);
+    if let Some(omitted) = omitted {
+      if !rendered.is_empty() {
+        rendered.push('\n');
+      }
+      rendered.push_str(&omitted);
+    }
+    return Err(Failed::new(rendered));
+  };
+  let lines = warning_lines(&diagnostics, &texts, model)
+    .into_iter()
+    .chain(omitted.iter().flat_map(|omitted| cargo_warnings(omitted)));
+  for line in lines {
     println!("{line}");
   }
-  let Some(file) = file else {
-    return Err(Failed::new(render(&diagnostics, &texts, model)));
-  };
-  let path = dir.join(file_name);
   std::fs::write(&path, file).map_err(|error| {
     Failed::new(format!(
       "error: the file {} could not be written: {error}",
@@ -253,11 +280,69 @@ pub(crate) fn warning_lines(
     .filter(|diagnostic| diagnostic.severity() == Severity::Warning)
     .cloned()
     .collect();
-  render(&warnings, texts, model)
+  cargo_warnings(&render(&warnings, texts, model))
+}
+
+/// Each line of `text` that holds something, as `cargo:warning=<line>`.
+fn cargo_warnings(text: &str) -> Vec<String> {
+  text
     .lines()
     .filter(|line| !line.is_empty())
     .map(|line| format!("cargo:warning={line}"))
     .collect()
+}
+
+/// What the analysis's diagnostic ceiling dropped of the walk's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Omitted {
+  /// The errors the walk reported and its list does not hold.
+  pub(crate) errors: usize,
+  /// The warnings the walk reported and its list does not hold.
+  pub(crate) warnings: usize,
+}
+
+impl Omitted {
+  /// What `walked`, the walk's list, dropped, the walk having reported `warning_count` warnings;
+  /// `None` when it dropped nothing.
+  pub(crate) fn of(walked: &Diagnostics, warning_count: usize) -> Option<Self> {
+    if !walked.truncated() {
+      return None;
+    }
+    let kept = |severity: Severity| {
+      walked
+        .iter()
+        .filter(|diagnostic| diagnostic.severity() == severity)
+        .count()
+    };
+    Some(Self {
+      errors: walked.error_count().saturating_sub(kept(Severity::Error)),
+      warnings: warning_count.saturating_sub(kept(Severity::Warning)),
+    })
+  }
+
+  /// The block that says so, for the generation of `path` from the package `package` under a
+  /// ceiling of `ceiling`: an `error:` line when an error is dropped, a `warning:` one otherwise,
+  /// and its help.
+  pub(crate) fn block(self, path: &Path, package: &str, ceiling: u32) -> String {
+    let word = if self.errors > 0 { "error" } else { "warning" };
+    format!(
+      "{word}: {} and {} of the generation of {} from the package `{package}` are not shown: the \
+       diagnostic ceiling, `Limits::max_diagnostics`, is {ceiling}\n  = help: raise \
+       `Limits::max_diagnostics` and build again to see every diagnostic\n",
+      counted(self.errors, "error"),
+      counted(self.warnings, "warning"),
+      path.display(),
+    )
+  }
+}
+
+/// `count` and `noun`, plural but for one.
+fn counted(count: usize, noun: &str) -> String {
+  if count == 1 {
+    format!("1 {noun}")
+  } else {
+    format!("{count} {noun}s")
+  }
 }
 
 /// What [`write`] returns when the build fails: the errors, rendered.
