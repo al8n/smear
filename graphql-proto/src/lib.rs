@@ -487,6 +487,15 @@ mod values;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub mod json;
 
+// Pointer-width atomics as well as a heap tier: a session's ops own their schema and document
+// through `Arc`s.
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub mod session;
+
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use collect::variable_key;
