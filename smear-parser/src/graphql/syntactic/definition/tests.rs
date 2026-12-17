@@ -1639,4 +1639,69 @@ fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
   )
   .expect("directive followed by a type definition parses cleanly");
   assert_eq!(doc.definitions().len(), 2);
+
+  // Trailing `|` or missing first location under Verbose leaves a following definition unread
+  // and recovers both definitions in the document.
+  let (doc, diags) = drive_verbose(
+    TypeSystemDocument::<_>::graphql,
+    "directive @d on FIELD | type B { f: Int }",
+  );
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(24, 28), SyntaxErrorKind::UnexpectedToken)]
+  );
+  let (doc, diags) = drive_verbose(
+    TypeSystemDocument::<_>::graphql,
+    "directive @d on type B { f: Int }",
+  );
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(16, 20), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  // Bare `on`, `on |`, and consecutive pipes recover under Verbose and keep failing under Fatal.
+  let (doc, diags) = drive_verbose(TypeSystemDocument::<_>::graphql, "directive @d on");
+  assert_eq!(doc.definitions().len(), 1);
+  assert_eq!(
+    diags,
+    [(
+      SimpleSpan::new(15, 15),
+      SyntaxErrorKind::UnexpectedEndOfInput
+    )]
+  );
+  let (doc, diags) = drive_verbose(TypeSystemDocument::<_>::graphql, "directive @d on |");
+  assert_eq!(doc.definitions().len(), 1);
+  assert_eq!(
+    diags,
+    [(
+      SimpleSpan::new(17, 17),
+      SyntaxErrorKind::UnexpectedEndOfInput
+    )]
+  );
+
+  assert_unexpected(
+    drive_str(
+      |inp| DirectiveLocations::<Location>::graphql(inp).map(|_| ()),
+      "FIELD | | QUERY",
+    ),
+    Expectation::DirectiveLocation,
+    Some(SyntacticTokenKind::Pipe),
+  );
+  let (locs, diags) = drive_verbose(DirectiveLocations::<Location>::graphql, "FIELD | | QUERY");
+  assert_eq!(locs.locations().len(), 2);
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 15));
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(8, 9), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  let (locs, diags) = drive_verbose(DirectiveLocations::<Location>::graphql, "| | QUERY");
+  assert_eq!(locs.locations().len(), 1);
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 9));
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(2, 3), SyntaxErrorKind::UnexpectedToken)]
+  );
 }

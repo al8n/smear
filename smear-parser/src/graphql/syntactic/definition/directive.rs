@@ -55,33 +55,6 @@ pub(crate) fn classify_location(keyword: ContextualKeyword, span: SimpleSpan) ->
   })
 }
 
-#[inline]
-fn is_location_keyword(keyword: ContextualKeyword) -> bool {
-  matches!(
-    keyword,
-    ContextualKeyword::QueryLocation
-      | ContextualKeyword::MutationLocation
-      | ContextualKeyword::SubscriptionLocation
-      | ContextualKeyword::FieldLocation
-      | ContextualKeyword::FragmentDefinitionLocation
-      | ContextualKeyword::FragmentSpreadLocation
-      | ContextualKeyword::InlineFragmentLocation
-      | ContextualKeyword::VariableDefinitionLocation
-      | ContextualKeyword::SchemaLocation
-      | ContextualKeyword::ScalarLocation
-      | ContextualKeyword::ObjectLocation
-      | ContextualKeyword::FieldDefinitionLocation
-      | ContextualKeyword::ArgumentDefinitionLocation
-      | ContextualKeyword::InterfaceLocation
-      | ContextualKeyword::UnionLocation
-      | ContextualKeyword::EnumLocation
-      | ContextualKeyword::EnumValueLocation
-      | ContextualKeyword::InputObjectLocation
-      | ContextualKeyword::InputFieldDefinitionLocation
-      | ContextualKeyword::DirectiveDefinitionLocation
-  )
-}
-
 definition_parser!(
   /// Parses one GraphQL directive location.
   ///
@@ -115,12 +88,73 @@ definition_parser!(
   }
 );
 
+/// Consumes and classifies the next token only when it names a GraphQL directive location.
+///
+/// Non-location tokens and genuine end of input return `Ok(None)` without consuming input;
+/// terminal scanner stops propagate unchanged.
+#[inline]
+fn try_location<'inp, Src, Ctx>(
+  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+) -> Result<Option<Location>, GraphqlError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+  GraphqlLexer<'inp, Src>:
+    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
+  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
+{
+  Ok(
+    inp
+      .try_expect_map_or_stop(|token| {
+        token
+          .data
+          .downcast_ref()
+          .and_then(|keyword| classify_location(keyword, *token.span))
+      })?
+      .map(|(location, _)| location),
+  )
+}
+
+/// Emits a missing-location diagnostic through the emitter without consuming the head token.
+#[cold]
+#[inline(never)]
+fn emit_missing_location<'inp, Src, Ctx>(
+  inp: &mut GraphqlInput<'inp, '_, Src, Ctx>,
+) -> Result<(), GraphqlError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlLexer<'inp, Src>:
+    Lexer<'inp, Source = Src, Token = GraphqlToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  Ctx: ParseCtx<'inp, GraphqlLexer<'inp, Src>, GraphQL>,
+  GraphqlError<'inp, Src, Ctx>: From<DialectGraphqlError<GraphqlSlice<'inp, Src>>>,
+{
+  let offset = *inp.offset();
+  let (span, err) = match inp.peek_head_map(|token| (*token.span, token.data.kind()))? {
+    Some((span, kind)) => (
+      span,
+      DialectGraphqlError::unexpected_token(kind, Expectation::DirectiveLocation, span).into(),
+    ),
+    None => {
+      let span = SimpleSpan::new(offset, offset);
+      (
+        span,
+        DialectGraphqlError::maybe_unexpected_token(None, Expectation::DirectiveLocation, span)
+          .into(),
+      )
+    }
+  };
+  inp.emit_error(Spanned::new(span, err))
+}
+
 definition_parser!(
   /// Parses a nonempty SDL directive-locations list.
   ///
-  /// A leading `|` is accepted; a trailing `|` fails where the next location
-  /// would stand, and an adjacent location without `|` reports a missing `|`
-  /// through the emitter while leaving unrelated following tokens unread.
+  /// A leading `|` is accepted; a missing location after `on` or `|` and an
+  /// adjacent location without `|` are reported through the emitter while
+  /// leaving unrelated following tokens unread for recovery.
   /// See the [GraphQL Directive Locations specification](https://spec.graphql.org/draft/#DirectiveLocations).
   pub directive_locations,
   inp,
@@ -128,17 +162,28 @@ definition_parser!(
   [contextual],
   {
     let mut locations = Vec::new();
-    let leading = try_pipe(inp)?;
-    let first = location(inp)?;
-    let start = match leading {
-      ParseAttempt::Accept(pipe) => pipe.span().start(),
-      ParseAttempt::Decline => first.span().start(),
+    let (mut start, mut end) = match try_pipe(inp)? {
+      ParseAttempt::Accept(pipe) => (Some(pipe.span().start()), Some(pipe.span().end())),
+      ParseAttempt::Decline => (None, None),
     };
-    locations.push(first);
+    if let Some(first) = try_location(inp)? {
+      start.get_or_insert(first.span().start());
+      end = Some(first.span().end());
+      locations.push(first);
+    } else {
+      emit_missing_location(inp)?;
+    }
     loop {
       match try_pipe(inp)? {
-        ParseAttempt::Accept(_) => {
-          locations.push(location(inp)?);
+        ParseAttempt::Accept(pipe) => {
+          start.get_or_insert(pipe.span().start());
+          end = Some(pipe.span().end());
+          if let Some(next) = try_location(inp)? {
+            end = Some(next.span().end());
+            locations.push(next);
+          } else {
+            emit_missing_location(inp)?;
+          }
         }
         ParseAttempt::Decline => {
           let missing_pipe = inp
@@ -146,8 +191,8 @@ definition_parser!(
               token
                 .data
                 .downcast_ref()
-                .is_some_and(is_location_keyword)
-                .then_some((*token.span, token.data.kind()))
+                .and_then(|keyword| classify_location(keyword, *token.span))
+                .map(|_| (*token.span, token.data.kind()))
             })?
             .flatten();
           let Some((span, kind)) = missing_pipe else {
@@ -155,19 +200,23 @@ definition_parser!(
           };
           let err = DialectGraphqlError::unexpected_token(kind, Expectation::Pipe, span).into();
           inp.emit_error(Spanned::new(span, err))?;
-          locations.push(location(inp)?);
+          let Some(next) = try_location(inp)? else {
+            break;
+          };
+          start.get_or_insert(next.span().start());
+          end = Some(next.span().end());
+          locations.push(next);
         }
       }
     }
-    let end = locations
-      .last()
-      .expect("directive location lists contain their first location")
-      .span()
-      .end();
-    Ok(DirectiveLocations::new(
-      SimpleSpan::new(start, end),
-      locations,
-    ))
+    let span = match (start, end) {
+      (Some(start), Some(end)) => SimpleSpan::new(start, end),
+      _ => {
+        let offset = *inp.offset();
+        SimpleSpan::new(offset, offset)
+      }
+    };
+    Ok(DirectiveLocations::new(span, locations))
   }
 );
 
