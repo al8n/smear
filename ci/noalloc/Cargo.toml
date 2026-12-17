@@ -45,4 +45,4 @@ smear = { path = "../../smear", default-features = false, features = [
 # same patch, at the same `rev`, so that `tokora/packvec_0_1` exists until tokora 0.14 ships.
 # Move the three `rev` rows together: here, in the other `ci/` fixture and in the root manifest.
 [patch.crates-io]
-tokora = { git = "https://github.com/al8n/tokora", rev = "bb7a231bbb9a6874821e0db8894fbfbfecf2d636" }
+tokora = { git = "https://github.com/al8n/tokora", rev = "fc637a8166cc46945e21d48b47968a23377fd690" }
