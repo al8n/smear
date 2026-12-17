@@ -34,6 +34,16 @@ use crate::simd::{
   scan_identifier, scan_number, skip_ws_and_comma,
 };
 
+/// `b`, weighted as rarely true. `core::hint::unlikely` is unstable, and this is the spelling
+/// `cold_path`'s documentation gives for it.
+#[inline(always)]
+const fn unlikely(b: bool) -> bool {
+  if b {
+    core::hint::cold_path();
+  }
+  b
+}
+
 /// Whether the `.` that `bytes` begins with begins a number with no integer part, as the number
 /// grammars read one: `(?&frac)(?&exp)?`, a `.` and a run of digits and `_` that holds a digit, or
 /// `(?&hex_frac)(?&hex_exp)`, a `.`, a run of hexadecimal digits and `_` that holds a digit, and an
@@ -1003,6 +1013,10 @@ where
 
   #[inline(always)]
   fn lex(&mut self) -> Option<Result<Self::Token, <Self::Token as tokora::Token<'inp>>::Error>> {
+    // Every item is built in the loop this inlines. Nothing the loop calls out of line answers an
+    // item or a token: one that comes whole out of a callee's answer brings the seven bytes after
+    // its tag, and tokora's drivers then carry them for every token. So both instances are inlined
+    // here, and the state is asked once which one lexes this item.
     if unlikely(!self.state.plain()) {
       return self.lex_body::<false>();
     }
@@ -1029,6 +1043,10 @@ where
   }
 }
 
+// The lexing loop, with the trait impl's bound set and one constant more. `lex` runs the plain
+// instance outside a block with the brackets open within the ceiling, and the other wherever a
+// block lexes otherwise or the depth is over the ceiling. Both are this one text, so they cannot
+// drift apart.
 //
 // `DelegateStringError`, `NumberLexerToken`, `CharBody` and `ByteStrBody` are crate-internal; they
 // appear here only as bounds on private methods, never as nameable API, so silence
@@ -1055,6 +1073,15 @@ where
     Token<'inp, Error = LexerErrors<<S::Slice<'inp> as Slice<'inp>>::Char, RecursionLimitExceeded>>,
   <S::Slice<'inp> as Slice<'inp>>::Char: CharLen + CharBody + ByteStrBody,
 {
+  /// The lexing loop: one item from the cursor.
+  ///
+  /// `PLAIN` says that the state was outside a `const { … }` block, with the brackets open within
+  /// the ceiling, when `lex` asked. Nothing the loop lexes enters a block, and only a bracket that
+  /// opens moves the depth up, so that instance asks the state nothing of a block and checks the
+  /// depth only after such a bracket. The other asks the state whether it is inside a block at
+  /// each place a block lexes otherwise: the skip before a token, `-`, `<`, `>`, the braces, a
+  /// comma, and a name touching a quote. Inside a block the count of open `<` is read from the
+  /// state at each of those places, and every item is checked against the ceiling.
   #[allow(clippy::type_complexity)]
   #[inline(always)]
   fn lex_body<const PLAIN: bool>(
@@ -1073,11 +1100,19 @@ where
     // `bad_state(span, e)`, which is the *increase-bracket* handler's error
     // (and stays inside `increase_recursion!`). Below the default limit the
     // check always passes, so every existing stream is unchanged.
+    //
+    // The plain instance's depth was within the ceiling when `lex` asked, and only a bracket that
+    // opens moves it up, after which `increase_recursion!` checks: there the gate cannot refuse,
+    // and is not asked.
     macro_rules! finish {
       ($this:ident, $token:expr) => {
-        match $this.state.check() {
-          Ok(()) => Ok($token),
-          Err(e) => Err($this.over_recursion_limit(e)),
+        if PLAIN {
+          Ok($token)
+        } else {
+          match $this.state.check() {
+            Ok(()) => Ok($token),
+            Err(e) => Err($this.over_recursion_limit(e)),
+          }
         }
       };
     }
@@ -1157,6 +1192,15 @@ where
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
           let len = scan_identifier(bytes);
           // Inside a block a name touching a quote is a prefix: one byte's peek.
+          if !PLAIN
+            && unlikely(self.state.in_const_block())
+            && matches!(bytes.get(len), Some(b'"' | b'\''))
+          {
+            return Some(match self.prefixed(token_start, len)? {
+              Ok(literal) => finish!(self, SyntacticToken::LitPrefixedStr(literal)),
+              Err(errors) => Err(errors),
+            });
+          }
           self.cursor += len;
           self.last_span = SimpleSpan::new(token_start, self.cursor);
           let ident = self.src.slice(&token_start..&(token_start + len))?;
@@ -1172,6 +1216,9 @@ where
         // `NumberToken` returns the correct single token either way (its
         // `#[token("-")] Minus` arm covers the bare operator).
         // Inside a block no number carries a sign: `-` is always the operator.
+        b'-' if !PLAIN && unlikely(self.state.in_const_block()) => {
+          return Some(emit_punct!(self: token_start, SyntacticToken::Minus));
+        }
         b'0'..=b'9' | b'-' => match scan_number(bytes) {
           // Valid *decimal* int/float: emit inline, byte-identical to what the
           // delegated grammar produces (`NumberToken::Decimal`/`Float` map to
@@ -1205,7 +1252,10 @@ where
               SyntacticToken::LitFloat(LitFloat::Decimal(slice))
             ));
           }
-          None => return self.delegate_number_to_logos(token_start),
+          None => {
+            return self
+              .delegate_number_to_logos(token_start, !PLAIN && self.state.in_const_block());
+          }
         },
         b'*' => return Some(emit_punct!(self: token_start, SyntacticToken::Asterisk)),
         b'&' => return Some(emit_punct!(self: token_start, SyntacticToken::Ampersand)),
@@ -1261,6 +1311,9 @@ where
           return Some(decrease_recursion!(self: token_start, SyntacticToken::RAngle));
         }
         // Inside a block with no `<` open the skip left the comma: it is the token `Separator`.
+        b',' if !PLAIN && unlikely(self.state.in_const_block()) => {
+          return Some(emit_punct!(self: token_start, SyntacticToken::Separator));
+        }
         // Two-byte punctuation: peek one byte so `::`/`=>` win over the
         // single-byte `:`/`=`, replicating Logos's longest match.
         b':' => {
@@ -1298,7 +1351,8 @@ where
           // whose first digit is not the byte after the `.`, inside a block and outside one alike:
           // the dispatch follows it in both.
           if matches!(bytes.get(1), Some(b'0'..=b'9')) || dot_begins_a_fraction(bytes) {
-            return self.delegate_number_to_logos(token_start);
+            return self
+              .delegate_number_to_logos(token_start, !PLAIN && self.state.in_const_block());
           }
           // A lone `.` (or `.` before any non-digit) is an unterminated spread
           // operator — the same error the full grammar's `#[token(".")]` arm
