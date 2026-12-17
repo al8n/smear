@@ -322,6 +322,10 @@ const SOURCES_WITH_NO_KIND: &[(&str, &str)] = &[
     "the `Constrained` alias over InputFieldsDefinition",
   ),
   (
+    "UnionMemberTypesOf",
+    "the member clause over any member type, whose node is the `UnionMemberTypes` kind",
+  ),
+  (
     "Described",
     "`Description? Target`; the description is a token child of the target's own node",
   ),
