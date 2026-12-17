@@ -66,11 +66,12 @@ use super::{
   ty::{path, path_tail},
 };
 
-/// The spec's `[Const]` grammar parameter, as an argument.
+/// The spec's `[Const]` grammar parameter, as an argument, and the schema position beside it.
 ///
-/// Threaded through every production that can reach a value, so one set of productions serves both
-/// flavours. `lossless_drivers!` imports this by a literal path (`super::super::value::Constness`),
-/// which is why the name and the module are fixed rather than free.
+/// Threaded through every production that can reach a value, so one set of productions serves
+/// every flavour. `lossless_drivers!` imports this by a literal path
+/// (`super::super::value::Constness`), which is why the name and the module are fixed rather than
+/// free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Constness {
   /// A `Value[Const]` position: `DefaultValue`, and every `Directives[Const]` context. A
@@ -441,10 +442,15 @@ lossless_production! {
 
   /// `= Value[Const]`
   ///
-  /// **Takes no [`Constness`] argument, and must not.** `DefaultValue` is const in both positions
-  /// the grammar puts it in, so the flavour is a property of this production rather than of its
   /// call site.
   fn default_value<'inp, Src, Ctx>(inp) {
+  /// `= Value[Const]`, in the flavour `konst` names.
+  ///
+  /// A default is constant in both positions the grammar puts it in, and the two read different
+  /// value grammars: a member's default is a [`Schema`](Constness::Schema) position, and a
+  /// variable's an executable document's [`Const`](Constness::Const) one. So the flavour is the
+  /// call site's, as every other value position's is, and so is `member`, what closes the list of
+  /// members the default's member stands in.
     node(
       K::DefaultValue.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
@@ -523,9 +529,13 @@ lossless_drivers! {
   /// `super::value` over `src`, in an ordinary (non-const) position.
   fn parse_value => value [Constness::NonConst];
 
-  /// `super::value` over `src`, in a **const** position — the flavour `DefaultValue` and every SDL
-  /// directive argument reach, and the only door to the `$` rejection below the document level.
+  /// `super::value` over `src`, in an executable document's **const** position — the flavour a
+  /// variable's default and its directives reach.
   fn parse_const_value => value [Constness::Const];
+
+  /// `super::value` over `src`, in a **schema** position — the flavour a member's default and every
+  /// SDL directive argument reach.
+  fn parse_schema_value => value [Constness::SCHEMA];
 
   /// `super::default_value` over `src` — the one value production `value` cannot reach.
   fn parse_default_value => default_value;
