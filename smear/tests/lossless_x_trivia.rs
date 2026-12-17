@@ -921,7 +921,9 @@ fn padded_junctions(src: &str) -> BTreeSet<Junction> {
         LK::Colon => {
           found.insert(Junction::NameThenColon);
         }
-        LK::Bang => {
+        // A type ends on a name, a list type's `]` or its arguments' `>`. A `!` after anything else
+        // is no non-null marker: a prefix operator at a term's head inside a block, for one.
+        LK::Bang if matches!(previous, Some(LK::Identifier | LK::RBracket | LK::RAngle)) => {
           found.insert(Junction::TypeThenBang);
         }
         _ => {}

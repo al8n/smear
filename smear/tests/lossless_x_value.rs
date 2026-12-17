@@ -519,6 +519,145 @@ fn a_schema_position_reads_the_typed_forms_and_a_constant_one_does_not() {
   );
 }
 
+/// The children of the first node of `kind` in `src`'s tree, read as a schema position reads it,
+/// each a node's kind or a token's, trivia kept.
+fn children_of(src: &str, kind: K) -> Vec<K> {
+  parse_schema_value(src)
+    .syntax()
+    .descendants()
+    .find(|node| node.kind() == kind)
+    .unwrap_or_else(|| panic!("{src}: no {kind:?}"))
+    .children_with_tokens()
+    .map(|element| element.kind())
+    .collect()
+}
+
+#[test]
+fn an_expressions_operators_are_its_token_children_in_written_order() {
+  for (src, children) in [
+    (
+      "const { 6 * 7 }",
+      vec![
+        K::IntValue,
+        K::Space,
+        K::Asterisk,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    (
+      "const { -1 + 2 }",
+      vec![
+        K::Minus,
+        K::IntValue,
+        K::Space,
+        K::Plus,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    (
+      "const { - - 1 }",
+      vec![
+        K::Minus,
+        K::Space,
+        K::Minus,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    ("const { !!A }", vec![K::Bang, K::Bang, K::EnumValue]),
+    // A path keeps the trivia behind it, which its own read for a `::` crossed.
+    (
+      "const { HOUR-1 }",
+      vec![K::EnumValue, K::Minus, K::IntValue, K::Space],
+    ),
+    (
+      "const { HOUR -1 }",
+      vec![K::EnumValue, K::Minus, K::IntValue, K::Space],
+    ),
+    (
+      "const { HOUR - 1 }",
+      vec![K::EnumValue, K::Minus, K::Space, K::IntValue, K::Space],
+    ),
+    (
+      "const { a ^ ^::b::C }",
+      vec![K::EnumValue, K::Caret, K::Space, K::EnumValue],
+    ),
+    (
+      "const { (1 + 2) * 3 }",
+      vec![
+        K::ParenValue,
+        K::Space,
+        K::Asterisk,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    (
+      "const { 1 << 2 >> 3 }",
+      vec![
+        K::IntValue,
+        K::Space,
+        K::Shl,
+        K::Space,
+        K::IntValue,
+        K::Space,
+        K::Shr,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    ("const {-1}", vec![K::Minus, K::IntValue]),
+  ] {
+    assert!(!parse_schema_value(src).has_errors(), "{src}");
+    assert_eq!(text!(parse_schema_value, src), src);
+    assert_eq!(children_of(src, K::Expression), children, "{src}");
+  }
+}
+
+#[test]
+fn a_comment_between_an_operand_and_its_operator_stays_in_the_expression() {
+  let src = "const { 1 # c\n + 2 }";
+  assert!(!parse_schema_value(src).has_errors());
+  assert_eq!(
+    children_of(src, K::Expression),
+    vec![
+      K::IntValue,
+      K::Space,
+      K::Comment,
+      K::Newline,
+      K::Space,
+      K::Plus,
+      K::Space,
+      K::IntValue,
+      K::Space,
+    ]
+  );
+}
+
+#[test]
+fn the_comma_after_a_block_of_operators_in_a_list_is_trivia() {
+  let src = "[const { 1 + 2 }, 3]";
+  assert!(!parse_schema_value(src).has_errors());
+  assert_eq!(
+    children_of(src, K::ListValue),
+    vec![
+      K::LBracket,
+      K::ConstBlock,
+      K::Comma,
+      K::Space,
+      K::IntValue,
+      K::RBracket,
+    ]
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Divergences 2, 3, 4 — paths, generics and type references.
 // ---------------------------------------------------------------------------------------------

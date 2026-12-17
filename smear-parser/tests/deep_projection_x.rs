@@ -360,6 +360,18 @@ fn an_object_chain_in_a_const_block_projects_flat() {
   });
 }
 
+/// `const { (1 + (1 + … )) }` — a chain of parentheses inside one block, each holding an
+/// expression with an operator, which the walk reads as a frame of its own around its operands.
+#[test]
+fn a_chain_of_parenthesised_expressions_in_a_const_block_projects_flat() {
+  assert_projection_is_flat("const_value / expressions in a block", false, |depth| {
+    constant(&std::format!(
+      "const {{ {} }}",
+      nested_value(depth, |inner| std::format!("(1 + {inner})"))
+    ))
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // the type cycle — two shapes, one of them GraphQLx-only
 // ---------------------------------------------------------------------------------------------

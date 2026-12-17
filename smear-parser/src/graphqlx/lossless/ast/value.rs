@@ -474,6 +474,12 @@ ast_node!(
   /// The expression a block, a parenthesis, a typed value or a member of an aggregate holds —
   /// GraphQLx only, inside a block.
   ///
+  /// One node around every expression, a lone operand's too, so its getters are plural: each
+  /// answers the operands of its kind, in written order. Its operators are its token children,
+  /// written in order between its operands: a prefix operator, `-` or `!`, before the operand it
+  /// applies to, and a binary operator between two terms. No getter answers them, since an
+  /// operator means something only in order with the operands around it:
+  /// `syntax().children_with_tokens()` reads the operators and the operands together, as written.
   Expression => K::Expression {
     /// Every operand that is a variable, which a block reports and still builds.
     variable_values: many VariableValue,
