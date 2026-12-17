@@ -327,6 +327,12 @@ pub(crate) const OPERATOR_OR_SEPARATOR_HEADS: &[Kind] = &[
   Kind::Separator,
 ];
 
+/// The two tokens a `const { … }` block opens with, `const` and `{`: what a schema position offers
+/// where its value would be an expression. A report through this set renders as
+/// [`ConstBlock`](crate::graphqlx::error::Expectation::ConstBlock), which no other set of this module
+/// has the contents of.
+pub(crate) const CONST_BLOCK_HEADS: &[Kind] = &[Kind::Identifier, Kind::LBrace];
+
 /// The `{` a set's or a map's members open with after its `!`: what one inside a block reports
 /// where the `{` is missing, since the form reads it rather than expects it. A report through this
 /// set renders as [`LBrace`](crate::graphqlx::error::Expectation::LBrace), as a declined `expect` of
@@ -336,6 +342,39 @@ pub(crate) const OPERATOR_OR_SEPARATOR_HEADS: &[Kind] = &[
 /// what it holds, and three others hold the `{` alone and render with no expectation: a module's
 /// body, a schema's operation types and a definition's fields, whose messages stay as they are.
 pub(crate) const COLLECTION_BODY_HEADS: &[Kind] = &[Kind::LBrace, Kind::LBrace];
+
+/// Whether `kind` is one of the nine tokens an expression's operator is written with outside a
+/// block: `+`, `-`, `*`, `/`, `%`, `<<`, `&`, `|` and `!`.
+#[inline]
+pub(crate) const fn is_operator(kind: Kind) -> bool {
+  matches!(
+    kind,
+    Kind::Plus
+      | Kind::Minus
+      | Kind::Asterisk
+      | Kind::Slash
+      | Kind::Percent
+      | Kind::Shl
+      | Kind::Ampersand
+      | Kind::Pipe
+      | Kind::Bang
+  )
+}
+
+/// Whether `kind`, directly after a value where no second value may follow, can only go on with an
+/// expression: an operator's token, a `>`, which closes nothing there, a `^`, or a `(`. A number
+/// whose token begins with `-` goes on with one too, which its kind cannot say: see
+/// [`super::trivia::peek_signed_number`].
+#[inline]
+pub(crate) const fn continues_an_expression(kind: Kind) -> bool {
+  is_operator(kind) || matches!(kind, Kind::RAngle | Kind::Caret | Kind::LParen)
+}
+
+/// Whether `kind` is a number's, whose token may begin with `-`.
+#[inline]
+pub(crate) const fn is_number(kind: Kind) -> bool {
+  matches!(kind, Kind::Int | Kind::Float)
+}
 
 /// Whether `kind` can begin a value.
 ///

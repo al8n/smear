@@ -88,6 +88,10 @@
 /// - **`Src: Source<usize> + ?Sized`** — the source stays the caller's representation rather than
 ///   this crate's, and the `?Sized` relaxation is what lets `str` itself be the `Src` every
 ///   driver passes. Two entries, and only `Source<usize>` is a trait bound.
+/// - **`<Src::Slice<'inp> as Slice<'inp>>::Char: IsAsciiChar`** — a token's first character can
+///   be compared with an ASCII one. GraphQLx reads a number's sign through it, after a value where
+///   no second value may follow, as in `HOUR-1`; every source a lossless parse reads has `char` or
+///   `u8` characters, which satisfy it.
 /// - **`Token<'inp, Src>: Token<'inp, Kind = TokenKind> + FromLogos<'inp> + Clone +
 ///   DowncastRef<Keyword>`** — four bounds.
 ///   - `Token<'inp, Kind = TokenKind>` — a dialect's lossless `Token` impl is macro-generated
@@ -131,7 +135,7 @@
 ///
 /// # The predicate that used to be here and is not
 ///
-/// A seventh predicate, `<Lexer as Lexer<'inp>>::State: Clone`, rode along documented as
+/// A further predicate, `<Lexer as Lexer<'inp>>::State: Clone`, rode along documented as
 /// *"`InputRef::sync_balanced` lives in an impl block that requires it; nothing else in this suite
 /// does"*. The first half is true (`tokora/src/input/input_ref/sync_balanced.rs:153-157`) and the
 /// conclusion does not follow: `Lexer::State: State` and `trait State: Debug + Clone`
@@ -164,6 +168,8 @@ macro_rules! lossless_production {
     ) -> ::core::result::Result<(), $crate::$dm::$dl::Error<$lt, $src, $ctx>>
     where
       $src: ::tokora::Source<usize> + ?Sized,
+      <<$src as ::tokora::Source<usize>>::Slice<$lt> as ::tokora::Slice<$lt>>::Char:
+        ::tokora::utils::IsAsciiChar,
       $crate::$dm::$dl::Token<$lt, $src>: ::tokora::Token<
           $lt,
           Kind = $crate::$dm::$dl::TokenKind,

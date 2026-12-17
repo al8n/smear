@@ -56,6 +56,7 @@
 //! nothing, and a list, a set, a map, an object and the typed forms, each of whose members is an
 //! `Expression` of its own, with a `Separator` between two.
 //!
+//!
 //! What did **not** widen: an `ObjectField`'s key is still a plain `Name` (`object_field` in
 //! `graphqlx/syntactic/value.rs`, `name then_ignore(colon) then(value)`). Only the value side
 //! moved.
@@ -343,6 +344,14 @@ lossless_production! {
       }
       match peek_kind::<Src, Ctx>(inp)? {
         None => return recover::unclosed_object::<Src, Ctx>(inp, open),
+        // At a schema position's member position, what goes on with an expression offers a block,
+        // and the run consumes, up to the next field's name. The fields close with `}`.
+        Some(head)
+          if konst.is_schema()
+            && (continues_an_expression(head)
+              || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
+        {
+        }
         // The head is checked here rather than left to `object_field`'s own `expect`, because
         // that `expect` would return `Err` and abort the whole value — the list's recovery
         // would then have no counterpart inside an object.
@@ -423,6 +432,7 @@ lossless_production! {
               // from doing the same, which is the same trade `object_value` makes.
               Collection::Map => map_entry::<Src, Ctx>(inp, konst)?,
             },
+            Some(head)
               match collection {
                 Collection::Set => value::<Src, Ctx>(inp, konst)?,
                 Collection::Map => map_entry::<Src, Ctx>(inp, konst)?,
@@ -583,6 +593,14 @@ lossless_production! {
             None => return recover::unclosed_parens::<Src, Ctx>(inp, open),
             Some(Kind::RBrace) if closes_enclosing_block(open_at, inp.state().brace_depth()) => {
               return recover::report_unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS);
+            }
+            // After the one value a schema position's typed value holds, what goes on with an
+            // expression offers a block, and the run consumes.
+            Some(head)
+              if konst.is_schema()
+                && (continues_an_expression(head)
+                  || (is_number(head) && peek_signed_number::<Src, Ctx>(inp)?)) =>
+            {
             }
             // `unexpected` reports and consumes, so every turn returns or consumes.
             Some(_) => recover::unexpected::<Src, Ctx>(inp, PARENS_CLOSER_HEADS)?,
@@ -982,9 +1000,44 @@ lossless_production! {
           Constness::Const | Constness::NonConst => enum_value::<Src, Ctx>(inp),
         },
       },
+      // In a schema position an operator's token or a `(` at a value's head begins an expression,
+      // which only a `const { … }` block reads: the block is offered, and the run reads on.
       _ => recover::unexpected::<Src, Ctx>(inp, konst.value_heads()),
     }
   }
+
+    loop {
+      match peek_kind::<Src, Ctx>(inp)? {
+        Some(head)
+          if is_operator(head) || head == Kind::RAngle || (after_value && head == Kind::Caret) =>
+        {
+          expression_tokens::<Src, Ctx>(inp)?;
+          after_value = false;
+        }
+        // A number written with a `-` is a value wherever it stands in the run.
+        Some(head) if is_number(head) && peek_signed_number::<Src, Ctx>(inp)? => {
+        }
+        _ => return Ok(()),
+      }
+    }
+
+  /// A run of an expression's tokens at the head, its first token any of them and every later one
+  /// an operator's or a `>`, into one `Error` node, built as a skipped token's is and reported by no
+  /// one: the run that reads them reported once, at its first token.
+  fn expression_tokens<'inp, Src, Ctx>(inp) {
+    let mark = inp.cst_mark();
+    loop {
+      inp.try_expect_or_stop(|_| true)?;
+      match peek_kind::<Src, Ctx>(inp)? {
+        Some(head) if is_operator(head) || head == Kind::RAngle => {}
+        _ => break,
+      }
+    }
+    inp.cst_start_at(mark, K::Error.raw());
+    inp.cst_finish(K::Error.raw());
+    Ok(())
+  }
+
 }
 
 lossless_drivers! {

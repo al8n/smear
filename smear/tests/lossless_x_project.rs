@@ -4439,13 +4439,21 @@ const SITES: &[Site] = &[
     Absent::Imaged,
   ),
   (
+    "value.rs",
+    "report",
+    "input I { a: T = const {",
+    Root::Mixed,
+    "MissingChild Expression",
+    Absent::Imaged,
   ),
+  (
     "value.rs",
     "report",
     "input I { a: T = const { (1 } }",
     Root::Mixed,
     "Ok",
     Absent::Token(K::ParenValue, ")"),
+  ),
   (
     "value.rs",
     "unclosed",
@@ -4487,6 +4495,16 @@ const SITES: &[Site] = &[
     Root::Mixed,
     "Ok",
     Absent::Token(K::ObjectValue, "}"),
+  ),
+  // An expression outside a block: the block is offered at its first token, and the run keeps the
+  // operator as an `Error`, so the probe leaves a hole.
+  (
+    "value.rs",
+    "report",
+    "input I { a: u32 = HOUR - 1 }",
+    Root::Mixed,
+    "hole",
+    Absent::Not,
   ),
   (
     "directive.rs",

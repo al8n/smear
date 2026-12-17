@@ -24,7 +24,7 @@ use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind};
 use super::{
   GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken, try_name,
   unexpected_here,
-  value::{const_value, value},
+  value::{const_value, expression_refused, goes_on_with_an_expression, schema_value, value},
 };
 use crate::{
   combinator::{ParseCtx, try_colon},
@@ -47,6 +47,7 @@ macro_rules! argument_parser {
     where
       Src: Source<usize> + ?Sized,
       GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+      <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
       GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>
         + DowncastRef<ContextualKeyword>,
       GraphqlxLexer<'inp, Src>: Lexer<
@@ -69,6 +70,7 @@ fn take_argument_name<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
       Source = Src,
@@ -92,6 +94,7 @@ fn take_argument_colon<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
@@ -210,13 +213,17 @@ where
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
   const_argument_body::<Src, Ctx, true>(inp)
 
-fn decide_argument_head<'inp, Src, Ctx>(
+/// The member test of an argument list: a `)` ends the arguments, and in a schema position, where
+/// `SCHEMA` holds, what goes on with an expression is refused at the token the test peeked, against
+/// the block it offers.
+fn decide_argument_head<'inp, Src, Ctx, const SCHEMA: bool>(
   mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U1>,
   _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
 ) -> Result<Action, GraphqlxError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxLexer<'inp, Src>: Lexer<
       'inp,
       Source = Src,
@@ -226,12 +233,21 @@ where
       State = smear_lexer::graphqlx::syntactic::SyntacticState,
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  Ok(match peeked.pop_front() {
-    Some(token) if matches!(token.token(), GraphqlxToken::<'inp, Src>::RParen) => Action::Stop,
-    Some(_) => Action::Continue,
-    None => Action::Stop,
-  })
+  match peeked.pop_front() {
+    Some(token) if matches!(token.token(), GraphqlxToken::<'inp, Src>::RParen) => Ok(Action::Stop),
+    Some(token)
+      if SCHEMA && goes_on_with_an_expression::<Src>(token.token().kind(), token.token()) =>
+    {
+      Err(expression_refused::<Src, Ctx>(
+        token.token().kind(),
+        *token.span(),
+      ))
+    }
+    Some(_) => Ok(Action::Continue),
+    None => Ok(Action::Stop),
+  }
 }
 
 argument_parser!(
@@ -247,7 +263,7 @@ argument_parser!(
     let node_start = inp.cursor_trimmed()?;
     let parsed = parens::<_, _, _, _, Vec<Argument<GraphqlxSlice<'inp, Src>>>, _>(
       (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| argument(inp))
-        .repeated_while::<_, U1>(decide_argument_head::<Src, Ctx>)
+        .repeated_while::<_, U1>(decide_argument_head::<Src, Ctx, false>)
         .collect_with(Vec::new()),
     )(inp)?;
     let (_, _, _, arguments) = parsed.into_components();
@@ -390,6 +406,7 @@ macro_rules! impl_argument_api {
       where
         Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
         $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
+        <$slice as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
         GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>
           + DowncastRef<ContextualKeyword>,
         GraphqlxLexer<'inp, Src>: Lexer<
