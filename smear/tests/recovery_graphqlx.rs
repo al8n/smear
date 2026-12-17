@@ -1466,6 +1466,80 @@ mod lossless {
     }
   }
 
+    let text = "input I { a: T = const { map!{ 1 @ => 3, 4 => 5 } } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "one report, at the `@`");
+    let entries = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::MapEntry)
+      .count();
+    assert_eq!(entries, 2);
+    let members = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::InputValueDefinition)
+      .count();
+    assert_eq!(members, 2, "`b` stays a field of `I`");
+
+  /// An operator that dangles in front of a map entry's `=>` is reported once, at the `=>`, where
+  /// its operand is missing: the entry keeps its arrow, and the entries after it are read.
+  #[test]
+  fn an_operator_dangling_in_front_of_a_map_entrys_arrow_is_reported_at_the_arrow() {
+    let text = "input I { a: T = const { map!{ 1 + => 3, 4 => 5 } } b: Int }";
+    let answer = read(text);
+    assert_eq!(answer.reports, 1, "one report, at the `=>`");
+    let arrow = text.find("=>").expect("the arrow");
+    let errors = lent(&Lossless::new(), text);
+    assert_eq!(
+      errors.first().map(|(_, span)| span.clone()),
+      Some(arrow..arrow + 2),
+      "{errors:?}"
+    );
+  }
+    let mut seen: Vec<String> = Vec::new();
+    let mut held = true;
+
+    let text = "scalar S<T\ninput I { a: u32 = const { 8 >> 1 } }";
+    let answer = read(text);
+    let blocks = answer
+      .tree
+      .descendants()
+      .filter(|node: &SyntaxNode| node.kind() == K::ConstBlock)
+      .count();
+    let shifts = answer
+      .tree
+      .descendants_with_tokens()
+      .filter(|element| element.kind() == K::Shr)
+      .count();
+    seen.push(format!(
+      "{text:?}: {} reports, {blocks} blocks, {shifts} shifts",
+      answer.reports
+    ));
+
+    let expression = significant(&first_of(
+      &first_of(&answer.tree, K::ConstBlock),
+      K::Expression,
+    ));
+      answer.reports
+
+        .filter(|element| element.kind() == K::Shr)
+        .count()
+    let second = blocks
+      .get(1)
+      .map(|block| significant(&first_of(block, K::Expression)));
+      && blocks.len() == 2
+      && first_shifts == Some(0)
+      && second.as_deref() == Some(&[K::IntValue, K::Shr, K::IntValue][..]);
+    seen.push(format!(
+      "{text:?}: {} reports {errors:?}, {} blocks, {first_shifts:?} shifts in the first, the \
+       second's expression {second:?}",
+      answer.reports,
+      blocks.len()
+    ));
+
+    assert!(held, "{}", seen.join("\n"));
+
   // ── Through the analyzer ───────────────────────────────────────────────────────────────────
 
   #[cfg(feature = "analysis")]

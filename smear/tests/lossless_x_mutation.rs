@@ -686,17 +686,21 @@ const LENIENT_REFUSED_HITS: [usize; 21] = [
 /// A position is lenient iff the token has no AST image and the lossless parser builds the tree
 /// hole-free without it; a faithful deletion is exactly the second half, so any token here with
 /// no image would be a lenient position still strict. Every entry left has an image: a directive
-/// location, a generic parameter or argument name, a use tree's alias, a glob's `*`, a module's name
-/// — and a module's description, which is strict only under the executable door, where the module
-/// around it is refused whole. Round six's first run of this census found two image-less ones —
-/// `(DirectiveDefinition, on)` and `(ExtensionTypeGenerics, >)` — which are the eighth and ninth
-/// [`LENIENT`] rows now. Deleting a relative path's first segment is never faithful: it leaves a
-/// path that starts with `::`, which the parser refuses.
+/// location, a generic parameter or argument name, a use tree's alias, a glob's `*`, a module's
+/// name, an expression's prefix `-`, whose deletion from `invalid_x_const_block_lone_prefix` leaves
+/// its block with no operand, a scalar's description, whose deletion from
+/// `invalid_x_described_scalar_typed_object_default` leaves the scalar refused as it was — and a
+/// module's description, which is strict only under the executable door, where the module around it
+/// is refused whole. This census first found two image-less ones — `(DirectiveDefinition, on)` and
+/// `(ExtensionTypeGenerics, >)` — which are the eighth and ninth [`LENIENT`] rows now. Deleting a
+/// relative path's first segment is never faithful: it leaves a path that starts with `::`, which
+/// the parser refuses.
 const STRICT_DELETIONS: &[(&str, usize)] = &[
   ("DirectiveLocations Name ARGUMENT_DEFINITION", 2),
   ("DirectiveLocations Name INPUT_FIELD_DEFINITION", 2),
   ("DirectiveLocations Name OBJECT", 2),
   ("ExecutableDefinitionTypeGenerics Name T", 2),
+  ("Expression Minus -", 2),
   ("ExtensionTypeGenerics Name A", 8),
   ("ExtensionTypeGenerics Name B", 2),
   ("ModDefinition InlineString \"Shared media types.\"", 1),

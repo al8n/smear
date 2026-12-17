@@ -22,6 +22,9 @@
 pub mod ast;
 /// GraphQLx parser errors and Tokora conversion glue.
 pub mod error;
+// The operator table a `const { … }` block's expression is read by, for both layers. Its header
+// carries the account; no `///` here, for the reason `kinds` below gives.
+mod expression;
 // No `///` here, and that is deliberate. `kinds.rs` carries its own `//!` header, and when a
 // module has doc fragments from both places rustdoc resolves the intra-doc links in *all* of them
 // against the scope of the *first* — this file's — where `SyntaxKind` is not in scope. Fifteen

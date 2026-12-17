@@ -404,6 +404,43 @@ const SOURCES_WITH_NO_KIND: &[(&str, &str)] = &[
     "IdValueComponents",
     "`IdValue`'s decomposition, the struct its `into_components` returns; not a production",
   ),
+  // ---- an expression's operators are tokens of its node, and their kinds are no region ----
+  (
+    "BinaryOperator",
+    "one operator token between two terms of an Expression, a token child of that node",
+  ),
+  (
+    "PrefixOperator",
+    "one `-` or `!` token at a term's head, a token child of the Expression",
+  ),
+  (
+    "TermOperators",
+    "the operator tokens written before one operand, token children of the Expression around them",
+  ),
+  (
+    "BinaryOperatorKind",
+    "which of the ten binary operators a token is; the token's own kind says it",
+  ),
+  (
+    "PrefixOperatorKind",
+    "which of the two prefix operators a token is; the token's own kind says it",
+  ),
+  (
+    "ExpressionComponents",
+    "`Expression`'s decomposition, the struct its `into_components` returns; not a production",
+  ),
+  (
+    "TermOperatorsComponents",
+    "`TermOperators`' decomposition, the struct its `into_components` returns; not a production",
+  ),
+  (
+    "BinaryOperatorComponents",
+    "`BinaryOperator`'s decomposition, the struct its `into_components` returns; not a production",
+  ),
+  (
+    "PrefixOperatorComponents",
+    "`PrefixOperator`'s decomposition, the struct its `into_components` returns; not a production",
+  ),
 ];
 
 // ---------------------------------------------------------------------------------------------

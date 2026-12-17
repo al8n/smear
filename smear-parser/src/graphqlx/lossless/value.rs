@@ -70,9 +70,12 @@ use smear_lexer::graphqlx::{
   StrPrefix,
   lossless::{LosslessToken, LosslessTokenKind as Kind},
 };
-use tokora::ParseInput as _;
+use tokora::{ParseAttempt, ParseInput as _, error::MaybeTerminal as _, pratt::flat};
 
-use crate::graphqlx::kinds::SyntaxKind as K;
+use crate::graphqlx::{
+  expression::{CONST_EXPR, ConstExpr},
+  kinds::SyntaxKind as K,
+};
 
 // `node`/`node_at` come from `coverage`, not from `tokora::combinator`. Behind
 // `feature = "lossless-coverage"` they are those same combinators plus the per-node-kind hit
@@ -661,11 +664,53 @@ lossless_production! {
         None => return recover::unclosed_object::<Src, Ctx>(inp, open),
       }
     }
+  /// The expression a block, a parenthesis or a block's member holds,
+  /// `PrefixOp* Operand (BinaryOp PrefixOp* Operand)*`: one [`Expression`](K::Expression) node
+  /// around it, always, a lone operand's too, read by tokora's flat driver.
   ///
+  /// Where its trivia lands is the rule, and it is the substrate's own: a committed token lands in
+  /// the innermost node open at its commit. The leading trivia is crossed by a peek made before the
+  /// node opens, so it is the caller's. Every token after it is committed inside the node: a
+  /// prefix operator and a binary one by the driver, each as one token child of the node, and the
+  /// trivia in front of an operand by the operand's own peek. The trailing trivia is crossed by
+  /// the driver's read after the last operand, the read that finds whether the expression goes on,
+  /// so it is the expression's. What ends the expression is judged after the node has closed: a
+  /// `,`, a closer, a `=>`, a token `owners` holds or the end of input ends it, and anything else
+  /// is reported once, against an operator or a `,`, and skipped as [`block_junk`] skips, beside
+  /// the node, in its caller's.
+  /// The driver's operand declines at a `-` or a `!`, which the driver then takes as a prefix
+  /// operator. At every other head it reads the operand as a module's body judges an item, through
+  /// `depth::judge_turn`. A failure that ends the document is returned, and nothing is written.
+  /// Any other has reported itself where it failed, and only the productions a constant position
+  /// has raise one: a path's `::` or name, or a variable's name, each under an operand. The operand
+  /// then accepts where the failure left the input. So no recoverable error leaves a block, no
+  /// definition is lost to a mistake between a block's braces, and the driver's own refusal of a
+  /// missing operand is never raised.
     peek_kind::<Src, Ctx>(inp)?;
     node(
       K::Expression.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
+        flat::<ConstExpr, u8, _, super::GraphqlxLosslessLexer<'inp, Src>, (), Ctx, Brand>(
+          CONST_EXPR,
+          |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| -> Result<
+            ParseAttempt<()>,
+            GraphqlxLosslessError<'inp, Src, Ctx>,
+          > {
+            // The peek commits the trivia in front of the term into the expression.
+            if let Some(Kind::Minus | Kind::Bang) = peek_kind::<Src, Ctx>(inp)? {
+              return Ok(ParseAttempt::Decline);
+            }
+            let JudgedTurn { turn, .. }: JudgedTurn<(), GraphqlxLosslessError<'inp, Src, Ctx>> =
+              depth::judge_turn(inp, |inp| block_operand::<Src, Ctx>(inp, owners));
+            // A recoverable failure has reported itself, and the operand accepts where it stands.
+            if let RootTurn::EndsTheDocument(error) = turn {
+              return Err(error);
+            }
+            Ok(ParseAttempt::Accept(()))
+          },
+        )
+        .bare()
+        .parse_into(inp, &mut ())
       },
     )
     .parse_input(inp)?;
