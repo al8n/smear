@@ -6580,6 +6580,11 @@ fn union_type_definition<'src>(
     "the members a where clause constrains",
   )?;
   let member_types = cursor.keep_opt(members);
+  // The first `=` after a union's name always opens its members, so a default with no members in
+  // front of it is a tree no syntactic parse makes, as a `where` clause with none is.
+  if default_node.is_some() && member_types.is_none() {
+    return Err(missing(node, "the members a default follows"));
+  }
   let default_value = cursor.keep_opt(optional_item_default_value::<Schema>(default_node, source)?);
 
   let (outer, inner) = described_extents(node, cursor.extent, described)?;

@@ -1022,13 +1022,23 @@ fn every_named_type_head_actually_opens_a_type() {
     );
   }
 
-  for src in ["!", "$x", "1", "<Int>", "::Int"] {
+  for src in ["!", "$x", "1", "<Int>"] {
     assert_eq!(
       kinds!(parse_type_ref, src),
       vec![K::Root, K::Error],
       "{src:?} is not a type head and must recover"
     );
   }
+
+  // A `::` is a type's head the type-head predicate names and `TYPE_HEADS` does not: the type
+  // reports it, as the syntactic layer's `ty` does, takes it alone into an `Error` node, and reads
+  // the path behind it as the type.
+  assert_eq!(
+    kinds!(parse_type_ref, "::Int"),
+    vec![K::Root, K::Error, K::DefinitionTypePath, K::Path],
+    "a leading `::` is reported and the path behind it read"
+  );
+  assert!(parse_type_ref("::Int").has_errors());
 
   // A closing delimiter is no type head either, and it is the one head a type position leaves: it
   // is the closer of the block the position stands in, so it is reported and no `Error` node takes

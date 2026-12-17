@@ -3,7 +3,7 @@
 //! Two halves. The **shaped** half, first, is one test per grammar area, each walking a real tree
 //! through the wrappers rather than through
 //! [`SyntaxNode`](smear::parser::graphqlx::lossless::SyntaxNode). The **totality** half, from
-//! [`the_probe_table_is_exactly_the_shipped_inventory`] on, sweeps all 76 wrappers and all 319
+//! [`the_probe_table_is_exactly_the_shipped_inventory`] on, sweeps all 86 wrappers and all 411
 //! getters over the shared corpus and answers five questions the shaped half cannot: whether the
 //! probe table still matches what the crate ships, whether every getter ever *projected* anything,
 //! whether every getter's name states the kind it projects, whether each node kind casts to exactly
@@ -799,6 +799,62 @@ fn a_use_tree_answers_each_part_by_kind_and_only_its_own() {
 // document
 // ---------------------------------------------------------------------------------------------
 
+/// The three roots that hold items name their constants and their type aliases, each by its own
+/// iterator: the mixed root, the type-system root and a module's body.
+#[test]
+fn a_root_names_its_constants_and_its_aliases() {
+  /// Each node's text, its trivia trimmed: an alias's type holds the blank behind it.
+  fn trimmed(texts: Vec<String>) -> Vec<String> {
+    texts.iter().map(|text| text.trim().to_string()).collect()
+  }
+  let src = "const A: i32 = 1\ntype B = C\nmod m { const D: i32 = 2 type E = F }\n";
+  for parse in [parse_document(src), parse_type_system_document(src)] {
+    assert!(!parse.has_errors(), "{src}");
+    let root = parse.syntax();
+    let (constants, aliases) = match first_of_kind(&root) {
+      Root::Mixed(document) => (
+        texts!(document.const_definitions()),
+        texts!(document.type_alias_definitions()),
+      ),
+      Root::TypeSystem(document) => (
+        texts!(document.const_definitions()),
+        texts!(document.type_alias_definitions()),
+      ),
+    };
+    assert_eq!(trimmed(constants), ["const A: i32 = 1"], "{src}");
+    assert_eq!(trimmed(aliases), ["type B = C"], "{src}");
+    let module: ModDefinition = first(&root);
+    assert_eq!(
+      trimmed(texts!(module.const_definitions())),
+      ["const D: i32 = 2"],
+      "{src}"
+    );
+    assert_eq!(
+      trimmed(texts!(module.type_alias_definitions())),
+      ["type E = F"],
+      "{src}"
+    );
+  }
+}
+
+/// A parse's root, mixed or type-system.
+enum Root {
+  Mixed(Document),
+  TypeSystem(TypeSystemDocument),
+}
+
+/// The first node under `root` that is a mixed or a type-system document.
+fn first_of_kind(root: &SyntaxNode) -> Root {
+  root
+    .descendants()
+    .find_map(|node: SyntaxNode| {
+      Document::cast_node(node.clone())
+        .map(Root::Mixed)
+        .or_else(|| TypeSystemDocument::cast_node(node).map(Root::TypeSystem))
+    })
+    .expect("a document root")
+}
+
 #[test]
 fn a_document_sorts_its_entries_by_kind() {
   let parse = parse_document(
@@ -1206,7 +1262,7 @@ wrapper_table! {
     many directive_definitions, many schema_definitions, many scalar_type_extensions,
     many object_type_extensions, many interface_type_extensions, many union_type_extensions,
     many enum_type_extensions, many input_object_type_extensions, many schema_extensions,
-    many directive_extensions,
+    many directive_extensions, many const_definitions, many type_alias_definitions,
   }
   Document {
     many use_definitions, many mod_definitions, many operation_definitions,
@@ -1216,7 +1272,7 @@ wrapper_table! {
     many directive_definitions, many schema_definitions, many scalar_type_extensions,
     many object_type_extensions, many interface_type_extensions, many union_type_extensions,
     many enum_type_extensions, many input_object_type_extensions, many schema_extensions,
-    many directive_extensions,
+    many directive_extensions, many const_definitions, many type_alias_definitions,
   }
   TypeSystemDocument {
     many use_definitions, many mod_definitions, many scalar_type_definitions,
@@ -1225,7 +1281,8 @@ wrapper_table! {
     many input_object_type_definitions, many directive_definitions, many schema_definitions,
     many scalar_type_extensions, many object_type_extensions, many interface_type_extensions,
     many union_type_extensions, many enum_type_extensions, many input_object_type_extensions,
-    many schema_extensions, many directive_extensions,
+    many schema_extensions, many directive_extensions, many const_definitions,
+    many type_alias_definitions,
   }
 }
 
@@ -1372,7 +1429,7 @@ fn corpus() -> Vec<(String, String)> {
 
 /// Sources this gate adds on top of the corpus, and what each one is for.
 ///
-/// The corpus reaches **every one of the 76 wrappers** on its own and calls all 319 getters, but 61
+/// The corpus reaches **every one of the 86 wrappers** on its own and calls all 411 getters, but 81
 /// of those getters had nothing to project from it: a getter is only exercised by a document that
 /// writes the shape it reaches for, and no corpus entry writes a float inside a set, a map on both
 /// halves of a map entry, a description on an interface, a `where` on an extension, a directive
@@ -1390,7 +1447,7 @@ fn corpus() -> Vec<(String, String)> {
 const FIXTURES: &[(&str, &str)] = &[
   // Every value kind in every value position the grammar has: a variable's default, a list's
   // members, a set's members, both halves of a map entry, and an object's fields. The corpus writes
-  // integers, strings and objects freely and almost nothing else, so 33 of the 61 gaps below are
+  // integers, strings and objects freely and almost nothing else, so 29 of the 81 gaps below are
   // here.
   (
     "every_value_kind_in_every_value_position",
@@ -1466,14 +1523,14 @@ const FIXTURES: &[(&str, &str)] = &[
      }",
   ),
   // Every item kind a module's body holds and the corpus never puts in one — four type
-  // definitions, a directive definition, a schema, and seven of the eight extensions — beside a
-  // scalar, which the corpus writes in a module only as its one item. The corpus writes a module's
-  // `use` items, its nested modules, its object types and scalars and an object extension, and this
-  // is the rest of the body's vocabulary.
+  // definitions, a type alias, a directive definition, a schema, and seven of the eight extensions
+  // — beside a scalar, which the corpus writes in a module only as its one item. The corpus writes a
+  // module's `use` items, its nested modules, its object types, scalars and constants and an object
+  // extension, and this is the rest of the body's vocabulary.
   (
     "every_item_kind_in_a_module_body",
     "mod m { \
-     scalar S interface I { a: Int } union U = A enum E { V } input In { a: Int } \
+     scalar S interface I { a: Int } union U = A enum E { V } input In { a: Int } type A = B \
      directive @dd on FIELD schema { query: Q } \
      extend scalar S @d extend interface I @d extend union U @d extend enum E @d \
      extend input In @d extend schema @d extend directive @dd @d \
@@ -1768,7 +1825,7 @@ fn listed<T: core::fmt::Debug>(items: impl IntoIterator<Item = T>) -> String {
 
 /// Getters whose name is not the plain snake of the kind they project, with that projection pinned.
 ///
-/// Twenty-one of 319, in two classes.
+/// Twenty-three of 411, in two classes.
 ///
 /// **Role-named, twenty-two.** Each names a position the grammar has and the kind space does not.
 /// Seventeen are `description`: divergence 12 removed GraphQL's `Description` node, so a description
@@ -1842,8 +1899,8 @@ fn the_probe_table_is_exactly_the_shipped_inventory() {
   // every comparison below vacuous, so the counts are pinned before they are used.
   assert_eq!(
     shipped.len(),
-    319,
-    "the wrapper sources should declare 319 getters"
+    411,
+    "the wrapper sources should declare 411 getters"
   );
   let shipped_wrappers: BTreeSet<&str> = shipped.iter().map(|g| g.wrapper.as_str()).collect();
   assert_eq!(shipped_wrappers.len(), 86, "…over 86 wrappers");
@@ -1880,7 +1937,7 @@ fn every_getter_is_named_for_what_it_projects() {
   // The defect this catches is the one no other gate can see: a getter aimed at a **plausible
   // neighbour** — `interface_type_definitions: many ObjectTypeDefinition` — which compiles,
   // navigates, answers `Some`, round-trips and keeps every byte. Only the name disagrees with the
-  // kind, so the name is what has to be checked, for all 319 rather than for the handful a fixture
+  // kind, so the name is what has to be checked, for all 411 rather than for the handful a fixture
   // happens to count.
   let mut pinned: BTreeSet<(String, String, String, String)> = NAME_EXCEPTIONS
     .iter()
@@ -1945,16 +2002,18 @@ fn every_getter_is_named_for_what_it_projects() {
 ///
 /// The positive control for [`no_getter_reaches_a_name_by_counting_keywords`]. "This dialect has no
 /// positional getter" is a claim about an absence, and an absence is satisfied just as well by an
-/// inventory that lost its getters as by a grammar that never needed them — so the sixteen
+/// inventory that lost its getters as by a grammar that never needed them — so the eighteen
 /// positions where the twin *would* have counted are pinned by what they hold instead.
 ///
-/// Sixteen is the twin's fifteen plus one. GraphQL spells `type T` as two `K::Name` tokens under
+/// Eighteen is the twin's fifteen plus three. GraphQL spells `type T` as two `K::Name` tokens under
 /// one parent and reaches the second by index, fifteen times over; here each of those is a
-/// [`DefinitionName`] or an [`ExtensionName`] node. The extra one is
+/// [`DefinitionName`] or an [`ExtensionName`] node. The first extra one is
 /// [`OperationDefinition`]: GraphQL wraps `query` in an `OperationType` **node**, which leaves the
 /// operation's own name as the first bare `K::Name` and reachable with a plain `tok`, while this
-/// dialect has no such node and puts the name in a [`DefinitionName`] instead.
+/// dialect has no such node and puts the name in a [`DefinitionName`] instead. The other two are a
+/// constant and a type alias, which GraphQL has not at all.
 const NAME_NODE_CARRIERS: &[(&str, &str, &str)] = &[
+  ("ConstDefinition", "definition_name", "DefinitionName"),
   ("DirectiveDefinition", "definition_name", "DefinitionName"),
   ("DirectiveExtension", "extension_name", "ExtensionName"),
   ("EnumTypeDefinition", "definition_name", "DefinitionName"),
@@ -1985,6 +2044,7 @@ const NAME_NODE_CARRIERS: &[(&str, &str, &str)] = &[
   ("OperationDefinition", "definition_name", "DefinitionName"),
   ("ScalarTypeDefinition", "definition_name", "DefinitionName"),
   ("ScalarTypeExtension", "extension_name", "ExtensionName"),
+  ("TypeAliasDefinition", "definition_name", "DefinitionName"),
   ("UnionTypeDefinition", "definition_name", "DefinitionName"),
   ("UnionTypeExtension", "extension_name", "ExtensionName"),
 ];
@@ -2035,7 +2095,7 @@ fn no_getter_reaches_a_name_by_counting_keywords() {
     carriers, pinned,
     "the set of wrappers that name themselves through a node moved"
   );
-  assert_eq!(carriers.len(), 16);
+  assert_eq!(carriers.len(), 18);
 }
 
 #[test]
@@ -2064,7 +2124,7 @@ fn every_getter_is_called_and_projects_something() {
      from a getter pointed at a kind that cannot occur:{}",
     listed(reg.unanswered())
   );
-  assert_eq!(reg.getters.len(), 319);
+  assert_eq!(reg.getters.len(), 411);
 }
 
 #[test]
@@ -2124,20 +2184,22 @@ fn each_node_kind_casts_to_exactly_the_wrapper_that_names_it() {
 /// write a set of floats would make one fixture redundant, and nothing would say so —
 /// [`every_added_source_earns_its_place`] is the other half of that guard.
 ///
-/// Note what is *not* here. The corpus reaches all 76 wrappers and calls all 319 getters on its
+/// Note what is *not* here. The corpus reaches all 86 wrappers and calls all 411 getters on its
 /// own; every entry below is a getter with a node to run on and nothing in it to find, which is a
 /// statement about what GraphQLx the corpus writes rather than about what the typed layer can
 /// reach.
 ///
-/// 33 of the 61 are a value kind in a value position (the corpus writes integers, strings and
+/// 51 of the 81 are a value kind in a value position (the corpus writes integers, strings and
 /// objects and little else, so `set`, `map`, floats, booleans, `null`, enums and variables are
-/// missing from most positions), and 2 are a list type where the corpus only ever writes a path
-/// type — a generic parameter's default and an argument's type. 7 are a description on a
-/// definition the corpus never describes. 6 are clauses no corpus entry writes on the definition
-/// that carries them: a directive definition's own directives, an interface's and an operation's
-/// directives, an interface extension's `implements`, and the `where` of two extensions. The last
-/// 13 are item kinds no corpus module holds: four type definitions, a directive definition, a
-/// schema, and every extension but an object type's.
+/// missing from most positions, and a typed value holds only a string there, and a set and a map
+/// entry no typed form, and a block no float, boolean or variable, and no set, object field or
+/// typed value a block), and 3 are a list type where the corpus only ever writes a path type — a
+/// generic parameter's default, an argument's type and a constant's type. 7 are a description on a
+/// definition the corpus never describes, an alias among them. 6 are clauses no corpus entry writes
+/// on the definition that carries them: a directive definition's own directives, an interface's
+/// and an operation's directives, an interface extension's `implements`, and the `where` of two
+/// extensions. The last 14 are item kinds no corpus module holds: four type definitions, a type
+/// alias, a directive definition, a schema, and every extension but an object type's.
 const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("ConstDefinition", "list_type"),
   ("DefaultValue", "float_value"),
@@ -2180,6 +2242,7 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("ModDefinition", "scalar_type_extensions"),
   ("ModDefinition", "schema_definitions"),
   ("ModDefinition", "schema_extensions"),
+  ("ModDefinition", "type_alias_definitions"),
   ("ModDefinition", "union_type_definitions"),
   ("ModDefinition", "union_type_extensions"),
   ("ObjectField", "boolean_value"),
@@ -2423,7 +2486,7 @@ fn every_recovery_fixture_really_is_malformed() {
 
 /// The getters no tree this gate sweeps ever separates from a kind-blind rival, and why.
 ///
-/// 46 of 319. Every other getter is **measured** to answer differently, at least once, from a
+/// 54 of 411. Every other getter is **measured** to answer differently, at least once, from a
 /// getter of the same arity that ignored kinds entirely — the property that makes this sweep's
 /// fixtures worth anything: over `"{ a }"` a `cast::child` is indistinguishable from "take the
 /// first child", and a suite built out of fixtures like that reports full coverage of a layer it
@@ -2449,7 +2512,7 @@ fn every_recovery_fixture_really_is_malformed() {
 /// # The finding: this census is **larger** than the GraphQL twin's, and the design predicted the
 /// opposite
 ///
-/// GraphQL pins 24 of 210, 11.4%. This pins 46 of 319, 14.4% — more, absolutely and
+/// GraphQL pins 24 of 210, 11.4%. This pins 54 of 411, 13.1% — more, absolutely and
 /// proportionally. The design expected fewer, on the reasoning that divergences 1, 2, 10 and 11
 /// replace single-token positions with paths and generics lists, so nodes that held exactly one
 /// child over there hold structure here. **That reasoning has the direction backwards**, and the
@@ -2549,7 +2612,7 @@ fn every_getter_but_these_answers_differently_from_a_kind_blind_rival() {
   );
   assert_eq!(
     DECLARED.len() - undiscriminated.len(),
-    273,
-    "273 of the 319 getters are proved to beat a kind-blind rival"
+    357,
+    "357 of the 411 getters are proved to beat a kind-blind rival"
   );
 }

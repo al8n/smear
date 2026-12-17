@@ -594,6 +594,9 @@ where
 {
   Ok(match peeked.pop_front() {
     Some(token) if value_head(token.token()).is_some() => Action::Continue,
+    // A `::` roots nothing, and the value refuses it as at every value's head,
+    // `leading-path-separator`, which the lossless layer reports there too.
+    Some(token) if token.token().kind() == SyntacticTokenKind::PathSeparator => Action::Continue,
     _ => Action::Stop,
   })
 }
@@ -622,6 +625,9 @@ where
   Ok(match peeked.pop_front() {
     Some(token) if const_value_head(token.token()) => Action::Continue,
     Some(token) if SCHEMA && begins_an_expression(token.token().kind()) => Action::Continue,
+    // A `::` roots nothing, and the member refuses it as at every value's head,
+    // `leading-path-separator`, which the lossless layer reports there too.
+    Some(token) if token.token().kind() == SyntacticTokenKind::PathSeparator => Action::Continue,
     _ => Action::Stop,
   })
 }
@@ -1621,6 +1627,10 @@ where
 {
   let start = path.span().start();
   let path_end = path.span().end();
+  // Type arguments that hold no type are refused at their `>`, against a type, as every type
+  // argument list is, at every level the arguments' own types nest: the type cycle's own
+  // `refuse_empty_angles`.
+  let generics = super::ty::try_type_generics(inp)?;
   let end = generics
     .as_ref()
     .map_or(path_end, |generics| generics.span().end());
