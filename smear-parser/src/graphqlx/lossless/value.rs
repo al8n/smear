@@ -741,7 +741,9 @@ lossless_production! {
       Some(head) if head == Kind::RBrace || owners.owns(head) || is_binary_only(head) => {
         recover::report_unexpected::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS)
       }
+      Some(_) => block_junk::<Src, Ctx>(inp, BLOCK_OPERAND_HEADS, owners.with_operators()),
     }
+
   /// A name at an operand's head inside a block: `true`, `false`, `null`, a block inside the
   /// block when `const` is followed by `{`, a set or a map when `set` or `map` is followed by `!`,
   /// and otherwise a path, which `<`, `{` or `(` after it makes the type of a typed form. All but
