@@ -132,6 +132,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   match try_at(inp)? {
     ParseAttempt::Accept(_) => {}
@@ -183,7 +184,7 @@ definition_parser!(
   pub directive_definition,
   inp,
   DirectiveDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Directive)?.start();
     directive_after_keyword(inp, start)
@@ -200,7 +201,7 @@ impl_definition_api!(
   S,
   DirectiveDefinition<S>,
   directive_definition,
-  [contextual]
+  [contextual, expressions]
 );
 
 impl DirectiveLocations {

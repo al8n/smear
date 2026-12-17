@@ -21,6 +21,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let name = definition_name(inp)?;
   let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
@@ -63,7 +64,7 @@ definition_parser!(
   pub object_type_definition,
   inp,
   ObjectTypeDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Type)?.start();
     object_after_keyword(inp, start)
@@ -79,5 +80,5 @@ impl_definition_api!(
   S,
   ObjectTypeDefinition<S>,
   object_type_definition,
-  [contextual]
+  [contextual, expressions]
 );

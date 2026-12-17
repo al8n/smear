@@ -119,6 +119,7 @@ where
     >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let directives = optional_const_directives(inp)?;
   // The `{` is confirmed before the root operations are entered, and its absence is refused as an
@@ -145,7 +146,7 @@ definition_parser!(
   pub schema_definition,
   inp,
   SchemaDefinition<GraphqlxSlice<'inp, Src>>,
-  [contextual],
+  [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Schema)?.start();
     schema_after_keyword(inp, start)
@@ -179,5 +180,5 @@ impl_definition_api!(
   S,
   SchemaDefinition<S>,
   schema_definition,
-  [contextual]
+  [contextual, expressions]
 );

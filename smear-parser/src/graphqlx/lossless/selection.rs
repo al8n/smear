@@ -61,6 +61,7 @@ use crate::lossless::{lossless_drivers, lossless_production};
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// `on TypePath` — the type condition of an inline fragment or a fragment definition.
   ///

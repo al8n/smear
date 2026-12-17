@@ -109,6 +109,7 @@ use crate::lossless::{lossless_drivers, lossless_production};
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// The description a described position may open with — a **bare string token**, no node.
   ///

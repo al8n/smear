@@ -109,6 +109,7 @@ use crate::lossless::lossless_production;
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// `Description? mod Name { ModItem* }`
   ///
