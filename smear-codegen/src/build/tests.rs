@@ -369,16 +369,38 @@ fn the_file_is_written_whole_or_not_at_all() {
   fs::write(&path, "the previous output\n").unwrap();
 
   // A write that fails partway, as on a full disk, leaves the previous file, and nothing beside it.
-  let error = write_whole_with(&path, |file| {
-    std::io::Write::write_all(file, b"half of the ")?;
-    Err(std::io::Error::new(
-      std::io::ErrorKind::StorageFull,
-      "the disk is full",
-    ))
-  })
+  let error = write_whole_with(
+    &path,
+    |file| {
+      std::io::Write::write_all(file, b"half of the ")?;
+      Err(std::io::Error::new(
+        std::io::ErrorKind::StorageFull,
+        "the disk is full",
+      ))
+    },
+    fs::File::sync_all,
+  )
   .unwrap_err();
   assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
   assert!(error.to_string().starts_with("could not write "), "{error}");
+  assert_eq!(fs::read_to_string(&path).unwrap(), "the previous output\n");
+  assert_eq!(entries(&scratch.0), ["out.rs"]);
+
+  // Every byte written, and the sync refused, as a file system that reports a writeback failure
+  // there does: the previous file stays, and nothing beside it.
+  let error = write_whole_with(
+    &path,
+    |file| std::io::Write::write_all(file, b"the whole of the next output\n"),
+    |_| {
+      Err(std::io::Error::new(
+        std::io::ErrorKind::StorageFull,
+        "the writeback failed",
+      ))
+    },
+  )
+  .unwrap_err();
+  assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+  assert!(error.to_string().starts_with("could not sync "), "{error}");
   assert_eq!(fs::read_to_string(&path).unwrap(), "the previous output\n");
   assert_eq!(entries(&scratch.0), ["out.rs"]);
 

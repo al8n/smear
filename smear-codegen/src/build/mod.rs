@@ -271,20 +271,24 @@ pub fn write_into<G: Generator + ?Sized>(
   Ok(path)
 }
 
-/// Writes `bytes` to `path` whole or not at all: into a new file beside it, renamed over it once
-/// every byte is written, so that a write that fails, on a full disk among others, leaves the file
-/// that was there as it was. The new file is removed when either step fails.
+/// Writes `bytes` to `path` whole or not at all: into a new file beside it, synced to the disk,
+/// then renamed over it, so that a write that fails, on a full disk or at the file system's
+/// writeback, leaves the file that was there as it was. The new file is removed when any step
+/// fails.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-  write_whole_with(path, |file| file.write_all(bytes))
+  write_whole_with(path, |file| file.write_all(bytes), fs::File::sync_all)
 }
 
-/// [`write_whole`], with `fill` writing the new file.
+/// [`write_whole`], with `fill` writing the new file and `sync` syncing it.
 fn write_whole_with(
   path: &Path,
   fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
+  sync: impl FnOnce(&fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
   let (temporary, mut file) = beside(path)?;
-  let written = fill(&mut file).map_err(|error| directory::failed("write", &temporary, error));
+  let written = fill(&mut file)
+    .map_err(|error| directory::failed("write", &temporary, error))
+    .and_then(|()| sync(&file).map_err(|error| directory::failed("sync", &temporary, error)));
   drop(file);
   let done = written.and_then(|()| {
     fs::rename(&temporary, path)
