@@ -1,0 +1,1 @@
+const B: Wrap = Box<i32> { v: 1 }

@@ -58,7 +58,7 @@ fn a_rewind_across_a_block_restores_the_lexer_outside_the_block() {
   let (before, after, kinds) = hold("const { b\"x\" }", LexerState::default(), |inp| {
     let before = inp.state();
     let declined = inp.attempt(|inp| {
-      let _ = value::<str, _>(inp, Constness::Schema);
+      let _ = value::<str, _>(inp, Constness::SCHEMA);
       None::<()>
     });
     assert!(declined.is_none());
@@ -94,7 +94,7 @@ fn a_rewind_across_a_typed_form_in_a_block_restores_the_lexer_outside_the_block(
   let (before, after, kinds) = hold(SRC, LexerState::default(), |inp| {
     let before = inp.state();
     let declined = inp.attempt(|inp| {
-      let _ = value::<str, _>(inp, Constness::Schema);
+      let _ = value::<str, _>(inp, Constness::SCHEMA);
       None::<()>
     });
     assert!(declined.is_none());
@@ -144,7 +144,7 @@ fn a_rewind_across_an_expression_in_a_block_restores_the_lexer_outside_the_block
   let (before, after, kinds) = hold(SRC, LexerState::default(), |inp| {
     let before = inp.state();
     let declined = inp.attempt(|inp| {
-      let _ = value::<str, _>(inp, Constness::Schema);
+      let _ = value::<str, _>(inp, Constness::SCHEMA);
       None::<()>
     });
     assert!(declined.is_none());
@@ -197,7 +197,7 @@ fn a_stop_inside_a_block_leaves_the_lexer_in_the_block() {
     ),
   ] {
     let (stopped, in_block) = hold(SRC, LexerState::new(limits), |inp| {
-      match value::<str, _>(inp, Constness::Schema) {
+      match value::<str, _>(inp, Constness::SCHEMA) {
         Ok(()) => (false, inp.state().in_const_block()),
         Err(error) => (
           error.is_terminal() || inp.at_scanner_stop(),
@@ -234,7 +234,7 @@ fn a_stop_behind_a_typed_forms_angle_inside_a_block_stays_one() {
       LexerState::new(LosslessLimits::with_max_nesting_depth(2)),
       |inp| {
         let since = inp.scanner_trip_snapshot();
-        match value::<str, _>(inp, Constness::Schema) {
+        match value::<str, _>(inp, Constness::SCHEMA) {
           Ok(()) => (false, inp.state().in_const_block(), false),
           Err(error) => (
             error.is_terminal()

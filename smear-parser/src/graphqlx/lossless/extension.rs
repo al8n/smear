@@ -195,8 +195,12 @@ lossless_production! {
         let has_directives = peek_kind::<Src, Ctx>(inp)? == Some(Kind::At);
         header_directives::<Src, Ctx>(inp, konst, UnionHeader)?;
         let has_members = peek_kind::<Src, Ctx>(inp)? == Some(Kind::Equal);
+        // A `where` with no members before it is refused at the `where` by the tail, which reads
+        // the clause on: the tail is not empty, and the report below would be a second one
+        // (Codex #323 R11).
+        let has_where = peek_as::<Src, Ctx, Keyword>(inp)? == Some(Keyword::Where);
         constrained_union_members::<Src, Ctx>(inp, konst)?;
-        if implements || has_directives || has_members {
+        if implements || has_directives || has_members || has_where {
           return Ok(());
         }
         recover::report_unexpected::<Src, Ctx>(inp, EXTENSION_TAIL_HEADS)
@@ -318,8 +322,8 @@ lossless_drivers! {
 
   /// `super::extension` over `src` — the entry every extension position uses, and the only door
   /// to the seven `*_type_extension` productions and `directive_extension`.
-  fn parse_type_system_extension => extension [Constness::Schema];
+  fn parse_type_system_extension => extension [Constness::SCHEMA];
 
   /// `super::extension` over `src` again, under the name divergence 17's test reads.
-  fn parse_union_type_extension => extension [Constness::Schema];
+  fn parse_union_type_extension => extension [Constness::SCHEMA];
 }

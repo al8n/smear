@@ -1067,6 +1067,41 @@ fn a_field_definition_keeps_its_description_inside_its_own_span() {
   );
 }
 
+/// A field's default projects between its type and its directives, spanning from its `=`, and
+/// the projection equals the parse wherever a field writes one.
+#[test]
+fn a_field_definitions_default_projects_between_its_type_and_its_directives() {
+  for src in [
+    "type T { f: Int = 1 @d }",
+    "type T { f: Shape = Circle { r: 1 } g: Int }",
+    "type T { f(a: Int = 1): Int = 2 }",
+  ] {
+    let projected = project(&parse_document(src), src).expect("projects");
+    assert_eq!(projected, oracle(src).expect("parses"), "{src}");
+  }
+
+  let src = "type T { f: Int = 1 @d }";
+  let projected = project(&parse_document(src), src).expect("projects");
+  let object = projected.definitions()[0]
+    .try_unwrap_definition_ref()
+    .expect("a definition")
+    .node()
+    .try_unwrap_type_system_ref()
+    .expect("a type-system definition")
+    .try_unwrap_type_ref()
+    .expect("a type definition")
+    .try_unwrap_object_ref()
+    .expect("an object type");
+  let field = &object
+    .fields_definition()
+    .expect("a fields definition")
+    .target()
+    .field_definitions()[0];
+  let default = field.default_value().expect("a default");
+  assert_eq!((default.span().start(), default.span().end()), (16, 19));
+  assert!(field.directives().is_some());
+}
+
 #[test]
 fn a_variable_definition_hoists_where_a_field_definition_does_not() {
   // The fourth described node below document level, and the one that follows the *document*
@@ -2076,6 +2111,96 @@ fn a_module_in_an_executable_document_refuses() {
   }
 }
 
+/// Whether `parse`'s tree is whole: no `Error` and no `Gap` in it, so that what the walk refuses is
+/// the shape the parser built, and not a hole the preflight refuses first.
+fn whole(parse: &smear::parser::graphqlx::lossless::Parse) -> bool {
+  !parse
+    .syntax()
+    .descendants_with_tokens()
+    .any(|element| matches!(element.kind(), K::Error | K::Gap))
+}
+
+#[test]
+fn a_default_an_object_or_an_input_object_writes_refuses() {
+  // Neither writes a default: each derives its own from its fields. The lossless production
+  // reports the `=` and reads the default whole, into a `DefaultValue` as the definition's last
+  // child, so the walk meets a child the definition has no place for and refuses it there.
+  for (src, owner) in [
+    ("type T { a: Int } = x", K::ObjectTypeDefinition),
+    ("type A @d = B", K::ObjectTypeDefinition),
+    ("input I { a: Int } = {}", K::InputObjectTypeDefinition),
+  ] {
+    let parse = parse_document(src);
+    assert!(
+      parse.has_errors(),
+      "{src}: the lossless parser must report it"
+    );
+    assert!(
+      oracle(src).is_err(),
+      "{src}: the syntactic parser must refuse it"
+    );
+    assert!(whole(&parse), "{src}: the default must be read whole");
+    assert_eq!(
+      refuse(src),
+      ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(owner, K::DefaultValue)),
+      "{src}"
+    );
+  }
+}
+
+#[test]
+fn a_typed_object_at_an_items_end_refuses() {
+  // No typed object stands at the top of an item's value, since its `{` is where the next item may
+  // begin. Where no query may begin, at a type-system root, the parser reports the `{` and reads
+  // the typed object whole, so the walk meets one under the `DefaultValue` and refuses it there.
+  for src in [
+    "scalar S = Circle { r: 1 }",
+    "\"d\" scalar S = A { x: 1 }",
+    "enum E { A } = Box<i32> { v: 1 }",
+    "union U = A | B = A { x: 1 }",
+    "interface I { a: Int } = Impl { a: 1 }",
+  ] {
+    let parse = parse_type_system_document(src);
+    assert!(
+      parse.has_errors(),
+      "{src}: the lossless parser must report it"
+    );
+    assert!(
+      type_system_oracle(src).is_err(),
+      "{src}: the syntactic parser must refuse it"
+    );
+    assert!(whole(&parse), "{src}: the typed object must be read whole");
+    let kind = project_type_system_document(&parse, src)
+      .map(|_| ())
+      .expect_err("the projection was expected to refuse")
+      .kind()
+      .clone();
+    assert_eq!(
+      kind,
+      ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::DefaultValue, K::TypedObjectValue)),
+      "{src}"
+    );
+  }
+  // Type arguments in front of the `{` are refused at the mixed root too.
+  assert_eq!(
+    refuse("scalar S = Box<i32> { v: 1 }"),
+    ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::DefaultValue, K::TypedObjectValue))
+  );
+  // Where a query may begin, a bare path's `{` is the next item's: the path is the default.
+  let src = "scalar S = A\n{ x }";
+  assert!(project(&parse_document(src), src).is_ok(), "{src}");
+  // Inside a block or an aggregate, a typed object is a member's, and projects.
+  for src in [
+    "scalar S = const { Circle { r: 1 } }",
+    "scalar S = [Circle { r: 1 }]",
+    "scalar S = { a: Circle { r: 1 } }",
+  ] {
+    let parse = parse_type_system_document(src);
+    assert!(!parse.has_errors(), "{src}");
+    assert!(project_type_system_document(&parse, src).is_ok(), "{src}");
+  }
+}
+
 #[test]
 fn a_where_clause_with_nothing_to_constrain_refuses() {
   // The AST can only hold a `where` inside a `Constrained`, so a clause whose target the tree does
@@ -2088,6 +2213,45 @@ fn a_where_clause_with_nothing_to_constrain_refuses() {
       "the fields a where clause constrains"
     ))
   );
+}
+
+/// A union's default with no members in front of it is a tree no syntactic parse makes, since the
+/// first `=` after a union's name opens its members. The projection refuses it as it refuses a
+/// `where` clause with no members, and the same default behind members projects.
+#[test]
+fn a_union_default_with_no_members_refuses() {
+  let mut tree = Tree::new();
+  tree.open(K::Document);
+  tree.open(K::UnionTypeDefinition);
+  tree.token(K::Name, "union").token(K::Space, " ");
+  tree
+    .open(K::DefinitionName)
+    .token(K::Name, "U")
+    .token(K::Space, " ")
+    .close();
+  tree.open(K::DefaultValue);
+  tree.token(K::Equal, "=").token(K::Space, " ");
+  tree.open(K::IntValue).token(K::Int, "1").close();
+  tree.close();
+  tree.close();
+  tree.close();
+  let node = tree.finish();
+  let text = node.text().to_string();
+  let error = DocumentNode::cast_node(node)
+    .expect("a Document")
+    .to_ast(&text)
+    .map(|_| ())
+    .expect_err(&text);
+  assert_eq!(
+    error.kind(),
+    &ProjectErrorKind::MissingChild(MissingChild::new(
+      K::UnionTypeDefinition,
+      "the members a default follows"
+    )),
+    "{text}"
+  );
+  let src = "union U = A = 1";
+  assert!(project(&parse_document(src), src).is_ok(), "{src}");
 }
 
 #[test]
@@ -4317,6 +4481,44 @@ const SITES: &[Site] = &[
     "MissingChild SchemaDefinition",
     Absent::Imaged,
   ),
+  // A default after an object's or an input object's body, which neither writes: reported once at
+  // the `=`, and read whole into a `DefaultValue` the definition may not hold.
+  (
+    "definition.rs",
+    "report",
+    "type T { a: Int } = x",
+    Root::Mixed,
+    "UnexpectedChild ObjectTypeDefinition DefaultValue",
+    Absent::Not,
+  ),
+  // An alias missing its type: reported where the type should be, and the alias ends there.
+  (
+    "definition.rs",
+    "report",
+    "type A =",
+    Root::Mixed,
+    "MissingChild TypeAliasDefinition",
+    Absent::Imaged,
+  ),
+  // A constant's missing part, reported through its own set at the one site the four parts share:
+  // its `:`, whose token has no image, so the constant projects as the parser reads it.
+  (
+    "definition.rs",
+    "report",
+    "const X T = 1",
+    Root::Mixed,
+    "Ok",
+    Absent::Token(K::ConstDefinition, ":"),
+  ),
+  // A constant's name with generics, refused at the `<` and read whole.
+  (
+    "definition.rs",
+    "report",
+    "const X<T>: T = 1",
+    Root::Mixed,
+    "UnexpectedChild DefinitionName DefinitionTypeGenerics",
+    Absent::Not,
+  ),
   (
     "extension.rs",
     "report",
@@ -4569,6 +4771,34 @@ const SITES: &[Site] = &[
     Root::Mixed,
     "hole",
     Absent::Not,
+  ),
+  // An item's end. A module's `}` where the value should be is reported and left for the body; a
+  // `{` behind a path where no query may begin is reported, and the typed object read whole; and
+  // type arguments that open neither bracket are reported where the bracket should be, the typed
+  // object built with no body at the top of the item's value.
+  (
+    "value.rs",
+    "report",
+    "mod m { scalar S = }",
+    Root::Mixed,
+    "MissingChild DefaultValue",
+    Absent::Imaged,
+  ),
+  (
+    "value.rs",
+    "report",
+    "scalar S = Circle { r: 1 }",
+    Root::TypeSystem,
+    "UnexpectedChild DefaultValue TypedObjectValue",
+    Absent::Not,
+  ),
+  (
+    "value.rs",
+    "report",
+    "scalar S = Box<i32>",
+    Root::Mixed,
+    "UnexpectedChild DefaultValue TypedObjectValue",
+    Absent::Imaged,
   ),
   (
     "directive.rs",
@@ -4835,7 +5065,7 @@ fn every_report_and_build_site_has_a_measured_answer() {
   };
   assert_eq!(
     (total("report"), total("unclosed")),
-    (81, 24),
+    (88, 24),
     "the two families' populations"
   );
 
@@ -4907,7 +5137,7 @@ fn every_report_and_build_site_has_a_measured_answer() {
 }
 
 /// How many of [`SITES`]' probes project.
-const PROJECTING_SITES: usize = 31;
+const PROJECTING_SITES: usize = 32;
 
 /// Image-less tokens a site can leave out whose probe is **not** a witness.
 ///
@@ -5113,12 +5343,13 @@ fn the_separated_atoms_refuse_at_the_obstruction() {
       )),
       "B",
     ),
+    // A union's members are types, so its member here is a type's node.
     (
       K::UnionMemberTypes,
       |tree| {
-        type_path_named(tree, "A");
+        tree.named_type("A");
         tree.token(K::Pipe, "|").token(K::Pipe, "|");
-        type_path_named(tree, "B");
+        tree.named_type("B");
       },
       ProjectErrorKind::UnexpectedChild(UnexpectedChild::new(K::UnionMemberTypes, K::Pipe)),
       "|B",
@@ -5386,7 +5617,7 @@ fn every_walk_is_a_transcription() {
     1,
     "the cursor's trivia skip, and nothing else"
   );
-  assert_eq!(count("Cursor::new("), 79, "the walks, one cursor each");
+  assert_eq!(count("Cursor::new("), 83, "the walks, one cursor each");
 }
 
 #[test]

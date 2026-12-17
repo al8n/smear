@@ -25,9 +25,9 @@ use super::{
     executable_definition_name, try_definition_name, try_executable_definition_type_generics,
     try_where_clause,
   },
-  keyword_of,
+  keyword_of, peek_kind,
   selection::{selection_set, type_condition},
-  ty::ty,
+  ty::{Delimiters, refuse_empty_delimited, ty},
   unexpected_here,
   use_tree::use_definition_after_keyword,
   value::default_value,
@@ -529,6 +529,9 @@ executable_parser!(
     // token, so a caller that left a peek in the cache would anchor this absent collection past
     // the token that follows it. See tokora's `InputRef::span_since_trimmed`.
     let start = inp.span().end();
+    // `()` is refused at its `)`, where the lossless layer reports it (Codex #323 R15). A variable
+    // is asked for as `variable_definition` asks, by its `$`.
+    refuse_empty_delimited(inp, Delimiters::Parens, Expectation::Dollar)?;
     let parsed = (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| variable_definition(inp))
       .repeated_while::<_, U1>(decide_variable_definition_tail::<Src, Ctx>)
       .at_least(1)
@@ -983,6 +986,15 @@ executable_parser!(
     GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
   ],
   {
+    // An empty input holds no entry to count against the repetition's minimum: it is refused at
+    // the end where the first would stand, as the lossless layer reports it and as the entry
+    // parser refuses the end of input behind nothing (Codex #323 R15).
+    if peek_kind(inp)?.is_none() {
+      return unexpected_here(
+        inp,
+        Expectation::Production("a use item or an executable definition"),
+      );
+    }
     let Spanned { span, data: definitions }: Spanned<
       Vec<UseOrExecutableDefinition<GraphqlxSlice<'inp, Src>>>,
       SimpleSpan,

@@ -93,7 +93,7 @@ const fn is_trivia(kind: K) -> bool {
 /// instrument: its [`STRICT_DELETIONS`] census would name any image-less position the derivation
 /// missed. A token with an image is never lenient: an alias after its `as` and
 /// `(WherePredicate, TypePath)` are al8n/smear#58 round five's two findings, not rows.
-const LENIENT: [(K, K, &str); 25] = [
+const LENIENT: [(K, K, &str); 26] = [
   // The unclosed-delimiter family — `recover.rs`'s `unclosed_{object,parens}`, which report and
   // build no hole. `the_unclosed_brace_class_projects_although_the_parser_rejects_it` pins the
   // value.
@@ -137,6 +137,9 @@ const LENIENT: [(K, K, &str); 25] = [
   // is, in front of the `}` of the block around it too.
   (K::ConstBlock, K::RBrace, "}"),
   (K::ParenValue, K::RParen, ")"),
+  // A constant's `:`, the one site its four parts share: a constant with no `:` goes on from its
+  // type, and the token has no AST image.
+  (K::ConstDefinition, K::Colon, ":"),
 ];
 
 fn raw(kind: K) -> rowan::SyntaxKind {
@@ -485,6 +488,11 @@ fn restorations(root: &SyntaxNode) -> Vec<(usize, usize)> {
             .find(|child| child.kind() == before)
             .and_then(|child| after(usize::from(child.text_range().start())))
         }
+        // A constant's `:` stands behind its name, in front of its type.
+        K::Colon => node
+          .children()
+          .find(|child| child.kind() == K::DefinitionName)
+          .and_then(|child| after(usize::from(child.text_range().end()))),
         _ => after(usize::from(node.text_range().end())),
       };
       if let Some(offset) = anchor {
@@ -607,11 +615,11 @@ const OPEN: &[(&str, usize)] = &[];
 
 /// The `(entry, door)` pairs the law runs over: every hole-free parse of every corpus entry under
 /// each of the three doors that builds that door's container.
-const PAIRS: usize = 412;
+const PAIRS: usize = 448;
 
 /// Of [`PAIRS`], the ones whose unmutated tree already lacks a lenient token — every mutation of
 /// them is compared against a restored text.
-const LENIENT_BASES: usize = 13;
+const LENIENT_BASES: usize = 15;
 
 /// Mutations tried, per door, per operation — the population, cell by cell.
 const TRIED: &[((&str, &str), usize)] = &[
@@ -620,35 +628,35 @@ const TRIED: &[((&str, &str), usize)] = &[
   (("executable", "retext"), 1942),
   (("executable", "swap"), 890),
   (("executable", "transplant"), 16_747),
-  (("mixed", "delete"), 6715),
-  (("mixed", "duplicate"), 6715),
-  (("mixed", "retext"), 8026),
-  (("mixed", "swap"), 3482),
-  (("mixed", "transplant"), 88_073),
-  (("type-system", "delete"), 4947),
-  (("type-system", "duplicate"), 4947),
-  (("type-system", "retext"), 6032),
-  (("type-system", "swap"), 2538),
-  (("type-system", "transplant"), 65_572),
+  (("mixed", "delete"), 7489),
+  (("mixed", "duplicate"), 7489),
+  (("mixed", "retext"), 9001),
+  (("mixed", "swap"), 3858),
+  (("mixed", "transplant"), 101_920),
+  (("type-system", "delete"), 5626),
+  (("type-system", "duplicate"), 5626),
+  (("type-system", "retext"), 6862),
+  (("type-system", "swap"), 2865),
+  (("type-system", "transplant"), 77_132),
 ];
 
 /// Mutations tried in total.
-const TRIED_TOTAL: usize = 219_960;
+const TRIED_TOTAL: usize = 250_781;
 
 /// Skeleton-unfaithful: the no-panic obligation only.
-const UNFAITHFUL: usize = 199_573;
+const UNFAITHFUL: usize = 228_283;
 
 /// Skeleton-faithful, nothing lenient missing, and the projection equal to the parse.
-const EQUAL: usize = 15_195;
+const EQUAL: usize = 16_591;
 
 /// Skeleton-faithful, nothing lenient missing, and both refusing.
-const BOTH_REFUSE: usize = 4387;
+const BOTH_REFUSE: usize = 5035;
 
 /// Skeleton-faithful with a lenient token missing, and the projection equal to the restored parse.
-const LENIENT_EQUAL: usize = 631;
+const LENIENT_EQUAL: usize = 663;
 
 /// Skeleton-faithful with a lenient token missing, and both refusing the restored text.
-const LENIENT_BOTH_REFUSE: usize = 174;
+const LENIENT_BOTH_REFUSE: usize = 209;
 
 /// How many restorations each [`LENIENT`] row contributed to [`LENIENT_EQUAL`], in table order —
 /// the value witnesses this law finds.
@@ -660,35 +668,46 @@ const LENIENT_BOTH_REFUSE: usize = 174;
 /// and cannot: its list is hole-free without the `>` only there, where the extension has no tail,
 /// so the restored text is refused too. The tenth — a `use` group's `}` — is reached only by the
 /// entries whose last item ends on a group. Of the next ten, the rest of the closers the
-/// report-and-build census added in round seven, four are reached: a type's generic arguments, a
+/// report-and-build census added in round seven, six are reached: a type's generic arguments, a
 /// list type and a list value by the entries that leave one of them unclosed in front of a `}`,
 /// every faithful mutation of which restores it, and by a closer deleted in front of the `}` of a
-/// block around its list; and a directive definition's own list, by its `)` deleted in front of its
-/// `repeatable` or its `on`. The other six have none from this corpus: wherever one of their
-/// closers is deleted, the list reads on into what follows. Their values are pinned by
+/// block around its list; a directive definition's own list, by its `)` deleted in front of its
+/// `repeatable` or its `on`; and, since a list left open in a schema position ends in front of an
+/// item's head (al8n/smear#323), a closer deleted in front of the start of a definition, which
+/// reaches six rows: a definition's type parameters (one equal, one refused), a type's generic
+/// arguments (one equal), a list type (three), an object value (two) and, below, a typed value
+/// (two). No item starts inside a definition's body, so a typed object's `{` written there heads no
+/// shorthand query, and its arguments read on into it. The other four have none from this corpus:
+/// wherever one of their closers is deleted, the list reads on into what follows. Their values are
+/// pinned by
 /// `every_unclosed_closer_projects_what_the_closed_text_parses_to` and
 /// `nested_missing_closers_restore_innermost_first` instead. The twenty-first — a module's `}` — is
 /// reached the tenth's way, by the entries that end on a module, and by every faithful mutation of
 /// the one entry whose module never closes. Of the last two, a typed object's `}` has none, since
 /// its fields read on into what follows as an object's do, and a typed value's `)` is reached by a
 /// closer deleted in front of the `}` of an object around it, or of a block around it, as the two
-/// of `valid_x_const_block_typed_forms` stand. Of the block's two, its `}` has none, since the
-/// block's body takes the next `}` as its own, and a parenthesis's `)` is reached by the three of
+/// of `valid_x_const_block_typed_forms` stand, and in front of the start of a definition. Of the
+/// block's two, its `}` is reached only where a
+/// mutation leaves a block open at the end of the text, as the blocks that end
+/// `valid_x_definition_defaults` and `valid_x_const_items` stand, since anywhere else the block's
+/// body takes the next `}` as its own; and a parenthesis's `)` is reached by the three of
 /// `valid_x_const_block_nested` that stand in front of a block's `}`, by the one of
 /// `valid_x_const_block_aggregates` that stands in front of a list's `]`, by one deleted in front of
 /// an operator, whose parenthesis then holds the rest of the expression up to the block's `}`, and
 /// by every faithful mutation of `invalid_x_const_block_unclosed_paren` and
-/// `invalid_x_const_block_unclosed_paren_expression`, whose `)` never was.
-const LENIENT_HITS: [usize; 25] = [
-  100, 102, 38, 6, 6, 98, 15, 12, 0, 9, 0, 66, 2, 61, 0, 0, 0, 0, 6, 0, 64, 0, 6, 0, 112,
+/// `invalid_x_const_block_unclosed_paren_expression`, whose `)` never was. The last row, a
+/// constant's `:`, is reached by every faithful deletion of it, since a constant goes on from its
+/// type where its `:` is missing.
+const LENIENT_HITS: [usize; 26] = [
+  102, 102, 38, 6, 6, 98, 15, 12, 0, 9, 1, 67, 7, 61, 2, 0, 0, 0, 6, 0, 64, 0, 8, 5, 112, 14,
 ];
 
 /// How many restorations each row contributed to [`LENIENT_BOTH_REFUSE`] — restored texts the
 /// parser still rejects for another reason, and the projection refuses too. A row with none in
 /// either list is a position no one-child mutation of this corpus reaches, and its witness is its
 /// report-and-build probe alone.
-const LENIENT_REFUSED_HITS: [usize; 25] = [
-  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 0, 6, 0, 4, 0, 0, 0, 0, 2, 0, 43, 0, 2, 0, 8,
+const LENIENT_REFUSED_HITS: [usize; 26] = [
+  8, 29, 22, 6, 4, 18, 2, 4, 2, 15, 1, 6, 0, 4, 2, 0, 0, 0, 2, 0, 43, 7, 2, 0, 8, 25,
 ];
 
 /// Every faithful **deletion of a token** the parser and the projection both refuse, as
@@ -699,7 +718,9 @@ const LENIENT_REFUSED_HITS: [usize; 25] = [
 /// no image would be a lenient position still strict. Every entry left has an image: a directive
 /// location, a generic parameter or argument name, a use tree's alias, a glob's `*`, a module's name,
 /// an expression's prefix `-`, whose deletion from `invalid_x_const_block_lone_prefix` leaves its
-/// block with no operand — and a module's description, which is strict only under the executable
+/// block with no operand, a scalar's description, whose deletion from
+/// `invalid_x_described_scalar_typed_object_default` leaves the scalar refused as it was — and a
+/// module's description, which is strict only under the executable
 /// door, where the module around it is refused whole. Round six's first run of this census found
 /// two image-less ones — `(DirectiveDefinition, on)` and `(ExtensionTypeGenerics, >)` — which are
 /// the eighth and ninth [`LENIENT`] rows now. Deleting a relative path's first segment is never
@@ -714,10 +735,11 @@ const STRICT_DELETIONS: &[(&str, usize)] = &[
   ("ExtensionTypeGenerics Name B", 2),
   ("ModDefinition InlineString \"Shared media types.\"", 1),
   ("ModDefinition Name inner", 3),
-  ("ModDefinition Name m", 1),
+  ("ModDefinition Name m", 3),
   ("ModDefinition Name media", 3),
   ("ModDefinition Name outer", 3),
   ("ModDefinition Name x", 3),
+  ("ScalarTypeDefinition InlineString \"d\"", 1),
   ("UseTree Asterisk *", 2),
   ("UseTree Name b", 3),
   ("UseTree Name c", 3),
@@ -732,8 +754,8 @@ struct Tally {
   both_refuse: usize,
   lenient_equal: usize,
   lenient_both_refuse: usize,
-  lenient_hits: [usize; 25],
-  lenient_refused_hits: [usize; 25],
+  lenient_hits: [usize; 26],
+  lenient_refused_hits: [usize; 26],
   strict_deletions: BTreeMap<String, usize>,
   violations: Vec<String>,
 }

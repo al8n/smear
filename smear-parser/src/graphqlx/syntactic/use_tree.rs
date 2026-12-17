@@ -33,7 +33,9 @@ use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind};
 
 use super::{
   GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken, keyword_of,
-  leading_path_separator, name, path_root, peek_kind, try_name, unexpected_here,
+  leading_path_separator, name, path_root, peek_kind, try_name,
+  ty::{Delimiters, refuse_empty_delimited},
+  unexpected_here,
 };
 use crate::{
   combinator::{ParseCtx, asterisk, try_double_colon},
@@ -430,6 +432,9 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
+  // `{}` is refused at its `}`, where the lossless layer reports it (Codex #323 R15). A member is
+  // asked for as `group_member` asks, by a name.
+  refuse_empty_delimited(inp, Delimiters::Braces, Expectation::Name)?;
   (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| group_member(inp))
     .repeated_while::<_, U1>(decide_group_member::<_, Ctx>)
     .at_least(1)

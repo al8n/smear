@@ -274,9 +274,13 @@ fn a_raised_ceiling_is_honoured_to_hard_max_and_clamped_above_it() {
     //
     // The ceiling is `MAX_NESTING_DEPTH * 4`, which is the raise this crate's own documentation
     // promises an 8 MiB caller. Both halves are asserted because a ceiling that only ever accepts
-    // is not a ceiling.
+    // is not a ceiling. GraphQLx's wall is exactly that raise, so for it the honoured cells sit AT
+    // the wall and not below it, and the clamped cells below are what tell the wall from the ask.
     let raised = MAX_NESTING_DEPTH * 4;
-    assert!(raised < wall, "the honoured cells must sit below the wall");
+    assert!(
+      raised <= wall,
+      "the honoured cells must sit at or below the wall"
+    );
 
     let inside = sel(raised);
     let (count, text, _) = door(&inside, LosslessLimits::with_max_nesting_depth(raised));
@@ -904,9 +908,9 @@ fn a_graphqlx_braceless_fragment_chain_returns_rather_than_aborting() {
 /// The lossless door refuses the same chain at the same token, and returns.
 ///
 /// This door does not recurse on the shape, and the cell repairs nothing in it. Its
-/// `selection_set` takes a `depth::descend` frame before it reads anything and then `expect`s the
-/// `{`, and `expect` hands the refusal back rather than recording it and reading on, so the first
-/// fragment unwinds to the document root and recovery resumes at the document level. What the cell
+/// `selection_set` asks for the `{` before it takes a `depth::descend` frame, and `expect` hands
+/// the refusal back rather than recording it and reading on, so the first fragment unwinds to the
+/// document root and recovery resumes at the document level. What the cell
 /// holds is that the two doors agree: the first diagnostic is an error on the second `...`, the
 /// token the syntactic refusal names, and the tree still covers every byte.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphql"))]
@@ -2363,6 +2367,17 @@ fn a_mod_chain_at_twice_the_ceiling_returns_on_the_default_thread() {
   );
 }
 
+/// `type T { f: T = U(U(… 1 …)) }`: [`typed_values`] in a field's default, inside the one `{` of
+/// the object whose field it defaults — `depth + 1` simultaneously open brackets.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+fn typed_values_in_a_field_default(depth: usize) -> String {
+  format!(
+    "type T {{ f: T = {}1{} }}",
+    "U(".repeat(depth),
+    ")".repeat(depth)
+  )
+}
+
 /// `input I { a: T = U(U(… 1 …)) }`: `depth` typed values, one `(` each, inside the one `{` of the
 /// input object whose member they default — `depth + 1` simultaneously open brackets.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
@@ -3287,6 +3302,20 @@ fn every_cycle_keeps_its_stack_margin() {
       dialect.name()
     );
   }
+  // The least a GraphQLx lossless chain reaches on two MiB at its wall, over every cycle read: this
+  // leg's reading of what `smear-lexer/src/limits.rs` records as
+  // `WORST_GRAPHQLX_LOSSLESS_BOUNDARY`, for the leg to be read against it.
+  let worst_graphqlx = rows
+    .iter()
+    .filter(|(dialect, ..)| matches!(dialect, Dialect::Graphqlx))
+    .filter_map(|(dialect, _, _, lossless)| lossless.map(|bytes| TWO_MIB * dialect.wall() / bytes))
+    .min();
+  if let Some(worst) = worst_graphqlx {
+    let _ = writeln!(
+      report,
+      "cycle stack: the least a GraphQLx lossless chain reaches on 2 MiB at its wall: {worst} levels"
+    );
+  }
   let _ = std::io::stdout().lock().write_all(report.as_bytes());
 
   for (dialect, what, syntactic, lossless) in rows {
@@ -3304,6 +3333,125 @@ fn every_cycle_keeps_its_stack_margin() {
         bytes <= most,
         "{name} {what}: the lossless chain of {wall} open brackets needs a thread of {bytes} \
          bytes, past the {most} that keeps the wall's 1.9x margin"
+      );
+    }
+  }
+
+  // THE RECORD IS READ AGAINST THE RUN. `limits.rs` derives `HARD_MAX_GRAPHQLX` from the worst row
+  // of its table, and the table is prose until a run reads it: a leg that reaches fewer levels than
+  // the record says is a record that was never true of it, and the measured value is the one to
+  // write down.
+  if let Some(worst) = worst_graphqlx {
+    let recorded = recorded_worst_graphqlx_boundary();
+    assert!(
+      worst >= recorded,
+      "the least a GraphQLx lossless chain reaches on two MiB at its wall is {worst} levels on \
+       this leg, under the {recorded} `WORST_GRAPHQLX_LOSSLESS_BOUNDARY` in \
+       smear-lexer/src/limits.rs records: write {worst} there"
+    );
+  }
+}
+
+/// The `WORST_GRAPHQLX_LOSSLESS_BOUNDARY` that `smear-lexer/src/limits.rs` records, read from that
+/// file's text since the constant is private to its crate.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn recorded_worst_graphqlx_boundary() -> usize {
+  const NAME: &str = "const WORST_GRAPHQLX_LOSSLESS_BOUNDARY: usize = ";
+  let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../smear-lexer/src/limits.rs");
+  let text = std::fs::read_to_string(&file)
+    .unwrap_or_else(|error| panic!("{} is unreadable: {error}", file.display()));
+  text
+    .split(NAME)
+    .nth(1)
+    .and_then(|rest| rest.split(';').next())
+    .and_then(|number| number.trim().parse().ok())
+    .unwrap_or_else(|| panic!("{} holds no `{NAME}<number>;`", file.display()))
+}
+
+/// A value at an item's end, a field's default and a type at an item nest under the budget the
+/// item leaves them: for each position, with no module and with two around the item, the deepest
+/// chain of lists is accepted in both layers with no diagnostic, and one list more is refused, in
+/// the lossless layer by one diagnostic over a tree that spells its text.
+///
+/// `k` modules take `k` brackets of the budget of [`MAX_NESTING_DEPTH`] open brackets, and a
+/// field's default stands inside its fields block's `{`, which takes one more. An item's default
+/// stands under no bracket of its item.
+#[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphqlx"))]
+#[test]
+fn a_default_nests_under_the_budget_its_item_leaves() {
+  use smear::{
+    lexer::tokora::{Parse as _, Parser},
+    parser::graphqlx::{
+      GraphQLx,
+      ast::Document,
+      error::GraphqlxErrors,
+      lossless::parse_document,
+      syntactic::{GraphqlxLexer, document},
+    },
+  };
+
+  fn syntactic(src: &str) -> bool {
+    Parser::with_parser::<GraphqlxLexer<'_, str>, Document<&str>, GraphqlxErrors<&str>, _, GraphQLx>(
+      document,
+    )
+    .parse_str(src)
+    .is_ok()
+  }
+
+  // Each position: what stands in front of the chain, the token innermost, what stands after it,
+  // and the deepest chain of lists accepted with no module around the item, `k = 0`.
+  let positions: [(&str, &str, &str, &str, usize); 5] = [
+    ("a constant's value", "const X: T = ", "1", "", 24),
+    ("an enum's default", "enum E { A } = ", "1", "", 24),
+    ("a field's default", "type T { f: T = ", "1", " }", 23),
+    ("a union's member", "union U = ", "A", "", 24),
+    ("an alias's type", "type A = ", "B", "", 24),
+  ];
+  for k in [0usize, 2] {
+    for (what, before, inner, after, deepest) in positions {
+      let deepest = deepest - k;
+      let chain = |lists: usize| {
+        format!(
+          "{}{before}{}{inner}{}{after}{}",
+          "mod m { ".repeat(k),
+          "[".repeat(lists),
+          "]".repeat(lists),
+          " }".repeat(k)
+        )
+      };
+      let inside = chain(deepest);
+      assert!(
+        syntactic(&inside),
+        "{what}, k = {k}: {deepest} lists must parse in the syntactic layer"
+      );
+      let parse = parse_document(&inside);
+      assert!(
+        parse.diagnostics().is_empty(),
+        "{what}, k = {k}: {deepest} lists must parse clean in the lossless layer: {:?}",
+        parse.diagnostics()
+      );
+      let over = chain(deepest + 1);
+      assert!(
+        !syntactic(&over),
+        "{what}, k = {k}: {} lists must be refused in the syntactic layer",
+        deepest + 1
+      );
+      let parse = parse_document(&over);
+      assert_eq!(
+        parse.diagnostics().len(),
+        1,
+        "{what}, k = {k}: a refusal is one diagnostic: {:?}",
+        parse.diagnostics()
+      );
+      assert_eq!(
+        parse.syntax().text().to_string(),
+        over,
+        "{what}, k = {k}: the tree spells its text"
       );
     }
   }
@@ -3359,8 +3507,16 @@ fn a_typed_form_adds_the_green_levels_its_rows_record() {
   // The deepest clean chain is the wall's, whatever the ceiling asked above it.
   let wall = HARD_MAX_GRAPHQLX;
   let limits = || LosslessLimits::with_max_nesting_depth(HARD_MAX);
-  let rows: [GreenRow; 10] = [
+  let rows: [GreenRow; 11] = [
     ("typed values", typed_values, 1, 7),
+    // A field's default: its fields block's `{` puts `FieldsDefinition`, `FieldDefinition` and
+    // `DefaultValue` above the value, three levels, as an input field's default does.
+    (
+      "typed values in a field's default",
+      typed_values_in_a_field_default,
+      1,
+      7,
+    ),
     ("typed objects", typed_objects, 2, 5),
     ("blocks in a block", blocks_in_a_block, 2, 5),
     ("parentheses in a block", parens_in_a_block, 2, 5),
@@ -3562,6 +3718,35 @@ fn a_refusal_is_one_diagnostic_at_every_cycle() {
       "typed_object_body",
       nest("P { k: ", "}", DEPTH, "input I { a: T = ", " }"),
     ),
+    // A value at an item's end and a field's default, each a list chain: a constant's value, an
+    // enum's default and a field's.
+    (
+      "item_value_list",
+      nest("[", "]", DEPTH, "const X: T = ", ""),
+    ),
+    (
+      "type_default_list",
+      nest("[", "]", DEPTH, "enum E { A } = ", ""),
+    ),
+    (
+      "field_default_list",
+      nest("[", "]", DEPTH, "type T { f: T = ", " }"),
+    ),
+    // A list type's chain in a union's member, an alias's type and a constant's type. A list type
+    // holds a type, so the type's name stands innermost, written between the openers and the
+    // closers rather than after them as `nest` would put it.
+    (
+      "union_member_list_type",
+      format!("union U = {}A{}", "[".repeat(DEPTH), "]".repeat(DEPTH)),
+    ),
+    (
+      "alias_list_type",
+      format!("type A = {}B{}", "[".repeat(DEPTH), "]".repeat(DEPTH)),
+    ),
+    (
+      "const_list_type",
+      format!("const X: {}T{} = 1", "[".repeat(DEPTH), "]".repeat(DEPTH)),
+    ),
   ];
   // The value cycle inside a `const { … }` block, by the production a chain re-enters at every
   // level, in `BLOCK_CYCLES`' order. Each runs in a child of its own, below.
@@ -3691,9 +3876,9 @@ fn a_refusal_is_one_diagnostic_at_every_cycle() {
   }
 
   // A filtered run that selects nothing exits `ok`, and so does a loop whose `continue` swallowed
-  // every cell. 23 dialect-cycle pairs (4 shared x 2 dialects, plus 6 GraphQLx-only and 9 through
+  // every cell. 29 dialect-cycle pairs (4 shared x 2 dialects, plus 12 GraphQLx-only and 9 through
   // a block) x 4 tails.
-  assert_eq!(cells, 23 * TAILS.len(), "the cell set collapsed");
+  assert_eq!(cells, 29 * TAILS.len(), "the cell set collapsed");
 }
 
 /// A refusal ends the document at **every** document root, not only the mixed one — smear issue

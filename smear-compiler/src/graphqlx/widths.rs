@@ -21,6 +21,13 @@
 //!
 //! Every walk here is written once, generic over a document's slice type, and nested types,
 //! values and `use` groups are walked with explicit stacks.
+//!
+//! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
+//! also where a form with no meaning yet is found: a definition's or a field's default, a union
+//! member that is a list or written with `!`, and a suffixed number, a `char` literal, a typed form
+//! or a block among the values. The first of an item's, by where it starts, is what
+//! [`Widths::interim`] answers, so that the walk reports it where it is written whether or not the
+//! item's extension finds its target, or its schema definition gives the schema anything.
 
 use std::{
   collections::{BTreeMap, btree_map::Entry},
@@ -34,7 +41,7 @@ use smear_parser::graphqlx::ast::{
   TypeSystemDefinition, TypeSystemExtension, UseDefinition, UsePrefix, UseTree, UseTreeKind,
   WhereClause,
 };
-use tokora::{diagnostic::Location, span::AsSpan};
+use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan};
 
 use super::{
   builtin::{available, written},
@@ -65,6 +72,8 @@ pub(crate) struct Widths<'p> {
   fresh: Vec<(Primitive, Location)>,
   /// How many nodes of a kind it does not know the pass met.
   unknown: u32,
+  /// The form with no meaning yet that starts first among those of the item being read.
+  interim: Option<SimpleSpan>,
 }
 
 impl<'p> Widths<'p> {
@@ -76,6 +85,7 @@ impl<'p> Widths<'p> {
       written: BTreeMap::new(),
       fresh: Vec::new(),
       unknown: 0,
+      interim: None,
     }
   }
 
@@ -117,6 +127,23 @@ impl<'p> Widths<'p> {
     self.unknown
   }
 
+  /// Where the form with no meaning yet that starts first in the item read last is written, if it
+  /// holds one; the next item is read from none.
+  pub(crate) fn interim(&mut self) -> Option<SimpleSpan> {
+    self.interim.take()
+  }
+
+  /// Notes a form with no meaning yet written at `span`, kept where it starts before every other
+  /// the item holds.
+  fn form(&mut self, span: SimpleSpan) {
+    if self
+      .interim
+      .is_none_or(|first: SimpleSpan| span.start() < first.start())
+    {
+      self.interim = Some(span);
+    }
+  }
+
   /// Every primitive written, keyed by its place among `core`'s materialised definitions, and how
   /// many nodes of an unknown kind the pass met.
   pub(crate) fn finish(self) -> WidthsFound {
@@ -136,6 +163,9 @@ impl<'p> Widths<'p> {
           self.implements(scalar.implements());
           self.directives(scalar.directives());
           self.clause(scalar.where_clause());
+          if let Some(default) = scalar.default_value() {
+            self.form(*default.span());
+          }
         }
         TypeDefinition::Object(object) => {
           self.name(object.name());
@@ -154,6 +184,9 @@ impl<'p> Widths<'p> {
             self.clause(fields.where_clause());
             self.fields(fields.target().field_definitions());
           }
+          if let Some(default) = interface.default_value() {
+            self.form(*default.span());
+          }
         }
         TypeDefinition::Union(union) => {
           self.name(union.name());
@@ -162,8 +195,11 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.type_path(member);
+              self.union_member(member);
             }
+          }
+          if let Some(default) = union.default_value() {
+            self.form(*default.span());
           }
         }
         TypeDefinition::Enum(enumeration) => {
@@ -175,6 +211,9 @@ impl<'p> Widths<'p> {
               self.directives(value.directives());
             }
           }
+          if let Some(default) = enumeration.default_value() {
+            self.form(*default.span());
+          }
         }
         TypeDefinition::InputObject(input) => {
           self.name(input.name());
@@ -185,6 +224,8 @@ impl<'p> Widths<'p> {
             self.input_values(fields.target().input_value_definitions());
           }
         }
+        // An alias has no meaning yet, and the pass reads nothing of it.
+        TypeDefinition::Alias(_) => {}
         // `TypeDefinition` is `#[non_exhaustive]`: a kind this pass does not know may write a
         // width it cannot see. It is counted, and the walk refuses the count in a debug build.
         _ => self.unknown = self.unknown.saturating_add(1),
@@ -243,7 +284,7 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.type_path(member);
+              self.union_member(member);
             }
           }
         }
@@ -327,14 +368,32 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Reads a path with type arguments: an `implements` entry, a bound, a union member, a root
-  /// operation, or a directive's name.
+  /// Reads a path with type arguments: an `implements` entry, a bound, a root operation, or a
+  /// directive's name.
   fn type_path<S: AsRef<[u8]>>(&mut self, path: &TypePath<S>) {
     self.path(path.path());
     if let Some(arguments) = path.type_generics() {
       for argument in arguments.params() {
         self.ty(argument);
       }
+    }
+  }
+
+  /// Reads a union member that is a path written with no `!`, as a path with type arguments. A
+  /// list member, or a member written with `!`, has no meaning yet: it is noted, and nothing of it
+  /// is read.
+  fn union_member<S: AsRef<[u8]>>(&mut self, member: &Type<S>) {
+    if let Type::Path(path) = member
+      && !path.required()
+    {
+      self.path(path.path());
+      if let Some(arguments) = path.type_generics() {
+        for argument in arguments.params() {
+          self.ty(argument);
+        }
+      }
+    } else {
+      self.form(*member.span());
     }
   }
 
@@ -355,11 +414,26 @@ impl<'p> Widths<'p> {
   }
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
-  /// `TypeRef` argument's does.
+  /// `TypeRef` argument's does. A suffixed number, a `char` literal, a typed form and a block have
+  /// no meaning yet: each is noted, and nothing a form or a block holds is read.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
     let mut stack: Vec<&ConstInputValue<S>> = vec![value];
     while let Some(value) = stack.pop() {
       match value {
+        ConstInputValue::Int(int) if int.source().suffix().is_some() => {
+          self.form(*value.as_span());
+        }
+        ConstInputValue::Float(float) if float.source().suffix().is_some() => {
+          self.form(*value.as_span());
+        }
+        ConstInputValue::Char(_)
+        | ConstInputValue::TypedObject(_)
+        | ConstInputValue::Typed(_)
+        | ConstInputValue::Block(_)
+        | ConstInputValue::Paren(_)
+        | ConstInputValue::Bytes(_)
+        | ConstInputValue::Id(_)
+        | ConstInputValue::Expression(_) => self.form(*value.as_span()),
         ConstInputValue::Enum(path) => self.path(path.source()),
         ConstInputValue::List(list) => stack.extend(list.values()),
         ConstInputValue::Set(set) => stack.extend(set.values()),
@@ -378,18 +452,7 @@ impl<'p> Widths<'p> {
         | ConstInputValue::String(_)
         | ConstInputValue::Float(_)
         | ConstInputValue::Int(_)
-        | ConstInputValue::Null(_)
-        | ConstInputValue::Char(_)
-        // What a typed form holds is not in the model yet, so neither its type nor its value is
-        // read here.
-        | ConstInputValue::TypedObject(_)
-        | ConstInputValue::Typed(_)
-        // Nor of a block, which holds its value in its own grammar.
-        | ConstInputValue::Block(_)
-        | ConstInputValue::Paren(_)
-        | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_)
-        | ConstInputValue::Expression(_) => {}
+        | ConstInputValue::Null(_) => {}
       }
     }
   }
@@ -440,13 +503,17 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Reads fields: each one's arguments, type and directives.
+  /// Reads fields: each one's arguments, type and directives. A field's default has no meaning
+  /// yet: it is noted, and nothing of it is read.
   fn fields<S: AsRef<[u8]>>(&mut self, fields: &[FieldDefinition<S>]) {
     for field in fields {
       if let Some(arguments) = field.arguments_definition() {
         self.input_values(arguments.input_value_definitions());
       }
       self.ty(field.ty());
+      if let Some(default) = field.default_value() {
+        self.form(*default.span());
+      }
       self.directives(field.directives());
     }
   }

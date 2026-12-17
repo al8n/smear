@@ -106,8 +106,8 @@
 //! what that costs — an `expect` that skips trivia on its accepting branch as well as before it
 //! moves trailing placement across the whole corpus while round-trip, the gap census, the parity
 //! gate, the injection gate and the projection differential all stay green. So the sentence is now
-//! [`CLOSES_ON_TRAILING_TRIVIA`], fifty-two pairings re-derived on every run by
-//! [`only_the_recorded_nodes_close_on_their_trailing_trivia`]. It is nearly twice its GraphQL
+//! [`CLOSES_ON_TRAILING_TRIVIA`], seventy-one pairings re-derived on every run by
+//! [`only_the_recorded_nodes_close_on_their_trailing_trivia`]. It is more than twice its GraphQL
 //! twin's length for a reason the constant states: two GraphQLx productions end on a probe for an
 //! optional continuation that is usually not there — `::` for a path, `<` for a definition's name
 //! — where GraphQL's `NamedType` has no optional child after the name to probe for at all.
@@ -318,6 +318,9 @@ const CLOSES_ON_TRAILING_TRIVIA: &[&str] = &[
   "ArgumentsDefinition > InputValueDefinition",
   "ConstBlock > Error",
   "ConstBlock > Expression",
+  // Error path: a missing part at the end of input.
+  "ConstDefinition > DefaultValue",
+  "ConstDefinition > DefinitionName",
   "DefaultValue > TypedObjectValue",
   "DefinitionTypeGenerics > DefinitionTypeParam",
   "DefinitionTypePath > Path",
@@ -327,6 +330,8 @@ const CLOSES_ON_TRAILING_TRIVIA: &[&str] = &[
   "Document > Error",
   "Document > ModDefinition",
   "Document > ObjectTypeExtension",
+  // Error path: a missing part at the end of input.
+  "Document > TypeAliasDefinition",
   "Document > UseDefinition",
   "EnumTypeDefinition > DefinitionName",
   "EnumValue > Path",
@@ -364,11 +369,17 @@ const CLOSES_ON_TRAILING_TRIVIA: &[&str] = &[
   "SelectionSet > Field",
   "SelectionSet > FragmentSpread",
   "SetValue > Expression",
+  "TypeAliasDefinition > DefinitionName",
+  "TypeAliasDefinition > DefinitionTypePath",
+  "TypeAliasDefinition > ListType",
   "TypeGenerics > Error",
   "TypeGenerics > ListType",
   "TypePath > Path",
   "TypedValue > Error",
+  "UnionMemberTypes > DefinitionTypePath",
+  "UnionMemberTypes > ListType",
   "UnionTypeDefinition > DefinitionName",
+  "UnionTypeDefinition > UnionMemberTypes",
   "UseDefinition > UseTree",
   "UseTree > Path",
   "VariablesDefinition > Error",
@@ -521,6 +532,29 @@ const SHAPE_CASES: &[(&str, &str)] = &[
     "const_block_expression",
     "input I { a: Int = const { -1 + 2 } }\n",
   ),
+  // ---- The items ----
+  //
+  // A field's default, between its type and the `}`: the space before the default is the type's
+  // path's, crossed by its `::` probe, the space after the `=` is the default's, crossed by the
+  // value's dispatch, and the space after the value is the field's, crossed by the read after the
+  // default, as an input value's is.
+  ("field_default", "type T { f: Int = 1 }"),
+  // A definition's default, behind its last part: the space between the `}` and the `=` is the
+  // definition's, committed in front of the default's node because a default follows, which a
+  // look-ahead decides and gives back; where none follows it is left outside the definition.
+  ("enum_default", "enum E { A } = A"),
+  // A union's members are types: the space after a list member's `]` is the list's, crossed by its
+  // `!` probe, and the space after a member written with `!` is the members', crossed by the `|`
+  // probe after the member's node has closed.
+  ("union_types_and_default", "union U = [A] | B! = A"),
+  // A constant: the space after `const` is the constant's, crossed by the name's dispatch, the
+  // space after its type the type's path's, and the space after `=` the default's.
+  ("const_definition", "const KB: u32 = 1024"),
+  // A type alias: an `=` behind the name makes it one, and its type is a list with its `!` inside.
+  ("type_alias", "type Ids = [id!]"),
+  // A value at an item's end and a query behind it, at the mixed root: the path is the value, and
+  // its newline is the path's, crossed by its `::` probe.
+  ("item_end_then_query", "const D: Color = RED\n{ a: b }"),
 ];
 
 /// The directory the `.rast` files live in.
@@ -1263,7 +1297,7 @@ fn only_the_recorded_nodes_open_on_their_leading_trivia() {
 /// appeared where a production began holding its node open across a peek, and list pairings
 /// vanished, because trivia eaten by the `expect` that ends an element never reaches the loop peek
 /// that used to leave it inside the preceding sibling. So the failure is reported as the two
-/// differences rather than as two fifty-two-element vectors: which half moved is what tells a
+/// differences rather than as the two whole vectors: which half moved is what tells a
 /// reader whether a production gained a probe or lost one.
 #[test]
 fn only_the_recorded_nodes_close_on_their_trailing_trivia() {

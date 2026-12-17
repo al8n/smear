@@ -1,7 +1,9 @@
-//! A number with a suffix, a `char` literal, a typed form and a `const { … }` block, before the
-//! analyzer gives each its meaning: lowering reports each as an item of a kind it does not know,
-//! once for a file and at the form, and lowers it as one refused node, of which coercion says
-//! nothing. A typed form and a block are each one node whatever they hold. A custom scalar keeps a list with one inside it whole, and the list's
+//! A number with a suffix, a `char` literal, a typed form, a `const { … }` block, a field's default,
+//! a definition's, and a union member that is a list or written with `!`, before the analyzer gives
+//! each its meaning: lowering reports each as an item of a kind it does not know, once for a file
+//! and at the form. A value form it lowers as one refused node, of which coercion says nothing, and
+//! a default or such a member it lowers not at all. A typed form and a block are each one node
+//! whatever they hold. A custom scalar keeps a list with one inside it whole, and the list's
 //! refused node is never read.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
@@ -309,6 +311,151 @@ fn a_block_and_a_char_are_one_report() {
   );
 }
 
+/// A field's default is one `unknown-item` at the default, from its `=` to its value's end, and
+/// nothing else, and a second one in the file adds no report.
+#[test]
+fn a_fields_default_is_an_unknown_item_and_nothing_more() {
+  for text in [
+    "type T { f: Int = 1 }\n",
+    "type T { f: Int = 1 g: Int = 2 }\n",
+  ] {
+    let analysis = analyze_text(text);
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(
+        UNKNOWN_ITEM,
+        Location::new(schema.get(), SimpleSpan::new(16, 19))
+      )],
+      "{text:?}"
+    );
+    assert!(
+      !analysis.is_ok(),
+      "{text:?}: a reported default is an error"
+    );
+  }
+}
+
+/// The default a scalar, an enum, an interface or a union writes at its end is one `unknown-item`
+/// at the default, from its `=` to its value's end, and nothing else.
+#[test]
+fn a_definitions_default_is_an_unknown_item_and_nothing_more() {
+  for (text, at) in [
+    ("scalar S = 0\n", (9, 12)),
+    ("enum E { A B } = A\n", (15, 18)),
+    (
+      "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
+      (23, 26),
+    ),
+    (
+      "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
+      (16, 19),
+    ),
+  ] {
+    let analysis = analyze_text(text);
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(
+        UNKNOWN_ITEM,
+        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
+      )],
+      "{text:?}"
+    );
+    assert!(
+      !analysis.is_ok(),
+      "{text:?}: a reported default is an error"
+    );
+  }
+}
+
+/// A union member that is a list, or that is written with `!`, is one `unknown-item` at the member,
+/// and the first of several is the file's one report. A path member beside it is lowered as one is
+/// today.
+#[test]
+fn a_list_or_non_null_union_member_is_an_unknown_item() {
+  const TYPES: &str = "type A { a: Int }\ntype B { b: Int }\n";
+  for (members, at) in [
+    ("union U = [A] | B\n", (10, 13)),
+    ("union U = A! | B\n", (10, 12)),
+    ("union U = [A] | B!\n", (10, 13)),
+  ] {
+    let text = format!("{members}{TYPES}");
+    let analysis = analyze_text(&text);
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(
+        UNKNOWN_ITEM,
+        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
+      )],
+      "{text:?}"
+    );
+    assert!(!analysis.is_ok(), "{text:?}: a reported member is an error");
+  }
+}
+
+/// A constant and a type alias are one `unknown-item` each, at the item, from the collect walk,
+/// which declares nothing of either. The walk finds every other form with no meaning yet too, so a
+/// file holding one and then a constant has its one report at the form, the first: a field's
+/// default, or a suffixed number.
+#[test]
+fn a_constant_or_an_alias_is_an_unknown_item() {
+  for (text, at) in [
+    ("const KB: u32 = 1024\n", (0, 20)),
+    ("\"doc\" const X: i32 = 1\n", (0, 22)),
+    ("mod m { const X: i32 = 1 }\n", (8, 24)),
+    ("type Ids = [id!]\n", (0, 16)),
+    ("type T { f: Int = 1 }\nconst X: i32 = 1\n", (16, 19)),
+    ("input I { n: u8 = 1u8 }\nconst X: i32 = 1\n", (18, 21)),
+  ] {
+    let analysis = analyze_text(text);
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      found(&analysis),
+      [(
+        UNKNOWN_ITEM,
+        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
+      )],
+      "{text:?}"
+    );
+    assert!(!analysis.is_ok(), "{text:?}: a reported item is an error");
+  }
+}
+
+/// A form with no meaning yet that lowering never reaches is reported all the same, once, where
+/// it is written: inside an extension whose type is not found, beside the extension's own refusal,
+/// and inside a schema definition that gives the schema nothing, a second one. The collect walk
+/// reports it, from what the width pass found as it read the item.
+#[test]
+fn a_form_lowering_never_reaches_is_still_reported() {
+  for (text, at) in [
+    ("extend type Missing { f: Int = 1 }\n", (29, 32)),
+    ("extend interface Missing { f: Int = 1 }\n", (34, 37)),
+    ("extend union Missing = [A]\n", (23, 26)),
+    ("extend input Missing { a: u8 = 1u8 }\n", (31, 34)),
+    ("extend type Missing { f(a: u8 = 'c'): Int }\n", (32, 35)),
+    (
+      "type Q { a: Int }\nschema { query: Q }\nschema @d(x: 1u8) { query: Q }\n",
+      (51, 54),
+    ),
+  ] {
+    let analysis = analyze_text(text);
+    let schema = schema_file(&analysis);
+    let unknown: Vec<Location> = found(&analysis)
+      .into_iter()
+      .filter(|(code, _)| *code == UNKNOWN_ITEM)
+      .map(|(_, location)| location)
+      .collect();
+    assert_eq!(
+      unknown,
+      [Location::new(schema.get(), SimpleSpan::new(at.0, at.1))],
+      "{text}"
+    );
+    assert!(!analysis.is_ok(), "{text}");
+  }
+}
+
 /// The two parser layers lower a suffixed number, a `char` literal, a typed form and a block
 /// alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -334,6 +481,27 @@ fn both_layers_agree() {
     "input I { b: bytes = const { b\"x\" } }\n",
     "input L { xs: [u8] = [1, const { 2 * 3 }, 3] }\n",
     "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = 'a'\n}\n",
+    "type T { f: Int = 1 }\n",
+    "type T { f: Int = 1 g: Int = 2 }\n",
+    "scalar S = 0\n",
+    "enum E { A B } = A\n",
+    "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
+    "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
+    "union U = [A] | B\ntype A { a: Int }\ntype B { b: Int }\n",
+    "union U = A! | B\ntype A { a: Int }\ntype B { b: Int }\n",
+    "union U = [A] | B!\ntype A { a: Int }\ntype B { b: Int }\n",
+    "const KB: u32 = 1024\n",
+    "\"doc\" const X: i32 = 1\n",
+    "mod m { const X: i32 = 1 }\n",
+    "type Ids = [id!]\n",
+    "type T { f: Int = 1 }\nconst X: i32 = 1\n",
+    "input I { n: u8 = 1u8 }\nconst X: i32 = 1\n",
+    "extend type Missing { f: Int = 1 }\n",
+    "extend interface Missing { f: Int = 1 }\n",
+    "extend union Missing = [A]\n",
+    "extend input Missing { a: u8 = 1u8 }\n",
+    "extend type Missing { f(a: u8 = 'c'): Int }\n",
+    "type Q { a: Int }\nschema { query: Q }\nschema @d(x: 1u8) { query: Q }\n",
   ] {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)

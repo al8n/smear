@@ -271,15 +271,13 @@ fn selection_set_is_nonempty_recursive_and_reports_local_failures() {
     check
   );
 
-  let empty = drive_str(|inp| selection_set(inp).map(|_| ()), "{}")
-    .expect_err("empty selection set violates the grammar")
-    .into_iter()
-    .next()
-    .expect("fatal context reports one error");
-  assert!(matches!(
-    empty.into_data(),
-    ErrorData::Other(message) if message == "too few elements"
-  ));
+  // The empty set is refused at its `}` as the unexpected token the lossless layer reports there,
+  // and not as the repetition's failed minimum (Codex #323 R15).
+  assert_unexpected(
+    drive_str(|inp| selection_set(inp).map(|_| ()), "{}"),
+    Expectation::Name,
+    Some(SyntacticTokenKind::RBrace),
+  );
 
   let unclosed = drive_str(|inp| selection_set(inp).map(|_| ()), "{ id")
     .expect_err("unterminated selection set fails")

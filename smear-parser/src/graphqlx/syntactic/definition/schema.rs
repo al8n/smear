@@ -76,6 +76,12 @@ definition_parser!(
   RootOperationTypesDefinition<GraphqlxSlice<'inp, Src>>,
   [contextual],
   {
+    // `{}` is refused at its `}`, where the lossless layer reports it (Codex #323 R15).
+    refuse_empty_delimited(
+      inp,
+      Delimiters::Braces,
+      Expectation::Production("`query`, `mutation` or `subscription`"),
+    )?;
     root_operation_type_definition
       .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
       .at_least(1)

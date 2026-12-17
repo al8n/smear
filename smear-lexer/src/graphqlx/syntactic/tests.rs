@@ -646,3 +646,133 @@ fn a_token_is_the_size_of_a_block_string_literal() {
     "the lossless token"
   );
 }
+
+/// Every `LitToken` predicate tokora defines, for the four string and character literals the
+/// trait's defaults leave out or fold together: `'a'`, `b"x"`, `i"x"` and a plain string, over a
+/// `str` source and a `[u8]` source. `i"x"` is a literal, but neither a byte string nor a plain
+/// string.
+#[test]
+fn char_and_prefixed_string_literals_answer_the_literal_predicates() {
+  use crate::{
+    LitBlockStr, LitInlineStr, LitPlainBlockStr, LitPlainInlineStr,
+    graphqlx::{LitChar, LitPrefixedStr, StrPrefix},
+  };
+  use tokora::token::LitToken;
+
+  // The predicates that are `true`, by name; every other predicate must be `false`.
+  fn check<'a, T: LitToken<'a>>(token: &T, expected: &[&str]) {
+    let all: [(&str, bool); 20] = [
+      ("literal", token.is_literal()),
+      ("numeric", token.is_numeric_literal()),
+      ("integer", token.is_integer_literal()),
+      ("float", token.is_float_literal()),
+      ("decimal", token.is_decimal_literal()),
+      ("hexadecimal", token.is_hexadecimal_literal()),
+      ("octal", token.is_octal_literal()),
+      ("binary", token.is_binary_literal()),
+      ("hex_float", token.is_hex_float_literal()),
+      ("string", token.is_string_literal()),
+      ("inline_string", token.is_inline_string_literal()),
+      ("multiline_string", token.is_multiline_string_literal()),
+      ("raw_string", token.is_raw_string_literal()),
+      ("char", token.is_char_literal()),
+      ("byte", token.is_byte_literal()),
+      ("byte_string", token.is_byte_string_literal()),
+      ("boolean", token.is_boolean_literal()),
+      ("true", token.is_true_literal()),
+      ("false", token.is_false_literal()),
+      ("null", token.is_null_literal()),
+    ];
+    for (name, got) in all {
+      assert_eq!(got, expected.contains(&name), "predicate `{name}`");
+    }
+  }
+
+  let char_lit = SyntacticToken::<&str>::LitChar(LitChar::new("'a'", 'a'));
+  let bytes =
+    SyntacticToken::<&str>::LitPrefixedStr(LitPrefixedStr::new(StrPrefix::Bytes, false, "b\"x\""));
+  let id =
+    SyntacticToken::<&str>::LitPrefixedStr(LitPrefixedStr::new(StrPrefix::Id, false, "i\"x\""));
+  let plain =
+    SyntacticToken::<&str>::LitInlineStr(LitInlineStr::Plain(LitPlainInlineStr::new("\"x\"")));
+  check(&char_lit, &["literal", "char"]);
+  check(&bytes, &["literal", "byte_string"]);
+  check(&id, &["literal"]);
+  check(&plain, &["literal", "string", "inline_string"]);
+
+  let char_lit = SyntacticToken::<&[u8]>::LitChar(LitChar::new(&b"'a'"[..], 'a'));
+  let bytes = SyntacticToken::<&[u8]>::LitPrefixedStr(LitPrefixedStr::new(
+    StrPrefix::Bytes,
+    false,
+    &b"b\"x\""[..],
+  ));
+  let id = SyntacticToken::<&[u8]>::LitPrefixedStr(LitPrefixedStr::new(
+    StrPrefix::Id,
+    false,
+    &b"i\"x\""[..],
+  ));
+  let plain = SyntacticToken::<&[u8]>::LitInlineStr(LitInlineStr::Plain(LitPlainInlineStr::new(
+    &b"\"x\""[..],
+  )));
+  check(&char_lit, &["literal", "char"]);
+  check(&bytes, &["literal", "byte_string"]);
+  check(&id, &["literal"]);
+  check(&plain, &["literal", "string", "inline_string"]);
+
+  // The block-string forms keep their classes.
+  let block_bytes = SyntacticToken::<&str>::LitPrefixedStr(LitPrefixedStr::new(
+    StrPrefix::Bytes,
+    true,
+    "b\"\"\"x\"\"\"",
+  ));
+  let block_id = SyntacticToken::<&str>::LitPrefixedStr(LitPrefixedStr::new(
+    StrPrefix::Id,
+    true,
+    "i\"\"\"x\"\"\"",
+  ));
+  let block =
+    SyntacticToken::<&str>::LitBlockStr(LitBlockStr::Plain(LitPlainBlockStr::new("\"\"\"x\"\"\"")));
+  check(&block_bytes, &["literal", "byte_string"]);
+  check(&block_id, &["literal"]);
+  check(&block, &["literal", "string", "multiline_string"]);
+
+  // The rest of the literals, and two non-literals, against the same set.
+  check(&SyntacticToken::<&str>::Identifier("x"), &[]);
+  check(&SyntacticToken::<&str>::LBrace, &[]);
+  check(
+    &SyntacticToken::<&str>::Identifier("true"),
+    &["literal", "boolean", "true"],
+  );
+  check(
+    &SyntacticToken::<&str>::Identifier("false"),
+    &["literal", "boolean", "false"],
+  );
+  check(
+    &SyntacticToken::<&str>::Identifier("null"),
+    &["literal", "null"],
+  );
+  check(
+    &SyntacticToken::<&str>::LitInt(LitInt::Decimal("1")),
+    &["literal", "numeric", "integer", "decimal"],
+  );
+  check(
+    &SyntacticToken::<&str>::LitInt(LitInt::Hex("0x1")),
+    &["literal", "numeric", "integer", "hexadecimal"],
+  );
+  check(
+    &SyntacticToken::<&str>::LitInt(LitInt::Octal("0o1")),
+    &["literal", "numeric", "integer", "octal"],
+  );
+  check(
+    &SyntacticToken::<&str>::LitInt(LitInt::Binary("0b1")),
+    &["literal", "numeric", "integer", "binary"],
+  );
+  check(
+    &SyntacticToken::<&str>::LitFloat(LitFloat::Decimal("1.0")),
+    &["literal", "numeric", "float"],
+  );
+  check(
+    &SyntacticToken::<&str>::LitFloat(LitFloat::Hex("0x1p0")),
+    &["literal", "numeric", "hex_float"],
+  );
+}

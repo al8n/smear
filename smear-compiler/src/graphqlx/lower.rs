@@ -57,7 +57,12 @@
 //! written, and no argument of the built-in library is counted.
 //!
 //! A kind of definition this lowering does not know, which only a parser newer than the analyzer
-//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered.
+//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is a
+//! field's default, and the default a scalar, an enum, an interface or a union writes at its end,
+//! which the analyzer gives no meaning yet: the report stands at the default, from its `=`, and is
+//! the file's one `unknown-item` with every other. The collect walk has reported every such form
+//! already, where it met the first of a file's, so lowering's report is made only where the walk
+//! made none.
 //!
 //! # The occurrences
 //!
@@ -180,9 +185,9 @@ use smear_lexer::{
   graphqlx::{LitFloat, LitInt},
 };
 use smear_parser::graphqlx::ast::{
-  self, ConstArgument, ConstDirective, ConstDirectives, ConstInputValue, DefinitionName,
-  DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation, ExtensionName,
-  FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path,
+  self, ConstArgument, ConstDirective, ConstDirectives, ConstInputValue, DefaultInputValue,
+  DefinitionName, DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation,
+  ExtensionName, FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path,
   RootOperationTypeDefinition, StringValue, Type, TypeDefinition, TypeExtension, TypePath,
   TypeSystemDefinition, TypeSystemDirectiveLocation, TypeSystemExtension, TypeSystemItem,
   WhereClause,
@@ -243,7 +248,7 @@ pub(crate) fn lower<'p>(
     field_ids: Vec::new(),
     next_field: 0,
     arguments: BTreeMap::new(),
-    reported_unknown: BTreeSet::new(),
+    reported_unknown: declarations.reported.iter().copied().collect(),
     firsts: Vec::with_capacity(declarations.defs.len()),
     next_member: 0,
     direct: 0,
@@ -467,7 +472,7 @@ struct Shape<'d, S> {
   clause: Option<&'d WhereClause<S>>,
   implements: Option<&'d ImplementInterfaces<S>>,
   /// A union's members.
-  union_members: &'d [TypePath<S>],
+  union_members: &'d [Type<S>],
   /// Its applications.
   directives: Option<&'d ConstDirectives<S>>,
   /// An object's or an interface's fields.
@@ -580,7 +585,10 @@ impl Lowering<'_, '_, '_> {
         TypeSystemExtension::Schema(_) => return None,
       },
       // An entry of the extensions is an extension.
-      TypeSystemItem::Definition(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => {
+      TypeSystemItem::Definition(_)
+      | TypeSystemItem::Use(_)
+      | TypeSystemItem::Mod(_)
+      | TypeSystemItem::Const(_) => {
         return None;
       }
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
@@ -797,8 +805,9 @@ impl Lowering<'_, '_, '_> {
         Step::Members => self.extension_members(at, extension),
         Step::Arguments => self.extension_arguments(at, extension),
       },
-      // A contribution is written by a definition or an extension, and by no other kind of item.
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => {}
+      // A contribution is written by a definition or an extension, and by no other kind of item. A
+      // constant, which the collect walk reported, is lowered not at all.
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => {}
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => self.unknown(at.source, *item.span()),
@@ -811,7 +820,10 @@ impl Lowering<'_, '_, '_> {
   fn members<S: AsRef<[u8]>>(&mut self, at: Writer, described: &DescribedTypeSystemDefinition<S>) {
     match described.node() {
       TypeSystemDefinition::Type(definition) => match definition {
-        TypeDefinition::Scalar(scalar) => self.type_params(at, scalar.name()),
+        TypeDefinition::Scalar(scalar) => {
+          self.type_params(at, scalar.name());
+          self.definition_default(at, scalar.default_value());
+        }
         TypeDefinition::Object(object) => {
           self.type_params(at, object.name());
           if let Some(fields) = object.fields_definition() {
@@ -823,13 +835,18 @@ impl Lowering<'_, '_, '_> {
           if let Some(fields) = interface.fields_definition() {
             self.fields(at, fields.target().field_definitions());
           }
+          self.definition_default(at, interface.default_value());
         }
-        TypeDefinition::Union(union) => self.type_params(at, union.name()),
+        TypeDefinition::Union(union) => {
+          self.type_params(at, union.name());
+          self.definition_default(at, union.default_value());
+        }
         TypeDefinition::Enum(enumeration) => {
           self.type_params(at, enumeration.name());
           if let Some(values) = enumeration.enum_values_definition() {
             self.enum_values(at, values.enum_value_definitions());
           }
+          self.definition_default(at, enumeration.default_value());
         }
         TypeDefinition::InputObject(input) => {
           self.type_params(at, input.name());
@@ -1003,7 +1020,18 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
+  /// The default at the end of the scalar, enum, interface or union definition `at` writes, if it
+  /// has one: it has no meaning yet, so it is reported where it is written, from its `=`, and
+  /// nothing of it is lowered.
+  fn definition_default<S>(&mut self, at: Writer, default: Option<&DefaultInputValue<S>>) {
+    if let Some(default) = default {
+      self.unknown(at.source, *default.span());
+    }
+  }
+
   /// The fields `fields`, which `at` writes, as direct members, each id noted for its arguments.
+  /// A field's default has no meaning yet: it is reported where it is written, from its `=`, and
+  /// nothing of it is lowered.
   fn fields<S: AsRef<[u8]>>(&mut self, at: Writer, fields: &[FieldDefinition<S>]) {
     for field in fields {
       let id = self.member(
@@ -1014,6 +1042,9 @@ impl Lowering<'_, '_, '_> {
         field.description(),
       );
       self.field_ids.push(id);
+      if let Some(default) = field.default_value() {
+        self.unknown(at.source, *default.span());
+      }
     }
   }
 
@@ -1253,10 +1284,23 @@ impl Lowering<'_, '_, '_> {
       }
       Occurrences::UnionMembers => {
         for member in shape.union_members {
-          let entry = self.type_path(part.site, member, Position::UnionMember);
-          self
-            .builder
-            .push_union_member(part.def, part.contribution, entry);
+          match member {
+            Type::Path(path) if !path.required() => {
+              let entry = self.path_with_arguments(
+                part.site,
+                *path.span(),
+                path.path(),
+                path.type_generics().map(|generics| generics.params()),
+                Position::UnionMember,
+              );
+              self
+                .builder
+                .push_union_member(part.def, part.contribution, entry);
+            }
+            // A list member, or a member written with `!`, has no meaning yet: it is reported where
+            // it is written, and nothing of it is lowered.
+            _ => self.unknown(part.site.source.get(), *member.span()),
+          }
         }
       }
       Occurrences::Applications => {
@@ -1459,7 +1503,7 @@ impl Lowering<'_, '_, '_> {
         // A schema extension is the schema's.
         TypeSystemExtension::Schema(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2124,13 +2168,33 @@ impl Lowering<'_, '_, '_> {
     path: &TypePath<S>,
     position: Position,
   ) -> TypeExprId {
+    self.path_with_arguments(
+      site,
+      *path.span(),
+      path.path(),
+      path.type_generics().map(|generics| generics.params()),
+      position,
+    )
+  }
+
+  /// Lowers the path `path`, written over `span` with the type arguments `arguments`, as an
+  /// occurrence that is never non-null: [`Self::type_path`]'s, and a union member's that is a path
+  /// written with no `!`.
+  fn path_with_arguments<S: AsRef<[u8]>>(
+    &mut self,
+    site: Site<'_>,
+    span: SimpleSpan,
+    path: &Path<S>,
+    arguments: Option<&[Type<S>]>,
+    position: Position,
+  ) -> TypeExprId {
     let id = self
       .builder
-      .push_type_expr(Location::new(site.source.get(), *path.span()), false);
-    self.path(site, id, path.path(), position);
-    if let Some(generics) = path.type_generics() {
+      .push_type_expr(Location::new(site.source.get(), span), false);
+    self.path(site, id, path, position);
+    if let Some(arguments) = arguments {
       let from = self.type_args.len();
-      for argument in generics.params() {
+      for argument in arguments {
         let argument = self.ty(site, argument, Position::Type);
         self.type_args.push(argument);
       }
@@ -2607,7 +2671,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2669,7 +2733,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {

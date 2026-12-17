@@ -306,7 +306,7 @@ lossless_production! {
         use_definition::<Src, Ctx>(inp)
       }
       // A module may be described, and the description is its own.
-      Some(Keyword::Mod) => mod_definition::<Src, Ctx>(inp, mark, Constness::Schema),
+      Some(Keyword::Mod) => mod_definition::<Src, Ctx>(inp, mark, Constness::SCHEMA),
       Some(Keyword::Extend) => {
         if described {
           recover::report_unexpected::<Src, Ctx>(inp, DEFINITION_HEADS)?;
@@ -316,7 +316,7 @@ lossless_production! {
         // outside the node, which is the shape the diagnostic describes.
         let extend_mark = inp.cst_mark();
         super::trivia::expect::<Src, Ctx>(inp, Kind::Identifier)?;
-        type_system_extension::<Src, Ctx>(inp, extend_mark, Constness::Schema)
+        type_system_extension::<Src, Ctx>(inp, extend_mark, Constness::MIXED)
       }
       _ => definition_after_description::<Src, Ctx>(inp, mark, described),
     }
@@ -340,7 +340,7 @@ lossless_production! {
       return executable_definition_at::<Src, Ctx>(inp, mark);
     }
     if keyword.is_some() {
-      return type_system_definition_at::<Src, Ctx>(inp, mark, Constness::Schema, MixedItems);
+      return type_system_definition_at::<Src, Ctx>(inp, mark, Constness::MIXED, MixedItems);
     }
     // A name that is none of the twelve, or no name at all. Reported and skipped — `unexpected`
     // consumes at least one token whenever input remains, which is the document loops' only
@@ -487,7 +487,7 @@ lossless_production! {
         while peek_kind::<Src, Ctx>(inp)?.is_some() {
           // The refusal arm [`document`]'s note explains, through the same call and the same slot.
           match depth::root_turn(inp, stop, |inp| {
-            type_system_item::<Src, Ctx>(inp, Constness::Schema)
+            type_system_item::<Src, Ctx>(inp, Constness::SCHEMA)
           }) {
             RootTurn::Parsed(_) => {}
             RootTurn::EndsTheDocument(error) => return Err(error),

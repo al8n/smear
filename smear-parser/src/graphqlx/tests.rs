@@ -546,6 +546,388 @@ fn a_schema_position_reads_the_typed_forms_and_a_constant_one_does_not() {
   assert!(drive_str(ast::ConstInputValue::graphqlx_schema, "Box<i32> 1").is_err());
 }
 
+/// A field's default stands between its type and its directives and spans from its `=`; a field
+/// that writes neither has neither. A typed form is a field's default as it is an input value's,
+/// and what goes on with an expression after the default is refused at its operator, against the
+/// block.
+#[test]
+fn a_field_writes_a_default_between_its_type_and_its_directives() {
+  let field = drive_str(ast::FieldDefinition::graphqlx, "f: Int = 1 @deprecated").expect("a field");
+  let default = field.default_value().expect("a default");
+  assert_eq!(*default.span(), SimpleSpan::new(7, 10));
+  assert!(matches!(default.value(), ast::ConstInputValue::Int(_)));
+  assert_eq!(
+    field
+      .directives()
+      .expect("its directives")
+      .directives()
+      .len(),
+    1
+  );
+  assert_eq!(*field.span(), SimpleSpan::new(0, 22));
+
+  let bare = drive_str(ast::FieldDefinition::graphqlx, "f: Int").expect("a field");
+  assert!(bare.default_value().is_none());
+  assert!(bare.directives().is_none());
+
+  let directed = drive_str(ast::FieldDefinition::graphqlx, "f: Int @d").expect("a field");
+  assert!(directed.default_value().is_none());
+  assert!(directed.directives().is_some());
+
+  let typed =
+    drive_str(ast::FieldDefinition::graphqlx, "f: Shape = Circle { r: 1 }").expect("a field");
+  assert!(matches!(
+    typed.default_value().map(|default| default.value()),
+    Some(ast::ConstInputValue::TypedObject(_))
+  ));
+
+  let span = assert_unexpected(
+    |inp| ast::FieldDefinition::graphqlx(inp).map(|_| ()),
+    "f: Int = 1 + 2",
+    Expectation::ConstBlock,
+    Some(SyntacticTokenKind::Plus),
+  );
+  assert_eq!(span, SimpleSpan::new(11, 12));
+}
+
+/// The scalar of a type-system document's one item.
+fn sdl_scalar<'a>(
+  document: &ast::TypeSystemDocument<&'a str>,
+) -> ast::ScalarTypeDefinition<&'a str> {
+  let ast::TypeSystemItem::Definition(described) = &document.definitions()[0] else {
+    panic!("the first item is a definition");
+  };
+  let ast::TypeSystemDefinition::Type(ast::TypeDefinition::Scalar(scalar)) = described.node()
+  else {
+    panic!("the first item is a scalar");
+  };
+  scalar.clone()
+}
+
+/// A scalar, an enum, an interface and a union write a default at their end, spanning from its
+/// `=`; a union's is its second `=`, behind its members.
+#[test]
+fn four_definitions_write_a_default_at_their_end() {
+  let document =
+    drive_str(ast::TypeSystemDocument::graphqlx, "scalar S = 0").expect("a scalar's default");
+  let scalar = sdl_scalar(&document);
+  let default = scalar.default_value().expect("a default");
+  assert_eq!(*default.span(), SimpleSpan::new(9, 12));
+  assert_eq!(*scalar.span(), SimpleSpan::new(0, 12));
+
+  let document = drive_str(
+    ast::TypeSystemDocument::graphqlx,
+    "scalar D<T> @x where T: I = 0",
+  )
+  .expect("a default after a where clause");
+  let scalar = sdl_scalar(&document);
+  assert!(scalar.where_clause().is_some());
+  assert_eq!(
+    *scalar.default_value().expect("a default").span(),
+    SimpleSpan::new(26, 29)
+  );
+
+  let definition = |text: &'static str| {
+    let document = drive_str(ast::TypeSystemDocument::graphqlx, text).expect(text);
+    let ast::TypeSystemItem::Definition(described) = &document.definitions()[0] else {
+      panic!("{text}: the first item is a definition");
+    };
+    let ast::TypeSystemDefinition::Type(definition) = described.node() else {
+      panic!("{text}: the first item is a type definition");
+    };
+    definition.clone()
+  };
+  let ast::TypeDefinition::Enum(enumeration) = definition("enum E { A } = A") else {
+    panic!("an enum");
+  };
+  let default = enumeration.default_value().expect("an enum's default");
+  assert_eq!(*default.span(), SimpleSpan::new(13, 16));
+  assert!(matches!(default.value(), ast::ConstInputValue::Enum(_)));
+  let ast::TypeDefinition::Interface(interface) = definition("interface I { a: Int } = Impl")
+  else {
+    panic!("an interface");
+  };
+  assert_eq!(
+    *interface.default_value().expect("a default").span(),
+    SimpleSpan::new(23, 29)
+  );
+  let ast::TypeDefinition::Union(union) = definition("union U = A | B = A") else {
+    panic!("a union");
+  };
+  assert_eq!(
+    union
+      .member_types()
+      .expect("its members")
+      .target()
+      .members()
+      .len(),
+    2
+  );
+  assert_eq!(
+    *union.default_value().expect("a default").span(),
+    SimpleSpan::new(16, 19)
+  );
+  let ast::TypeDefinition::Union(bare) = definition("union U @d") else {
+    panic!("a union");
+  };
+  assert!(bare.default_value().is_none());
+
+  // What goes on with an expression after a default is refused at its operator, against the block.
+  let span = assert_unexpected(
+    |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+    "scalar S = 1 + 2",
+    Expectation::ConstBlock,
+    Some(SyntacticTokenKind::Plus),
+  );
+  assert_eq!(span, SimpleSpan::new(13, 14));
+}
+
+/// A union's members are types: a path, a list, and either written with `!`, in a definition and in
+/// an extension.
+#[test]
+fn a_unions_members_are_types() {
+  let document = drive_str(ast::TypeSystemDocument::graphqlx, "union U = A | [B] | C!")
+    .expect("a union of types");
+  let ast::TypeSystemItem::Definition(described) = &document.definitions()[0] else {
+    panic!("the first item is a definition");
+  };
+  let ast::TypeSystemDefinition::Type(ast::TypeDefinition::Union(union)) = described.node() else {
+    panic!("the first item is a union");
+  };
+  let members = union
+    .member_types()
+    .expect("its members")
+    .target()
+    .members();
+  assert_eq!(members.len(), 3);
+  assert!(matches!(&members[0], ast::Type::Path(path) if !path.required()));
+  assert!(matches!(&members[1], ast::Type::List(_)));
+  assert!(matches!(&members[2], ast::Type::Path(path) if path.required()));
+  assert_eq!(*members[1].span(), SimpleSpan::new(14, 17));
+  drive_str(ast::TypeSystemDocument::graphqlx, "extend union U = [A]").expect("an extension");
+}
+
+/// An object's and an input object's default is derived from their fields, so an `=` after their
+/// body is refused there, against the next item.
+#[test]
+fn an_object_and_an_input_object_refuse_a_default() {
+  for (text, at) in [
+    ("type T { a: Int } = x", (18, 19)),
+    ("input I { a: Int } = {}", (19, 20)),
+    ("type A @d = B", (10, 11)),
+  ] {
+    let span = assert_unexpected(
+      |inp| ast::Document::graphqlx(inp).map(|_| ()),
+      text,
+      Expectation::DerivedDefault,
+      Some(SyntacticTokenKind::Equal),
+    );
+    assert_eq!(span, SimpleSpan::new(at.0, at.1), "{text}");
+  }
+}
+
+/// A constant is an item: its name, its type and its value, spanning from its keyword, or its
+/// description, to its value's end, and its value from its `=`.
+#[test]
+fn a_constant_is_an_item() {
+  let document = drive_str(
+    ast::TypeSystemDocument::graphqlx,
+    "const KB: u32 = 1024\n\"d\" const HOME: Link = Url(\"x\")",
+  )
+  .expect("two constants");
+  let ast::TypeSystemItem::Const(constant) = &document.definitions()[0] else {
+    panic!("the first item is a constant");
+  };
+  assert_eq!(*constant.name().as_span(), SimpleSpan::new(6, 8));
+  assert!(constant.description().is_none());
+  assert_eq!(*constant.span(), SimpleSpan::new(0, 20));
+  assert_eq!(*constant.value().span(), SimpleSpan::new(14, 20));
+  let ast::TypeSystemItem::Const(described) = &document.definitions()[1] else {
+    panic!("the second item is a constant");
+  };
+  assert!(described.description().is_some());
+  assert_eq!(*described.span(), SimpleSpan::new(21, 52));
+  assert!(matches!(
+    described.value().value(),
+    ast::ConstInputValue::Typed(_)
+  ));
+
+  // At the mixed root and in a module's body too.
+  let document = drive_str(
+    ast::Document::graphqlx,
+    "mod m { const X: i32 = 1 }\nconst Y: i32 = 2",
+  )
+  .expect("a constant in a module, and one at the root");
+  assert_eq!(document.definitions().len(), 2);
+  assert!(matches!(
+    document.definitions()[1],
+    ast::DocumentItem::Const(_)
+  ));
+
+  // N2 at a constant's value. At a mixed root the path is the value and the `{` the query's; at a
+  // type-system root and in a module's body the `{` is refused, as it is behind type arguments at
+  // every root. A typed value and a block read as anywhere.
+  let document = drive_str(ast::Document::graphqlx, "const D: Color = RED\n{ a: b }")
+    .expect("a constant and a query");
+  assert_eq!(document.definitions().len(), 2);
+  let span = assert_unexpected(
+    |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+    "const X: Shape = Circle { r: 1 }",
+    Expectation::BlockAtItemEnd,
+    Some(SyntacticTokenKind::LBrace),
+  );
+  assert_eq!(span, SimpleSpan::new(24, 25));
+  let span = assert_unexpected(
+    |inp| ast::Document::graphqlx(inp).map(|_| ()),
+    "mod m { const X: Shape = Circle { r: 1 } }",
+    Expectation::BlockAtItemEnd,
+    Some(SyntacticTokenKind::LBrace),
+  );
+  assert_eq!(span, SimpleSpan::new(32, 33));
+  let span = assert_unexpected(
+    |inp| ast::Document::graphqlx(inp).map(|_| ()),
+    "const X: Shape = Box<i32> { v: 1 }",
+    Expectation::BlockAtItemEnd,
+    Some(SyntacticTokenKind::LBrace),
+  );
+  assert_eq!(span, SimpleSpan::new(26, 27));
+  for text in [
+    "const X: T = U(1)",
+    "const X: T = const { Circle { r: 1 } }",
+  ] {
+    drive_str(ast::TypeSystemDocument::graphqlx, text).expect(text);
+    drive_str(ast::Document::graphqlx, text).expect(text);
+  }
+
+  // A type parameter, a missing `=` and an expression after the value are each refused.
+  let span = assert_unexpected(
+    |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+    "const MAX<T>: T = 1",
+    Expectation::ConstantColon,
+    Some(SyntacticTokenKind::LAngle),
+  );
+  assert_eq!(span, SimpleSpan::new(9, 10));
+  assert_unexpected(
+    |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+    "const X: i32",
+    Expectation::Equal,
+    None,
+  );
+  let span = assert_unexpected(
+    |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+    "const X: i32 = 1 + 2",
+    Expectation::ConstBlock,
+    Some(SyntacticTokenKind::Plus),
+  );
+  assert_eq!(span, SimpleSpan::new(17, 18));
+}
+
+/// A `type` definition is an alias where an `=` follows its name and its parameters, and an object
+/// everywhere else; an alias names a type, with a `where` clause where one is written.
+#[test]
+fn a_type_definition_is_an_alias_behind_an_equal() {
+  let document = drive_str(
+    ast::TypeSystemDocument::graphqlx,
+    "type Ids = [id!]\ntype Dict<K, V> = HashMap<K, V> where K: MapKey\ntype T implements I { a: Int }",
+  )
+  .expect("two aliases and an object");
+  let definition = |at: usize| {
+    let ast::TypeSystemItem::Definition(described) = &document.definitions()[at] else {
+      panic!("item {at} is a definition");
+    };
+    let ast::TypeSystemDefinition::Type(definition) = described.node() else {
+      panic!("item {at} is a type definition");
+    };
+    definition.clone()
+  };
+  let ast::TypeDefinition::Alias(ids) = definition(0) else {
+    panic!("an alias");
+  };
+  assert!(matches!(ids.ty(), ast::Type::List(_)));
+  assert_eq!(*ids.span(), SimpleSpan::new(0, 16));
+  let ast::TypeDefinition::Alias(dict) = definition(1) else {
+    panic!("an alias");
+  };
+  assert!(dict.where_clause().is_some());
+  assert!(matches!(definition(2), ast::TypeDefinition::Object(_)));
+
+  // At the mixed root a `{` after the alias's type is a query.
+  let document =
+    drive_str(ast::Document::graphqlx, "type A = B\n{ f }").expect("an alias and a query");
+  assert_eq!(document.definitions().len(), 2);
+}
+
+/// The rule at an item's end, row by row: a bare path and then `{` ends the default where a query may
+/// begin after the item and is refused where none may; type arguments and then `{` are refused
+/// wherever the item stands; a typed value and a block read as anywhere, and a typed object inside a
+/// block or an aggregate is a member's.
+#[test]
+fn a_typed_object_stands_at_no_items_end() {
+  // A mixed document's root: the path is the default, and the `{` the query's.
+  let document = drive_str(ast::Document::graphqlx, "scalar S = A\n{ x }").expect("two entries");
+  assert_eq!(document.definitions().len(), 2);
+  let document =
+    drive_str(ast::Document::graphqlx, "enum Color { RED } = RED\n{ x }").expect("two entries");
+  assert_eq!(document.definitions().len(), 2);
+
+  // A type-system document's root, a module's body, and a described definition at either.
+  for (text, at) in [
+    ("scalar S = A { x: 1 }", (13, 14)),
+    ("\"d\" scalar S = A { x: 1 }", (17, 18)),
+    ("union U = A | B = A { x: 1 }", (20, 21)),
+    ("interface I { a: Int } = Impl { a: 1 }", (30, 31)),
+  ] {
+    let span = assert_unexpected(
+      |inp| ast::TypeSystemDocument::graphqlx(inp).map(|_| ()),
+      text,
+      Expectation::BlockAtItemEnd,
+      Some(SyntacticTokenKind::LBrace),
+    );
+    assert_eq!(span, SimpleSpan::new(at.0, at.1), "{text}");
+  }
+  let span = assert_unexpected(
+    |inp| ast::Document::graphqlx(inp).map(|_| ()),
+    "mod m { scalar S = A { x: 1 } }",
+    Expectation::BlockAtItemEnd,
+    Some(SyntacticTokenKind::LBrace),
+  );
+  assert_eq!(span, SimpleSpan::new(21, 22));
+
+  // Type arguments and then `{`: refused at every root.
+  let span = assert_unexpected(
+    |inp| ast::Document::graphqlx(inp).map(|_| ()),
+    "scalar S = Box<i32> { v: 1 }",
+    Expectation::BlockAtItemEnd,
+    Some(SyntacticTokenKind::LBrace),
+  );
+  assert_eq!(span, SimpleSpan::new(20, 21));
+
+  // A typed value, a block, and a typed object inside a block or an aggregate read as anywhere.
+  for text in [
+    "scalar S = Url(\"x\")",
+    "scalar S = Box<i32>(1)",
+    "scalar S = const { Circle { r: 1 } }",
+    "scalar S = [Circle { r: 1 }]",
+    "scalar S = { a: Circle { r: 1 } }",
+  ] {
+    drive_str(ast::TypeSystemDocument::graphqlx, text).expect(text);
+    drive_str(ast::Document::graphqlx, text).expect(text);
+  }
+  let document =
+    drive_str(ast::TypeSystemDocument::graphqlx, "scalar S = Url(\"x\")").expect("a typed value");
+  assert!(matches!(
+    sdl_scalar(&document)
+      .default_value()
+      .map(|default| default.value()),
+    Some(ast::ConstInputValue::Typed(_))
+  ));
+
+  // The value production at an item's end, on its own: its `{` is left for what reads next.
+  let value = drive_str(syntactic::value::schema_item_value, "A").expect("a path");
+  assert!(matches!(value, ast::ConstInputValue::Enum(_)));
+  assert!(drive_str(syntactic::value::schema_item_value, "Box<i32> { v: 1 }").is_err());
+}
+
 /// A rewind across a block restores the lexer to its state before the block, so what is read after
 /// the rewind is lexed outside the block's mode: the prefixed string the block held is a name and a
 /// string again.
@@ -1730,8 +2112,8 @@ fn a_scalar_ends_on_its_where_clause_and_the_next_entry_is_its_own() {
 fn a_path_missing_its_head_or_a_segment_is_refused_by_what_it_takes() {
   // Every position that takes a path refuses a missing first name as a missing path, at the token
   // standing in its place, whether the path has a root or not: an interface after `implements` or
-  // `&`, each type a `where` predicate names, a union member, a type condition, a root operation
-  // type, an extension's name, and a rooted spread, type or enum value.
+  // `&`, each type a `where` predicate names, a type condition, a root operation type, an
+  // extension's name, and a rooted spread, type or enum value.
   for (src, found) in [
     ("scalar S implements 5", Some(SyntacticTokenKind::Int)),
     (
@@ -1746,8 +2128,6 @@ fn a_path_missing_its_head_or_a_segment_is_refused_by_what_it_takes() {
     ("scalar S where 5", Some(SyntacticTokenKind::Int)),
     ("scalar S<A> where A: 5", Some(SyntacticTokenKind::Int)),
     ("scalar S<A> where A: B & 5", Some(SyntacticTokenKind::Int)),
-    ("union U = 5", Some(SyntacticTokenKind::Int)),
-    ("union U = A | 5", Some(SyntacticTokenKind::Int)),
     ("fragment F on 5 { f }", Some(SyntacticTokenKind::Int)),
     ("{ ... on 5 { f } }", Some(SyntacticTokenKind::Int)),
     ("schema { query: 5 }", Some(SyntacticTokenKind::Int)),
@@ -1761,6 +2141,16 @@ fn a_path_missing_its_head_or_a_segment_is_refused_by_what_it_takes() {
       src,
       Expectation::Path,
       found,
+    );
+  }
+
+  // A union member is a type, so a missing one is refused as a missing type.
+  for src in ["union U = 5", "union U = A | 5"] {
+    assert_unexpected(
+      |inp| ast::Document::graphqlx(inp).map(|_| ()),
+      src,
+      Expectation::Type,
+      Some(SyntacticTokenKind::Int),
     );
   }
 
@@ -2018,6 +2408,425 @@ fn complete_document_rejects_descriptions_before_use_items_and_extensions() {
   );
 }
 
+/// The bound on what the probes on valid input lex again, counted by the offset of each token
+/// (Codex #323 R5, R6): over long trivia at every site a probe reads past the cache from, no token
+/// is lexed more than twice, a member whose `:` or `=>` stands behind its name or its string lexes
+/// nothing again, and every other probe lexes again no more than the trivia it reads past the
+/// cache and the tokens that are no trivia it asks of: at most four in a run, where the probes at
+/// the run's heads share one frontier, so a head behind another's read reads nothing again; the
+/// one an item's end or a `use` path asks of; and behind a `where` clause's predicate the head's
+/// token behind it, and behind an item's keyword with a `<` behind it the arguments and the token
+/// behind them, in one look-ahead. A run of heads longer than the look-ahead's cap is read whole by
+/// the probe at its first head, since no cap cuts an item's head's read short of the decisions it
+/// is made for, and every probe behind reads the frontier (Codex #323 R8). See
+/// `nothing_a_block_holds_is_lexed_twice_in_either_layer` for where the bound is stated, and
+/// al8n/tokora#401 for what would let it go.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn the_probes_lex_each_token_at_most_twice() {
+  use super::lossless::{parse_document, recover::relex};
+
+  const GAP: usize = 40;
+  let gap = " ".repeat(GAP);
+  // Codex #323 R8: a run of 260 values named like an item's keyword, four blanks apart, longer than
+  // the look-ahead's cap: the probe at the first reads every blank and value behind it and the
+  // `]`, once, and no probe reads any of them again.
+  const VALUES: usize = 260;
+  let values: std::vec::Vec<&str> = (0..VALUES).map(|_| "type").collect();
+  let long_run = format!("const C: T = [{}]", values.join("    "));
+  let cases: [(&str, String, usize); 16] = [
+    // A run: a list's member named like an item's keyword, the next member behind the gap.
+    ("run", format!("const C: T = [type{gap}scalar]"), GAP + 4),
+    // A run of type arguments.
+    (
+      "type arguments",
+      format!("type A = Box<type{gap}::T>"),
+      GAP + 4,
+    ),
+    // Members, whose `:` or `=>` stands behind the gap.
+    ("object field", format!("const C: T = {{type{gap}: 1}}"), 0),
+    (
+      "map key",
+      format!("const C: T = map!{{type::K{gap}=> 1}}"),
+      0,
+    ),
+    ("argument", format!("scalar S @d(type{gap}: 1)"), 0),
+    (
+      "argument definition",
+      format!("directive @d(type{gap}: Int) on FIELD"),
+      0,
+    ),
+    (
+      "described argument definition",
+      format!("directive @d(\"doc\" type{gap}: Int) on FIELD"),
+      0,
+    ),
+    // The item end's `=` probe, the gap between two items.
+    ("item end", format!("enum E {{ A }}{gap}scalar S"), GAP + 1),
+    // The `where` clause's window, the gap behind a predicate's name.
+    (
+      "where",
+      format!("type A<T, U> = T where T: B U{gap}: C"),
+      GAP + 1,
+    ),
+    // A `use` path's window, the gap behind its `::`.
+    ("use", format!("use a::{gap}b"), GAP + 1),
+    // A `where` clause's second predicate, whose type takes arguments: the look-ahead reads its
+    // name and the `<` behind it, and the predicate is read committed, so the gap behind the
+    // arguments is lexed once.
+    (
+      "where arguments",
+      format!("type A<T> = T where T: B T<U>{gap}: C"),
+      4,
+    ),
+    // Codex #323 R6: two adjacent members of a run named like an item's keyword, the gap behind
+    // the second. The probe at the first reads across the gap, and the probe at the second reads
+    // what the first read, through the run's frontier.
+    (
+      "adjacent run",
+      format!("const C: T = [type type{gap}X]"),
+      GAP + 4,
+    ),
+    // A run of strings, each a description an item may stand behind: one probe reads the three
+    // behind the first across their gaps, and every probe behind it reads the frontier.
+    (
+      "strings",
+      format!("const C: T = [\"a\"{gap}\"b\"{gap}\"c\"{gap}\"d\"]"),
+      3 * GAP + 4,
+    ),
+    // A map's key that is a string, whose `=>` stands behind the gap: read by the speculation
+    // that keeps what it read.
+    (
+      "string key",
+      format!("const C: T = map!{{\"k\"{gap}=> 1}}"),
+      0,
+    ),
+    // Codex #323 R6: a fragment with type parameters behind a `where` clause, the gap between its
+    // keyword and its `<`. One look-ahead reads the keyword, the arguments and the name behind
+    // them, and the fragment reads them once more.
+    (
+      "where fragment",
+      format!("type A<T> = T where T: B fragment{gap}<U> F on Q {{ f }}"),
+      GAP + 5,
+    ),
+    ("long run", long_run, (VALUES - 1) * 5 + 1),
+  ];
+  for (site, text, bound) in cases {
+    let _ = relex::take();
+    let tree = parse_document(&text);
+    let read = relex::take();
+    assert!(
+      tree.diagnostics().is_empty(),
+      "{site}: a valid text: {:?}",
+      tree.diagnostics()
+    );
+    let mut again = 0usize;
+    for token in tree
+      .syntax()
+      .descendants_with_tokens()
+      .filter_map(|element| element.into_token())
+    {
+      let range = token.text_range();
+      let (start, end) = (usize::from(range.start()), usize::from(range.end()));
+      let times = read
+        .iter()
+        .filter(|(_, from, to)| *from <= start && end <= *to)
+        .count();
+      assert!(
+        times <= 1,
+        "{site}: the token at {start}..{end} is lexed {} times: {read:?}",
+        times + 1
+      );
+      again += times;
+    }
+    assert!(
+      again <= bound,
+      "{site}: {again} tokens lexed again, past the bound {bound}: {read:?}"
+    );
+  }
+}
+
+/// A map's key whose entry, nested inside the key, has no `=>` costs the parse work linear in the
+/// depth (Codex #323 R6). Each level is `map!{ type(…) => 1 }` around an innermost `map!{ 1 2 }`,
+/// whose entry has no `=>`: a speculation that read a key's whole value would give it back at the
+/// key around the error and read it again behind every key around that, twice the work per level.
+/// Read from depth 1 to 16, the least produce-event budget under which the parse reads as it reads
+/// with none grows by no more at any level than twice its first step, and stays under four events
+/// a lexeme.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn a_nested_keys_missing_arrow_costs_work_linear_in_the_depth() {
+  use smear_lexer::limits::LosslessLimits;
+
+  use super::lossless::parse_document_with_limits;
+
+  // Two brackets a level, past the default nesting ceiling at depth 12.
+  const NESTING: usize = 64;
+  let mut least: Vec<usize> = Vec::new();
+  for depth in 1..=16usize {
+    let mut value = String::from("map!{ 1 2 }");
+    for _ in 0..depth {
+      value = format!("map!{{ type({value}) => 1 }}");
+    }
+    let text = format!("const C: T = {value}");
+    let limits = LosslessLimits::with_max_nesting_depth(NESTING);
+    let unbounded = parse_document_with_limits(&text, limits);
+    assert!(
+      !unbounded.diagnostics().is_empty(),
+      "depth {depth}: the missing `=>` is reported"
+    );
+    let lexemes = unbounded
+      .syntax()
+      .descendants_with_tokens()
+      .filter(|element| element.as_token().is_some())
+      .count();
+    let reads = |max: usize| {
+      parse_document_with_limits(&text, limits.with_max_produce_events(max)).diagnostics()
+        == unbounded.diagnostics()
+    };
+    let (mut refused, mut read) = (0usize, 4 * lexemes + 64);
+    assert!(
+      reads(read),
+      "depth {depth}: reads under four events a lexeme"
+    );
+    while read - refused > 1 {
+      let mid = refused + (read - refused) / 2;
+      if reads(mid) {
+        read = mid;
+      } else {
+        refused = mid;
+      }
+    }
+    least.push(read);
+  }
+  let first = least[1].saturating_sub(least[0]);
+  assert!(first > 0, "a level costs work: {least:?}");
+  for (level, pair) in least.windows(2).enumerate() {
+    assert!(
+      pair[1] > pair[0] && pair[1] - pair[0] <= 2 * first,
+      "depth {}: a level costs {} events against {first} at the first: {least:?}",
+      level + 2,
+      pair[1].saturating_sub(pair[0])
+    );
+  }
+}
+
+/// Codex #323 R7 and R11, a bound on malformed input: a shorthand query behind `depth` lists left
+/// open in front of its `{` is asked once in all, at every depth. The innermost list asks whether
+/// the `}` that balances it is there; each list enclosing it reuses that decision, made at the
+/// same offset, instead of reading the query ahead again. The query's last name is read once, not
+/// once per open list; past the cap, no probe reads more than the cap allows.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn nested_open_lists_ask_a_shorthand_query_once_in_total() {
+  use super::{
+    kinds::SyntaxKind as K,
+    lossless::{
+      parse_document,
+      recover::{LOOK_AHEAD_CAP, relex},
+    },
+  };
+
+  for depth in 1..=8usize {
+    let text = format!("type A = {}T {{ a b c d longName }}", "[".repeat(depth));
+    let _ = relex::take();
+    let _ = parse_document(&text);
+    let read = relex::take();
+    let at = text.find("longName").expect("the query's last name");
+    let times = read
+      .iter()
+      .filter(|(site, from, to)| {
+        *site == "shorthand" && *from <= at && at + "longName".len() <= *to
+      })
+      .count();
+    assert_eq!(times, 1, "{depth} open lists: {read:?}");
+  }
+
+  let names: std::vec::Vec<String> = (0..300).map(|index| format!("f{index}")).collect();
+  for depth in [1usize, 4, 8] {
+    let text = format!("type A = {}T {{ {} }}", "[".repeat(depth), names.join(" "));
+    let _ = relex::take();
+    let tree = parse_document(&text);
+    let read = relex::take();
+    let significant: std::vec::Vec<(usize, usize)> = tree
+      .syntax()
+      .descendants_with_tokens()
+      .filter_map(|element| element.into_token())
+      .filter(|token| {
+        !matches!(
+          token.kind(),
+          K::Space | K::Tab | K::Newline | K::Comma | K::Comment | K::Bom
+        )
+      })
+      .map(|token| {
+        let range = token.text_range();
+        (usize::from(range.start()), usize::from(range.end()))
+      })
+      .collect();
+    let mut total = 0usize;
+    for (_, from, to) in read.iter().filter(|(site, ..)| *site == "shorthand") {
+      let tokens = significant
+        .iter()
+        .filter(|(start, end)| *from <= *start && *end <= *to)
+        .count();
+      assert!(
+        tokens <= LOOK_AHEAD_CAP + 1,
+        "{depth} open lists: a probe read {tokens} tokens"
+      );
+      total += tokens;
+    }
+    assert!(
+      total <= depth * (LOOK_AHEAD_CAP + 1),
+      "{depth} open lists read {total} tokens again"
+    );
+  }
+}
+
+/// Codex #323 R9, a bound on valid input: a loop's frontier is searched from where its last head
+/// stood, so a list of `n` names an item's head may stand at costs lookups linear in `n`, not
+/// `n log n`. Each doubling of the list at most doubles the comparisons the lookups make, and no
+/// list costs more than a fixed number a head.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn a_frontier_is_searched_from_the_last_head_so_a_list_costs_linear_lookups() {
+  use super::lossless::{parse_document, recover::compares};
+
+  let mut costs: std::vec::Vec<(usize, usize)> = std::vec::Vec::new();
+  for names in [256usize, 512, 1024, 2048] {
+    let values: std::vec::Vec<&str> = (0..names).map(|_| "type").collect();
+    let text = format!("const C: T = [{}]", values.join(" "));
+    let _ = compares::take();
+    let tree = parse_document(&text);
+    let compared = compares::take();
+    assert!(
+      tree.diagnostics().is_empty(),
+      "{names} names: a valid text: {:?}",
+      tree.diagnostics()
+    );
+    assert!(
+      compared <= 10 * names,
+      "{names} names: {compared} comparisons, more than ten a head"
+    );
+    costs.push((names, compared));
+  }
+  for pair in costs.windows(2) {
+    assert!(
+      pair[1].1 <= 2 * pair[0].1 + 32,
+      "doubling {} names to {} more than doubled the comparisons: {costs:?}",
+      pair[0].0,
+      pair[1].0
+    );
+  }
+}
+
+/// Codex #323 R9: a constant that misses its `:` in front of an item decides once where the item
+/// starts, and leaves it to the document. `const C` and `scalar scalar` three times: the head of
+/// the first scalar is read by the one probe, which reads the six tokens behind it past the peek
+/// window once, and no other probe reads any of them, so each token is lexed once by a probe and
+/// once by the parse.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn a_constant_missing_its_colon_in_front_of_an_item_probes_the_items_once() {
+  use super::lossless::{parse_document, recover::relex};
+
+  let text = format!("const C {}", "scalar scalar ".repeat(3));
+  let _ = relex::take();
+  let tree = parse_document(&text);
+  let read = relex::take();
+  assert!(
+    !tree.diagnostics().is_empty(),
+    "the missing `:` is reported"
+  );
+  let last = text.rfind("scalar").expect("the last name");
+  let times = read
+    .iter()
+    .filter(|(_, from, to)| *from <= last && last + "scalar".len() <= *to)
+    .count();
+  assert!(times <= 1, "the last token is read {times} times: {read:?}");
+}
+
+/// Codex #323 R10: a constant that misses its `:` decides where an item starts from the head's
+/// own tokens, and chains no look-ahead behind them: its frontier is discarded after the one
+/// decision, so a run of such constants must not rescan the suffix once each. `const const`
+/// forty times and a long comment behind them: each token behind, the comment among them, is
+/// lexed by at most one probe and by the parse.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn consecutive_constants_missing_their_colons_lex_the_suffix_at_most_twice() {
+  use super::lossless::{parse_document, recover::relex};
+
+  let comment = format!("# {}", "x".repeat(200));
+  let text = format!("{}{comment}", "const const ".repeat(40));
+  let _ = relex::take();
+  let tree = parse_document(&text);
+  let read = relex::take();
+  assert!(
+    !tree.diagnostics().is_empty(),
+    "the missing `:` is reported"
+  );
+  for (what, at, len) in [
+    (
+      "the last `const`",
+      text.rfind("const").expect("the last keyword"),
+      "const".len(),
+    ),
+    (
+      "the comment",
+      text.rfind('#').expect("the comment"),
+      comment.len(),
+    ),
+  ] {
+    let times = read
+      .iter()
+      .filter(|(_, from, to)| *from <= at && at + len <= *to)
+      .count();
+    assert!(
+      times <= 2,
+      "{what} is lexed {times} times: {} reads",
+      read.len()
+    );
+  }
+}
+
+/// Codex #323 R11: nested list types left unclosed unwind at the one head of the item behind them,
+/// and each asks whether it ends there. The decision is read once and shared, so the comment
+/// behind the `scalar scalar` run is read no more times behind eight lists than behind one.
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn nested_unclosed_list_types_decide_where_the_item_starts_once() {
+  use super::lossless::{parse_document, recover::relex};
+
+  let comment = format!("# {}", "x".repeat(200));
+  let mut reads: std::vec::Vec<(usize, usize)> = std::vec::Vec::new();
+  for depth in [1usize, 2, 4, 8] {
+    let text = format!(
+      "type A = {}T {}{comment}",
+      "[".repeat(depth),
+      "scalar scalar ".repeat(3)
+    );
+    let _ = relex::take();
+    let tree = parse_document(&text);
+    let read = relex::take();
+    assert!(
+      !tree.diagnostics().is_empty(),
+      "{depth} open lists: the missing `]` is reported"
+    );
+    let at = text.rfind('#').expect("the comment");
+    let times = read
+      .iter()
+      .filter(|(_, from, to)| *from <= at && at + comment.len() <= *to)
+      .count();
+    reads.push((depth, times));
+  }
+  let first = reads[0].1;
+  for (depth, times) in &reads {
+    assert!(
+      *times <= first,
+      "{depth} open lists read the comment {times} times, one list {first}: {reads:?}"
+    );
+  }
+}
+
 /// Each valid entry of the GraphQLx corpus, `smear/tests/corpusx`, as `(name, text)`, in name
 /// order.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -2043,9 +2852,10 @@ fn valid_corpus() -> Vec<(String, String)> {
 
 /// What each layer spends past the lexemes `text` holds, read through the mixed root: the
 /// lossless layer's least produce-event budget under which the text parses clean, less every
-/// lexeme its tree holds, and the syntactic layer's token budget when the document's production
-/// returns, less the tree's lexemes that are no trivia. Whether the text writes a block is the
-/// third, and whether it writes a `use` item or a `where` clause the fourth.
+/// lexeme its tree holds and less what its look-aheads at an item's end lexed, and the syntactic
+/// layer's token budget when the document's production returns, less the tree's lexemes that are
+/// no trivia. Whether the text writes a block is the third, and whether it writes a `use` item or
+/// a `where` clause the fourth.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool, bool) {
   use smear_lexer::limits::LosslessLimits;
@@ -2055,7 +2865,11 @@ fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool, bool) 
     lossless::{parse_document, parse_document_with_limits},
   };
 
+  // What the look-aheads at an item's end lex, read apart over one parse: each is held by its debug
+  // assertion to the trivia in front of the head and the head, which the parse then reads again.
+  let _ = super::lossless::value::item_end::take();
   let tree = parse_document(text);
+  let item_end = super::lossless::value::item_end::take();
   assert!(tree.diagnostics().is_empty(), "{name}: a valid entry");
   let lexemes = tree
     .syntax()
@@ -2111,7 +2925,36 @@ fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool, bool) 
   )
   .unwrap_or_else(|errors| panic!("{name}: a valid entry: {errors:?}"));
 
-  (read - lexemes, spent - significant, blocked, looks_ahead)
+  (
+    read - lexemes - item_end,
+    spent - significant,
+    blocked,
+    looks_ahead,
+  )
+}
+
+/// The plant behind the look-ahead at an item's end: widened to read one token more than the
+/// trivia in front of the head and the head, it crosses what the read behind it does not, and its
+/// debug assertion refuses it. Here the head is the name `x`, behind which the widened look-ahead
+/// finds the `=` it decides on, so the read behind it must cross what it crossed.
+#[cfg(all(feature = "rowan_0_17", feature = "std", debug_assertions))]
+#[test]
+#[should_panic(expected = "the look-ahead at an item's end read more")]
+fn a_widened_item_end_look_ahead_is_refused() {
+  use super::lossless::{parse_type_system_document, value::item_end};
+
+  /// Narrows the look-ahead again however the parse ends, so that no other test on this thread
+  /// meets the plant.
+  struct Narrow;
+  impl Drop for Narrow {
+    fn drop(&mut self) {
+      item_end::widen(false);
+    }
+  }
+
+  let _narrow = Narrow;
+  item_end::widen(true);
+  let _ = parse_type_system_document("enum E { A } x = A");
 }
 
 /// Nothing a block holds is lexed twice, in either layer: over every valid entry of the corpus, what
@@ -2120,25 +2963,79 @@ fn spent_past_the_lexemes(name: &str, text: &str) -> (usize, usize, bool, bool) 
 /// mode at once: a `-` touching a number, one token outside the block's mode and two in it, and a
 /// block of operators in a list, followed by a comma that is trivia outside it.
 ///
+/// # What the lossless count leaves out, and why it still pins a block
+///
+/// The lossless layer decides at an item's end, behind a definition's last part and behind an
+/// item's value, by a look-ahead it gives back, whether a default or an expression follows: it
+/// lexes the trivia in front of the head and the head, and the parse lexes them again. Its count
+/// leaves out what those look-aheads lexed, and nothing else: each is held by its debug assertion
+/// to the trivia and the head the read behind it crosses, so what is left out is never a block's
+/// text, and every other look-ahead still counts against the constant, so one that lexed a block
+/// twice still fails it. `a_widened_item_end_look_ahead_is_refused` proves the assertion fires.
+///
 /// # The entries the count leaves out
 ///
 /// An entry that writes a `use` item or a `where` clause is no reading at all. The lossless layer
 /// lexes some of their tokens twice, through the look-ahead those two forms are read with, which has
 /// nothing to do with a block: the entries with neither spend one constant past their lexemes, and
 /// those with either spend two to five more, by how often they look ahead. So the count runs over
-/// the entries with neither, which is every entry that writes a block. A count by the offset of each
-/// item lexed would read the others too, and is not built.
+/// the entries with neither, which is every entry that writes a block.
+///
+/// # The bound on what a probe lexes again
+///
+/// What this count leaves out is bounded, and the bound is its own test,
+/// `the_probes_lex_each_token_at_most_twice`, which counts by the offset of each token what the
+/// probes read past the cache and gave back. On valid input a member whose `:` or `=>` stands
+/// behind its name, a header list's argument, an object's field or a map's key, a string among
+/// them, is read once by a speculation that keeps what it read, and lexes nothing again. Every
+/// other probe reads past the cache at most once: a run's, which reads the tokens that are no
+/// trivia it may ask of, at most four, and the trivia among them, in one look-ahead that stops at
+/// the token that settles it, and the probes at the run's later heads read what it read through
+/// the run's frontier; the item end's `=` probe, which reads the trivia between an item's end and
+/// the next significant token, and that token; a `use` path's window, which reads the trivia
+/// behind a `::` and the token behind it; and the `where` clause's look-ahead, which reads the
+/// trivia behind a predicate's head and the token behind it, and behind an operation's or a
+/// fragment's keyword with a `<` behind it the arguments and the token behind them. So no token
+/// is lexed more than twice, and the work stays linear in the text. On malformed input alone, a
+/// shorthand query's `{` behind lists left open is read ahead once in all, at most the look-ahead's
+/// cap: `nested_open_lists_ask_a_shorthand_query_once_in_total`.
+/// al8n/tokora#401, a CST finish-at-mark or deferred-trivia API, is what would let the run and the
+/// item end lex nothing again.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
   use std::collections::BTreeMap;
 
+  // The valid entries that hold a block beside a look-ahead the count cannot read apart, a `where`
+  // clause, each with its block's text: the entry is left out of the count, and its block is
+  // measured as a pin in its place. Each entry must still hold both, and the text must be its own.
+  const LOOKS_AHEAD_BESIDE_A_BLOCK: &[(&str, &str)] = &[(
+    "valid_x_definition_defaults.graphqlx",
+    "interface J { a: i32 } = const { Impl { a: 1 } }",
+  )];
+
   let mut lossless: BTreeMap<usize, Vec<String>> = BTreeMap::new();
   let mut syntactic: BTreeMap<usize, Vec<String>> = BTreeMap::new();
   let mut blocks = Vec::new();
+  let mut exempted = Vec::new();
   for (name, text) in valid_corpus() {
     let (past_lossless, past_syntactic, blocked, looks_ahead) =
       spent_past_the_lexemes(&name, &text);
+    let exemption = LOOKS_AHEAD_BESIDE_A_BLOCK
+      .iter()
+      .find(|(entry, _)| *entry == name);
+    if let Some((_, block)) = exemption {
+      assert!(
+        looks_ahead && blocked,
+        "{name}: it no longer holds both a look-ahead and a block, so remove the exemption"
+      );
+      assert!(
+        text.contains(block),
+        "{name}: the pinned block `{block}` is no longer the entry's text"
+      );
+      exempted.push(name);
+      continue;
+    }
     if looks_ahead {
       assert!(
         !blocked,
@@ -2156,10 +3053,20 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
       syntactic.entry(past_syntactic).or_default().push(name);
     }
   }
+  assert_eq!(
+    exempted.len(),
+    LOOKS_AHEAD_BESIDE_A_BLOCK.len(),
+    "an exempted entry is no longer in the corpus, so remove the exemption: {exempted:?}"
+  );
   for pin in [
     "input I { a: Int = const {-1} }",
     "input I { a: [Int] = [const { 1 + 2 }, 3] }",
-  ] {
+    // At an item's end: the `-1` behind the `{` lexes one way in a block and another outside.
+    "const X: i32 = const {-1}",
+  ]
+  .into_iter()
+  .chain(LOOKS_AHEAD_BESIDE_A_BLOCK.iter().map(|(_, block)| *block))
+  {
     let (past_lossless, past_syntactic, blocked, _) = spent_past_the_lexemes(pin, pin);
     assert!(blocked, "{pin}");
     blocks.push((pin.to_string(), past_lossless, past_syntactic));

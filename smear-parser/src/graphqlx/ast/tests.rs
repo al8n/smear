@@ -138,3 +138,70 @@ fn each_value_enum_is_the_size_of_its_largest_payload_and_a_tag() {
     "the constant input value"
   );
 }
+
+/// The item carriers part 3 moves, each pinned at the size its fields make, so that a default added
+/// to one shows as the eight bytes of its `Option<Box<…>>` and nothing more.
+///
+/// The fields, at `&str` on a 64-bit target: a span is 16 bytes; a `Name` 40 (its status, span and
+/// slice); a string literal 88, and its `Option` the same through the literal's niche; a
+/// `DefinitionName` 96 (a span, a name and an optional parameter list); a `Type` 136, its path's;
+/// and every clause that is a span and a list, an `implements` clause, a directive list, an
+/// argument list, a `where` clause, an enum's values, 40, and its `Option` the same. A constrained
+/// body is 96: a span, an optional `where` clause and its own 40.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn each_item_carrier_is_the_size_its_fields_make() {
+  use super::{
+    DocumentItem, EnumTypeDefinition, FieldDefinition, InterfaceTypeDefinition,
+    ScalarTypeDefinition, TypeDefinition, TypeSystemItem, UnionTypeDefinition,
+  };
+
+  assert_eq!(
+    [
+      ("field", core::mem::size_of::<FieldDefinition<&str>>()),
+      ("scalar", core::mem::size_of::<ScalarTypeDefinition<&str>>()),
+      ("enum", core::mem::size_of::<EnumTypeDefinition<&str>>()),
+      ("union", core::mem::size_of::<UnionTypeDefinition<&str>>()),
+      (
+        "interface",
+        core::mem::size_of::<InterfaceTypeDefinition<&str>>()
+      ),
+      (
+        "type definition",
+        core::mem::size_of::<TypeDefinition<&str>>()
+      ),
+      (
+        "type-system item",
+        core::mem::size_of::<TypeSystemItem<&str>>()
+      ),
+      ("document item", core::mem::size_of::<DocumentItem<&str>>()),
+    ],
+    [
+      // A span and an optional description around a span, a name, an optional argument list, a
+      // type, an optional boxed default and an optional directive list:
+      // 16 + 88 + 16 + 40 + 40 + 136 + 8 + 40.
+      ("field", 384),
+      // A span, a definition name, an optional `implements` clause, directive list and `where`
+      // clause, and an optional boxed default: 16 + 96 + 3 × 40 + 8.
+      ("scalar", 240),
+      // The same, with an optional value list in place of the `where` clause.
+      ("enum", 240),
+      // A span, a definition name, an optional `implements` clause and directive list, an optional
+      // constrained member list, and an optional boxed default: 16 + 96 + 2 × 40 + 96 + 8.
+      ("union", 296),
+      // The same, with an optional constrained field list in place of the members.
+      ("interface", 296),
+      // A tag beside the largest of its six payloads, an interface or a union, at 296: no payload
+      // offers a niche the five others fit around.
+      ("type definition", 304),
+      // A described definition, which is the largest payload: a span, an optional description and
+      // a type-system definition of 304, its type definition's, whose tag is the niche a 296-byte
+      // directive definition fits behind. A niche of the described definition is one the other
+      // three payloads fit beside.
+      ("type-system item", 408),
+      // A described definition again, whose definition may now be executable: a fragment's 448
+      // bytes are the largest payload, and its niche is the one the others fit behind.
+      ("document item", 552),
+    ],
+  );
+}

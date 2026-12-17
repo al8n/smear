@@ -11,6 +11,8 @@ definition_parser!(
   InputFieldsDefinition<GraphqlxSlice<'inp, Src>>,
   [contextual, expressions],
   {
+    // `{}` is refused at its `}`, where the lossless layer reports it (Codex #323 R15).
+    refuse_empty_delimited(inp, Delimiters::Braces, Expectation::Name)?;
     input_value_definition
       .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
       .at_least(1)
@@ -37,7 +39,7 @@ definition_parser!(
   }
 );
 
-pub(super) fn input_object_after_keyword<'inp, Src, Ctx>(
+pub(super) fn input_object_after_keyword<'inp, Src, Ctx, const QUERIES: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
 ) -> Result<InputObjectTypeDefinition<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
@@ -62,7 +64,7 @@ where
   let implements: Option<ImplementInterfaces<GraphqlxSlice<'inp, Src>>> =
     try_implements(inp)?.into();
   let directives = optional_const_directives(inp)?;
-  let where_clause = match try_where_clause(inp)? {
+  let where_clause = match try_where_clause_before::<Src, Ctx, QUERIES>(inp)? {
     ParseAttempt::Accept(where_clause) => Some(where_clause),
     ParseAttempt::Decline => None,
   };
@@ -81,6 +83,7 @@ where
     }
     (None, ParseAttempt::Decline) => None,
   };
+  refuse_derived_default(inp)?;
   Ok(InputObjectTypeDefinition::new(
     SimpleSpan::new(start, inp.span().end()),
     name,
@@ -103,7 +106,7 @@ definition_parser!(
   [contextual, expressions],
   {
     let start = take_contextual_keyword(inp, ContextualKeyword::Input)?.start();
-    input_object_after_keyword(inp, start)
+    input_object_after_keyword::<Src, Ctx, true>(inp, start)
   }
 );
 

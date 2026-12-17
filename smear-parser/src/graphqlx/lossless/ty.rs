@@ -37,8 +37,8 @@ use super::coverage::node;
 use super::{
   GraphqlxLosslessInput, recover,
   recover::{
-    ANGLE_CLOSER_HEADS, LIST_CLOSER_HEADS, Owners, PATH_HEADS, TYPE_HEADS, closes_enclosing_block,
-    is_closer, opener_span, starts_type,
+    ANGLE_CLOSER_HEADS, Goes, LIST_CLOSER_HEADS, Of, Owners, PATH_HEADS, Policy, TYPE_HEADS,
+    closes_enclosing_block, is_closer, opener_span, starts_type,
   },
   trivia::{eat_if, expect, peek_kind},
   value::block_junk,
@@ -46,17 +46,17 @@ use super::{
 
 use crate::lossless::{lossless_drivers, lossless_production};
 
-/// Where a type is read. The three readings part in two places only: at the end of input, where an
-/// executable document's type arguments still ask for their first type, and inside a block, where
-/// what the productions around a typed form read next is left to them.
+/// Where a type is read. The three readings part in one place only: inside a block, where what the
+/// productions around a typed form read next is left to them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypeAt {
-  /// An executable document's type: type arguments ask for their first type at the end of input
-  /// too, so the end is reported where that type should stand, before the `<` unclosed.
+  /// An executable document's type. Its type arguments read as a schema's do at the end of input:
+  /// the `<` is reported unclosed first, as the syntactic layer reports it (Codex #323 R11).
   Executable,
   /// A type-system definition's type, or a schema value's typed form outside a block: type
-  /// arguments ask for their first type only where a token stands.
-  Schema,
+  /// arguments ask for their first type only where a token stands. It carries the items the loop
+  /// around its item reads, which a list left open in it may leave to that loop.
+  Schema(Policy),
   /// A typed form's type inside a `const { … }` block, as [`Schema`](Self::Schema) reads one, with
   /// what the productions around the form read next.
   Block(Owners),
@@ -67,7 +67,16 @@ impl TypeAt {
   const fn owners(self) -> Option<Owners> {
     match self {
       Self::Block(owners) => Some(owners),
-      Self::Executable | Self::Schema => None,
+      Self::Executable | Self::Schema(_) => None,
+    }
+  }
+
+  /// The items the loop around a schema position's item reads, which a list left open in it may
+  /// leave to that loop; at no other position does a list ask.
+  pub(crate) const fn policy(self) -> Option<Policy> {
+    match self {
+      Self::Schema(policy) => Some(policy),
+      Self::Executable | Self::Block(_) => None,
     }
   }
 
@@ -76,6 +85,27 @@ impl TypeAt {
   const fn with(self, kind: Kind) -> Self {
     match self {
       Self::Block(owners) => Self::Block(owners.with(kind)),
+      other => other,
+    }
+  }
+
+  /// Whether an executable definition may start behind the definition whose type is read here: at
+  /// an executable document's root, and at a mixed root outside a module's body. Only there may a
+  /// name spelled like an operation's or a fragment's keyword, with a `<` behind it, behind a
+  /// `where` clause's predicate, head the item behind the clause (Codex #323 R8).
+  pub(crate) const fn executable_follows(self) -> bool {
+    match self {
+      Self::Executable => true,
+      Self::Schema(policy) => policy.executable_follows(),
+      Self::Block(_) => false,
+    }
+  }
+
+  /// This position where no item starts: a schema's, under its policy inside a body, which every
+  /// recovery inside it reads as no item's head.
+  pub(crate) const fn without_items(self) -> Self {
+    match self {
+      Self::Schema(policy) => Self::Schema(policy.in_body()),
       other => other,
     }
   }
@@ -121,9 +151,23 @@ lossless_production! {
   /// `Tilde`, a `Caret` or a `DotDot`. That is why there is no separate node for the root — a node
   /// whose entire content is the root's two tokens says nothing the tokens do not.
   ///
-  /// **A `::` is not a head.** It only joins two segments, so a path never starts with one, and a
-  /// caller that dispatches here on a `::` gets the `expect`'s refusal of a missing name.
+  /// **A `::` is not a head.** It only joins two segments, so a path never starts with one. A
+  /// caller that dispatches here on a `::` gets it refused as the syntactic layer's `path_root`
+  /// refuses it, `leading-path-separator` at the `::`, which is taken alone into an `Error` node in
+  /// front of the path, and the path behind it read; with no name or root behind it the path is
+  /// not read at all (Codex #323 R5). So every path position, a bound, an interface, a directive's
+  /// name, a type condition and an extension's target among them, has one code at a leading `::`.
   fn path<'inp, Src, Ctx>(inp) {
+    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::PathSeparator) {
+      recover::report_leading_separator::<Src, Ctx>(inp)?;
+      recover::skip_one::<Src, Ctx>(inp)?;
+      if !matches!(
+        peek_kind::<Src, Ctx>(inp)?,
+        Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret)
+      ) {
+        return Ok(());
+      }
+    }
     peek_kind::<Src, Ctx>(inp)?;
     node(
       K::Path.raw(),
@@ -139,16 +183,16 @@ lossless_production! {
 
   /// `< Type (Type)* >` — the arguments applied to a path.
   ///
-  /// Nonempty: `graphqlx/syntactic/ty.rs:86` is `.at_least(1)`, so `Foo<>` is an error rather than
-  /// a path with no arguments. The first element is parsed first and the loop handles the rest,
-  /// which is what makes the emptiness a diagnostic instead of a silently accepted shape.
+  /// Nonempty: the syntactic layer's `refuse_empty_angles` refuses `Foo<>` at its `>`, an unexpected
+  /// token against a type, at every depth and in every position a type argument list stands, so
+  /// `Foo<>` is an error rather than a path with no arguments. The first element is parsed first
+  /// and the loop handles the rest, which is what makes the emptiness a diagnostic instead of a
+  /// silently accepted shape, reported at the same `>`.
   ///
-  /// Where `at` is a schema's or a block's, the first element is asked for only where a token
-  /// stands. At the end of input the loop then meets the end and reports the `<` unclosed, which
-  /// is what the syntactic driver reports there, at every depth: a type asked for at the end of
-  /// input would report the end first, and the two layers' first errors would part. An executable
-  /// document's type asks for it at the end too and reports the end first, so the executable
-  /// grammar's first error there does not move with the schema's.
+  /// The first element is asked for only where a token stands, at every `at`. At the end of input
+  /// the loop then meets the end and reports the `<` unclosed, which is what the syntactic driver
+  /// reports there, at every depth: a type asked for at the end of input would report the end
+  /// first, and the two layers' first errors would part (Codex #323 R11).
   ///
   /// A `}` of a block around the list ends it unclosed, by [`closes_enclosing_block`]:
   /// `type T { f: Box<Int }` keeps the fields' brace for the fields, and the definitions after
@@ -159,7 +203,11 @@ lossless_production! {
   /// braces, so it leaves those as it leaves a `}`, with its `>` reported missing, and its junk is
   /// the block's, read by `value.rs`'s `block_junk` with the `>` beside them. Outside a block it is
   /// main's.
-  fn type_generics<'inp, Src, Ctx>(inp, at: TypeAt) {
+  fn type_generics_in<'inp, Src, Ctx>(
+    inp,
+    at: TypeAt,
+    decided: &mut recover::Decided<'inp, Src>,
+  ) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -168,12 +216,46 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::LAngle)?;
         let open = opener_span(inp.span().end());
         let open_at: usize = inp.state().brace_depth();
+        let opened: usize = inp.state().depth();
         let block = at.owners();
         let inside = at.with(Kind::RAngle);
+        let mut frontier = recover::Frontier::default();
+        // In a schema position the list ends in front of an item's head before its first type as
+        // behind any other, where its types cannot go on: `Box<type B = T` keeps the alias `B`.
+        if let Some(policy) = at.policy()
+          && matches!(
+            peek_kind::<Src, Ctx>(inp)?,
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
+          )
+        {
+          let mut ends = false;
+          recover::ends_at_item::<Src, Ctx>(
+            inp,
+            policy,
+            Goes::Run(Of::Types),
+            Kind::RAngle,
+            ANGLE_CLOSER_HEADS,
+            opened,
+            &mut frontier,
+            &mut ends,
+          )?;
+          if ends {
+            return Ok(());
+          }
+        }
         // The mandatory first argument. `type_ref` reports a closer that stands where a type
         // should and leaves it, so an empty `<>` reports here and the list closes on its own `>`.
-        if at == TypeAt::Executable || peek_kind::<Src, Ctx>(inp)?.is_some() {
-          type_ref::<Src, Ctx>(inp, inside)?;
+        // A `::` is no argument's head: the syntactic layer's repetition finds no type there and
+        // refuses the token, so it is junk here, as every head no type starts with is.
+        match peek_kind::<Src, Ctx>(inp)? {
+          Some(Kind::PathSeparator) => match inside.owners() {
+            None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
+            Some(owners) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, owners)?,
+          },
+          Some(_) => {
+            type_ref_in::<Src, Ctx>(inp, inside, decided)?;
+          }
+          None => {}
         }
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RAngle)? {
@@ -188,11 +270,41 @@ lossless_production! {
             {
               return recover::report_unexpected::<Src, Ctx>(inp, ANGLE_CLOSER_HEADS);
             }
-            Some(head) if starts_type(head) => type_ref::<Src, Ctx>(inp, inside)?,
-            Some(_) => match inside.owners() {
-              None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
-              Some(inside) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, inside)?,
-            },
+            Some(head) => {
+              // In a schema position the list ends in front of an item's head where its types
+              // cannot go on: a description, or a keyword whose head holds what no type does.
+              if let Some(policy) = at.policy()
+                && matches!(
+                  head,
+                  Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace
+                )
+              {
+                let mut ends = false;
+                recover::ends_at_item::<Src, Ctx>(
+                  inp,
+                  policy,
+                  Goes::Run(Of::Types),
+                  Kind::RAngle,
+                  ANGLE_CLOSER_HEADS,
+                  opened,
+                  &mut frontier,
+                  &mut ends,
+                )?;
+                if ends {
+                  return Ok(());
+                }
+              }
+              // A type argument behind the first is asked by the syntactic layer's repetition,
+              // which reads no `::`: there the token is the list's junk.
+              if starts_type(head) && head != Kind::PathSeparator {
+                type_ref_in::<Src, Ctx>(inp, inside, decided)?;
+              } else {
+                match inside.owners() {
+                  None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
+                  Some(inside) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, inside)?,
+                }
+              }
+            }
           }
         }
       },
@@ -227,14 +339,18 @@ lossless_production! {
   /// The `!` is consumed **inside** the node, so it is a child of the type it modifies. See the
   /// module docs for why there is no wrapper node to put it under instead. `at` is
   /// [`type_generics`]'s.
-  fn definition_type_path<'inp, Src, Ctx>(inp, at: TypeAt) {
+  fn definition_type_path_in<'inp, Src, Ctx>(
+    inp,
+    at: TypeAt,
+    decided: &mut recover::Decided<'inp, Src>,
+  ) {
     peek_kind::<Src, Ctx>(inp)?;
     node(
       K::DefinitionTypePath.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         path::<Src, Ctx>(inp)?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LAngle) {
-          type_generics::<Src, Ctx>(inp, at)?;
+          type_generics_in::<Src, Ctx>(inp, at, decided)?;
         }
         eat_if::<Src, Ctx>(inp, Kind::Bang)?;
         Ok(())
@@ -255,7 +371,11 @@ lossless_production! {
   /// Inside a block, where `at` is [`TypeAt::Block`], it leaves what the productions `at` names
   /// read next, as [`type_generics`] does, with its `]` reported missing, and its junk is the
   /// block's, with the `]` beside them.
-  fn list_type<'inp, Src, Ctx>(inp, at: TypeAt) {
+  fn list_type_in<'inp, Src, Ctx>(
+    inp,
+    at: TypeAt,
+    decided: &mut recover::Decided<'inp, Src>,
+  ) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(
@@ -264,9 +384,10 @@ lossless_production! {
         expect::<Src, Ctx>(inp, Kind::LBracket)?;
         let open = opener_span(inp.span().end());
         let open_at: usize = inp.state().brace_depth();
+        let opened: usize = inp.state().depth();
         let block = at.owners();
         let inside = at.with(Kind::RBracket);
-        type_ref::<Src, Ctx>(inp, inside)?;
+        type_ref_in::<Src, Ctx>(inp, inside, decided)?;
         loop {
           if eat_if::<Src, Ctx>(inp, Kind::RBracket)? {
             eat_if::<Src, Ctx>(inp, Kind::Bang)?;
@@ -280,6 +401,31 @@ lossless_production! {
                 || block.is_some_and(|owners| owners.owns(head)) =>
             {
               return recover::report_unexpected::<Src, Ctx>(inp, LIST_CLOSER_HEADS);
+            }
+            // Behind its one type, a schema position's list ends in front of an item's head, its
+            // `]` reported missing there, and the root reads the item: no list that closes holds a
+            // second type.
+            Some(Kind::Identifier | Kind::InlineString | Kind::BlockString | Kind::LBrace)
+              if at.policy().is_some() =>
+            {
+              let mut ends = false;
+              if let Some(policy) = at.policy() {
+                // One decision, asked of the head again by each enclosing list as the lists
+                // unwind at it: answered once (Codex #323 R11).
+                recover::list_ends_at_item::<Src, Ctx>(
+                  inp,
+                  policy,
+                  Kind::RBracket,
+                  LIST_CLOSER_HEADS,
+                  opened,
+                  decided,
+                  &mut ends,
+                )?;
+              }
+              if ends {
+                return Ok(());
+              }
+              recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?;
             }
             Some(_) => match inside.owners() {
               None => recover::unexpected::<Src, Ctx>(inp, TYPE_HEADS)?,
@@ -301,21 +447,42 @@ lossless_production! {
   /// `at` says where the type is read: an executable document's, a schema's, or, as
   /// [`TypeAt::Block`], a typed form's arguments inside a `const { … }` block, where what `at`
   /// names is left as a closer is, and junk is the block's.
-  fn type_ref<'inp, Src, Ctx>(inp, at: TypeAt) {
+  fn type_ref_in<'inp, Src, Ctx>(
+    inp,
+    at: TypeAt,
+    decided: &mut recover::Decided<'inp, Src>,
+  ) {
     let block = at.owners();
     // The head peek first, so the leading trivia it crosses is committed BEFORE any node opens and
     // therefore lands outside it.
     match peek_kind::<Src, Ctx>(inp)? {
       Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
-        definition_type_path::<Src, Ctx>(inp, at)
+        definition_type_path_in::<Src, Ctx>(inp, at, decided)
       }
-      Some(Kind::LBracket) => list_type::<Src, Ctx>(inp, at),
+      Some(Kind::LBracket) => list_type_in::<Src, Ctx>(inp, at, decided),
+      // A `::` roots nothing: the syntactic layer's `ty` refuses it as `leading-path-separator`,
+      // and so does this. The `::` is taken into an `Error` node behind its report, and the path
+      // behind it is read as the type, so the place keeps the type the text writes there.
+      Some(Kind::PathSeparator) => {
+        recover::report_leading_separator::<Src, Ctx>(inp)?;
+        recover::skip_one::<Src, Ctx>(inp)?;
+        match peek_kind::<Src, Ctx>(inp)? {
+          Some(Kind::Identifier) => definition_type_path_in::<Src, Ctx>(inp, at, decided),
+          _ => Ok(()),
+        }
+      }
       // No type starts here, and the head closes a block: the block this position stands in.
       // Reported and left, so that block closes on it and what follows the block is still parsed.
       // Every caller has consumed a token of its own before it asks for a type, and goes on to a
       // loop that tests its closer first, so leaving the head costs no progress. Inside a block,
-      // what the productions around the form read next is left the same way.
-      Some(head) if is_closer(head) || block.is_some_and(|owners| owners.owns(head)) => {
+      // a `}` and what the productions around the form read next are left the same way, and any
+      // other closer closes nothing, so it is the block's junk below.
+      Some(head)
+        if match block {
+          None => is_closer(head),
+          Some(owners) => head == Kind::RBrace || owners.owns(head),
+        } =>
+      {
         recover::report_unexpected::<Src, Ctx>(inp, TYPE_HEADS)
       }
       // No type starts here. Report and consume, exactly as `value`'s dispatcher does: an `Err`
@@ -325,6 +492,17 @@ lossless_production! {
         Some(owners) => block_junk::<Src, Ctx>(inp, TYPE_HEADS, owners),
       },
     }
+  }
+
+  /// A type, as [`type_ref_in`] reads one, with no answer kept from a list type read before it.
+  fn type_ref<'inp, Src, Ctx>(inp, at: TypeAt) {
+    type_ref_in::<Src, Ctx>(inp, at, &mut None)
+  }
+
+  /// A type's arguments, as [`type_generics_in`] reads them, with no answer kept from a list type
+  /// read before them.
+  fn type_generics<'inp, Src, Ctx>(inp, at: TypeAt) {
+    type_generics_in::<Src, Ctx>(inp, at, &mut None)
   }
 
   /// A path where a path — and not a type — is what the grammar wants, with recovery.

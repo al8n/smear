@@ -19,7 +19,7 @@ Root@0..37
       UnionMemberTypes@33..37
         Equal@33..34 "="
         Space@34..35 " "
-        TypePath@35..37
+        DefinitionTypePath@35..37
           Path@35..37
             Name@35..36 "C"
             Newline@36..37 "\n"

@@ -60,6 +60,8 @@ definition_parser!(
   ArgumentsDefinition<GraphqlxSlice<'inp, Src>>,
   [contextual, expressions],
   {
+    // `()` is refused at its `)`, where the lossless layer reports it (Codex #323 R15).
+    refuse_empty_delimited(inp, Delimiters::Parens, Expectation::Name)?;
     input_value_definition
       .repeated_while::<_, U1>(decide_paren_tail::<Src, Ctx>)
       .at_least(1)

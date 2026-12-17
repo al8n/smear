@@ -12,7 +12,10 @@ use tokora::{
   Slice, Source, Token, TryParseInput,
   cache::{Peeked, PeekedTokenExt},
   span::Spanned,
-  utils::{IntoComponents, typenum::U1},
+  utils::{
+    IntoComponents,
+    typenum::{U1, U2},
+  },
 };
 
 use smear_lexer::graphqlx::syntactic::SyntacticTokenKind;
@@ -80,7 +83,120 @@ where
   })
 }
 
-/// Parses one nonempty angle-delimited GraphQLx type-argument list.
+/// The delimiters of a list the grammar requires to hold something, for [`refuse_empty_delimited`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delimiters {
+  /// `<` and `>`: the type arguments and the three parameter lists.
+  Angles,
+  /// `{` and `}`: a selection set, the bodies of the definitions, a use group.
+  Braces,
+  /// `(` and `)`: an arguments definition and a variables definition.
+  Parens,
+}
+
+impl Delimiters {
+  /// The kind of the token that opens the list.
+  const fn opener(self) -> SyntacticTokenKind {
+    match self {
+      Self::Angles => SyntacticTokenKind::LAngle,
+      Self::Braces => SyntacticTokenKind::LBrace,
+      Self::Parens => SyntacticTokenKind::LParen,
+    }
+  }
+
+  /// The kind of the token that closes the list.
+  const fn closer(self) -> SyntacticTokenKind {
+    match self {
+      Self::Angles => SyntacticTokenKind::RAngle,
+      Self::Braces => SyntacticTokenKind::RBrace,
+      Self::Parens => SyntacticTokenKind::RParen,
+    }
+  }
+}
+
+/// Refuses a delimited list that holds nothing, `<>`, `{}` or `()`, at its closer: the unexpected
+/// token against `expected`, which is what the lossless layer reports there, rather than the failed
+/// minimum of the list's repetition (Codex #323 R15). Every GraphQLx list the grammar requires to
+/// hold something asks it first: the angle lists, type arguments at every depth and the three
+/// parameter lists, and the braces and parentheses of the selection sets, the definitions' bodies,
+/// the arguments and variables definitions and the use groups. It reads the token at the head alone,
+/// and the one behind it only where the head is the opener, the token the list reads next (Codex
+/// #323 R7); it consumes nothing.
+///
+/// `expected` is what the list's first element would have been asked for, so the message is the one
+/// a first element that is no element gets.
+///
+/// Out of line, so that the productions that recurse through it, a selection set and a type's
+/// arguments, hold none of its peek windows in their own frames.
+#[inline(never)]
+pub(crate) fn refuse_empty_delimited<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  delimiters: Delimiters,
+  expected: Expectation,
+) -> Result<(), GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  let opener = delimiters.opener();
+  let closer = delimiters.closer();
+  let opens = inp.peek_map::<U1, _, _>(|mut window| {
+    window
+      .pop_front()
+      .is_some_and(|token| token.token().kind() == opener)
+  })?;
+  if opens
+    && let Some(span) = inp.peek_map::<U2, _, _>(|mut window| {
+      window.pop_front()?;
+      window
+        .pop_front()
+        .filter(|token| token.token().kind() == closer)
+        .map(|token| *token.span())
+    })?
+  {
+    return Err(DialectGraphqlxError::unexpected_token(closer, expected, span).into());
+  }
+  Ok(())
+}
+
+/// Refuses an angle-delimited list that holds nothing, `<>`, at its `>`: the unexpected token
+/// against `expected`, which is what the lossless layer reports there, rather than the failed
+/// minimum of the list's repetition. Every GraphQLx angle list asks it first, type arguments at
+/// every depth and the three parameter lists. [`refuse_empty_delimited`] reads the head and the
+/// token behind it; it consumes nothing.
+pub(crate) fn refuse_empty_angles<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+  expected: Expectation,
+) -> Result<(), GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+{
+  refuse_empty_delimited(inp, Delimiters::Angles, expected)
+}
+
+/// Parses one nonempty angle-delimited GraphQLx type-argument list, refusing `<>` at its `>` by
+/// [`refuse_empty_angles`].
 ///
 /// This helper is shared by GraphQLx productions that attach optional type
 /// arguments to a path, rather than duplicating recursive type parsing.
@@ -102,6 +218,7 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
+  refuse_empty_angles(inp, Expectation::Type)?;
   (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| ty(inp))
     .repeated_while::<_, U1>(decide_type_head::<_, Ctx>)
     .at_least(1)
