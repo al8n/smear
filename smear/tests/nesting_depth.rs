@@ -908,9 +908,9 @@ fn a_graphqlx_braceless_fragment_chain_returns_rather_than_aborting() {
 /// The lossless door refuses the same chain at the same token, and returns.
 ///
 /// This door does not recurse on the shape, and the cell repairs nothing in it. Its
-/// `selection_set` takes a `depth::descend` frame before it reads anything and then `expect`s the
-/// `{`, and `expect` hands the refusal back rather than recording it and reading on, so the first
-/// fragment unwinds to the document root and recovery resumes at the document level. What the cell
+/// `selection_set` asks for the `{` before it takes a `depth::descend` frame, and `expect` hands
+/// the refusal back rather than recording it and reading on, so the first fragment unwinds to the
+/// document root and recovery resumes at the document level. What the cell
 /// holds is that the two doors agree: the first diagnostic is an error on the second `...`, the
 /// token the syntactic refusal names, and the tree still covers every byte.
 #[cfg(all(feature = "rowan_0_17", feature = "std", feature = "graphql"))]

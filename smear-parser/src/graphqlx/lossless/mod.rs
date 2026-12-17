@@ -171,6 +171,11 @@ pub type Error<'inp, Src: Source<usize> + ?Sized, Ctx> = GraphqlxLosslessError<'
 /// **Bind the guard for the whole frame** — `let mut frame = descend(inp)?; let inp = &mut *frame;`
 /// — because dropping it early releases the level before the recursion it was taken for, which
 /// type-checks and silently reinstates the unbounded descent.
+///
+/// **Take the level once the opener is known to be there.** At the wall a frame taken for a
+/// bracket that is not there is refused as the nesting limit, which ends the document, where the
+/// syntactic layer reports the missing bracket as an unexpected token. A production whose caller
+/// has not peeked its opener asks for it first, as `selection_set` and `collection_body` do.
 #[inline]
 pub(crate) fn descend<'r, 'inp, 'input, Src, Ctx>(
   inp: &'r mut GraphqlxLosslessInput<'inp, 'input, Src, Ctx>,
