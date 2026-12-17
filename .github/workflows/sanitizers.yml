@@ -73,6 +73,9 @@ jobs:
             ${{ runner.os }}-sanitizers-
       - name: Install nightly
         run: rustup toolchain install nightly --profile minimal --no-self-update
+      # Each step refuses a run in which the filter matched no test, as `plants.yml`'s
+      # `hold-controls` does: cargo exits 0 on `running 0 tests`, and a sanitizer green over nothing
+      # would read as a clean module.
       - name: AddressSanitizer
         env:
           RUSTFLAGS: -Dwarnings -Zsanitizer=address
@@ -80,9 +83,33 @@ jobs:
           # `ci/sanitizer.sh`.
           ASAN_OPTIONS: detect_odr_violation=0 detect_leaks=0
         run: |
-          cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- hold::
+          set +e -uo pipefail
+          LOG="$(mktemp)"
+          cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- hold:: 2>&1 | tee "$LOG"
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::hold's tests failed under AddressSanitizer (exit $STATUS)"
+            exit 1
+          fi
+          if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
+            echo "::error::the filter 'hold::' ran no test, so this step checked nothing"
+            exit 1
+          fi
+          grep -E '^running [0-9]+ tests?' "$LOG" || true
       - name: LeakSanitizer
         env:
           RUSTFLAGS: -Dwarnings -Zsanitizer=leak
         run: |
-          cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- hold::
+          set +e -uo pipefail
+          LOG="$(mktemp)"
+          cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- hold:: 2>&1 | tee "$LOG"
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::hold's tests failed under LeakSanitizer (exit $STATUS)"
+            exit 1
+          fi
+          if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
+            echo "::error::the filter 'hold::' ran no test, so this step checked nothing"
+            exit 1
+          fi
+          grep -E '^running [0-9]+ tests?' "$LOG" || true
