@@ -506,7 +506,15 @@ input I {
     }
   }
 
-  let non_extern = "input I { a: HashSet<u8> = 1u8\nb: HashSet<char> = 'a' }\n";
+  let non_extern = "\
+input I {
+  s_typed: BTreeSet<u8> = 1u8
+  s_plain: BTreeSet<u8> = 1
+  s_char: HashSet<char> = 'a'
+  m_typed: HashMap<u8, i32> = 1u8
+  m_plain: HashMap<u8, i32> = 1
+}
+";
   let analysis = analyze_text(non_extern);
   let schema = schema_file(&analysis);
   assert_eq!(
@@ -514,30 +522,128 @@ input I {
     [
       (
         COLLECTION,
-        after(schema, non_extern, "a: HashSet<u8> = ", "1u8")
+        after(schema, non_extern, "s_typed: BTreeSet<u8> = ", "1u8")
       ),
       (
         COLLECTION,
-        after(schema, non_extern, "b: HashSet<char> = ", "'a'")
+        after(schema, non_extern, "s_plain: BTreeSet<u8> = ", "1")
+      ),
+      (
+        COLLECTION,
+        after(schema, non_extern, "s_char: HashSet<char> = ", "'a'")
+      ),
+      (
+        COLLECTION,
+        after(schema, non_extern, "m_typed: HashMap<u8, i32> = ", "1u8")
+      ),
+      (
+        COLLECTION,
+        after(schema, non_extern, "m_plain: HashMap<u8, i32> = ", "1")
       ),
     ]
   );
+  let list = reported(&analysis);
+  let s_typed_help = list[0].help().expect("typed set help");
+  assert!(
+    s_typed_help.contains("`u8`")
+      && s_typed_help.contains("`BTreeSet<u8>`")
+      && s_typed_help.contains("set!{ … }"),
+    "unexpected help: `{s_typed_help}`"
+  );
+  assert_eq!(list[1].help(), Some("a set is written `set!{ … }`"));
+  assert_eq!(list[2].help(), Some("a set is written `set!{ … }`"));
+  let m_typed_help = list[3].help().expect("typed map help");
+  assert!(
+    m_typed_help.contains("`u8`")
+      && m_typed_help.contains("`HashMap<u8, i32>`")
+      && m_typed_help.contains("map!{ key => value }"),
+    "unexpected help: `{m_typed_help}`"
+  );
+  assert_eq!(
+    list[4].help(),
+    Some("a map is written `map!{ key => value }`")
+  );
+
+  // Generic instantiations of strict sets and maps keep the site code and attach the same
+  // typed-literal help naming both types beside the collection syntax (while unsuffixed `1` keeps
+  // no typed-literal help).
+  for (text, actual, expected, syntax) in [
+    (
+      "directive @d<T>(v: T = 1u8) on OBJECT\ntype Query @d<BTreeSet<u8>> { ok: i32 }\n",
+      "`u8`",
+      "`BTreeSet<u8>`",
+      "set!{ … }",
+    ),
+    (
+      "input Box<T> { v: T = 1u8 }\ninput Use { a: Box<BTreeSet<u8>> }\n",
+      "`u8`",
+      "`BTreeSet<u8>`",
+      "set!{ … }",
+    ),
+    (
+      "directive @d<T>(v: T = 1u8) on OBJECT\ntype Query @d<HashMap<u8, i32>> { ok: i32 }\n",
+      "`u8`",
+      "`HashMap<u8, i32>`",
+      "map!{ key => value }",
+    ),
+    (
+      "input Box<T> { v: T = 1u8 }\ninput Use { a: Box<HashMap<u8, i32>> }\n",
+      "`u8`",
+      "`HashMap<u8, i32>`",
+      "map!{ key => value }",
+    ),
+  ] {
+    let analysis = analyze_text(text);
+    let list = reported(&analysis);
+    assert_eq!(list.len(), 1, "{text}: {list:#?}");
+    assert_eq!(list[0].code().as_str(), DEFAULT, "{text}");
+    let help = list[0].help().expect("generic strict collection help");
+    assert!(
+      help.contains(actual) && help.contains(expected) && help.contains(syntax),
+      "{text}: help `{help}` must name `{actual}`, `{expected}`, and `{syntax}`"
+    );
+  }
+  for text in [
+    "directive @d<T>(v: T = 1) on OBJECT\ntype Query @d<BTreeSet<u8>> { ok: i32 }\n",
+    "input Box<T> { v: T = 1 }\ninput Use { a: Box<HashMap<u8, i32>> }\n",
+  ] {
+    let analysis = analyze_text(text);
+    let list = reported(&analysis);
+    assert_eq!(list.len(), 1, "{text}: {list:#?}");
+    assert_eq!(list[0].code().as_str(), DEFAULT, "{text}");
+    assert_eq!(list[0].help(), None, "{text}");
+  }
 
   let ext = "\
 scalar IndexSet<T> @set @extern(lang: \"rust\", type: \"indexmap::IndexSet\")
+scalar IndexMap<K, V> @map @extern(lang: \"rust\", type: \"indexmap::IndexMap\")
 input I {
   a: IndexSet<u8> = 1u8
-  b: IndexSet<f32> = 1.5f32
-  c: IndexSet<char> = 'a'
+  b: IndexSet<u8> = 1
+  c: IndexSet<f32> = 1.5f32
+  d: IndexSet<char> = 'a'
+  e: IndexMap<u8, i32> = 1u8
 }
 ";
   let off = analyze_text(ext);
-  assert_eq!(reported(&off).len(), 3);
+  let off_list = reported(&off);
+  assert_eq!(off_list.len(), 5);
   assert!(
-    reported(&off)
+    off_list
       .iter()
       .all(|d: &&Diagnostic| d.code().as_str() == COLLECTION)
   );
+  assert!(off_list[0].help().is_some_and(|h: &str| {
+    h.contains("`u8`") && h.contains("`IndexSet<u8>`") && h.contains("set!{ … }")
+  }));
+  assert_eq!(off_list[1].help(), Some("a set is written `set!{ … }`"));
+  assert!(off_list[2].help().is_some_and(|h: &str| {
+    h.contains("`f32`") && h.contains("`IndexSet<f32>`") && h.contains("set!{ … }")
+  }));
+  assert_eq!(off_list[3].help(), Some("a set is written `set!{ … }`"));
+  assert!(off_list[4].help().is_some_and(|h: &str| {
+    h.contains("`u8`") && h.contains("`IndexMap<u8, i32>`") && h.contains("map!{ key => value }")
+  }));
 
   let on = analyze_with_options(
     ext,
@@ -547,8 +653,10 @@ input I {
   let model = on.model();
   for (field, expected_kind, expected_text) in [
     ("a", LiteralKind::Int, "1u8"),
-    ("b", LiteralKind::Float, "1.5f32"),
-    ("c", LiteralKind::Char, "'a'"),
+    ("b", LiteralKind::Int, "1"),
+    ("c", LiteralKind::Float, "1.5f32"),
+    ("d", LiteralKind::Char, "'a'"),
+    ("e", LiteralKind::Int, "1u8"),
   ] {
     match model.value(default(model, "I", field)).kind() {
       ValueKind::Literal(lit) => {
@@ -718,7 +826,8 @@ input Use @tag<u8> {
   }
 
   let char_mismatch = "input BoxC<T> { c: T = 'a' }\ninput Use { a: BoxC<string> }\n";
-  let list = reported(&analyze_text(char_mismatch));
+  let analysis = analyze_text(char_mismatch);
+  let list = reported(&analysis);
   assert_eq!(list.len(), 1);
   assert_eq!(list[0].code().as_str(), DEFAULT);
 
@@ -1269,7 +1378,11 @@ fn graphql_scalar_char_warns_shadowed_primitive_s14() {
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
   let schema = schema_file(&analysis);
   assert_eq!(analysis.diagnostics().len(), 1);
-  let diag = &analysis.diagnostics()[0];
+  let diag = analysis
+    .diagnostics()
+    .iter()
+    .next()
+    .expect("shadowed warning");
   assert_eq!(diag.code().as_str(), SHADOWED);
   assert_eq!(diag.code(), DiagnosticKind::ShadowedPrimitive.code());
   assert_eq!(diag.severity(), Severity::Warning);
@@ -1295,8 +1408,13 @@ fn graphql_scalar_char_warns_shadowed_primitive_s14() {
   let analysis = analyze_text(graphql);
   assert!(analysis.is_ok());
   assert_eq!(analysis.diagnostics().len(), 1);
-  assert_eq!(analysis.diagnostics()[0].code().as_str(), SHADOWED);
-  assert_eq!(analysis.diagnostics()[0].severity(), Severity::Warning);
+  let diag = analysis
+    .diagnostics()
+    .iter()
+    .next()
+    .expect("shadowed warning");
+  assert_eq!(diag.code().as_str(), SHADOWED);
+  assert_eq!(diag.severity(), Severity::Warning);
 
   #[cfg(all(feature = "std", feature = "validator"))]
   {

@@ -423,6 +423,7 @@
 //! at the whole of the root package's package source: otherwise the model would answer a wrong
 //! spelling with no diagnostic.
 
+use core::fmt::Write as _;
 use std::{
   borrow::Cow,
   collections::{BTreeMap, BTreeSet},
@@ -858,6 +859,17 @@ struct UnfitRow {
   ty: TyId,
 }
 
+/// What kind of mismatch a suffixed literal met in a judged count.
+#[derive(Clone, Copy)]
+enum MismatchContext {
+  /// A literal given where a non-collection type is expected.
+  Value,
+  /// An element of a `bytes` list (expected `u8`).
+  Byte,
+  /// A literal given where a strict set or map is expected.
+  Collection(Collection),
+}
+
 /// The first suffixed number mismatch a judged count met: kept beside [`Coercion::unfit`] so a
 /// generic instantiation or omitted-default report can name both types in its help.
 #[derive(Clone, Copy)]
@@ -868,8 +880,8 @@ struct SuffixedMismatch {
   source: u32,
   /// The type expected at `node`.
   expected: Option<TyId>,
-  /// Whether `node` failed as an element of a `bytes` list (expected `u8`).
-  byte: bool,
+  /// Which refusal context produced the mismatch.
+  context: MismatchContext,
 }
 
 /// A default's count: how many rows a copy of it makes, or why no copy is made.
@@ -3259,19 +3271,20 @@ impl<'p> Coercion<'_, 'p, '_> {
       Err(refused) => {
         if !self.reported_by_lowering(refused.node) {
           self.misfit();
-          let byte = match refused.why {
-            Why::Kind => Some(false),
-            Why::Byte => Some(true),
+          let context = match refused.why {
+            Why::Kind => Some(MismatchContext::Value),
+            Why::Byte => Some(MismatchContext::Byte),
+            Why::Collection(Some(collection)) => Some(MismatchContext::Collection(collection)),
             _ => None,
           };
-          if let Some(byte) = byte
+          if let Some(context) = context
             && self.literal_suffix(refused.node, tree.source).is_some()
           {
             self.record_mismatch(SuffixedMismatch {
               node: refused.node,
               source: tree.source,
               expected: ty,
-              byte,
+              context,
             });
           }
         }
@@ -5794,52 +5807,128 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// The type `ty` as shown in a wrong-type refusal for a suffixed literal: `NonZero<T>` for
-  /// `NonZero` of a valid integer primitive, and the definition's name otherwise.
+  /// The type `ty` as shown in a wrong-type refusal for a suffixed literal: formats named types
+  /// with their complete type arguments (such as `NonZero<u16>`, `BTreeSet<u8>`,
+  /// `HashMap<u8, i32>`) and lists iteratively under a fixed node bound so diagnostic text stays
+  /// bounded whatever the type's nesting or arity.
   fn expected_name(&self, ty: Option<TyId>) -> String {
-    let Some(ty) = ty else {
-      return String::new();
-    };
-    let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
-      return String::new();
-    };
-    if Some(def) == self.builtins.non_zero
-      && let Some(range) = self.non_zero(ty)
-    {
-      let inner = spelled(Primitive::Int(IntPrimitive::new(range.signed, range.width)));
-      return format!("NonZero<{inner}>");
+    const MAX_NODES: usize = 16;
+    const MAX_ARGS: usize = 8;
+
+    #[derive(Clone, Copy)]
+    enum Part {
+      Ty { ty: TyId, show_non_null: bool },
+      Text(&'static str),
     }
-    format!("{}", Excerpt(self.builder.def_name(def)))
+
+    let Some(root) = ty else {
+      return String::new();
+    };
+    let mut out = String::new();
+    let mut stack: Vec<Part> = vec![Part::Ty {
+      ty: root,
+      show_non_null: false,
+    }];
+    let mut budget: usize = MAX_NODES;
+    while let Some(part) = stack.pop() {
+      match part {
+        Part::Text(text) => out.push_str(text),
+        Part::Ty { ty, show_non_null } => {
+          let non_null = show_non_null && self.builder.ty_non_null(ty);
+          if budget == 0 {
+            out.push('…');
+            if non_null {
+              out.push('!');
+            }
+            continue;
+          }
+          budget -= 1;
+          match self.builder.ty_shape(ty) {
+            Some(Shape::Named(def)) => {
+              let _ = core::write!(out, "{}", Excerpt(self.builder.def_name(def)));
+              if non_null {
+                stack.push(Part::Text("!"));
+              }
+              let args = self.builder.ty_args(ty);
+              if !args.is_empty() {
+                let forced_first = self.builder.def_collection(def).is_some();
+                let shown = args.len().min(MAX_ARGS);
+                stack.push(Part::Text(">"));
+                if args.len() > shown {
+                  stack.push(Part::Text(", …"));
+                }
+                for index in (0..shown).rev() {
+                  stack.push(Part::Ty {
+                    ty: args[index],
+                    show_non_null: !(forced_first && index == 0),
+                  });
+                  if index > 0 {
+                    stack.push(Part::Text(", "));
+                  }
+                }
+                stack.push(Part::Text("<"));
+              }
+            }
+            Some(Shape::List(element)) => {
+              out.push('[');
+              if non_null {
+                stack.push(Part::Text("!"));
+              }
+              stack.push(Part::Text("]"));
+              stack.push(Part::Ty {
+                ty: element,
+                show_non_null: true,
+              });
+            }
+            Some(Shape::Param(param)) => {
+              if let Some(written) = self.builder.type_param(param.def(), param.index()) {
+                let _ = core::write!(out, "{}", Excerpt(self.builder.spelling(written.name)));
+              } else {
+                out.push('_');
+              }
+              if non_null {
+                out.push('!');
+              }
+            }
+            Some(Shape::Unresolved) | None => out.push('_'),
+          }
+        }
+      }
+    }
+    out
   }
 
   /// The wrong-type help for a suffixed number literal `literal` of primitive type `actual` given
-  /// where `expected` (or a byte element of `bytes` when `byte`) is expected. Qualifies the
-  /// primitive with `^::core::` when a shadowing type shares its spelling.
+  /// where `expected` is expected, in `context`. Qualifies the primitive with `^::core::` when a
+  /// shadowing type shares its spelling.
   fn suffix_mismatch_help(
     &self,
     literal: Excerpt<'_>,
     actual: Primitive,
     expected: Option<TyId>,
-    byte: bool,
+    context: MismatchContext,
   ) -> String {
     let actual_name = spelled(actual);
-    if byte {
+    if matches!(context, MismatchContext::Byte) {
       return format!(
         "`{literal}` has type `{actual_name}`, which does not match `u8`; a byte is an integer \
          from 0 to 2^8 - 1"
       );
     }
     let expected = self.expected_name(expected);
+    let tail = match context {
+      MismatchContext::Value => "typed literals do not widen or convert",
+      MismatchContext::Collection(Collection::Set) => "a set is written `set!{ … }`",
+      MismatchContext::Collection(Collection::Map) => "a map is written `map!{ key => value }`",
+      MismatchContext::Byte => "",
+    };
     if actual_name == expected {
       format!(
         "`{literal}` has primitive type `^::core::{actual_name}`, which does not match \
-         `{expected}`; typed literals do not widen or convert"
+         `{expected}`; {tail}"
       )
     } else {
-      format!(
-        "`{literal}` has type `{actual_name}`, which does not match `{expected}`; typed literals \
-         do not widen or convert"
-      )
+      format!("`{literal}` has type `{actual_name}`, which does not match `{expected}`; {tail}")
     }
   }
 
@@ -5850,7 +5939,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let raw = self.raw.nodes.get(mismatch.node as usize).copied()?;
     let actual = self.literal_suffix(mismatch.node, mismatch.source)?;
     let literal = Excerpt(self.raw.text(mismatch.source, raw.span));
-    Some(self.suffix_mismatch_help(literal, actual, mismatch.expected, mismatch.byte))
+    Some(self.suffix_mismatch_help(literal, actual, mismatch.expected, mismatch.context))
   }
 
   /// `node`, an integer of `radix`, as scanned, kept.
@@ -6060,7 +6149,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           (
             Coded::Site,
             format!("`{literal}` is no value of `{expected}`"),
-            Some(self.suffix_mismatch_help(literal, actual, ty, false)),
+            Some(self.suffix_mismatch_help(literal, actual, ty, MismatchContext::Value)),
           )
         } else {
           let expects_char = ty.and_then(|ty: TyId| match self.builder.ty_shape(ty) {
@@ -6134,7 +6223,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               "each element of a list given for `{name}` is a byte (`u8`), and `{literal}` has \
                type `{actual_name}`"
             ),
-            Some(self.suffix_mismatch_help(literal, actual, ty, true)),
+            Some(self.suffix_mismatch_help(literal, actual, ty, MismatchContext::Byte)),
           )
         } else {
           (
@@ -6224,14 +6313,28 @@ impl<'p> Coercion<'_, 'p, '_> {
       ),
       Why::Collection(expected) => {
         let (message, help) = match expected {
-          Some(Collection::Set) => (
-            format!("`{literal}` is no value of `{name}`, a set, which takes a set literal"),
-            Some(String::from("a set is written `set!{ … }`")),
-          ),
-          Some(Collection::Map) => (
-            format!("`{literal}` is no value of `{name}`, a map, which takes a map literal"),
-            Some(String::from("a map is written `map!{ key => value }`")),
-          ),
+          Some(collection) => {
+            let (kind_name, syntax) = match collection {
+              Collection::Set => ("set", "a set is written `set!{ … }`"),
+              Collection::Map => ("map", "a map is written `map!{ key => value }`"),
+            };
+            let help = match self.literal_suffix(refused.node, source) {
+              Some(actual) => self.suffix_mismatch_help(
+                literal,
+                actual,
+                ty,
+                MismatchContext::Collection(collection),
+              ),
+              None => String::from(syntax),
+            };
+            (
+              format!(
+                "`{literal}` is no value of `{name}`, a {kind_name}, which takes a {kind_name} \
+                 literal"
+              ),
+              Some(help),
+            )
+          }
           None if matches!(raw.kind, RawKind::Set) => (
             format!("`{literal}` is a set literal, and `{name}` is no set"),
             None,

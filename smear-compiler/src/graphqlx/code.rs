@@ -166,7 +166,7 @@ pub enum DiagnosticKind {
   /// literal; one whose expected type takes no value, or still names a type parameter, is kept as
   /// written, and nothing is said. And a set or a map, an extern one among them, takes its own
   /// literal and `null` alone: any other literal is reported at the literal, with the collection's
-  /// form in the help, unless the switch
+  /// form in the help (and, for a suffixed number, both types), unless the switch
   /// [`extern_collections_as_written`](crate::graphqlx::Options::extern_collections_as_written)
   /// keeps an extern one's literal that is no collection literal as written. Either is
   /// unresolved, and nothing it holds is a value of its own. Or a set literal that holds
