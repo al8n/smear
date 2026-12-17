@@ -1323,10 +1323,9 @@ fn row_index_and_row_range_accept_at_u32_max_and_refuse_one_past() {
     "u32::MAX is the largest representable row count"
   );
 
-  let past = SchemaErrors::from(
-    row_index(u64::from(u32::MAX) + 1, MAX_TABLE_ROWS)
-      .expect_err("u32::MAX + 1 must refuse instead of wrapping to 0"),
-  );
+  let past = row_index(u64::from(u32::MAX) + 1, MAX_TABLE_ROWS)
+    .expect_err("u32::MAX + 1 must refuse instead of wrapping to 0")
+    .into_schema_errors();
   assert_eq!(past.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
   assert_eq!(past.len(), 1);
   assert!(past.is_exhaustive());

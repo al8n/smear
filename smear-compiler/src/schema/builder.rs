@@ -2760,7 +2760,9 @@ impl SchemaBuilder {
     // The presumed roots precede extension too: an `extend schema` beside no `schema` definition
     // extends the schema that omitting one defines, so that schema's roots are in place first.
     self.presume_default_roots();
-    self.apply_extensions(limits)?;
+    self
+      .apply_extensions(limits)
+      .map_err(TableLimitExceeded::into_schema_errors)?;
     // Last of the steps that complete the definitions, because it reads the effective
     // `@deprecated`, which injection decides, and patches what the extensions carried in with them.
     self.resolve_bare_deprecations();
@@ -2769,7 +2771,9 @@ impl SchemaBuilder {
       return Err(refusal);
     }
 
-    self.check_table_limits(limits)?;
+    self
+      .check_table_limits(limits)
+      .map_err(TableLimitExceeded::into_schema_errors)?;
 
     self.validate();
 
@@ -8107,7 +8111,8 @@ impl SchemaBuilder {
         }
       }
     }
-    implementor_prefix_sum(&mut implementor_base, limits.implementors)?;
+    implementor_prefix_sum(&mut implementor_base, limits.implementors)
+      .map_err(TableLimitExceeded::into_schema_errors)?;
     let mut implementors: Vec<u32> = vec![0; implementor_base[raw_types.len()] as usize];
     {
       let mut cursor = implementor_base.clone();
@@ -8135,7 +8140,8 @@ impl SchemaBuilder {
       let interfaces_range = if raw.closure.is_empty() {
         Range32::EMPTY
       } else {
-        let range = row_range(interfaces.len(), raw.closure.len(), limits.interfaces)?;
+        let range = row_range(interfaces.len(), raw.closure.len(), limits.interfaces)
+          .map_err(TableLimitExceeded::into_schema_errors)?;
         semantics::interner::reserve_within(
           &mut interfaces,
           raw.closure.len(),
@@ -8156,7 +8162,8 @@ impl SchemaBuilder {
         if count == 0 {
           Range32::EMPTY
         } else {
-          let range = row_range(members.len(), count, limits.members)?;
+          let range = row_range(members.len(), count, limits.members)
+            .map_err(TableLimitExceeded::into_schema_errors)?;
           semantics::interner::reserve_within(&mut members, count, limits.members as usize);
           for member in &raw.members {
             if let Some(target) = id_of(member.sym) {
@@ -8170,7 +8177,8 @@ impl SchemaBuilder {
       let enum_range = if raw.enum_values.is_empty() {
         Range32::EMPTY
       } else {
-        let range = row_range(enum_values.len(), raw.enum_values.len(), limits.enum_values)?;
+        let range = row_range(enum_values.len(), raw.enum_values.len(), limits.enum_values)
+          .map_err(TableLimitExceeded::into_schema_errors)?;
         let mut values: Vec<Sym> = raw.enum_values.iter().map(|value| value.name.sym).collect();
         values.sort_unstable();
         semantics::interner::reserve_within(
@@ -8209,7 +8217,8 @@ impl SchemaBuilder {
             let args_range = if declared.is_empty() {
               Range32::EMPTY
             } else {
-              let range = row_range(inputs.len(), declared.len(), limits.inputs)?;
+              let range = row_range(inputs.len(), declared.len(), limits.inputs)
+                .map_err(TableLimitExceeded::into_schema_errors)?;
               let mut args: Vec<InputValueDef> = declared
                 .iter()
                 .map(|arg| InputValueDef::new(arg.name.sym, arg.ty.packed, arg.default))
@@ -8227,7 +8236,8 @@ impl SchemaBuilder {
           if let (Some(typename), true) = (typename_sym, string_id != UNRESOLVED)
             && !rows.iter().any(|row| row.name() == typename)
           {
-            row_range(fields.len(), rows.len().saturating_add(1), limits.fields)?;
+            row_range(fields.len(), rows.len().saturating_add(1), limits.fields)
+              .map_err(TableLimitExceeded::into_schema_errors)?;
             let ty = PackedType::named(raw_types[string_id.get() as usize].name.sym, string_id);
             let ty = ty.push_non_null().unwrap_or(ty);
             rows.push(FieldDef::new(typename, ty, Range32::EMPTY));
@@ -8236,7 +8246,8 @@ impl SchemaBuilder {
             if let (Some(name), true) = (schema_field_sym, schema_type_id != UNRESOLVED)
               && !rows.iter().any(|row| row.name() == name)
             {
-              row_range(fields.len(), rows.len().saturating_add(1), limits.fields)?;
+              row_range(fields.len(), rows.len().saturating_add(1), limits.fields)
+                .map_err(TableLimitExceeded::into_schema_errors)?;
               let ty = PackedType::named(
                 raw_types[schema_type_id.get() as usize].name.sym,
                 schema_type_id,
@@ -8250,8 +8261,10 @@ impl SchemaBuilder {
               type_type_id != UNRESOLVED && string_id != UNRESOLVED,
             ) && !rows.iter().any(|row| row.name() == name)
             {
-              row_range(fields.len(), rows.len().saturating_add(1), limits.fields)?;
-              let args_range = row_range(inputs.len(), 1, limits.inputs)?;
+              row_range(fields.len(), rows.len().saturating_add(1), limits.fields)
+                .map_err(TableLimitExceeded::into_schema_errors)?;
+              let args_range = row_range(inputs.len(), 1, limits.inputs)
+                .map_err(TableLimitExceeded::into_schema_errors)?;
               let arg_ty =
                 PackedType::named(raw_types[string_id.get() as usize].name.sym, string_id);
               let arg_ty = arg_ty.push_non_null().unwrap_or(arg_ty);
@@ -8265,7 +8278,8 @@ impl SchemaBuilder {
             }
           }
 
-          let range = row_range(fields.len(), rows.len(), limits.fields)?;
+          let range = row_range(fields.len(), rows.len(), limits.fields)
+            .map_err(TableLimitExceeded::into_schema_errors)?;
           rows.sort_unstable_by_key(|row| row.name().get());
           semantics::interner::reserve_within(&mut fields, rows.len(), limits.fields as usize);
           fields.extend(rows);
@@ -8275,7 +8289,8 @@ impl SchemaBuilder {
           if raw.input_fields.is_empty() {
             Range32::EMPTY
           } else {
-            let range = row_range(inputs.len(), raw.input_fields.len(), limits.inputs)?;
+            let range = row_range(inputs.len(), raw.input_fields.len(), limits.inputs)
+              .map_err(TableLimitExceeded::into_schema_errors)?;
             let mut rows: Vec<InputValueDef> = raw
               .input_fields
               .iter()
@@ -8363,7 +8378,8 @@ impl SchemaBuilder {
       let args_range = if declared.is_empty() {
         Range32::EMPTY
       } else {
-        let range = row_range(inputs.len(), declared.len(), limits.inputs)?;
+        let range = row_range(inputs.len(), declared.len(), limits.inputs)
+          .map_err(TableLimitExceeded::into_schema_errors)?;
         let mut args: Vec<InputValueDef> = declared
           .iter()
           .map(|arg| InputValueDef::new(arg.name.sym, arg.ty.packed, arg.default))
@@ -8585,14 +8601,14 @@ impl SchemaBuilder {
 }
 
 /// Internal zero-sized marker returned when an aggregate table row count or offset exceeds its
-/// stated limit, converted once to [`SchemaErrors`] via [`too_many_names`].
+/// stated limit, converted once to [`SchemaErrors`] via [`TableLimitExceeded::into_schema_errors`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TableLimitExceeded;
 
-impl From<TableLimitExceeded> for SchemaErrors {
+impl TableLimitExceeded {
   #[cold]
   #[inline(never)]
-  fn from(_: TableLimitExceeded) -> Self {
+  fn into_schema_errors(self) -> SchemaErrors {
     too_many_names()
   }
 }
