@@ -1916,3 +1916,57 @@ fn argument_totals_preflight_refuses_before_validate_and_preserves_refused_list_
     std::vec![SchemaErrorKind::TooManyNames]
   );
 }
+
+/// Individual declaration and extension lists are guarded before `.collect()` via
+/// `admit_raw_list`, accepting at the target's exact single-allocation/u32 ceiling and recording a
+/// terminal `TooManyNames` refusal one row past it without allocating the destination vector.
+#[test]
+fn admit_raw_list_accepts_at_ceiling_and_records_terminal_refusal_one_past() {
+  fn assert_boundary<T>(limit: u32) {
+    let cap = limit.min(max_table_rows(core::mem::size_of::<T>())) as usize;
+    let mut builder = SchemaBuilder::new();
+    assert!(
+      builder.admit_raw_list::<T>(cap, limit),
+      "exact cap must be admitted"
+    );
+    assert!(!builder.table_refused);
+    assert!(
+      !builder.admit_raw_list::<T>(cap + 1, limit),
+      "one past cap must be refused"
+    );
+    assert!(builder.table_refused);
+    assert!(
+      !builder.admit_raw_list::<T>(0, limit),
+      "refusal must stay terminal for subsequent lists"
+    );
+
+    // Terminal refusal: subsequent documents read no definitions, and `finish()` returns
+    // `TooManyNames`.
+    builder.document(&parse("type Query { ok: Int }"));
+    assert!(builder.types.is_empty());
+    let err = builder
+      .finish()
+      .expect_err("table_refused builder must refuse in finish");
+    assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  }
+
+  assert_boundary::<Located>(MAX_TABLE_ROWS);
+  assert_boundary::<RawField>(TableLimits::DEFAULT.fields);
+  assert_boundary::<RawInput>(TableLimits::DEFAULT.inputs);
+  assert_boundary::<RawEnumValue>(TableLimits::DEFAULT.enum_values);
+
+  // If an arena already refused first, `admit_raw_list` returns `false` without overwriting the
+  // arena refusal with `TooManyNames`.
+  let located_cap = max_table_rows(core::mem::size_of::<Located>()) as usize;
+  let mut arena_first = SchemaBuilder::new();
+  refuse_names(&mut arena_first);
+  assert!(!arena_first.admit_raw_list::<Located>(located_cap + 1, MAX_TABLE_ROWS));
+  assert!(!arena_first.table_refused);
+  let err = arena_first
+    .finish()
+    .expect_err("earlier arena refusal must stay TooManyInternedBytes");
+  assert_eq!(
+    err.kinds(),
+    std::vec![SchemaErrorKind::TooManyInternedBytes]
+  );
+}

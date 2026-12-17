@@ -141,9 +141,9 @@ pub enum SchemaErrorKind {
   /// A capacity limit of this implementation ([`MAX_SYMBOLS`](super::MAX_SYMBOLS) distinct names,
   /// and `u32::MAX` rows per flat aggregate table — fields, input values, implemented interfaces,
   /// union members, enum values, and the flatten-time implementor table — or, on a 32-bit target,
-  /// what one allocation of a table, its parallel metadata, or its merged raw declaration list can
-  /// hold), not a specification rule. An allocator refusal below those limits aborts the build, as
-  /// `std`'s collections do.
+  /// what one allocation of a table, its parallel metadata, or a raw declaration or extension list
+  /// can hold), not a specification rule. An allocator refusal below those limits aborts the build,
+  /// as `std`'s collections do.
   TooManyNames,
   /// The spellings a build interns do not fit the offsets that address them.
   ///

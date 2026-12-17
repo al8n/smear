@@ -2600,8 +2600,8 @@ struct SplitIndexed<'a> {
 /// input-object fields, directive arguments, and the synthetic `__type(name:)` argument),
 /// implemented interfaces, union members, enum values, and the flatten-time implementor table —
 /// holds at most `u32::MAX` rows (and, on a 32-bit target, no more than one allocation of a table,
-/// its parallel metadata, or its merged raw declaration list can hold). A build past any of those
-/// limits refuses with [`SchemaErrorKind::TooManyNames`], the same refusal path used past
+/// its parallel metadata, or a raw declaration or extension list can hold). A build past any of
+/// those limits refuses with [`SchemaErrorKind::TooManyNames`], the same refusal path used past
 /// [`MAX_SYMBOLS`], and never wraps or panics. An allocator that refuses memory below the stated
 /// limits aborts the build, as `std`'s collections do.
 #[derive(Debug, Default)]
@@ -2664,6 +2664,10 @@ pub struct SchemaBuilder {
   /// [`SchemaBuilder::resolve_bare_deprecations`] walks the tables, and writes the reason they
   /// share, for a build that has one to resolve and for no other.
   bare_deprecations: bool,
+  /// Set when ingest met a single declaration or extension list past its row ceiling (or, on a
+  /// 32-bit target, past what one allocation of its raw rows can hold), and read by
+  /// [`SchemaBuilder::finish`] as [`SchemaErrorKind::TooManyNames`].
+  table_refused: bool,
   /// The `schema` definition's description, decoded into [`SchemaBuilder::texts`].
   schema_description: Text,
   /// Every declared default's values. See [`DefaultTables`].
@@ -2698,7 +2702,7 @@ impl SchemaBuilder {
     for entry in doc.definitions() {
       // A refused build reads nothing more: no arena grows again, and every row a definition adds
       // would be dropped with the build. See [`SchemaBuilder::refused`].
-      if self.refused() {
+      if self.refused() || self.table_refused {
         break;
       }
       match entry {
@@ -2719,7 +2723,8 @@ impl SchemaBuilder {
   /// Refuses with [`SchemaErrorKind::TooManyNames`] if distinct names exceed [`MAX_SYMBOLS`] or if
   /// any flat aggregate table — fields, input values, implemented interfaces, union members, enum
   /// values, or implementor pairs — exceeds `u32::MAX` rows (or, on a 32-bit target, what one
-  /// allocation of the table, its parallel metadata, or its merged raw declaration list can hold).
+  /// allocation of the table, its parallel metadata, or a raw declaration or extension list can
+  /// hold).
   pub fn finish(self) -> Result<Schema, SchemaErrors> {
     self.finish_within(TableLimits::DEFAULT)
   }
@@ -2733,6 +2738,9 @@ impl SchemaBuilder {
     // built-in name would come back as the same placeholder, and `type_definition` would file each
     // one as a redefinition of the last — and the second keeps the extensions from being applied
     // to a build injection refused.
+    if self.table_refused {
+      return Err(too_many_names());
+    }
     if let Some(refusal) = self.arena_refusal() {
       return Err(refusal);
     }
@@ -2807,6 +2815,23 @@ impl SchemaBuilder {
   #[inline]
   fn refused(&self) -> bool {
     self.interner.refused().is_some() || self.literals.refused().is_some() || self.texts.refused
+  }
+
+  /// Checks whether a single declaration or extension list of `len` raw rows of `T` fits under
+  /// `limit` (and, on a 32-bit target, within one allocation of `T`). Sets `self.table_refused`
+  /// when over the limit so ingest skips collecting the list and [`SchemaBuilder::finish`] returns
+  /// [`SchemaErrorKind::TooManyNames`].
+  #[inline]
+  fn admit_raw_list<T>(&mut self, len: usize, limit: u32) -> bool {
+    if self.refused() || self.table_refused {
+      return false;
+    }
+    let cap = limit.min(max_table_rows(core::mem::size_of::<T>()));
+    if row_index(u64::try_from(len).unwrap_or(u64::MAX), cap).is_err() {
+      self.table_refused = true;
+      return false;
+    }
+    true
   }
 
   // -- error helpers --------------------------------------------------------------------------
@@ -3421,26 +3446,29 @@ impl SchemaBuilder {
     S: AsRef<[u8]>,
     C: AsRef<[Name<S>]>,
   {
-    match implements {
-      None => Vec::new(),
-      Some(list) => list
-        .interfaces()
-        .iter()
-        .map(|name| {
-          // Interned from the borrowed slice: `to_owned()` stood here, which is an allocation and
-          // a copy of a caller-sized name per interface written, and the interner copies what it
-          // keeps anyway. The borrow is the argument's and not `self`'s, so nothing needed it.
-          let span = *name.as_span();
-          let document = self.document;
-          let sym = self.intern_name(name.source().as_ref());
-          Located {
-            sym,
-            span,
-            document,
-          }
-        })
-        .collect(),
+    let Some(list) = implements else {
+      return Vec::new();
+    };
+    let entries = list.interfaces();
+    if !self.admit_raw_list::<Located>(entries.len(), MAX_TABLE_ROWS) {
+      return Vec::new();
     }
+    entries
+      .iter()
+      .map(|name| {
+        // Interned from the borrowed slice: `to_owned()` stood here, which is an allocation and
+        // a copy of a caller-sized name per interface written, and the interner copies what it
+        // keeps anyway. The borrow is the argument's and not `self`'s, so nothing needed it.
+        let span = *name.as_span();
+        let document = self.document;
+        let sym = self.intern_name(name.source().as_ref());
+        Located {
+          sym,
+          span,
+          document,
+        }
+      })
+      .collect()
   }
 
   fn members<S, C>(&mut self, members: Option<&UnionMemberTypes<Name<S>, C>>) -> Vec<Located>
@@ -3448,24 +3476,27 @@ impl SchemaBuilder {
     S: AsRef<[u8]>,
     C: AsRef<[Name<S>]>,
   {
-    match members {
-      None => Vec::new(),
-      Some(list) => list
-        .members()
-        .iter()
-        .map(|name| {
-          // The same removal as [`SchemaBuilder::implements`]'s, for the same reason.
-          let span = *name.as_span();
-          let document = self.document;
-          let sym = self.intern_name(name.source().as_ref());
-          Located {
-            sym,
-            span,
-            document,
-          }
-        })
-        .collect(),
+    let Some(list) = members else {
+      return Vec::new();
+    };
+    let entries = list.members();
+    if !self.admit_raw_list::<Located>(entries.len(), MAX_TABLE_ROWS) {
+      return Vec::new();
     }
+    entries
+      .iter()
+      .map(|name| {
+        // The same removal as [`SchemaBuilder::implements`]'s, for the same reason.
+        let span = *name.as_span();
+        let document = self.document;
+        let sym = self.intern_name(name.source().as_ref());
+        Located {
+          sym,
+          span,
+          document,
+        }
+      })
+      .collect()
   }
 
   /// Converts a directive list to owned form, tagging each usage with the position it was written
@@ -3798,8 +3829,11 @@ impl SchemaBuilder {
     let Some(fields) = fields else {
       return Vec::new();
     };
-    fields
-      .field_definitions()
+    let entries = fields.field_definitions();
+    if !self.admit_raw_list::<RawField>(entries.len(), TableLimits::DEFAULT.fields) {
+      return Vec::new();
+    }
+    entries
       .iter()
       .map(|field| {
         let name = self.located(field.name());
@@ -3855,6 +3889,9 @@ impl SchemaBuilder {
   where
     S: AsRef<[u8]>,
   {
+    if !self.admit_raw_list::<RawInput>(values.len(), TableLimits::DEFAULT.inputs) {
+      return Vec::new();
+    }
     values
       .iter()
       .map(|value| {
@@ -3897,8 +3934,11 @@ impl SchemaBuilder {
     let Some(values) = values else {
       return Vec::new();
     };
-    values
-      .enum_value_definitions()
+    let entries = values.enum_value_definitions();
+    if !self.admit_raw_list::<RawEnumValue>(entries.len(), TableLimits::DEFAULT.enum_values) {
+      return Vec::new();
+    }
+    entries
       .iter()
       .map(|value| {
         let name = self.located(value.value());
