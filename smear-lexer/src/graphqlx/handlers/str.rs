@@ -1,8 +1,9 @@
-use super::error;
+use super::{BraceStop, error};
 use tokora::{
   SimpleSpan,
   error::UnexpectedEnd,
   logos::{Lexer, Logos, Source},
+  state::LimitExceeded,
   utils::Lexeme,
 };
 
@@ -78,7 +79,7 @@ pub(crate) fn handle_fractional_error<'a, S, T, Extras>(
   lexer: &mut Lexer<'a, T>,
 ) -> Result<S::Slice<'a>, LexerError<Extras>>
 where
-  T: Logos<'a, Source = S>,
+  T: Logos<'a, Source = S, Extras: BraceStop>,
   S: ?Sized + Source,
   S::Slice<'a>: AsRef<str>,
 {
@@ -86,9 +87,11 @@ where
   let remainder_str = remainder.as_ref();
   let remainder_len = remainder_str.len();
   let iter = remainder_str.chars();
+  // Inside a block the refusal ends before a brace or an angle bracket, as at the end of input.
+  let ends = super::ends_before(lexer.extras.stops_before_a_brace(), is_ignored_char);
   Err(LexerError::float(
     lexer.span().into(),
-    super::fractional_error(lexer, remainder_len, iter, is_ignored_char),
+    super::fractional_error(lexer, remainder_len, iter, ends),
   ))
 }
 
@@ -97,7 +100,7 @@ pub(crate) fn handle_hex_fractional_error<'a, S, T, Extras>(
   lexer: &mut Lexer<'a, T>,
 ) -> Result<S::Slice<'a>, LexerError<Extras>>
 where
-  T: Logos<'a, Source = S>,
+  T: Logos<'a, Source = S, Extras: BraceStop>,
   S: ?Sized + Source,
   S::Slice<'a>: AsRef<str>,
 {
@@ -105,16 +108,18 @@ where
   let remainder_str = remainder.as_ref();
   let remainder_len = remainder_str.len();
   let iter = remainder_str.chars();
+  // Inside a block the refusal ends before a brace or an angle bracket, as at the end of input.
+  let ends = super::ends_before(lexer.extras.stops_before_a_brace(), is_ignored_char);
   Err(LexerError::hex_float(
     lexer.span().into(),
-    super::hex_fractional_error(lexer, remainder_len, iter, is_ignored_char),
+    super::hex_fractional_error(lexer, remainder_len, iter, ends),
   ))
 }
 
 #[inline]
 fn exponent_error<'a, S, T, Extras>(lexer: &mut Lexer<'a, T>) -> LexerError<Extras>
 where
-  T: Logos<'a, Source = S>,
+  T: Logos<'a, Source = S, Extras: BraceStop>,
   S: ?Sized + Source,
   S::Slice<'a>: AsRef<str>,
 {
@@ -122,6 +127,8 @@ where
   let remainder_str = remainder.as_ref();
   let remainder_len = remainder_str.len();
   let iter = remainder_str.chars();
+  // Inside a block the refusal ends before a brace or an angle bracket, as at the end of input.
+  let ends = super::ends_before(lexer.extras.stops_before_a_brace(), is_ignored_char);
 
   let slice = lexer.slice();
   let slice_str = slice.as_ref();
@@ -132,7 +139,7 @@ where
       lexer,
       remainder_len,
       iter,
-      is_ignored_char,
+      ends,
       || match slice_str.chars().last() {
         Some('e' | 'E') => FloatHint::Exponent(ExponentHint::SignOrDigit),
         Some('+' | '-') => FloatHint::Exponent(ExponentHint::Digit),
@@ -147,7 +154,7 @@ pub(crate) fn handle_exponent_error<'a, S, T, Extras>(
   lexer: &mut Lexer<'a, T>,
 ) -> Result<S::Slice<'a>, LexerError<Extras>>
 where
-  T: Logos<'a, Source = S>,
+  T: Logos<'a, Source = S, Extras: BraceStop>,
   S: ?Sized + Source,
   S::Slice<'a>: AsRef<str>,
 {
@@ -157,7 +164,7 @@ where
 #[inline]
 fn hex_exponent_error<'a, S, T, Extras>(lexer: &mut Lexer<'a, T>) -> LexerError<Extras>
 where
-  T: Logos<'a, Source = S>,
+  T: Logos<'a, Source = S, Extras: BraceStop>,
   S: ?Sized + Source,
   S::Slice<'a>: AsRef<str>,
 {
@@ -165,6 +172,8 @@ where
   let remainder_str = remainder.as_ref();
   let remainder_len = remainder_str.len();
   let iter = remainder_str.chars();
+  // Inside a block the refusal ends before a brace or an angle bracket, as at the end of input.
+  let ends = super::ends_before(lexer.extras.stops_before_a_brace(), is_ignored_char);
 
   let slice = lexer.slice();
   let slice_str = slice.as_ref();
@@ -176,7 +185,7 @@ where
       lexer,
       remainder_len,
       iter,
-      is_ignored_char,
+      ends,
       || match slice_str.chars().last() {
         Some('p' | 'P') => HexFloatHint::Exponent(HexExponentHint::SignOrDigit),
         Some('+' | '-' | '_') => HexFloatHint::Exponent(HexExponentHint::Digit),
@@ -191,7 +200,7 @@ pub(crate) fn handle_hex_exponent_error<'a, S, T, Extras>(
   lexer: &mut Lexer<'a, T>,
 ) -> Result<S::Slice<'a>, LexerError<Extras>>
 where
-  T: Logos<'a, Source = S>,
+  T: Logos<'a, Source = S, Extras: BraceStop>,
   S: ?Sized + Source,
   S::Slice<'a>: AsRef<str>,
 {
@@ -562,3 +571,84 @@ where
   }
 }
 
+/// The lossless name rule's callback inside a `const { … }` block, when a quote touches the name,
+/// over a text source: one lexeme over the name and the literal after it. `b` or `i` before a
+/// string makes a prefixed string; any other name before a string, and any name before a `char`
+/// literal, is the reserved prefix's refusal, whose record holds the literal's own errors after its
+/// own. The literal is read first, so the lexeme's one charge is checked at its whole extent. Kept
+/// out of line: the name rule is the grammar's commonest, and this is the block's alone.
+#[allow(clippy::result_large_err)]
+#[inline(never)]
+pub(crate) fn prefixed<'a, S, T>(
+  lexer: &mut Lexer<'a, T>,
+) -> Result<LitPrefixedStr<S::Slice<'a>>, LexerErrors<LimitExceeded>>
+where
+  T: Logos<'a, Source = S, Extras = LosslessState>,
+  S: ?Sized + Source + 'a,
+  S::Slice<'a>: AsRef<str>,
+{
+  use crate::{
+    LitBlockStr, LitInlineStr, SealedWrapper,
+    error::StringErrors,
+    graphqlx::{StrPrefix, error::TouchedLiteral},
+    string_lexer::{
+      byte_str::{ByteStr, ByteStrBody},
+      char_literal::{CharBody, CharLiteral},
+    },
+  };
+  use tokora::lexer::Lexable;
+
+  let quote = lexer.span().end;
+  let name = lexer.slice();
+  let prefix = match AsRef::<str>::as_ref(&name) {
+    "b" => Some(StrPrefix::Bytes),
+    "i" => Some(StrPrefix::Id),
+    _ => None,
+  };
+  let rest = lexer.remainder();
+  let after: &[u8] = AsRef::<str>::as_ref(&rest).as_bytes();
+  let char_literal = after.first() == Some(&b'\'');
+  let block = !char_literal && after.starts_with(b"\"\"\"");
+  let body: &[u8] = after.get(1..).unwrap_or_default();
+
+  // The literal, read to its end, and its refusal when it is refused.
+  let refused = if char_literal {
+    let CharLiteral { len, read } = <char as CharBody>::read_char_literal(body, quote);
+    lexer.bump(len);
+    read.err().map(TouchedLiteral::Char)
+  } else if prefix == Some(StrPrefix::Bytes) && !block {
+    let ByteStr { len, read } = <char as ByteStrBody>::read_byte_str(body, quote);
+    lexer.bump(len);
+    read.err().map(TouchedLiteral::String)
+  } else if block {
+    lexer.bump(3);
+    <LitBlockStr<S::Slice<'a>> as Lexable<_, StringErrors<char>>>::lex(
+      SealedWrapper::<Lexer<'a, T>>::from_mut(lexer),
+    )
+    .err()
+    .map(TouchedLiteral::String)
+  } else {
+    lexer.bump(1);
+    <LitInlineStr<S::Slice<'a>> as Lexable<_, StringErrors<char>>>::lex(
+      SealedWrapper::<Lexer<'a, T>>::from_mut(lexer),
+    )
+    .err()
+    .map(TouchedLiteral::String)
+  };
+  let end = lexer.span().end;
+
+  super::tt_hook_and_then_into_errors(lexer, |lexer: &mut Lexer<'a, T>| {
+    match (prefix, char_literal, refused) {
+      (Some(prefix), false, None) => match lexer.source().slice(quote..end) {
+        Some(slice) => Ok(LitPrefixedStr::new(prefix, block, slice)),
+        // Not reached: both ends are positions this lexer stood on. Refused all the same.
+        None => Err(error::prefixed_refusal(lexer.span().into(), true, None)),
+      },
+      (prefix, char_literal, refused) => Err(error::prefixed_refusal(
+        lexer.span().into(),
+        prefix.is_none() || char_literal,
+        refused,
+      )),
+    }
+  })
+}

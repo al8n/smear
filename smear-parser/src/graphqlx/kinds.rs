@@ -35,7 +35,9 @@
 //!
 //! # What GraphQLx has that a GraphQL-shaped space would not predict
 //!
-//! Ten images (`<`, `>`, `::`, `~`, `..`, `^`, `=>`, `*`, `+`, `-`) and, among the nodes, the whole
+//! Seventeen images (`<`, `>`, `::`, `~`, `..`, `^`, `=>`, `*`, `+`, `-`, `/`, `%`, `<<`, `>>`,
+//! the separating `,`, the character literal and the prefixed string) and, among the nodes, the
+//! whole
 //! `use`, module and generic families,
 //! [`SetValue`](SyntaxKind::SetValue)/[`MapValue`](SyntaxKind::MapValue)/
 //! [`MapEntry`](SyntaxKind::MapEntry), [`Path`](SyntaxKind::Path),
@@ -83,7 +85,7 @@ use crate::lossless::KindSpace;
 /// | `111..114` | [`Error`](Self::Error), [`Gap`](Self::Gap), [`Root`](Self::Root) |
 ///
 /// **Nothing may be appended after [`Root`](Self::Root)** — the shared runner is parameterised over
-/// the last three positions, and the ten images GraphQL lacks therefore live *inside* the image
+/// the last three positions, and the seventeen images GraphQL lacks therefore live *inside* the image
 /// block rather than on the tail.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
@@ -159,6 +161,13 @@ pub enum SyntaxKind {
   Shl,
   /// A `'…'` character literal.
   Char,
+  /// `>>` — the shift-right operator, which a lexer makes inside a `const { … }` block alone.
+  Shr,
+  /// `,` where it separates, inside a `const { … }` block: a token, where everywhere else a comma
+  /// is the trivia [`Comma`](Self::Comma).
+  Separator,
+  /// A `b"…"` or `i"…"` prefixed string, which a lexer makes inside a `const { … }` block alone.
+  PrefixedString,
 
   // ---- token images, trivia: `LosslessToken::is_trivia`, same declaration order ----
   /// A byte-order mark.
@@ -391,7 +400,7 @@ pub enum SyntaxKind {
 impl SyntaxKind {
   /// Every kind, in declaration order, so the index is the raw value.
   pub const ALL: &'static [Self] = &[
-    // images, non-trivia (0..29)
+    // images, non-trivia (0..36)
     Self::Asterisk,
     Self::At,
     Self::Dollar,
@@ -425,7 +434,10 @@ impl SyntaxKind {
     Self::Percent,
     Self::Shl,
     Self::Char,
-    // images, trivia (29..35)
+    Self::Shr,
+    Self::Separator,
+    Self::PrefixedString,
+    // images, trivia (36..42)
     Self::Bom,
     Self::Comma,
     Self::Space,
@@ -525,11 +537,11 @@ impl SyntaxKind {
 
   /// How many of [`ALL`](Self::ALL)'s leading entries are token images.
   ///
-  /// Twenty-nine non-trivia plus six trivia. The images are a **prefix** because the bookkeeping
-  /// triple owns the tail, so the ten images GraphQL has no counterpart for had nowhere else to
+  /// Thirty-six non-trivia plus six trivia. The images are a **prefix** because the bookkeeping
+  /// triple owns the tail, so the seventeen images GraphQL has no counterpart for had nowhere else to
   /// go — and that is why a space derived from GraphQLx's lexer cannot agree with GraphQL's
   /// through the end of either image block.
-  pub const IMAGE_BLOCK: usize = 35;
+  pub const IMAGE_BLOCK: usize = 42;
 
   /// The raw `u16` the event channel and the sink speak: the declaration index.
   #[inline]
