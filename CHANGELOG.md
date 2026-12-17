@@ -173,8 +173,9 @@ All notable changes to Smear are documented in this file.
     `typed_object_values` and `typed_values` on `ListValue`, `SetValue` and `MapEntry`, and
     `typed_object_value` and `typed_value` on `ObjectField`, `DefaultValue` and `Argument`. A
     typed object holds its fields directly, and no `ObjectValue`.
-  - **The one reading of GraphQL that changes.** In a list of a schema position, a name followed
-    by an object is one typed object: `[RED {a: 1}]` is one element, where GraphQL reads two.
+  - **The one reading of GraphQL that typed forms change.** In a list of a schema position, a name
+    followed by an object is one typed object: `[RED {a: 1}]` is one element, where GraphQL reads
+    two.
 - `smear-compiler`: a GraphQLx typed object and typed value are each reported as
   `smear::graphqlx::unknown-item`, once for a file, at the form, and lowered as one refused node
   whatever they hold, until the analyzer gives them their meaning.
@@ -202,6 +203,10 @@ All notable changes to Smear are documented in this file.
     does `TypedValue`.
   - **`Expectation::OperatorOrSeparator`,** "an operator or `,`", what an operand of a block is
     refused against when something it cannot be followed by follows it.
+  - **The one reading of GraphQL that a block changes.** `const` in front of a `{` opens a block
+    where GraphQL reads a name and an object: `input I { xs: X = [const {a: 1}] }` was a list of
+    an enum value and an object, and is refused now, inside the block, since a block holds one
+    expression and `a: 1` is not one.
 - `smear-compiler`: a GraphQLx `const { … }` block is reported as
   `smear::graphqlx::unknown-item`, once for a file, at the block, and lowered as one refused node
   whatever it holds, until the analyzer gives it its meaning.
@@ -231,14 +236,18 @@ All notable changes to Smear are documented in this file.
     their methods, carry it too. Selection sets, fields, fragments, values with variables, types,
     `use` trees and generics do not.
 - `smear-lexer`!: GraphQLx's lossless doors clamp a raised nesting ceiling to the new
-  `limits::HARD_MAX_GRAPHQLX`, 112, below the `HARD_MAX` of 256 GraphQL's doors keep. GraphQLx's
+  `limits::HARD_MAX_GRAPHQLX`, 96, below the `HARD_MAX` of 256 GraphQL's doors keep. GraphQLx's
   typed forms and its `const { … }` blocks cost a lossless parse heavier native frames a level:
-  the chain through a typed object's fields inside a block returns at 292 levels on a 2 MiB debug
-  thread on x86-64 Linux, 248 on aarch64 Linux and 223 on aarch64 macOS, short of the 487 that
-  keeps 256's 1.9x margin, and 112 keeps that margin on all three. A request above it is refused
-  with one positioned diagnostic at it. `graphqlx::lossless::LosslessState`'s `parse_ceiling`
-  clamps to it, and `LosslessLimits::parse_ceiling` is unchanged. CI runs `nesting_depth` on an
-  aarch64 Linux leg beside the x86-64 one.
+  the chain through a typed object's fields inside a block returns at 254 levels on a 2 MiB debug
+  thread on x86-64 Linux and 218 on aarch64 Linux, short of the 487 that keeps 256's 1.9x margin,
+  and 96 keeps that margin on both, at 2.65x and 2.27x. aarch64 macOS is not measured in CI: about
+  2.04x, extrapolated. 96 is `MAX_NESTING_DEPTH` times four, the raise the doors document. The
+  wall holds only where tokora and `smear-parser` are compiled at one optimisation level: a build
+  that optimises tokora alone keeps the large debug frames of the layout before tokora#399, and a
+  chain through a block returned about 80 to 96 levels on 2 MiB there. A request above the wall is
+  refused with one positioned diagnostic at it. `graphqlx::lossless::LosslessState`'s
+  `parse_ceiling` clamps to it, and `LosslessLimits::parse_ceiling` is unchanged. CI runs
+  `nesting_depth` on an aarch64 Linux leg beside the x86-64 one.
 - `smear-parser`!: a GraphQLx `const { … }` block reads operators, `PrefixOp* Operand (BinaryOp
   PrefixOp* Operand)*`: the prefix operators `-` and `!`, and the binary operators `*`, `/`, `%`,
   `+`, `-`, `<<`, `>>`, `&`, `^` and `|`, wherever a block holds an expression: its own, a

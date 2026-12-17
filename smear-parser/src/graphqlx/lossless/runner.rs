@@ -253,6 +253,13 @@ pub fn parse_document(src: &str) -> Parse {
 /// its `const { … }` blocks cost a lossless parse heavier native frames a level, and the wall keeps
 /// the same 1.9x margin over the stack they need.
 ///
+/// **That margin holds only where tokora and this crate are compiled at one optimisation level.**
+/// tokora chooses the layout of the expression driver a block reads through by its own level, and
+/// this crate instantiates it at this crate's. A build that optimises tokora alone, and not this
+/// crate, keeps the large debug frames of the layout before tokora#399, and a chain through a
+/// block returned about 80 to 96 levels on 2 MiB there, short of the wall. See
+/// [`HARD_MAX_GRAPHQLX`](smear_lexer::limits::HARD_MAX_GRAPHQLX).
+///
 /// # One precondition, and the sibling is the way around it
 ///
 /// A source longer than [`Refused::MAX_SOURCE_LEN`](crate::lossless::Refused::MAX_SOURCE_LEN)

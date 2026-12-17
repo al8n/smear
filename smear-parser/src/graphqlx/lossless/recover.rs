@@ -3109,13 +3109,14 @@ lossless_production! {
   /// bound's account (Codex #323 R5). A lexical error ahead is no end of input, and leaves it not
   /// decided too: the query meets the error where it stands and reports it there (Codex #323 R8).
   ///
-  /// Only malformed input asks it: a `{` behind delimiters left open. Each delimiter left open in
-  /// front of the `{` asks it again as it ends there, so the query behind `depth` of them is read
-  /// ahead once by each: at most `depth` times [`LOOK_AHEAD_CAP`] tokens that are no trivia, a
-  /// stated bound beside the re-lex bound, which the test
-  /// `nested_open_lists_ask_a_shorthand_query_once_each` holds (Codex #323 R7, al8n/smear#326). An
-  /// answer handed from the innermost delimiter out would not be the outer ones' own: a delimiter
-  /// that goes on with the `{` asks no question of it.
+  /// Only malformed input asks it: a `{` behind delimiters left open. The query behind `depth`
+  /// lists left open is read ahead once in all, at any depth, and at most [`LOOK_AHEAD_CAP`]
+  /// tokens that are no trivia: the lists unwind at the one head one after another, and the
+  /// answer at that head is kept by its offset (`list_ends_at_item`'s `decided`), so the lists
+  /// enclosing the innermost reuse it and read nothing again. The lists of one type share the one
+  /// closer and policy, so the kept answer is the one each would have read. The test
+  /// `nested_open_lists_ask_a_shorthand_query_once_in_total` holds it (Codex #323 R7 and R11,
+  /// al8n/smear#326).
   fn closes_ahead<'inp, Src, Ctx>(inp, closes: &mut bool) {
     // `unexpected`'s guard and the look-ahead meter; `allowances` says what each is.
     let (_, look_ahead_open) = crate::lossless::recover::allowances(

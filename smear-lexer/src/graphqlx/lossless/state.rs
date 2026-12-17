@@ -138,6 +138,11 @@ impl LosslessState {
   /// [`parse_ceiling`](LosslessLimits::parse_ceiling) clamps GraphQL's parse to: its typed forms
   /// and its `const { … }` blocks cost heavier native frames. Every GraphQLx lossless door installs
   /// this number, and the lexer's own tally still reads the unclamped one, as in GraphQL.
+  ///
+  /// The wall's margin holds only where tokora and `smear-parser` are compiled at one optimisation
+  /// level: a build that optimises tokora alone keeps the large debug frames of the layout before
+  /// tokora#399, and a chain through a block returned about 80 to 96 levels on 2 MiB there. See
+  /// [`HARD_MAX_GRAPHQLX`].
   #[inline(always)]
   pub const fn parse_ceiling(&self) -> usize {
     let requested = self.limits.max_nesting_depth();

@@ -274,9 +274,13 @@ fn a_raised_ceiling_is_honoured_to_hard_max_and_clamped_above_it() {
     //
     // The ceiling is `MAX_NESTING_DEPTH * 4`, which is the raise this crate's own documentation
     // promises an 8 MiB caller. Both halves are asserted because a ceiling that only ever accepts
-    // is not a ceiling.
+    // is not a ceiling. GraphQLx's wall is exactly that raise, so for it the honoured cells sit AT
+    // the wall and not below it, and the clamped cells below are what tell the wall from the ask.
     let raised = MAX_NESTING_DEPTH * 4;
-    assert!(raised < wall, "the honoured cells must sit below the wall");
+    assert!(
+      raised <= wall,
+      "the honoured cells must sit at or below the wall"
+    );
 
     let inside = sel(raised);
     let (count, text, _) = door(&inside, LosslessLimits::with_max_nesting_depth(raised));
@@ -3298,6 +3302,20 @@ fn every_cycle_keeps_its_stack_margin() {
       dialect.name()
     );
   }
+  // The least a GraphQLx lossless chain reaches on two MiB at its wall, over every cycle read: this
+  // leg's reading of what `smear-lexer/src/limits.rs` records as
+  // `WORST_GRAPHQLX_LOSSLESS_BOUNDARY`, for the leg to be read against it.
+  let worst_graphqlx = rows
+    .iter()
+    .filter(|(dialect, ..)| matches!(dialect, Dialect::Graphqlx))
+    .filter_map(|(dialect, _, _, lossless)| lossless.map(|bytes| TWO_MIB * dialect.wall() / bytes))
+    .min();
+  if let Some(worst) = worst_graphqlx {
+    let _ = writeln!(
+      report,
+      "cycle stack: the least a GraphQLx lossless chain reaches on 2 MiB at its wall: {worst} levels"
+    );
+  }
   let _ = std::io::stdout().lock().write_all(report.as_bytes());
 
   for (dialect, what, syntactic, lossless) in rows {
@@ -3318,6 +3336,41 @@ fn every_cycle_keeps_its_stack_margin() {
       );
     }
   }
+
+  // THE RECORD IS READ AGAINST THE RUN. `limits.rs` derives `HARD_MAX_GRAPHQLX` from the worst row
+  // of its table, and the table is prose until a run reads it: a leg that reaches fewer levels than
+  // the record says is a record that was never true of it, and the measured value is the one to
+  // write down.
+  if let Some(worst) = worst_graphqlx {
+    let recorded = recorded_worst_graphqlx_boundary();
+    assert!(
+      worst >= recorded,
+      "the least a GraphQLx lossless chain reaches on two MiB at its wall is {worst} levels on \
+       this leg, under the {recorded} `WORST_GRAPHQLX_LOSSLESS_BOUNDARY` in \
+       smear-lexer/src/limits.rs records: write {worst} there"
+    );
+  }
+}
+
+/// The `WORST_GRAPHQLX_LOSSLESS_BOUNDARY` that `smear-lexer/src/limits.rs` records, read from that
+/// file's text since the constant is private to its crate.
+#[cfg(all(
+  feature = "rowan_0_17",
+  feature = "std",
+  feature = "graphql",
+  feature = "graphqlx"
+))]
+fn recorded_worst_graphqlx_boundary() -> usize {
+  const NAME: &str = "const WORST_GRAPHQLX_LOSSLESS_BOUNDARY: usize = ";
+  let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../smear-lexer/src/limits.rs");
+  let text = std::fs::read_to_string(&file)
+    .unwrap_or_else(|error| panic!("{} is unreadable: {error}", file.display()));
+  text
+    .split(NAME)
+    .nth(1)
+    .and_then(|rest| rest.split(';').next())
+    .and_then(|number| number.trim().parse().ok())
+    .unwrap_or_else(|| panic!("{} holds no `{NAME}<number>;`", file.display()))
 }
 
 /// A value at an item's end, a field's default and a type at an item nest under the budget the
