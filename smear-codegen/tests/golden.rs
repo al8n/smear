@@ -12,8 +12,9 @@
 use std::path::PathBuf;
 
 use smear_codegen::{
-  Base, CodegenOptions, generate,
-  graphqlx::{Layout, Limits, Options, Package, SourceFile, Tier, analyze, schema},
+  Base, CodegenOptions,
+  build::Schema,
+  graphqlx::{Layout, Limits, Options, Package, SourceFile, Tier, schema},
   syn,
 };
 
@@ -37,9 +38,10 @@ fn case(name: &str, options: CodegenOptions, check: impl FnOnce(&syn::File)) {
     .unwrap_or_else(|error| panic!("the case `{name}` could not be read: {error}"));
   let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
     .with_files([SourceFile::new(path.as_str(), schema.as_str())]);
-  let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
-  let texts = analysis.sources().bind(&root, &[]);
-  let output = generate(&Base::new(options), &analysis, &texts);
+  let generator = Base::new(options);
+  let built = Schema::new(&generator, &root, &[]);
+  let analysis = built.analyze(&Limits::new(), &Options::new());
+  let output = built.generate(&analysis);
   let file = output.file().unwrap_or_else(|| {
     panic!(
       "the case `{name}` wrote no file: {:#?}",

@@ -17,6 +17,17 @@
 //! the root package waives its missing query root. An error a hook or a rule reports during the
 //! walk writes no file either, and the [`Output`] then holds the diagnostics alone.
 //!
+//! # The output
+//!
+//! The file needs Rust 1.95 and edition 2024: vitrina's floor is 1.87, and packvec 0.1, which the
+//! default type table names, needs 1.95. It needs the vitrina 0.1 and packvec 0.1 runtimes, which
+//! the including crate depends on. In a no_std tree, depend on both with `default-features =
+//! false` and the `alloc` feature, and write `extern crate alloc;` in the including crate for a
+//! tree whose tier is `Alloc`.
+//!
+//! The [`build`] module is the `build.rs` helper: it reads a directory of schema files, adds the
+//! base's directives, runs smear's analyzer and this generator, and writes the file.
+//!
 //! # Features and the `analysis` fence
 //!
 //! The crate declares no Cargo feature: every generation switch is a runtime option. It turns
@@ -36,6 +47,8 @@
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+pub mod build;
 
 pub use code::DiagnosticKind;
 pub use cx::GenCx;

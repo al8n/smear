@@ -11,7 +11,8 @@ use smear_compiler::graphqlx::{
 use syn::parse_quote;
 
 use crate::{
-  Base, BaseForm, CodegenOptions, GenCx, Generator, Item, Items, Output,
+  Base, CodegenOptions, GenCx, Generator, Item, Items, Output,
+  build::Schema,
   driver::{Driver, Tables},
 };
 
@@ -26,29 +27,16 @@ pub(crate) fn analyze(files: &[(&str, &str)]) -> Analysis {
   analyze_packages(&root, &[], &Limits::new(), &Options::new())
 }
 
-/// `files` analyzed as the root package `app` (`Flat`, `Std`) with the base added by hand, in the
-/// form and under the names of `options`: the package form makes the root declare the base's
-/// package, and the file form adds the base's file to the root.
+/// `files` analyzed as the root package `app` (`Flat`, `Std`) with the base added in the form and
+/// under the names of `options`, through `build::Schema`.
 pub(crate) fn analyze_with_base(files: &[(&str, &str)], options: &CodegenOptions) -> Analysis {
-  let names = options.base_names();
-  let files = files
-    .iter()
-    .map(|&(path, text)| SourceFile::new(path, text));
-  match options.base_form() {
-    BaseForm::Package => {
-      let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
-        .with_files(files)
-        .with_dependencies([names.package()]);
-      let base: Package<&str> = Package::new(names.package(), Layout::Flat, Tier::Core)
-        .with_files([SourceFile::new(names.file(), names.text())]);
-      analyze_packages(&root, &[base], &Limits::new(), &Options::new())
-    }
-    BaseForm::File => {
-      let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
-        .with_files(files.chain([SourceFile::new(names.file(), names.text())]));
-      analyze_packages(&root, &[], &Limits::new(), &Options::new())
-    }
-  }
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std).with_files(
+    files
+      .iter()
+      .map(|&(path, text)| SourceFile::new(path, text)),
+  );
+  let generator = Base::new(options.clone());
+  Schema::new(&generator, &root, &[]).analyze(&Limits::new(), &Options::new())
 }
 
 /// `begin` alone, as `generate` runs it for the base under `options`: the tables it builds, and

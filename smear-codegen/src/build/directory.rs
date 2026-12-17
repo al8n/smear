@@ -1,0 +1,169 @@
+//! `Directory`: a package read from a directory of `.graphqlx` and `.graphql` files.
+
+use std::{
+  fs, io,
+  path::{Path, PathBuf},
+};
+
+use smear_compiler::graphqlx::{Layout, Package, SourceFile, Tier};
+
+/// A package read from a directory: its name, layout and tier, the declared dependencies, and the
+/// owned texts of its files.
+///
+/// [`read`](Self::read) walks the directory with an explicit stack and reads each file whose name
+/// ends in `.graphqlx` or `.graphql`. It skips every entry whose name starts with `.` and every
+/// symlinked directory, and it reads a symlink to a file. A file's path is relative to the
+/// directory and joined with `/` on every platform, and the files are sorted by that path, so the
+/// package does not depend on the platform or on the order the file system lists.
+#[derive(Clone, Debug)]
+pub struct Directory {
+  name: String,
+  layout: Layout,
+  tier: Tier,
+  dependencies: Vec<String>,
+  /// Each file's path in the package and its text, sorted by path.
+  files: Vec<(String, String)>,
+  /// The directory, each directory under it, and each file read.
+  watched: Vec<PathBuf>,
+}
+
+impl Directory {
+  /// Reads the package `name` from `dir`.
+  ///
+  /// # Errors
+  ///
+  /// An I/O error of the directory or of a file; or one of kind
+  /// [`InvalidData`](io::ErrorKind::InvalidData), naming the path, for a file whose path or text
+  /// is not UTF-8.
+  pub fn read(name: &str, dir: impl AsRef<Path>, layout: Layout, tier: Tier) -> io::Result<Self> {
+    let dir = dir.as_ref();
+    let mut directories: Vec<PathBuf> = vec![dir.to_path_buf()];
+    let mut files: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+      for entry in fs::read_dir(&current)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+          continue;
+        }
+        let path = entry.path();
+        let mut kind = fs::symlink_metadata(&path)?;
+        if kind.is_symlink() {
+          kind = fs::metadata(&path)?;
+          if kind.is_dir() {
+            // A symlinked directory is not followed.
+            continue;
+          }
+        }
+        if kind.is_dir() {
+          directories.push(path.clone());
+          stack.push(path);
+        } else if kind.is_file() && is_schema(&path) {
+          let relative = relative(dir, &path)?;
+          let bytes = fs::read(&path)?;
+          let text = String::from_utf8(bytes)
+            .map_err(|_| invalid(format!("the file {} is not UTF-8", path.display())))?;
+          files.push((relative, text, path));
+        }
+      }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    directories.sort();
+    let mut watched = directories;
+    watched.extend(files.iter().map(|(_, _, path)| path.clone()));
+    Ok(Self {
+      name: name.to_owned(),
+      layout,
+      tier,
+      dependencies: Vec::new(),
+      files: files
+        .into_iter()
+        .map(|(relative, text, _)| (relative, text))
+        .collect(),
+      watched,
+    })
+  }
+
+  /// The same package, declaring `names` as its dependencies.
+  #[must_use]
+  pub fn with_dependencies<I, S>(mut self, names: I) -> Self
+  where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+  {
+    self.dependencies = names
+      .into_iter()
+      .map(|name| name.as_ref().to_owned())
+      .collect();
+    self
+  }
+
+  /// The smear package, borrowing the texts.
+  pub fn package(&self) -> Package<&str> {
+    Package::new(&self.name, self.layout, self.tier)
+      .with_files(
+        self
+          .files
+          .iter()
+          .map(|(path, text)| SourceFile::new(path, text.as_str())),
+      )
+      .with_dependencies(&self.dependencies)
+  }
+
+  /// The paths cargo watches: the directory, each directory under it that was read, and each file
+  /// read.
+  #[inline]
+  pub fn watched(&self) -> &[PathBuf] {
+    &self.watched
+  }
+
+  /// Prints one `cargo:rerun-if-changed=<path>` line for each [`watched`](Self::watched) path.
+  pub fn rerun_if_changed(&self) {
+    for line in self.rerun_lines() {
+      println!("{line}");
+    }
+  }
+
+  /// The lines [`rerun_if_changed`](Self::rerun_if_changed) prints.
+  pub(crate) fn rerun_lines(&self) -> Vec<String> {
+    self
+      .watched
+      .iter()
+      .map(|path| format!("cargo:rerun-if-changed={}", path.display()))
+      .collect()
+  }
+}
+
+/// Whether `path` names a schema file: it ends in `.graphqlx` or `.graphql`.
+fn is_schema(path: &Path) -> bool {
+  matches!(
+    path.extension().and_then(|extension| extension.to_str()),
+    Some("graphqlx" | "graphql")
+  )
+}
+
+/// `path` relative to `dir`, each component joined with `/`.
+fn relative(dir: &Path, path: &Path) -> io::Result<String> {
+  let rest = path.strip_prefix(dir).map_err(|_| {
+    invalid(format!(
+      "the file {} is outside its directory",
+      path.display()
+    ))
+  })?;
+  let mut out = String::new();
+  for component in rest.components() {
+    let part = component
+      .as_os_str()
+      .to_str()
+      .ok_or_else(|| invalid(format!("the path {} is not UTF-8", path.display())))?;
+    if !out.is_empty() {
+      out.push('/');
+    }
+    out.push_str(part);
+  }
+  Ok(out)
+}
+
+fn invalid(message: String) -> io::Error {
+  io::Error::new(io::ErrorKind::InvalidData, message)
+}
