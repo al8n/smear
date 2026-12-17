@@ -1,0 +1,137 @@
+Root@0..137
+  Document@0..137
+    UnionTypeDefinition@0..36
+      Name@0..5 "union"
+      Space@5..6 " "
+      DefinitionName@6..11
+        Name@6..10 "Json"
+        Space@10..11 " "
+      UnionMemberTypes@11..36
+        Equal@11..12 "="
+        Space@12..13 " "
+        DefinitionTypePath@13..20
+          Path@13..20
+            Name@13..19 "string"
+            Space@19..20 " "
+        Pipe@20..21 "|"
+        Space@21..22 " "
+        DefinitionTypePath@22..26
+          Path@22..26
+            Name@22..25 "f64"
+            Space@25..26 " "
+        Pipe@26..27 "|"
+        Space@27..28 " "
+        ListType@28..36
+          LBracket@28..29 "["
+          DefinitionTypePath@29..33
+            Path@29..33
+              Name@29..33 "Json"
+          RBracket@33..34 "]"
+          Newline@34..35 "\n"
+          Newline@35..36 "\n"
+    UnionTypeDefinition@36..57
+      Name@36..41 "union"
+      Space@41..42 " "
+      DefinitionName@42..44
+        Name@42..43 "U"
+        Space@43..44 " "
+      UnionMemberTypes@44..52
+        Equal@44..45 "="
+        Space@45..46 " "
+        DefinitionTypePath@46..48
+          Path@46..48
+            Name@46..47 "A"
+            Space@47..48 " "
+        Pipe@48..49 "|"
+        Space@49..50 " "
+        DefinitionTypePath@50..52
+          Path@50..52
+            Name@50..51 "B"
+            Space@51..52 " "
+      DefaultValue@52..57
+        Equal@52..53 "="
+        Space@53..54 " "
+        EnumValue@54..57
+          Path@54..57
+            Name@54..55 "A"
+            Newline@55..56 "\n"
+            Newline@56..57 "\n"
+    UnionTypeDefinition@57..89
+      Name@57..62 "union"
+      Space@62..63 " "
+      DefinitionName@63..65
+        Name@63..64 "V"
+        Space@64..65 " "
+      UnionMemberTypes@65..73
+        Equal@65..66 "="
+        Space@66..67 " "
+        DefinitionTypePath@67..69
+          Path@67..69
+            Name@67..68 "A"
+            Space@68..69 " "
+        Pipe@69..70 "|"
+        Space@70..71 " "
+        DefinitionTypePath@71..73
+          Path@71..73
+            Name@71..72 "B"
+            Space@72..73 " "
+      DefaultValue@73..89
+        Equal@73..74 "="
+        Space@74..75 " "
+        ConstBlock@75..89
+          Name@75..80 "const"
+          Space@80..81 " "
+          LBrace@81..82 "{"
+          Space@82..83 " "
+          Expression@83..88
+            TypedObjectValue@83..87
+              TypePath@83..85
+                Path@83..85
+                  Name@83..84 "A"
+                  Space@84..85 " "
+              LBrace@85..86 "{"
+              RBrace@86..87 "}"
+            Space@87..88 " "
+          RBrace@88..89 "}"
+    Newline@89..90 "\n"
+    Newline@90..91 "\n"
+    UnionTypeDefinition@91..116
+      Name@91..96 "union"
+      Space@96..97 " "
+      DefinitionName@97..99
+        Name@97..98 "N"
+        Space@98..99 " "
+      UnionMemberTypes@99..116
+        Equal@99..100 "="
+        Space@100..101 " "
+        DefinitionTypePath@101..105
+          Path@101..104
+            Name@101..104 "i32"
+          Bang@104..105 "!"
+        Space@105..106 " "
+        Pipe@106..107 "|"
+        Space@107..108 " "
+        DefinitionTypePath@108..116
+          Path@108..116
+            Name@108..114 "String"
+            Newline@114..115 "\n"
+            Newline@115..116 "\n"
+    UnionTypeExtension@116..137
+      Name@116..122 "extend"
+      Space@122..123 " "
+      Name@123..128 "union"
+      Space@128..129 " "
+      ExtensionName@129..131
+        Path@129..131
+          Name@129..130 "U"
+          Space@130..131 " "
+      UnionMemberTypes@131..137
+        Equal@131..132 "="
+        Space@132..133 " "
+        ListType@133..137
+          LBracket@133..134 "["
+          DefinitionTypePath@134..135
+            Path@134..135
+              Name@134..135 "A"
+          RBracket@135..136 "]"
+          Newline@136..137 "\n"
