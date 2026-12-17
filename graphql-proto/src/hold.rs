@@ -1,0 +1,888 @@
+//! Where an executor's schema and document live, and how it keeps references into them.
+//!
+//! An executor keeps references into its schema and its document between calls: a response
+//! slot's field, the merged field group, a subscription's root selection set, the fragment table,
+//! the stored arguments. [`Borrowed`] is today's executor: it borrows what the caller holds, and a
+//! kept reference is a plain `&'a T`. [`Owned`] is for an executor that outlives the call that
+//! parsed its document, which must then own its schema, its document and its source text. A Rust
+//! value cannot hold references into data it owns, so the owned holder keeps raw pointers, and
+//! loads them back only through itself.
+//!
+//! [`Hold`] is the family both implement. Everything it carries is reached through a sealed
+//! supertrait whose every method takes a [`Token`](sealed::Token): a zero-sized value with a
+//! private field, which no code outside this crate can name or build. So no code outside this crate
+//! can call the family, which is one rule rather than a list of methods.
+//!
+//! # The one `unsafe` operation, and why it is sound
+//!
+//! This module holds all of the crate's `unsafe` outside its tests: one operation, the
+//! `NonNull::as_ref` in `Owned`'s `load`, and the two `unsafe impl`s that make a stored pointer
+//! `Send` and `Sync`. The crate root denies `unsafe_code` everywhere else. `load` turns a stored
+//! pointer back into a `&'r T` for the borrow `'r` of the holder it is loaded through, and that
+//! reference is valid because six premises hold:
+//!
+//! - **P1, provenance.** Every stored pointer points into data reachable from the holder's three
+//!   `Arc` pointees (the schema, the document and the source), or into data that outlives `'h`.
+//!   `store` takes an owned reference, and an owned reference is built only here: from the roots,
+//!   from `load`, and through the projections. A projection is a `for<'x> FnOnce(&'x T) -> &'x U`,
+//!   which can return only what is reachable from its input under a shared borrow, or data that
+//!   outlives every `'x`.
+//! - **P2, the loading holder is the storing holder.** Only this crate can load, and every caller
+//!   must load a pointer through the holder that kept it. Here, the source text's pointer is a
+//!   private field of the holder that loads it. An executor meets it by keeping one holder that it
+//!   never replaces, a rule its field privacy holds it to. In debug and Miri builds every owned
+//!   reference and every stored pointer carries its holder's brand, and `load` asserts that the
+//!   brand is its own.
+//! - **P3, the pointees live for `'r`.** `load` borrows the holder for `'r`, and the holder owns
+//!   its three `Arc`s for its whole life.
+//! - **P4, nothing writes, moves or drops a pointee while the holder lives.** The holder never
+//!   asks its `Arc`s for a `&mut` and hands out no `&mut` to a pointee. A source type with
+//!   interior mutability, such as `bytes::Bytes` with its `AtomicPtr`, cannot free, move or write
+//!   through `&self` the bytes its `as_ref` lent, because it cannot know when that loan ends.
+//! - **P5, the pointees do not move when the holder does.** An `Arc`'s allocation stays where it
+//!   is, and moving an `Arc` does not retag its pointee under Stacked or Tree Borrows. A source
+//!   kept inline in the holder would move with it, and one kept in a `Box` would be retagged by a
+//!   typed move of the holder; the third `Arc` closes both.
+//! - **P6, `Send` and `Sync` follow `&T`'s rule.** A stored pointer is `Send` and `Sync` exactly
+//!   when its pointee is `Sync`, and the owned holder is `Send` only when its source is
+//!   `Send + Sync`, because the source sits behind an `Arc`.
+//!
+//! # The source text, captured once
+//!
+//! The JSON writer turns spans into lines and columns, so the owned holder also lends the text
+//! its document was parsed from, without a copy. [`Owned::new`] puts the source into its `Arc`
+//! first, and only then calls `as_ref` on it, once, checks the bytes with `core::str::from_utf8`,
+//! and stores the checked view. [`Owned::source`] is that pointer loaded: no second `as_ref` and no
+//! unchecked conversion. A source whose `as_ref` would answer differently on a later call changes
+//! nothing, because nothing asks it again.
+//!
+//! # The module's rules
+//!
+//! - `as_ref` is called on the source at one site, in `capture`.
+//! - Nothing here calls `get_mut`, `make_mut`, `try_unwrap`, `into_inner` or `get_mut_unchecked`
+//!   on the holder's `Arc`s, and no `&mut` to a pointee leaves the holder.
+//! - No `from_utf8_unchecked`, here or anywhere in the crate.
+//! - An owned reference's field is private, so no code outside this module turns a `&T` into one.
+
+use core::marker::PhantomData;
+
+#[cfg(target_has_atomic = "ptr")]
+use core::{fmt, ptr::NonNull};
+
+#[cfg(target_has_atomic = "ptr")]
+use std::sync::Arc;
+
+use smear_compiler::schema::{DefaultValue, Schema};
+use smear_parser::graphql::ast::ExecutableDocument;
+
+#[cfg(target_has_atomic = "ptr")]
+pub(crate) use sealed::{DefaultAt, Ptr, StoredPtr};
+pub(crate) use sealed::{Raw, Store, TOKEN, Token};
+
+/// Where an executor's schema and document live.
+///
+/// Implemented by [`Borrowed`], which lends what its caller holds, and by [`Owned`], which keeps
+/// them behind `Arc`s so that an executor can outlive the call that built it. The trait is sealed:
+/// no other type implements it, and no code outside this crate can call what it carries, because
+/// every one of those methods takes a token that only this crate can name.
+///
+/// A method found through the bound still needs its token, by method syntax and by path:
+///
+/// ```compile_fail,E0061
+/// use graphql_proto::Hold;
+///
+/// fn peek<'h, 'x, S: 'h, H: Hold<'h, S>>(holder: &'x H)
+/// where
+///   'h: 'x,
+/// {
+///   let _ = holder.schema();
+/// }
+/// ```
+///
+/// ```compile_fail,E0061
+/// use graphql_proto::Hold;
+///
+/// fn peek<'h, 'x, S: 'h, H: Hold<'h, S>>(holder: &'x H)
+/// where
+///   'h: 'x,
+/// {
+///   let _ = H::schema(holder);
+/// }
+/// ```
+///
+/// And so does a load of a kept reference:
+///
+/// ```compile_fail,E0061
+/// use graphql_proto::Hold;
+///
+/// fn peek<'h, 'x, S: 'h, H: Hold<'h, S>, K>(holder: &'x H, kept: K)
+/// where
+///   'h: 'x,
+/// {
+///   let _ = holder.load(kept);
+/// }
+/// ```
+///
+/// The token's type cannot be named:
+///
+/// ```compile_fail,E0603
+/// use graphql_proto::hold::sealed::Token;
+/// ```
+///
+/// And an owned reference cannot be taken apart, so a `&T` cannot be dressed up as one:
+///
+/// ```compile_fail,E0616
+/// fn peek(o: graphql_proto::OwnedRef<'_, u8>) -> &u8 {
+///   o.r
+/// }
+/// ```
+pub trait Hold<'h, S: 'h>: Raw<'h, S> {}
+
+mod sealed {
+  //! The family's items. Each is `pub` in a private module, so no path outside this crate names
+  //! one, and no crate outside it can implement `Raw`. That does not stop a caller with an
+  //! `H: Hold<'h, S>` bound from calling `Raw`'s methods, which privacy reads as the trait's
+  //! declared `pub`; the [`Token`] each method takes does.
+
+  #[cfg(target_has_atomic = "ptr")]
+  use core::ptr::NonNull;
+
+  #[cfg(target_has_atomic = "ptr")]
+  use smear_compiler::schema::Range32;
+  use smear_compiler::schema::Schema;
+  use smear_parser::graphql::ast::ExecutableDocument;
+
+  /// The seal: a zero-sized value with a private field, so only this module can build one.
+  #[derive(Clone, Copy)]
+  pub struct Token(());
+
+  /// The one token. The modules that reach the family name it; nothing outside the crate can.
+  pub(crate) const TOKEN: Token = Token(());
+
+  /// How a kept reference is represented, apart from which holder keeps it.
+  ///
+  /// [`Ref`](super::Ref) keeps a `&'h T`, so a value type that keeps references through its
+  /// storage parameter is, at that parameter's default, exactly the type it was before. [`Ptr`]
+  /// keeps a [`StoredPtr`].
+  pub trait Store<'h> {
+    /// A kept reference to a `T`.
+    type Stored<T: ?Sized + 'h>: Copy;
+    /// A kept schema default: the default itself for `Ref`, and where to find it again for
+    /// `Ptr`, which keeps no pointer into a default.
+    type Default: Copy;
+  }
+
+  /// The owned storage marker: a kept reference is a [`StoredPtr`].
+  #[cfg(target_has_atomic = "ptr")]
+  pub struct Ptr;
+
+  /// What a holder can do, every method behind the [`Token`].
+  ///
+  /// Below, a kept reference is `<Self::Store as Store<'h>>::Stored<T>`.
+  ///
+  /// **`'h: 'r` on every lend.** A reference lent for `'r` is a `&'r T` underneath, which is well
+  /// formed only when `T: 'r`. A `T: 'h` is a `T: 'r` once `'h: 'r`, and a lend never outlives
+  /// the data the holder's `'h` names. Every caller that holds an executor has it for free:
+  /// `&'r Executor<'h, …>` is well formed only when `'h: 'r`.
+  pub trait Raw<'h, S: 'h>: Sized {
+    /// A reference lent for `'r`: `&'a T` for `Borrowed<'a, S>`, an `OwnedRef<'r, T>` for
+    /// `Owned<S>`.
+    type Out<'r, T: ?Sized + 'h>: Copy + core::ops::Deref<Target = T>
+    where
+      Self: 'r,
+      'h: 'r;
+    /// How this holder keeps a reference across calls: `Ref<'a>` for `Borrowed<'a, S>`, `Ptr`
+    /// for `Owned<S>`.
+    type Store: Store<'h>;
+    /// What a lend carries so that its accessors can load: `()` for `Borrowed`, whose kept
+    /// references need no holder, and `&'r Owned<S>` for `Owned`.
+    type Lend<'r>: Copy
+    where
+      Self: 'r;
+
+    /// The schema: one of the roots, the only references not derived from another one.
+    fn schema<'r>(&'r self, _: Token) -> Self::Out<'r, Schema>
+    where
+      'h: 'r;
+
+    /// The document: the other root an executor reads.
+    fn document<'r>(&'r self, _: Token) -> Self::Out<'r, ExecutableDocument<S>>
+    where
+      'h: 'r;
+
+    /// What a lend carries.
+    fn lend(&self, _: Token) -> Self::Lend<'_>;
+
+    /// Keeps a lent reference across calls. It takes an `Out`, so nothing is kept that was not
+    /// derived from a root.
+    fn store<'r, T: ?Sized + 'h>(
+      out: Self::Out<'r, T>,
+      _: Token,
+    ) -> <Self::Store as Store<'h>>::Stored<T>
+    where
+      Self: 'r,
+      'h: 'r;
+
+    /// Lends a kept reference again, for the borrow of the holder that kept it.
+    fn load<'r, T: ?Sized + 'h>(
+      &'r self,
+      stored: <Self::Store as Store<'h>>::Stored<T>,
+      _: Token,
+    ) -> Self::Out<'r, T>
+    where
+      'h: 'r;
+
+    /// Derives a lent reference from another, through a shared borrow.
+    fn project<'r, T: ?Sized + 'h, U: ?Sized + 'h>(
+      o: Self::Out<'r, T>,
+      f: impl for<'x> FnOnce(&'x T) -> &'x U,
+      _: Token,
+    ) -> Self::Out<'r, U>
+    where
+      Self: 'r,
+      'h: 'r;
+
+    /// [`project`](Self::project), for a child that may be absent.
+    fn project_opt<'r, T: ?Sized + 'h, U: ?Sized + 'h>(
+      o: Self::Out<'r, T>,
+      f: impl for<'x> FnOnce(&'x T) -> Option<&'x U>,
+      _: Token,
+    ) -> Option<Self::Out<'r, U>>
+    where
+      Self: 'r,
+      'h: 'r;
+
+    /// [`project`](Self::project), to a slice.
+    fn project_slice<'r, T: ?Sized + 'h, U: 'h>(
+      o: Self::Out<'r, T>,
+      f: impl for<'x> FnOnce(&'x T) -> &'x [U],
+      _: Token,
+    ) -> Self::Out<'r, [U]>
+    where
+      Self: 'r,
+      'h: 'r;
+
+    /// Lends each element of a lent slice.
+    fn each<'r, U: 'h>(
+      o: Self::Out<'r, [U]>,
+      _: Token,
+    ) -> impl Iterator<Item = Self::Out<'r, U>> + 'r
+    where
+      Self: 'r,
+      'h: 'r;
+
+    /// Whether two kept references are the same reference: pointer identity, address and
+    /// metadata.
+    fn same<T: ?Sized + 'h>(
+      a: <Self::Store as Store<'h>>::Stored<T>,
+      b: <Self::Store as Store<'h>>::Stored<T>,
+      _: Token,
+    ) -> bool;
+
+    /// The plain reference a lent one stands for, for its whole `'r`.
+    fn get<'r, T: ?Sized + 'h>(o: Self::Out<'r, T>, _: Token) -> &'r T
+    where
+      Self: 'r,
+      'h: 'r;
+  }
+
+  /// A kept reference of the owned holder: the pointer of the `OwnedRef` it was stored from, and
+  /// in debug and Miri builds that reference's brand.
+  ///
+  /// `pub` so that a value type's storage parameter can name it in a projection, and unnameable,
+  /// because this module is private. Only the parent module builds or reads one, and its `Debug`
+  /// prints the address, never the pointee.
+  #[cfg(target_has_atomic = "ptr")]
+  pub struct StoredPtr<T: ?Sized> {
+    pub(super) ptr: NonNull<T>,
+    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+    pub(super) brand: super::Brand,
+  }
+
+  // By hand: a derive would bound `T: Clone`, which `str` and `[U]` are not.
+  #[cfg(target_has_atomic = "ptr")]
+  impl<T: ?Sized> Clone for StoredPtr<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+      *self
+    }
+  }
+
+  #[cfg(target_has_atomic = "ptr")]
+  impl<T: ?Sized> Copy for StoredPtr<T> {}
+
+  #[cfg(target_has_atomic = "ptr")]
+  impl<T: ?Sized> core::fmt::Debug for StoredPtr<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.debug_tuple("StoredPtr")
+        .field(&self.ptr.as_ptr().cast::<()>())
+        .finish()
+    }
+  }
+
+  // SAFETY: a `StoredPtr<T>` stands for a `&T` whose lifetime the holder proves (P1 to P5), and it
+  // follows the rule `&T` follows: `Send` when `T: Sync`. Nothing reads through the pointer except
+  // `Owned`'s `load`, which lends `&T` and never `&mut T`, so moving a `StoredPtr` to another thread
+  // gives that thread shared access to a `T` at most, and `T: Sync` makes shared access from
+  // several threads sound. A `StoredPtr` alone cannot be read at all: `load` takes the holder that
+  // stored it, borrowed for the lend, so sending the pointer does not let the pointee outlive it.
+  #[cfg(target_has_atomic = "ptr")]
+  unsafe impl<T: ?Sized + Sync> Send for StoredPtr<T> {}
+
+  // SAFETY: `&StoredPtr<T>` gives a thread nothing but a copy of the pointer (it is `Copy`, and its
+  // fields are private to this module), so sharing one is sending a copy, which the impl above
+  // allows exactly when `T: Sync`. As for `&T`, `T: Send` is not needed: no `T` is ever moved
+  // through the pointer.
+  #[cfg(target_has_atomic = "ptr")]
+  unsafe impl<T: ?Sized + Sync> Sync for StoredPtr<T> {}
+
+  /// A schema default as the owned holder keeps it: the argument range and the position in it
+  /// that `Schema::input_default` reads.
+  ///
+  /// No pointer: the owned path reads the default again from the holder's own schema each time,
+  /// in safe code, so no stored pointer points into a default.
+  #[cfg(target_has_atomic = "ptr")]
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  pub struct DefaultAt {
+    args: Range32,
+    at: u32,
+  }
+
+  #[cfg(target_has_atomic = "ptr")]
+  impl DefaultAt {
+    /// Where a default is: `args` is a field's or a directive's argument range, and `at` a
+    /// position in it, as `Schema::input_default` takes them.
+    #[inline]
+    pub const fn new(args: Range32, at: u32) -> Self {
+      Self { args, at }
+    }
+
+    /// Returns the argument range.
+    #[inline]
+    pub const fn args(self) -> Range32 {
+      self.args
+    }
+
+    /// Returns the position in the argument range.
+    #[inline]
+    pub const fn at(self) -> u32 {
+      self.at
+    }
+  }
+}
+
+/// The borrowed holder: today's executor, over a schema and a document its caller holds.
+///
+/// Every method of the family is the identity here, marked `#[inline(always)]`, so the family
+/// compiles away and a kept reference is a plain `&'a T`.
+pub struct Borrowed<'a, S> {
+  schema: &'a Schema,
+  document: &'a ExecutableDocument<S>,
+}
+
+impl<'a, S> Borrowed<'a, S> {
+  /// Creates the holder over a validated document and the schema it was validated against.
+  #[inline]
+  pub const fn new(schema: &'a Schema, document: &'a ExecutableDocument<S>) -> Self {
+    Self { schema, document }
+  }
+}
+
+impl<'a, S: 'a> Hold<'a, S> for Borrowed<'a, S> {}
+
+impl<'a, S: 'a> Raw<'a, S> for Borrowed<'a, S> {
+  type Out<'r, T: ?Sized + 'a>
+    = &'a T
+  where
+    Self: 'r,
+    'a: 'r;
+  type Store = Ref<'a>;
+  type Lend<'r>
+    = ()
+  where
+    Self: 'r;
+
+  #[inline(always)]
+  fn schema<'r>(&'r self, _: Token) -> &'a Schema
+  where
+    'a: 'r,
+  {
+    self.schema
+  }
+
+  #[inline(always)]
+  fn document<'r>(&'r self, _: Token) -> &'a ExecutableDocument<S>
+  where
+    'a: 'r,
+  {
+    self.document
+  }
+
+  #[inline(always)]
+  fn lend(&self, _: Token) {}
+
+  #[inline(always)]
+  fn store<'r, T: ?Sized + 'a>(out: &'a T, _: Token) -> &'a T
+  where
+    Self: 'r,
+    'a: 'r,
+  {
+    out
+  }
+
+  #[inline(always)]
+  fn load<'r, T: ?Sized + 'a>(&'r self, stored: &'a T, _: Token) -> &'a T
+  where
+    'a: 'r,
+  {
+    stored
+  }
+
+  #[inline(always)]
+  fn project<'r, T: ?Sized + 'a, U: ?Sized + 'a>(
+    o: &'a T,
+    f: impl for<'x> FnOnce(&'x T) -> &'x U,
+    _: Token,
+  ) -> &'a U
+  where
+    Self: 'r,
+    'a: 'r,
+  {
+    f(o)
+  }
+
+  #[inline(always)]
+  fn project_opt<'r, T: ?Sized + 'a, U: ?Sized + 'a>(
+    o: &'a T,
+    f: impl for<'x> FnOnce(&'x T) -> Option<&'x U>,
+    _: Token,
+  ) -> Option<&'a U>
+  where
+    Self: 'r,
+    'a: 'r,
+  {
+    f(o)
+  }
+
+  #[inline(always)]
+  fn project_slice<'r, T: ?Sized + 'a, U: 'a>(
+    o: &'a T,
+    f: impl for<'x> FnOnce(&'x T) -> &'x [U],
+    _: Token,
+  ) -> &'a [U]
+  where
+    Self: 'r,
+    'a: 'r,
+  {
+    f(o)
+  }
+
+  #[inline(always)]
+  fn each<'r, U: 'a>(o: &'a [U], _: Token) -> impl Iterator<Item = &'a U> + 'r
+  where
+    Self: 'r,
+    'a: 'r,
+  {
+    o.iter()
+  }
+
+  #[inline(always)]
+  fn same<T: ?Sized + 'a>(a: &'a T, b: &'a T, _: Token) -> bool {
+    core::ptr::eq(a, b)
+  }
+
+  #[inline(always)]
+  fn get<'r, T: ?Sized + 'a>(o: &'a T, _: Token) -> &'r T
+  where
+    Self: 'r,
+    'a: 'r,
+  {
+    o
+  }
+}
+
+/// The borrowed storage marker: a kept reference is a `&'h T`.
+///
+/// The default of every storage parameter, so that a value type generic over how it keeps
+/// references is, at its default, exactly the type a borrowed executor has always lent.
+pub struct Ref<'h>(PhantomData<&'h ()>);
+
+impl<'h> Store<'h> for Ref<'h> {
+  type Stored<T: ?Sized + 'h> = &'h T;
+  type Default = DefaultValue<'h>;
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'h> Store<'h> for Ptr {
+  type Stored<T: ?Sized + 'h> = StoredPtr<T>;
+  type Default = DefaultAt;
+}
+
+/// A holder's identity in debug and Miri builds: the next value of a process-wide counter, taken
+/// by [`Owned::new`]. Never an address, which the allocator can reuse.
+#[cfg(all(
+  target_has_atomic = "ptr",
+  any(debug_assertions, miri),
+  not(graphql_proto_unbranded)
+))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Brand(usize);
+
+#[cfg(all(
+  target_has_atomic = "ptr",
+  any(debug_assertions, miri),
+  not(graphql_proto_unbranded)
+))]
+impl Brand {
+  /// A brand no other holder of this process has had. `Relaxed`: the counter orders nothing
+  /// else, and only the uniqueness of each value is read.
+  fn mint() -> Self {
+    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    Self(NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
+  }
+}
+
+/// A reference the owned holder lends for `'r`.
+///
+/// It dereferences to `T`. Its field is private and only this module builds one: from the
+/// holder's roots, from a load and through the projections. So no other code can turn a `&T`
+/// into one and have the holder keep it.
+#[cfg(target_has_atomic = "ptr")]
+pub struct OwnedRef<'r, T: ?Sized> {
+  r: &'r T,
+  /// The brand of the holder this reference was lent by.
+  #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+  brand: Brand,
+}
+
+// By hand, as for `StoredPtr`: a derive would bound `T: Clone`.
+#[cfg(target_has_atomic = "ptr")]
+impl<T: ?Sized> Clone for OwnedRef<'_, T> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<T: ?Sized> Copy for OwnedRef<'_, T> {}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<T: ?Sized> core::ops::Deref for OwnedRef<'_, T> {
+  type Target = T;
+
+  #[inline]
+  fn deref(&self) -> &T {
+    self.r
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<T: ?Sized + fmt::Debug> fmt::Debug for OwnedRef<'_, T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Debug::fmt(self.r, f)
+  }
+}
+
+/// The source text given to [`Owned::new`] was not UTF-8.
+#[cfg(target_has_atomic = "ptr")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NotUtf8;
+
+#[cfg(target_has_atomic = "ptr")]
+impl fmt::Display for NotUtf8 {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("the source text is not UTF-8")
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl core::error::Error for NotUtf8 {}
+
+/// The owned holder: a schema, a validated document and the text it was parsed from, each behind
+/// an `Arc`, so that an executor can own them and outlive the call that built them.
+///
+/// Neither inline nor in a `Box`: an `Arc`'s pointee stays where it is when the holder moves,
+/// which is what keeps a pointer into it valid. No `Clone`.
+#[cfg(target_has_atomic = "ptr")]
+pub struct Owned<S> {
+  schema: Arc<Schema>,
+  document: Arc<ExecutableDocument<S>>,
+  /// The source as the caller gave it: the third root, which owns the bytes `text` points at.
+  /// Nothing reads it after the capture; it is kept for what it owns.
+  #[allow(dead_code)]
+  source: Arc<S>,
+  /// The checked view of the source's bytes, captured once by [`Owned::new`].
+  text: StoredPtr<str>,
+  #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+  brand: Brand,
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'h, S: 'h> Hold<'h, S> for Owned<S> {}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
+  type Out<'r, T: ?Sized + 'h>
+    = OwnedRef<'r, T>
+  where
+    Self: 'r,
+    'h: 'r;
+  type Store = Ptr;
+  type Lend<'r>
+    = &'r Self
+  where
+    Self: 'r;
+
+  #[inline]
+  fn schema<'r>(&'r self, _: Token) -> OwnedRef<'r, Schema>
+  where
+    'h: 'r,
+  {
+    OwnedRef {
+      r: &self.schema,
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand: self.brand,
+    }
+  }
+
+  #[inline]
+  fn document<'r>(&'r self, _: Token) -> OwnedRef<'r, ExecutableDocument<S>>
+  where
+    'h: 'r,
+  {
+    OwnedRef {
+      r: &self.document,
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand: self.brand,
+    }
+  }
+
+  #[inline]
+  fn lend(&self, _: Token) -> &Self {
+    self
+  }
+
+  /// The brand stored is the reference's, which is that of the holder it was lent by, so a
+  /// reference lent by one holder and stored through another still fails the other's `load`.
+  #[inline]
+  fn store<'r, T: ?Sized + 'h>(out: OwnedRef<'r, T>, _: Token) -> StoredPtr<T>
+  where
+    Self: 'r,
+    'h: 'r,
+  {
+    StoredPtr {
+      ptr: NonNull::from(out.r),
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand: out.brand,
+    }
+  }
+
+  #[inline]
+  fn load<'r, T: ?Sized + 'h>(&'r self, stored: StoredPtr<T>, _: Token) -> OwnedRef<'r, T>
+  where
+    'h: 'r,
+  {
+    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+    assert!(
+      stored.brand == self.brand,
+      "hold: a reference kept through one holder was loaded through another"
+    );
+    OwnedRef {
+      // SAFETY: `NonNull::as_ref` needs a pointer to a live, initialised `T` that nothing mutates,
+      // and nothing mutably borrows, for `'r`.
+      //
+      // - P1: `stored` was made by `store` from an `OwnedRef`, and an `OwnedRef` is built only
+      //   from this holder's three roots, by a load, or through the projections. So it points
+      //   into data one of this holder's `Arc`s owns, or into data that outlives `'h`, which
+      //   outlives `'r` by this method's bound.
+      // - P2: it was kept through this holder, which every caller must ensure and only this crate
+      //   can call. For the source text it is this holder's own private field; an executor keeps
+      //   one holder and never replaces it. Debug and Miri builds assert it above, by the brand.
+      // - P3: `&'r self` keeps this holder, and with it its `Arc`s, alive for `'r`.
+      // - P4: the holder never mutably borrows, writes, moves or drops a pointee while it lives,
+      //   and a pointee's own interior mutability cannot reach what it has lent.
+      // - P5: an `Arc`'s pointee does not move, and is not retagged, when the holder moves.
+      r: unsafe { stored.ptr.as_ref() },
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand: self.brand,
+    }
+  }
+
+  #[inline]
+  fn project<'r, T: ?Sized + 'h, U: ?Sized + 'h>(
+    o: OwnedRef<'r, T>,
+    f: impl for<'x> FnOnce(&'x T) -> &'x U,
+    _: Token,
+  ) -> OwnedRef<'r, U>
+  where
+    Self: 'r,
+    'h: 'r,
+  {
+    OwnedRef {
+      r: f(o.r),
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand: o.brand,
+    }
+  }
+
+  #[inline]
+  fn project_opt<'r, T: ?Sized + 'h, U: ?Sized + 'h>(
+    o: OwnedRef<'r, T>,
+    f: impl for<'x> FnOnce(&'x T) -> Option<&'x U>,
+    _: Token,
+  ) -> Option<OwnedRef<'r, U>>
+  where
+    Self: 'r,
+    'h: 'r,
+  {
+    f(o.r).map(|r| OwnedRef {
+      r,
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand: o.brand,
+    })
+  }
+
+  #[inline]
+  fn project_slice<'r, T: ?Sized + 'h, U: 'h>(
+    o: OwnedRef<'r, T>,
+    f: impl for<'x> FnOnce(&'x T) -> &'x [U],
+    _: Token,
+  ) -> OwnedRef<'r, [U]>
+  where
+    Self: 'r,
+    'h: 'r,
+  {
+    OwnedRef {
+      r: f(o.r),
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand: o.brand,
+    }
+  }
+
+  #[inline]
+  fn each<'r, U: 'h>(o: OwnedRef<'r, [U]>, _: Token) -> impl Iterator<Item = OwnedRef<'r, U>> + 'r
+  where
+    Self: 'r,
+    'h: 'r,
+  {
+    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+    let brand = o.brand;
+    o.r.iter().map(move |r| OwnedRef {
+      r,
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand,
+    })
+  }
+
+  #[inline]
+  fn same<T: ?Sized + 'h>(a: StoredPtr<T>, b: StoredPtr<T>, _: Token) -> bool {
+    core::ptr::eq(a.ptr.as_ptr(), b.ptr.as_ptr())
+  }
+
+  #[inline]
+  fn get<'r, T: ?Sized + 'h>(o: OwnedRef<'r, T>, _: Token) -> &'r T
+  where
+    Self: 'r,
+    'h: 'r,
+  {
+    o.r
+  }
+}
+
+/// Captures the checked view of a source's bytes, once its value is in the `Arc` it will live in.
+///
+/// It sees the value only inside that `Arc`, so it cannot run before the value is at its final
+/// address: the order is this signature's. It is the family's own safe code: the root reference to
+/// the source, stamped with the holder's brand; one projection through `as_ref`, the one call of it
+/// for this holder's life; one through `core::str::from_utf8`; and a store.
+#[cfg(target_has_atomic = "ptr")]
+fn capture<S: AsRef<[u8]>>(
+  source: &Arc<S>,
+  #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))] brand: Brand,
+) -> Result<StoredPtr<str>, NotUtf8> {
+  let root = OwnedRef {
+    r: &**source,
+    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+    brand,
+  };
+  let bytes = <Owned<S> as Raw<'_, S>>::project(root, <S as AsRef<[u8]>>::as_ref, TOKEN);
+  let text =
+    <Owned<S> as Raw<'_, S>>::project_opt(bytes, |bytes| core::str::from_utf8(bytes).ok(), TOKEN)
+      .ok_or(NotUtf8)?;
+  Ok(<Owned<S> as Raw<'_, S>>::store(text, TOKEN))
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S: AsRef<[u8]>> Owned<S> {
+  /// Creates the holder over a validated document, the schema it was validated against, and the
+  /// source text it was parsed from.
+  ///
+  /// The source is kept as given, behind an `Arc` of its own, and its bytes are checked to be
+  /// UTF-8 once, here: [`source`](Self::source) lends that checked view without reading the source
+  /// again. That the text is the one the document was parsed from is the caller's to keep. Another
+  /// text gives wrong lines and columns in a response, and nothing worse.
+  ///
+  /// # Errors
+  ///
+  /// [`NotUtf8`] when the source's bytes are not UTF-8.
+  pub fn new(
+    schema: Arc<Schema>,
+    document: Arc<ExecutableDocument<S>>,
+    source: S,
+  ) -> Result<Self, NotUtf8> {
+    #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+    let brand = Brand::mint();
+    // Into its `Arc` first, then the capture: a pointer into the value can only be taken once the
+    // value is where it stays.
+    let source = Arc::new(source);
+    let text = capture(
+      &source,
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand,
+    )?;
+    Ok(Self {
+      schema,
+      document,
+      source,
+      text,
+      #[cfg(all(any(debug_assertions, miri), not(graphql_proto_unbranded)))]
+      brand,
+    })
+  }
+
+  /// Returns the source text, as [`new`](Self::new) checked it: a pointer load, with no walk and
+  /// no second look at the source.
+  ///
+  /// Debug and Miri builds check the bytes are still UTF-8, a premise the holder already proves;
+  /// release builds do not.
+  pub fn source(&self) -> &str {
+    let text = <Self as Raw<'_, S>>::get(<Self as Raw<'_, S>>::load(self, self.text, TOKEN), TOKEN);
+    #[cfg(any(debug_assertions, miri))]
+    assert!(
+      core::str::from_utf8(text.as_bytes()).is_ok(),
+      "hold: the source text is no longer the UTF-8 the holder checked"
+    );
+    text
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S> Owned<S> {
+  /// Returns the schema this holder was built with.
+  ///
+  /// A shared reference into the holder's own `Arc`, for as long as the holder is borrowed.
+  #[inline]
+  pub fn schema(&self) -> &Schema {
+    &self.schema
+  }
+
+  /// Returns the validated document this holder was built with.
+  ///
+  /// A shared reference into the holder's own `Arc`, for as long as the holder is borrowed.
+  #[inline]
+  pub fn document(&self) -> &ExecutableDocument<S> {
+    &self.document
+  }
+}
