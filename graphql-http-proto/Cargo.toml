@@ -1,0 +1,68 @@
+[package]
+name = "graphql-http-proto"
+# Not published until the owner decides to publish the machine (Q3a, 2026-12-17). The facade task
+# that mounts it as `smear::http` lifts this together with the entry in `ci/downstream_pairs.py`'s
+# `UNMOUNTED`.
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "The GraphQL server machine, Sans-I/O: one state machine per connection for GraphQL over HTTP, SSE, graphql-transport-ws, multipart uploads and downloads."
+readme = "README.md"
+
+[dependencies]
+# The members the machine uses, never the facade `smear`: the facade will mount the machine, and
+# cargo refuses a package cycle.
+graphql-proto = { workspace = true }
+smear-parser = { workspace = true, features = ["graphql"] }
+# `validate_executable`.
+smear-compiler = { workspace = true, features = ["graphql"] }
+
+# fulmar's umbrella from crates.io. Its defaults (`std`, `websocket`, `trace`, `tokio`) are off, and
+# `tokio` would turn on its reactor. Every 0.0.x release is semver-incompatible with the last, so
+# the pin is exact; a later fulmar is a change of its own. `formdata` joins the list with uploads.
+fulmar = { version = "=0.0.1", default-features = false, features = ["websocket"] }
+
+# The two tiers turn `bytes_1` on and nothing else does: heap code needs it, and it links `alloc`
+# whatever its features, so as a required dependency it would put `alloc` into the build with no
+# tier.
+bytes_1 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[features]
+default = ["std"]
+# `std` and `alloc` are independent tiers, and every other feature below implies neither. Each
+# forwards weakly (`?/`) to the optional dependencies and strongly to the ones that are always on.
+#
+# `smear-parser/bytes_1` belongs to the tiers and not to the dependency line above: on that line it
+# would pull `bytes` into the build with no tier, and that build must stay allocation-free.
+std = [
+  "graphql-proto/std",
+  "smear-parser/std",
+  "smear-parser/bytes_1",
+  "smear-compiler/std",
+  "fulmar/std",
+  "dep:bytes_1",
+  "bytes_1?/std",
+  "serde?/std",
+]
+alloc = [
+  "graphql-proto/alloc",
+  "smear-parser/alloc",
+  "smear-parser/bytes_1",
+  "smear-compiler/alloc",
+  "fulmar/alloc",
+  "dep:bytes_1",
+  "serde?/alloc",
+]
+serde = ["dep:serde"]
+introspection = ["smear-compiler/introspection"]
+# The machine's own contract assertions: a driver-contract violation panics instead of being
+# refused and reported.
+assert-contracts = []
+
+[lints]
+workspace = true

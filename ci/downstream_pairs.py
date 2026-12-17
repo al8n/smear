@@ -90,7 +90,10 @@ MEMBERS = ("smear-lexer", "smear-parser", "smear-compiler", "graphql-proto")
 # member `smear` depends on, for a name that is no workspace member or has no feature, and for an
 # empty reason; the planner's C4 admits an unmounted member's features, and its C6 refuses an entry
 # that is mounted. An unmounted member has no pair, no probe and no leg.
-UNMOUNTED = {}
+UNMOUNTED = {
+  "graphql-http-proto": "the GraphQL server machine; the facade mounts it as `smear::http` (design "
+  "§17.6) in O2, once the owner decides to publish it, and O2 removes this entry in that commit",
+}
 
 # THE ONLY ESCAPE FROM BEING ASSERTED IS TO NAME A DIFFERENT TWIN, never to be left out.
 #

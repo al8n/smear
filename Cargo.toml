@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "ci/source_census",
+  "graphql-http-proto",
   "graphql-proto",
   "smear",
   "smear-lexer",
@@ -95,6 +96,7 @@ tokora = { version = "0.13.2", default-features = false, features = ["logos", "u
 paste = "1"
 thiserror = { version = "2", default-features = false }
 
+graphql-http-proto = { path = "graphql-http-proto", version = "0.0.1", default-features = false }
 graphql-proto = { path = "graphql-proto", version = "0.0.1", default-features = false }
 smear = { path = "smear", version = "0.0.1", default-features = false }
 smear-lexer = { path = "smear-lexer", version = "0.0.1", default-features = false }
