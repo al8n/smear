@@ -355,6 +355,31 @@ pub(crate) const CONST_BLOCK_HEADS: &[Kind] = &[Kind::Identifier, Kind::LBrace];
 /// body, a schema's operation types and a definition's fields, whose messages stay as they are.
 pub(crate) const COLLECTION_BODY_HEADS: &[Kind] = &[Kind::LBrace, Kind::LBrace];
 
+/// The operators are an expression's own, and only an operand's junk is handed them, through
+/// [`with_operators`](Self::with_operators): the run where an operand stands stops in front of the
+/// operator after it, which the expression reads next. No production an operand reads is handed
+/// them, since inside a parenthesis or a list the operators are that inner expression's.
+///
+  /// The one bit the ten binary operators' tokens share.
+  const OPERATORS: u8 = 1 << 6;
+
+      Kind::Asterisk
+      | Kind::Slash
+      | Kind::Percent
+      | Kind::Plus
+      | Kind::Minus
+      | Kind::Shl
+      | Kind::Shr
+      | Kind::Ampersand
+      | Kind::Caret
+      | Kind::Pipe => Self::OPERATORS,
+  /// This set and the ten binary operators' tokens: what an operand's junk is handed, so that its
+  /// run stops in front of the operator the expression reads next.
+  #[inline]
+  pub(crate) const fn with_operators(self) -> Self {
+    Self(self.0 | Self::OPERATORS)
+  }
+
 /// Whether `kind` begins an operand inside a `const { … }` block: the operand heads of
 /// [`BLOCK_OPERAND_HEADS`], without its two prefix operators, and the `$` of a variable, which a
 /// block reports and still builds.
@@ -362,6 +387,26 @@ pub(crate) const COLLECTION_BODY_HEADS: &[Kind] = &[Kind::LBrace, Kind::LBrace];
 /// A run of junk stops in front of an operand and not in front of a `-` or a `!`: after an
 /// expression has ended, a prefix operator taken alone would only be reported again by the block's
 /// body, so `1 @ -2` is two reports and not three.
+/// Whether `kind` is written only as a binary operator inside a `const { … }` block: `*`, `/`,
+/// `%`, `+`, `<<`, `>>`, `&` and `|`. At an operand's head it begins no term, so an operand is
+/// missing in front of it, and the expression's driver takes it as the operator after the hole.
+/// The other two binary operators are more there: a `-` is a prefix operator at a term's head, and
+/// a `^` begins a path.
+#[inline]
+pub(crate) const fn is_binary_only(kind: Kind) -> bool {
+  matches!(
+    kind,
+    Kind::Asterisk
+      | Kind::Slash
+      | Kind::Percent
+      | Kind::Plus
+      | Kind::Shl
+      | Kind::Shr
+      | Kind::Ampersand
+      | Kind::Pipe
+  )
+}
+
 /// Whether `kind` is one of the nine tokens an expression's operator is written with outside a
 /// block: `+`, `-`, `*`, `/`, `%`, `<<`, `&`, `|` and `!`.
 #[inline]
