@@ -1,6 +1,6 @@
 name: Plants
 
-# ── EVERY CELL HERE MUST FAIL, AND FAIL THE RIGHT WAY ───────────────────────────────────────
+# ── EVERY `hold-plant` CELL MUST FAIL, AND FAIL THE RIGHT WAY; EVERY `hold-controls` CELL PASSES ─
 #
 # `graphql-proto/src/hold/plants.rs` plants, behind a `cfg` each, the defects the owned holder's
 # premises exclude: a source kept inline, a source in a `Box`, a pointer loaded through a second
@@ -26,6 +26,14 @@ name: Plants
 # run there is expected and proves nothing. The cross-holder plant runs twice over: with the brand
 # compiled out (`graphql_proto_unbranded`), where Miri and ASan must see the freed load, and with
 # the brand in, in a debug `cargo test`, where the brand's assertion must stop the load first.
+#
+# `hold-controls` is the other half of each verdict: `hold`'s own tests, with no plant, under the
+# same `MIRIFLAGS` and both models, must pass. A lane that failed the controls as well would say
+# nothing about a plant. `miri.yml`'s `graphql-proto` cells run these tests too, but that workflow
+# can be disabled for its cost, and the `unsafe` is gated on Miri, so the gate is kept here. Its
+# three targets are that cell's Linux three: 64-bit, 32-bit, where an inline `hipstr` holds 11
+# bytes rather than 23, and big-endian. The filter is the module path, `hold::`, and ASan reads the
+# same tests in `.github/workflows/sanitizers.yml`.
 
 on:
   push:
@@ -205,3 +213,57 @@ jobs:
           fi
           echo "the plant failed as it must, exit $STATUS:"
           grep -Em1 "$EXPECT" "$LOG"
+
+  hold-controls:
+    name: hold-controls (${{ matrix.lane }}, ${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        lane:
+          - miri-sb
+          - miri-tb
+        target:
+          - x86_64-unknown-linux-gnu
+          - i686-unknown-linux-gnu
+          - powerpc64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-plants-registry-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-plants-registry-
+      - name: Install nightly with Miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+          cargo +nightly miri setup
+      - name: The controls must pass
+        env:
+          LANE: ${{ matrix.lane }}
+          TARGET: ${{ matrix.target }}
+          RUSTFLAGS: -Dwarnings
+        run: |
+          set +e -uo pipefail
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check"
+          if [ "$LANE" = miri-tb ]; then
+            MIRIFLAGS="$MIRIFLAGS -Zmiri-tree-borrows"
+          fi
+          export MIRIFLAGS
+          LOG="$(mktemp)"
+          cargo +nightly miri test -p graphql-proto --target "$TARGET" --lib -- hold:: 2>&1 | tee "$LOG"
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::hold's controls failed under $LANE on $TARGET (exit $STATUS)"
+            exit 1
+          fi
+          if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
+            echo "::error::the filter 'hold::' ran no test, so this cell checked nothing"
+            exit 1
+          fi
+          grep -E '^running [0-9]+ tests?' "$LOG" || true
