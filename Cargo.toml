@@ -90,12 +90,13 @@ bytes_1 = { package = "bytes", version = "1", default-features = false }
 packvec_0_1 = { package = "packvec", version = "0.1", default-features = false }
 derive_more = { version = "2", default-features = false, features = ["unwrap", "is_variant", "try_unwrap", "from", "into", "deref", "deref_mut", "as_ref", "display"] }
 
-# tokora's `main` at a fixed commit, after #402 (the packvec 0.1 integrations), until a tokora
-# release that contains it is on crates.io; this row then returns to a registry `version`. No
-# `version` key sits beside `git`, on purpose: with one, `cargo publish` would drop the git source
-# and verify each package against the registry release that key names, not the commit every build
-# here uses. Without one, it refuses to package, which is right while the pin stands.
-tokora = { git = "https://github.com/al8n/tokora", rev = "16c6c02d2c74cb83e6d4555b82a7e6fc69d71cf7", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
+# smear follows tokora's `main` branch until tokora 0.14 is on crates.io, by the owner's decision of
+# 2026-12-17, so that tokora's open work can merge before 0.14 is released; this row then returns to
+# a registry `version`. No `version` key sits beside `git`, on purpose: with one, `cargo publish`
+# would drop the git source and verify each package against the registry release that key names,
+# not the code every build here uses. Without one, it refuses to package, which is right while the
+# branch dependency stands.
+tokora = { git = "https://github.com/al8n/tokora", branch = "main", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
 
 paste = "1"
 thiserror = { version = "2", default-features = false }

@@ -405,8 +405,8 @@ All notable changes to Smear are documented in this file.
   smol-bytes 0.2's `Utf8Bytes` and `Utf8BytesMut`. It keeps 62 bytes inline, pinned by a
   compile-time assertion, and a clone past that still shares one buffer. The `Box<str>` arm for
   targets without the atomics is unchanged.
-- Until tokora 0.14 ships, the workspace pins `tokora` by git rev to its `main` after
-  tokora#402, which holds the `packvec_0_1` feature these features forward to.
+- Until tokora 0.14 ships, the workspace depends on `tokora` by git, on its `main` branch, which
+  holds the `packvec_0_1` feature these features forward to.
 - `graphql-proto` and `smear`: the draft §7.2.1 JSON writer moves from `smear` into
   `graphql-proto` as `graphql_proto::json`, and `smear::json` re-exports it whole, so every
   `smear::json` path is unchanged. `WriteJson`, `write_response` and `write_request_error_result`
