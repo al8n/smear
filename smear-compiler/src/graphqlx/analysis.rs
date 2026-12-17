@@ -163,8 +163,8 @@ impl Analysis {
 ///   bindings, then its globs, then the prelude, the root modules of `core`, `alloc` and `std`
 ///   whatever the package's tier, then, where a module is wanted, the packages its package may
 ///   reach. A type a supplied package declares with the name of a primitive of the prelude, `bool`,
-///   `f32`, `f64`, `iN`, `uN`, `string`, `bytes`, `NonZeroIN` or `NonZeroUN`, shadows it in its
-///   module, and is a warning.
+///   `char`, `f32`, `f64`, `iN`, `uN`, `string`, `bytes`, `NonZeroIN` or `NonZeroUN`, shadows it
+///   in its module, and is a warning.
 /// - Resolves every `use` item, each module's to a fixpoint, which `use` cycles do not disturb. A
 ///   path that names nothing is reported once, as is a package the item's package may not reach, a
 ///   string source that is a URL, names a file, leaves its package or stands in a `Flat` package,
@@ -277,12 +277,15 @@ impl Analysis {
 ///   member's type for its default and an argument's for its value, with its `!`: `null` where it
 ///   is nullable; a list's elements each against its element, and any other value where a list is
 ///   expected the one-element list that holds it, a list for each level, each list a step of
-///   [`Limits::max_value_steps`] and a value of [`Limits::max_values`]; a boolean; an integer in
-///   its width's range, read at any length, a decimal one of more than 38 significant digits
-///   converted within the step budget; a float, or
-///   an integer, rounded once to `f32` or `f64` and finite there; a string, cooked; for `id` a
-///   string or an integer in `i32`'s range; for `bytes` a string's UTF-8 encoding or a list of
-///   integers from 0 to 255; for `NonZero` an integer that is not zero; for an enum one of its
+///   [`Limits::max_value_steps`] and a value of [`Limits::max_values`]; a boolean; a `char`
+///   literal (or, under [`Options::char_from_string`](super::Options::char_from_string), a
+///   one-character string); an integer in its width's range, read at any length (a suffixed
+///   integer matching that exact width and signedness alone), a decimal one of more than 38
+///   significant digits converted within the step budget; a float of no other suffix, or an
+///   unsuffixed integer, rounded once to `f32` or `f64` and finite there; a string, cooked; for
+///   `id` a string or an unsuffixed integer in `i32`'s range; for `bytes` a string's UTF-8
+///   encoding or a list of unsuffixed or `u8`-suffixed integers from 0 to 255; for `NonZero` an
+///   integer of that width that is not zero; for an enum one of its
 ///   values, a bare name looked up under that enum alone, and a qualified one whose prefix names
 ///   that enum where the value is written, through any path or alias, the nearest value in its
 ///   help when it names none; for an
@@ -307,8 +310,9 @@ impl Analysis {
 ///   reported once. A value
 ///   that does not fit is reported where it is written, with GraphQL's
 ///   `invalid-default-value` or `invalid-directive-argument-value`, but for a number out of the
-///   range of any width but the 32-bit signed one, or of `f32`, which is `width-overflow`, and
-///   zero for `NonZero`, which is `nonzero-zero`, and is unresolved, or kept with the structure it
+///   range of any width but an unsuffixed 32-bit signed one, or of `f32` (or a suffixed `f64`),
+///   which is `width-overflow`, and zero for `NonZero`, which is `nonzero-zero`, and is unresolved,
+///   or kept with the structure it
 ///   was written with though refused, as a OneOf literal that gives two fields is; a required
 ///   argument given `null` is `missing-required-directive-argument`, at its name. An application's
 ///   arguments are in its

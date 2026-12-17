@@ -43,8 +43,8 @@ pub(crate) enum RawKind {
   Null,
   Boolean(bool),
   Char(char),
-  Int(Radix),
-  /// A float literal, hexadecimal when `hex`.
+  Int(IntSpelling),
+  /// A float literal, hexadecimal when `hex`, with its optional suffix.
   Float(FloatSpelling),
   String,
   /// A path: its row of the table's paths.
@@ -56,19 +56,54 @@ pub(crate) enum RawKind {
   /// the next row.
   Object(u32),
   /// A value lowering did not read: one with its literals past `Limits::max_values`, as the one
-  /// node of its tree, where the whole value is written; or a number with a suffix, a typed form
-  /// or a `const { … }` block, each of which lowering reports as an item of a kind it does not
-  /// know, a typed form and a block as one node whatever they hold. Coercion makes it one
-  /// unresolved row, and says nothing, lowering having said why.
+  /// node of its tree, where the whole value is written; a suffixed integer whose width the
+  /// package may not have, reported as `undefined-type`; or a typed form or a `const { … }` block,
+  /// each of which lowering reports as an item of a kind it does not know, a typed form and a
+  /// block as one node whatever they hold. Coercion makes it one unresolved row, and says nothing,
+  /// lowering having said why.
   Refused,
 }
 
-/// How a float literal is spelled: [`RawKind::Float`]'s payload. One byte, so the kind stays one
-/// word.
+impl RawKind {
+  /// Whether this node is a number literal with a type suffix.
+  pub(crate) const fn is_suffixed(self) -> bool {
+    match self {
+      Self::Int(IntSpelling { suffix_len, .. }) => suffix_len > 0,
+      Self::Float(FloatSpelling { suffix, .. }) => suffix.is_some(),
+      _ => false,
+    }
+  }
+}
+
+/// How an integer literal is spelled: [`RawKind::Int`]'s payload. Two bytes, so [`RawKind`] stays
+/// within [`RawNode`]'s 32-byte budget.
+#[derive(Clone, Copy)]
+pub(crate) struct IntSpelling {
+  /// The radix it is written in.
+  pub(crate) radix: Radix,
+  /// How many bytes of its span belong to its suffix, including the one `_` directly before the
+  /// letter if present; 0 for an unsuffixed integer.
+  pub(crate) suffix_len: u8,
+}
+
+/// The float suffix on a float literal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatSuffixKind {
+  F32,
+  F64,
+}
+
+/// How a float literal is spelled: [`RawKind::Float`]'s payload. Three bytes, so [`RawKind`] stays
+/// within [`RawNode`]'s 32-byte budget.
 #[derive(Clone, Copy)]
 pub(crate) struct FloatSpelling {
   /// Whether it is hexadecimal.
   pub(crate) hex: bool,
+  /// How many bytes of its span belong to its suffix, including the one `_` directly before `f` if
+  /// present; 0 for an unsuffixed float.
+  pub(crate) suffix_len: u8,
+  /// The suffix, when one is written.
+  pub(crate) suffix: Option<FloatSuffixKind>,
 }
 
 /// One literal a value writes: 32 bytes at most.

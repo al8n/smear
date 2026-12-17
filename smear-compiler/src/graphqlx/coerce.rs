@@ -37,20 +37,23 @@
 //!    at the node; a set, a scalar its own package makes one, an extern one among them, a set
 //!    literal, each element coerced against the type's one argument, and a map a map literal, each
 //!    key coerced against the type's first argument and each value against its second, a key or
-//!    an element non-null there however it is written; `bool` a boolean; an integer primitive an
-//!    integer in its width's range, read at any length; `f32` and `f64` a float, or an integer,
-//!    whose value, the literal rounded once to that type, is finite, an `f32` kept widened to an
-//!    `f64`, which is exact; `string` a string, cooked; `id` a string, or an integer in `i32`'s
-//!    range, kept an integer; `bytes` a string, its UTF-8 encoding, or a list of integers from 0
-//!    to 255, one value of its bytes either way; `NonZero` of an integer primitive an integer in
-//!    that primitive's range that is not zero; an enum a path that names one of its values;
-//!    `core`'s `TypeRef` a path that names a definition, and an input object an object literal,
-//!    each read as below. Any other scalar takes any literal, kept as written, a set or a map
-//!    literal among them. A collection given any other literal but `null`, and a set or a map
-//!    literal given to what is no collection of its shape, does not fit, with
-//!    `collection-literal`, but for an extern collection, one its own package binds with `core`'s
-//!    `@extern`, under `Options::extern_collections_as_written`: it keeps any literal that is no
-//!    collection literal and not `null` as written, a `Literal`.
+//!    an element non-null there however it is written; `bool` a boolean; `char` a `char` literal
+//!    (or, under `Options::char_from_string`, a one-character string); an integer primitive an
+//!    integer in its width's range, read at any length (a suffixed integer matching that exact
+//!    width and signedness alone); `f32` and `f64` a float of no other suffix, or an unsuffixed
+//!    integer, whose value, the literal rounded once to that type, is finite, an `f32` kept
+//!    widened to an `f64`, which is exact; `string` a string, cooked; `id` a string, or an
+//!    unsuffixed integer in `i32`'s range, kept an integer; `bytes` a string, its UTF-8 encoding,
+//!    or a list of unsuffixed or `u8`-suffixed integers from 0 to 255, one value of its bytes
+//!    either way; `NonZero` of an integer primitive an integer of that width (unsuffixed or
+//!    suffixed with that primitive) in that primitive's range that is not zero; an enum a path
+//!    that names one of its values; `core`'s `TypeRef` a path that names a definition, and an
+//!    input object an object literal, each read as below. Any other scalar takes any literal, kept
+//!    as written, a set or a map literal among them. A collection given any other literal but
+//!    `null`, and a set or a map literal given to what is no collection of its shape, does not fit,
+//!    with `collection-literal`, but for an extern collection, one its own package binds with
+//!    `core`'s `@extern`, under `Options::extern_collections_as_written`: it keeps any literal
+//!    that is no collection literal and not `null` as written, a `Literal`.
 //!
 //! A set literal that holds one element twice, and a map literal that holds one key twice, is
 //! `collection-literal`, where it is written, at the later occurrence, with a label at the first;
@@ -115,8 +118,9 @@
 //! A node that does not fit is one row, unresolved, typed with its type, and is not descended: an
 //! element of a list does not fit on its own, and the list keeps the others. It is reported where
 //! it is written, with GraphQL's code for a default or for a directive's argument that does not
-//! fit, but for a number out of range of any width but the 32-bit signed one, or out of `f32`'s,
-//! which is `width-overflow`, and a zero where `NonZero` is expected, which is `nonzero-zero`. A
+//! fit, but for a number out of range of any width but an unsuffixed 32-bit signed one, or out of
+//! `f32`'s (or a suffixed `f64`'s), which is `width-overflow`, and a zero where `NonZero` is
+//! expected, which is `nonzero-zero`. A
 //! required argument, one written non-null with no default, given `null` is
 //! `missing-required-directive-argument`, at its name, once. A path whose root lowering does not
 //! know was reported there, and does not fit silently. A row made of a written path keeps its
@@ -429,14 +433,17 @@ use std::{
 };
 
 use crate::kernel::duplicates::Duplicates;
-use smear_lexer::decode_string_value_to_string;
+use smear_lexer::{
+  decode_string_value_to_string,
+  graphqlx::{IntSuffix, LitInt},
+};
 use tokora::{
   SimpleSpan,
   diagnostic::{Code, Location},
 };
 
 use super::{
-  builtin::{ALLOC, CORE, DIRECTIVE, TYPE},
+  builtin::{ALLOC, CORE, DIRECTIVE, TYPE, spelled},
   code::{DiagnosticKind, schema},
   declare::Declarations,
   diagnostic::{DefName, Diagnostic, Excerpt, Message, Reporter},
@@ -448,7 +455,10 @@ use super::{
     Applied, Bytes, Collection, DefKind, IntPrimitive, LiteralKind, ModelBuilder, ObjectEntry,
     Primitive, Resolution, Shape, Text, TypeParamRef, Written,
   },
-  raw::{FloatSpelling, Radix, RawArgument, RawKind, RawNode, RawPath, RawTree, RawValues, UNREAD},
+  raw::{
+    FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawKind, RawNode, RawPath,
+    RawTree, RawValues, UNREAD,
+  },
   resolve::{ParamName, Position, Request, Resolved, Root, Scopes, Segment, Wanted},
   rules::{Accepted, Meanings, accepted, accepts_application},
   set::ROOT,
@@ -3323,7 +3333,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// root lowering does not know, or a value lowering refused whole. [`classify`](Self::classify)
   /// answers the second before any reading, but a reader that reads a child directly meets it
   /// unasked: a `bytes` list reads each of its elements as an integer, and lowering refuses a
-  /// suffixed number inside one.
+  /// suffixed integer of an unavailable width or an interim form inside one.
   fn reported_by_lowering(&self, node: u32) -> bool {
     self.unknown_root(node) || matches!(self.kind(node), RawKind::Refused)
   }
@@ -4801,9 +4811,10 @@ impl<'p> Coercion<'_, 'p, '_> {
   fn classify(&self, kind: RawKind, ty: Option<TyId>) -> Class {
     // Asked before the type, so that no type that keeps a literal as written keeps the text of a
     // value lowering refused whole. A refused node nested in a list a custom scalar keeps whole is
-    // never asked about: the list's text is kept with it, a suffixed number's among it, and
-    // lowering has reported that number. One nested in a list a `bytes` value reads is met by that
-    // reading, unasked, and `reported_by_lowering` keeps its refusal silent.
+    // never asked about: the list's text is kept with it, a suffixed integer of an unavailable
+    // width or an interim form among it, and lowering has reported that node. One nested in a list
+    // a `bytes` value reads is met by that reading, unasked, and `reported_by_lowering` keeps its
+    // refusal silent.
     if matches!(kind, RawKind::Refused) {
       return Class::Refused;
     }
@@ -4998,7 +5009,13 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
         Ok(Some(Ident::Text(text)))
       }
-      (Base::Int(range), RawKind::Int(radix)) => {
+      (Base::Int(range), RawKind::Int(IntSpelling { radix, suffix_len })) => {
+        if suffix_len > 0
+          && self.int_suffix(node, source, suffix_len)
+            != Some(IntPrimitive::new(range.signed, range.width))
+        {
+          return Err(refused(Why::Kind));
+        }
         let SignedConversion {
           negative,
           converted,
@@ -5009,7 +5026,13 @@ impl<'p> Coercion<'_, 'p, '_> {
           len: converted.len,
         })))
       }
-      (Base::Id, RawKind::Int(radix)) => {
+      (
+        Base::Id,
+        RawKind::Int(IntSpelling {
+          radix,
+          suffix_len: 0,
+        }),
+      ) => {
         let SignedConversion {
           negative,
           converted,
@@ -5020,7 +5043,21 @@ impl<'p> Coercion<'_, 'p, '_> {
           len: converted.len,
         })))
       }
-      (Base::Float(FloatBase { single }), RawKind::Float(_) | RawKind::Int(_)) => {
+      (Base::Float(FloatBase { single }), RawKind::Float(FloatSpelling { suffix, .. })) => {
+        if let Some(suffix) = suffix {
+          let expected = if single {
+            FloatSuffixKind::F32
+          } else {
+            FloatSuffixKind::F64
+          };
+          if suffix != expected {
+            return Err(refused(Why::Kind));
+          }
+        }
+        let bits = self.float(id, node, tree, single)?;
+        Ok(Some(Ident::Float(bits)))
+      }
+      (Base::Float(FloatBase { single }), RawKind::Int(IntSpelling { suffix_len: 0, .. })) => {
         let bits = self.float(id, node, tree, single)?;
         Ok(Some(Ident::Float(bits)))
       }
@@ -5155,10 +5192,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       RawKind::List => {
         self.octets.clear();
-        // The first element lowering refused, a suffixed number: it was reported there, so the
-        // reading goes on past it, and an element after it that is no byte is still refused aloud.
-        // With none, the refusal is at this one, which says nothing more, and the value is left
-        // unresolved.
+        // The first element lowering refused, such as an unavailable width suffix or an interim
+        // form: it was reported there, so the reading goes on past it, and an element after it
+        // that is no byte is still refused aloud. With none, the refusal is at this one, which
+        // says nothing more, and the value is left unresolved.
         let mut reported: Option<u32> = None;
         let mut child = node.saturating_add(1);
         while child < raw.after {
@@ -5166,7 +5203,15 @@ impl<'p> Coercion<'_, 'p, '_> {
             break;
           };
           match element.kind {
-            RawKind::Int(radix) => {
+            RawKind::Int(IntSpelling { radix, suffix_len }) => {
+              if suffix_len > 0
+                && self.int_suffix(child, source, suffix_len) != Some(IntPrimitive::new(false, 8))
+              {
+                return Err(Refused {
+                  node: child,
+                  why: Why::Byte,
+                });
+              }
               let byte = self
                 .byte(child, source, radix)
                 .map_err(|why: Why| Refused { node: child, why })?;
@@ -5625,13 +5670,72 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
+  /// The bytes of `node`, a number literal in `source`, without any trailing type suffix.
+  fn digits(&self, node: u32, source: u32) -> &'p [u8] {
+    let written = self.written(node, source);
+    let trim = match self.kind(node) {
+      RawKind::Int(IntSpelling { suffix_len, .. })
+      | RawKind::Float(FloatSpelling { suffix_len, .. }) => usize::from(suffix_len),
+      _ => 0,
+    };
+    written
+      .get(..written.len().saturating_sub(trim))
+      .unwrap_or_default()
+  }
+
+  /// The integer primitive a suffixed integer node names, or `None` when it has no suffix.
+  fn int_suffix(&self, node: u32, source: u32, suffix_len: u8) -> Option<IntPrimitive> {
+    if suffix_len == 0 {
+      return None;
+    }
+    LitInt::Decimal(self.written(node, source))
+      .suffix()
+      .map(|suffix: IntSuffix| IntPrimitive::new(suffix.is_signed(), suffix.width()))
+  }
+
+  /// The primitive a suffixed number literal names, or `None` for an unsuffixed literal.
+  fn literal_suffix(&self, node: u32, source: u32) -> Option<Primitive> {
+    match self.kind(node) {
+      RawKind::Int(IntSpelling { suffix_len, .. }) if suffix_len > 0 => self
+        .int_suffix(node, source, suffix_len)
+        .map(Primitive::Int),
+      RawKind::Float(FloatSpelling {
+        suffix: Some(FloatSuffixKind::F32),
+        ..
+      }) => Some(Primitive::F32),
+      RawKind::Float(FloatSpelling {
+        suffix: Some(FloatSuffixKind::F64),
+        ..
+      }) => Some(Primitive::F64),
+      _ => None,
+    }
+  }
+
+  /// The type `ty` as shown in a wrong-type refusal for a suffixed literal: `NonZero<T>` for
+  /// `NonZero` of a valid integer primitive, and the definition's name otherwise.
+  fn expected_name(&self, ty: Option<TyId>) -> String {
+    let Some(ty) = ty else {
+      return String::new();
+    };
+    let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
+      return String::new();
+    };
+    if Some(def) == self.builtins.non_zero
+      && let Some(range) = self.non_zero(ty)
+    {
+      let inner = spelled(Primitive::Int(IntPrimitive::new(range.signed, range.width)));
+      return format!("NonZero<{inner}>");
+    }
+    format!("{}", Excerpt(self.builder.def_name(def)))
+  }
+
   /// `node`, an integer of `radix`, as scanned, kept.
   fn scanned(&mut self, node: u32, source: u32, radix: Radix) -> Option<Scanned> {
     let slot = self.slot(node);
     if let Some(scanned) = self.read(slot).scanned {
       return scanned;
     }
-    let scanned = number::scan(self.written(node, source), radix);
+    let scanned = number::scan(self.digits(node, source), radix);
     self.update(slot, |kept: &mut Kept| kept.scanned = Some(scanned));
     scanned
   }
@@ -5660,7 +5764,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     let start = self.magnitudes.len();
     number::magnitude(
-      self.written(node, source),
+      self.digits(node, source),
       radix,
       scanned.significant,
       &mut self.magnitudes,
@@ -5716,11 +5820,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       return read;
     }
     let read = match self.kind(node) {
-      RawKind::Float(FloatSpelling { hex: false }) | RawKind::Int(Radix::Decimal) => {
-        number::decimal_float(self.written(node, source))
+      RawKind::Float(FloatSpelling { hex: false, .. })
+      | RawKind::Int(IntSpelling {
+        radix: Radix::Decimal,
+        ..
+      }) => number::decimal_float(self.digits(node, source)),
+      RawKind::Float(FloatSpelling { hex: true, .. }) => {
+        number::hex_float(self.digits(node, source))
       }
-      RawKind::Float(FloatSpelling { hex: true }) => number::hex_float(self.written(node, source)),
-      RawKind::Int(radix) => match self.scanned(node, source, radix) {
+      RawKind::Int(IntSpelling { radix, .. }) => match self.scanned(node, source, radix) {
         // A hexadecimal, octal or binary integer, which costs nothing to convert.
         Some(scanned) if scanned.significant <= number::max_digits(radix, FLOAT_BITS) => self
           .converted(node, source, radix, scanned)
@@ -5823,29 +5931,42 @@ impl<'p> Coercion<'_, 'p, '_> {
         None,
       ),
       Why::Kind => {
-        let expects_char = ty.and_then(|ty: TyId| match self.builder.ty_shape(ty) {
-          Some(Shape::Named(def)) => self.primitive(def),
-          _ => None,
-        }) == Some(Primitive::Char);
-        let help = if expects_char && matches!(raw.kind, RawKind::String) {
-          Some(String::from(if self.types.options().char_from_string() {
-            "a string given for `char` under `Options::char_from_string` must contain exactly one \
-             character"
-          } else {
-            "a `char` literal uses single quotes, such as `'a'`; a one-character string fits only \
-             under `Options::char_from_string`"
-          }))
+        if let Some(actual) = self.literal_suffix(refused.node, source) {
+          let actual_name = spelled(actual);
+          let expected = self.expected_name(ty);
+          (
+            Coded::Site,
+            format!("`{literal}` is no value of `{expected}`"),
+            Some(format!(
+              "`{literal}` has type `{actual_name}`, which does not match `{expected}`; typed \
+               literals do not widen or convert"
+            )),
+          )
         } else {
-          None
-        };
-        (
-          Coded::Site,
-          format!("`{literal}` is no value of `{name}`"),
-          help,
-        )
+          let expects_char = ty.and_then(|ty: TyId| match self.builder.ty_shape(ty) {
+            Some(Shape::Named(def)) => self.primitive(def),
+            _ => None,
+          }) == Some(Primitive::Char);
+          let help = if expects_char && matches!(raw.kind, RawKind::String) {
+            Some(String::from(if self.types.options().char_from_string() {
+              "a string given for `char` under `Options::char_from_string` must contain exactly \
+               one character"
+            } else {
+              "a `char` literal uses single quotes, such as `'a'`; a one-character string fits \
+               only under `Options::char_from_string`"
+            }))
+          } else {
+            None
+          };
+          (
+            Coded::Site,
+            format!("`{literal}` is no value of `{name}`"),
+            help,
+          )
+        }
       }
       Why::Range(range) => (
-        if range.signed && range.width == 32 {
+        if !raw.kind.is_suffixed() && range.signed && range.width == 32 {
           Coded::Site
         } else {
           width
@@ -5853,11 +5974,24 @@ impl<'p> Coercion<'_, 'p, '_> {
         format!("`{literal}` is out of the range of `{name}`"),
         Some(range_help(range)),
       ),
-      Why::Infinite => (
-        Coded::Site,
-        format!("`{literal}` is not finite as a 64-bit float, which `{name}` is"),
-        None,
-      ),
+      Why::Infinite => {
+        if raw.kind.is_suffixed() {
+          (
+            width,
+            format!("`{literal}` is out of the range of `{name}`, a 64-bit float"),
+            Some(String::from(
+              "a 64-bit float holds the values below 2^1024 - 2^970 in magnitude; one of that \
+               magnitude or more rounds to infinity",
+            )),
+          )
+        } else {
+          (
+            Coded::Site,
+            format!("`{literal}` is not finite as a 64-bit float, which `{name}` is"),
+            None,
+          )
+        }
+      }
       Why::Single => (
         width,
         format!("`{literal}` is out of the range of `{name}`, a 32-bit float"),
@@ -5871,11 +6005,28 @@ impl<'p> Coercion<'_, 'p, '_> {
         format!("`{literal}` is zero, and `{name}` is never zero"),
         None,
       ),
-      Why::Byte => (
-        Coded::Site,
-        format!("each element of a list given for `{name}` is a byte, and `{literal}` is none"),
-        Some(String::from("a byte is an integer from 0 to 2^8 - 1")),
-      ),
+      Why::Byte => {
+        if let Some(actual) = self.literal_suffix(refused.node, source) {
+          let actual_name = spelled(actual);
+          (
+            Coded::Site,
+            format!(
+              "each element of a list given for `{name}` is a byte (`u8`), and `{literal}` has \
+               type `{actual_name}`"
+            ),
+            Some(format!(
+              "`{literal}` has type `{actual_name}`, which does not match `u8`; a byte is an \
+               integer from 0 to 2^8 - 1"
+            )),
+          )
+        } else {
+          (
+            Coded::Site,
+            format!("each element of a list given for `{name}` is a byte, and `{literal}` is none"),
+            Some(String::from("a byte is an integer from 0 to 2^8 - 1")),
+          )
+        }
+      }
       Why::ByteRange => (
         width,
         format!(

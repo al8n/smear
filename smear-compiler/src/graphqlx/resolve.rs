@@ -1726,6 +1726,40 @@ impl Scopes<'_> {
         .is_ok()
   }
 
+  /// Whether `module`'s package may write the integer width `primitive`, as a literal's suffix:
+  /// reports `undefined-type` at the suffix in `span` of `source` and answers `false` when neither
+  /// `core` nor the package's integer provider supplies it.
+  pub(crate) fn check_width(
+    &self,
+    module: ModuleId,
+    source: u32,
+    span: SimpleSpan,
+    primitive: Primitive,
+    reporter: &mut Reporter,
+  ) -> bool {
+    let package = self.package_of(module);
+    if available(primitive, self.packages[package].integers) {
+      return true;
+    }
+    let name = spelled(primitive);
+    let suffix_span = SimpleSpan::new(
+      span.end().saturating_sub(name.len()).max(span.start()),
+      span.end(),
+    );
+    reporter.report(
+      Diagnostic::builder(schema::UNDEFINED_TYPE, Location::new(source, suffix_span))
+        .message(format!(
+          "`{}` is a primitive whose width package `{}` may not have",
+          Excerpt(name.as_bytes()),
+          Excerpt(self.packages[package].name)
+        ))
+        .primary_label("undefined type")
+        .help(unavailable(primitive))
+        .build(),
+    );
+    false
+  }
+
   /// The near miss of `wanted` among `candidates`, under the analysis's one near-miss budget and
   /// the rules every search keeps: the nearest within reach, or `None` when none is, when `wanted`
   /// is not searched for, or when the budget runs out before the candidates do. Each candidate

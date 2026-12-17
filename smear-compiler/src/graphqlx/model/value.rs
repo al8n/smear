@@ -221,7 +221,7 @@ impl<'a> IntValue<'a> {
     self.magnitude
   }
 
-  /// The literal as written.
+  /// The literal as written, suffix included.
   #[inline]
   pub const fn text(&self) -> &'a str {
     self.text
@@ -258,7 +258,7 @@ impl<'a> FloatValue<'a> {
     self.value
   }
 
-  /// The literal as written.
+  /// The literal as written, suffix included.
   #[inline]
   pub const fn text(&self) -> &'a str {
     self.text

@@ -5,10 +5,12 @@
 //! an id, so which primitives exist is decided before any name is resolved: by spelling alone.
 //! The last name of a path in a type position, of a value path, and of the item a `use` binds is
 //! read as [`written`](super::builtin::written) reads it, so `i32`, `Int` and `NonZeroI32` each
-//! write `i32`. A spelling that a declaration of the program shadows still writes its primitive:
+//! write `i32`, and a suffixed number literal's suffix writes its primitive width too, so a width
+//! written only as a suffix counts as written. A spelling that a declaration of the program shadows
+//! still writes its primitive:
 //! the pass runs before any name means anything, and one unused definition in `core` is cheaper
 //! than a second rule for ordering ids. A width the writing package may not have is not written
-//! by it: name resolution reports such a spelling where it is used.
+//! by it: name resolution or lowering reports such a spelling where it is used.
 //!
 //! Each primitive a package writes first is also noted with where it is written, in the order
 //! written, so that the walk counts its definition against `Limits::max_definitions` when it is
@@ -24,8 +26,8 @@
 //!
 //! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
 //! also where a form with no meaning yet is found: a definition's or a field's default, a union
-//! member that is a list or written with `!`, and a suffixed number, a typed form or a block
-//! among the values. The first of an item's, by where it starts, is what
+//! member that is a list or written with `!`, and a typed form or a block among the values. The
+//! first of an item's, by where it starts, is what
 //! [`Widths::interim`] answers, so that the walk reports it where it is written whether or not the
 //! item's extension finds its target, or its schema definition gives the schema anything.
 
@@ -35,6 +37,7 @@ use std::{
   vec::Vec,
 };
 
+use smear_lexer::graphqlx::FloatSuffix;
 use smear_parser::graphqlx::ast::{
   ConstDirectives, ConstInputValue, DefinitionName, FieldDefinition, ImplementInterfaces,
   InputValueDefinition, Name, Path, Type, TypeDefinition, TypeExtension, TypePath,
@@ -45,7 +48,7 @@ use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan};
 
 use super::{
   builtin::{available, written},
-  model::{Primitive, Rank},
+  model::{IntPrimitive, Primitive, Rank},
   package::IntegerProvider,
 };
 
@@ -348,16 +351,23 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Notes the primitive `name` writes, when the package being read may have it; and, when no item
-  /// wrote it before, where it is written first.
-  fn spelling<S: AsRef<[u8]>>(&mut self, name: &Name<S>) {
-    if let Some(primitive) = written(name.source().as_ref())
-      && available(primitive, self.integers)
+  /// Notes `primitive`, when the package being read may have it; and, when no item wrote it
+  /// before, where it is written first.
+  fn record(&mut self, primitive: Primitive, span: SimpleSpan) {
+    if available(primitive, self.integers)
       && let Entry::Vacant(slot) = self.written.entry(primitive.rank())
     {
       slot.insert(primitive);
-      let at = Location::new(self.source, *name.as_span());
+      let at = Location::new(self.source, span);
       self.fresh.push((primitive, at));
+    }
+  }
+
+  /// Notes the primitive `name` writes, when the package being read may have it; and, when no item
+  /// wrote it before, where it is written first.
+  fn spelling<S: AsRef<[u8]>>(&mut self, name: &Name<S>) {
+    if let Some(primitive) = written(name.source().as_ref()) {
+      self.record(primitive, *name.as_span());
     }
   }
 
@@ -414,17 +424,32 @@ impl<'p> Widths<'p> {
   }
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
-  /// `TypeRef` argument's does. A suffixed number, a typed form and a block have no meaning yet:
-  /// each is noted, and nothing a form or a block holds is read.
+  /// `TypeRef` argument's does, and a suffixed number's suffix writes its primitive width. A typed
+  /// form and a block have no meaning yet: each is noted, and nothing a form or a block holds is
+  /// read.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
     let mut stack: Vec<&ConstInputValue<S>> = vec![value];
     while let Some(value) = stack.pop() {
       match value {
-        ConstInputValue::Int(int) if int.source().suffix().is_some() => {
-          self.form(*value.as_span());
+        ConstInputValue::Int(int) => {
+          if let Some(suffix) = int.source().suffix() {
+            self.record(
+              Primitive::Int(IntPrimitive::new(suffix.is_signed(), suffix.width())),
+              *value.as_span(),
+            );
+          }
         }
-        ConstInputValue::Float(float) if float.source().suffix().is_some() => {
-          self.form(*value.as_span());
+        ConstInputValue::Float(float) => {
+          if let Some(suffix) = float.source().suffix() {
+            match suffix {
+              FloatSuffix::F32 => self.record(Primitive::F32, *value.as_span()),
+              FloatSuffix::F64 => self.record(Primitive::F64, *value.as_span()),
+              _ => {
+                self.unknown = self.unknown.saturating_add(1);
+                self.form(*value.as_span());
+              }
+            }
+          }
         }
         ConstInputValue::TypedObject(_)
         | ConstInputValue::Typed(_)
@@ -450,8 +475,6 @@ impl<'p> Widths<'p> {
         ConstInputValue::Boolean(_)
         | ConstInputValue::Char(_)
         | ConstInputValue::String(_)
-        | ConstInputValue::Float(_)
-        | ConstInputValue::Int(_)
         | ConstInputValue::Null(_) => {}
       }
     }
