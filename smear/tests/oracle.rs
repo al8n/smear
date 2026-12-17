@@ -871,7 +871,7 @@ fn graphql_syntactic_simd_source_matrix_packvec_utf8() {
     byte == str_
   }
   for (name, src) in CORPUS.iter().chain(MALFORMED).chain(EDGES) {
-    let owned = PackText::copy_from_str(*src);
+    let owned = PackText::copy_from_str(src);
     assert_matches_str_stream!(
       "default-budget Utf8Vec",
       name,
@@ -879,7 +879,7 @@ fn graphql_syntactic_simd_source_matrix_packvec_utf8() {
       src,
       eq_char
     );
-    let owned = PackHeapText::copy_from_str(*src);
+    let owned = PackHeapText::copy_from_str(src);
     assert_matches_str_stream!(
       "zero-budget Utf8Vec",
       name,
@@ -1383,7 +1383,7 @@ fn graphqlx_syntactic_simd_source_matrix_packvec_utf8() {
     byte == str_
   }
   for (name, src) in GRAPHQLX_EXTRA.iter().chain(GRAPHQLX_SIMD_EXTRA) {
-    let owned = PackText::copy_from_str(*src);
+    let owned = PackText::copy_from_str(src);
     assert_gx_matches_str_stream!(
       "default-budget Utf8Vec",
       name,
@@ -1391,7 +1391,7 @@ fn graphqlx_syntactic_simd_source_matrix_packvec_utf8() {
       src,
       eq_char
     );
-    let owned = PackHeapText::copy_from_str(*src);
+    let owned = PackHeapText::copy_from_str(src);
     assert_gx_matches_str_stream!(
       "zero-budget Utf8Vec",
       name,

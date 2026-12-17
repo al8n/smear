@@ -95,7 +95,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
     for doc in ILL_FORMED {
       let want = refusal!(SyntacticLexer::<[u8]>::new(doc));
 
-      let owned = crate::PackBytes::copy_from_slice(doc.as_bytes());
+      let owned = crate::PackBytes::copy_from_slice(doc);
       assert_eq!(
         refusal!(SyntacticLexer::<crate::PackBytes>::new(&owned)),
         want,
@@ -103,7 +103,7 @@ extend type Query { other(list: [Int] = [1, 2, 3]): Int }
         doc.escape_ascii()
       );
 
-      let owned = crate::PackHeapBytes::copy_from_slice(doc.as_bytes());
+      let owned = crate::PackHeapBytes::copy_from_slice(doc);
       assert_eq!(
         refusal!(SyntacticLexer::<crate::PackHeapBytes>::new(&owned)),
         want,
@@ -222,7 +222,7 @@ extend type User<String> { displayName: String }
     for doc in ILL_FORMED {
       let want = refusal!(SyntacticLexer::<[u8]>::new(doc));
 
-      let owned = crate::PackBytes::copy_from_slice(doc.as_bytes());
+      let owned = crate::PackBytes::copy_from_slice(doc);
       assert_eq!(
         refusal!(SyntacticLexer::<crate::PackBytes>::new(&owned)),
         want,
@@ -230,7 +230,7 @@ extend type User<String> { displayName: String }
         doc.escape_ascii()
       );
 
-      let owned = crate::PackHeapBytes::copy_from_slice(doc.as_bytes());
+      let owned = crate::PackHeapBytes::copy_from_slice(doc);
       assert_eq!(
         refusal!(SyntacticLexer::<crate::PackHeapBytes>::new(&owned)),
         want,
