@@ -659,16 +659,23 @@ const LENIENT_BOTH_REFUSE: usize = 130;
 /// the value witnesses this law finds.
 ///
 /// A closer deleted mid-document re-parses to a different skeleton unless the list stops where it
-/// stood all the same: at the end of input, or, for a list opened by `(`, `[` or `<`, at a `}`
-/// that closes a block around the list. The ninth row (an extension's `>`) has none and cannot:
-/// its list is hole-free without the `>` only there, where the extension has no tail, so the
-/// restored text is refused too. The tenth — a `use` group's `}` — is reached only by the entries
-/// whose last item ends on a group. Of the next ten, the rest of the closers the report-and-build
-/// census added in round seven, three are reached — a type's generic arguments, a list type and a
-/// list value — by the entries that leave one of them unclosed in front of a `}`, every faithful
-/// mutation of which restores it, and by a closer deleted in front of the `}` of a block around
-/// its list. The other seven have none from this corpus: wherever one of their closers is
-/// deleted, the list reads on into what follows. Their values are pinned by
+/// stood all the same: at the end of input, for a list opened by `(`, `[` or `<`, at a `}` that
+/// closes a block around the list, or, for a list on a definition's header, in front of what its
+/// owner reads next or of the start of a definition. The ninth row (an extension's `>`) has none
+/// and cannot: its list is hole-free without the `>` only there, where the extension has no tail,
+/// so the restored text is refused too. The tenth — a `use` group's `}` — is reached only by the
+/// entries whose last item ends on a group. Of the next ten, the rest of the closers the
+/// report-and-build census added, six are reached: a type's generic arguments, a list type and a
+/// list value by the entries that leave one of them unclosed in front of a `}`, every faithful
+/// mutation of which restores it, and by a closer deleted in front of the `}` of a block around its
+/// list; a directive definition's own list, by its `)` deleted in front of its `repeatable` or its
+/// `on`; and, since a list left open in a schema position ends in front of an item's head
+/// (al8n/smear#323), a closer deleted in front of the start of a definition, which reaches six
+/// rows: a definition's type parameters (one equal, one refused), a type's generic arguments (one
+/// equal), a list type (three), an object value (two) and, below, a typed value (two). No item
+/// starts inside a definition's body, so a typed object's `{` written there heads no shorthand
+/// query, and its arguments read on into it. The other four have none from this corpus: wherever
+/// one of their closers is deleted, the list reads on into what follows. Their values are pinned by
 /// `every_unclosed_closer_projects_what_the_closed_text_parses_to` and
 /// `nested_missing_closers_restore_innermost_first` instead. The last — a module's `}` — is reached
 /// the tenth's way, by the entries that end on a module, and by every faithful mutation of the one
