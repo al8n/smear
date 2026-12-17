@@ -129,6 +129,10 @@ const LENIENT: [(K, K, &str); 21] = [
   (K::ArgumentsDefinition, K::RParen, ")"),
   (K::ExecutableDefinitionTypeGenerics, K::RAngle, ">"),
   (K::ModDefinition, K::RBrace, "}"),
+  // A schema position's typed forms: a typed object's body is an object's, so its `}` is the
+  // object's site, and a typed value's `)` is tested as a list's closer is.
+  (K::TypedObjectValue, K::RBrace, "}"),
+  (K::TypedValue, K::RParen, ")"),
 ];
 
 fn raw(kind: K) -> rowan::SyntaxKind {
@@ -419,9 +423,10 @@ fn representatives(root: &SyntaxNode) -> BTreeMap<K, SyntaxNode> {
 /// Every lenient token a tree lacks, as `(offset, row)` splices into its text.
 ///
 /// A closer is missing when its container holds no token of that kind, and it is restored
-/// directly after the container's last non-trivia token. A `use` tree's or a module's `}` is
-/// missing only when the node holds its `{`: a tree that binds one item or is a glob has no group,
-/// and a module whose body is missing has no body, so neither has a `}` to be missing. A keyword is missing when its node holds no `Name` of that spelling, and it
+/// directly after the container's last non-trivia token. A `use` tree's, a module's or a typed
+/// object's `}` is missing only when the node holds its `{`: a tree that binds one item or is a
+/// glob has no group, a module whose body is missing has no body, and a typed object whose type
+/// arguments open neither bracket has none either, so none of them has a `}` to be missing. A keyword is missing when its node holds no `Name` of that spelling, and it
 /// is restored directly after the last non-trivia token in front of the constituent it introduces
 /// — the type path for a type condition's `on`, the locations for a directive definition's. A node
 /// without the constituent a restoration would be anchored on is left alone: its projection
@@ -462,7 +467,7 @@ fn restorations(root: &SyntaxNode) -> Vec<(usize, usize)> {
       let opened = node
         .children_with_tokens()
         .any(|element| element.kind() == K::LBrace);
-      if matches!(*parent, K::UseTree | K::ModDefinition) && !opened {
+      if matches!(*parent, K::UseTree | K::ModDefinition | K::TypedObjectValue) && !opened {
         continue;
       }
       let anchor = match *kind {

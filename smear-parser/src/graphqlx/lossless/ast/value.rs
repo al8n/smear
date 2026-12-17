@@ -36,7 +36,10 @@
 
 use crate::{
   ast_node,
-  graphqlx::{kinds::SyntaxKind as K, lossless::ast::ty::Path},
+  graphqlx::{
+    kinds::SyntaxKind as K,
+    lossless::ast::ty::{Path, TypePath},
+  },
 };
 
 ast_node!(
@@ -149,6 +152,10 @@ ast_node!(
     object_values: many ObjectValue,
     /// Every `char` literal in the list.
     char_values: many CharValue,
+    /// Every typed object in the list.
+    typed_object_values: many TypedObjectValue,
+    /// Every typed value in the list.
+    typed_values: many TypedValue,
   }
 );
 
@@ -185,6 +192,10 @@ ast_node!(
     object_values: many ObjectValue,
     /// Every `char` literal in the set.
     char_values: many CharValue,
+    /// Every typed object in the set.
+    typed_object_values: many TypedObjectValue,
+    /// Every typed value in the set.
+    typed_values: many TypedValue,
   }
 );
 
@@ -227,6 +238,10 @@ ast_node!(
     object_values: many ObjectValue,
     /// Every half of the entry that is a `char` literal.
     char_values: many CharValue,
+    /// Every half of the entry that is a typed object.
+    typed_object_values: many TypedObjectValue,
+    /// Every half of the entry that is a typed value.
+    typed_values: many TypedValue,
   }
 );
 
@@ -273,6 +288,10 @@ ast_node!(
     object_value: opt ObjectValue,
     /// The field's value, when it is a `char` literal.
     char_value: opt CharValue,
+    /// The field's value, when it is a typed object.
+    typed_object_value: opt TypedObjectValue,
+    /// The field's value, when it is a typed value.
+    typed_value: opt TypedValue,
   }
 );
 
@@ -312,6 +331,10 @@ ast_node!(
     object_value: opt ObjectValue,
     /// The default, when it is a `char` literal.
     char_value: opt CharValue,
+    /// The default, when it is a typed object.
+    typed_object_value: opt TypedObjectValue,
+    /// The default, when it is a typed value.
+    typed_value: opt TypedValue,
 ast_node!(
   lang = crate::graphqlx::kinds::GraphQLxLang;
   /// A `char` literal value, `'a'` — GraphQLx only.
@@ -321,5 +344,58 @@ ast_node!(
   }
 );
 
+ast_node!(
+  lang = crate::graphqlx::kinds::GraphQLxLang;
+  /// A typed object, `Point { x: 1 }` — GraphQLx only, in a schema position.
+  ///
+  /// It holds its fields directly, as an [`ObjectValue`] does, and no `ObjectValue` of its own: the
+  /// type path and the braces are one node's.
+  TypedObjectValue => K::TypedObjectValue {
+    /// The type the object is of, with its type arguments.
+    type_path: opt TypePath,
+    /// Every field of the object, in order.
+    object_fields: many ObjectField,
+  }
+);
+
+ast_node!(
+  lang = crate::graphqlx::kinds::GraphQLxLang;
+  /// A typed value, `Url("x")` — GraphQLx only, in a schema position.
+  ///
+  /// One value between its parentheses, so one getter per kind it may be, as a [`DefaultValue`]
+  /// has: at most one answers `Some`.
+  TypedValue => K::TypedValue {
+    /// The type the value is of, with its type arguments.
+    type_path: opt TypePath,
+    /// The value, when it is a variable.
+    variable_value: opt VariableValue,
+    /// The value, when it is an integer literal.
+    int_value: opt IntValue,
+    /// The value, when it is a float literal.
+    float_value: opt FloatValue,
+    /// The value, when it is a string literal.
+    string_value: opt StringValue,
+    /// The value, when it is `true` or `false`.
+    boolean_value: opt BooleanValue,
+    /// The value, when it is `null`.
+    null_value: opt NullValue,
+    /// The value, when it is an enum value.
+    enum_value: opt EnumValue,
+    /// The value, when it is a list.
+    list_value: opt ListValue,
+    /// The value, when it is a set.
+    set_value: opt SetValue,
+    /// The value, when it is a map.
+    map_value: opt MapValue,
+    /// The value, when it is an object.
+    object_value: opt ObjectValue,
+    /// The value, when it is a `char` literal.
+    char_value: opt CharValue,
+    /// The value, when it is a typed object.
+    typed_object_value: opt TypedObjectValue,
+    /// The value, when it is a typed value.
+    typed_value: opt TypedValue,
+  }
+);
   }
 );

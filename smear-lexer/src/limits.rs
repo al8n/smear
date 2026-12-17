@@ -136,17 +136,19 @@ use tokora::state::{
 /// | GraphQLx syntactic, modules `mod a { … }`, `str` | **48 or deeper** — a lower bound |
 /// | GraphQLx lossless, modules `mod a { … }`, `str` | **256 or deeper** — a lower bound |
 ///
-/// **The two `use`-group rows and the two module rows are not bisections.** A `use` item's group
-/// and a module's body are recursive positions the dialect gained after the rest of the table was
-/// measured, and their rows were never bisected. Each is the deepest chain a cell in
-/// `smear/tests/nesting_depth.rs` runs on the 2 MiB thread libtest hands every test, so none can
-/// stand in for the boundary:
+/// **The two `use`-group rows, the two module rows and the four typed-form rows are not
+/// bisections.** A `use` item's group, a module's body and a schema position's typed forms are
+/// recursive positions the dialect gained after the rest of the table was measured, and their rows
+/// were never bisected. Each is the deepest chain a cell in `smear/tests/nesting_depth.rs` runs on
+/// the 2 MiB thread libtest hands every test, so none can stand in for the boundary:
 ///
-/// - the syntactic rows are `a_use_group_chain_at_twice_the_ceiling_returns_on_the_default_thread`
-///   and `a_mod_chain_at_twice_the_ceiling_returns_on_the_default_thread`, which each parse a chain
-///   of 48 levels — twice this ceiling, raised for that cell only — in both layers and assert that it
-///   returns. CI running those cells is what proves 48, and they hold this number's margin only at
-///   48 / 24 = 2.0x, the least the cells can show;
+/// - the syntactic rows are `a_use_group_chain_at_twice_the_ceiling_returns_on_the_default_thread`,
+///   `a_mod_chain_at_twice_the_ceiling_returns_on_the_default_thread`,
+///   `a_typed_value_chain_at_twice_the_ceiling_returns_on_the_default_thread` and
+///   `a_typed_object_chain_at_twice_the_ceiling_returns_on_the_default_thread`, which each parse a
+///   chain of 48 levels — twice this ceiling, raised for that cell only — in both layers and assert
+///   that it returns. CI running those cells is what proves 48, and they hold this number's margin
+///   only at 48 / 24 = 2.0x, the least the cells can show;
 /// - the lossless rows are the `use_group` and `mod_body` cells of
 ///   `a_refusal_is_one_diagnostic_at_every_cycle`, whose 300 levels, under a ceiling raised past
 ///   [`HARD_MAX`], descend [`HARD_MAX`] levels before the parse refuses the next one, and return.

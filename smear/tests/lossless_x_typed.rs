@@ -68,7 +68,7 @@ use smear::parser::graphqlx::{
     parse_document, parse_executable_document, parse_type_system_document,
     selection::test_support::parse_selection_set,
     ty::test_support::parse_type_ref,
-    value::test_support::parse_value,
+    value::test_support::{parse_schema_value, parse_value},
   },
 };
 
@@ -203,6 +203,51 @@ fn a_char_value_is_its_own_kind_beside_a_string() {
   assert_eq!(
     texts!(entry.char_values()),
     vec!["'k'".to_string(), "'v'".to_string()]
+  );
+}
+
+#[test]
+fn a_typed_form_is_its_own_kind_beside_an_object() {
+  // `P { x: 1 }` and `{ x: 2 }` are both brace-delimited field lists, and `U("s")` holds one value
+  // as a default does, so a getter that projected the neighbouring kind would answer the other one
+  // in every position below. A schema position, the one that reads typed forms.
+  let parse = parse_schema_value("[P { x: 1 }, { x: 2 }, U(\"s\"), map!{ U(1) => Q<i32> {} }]");
+  assert!(
+    !parse.has_errors(),
+    "the typed-form fixture must parse clean"
+  );
+  let root = parse.syntax();
+
+  let typed_object: TypedObjectValue = first(&root);
+  assert!(ObjectValue::cast_node(typed_object.syntax().clone()).is_none());
+  assert_eq!(node_text!(typed_object.type_path()), Some("P ".to_string()));
+  assert_eq!(
+    texts!(typed_object.object_fields()),
+    vec!["x: 1".to_string()]
+  );
+
+  let typed_value: TypedValue = first(&root);
+  assert_eq!(node_text!(typed_value.type_path()), Some("U".to_string()));
+  assert_eq!(
+    node_text!(typed_value.string_value()),
+    Some("\"s\"".to_string())
+  );
+  assert!(typed_value.enum_value().is_none());
+
+  let list: ListValue = first(&root);
+  assert_eq!(
+    texts!(list.typed_object_values()),
+    vec!["P { x: 1 }".to_string()]
+  );
+  assert_eq!(texts!(list.object_values()), vec!["{ x: 2 }".to_string()]);
+  assert_eq!(texts!(list.typed_values()), vec!["U(\"s\")".to_string()]);
+
+  // Both halves of an entry are values, so each typed form comes back through its plural getter.
+  let entry: MapEntry = first(&root);
+  assert_eq!(texts!(entry.typed_values()), vec!["U(1)".to_string()]);
+  assert_eq!(
+    texts!(entry.typed_object_values()),
+    vec!["Q<i32> {}".to_string()]
   );
 }
 
@@ -977,29 +1022,35 @@ wrapper_table! {
   ListValue {
     many variable_values, many int_values, many float_values, many string_values,
     many boolean_values, many null_values, many enum_values, many list_values, many set_values,
-    many map_values, many object_values,
+    many map_values, many object_values, many char_values, many typed_object_values,
   }
   SetValue {
     many variable_values, many int_values, many float_values, many string_values,
     many boolean_values, many null_values, many enum_values, many list_values, many set_values,
-    many map_values, many object_values,
+    many map_values, many object_values, many char_values, many typed_object_values,
   }
   MapValue { many map_entries }
   MapEntry {
     many variable_values, many int_values, many float_values, many string_values,
     many boolean_values, many null_values, many enum_values, many list_values, many set_values,
-    many map_values, many object_values,
+    many map_values, many object_values, many char_values, many typed_object_values,
   }
   ObjectValue { many object_fields }
   ObjectField {
     tok name, opt variable_value, opt int_value, opt float_value, opt string_value,
     opt boolean_value, opt null_value, opt enum_value, opt list_value, opt set_value,
-    opt map_value, opt object_value,
+    opt map_value, opt object_value, opt char_value, opt typed_object_value, opt typed_value,
   }
   DefaultValue {
     opt variable_value, opt int_value, opt float_value, opt string_value, opt boolean_value,
     opt null_value, opt enum_value, opt list_value, opt set_value, opt map_value,
   CharValue { tok char_token }
+  TypedObjectValue { opt type_path, many object_fields }
+  TypedValue {
+    opt type_path, opt variable_value, opt int_value, opt float_value, opt string_value,
+    opt boolean_value, opt null_value, opt enum_value, opt list_value, opt set_value,
+    opt map_value, opt object_value, opt char_value, opt typed_object_value, opt typed_value,
+  }
   }
   Path { toks names, toks separators, tok tilde_token, tok caret_token, toks dot_dot_tokens }
   TypeGenerics { many definition_type_paths, many list_types }
@@ -1009,7 +1060,7 @@ wrapper_table! {
   Argument {
     tok name, opt variable_value, opt int_value, opt float_value, opt string_value,
     opt boolean_value, opt null_value, opt enum_value, opt list_value, opt set_value,
-    opt map_value, opt object_value,
+    opt map_value, opt object_value, opt char_value, opt typed_object_value, opt typed_value,
   }
   Arguments { many arguments }
   Directive { opt type_path, opt arguments }
@@ -1359,6 +1410,17 @@ const FIXTURES: &[(&str, &str)] = &[
   (
     "a_directive_definition_with_its_own_directives",
     "directive @dd(x: Int) @d(y: 1) repeatable on FIELD | DIRECTIVE_DEFINITION",
+  ),
+  // Every value kind a typed value can hold, and both typed forms in a set and in a map entry: the
+  // corpus's typed values hold strings, and its sets and maps hold no typed form.
+  (
+    "every_value_kind_in_a_typed_value_and_a_typed_form_in_every_collection",
+    "input I { \
+     a: T = W(1) b: T = W(1.5) c: T = W(true) d: T = W(null) e: T = W(EV) f: T = W([1]) \
+     g: T = W(set!{ 1 }) h: T = W(map!{ 1 => 2 }) i: T = W({k: 1}) j: T = W('c') \
+     k: T = W(P { x: 1 }) l: T = W(U(1)) \
+     m: T = set!{ P { x: 1 } U(1) } n: T = map!{ P { x: 1 } => U(1) } \
+     }",
   ),
   // Every item kind a module's body holds and the corpus never puts in one — four type
   // definitions, a directive definition, a schema, and seven of the eight extensions — beside a
@@ -2031,7 +2093,6 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("DefaultValue", "float_value"),
   ("DefaultValue", "map_value"),
   ("DefaultValue", "null_value"),
-  ("DefaultValue", "object_value"),
   ("DefaultValue", "set_value"),
   ("DefaultValue", "string_value"),
   ("DefinitionTypeParam", "list_type"),
@@ -2055,6 +2116,8 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("MapEntry", "float_values"),
   ("MapEntry", "map_values"),
   ("MapEntry", "null_values"),
+  ("MapEntry", "typed_object_values"),
+  ("MapEntry", "typed_values"),
   ("ModDefinition", "directive_definitions"),
   ("ModDefinition", "directive_extensions"),
   ("ModDefinition", "enum_type_definitions"),
@@ -2087,6 +2150,23 @@ const CORPUS_CANNOT_PROJECT: &[(&str, &str)] = &[
   ("SetValue", "object_values"),
   ("SetValue", "set_values"),
   ("SetValue", "string_values"),
+  ("SetValue", "typed_object_values"),
+  ("SetValue", "typed_values"),
+  ("TypeAliasDefinition", "description"),
+  ("TypedValue", "boolean_value"),
+  ("TypedValue", "char_value"),
+  ("TypedValue", "const_block"),
+  ("TypedValue", "enum_value"),
+  ("TypedValue", "float_value"),
+  ("TypedValue", "int_value"),
+  ("TypedValue", "list_value"),
+  ("TypedValue", "map_value"),
+  ("TypedValue", "null_value"),
+  ("TypedValue", "object_value"),
+  ("TypedValue", "set_value"),
+  ("TypedValue", "typed_object_value"),
+  ("TypedValue", "typed_value"),
+  ("TypedValue", "variable_value"),
   ("UnionTypeDefinition", "description"),
 ];
 
@@ -2187,11 +2267,9 @@ const RECOVERY_FIXTURES: &[(&str, &str)] = &[
   ),
   // …inside an `InputFieldsDefinition`.
   ("an_input_body_with_a_hole", "input In { a: Int * b: Int }"),
-  // …inside a `VariablesDefinition`.
-  (
-    "a_variables_definition_with_a_hole",
-    "query Q($a: Int * $b: Int) { f }",
-  ),
+  // Not a hole: a variable in a typed value, which a schema position reports and still builds, so
+  // the one getter no valid document can answer has a tree to answer from.
+  ("a_variable_in_a_typed_value", "input I { a: T = W($v) }"),
 ];
 
 #[test]
@@ -2373,7 +2451,8 @@ const UNDISCRIMINATED: &[(&str, &str)] = &[
   ("StringValue", "string_token"),
   ("TypeCondition", "type_path"),
   ("TypePath", "path"),
-  ("UnionMemberTypes", "type_paths"),
+  ("TypedObjectValue", "type_path"),
+  ("TypedValue", "type_path"),
   ("UnionTypeDefinition", "definition_name"),
   ("UnionTypeExtension", "extension_name"),
   ("UseDefinition", "use_token"),

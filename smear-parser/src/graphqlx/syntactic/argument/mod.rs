@@ -127,15 +127,42 @@ argument_parser!(
   pub const_argument,
   inp,
   ConstArgument<GraphqlxSlice<'inp, Src>>;
-  {
-    take_argument_name
-      .then_ignore(take_argument_colon)
-      .then(const_value)
-      .spanned_trimmed()
-      .map(|Spanned { span, data: (name, value) }| ConstArgument::new(span, name, value))
-      .parse_input(inp)
-  }
+  { const_argument_body::<Src, Ctx, false>(inp) }
 );
+
+/// The constant argument both constant grammars read, its value read by an executable document's
+/// constant grammar, or by a schema position's when `SCHEMA` holds.
+#[inline(always)]
+fn const_argument_body<'inp, Src, Ctx, const SCHEMA: bool>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstArgument<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  take_argument_name
+    .then_ignore(take_argument_colon)
+    .then(|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+      if SCHEMA {
+        schema_value(inp)
+      } else {
+        const_value(inp)
+      }
+    })
+    .spanned_trimmed()
+    .map(
+      |Spanned {
+         span,
+         data: (name, value),
+       }| ConstArgument::new(span, name, value),
+    )
+    .parse_input(inp)
+}
 
 /// Parses one committed GraphQLx `Argument` production in a schema position: an argument of a
 /// directive that a type-system definition or extension applies.
@@ -152,6 +179,8 @@ where
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  const_argument_body::<Src, Ctx, true>(inp)
+
 fn decide_argument_head<'inp, Src, Ctx>(
   mut peeked: Peeked<'_, 'inp, GraphqlxLexer<'inp, Src>, U1>,
   _: EmitterView<'_, 'inp, GraphqlxLexer<'inp, Src>, Ctx::Emitter, GraphQLx>,
@@ -232,28 +261,50 @@ argument_parser!(
   pub const_arguments,
   inp,
   ConstArguments<GraphqlxSlice<'inp, Src>>;
-  {
-    // The **committed** end, not `inp.offset()`: `offset()` reports the end of the newest *lexed*
-    // token, so a caller that left a peek in the cache would anchor this absent collection past
-    // the token that follows it. See tokora's `InputRef::span_since_trimmed`.
-    let start = inp.span().end();
-    // Not the `Delimited`'s own span — see `arguments` above and tokora's
-    // `InputRef::cursor_trimmed`.
-    let node_start = inp.cursor_trimmed()?;
-    let parsed = try_parens::<_, _, _, _, Vec<ConstArgument<GraphqlxSlice<'inp, Src>>>, _>(
-      (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| const_argument(inp))
-        .repeated_while::<_, U1>(decide_argument_head::<Src, Ctx>)
-        .collect_with(Vec::new()),
-    )(inp)?;
-    Ok(match parsed {
-      Some(arguments) => {
-        let (_, _, _, arguments) = arguments.into_components();
-        ConstArguments::new(inp.span_since_trimmed(&node_start), arguments)
-      }
-      None => ConstArguments::new(SimpleSpan::new(start, start), Vec::new()),
-    })
-  }
+  { const_arguments_body::<Src, Ctx, false>(inp) }
 );
+
+/// The constant argument list both constant grammars read, each argument read by
+/// [`const_argument`], or by [`schema_argument`] when `SCHEMA` holds.
+#[inline(always)]
+fn const_arguments_body<'inp, Src, Ctx, const SCHEMA: bool>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstArguments<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  // The **committed** end, not `inp.offset()`: `offset()` reports the end of the newest *lexed*
+  // token, so a caller that left a peek in the cache would anchor this absent collection past
+  // the token that follows it. See tokora's `InputRef::span_since_trimmed`.
+  let start = inp.span().end();
+  // Not the `Delimited`'s own span — see `arguments` above and tokora's
+  // `InputRef::cursor_trimmed`.
+  let node_start = inp.cursor_trimmed()?;
+  let parsed = try_parens::<_, _, _, _, Vec<ConstArgument<GraphqlxSlice<'inp, Src>>>, _>(
+    (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+      if SCHEMA {
+        schema_argument(inp)
+      } else {
+        const_argument(inp)
+      }
+    })
+    .repeated_while::<_, U1>(decide_argument_head::<Src, Ctx, SCHEMA>)
+    .collect_with(Vec::new()),
+  )(inp)?;
+  Ok(match parsed {
+    Some(arguments) => {
+      let (_, _, _, arguments) = arguments.into_components();
+      ConstArguments::new(inp.span_since_trimmed(&node_start), arguments)
+    }
+    None => ConstArguments::new(SimpleSpan::new(start, start), Vec::new()),
+  })
+}
 
 /// Parses a GraphQLx `Arguments` collection in a schema position: the arguments of a directive that
 /// a type-system definition or extension applies.
@@ -270,6 +321,8 @@ where
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  const_arguments_body::<Src, Ctx, true>(inp)
+
 macro_rules! impl_argument_api {
   (
     $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident;

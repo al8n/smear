@@ -291,6 +291,60 @@ fn a_deep_mod_definition_is_released() {
   });
 }
 
+/// A typed path for the two typed-form fixtures below.
+#[cfg(feature = "graphqlx")]
+fn typed_path(name: &'static str) -> x::TypePath<&'static str> {
+  x::TypePath::new(
+    span(),
+    x::Path::new(
+      span(),
+      x::PathRoot::Relative,
+      Vec::from([x::Name::new(span(), name)]),
+    ),
+    None,
+  )
+}
+
+/// A typed value holds the value it ascribes, which may be a typed value, and every constructor on
+/// the way is public, so a caller nests one however deep with a loop and no parser in sight. The
+/// value stands in place in its node, and the variant's own `Nest` is what releases it.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_deep_typed_value_is_released() {
+  on_a_small_stack(|| {
+    let mut value: x::ConstInputValue<&str> =
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+    for _ in 0..DEPTH {
+      value = x::ConstInputValue::Typed(x::Nest::new(x::TypedValue::new(
+        span(),
+        typed_path("U"),
+        value,
+      )));
+    }
+    release(value);
+  });
+}
+
+/// A typed object's field may hold a typed object, and every constructor on the way is public, so
+/// a caller nests one however deep with a loop and no parser in sight.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_deep_typed_object_is_released() {
+  on_a_small_stack(|| {
+    let mut value: x::ConstInputValue<&str> =
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+    for _ in 0..DEPTH {
+      let field = x::ConstObjectField::new(span(), x::Name::new(span(), "k"), value);
+      value = x::ConstInputValue::TypedObject(Box::new(x::TypedObjectValue::new(
+        span(),
+        typed_path("P"),
+        Vec::from([field]).into(),
+      )));
+    }
+    release(value);
+  });
+}
+
 /// A field's optional nested set, which is how a query nests.
 #[cfg(feature = "graphql")]
 #[test]
