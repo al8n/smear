@@ -40,8 +40,13 @@
 //! whole
 //! `use`, module and generic families,
 //! [`SetValue`](SyntaxKind::SetValue)/[`MapValue`](SyntaxKind::MapValue)/
-//! [`MapEntry`](SyntaxKind::MapEntry), [`Path`](SyntaxKind::Path),
-//! [`TypePath`](SyntaxKind::TypePath) and [`TypeGenerics`](SyntaxKind::TypeGenerics).
+//! [`MapEntry`](SyntaxKind::MapEntry), [`CharValue`](SyntaxKind::CharValue),
+//! [`TypedObjectValue`](SyntaxKind::TypedObjectValue), [`TypedValue`](SyntaxKind::TypedValue),
+//! [`ConstBlock`](SyntaxKind::ConstBlock), [`ParenValue`](SyntaxKind::ParenValue),
+//! [`BytesValue`](SyntaxKind::BytesValue), [`IdValue`](SyntaxKind::IdValue),
+//! [`Expression`](SyntaxKind::Expression),
+//! [`Path`](SyntaxKind::Path), [`TypePath`](SyntaxKind::TypePath) and
+//! [`TypeGenerics`](SyntaxKind::TypeGenerics).
 //!
 //! And what it *lacks*: GraphQLx has no non-null node. `graphqlx::syntactic::ty` folds a trailing
 //! `!` into the type node it follows — `DefinitionTypePath` and `ListType` each carry their own
@@ -226,6 +231,17 @@ pub enum SyntaxKind {
   TypedObjectValue,
   /// `TypePath ( Value )`, a typed value — GraphQLx only, in a schema position.
   TypedValue,
+  /// `const { Expression }`, a block — GraphQLx only, in a schema position and inside a block.
+  ConstBlock,
+  /// `( Expression )`, a parenthesis — GraphQLx only, inside a block.
+  ParenValue,
+  /// `b"…"`, a bytes value — GraphQLx only, inside a block.
+  BytesValue,
+  /// `i"…"`, an id value — GraphQLx only, inside a block.
+  IdValue,
+  /// The expression a block, a parenthesis or a block's member holds — GraphQLx only, inside a
+  /// block. One node around every expression, a lone operand's too.
+  Expression,
 
   // ---- type references, paths, arguments, directives ----
   /// `PathRoot? Name (:: Name)*`, the root being `~ ::`, `^ ::` or `.. ::` repeated, kept as the
@@ -450,7 +466,7 @@ impl SyntaxKind {
     Self::Tab,
     Self::Newline,
     Self::Comment,
-    // values (35..49)
+    // values (42..64)
     Self::IntValue,
     Self::FloatValue,
     Self::StringValue,
@@ -468,7 +484,12 @@ impl SyntaxKind {
     Self::CharValue,
     Self::TypedObjectValue,
     Self::TypedValue,
-    // types, paths, arguments, directives (49..58)
+    Self::ConstBlock,
+    Self::ParenValue,
+    Self::BytesValue,
+    Self::IdValue,
+    Self::Expression,
+    // types, paths, arguments, directives (64..73)
     Self::Path,
     Self::TypeGenerics,
     Self::DefinitionTypePath,
@@ -478,7 +499,7 @@ impl SyntaxKind {
     Self::Arguments,
     Self::Directive,
     Self::Directives,
-    // selections and executable definitions (58..68)
+    // selections and executable definitions (73..83)
     Self::Alias,
     Self::Field,
     Self::FragmentSpread,

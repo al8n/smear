@@ -526,6 +526,15 @@ mod lossless {
     );
   }
 
+  #[test]
+  fn a_leading_separator_in_a_block_is_one_code_in_both_layers() {
+    let (ours, theirs, _) = said("input I { a: T = const { ::X } }");
+    let code_and_span = |line: &str| line.split(": ").next().unwrap_or_default().to_string();
+    assert_eq!(code_and_span(&ours), code_and_span(&theirs));
+    assert_eq!(
+      code_and_span(&ours),
+    );
+  }
   /// Type arguments that hold no type, at a typed form's entry out of a block and in one: one code
   /// and one span in both layers, the unexpected token at the `>`.
   #[test]
