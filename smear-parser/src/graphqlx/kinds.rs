@@ -220,6 +220,8 @@ pub enum SyntaxKind {
   ObjectField,
   /// `= Value`.
   DefaultValue,
+  /// A `'…'` character literal's value — GraphQLx only.
+  CharValue,
 
   // ---- type references, paths, arguments, directives ----
   /// `PathRoot? Name (:: Name)*`, the root being `~ ::`, `^ ::` or `.. ::` repeated, kept as the
@@ -459,6 +461,7 @@ impl SyntaxKind {
     Self::ObjectValue,
     Self::ObjectField,
     Self::DefaultValue,
+    Self::CharValue,
     // types, paths, arguments, directives (49..58)
     Self::Path,
     Self::TypeGenerics,

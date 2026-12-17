@@ -147,6 +147,8 @@ ast_node!(
     map_values: many MapValue,
     /// Every object in the list.
     object_values: many ObjectValue,
+    /// Every `char` literal in the list.
+    char_values: many CharValue,
   }
 );
 
@@ -181,6 +183,8 @@ ast_node!(
     map_values: many MapValue,
     /// Every object in the set.
     object_values: many ObjectValue,
+    /// Every `char` literal in the set.
+    char_values: many CharValue,
   }
 );
 
@@ -221,6 +225,8 @@ ast_node!(
     map_values: many MapValue,
     /// Every half of the entry that is an object.
     object_values: many ObjectValue,
+    /// Every half of the entry that is a `char` literal.
+    char_values: many CharValue,
   }
 );
 
@@ -265,6 +271,8 @@ ast_node!(
     map_value: opt MapValue,
     /// The field's value, when it is an object.
     object_value: opt ObjectValue,
+    /// The field's value, when it is a `char` literal.
+    char_value: opt CharValue,
   }
 );
 
@@ -302,5 +310,16 @@ ast_node!(
     map_value: opt MapValue,
     /// The default, when it is an object.
     object_value: opt ObjectValue,
+    /// The default, when it is a `char` literal.
+    char_value: opt CharValue,
+ast_node!(
+  lang = crate::graphqlx::kinds::GraphQLxLang;
+  /// A `char` literal value, `'a'` — GraphQLx only.
+  CharValue => K::CharValue {
+    /// The literal token, both quotes included.
+    char_token: tok K::Char,
+  }
+);
+
   }
 );

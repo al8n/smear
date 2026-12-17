@@ -57,7 +57,7 @@ use smear::parser::graphqlx::{
       ListValue, MapEntry, MapValue, ModDefinition, NullValue, ObjectField, ObjectTypeDefinition,
       ObjectTypeExtension, ObjectValue, OperationDefinition, Path, RootOperationTypeDefinition,
       RootOperationTypesDefinition, ScalarTypeDefinition, ScalarTypeExtension, SchemaDefinition,
-      SchemaExtension, SelectionSet, SetValue, StringValue, TypeCondition, TypeGenerics, TypePath,
+      ScalarTypeExtension, SchemaDefinition, SchemaExtension, SelectionSet, SetValue, StringValue,
       TypeSystemDocument, UnionMemberTypes, UnionTypeDefinition, UnionTypeExtension, UseDefinition,
       UseTree, VariableDefinition, VariableValue, VariablesDefinition, WhereClause, WherePredicate,
     },
@@ -170,6 +170,40 @@ fn the_value_wrappers_project_the_kind_they_name() {
   assert_eq!(tok(field.name()), Some("a".to_string()));
   assert_eq!(node_text!(field.list_value()), Some("[1, 2.5]".to_string()));
   assert!(field.object_value().is_none());
+}
+
+#[test]
+fn a_char_value_is_its_own_kind_beside_a_string() {
+  // `'a'` and `"a"` are both one-token literals spelling `a`, so a getter that projected the
+  // neighbouring kind would answer the other one in every position below.
+  let parse = parse_value("{ c: 'a', s: \"a\", l: ['b', \"b\"], m: map!{ 'k' => 'v' } }");
+  assert!(!parse.has_errors(), "the char fixture must parse clean");
+  let root = parse.syntax();
+
+  let char_value: CharValue = first(&root);
+  assert!(StringValue::cast_node(char_value.syntax().clone()).is_none());
+  assert_eq!(tok(char_value.char_token()), Some("'a'".to_string()));
+
+  let object: ObjectValue = first(&root);
+  let fields: Vec<ObjectField> = object.object_fields().collect();
+  assert_eq!(node_text!(fields[0].char_value()), Some("'a'".to_string()));
+  assert!(fields[0].string_value().is_none());
+  assert!(fields[1].char_value().is_none());
+  assert_eq!(
+    node_text!(fields[1].string_value()),
+    Some("\"a\"".to_string())
+  );
+
+  let list: ListValue = first(&root);
+  assert_eq!(texts!(list.char_values()), vec!["'b'".to_string()]);
+  assert_eq!(texts!(list.string_values()), vec!["\"b\"".to_string()]);
+
+  // Both halves of an entry are values, so both come back through the plural getter.
+  let entry: MapEntry = first(&root);
+  assert_eq!(
+    texts!(entry.char_values()),
+    vec!["'k'".to_string(), "'v'".to_string()]
+  );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -923,7 +957,7 @@ macro_rules! wrapper_table {
       )*
     }
 
-    /// Every wrapper whose cast accepts `node` — one row of the 76x76 cast matrix.
+    /// Every wrapper whose cast accepts `node` — one row of the 77x77 cast matrix.
     fn accepting_wrappers(node: &SyntaxNode) -> Vec<&'static str> {
       let mut out = Vec::new();
       $( if $ty::cast_node(node.clone()).is_some() { out.push(stringify!($ty)); } )*
@@ -965,7 +999,7 @@ wrapper_table! {
   DefaultValue {
     opt variable_value, opt int_value, opt float_value, opt string_value, opt boolean_value,
     opt null_value, opt enum_value, opt list_value, opt set_value, opt map_value,
-    opt object_value,
+  CharValue { tok char_token }
   }
   Path { toks names, toks separators, tok tilde_token, tok caret_token, toks dot_dot_tokens }
   TypeGenerics { many definition_type_paths, many list_types }
