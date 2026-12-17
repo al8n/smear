@@ -135,7 +135,8 @@ lossless_production! {
       K::Directive.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
         expect::<Src, Ctx>(inp, Kind::At)?;
-        type_path::<Src, Ctx>(inp)?;
+        // The name's type arguments are read where the document it stands in reads a type.
+        type_path::<Src, Ctx>(inp, konst.type_at())?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LParen) {
           arguments::<Src, Ctx>(inp, konst)?;
         }
