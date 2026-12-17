@@ -230,18 +230,6 @@ fn renamed_names_are_the_ones_defined() {
 }
 
 #[test]
-fn a_name_that_holds_a_placeholder_is_not_expanded() {
-  let names = BaseNames::new()
-    .with_rust("$DEFAULT$")
-    .with_default_directive("d");
-  assert!(
-    names.text().contains("directive @$DEFAULT$("),
-    "{}",
-    names.text()
-  );
-}
-
-#[test]
 fn a_name_graphql_gives_a_built_in_is_refused() {
   // In the File form the base's file stands in the root package's root module, where a definition
   // of such a name replaces GraphQL's own and keeps its place in `core`: `@^::app::skip` would name

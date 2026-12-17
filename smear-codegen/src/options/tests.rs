@@ -1,9 +1,11 @@
+use std::panic::catch_unwind;
+
 use proc_macro2::Span;
 use quote::format_ident;
 use smear_compiler::graphqlx::{Tier, schema};
 use syn::{Ident, Path, parse_quote};
 
-use super::{BaseForm, BaseNames, CodegenOptions, Derives};
+use super::{BaseForm, BaseNames, CodegenOptions, Derives, fill};
 use crate::{Base, Generator};
 
 /// `names` as paths, each parsed from its text.
@@ -162,4 +164,67 @@ fn raw_gen_is_accepted() {
   let options = CodegenOptions::new().with_scope(raw.clone());
   assert_eq!(options.scope(), raw);
   assert_eq!(options.scope().to_string(), "r#gen");
+}
+
+/// A setter of `BaseNames`, given a name.
+type Setter = fn(&str) -> BaseNames;
+
+#[test]
+fn a_configured_name_is_one_graphql_name() {
+  // What comes before or after a Name, a Name's first letter, and a character no Name holds. Each
+  // is refused before the reserved names are, so that `skip ` is no way around them.
+  let refused = [
+    "rust ",
+    " rust",
+    "deprecated ",
+    "String ",
+    "",
+    "1rust",
+    "ru-st",
+    "ru st",
+    "rust\n",
+    "ruşt",
+    "$RUST$",
+  ];
+  for name in refused {
+    let setters: [(&str, Setter); 4] = [
+      ("with_package", |name| BaseNames::new().with_package(name)),
+      ("with_rust", |name| BaseNames::new().with_rust(name)),
+      ("with_default_directive", |name| {
+        BaseNames::new().with_default_directive(name)
+      }),
+      ("with_default_literal", |name| {
+        BaseNames::new().with_default_literal(name)
+      }),
+    ];
+    for (setter, set) in setters {
+      assert!(
+        catch_unwind(|| set(name)).is_err(),
+        "`{setter}({name:?})` is accepted"
+      );
+    }
+  }
+  let names = BaseNames::new()
+    .with_package("_cg1")
+    .with_rust("rs_2")
+    .with_default_directive("_")
+    .with_default_literal("Lit9");
+  assert_eq!(
+    [
+      names.package(),
+      names.rust(),
+      names.default_directive(),
+      names.default_literal()
+    ],
+    ["_cg1", "rs_2", "_", "Lit9"]
+  );
+}
+
+#[test]
+fn the_template_is_filled_in_one_pass() {
+  // A value is never read as a placeholder, whatever it holds.
+  assert_eq!(
+    fill("$A$ and $B$ and $C$", &[("A", "$B$"), ("B", "b")]),
+    "$B$ and b and $C$"
+  );
 }

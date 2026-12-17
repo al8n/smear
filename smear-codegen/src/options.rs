@@ -256,9 +256,13 @@ impl BaseNames {
   }
 
   /// The same names, with the base's package named `name`.
+  ///
+  /// # Panics
+  ///
+  /// If `name` is not one GraphQL Name, as [`with_rust`](Self::with_rust) says.
   #[must_use]
   pub fn with_package(mut self, name: impl Into<String>) -> Self {
-    self.package = name.into();
+    self.package = one_name(name.into(), "with_package");
     self
   }
 
@@ -286,6 +290,9 @@ impl BaseNames {
   ///
   /// # Panics
   ///
+  /// If `name` is not one GraphQL Name, a letter or `_` and then letters, digits and `_`: the
+  /// base's text would define a directive of another name than the one given, or none.
+  ///
   /// If `name` is one of GraphQL's specified directives: `deprecated`, `specifiedBy`, `oneOf`,
   /// `skip` or `include`. A GraphQL schema's root module that defines a directive of such a name
   /// replaces smear's own, which keeps its place in `core`, so in the File form the base would find
@@ -293,7 +300,7 @@ impl BaseNames {
   /// the name is refused in both.
   #[must_use]
   pub fn with_rust(mut self, name: impl Into<String>) -> Self {
-    self.rust = unspecified(name.into(), "with_rust");
+    self.rust = unspecified(one_name(name.into(), "with_rust"), "with_rust");
     self.render();
     self
   }
@@ -308,10 +315,14 @@ impl BaseNames {
   ///
   /// # Panics
   ///
-  /// If `name` is one of GraphQL's specified directives, as [`with_rust`](Self::with_rust) says.
+  /// If `name` is not one GraphQL Name, or is one of GraphQL's specified directives, as
+  /// [`with_rust`](Self::with_rust) says.
   #[must_use]
   pub fn with_default_directive(mut self, name: impl Into<String>) -> Self {
-    self.default = unspecified(name.into(), "with_default_directive");
+    self.default = unspecified(
+      one_name(name.into(), "with_default_directive"),
+      "with_default_directive",
+    );
     self.render();
     self
   }
@@ -326,6 +337,8 @@ impl BaseNames {
   ///
   /// # Panics
   ///
+  /// If `name` is not one GraphQL Name, as [`with_rust`](Self::with_rust) says.
+  ///
   /// If `name` is one of GraphQL's built-in scalars: `Int`, `Float`, `String`, `Boolean` or `ID`.
   /// In the File form a scalar of such a name replaces GraphQL's own, and gives it the base's
   /// description. In the Package form `String` and `Boolean` would name the base's scalar wherever
@@ -334,7 +347,7 @@ impl BaseNames {
   /// refused in both.
   #[must_use]
   pub fn with_default_literal(mut self, name: impl Into<String>) -> Self {
-    let name = name.into();
+    let name = one_name(name.into(), "with_default_literal");
     assert!(
       !BUILT_IN_SCALARS.contains(&name.as_str()),
       "`BaseNames::with_default_literal(\"{name}\")`: `{name}` is one of GraphQL's built-in \
@@ -356,6 +369,26 @@ pub(crate) const SPECIFIED_DIRECTIVES: [&str; 5] =
 /// GraphQL's built-in scalars. A scalar of one of these names that a GraphQL schema's root module
 /// defines replaces smear's own, and `base::tests` reads the list off the analyzer.
 pub(crate) const BUILT_IN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
+
+/// `name`, which the setter `setter` was given, once it is checked to be one GraphQL Name: a
+/// letter or `_`, then letters, digits and `_`, nothing before it and nothing after it.
+///
+/// # Panics
+///
+/// If it is not, as [`BaseNames::with_rust`] says.
+fn one_name(name: String, setter: &str) -> String {
+  let mut bytes = name.bytes();
+  let named = bytes
+    .next()
+    .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
+    && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric());
+  assert!(
+    named,
+    "`BaseNames::{setter}({name:?})`: a name of the base's is one GraphQL Name, a letter or `_` \
+     and then letters, digits and `_`, with nothing before or after it"
+  );
+  name
+}
 
 /// `name`, which the setter `setter` was given for one of the base's directives, once it is checked
 /// to name none of GraphQL's specified directives.
