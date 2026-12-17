@@ -35,9 +35,7 @@ use smear_parser::{
 use smol_bytes_0_2::Bytes as SmolBytes;
 use tokora::SimpleSpan;
 
-use super::{
-  Borrowed, Brand, BrandCounter, BrandWord, Hold, NotUtf8, Owned, Raw, Store, StoredPtr, TOKEN,
-};
+use super::{Borrowed, Brand, BrandCounter, Hold, NotUtf8, Owned, Raw, Store, StoredPtr, TOKEN};
 
 /// The source text of most cases: short enough to be inline in every inline backing, an inline
 /// `hipstr` on a 32-bit target included, where the inline capacity is 11 bytes.
@@ -281,13 +279,39 @@ fn the_brand_refuses_a_reference_kept_through_another_holder() {
 }
 
 /// The brand counter hands out the last value it may and then refuses, rather than wrap to a value
-/// an earlier holder had. Run on a counter of its own, set to that last value.
+/// an earlier holder had. Run on a counter of its own, set to that last value: the 64-bit counter
+/// of this target, native or `portable-atomic`'s, which is the one the holders use.
 #[test]
 #[should_panic = "hold: every holder brand of this process has been handed out"]
 fn the_brand_counter_fails_closed_instead_of_wrapping() {
-  let counter = BrandCounter::new(BrandWord::MAX - 1);
-  assert!(Brand::next(&counter) == Brand(BrandWord::MAX - 1));
+  let counter = BrandCounter::new(u64::MAX - 1);
+  assert!(Brand::next(&counter) == Brand(u64::MAX - 1));
   let _ = Brand::next(&counter);
+}
+
+/// The brand is taken only once the source has been checked: a refused source leaves the counter
+/// where it was, and the next accepted one takes the value it would have taken. Run on a counter of
+/// its own, because the process's is shared with every test running beside this one.
+#[cfg(not(any(
+  graphql_proto_plant_inline_holder,
+  graphql_proto_plant_box_holder,
+  graphql_proto_plant_capture_before_arc
+)))]
+#[test]
+fn a_refused_source_spends_no_brand() {
+  use core::sync::atomic::Ordering::Relaxed;
+
+  use super::capture;
+
+  let brands = BrandCounter::new(7);
+  assert_eq!(
+    capture(&Arc::new(&b"{ \xff }"[..]), &brands).err(),
+    Some(NotUtf8)
+  );
+  assert_eq!(brands.load(Relaxed), 7);
+  let (_, brand) = capture(&Arc::new(TEXT), &brands).expect("the text is UTF-8");
+  assert!(brand == Brand(7));
+  assert_eq!(brands.load(Relaxed), 8);
 }
 
 /// Two holders never share a brand, a refused construction included.

@@ -23,10 +23,11 @@
 //!
 //! - **P1, provenance.** Every stored pointer points into data reachable from the holder's three
 //!   `Arc` pointees (the schema, the document and the source), or into data that outlives `'h`.
-//!   `store` takes an owned reference, and an owned reference is built only here: from the roots,
-//!   from `load`, and through the projections. A projection is a `for<'x> FnOnce(&'x T) -> &'x U`,
-//!   which can return only what is reachable from its input under a shared borrow, or data that
-//!   outlives every `'x`.
+//!   `store` takes an owned reference, and an owned reference is built only here: from the three
+//!   roots (the schema, the document, and the source's checked view, which `capture` derives from
+//!   the source through `as_ref` and `core::str::from_utf8`), from `load`, and through the
+//!   projections. A projection is a `for<'x> FnOnce(&'x T) -> &'x U`, which can return only what
+//!   is reachable from its input under a shared borrow, or data that outlives every `'x`.
 //! - **P2, the loading holder is the storing holder.** Every owned reference and every stored
 //!   pointer carries the brand of the holder that lent it: a value of a process-wide counter that
 //!   no two holders of a process are given. `load` asserts, in every build, that the brand it is
@@ -553,55 +554,54 @@ impl<'h> Store<'h> for Ptr {
   type Default = DefaultAt;
 }
 
-/// A holder's identity: the next value of a process-wide counter, taken by [`Owned::new`] (a
-/// refused one spends a value too) and checked by every load, in every build. Never an address,
-/// which the allocator can reuse, and never a value twice: the counter refuses to wrap.
+/// A holder's identity: a value of a process-wide counter, taken once a construction is sure to
+/// succeed, and checked by every load, in every build. Never an address, which the allocator can
+/// reuse, and never a value twice: the counter refuses to wrap, and at 64 bits on every target no
+/// process runs it out.
 #[cfg(target_has_atomic = "ptr")]
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Brand(BrandWord);
+struct Brand(u64);
 
-/// The brand counter's word: 64 bits wherever the target has 64-bit atomics, so that no process
-/// runs out, and the pointer's width on a target whose atomics stop there.
-#[cfg(all(target_has_atomic = "ptr", target_has_atomic = "64"))]
-type BrandWord = u64;
+/// The brand counter: the target's own 64-bit atomic where it has one, and elsewhere
+/// `portable-atomic`'s, which builds one from the pointer-width atomics the target does have.
 #[cfg(all(target_has_atomic = "ptr", target_has_atomic = "64"))]
 type BrandCounter = core::sync::atomic::AtomicU64;
 #[cfg(all(target_has_atomic = "ptr", not(target_has_atomic = "64")))]
-type BrandWord = usize;
-#[cfg(all(target_has_atomic = "ptr", not(target_has_atomic = "64")))]
-type BrandCounter = core::sync::atomic::AtomicUsize;
+type BrandCounter = portable_atomic::AtomicU64;
+
+/// The process's holder brands, counted from zero.
+#[cfg(target_has_atomic = "ptr")]
+static BRANDS: BrandCounter = BrandCounter::new(0);
 
 #[cfg(target_has_atomic = "ptr")]
 impl Brand {
-  /// A brand no other holder of this process has had or will have.
-  ///
-  /// # Panics
-  ///
-  /// When the process has handed out every brand, as [`Brand::next`] says.
-  fn mint() -> Self {
-    static NEXT: BrandCounter = BrandCounter::new(0);
-    Self::next(&NEXT)
-  }
-
   /// Takes `counter`'s value and moves it on by one, without wrapping.
   ///
   /// A wrapped counter would give a later holder an earlier one's brand, and a pointer kept
   /// through the earlier holder would then pass the later one's check. So the last value is never
-  /// handed out, and the call that would need it panics instead: fail closed. A 64-bit counter
-  /// does not get there. `Relaxed`: the counter orders nothing else, and the read-modify-write
-  /// alone makes each value unique.
+  /// handed out, and the call that would need it panics instead: fail closed, after 2⁶⁴ − 1
+  /// holders, which no process builds. `Relaxed`: the counter orders nothing else, and the
+  /// compare-and-swap alone makes each value unique. The loop is written out because `load`,
+  /// `compare_exchange_weak` and `new` are what the two counter types share.
   ///
   /// # Panics
   ///
-  /// When `counter` holds its type's last value.
+  /// When `counter` holds the last value.
   fn next(counter: &BrandCounter) -> Self {
-    match counter.try_update(
-      core::sync::atomic::Ordering::Relaxed,
-      core::sync::atomic::Ordering::Relaxed,
-      |value| value.checked_add(1),
-    ) {
-      Ok(value) => Self(value),
-      Err(_) => panic!("hold: every holder brand of this process has been handed out"),
+    let mut value = counter.load(core::sync::atomic::Ordering::Relaxed);
+    loop {
+      let Some(following) = value.checked_add(1) else {
+        panic!("hold: every holder brand of this process has been handed out");
+      };
+      match counter.compare_exchange_weak(
+        value,
+        following,
+        core::sync::atomic::Ordering::Relaxed,
+        core::sync::atomic::Ordering::Relaxed,
+      ) {
+        Ok(_) => return Self(value),
+        Err(current) => value = current,
+      }
     }
   }
 }
@@ -609,8 +609,8 @@ impl Brand {
 /// A reference the owned holder lends for `'r`.
 ///
 /// It dereferences to `T`. Its field is private and only this module builds one: from the
-/// holder's roots, from a load and through the projections. So no other code can turn a `&T`
-/// into one and have the holder keep it.
+/// holder's three roots, from a load and through the projections. So no other code can turn a
+/// `&T` into one and have the holder keep it.
 #[cfg(target_has_atomic = "ptr")]
 pub struct OwnedRef<'r, T: ?Sized> {
   r: &'r T,
@@ -841,12 +841,14 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
   }
 }
 
-/// Captures the checked view of a source's bytes, once its value is in the `Arc` it will live in.
+/// Checks a source's bytes and keeps the checked view, once the source is in the `Arc` it will live
+/// in, and only then takes the holder's brand from `brands`: a refused source spends none.
 ///
-/// It sees the value only inside that `Arc`, so it cannot run before the value is at its final
-/// address: the order is this signature's. It is the family's own safe code: the root reference to
-/// the source, stamped with the holder's brand; one projection through `as_ref`, the one call of it
-/// for this holder's life; one through `core::str::from_utf8`; and a store.
+/// It sees the source only inside that `Arc`, so it cannot run before the value is at its final
+/// address: the order is this signature's. `as_ref` is called here once, for the holder's whole
+/// life, and `core::str::from_utf8` hands back the bytes it was given, so the view is of bytes the
+/// source lent under a shared borrow, inside the `Arc`'s pointee or reached through it. That view,
+/// stamped with the brand, is the holder's third root, and the one owned reference built here.
 #[cfg(all(
   target_has_atomic = "ptr",
   not(any(
@@ -855,16 +857,14 @@ impl<'h, S: 'h> Raw<'h, S> for Owned<S> {
     graphql_proto_plant_capture_before_arc
   ))
 ))]
-fn capture<S: AsRef<[u8]>>(source: &Arc<S>, brand: Brand) -> Result<StoredPtr<str>, NotUtf8> {
-  let root = OwnedRef {
-    r: &**source,
-    brand,
-  };
-  let bytes = <Owned<S> as Raw<'_, S>>::project(root, <S as AsRef<[u8]>>::as_ref, TOKEN);
-  let text =
-    <Owned<S> as Raw<'_, S>>::project_opt(bytes, |bytes| core::str::from_utf8(bytes).ok(), TOKEN)
-      .ok_or(NotUtf8)?;
-  Ok(<Owned<S> as Raw<'_, S>>::store(text, TOKEN))
+fn capture<S: AsRef<[u8]>>(
+  source: &Arc<S>,
+  brands: &BrandCounter,
+) -> Result<(StoredPtr<str>, Brand), NotUtf8> {
+  let text = core::str::from_utf8(<S as AsRef<[u8]>>::as_ref(&**source)).map_err(|_| NotUtf8)?;
+  let brand = Brand::next(brands);
+  let root = OwnedRef { r: text, brand };
+  Ok((<Owned<S> as Raw<'_, S>>::store(root, TOKEN), brand))
 }
 
 #[cfg(target_has_atomic = "ptr")]
@@ -883,9 +883,9 @@ impl<S: AsRef<[u8]>> Owned<S> {
   ///
   /// # Panics
   ///
-  /// When the process has already called `new` 2⁶⁴ − 1 times, refusals included, or 2³² − 1 times
-  /// on a target without 64-bit atomics. A holder's identity is never reused, so the count runs out
-  /// instead of wrapping.
+  /// When the process has already built 2⁶⁴ − 1 holders. A holder's identity is never reused, so
+  /// the count would run out rather than wrap, though no process builds that many. A refused
+  /// construction spends none.
   #[cfg(not(any(
     graphql_proto_plant_inline_holder,
     graphql_proto_plant_box_holder,
@@ -896,11 +896,10 @@ impl<S: AsRef<[u8]>> Owned<S> {
     document: Arc<ExecutableDocument<S>>,
     source: S,
   ) -> Result<Self, NotUtf8> {
-    let brand = Brand::mint();
     // Into its `Arc` first, then the capture: a pointer into the value can only be taken once the
     // value is where it stays.
     let source = Arc::new(source);
-    let text = capture(&source, brand)?;
+    let (text, brand) = capture(&source, &BRANDS)?;
     Ok(Self {
       schema,
       document,

@@ -32,10 +32,12 @@ name: Plants
 # `hold-controls` is the other half of each verdict: `hold`'s own tests, with no plant, under the
 # same `MIRIFLAGS` and both models, must pass. A lane that failed the controls as well would say
 # nothing about a plant. `miri.yml`'s `graphql-proto` cells run these tests too, but that workflow
-# can be disabled for its cost, and the `unsafe` is gated on Miri, so the gate is kept here. Its
-# three targets are that cell's Linux three: 64-bit, 32-bit, where an inline `hipstr` holds 11
-# bytes rather than 23, and big-endian. The filter is the module path, `hold::`, and ASan reads the
-# same tests in `.github/workflows/sanitizers.yml`.
+# can be disabled for its cost, and the `unsafe` is gated on Miri, so the gate is kept here. Three
+# targets are that cell's Linux three: 64-bit, 32-bit, where an inline `hipstr` holds 11 bytes
+# rather than 23, and big-endian. The fourth, `powerpc-unknown-linux-gnu`, is 32-bit with no 64-bit
+# atomics, so the holders' brand counter there is `portable-atomic`'s, and the counter's own test
+# runs over it. The filter is the module path, `hold::`, and ASan reads the same tests in
+# `.github/workflows/sanitizers.yml`.
 
 on:
   push:
@@ -244,6 +246,7 @@ jobs:
           - x86_64-unknown-linux-gnu
           - i686-unknown-linux-gnu
           - powerpc64-unknown-linux-gnu
+          - powerpc-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo registry

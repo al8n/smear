@@ -91,6 +91,13 @@ smear-lexer = { workspace = true, optional = true }
 itoa = { version = "1", default-features = false, optional = true }
 zmij = { version = "1", default-features = false, optional = true }
 
+# `hold`'s brand counter on a target with pointer-width atomics and no 64-bit ones: a 64-bit atomic
+# built from the pointer-width ones behind global locks (`fallback`), so that every target counts
+# holder brands in 64 bits and no process runs out. Every other target uses `core`'s, and this
+# crate is not in its graph.
+[target.'cfg(all(target_has_atomic = "ptr", not(target_has_atomic = "64")))'.dependencies]
+portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
+
 [dev-dependencies]
 # The unit tests build a `Schema` from SDL, which is `smear-compiler/graphql`. A dev-dependency
 # rather than a feature: it must not reach a consumer's graph, and cargo unifies it only into

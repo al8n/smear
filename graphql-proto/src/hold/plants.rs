@@ -71,7 +71,7 @@ impl<S: AsRef<[u8]>> Owned<S> {
     document: super::Arc<smear_parser::graphql::ast::ExecutableDocument<S>>,
     source: S,
   ) -> Result<Self, super::NotUtf8> {
-    let brand = super::Brand::mint();
+    let brand = super::Brand::next(&super::BRANDS);
     let empty = super::StoredPtr {
       ptr: core::ptr::NonNull::from(""),
       brand,
@@ -117,7 +117,7 @@ impl<S: AsRef<[u8]>> Owned<S> {
     document: super::Arc<smear_parser::graphql::ast::ExecutableDocument<S>>,
     source: S,
   ) -> Result<Self, super::NotUtf8> {
-    let brand = super::Brand::mint();
+    let brand = super::Brand::next(&super::BRANDS);
     let source = std::boxed::Box::new(source);
     let text = capture_in_place(&*source, brand)?;
     Ok(Self {
@@ -143,7 +143,7 @@ impl<S: AsRef<[u8]>> super::Owned<S> {
     document: super::Arc<smear_parser::graphql::ast::ExecutableDocument<S>>,
     source: S,
   ) -> Result<Self, super::NotUtf8> {
-    let brand = super::Brand::mint();
+    let brand = super::Brand::next(&super::BRANDS);
     let text = capture_in_place(&source, brand)?;
     let source = super::Arc::new(source);
     Ok(Self {
