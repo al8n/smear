@@ -6,11 +6,71 @@ use tokora::{
 };
 
 use crate::{
+  graphqlx::{lossless::LosslessState, syntactic::number::NumberState},
   handlers::{self, ValidateNumberChar, handle_number_suffix},
   hints::{FloatHint, HexFloatHint},
 };
 
 use super::error;
+
+/// Whether an incomplete number's refusal must end before a brace or an angle bracket, as it must
+/// inside a `const { … }` block, where a brace clears the count of open `<` and an angle bracket
+/// moves it: a refusal that took one would leave the count wrong for the tokens after it. The
+/// lossless state answers by its mode. The number sub-lexer's state answers by the flag the
+/// syntactic lexer lends it, which is never the block's word.
+pub(crate) trait BraceStop {
+  /// Whether the refusal ends before a brace or an angle bracket.
+  fn stops_before_a_brace(&self) -> bool;
+}
+
+impl BraceStop for LosslessState {
+  #[inline(always)]
+  fn stops_before_a_brace(&self) -> bool {
+    self.in_const_block()
+  }
+}
+
+impl BraceStop for NumberState {
+  #[inline(always)]
+  fn stops_before_a_brace(&self) -> bool {
+    self.in_block()
+  }
+}
+
+/// One unit of a source, a `char` of a text source or a `u8` of a byte source.
+pub(super) trait SourceUnit {
+  /// Whether the unit is `{`, `}`, `<` or `>`.
+  fn is_brace_or_angle(&self) -> bool;
+}
+
+impl SourceUnit for char {
+  #[inline(always)]
+  fn is_brace_or_angle(&self) -> bool {
+    matches!(self, '{' | '}' | '<' | '>')
+  }
+}
+
+impl SourceUnit for u8 {
+  #[inline(always)]
+  fn is_brace_or_angle(&self) -> bool {
+    matches!(self, b'{' | b'}' | b'<' | b'>')
+  }
+}
+
+/// What ends an incomplete number's refusal before the unit right after the number, as the end of
+/// input does: a unit `ignored` holds for, and when `stop` holds, a brace or an angle bracket.
+///
+/// The shared `lit_float_suffix_error` asks it of that one unit, before anything else, and of no
+/// other. The refusal takes either that unit or a run of letters, digits and `.` that begins at it,
+/// so a brace or an angle bracket can only be taken as that unit, and where `stop` holds it is not.
+/// It reads that one unit and nothing past it.
+#[inline(always)]
+pub(super) fn ends_before<Char: SourceUnit>(
+  stop: bool,
+  ignored: impl FnOnce(&Char) -> bool,
+) -> impl FnOnce(&Char) -> bool {
+  move |unit: &Char| ignored(unit) || (stop && unit.is_brace_or_angle())
+}
 
 pub(super) mod slice;
 pub(super) mod str;
@@ -25,6 +85,8 @@ where
   handlers::increase_recursion_depth_and_token(lexer)
 }
 
+/// The `{` rule's callback: an opening brace's hook, after the brace's clear of the block's count
+/// of open `<`, which outside a block is the identity.
 #[inline(always)]
 pub(super) fn open_brace<'a, C, T>(
   lexer: &mut Lexer<'a, T>,
@@ -32,6 +94,7 @@ pub(super) fn open_brace<'a, C, T>(
 where
   T: Logos<'a, Extras = LosslessState>,
 {
+  lexer.extras.clear_angles();
   handlers::open_brace(lexer)
 }
 

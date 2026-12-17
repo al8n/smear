@@ -98,7 +98,20 @@ impl CharBody for u8 {
 #[derive(Clone, Copy)]
 pub(super) struct Extent {
   /// The body's length in bytes.
+  pub(super) body: usize,
+  /// Whether the closing quote ends the body, rather than a line terminator or the end of input.
+  pub(super) closed: bool,
 }
+
+impl Extent {
+  /// The extent of the body that `after` begins with, in a literal that `quote` closes.
+  ///
+  /// The closing quote is the first `quote` that is not the second byte of an escape. Of the
+  /// escapes, only `\'` holds a `'` and `\"` a `"`, and `\\` is the one whose second byte is a
+  /// backslash, so a backslash takes the quote or the `\` after it and nothing else. A line
+  /// terminator after a backslash still ends the line. Each cut is before an ASCII byte or at the
+  /// end, so none splits a character.
+  pub(super) fn of(after: &[u8], quote: u8) -> Self {
     let mut at = 0;
     loop {
       match after.get(at) {
@@ -114,9 +127,17 @@ pub(super) struct Extent {
             closed: true,
           };
         }
+        Some(b'\\')
+          if after
+            .get(at + 1)
+            .is_some_and(|&next| next == quote || next == b'\\') =>
+        {
+          at += 2;
+        }
         Some(_) => at += 1,
       }
     }
+  }
 
   /// The body, out of the bytes after the opening quote.
   pub(super) fn body(self, after: &[u8]) -> &[u8] {
@@ -197,6 +218,7 @@ pub(super) struct Extent {
       }),
     }
   }
+}
 
 /// The units of a body read so far.
 #[derive(Default)]

@@ -8,9 +8,10 @@
 //!
 //! # The mapping is many-to-one, deliberately, and exactly once
 //!
-//! 37 `LosslessToken` variants enter a space of 35 token images. Six differences are pure
+//! 44 `LosslessToken` variants enter a space of 42 token images. Seven differences are pure
 //! spelling — `Identifier`/`Name`, `LitInt`/`Int`, `LitFloat`/`Float`, `LitInlineStr`/
-//! `InlineString`, `LitBlockStr`/`BlockString` — and the rest is one genuine fold: the lexer
+//! `InlineString`, `LitBlockStr`/`BlockString`, `LitChar`/`Char`, `LitPrefixedStr`/
+//! `PrefixedString` — and the rest is one genuine fold: the lexer
 //! distinguishes `\r`, `\n` and `\r\n`, while the kind space carries a single `Newline` image.
 //!
 //! **That fold costs nothing a CST consumer can observe through kinds alone that it cannot
@@ -111,6 +112,9 @@ pub fn token_kind<S>(token: &LosslessToken<S>) -> u16 {
     LosslessToken::Percent => K::Percent,
     LosslessToken::Shl => K::Shl,
     LosslessToken::LitChar(_) => K::Char,
+    LosslessToken::Shr => K::Shr,
+    LosslessToken::Separator => K::Separator,
+    LosslessToken::LitPrefixedStr(_) => K::PrefixedString,
 
     // ---- Trivia token images ----
     LosslessToken::Bom(_) => K::Bom,
