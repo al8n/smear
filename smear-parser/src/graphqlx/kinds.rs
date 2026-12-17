@@ -23,7 +23,7 @@
 //!
 //! - **`Identifier` becomes [`Name`](SyntaxKind::Name).** GraphQLx's grammar calls this token a
 //!   name — `graphqlx::syntactic::name` builds `graphqlx::ast::Name` — and every contextual
-//!   keyword (`query`, `on`, `use`, `where`, `set`, `map`, `true`, …, forty-five of them) is
+//!   keyword (`query`, `on`, `use`, `where`, `set`, `map`, `true`, …, forty-six of them) is
 //!   *also* this image, told apart on its spelling and never on its kind.
 //! - **The three line terminators fold onto one [`Newline`](SyntaxKind::Newline).** `\n`, `\r` and
 //!   `\r\n` are three spellings of one lexical concept; the lexer splits them because it must match
@@ -139,7 +139,7 @@ pub enum SyntaxKind {
   DotDot,
   /// `^` — the dependency root's sigil, `^::`, a leading token child of the [`Path`](Self::Path).
   Caret,
-  /// An identifier: every GraphQLx name, and every one of the forty-five contextual keywords.
+  /// An identifier: every GraphQLx name, and every one of the forty-six contextual keywords.
   ///
   /// The lexer calls this image `Identifier`; the tree calls it what GraphQLx's grammar calls it.
   Name,
@@ -151,6 +151,14 @@ pub enum SyntaxKind {
   InlineString,
   /// A `"""…"""` string literal.
   BlockString,
+  /// `/` — the division operator.
+  Slash,
+  /// `%` — the remainder operator.
+  Percent,
+  /// `<<` — the shift-left operator, one token wherever it is written.
+  Shl,
+  /// A `'…'` character literal.
+  Char,
 
   // ---- token images, trivia: `LosslessToken::is_trivia`, same declaration order ----
   /// A byte-order mark.
@@ -413,6 +421,10 @@ impl SyntaxKind {
     Self::Int,
     Self::InlineString,
     Self::BlockString,
+    Self::Slash,
+    Self::Percent,
+    Self::Shl,
+    Self::Char,
     // images, trivia (29..35)
     Self::Bom,
     Self::Comma,

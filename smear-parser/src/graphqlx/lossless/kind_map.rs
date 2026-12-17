@@ -107,6 +107,10 @@ pub fn token_kind<S>(token: &LosslessToken<S>) -> u16 {
     LosslessToken::LitInt(_) => K::Int,
     LosslessToken::LitInlineStr(_) => K::InlineString,
     LosslessToken::LitBlockStr(_) => K::BlockString,
+    LosslessToken::Slash => K::Slash,
+    LosslessToken::Percent => K::Percent,
+    LosslessToken::Shl => K::Shl,
+    LosslessToken::LitChar(_) => K::Char,
 
     // ---- Trivia token images ----
     LosslessToken::Bom(_) => K::Bom,

@@ -317,6 +317,18 @@ pub enum LexerErrorData<Char = char, StateError = ()> {
   State(StateError),
   /// Not a valid UTF-8 source.
   InvalidUtf8(core::str::Utf8Error),
+  /// A `char` literal with nothing between its quotes: `''`.
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  EmptyChar,
+  /// A `char` literal that spells more than one character: `'ab'`.
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  LongChar,
+  /// A `char` literal that a line terminator or the end of input cuts before its closing `'`.
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  UnterminatedChar,
   /// How many more errors a comment held than its refusal keeps: N more errors in this comment
   /// were found and not kept.
   ///
@@ -366,6 +378,8 @@ impl<Char, StateError> LexerErrorData<Char, StateError> {
       Self::UnterminatedSpreadOperator => SyntaxErrorKind::UnterminatedSpread,
       Self::State(_) => SyntaxErrorKind::ResourceLimit,
       Self::InvalidUtf8(_) => SyntaxErrorKind::InvalidUtf8,
+      Self::EmptyChar | Self::LongChar => SyntaxErrorKind::InvalidChar,
+      Self::UnterminatedChar => SyntaxErrorKind::UnterminatedChar,
       Self::Omitted(_) | Self::Other(_) => SyntaxErrorKind::InvalidSyntax,
     }
   }
@@ -401,6 +415,9 @@ impl<Char, StateError> LexerErrorData<Char, StateError> {
       | Self::UnknownLexeme(_)
       | Self::UnexpectedEndOfInput
       | Self::State(_)
+      | Self::InvalidUtf8(_)
+      | Self::EmptyChar
+      | Self::LongChar
       | Self::InvalidUtf8(_) => f.write_str(self.kind().message()),
     }
   }
@@ -739,3 +756,28 @@ impl<Char, StateError> BadStateError for LexerErrors<Char, StateError> {
     LexerError::const_new(span, LexerErrorData::State(error)).into()
   }
 }
+
+/// The refusal of a `char` literal over `span`: an error with its body's faults, as a string
+/// reports them, when it has any, and after it an error with its own fault, when it has one.
+pub(crate) fn char_refusal<Char, StateError>(
+  refusal: crate::string_lexer::char_literal::CharRefusal<Char>,
+  span: Span,
+) -> LexerErrors<Char, StateError> {
+  use crate::string_lexer::char_literal::{CharFault, CharRefusal};
+
+  let CharRefusal { string, own } = refusal;
+  let mut errors = LexerErrors::default();
+  if !string.is_empty() {
+    errors.push(LexerError::const_new(span, LexerErrorData::String(string)));
+  }
+  if let Some(fault) = own {
+    let data = match fault {
+      CharFault::Empty => LexerErrorData::EmptyChar,
+      CharFault::Long => LexerErrorData::LongChar,
+      CharFault::Unterminated => LexerErrorData::UnterminatedChar,
+    };
+    errors.push(LexerError::const_new(span, data));
+  }
+  errors
+}
+
