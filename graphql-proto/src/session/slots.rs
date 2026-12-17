@@ -15,11 +15,21 @@
 //! keeps one table for its connection's whole life, so an answer queued for an op of the HTTP
 //! phase never lands in a WebSocket op that took its slot, whatever principal each ran under.
 //!
+//! # An id names one table
+//!
+//! Every table mints the same indices and generations: each connection's first op is index 0 at
+//! generation 0. So an id also carries the brand of the table that minted it, a value of a
+//! process-wide counter of session brands that never repeats (`hold::brand`), and a table refuses
+//! an id with another table's brand. That refusal is a panic rather than a stale answer: an id
+//! reaches another session only through a driver that handed one connection's answer to another,
+//! which is a logic error of the driver, and answering it `None` would hide it. A resolve token
+//! carries its op's id, so a token is refused the same way.
+//!
 //! # The rules this module keeps
 //!
-//! - Every method that takes an id finds its slot through `slot` or `slot_mut`, which compare the
-//!   slot's generation with the id's, and then requires an op in the slot. Both checks are plain
-//!   comparisons, in every build.
+//! - Every method that takes an id finds its slot through `slot` or `slot_mut`. They first assert
+//!   that the id's brand is the table's, then compare the slot's generation with the id's, and the
+//!   method then requires an op in the slot. All three are plain comparisons, in every build.
 //! - A retired slot keeps `u32::MAX`, the generation it retired at, so its last id still matches
 //!   that generation. Its state is what refuses the id.
 //! - A release leaves the slot retired unless its generation has a successor. The closed state is
@@ -27,8 +37,8 @@
 //! - `OpId` and `ResolveToken` have private fields and no constructor, `Default` or conversion, so
 //!   nothing outside this module can make one up. `reserve` mints the one and `token` the other.
 //!   `next_from` builds an `OpId` too, but only the one an open op already carries, from the slot's
-//!   unchanged generation.
-//! - The table has no `Clone`: a copy would mint the ids the original mints.
+//!   unchanged generation and the table's brand.
+//! - The table has no `Clone`: a copy would mint the ids the original mints, under the same brand.
 //!
 //! # Keys
 //!
@@ -40,13 +50,20 @@
 use core::{fmt, mem};
 use std::{boxed::Box, collections::BTreeMap, vec::Vec};
 
-use crate::ReqId;
+use crate::{
+  ReqId,
+  hold::brand::{Brand, BrandCounter},
+};
+
+/// The process's session brands, counted from zero: a counter of their own, apart from the
+/// holders'.
+static BRANDS: BrandCounter = BrandCounter::new(0);
 
 #[cfg(all(test, feature = "std"))]
 mod tests;
 
-/// An op's identity in its session: the index of the slot the op holds, and the generation that
-/// slot was at when the op was reserved.
+/// An op's identity in its session: the index of the slot the op holds, the generation that slot
+/// was at when the op was reserved, and the session's brand.
 ///
 /// The session mints one when it reserves an op, and nothing else can: the fields are private, and
 /// there is no constructor, no `Default` and no conversion. The id is stale from the moment its op
@@ -54,12 +71,17 @@ mod tests;
 /// slot with no generation left is retired rather than wrapped, so the session never mints the same
 /// id twice, and a stale id names no op at all.
 ///
-/// The order is by index, then generation. It is there to key a map, and says nothing about which
-/// op began first.
+/// The brand names the session. No two sessions of a process share one, so an id handed to a
+/// session that did not mint it names none of that session's ops either: the session panics, in
+/// every build, because only a driver that mixed up its connections can hand it one.
+///
+/// The order is by index, then generation, then brand. It is there to key a map, and says nothing
+/// about which op began first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct OpId {
   index: u32,
   generation: u32,
+  brand: Brand,
 }
 
 impl OpId {
@@ -83,7 +105,8 @@ impl OpId {
 /// The session mints one when it lends a field of an open op, and nothing else can. An answer
 /// through a token lands nowhere once the op has ended, because the op's generation is checked
 /// first, and nowhere once the executor has begun another execution, which the executor checks
-/// itself through the [`ReqId`]'s epoch.
+/// itself through the [`ReqId`]'s epoch. The op's id carries its session's brand, so a token handed
+/// to another session panics there, as the id would.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ResolveToken {
   op: OpId,
@@ -135,7 +158,9 @@ impl core::error::Error for ReserveRefusal {}
 /// [`reserve`](Self::reserve) until [`fill`](Self::fill) gives it its value, open from then on,
 /// and ends at [`release`](Self::release). Reserved and open ops are both live.
 ///
-/// No `Clone`: a copy would mint the ids the original mints.
+/// Every method that takes an id or a token panics when another table minted it, in every build.
+///
+/// No `Clone`: a copy would mint the ids the original mints, under the same brand.
 pub(crate) struct Slots<T> {
   /// A slot's index never changes, and no slot is ever removed: a retired one stays, so that its
   /// index is never minted again.
@@ -148,6 +173,8 @@ pub(crate) struct Slots<T> {
   live: u32,
   /// How many live ops [`reserve`](Self::reserve) admits.
   max_ops: u32,
+  /// This table's brand, which every id it mints carries.
+  brand: Brand,
 }
 
 struct Slot<T> {
@@ -183,14 +210,29 @@ impl<T> State<T> {
 }
 
 impl<T> Slots<T> {
-  /// An empty table that admits `max_ops` live ops.
+  /// An empty table that admits `max_ops` live ops, under a brand no other table of the process
+  /// has.
+  ///
+  /// # Panics
+  ///
+  /// When the process has already built 2⁶⁴ − 1 tables. A table's brand is never reused, so the
+  /// count runs out rather than wraps, though no process builds that many.
   pub(crate) fn new(max_ops: u32) -> Self {
+    Self::branded(max_ops, &BRANDS)
+  }
+
+  /// An empty table, branded from `brands`.
+  fn branded(max_ops: u32, brands: &BrandCounter) -> Self {
+    let Some(brand) = Brand::take(brands) else {
+      panic!("session: every session brand of this process has been handed out");
+    };
     Self {
       slab: Vec::new(),
       free: None,
       keys: BTreeMap::new(),
       live: 0,
       max_ops,
+      brand,
     }
   }
 
@@ -227,6 +269,7 @@ impl<T> Slots<T> {
         OpId {
           index,
           generation: slot.generation,
+          brand: self.brand,
         }
       }
       None => {
@@ -240,6 +283,7 @@ impl<T> Slots<T> {
         OpId {
           index,
           generation: 0,
+          brand: self.brand,
         }
       }
     };
@@ -327,10 +371,12 @@ impl<T> Slots<T> {
   /// A reserved op has nothing to lend yet, so the walk passes over it.
   pub(crate) fn next_from(&self, cursor: u32) -> Option<OpId> {
     let start = usize::try_from(cursor).map_or(self.slab.len(), |at| at.min(self.slab.len()));
+    let brand = self.brand;
     let open = |(index, slot): (usize, &Slot<T>)| match &slot.state {
       State::Live(Live { value: Some(_), .. }) => Some(OpId {
         index: u32::try_from(index).ok()?,
         generation: slot.generation,
+        brand,
       }),
       State::Live(_) | State::Free(_) | State::Retired => None,
     };
@@ -350,22 +396,45 @@ impl<T> Slots<T> {
 
   /// Returns the value of the open op `t` was minted for; `None` when that op has ended.
   ///
-  /// The op's generation is what this checks. Whether the request is still outstanding is the
-  /// op's executor's to check, through [`ResolveToken::req`].
+  /// The op's brand and generation are what this checks. Whether the request is still outstanding
+  /// is the op's executor's to check, through [`ResolveToken::req`].
   pub(crate) fn route(&self, t: ResolveToken) -> Option<&T> {
     self.get(t.op)
   }
 
   /// The slot `id` names, if the slot is at the id's generation.
+  ///
+  /// # Panics
+  ///
+  /// When another table minted `id`.
   fn slot(&self, id: OpId) -> Option<&Slot<T>> {
+    self.check_brand(id);
     let slot = self.slab.get(usize::try_from(id.index).ok()?)?;
     (slot.generation == id.generation).then_some(slot)
   }
 
   /// The slot `id` names, mutably, if the slot is at the id's generation.
+  ///
+  /// # Panics
+  ///
+  /// When another table minted `id`.
   fn slot_mut(&mut self, id: OpId) -> Option<&mut Slot<T>> {
+    self.check_brand(id);
     let slot = self.slab.get_mut(usize::try_from(id.index).ok()?)?;
     (slot.generation == id.generation).then_some(slot)
+  }
+
+  /// Refuses, in every build, an id another table minted.
+  ///
+  /// Every table mints the same indices and generations, so the brand is what tells this table's
+  /// ids from another's. A foreign id is not a stale one: it reaches this table only through a
+  /// driver that handed one session's id or token to another, and answering it `None` would hide
+  /// that, so it panics.
+  fn check_brand(&self, id: OpId) {
+    assert!(
+      id.brand == self.brand,
+      "session: an op id minted by one session was used on another"
+    );
   }
 
   /// The live op `id` names.

@@ -1,16 +1,17 @@
-//! The op-id space's identities: what goes stale and stays stale, when a slot retires, and what a
-//! reservation holds.
+//! The op-id space's identities: what goes stale and stays stale, when a slot retires, what a
+//! reservation holds, and which table an id belongs to.
 //!
 //! `check` holds the table's invariants against its slab after the steps that could break them:
 //! the live count, the free chain and the key map.
 
+use core::sync::atomic::Ordering::Relaxed;
 use std::{
   boxed::Box,
   collections::{BTreeMap, BTreeSet},
   vec::Vec,
 };
 
-use super::{OpId, ReserveRefusal, ResolveToken, Slot, Slots, State};
+use super::{Brand, BrandCounter, OpId, ReserveRefusal, ResolveToken, Slot, Slots, State};
 use crate::ReqId;
 
 /// What an op holds here. Nothing reads one but the assertions.
@@ -57,6 +58,7 @@ fn check(slots: &Slots<Value>) {
           let id = OpId {
             index,
             generation: slot.generation,
+            brand: slots.brand,
           };
           assert_eq!(
             keys.insert(key.clone(), id),
@@ -176,6 +178,7 @@ fn a_slot_retires_before_its_generation_wraps() {
     let made_up = OpId {
       index: 0,
       generation,
+      brand: slots.brand,
     };
     assert_stale(&mut slots, made_up);
   }
@@ -446,6 +449,81 @@ fn no_id_is_minted_twice() {
   for id in released {
     assert_stale(&mut slots, id);
   }
+}
+
+/// Two tables that hold one open op each, at the same index and generation, under two brands.
+fn two_sessions() -> (Slots<Value>, OpId, Slots<Value>, OpId) {
+  let mut a = Slots::new(1);
+  let mut b = Slots::new(1);
+  let in_a = a.reserve(None).expect("room");
+  let in_b = b.reserve(None).expect("room");
+  assert_eq!(
+    (in_a.index(), in_a.generation()),
+    (in_b.index(), in_b.generation()),
+    "both tables mint index 0 at generation 0 first"
+  );
+  assert_ne!(in_a, in_b, "and only the brands tell the two ids apart");
+  assert_eq!(a.fill(in_a, 1), Ok(()));
+  assert_eq!(b.fill(in_b, 2), Ok(()));
+  (a, in_a, b, in_b)
+}
+
+/// An id from one session, handed to another whose op has the same index and generation, panics
+/// there instead of reading that op.
+#[test]
+#[should_panic = "session: an op id minted by one session was used on another"]
+fn an_id_from_another_session_panics() {
+  let (_a, in_a, b, _) = two_sessions();
+  let _ = b.get(in_a);
+}
+
+/// The same through the mutable lookup: releasing another session's id panics instead of ending
+/// this session's op.
+#[test]
+#[should_panic = "session: an op id minted by one session was used on another"]
+fn releasing_another_sessions_id_panics() {
+  let (_a, in_a, mut b, _) = two_sessions();
+  let _ = b.release(in_a);
+}
+
+/// A token from one session, handed to another, panics there instead of routing its answer into
+/// that session's op.
+#[test]
+#[should_panic = "session: an op id minted by one session was used on another"]
+fn a_token_from_another_session_panics() {
+  let (a, in_a, b, _) = two_sessions();
+  let token = a.token(in_a, REQ).expect("the op is open");
+  let _ = b.route(token);
+}
+
+/// No two tables share a brand: neither those the process builds, nor those one counter brands in
+/// turn.
+#[test]
+fn brands_never_repeat_across_tables() {
+  let tables: Vec<Slots<Value>> = (0..8).map(|_| Slots::new(1)).collect();
+  let brands: BTreeSet<Brand> = tables.iter().map(|table| table.brand).collect();
+  assert_eq!(brands.len(), tables.len(), "eight tables, eight brands");
+
+  let counter = BrandCounter::new(7);
+  let first = Slots::<Value>::branded(1, &counter);
+  let second = Slots::<Value>::branded(1, &counter);
+  assert_ne!(first.brand, second.brand);
+  assert_eq!(counter.load(Relaxed), 9, "each table took one brand");
+}
+
+/// The session brand counter hands out its last value and then refuses, rather than wrap to a
+/// brand an earlier table had.
+#[test]
+#[should_panic = "session: every session brand of this process has been handed out"]
+fn the_session_brand_counter_fails_closed_instead_of_wrapping() {
+  let counter = BrandCounter::new(u64::MAX - 1);
+  let _last = Slots::<Value>::branded(1, &counter);
+  assert_eq!(
+    counter.load(Relaxed),
+    u64::MAX,
+    "the last value itself is never handed out"
+  );
+  let _ = Slots::<Value>::branded(1, &counter);
 }
 
 // Neither id has a `Default`, which would mint the first id a session hands out. With both impls
