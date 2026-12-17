@@ -5,7 +5,7 @@
 //! and extension dispatch consume their contextual keyword once, then enter a
 //! committed tail; none of the syntactic fast paths use transactions.
 
-use std::vec::Vec;
+use std::{boxed::Box, vec::Vec};
 
 use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind};
 use tokora::{
@@ -26,6 +26,7 @@ use super::{
 };
 use crate::{
   combinator::{FromExpressionRefusals, ParseCtx, try_at, try_colon, try_equal},
+  generic::FieldDefinition as FieldDefinitionCore,
   graphqlx::{
     GraphQLx,
     ast::{
@@ -37,16 +38,15 @@ use crate::{
       InterfaceTypeExtension, Location, Name, ObjectTypeDefinition, ObjectTypeExtension,
       RootOperationTypeDefinition, RootOperationTypesDefinition, ScalarTypeDefinition,
       ScalarTypeExtension, SchemaDefinition, SchemaExtension, StringValue, TypeDefinition,
-      TypeExtension, TypePath, TypeSystemDefinition, TypeSystemDefinitionOrExtension,
-      TypeSystemDocument, TypeSystemExtension, UnionMemberTypes, UnionTypeDefinition,
-      UnionTypeExtension, WhereClause,
+      TypeDefinition, TypeExtension, TypePath, TypeSystemDefinition,
+      TypeSystemDefinitionOrExtension, TypeSystemDocument, TypeSystemExtension, UnionMemberTypes,
+      UnionTypeDefinition, UnionTypeExtension, WhereClause,
     },
     error::{Expectation, GraphqlxError as DialectGraphqlxError},
   },
   type_system::{
     EnumValueDefinition as EnumValueDefinitionCore, ExecutableDirectiveLocation,
-    FieldDefinition as FieldDefinitionCore, InputValueDefinition as InputValueDefinitionCore,
-    TypeSystemDirectiveLocation,
+    InputValueDefinition as InputValueDefinitionCore, TypeSystemDirectiveLocation,
   },
 };
 

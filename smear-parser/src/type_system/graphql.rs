@@ -743,3 +743,74 @@ impl<Name, Directives, Span> ScalarTypeExtension<Name, Directives, Span> {
     &self.directives
   }
 }
+
+/// A field definition in an object or interface type.
+#[derive(Debug, Clone, PartialEq, Eq, Copy)]
+pub struct FieldDefinition<Name, Arguments, Type, Directives, Span = SimpleSpan> {
+  span: Span,
+  name: Name,
+  arguments_definition: Option<Arguments>,
+  ty: Type,
+  directives: Option<Directives>,
+}
+
+impl_node_traits!(
+  FieldDefinition<Name, Arguments, Type, Directives, Span>,
+  FieldDefinitionComponents,
+  (Span, Name, Option<Arguments>, Type, Option<Directives>),
+  (span, name, arguments_definition, ty, directives),
+  [Name, Arguments, Type, Directives, Span]
+);
+
+impl<Name, Arguments, Type, Directives, Span>
+  FieldDefinition<Name, Arguments, Type, Directives, Span>
+{
+  /// Creates a field definition in source order.
+  #[inline]
+  pub const fn new(
+    span: Span,
+    name: Name,
+    arguments_definition: Option<Arguments>,
+    ty: Type,
+    directives: Option<Directives>,
+  ) -> Self {
+    Self {
+      span,
+      name,
+      arguments_definition,
+      ty,
+      directives,
+    }
+  }
+
+  /// Returns the complete definition span.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the field name.
+  #[inline]
+  pub const fn name(&self) -> &Name {
+    &self.name
+  }
+
+  /// Returns the optional arguments definition.
+  #[inline]
+  pub const fn arguments_definition(&self) -> Option<&Arguments> {
+    self.arguments_definition.as_ref()
+  }
+
+  /// Returns the field type.
+  #[inline]
+  pub const fn ty(&self) -> &Type {
+    &self.ty
+  }
+
+  /// Returns the optional directive collection.
+  #[inline]
+  pub const fn directives(&self) -> Option<&Directives> {
+    self.directives.as_ref()
+  }
+}
+

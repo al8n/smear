@@ -1111,7 +1111,7 @@ wrapper_table! {
   ArgumentsDefinition { many input_value_definitions }
   FieldDefinition {
     tok_any description, tok name, opt arguments_definition, opt definition_type_path,
-    opt list_type, opt directives,
+    opt list_type, opt default_value, opt directives,
   }
   FieldsDefinition { many field_definitions }
   InputFieldsDefinition { many input_value_definitions }

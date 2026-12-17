@@ -333,7 +333,7 @@ pub enum SyntaxKind {
   UnionMemberTypes,
   /// `{ FieldDefinition+ }`.
   FieldsDefinition,
-  /// `Description? Name ArgumentsDefinition? : Type Directives?`.
+  /// `Description? Name ArgumentsDefinition? : Type DefaultValue? Directives?`.
   FieldDefinition,
   /// `( InputValueDefinition+ )`.
   ArgumentsDefinition,

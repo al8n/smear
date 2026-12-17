@@ -7,8 +7,10 @@
 //! only with `graphql`, and the GraphQLx aliases bind these instead. An extension's payload names
 //! each nonempty form the grammar allows, as the object extension's does: interfaces alone, or
 //! directives or the kind's own body with optional interfaces before them.
+//!
 
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
+use std::boxed::Box;
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
@@ -19,6 +21,41 @@ use crate::type_system::{ExtensionDirectives, ExtensionFields};
 
 macro_rules! impl_node_traits {
   (
+    $node:ident<$($generic:ident),+>,
+    $components:ident,
+    ($($component:ty),+),
+    ($($field:ident),+),
+    [$($used:ident),+]
+  ) => {
+    impl_node_traits!(
+      @impl [Copy]
+      $node<$($generic),+>,
+      $components,
+      ($($component),+),
+      ($($field),+),
+      [$($used),+]
+    );
+  };
+  // A carrier that holds a box: its components hold the box too, so neither is `Copy`.
+  (
+    no_copy
+    $node:ident<$($generic:ident),+>,
+    $components:ident,
+    ($($component:ty),+),
+    ($($field:ident),+),
+    [$($used:ident),+]
+  ) => {
+    impl_node_traits!(
+      @impl []
+      $node<$($generic),+>,
+      $components,
+      ($($component),+),
+      ($($field),+),
+      [$($used),+]
+    );
+  };
+  (
+    @impl [$($copy:ident)?]
     $node:ident<$($generic:ident),+>,
     $components:ident,
     ($($component:ty),+),
@@ -40,7 +77,7 @@ macro_rules! impl_node_traits {
     }
 
     #[doc = concat!("`", stringify!($node), "` taken apart: every field, in the order it is written.")]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, $($copy,)? PartialEq, Eq)]
     pub struct $components<$($used),+> {
       $(
         #[doc = concat!("The node's `", stringify!($field), "`.")]
@@ -361,6 +398,94 @@ impl<Name, Implements, Directives, Fields, Span>
   #[inline]
   pub const fn fields_definition(&self) -> Option<&Fields> {
     self.fields_definition.as_ref()
+  }
+}
+
+/// A field definition in an object or interface type: GraphQL's, with a default between its type
+/// and its directives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDefinition<Name, Arguments, Type, DefaultValue, Directives, Span = SimpleSpan> {
+  span: Span,
+  name: Name,
+  arguments_definition: Option<Arguments>,
+  ty: Type,
+  default_value: Option<Box<DefaultValue>>,
+  directives: Option<Directives>,
+}
+
+impl_node_traits!(
+  no_copy
+  FieldDefinition<Name, Arguments, Type, DefaultValue, Directives, Span>,
+  FieldDefinitionComponents,
+  (
+    Span,
+    Name,
+    Option<Arguments>,
+    Type,
+    Option<Box<DefaultValue>>,
+    Option<Directives>
+  ),
+  (span, name, arguments_definition, ty, default_value, directives),
+  [Name, Arguments, Type, DefaultValue, Directives, Span]
+);
+
+impl<Name, Arguments, Type, DefaultValue, Directives, Span>
+  FieldDefinition<Name, Arguments, Type, DefaultValue, Directives, Span>
+{
+  /// Creates a field definition in source order.
+  #[inline]
+  pub const fn new(
+    span: Span,
+    name: Name,
+    arguments_definition: Option<Arguments>,
+    ty: Type,
+    default_value: Option<Box<DefaultValue>>,
+    directives: Option<Directives>,
+  ) -> Self {
+    Self {
+      span,
+      name,
+      arguments_definition,
+      ty,
+      default_value,
+      directives,
+    }
+  }
+
+  /// Returns the complete definition span.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the field name.
+  #[inline]
+  pub const fn name(&self) -> &Name {
+    &self.name
+  }
+
+  /// Returns the optional arguments definition.
+  #[inline]
+  pub const fn arguments_definition(&self) -> Option<&Arguments> {
+    self.arguments_definition.as_ref()
+  }
+
+  /// Returns the field type.
+  #[inline]
+  pub const fn ty(&self) -> &Type {
+    &self.ty
+  }
+
+  /// Returns the field's default, if one is written.
+  #[inline]
+  pub fn default_value(&self) -> Option<&DefaultValue> {
+    self.default_value.as_deref()
+  }
+
+  /// Returns the optional directive collection.
+  #[inline]
+  pub const fn directives(&self) -> Option<&Directives> {
+    self.directives.as_ref()
   }
 }
 

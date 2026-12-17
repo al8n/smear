@@ -63,7 +63,7 @@ pub use crate::{
     DefinitionTypeParamComponents, EnumTypeDefinitionComponents, EnumTypeExtensionComponents,
     ExecutableDefinitionHeaderComponents, ExecutableDefinitionNameComponents,
     ExecutableDefinitionTypeGenericsComponents, ExtensionNameComponents,
-    ExtensionTypeGenericsComponents, ExtensionTypeParamComponents,
+    ExtensionTypeGenericsComponents, ExtensionTypeParamComponents, FieldDefinitionComponents,
     InputObjectTypeDefinitionComponents, InputObjectTypeExtensionComponents,
     ScalarTypeDefinitionComponents, ScalarTypeExtensionComponents, TypePathComponents,
     UnionTypeDefinitionComponents, UnionTypeExtensionComponents, WhereClauseComponents,
@@ -78,7 +78,7 @@ pub use crate::{
   type_system::{
     ArgumentsDefinitionComponents, DirectiveDefinitionComponents, DirectiveExtensionComponents,
     DirectiveLocationsComponents, EnumValueDefinitionComponents, EnumValuesDefinitionComponents,
-    ExecutableDirectiveLocationComponents, FieldDefinitionComponents, FieldsDefinitionComponents,
+    ExecutableDirectiveLocationComponents, FieldsDefinitionComponents,
     ImplementInterfacesComponents, InputFieldsDefinitionComponents, InputValueDefinitionComponents,
     InterfaceTypeDefinitionComponents, InterfaceTypeExtensionComponents, LocationComponents,
     ObjectTypeDefinitionComponents, ObjectTypeExtensionComponents,
