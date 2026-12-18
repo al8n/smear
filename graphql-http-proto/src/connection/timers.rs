@@ -1,0 +1,307 @@
+//! Named connection timers and the clamped connection clock (§5.6, §16, gate 19).
+
+use core::time::Duration;
+
+use crate::{
+  http::date::imf_fixdate,
+  time::{Instant, Now},
+};
+
+/// Named deadlines owned by the connection state machine.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[allow(dead_code, reason = "armed and handled by Connection in PR 8b–12")]
+pub(crate) enum Timer {
+  Header,
+  Idle,
+  BodyIdle,
+  RequestRate,
+  WriteStall,
+  ResponseRate,
+  Linger,
+  Init,
+  SseKeepalive,
+  UploadWaitSpool,
+  Expiry,
+  Drain,
+  ShutdownGrace,
+}
+
+#[allow(dead_code, reason = "used by Timers, owned by Connection in PR 8b")]
+impl Timer {
+  const COUNT: usize = 13;
+
+  const ALL: [Self; Self::COUNT] = [
+    Self::Header,
+    Self::Idle,
+    Self::BodyIdle,
+    Self::RequestRate,
+    Self::WriteStall,
+    Self::ResponseRate,
+    Self::Linger,
+    Self::Init,
+    Self::SseKeepalive,
+    Self::UploadWaitSpool,
+    Self::Expiry,
+    Self::Drain,
+    Self::ShutdownGrace,
+  ];
+}
+
+/// Fixed-capacity set of due timers yielded by [`Timers::fire_due`] in deterministic order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "drained by Connection::handle_timeout in PR 8b")]
+pub(crate) struct DueTimers {
+  items: [Option<Timer>; Timer::COUNT],
+  len: usize,
+  index: usize,
+}
+
+#[allow(
+  dead_code,
+  reason = "used by Timers::fire_due, owned by Connection in PR 8b"
+)]
+impl DueTimers {
+  const fn new() -> Self {
+    Self {
+      items: [None; Timer::COUNT],
+      len: 0,
+      index: 0,
+    }
+  }
+
+  fn push(&mut self, timer: Timer) {
+    if let Some(slot) = self.items.get_mut(self.len) {
+      *slot = Some(timer);
+      self.len = self.len.saturating_add(1);
+    }
+  }
+}
+
+impl Iterator for DueTimers {
+  type Item = Timer;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    if self.index >= self.len {
+      return None;
+    }
+    let item = self.items.get(self.index).copied().flatten();
+    self.index = self.index.saturating_add(1);
+    item
+  }
+}
+
+/// The connection's set of named monotonic deadlines.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[allow(dead_code, reason = "owned by Connection in PR 8b")]
+pub(crate) struct Timers {
+  header: Option<Instant>,
+  idle: Option<Instant>,
+  body_idle: Option<Instant>,
+  request_rate: Option<Instant>,
+  write_stall: Option<Instant>,
+  response_rate: Option<Instant>,
+  linger: Option<Instant>,
+  init: Option<Instant>,
+  sse_keepalive: Option<Instant>,
+  upload_wait_spool: Option<Instant>,
+  expiry: Option<Instant>,
+  drain: Option<Instant>,
+  shutdown_grace: Option<Instant>,
+}
+
+#[allow(dead_code, reason = "driven by Connection in PR 8b")]
+impl Timers {
+  /// Creates an empty timer set with no deadline armed.
+  pub(crate) const fn new() -> Self {
+    Self {
+      header: None,
+      idle: None,
+      body_idle: None,
+      request_rate: None,
+      write_stall: None,
+      response_rate: None,
+      linger: None,
+      init: None,
+      sse_keepalive: None,
+      upload_wait_spool: None,
+      expiry: None,
+      drain: None,
+      shutdown_grace: None,
+    }
+  }
+
+  const fn slot(&self, timer: Timer) -> &Option<Instant> {
+    match timer {
+      Timer::Header => &self.header,
+      Timer::Idle => &self.idle,
+      Timer::BodyIdle => &self.body_idle,
+      Timer::RequestRate => &self.request_rate,
+      Timer::WriteStall => &self.write_stall,
+      Timer::ResponseRate => &self.response_rate,
+      Timer::Linger => &self.linger,
+      Timer::Init => &self.init,
+      Timer::SseKeepalive => &self.sse_keepalive,
+      Timer::UploadWaitSpool => &self.upload_wait_spool,
+      Timer::Expiry => &self.expiry,
+      Timer::Drain => &self.drain,
+      Timer::ShutdownGrace => &self.shutdown_grace,
+    }
+  }
+
+  const fn slot_mut(&mut self, timer: Timer) -> &mut Option<Instant> {
+    match timer {
+      Timer::Header => &mut self.header,
+      Timer::Idle => &mut self.idle,
+      Timer::BodyIdle => &mut self.body_idle,
+      Timer::RequestRate => &mut self.request_rate,
+      Timer::WriteStall => &mut self.write_stall,
+      Timer::ResponseRate => &mut self.response_rate,
+      Timer::Linger => &mut self.linger,
+      Timer::Init => &mut self.init,
+      Timer::SseKeepalive => &mut self.sse_keepalive,
+      Timer::UploadWaitSpool => &mut self.upload_wait_spool,
+      Timer::Expiry => &mut self.expiry,
+      Timer::Drain => &mut self.drain,
+      Timer::ShutdownGrace => &mut self.shutdown_grace,
+    }
+  }
+
+  /// Arms `timer` to fire at `at`.
+  pub(crate) fn arm(&mut self, timer: Timer, at: Instant) {
+    *self.slot_mut(timer) = Some(at);
+  }
+
+  /// Arms `timer` at `now + duration`, or leaves it disarmed if the addition would overflow
+  /// `Instant` (so an unreachable far-future deadline neither overflows nor fires early).
+  pub(crate) fn arm_after(&mut self, timer: Timer, now: Instant, duration: Duration) {
+    *self.slot_mut(timer) = now.checked_add_duration(duration);
+  }
+
+  /// Disarms `timer`.
+  pub(crate) fn disarm(&mut self, timer: Timer) {
+    *self.slot_mut(timer) = None;
+  }
+
+  /// Disarms every timer.
+  pub(crate) fn disarm_all(&mut self) {
+    *self = Self::new();
+  }
+
+  /// Returns `timer`'s current deadline, if armed.
+  pub(crate) const fn deadline(&self, timer: Timer) -> Option<Instant> {
+    *self.slot(timer)
+  }
+
+  /// Returns the earliest armed deadline across all timers.
+  pub(crate) fn next(&self) -> Option<Instant> {
+    let mut earliest: Option<Instant> = None;
+    for timer in Timer::ALL {
+      if let Some(at) = *self.slot(timer) {
+        earliest = Some(match earliest {
+          Some(current) if current <= at => current,
+          _ => at,
+        });
+      }
+    }
+    earliest
+  }
+
+  /// Disarms and returns every timer whose deadline is at or before `now`, in deterministic order.
+  pub(crate) fn fire_due(&mut self, now: Instant) -> DueTimers {
+    let mut fired = DueTimers::new();
+    for timer in Timer::ALL {
+      let slot = self.slot_mut(timer);
+      if let Some(at) = *slot
+        && at <= now
+      {
+        *slot = None;
+        fired.push(timer);
+      }
+    }
+    fired
+  }
+
+  /// Gate-19 invariant check: verifies that no timer whose deadline is at or before `now` remains
+  /// armed.
+  pub(crate) fn assert_no_due(&self, now: Instant) -> Result<(), Timer> {
+    for timer in Timer::ALL {
+      if let Some(at) = *self.slot(timer)
+        && at <= now
+      {
+        return Err(timer);
+      }
+    }
+    Ok(())
+  }
+}
+
+/// Result of observing a caller-supplied [`Now`] on the connection clock (§5.6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "mapped to Event by Connection in PR 8b")]
+pub(crate) enum ClockObservation {
+  /// Monotonic clock did not rewind and wall-clock `unix` formats as `IMF-fixdate`.
+  Forward,
+  /// Monotonic clock went backwards and was clamped to the previous instant.
+  Backwards,
+  /// Wall-clock `unix` is outside the 1900–9999 range of `IMF-fixdate`.
+  Unreasonable,
+}
+
+/// Connection clock that clamps rewound monotonic readings and flags unreasonable wall-clock
+/// instants (§5.6).
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code, reason = "owned by Connection in PR 8b")]
+pub(crate) struct Clock {
+  mono: Instant,
+  unix: i64,
+}
+
+#[allow(dead_code, reason = "driven by Connection in PR 8b")]
+impl Clock {
+  /// Initialises the clock from the connection's opening timestamp.
+  pub(crate) const fn new(now: Now) -> Self {
+    Self {
+      mono: now.mono,
+      unix: now.unix,
+    }
+  }
+
+  /// Observes `now`: clamps a rewound monotonic reading to the last instant and reports
+  /// [`ClockObservation::Backwards`]; otherwise advances `mono` and reports
+  /// [`ClockObservation::Unreasonable`] when `now.unix` cannot format as `IMF-fixdate`.
+  pub(crate) fn observe(&mut self, now: Now) -> ClockObservation {
+    self.unix = now.unix;
+    if now.mono < self.mono {
+      return ClockObservation::Backwards;
+    }
+    self.mono = now.mono;
+    if imf_fixdate(now.unix).is_none() {
+      return ClockObservation::Unreasonable;
+    }
+    ClockObservation::Forward
+  }
+
+  /// The current clamped monotonic instant paired with the latest wall-clock seconds.
+  #[inline]
+  pub(crate) const fn now(&self) -> Now {
+    Now {
+      mono: self.mono,
+      unix: self.unix,
+    }
+  }
+
+  /// The current clamped monotonic instant.
+  #[inline]
+  pub(crate) const fn mono(&self) -> Instant {
+    self.mono
+  }
+
+  /// The latest observed wall-clock Unix seconds.
+  #[inline]
+  pub(crate) const fn unix(&self) -> i64 {
+    self.unix
+  }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests;
