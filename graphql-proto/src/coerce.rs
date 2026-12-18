@@ -1699,3 +1699,997 @@ fn coerce_input_object<I: Input, B: Build>(
 
   Ok(state.build.object(out_fields))
 }
+
+/// Variable accounting policy for [`LiteralKind::Variable`] nodes nested inside a custom scalar
+/// literal.
+trait CustomScalarVarPolicy {
+  /// Charges a nested variable reference against `budget` (combined depth, work units, and
+  /// retained byte units), or refuses it in a constant context.
+  fn charge_var(
+    &self,
+    name: &str,
+    budget: &mut CoercionBudget,
+    depth: usize,
+  ) -> Result<(), LiteralError>;
+}
+
+/// Variable lookup strategy for [`coerce_literal_inner`].
+///
+/// Constant defaults (`NoVars`) never need `V: Clone`, while executable literals (`WithVars`)
+/// resolve `$variable` references out of [`Coerced`].
+trait VarLookup<V>: CustomScalarVarPolicy {
+  /// Returns `None` if the variable was not provided in the request, or `Some((value, int, is_null))`.
+  fn lookup(
+    &self,
+    schema: &Schema,
+    name: &str,
+    target_ty: PackedType,
+    budget: &mut CoercionBudget,
+    depth: usize,
+  ) -> Result<Option<(V, Option<i32>, bool)>, LiteralError>;
+}
+
+/// Charges one coerced variable entry's combined depth, work units, and retained bytes against
+/// `budget`.
+#[inline]
+fn charge_coerced_entry<V>(
+  entry: &CoercedEntry<V>,
+  budget: &mut CoercionBudget,
+  depth: usize,
+) -> Result<(), LiteralError> {
+  budget
+    .check_combined_depth(depth, entry.max_depth)
+    .map_err(LiteralError::new)?;
+  budget
+    .charge_work(entry.work_units)
+    .map_err(LiteralError::new)?;
+  budget
+    .charge_bytes(entry.byte_units)
+    .map_err(LiteralError::new)?;
+  Ok(())
+}
+
+struct NoVars;
+
+impl CustomScalarVarPolicy for NoVars {
+  #[inline]
+  fn charge_var(
+    &self,
+    name: &str,
+    _budget: &mut CoercionBudget,
+    _depth: usize,
+  ) -> Result<(), LiteralError> {
+    Err(LiteralError::new(format!(
+      "Variable \"${}\" is not allowed in a constant literal.",
+      Truncated(name)
+    )))
+  }
+}
+
+impl<V> VarLookup<V> for NoVars {
+  #[inline]
+  fn lookup(
+    &self,
+    _schema: &Schema,
+    name: &str,
+    _target_ty: PackedType,
+    _budget: &mut CoercionBudget,
+    _depth: usize,
+  ) -> Result<Option<(V, Option<i32>, bool)>, LiteralError> {
+    Err(LiteralError::new(format!(
+      "Variable \"${}\" is not allowed in a constant literal.",
+      Truncated(name)
+    )))
+  }
+}
+
+struct WithVars<'a, V>(&'a Coerced<V>);
+
+impl<V> CustomScalarVarPolicy for WithVars<'_, V> {
+  #[inline]
+  fn charge_var(
+    &self,
+    name: &str,
+    budget: &mut CoercionBudget,
+    depth: usize,
+  ) -> Result<(), LiteralError> {
+    if let Some(entry) = self.0.entries.get(name) {
+      charge_coerced_entry(entry, budget, depth)?;
+    }
+    Ok(())
+  }
+}
+
+impl<V: Clone> VarLookup<V> for WithVars<'_, V> {
+  #[inline]
+  fn lookup(
+    &self,
+    schema: &Schema,
+    name: &str,
+    target_ty: PackedType,
+    budget: &mut CoercionBudget,
+    depth: usize,
+  ) -> Result<Option<(V, Option<i32>, bool)>, LiteralError> {
+    let Some(entry) = self.0.entries.get(name) else {
+      return Ok(None);
+    };
+    if !is_var_type_compatible(entry.ty, target_ty) {
+      return Err(LiteralError::new(format!(
+        "Variable \"${}\" cannot be used where type \"{}\" is expected.",
+        Truncated(name),
+        DisplayType(schema, target_ty)
+      )));
+    }
+    if entry.is_null && target_ty.is_non_null() {
+      return Err(LiteralError::new(format!(
+        "Variable \"${}\" of non-null type \"{}\" must not be null.",
+        Truncated(name),
+        DisplayType(schema, target_ty)
+      )));
+    }
+    charge_coerced_entry(entry, budget, depth)?;
+    Ok(Some((entry.value.clone(), entry.int, entry.is_null)))
+  }
+}
+
+/// Shared literal coercion for AST [`InputValue`](smear_parser::graphql::ast::InputValue),
+/// [`ConstInputValue`](smear_parser::graphql::ast::ConstInputValue), and schema
+/// [`DefaultNode`](smear_compiler::schema::DefaultNode).
+///
+/// Returns `(value, maybe_int, is_null)`.
+fn coerce_literal_inner<L, B, V>(
+  schema: &Schema,
+  ty: PackedType,
+  literal: &L,
+  vars: &V,
+  state: &mut CoerceState<'_, B>,
+  depth: usize,
+) -> Result<(B::Value, Option<i32>, bool), LiteralError>
+where
+  L: Literal,
+  B: Build,
+  V: VarLookup<B::Value>,
+{
+  state.budget.charge_work(1).map_err(LiteralError::new)?;
+
+  if literal.kind() == LiteralKind::Variable {
+    let raw_charged = charge_raw_source(literal, &mut state.budget).map_err(LiteralError::new)?;
+    let Some(name) = literal.as_variable() else {
+      return Err(LiteralError::new("Invalid variable name in literal."));
+    };
+    state
+      .budget
+      .charge_source_bytes(name.len().saturating_sub(raw_charged))
+      .map_err(LiteralError::new)?;
+    return match vars.lookup(schema, name, ty, &mut state.budget, depth)? {
+      Some((val, int, is_null)) => Ok((val, int, is_null)),
+      None => {
+        if ty.is_non_null() {
+          return Err(LiteralError::new(format!(
+            "Variable \"${}\" of required type \"{}\" was not provided.",
+            Truncated(name),
+            DisplayType(schema, ty)
+          )));
+        }
+        Ok((state.build.null(), None, true))
+      }
+    };
+  }
+
+  if literal.kind() == LiteralKind::Null {
+    if ty.is_non_null() {
+      return Err(LiteralError::new(format!(
+        "Expected non-null value of type \"{}\", found null.",
+        DisplayType(schema, ty)
+      )));
+    }
+    return Ok((state.build.null(), None, true));
+  }
+
+  let nullable = ty.nullable();
+  if let Some(item_ty) = nullable.list_item() {
+    let next_depth = state.budget.descend(depth).map_err(LiteralError::new)?;
+    if literal.kind() == LiteralKind::List {
+      let Some(elements) = literal.elements() else {
+        return Err(LiteralError::new(format!(
+          "Expected list literal for type \"{}\".",
+          DisplayType(schema, ty)
+        )));
+      };
+      let mut items = Vec::new();
+      for elem in elements {
+        let (val, _, _) = coerce_literal_inner(schema, item_ty, &elem, vars, state, next_depth)?;
+        state
+          .budget
+          .try_push(&mut items, val)
+          .map_err(LiteralError::new)?;
+      }
+      return Ok((state.build.list(items), None, false));
+    }
+    // Draft §3.11 single-value-to-list coercion.
+    let (item, _, _) = coerce_literal_inner(schema, item_ty, literal, vars, state, next_depth)?;
+    let items = state
+      .budget
+      .try_singleton(item)
+      .map_err(LiteralError::new)?;
+    return Ok((state.build.list(items), None, false));
+  }
+
+  let type_id = nullable.base_id();
+  let type_def = schema.type_def(type_id);
+  let type_sym = type_def.name();
+
+  match type_def.kind() {
+    TypeKind::Scalar => {
+      let (val, int) = coerce_literal_scalar(schema, type_sym, literal, vars, state, depth)?;
+      Ok((val, int, false))
+    }
+    TypeKind::Enum => {
+      if literal.kind() != LiteralKind::Enum {
+        return Err(LiteralError::new(format!(
+          "Expected enum value for \"{}\".",
+          TruncatedSym(schema, type_sym)
+        )));
+      }
+      let raw_charged = charge_raw_source(literal, &mut state.budget).map_err(LiteralError::new)?;
+      let Some(name) = literal.as_enum() else {
+        return Err(LiteralError::new(format!(
+          "Expected enum value for \"{}\".",
+          TruncatedSym(schema, type_sym)
+        )));
+      };
+      state
+        .budget
+        .commit_retained_bytes(raw_charged, name.len())
+        .map_err(LiteralError::new)?;
+      let Some(sym) = schema.sym(name.as_bytes()) else {
+        return Err(LiteralError::new(format!(
+          "Value \"{}\" does not exist in \"{}\" enum.",
+          Truncated(name),
+          TruncatedSym(schema, type_sym)
+        )));
+      };
+      if !schema.has_enum_value(type_id, sym) {
+        return Err(LiteralError::new(format!(
+          "Value \"{}\" does not exist in \"{}\" enum.",
+          Truncated(name),
+          TruncatedSym(schema, type_sym)
+        )));
+      }
+      Ok((state.build.enum_value(schema.name(sym)), None, false))
+    }
+    TypeKind::InputObject => {
+      let val = coerce_literal_object(schema, type_id, literal, vars, state, depth)?;
+      Ok((val, None, false))
+    }
+    TypeKind::Object | TypeKind::Interface | TypeKind::Union => Err(LiteralError::new(format!(
+      "Type \"{}\" is not a valid GraphQL input type.",
+      TruncatedSym(schema, type_sym)
+    ))),
+  }
+}
+
+/// Coerces a scalar from a GraphQL [`Literal`].
+fn coerce_literal_scalar<L: Literal, B: Build, P: CustomScalarVarPolicy>(
+  schema: &Schema,
+  type_sym: Sym,
+  literal: &L,
+  vars: &P,
+  state: &mut CoerceState<'_, B>,
+  depth: usize,
+) -> Result<(B::Value, Option<i32>), LiteralError> {
+  match schema.name_bytes(type_sym) {
+    b"Int" => {
+      if literal.kind() != LiteralKind::Int {
+        return Err(LiteralError::new(
+          "Int cannot represent non-integer literal.",
+        ));
+      }
+      let raw_charged = charge_raw_source(literal, &mut state.budget).map_err(LiteralError::new)?;
+      let Some(spelling) = literal.as_int() else {
+        return Err(LiteralError::new(
+          "Int cannot represent non-integer literal.",
+        ));
+      };
+      state
+        .budget
+        .charge_source_bytes(spelling.len().saturating_sub(raw_charged))
+        .map_err(LiteralError::new)?;
+      let Some(n) = parse_graphql_int(spelling) else {
+        return Err(LiteralError::new(format!(
+          "Int cannot represent value: {}.",
+          Truncated(spelling)
+        )));
+      };
+      Ok((state.build.int(n), Some(n)))
+    }
+    b"Float" => {
+      if !matches!(literal.kind(), LiteralKind::Float | LiteralKind::Int) {
+        return Err(LiteralError::new(
+          "Float cannot represent non-numeric literal.",
+        ));
+      }
+      let raw_charged = charge_raw_source(literal, &mut state.budget).map_err(LiteralError::new)?;
+      let spelling = match literal.kind() {
+        LiteralKind::Float => literal.as_float(),
+        LiteralKind::Int => literal.as_int(),
+        _ => None,
+      };
+      let Some(spelling) = spelling else {
+        return Err(LiteralError::new(
+          "Float cannot represent non-numeric literal.",
+        ));
+      };
+      state
+        .budget
+        .charge_source_bytes(spelling.len().saturating_sub(raw_charged))
+        .map_err(LiteralError::new)?;
+      let Some(v) = parse_json_float(spelling) else {
+        return Err(LiteralError::new(format!(
+          "Float cannot represent non-finite value: {}.",
+          Truncated(spelling)
+        )));
+      };
+      Ok((state.build.float(v), None))
+    }
+    b"String" => {
+      if literal.kind() != LiteralKind::String {
+        return Err(LiteralError::new(
+          "String cannot represent non-string literal.",
+        ));
+      }
+      let raw_charged = charge_raw_source(literal, &mut state.budget).map_err(LiteralError::new)?;
+      let Some(len) = literal.str_len() else {
+        return Err(LiteralError::new("String literal is malformed."));
+      };
+      state
+        .budget
+        .commit_retained_bytes(raw_charged, len)
+        .map_err(LiteralError::new)?;
+      let Some(cooked) = literal.as_str() else {
+        return Err(LiteralError::new("String literal is malformed."));
+      };
+      Ok((state.build.string(&cooked), None))
+    }
+    b"Boolean" => {
+      if literal.kind() != LiteralKind::Boolean {
+        return Err(LiteralError::new(
+          "Boolean cannot represent non-boolean literal.",
+        ));
+      }
+      let Some(b) = literal.as_bool() else {
+        return Err(LiteralError::new(
+          "Boolean cannot represent non-boolean literal.",
+        ));
+      };
+      Ok((state.build.boolean(b), None))
+    }
+    b"ID" => match literal.kind() {
+      LiteralKind::String => {
+        let raw_charged =
+          charge_raw_source(literal, &mut state.budget).map_err(LiteralError::new)?;
+        let Some(len) = literal.str_len() else {
+          return Err(LiteralError::new("ID string literal is malformed."));
+        };
+        state
+          .budget
+          .commit_retained_bytes(raw_charged, len)
+          .map_err(LiteralError::new)?;
+        let Some(cooked) = literal.as_str() else {
+          return Err(LiteralError::new("ID string literal is malformed."));
+        };
+        Ok((state.build.string(&cooked), None))
+      }
+      LiteralKind::Int => {
+        let raw_charged =
+          charge_raw_source(literal, &mut state.budget).map_err(LiteralError::new)?;
+        let Some(spelling) = literal.as_int() else {
+          return Err(LiteralError::new(
+            "ID cannot represent non-integer literal.",
+          ));
+        };
+        let source_charged = raw_charged.max(spelling.len());
+        state
+          .budget
+          .charge_source_bytes(spelling.len().saturating_sub(raw_charged))
+          .map_err(LiteralError::new)?;
+        let Some(digits) = parse_id_int(spelling) else {
+          return Err(LiteralError::new(format!(
+            "ID cannot represent value: {}.",
+            Truncated(spelling)
+          )));
+        };
+        state
+          .budget
+          .commit_retained_bytes(source_charged, digits.len())
+          .map_err(LiteralError::new)?;
+        Ok((state.build.string(digits), None))
+      }
+      _ => Err(LiteralError::new(
+        "ID cannot represent value; expected string or integer literal.",
+      )),
+    },
+    _ => {
+      account_custom_scalar_literal(literal, vars, &mut state.budget, depth)?;
+      state
+        .budget
+        .charge_bytes(schema.name_bytes(type_sym).len())
+        .map_err(LiteralError::new)?;
+      let custom = schema.name(type_sym);
+      let val = state
+        .build
+        .custom_scalar_literal(custom, literal)
+        .map_err(|refusal| LiteralError::new(refusal.message()))?;
+      Ok((val, None))
+    }
+  }
+}
+
+/// Accounts for the full subtree of a custom scalar [`Literal`] against `budget` (work, payload
+/// bytes, and nesting depth), including any nested [`LiteralKind::Variable`] references.
+///
+/// The root node's own work unit is already charged by [`coerce_literal_inner`].
+fn account_custom_scalar_literal<L: Literal, P: CustomScalarVarPolicy>(
+  literal: &L,
+  vars: &P,
+  budget: &mut CoercionBudget,
+  depth: usize,
+) -> Result<(), LiteralError> {
+  match literal.kind() {
+    LiteralKind::Null | LiteralKind::Boolean => Ok(()),
+    LiteralKind::Int => {
+      let raw_charged = charge_raw_source(literal, budget).map_err(LiteralError::new)?;
+      if let Some(s) = literal.as_int() {
+        budget
+          .commit_retained_bytes(raw_charged, s.len())
+          .map_err(LiteralError::new)?;
+      }
+      Ok(())
+    }
+    LiteralKind::Float => {
+      let raw_charged = charge_raw_source(literal, budget).map_err(LiteralError::new)?;
+      if let Some(s) = literal.as_float() {
+        budget
+          .commit_retained_bytes(raw_charged, s.len())
+          .map_err(LiteralError::new)?;
+      }
+      Ok(())
+    }
+    LiteralKind::String => {
+      let raw_charged = charge_raw_source(literal, budget).map_err(LiteralError::new)?;
+      if let Some(len) = literal.str_len() {
+        budget
+          .commit_retained_bytes(raw_charged, len)
+          .map_err(LiteralError::new)?;
+      }
+      Ok(())
+    }
+    LiteralKind::Enum => {
+      let raw_charged = charge_raw_source(literal, budget).map_err(LiteralError::new)?;
+      if let Some(s) = literal.as_enum() {
+        budget
+          .commit_retained_bytes(raw_charged, s.len())
+          .map_err(LiteralError::new)?;
+      }
+      Ok(())
+    }
+    LiteralKind::Variable => {
+      let raw_charged = charge_raw_source(literal, budget).map_err(LiteralError::new)?;
+      let Some(name) = literal.as_variable() else {
+        return Err(LiteralError::new("Invalid variable name in literal."));
+      };
+      budget
+        .commit_retained_bytes(raw_charged, name.len())
+        .map_err(LiteralError::new)?;
+      vars.charge_var(name, budget, depth)?;
+      Ok(())
+    }
+    LiteralKind::List => {
+      let next_depth = budget.descend(depth).map_err(LiteralError::new)?;
+      if let Some(elements) = literal.elements() {
+        for elem in elements {
+          budget.charge_work(1).map_err(LiteralError::new)?;
+          account_custom_scalar_literal(&elem, vars, budget, next_depth)?;
+        }
+      }
+      Ok(())
+    }
+    LiteralKind::Object => {
+      let next_depth = budget.descend(depth).map_err(LiteralError::new)?;
+      if let Some(fields) = literal.fields_raw() {
+        for (raw_name, val) in fields {
+          budget.charge_work(1).map_err(LiteralError::new)?;
+          budget
+            .charge_bytes(raw_name.len())
+            .map_err(LiteralError::new)?;
+          if core::str::from_utf8(raw_name).is_err() {
+            return Err(LiteralError::new(
+              "Invalid UTF-8 field name in object literal.",
+            ));
+          }
+          account_custom_scalar_literal(&val, vars, budget, next_depth)?;
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+/// Coerces an input object from a GraphQL [`Literal`].
+fn coerce_literal_object<L, B, V>(
+  schema: &Schema,
+  type_id: TypeId,
+  literal: &L,
+  vars: &V,
+  state: &mut CoerceState<'_, B>,
+  depth: usize,
+) -> Result<B::Value, LiteralError>
+where
+  L: Literal,
+  B: Build,
+  V: VarLookup<B::Value>,
+{
+  let type_sym = schema.type_def(type_id).name();
+  if literal.kind() != LiteralKind::Object {
+    return Err(LiteralError::new(format!(
+      "Expected input object literal of type \"{}\".",
+      TruncatedSym(schema, type_sym)
+    )));
+  }
+  let Some(fields) = literal.fields_raw() else {
+    return Err(LiteralError::new(format!(
+      "Expected input object literal of type \"{}\".",
+      TruncatedSym(schema, type_sym)
+    )));
+  };
+  let next_depth = state.budget.descend(depth).map_err(LiteralError::new)?;
+
+  let input_fields = schema.input_fields_of(type_id);
+  let mut provided: BTreeMap<u32, (usize, L::Child<'_>)> = BTreeMap::new();
+
+  for (raw_name, value) in fields {
+    state.budget.charge_work(1).map_err(LiteralError::new)?;
+    state
+      .budget
+      .charge_source_bytes(raw_name.len())
+      .map_err(LiteralError::new)?;
+    let Ok(name) = core::str::from_utf8(raw_name) else {
+      return Err(LiteralError::new(format!(
+        "Invalid UTF-8 field name in input object \"{}\".",
+        TruncatedSym(schema, type_sym)
+      )));
+    };
+    let Some(sym) = schema.sym(raw_name) else {
+      return Err(LiteralError::new(format!(
+        "Field \"{}\" is not defined by type \"{}\".",
+        Truncated(name),
+        TruncatedSym(schema, type_sym)
+      )));
+    };
+    let Ok(at) = input_fields.binary_search_by_key(&sym.get(), |f| f.name().get()) else {
+      return Err(LiteralError::new(format!(
+        "Field \"{}\" is not defined by type \"{}\".",
+        Truncated(name),
+        TruncatedSym(schema, type_sym)
+      )));
+    };
+    let rank = schema.input_field_rank(type_id, at).unwrap_or(at as u32);
+    if provided.insert(rank, (at, value)).is_some() {
+      return Err(LiteralError::new(format!(
+        "Duplicate field \"{}\" in input object \"{}\".",
+        Truncated(name),
+        TruncatedSym(schema, type_sym)
+      )));
+    }
+  }
+
+  let is_one_of = schema.type_def(type_id).is_one_of();
+  if is_one_of && provided.len() != 1 {
+    return Err(LiteralError::new(format!(
+      "OneOf input object \"{}\" must specify exactly one field.",
+      TruncatedSym(schema, type_sym)
+    )));
+  }
+  let mut effective_provided = 0usize;
+  let attention = schema.input_field_required_or_defaulted_of(type_id);
+  let mut out_fields: Vec<(&str, B::Value)> = Vec::new();
+  let mut prov_iter = provided.into_iter();
+  let mut next_prov = prov_iter.next();
+  let mut attn_idx = 0usize;
+
+  loop {
+    let next_attn = attention.get(attn_idx).map(|&at_u32| {
+      let at = at_u32 as usize;
+      let rank = schema.input_field_rank(type_id, at).unwrap_or(at_u32);
+      (rank, at)
+    });
+
+    let (at, provided_child) = match (next_prov.take(), next_attn) {
+      (None, None) => break,
+      (Some((p_rank, (p_at, child))), Some((a_rank, _))) if p_rank <= a_rank => {
+        if p_rank == a_rank {
+          state.budget.charge_work(1).map_err(LiteralError::new)?;
+          attn_idx += 1;
+        }
+        next_prov = prov_iter.next();
+        (p_at, Some(child))
+      }
+      (Some((_, (p_at, child))), None) => {
+        next_prov = prov_iter.next();
+        (p_at, Some(child))
+      }
+      (prov, Some((_, a_at))) => {
+        next_prov = prov;
+        state.budget.charge_work(1).map_err(LiteralError::new)?;
+        attn_idx += 1;
+        (a_at, None)
+      }
+    };
+
+    let field_def = input_fields[at];
+    let field_sym = field_def.name();
+    let field_ty = field_def.ty();
+    let was_provided_in_literal = provided_child.is_some();
+
+    // Draft §3.10: an input object field whose value is a variable absent from `variables` is
+    // treated as omitted (so it takes its schema default or is left out). Charge the variable
+    // reference once before its single lookup and carry the resolved value forward.
+    let resolved_provided = if let Some(ref child) = provided_child {
+      if child.kind() == LiteralKind::Variable {
+        state.budget.charge_work(1).map_err(LiteralError::new)?;
+        let raw_charged = charge_raw_source(child, &mut state.budget).map_err(LiteralError::new)?;
+        let Some(var_name) = child.as_variable() else {
+          return Err(LiteralError::new("Invalid variable name in literal."));
+        };
+        state
+          .budget
+          .charge_source_bytes(var_name.len().saturating_sub(raw_charged))
+          .map_err(LiteralError::new)?;
+        vars
+          .lookup(schema, var_name, field_ty, &mut state.budget, next_depth)?
+          .map(|(val, _, is_null)| (val, is_null))
+      } else {
+        let (coerced_val, _, is_null) =
+          coerce_literal_inner(schema, field_ty, child, vars, state, next_depth)?;
+        Some((coerced_val, is_null))
+      }
+    } else {
+      None
+    };
+
+    if let Some((coerced_val, is_null)) = resolved_provided {
+      effective_provided += 1;
+      if is_one_of && is_null {
+        return Err(LiteralError::new(format!(
+          "OneOf input object field \"{}.{}\" must not be null.",
+          TruncatedSym(schema, type_sym),
+          TruncatedSym(schema, field_sym)
+        )));
+      }
+      state
+        .budget
+        .record_retained_bytes(schema.name_bytes(field_sym).len());
+      state
+        .budget
+        .try_push(&mut out_fields, (schema.name(field_sym), coerced_val))
+        .map_err(LiteralError::new)?;
+    } else if let Some(default_val) = schema.input_field_default(type_id, at) {
+      if !was_provided_in_literal {
+        state
+          .budget
+          .charge_bytes(schema.name_bytes(field_sym).len())
+          .map_err(LiteralError::new)?;
+      } else {
+        state
+          .budget
+          .record_retained_bytes(schema.name_bytes(field_sym).len());
+      }
+      let (coerced_val, _, _) = coerce_literal_inner(
+        schema,
+        field_ty,
+        &default_val.root(),
+        &NoVars,
+        state,
+        next_depth,
+      )?;
+      state
+        .budget
+        .try_push(&mut out_fields, (schema.name(field_sym), coerced_val))
+        .map_err(LiteralError::new)?;
+    } else if field_ty.is_non_null() {
+      return Err(LiteralError::new(format!(
+        "Field \"{}.{}\" of required type \"{}\" was not provided.",
+        TruncatedSym(schema, type_sym),
+        TruncatedSym(schema, field_sym),
+        DisplayType(schema, field_ty)
+      )));
+    }
+  }
+
+  if is_one_of && effective_provided != 1 {
+    return Err(LiteralError::new(format!(
+      "OneOf input object \"{}\" must specify exactly one field.",
+      TruncatedSym(schema, type_sym)
+    )));
+  }
+
+  Ok(state.build.object(out_fields))
+}
+
+/// Validates an arbitrary-size GraphQL/JSON integer spelling for `ID` coercion and returns its
+/// canonical decimal digits (normalizing `"-0"` to `"0"`).
+///
+/// Draft §3.5.5 accepts any integer input value for `ID` without `Int`'s 32-bit range bound,
+/// while refusing numbers written as floats (such as `4.0` or `1e2`).
+fn parse_id_int(spelling: &str) -> Option<&str> {
+  let bytes = spelling.as_bytes();
+  let rest = bytes.strip_prefix(b"-").unwrap_or(bytes);
+  match rest {
+    [b'0'] => Some("0"),
+    [b'1'..=b'9', tail @ ..] if tail.iter().all(u8::is_ascii_digit) => Some(spelling),
+    _ => None,
+  }
+}
+
+/// Parses a GraphQL `IntValue` spelling into an `i32`.
+///
+/// Accepts `0`, `-0`, or an optional `-` followed by `[1-9][0-9]*` within `i32::MIN..=i32::MAX`.
+pub(crate) fn parse_graphql_int(spelling: &str) -> Option<i32> {
+  let bytes = spelling.as_bytes();
+  let rest = bytes.strip_prefix(b"-").unwrap_or(bytes);
+  match rest {
+    [b'0'] => return Some(0),
+    [b'1'..=b'9', tail @ ..] if tail.iter().all(u8::is_ascii_digit) => {}
+    _ => return None,
+  }
+  spelling.parse::<i32>().ok()
+}
+
+/// Parsed components of an RFC 8259 §6 JSON number spelling.
+struct JsonNumberParts<'a> {
+  negative: bool,
+  int_digits: &'a [u8],
+  frac_digits: &'a [u8],
+  exp_bytes: Option<&'a [u8]>,
+}
+
+/// Validates RFC 8259 §6 number syntax and splits it into its sign, integer, fractional, and
+/// exponent slices.
+fn split_json_number(spelling: &str) -> Option<JsonNumberParts<'_>> {
+  let bytes = spelling.as_bytes();
+  let (negative, rest) = match bytes.split_first() {
+    Some((b'-', rest)) => (true, rest),
+    _ => (false, bytes),
+  };
+  let int_len = match rest.first()? {
+    b'0' => 1,
+    b'1'..=b'9' => rest.iter().take_while(|b| b.is_ascii_digit()).count(),
+    _ => return None,
+  };
+  let (int_digits, mut rest) = rest.split_at(int_len);
+  let frac_digits = if let Some(after_dot) = rest.strip_prefix(b".") {
+    let frac_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
+    if frac_len == 0 {
+      return None;
+    }
+    let (frac, tail) = after_dot.split_at(frac_len);
+    rest = tail;
+    frac
+  } else {
+    &[]
+  };
+  let exp_bytes = if let Some((b'e' | b'E', after_e)) = rest.split_first() {
+    let digits = match after_e.first() {
+      Some(b'+' | b'-') => &after_e[1..],
+      _ => after_e,
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+      return None;
+    }
+    rest = &[];
+    Some(after_e)
+  } else {
+    None
+  };
+  if !rest.is_empty() {
+    return None;
+  }
+  Some(JsonNumberParts {
+    negative,
+    int_digits,
+    frac_digits,
+    exp_bytes,
+  })
+}
+
+/// Parses an RFC 8259 number spelling into an `i32` when it denotes an exact integer in range.
+///
+/// Accepts integer-valued decimal spellings such as `1.0`, `1e2`, `-0`, and `1.5e1`, while
+/// rejecting fractional values (including values like `1e-400` or `2147483647.0000000000000001`
+/// that would round to an integer in binary floating point) and values outside `i32::MIN..=i32::MAX`.
+fn parse_json_int(spelling: &str) -> Option<i32> {
+  const EXP_BOUND: i64 = 1 << 40;
+  let JsonNumberParts {
+    negative,
+    int_digits,
+    frac_digits,
+    exp_bytes,
+  } = split_json_number(spelling)?;
+  let exp: i64 = match exp_bytes {
+    None => 0,
+    Some(eb) => {
+      let (exp_neg, digits) = match eb.split_first() {
+        Some((b'-', d)) => (true, d),
+        Some((b'+', d)) => (false, d),
+        _ => (false, eb),
+      };
+      let mut mag: i64 = 0;
+      for &d in digits {
+        mag = (mag * 10 + i64::from(d - b'0')).min(EXP_BOUND);
+      }
+      if exp_neg { -mag } else { mag }
+    }
+  };
+
+  let int_len = int_digits.len() as i64;
+  let mut first_pos: Option<i64> = None;
+  let mut last_pos: i64 = 0;
+  let mut sig_digits = [0u8; 10];
+  let mut sig_count: usize = 0;
+
+  for (idx, &d) in int_digits.iter().enumerate() {
+    let pos = int_len - 1 - idx as i64;
+    if first_pos.is_some() {
+      if sig_count < sig_digits.len() {
+        sig_digits[sig_count] = d - b'0';
+        sig_count += 1;
+      }
+      if d != b'0' {
+        last_pos = pos;
+      }
+    } else if d != b'0' {
+      first_pos = Some(pos);
+      last_pos = pos;
+      sig_digits[0] = d - b'0';
+      sig_count = 1;
+    }
+  }
+  for (idx, &d) in frac_digits.iter().enumerate() {
+    let pos = -(idx as i64) - 1;
+    if first_pos.is_some() {
+      if sig_count < sig_digits.len() {
+        sig_digits[sig_count] = d - b'0';
+        sig_count += 1;
+      }
+      if d != b'0' {
+        last_pos = pos;
+      }
+    } else if d != b'0' {
+      first_pos = Some(pos);
+      last_pos = pos;
+      sig_digits[0] = d - b'0';
+      sig_count = 1;
+    }
+  }
+
+  let Some(first_pos) = first_pos else {
+    return Some(0);
+  };
+
+  let final_last = last_pos.saturating_add(exp);
+  if final_last < 0 {
+    return None;
+  }
+  let final_first = first_pos.saturating_add(exp);
+  if final_first > 9 {
+    return None;
+  }
+
+  let span = (first_pos - last_pos + 1) as usize;
+  let mut mag: u64 = 0;
+  for &digit in &sig_digits[..span] {
+    mag = mag * 10 + u64::from(digit);
+  }
+  mag = mag.checked_mul(10u64.pow(final_last as u32))?;
+  if negative {
+    const NEG_LIMIT: u64 = (i32::MAX as u64) + 1;
+    if mag > NEG_LIMIT {
+      return None;
+    }
+    Some((-(mag as i64)) as i32)
+  } else {
+    i32::try_from(mag).ok()
+  }
+}
+
+/// Parses an RFC 8259 / GraphQL decimal number spelling into a finite `f64`.
+fn parse_json_float(spelling: &str) -> Option<f64> {
+  split_json_number(spelling)?;
+  let mut buffer = [0u8; NORMALIZED_FLOAT_LEN];
+  match normalize_decimal_float(spelling.as_bytes(), &mut buffer)? {
+    DecimalFloat::Zero(Sign::Positive) => Some(0.0),
+    DecimalFloat::Zero(Sign::Negative) => Some(-0.0),
+    DecimalFloat::Overflow(_) => None,
+    DecimalFloat::Spelled(spelled) => spelled.parse::<f64>().ok().filter(|v| v.is_finite()),
+    _ => None,
+  }
+}
+
+/// Pushes one bounded [`VariableError`] and reports whether [`MAX_VARIABLE_ERRORS`] has been
+/// reached so variable coercion stops accumulating entries before response limits apply.
+#[inline]
+fn push_var_error(
+  errors: &mut Vec<VariableError>,
+  message: impl AsRef<str>,
+  span: SimpleSpan,
+) -> bool {
+  errors.push(VariableError::new(message, span));
+  errors.len() >= MAX_VARIABLE_ERRORS
+}
+
+/// Truncates `s` to at most `max` bytes on a UTF-8 character boundary.
+fn truncate_to_bytes(s: &str, max: usize) -> &str {
+  if s.len() <= max {
+    return s;
+  }
+  let mut end = max;
+  while end > 0 && !s.is_char_boundary(end) {
+    end -= 1;
+  }
+  &s[..end]
+}
+
+/// Displays at most [`MAX_ERROR_SNIPPET_BYTES`] bytes of an untrusted name or spelling, appending
+/// `"..."` when truncated.
+struct Truncated<'a>(&'a str);
+
+impl fmt::Display for Truncated<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if self.0.len() <= MAX_ERROR_SNIPPET_BYTES {
+      f.write_str(self.0)
+    } else {
+      f.write_str(truncate_to_bytes(self.0, MAX_ERROR_SNIPPET_BYTES))?;
+      f.write_str("...")
+    }
+  }
+}
+
+/// Returns at most `max_bytes` of valid UTF-8 prefix from `bytes` without scanning past
+/// `max_bytes`, plus whether `bytes` was truncated.
+fn truncated_name_bytes(bytes: &[u8], max_bytes: usize) -> (&str, bool) {
+  if bytes.len() <= max_bytes {
+    return (core::str::from_utf8(bytes).unwrap_or(""), false);
+  }
+  let mut end = max_bytes;
+  while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+    end -= 1;
+  }
+  (core::str::from_utf8(&bytes[..end]).unwrap_or(""), true)
+}
+
+/// Displays at most [`MAX_ERROR_SNIPPET_BYTES`] bytes of an interned schema symbol, appending
+/// `"..."` when truncated without scanning the rest of the interned name.
+struct TruncatedSym<'a>(&'a Schema, Sym);
+
+impl fmt::Display for TruncatedSym<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let (prefix, truncated) =
+      truncated_name_bytes(self.0.name_bytes(self.1), MAX_ERROR_SNIPPET_BYTES);
+    f.write_str(prefix)?;
+    if truncated {
+      f.write_str("...")?;
+    }
+    Ok(())
+  }
+}
+
+/// Formats a [`PackedType`] against its [`Schema`] for coercion error messages.
+struct DisplayType<'a>(&'a Schema, PackedType);
+
+impl fmt::Display for DisplayType<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let (prefix, _) =
+      truncated_name_bytes(self.0.name_bytes(self.1.base()), MAX_ERROR_SNIPPET_BYTES);
+    self.1.write(f, prefix)
+  }
+}
