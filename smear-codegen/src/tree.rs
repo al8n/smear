@@ -8,7 +8,7 @@ use quote::ToTokens;
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Model, ModuleId, PackageId, Tier};
 use syn::{
   AttrStyle, Attribute, Expr, ExprLit, Ident, ItemEnum, Lit, LitStr, Meta, MetaNameValue, Path,
-  Visibility,
+  Visibility, ext::IdentExt,
 };
 use tokora::diagnostic::Location;
 
@@ -53,18 +53,19 @@ impl Tree {
   ///
   /// Each name is a [`SafeIdent`]. Rust holds a module's child modules and its items in one
   /// namespace, and the file's root holds the scope marker and each package's module: a name that
-  /// reaches the spelling of one before it in the same scope, in id order, is
-  /// `smear::codegen::model-error` at itself, and has no name.
+  /// reaches the spelling of one before it in the same scope, in id order, raw or not, is
+  /// `smear::codegen::model-error` at itself, and has no name. `r#foo` and `foo` are one name.
   pub(crate) fn build(
     cx: &mut Cx<'_>,
     dispositions: &[Disposition],
     options: &CodegenOptions,
   ) -> Self {
     let model = cx.model();
-    // Each scope's spellings, a scope by the module that holds it, and the file's root by `None`.
+    // Each scope's spellings, unraw, a scope by the module that holds it, and the file's root by
+    // `None`.
     let mut taken: BTreeMap<(Option<ModuleId>, String), String> = BTreeMap::new();
     taken.insert(
-      (None, options.scope().to_string()),
+      (None, options.scope().unraw().to_string()),
       String::from("the scope marker"),
     );
 
@@ -79,7 +80,7 @@ impl Tree {
         modules.push(ModuleName::Unwritable);
         continue;
       };
-      let key = (module.parent(), name.ident().to_string());
+      let key = (module.parent(), name.ident().unraw().to_string());
       if let Some(sibling) = taken.get(&key) {
         let at = module
           .location()
@@ -107,7 +108,7 @@ impl Tree {
       let Some(name) = SafeIdent::as_written(def.name()) else {
         continue;
       };
-      let key = (Some(def.module()), name.ident().to_string());
+      let key = (Some(def.module()), name.ident().unraw().to_string());
       if let Some(sibling) = taken.get(&key) {
         collision(cx, def.location(), &name, sibling);
         continue;

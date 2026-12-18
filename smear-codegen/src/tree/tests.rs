@@ -450,6 +450,26 @@ fn two_names_one_spelling_reaches_are_refused() {
     refused[0]
   );
 
+  // Codex's case: a raw spelling is the name it spells, a scope `r#foo` beside the package `foo`.
+  let root: Package<&str> = Package::new("foo", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", "scalar A\n")]);
+  let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
+  let (_, reported) = begin(
+    &analysis,
+    &waive_query_root().with_scope(syn::parse_quote!(r#foo)),
+  );
+  let refused: Vec<String> = reported
+    .iter()
+    .filter(|diagnostic| diagnostic.code() == DiagnosticKind::ModelError.code())
+    .map(ToString::to_string)
+    .collect();
+  assert_eq!(refused.len(), 1, "{reported:#?}");
+  assert!(
+    refused[0].contains("which the scope marker is spelled"),
+    "{}",
+    refused[0]
+  );
+
   // The scope marker holds its name at the file's root, beside each package's module.
   let analysis = analyze(&[("schema.graphqlx", "scalar A\n")]);
   let (_, reported) = begin(
