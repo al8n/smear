@@ -151,5 +151,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(graphql_proto_plant_capture_before_arc)',
   'cfg(graphql_proto_plant_unchecked_load)',
   'cfg(graphql_proto_plant_projection_capture)',
+  # `smear/benches/solo/perf/execute.rs`: enables the owned-executor benchmark twins for F3.
+  'cfg(smear_perf_owned_rows)',
 ] }
 
