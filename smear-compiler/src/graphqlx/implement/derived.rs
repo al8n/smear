@@ -29,7 +29,7 @@
 //! types one kind across the phases. A root whose failure blamed is a stop of a kind said where it
 //! is already reports its first confirmed failure instead, so that a stop said once hides nothing.
 
-use std::{collections::BTreeMap, format, string::String, vec::Vec};
+use std::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 use tokora::diagnostic::Location;
 
@@ -115,11 +115,13 @@ impl Implementing<'_> {
     // The root of each type an occurrence or an application has, by that type, either nullness.
     let mut roots: BTreeMap<TyId, Option<u32>> = BTreeMap::new();
     let mut alias_blamed: BTreeMap<TyId, Option<(DefId, TyId)>> = BTreeMap::new();
+    let mut fill_blamed: BTreeMap<u32, Option<(DefId, TyId)>> = BTreeMap::new();
     let mut stack: Vec<crate::graphqlx::types::TyCursor> = Vec::new();
     for index in 0..self.builder.type_expr_count() {
+      let id = TypeExprId::new(index);
       let Some((written, ty, at)) = self
         .builder
-        .occurrence(TypeExprId::new(index))
+        .occurrence(id)
         .map(|occurrence: Occurrence<'_>| (occurrence.written, occurrence.ty, occurrence.location))
       else {
         continue;
@@ -133,16 +135,43 @@ impl Implementing<'_> {
       match written {
         Written::Named(def) => {
           self.report_derived(&closure, &blamed, &mut roots, at, def, ty);
+          if let Some(node) = self.builder.occurrence_alias_fill(id)
+            && let Some((def, target)) = self.alias_fill_blamed_target(
+              &closure,
+              &blamed,
+              &mut roots,
+              &mut alias_blamed,
+              &mut fill_blamed,
+              &mut stack,
+              node,
+            )
+          {
+            self.report_derived(&closure, &blamed, &mut roots, at, def, target);
+          }
         }
         Written::Alias(_) => {
-          if let Some((def, target)) = self.alias_blamed_target(
+          let mut hit = self.alias_blamed_target(
             &closure,
             &blamed,
             &mut roots,
             &mut alias_blamed,
             &mut stack,
             ty,
-          ) {
+          );
+          if hit.is_none()
+            && let Some(node) = self.builder.occurrence_alias_fill(id)
+          {
+            hit = self.alias_fill_blamed_target(
+              &closure,
+              &blamed,
+              &mut roots,
+              &mut alias_blamed,
+              &mut fill_blamed,
+              &mut stack,
+              node,
+            );
+          }
+          if let Some((def, target)) = hit {
             self.report_derived(&closure, &blamed, &mut roots, at, def, target);
           }
         }
@@ -167,6 +196,19 @@ impl Implementing<'_> {
       };
       if at.source() >= supplied {
         self.report_derived(&closure, &blamed, &mut roots, at, def, ty);
+        if let Some(node) = self.builder.application_alias_fill(application)
+          && let Some((def, target)) = self.alias_fill_blamed_target(
+            &closure,
+            &blamed,
+            &mut roots,
+            &mut alias_blamed,
+            &mut fill_blamed,
+            &mut stack,
+            node,
+          )
+        {
+          self.report_derived(&closure, &blamed, &mut roots, at, def, target);
+        }
       }
     }
   }
@@ -281,6 +323,82 @@ impl Implementing<'_> {
       }
     }
     cache.get(&root).copied().flatten()
+  }
+
+  /// Memoized iterative post-order DAG walk finding the first blamed derived target under an
+  /// omitted-default alias fill DAG node.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "borrows the derived-check caches from derived() without reallocating"
+  )]
+  fn alias_fill_blamed_target(
+    &self,
+    closure: &Closure,
+    blamed: &Blamed,
+    roots: &mut BTreeMap<TyId, Option<u32>>,
+    ty_cache: &mut BTreeMap<TyId, Option<(DefId, TyId)>>,
+    fill_cache: &mut BTreeMap<u32, Option<(DefId, TyId)>>,
+    stack: &mut Vec<crate::graphqlx::types::TyCursor>,
+    root_node: u32,
+  ) -> Option<(DefId, TyId)> {
+    if let Some(&cached) = fill_cache.get(&root_node) {
+      return cached;
+    }
+    let settle_node = |node: u32,
+                       roots: &mut BTreeMap<TyId, Option<u32>>,
+                       ty_cache: &mut BTreeMap<TyId, Option<(DefId, TyId)>>,
+                       stack: &mut Vec<crate::graphqlx::types::TyCursor>|
+     -> Option<Option<(DefId, TyId)>> {
+      let Some(fill) = self.builder.alias_fill_node(node) else {
+        return Some(None);
+      };
+      for &slot_ty in fill.own_tys {
+        if let Some(hit) =
+          self.alias_blamed_target(closure, blamed, roots, ty_cache, stack, slot_ty)
+        {
+          return Some(Some(hit));
+        }
+      }
+      if fill.children.is_empty() {
+        Some(None)
+      } else {
+        None
+      }
+    };
+    if let Some(answer) = settle_node(root_node, roots, ty_cache, stack) {
+      fill_cache.insert(root_node, answer);
+      return answer;
+    }
+    let mut node_stack: Vec<(u32, usize)> = vec![(root_node, 0)];
+    while let Some(&(node, next)) = node_stack.last() {
+      let child = self
+        .builder
+        .alias_fill_node(node)
+        .and_then(|fill| fill.children.get(next).copied());
+      let Some(child) = child else {
+        fill_cache.insert(node, None);
+        node_stack.pop();
+        continue;
+      };
+      match fill_cache.get(&child).copied() {
+        Some(Some(hit)) => {
+          fill_cache.insert(node, Some(hit));
+          node_stack.pop();
+        }
+        Some(None) => {
+          if let Some(top) = node_stack.last_mut() {
+            top.1 = next.saturating_add(1);
+          }
+        }
+        None => match settle_node(child, roots, ty_cache, stack) {
+          Some(answer) => {
+            fill_cache.insert(child, answer);
+          }
+          None => node_stack.push((child, 0)),
+        },
+      }
+    }
+    fill_cache.get(&root_node).copied().flatten()
   }
 
   /// Reports at `at`, an occurrence or an application of `ty`, an instantiation of `user`, what its

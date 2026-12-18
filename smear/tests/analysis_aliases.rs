@@ -485,18 +485,18 @@ fn aliases_in_unions_roots_enums_typeref_and_nonzero() {
     ["smear::schema::shared-root-operation-type"]
   );
 
-  // Wrong / non-enum / list / generic alias as qualified enum prefix -> refused.
+  // Wrong / non-enum / list alias as qualified enum prefix -> refused.
   let bad_enum_prefix = analyze_one(
     "\
     enum A { X }\n\
     enum B { X }\n\
     type BAlias = B\n\
     type ListA = [A]\n\
-    type GenA<T = Int> = A\n\
+    type IntAlias = Int\n\
     type Query {\n\
       f1(a: A = BAlias::X): Int\n\
       f2(a: A = ListA::X): Int\n\
-      f3(a: A = GenA::X): Int\n\
+      f3(a: A = IntAlias::X): Int\n\
     }\n",
   );
   assert_eq!(
@@ -1236,4 +1236,172 @@ fn defaulted_generic_enum_alias_prefix_and_erased_metadata_args() {
   );
   assert_eq!(codes(&direct_revoked), [TIER_CODE]);
   assert_eq!(codes(&alias_revoked), [TIER_CODE]);
+}
+
+/// Regression tests for Round 2 findings: erased alias defaults on open and closed bodies, shared
+/// budgets/caches between type occurrences and qualified enum prefixes, intermediate SCC vertices
+/// for wide shared aliases in `self_referential_directive`, distinct erased arguments on wide
+/// generic aliases, and non-null object aliases at union member sites.
+#[test]
+fn round_2_erased_defaults_budget_sharing_scaling_and_non_null_union() {
+  use std::fmt::Write as _;
+
+  // Erased omitted alias defaults must still be validated (open body, closed body, transitive
+  // alias chain, and already-refused default not duplicated).
+  let erased_open = analyze_one(
+    "\
+    input Choice<X> @oneOf { v: X }\n\
+    type A<T, U = Choice<T>> = T\n\
+    input I { v: A<i32!> }\n\
+    type Query { ok(i: I): Int }\n",
+  );
+  assert_eq!(
+    codes(&erased_open),
+    ["smear::schema::one-of-field-not-nullable"]
+  );
+
+  let erased_closed = analyze_one(
+    "\
+    input Choice<X> @oneOf { v: X }\n\
+    type A<T, U = Choice<T>> = i32\n\
+    input I { v: A<i32!> }\n\
+    type Query { ok(i: I): Int }\n",
+  );
+  assert_eq!(
+    codes(&erased_closed),
+    ["smear::schema::one-of-field-not-nullable"]
+  );
+
+  let erased_transitive = analyze_one(
+    "\
+    input Choice<X> @oneOf { v: X }\n\
+    type A<T, U = Choice<T>> = T\n\
+    type B<X> = A<X>\n\
+    input I { v: B<i32!> }\n\
+    type Query { ok(i: I): Int }\n",
+  );
+  assert_eq!(
+    codes(&erased_transitive),
+    ["smear::schema::one-of-field-not-nullable"]
+  );
+
+  let refused_default_once = analyze_one(
+    "\
+    input Choice<X> @oneOf { v: X }\n\
+    type A<T = Choice<i32!>> = i32\n\
+    input I { v: A }\n\
+    type Query { ok(i: I): Int }\n",
+  );
+  assert_eq!(
+    codes(&refused_default_once),
+    ["smear::schema::one-of-field-not-nullable"]
+  );
+
+  // Coercion & implementation siblings for erased omitted defaults on closed-body aliases.
+  let erased_coerce = analyze_one(
+    "\
+    input Bad<X> { x: X = \"nope\" }\n\
+    type A<T, U = Bad<T>> = i32\n\
+    type Query { ok: A<i32> }\n",
+  );
+  assert_eq!(
+    codes(&erased_coerce),
+    ["smear::schema::invalid-default-value"]
+  );
+
+  let erased_impl = analyze_one(
+    "\
+    type User { id: ID }\n\
+    union Either<X, Y> = X | Y\n\
+    type A<T, U = Either<T, User>> = i32\n\
+    type Query { ok: A<User> }\n",
+  );
+  assert_eq!(
+    codes(&erased_impl),
+    ["smear::schema::duplicate-union-member"]
+  );
+
+  // Qualified enum prefix reuses the instantiation fill table and bound-checking cache without
+  // charging `max_substitutions` or `max_bound_steps` a second time.
+  let shared_budget = analyze_limits(
+    "\
+    interface Mark @marker\n\
+    enum E implements Mark { V }\n\
+    type A<T = E> = T where T: Mark\n\
+    input I { x: A = A::V }\n\
+    type Query { ok(i: I): Int }\n",
+    &Limits::new()
+      .with_max_substitutions(3)
+      .with_max_bound_steps(4),
+  );
+  assert!(
+    shared_budget.is_ok(),
+    "expected cached enum prefix to stay within tight budgets: {:#?}",
+    shared_budget.diagnostics()
+  );
+
+  // Non-null object alias in a union member is rejected consistently with direct `O!` (Z5).
+  let non_null_union = analyze_one(
+    "\
+    type O { id: i32 }\n\
+    type NN = O!\n\
+    union U = O | NN\n\
+    type Query { u: U }\n",
+  );
+  assert_eq!(
+    codes(&non_null_union),
+    ["smear::schema::union-member-not-object"]
+  );
+
+  // Linear scaling: M input objects sharing one wide alias `A = Wide<S0..SN>`, plus M fields
+  // with distinct erased arguments `F<i32, S_i>` expanding to `Big<i32, ..., i32>`.
+  let mut wide = String::new();
+  let n = 40;
+  let m = 40;
+  for i in 0..n {
+    let _ = writeln!(wide, "scalar S{i}");
+  }
+  let _ = write!(wide, "input Wide<");
+  for i in 0..n {
+    if i > 0 {
+      wide.push_str(", ");
+    }
+    let _ = write!(wide, "P{i}");
+  }
+  wide.push_str("> { ");
+  for i in 0..n {
+    let _ = write!(wide, "f{i}: P{i} ");
+  }
+  wide.push_str("}\ntype SharedWide = Wide<");
+  for i in 0..n {
+    if i > 0 {
+      wide.push_str(", ");
+    }
+    let _ = write!(wide, "S{i}");
+  }
+  wide.push_str(">\n");
+  for j in 0..m {
+    let _ = writeln!(wide, "input Holder{j} {{ w: SharedWide }}");
+  }
+  let _ = write!(wide, "scalar Big<");
+  for i in 0..n {
+    if i > 0 {
+      wide.push_str(", ");
+    }
+    let _ = write!(wide, "P{i}");
+  }
+  wide.push_str(">\ntype WideBig<T> = Big<");
+  for i in 0..n {
+    if i > 0 {
+      wide.push_str(", ");
+    }
+    wide.push('T');
+  }
+  wide.push_str(">\ntype Erased<T, U> = WideBig<T>\ntype Query {\n");
+  for j in 0..m {
+    let _ = writeln!(wide, "  e{j}: Erased<i32, S{}>", j % n);
+  }
+  wide.push_str("}\n");
+  let wide_res = analyze_one(&wide);
+  assert!(wide_res.is_ok(), "{:#?}", wide_res.diagnostics());
 }

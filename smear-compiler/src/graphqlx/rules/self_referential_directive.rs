@@ -27,7 +27,11 @@
 //!
 //! The rule reads the public model and nothing else.
 
-use std::{collections::BTreeSet, format, vec::Vec};
+use std::{
+  collections::{BTreeMap, btree_map::Entry},
+  format,
+  vec::Vec,
+};
 
 use crate::kernel::scc;
 
@@ -57,21 +61,57 @@ pub(super) struct SelfReferentialDirective;
 impl Visitor for SelfReferentialDirective {
   fn begin(&mut self, cx: &mut Cx<'_>) {
     let model = cx.model();
-    let count = usize::try_from(model.defs().len()).unwrap_or(0);
+    let def_count = usize::try_from(model.defs().len()).unwrap_or(0);
+    let has_alias = model
+      .defs()
+      .into_iter()
+      .any(|id: DefId| model.def(id).kind() == DefKind::Alias);
+    let mut ty_nodes: Vec<TyId> = Vec::new();
+    let mut ty_index: BTreeMap<TyId, u32> = BTreeMap::new();
+    if has_alias {
+      let mut work: Vec<TyId> = Vec::new();
+      for id in model.type_exprs() {
+        let occurrence = model.type_expr(id);
+        if matches!(occurrence.kind(), TypeExprKind::Alias(_)) {
+          register_ty(
+            def_count,
+            occurrence.ty(),
+            &mut ty_index,
+            &mut ty_nodes,
+            &mut work,
+          );
+        }
+      }
+      while let Some(ty) = work.pop() {
+        match model.ty(ty).kind() {
+          TyKind::Named(NamedTy { def, args }) => {
+            if !opaque(model.def(def)) {
+              for &arg in args {
+                register_ty(def_count, arg, &mut ty_index, &mut ty_nodes, &mut work);
+              }
+            }
+          }
+          TyKind::List(element) => {
+            register_ty(def_count, element, &mut ty_index, &mut ty_nodes, &mut work);
+          }
+          TyKind::Param(_) | TyKind::Unresolved => {}
+        }
+      }
+    }
+    let total_nodes = def_count.saturating_add(ty_nodes.len());
     let mut stack: Vec<TypeExprId> = Vec::new();
-    let mut expanded: Vec<TyId> = Vec::new();
-    let mut seen_tys: BTreeSet<TyId> = BTreeSet::new();
-    let cyclic = scc::on_cycle(count, count, |node: usize, reaches: &mut Vec<u32>| {
-      let definition = model.def(DefId::new(dense(node)));
-      successors(
-        model,
-        definition,
-        &mut stack,
-        &mut expanded,
-        &mut seen_tys,
-        reaches,
-      );
-    });
+    let cyclic = scc::on_cycle(
+      total_nodes,
+      def_count,
+      |node: usize, reaches: &mut Vec<u32>| {
+        if node < def_count {
+          let definition = model.def(DefId::new(dense(node)));
+          successors(model, definition, &mut stack, &ty_index, reaches);
+        } else if let Some(&ty) = ty_nodes.get(node.saturating_sub(def_count)) {
+          ty_successors(model, ty, &ty_index, reaches);
+        }
+      },
+    );
     for (index, on_cycle) in cyclic.iter().enumerate() {
       if !*on_cycle {
         continue;
@@ -105,52 +145,30 @@ impl Visitor for SelfReferentialDirective {
 }
 
 /// Writes into `reaches` what `definition`, of `model`, reaches in one step, `stack` being a
-/// scratch stack of type occurrences.
+/// scratch stack of type occurrences and `ty_index` mapping expanded alias `TyId`s to their
+/// intermediate SCC vertices.
 fn successors(
   model: &Model,
   definition: Def<'_>,
   stack: &mut Vec<TypeExprId>,
-  expanded: &mut Vec<TyId>,
-  seen_tys: &mut BTreeSet<TyId>,
+  ty_index: &BTreeMap<TyId, u32>,
   reaches: &mut Vec<u32>,
 ) {
-  seen_tys.clear();
-  applied(
-    model,
-    definition.applications(),
-    stack,
-    expanded,
-    seen_tys,
-    reaches,
-  );
+  applied(model, definition.applications(), stack, ty_index, reaches);
   if definition.kind() == DefKind::Directive {
     for argument in definition.arguments() {
       let member = model.member(argument);
-      applied(
-        model,
-        member.applications(),
-        stack,
-        expanded,
-        seen_tys,
-        reaches,
-      );
+      applied(model, member.applications(), stack, ty_index, reaches);
       if let Some(ty) = member.ty() {
-        named(model, ty, stack, expanded, seen_tys, reaches);
+        named(model, ty, stack, ty_index, reaches);
       }
     }
   } else {
     for field in definition.input_fields() {
       let member = model.member(field);
-      applied(
-        model,
-        member.applications(),
-        stack,
-        expanded,
-        seen_tys,
-        reaches,
-      );
+      applied(model, member.applications(), stack, ty_index, reaches);
       if let Some(ty) = member.ty() {
-        named(model, ty, stack, expanded, seen_tys, reaches);
+        named(model, ty, stack, ty_index, reaches);
       }
     }
     for value in definition.enum_values() {
@@ -158,8 +176,7 @@ fn successors(
         model,
         model.member(value).applications(),
         stack,
-        expanded,
-        seen_tys,
+        ty_index,
         reaches,
       );
     }
@@ -167,9 +184,37 @@ fn successors(
   if !opaque(definition) {
     for param in definition.type_params() {
       if let Some(default) = param.default() {
-        named(model, default, stack, expanded, seen_tys, reaches);
+        named(model, default, stack, ty_index, reaches);
       }
     }
+  }
+  if reaches.len() > 1 {
+    reaches.sort_unstable();
+    reaches.dedup();
+  }
+}
+
+/// Writes into `reaches` the direct definition and child `TyId` vertices of one intermediate
+/// expanded alias type vertex `ty`, preserving scalar opacity so each shared `TyId`'s edges are
+/// materialized once for the whole graph.
+fn ty_successors(model: &Model, ty: TyId, ty_index: &BTreeMap<TyId, u32>, reaches: &mut Vec<u32>) {
+  match model.ty(ty).kind() {
+    TyKind::Named(NamedTy { def, args }) => {
+      reaches.push(def.get());
+      if !opaque(model.def(def)) {
+        for &arg in args {
+          if let Some(&child) = ty_index.get(&arg) {
+            reaches.push(child);
+          }
+        }
+      }
+    }
+    TyKind::List(element) => {
+      if let Some(&child) = ty_index.get(&element) {
+        reaches.push(child);
+      }
+    }
+    TyKind::Param(_) | TyKind::Unresolved => {}
   }
   if reaches.len() > 1 {
     reaches.sort_unstable();
@@ -183,8 +228,7 @@ fn applied(
   model: &Model,
   applications: &[ApplicationId],
   stack: &mut Vec<TypeExprId>,
-  expanded: &mut Vec<TyId>,
-  seen_tys: &mut BTreeSet<TyId>,
+  ty_index: &BTreeMap<TyId, u32>,
   reaches: &mut Vec<u32>,
 ) {
   for id in applications {
@@ -193,21 +237,21 @@ fn applied(
       reaches.push(directive.get());
     }
     for argument in application.type_args() {
-      named(model, *argument, stack, expanded, seen_tys, reaches);
+      named(model, *argument, stack, ty_index, reaches);
     }
   }
 }
 
 /// Writes into `reaches` every definition the type occurrence `root`, of `model`, names at any
 /// depth: each named occurrence's definition, then its arguments unless that definition hides
-/// them, and a list's element. A type parameter, and an occurrence that did not resolve, name
-/// nothing. `stack` is a scratch stack, emptied first.
+/// them, each alias occurrence's intermediate `TyId` vertex, and a list's element. A type
+/// parameter, and an occurrence that did not resolve, name nothing. `stack` is a scratch stack,
+/// emptied first.
 fn named(
   model: &Model,
   root: TypeExprId,
   stack: &mut Vec<TypeExprId>,
-  expanded: &mut Vec<TyId>,
-  seen_tys: &mut BTreeSet<TyId>,
+  ty_index: &BTreeMap<TyId, u32>,
   reaches: &mut Vec<u32>,
 ) {
   stack.clear();
@@ -222,31 +266,8 @@ fn named(
         }
       }
       TypeExprKind::Alias(_) => {
-        let root_ty = occurrence.ty();
-        if !seen_tys.insert(root_ty) {
-          continue;
-        }
-        expanded.clear();
-        expanded.push(root_ty);
-        while let Some(ty) = expanded.pop() {
-          match model.ty(ty).kind() {
-            TyKind::Named(NamedTy { def, args }) => {
-              reaches.push(def.get());
-              if !opaque(model.def(def)) {
-                for &arg in args {
-                  if seen_tys.insert(arg) {
-                    expanded.push(arg);
-                  }
-                }
-              }
-            }
-            TyKind::List(element) => {
-              if seen_tys.insert(element) {
-                expanded.push(element);
-              }
-            }
-            TyKind::Param(_) | TyKind::Unresolved => {}
-          }
+        if let Some(&node) = ty_index.get(&occurrence.ty()) {
+          reaches.push(node);
         }
       }
       TypeExprKind::List(element) => stack.push(element),
@@ -259,4 +280,20 @@ fn named(
 /// whose arguments say nothing of what its values hold.
 fn opaque(definition: Def<'_>) -> bool {
   definition.kind() == DefKind::Scalar && definition.collection().is_none()
+}
+
+/// Assigns an intermediate SCC vertex to `ty` if not yet seen and pushes it onto `work`.
+fn register_ty(
+  def_count: usize,
+  ty: TyId,
+  ty_index: &mut BTreeMap<TyId, u32>,
+  ty_nodes: &mut Vec<TyId>,
+  work: &mut Vec<TyId>,
+) {
+  if let Entry::Vacant(slot) = ty_index.entry(ty) {
+    let node = dense(def_count.saturating_add(ty_nodes.len()));
+    slot.insert(node);
+    ty_nodes.push(ty);
+    work.push(ty);
+  }
 }

@@ -71,27 +71,42 @@ impl Visitor for UnionMemberNotObject {
               Excerpt(named.name().as_bytes())
             )
           }
-          TypeExprKind::Alias(_) => match model.ty(occurrence.ty()).kind() {
-            TyKind::Named(NamedTy { def: named, .. }) => {
-              let named = model.def(named);
-              let kind = match named.kind() {
-                DefKind::Object => continue,
-                DefKind::Interface => "an interface",
-                DefKind::Scalar => "a scalar",
-                DefKind::Union => "a union",
-                DefKind::Enum => "an enum",
-                DefKind::InputObject => "an input object",
-                DefKind::Directive => "a directive",
-                DefKind::Alias => "a type alias",
-              };
-              format!(
-                "`{}`, which is {kind} and no object type",
-                Excerpt(named.name().as_bytes())
-              )
+          TypeExprKind::Alias(_) => {
+            let expanded = model.ty(occurrence.ty());
+            match expanded.kind() {
+              TyKind::Named(NamedTy { def: named, .. }) => {
+                let named = model.def(named);
+                match named.kind() {
+                  DefKind::Object if !expanded.non_null() => continue,
+                  DefKind::Object => format!(
+                    "`{}!`, which is a non-null type and not allowed as a union member",
+                    Excerpt(named.name().as_bytes())
+                  ),
+                  other => {
+                    let kind = match other {
+                      DefKind::Object => "an object",
+                      DefKind::Interface => "an interface",
+                      DefKind::Scalar => "a scalar",
+                      DefKind::Union => "a union",
+                      DefKind::Enum => "an enum",
+                      DefKind::InputObject => "an input object",
+                      DefKind::Directive => "a directive",
+                      DefKind::Alias => "a type alias",
+                    };
+                    format!(
+                      "`{}`, which is {kind} and no object type",
+                      Excerpt(named.name().as_bytes())
+                    )
+                  }
+                }
+              }
+              TyKind::List(_) => String::from("a list type, which is no object type"),
+              TyKind::Param(_) if expanded.non_null() => {
+                String::from("a non-null type, which is not allowed as a union member")
+              }
+              TyKind::Param(_) | TyKind::Unresolved => continue,
             }
-            TyKind::List(_) => String::from("a list type, which is no object type"),
-            TyKind::Param(_) | TyKind::Unresolved => continue,
-          },
+          }
           TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => continue,
         };
         cx.report(

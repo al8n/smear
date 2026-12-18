@@ -68,7 +68,7 @@
 //! type argument labelled where the application writes it or at the directive's default that
 //! filled it.
 
-use std::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
+use std::{boxed::Box, collections::BTreeMap, format, string::String};
 
 use tokora::diagnostic::Location;
 

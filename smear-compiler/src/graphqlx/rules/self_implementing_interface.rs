@@ -56,8 +56,9 @@ impl Visitor for SelfImplementingInterface {
         return;
       }
       for entry in definition.implements() {
-        if let TyKind::Named(NamedTy { def: named, .. }) =
-          model.ty(model.type_expr(*entry).ty()).kind()
+        let ty = model.ty(model.type_expr(*entry).ty());
+        if !ty.non_null()
+          && let TyKind::Named(NamedTy { def: named, .. }) = ty.kind()
           && model.def(named).kind() == DefKind::Interface
         {
           reaches.push(named.get());

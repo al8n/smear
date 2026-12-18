@@ -12,8 +12,8 @@ use crate::graphqlx::{
     dense,
   },
   model::{
-    ApplicationArgument, Collection, DefKind, DirectiveLocation, Model, Origin, Resolution, Root,
-    TypeBound, TypeParamRef,
+    AliasFill, ApplicationArgument, Collection, DefKind, DirectiveLocation, Model, Origin,
+    Resolution, Root, TypeBound, TypeParamRef,
     satisfy::{Keys, Steps, Wanted},
     table::{
       DefRow, ExternRow, KIND_ALIAS, KIND_LIST, KIND_NAMED, KIND_PARAM, MemberRow, PackageRow,
@@ -541,5 +541,21 @@ impl ModelBuilder {
   pub(crate) fn find_named(&self, def: DefId, args: &[TyId], non_null: bool) -> Option<TyId> {
     let key = type_key(KIND_NAMED, non_null, def, 0, TyId::new(0), args);
     self.types.get(key.as_slice()).copied()
+  }
+
+  /// The omitted-default fill DAG node recorded for the type occurrence `id`, if any.
+  pub(crate) fn occurrence_alias_fill(&self, id: TypeExprId) -> Option<u32> {
+    self.model.occurrence_alias_fill(id)
+  }
+
+  /// The omitted-default fill DAG node recorded for the directive application `id`, if any.
+  pub(crate) fn application_alias_fill(&self, id: ApplicationId) -> Option<u32> {
+    self.model.application_alias_fill(id)
+  }
+
+  /// The alias, written argument count, omitted slot types and child node indices of an
+  /// omitted-default fill DAG node.
+  pub(crate) fn alias_fill_node(&self, node: u32) -> Option<AliasFill<'_>> {
+    self.model.alias_fill_node(node)
   }
 }

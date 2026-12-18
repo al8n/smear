@@ -6,7 +6,7 @@ use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  id::{DefId, IdRange, Sym, TyId, TypeExprId, dense},
+  id::{ApplicationId, DefId, IdRange, Sym, TyId, TypeExprId, dense},
   package::Tier,
 };
 
@@ -98,6 +98,15 @@ pub enum TypeExprKind<'a> {
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]
   Unresolved,
+}
+
+/// One memoized node in the omitted-default alias fill DAG, borrowed from a [`Model`].
+#[derive(Clone, Copy)]
+pub(crate) struct AliasFill<'a> {
+  pub(crate) alias: Option<DefId>,
+  pub(crate) written: u32,
+  pub(crate) own_tys: &'a [TyId],
+  pub(crate) children: &'a [u32],
 }
 
 /// A definition, and the arguments written for it: [`TypeExprKind::Named`]'s payload.
@@ -244,6 +253,45 @@ impl Model {
   #[inline]
   pub(crate) fn type_exprs(&self) -> IdRange<TypeExprId> {
     IdRange::new(0, dense(self.type_exprs.len()))
+  }
+
+  /// The omitted-default fill DAG node recorded for the type occurrence `id`, if any.
+  #[inline]
+  pub(crate) fn occurrence_alias_fill(&self, id: TypeExprId) -> Option<u32> {
+    if self.occurrence_alias_fills.is_empty() {
+      return None;
+    }
+    self
+      .occurrence_alias_fills
+      .binary_search_by_key(&id, |&(occ, _): &(TypeExprId, u32)| occ)
+      .ok()
+      .map(|at: usize| self.occurrence_alias_fills[at].1)
+  }
+
+  /// The omitted-default fill DAG node recorded for the directive application `id`, if any.
+  #[inline]
+  pub(crate) fn application_alias_fill(&self, id: ApplicationId) -> Option<u32> {
+    if self.application_alias_fills.is_empty() {
+      return None;
+    }
+    self
+      .application_alias_fills
+      .binary_search_by_key(&id, |&(app, _): &(ApplicationId, u32)| app)
+      .ok()
+      .map(|at: usize| self.application_alias_fills[at].1)
+  }
+
+  /// The alias, written argument count, omitted slot types and child node indices of an
+  /// omitted-default fill DAG node.
+  #[inline]
+  pub(crate) fn alias_fill_node(&self, node: u32) -> Option<AliasFill<'_>> {
+    let row = self.alias_fill_nodes.get(node as usize)?;
+    Some(AliasFill {
+      alias: row.alias,
+      written: row.written,
+      own_tys: row.own_tys.of(&self.alias_fill_tys),
+      children: row.children.of(&self.alias_fill_children),
+    })
   }
 
   /// The type `id` names.

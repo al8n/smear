@@ -266,6 +266,20 @@ pub(super) struct AliasRow {
   pub(super) def: DefId,
 }
 
+/// One memoized node in the omitted-default fill DAG of a type alias expansion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AliasFillNode {
+  /// The alias whose omitted slots `own_tys` records; `None` for a named definition's wrapper node
+  /// that only forwards child alias fill nodes from its defaults.
+  pub(crate) alias: Option<DefId>,
+  /// How many arguments were written for `alias`.
+  pub(crate) written: u32,
+  /// Completed types of `alias`'s omitted parameter slots, in `model.alias_fill_tys`.
+  pub(crate) own_tys: Run,
+  /// Child `AliasFillNode` indices from nested alias expansions, in `model.alias_fill_children`.
+  pub(crate) children: Run,
+}
+
 /// One member. Appended by item collection, in [`MemberId`] order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct MemberRow {

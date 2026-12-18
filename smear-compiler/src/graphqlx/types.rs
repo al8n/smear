@@ -38,9 +38,9 @@ use std::{
 use tokora::{SimpleSpan, diagnostic::Location};
 
 use crate::graphqlx::{
-  id::{DefId, TyId, TypeExprId},
+  id::{DefId, TyId},
   limits::Limits,
-  model::{Keys, ModelBuilder, Shape, TypeParamRef},
+  model::{ModelBuilder, Shape, TypeParamRef},
   options::Options,
   rules::Meanings,
   source::SourceMap,
@@ -197,27 +197,14 @@ pub(crate) struct Types {
   pub(crate) derived: Derived,
   /// What each written instantiation derives: built by coercion, read by the implementation check.
   pub(crate) closure: closure::Closure,
-  /// Saved instantiation context for expanding zero-argument generic type aliases used as
-  /// qualified enum value prefixes during coercion; `None` when the program declares no alias.
-  pub(crate) alias_context: Option<AliasContext>,
+  /// Saved instantiation and bound-checking caches for expanding zero-argument generic type
+  /// aliases used as qualified enum value prefixes during coercion; `None` when the program
+  /// declares no alias.
+  pub(crate) bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
   /// Each `resource-limit` reported, by where it is and its kind: one is said for each written
   /// occurrence and kind, whichever phase meets it there first, and whichever path, a written type,
   /// its bounds, a value, a copy, the closure or a comparison.
   said: BTreeSet<(Spot, Spent)>,
-}
-
-/// Instantiation tables retained across phases only when the program declares at least one type
-/// alias, so coercion can expand fully defaulted generic aliases used as enum prefixes through
-/// the same default-filling, bound-checking and resource-accounting machinery.
-pub(crate) struct AliasContext {
-  /// The least number of type arguments each definition takes, by `DefId`.
-  pub(crate) least: Vec<u32>,
-  /// The roots of every type parameter default.
-  pub(crate) roots: BTreeSet<TypeExprId>,
-  /// The type aliases participating in a cycle.
-  pub(crate) cyclic: BTreeSet<DefId>,
-  /// Built-in keys for bound satisfaction.
-  pub(crate) keys: Keys,
 }
 
 /// Where a report is written: its source, and where its span starts and ends.
@@ -240,7 +227,7 @@ impl Types {
       substitutions: Counter::new(limits.max_substitutions()),
       bound_steps: Counter::new(limits.max_bound_steps()),
       closure: closure::Closure::default(),
-      alias_context: None,
+      bare_aliases: None,
       said: BTreeSet::new(),
       derived: Derived {
         max_depth: limits.max_generic_depth(),
