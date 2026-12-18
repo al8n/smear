@@ -44,10 +44,10 @@ const SHAPES: [&str; 10] = [
 ];
 
 /// What the pipeline does with the shape `name` at `depth`. For a fragment: syn's parse, the walk
-/// for a bare keyword, an item that holds it made writable and printed through the one boundary,
-/// its text parsed back and its tokens compared, and the drops; the door's limit is passed over, so
-/// that a trial can go past it. For `modules`: an item printed inside `depth` modules, past the
-/// boundary's own bound.
+/// for a bare keyword, an item that holds it checked for a group with no delimiter and printed
+/// through the one boundary, its text parsed back and its tokens compared, and the drops; the
+/// door's limit is passed over, so that a trial can go past it. For `modules`: an item printed
+/// inside `depth` modules, past the boundary's own bound.
 fn work(name: &str, depth: usize) {
   if name == "modules" {
     let unit: Item = parse_quote!(
@@ -58,7 +58,7 @@ fn work(name: &str, depth: usize) {
   }
   let (kind, text) = shape(name, depth);
   let text = text.as_str();
-  let mut item: Item = match kind {
+  let item: Item = match kind {
     "expr" => {
       let expr: Expr = syn::parse_str(text).expect("an expression");
       let _ = keyword::bare(&expr);
@@ -75,7 +75,7 @@ fn work(name: &str, depth: usize) {
       parse_quote!(pub const _: () = { let _ = #path; };)
     }
   };
-  assert!(crate::print::materialize(&mut item));
+  assert!(!crate::print::holds_invisible(&item));
   let printed = crate::print::item(&item, 3);
   assert!(printed.ends_with('\n'));
 }

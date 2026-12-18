@@ -962,7 +962,7 @@ fn a_fragment_at_the_limit_prints_on_the_builds_stack() {
   use crate::print::{INDENT, MAX_DEPTH};
   for (shape, argument, text) in shapes(crate::fragment::LIMIT) {
     let (printed, written) = on_stack(|| {
-      let mut item: syn::Item = match argument {
+      let item: syn::Item = match argument {
         "view" => {
           let ty: syn::Type = syn::parse_str(&text).expect("a type");
           syn::parse_quote!(pub type T = #ty;)
@@ -977,7 +977,7 @@ fn a_fragment_at_the_limit_prints_on_the_builds_stack() {
         INDENT.repeat(MAX_DEPTH),
         quote::ToTokens::to_token_stream(&item)
       );
-      assert!(crate::print::materialize(&mut item));
+      assert!(!crate::print::holds_invisible(&item));
       Ok((crate::print::item(&item, MAX_DEPTH), written))
     })
     .unwrap();

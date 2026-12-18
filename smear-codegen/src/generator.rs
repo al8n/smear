@@ -25,7 +25,9 @@ use crate::{CodegenOptions, GenCx, Items, RustType};
 /// prints them as they are, and how deep they nest is the hook's to bound, as with any code a build
 /// script runs. smear-codegen bounds the schema's data it parses itself, `@rust`'s strings. A hook
 /// that turns a schema's strings into Rust, an `@extern` type or a description among them, parses
-/// them with [`fragment::parse`](crate::fragment::parse), under that limit.
+/// them with [`fragment::parse`](crate::fragment::parse), under that limit. An item that holds a
+/// group with no delimiter, which a macro's `$e:expr` leaves and no source spells, is refused as
+/// `smear::codegen::model-error`: build its tokens without one.
 ///
 /// The trait has no generic method, so `&dyn Generator<Options = O>` works.
 pub trait Generator {

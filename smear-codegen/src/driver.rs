@@ -518,9 +518,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
 /// Emits `item`, which a hook returned for `owner`, into `out`, as the items syn parses its tokens
 /// back into: a `syn::Item`'s own, and a vitrina model's through `emit_item`. A model vitrina
 /// refuses, tokens that do not parse as items at all, or an item no source can spell, one that
-/// holds a group with no delimiter among tokens syn keeps as written, are
-/// `smear::codegen::model-error`, and emit nothing; an expression's or a type's such group is made
-/// explicit parentheses ([`print::materialize`](crate::print::materialize)).
+/// holds a group with no delimiter anywhere
+/// ([`print::holds_invisible`](crate::print::holds_invisible)), are `smear::codegen::model-error`,
+/// and emit nothing.
 ///
 /// What parses is printed through [`print::item`](crate::print::item), the one boundary every item
 /// crosses, which keeps an item prettyplease cannot print faithfully as written: no valid item is
@@ -561,16 +561,16 @@ fn emit(
     }
   };
   let (at, message) = match parsed {
-    Ok(mut items) => {
-      if items.iter_mut().all(print::materialize) {
+    Ok(items) => {
+      if !items.iter().any(print::holds_invisible) {
         out.extend(items);
         return;
       }
       (
         definition(model, owner, origin),
         String::from(
-          "this item holds a group with no delimiter among tokens syn keeps as written, a macro's \
-           or another's, which no source spells: its text would read them ungrouped",
+          "this item holds a group with no delimiter, which a macro's `$e:expr` leaves and no \
+           source spells: build its tokens without one",
         ),
       )
     }
