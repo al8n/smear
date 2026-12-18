@@ -1590,6 +1590,13 @@ mod lossless {
     );
     // The pre-existing failures, by check and by the control that shows each: a census, so that a
     // class that moves is read before it is recorded.
+    //
+    // "D4, an empty query after a scalar" left it, six texts at the mixed root: an item's value,
+    // `A`, `1` or `type`, and then `{ }`. The syntactic layer read that empty selection set as
+    // `invalid-syntax` over the whole `{ }`, where the lossless layer reported the `}`; it now
+    // refuses the empty collection at its closer as `unexpected-token`, as the lossless layer does,
+    // so both layers' first error is that `}` and the control reads alike. The class returns to this
+    // list if the control ever differs again.
     let census: Vec<(&str, usize)> = pre_existing
       .iter()
       .map(|(class, failures)| (*class, failures.len()))
@@ -1597,7 +1604,6 @@ mod lossless {
     assert_eq!(
       census,
       [
-        ("D4, an empty query after a scalar", 6),
         ("D5, a field's arguments cut by its object's brace", 12),
         ("D5, an input field's default", 322),
       ],

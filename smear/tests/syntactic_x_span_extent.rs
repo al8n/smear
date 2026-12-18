@@ -78,9 +78,17 @@ const INVALID_ENTRY_FLOOR: usize = 45;
 /// The smallest number of `invalid_` entries the **lexer** accepts.
 const LEXABLE_INVALID_FLOOR: usize = 41;
 /// The smallest number of invalid variants (compact plus padded) that must **recover** into a tree.
-const RECOVERED_VARIANT_FLOOR: usize = 81;
+///
+/// 27 since GraphQLx refuses an empty required collection at once, where the recovering
+/// configuration used to carry on with it: the ten `invalid_*empty*` entries no longer recover into
+/// a tree. It was 81, with 116 variants recovering. The spans of the trees that do recover are
+/// checked as before.
+const RECOVERED_VARIANT_FLOOR: usize = 27;
 /// The smallest number of distinct span-carrying node types the recovered invalid parses reach.
-const RECOVERED_OWNER_FLOOR: usize = 16;
+///
+/// 12 for the same reason, from 16: the recovered trees of the ten `invalid_*empty*` entries are
+/// gone from the sweep.
+const RECOVERED_OWNER_FLOOR: usize = 12;
 
 /// Parses one source through the syntactic GraphQLx document root, fail-fast — the shipped wiring.
 fn parse(src: &str) -> Result<Document<&str>, GraphqlxErrors<&str>> {
