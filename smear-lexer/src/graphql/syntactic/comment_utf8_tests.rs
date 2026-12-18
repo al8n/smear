@@ -699,14 +699,26 @@ fn assert_ceiling_refusal<'a, L, T, Char>(
   assert!(lexer.lex().is_none(), "{label}: the lexer did not latch");
 }
 
+/// Builds an unlatched lexer over `src` and installs `state` via `state_mut`,
+/// so the first item reaches its rule's pre-charge hook even when `state` is
+/// already past its ceiling.
+fn with_pre_spent<'a, L>(src: &'a L::Source, state: L::State) -> L
+where
+  L: tokora::Lexer<'a>,
+{
+  let mut lexer = L::new(src);
+  *lexer.state_mut() = state;
+  lexer
+}
+
 /// A spent token ceiling refuses a whole comment as one item, then latches, so nothing in the
 /// comment's body is ever lexed as source.
 ///
 /// Spent by the third item, after two the ceiling allowed, the comment passes its rule's hook and
-/// the logos adapter's post-scan check refuses it. Spent before the first item, the rule's own hook
-/// refuses it before the callback runs. The token is the whole comment either way, because the
-/// rule's pattern matches it before the hook, and the refusal outranks an ill-formed body's UTF-8
-/// errors.
+/// the logos adapter's post-scan check refuses it. Spent before the first item (installed via
+/// `state_mut` on an unlatched lexer), the rule's own hook refuses it before the callback runs.
+/// The token is the whole comment either way, because the rule's pattern matches it before the
+/// hook, and the refusal outranks an ill-formed body's UTF-8 errors.
 #[test]
 fn a_spent_token_ceiling_refuses_a_whole_comment() {
   // `x` and a space are two items, so a ceiling of two refuses the comment after them.
@@ -725,7 +737,7 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
     "&str after two items",
   );
   assert_ceiling_refusal(
-    LosslessLexer::<&str>::with_state(text, spent),
+    with_pre_spent::<LosslessLexer<&str>>(text, spent),
     0,
     0..end,
     "&str spent",
@@ -749,7 +761,7 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
       after_label,
     );
     assert_ceiling_refusal(
-      LosslessLexer::<&[u8]>::with_state(comment, spent),
+      with_pre_spent::<LosslessLexer<&[u8]>>(comment, spent),
       0,
       0..end,
       spent_label,
@@ -759,7 +771,7 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
   #[cfg(feature = "bytes_1")]
   {
     assert_ceiling_refusal(
-      LosslessLexer::<bytes_1::Bytes>::with_state(LONG_ILL_FORMED_COMMENT, spent),
+      with_pre_spent::<LosslessLexer<bytes_1::Bytes>>(LONG_ILL_FORMED_COMMENT, spent),
       0,
       0..line_end(LONG_ILL_FORMED_COMMENT),
       "Bytes ill-formed spent",
@@ -769,13 +781,13 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
   #[cfg(feature = "hipstr_0_8")]
   {
     assert_ceiling_refusal(
-      LosslessLexer::<hipstr_0_8::HipByt<'_>>::with_state(LONG_ILL_FORMED_COMMENT, spent),
+      with_pre_spent::<LosslessLexer<hipstr_0_8::HipByt<'_>>>(LONG_ILL_FORMED_COMMENT, spent),
       0,
       0..line_end(LONG_ILL_FORMED_COMMENT),
       "HipByt ill-formed spent",
     );
     assert_ceiling_refusal(
-      LosslessLexer::<hipstr_0_8::HipStr<'_>>::with_state(text, spent),
+      with_pre_spent::<LosslessLexer<hipstr_0_8::HipStr<'_>>>(text, spent),
       0,
       0..end,
       "HipStr spent",
@@ -786,25 +798,25 @@ fn a_spent_token_ceiling_refuses_a_whole_comment() {
   {
     let ill_formed_end = line_end(LONG_ILL_FORMED_COMMENT);
     assert_ceiling_refusal(
-      LosslessLexer::<PackBytes>::with_state(LONG_ILL_FORMED_COMMENT, spent),
+      with_pre_spent::<LosslessLexer<PackBytes>>(LONG_ILL_FORMED_COMMENT, spent),
       0,
       0..ill_formed_end,
       "shared Bytes ill-formed spent",
     );
     assert_ceiling_refusal(
-      LosslessLexer::<PackHeapBytes>::with_state(LONG_ILL_FORMED_COMMENT, spent),
+      with_pre_spent::<LosslessLexer<PackHeapBytes>>(LONG_ILL_FORMED_COMMENT, spent),
       0,
       0..ill_formed_end,
       "compact Bytes ill-formed spent",
     );
     assert_ceiling_refusal(
-      LosslessLexer::<PackText>::with_state(text, spent),
+      with_pre_spent::<LosslessLexer<PackText>>(text, spent),
       0,
       0..end,
       "shared Utf8Bytes spent",
     );
     assert_ceiling_refusal(
-      LosslessLexer::<PackHeapText>::with_state(text, spent),
+      with_pre_spent::<LosslessLexer<PackHeapText>>(text, spent),
       0,
       0..end,
       "compact Utf8Bytes spent",
