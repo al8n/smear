@@ -252,32 +252,13 @@ impl Visitor for DeprecatedRequired {
     let complete = occurrence.ty();
     match occurrence.kind() {
       TypeExprKind::Named(NamedTypeExpr { args: written, .. }) => {
-        if let Some(found) = self.judge(model, complete, dense(written.len())) {
-          if let Some(report) =
-            self.report(model, found, complete, Some(written), occurrence.location())
-          {
-            cx.report(report);
-          }
+        let Some(found) = self.judge(model, complete, dense(written.len())) else {
           return;
-        }
-        if let Some(node) = model.occurrence_alias_fill(ty) {
-          let Self {
-            positions,
-            verdicts,
-            derived,
-            ..
-          } = self;
-          if let Some((expanded, own)) = derived.alias_fill_verdict(model, node, |next: TyId| {
-            verdict(model, positions, verdicts, next)
-          }) && let Some(report) = self.report(
-            model,
-            Found::Own(own),
-            expanded,
-            None,
-            occurrence.location(),
-          ) {
-            cx.report(report);
-          }
+        };
+        if let Some(report) =
+          self.report(model, found, complete, Some(written), occurrence.location())
+        {
+          cx.report(report);
         }
       }
       TypeExprKind::Alias(AliasTypeExpr {
@@ -291,7 +272,7 @@ impl Visitor for DeprecatedRequired {
           ..
         } = self;
         let Some((expanded, own)) =
-          derived.alias_verdict(model, ty, alias, complete, written, |next: TyId| {
+          derived.alias_verdict(model, alias, complete, written, |next: TyId| {
             verdict(model, positions, verdicts, next)
           })
         else {
@@ -327,36 +308,17 @@ impl Visitor for DeprecatedRequired {
       return;
     };
     let written = applied.type_args();
-    if let Some(found) = self.judge(model, complete, dense(written.len())) {
-      if let Some(report) = self.report(
-        model,
-        found,
-        complete,
-        Some(written),
-        applied.path_location(),
-      ) {
-        cx.report(report);
-      }
+    let Some(found) = self.judge(model, complete, dense(written.len())) else {
       return;
-    }
-    if let Some(node) = model.application_alias_fill(application) {
-      let Self {
-        positions,
-        verdicts,
-        derived,
-        ..
-      } = self;
-      if let Some((expanded, own)) = derived.alias_fill_verdict(model, node, |next: TyId| {
-        verdict(model, positions, verdicts, next)
-      }) && let Some(report) = self.report(
-        model,
-        Found::Own(own),
-        expanded,
-        None,
-        applied.path_location(),
-      ) {
-        cx.report(report);
-      }
+    };
+    if let Some(report) = self.report(
+      model,
+      found,
+      complete,
+      Some(written),
+      applied.path_location(),
+    ) {
+      cx.report(report);
     }
   }
 }

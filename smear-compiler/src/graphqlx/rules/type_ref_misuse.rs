@@ -205,33 +205,13 @@ impl Visitor for TypeRefMisuse {
       TypeExprKind::Named(NamedTypeExpr { def, args: written }) => {
         if def != type_ref {
           // `TypeRef` takes no type parameter, so only another definition's instantiation is judged.
-          if let Some(found) = self.judge(model, complete, dense(written.len())) {
-            if let Some(report) =
-              self.report(model, found, complete, Some(written), occurrence.location())
-            {
-              cx.report(report);
-            }
+          let Some(found) = self.judge(model, complete, dense(written.len())) else {
             return;
-          }
-          if let Some(node) = model.occurrence_alias_fill(ty) {
-            let Self {
-              positions,
-              reach,
-              verdicts,
-              derived,
-              ..
-            } = self;
-            if let Some((expanded, held)) = derived.alias_fill_verdict(model, node, |next: TyId| {
-              verdict(model, positions, reach, verdicts, next)
-            }) && let Some(report) = self.report(
-              model,
-              Found::Own(held),
-              expanded,
-              None,
-              occurrence.location(),
-            ) {
-              cx.report(report);
-            }
+          };
+          if let Some(report) =
+            self.report(model, found, complete, Some(written), occurrence.location())
+          {
+            cx.report(report);
           }
           return;
         }
@@ -242,26 +222,6 @@ impl Visitor for TypeRefMisuse {
         args: written,
       }) => {
         if alias_is_type_ref(model, alias, type_ref) {
-          if let Some(node) = model.occurrence_alias_fill(ty) {
-            let Self {
-              positions,
-              reach,
-              verdicts,
-              derived,
-              ..
-            } = self;
-            if let Some((expanded, held)) = derived.alias_fill_verdict(model, node, |next: TyId| {
-              verdict(model, positions, reach, verdicts, next)
-            }) && let Some(report) = self.report(
-              model,
-              Found::Own(held),
-              expanded,
-              None,
-              occurrence.location(),
-            ) {
-              cx.report(report);
-            }
-          }
           true
         } else {
           let Self {
@@ -272,7 +232,7 @@ impl Visitor for TypeRefMisuse {
             ..
           } = self;
           if let Some((expanded, held)) =
-            derived.alias_verdict(model, ty, alias, complete, written, |next: TyId| {
+            derived.alias_verdict(model, alias, complete, written, |next: TyId| {
               verdict(model, positions, reach, verdicts, next)
             })
             && let Some(report) = self.report(
@@ -331,37 +291,17 @@ impl Visitor for TypeRefMisuse {
       return;
     };
     let written = applied.type_args();
-    if let Some(found) = self.judge(model, complete, dense(written.len())) {
-      if let Some(report) = self.report(
-        model,
-        found,
-        complete,
-        Some(written),
-        applied.path_location(),
-      ) {
-        cx.report(report);
-      }
+    let Some(found) = self.judge(model, complete, dense(written.len())) else {
       return;
-    }
-    if let Some(node) = model.application_alias_fill(application) {
-      let Self {
-        positions,
-        reach,
-        verdicts,
-        derived,
-        ..
-      } = self;
-      if let Some((expanded, held)) = derived.alias_fill_verdict(model, node, |next: TyId| {
-        verdict(model, positions, reach, verdicts, next)
-      }) && let Some(report) = self.report(
-        model,
-        Found::Own(held),
-        expanded,
-        None,
-        applied.path_location(),
-      ) {
-        cx.report(report);
-      }
+    };
+    if let Some(report) = self.report(
+      model,
+      found,
+      complete,
+      Some(written),
+      applied.path_location(),
+    ) {
+      cx.report(report);
     }
   }
 }

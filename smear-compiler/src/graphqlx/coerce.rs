@@ -2099,11 +2099,9 @@ impl<'p> Coercion<'_, 'p, '_> {
       return;
     }
     let mut alias_checked: BTreeMap<TyId, AliasChecked> = BTreeMap::new();
-    let mut alias_fill_checked: BTreeMap<u32, AliasChecked> = BTreeMap::new();
     let mut cursor_stack: Vec<crate::graphqlx::types::TyCursor> = Vec::new();
     for index in 0..self.builder.type_expr_count() {
-      let id = TypeExprId::new(index);
-      let Some(occurrence) = self.builder.occurrence(id) else {
+      let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
       let Some(ty) = occurrence.ty else {
@@ -2111,40 +2109,12 @@ impl<'p> Coercion<'_, 'p, '_> {
       };
       let at = occurrence.location;
       match occurrence.written {
-        Written::Named(def) => {
-          if self.instantiation(at, def, ty)
-            && at.source() >= self.supplied
-            && let Some(node) = self.builder.occurrence_alias_fill(id)
-          {
-            match self.alias_fill_instantiation_verdict(
-              node,
-              &mut alias_checked,
-              &mut alias_fill_checked,
-              &mut cursor_stack,
-            ) {
-              AliasChecked::Fits => {}
-              AliasChecked::Unfit(def, unfit) => self.report_unfit(at, def, unfit),
-              AliasChecked::Stopped(def, stop) => self.report_unchecked(at, def, stop),
-            }
-          }
-        }
+        Written::Named(def) => self.instantiation(at, def, ty),
         Written::Alias(_) => {
           if at.source() < self.supplied {
             continue;
           }
-          let mut verdict =
-            self.alias_instantiation_verdict(ty, &mut alias_checked, &mut cursor_stack);
-          if matches!(verdict, AliasChecked::Fits)
-            && let Some(node) = self.builder.occurrence_alias_fill(id)
-          {
-            verdict = self.alias_fill_instantiation_verdict(
-              node,
-              &mut alias_checked,
-              &mut alias_fill_checked,
-              &mut cursor_stack,
-            );
-          }
-          match verdict {
+          match self.alias_instantiation_verdict(ty, &mut alias_checked, &mut cursor_stack) {
             AliasChecked::Fits => {}
             AliasChecked::Unfit(def, unfit) => self.report_unfit(at, def, unfit),
             AliasChecked::Stopped(def, stop) => self.report_unchecked(at, def, stop),
@@ -2169,105 +2139,8 @@ impl<'p> Coercion<'_, 'p, '_> {
       else {
         continue;
       };
-      if self.instantiation(at, def, ty)
-        && at.source() >= self.supplied
-        && let Some(node) = self.builder.application_alias_fill(application)
-      {
-        match self.alias_fill_instantiation_verdict(
-          node,
-          &mut alias_checked,
-          &mut alias_fill_checked,
-          &mut cursor_stack,
-        ) {
-          AliasChecked::Fits => {}
-          AliasChecked::Unfit(def, unfit) => self.report_unfit(at, def, unfit),
-          AliasChecked::Stopped(def, stop) => self.report_unchecked(at, def, stop),
-        }
-      }
+      self.instantiation(at, def, ty);
     }
-  }
-
-  /// Memoized iterative post-order DAG walk checking omitted type-alias default slots under
-  /// `root_node` for invalid generic defaults, skipping closed generic slot types already directly
-  /// written elsewhere (reported where written).
-  fn alias_fill_instantiation_verdict(
-    &mut self,
-    root_node: u32,
-    ty_cache: &mut BTreeMap<TyId, AliasChecked>,
-    fill_cache: &mut BTreeMap<u32, AliasChecked>,
-    cursor_stack: &mut Vec<crate::graphqlx::types::TyCursor>,
-  ) -> AliasChecked {
-    if let Some(&cached) = fill_cache.get(&root_node) {
-      return cached;
-    }
-    let settle_node = |this: &mut Self,
-                       node: u32,
-                       ty_cache: &mut BTreeMap<TyId, AliasChecked>,
-                       cursor_stack: &mut Vec<crate::graphqlx::types::TyCursor>|
-     -> Option<AliasChecked> {
-      let Some(fill) = this.builder.alias_fill_node(node) else {
-        return Some(AliasChecked::Fits);
-      };
-      let own_tys: Vec<TyId> = fill.own_tys.to_vec();
-      let has_children = !fill.children.is_empty();
-      for slot_ty in own_tys {
-        if let Some(Shape::Named(def)) = this.builder.ty_shape(slot_ty)
-          && this.builder.type_param_count(def) > 0
-          && this.builder.ty_closed(slot_ty)
-        {
-          let nullable = this.nullable(slot_ty, def);
-          if this.written.contains(&nullable) {
-            continue;
-          }
-        }
-        let verdict = this.alias_instantiation_verdict(slot_ty, ty_cache, cursor_stack);
-        if !matches!(verdict, AliasChecked::Fits) {
-          return Some(verdict);
-        }
-      }
-      if has_children {
-        None
-      } else {
-        Some(AliasChecked::Fits)
-      }
-    };
-    if let Some(answer) = settle_node(self, root_node, ty_cache, cursor_stack) {
-      fill_cache.insert(root_node, answer);
-      return answer;
-    }
-    let mut node_stack: Vec<(u32, usize)> = vec![(root_node, 0)];
-    while let Some(&(node, next)) = node_stack.last() {
-      let child = self
-        .builder
-        .alias_fill_node(node)
-        .and_then(|fill| fill.children.get(next).copied());
-      let Some(child) = child else {
-        fill_cache.insert(node, AliasChecked::Fits);
-        node_stack.pop();
-        continue;
-      };
-      match fill_cache.get(&child).copied() {
-        Some(AliasChecked::Fits) => {
-          if let Some(top) = node_stack.last_mut() {
-            top.1 = next.saturating_add(1);
-          }
-        }
-        Some(hit) => {
-          fill_cache.insert(node, hit);
-          node_stack.pop();
-        }
-        None => match settle_node(self, child, ty_cache, cursor_stack) {
-          Some(answer) => {
-            fill_cache.insert(child, answer);
-          }
-          None => node_stack.push((child, 0)),
-        },
-      }
-    }
-    fill_cache
-      .get(&root_node)
-      .copied()
-      .unwrap_or(AliasChecked::Fits)
   }
 
   /// Checks one closed instantiation `ty` of `def` against `self.recorded`, reusing `self.checked`
@@ -2365,23 +2238,15 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Checks what `def` records under `ty`, written at `at`, when a supplied package writes it, `ty`
   /// is a closed named type of `def`, and `def` records anything: the verdict of `ty`'s nullable
-  /// form, made the first time it is asked and kept, and its one report at `at`. Returns `true`
-  /// when nothing failed (so any omitted-default alias fills under the same occurrence may still
-  /// report).
-  fn instantiation(&mut self, at: Location, def: DefId, ty: TyId) -> bool {
+  /// form, made the first time it is asked and kept, and its one report at `at`.
+  fn instantiation(&mut self, at: Location, def: DefId, ty: TyId) {
     if at.source() < self.supplied || !self.builder.ty_closed(ty) || !self.is_named(ty, def) {
-      return true;
+      return;
     }
     match self.check_instantiation_verdict(def, ty) {
-      Checked::Fits => true,
-      Checked::Unfit(unfit) => {
-        self.report_unfit(at, def, unfit);
-        false
-      }
-      Checked::Stopped(stop) => {
-        self.report_unchecked(at, def, stop);
-        false
-      }
+      Checked::Fits => {}
+      Checked::Unfit(unfit) => self.report_unfit(at, def, unfit),
+      Checked::Stopped(stop) => self.report_unchecked(at, def, stop),
     }
   }
 
@@ -5710,27 +5575,11 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// What a type alias `alias`, used as the prefix of a qualified enum value (so with zero written
-  /// type arguments), expands to: its named definition when it expands to one (filling defaults and
-  /// checking bounds through instantiation's machinery when the alias is parameterized),
-  /// `Unresolved` when its expansion failed, and `Other` otherwise.
+  /// type arguments), expands to: its named definition when it expands to one (expanding through
+  /// instantiation's shared fill table, default-filling, bound-checking and resource-accounting
+  /// machinery for both zero-parameter and generic aliases), `Unresolved` when its expansion
+  /// failed, and `Other` otherwise.
   fn enum_alias(&mut self, alias: DefId, row: u32, path: RawPath, tree: RawTree) -> EnumAlias {
-    if self.builder.type_param_count(alias) == 0 {
-      let Some(aliased) = self.builder.def_aliased(alias) else {
-        return EnumAlias::Unresolved;
-      };
-      let Some(ty) = self
-        .builder
-        .occurrence(aliased)
-        .and_then(|occurrence| occurrence.ty)
-      else {
-        return EnumAlias::Unresolved;
-      };
-      return match self.builder.ty_shape(ty) {
-        Some(Shape::Named(target)) => EnumAlias::Enum(target),
-        Some(Shape::Unresolved) | None => EnumAlias::Unresolved,
-        Some(Shape::List(_) | Shape::Param(_)) => EnumAlias::Other,
-      };
-    }
     if let Some(&cached) = self.enum_aliases.get(&row) {
       return cached;
     }

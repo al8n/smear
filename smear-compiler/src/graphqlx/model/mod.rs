@@ -39,7 +39,6 @@ pub use name::{CanonicalName, Description, Namespace};
 pub(crate) use satisfy::{Keys, Steps};
 pub use schema::{Builtins, Root, RootOperation, Schema};
 pub(crate) use table::Run;
-pub(crate) use ty::AliasFill;
 pub use ty::{
   AliasTypeExpr, NamedTy, NamedTypeExpr, Path, PathRoot, Ty, TyKind, TypeExpr, TypeExprKind,
   TypeParamRef,
@@ -57,9 +56,9 @@ use super::{
   set::ROOT,
 };
 use table::{
-  AliasFillNode, AliasRow, ApplicationRow, BuiltinsRow, ContributionRow, DefRow, ExternRow,
-  FloatRow, IntRow, LiteralRow, MemberRow, ModuleRow, PackageRow, SchemaRow, TyRow, TypeExprRow,
-  TypeParamRow, ValueRow,
+  AliasRow, ApplicationRow, BuiltinsRow, ContributionRow, DefRow, ExternRow, FloatRow, IntRow,
+  LiteralRow, MemberRow, ModuleRow, PackageRow, SchemaRow, TyRow, TypeExprRow, TypeParamRow,
+  ValueRow,
 };
 
 /// What the analyzed packages declare, resolved: the descriptor every consumer reads.
@@ -124,17 +123,6 @@ pub struct Model {
   type_expr_args: Vec<TypeExprId>,
   tys: Vec<TyRow>,
   ty_args: Vec<TyId>,
-  /// Completed types of omitted type-alias parameter slots.
-  alias_fill_tys: Vec<TyId>,
-  /// Child node indices of [`Model::alias_fill_nodes`].
-  alias_fill_children: Vec<u32>,
-  /// Memoized DAG nodes recording omitted type-alias defaults reached during instantiation.
-  alias_fill_nodes: Vec<AliasFillNode>,
-  /// Type occurrences whose expansion filled omitted type-alias defaults, sorted by `TypeExprId`.
-  occurrence_alias_fills: Vec<(TypeExprId, u32)>,
-  /// Directive applications whose default filling triggered omitted type-alias defaults, sorted by
-  /// `ApplicationId`.
-  application_alias_fills: Vec<(ApplicationId, u32)>,
 
   values: Vec<ValueRow>,
   value_items: Vec<ValueId>,
@@ -206,11 +194,6 @@ impl Model {
       type_expr_args: Vec::new(),
       tys: Vec::new(),
       ty_args: Vec::new(),
-      alias_fill_tys: Vec::new(),
-      alias_fill_children: Vec::new(),
-      alias_fill_nodes: Vec::new(),
-      occurrence_alias_fills: Vec::new(),
-      application_alias_fills: Vec::new(),
       values: Vec::new(),
       value_items: Vec::new(),
       map_entries: Vec::new(),

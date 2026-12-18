@@ -145,7 +145,6 @@ use std::{
   collections::{BTreeMap, BTreeSet},
   format,
   string::String,
-  vec,
   vec::Vec,
 };
 
@@ -929,14 +928,8 @@ impl Implementing<'_> {
   /// definition under its arguments, every type occurrence in id order: one verdict for each type,
   /// both nullnesses sharing it, made the first time it is asked and kept.
   fn occurrences(&mut self) {
-    let mut direct_written: Option<BTreeSet<TyId>> = None;
-    let mut alias_fill_occur: BTreeMap<u32, AliasOccur> = BTreeMap::new();
     for index in 0..self.builder.type_expr_count() {
-      self.occurrence(
-        TypeExprId::new(index),
-        &mut direct_written,
-        &mut alias_fill_occur,
-      );
+      self.occurrence(TypeExprId::new(index));
     }
   }
 
@@ -944,12 +937,7 @@ impl Implementing<'_> {
   /// its entries and its members under that type's arguments, and reports at it: two entries, or
   /// two members, of one type, at most one report of each; or a stop, unless the occurrence is an
   /// entry a definition's check stopped at, which reported it.
-  fn occurrence(
-    &mut self,
-    id: TypeExprId,
-    direct_written: &mut Option<BTreeSet<TyId>>,
-    alias_fill_occur: &mut BTreeMap<u32, AliasOccur>,
-  ) {
+  fn occurrence(&mut self, id: TypeExprId) {
     let Some((written, ty, at)) = self
       .builder
       .occurrence(id)
@@ -962,151 +950,29 @@ impl Implementing<'_> {
     };
     match written {
       Written::Named(def) => {
-        let mut reported = false;
-        if matches!(self.builder.ty_shape(ty), Some(Shape::Named(named)) if named == def) {
-          reported = self.check_occurrence_ty(at, ty, def);
+        if !matches!(self.builder.ty_shape(ty), Some(Shape::Named(named)) if named == def) {
+          return;
         }
-        if !reported && let Some(node) = self.builder.occurrence_alias_fill(id) {
-          let verdict = self.alias_fill_occur_verdict(node, direct_written, alias_fill_occur);
-          self.report_alias_occur(at, verdict);
-        }
+        self.check_occurrence_ty(at, ty, def);
       }
-      Written::Alias(_) => {
-        let mut verdict = self.alias_occur_verdict(ty);
-        if matches!(verdict, AliasOccur::Clean)
-          && let Some(node) = self.builder.occurrence_alias_fill(id)
-        {
-          verdict = self.alias_fill_occur_verdict(node, direct_written, alias_fill_occur);
+      Written::Alias(_) => match self.alias_occur_verdict(ty) {
+        AliasOccur::Clean => {}
+        AliasOccur::Required(index) => self.report_made_required(at, index),
+        AliasOccur::RequiredStopped(def, stop) => {
+          let subject = format!(
+            "the arguments `{}`'s fields require under the type arguments it is instantiated with \
+             here",
+            Excerpt(self.builder.def_name(def))
+          );
+          self.report_limit(at, &subject, stop);
         }
-        self.report_alias_occur(at, verdict);
-      }
+        AliasOccur::Meeting(def, list, Twin { earlier, later }) => {
+          self.report_meeting(at, def, list, earlier, later);
+        }
+        AliasOccur::Uncompared(def, stop) => self.report_uncompared(at, def, stop),
+      },
       Written::Param(_) | Written::List(_) | Written::Unresolved => {}
     }
-  }
-
-  /// Reports an `AliasOccur` finding at `at`.
-  fn report_alias_occur(&mut self, at: Location, verdict: AliasOccur) {
-    match verdict {
-      AliasOccur::Clean => {}
-      AliasOccur::Required(index) => self.report_made_required(at, index),
-      AliasOccur::RequiredStopped(def, stop) => {
-        let subject = format!(
-          "the arguments `{}`'s fields require under the type arguments it is instantiated with \
-           here",
-          Excerpt(self.builder.def_name(def))
-        );
-        self.report_limit(at, &subject, stop);
-      }
-      AliasOccur::Meeting(def, list, Twin { earlier, later }) => {
-        self.report_meeting(at, def, list, earlier, later);
-      }
-      AliasOccur::Uncompared(def, stop) => self.report_uncompared(at, def, stop),
-    }
-  }
-
-  /// Memoized iterative post-order DAG walk finding the first occurrence finding under an
-  /// omitted-default alias fill DAG node, skipping directly written generic types (reported where
-  /// written).
-  fn alias_fill_occur_verdict(
-    &mut self,
-    root_node: u32,
-    direct_written: &mut Option<BTreeSet<TyId>>,
-    fill_cache: &mut BTreeMap<u32, AliasOccur>,
-  ) -> AliasOccur {
-    if let Some(&cached) = fill_cache.get(&root_node) {
-      return cached;
-    }
-    let written_set = direct_written.get_or_insert_with(|| {
-      let mut set: BTreeSet<TyId> = BTreeSet::new();
-      for idx in 0..self.builder.type_expr_count() {
-        let Some(occ) = self.builder.occurrence(TypeExprId::new(idx)) else {
-          continue;
-        };
-        if let (Written::Named(def), Some(occ_ty)) = (occ.written, occ.ty)
-          && self.builder.type_param_count(def) > 0
-        {
-          set.insert(occ_ty);
-          if self.builder.ty_non_null(occ_ty)
-            && let Some(nullable) =
-              self
-                .builder
-                .find_named(def, self.builder.ty_args(occ_ty), false)
-          {
-            set.insert(nullable);
-          }
-        }
-      }
-      set
-    });
-    let settle_node =
-      |this: &mut Self, node: u32, written_set: &BTreeSet<TyId>| -> Option<AliasOccur> {
-        let Some(fill) = this.builder.alias_fill_node(node) else {
-          return Some(AliasOccur::Clean);
-        };
-        let own_tys: Vec<TyId> = fill.own_tys.to_vec();
-        let has_children = !fill.children.is_empty();
-        for slot_ty in own_tys {
-          if written_set.contains(&slot_ty) {
-            continue;
-          }
-          if let Some(Shape::Named(def)) = this.builder.ty_shape(slot_ty)
-            && this.builder.ty_non_null(slot_ty)
-            && let Some(nullable) =
-              this
-                .builder
-                .find_named(def, this.builder.ty_args(slot_ty), false)
-            && written_set.contains(&nullable)
-          {
-            continue;
-          }
-          let verdict = this.alias_occur_verdict(slot_ty);
-          if !matches!(verdict, AliasOccur::Clean) {
-            return Some(verdict);
-          }
-        }
-        if has_children {
-          None
-        } else {
-          Some(AliasOccur::Clean)
-        }
-      };
-    if let Some(answer) = settle_node(self, root_node, written_set) {
-      fill_cache.insert(root_node, answer);
-      return answer;
-    }
-    let mut node_stack: Vec<(u32, usize)> = vec![(root_node, 0)];
-    while let Some(&(node, next)) = node_stack.last() {
-      let child = self
-        .builder
-        .alias_fill_node(node)
-        .and_then(|fill| fill.children.get(next).copied());
-      let Some(child) = child else {
-        fill_cache.insert(node, AliasOccur::Clean);
-        node_stack.pop();
-        continue;
-      };
-      match fill_cache.get(&child).copied() {
-        Some(AliasOccur::Clean) => {
-          if let Some(top) = node_stack.last_mut() {
-            top.1 = next.saturating_add(1);
-          }
-        }
-        Some(hit) => {
-          fill_cache.insert(node, hit);
-          node_stack.pop();
-        }
-        None => match settle_node(self, child, written_set) {
-          Some(answer) => {
-            fill_cache.insert(child, answer);
-          }
-          None => node_stack.push((child, 0)),
-        },
-      }
-    }
-    fill_cache
-      .get(&root_node)
-      .copied()
-      .unwrap_or(AliasOccur::Clean)
   }
 
   /// Checks one generic instantiation `ty` of `def` without reporting, returning its first
@@ -1221,11 +1087,11 @@ impl Implementing<'_> {
   }
 
   /// Checks `ty`, an instantiation of `def` reached at `at`, for latent required arguments and
-  /// duplicate `implements` entries or union members. Returns `true` if anything was reported.
-  fn check_occurrence_ty(&mut self, at: Location, ty: TyId, def: DefId) -> bool {
-    let mut reported = self.required_by(at, ty, def);
+  /// duplicate `implements` entries or union members.
+  fn check_occurrence_ty(&mut self, at: Location, ty: TyId, def: DefId) {
+    self.required_by(at, ty, def);
     let Some(listed) = self.listed(def) else {
-      return reported;
+      return;
     };
     match self.verdict(ty, def, listed) {
       Verdict::Compared(Comparison { entries, members }) => {
@@ -1235,7 +1101,6 @@ impl Implementing<'_> {
         }) = entries
         {
           self.report_meeting(at, def, List::Implements, first, later);
-          reported = true;
         }
         if let Some(Twin {
           earlier: first,
@@ -1243,23 +1108,17 @@ impl Implementing<'_> {
         }) = members
         {
           self.report_meeting(at, def, List::Members, first, later);
-          reported = true;
         }
       }
       // Said once for each kind at the entry, whichever check of it stopped there first.
-      Verdict::Stopped(stop) => {
-        self.report_uncompared(at, def, stop);
-        reported = true;
-      }
+      Verdict::Stopped(stop) => self.report_uncompared(at, def, stop),
     }
-    reported
   }
 
   /// Reports, at `at`, an occurrence of `ty`, an instantiation of `def`, the first argument a field
   /// of `def` adds beside its interface's field's that `ty` makes required, or the stop that left it
-  /// unknown: what `made` keeps for the type, made the first time it is asked. Returns `true` if
-  /// anything was reported.
-  fn required_by(&mut self, at: Location, ty: TyId, def: DefId) -> bool {
+  /// unknown: what `made` keeps for the type, made the first time it is asked.
+  fn required_by(&mut self, at: Location, ty: TyId, def: DefId) {
     // The run of `def`'s latent arguments: most definitions have none, and are passed by at once.
     let from = self
       .latent
@@ -1268,7 +1127,7 @@ impl Implementing<'_> {
       .latent
       .partition_point(|latent: &Latent| latent.def <= def);
     if from == to {
-      return false;
+      return;
     }
     let made = match self.made.get(&ty) {
       Some(&known) => known,
@@ -1279,11 +1138,8 @@ impl Implementing<'_> {
       }
     };
     match made {
-      Made::Nothing => false,
-      Made::Required(index) => {
-        self.report_made_required(at, index);
-        true
-      }
+      Made::Nothing => {}
+      Made::Required(index) => self.report_made_required(at, index),
       Made::Stopped(stop) => {
         let subject = format!(
           "the arguments `{}`'s fields require under the type arguments it is instantiated with \
@@ -1291,7 +1147,6 @@ impl Implementing<'_> {
           Excerpt(self.builder.def_name(def))
         );
         self.report_limit(at, &subject, stop);
-        true
       }
     }
   }

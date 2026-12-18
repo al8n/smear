@@ -96,7 +96,7 @@
 //! interned and nothing is reported. When `reached` holds nothing, `runtime` is not walked. Both
 //! are least sets, so the answer depends on no order.
 
-use std::{collections::BTreeSet, vec, vec::Vec};
+use std::{vec, vec::Vec};
 
 use tokora::diagnostic::Location;
 
@@ -155,8 +155,6 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
   let mut defs: Vec<DefId> = Vec::new();
   let mut written: Vec<TypeExprId> = Vec::new();
   let mut expr_stack: Vec<TypeExprId> = Vec::new();
-  let mut fill_seen: BTreeSet<u32> = BTreeSet::new();
-  let mut fill_stack: Vec<u32> = Vec::new();
 
   // Every type a type-system directive writes.
   for index in 0..builder.def_count() {
@@ -172,8 +170,6 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
             builder,
             occurrence,
             &mut expr_stack,
-            &mut fill_seen,
-            &mut fill_stack,
             &mut seen,
             &mut types,
             &mut reached,
@@ -193,22 +189,10 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
           builder,
           argument,
           &mut expr_stack,
-          &mut fill_seen,
-          &mut fill_stack,
           &mut seen,
           &mut types,
           &mut reached,
           &mut defs,
-        );
-      }
-      if let Some(node) = builder.application_alias_fill(application) {
-        reach_alias_fill(
-          builder,
-          node,
-          &mut fill_seen,
-          &mut fill_stack,
-          &mut seen,
-          &mut types,
         );
       }
     }
@@ -247,8 +231,6 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
           builder,
           occurrence,
           &mut expr_stack,
-          &mut fill_seen,
-          &mut fill_stack,
           &mut seen,
           &mut types,
           &mut reached,
@@ -260,50 +242,13 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
   reached
 }
 
-/// Pushes every omitted-default slot type in the alias fill DAG rooted at `root_node` onto
-/// `types`, visiting each DAG node once.
-fn reach_alias_fill(
-  builder: &ModelBuilder,
-  root_node: u32,
-  fill_seen: &mut BTreeSet<u32>,
-  fill_stack: &mut Vec<u32>,
-  seen: &mut [bool],
-  types: &mut Vec<TyId>,
-) {
-  if !fill_seen.insert(root_node) {
-    return;
-  }
-  fill_stack.clear();
-  fill_stack.push(root_node);
-  while let Some(node) = fill_stack.pop() {
-    let Some(fill) = builder.alias_fill_node(node) else {
-      continue;
-    };
-    for &slot_ty in fill.own_tys {
-      push(seen, types, slot_ty);
-    }
-    for &child in fill.children {
-      if fill_seen.insert(child) {
-        fill_stack.push(child);
-      }
-    }
-  }
-}
-
 /// Walks the written type expression tree rooted at `root`, marks every user-defined type alias it
-/// names as metadata-reached, and queues the complete types of written and omitted alias arguments
-/// (including arguments erased by alias substitution) so equivalent spellings reach the same
-/// metadata set.
-#[allow(
-  clippy::too_many_arguments,
-  reason = "borrows the metadata closure scratch tables from reached() without reallocating"
-)]
+/// names as metadata-reached, and queues the complete types of written alias arguments (including
+/// arguments erased by alias substitution) so equivalent spellings reach the same metadata set.
 fn reach_written_aliases(
   builder: &ModelBuilder,
   root: TypeExprId,
   stack: &mut Vec<TypeExprId>,
-  fill_seen: &mut BTreeSet<u32>,
-  fill_stack: &mut Vec<u32>,
   seen: &mut [bool],
   types: &mut Vec<TyId>,
   reached: &mut [bool],
@@ -312,9 +257,6 @@ fn reach_written_aliases(
   stack.clear();
   stack.push(root);
   while let Some(id) = stack.pop() {
-    if let Some(node) = builder.occurrence_alias_fill(id) {
-      reach_alias_fill(builder, node, fill_seen, fill_stack, seen, types);
-    }
     let Some(occurrence) = builder.occurrence(id) else {
       continue;
     };
@@ -383,8 +325,6 @@ fn used(builder: &ModelBuilder, reached: &[bool]) -> Vec<Option<Location>> {
     looked: vec![false; builder.ty_count() as usize],
     stack: Vec::new(),
     expr_stack: Vec::new(),
-    fill_seen: BTreeSet::new(),
-    fill_stack: Vec::new(),
     queue: Vec::new(),
     flooded: false,
   };
@@ -441,10 +381,6 @@ struct Walk<'a> {
   stack: Vec<TyId>,
   /// Scratch stack for walking written occurrences for aliases.
   expr_stack: Vec<TypeExprId>,
-  /// Omitted-default alias fill DAG nodes already walked from runtime.
-  fill_seen: BTreeSet<u32>,
-  /// Scratch stack for walking omitted-default alias fill DAG nodes.
-  fill_stack: Vec<u32>,
   /// Each definition the walk made runtime, with where that reach entered, in that order, each
   /// read in turn, first in, first out.
   queue: Vec<(DefId, Location)>,
@@ -473,32 +409,13 @@ impl Walk<'_> {
   }
 
   /// Marks every metadata-reached type alias named anywhere in the written occurrence tree rooted
-  /// at `root` as runtime, and follows the complete types of written and omitted alias arguments
-  /// (including arguments erased by alias substitution), with `at` as their entry.
+  /// at `root` as runtime, and follows the complete types of written alias arguments (including
+  /// arguments erased by alias substitution), with `at` as their entry.
   fn walk_written_aliases(&mut self, root: TypeExprId, at: Location, own: Option<DefId>) {
     let builder = self.builder;
     self.expr_stack.clear();
     self.expr_stack.push(root);
     while let Some(id) = self.expr_stack.pop() {
-      if let Some(node) = builder.occurrence_alias_fill(id)
-        && self.fill_seen.insert(node)
-      {
-        self.fill_stack.clear();
-        self.fill_stack.push(node);
-        while let Some(cur) = self.fill_stack.pop() {
-          let Some(fill) = builder.alias_fill_node(cur) else {
-            continue;
-          };
-          for &slot_ty in fill.own_tys {
-            self.walk(slot_ty, at, own);
-          }
-          for &child in fill.children {
-            if self.fill_seen.insert(child) {
-              self.fill_stack.push(child);
-            }
-          }
-        }
-      }
       let Some(occurrence) = builder.occurrence(id) else {
         continue;
       };

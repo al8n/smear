@@ -201,15 +201,12 @@ pub(crate) fn instantiate(
     alias_slots: Vec::new(),
     alias_slot_cache: BTreeMap::new(),
     alias_occurrence_slots: BTreeMap::new(),
-    alias_fill_cache: BTreeMap::new(),
-    fill_children: Vec::new(),
     progress: BTreeSet::new(),
     frames: Vec::new(),
     values: Vec::new(),
     key: Vec::new(),
     library: false,
     in_default: false,
-    record_fills: has_aliases,
   };
   typing.trees();
   if typing.has_aliases {
@@ -221,7 +218,6 @@ pub(crate) fn instantiate(
   typing.complete_applications();
   typing.application_bounds(&mut judging);
   if typing.has_aliases {
-    typing.builder.sort_alias_fills();
     typing.types.bare_aliases = Some(BareAliases {
       least: typing.least,
       cyclic: typing.cyclic,
@@ -234,9 +230,9 @@ pub(crate) fn instantiate(
 }
 
 /// Reusable instantiation and bound-checking caches transferred from instantiation to coercion
-/// when the program declares at least one type alias, so zero-argument generic enum-prefix aliases
-/// share the same fill table, pooled slots, bound verdicts and resource budgets without double
-/// charging.
+/// when the program declares at least one type alias, so zero-argument enum-prefix aliases (both
+/// zero-parameter and fully defaulted generic aliases) share the same fill table, pooled slots,
+/// bound verdicts and resource budgets without double charging.
 pub(crate) struct BareAliases {
   least: Vec<u32>,
   cyclic: BTreeSet<DefId>,
@@ -273,15 +269,12 @@ pub(crate) fn expand_bare_alias(
     alias_slots: core::mem::take(&mut bare.alias_slots),
     alias_slot_cache: core::mem::take(&mut bare.alias_slot_cache),
     alias_occurrence_slots: BTreeMap::new(),
-    alias_fill_cache: BTreeMap::new(),
-    fill_children: Vec::new(),
     progress: BTreeSet::new(),
     frames: Vec::new(),
     values: Vec::new(),
     key: Vec::new(),
     library: at.source() < supplied,
     in_default: false,
-    record_fills: false,
   };
   typing.push(Of::BareAlias(alias, at), None);
   typing.walk();
@@ -902,8 +895,6 @@ struct Visit {
   /// `None` when it is typed for its own sake; otherwise it is a node of a default substituted for
   /// the occurrence at this position on the frame stack, whose slots its parameters read.
   owner: Option<u32>,
-  /// Where its own fill-child nodes start on `fill_children` once filling or expanding begins.
-  fills_start: u32,
   /// What it is doing.
   step: Step,
 }
@@ -988,11 +979,6 @@ struct Typing<'p> {
   alias_slot_cache: BTreeMap<Box<[u32]>, PoolRange>,
   /// Each written occurrence of a bounded alias, with its complete slot list in `alias_slots`.
   alias_occurrence_slots: BTreeMap<TypeExprId, PoolRange>,
-  /// Each fill-table key's memoized omitted-alias-default DAG node in the model, when any omitted
-  /// alias default was filled during that key's expansion or default filling.
-  alias_fill_cache: BTreeMap<Box<[u32]>, Option<u32>>,
-  /// Child `AliasFillNode` indices collected by nested substituted frames.
-  fill_children: Vec<u32>,
   /// The fills in progress, each as its definition, how many arguments the occurrence being filled
   /// writes, and the slot: exactly the keys of the fill frames on the stack.
   progress: BTreeSet<FillKey>,
@@ -1006,8 +992,6 @@ struct Typing<'p> {
   library: bool,
   /// Whether the tree being typed is a type parameter's default.
   in_default: bool,
-  /// Whether omitted alias default DAG nodes are recorded into the model.
-  record_fills: bool,
 }
 
 impl Typing<'_> {
@@ -1031,7 +1015,6 @@ impl Typing<'_> {
   fn tree(&mut self, root: TypeExprId) {
     self.frames.clear();
     self.values.clear();
-    self.fill_children.clear();
     self.push(Of::Occurrence(root), None);
     self.walk();
   }
@@ -1054,13 +1037,11 @@ impl Typing<'_> {
   /// of a default substituted for the occurrence at `owner` on the frame stack.
   fn push(&mut self, of: Of, owner: Option<u32>) {
     let start = dense(self.values.len());
-    let fills_start = dense(self.fill_children.len());
     self.frames.push(Frame::Visit(Visit {
       of,
       start,
       next: 0,
       owner,
-      fills_start,
       step: Step::Children,
     }));
   }
@@ -1284,16 +1265,10 @@ impl Typing<'_> {
         {
           self.alias_occurrence_slots.insert(id, range);
         }
-        if self.record_fills
-          && let Some(&Some(node)) = self.alias_fill_cache.get(self.key.as_slice())
-        {
-          self.attach_fill_node(visit, node);
-        }
         self.alias_typed(visit, seen, expanded);
       }
       Some(Err(failure)) => self.failed(visit, seen, def, failure),
       None => {
-        let fills_start = dense(self.fill_children.len());
         if seen.args < count {
           let missing = count.saturating_sub(seen.args);
           if let Err(reason) = self.charge(missing) {
@@ -1307,14 +1282,12 @@ impl Typing<'_> {
           let slots = self.values.len().saturating_add(missing as usize);
           self.values.resize(slots, None);
           self.set_top(Visit {
-            fills_start,
             step: Step::Filling(seen.args),
             ..visit
           });
         } else {
           let at = dense(self.frames.len().saturating_sub(1));
           self.set_top(Visit {
-            fills_start,
             step: Step::Expanding,
             ..visit
           });
@@ -1328,8 +1301,8 @@ impl Typing<'_> {
 
   /// Finishes `visit`, a type alias whose aliased type's substituted expansion has completed on
   /// top of the value stack: records its complete slots when it has bounds, caches the expansion
-  /// in the fill table, records any omitted-default fill DAG node, applies the occurrence's own
-  /// `!`, and records any closed generic instantiation under the definition the expansion names.
+  /// in the fill table, applies the occurrence's own `!`, and records any closed generic
+  /// instantiation under the definition the expansion names.
   fn expanded(&mut self, visit: Visit) {
     let expanded = self.values.pop().flatten();
     let Some(seen) = self.seen_of(visit.of) else {
@@ -1341,17 +1314,10 @@ impl Typing<'_> {
     let Some(expanded) = expanded else {
       return self.unusable(visit);
     };
-    let count = self.builder.type_param_count(def);
-    let from = visit.start as usize;
-    let to = from.saturating_add(count as usize);
-    let mut own_tys: Vec<TyId> = Vec::new();
-    if self.record_fills && seen.args < count {
-      let omitted_from = from.saturating_add(seen.args as usize);
-      if let Some(slice) = self.values.get(omitted_from..to) {
-        own_tys.extend(slice.iter().flatten().copied());
-      }
-    }
     if !self.builder.def_bounds(def).is_empty() {
+      let count = self.builder.type_param_count(def);
+      let from = visit.start as usize;
+      let to = from.saturating_add(count as usize);
       let start = dense(self.alias_slots.len());
       if let Some(slice) = self.values.get(from..to) {
         self.alias_slots.extend(slice.iter().flatten().copied());
@@ -1371,66 +1337,7 @@ impl Typing<'_> {
       }
     }
     self.store(def, visit.start, seen.args, Ok(expanded));
-    if self.record_fills {
-      self.finish_fill_node(visit, Some(def), seen.args, &own_tys, !self.library);
-    }
     self.alias_typed(visit, seen, expanded);
-  }
-
-  /// Attaches an omitted-default alias fill DAG node to `visit`'s parent frame or top-level
-  /// occurrence/application.
-  fn attach_fill_node(&mut self, visit: Visit, node: u32) {
-    match visit.owner {
-      Some(_) => self.fill_children.push(node),
-      None => match visit.of {
-        Of::Occurrence(id) => self.builder.record_occurrence_alias_fill(id, node),
-        Of::Application(application) => {
-          self
-            .builder
-            .record_application_alias_fill(application, node);
-        }
-        Of::BareAlias(..) => {}
-      },
-    }
-  }
-
-  /// Finalizes any omitted-default alias fill DAG node for `visit` from `own_tys` and the child
-  /// nodes pushed since `visit.fills_start`, caching under `self.key` when `store_key` is true.
-  fn finish_fill_node(
-    &mut self,
-    visit: Visit,
-    alias: Option<DefId>,
-    written: u32,
-    own_tys: &[TyId],
-    store_key: bool,
-  ) {
-    let start = visit.fills_start as usize;
-    let mut children: Vec<u32> = if start < self.fill_children.len() {
-      self.fill_children.drain(start..).collect()
-    } else {
-      Vec::new()
-    };
-    if own_tys.is_empty() && children.is_empty() {
-      if store_key {
-        self
-          .alias_fill_cache
-          .insert(Box::from(self.key.as_slice()), None);
-      }
-      return;
-    }
-    if children.len() > 1 {
-      children.sort_unstable();
-      children.dedup();
-    }
-    let node = self
-      .builder
-      .push_alias_fill_node(alias, written, own_tys, &children);
-    if store_key {
-      self
-        .alias_fill_cache
-        .insert(Box::from(self.key.as_slice()), Some(node));
-    }
-    self.attach_fill_node(visit, node);
   }
 
   /// Completes `visit`, an occurrence of a type alias whose expansion before the occurrence's own
@@ -1645,14 +1552,7 @@ impl Typing<'_> {
     );
     self.key_of(def, visit.start, seen.args);
     match self.table.get(self.key.as_slice()).copied() {
-      Some(Ok(nullable)) => {
-        if self.record_fills
-          && let Some(&Some(node)) = self.alias_fill_cache.get(self.key.as_slice())
-        {
-          self.attach_fill_node(visit, node);
-        }
-        self.typed(visit, seen, def, nullable);
-      }
+      Some(Ok(nullable)) => self.typed(visit, seen, def, nullable),
       Some(Err(failure)) => self.failed(visit, seen, def, failure),
       None => {
         // The charge pays for the slots before they are made, so a fill that fails at once leaves
@@ -1666,11 +1566,9 @@ impl Typing<'_> {
           self.store(def, visit.start, seen.args, Err(failure));
           return self.failed(visit, seen, def, failure);
         }
-        let fills_start = dense(self.fill_children.len());
         let slots = self.values.len().saturating_add(missing as usize);
         self.values.resize(slots, None);
         self.set_top(Visit {
-          fills_start,
           step: Step::Filling(seen.args),
           ..visit
         });
@@ -1802,15 +1700,11 @@ impl Typing<'_> {
       Ok(nullable) => {
         if filled {
           self.store(def, visit.start, seen.args, Ok(nullable));
-          if self.record_fills {
-            self.finish_fill_node(visit, None, seen.args, &[], !self.library);
-          }
         }
         self.typed(visit, seen, def, nullable);
       }
       Err(limit) => {
         if filled {
-          self.fill_children.truncate(visit.fills_start as usize);
           let failure = Failure {
             reason: Reason::Limit(limit),
             param: Some(count),
@@ -1894,9 +1788,6 @@ impl Typing<'_> {
           Step::Children | Step::Waiting(_) => Some(0),
         },
       };
-      if matches!(visit.step, Step::Filling(_) | Step::Expanding) {
-        self.fill_children.truncate(visit.fills_start as usize);
-      }
       if let (Step::Filling(_) | Step::Expanding, Some(def), Some(seen)) = (visit.step, def, seen) {
         self.store(def, visit.start, seen.args, Err(failure));
       }
@@ -2003,7 +1894,6 @@ impl Typing<'_> {
       self.in_default = false;
       self.frames.clear();
       self.values.clear();
-      self.fill_children.clear();
       self.push(Of::Application(application), None);
       // Its written type arguments' types, each typed as an occurrence, are its first slots.
       for &arg in self.builder.application_type_args(application) {

@@ -97,13 +97,12 @@ use super::{
   order,
   schema::{Root, RootOperation},
   table::{
-    AliasFillNode, AliasRow, ApplicationRow, BUILTIN_DIRECTIVES, BUILTIN_TYPES, BuiltinsRow,
-    ContributionRow, DefRow, DescriptionRow, ExternRow, FloatRow, IntRow, KIND_ALIAS, KIND_LIST,
-    KIND_NAMED, KIND_PARAM, KIND_UNRESOLVED, LiteralRow, MemberRow, ModuleRow, NO_DEF, PackageRow,
-    PathRow, Run, TyRow, TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL,
-    VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL,
-    VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED,
-    ValueRow,
+    AliasRow, ApplicationRow, BUILTIN_DIRECTIVES, BUILTIN_TYPES, BuiltinsRow, ContributionRow,
+    DefRow, DescriptionRow, ExternRow, FloatRow, IntRow, KIND_ALIAS, KIND_LIST, KIND_NAMED,
+    KIND_PARAM, KIND_UNRESOLVED, LiteralRow, MemberRow, ModuleRow, NO_DEF, PackageRow, PathRow,
+    Run, TyRow, TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL, VALUE_BYTES,
+    VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL, VALUE_MAP,
+    VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED, ValueRow,
   },
   ty::PathRoot,
   value::{LiteralKind, ObjectEntry},
@@ -1534,56 +1533,6 @@ impl ModelBuilder {
   /// while the model was written.
   fn apply_marks(&mut self) {
     self.model.mark(&self.marks);
-  }
-
-  /// Appends one memoized node to the omitted-default alias fill DAG and returns its node index.
-  pub(crate) fn push_alias_fill_node(
-    &mut self,
-    alias: Option<DefId>,
-    written: u32,
-    own_tys: &[TyId],
-    children: &[u32],
-  ) -> u32 {
-    let own_tys = append(&mut self.model.alias_fill_tys, own_tys);
-    let children = append(&mut self.model.alias_fill_children, children);
-    let id = dense(self.model.alias_fill_nodes.len());
-    self.model.alias_fill_nodes.push(AliasFillNode {
-      alias,
-      written,
-      own_tys,
-      children,
-    });
-    id
-  }
-
-  /// Associates a type occurrence with its omitted-default alias fill DAG node.
-  pub(crate) fn record_occurrence_alias_fill(&mut self, id: TypeExprId, node: u32) {
-    self.model.occurrence_alias_fills.push((id, node));
-  }
-
-  /// Associates a directive application with its omitted-default alias fill DAG node.
-  pub(crate) fn record_application_alias_fill(&mut self, id: ApplicationId, node: u32) {
-    self.model.application_alias_fills.push((id, node));
-  }
-
-  /// Sorts the recorded occurrence and application alias fill lookup tables for binary search.
-  pub(crate) fn sort_alias_fills(&mut self) {
-    self
-      .model
-      .occurrence_alias_fills
-      .sort_unstable_by_key(|&(id, _): &(TypeExprId, u32)| id);
-    self
-      .model
-      .occurrence_alias_fills
-      .dedup_by_key(|(id, _): &mut (TypeExprId, u32)| *id);
-    self
-      .model
-      .application_alias_fills
-      .sort_unstable_by_key(|&(id, _): &(ApplicationId, u32)| id);
-    self
-      .model
-      .application_alias_fills
-      .dedup_by_key(|(id, _): &mut (ApplicationId, u32)| *id);
   }
 }
 
