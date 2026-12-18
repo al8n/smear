@@ -82,6 +82,19 @@ UMBRELLA = "smear"
 # features `smear` forwards under names that are not its own: see `EQ_TWIN`.
 MEMBERS = ("smear-lexer", "smear-parser", "smear-compiler", "graphql-proto")
 
+# Members that `smear` does not mount: it does not depend on them, so it forwards none of their
+# features and asserts none of their witnesses. This is the third kind of member beside the mounted
+# (`MEMBERS`) and the featureless (`EXEMPT_MEMBERS` in `ci/feature_reachability.py`). Each entry
+# carries the reason it is unmounted, and is checked both ways: `check_unmounted` in
+# `ci/feature_reachability.py`, which reads this literal with `read_constant`, refuses an entry for a
+# member `smear` depends on, for a name that is no workspace member or has no feature, and for an
+# empty reason; the planner's C4 admits an unmounted member's features, and its C6 refuses an entry
+# that is mounted. An unmounted member has no pair, no probe and no leg.
+UNMOUNTED = {
+  "graphql-http-proto": "the GraphQL server machine; the facade mounts it as `smear::http` (design "
+  "§17.6) in O2, once the owner decides to publish it, and O2 removes this entry in that commit",
+}
+
 # THE ONLY ESCAPE FROM BEING ASSERTED IS TO NAME A DIFFERENT TWIN, never to be left out.
 #
 # This used to be `EQ_EXEMPT`, a table of pairs to SKIP, and it had one entry: `smear-schema/build`,
@@ -181,6 +194,35 @@ def die(message: str) -> None:
   raise SystemExit(1)
 
 
+def umbrella_closure(meta: dict) -> set[str]:
+  """The workspace members `smear` depends on, directly or through another member.
+
+  The closure of `smear`'s normal dependencies, optional ones included, over the workspace's
+  members, from one `cargo metadata --no-deps`: each member's declared dependencies are matched by
+  package name. A member that a mounted member depends on is in every dependent's graph, so it is
+  mounted too, and `UNMOUNTED` may not name it.
+
+  `ci/feature_reachability.py` holds a copy that its selftest plants against. One gate never runs
+  another's code, so the two are kept in step by reading them side by side.
+  """
+  ids = set(meta["workspace_members"])
+  members = {p["name"]: p for p in meta["packages"] if p["id"] in ids}
+  closure: set[str] = set()
+  pending = [UMBRELLA]
+  while pending:
+    package = members.get(pending.pop())
+    if package is None:
+      continue
+    for dependency in package["dependencies"]:
+      if dependency.get("kind") is not None:
+        continue
+      name = dependency["name"]
+      if name in members and name != UMBRELLA and name not in closure:
+        closure.add(name)
+        pending.append(name)
+  return closure
+
+
 def metadata(manifest: pathlib.Path) -> dict:
   out = subprocess.run(
     ["cargo", "metadata", "--no-deps", "--format-version", "1",
@@ -207,12 +249,23 @@ def plan(workspace_manifest: pathlib.Path, fixture_manifest: pathlib.Path) -> in
 
   # C4 — a member that gained public API and is not in MEMBERS would be unchecked. Derived: any
   # workspace member with a `[features]` table other than the umbrella and the three tripwires.
-  known = set(MEMBERS) | {UMBRELLA, "smear-smoke", "smear-noatomic", "source-census"}
+  known = (set(MEMBERS) | set(UNMOUNTED)
+           | {UMBRELLA, "smear-smoke", "smear-noatomic", "source-census"})
   unknown = sorted(n for n, p in pkgs.items()
                    if n not in known and [f for f in p["features"] if f != "default"])
   if unknown:
     die(f"workspace members with features that this gate does not know about: {unknown}. "
-        f"Add them to MEMBERS, with a probe if they carry a gated public path.")
+        f"Add them to MEMBERS, with a probe if they carry a gated public path, or to UNMOUNTED, "
+        f"with the reason `smear` does not mount them.")
+
+  # C6 — an UNMOUNTED entry is a member `smear` does not depend on. One that is in MEMBERS, or that
+  # `smear` reaches through another member, is in every dependent's graph: its features are
+  # forwarded and asserted, and it needs pairs, not an exemption. The closure is a copy of
+  # `ci/feature_reachability.py`'s `umbrella_closure`, which is where it is planted.
+  closure = umbrella_closure(ws)
+  mounted = sorted(n for n in UNMOUNTED if n in MEMBERS or n in closure)
+  if mounted:
+    die("; ".join(f"`{n}` is mounted; it needs pairs, not an exemption" for n in mounted))
 
   # C2 — the EQ family, total over cargo's own view of every member feature. Every pair gets a
   # twin; none is skipped. `eq_pairs` carries the twin so a caller cannot re-derive it wrongly.
