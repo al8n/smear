@@ -146,14 +146,14 @@ fn every_form_binds_what_it_names() {
       ("extra/x.graphqlx", "scalar Extra\n"),
     ],
   );
-  let client = "use ~::store::Entry\nuse ~::store::Video as Clip\n\
+  let client = "use ~::store::Entry\nuse ~::store::Stock as Cart\n\
                 use ^::geo::{Point, Circle as Round}\nuse ^::geo::shape\nuse ~::store\nuse ^::geo\n\
                 use ..::store::*\n";
   let root = directory(
     "app",
     &[
       ("schema.graphqlx", "scalar Top\n"),
-      ("store/a.graphqlx", "scalar Entry\nscalar Video\n"),
+      ("store/a.graphqlx", "scalar Entry\nscalar Stock\n"),
       ("client/b.graphqlx", client),
     ],
   )
@@ -169,8 +169,8 @@ fn every_form_binds_what_it_names() {
     &[
       ("Entry", Some("^::app::store::Entry")),
       // An alias renames; the glob gives the name itself.
-      ("Clip", Some("^::app::store::Video")),
-      ("Video", Some("^::app::store::Video")),
+      ("Cart", Some("^::app::store::Stock")),
+      ("Stock", Some("^::app::store::Stock")),
       ("Point", Some("^::geo::Point")),
       ("Round", Some("^::geo::Circle")),
       ("Circle", None),
@@ -1008,7 +1008,7 @@ fn a_package_name_answers_a_use_of_it_alone_and_last() {
 
 #[test]
 fn a_string_source_names_the_module_of_a_directory() {
-  let orders = "scalar Frame\nuse \"../shared\"\nuse \"../shared\" as common\n\
+  let orders = "scalar Price\nuse \"../shared\"\nuse \"../shared\" as common\n\
                 use \"../shared\"::Id\nuse \"..\"::*\nuse \"../..\" as top\nuse \"./\" as here\n";
   let root = directory(
     "app",
@@ -1033,7 +1033,7 @@ fn a_string_source_names_the_module_of_a_directory() {
       ("Id", Some("^::app::store::shared::Id")),
       ("InStore", Some("^::app::store::InStore")),
       ("top::Root", Some("^::app::Root")),
-      ("here::Frame", Some("^::app::store::orders::Frame")),
+      ("here::Price", Some("^::app::store::orders::Price")),
     ],
   );
 }

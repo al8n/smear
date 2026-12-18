@@ -106,7 +106,7 @@ fn each_root_starts_where_it_says() {
     &[
       ("schema.graphqlx", "scalar Top\n"),
       ("store/a.graphqlx", "scalar Entry\n"),
-      ("store/orders/b.graphqlx", "scalar Frame\n"),
+      ("store/orders/b.graphqlx", "scalar Price\n"),
     ],
   )
   .with_dependencies(["geo"]);
@@ -123,16 +123,16 @@ fn each_root_starts_where_it_says() {
     &dependencies,
     "^::app::store::orders",
     &[
-      ("Frame", Some("^::app::store::orders::Frame")),
+      ("Price", Some("^::app::store::orders::Price")),
       ("~::Top", Some("^::app::Top")),
       ("~::store::Entry", Some("^::app::store::Entry")),
       (
-        "~::store::orders::Frame",
-        Some("^::app::store::orders::Frame"),
+        "~::store::orders::Price",
+        Some("^::app::store::orders::Price"),
       ),
       ("..::Entry", Some("^::app::store::Entry")),
       ("..::..::Top", Some("^::app::Top")),
-      ("..::orders::Frame", Some("^::app::store::orders::Frame")),
+      ("..::orders::Price", Some("^::app::store::orders::Price")),
       ("^::geo::Point", Some("^::geo::Point")),
       ("^::geo::shapes::Circle", Some("^::geo::shapes::Circle")),
       ("geo::shapes::Circle", Some("^::geo::shapes::Circle")),
@@ -147,7 +147,7 @@ fn each_root_starts_where_it_says() {
       ("..::..::..::..::..::..::..::..::..::Top", None),
       // A later segment is looked up among its module's own declarations and child modules.
       ("~::Entry", None),
-      ("~::store::Frame", None),
+      ("~::store::Price", None),
       ("^::geo::Circle", None),
     ],
   );
