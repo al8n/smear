@@ -1,0 +1,8 @@
+input Spacing {
+  tight: Int = const { HOUR-1 }
+  before: Int = const { HOUR -1 }
+  around: Int = const { HOUR - 1 }
+  xor: T = const { A ^ B }
+  rooted: T = const { A ^ ^::b::C }
+  named: Int = const { const + 1 }
+}

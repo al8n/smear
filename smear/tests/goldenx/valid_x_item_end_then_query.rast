@@ -1,0 +1,104 @@
+Root@0..92
+  Document@0..92
+    ConstDefinition@0..21
+      Name@0..5 "const"
+      Space@5..6 " "
+      DefinitionName@6..7
+        Name@6..7 "D"
+      Colon@7..8 ":"
+      Space@8..9 " "
+      DefinitionTypePath@9..15
+        Path@9..15
+          Name@9..14 "Color"
+          Space@14..15 " "
+      DefaultValue@15..21
+        Equal@15..16 "="
+        Space@16..17 " "
+        EnumValue@17..21
+          Path@17..21
+            Name@17..20 "RED"
+            Newline@20..21 "\n"
+    OperationDefinition@21..29
+      SelectionSet@21..29
+        LBrace@21..22 "{"
+        Space@22..23 " "
+        Field@23..28
+          Alias@23..25
+            Name@23..24 "a"
+            Colon@24..25 ":"
+          Space@25..26 " "
+          Name@26..27 "b"
+          Space@27..28 " "
+        RBrace@28..29 "}"
+    Newline@29..30 "\n"
+    Newline@30..31 "\n"
+    EnumTypeDefinition@31..56
+      Name@31..35 "enum"
+      Space@35..36 " "
+      DefinitionName@36..42
+        Name@36..41 "Color"
+        Space@41..42 " "
+      EnumValuesDefinition@42..49
+        LBrace@42..43 "{"
+        Space@43..44 " "
+        EnumValueDefinition@44..48
+          Name@44..47 "RED"
+          Space@47..48 " "
+        RBrace@48..49 "}"
+      Space@49..50 " "
+      DefaultValue@50..56
+        Equal@50..51 "="
+        Space@51..52 " "
+        EnumValue@52..56
+          Path@52..56
+            Name@52..55 "RED"
+            Newline@55..56 "\n"
+    OperationDefinition@56..64
+      SelectionSet@56..64
+        LBrace@56..57 "{"
+        Space@57..58 " "
+        Field@58..63
+          Alias@58..60
+            Name@58..59 "a"
+            Colon@59..60 ":"
+          Space@60..61 " "
+          Name@61..62 "b"
+          Space@62..63 " "
+        RBrace@63..64 "}"
+    Newline@64..65 "\n"
+    Newline@65..66 "\n"
+    UnionTypeDefinition@66..86
+      Name@66..71 "union"
+      Space@71..72 " "
+      DefinitionName@72..74
+        Name@72..73 "U"
+        Space@73..74 " "
+      UnionMemberTypes@74..82
+        Equal@74..75 "="
+        Space@75..76 " "
+        DefinitionTypePath@76..78
+          Path@76..78
+            Name@76..77 "A"
+            Space@77..78 " "
+        Pipe@78..79 "|"
+        Space@79..80 " "
+        DefinitionTypePath@80..82
+          Path@80..82
+            Name@80..81 "B"
+            Space@81..82 " "
+      DefaultValue@82..86
+        Equal@82..83 "="
+        Space@83..84 " "
+        EnumValue@84..86
+          Path@84..86
+            Name@84..85 "A"
+            Newline@85..86 "\n"
+    OperationDefinition@86..91
+      SelectionSet@86..91
+        LBrace@86..87 "{"
+        Space@87..88 " "
+        Field@88..90
+          Name@88..89 "x"
+          Space@89..90 " "
+        RBrace@90..91 "}"
+    Newline@91..92 "\n"

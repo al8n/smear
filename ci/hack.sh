@@ -50,7 +50,7 @@ status=0
 # `alloc`. No other feature implies a tier, so a dependency feature's row is a core row too: it
 # compiles the dependency in and exposes nothing that needs `std` or `alloc`.
 #
-# THE UNVERSIONED DEPENDENCY NAMES ARE NOT ROWS. `bytes`, `bstr`, `hipstr`, `smol-bytes` and
+# THE UNVERSIONED DEPENDENCY NAMES ARE NOT ROWS. `bytes`, `bstr`, `hipstr`, `packvec` and
 # `rowan` are pure aliases of the versioned features (`bytes = ["bytes_1"]`), so
 # each of their rows would build what the versioned row builds and double the matrix. They are
 # excluded here and in every pass below. `--exclude-features` also drops cargo-hack's
@@ -74,7 +74,7 @@ status=0
 echo "== pass 1: the core tier, cargo hack clippy --each-feature --tests =="
 # shellcheck disable=SC2086
 $CARGO $TOOLCHAIN hack clippy --each-feature --tests --keep-going \
-  --exclude-features bytes,bstr,hipstr,smol-bytes,rowan || status=1
+  --exclude-features bytes,bstr,hipstr,packvec,rowan || status=1
 $CARGO $TOOLCHAIN hack clippy --all-features --tests --keep-going || status=1
 
 # Pass 2 — the alloc tier: every feature, one at a time, on top of `alloc`.
@@ -88,7 +88,7 @@ $CARGO $TOOLCHAIN hack clippy --all-features --tests --keep-going || status=1
 echo "== pass 2: the alloc tier =="
 # shellcheck disable=SC2086
 $CARGO $TOOLCHAIN hack clippy --each-feature --features alloc --ignore-unknown-features --tests \
-  --keep-going --exclude-features std,default,rowan,bytes,bstr,hipstr,smol-bytes \
+  --keep-going --exclude-features std,default,rowan,bytes,bstr,hipstr,packvec \
   --exclude-all-features || status=1
 
 # Pass 2b — `rowan_0_17` on `alloc` and without `std`, with each dialect, with the validator and
@@ -143,7 +143,7 @@ echo "== pass 3: the parser x feature pairs, on the alloc tier =="
 # shellcheck disable=SC2086
 $CARGO $TOOLCHAIN hack clippy -p smear --each-feature --features parser,alloc --tests --keep-going \
   --exclude-features \
-  rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,analysis,default,std,bytes,bstr,hipstr,smol-bytes \
+  rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,analysis,default,std,bytes,bstr,hipstr,packvec \
   --exclude-no-default-features --exclude-all-features || status=1
 
 # Pass 3b — the same lesson for `smear-compiler`, which is one crate where it was four.
@@ -164,12 +164,12 @@ echo "== pass 3b: smear-compiler, graphqlx with graphql, with test-support and w
 # graphqlx with graphql, with test-support and with each source feature, on alloc
 # shellcheck disable=SC2086
 $CARGO $TOOLCHAIN hack clippy -p smear-compiler --each-feature --features alloc,graphqlx --tests \
-  --keep-going --exclude-features std,default,introspection,bytes,bstr,hipstr,smol-bytes \
+  --keep-going --exclude-features std,default,introspection,bytes,bstr,hipstr,packvec \
   --exclude-no-default-features --exclude-all-features || status=1
 # graphqlx alone and with each source feature, on std
 # shellcheck disable=SC2086
 $CARGO $TOOLCHAIN hack clippy -p smear-compiler --each-feature --features std,graphqlx --tests \
-  --keep-going --exclude-features alloc,default,graphql,introspection,test-support,bytes,bstr,hipstr,smol-bytes \
+  --keep-going --exclude-features alloc,default,graphql,introspection,test-support,bytes,bstr,hipstr,packvec \
   --exclude-all-features || status=1
 # graphql and introspection, on std
 # shellcheck disable=SC2086
@@ -194,7 +194,7 @@ echo "== pass 4: the std tier, without alloc =="
 # shellcheck disable=SC2086
 $CARGO $TOOLCHAIN hack clippy --each-feature --features std --ignore-unknown-features --tests \
   --keep-going --exclude-features \
-  default,bytes,bstr,hipstr,smol-bytes,rowan,graphql,graphqlx,parser,validator,proto,introspection,analysis,materialized-numbers,test-support \
+  default,bytes,bstr,hipstr,packvec,rowan,graphql,graphqlx,parser,validator,proto,introspection,analysis,materialized-numbers,test-support \
   --exclude-no-default-features --exclude-all-features || status=1
 
 exit "$status"
