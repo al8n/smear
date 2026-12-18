@@ -8,7 +8,7 @@ use crate::{
   http::date::imf_fixdate,
 };
 
-fn tx() -> TxQueue {
+fn make_tx() -> TxQueue {
   TxQueue::new(NonZeroU32::new(262_144).unwrap())
 }
 
@@ -22,7 +22,7 @@ fn feed_ok(conn: &mut H1, input: &[u8]) {
 #[test]
 fn interim_writes_an_empty_reason() {
   let mut conn = H1::new();
-  let mut tx = tx();
+  let mut tx = make_tx();
 
   let req =
     b"POST /graphql HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n";
@@ -44,7 +44,7 @@ fn interim_writes_an_empty_reason() {
 #[test]
 fn a_204_states_no_content_length() {
   let mut conn = H1::new();
-  let mut tx = tx();
+  let mut tx = make_tx();
   feed_ok(&mut conn, b"OPTIONS /graphql HTTP/1.1\r\nHost: h\r\n\r\n");
 
   let refused = head(
@@ -77,7 +77,7 @@ fn a_204_states_no_content_length() {
 #[test]
 fn an_empty_body_states_content_length_zero() {
   let mut conn = H1::new();
-  let mut tx = tx();
+  let mut tx = make_tx();
   feed_ok(&mut conn, b"GET /nope HTTP/1.1\r\nHost: h\r\n\r\n");
 
   let refused = head(
@@ -109,14 +109,15 @@ fn an_empty_body_states_content_length_zero() {
 #[test]
 fn error_head_lets_fulmar_append_close() {
   let mut conn = H1::new();
-  let mut tx = tx();
+  let mut tx = make_tx();
 
-  let mut items = conn.handle(b"BAD_REQUEST_LINE\r\n\r\n");
-  assert!(
-    items.next().is_err(),
-    "malformed request line must latch Protocol error"
-  );
-  drop(items);
+  {
+    let mut items = conn.handle(b"BAD_REQUEST_LINE\r\n\r\n");
+    assert!(
+      items.next().is_err(),
+      "malformed request line must latch Protocol error"
+    );
+  }
 
   let date = imf_fixdate(1_700_000_000).unwrap();
 
@@ -155,7 +156,7 @@ fn error_head_lets_fulmar_append_close() {
 #[test]
 fn buffer_too_small_grows_once() {
   let mut conn = H1::new();
-  let mut tx = tx();
+  let mut tx = make_tx();
   feed_ok(&mut conn, b"GET /graphql HTTP/1.1\r\nHost: h\r\n\r\n");
 
   // A head larger than `INITIAL_HEAD_CAP` (256 B) triggers `BufferTooSmall`, grows the tail run
@@ -181,7 +182,7 @@ fn buffer_too_small_grows_once() {
   // Directly prove `encode_into_tx` retries exactly once when a small tail reservation returns
   // `BufferTooSmall`.
   let mut conn2 = H1::new();
-  let mut tx2 = tx();
+  let mut tx2 = make_tx();
   feed_ok(&mut conn2, b"GET /graphql HTTP/1.1\r\nHost: h\r\n\r\n");
   let fields: &[(&str, &[u8])] = &[("Content-Length", b"0")];
   let mut attempts = 0usize;
@@ -203,7 +204,7 @@ fn buffer_too_small_grows_once() {
 fn body_framing_and_finish_encode_chunked_and_counted_responses() {
   // Chunked framing + splice prefix/suffix + finish.
   let mut conn = H1::new();
-  let mut tx = tx();
+  let mut tx = make_tx();
   feed_ok(&mut conn, b"GET /file HTTP/1.1\r\nHost: h\r\n\r\n");
 
   head(
@@ -230,7 +231,7 @@ fn body_framing_and_finish_encode_chunked_and_counted_responses() {
 
   // Counted body via `body` + `finish`.
   let mut conn = H1::new();
-  let mut tx = super::tests::tx();
+  let mut tx = make_tx();
   feed_ok(&mut conn, b"GET /graphql HTTP/1.1\r\nHost: h\r\n\r\n");
   head(
     &mut conn,

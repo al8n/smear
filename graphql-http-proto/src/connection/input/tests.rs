@@ -26,7 +26,7 @@ fn compaction_is_lazy() {
   let mut expected_ptr = start_ptr;
 
   // 1 000 small consumptions must advance lazily without moving the backlog (gate 26).
-  for i in 1..=1_000usize {
+  for (i, &expected_byte) in payload.iter().enumerate().skip(1).take(1_000) {
     input.consume(1).unwrap();
     let ptr = input.buffered().as_ptr() as usize;
     if ptr != expected_ptr + 1 {
@@ -34,7 +34,7 @@ fn compaction_is_lazy() {
     }
     expected_ptr = ptr;
     assert_eq!(input.len(), 2_048 - i);
-    assert_eq!(input.buffered()[0], payload[i]);
+    assert_eq!(input.buffered()[0], expected_byte);
   }
   assert_eq!(
     moves, 0,

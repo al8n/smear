@@ -58,7 +58,7 @@ impl Plan {
   const fn into_body_plan(self) -> BodyPlan {
     match self {
       Self::Empty => BodyPlan::None,
-      Self::Counted(n) => BodyPlan::Counted(n),
+      Self::Counted(n) => BodyPlan::ContentLength(n),
       Self::Chunked => BodyPlan::Chunked,
       Self::CloseDelimited => BodyPlan::CloseDelimited,
     }
