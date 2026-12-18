@@ -3,8 +3,8 @@
 //!
 //! A package's root module is its root directory's files, or, in the `Flat` layout, all of its
 //! files. In the `Directory` layout every directory that holds a file, and every directory on the
-//! way to one, is a module whose path is the directory's: the files of `media/vision/` are
-//! `~::media::vision`. An inline `mod name { … }` declares a child of the module it is written in,
+//! way to one, is a module whose path is the directory's: the files of `store/orders/` are
+//! `~::store::orders`. An inline `mod name { … }` declares a child of the module it is written in,
 //! in either layout. One path is one module: a directory module, or else the first `mod` in source
 //! order, declares it, and the walk reports every later declaration.
 //!
