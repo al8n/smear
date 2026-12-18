@@ -271,10 +271,10 @@ All notable changes to Smear are documented in this file.
 - `smear-lexer`!: GraphQLx's lossless doors clamp a raised nesting ceiling to the new
   `limits::HARD_MAX_GRAPHQLX`, 96, below the `HARD_MAX` of 256 GraphQL's doors keep. GraphQLx's
   typed forms and its `const { … }` blocks cost a lossless parse heavier native frames a level:
-  the chain through a typed object's fields inside a block returns at 254 levels on a 2 MiB debug
-  thread on x86-64 Linux and 218 on aarch64 Linux, short of the 487 that keeps 256's 1.9x margin,
-  and 96 keeps that margin on both, at 2.65x and 2.27x. aarch64 macOS is not measured in CI: about
-  2.04x, extrapolated. 96 is `MAX_NESTING_DEPTH` times four, the raise the doors document. The
+  the chain through a typed object's fields inside a block returns at 252 levels on a 2 MiB debug
+  thread on x86-64 Linux and 215 on aarch64 Linux, short of the 487 that keeps 256's 1.9x margin,
+  and 96 keeps that margin on both, at 2.63x and 2.24x. aarch64 macOS is not measured in CI: about
+  2.01x, extrapolated. 96 is `MAX_NESTING_DEPTH` times four, the raise the doors document. The
   wall holds only where tokora and `smear-parser` are compiled at one optimisation level: a build
   that optimises tokora alone keeps the large debug frames of the layout before tokora#399, and a
   chain through a block returned about 80 to 96 levels on 2 MiB there. A request above the wall is
