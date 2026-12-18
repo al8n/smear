@@ -5225,18 +5225,66 @@ impl SchemaBuilder {
   /// field exists to keep proportional. Nothing it reads changes during validation:
   /// [`RawInput::is_required`] is a `Non-Null` wrapper and a `DefaultKind`, both fixed when the
   /// declaration was ingested.
+  ///
+  /// Deduplicated by [`Sym`], keeping the first required declaration of each name in declaration
+  /// order (matching [`DeclaredNames::first`]). Duplicate input field declarations are reported by
+  /// `validate_input_object`; keeping duplicate entries here would let a type declaring `x: Int!`
+  /// `R` times against `M` literals writing `{ x: 1 }` run `R × M` satisfied membership checks
+  /// without ever hitting [`MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`].
   fn collect_required_input_fields(&mut self) {
+    let mut seen: Vec<u32> = Vec::new();
+    let mut stamp: u32 = 0;
+
     for index in 0..self.types.len() {
       if self.types[index].kind != TypeKind::InputObject {
         continue;
       }
-      let required: Vec<u32> = self.types[index]
-        .input_fields
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| field.is_required())
-        .map(|(at, _)| at as u32)
-        .collect();
+      let fields = &self.types[index].input_fields;
+      let mut required: Vec<u32> = Vec::new();
+      if fields.len() <= NARROW_LIST {
+        for (at, field) in fields.iter().enumerate() {
+          if !field.is_required() {
+            continue;
+          }
+          let sym = field.name.sym;
+          if required
+            .iter()
+            .any(|&earlier| fields[earlier as usize].name.sym == sym)
+          {
+            continue;
+          }
+          required.push(at as u32);
+        }
+      } else {
+        // Allocate the stamp table only when a wide input object has at least two required fields.
+        // `self.types.len() <= MAX_SYMBOLS <= 2^30 < u32::MAX`, so `stamp` never wraps across one
+        // pass over `self.types`.
+        let mut has_stamp = false;
+        for (at, field) in fields.iter().enumerate() {
+          if !field.is_required() {
+            continue;
+          }
+          if required.is_empty() {
+            required.push(at as u32);
+            continue;
+          }
+          if !has_stamp {
+            if seen.len() < self.interner.len() as usize {
+              seen.resize(self.interner.len() as usize, 0);
+            }
+            stamp += 1;
+            let first_sym = fields[required[0] as usize].name.sym;
+            seen[first_sym.get() as usize] = stamp;
+            has_stamp = true;
+          }
+          let slot = field.name.sym.get() as usize;
+          if seen[slot] == stamp {
+            continue;
+          }
+          seen[slot] = stamp;
+          required.push(at as u32);
+        }
+      }
       self.types[index].required_input_fields = required;
     }
   }

@@ -2287,3 +2287,76 @@ fn omitted_input_field_budget_spans_all_constant_value_callers() {
       .all(|e| e.kind() == SchemaErrorKind::MissingRequiredInputObjectField)
   );
 }
+
+/// Duplicate required input-field declarations are deduplicated by name in
+/// `collect_required_input_fields`, keeping the first required position so 65,536 duplicate
+/// `x: Int!` declarations against 65,536 `{ x: 1 }` literals run in linear work while still
+/// reporting every duplicate declaration.
+#[test]
+fn duplicate_required_input_fields_deduplicate_without_quadratic_close_scan() {
+  // Narrow path (<= NARROW_LIST): duplicate required declarations collapse to the first required
+  // position while `DuplicateInputFieldName` still fires for each duplicate.
+  let narrow = parse(
+    "input Narrow { opt: Int, x: Int!, y: Int!, x: Int!, x: Int! }
+     type Query { f(v: [Narrow!]! = [{ x: 1, y: 2 }, {}]): Int }",
+  );
+  let mut narrow_builder = SchemaBuilder::new();
+  narrow_builder.document(&narrow);
+  narrow_builder.inject_built_ins();
+  narrow_builder.resolve_type_refs();
+  narrow_builder.collect_required_input_fields();
+  let narrow_idx = narrow_builder
+    .types
+    .iter()
+    .position(|ty| narrow_builder.text(ty.name.sym) == "Narrow")
+    .expect("Narrow input type");
+  assert_eq!(
+    narrow_builder.types[narrow_idx].required_input_fields,
+    std::vec![1, 2]
+  );
+
+  let narrow_errors = Schema::build(&narrow).expect_err("duplicates and omissions must refuse");
+  assert!(narrow_errors.is_exhaustive());
+  let duplicate_count = narrow_errors
+    .iter()
+    .filter(|e| e.kind() == SchemaErrorKind::DuplicateInputFieldName && e.subject() == "x")
+    .count();
+  assert_eq!(duplicate_count, 2);
+  let missing_subjects: Vec<&str> = narrow_errors
+    .iter()
+    .filter(|e| e.kind() == SchemaErrorKind::MissingRequiredInputObjectField)
+    .map(SchemaError::subject)
+    .collect();
+  assert_eq!(missing_subjects, std::vec!["x", "y"]);
+
+  // Wide path (> NARROW_LIST): 65,536 duplicate `x: Int!` declarations against 65,536 `{ x: 1 }`
+  // literals (fewer under Miri, still past `NARROW_LIST` to exercise the wide stamp table).
+  let count: usize = if cfg!(miri) { NARROW_LIST + 8 } else { 65_536 };
+  let mut sdl = String::with_capacity(count * 16 + 128);
+  sdl.push_str("input Dup {\n");
+  for _ in 0..count {
+    sdl.push_str("  x: Int!\n");
+  }
+  sdl.push_str("}\ntype Query { f(xs: [Dup!]! = [");
+  for i in 0..count {
+    if i > 0 {
+      sdl.push_str(", ");
+    }
+    sdl.push_str("{ x: 1 }");
+  }
+  sdl.push_str("]): Int }\n");
+
+  let doc = parse(&sdl);
+  let mut builder = SchemaBuilder::new();
+  builder.document(&doc);
+  let errors = builder
+    .finish()
+    .expect_err("duplicate required input field declarations must refuse");
+  assert!(errors.is_exhaustive());
+  assert_eq!(errors.len(), count - 1);
+  assert!(
+    errors
+      .iter()
+      .all(|e| e.kind() == SchemaErrorKind::DuplicateInputFieldName && e.subject() == "x")
+  );
+}
