@@ -877,13 +877,14 @@ fn generic_field_default_checked_at_written_and_derived_instantiations() {
   let text = r#"
     type Point { x: i32!, y: i32! }
     type User { id: id!, name: string! }
+    type Admin { id: id!, name: string! }
     type Box<T> { value: T! = {} }
     type Holder<U> { inner: Box<U> }
 
     type Query {
       good: Box<Point>
       bad_written: Box<User>
-      bad_derived: Holder<User>
+      bad_derived: Holder<Admin>
     }
   "#;
   let analysis = analyze_text(text);
@@ -896,9 +897,10 @@ fn generic_field_default_checked_at_written_and_derived_instantiations() {
   );
   assert_eq!(
     diags[1].primary(),
-    after(schema, text, "bad_derived: ", "Holder<User>")
+    after(schema, text, "bad_derived: ", "Holder<Admin>")
   );
   assert!(has_label(diags[0], "this field has no default"));
+  assert!(has_label(diags[1], "this derives that instantiation"));
   assert!(has_label(diags[1], "this field has no default"));
 }
 
