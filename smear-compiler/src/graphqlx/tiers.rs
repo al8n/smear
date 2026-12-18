@@ -200,7 +200,9 @@ fn initial(builder: &ModelBuilder, def: DefId, heap: Option<DefId>) -> InitialTi
       tier: builder.def_extern_tier(def).unwrap_or(Tier::Core),
       reached: false,
     },
-    Some(DefKind::Object | DefKind::Interface | DefKind::InputObject | DefKind::Union) => {
+    Some(
+      DefKind::Object | DefKind::Interface | DefKind::InputObject | DefKind::Union | DefKind::Alias,
+    ) => {
       let mut on_heap = false;
       for member in builder.def_members(def) {
         on_heap |= applies(builder, member, heap);
@@ -304,6 +306,16 @@ fn edges(builder: &ModelBuilder, defs: usize, pairs: &mut Vec<Edge>) {
               to: index,
             });
           }
+        }
+      }
+      Some(DefKind::Alias) => {
+        if let Some(aliased) = builder.def_aliased(def)
+          && let Some(ty) = typed(aliased)
+        {
+          pairs.push(Edge {
+            from: node(ty),
+            to: index,
+          });
         }
       }
       _ => {}

@@ -145,6 +145,10 @@ pub enum DiagnosticKind {
   /// A bound of `MapKey` that a `NonZero` fails is passed over: that `NonZero` holds what is no
   /// integer primitive, and is [`NonZeroArgument`](Self::NonZeroArgument) where it is written.
   UnsatisfiedBound,
+  /// A group of type aliases whose aliased types name one another, directly or through other
+  /// aliases, at any depth. A cyclic alias has no expansion; reported once for each cyclic group,
+  /// at the name of its least member.
+  AliasCycle,
 
   // -- Values ------------------------------------------------------------------------------------
   /// A number out of the range of the type expected where it is written. An integer out of the
@@ -275,6 +279,9 @@ pub enum DiagnosticKind {
   /// definition compile-time metadata reaches, which a type outside it reaches too, is labelled at
   /// where that reach entered, which for what such a parameter can receive is that argument's type.
   Tier,
+  /// A type alias used where an alias may not stand: as the target of an `extend` item. Reported
+  /// at the target, with a help naming the definition the alias expands to.
+  AliasMisuse,
 
   // -- The rule a backend composes ---------------------------------------------------------------
   /// A generic definition that reaches itself with a type argument that grows, so that a backend
@@ -334,6 +341,7 @@ impl DiagnosticKind {
     Self::GenericArity,
     Self::GenericDefault,
     Self::UnsatisfiedBound,
+    Self::AliasCycle,
     Self::WidthOverflow,
     Self::NonZeroZero,
     Self::CollectionLiteral,
@@ -348,6 +356,7 @@ impl DiagnosticKind {
     Self::ExternMisuse,
     Self::ReprMisuse,
     Self::Tier,
+    Self::AliasMisuse,
     Self::UnboundedInstantiation,
     Self::ResourceLimit,
   ];
@@ -379,6 +388,7 @@ impl DiagnosticKind {
       Self::GenericArity => Code::new("smear::graphqlx::generic-arity"),
       Self::GenericDefault => Code::new("smear::graphqlx::generic-default"),
       Self::UnsatisfiedBound => Code::new("smear::graphqlx::unsatisfied-bound"),
+      Self::AliasCycle => Code::new("smear::graphqlx::alias-cycle"),
       Self::WidthOverflow => Code::new("smear::graphqlx::width-overflow"),
       Self::NonZeroZero => Code::new("smear::graphqlx::nonzero-zero"),
       Self::CollectionLiteral => Code::new("smear::graphqlx::collection-literal"),
@@ -393,6 +403,7 @@ impl DiagnosticKind {
       Self::ExternMisuse => Code::new("smear::graphqlx::extern-misuse"),
       Self::ReprMisuse => Code::new("smear::graphqlx::repr-misuse"),
       Self::Tier => Code::new("smear::graphqlx::tier"),
+      Self::AliasMisuse => Code::new("smear::graphqlx::alias-misuse"),
       Self::UnboundedInstantiation => Code::new("smear::graphqlx::unbounded-instantiation"),
       Self::ResourceLimit => Code::new("smear::graphqlx::resource-limit"),
     }
@@ -424,6 +435,7 @@ impl DiagnosticKind {
       Self::GenericArity => "wrong number of type arguments",
       Self::GenericDefault => "type parameter default that can never fill",
       Self::UnsatisfiedBound => "unsatisfied bound",
+      Self::AliasCycle => "cyclic type alias",
       Self::WidthOverflow => "out of the type's range",
       Self::NonZeroZero => "zero where `NonZero` is expected",
       Self::CollectionLiteral => "collection literal out of place",
@@ -438,6 +450,7 @@ impl DiagnosticKind {
       Self::ExternMisuse => "`@extern` misused",
       Self::ReprMisuse => "`@repr` misused",
       Self::Tier => "above the package's tier",
+      Self::AliasMisuse => "type alias misused",
       Self::UnboundedInstantiation => "unbounded instantiation",
       Self::ResourceLimit => "resource limit exceeded",
     }
@@ -469,6 +482,7 @@ impl DiagnosticKind {
       | Self::GenericArity
       | Self::GenericDefault
       | Self::UnsatisfiedBound
+      | Self::AliasCycle
       | Self::WidthOverflow
       | Self::NonZeroZero
       | Self::CollectionLiteral
@@ -483,6 +497,7 @@ impl DiagnosticKind {
       | Self::ExternMisuse
       | Self::ReprMisuse
       | Self::Tier
+      | Self::AliasMisuse
       | Self::UnboundedInstantiation
       | Self::ResourceLimit => Severity::Error,
       Self::ShadowedPrimitive => Severity::Warning,

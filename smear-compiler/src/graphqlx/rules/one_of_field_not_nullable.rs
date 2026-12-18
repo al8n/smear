@@ -53,8 +53,8 @@ use std::{collections::BTreeMap, format};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  ApplicationId, Collection, Contribution, Cx, DefId, Diagnostic, MemberId, MemberKind, Model,
-  NamedTy, NamedTypeExpr, TyId, TyKind, TypeExprId, TypeExprKind, Visitor,
+  AliasTypeExpr, ApplicationId, Collection, Contribution, Cx, DefId, Diagnostic, MemberId,
+  MemberKind, Model, NamedTy, NamedTypeExpr, TyId, TyKind, TypeExprId, TypeExprKind, Visitor,
   code::schema,
   diagnostic::Excerpt,
   id::dense,
@@ -148,7 +148,7 @@ impl Visitor for OneOfFieldNotNullable {
     let Some(ty) = field.ty() else {
       return;
     };
-    if !model.type_expr(ty).non_null()
+    if !model.ty(model.type_expr(ty).ty()).non_null()
       || cx
         .contribution()
         .is_some_and(|part: Contribution<'_>| part.has_errors())
@@ -177,15 +177,46 @@ impl Visitor for OneOfFieldNotNullable {
     if let Some(report) = self.forced(model, cx.def(), occurrence.location()) {
       cx.report(report);
     }
-    let TypeExprKind::Named(NamedTypeExpr { args: written, .. }) = occurrence.kind() else {
-      return;
-    };
     let complete = occurrence.ty();
-    let Some(found) = self.judge(model, complete, dense(written.len())) else {
-      return;
-    };
-    if let Some(report) = self.report(model, found, complete, written, occurrence.location()) {
-      cx.report(report);
+    match occurrence.kind() {
+      TypeExprKind::Named(NamedTypeExpr { args: written, .. }) => {
+        let Some(found) = self.judge(model, complete, dense(written.len())) else {
+          return;
+        };
+        if let Some(report) =
+          self.report(model, found, complete, Some(written), occurrence.location())
+        {
+          cx.report(report);
+        }
+      }
+      TypeExprKind::Alias(AliasTypeExpr {
+        def: alias,
+        args: written,
+      }) => {
+        let Self {
+          positions,
+          verdicts,
+          derived,
+          ..
+        } = self;
+        let Some((expanded, slot)) =
+          derived.alias_verdict(model, alias, complete, written, |next: TyId| {
+            verdict(model, positions, verdicts, next)
+          })
+        else {
+          return;
+        };
+        if let Some(report) = self.report(
+          model,
+          Found::Own(slot),
+          expanded,
+          None,
+          occurrence.location(),
+        ) {
+          cx.report(report);
+        }
+      }
+      TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
     }
   }
 
@@ -208,7 +239,13 @@ impl Visitor for OneOfFieldNotNullable {
     let Some(found) = self.judge(model, complete, dense(written.len())) else {
       return;
     };
-    if let Some(report) = self.report(model, found, complete, written, applied.path_location()) {
+    if let Some(report) = self.report(
+      model,
+      found,
+      complete,
+      Some(written),
+      applied.path_location(),
+    ) {
       cx.report(report);
     }
   }
@@ -249,7 +286,7 @@ impl OneOfFieldNotNullable {
     model: &Model,
     found: Found,
     ty: TyId,
-    written: &[TypeExprId],
+    written: Option<&[TypeExprId]>,
     whole: Location,
   ) -> Option<Diagnostic> {
     let (slot, derived) = match found {

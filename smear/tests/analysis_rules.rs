@@ -45,6 +45,9 @@ const INTROSPECTION: &str = "smear::schema::introspection-type-extension";
 /// The code for an enum that declares a type parameter.
 const GENERIC_ENUM: &str = "smear::graphqlx::generic-enum";
 
+/// The code for a type alias used where an alias may not stand (e.g. an extension's target).
+const ALIAS_MISUSE: &str = "smear::graphqlx::alias-misuse";
+
 /// The code for a marker used as a marker may not be.
 const MARKER_MISUSE: &str = "smear::graphqlx::marker-misuse";
 
@@ -3086,6 +3089,7 @@ const FIXTURES: &[(Code, Fixture)] = &[
     Code::new(CIRCULAR_ONE_OF),
     a_one_of_whose_one_field_leads_back,
   ),
+  (Code::new(ALIAS_MISUSE), an_extension_of_a_type_alias),
 ];
 
 /// A root package that defines its schema twice.
@@ -3381,6 +3385,13 @@ fn two_input_objects_that_require_each_other() -> Analysis {
 fn a_one_of_whose_one_field_leads_back() -> Analysis {
   analyze_one(
     "type Query { ok: Int } input First @oneOf { second: Second } input Second { first: First! }",
+  )
+}
+
+/// A root package that extends a type alias.
+fn an_extension_of_a_type_alias() -> Analysis {
+  analyze_one(
+    "type Query { ok: Int } type User { id: ID } type UserAlias = User extend type UserAlias { extra: Int }",
   )
 }
 

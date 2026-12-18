@@ -36,7 +36,7 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Model, PackageKind, Resolution,
+  DefKind, Model, PackageKind, Resolution,
   member::MemberKind,
   module::ModuleKind,
   schema::Root,
@@ -481,6 +481,14 @@ fn walk(model: &Model) {
     for entry in def.union_members.of(&model.union_members) {
       cursor.type_expr(model, *entry);
     }
+    if let Some(aliased) = def.aliased {
+      assert_eq!(
+        def.kind,
+        DefKind::Alias,
+        "only a type alias has an aliased type"
+      );
+      cursor.type_expr(model, aliased);
+    }
     for application in def.applications.of(&model.listed_applications) {
       cursor.application(model, *application);
     }
@@ -565,6 +573,11 @@ fn types(model: &Model) {
       );
     }
     if row.shape == KIND_NAMED {
+      assert_ne!(
+        model.defs[row.def.get() as usize].kind,
+        DefKind::Alias,
+        "type {index} names a type alias; every alias occurrence expands"
+      );
       assert_eq!(
         args.len(),
         model.defs[row.def.get() as usize].type_params.len as usize,

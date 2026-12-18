@@ -56,7 +56,7 @@
 
 use crate::graphqlx::{
   id::{DefId, TyId, dense},
-  model::{DefKind, Occurrence, Shape, TypeBound, TypeParamRef, Written},
+  model::{DefKind, Occurrence, Shape, TypeBound, TypeParamRef},
   types::Stop,
 };
 
@@ -386,7 +386,8 @@ impl Implementing<'_> {
       let Some(declared) = self.rebuilt(written, ty, holder)? else {
         continue;
       };
-      if matches!(self.builder.ty_shape(declared), Some(Shape::Named(named)) if named == interface)
+      if !self.builder.ty_non_null(declared)
+        && matches!(self.builder.ty_shape(declared), Some(Shape::Named(named)) if named == interface)
       {
         self.alternatives.push(Alternative::Arguments(TyPair {
           left: declared,
@@ -432,21 +433,16 @@ impl Implementing<'_> {
     Ok(())
   }
 
-  /// The interface `bound`'s right side names, and its type, when it names an interface and its
-  /// type is a named type: a right side that names none was refused where it is written.
+  /// The interface `bound`'s right side expands to, and its type, when it expands to an interface
+  /// type: a right side that names none was refused where it is written.
   fn bound_interface(&self, bound: TypeBound) -> Option<(DefId, TyId)> {
     let occurrence = self.builder.occurrence(bound.interface())?;
-    let Written::Named(bounding) = occurrence.written else {
+    let ty = occurrence.ty?;
+    let Shape::Named(bounding) = self.builder.ty_shape(ty)? else {
       return None;
     };
-    let ty = occurrence.ty?;
-    if self.builder.def_kind(bounding) != Some(DefKind::Interface) {
-      return None;
-    }
-    match self.builder.ty_shape(ty) {
-      Some(Shape::Named(_)) => Some((bounding, ty)),
-      _ => None,
-    }
+    (!self.builder.ty_non_null(ty) && self.builder.def_kind(bounding) == Some(DefKind::Interface))
+      .then_some((bounding, ty))
   }
 
   /// Pushes the one pair `(sub, member)` for each member of `union` its own package writes that

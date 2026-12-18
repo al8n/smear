@@ -129,6 +129,7 @@
 //! types of the defaults. Nothing recurses, and every table is keyed by the model's ids.
 
 use std::{
+  boxed::Box,
   collections::{BTreeMap, BTreeSet},
   format,
   string::String,
@@ -139,9 +140,9 @@ use std::{
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  ApplicationId, DefId, DefKind, MemberId, MemberKind, Model, NamedTy, NamedTypeExpr, Resolution,
-  SourceMap, TyId, TyKind, TypeExprId, TypeExprKind, TypeParamRef, diagnostic::Excerpt, id::dense,
-  rules::one_of_in, types::TyCursor,
+  AliasTypeExpr, ApplicationId, DefId, DefKind, MemberId, MemberKind, Model, NamedTy,
+  NamedTypeExpr, Resolution, SourceMap, TyId, TyKind, TypeExprId, TypeExprKind, TypeParamRef,
+  diagnostic::Excerpt, id::dense, rules::one_of_in, types::TyCursor,
 };
 
 /// A class of type a position takes.
@@ -1336,6 +1337,16 @@ impl Fits {
           TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => {
             given.get(index as usize).copied()
           }
+          // An alias writes arguments to the alias, not to the expanded collection: the way stops
+          // at the alias occurrence and is not filled from a default of the expanded collection.
+          TypeExprKind::Alias(_) => {
+            return Check::Answer(Some(Misfit {
+              leaf: way.leaf,
+              nested: way.nested,
+              at: Some(occurrence),
+              filled: None,
+            }));
+          }
           _ => None,
         };
         if let Some(child) = child {
@@ -1474,6 +1485,15 @@ enum Look {
   Default,
 }
 
+/// Written parameter indices and omitted defaults reachable from a type alias's expanded body.
+#[derive(Clone)]
+struct LiveAliasParams {
+  /// Sorted distinct parameter indices below `written_len` reachable from the body.
+  written: Box<[u32]>,
+  /// Sorted distinct complete types of omitted defaults reachable from the body.
+  omitted_defaults: Box<[TyId]>,
+}
+
 /// A rule's verdicts on what the slots an occurrence leaves to their defaults derive, each type and
 /// count of written arguments judged once.
 ///
@@ -1513,6 +1533,14 @@ enum Look {
 pub(crate) struct Derived<V> {
   /// Each type and count of written arguments judged, with the first failure found.
   judged: BTreeMap<Filled, Option<Fill<V>>>,
+  /// Interned sorted failing live written argument sets, each assigned a dense id.
+  failing_sets: BTreeMap<Box<[TyId]>, u32>,
+  /// Suppression-aware verdict for every visited expanded subtree under a given failing written
+  /// argument set id, so shared failing subgraphs are walked once across occurrences.
+  alias_suppressed: BTreeMap<(TyId, u32), Option<Failure<V>>>,
+  /// Reachable parameter indices below `written_len` and referenced omitted defaults of an alias,
+  /// starting from its expanded body.
+  alias_live_params: BTreeMap<(DefId, u32), LiveAliasParams>,
   /// Each type looked under, and how, with the first failure under it.
   under: BTreeMap<(TyId, Look), Option<Failure<V>>>,
   /// Each definition a fill of which was judged, with the greatest index of its type parameters
@@ -1529,6 +1557,9 @@ impl<V> Default for Derived<V> {
   fn default() -> Self {
     Self {
       judged: BTreeMap::new(),
+      failing_sets: BTreeMap::new(),
+      alias_suppressed: BTreeMap::new(),
+      alias_live_params: BTreeMap::new(),
       under: BTreeMap::new(),
       refused: BTreeMap::new(),
       written: None,
@@ -1577,6 +1608,232 @@ impl<V: Copy> Derived<V> {
     }
     self.judged.insert(key, found);
     found
+  }
+
+  /// The first failure, by `judge`, among the generic instantiations introduced by expanding an
+  /// occurrence of the type alias `alias` with `written` arguments to `ty`.
+  ///
+  /// Substituted types discarded entirely by an alias's expansion are not re-validated as phantom
+  /// instantiations (§4.6). Clean expanded subgraphs are memoized by `TyId`, and
+  /// suppression-aware verdicts are memoized per `(subtree_ty, failing_written_set)` so shared
+  /// failing subgraphs are walked once across occurrences.
+  pub(crate) fn alias_verdict(
+    &mut self,
+    model: &Model,
+    alias: DefId,
+    ty: TyId,
+    written: &[TypeExprId],
+    mut judge: impl FnMut(TyId) -> Option<V>,
+  ) -> Option<(TyId, V)> {
+    let aliased = model.def(alias).aliased()?;
+    let body = model.type_expr(aliased).ty();
+    if model.ty(body).is_closed() || self.under(model, body, Look::Default, &mut judge).is_some() {
+      return None;
+    }
+    self.expanded_alias_verdict(model, alias, body, ty, written, &mut judge)
+  }
+
+  /// Judges an open, clean-body alias's expanded type `ty` against `judge`, memoizing clean
+  /// expanded subgraphs purely by `TyId` and suppression-aware verdicts per
+  /// `(subtree_ty, failing_written_set)`.
+  fn expanded_alias_verdict<F: FnMut(TyId) -> Option<V>>(
+    &mut self,
+    model: &Model,
+    alias: DefId,
+    body: TyId,
+    ty: TyId,
+    written: &[TypeExprId],
+    judge: &mut F,
+  ) -> Option<(TyId, V)> {
+    let first = self.under(model, ty, Look::Default, &mut *judge)?;
+    let written_len = dense(written.len());
+    let live = self.live_alias_params(model, alias, body, written_len);
+    let mut failing: Vec<TyId> = Vec::new();
+    for &default_ty in &live.omitted_defaults {
+      if self
+        .under(model, default_ty, Look::Default, &mut *judge)
+        .is_some()
+      {
+        if model.ty(default_ty).is_closed() {
+          failing.push(default_ty);
+        } else {
+          return None;
+        }
+      }
+    }
+    for &index in &live.written {
+      if let Some(&arg) = written.get(index as usize) {
+        let arg_ty = model.type_expr(arg).ty();
+        if self
+          .under(model, arg_ty, Look::Default, &mut *judge)
+          .is_some()
+        {
+          failing.push(arg_ty);
+        }
+      }
+    }
+    if failing.is_empty() {
+      return Some(first);
+    }
+    if failing.len() > 1 {
+      failing.sort_unstable();
+      failing.dedup();
+    }
+    let set_id = match self.failing_sets.get(failing.as_slice()).copied() {
+      Some(id) => id,
+      None => {
+        let id = dense(self.failing_sets.len());
+        self
+          .failing_sets
+          .insert(failing.clone().into_boxed_slice(), id);
+        id
+      }
+    };
+    if let Some(&kept) = self.alias_suppressed.get(&(ty, set_id)) {
+      return kept;
+    }
+    let mut written_tys: BTreeSet<TyId> = BTreeSet::new();
+    let mut written_lists: BTreeSet<TyId> = BTreeSet::new();
+    let mut written_named: BTreeSet<(DefId, &[TyId])> = BTreeSet::new();
+    for &arg_ty in &failing {
+      written_tys.insert(arg_ty);
+      let view = model.ty(arg_ty);
+      if !view.non_null() {
+        match view.kind() {
+          TyKind::Named(NamedTy { def, args }) => {
+            written_named.insert((def, args));
+          }
+          TyKind::List(element) => {
+            written_lists.insert(element);
+          }
+          TyKind::Param(_) | TyKind::Unresolved => {}
+        }
+      }
+    }
+    let suppressed = |ty: TyId| -> bool {
+      if written_tys.contains(&ty) {
+        return true;
+      }
+      let view = model.ty(ty);
+      if view.non_null() {
+        return match view.kind() {
+          TyKind::Named(NamedTy { def, args }) => written_named.contains(&(def, args)),
+          TyKind::List(element) => written_lists.contains(&element),
+          TyKind::Param(_) | TyKind::Unresolved => false,
+        };
+      }
+      false
+    };
+    let settle_node = |this: &mut Self, next: TyId, judge: &mut F| -> Option<Option<Failure<V>>> {
+      if suppressed(next)
+        || this
+          .under(model, next, Look::Default, &mut *judge)
+          .is_none()
+      {
+        return Some(None);
+      }
+      match model.ty(next).kind() {
+        TyKind::Named(NamedTy { def, args }) => {
+          if !args.is_empty()
+            && model.def(def).type_params().next().is_some()
+            && let Some(verdict) = judge(next)
+          {
+            return Some(Some((next, verdict)));
+          }
+          if args.is_empty() { Some(None) } else { None }
+        }
+        TyKind::List(_) => None,
+        TyKind::Param(_) | TyKind::Unresolved => Some(None),
+      }
+    };
+    if let Some(answer) = settle_node(self, ty, &mut *judge) {
+      self.alias_suppressed.insert((ty, set_id), answer);
+      return answer;
+    }
+    let mut work: Vec<TyCursor> = vec![TyCursor { ty, next: 0 }];
+    while let Some(&TyCursor { ty: cur, next }) = work.last() {
+      let Some(child) = held_at(model, cur, next) else {
+        self.alias_suppressed.insert((cur, set_id), None);
+        work.pop();
+        continue;
+      };
+      match self.alias_suppressed.get(&(child, set_id)).copied() {
+        Some(Some(failure)) => {
+          self.alias_suppressed.insert((cur, set_id), Some(failure));
+          work.pop();
+        }
+        Some(None) => {
+          if let Some(top) = work.last_mut() {
+            top.next = next.saturating_add(1);
+          }
+        }
+        None => match settle_node(self, child, &mut *judge) {
+          Some(answer) => {
+            self.alias_suppressed.insert((child, set_id), answer);
+          }
+          None => work.push(TyCursor { ty: child, next: 0 }),
+        },
+      }
+    }
+    self.alias_suppressed.get(&(ty, set_id)).copied().flatten()
+  }
+
+  /// Parameter indices of `alias` below `written_len` and omitted parameter defaults reachable from
+  /// `body`, following only omitted defaults actually referenced by `body` (or transitively by
+  /// referenced defaults), memoized per `(alias, written_len)`.
+  fn live_alias_params(
+    &mut self,
+    model: &Model,
+    alias: DefId,
+    body: TyId,
+    written_len: u32,
+  ) -> LiveAliasParams {
+    if let Some(kept) = self.alias_live_params.get(&(alias, written_len)) {
+      return kept.clone();
+    }
+    let mut seen: BTreeSet<TyId> = BTreeSet::new();
+    let mut seen_omitted: BTreeSet<u32> = BTreeSet::new();
+    let mut stack: Vec<TyId> = vec![body];
+    let mut written: Vec<u32> = Vec::new();
+    let mut omitted_defaults: Vec<TyId> = Vec::new();
+    while let Some(ty) = stack.pop() {
+      if !seen.insert(ty) {
+        continue;
+      }
+      match model.ty(ty).kind() {
+        TyKind::Param(param) if param.def() == alias => {
+          let index = param.index();
+          if index < written_len {
+            written.push(index);
+          } else if seen_omitted.insert(index)
+            && let Some(default) = model
+              .def(alias)
+              .type_params()
+              .nth(index as usize)
+              .and_then(|param| param.default())
+          {
+            let default_ty = model.type_expr(default).ty();
+            omitted_defaults.push(default_ty);
+            stack.push(default_ty);
+          }
+        }
+        TyKind::Named(NamedTy { args, .. }) => stack.extend_from_slice(args),
+        TyKind::List(element) => stack.push(element),
+        TyKind::Param(_) | TyKind::Unresolved => {}
+      }
+    }
+    written.sort_unstable();
+    written.dedup();
+    omitted_defaults.sort_unstable();
+    omitted_defaults.dedup();
+    let live = LiveAliasParams {
+      written: written.into_boxed_slice(),
+      omitted_defaults: omitted_defaults.into_boxed_slice(),
+    };
+    self
+      .alias_live_params
+      .insert((alias, written_len), live.clone());
+    live
   }
 
   /// The greatest index of a type parameter of `def`, of `model`, whose default `judge` refuses,
@@ -1720,20 +1977,51 @@ fn held_at(model: &Model, ty: TyId, index: u32) -> Option<TyId> {
 /// among them.
 fn written_types(model: &Model) -> Vec<TyId> {
   let mut written: Vec<TyId> = Vec::new();
+  let mut stack: Vec<TyId> = Vec::new();
+  let mut seen: BTreeSet<TyId> = BTreeSet::new();
   for id in model.type_exprs() {
     let occurrence = model.type_expr(id);
-    let TypeExprKind::Named(NamedTypeExpr { args: given, .. }) = occurrence.kind() else {
-      continue;
-    };
-    let ty = occurrence.ty();
-    let TyKind::Named(NamedTy { args, .. }) = model.ty(ty).kind() else {
-      continue;
-    };
-    if args.is_empty() {
-      continue;
+    match occurrence.kind() {
+      TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => {
+        let ty = occurrence.ty();
+        let TyKind::Named(NamedTy { args, .. }) = model.ty(ty).kind() else {
+          continue;
+        };
+        if args.is_empty() {
+          continue;
+        }
+        written.push(ty);
+        written.extend(args.iter().take(given.len()).copied());
+      }
+      TypeExprKind::Alias(AliasTypeExpr { .. }) => {
+        let root = occurrence.ty();
+        if !seen.insert(root) {
+          continue;
+        }
+        stack.push(root);
+        while let Some(ty) = stack.pop() {
+          match model.ty(ty).kind() {
+            TyKind::Named(NamedTy { args, .. }) => {
+              if !args.is_empty() {
+                written.push(ty);
+                for &arg in args {
+                  if seen.insert(arg) {
+                    stack.push(arg);
+                  }
+                }
+              }
+            }
+            TyKind::List(element) => {
+              if seen.insert(element) {
+                stack.push(element);
+              }
+            }
+            TyKind::Param(_) | TyKind::Unresolved => {}
+          }
+        }
+      }
+      TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
     }
-    written.push(ty);
-    written.extend(args.iter().take(given.len()).copied());
   }
   written.sort_unstable();
   written.dedup();
@@ -1770,13 +2058,14 @@ pub(crate) struct DerivedFill {
 }
 
 /// Who takes the argument at `slot` of the type `ty`, of `model`, of an occurrence or an
-/// application that writes the type arguments `written` and is written at `whole`; or, when
-/// `derived` is the slot of `ty` a default fills and the type that fill derives, the argument at
-/// `slot` of that type. A directive is named with its `@`.
+/// application that writes the type arguments `written` (or `None` when `ty` comes from expanding
+/// a type alias) and is written at `whole`; or, when `derived` is the slot of `ty` a default fills
+/// and the type that fill derives, the argument at `slot` of that type. A directive is named with
+/// its `@`.
 pub(crate) fn taking(
   model: &Model,
   ty: TyId,
-  written: &[TypeExprId],
+  written: Option<&[TypeExprId]>,
   whole: Location,
   slot: u32,
   derived: Option<DerivedFill>,
@@ -1796,25 +2085,35 @@ pub(crate) fn taking(
   }) = derived
   else {
     let argument = *args.get(slot as usize)?;
-    return Some(match written.get(slot as usize) {
-      Some(given) => Taking {
-        def,
-        slot,
-        argument,
-        lead: format!("`{sign}{definition}` takes"),
-        at: model.type_expr(*given).location(),
-        filled: None,
-      },
+    return Some(match written {
       None => Taking {
         def,
         slot,
         argument,
-        lead: format!(
-          "`{sign}{definition}` takes, from the default of `{}`,",
-          Excerpt(parameter(model, def, slot).as_bytes())
-        ),
+        lead: format!("`{sign}{definition}` takes"),
         at: whole,
-        filled: default_of(model, def, slot),
+        filled: None,
+      },
+      Some(written) => match written.get(slot as usize) {
+        Some(given) => Taking {
+          def,
+          slot,
+          argument,
+          lead: format!("`{sign}{definition}` takes"),
+          at: model.type_expr(*given).location(),
+          filled: None,
+        },
+        None => Taking {
+          def,
+          slot,
+          argument,
+          lead: format!(
+            "`{sign}{definition}` takes, from the default of `{}`,",
+            Excerpt(parameter(model, def, slot).as_bytes())
+          ),
+          at: whole,
+          filled: default_of(model, def, slot),
+        },
       },
     });
   };
@@ -1849,6 +2148,7 @@ pub(crate) fn named(kind: DefKind) -> &'static str {
     DefKind::Scalar => "the scalar",
     DefKind::Enum => "the enum",
     DefKind::Directive => "the directive",
+    DefKind::Alias => "the type alias",
   }
 }
 

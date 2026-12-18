@@ -16,8 +16,8 @@ use crate::graphqlx::{
     TypeBound, TypeParamRef,
     satisfy::{Keys, Steps, Wanted},
     table::{
-      DefRow, ExternRow, KIND_LIST, KIND_NAMED, KIND_PARAM, MemberRow, PackageRow, TyRow, UNSET_TY,
-      VALUE_ENUM, VALUE_NULL, VALUE_STRING,
+      DefRow, ExternRow, KIND_ALIAS, KIND_LIST, KIND_NAMED, KIND_PARAM, MemberRow, PackageRow,
+      TyRow, UNSET_TY, VALUE_ENUM, VALUE_NULL, VALUE_STRING,
     },
   },
   package::Tier,
@@ -57,6 +57,8 @@ pub(crate) enum Written {
   /// A definition: `core`'s `NonZero` for an alias such as `NonZeroU32`, which `non_zero_of`
   /// tells apart.
   Named(DefId),
+  /// A type alias definition.
+  Alias(DefId),
   /// One of a definition's type parameters, whose position an extension's name past its target's
   /// parameters leaves past them.
   Param(TypeParamRef),
@@ -398,6 +400,16 @@ impl ModelBuilder {
     }
   }
 
+  /// An alias's aliased type, as written: `None` for any other kind, and for an id the builder did
+  /// not issue.
+  pub(crate) fn def_aliased(&self, def: DefId) -> Option<TypeExprId> {
+    self
+      .model
+      .defs
+      .get(def.get() as usize)
+      .and_then(|row: &DefRow| row.aliased)
+  }
+
   /// Where `def` comes from.
   pub(crate) fn def_origin(&self, def: DefId) -> Option<Origin> {
     self
@@ -417,6 +429,7 @@ impl ModelBuilder {
     let row = self.model.type_exprs.get(id.get() as usize)?;
     let written = match row.shape {
       KIND_NAMED => Written::Named(row.def),
+      KIND_ALIAS => Written::Alias(row.def),
       KIND_PARAM => Written::Param(TypeParamRef {
         def: row.def,
         index: row.index,

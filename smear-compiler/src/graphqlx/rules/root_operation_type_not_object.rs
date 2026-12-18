@@ -13,11 +13,11 @@
 //!
 //! The rule reads the public model and nothing else.
 
-use std::format;
+use std::{format, string::String};
 
 use crate::graphqlx::{
-  Contribution, Cx, DefKind, Diagnostic, NamedTypeExpr, Root, RootOperation, TypeExprKind, Visitor,
-  code::schema, diagnostic::Excerpt,
+  Contribution, Cx, DefKind, Diagnostic, NamedTy, NamedTypeExpr, Root, RootOperation, TyKind,
+  TypeExprKind, Visitor, code::schema, diagnostic::Excerpt,
 };
 
 /// Reports each written root operation type that names a definition that is no object type.
@@ -52,30 +52,60 @@ impl Visitor for RootOperationTypeNotObject {
         continue;
       };
       let occurrence = model.type_expr(ty);
-      let TypeExprKind::Named(NamedTypeExpr { def, .. }) = occurrence.kind() else {
-        continue;
-      };
-      let definition = model.def(def);
-      let what = match definition.kind() {
-        DefKind::Object => continue,
-        DefKind::Interface if definition.is_marker() => "a marker",
-        DefKind::Interface => "an interface",
-        DefKind::Union => "a union",
-        DefKind::Scalar => "a scalar",
-        DefKind::Enum => "an enum",
-        DefKind::InputObject => "an input object",
-        DefKind::Directive => "a directive",
+      let message: String = match occurrence.kind() {
+        TypeExprKind::Named(NamedTypeExpr { def, .. }) => {
+          let definition = model.def(def);
+          let what = match definition.kind() {
+            DefKind::Object => continue,
+            DefKind::Interface if definition.is_marker() => "a marker",
+            DefKind::Interface => "an interface",
+            DefKind::Union => "a union",
+            DefKind::Scalar => "a scalar",
+            DefKind::Enum => "an enum",
+            DefKind::InputObject => "an input object",
+            DefKind::Directive => "a directive",
+            DefKind::Alias => "a type alias",
+          };
+          format!(
+            "the {keyword} root operation type `{}` is {what}, and a root operation type is an \
+             object type",
+            Excerpt(definition.name().as_bytes())
+          )
+        }
+        TypeExprKind::Alias(_) => match model.ty(occurrence.ty()).kind() {
+          TyKind::Named(NamedTy { def, .. }) => {
+            let definition = model.def(def);
+            let what = match definition.kind() {
+              DefKind::Object => continue,
+              DefKind::Interface if definition.is_marker() => "a marker",
+              DefKind::Interface => "an interface",
+              DefKind::Union => "a union",
+              DefKind::Scalar => "a scalar",
+              DefKind::Enum => "an enum",
+              DefKind::InputObject => "an input object",
+              DefKind::Directive => "a directive",
+              DefKind::Alias => "a type alias",
+            };
+            format!(
+              "the {keyword} root operation type `{}` is {what}, and a root operation type is an \
+               object type",
+              Excerpt(definition.name().as_bytes())
+            )
+          }
+          TyKind::List(_) => format!(
+            "the {keyword} root operation type is a list type, and a root operation type is an \
+             object type"
+          ),
+          TyKind::Param(_) | TyKind::Unresolved => continue,
+        },
+        TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => continue,
       };
       cx.report(
         Diagnostic::builder(
           schema::ROOT_OPERATION_TYPE_NOT_OBJECT,
           occurrence.location(),
         )
-        .message(format!(
-          "the {keyword} root operation type `{}` is {what}, and a root operation type is an \
-           object type",
-          Excerpt(definition.name().as_bytes())
-        ))
+        .message(message)
         .primary_label("root operation type is not an object type")
         .help(
           "a root operation type must be an object type: an interface or union has no concrete \

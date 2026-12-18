@@ -71,6 +71,8 @@ pub(super) const KIND_PARAM: u8 = 1;
 pub(super) const KIND_LIST: u8 = 2;
 /// A path that did not resolve, and every row until a phase resolves it.
 pub(super) const KIND_UNRESOLVED: u8 = 3;
+/// A type alias, and the arguments written for it: `def` and `args` hold it.
+pub(super) const KIND_ALIAS: u8 = 4;
 
 /// `ValueKind::Null`.
 pub(super) const VALUE_NULL: u8 = 0;
@@ -181,6 +183,8 @@ pub(super) struct DefRow {
   pub(super) implements: Run,
   /// Its union members, every contribution's, in the model's union-member pool.
   pub(super) union_members: Run,
+  /// An alias's aliased type, as written: `None` for any other kind.
+  pub(super) aliased: Option<TypeExprId>,
   /// Its applications, every contribution's, in the model's listed-application pool.
   pub(super) applications: Run,
   /// Its direct members: fields, input fields, enum values, or a directive's arguments.
@@ -290,7 +294,7 @@ pub(super) struct MemberRow {
 pub(super) struct TypeExprRow {
   /// One of the `KIND_*` constants.
   pub(super) shape: u8,
-  /// `KIND_NAMED` and `KIND_PARAM`: the definition.
+  /// `KIND_NAMED`, `KIND_ALIAS` and `KIND_PARAM`: the definition.
   pub(super) def: DefId,
   /// `KIND_PARAM`: the parameter's index.
   pub(super) index: u32,
@@ -315,7 +319,7 @@ pub(super) const UNSET_TY: TyId = TyId::new(u32::MAX);
 pub(super) struct TyRow {
   /// One of the `KIND_*` constants.
   pub(super) shape: u8,
-  /// `KIND_NAMED` and `KIND_PARAM`: the definition.
+  /// `KIND_NAMED`, `KIND_ALIAS` and `KIND_PARAM`: the definition.
   pub(super) def: DefId,
   /// `KIND_PARAM`: the parameter's index.
   pub(super) index: u32,

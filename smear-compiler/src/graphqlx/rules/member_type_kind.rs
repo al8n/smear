@@ -54,8 +54,9 @@ use std::{collections::BTreeMap, format, string::String};
 use tokora::diagnostic::{Code, Location};
 
 use crate::graphqlx::{
-  ApplicationId, Contribution, Cx, DefId, DefKind, Diagnostic, Member, MemberId, MemberKind, Model,
-  NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId, TypeExprKind, TypeParamRef, Visitor,
+  AliasTypeExpr, ApplicationId, Contribution, Cx, DefId, DefKind, Diagnostic, Member, MemberId,
+  MemberKind, Model, NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId, TypeExprKind,
+  TypeParamRef, Visitor,
   code::schema,
   diagnostic::Excerpt,
   id::dense,
@@ -175,8 +176,19 @@ impl Visitor for MemberTypeKind {
     while let TypeExprKind::List(element) = base.kind() {
       base = model.type_expr(element);
     }
-    let TypeExprKind::Named(NamedTypeExpr { def: named_def, .. }) = base.kind() else {
-      return;
+    let named_def = match base.kind() {
+      TypeExprKind::Named(NamedTypeExpr { def, .. }) => def,
+      TypeExprKind::Alias(_) => {
+        let mut expanded = base.ty();
+        while let TyKind::List(element) = model.ty(expanded).kind() {
+          expanded = element;
+        }
+        match model.ty(expanded).kind() {
+          TyKind::Named(NamedTy { def, .. }) => def,
+          TyKind::Param(_) | TyKind::Unresolved | TyKind::List(_) => return,
+        }
+      }
+      TypeExprKind::Param(_) | TypeExprKind::Unresolved | TypeExprKind::List(_) => return,
     };
     let definition = model.def(named_def);
     if definition.collection().is_some() {
@@ -243,15 +255,47 @@ impl Visitor for MemberTypeKind {
     }
     let model = cx.model();
     let occurrence = model.type_expr(ty);
-    let TypeExprKind::Named(NamedTypeExpr { args: written, .. }) = occurrence.kind() else {
-      return;
-    };
     let complete = occurrence.ty();
-    let Some(found) = self.judge(model, complete, dense(written.len())) else {
-      return;
-    };
-    if let Some(report) = self.report(model, found, complete, written, occurrence.location()) {
-      cx.report(report);
+    match occurrence.kind() {
+      TypeExprKind::Named(NamedTypeExpr { args: written, .. }) => {
+        let Some(found) = self.judge(model, complete, dense(written.len())) else {
+          return;
+        };
+        if let Some(report) =
+          self.report(model, found, complete, Some(written), occurrence.location())
+        {
+          cx.report(report);
+        }
+      }
+      TypeExprKind::Alias(AliasTypeExpr {
+        def: alias,
+        args: written,
+      }) => {
+        let Self {
+          positions,
+          fits,
+          verdicts,
+          derived,
+          ..
+        } = self;
+        let Some((expanded, own)) =
+          derived.alias_verdict(model, alias, complete, written, |next: TyId| {
+            verdict(model, positions, fits, verdicts, next)
+          })
+        else {
+          return;
+        };
+        if let Some(report) = self.report(
+          model,
+          Found::Own(own),
+          expanded,
+          None,
+          occurrence.location(),
+        ) {
+          cx.report(report);
+        }
+      }
+      TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
     }
   }
 
@@ -271,7 +315,13 @@ impl Visitor for MemberTypeKind {
     let Some(found) = self.judge(model, complete, dense(written.len())) else {
       return;
     };
-    if let Some(report) = self.report(model, found, complete, written, applied.path_location()) {
+    if let Some(report) = self.report(
+      model,
+      found,
+      complete,
+      Some(written),
+      applied.path_location(),
+    ) {
       cx.report(report);
     }
   }
@@ -313,7 +363,7 @@ impl MemberTypeKind {
     model: &Model,
     found: Found,
     ty: TyId,
-    written: &[TypeExprId],
+    written: Option<&[TypeExprId]>,
     whole: Location,
   ) -> Option<Diagnostic> {
     let TyKind::Named(NamedTy { def, args }) = model.ty(ty).kind() else {
@@ -328,13 +378,13 @@ impl MemberTypeKind {
     };
     match found {
       Found::Own(Own { slot, position }) => {
-        let given = written.get(slot as usize).copied();
+        let given = written.and_then(|args: &[TypeExprId]| args.get(slot as usize).copied());
         let argument = *args.get(slot as usize)?;
         let misfit = self.fits.misfit(model, argument, position.class(), given)?;
         let name = Excerpt(parameter(model, def, slot).as_bytes());
-        let lead = match given {
-          Some(_) => format!("`{sign}{definition}` takes"),
-          None => format!("`{sign}{definition}` takes, from the default of `{name}`,"),
+        let lead = match (written, given) {
+          (None, _) | (Some(_), Some(_)) => format!("`{sign}{definition}` takes"),
+          (Some(_), None) => format!("`{sign}{definition}` takes, from the default of `{name}`,"),
         };
         let message = phrase(
           model,
@@ -355,7 +405,8 @@ impl MemberTypeKind {
         if let Some(witness) = self.positions.witness(def, slot, position.place()) {
           report = report.label(witness, format!("`{name}` stands here"));
         }
-        if given.is_none()
+        if written.is_some()
+          && given.is_none()
           && let Some(default) = default_of(model, def, slot)
         {
           report = report.label(default, "filled from this default");

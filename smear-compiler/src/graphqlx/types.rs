@@ -173,6 +173,15 @@ pub(crate) enum Spent {
   Built(Limit),
 }
 
+/// Where a rebuild reads a definition's type arguments from.
+#[derive(Clone, Copy)]
+enum RebuildArgs<'a> {
+  /// The arguments of an instantiation interned in the model.
+  Ty(TyId),
+  /// A slice of complete type arguments (a type alias's).
+  Slice(&'a [TyId]),
+}
+
 /// The type services, and the budgets they spend: one for the whole analysis, borrowed by each
 /// phase after lowering in turn.
 pub(crate) struct Types {
@@ -188,6 +197,10 @@ pub(crate) struct Types {
   pub(crate) derived: Derived,
   /// What each written instantiation derives: built by coercion, read by the implementation check.
   pub(crate) closure: closure::Closure,
+  /// Saved instantiation and bound-checking caches for expanding zero-argument generic type
+  /// aliases used as qualified enum value prefixes during coercion; `None` when the program
+  /// declares no alias.
+  pub(crate) bare_aliases: Option<crate::graphqlx::instantiate::BareAliases>,
   /// Each `resource-limit` reported, by where it is and its kind: one is said for each written
   /// occurrence and kind, whichever phase meets it there first, and whichever path, a written type,
   /// its bounds, a value, a copy, the closure or a comparison.
@@ -214,6 +227,7 @@ impl Types {
       substitutions: Counter::new(limits.max_substitutions()),
       bound_steps: Counter::new(limits.max_bound_steps()),
       closure: closure::Closure::default(),
+      bare_aliases: None,
       said: BTreeSet::new(),
       derived: Derived {
         max_depth: limits.max_generic_depth(),
@@ -345,6 +359,32 @@ impl Derived {
     ty: TyId,
     def: DefId,
   ) -> Result<Option<TyId>, Stop> {
+    self.rebuild_under(builder, steps, library, open, RebuildArgs::Ty(ty), def)
+  }
+
+  /// Like [`rebuild`](Self::rebuild), with `args` in place of `def`'s type parameters directly:
+  /// used when judging a type alias's bounds, whose expansion is no named type of the alias.
+  pub(crate) fn rebuild_with_args(
+    &mut self,
+    builder: &mut ModelBuilder,
+    steps: &mut Counter,
+    library: bool,
+    open: TyId,
+    args: &[TyId],
+    def: DefId,
+  ) -> Result<Option<TyId>, Stop> {
+    self.rebuild_under(builder, steps, library, open, RebuildArgs::Slice(args), def)
+  }
+
+  fn rebuild_under(
+    &mut self,
+    builder: &mut ModelBuilder,
+    steps: &mut Counter,
+    library: bool,
+    open: TyId,
+    args: RebuildArgs<'_>,
+    def: DefId,
+  ) -> Result<Option<TyId>, Stop> {
     self.rebuilt.clear();
     self.frames.clear();
     if !steps.charge(1) {
@@ -371,7 +411,7 @@ impl Derived {
         continue;
       }
       self.frames.pop();
-      let Some(made) = self.rebuilt_node(builder, library, node, ty, def)? else {
+      let Some(made) = self.rebuilt_node(builder, library, node, args, def)? else {
         return Ok(None);
       };
       if self.frames.is_empty() {
@@ -383,14 +423,13 @@ impl Derived {
   }
 
   /// What `node`, an open node of a type that names `def`'s type parameters, whose arguments or
-  /// element `rebuilt` holds already, becomes with the arguments of `ty`, an instantiation of
-  /// `def`, in place of them.
+  /// element `rebuilt` holds already, becomes with `args` in place of them.
   fn rebuilt_node(
     &mut self,
     builder: &mut ModelBuilder,
     library: bool,
     node: TyId,
-    ty: TyId,
+    args: RebuildArgs<'_>,
     def: DefId,
   ) -> Result<Option<TyId>, Stop> {
     let non_null = builder.ty_non_null(node);
@@ -405,7 +444,11 @@ impl Derived {
         if owner != def {
           return Ok(None);
         }
-        let Some(argument) = builder.ty_args(ty).get(index as usize).copied() else {
+        let argument = match args {
+          RebuildArgs::Ty(ty) => builder.ty_args(ty).get(index as usize).copied(),
+          RebuildArgs::Slice(slice) => slice.get(index as usize).copied(),
+        };
+        let Some(argument) = argument else {
           return Ok(None);
         };
         Ok(Some(if non_null {

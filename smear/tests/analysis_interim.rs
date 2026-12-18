@@ -309,17 +309,15 @@ fn a_list_or_non_null_union_member_is_an_unknown_item() {
   }
 }
 
-/// A constant and a type alias are one `unknown-item` each, at the item, from the collect walk,
-/// which declares nothing of either. The walk finds every other form with no meaning yet too, so a
-/// file holding one and then a constant has its one report at the form, the first: a field's
-/// default, or a typed form.
+/// A constant is one `unknown-item`, at the item, from the collect walk, which declares nothing of
+/// it. The walk finds every other form with no meaning yet too, so a file holding one and then a
+/// constant has its one report at the form, the first: a field's default, or a typed form.
 #[test]
-fn a_constant_or_an_alias_is_an_unknown_item() {
+fn a_constant_is_an_unknown_item() {
   for (text, at) in [
     ("const KB: u32 = 1024\n", (0, 20)),
     ("\"doc\" const X: i32 = 1\n", (0, 22)),
     ("mod m { const X: i32 = 1 }\n", (8, 24)),
-    ("type Ids = [id!]\n", (0, 16)),
     ("type T { f: Int = 1 }\nconst X: i32 = 1\n", (16, 19)),
     ("input I { n: u8 = u8(1) }\nconst X: i32 = 1\n", (18, 23)),
   ] {
@@ -374,7 +372,7 @@ fn a_form_lowering_never_reaches_is_still_reported() {
 }
 
 /// The two parser layers lower a typed form, a block, a default, a list or non-null union member,
-/// a constant and a type alias alike: the same codes at the same places.
+/// and a constant alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn both_layers_agree() {
@@ -405,7 +403,6 @@ fn both_layers_agree() {
     "const KB: u32 = 1024\n",
     "\"doc\" const X: i32 = 1\n",
     "mod m { const X: i32 = 1 }\n",
-    "type Ids = [id!]\n",
     "type T { f: Int = 1 }\nconst X: i32 = 1\n",
     "input I { n: u8 = u8(1) }\nconst X: i32 = 1\n",
     "extend type Missing { f: Int = 1 }\n",

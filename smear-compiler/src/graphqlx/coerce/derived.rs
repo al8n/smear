@@ -249,16 +249,53 @@ impl Coercion<'_, '_, '_> {
   fn derive_closure(&mut self) -> Closure {
     let mut closure = Closure::default();
     let mut roots = Roots::default();
+    let mut stack: Vec<TyId> = Vec::new();
+    let mut alias_seen: BTreeSet<TyId> = BTreeSet::new();
     for index in 0..self.builder.type_expr_count() {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (occurrence.written, occurrence.ty) else {
+      let Some(ty) = occurrence.ty else {
         continue;
       };
       let at = occurrence.location;
-      let written = dense(occurrence.args.len());
-      self.root(&mut closure, &mut roots, at, def, ty, written);
+      match occurrence.written {
+        Written::Named(def) => {
+          let written = dense(occurrence.args.len());
+          self.root(&mut closure, &mut roots, at, def, ty, written);
+        }
+        Written::Alias(_) => {
+          if at.source() < self.supplied || !alias_seen.insert(ty) {
+            continue;
+          }
+          stack.clear();
+          stack.push(ty);
+          while let Some(current) = stack.pop() {
+            match self.builder.ty_shape(current) {
+              Some(Shape::Named(def)) => {
+                if self.builder.type_param_count(def) > 0 {
+                  if self.builder.ty_closed(current) {
+                    let count = dense(self.builder.ty_args(current).len());
+                    self.root(&mut closure, &mut roots, at, def, current, count);
+                  }
+                  for &arg in self.builder.ty_args(current).iter().rev() {
+                    if alias_seen.insert(arg) {
+                      stack.push(arg);
+                    }
+                  }
+                }
+              }
+              Some(Shape::List(element)) => {
+                if alias_seen.insert(element) {
+                  stack.push(element);
+                }
+              }
+              Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+            }
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
     }
     for index in 0..self.builder.application_count() {
       let application = ApplicationId::new(index);
@@ -1086,15 +1123,55 @@ impl Coercion<'_, '_, '_> {
     // already, reports its first confirmed failure instead.
     let confirmed = (confirmed.len() < failing.len()).then(|| closure.blame(&confirmed));
     let confirmed = confirmed.as_deref();
+    let mut alias_blamed: BTreeMap<TyId, Option<(DefId, TyId)>> = BTreeMap::new();
+    let mut alias_confirmed: BTreeMap<TyId, Option<(DefId, TyId)>> = BTreeMap::new();
+    let mut cursor_stack: Vec<crate::graphqlx::types::TyCursor> = Vec::new();
     for index in 0..self.builder.type_expr_count() {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (occurrence.written, occurrence.ty) else {
+      let Some(ty) = occurrence.ty else {
         continue;
       };
       let at = occurrence.location;
-      self.report_derived(closure, &blamed, confirmed, at, def, ty);
+      match occurrence.written {
+        Written::Named(def) => self.report_derived(closure, &blamed, confirmed, at, def, ty),
+        Written::Alias(_) => {
+          if at.source() < self.supplied {
+            continue;
+          }
+          let target =
+            self.alias_derived_target(closure, &blamed, &mut alias_blamed, &mut cursor_stack, ty);
+          if let Some((def, target_ty)) = target {
+            let mut chosen = Some((def, target_ty));
+            if let Some(confirmed_slice) = confirmed {
+              let nullable = self.nullable(target_ty, def);
+              let said = closure
+                .find(nullable)
+                .and_then(|root| blamed.get(root as usize).copied().flatten())
+                .and_then(|blame: Blame| closure.node(blame.node))
+                .and_then(|failed: Node| match self.checked.get(&failed.ty) {
+                  Some(&Checked::Stopped(stop)) => Some(stop),
+                  _ => None,
+                })
+                .is_some_and(|stop: Stop| self.types.limit_said(at, stop.spent(Spent::ValueSteps)));
+              if said {
+                chosen = self.alias_derived_target(
+                  closure,
+                  confirmed_slice,
+                  &mut alias_confirmed,
+                  &mut cursor_stack,
+                  ty,
+                );
+              }
+            }
+            if let Some((def, target_ty)) = chosen {
+              self.report_derived(closure, &blamed, confirmed, at, def, target_ty);
+            }
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
     }
     for index in 0..self.builder.application_count() {
       let application = ApplicationId::new(index);
@@ -1163,6 +1240,83 @@ impl Coercion<'_, '_, '_> {
       tree,
       ty: Some(unfit.ty),
     })
+  }
+
+  /// Finds and memoizes the first closed generic instantiation inside `root` whose own verdict
+  /// holds and whose closure root has an entry in `blamed`, descending open outer nodes too.
+  fn alias_derived_target(
+    &mut self,
+    closure: &Closure,
+    blamed: &[Option<Blame>],
+    cache: &mut BTreeMap<TyId, Option<(DefId, TyId)>>,
+    stack: &mut Vec<crate::graphqlx::types::TyCursor>,
+    root: TyId,
+  ) -> Option<(DefId, TyId)> {
+    if let Some(&cached) = cache.get(&root) {
+      return cached;
+    }
+    let settle = |this: &mut Self, ty: TyId| -> Option<Option<(DefId, TyId)>> {
+      match this.builder.ty_shape(ty) {
+        Some(Shape::Named(def)) => {
+          if this.builder.type_param_count(def) > 0 && this.builder.ty_closed(ty) {
+            let nullable = this.nullable(ty, def);
+            let own_ok = !this
+              .checked
+              .get(&nullable)
+              .is_some_and(|v: &Checked| !matches!(v, Checked::Fits));
+            if own_ok
+              && let Some(root_idx) = closure.find(nullable)
+              && blamed.get(root_idx as usize).copied().flatten().is_some()
+            {
+              return Some(Some((def, ty)));
+            }
+          }
+          if this.builder.ty_args(ty).is_empty() {
+            Some(None)
+          } else {
+            None
+          }
+        }
+        Some(Shape::List(_)) => None,
+        Some(Shape::Param(_) | Shape::Unresolved) | None => Some(None),
+      }
+    };
+    if let Some(answer) = settle(self, root) {
+      cache.insert(root, answer);
+      return answer;
+    }
+    stack.clear();
+    stack.push(crate::graphqlx::types::TyCursor { ty: root, next: 0 });
+    while let Some(&crate::graphqlx::types::TyCursor { ty, next }) = stack.last() {
+      let child = match self.builder.ty_shape(ty) {
+        Some(Shape::Named(_)) => self.builder.ty_args(ty).get(next as usize).copied(),
+        Some(Shape::List(element)) => (next == 0).then_some(element),
+        _ => None,
+      };
+      let Some(child) = child else {
+        cache.insert(ty, None);
+        stack.pop();
+        continue;
+      };
+      match cache.get(&child).copied() {
+        Some(Some(hit)) => {
+          cache.insert(ty, Some(hit));
+          stack.pop();
+        }
+        Some(None) => {
+          if let Some(top) = stack.last_mut() {
+            top.next = next.saturating_add(1);
+          }
+        }
+        None => match settle(self, child) {
+          Some(answer) => {
+            cache.insert(child, answer);
+          }
+          None => stack.push(crate::graphqlx::types::TyCursor { ty: child, next: 0 }),
+        },
+      }
+    }
+    cache.get(&root).copied().flatten()
   }
 
   /// Reports at `at`, an occurrence or an application of `ty`, an instantiation of `user`, the

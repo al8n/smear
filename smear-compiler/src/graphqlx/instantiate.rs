@@ -137,6 +137,7 @@ use std::{
   collections::{BTreeMap, BTreeSet},
   format,
   string::String,
+  vec,
   vec::Vec,
 };
 
@@ -148,9 +149,9 @@ use super::{
   code::DiagnosticKind,
   declare::{Binding, Declarations},
   diagnostic::{Diagnostic, Excerpt, Message, Reporter},
-  id::{ApplicationId, DefId, PackageId, TyId, TypeExprId, dense},
+  id::{ApplicationId, DefId, PackageId, PoolRange, TyId, TypeExprId, dense},
   model::{
-    Applied, Collection, DefKind, Keys, ModelBuilder, Resolution, TypeParamRef, Written,
+    Applied, Collection, DefKind, Keys, ModelBuilder, Resolution, Shape, TypeParamRef, Written,
     WrittenParam,
   },
   set::ROOT,
@@ -175,6 +176,10 @@ pub(crate) fn instantiate(
 ) {
   meaning(declarations, sources, builder);
   let Defaults { least, roots } = defaults(builder, reporter);
+  let Aliases {
+    has_aliases,
+    cyclic,
+  } = alias_cycles(builder, reporter);
   // The built-in definitions satisfaction is keyed on, each by its name in its package's root
   // module, never by a spelling a program writes.
   let keys = Keys {
@@ -189,8 +194,13 @@ pub(crate) fn instantiate(
     types,
     least,
     roots,
+    has_aliases,
+    cyclic,
     supplied: sources.package_sources(ROOT).start(),
     table: BTreeMap::new(),
+    alias_slots: Vec::new(),
+    alias_slot_cache: BTreeMap::new(),
+    alias_occurrence_slots: BTreeMap::new(),
     progress: BTreeSet::new(),
     frames: Vec::new(),
     values: Vec::new(),
@@ -199,11 +209,90 @@ pub(crate) fn instantiate(
     in_default: false,
   };
   typing.trees();
+  if typing.has_aliases {
+    typing.check_alias_bounds();
+  }
   typing.applications();
   let mut judging = bounds::Judging::new(keys);
   typing.bounds(&mut judging);
   typing.complete_applications();
   typing.application_bounds(&mut judging);
+  if typing.has_aliases {
+    typing.types.bare_aliases = Some(BareAliases {
+      least: typing.least,
+      cyclic: typing.cyclic,
+      table: typing.table,
+      alias_slots: typing.alias_slots,
+      alias_slot_cache: typing.alias_slot_cache,
+      judging,
+    });
+  }
+}
+
+/// Reusable instantiation and bound-checking caches transferred from instantiation to coercion
+/// when the program declares at least one type alias, so zero-argument enum-prefix aliases (both
+/// zero-parameter and fully defaulted generic aliases) share the same fill table, pooled slots,
+/// bound verdicts and resource budgets without double charging.
+pub(crate) struct BareAliases {
+  least: Vec<u32>,
+  cyclic: BTreeSet<DefId>,
+  table: BTreeMap<Box<[u32]>, Result<TyId, Failure>>,
+  alias_slots: Vec<TyId>,
+  alias_slot_cache: BTreeMap<Box<[u32]>, PoolRange>,
+  judging: bounds::Judging,
+}
+
+/// Expands a type alias `alias` used with zero written arguments at `at` (as the prefix of a
+/// qualified enum value) through the normal default-filling, cycle-checking, bound-checking and
+/// resource-accounting machinery. Returns `None` when expansion failed or produced the unresolved
+/// type (after reporting any new error at `at`).
+pub(crate) fn expand_bare_alias(
+  bare: &mut BareAliases,
+  sources: &SourceMap,
+  types: &mut Types,
+  builder: &mut ModelBuilder,
+  reporter: &mut Reporter,
+  alias: DefId,
+  at: Location,
+) -> Option<TyId> {
+  let supplied = sources.package_sources(ROOT).start();
+  let mut typing = Typing {
+    builder,
+    reporter,
+    types,
+    least: core::mem::take(&mut bare.least),
+    roots: Vec::new(),
+    has_aliases: true,
+    cyclic: core::mem::take(&mut bare.cyclic),
+    supplied,
+    table: core::mem::take(&mut bare.table),
+    alias_slots: core::mem::take(&mut bare.alias_slots),
+    alias_slot_cache: core::mem::take(&mut bare.alias_slot_cache),
+    alias_occurrence_slots: BTreeMap::new(),
+    progress: BTreeSet::new(),
+    frames: Vec::new(),
+    values: Vec::new(),
+    key: Vec::new(),
+    library: at.source() < supplied,
+    in_default: false,
+  };
+  typing.push(Of::BareAlias(alias, at), None);
+  typing.walk();
+  let expanded = typing.values.pop().flatten();
+  let unresolved = typing.types.derived.interned_unresolved();
+  let resolved = expanded.filter(|ty: &TyId| Some(*ty) != unresolved);
+  if resolved.is_some() && !typing.builder.def_bounds(alias).is_empty() {
+    let key = [alias.get()];
+    if let Some(&range) = typing.alias_slot_cache.get(key.as_slice()) {
+      typing.judge_alias_range(&mut bare.judging, None, alias, range, at);
+    }
+  }
+  bare.least = typing.least;
+  bare.cyclic = typing.cyclic;
+  bare.table = typing.table;
+  bare.alias_slots = typing.alias_slots;
+  bare.alias_slot_cache = typing.alias_slot_cache;
+  resolved
 }
 
 /// Gives each definition its built-in meaning: an interface its own package applies `core`'s
@@ -595,6 +684,152 @@ fn groups(
 const COUNT_HELP: &str =
   "write a type argument for each type parameter, leaving out only trailing defaulted ones";
 
+/// What the alias cycle check finds: whether the model holds any type alias, and the aliases that
+/// lie on a cycle of aliased types.
+struct Aliases {
+  /// Whether the model holds at least one `DefKind::Alias`.
+  has_aliases: bool,
+  /// Every type alias belonging to a cyclic strongly connected component: each has no expansion.
+  cyclic: BTreeSet<DefId>,
+}
+
+/// Finds every group of type aliases whose aliased types name one another, directly or through
+/// other aliases, at any depth, and reports `alias-cycle` once for each group at the name of its
+/// least member. Does no work when the model holds no type alias.
+fn alias_cycles(builder: &ModelBuilder, reporter: &mut Reporter) -> Aliases {
+  if !builder.has_aliases() {
+    return Aliases {
+      has_aliases: false,
+      cyclic: BTreeSet::new(),
+    };
+  }
+  let mut aliases: Vec<DefId> = Vec::new();
+  for index in 0..builder.def_count() {
+    let def = DefId::new(index);
+    if builder.def_kind(def) == Some(DefKind::Alias) {
+      aliases.push(def);
+    }
+  }
+  if aliases.is_empty() {
+    return Aliases {
+      has_aliases: false,
+      cyclic: BTreeSet::new(),
+    };
+  }
+  // Directed edges between aliases: `from -> to` whenever `from`'s aliased type names `to`
+  // anywhere in its written tree (at any depth, including inside lists and type arguments).
+  let mut edges: Vec<Edge> = Vec::new();
+  let mut stack: Vec<TypeExprId> = Vec::new();
+  for (from, &def) in aliases.iter().enumerate() {
+    let from = dense(from);
+    let Some(root) = builder.def_aliased(def) else {
+      continue;
+    };
+    stack.clear();
+    stack.push(root);
+    while let Some(id) = stack.pop() {
+      let Some(occurrence) = builder.occurrence(id) else {
+        continue;
+      };
+      match occurrence.written {
+        Written::Alias(target) => {
+          if let Ok(to) = aliases.binary_search(&target) {
+            edges.push(Edge {
+              from,
+              to: dense(to),
+              at: occurrence.location,
+            });
+          }
+        }
+        Written::List(element) => stack.push(element),
+        Written::Named(_) | Written::Param(_) | Written::Unresolved => {}
+      }
+      stack.extend(occurrence.args.iter().rev().copied());
+    }
+  }
+  let vertices = aliases.len();
+  let group = scc::components(vertices, |node: usize, successors: &mut Vec<u32>| {
+    let first = edges.partition_point(|edge: &Edge| (edge.from as usize) < node);
+    let row: &[Edge] = edges.get(first..).unwrap_or_default();
+    successors.extend(
+      row
+        .iter()
+        .take_while(|edge: &&Edge| edge.from as usize == node)
+        .map(|edge: &Edge| edge.to),
+    );
+  });
+  let mut cyclic_group: Vec<bool> = vec![false; vertices];
+  let mut label: Vec<Option<(Location, bool)>> = vec![None; vertices];
+  for edge in &edges {
+    let (Some(&source), Some(&target)) =
+      (group.get(edge.from as usize), group.get(edge.to as usize))
+    else {
+      continue;
+    };
+    if source != target {
+      continue;
+    }
+    if let Some(flag) = cyclic_group.get_mut(target as usize) {
+      *flag = true;
+    }
+    if edge.to == target
+      && let Some(slot) = label.get_mut(target as usize)
+    {
+      let self_ref = edge.from == edge.to;
+      // Prefer a label from another member in a mutual cycle, falling back to a self-reference.
+      if slot.is_none() || (slot.is_some_and(|(_, was_self)| was_self) && !self_ref) {
+        *slot = Some((edge.at, self_ref));
+      }
+    }
+  }
+  let mut cyclic: BTreeSet<DefId> = BTreeSet::new();
+  for (node, &leader) in group.iter().enumerate() {
+    if cyclic_group.get(leader as usize).copied().unwrap_or(false)
+      && let Some(&def) = aliases.get(node)
+    {
+      cyclic.insert(def);
+    }
+  }
+  let kind = DiagnosticKind::AliasCycle;
+  for (node, &leader) in group.iter().enumerate() {
+    if leader != dense(node) || !cyclic_group.get(node).copied().unwrap_or(false) {
+      continue;
+    }
+    let Some(&def) = aliases.get(node) else {
+      continue;
+    };
+    let at = builder.def_location(def);
+    let name = Excerpt(builder.def_name(def));
+    let info = label.get(node).copied().flatten();
+    let mutual = info.is_some_and(|(_, self_ref)| !self_ref);
+    let message = if mutual {
+      format!("type alias `{name}` is part of a cycle of type aliases and has no expansion")
+    } else {
+      format!("type alias `{name}` names itself in its aliased type and has no expansion")
+    };
+    let mut report = Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(message)
+      .primary_label(kind.title())
+      .help("break the cycle so each type alias expands to a finite type");
+    if let Some((pointed, self_ref)) = info
+      && !pointed.is_entire()
+    {
+      let text = if self_ref {
+        "names itself here"
+      } else {
+        "named here, closing the cycle"
+      };
+      report = report.label(pointed, text);
+    }
+    reporter.report(report.build());
+  }
+  Aliases {
+    has_aliases: true,
+    cyclic,
+  }
+}
+
 /// What a type parameter written with type arguments is told.
 const PARAM_ARGUMENTS: &str = "a type parameter takes no type argument";
 
@@ -615,12 +850,13 @@ enum Reason {
   Limit(Limit),
 }
 
-/// Why an occurrence that leaves arguments out could not be filled: the reason, and the slot its
-/// order had reached, whose default a report labels.
+/// Why an occurrence that leaves arguments out, or expands a type alias, could not be built:
+/// the reason, and the slot its order had reached when filling a default (`None` when expanding an
+/// alias's aliased type).
 #[derive(Clone, Copy)]
 struct Failure {
   reason: Reason,
-  param: u32,
+  param: Option<u32>,
 }
 
 /// One step of the walk that types a tree.
@@ -640,6 +876,9 @@ enum Of {
   /// A directive application, typed as an occurrence of its directive would be: its written type
   /// arguments, typed before it, are its first slots.
   Application(ApplicationId),
+  /// A zero-written-argument type alias occurrence expanded on demand for a qualified enum value
+  /// prefix at `Location`.
+  BareAlias(DefId, Location),
 }
 
 /// An occurrence being typed, or an application.
@@ -670,6 +909,9 @@ enum Step {
   Filling(u32),
   /// A type parameter whose slot was empty, waiting for that slot's fill to end.
   Waiting(u32),
+  /// A type alias occurrence whose slots are all ready, waiting for its aliased type's
+  /// substituted expansion to finish.
+  Expanding,
 }
 
 /// A slot being filled.
@@ -720,12 +962,23 @@ struct Typing<'p> {
   least: Vec<u32>,
   /// The root of every default's tree, ascending.
   roots: Vec<TypeExprId>,
+  /// Whether the model holds any type alias.
+  has_aliases: bool,
+  /// Every type alias belonging to a cyclic group, which has no expansion.
+  cyclic: BTreeSet<DefId>,
   /// The first source of a supplied package: every source below it is the built-in library's.
   supplied: u32,
-  /// The fill table: by a definition and the types of the slots an occurrence of it writes, the
-  /// complete nullable type, or why it could not be built. Every occurrence that misses it records
-  /// what it came to, so each key is filled once.
+  /// The fill and alias-expansion table: by a definition and the types of the slots an occurrence
+  /// of it writes, the complete nullable type (or an alias's expanded type before the
+  /// occurrence's own `!`), or why it could not be built. Every occurrence that misses it records
+  /// what it came to, so each key is filled or expanded once.
   table: BTreeMap<Box<[u32]>, Result<TyId, Failure>>,
+  /// Complete slot lists of type aliases that declare bounds, pooled for the bounds pass.
+  alias_slots: Vec<TyId>,
+  /// Each bounded alias key's complete slot list in `alias_slots`.
+  alias_slot_cache: BTreeMap<Box<[u32]>, PoolRange>,
+  /// Each written occurrence of a bounded alias, with its complete slot list in `alias_slots`.
+  alias_occurrence_slots: BTreeMap<TypeExprId, PoolRange>,
   /// The fills in progress, each as its definition, how many arguments the occurrence being filled
   /// writes, and the slot: exactly the keys of the fill frames on the stack.
   progress: BTreeSet<FillKey>,
@@ -829,6 +1082,12 @@ impl Typing<'_> {
         Some(_) => seen.args == 0,
         None => seen.args <= self.builder.type_param_count(def) && seen.args >= self.least(def),
       },
+      Written::Alias(def) => {
+        !self.cyclic.contains(&def)
+          && self.builder.def_aliased(def).is_some()
+          && seen.args <= self.builder.type_param_count(def)
+          && seen.args >= self.least(def)
+      }
     };
     if usable {
       Ok(())
@@ -843,7 +1102,7 @@ impl Typing<'_> {
       return None;
     };
     match self.seen_of(visit.of)?.written {
-      Written::Named(def) => Some(def),
+      Written::Named(def) | Written::Alias(def) => Some(def),
       Written::Param(_) | Written::List(_) | Written::Unresolved => None,
     }
   }
@@ -866,6 +1125,15 @@ impl Typing<'_> {
     let application = match of {
       Of::Occurrence(id) => return self.seen(id),
       Of::Application(application) => application,
+      Of::BareAlias(def, location) => {
+        return Some(Seen {
+          written: Written::Alias(def),
+          args: 0,
+          non_null: false,
+          location,
+          application: false,
+        });
+      }
     };
     let Applied {
       directive: Resolution::Resolved(directive),
@@ -893,7 +1161,7 @@ impl Typing<'_> {
     let occurrence = self.builder.occurrence(id)?;
     match occurrence.written {
       Written::List(element) => (next == 0).then_some(element),
-      Written::Named(_) | Written::Param(_) | Written::Unresolved => {
+      Written::Named(_) | Written::Alias(_) | Written::Param(_) | Written::Unresolved => {
         occurrence.args.get(next as usize).copied()
       }
     }
@@ -922,6 +1190,7 @@ impl Typing<'_> {
       },
       Step::Filling(order) => self.order(visit, order),
       Step::Waiting(slot) => self.read(visit, slot),
+      Step::Expanding => self.expanded(visit),
     }
   }
 
@@ -952,9 +1221,143 @@ impl Typing<'_> {
           Some(primitive) => self.alias(visit, seen, def, primitive),
           None => self.named(visit, seen, def),
         },
-        Of::Application(_) => self.named(visit, seen, def),
+        Of::Application(_) | Of::BareAlias(..) => self.named(visit, seen, def),
       },
+      Written::Alias(def) => self.type_alias(visit, seen, def),
     }
+  }
+
+  /// Completes `visit`, an occurrence of the type alias `def` whose written arguments are typed:
+  /// its count, its written slots, the memo table, then filling omitted defaults and substituting
+  /// its aliased type.
+  fn type_alias(&mut self, visit: Visit, seen: Seen, def: DefId) {
+    let count = self.builder.type_param_count(def);
+    let least = self.least(def);
+    if seen.args > count || seen.args < least {
+      if visit.owner.is_none() {
+        self.report_count(seen, def, count, least);
+      }
+      return self.unusable(visit);
+    }
+    let start = visit.start as usize;
+    if let Some(unresolved) = self.types.derived.interned_unresolved()
+      && self
+        .values
+        .get(start..)
+        .unwrap_or_default()
+        .contains(&Some(unresolved))
+    {
+      return self.unusable(visit);
+    }
+    if self.cyclic.contains(&def) {
+      return self.unusable(visit);
+    }
+    let Some(aliased) = self.builder.def_aliased(def) else {
+      return self.unusable(visit);
+    };
+    self.key_of(def, visit.start, seen.args);
+    match self.table.get(self.key.as_slice()).copied() {
+      Some(Ok(expanded)) => {
+        if visit.owner.is_none()
+          && let Of::Occurrence(id) = visit.of
+          && !self.builder.def_bounds(def).is_empty()
+          && let Some(&range) = self.alias_slot_cache.get(self.key.as_slice())
+        {
+          self.alias_occurrence_slots.insert(id, range);
+        }
+        self.alias_typed(visit, seen, expanded);
+      }
+      Some(Err(failure)) => self.failed(visit, seen, def, failure),
+      None => {
+        if seen.args < count {
+          let missing = count.saturating_sub(seen.args);
+          if let Err(reason) = self.charge(missing) {
+            let failure = Failure {
+              reason,
+              param: Some(seen.args),
+            };
+            self.store(def, visit.start, seen.args, Err(failure));
+            return self.failed(visit, seen, def, failure);
+          }
+          let slots = self.values.len().saturating_add(missing as usize);
+          self.values.resize(slots, None);
+          self.set_top(Visit {
+            step: Step::Filling(seen.args),
+            ..visit
+          });
+        } else {
+          let at = dense(self.frames.len().saturating_sub(1));
+          self.set_top(Visit {
+            step: Step::Expanding,
+            ..visit
+          });
+          if let Err(reason) = self.enter(aliased, at) {
+            self.fail(at, reason);
+          }
+        }
+      }
+    }
+  }
+
+  /// Finishes `visit`, a type alias whose aliased type's substituted expansion has completed on
+  /// top of the value stack: records its complete slots when it has bounds, caches the expansion
+  /// in the fill table, applies the occurrence's own `!`, and records any closed generic
+  /// instantiation under the definition the expansion names.
+  fn expanded(&mut self, visit: Visit) {
+    let expanded = self.values.pop().flatten();
+    let Some(seen) = self.seen_of(visit.of) else {
+      return self.unusable(visit);
+    };
+    let Written::Alias(def) = seen.written else {
+      return self.unusable(visit);
+    };
+    let Some(expanded) = expanded else {
+      return self.unusable(visit);
+    };
+    if !self.builder.def_bounds(def).is_empty() {
+      let count = self.builder.type_param_count(def);
+      let from = visit.start as usize;
+      let to = from.saturating_add(count as usize);
+      let start = dense(self.alias_slots.len());
+      if let Some(slice) = self.values.get(from..to) {
+        self.alias_slots.extend(slice.iter().flatten().copied());
+      }
+      let range = PoolRange {
+        start,
+        end: dense(self.alias_slots.len()),
+      };
+      self.key_of(def, visit.start, seen.args);
+      self
+        .alias_slot_cache
+        .insert(Box::from(self.key.as_slice()), range);
+      if visit.owner.is_none()
+        && let Of::Occurrence(id) = visit.of
+      {
+        self.alias_occurrence_slots.insert(id, range);
+      }
+    }
+    self.store(def, visit.start, seen.args, Ok(expanded));
+    self.alias_typed(visit, seen, expanded);
+  }
+
+  /// Completes `visit`, an occurrence of a type alias whose expansion before the occurrence's own
+  /// `!` is `expanded`: applies `!` idempotently, and lists a closed generic named expansion under
+  /// the definition it names.
+  fn alias_typed(&mut self, visit: Visit, seen: Seen, expanded: TyId) {
+    let ty = if seen.non_null {
+      self.non_null_of(expanded)
+    } else {
+      expanded
+    };
+    if visit.owner.is_none()
+      && matches!(visit.of, Of::Occurrence(_))
+      && self.builder.ty_closed(ty)
+      && let Some(Shape::Named(target)) = self.builder.ty_shape(ty)
+      && self.builder.type_param_count(target) > 0
+    {
+      self.builder.push_instantiation(target, ty);
+    }
+    self.done(ty);
   }
 
   /// `visit` cannot be built as it is written. Typed for its own sake it is the unresolved type,
@@ -1045,7 +1448,9 @@ impl Typing<'_> {
         }
       }
       // A fill that ends has filled its slot, and one that fails takes this frame with it.
-      (None, Step::Filling(_) | Step::Waiting(_)) => self.fail(owner, Reason::Unusable),
+      (None, Step::Filling(_) | Step::Waiting(_) | Step::Expanding) => {
+        self.fail(owner, Reason::Unusable);
+      }
     }
   }
 
@@ -1156,7 +1561,7 @@ impl Typing<'_> {
         if let Err(reason) = self.charge(missing) {
           let failure = Failure {
             reason,
-            param: seen.args,
+            param: Some(seen.args),
           };
           self.store(def, visit.start, seen.args, Err(failure));
           return self.failed(visit, seen, def, failure);
@@ -1177,8 +1582,10 @@ impl Typing<'_> {
     let Some(seen) = self.seen_of(visit.of) else {
       return self.unusable(visit);
     };
-    let Written::Named(def) = seen.written else {
-      return self.unusable(visit);
+    let (def, is_alias) = match seen.written {
+      Written::Named(def) => (def, false),
+      Written::Alias(def) => (def, true),
+      _ => return self.unusable(visit),
     };
     let count = self.builder.type_param_count(def);
     let at = dense(self.frames.len().saturating_sub(1));
@@ -1188,6 +1595,19 @@ impl Typing<'_> {
       slot = slot.saturating_add(1);
     }
     if slot >= count {
+      if is_alias {
+        let Some(aliased) = self.builder.def_aliased(def) else {
+          return self.unusable(visit);
+        };
+        self.set_top(Visit {
+          step: Step::Expanding,
+          ..visit
+        });
+        if let Err(reason) = self.enter(aliased, at) {
+          self.fail(at, reason);
+        }
+        return;
+      }
       return self.complete(visit, seen, def, true);
     }
     self.set_top(Visit {
@@ -1206,7 +1626,7 @@ impl Typing<'_> {
       return Err(Reason::Unusable);
     };
     let seen = self.seen_of(visit.of).ok_or(Reason::Unusable)?;
-    let Written::Named(def) = seen.written else {
+    let (Written::Named(def) | Written::Alias(def)) = seen.written else {
       return Err(Reason::Unusable);
     };
     let key = FillKey {
@@ -1287,7 +1707,7 @@ impl Typing<'_> {
         if filled {
           let failure = Failure {
             reason: Reason::Limit(limit),
-            param: count,
+            param: Some(count),
           };
           self.store(def, visit.start, seen.args, Err(failure));
         }
@@ -1355,7 +1775,7 @@ impl Typing<'_> {
       let seen = self.seen_of(visit.of);
       let def = match seen {
         Some(Seen {
-          written: Written::Named(def),
+          written: Written::Named(def) | Written::Alias(def),
           ..
         }) => Some(def),
         _ => None,
@@ -1363,11 +1783,12 @@ impl Typing<'_> {
       let failure = Failure {
         reason,
         param: match visit.step {
-          Step::Filling(order) => order,
-          Step::Children | Step::Waiting(_) => 0,
+          Step::Filling(order) => Some(order),
+          Step::Expanding => None,
+          Step::Children | Step::Waiting(_) => Some(0),
         },
       };
-      if let (Step::Filling(_), Some(def), Some(seen)) = (visit.step, def, seen) {
+      if let (Step::Filling(_) | Step::Expanding, Some(def), Some(seen)) = (visit.step, def, seen) {
         self.store(def, visit.start, seen.args, Err(failure));
       }
       match visit.owner {
@@ -1425,6 +1846,7 @@ impl Typing<'_> {
       match visit.of {
         Of::Occurrence(id) => self.builder.set_type_expr_ty(id, ty),
         Of::Application(application) => self.builder.set_application_ty(application, ty),
+        Of::BareAlias(..) => {}
       }
     }
     self.values.truncate(visit.start as usize);
@@ -1550,17 +1972,69 @@ impl Typing<'_> {
     );
   }
 
+  /// Reports each bound whose right side names a type alias that does not expand to an interface
+  /// type: lowering defers that check until instantiation expands aliases.
+  fn check_alias_bounds(&mut self) {
+    let kind = DiagnosticKind::InvalidBound;
+    for index in 0..self.builder.def_count() {
+      let def = DefId::new(index);
+      let count = self.builder.def_bounds(def).len();
+      for at in 0..count {
+        let Some(bound) = self.builder.def_bounds(def).get(at).copied() else {
+          break;
+        };
+        let Some(occurrence) = self.builder.occurrence(bound.interface()) else {
+          continue;
+        };
+        if !matches!(occurrence.written, Written::Alias(_)) {
+          continue;
+        }
+        let Some(ty) = occurrence.ty else {
+          continue;
+        };
+        let refused = match self.builder.ty_shape(ty) {
+          Some(Shape::Unresolved) | None => false,
+          Some(Shape::Named(target)) => {
+            self.builder.def_kind(target) != Some(DefKind::Interface)
+              || self.builder.ty_non_null(ty)
+          }
+          Some(Shape::List(_) | Shape::Param(_)) => true,
+        };
+        if refused {
+          self.reporter.report(
+            Diagnostic::builder(kind.code(), occurrence.location)
+              .severity(kind.severity())
+              .message(
+                "a bound's right side is an interface or a marker, which the type parameter must \
+                 implement",
+              )
+              .primary_label(kind.title())
+              .help(
+                "name an interface, as `where T: Node` does, or an interface with type arguments, \
+                 as `where T: Comparable<T>` does",
+              )
+              .build(),
+          );
+        }
+      }
+    }
+  }
+
   /// Reports an occurrence of `def`, written as `seen` says, that leaves a type argument out which
-  /// cannot be filled, for `failure`: past a limit, `resource-limit`; a cycle met inside a
-  /// default's own tree, `generic-default`; anything else, `generic-arity`, with a label at the
-  /// default of the slot its order had reached.
+  /// cannot be filled, or whose alias expansion fails, for `failure`: past a limit,
+  /// `resource-limit`; a cycle met inside a default's own tree, `generic-default`; an unusable
+  /// default, `generic-arity`, with a label at the default of the slot its order had reached; an
+  /// unusable alias expansion, silent because the aliased type reported it where it is written.
   fn report_failure(&mut self, seen: Seen, def: DefId, failure: Failure) {
     let cycle = match failure.reason {
       Reason::Limit(limit) => return self.report_limit(seen, limit),
       Reason::Cycle => true,
       Reason::Unusable => false,
     };
-    let param = self.builder.type_param(def, failure.param);
+    let Some(param_index) = failure.param else {
+      return;
+    };
+    let param = self.builder.type_param(def, param_index);
     let sigil = sigil(seen);
     let name = Excerpt(self.builder.def_name(def));
     let spelled = Excerpt(match param {
@@ -1638,14 +2112,27 @@ impl Typing<'_> {
         ),
         "raise the bound with `Limits::with_max_instantiations`, or instantiate fewer types",
       ),
-      Limit::Substitutions => (
-        format!(
-          "filling the type arguments {what} leaves out takes more steps of substitution than \
-           `Limits::max_substitutions`, {}, admits",
-          limits.max_substitutions()
-        ),
-        "raise the bound with `Limits::with_max_substitutions`, or write the type arguments out",
-      ),
+      Limit::Substitutions => {
+        if matches!(seen.written, Written::Alias(_)) {
+          (
+            format!(
+              "expanding {what} takes more steps of substitution than `Limits::max_substitutions`, \
+               {}, admits",
+              limits.max_substitutions()
+            ),
+            "raise the bound with `Limits::with_max_substitutions`, or simplify the type alias",
+          )
+        } else {
+          (
+            format!(
+              "filling the type arguments {what} leaves out takes more steps of substitution than \
+               `Limits::max_substitutions`, {}, admits",
+              limits.max_substitutions()
+            ),
+            "raise the bound with `Limits::with_max_substitutions`, or write the type arguments out",
+          )
+        }
+      }
     };
     let kind = DiagnosticKind::ResourceLimit;
     self.reporter.report(

@@ -73,6 +73,8 @@ pub enum Site {
   Implements,
   /// A member of a union.
   UnionMember,
+  /// An alias's aliased type, as written.
+  AliasedType,
   /// The interface or marker a bound on a type parameter names.
   Bound,
   /// A type parameter's default.
