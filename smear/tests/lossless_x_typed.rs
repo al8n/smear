@@ -777,7 +777,7 @@ fn a_use_tree_answers_each_part_by_kind_and_only_its_own() {
 
   // A bare root's tokens are the tree's own; a rooted path's are its `Path`'s, and the tree's own
   // root getters then answer nothing.
-  let roots = parse_document("use ~::*\nuse ^::{a}\nuse ..::..::{A}\nuse ^::ingraph::{MediaId}");
+  let roots = parse_document("use ~::*\nuse ^::{a}\nuse ..::..::{A}\nuse ^::commons::{EntryId}");
   assert!(!roots.has_errors(), "the root fixture must parse clean");
   let document: Document = first(&roots.syntax());
   let trees: Vec<UseTree> = document
@@ -791,7 +791,7 @@ fn a_use_tree_answers_each_part_by_kind_and_only_its_own() {
   assert_eq!(tok_texts!(trees[2].dot_dot_tokens()), vec!["..", ".."]);
   assert!(trees[3].caret_token().is_none());
   let rooted = trees[3].path().expect("a rooted path");
-  assert_eq!(rooted.syntax().text().to_string(), "^::ingraph");
+  assert_eq!(rooted.syntax().text().to_string(), "^::commons");
   assert_eq!(tok(rooted.caret_token()), Some("^".to_string()));
 }
 

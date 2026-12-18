@@ -151,11 +151,11 @@ fn a_bare_root_belongs_to_the_tree_and_a_rooted_path_to_its_path() {
     ]
   );
   assert_eq!(
-    node_text!(parse_use_tree, "^::ingraph::{MediaId}", K::Path).as_deref(),
-    Some("^::ingraph"),
+    node_text!(parse_use_tree, "^::commons::{EntryId}", K::Path).as_deref(),
+    Some("^::commons"),
     "the root's tokens are wrapped into the path that follows them"
   );
-  for src in ["~::*", "..::..::{A}", "^::{a, b}", "^::ingraph::{MediaId}"] {
+  for src in ["~::*", "..::..::{A}", "^::{a, b}", "^::commons::{EntryId}"] {
     assert!(!parse_use_tree(src).has_errors(), "{src}");
   }
 }
@@ -170,7 +170,7 @@ fn a_string_source_is_a_string_value_and_its_names_are_a_path() {
       vec![K::Root, K::UseTree, K::StringValue],
     ),
     (
-      "\"../shared\"::MediaId",
+      "\"../shared\"::EntryId",
       vec![K::Root, K::UseTree, K::StringValue, K::Path],
     ),
     (
@@ -178,7 +178,7 @@ fn a_string_source_is_a_string_value_and_its_names_are_a_path() {
       vec![K::Root, K::UseTree, K::StringValue, K::Path],
     ),
     (
-      "\"../shared\"::{MediaId}",
+      "\"../shared\"::{EntryId}",
       vec![K::Root, K::UseTree, K::StringValue, K::UseTree, K::Path],
     ),
     (
