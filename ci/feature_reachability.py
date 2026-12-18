@@ -79,6 +79,19 @@ So the selections are read out of the files that hold them and checked against `
 A selection whose table cannot be FOUND in its file is a failure too, not an empty set — that is
 the reader-stopped-seeing-it direction, and reporting "nothing is missing" from a table nobody
 located is exactly how this gate would become the thing it exists to catch.
+
+# The fifth check: a member `smear` does not mount
+
+The first check holds every member to the umbrella, and a member that the umbrella does not mount
+has no way out of it: `smear` does not depend on `graphql-http-proto`, so it forwards none of that
+crate's features, and it may not depend on it until the crate is published. The way out is
+`UNMOUNTED` in `ci/downstream_pairs.py`, a third kind of member beside the mounted and the
+featureless, and it is checked both ways. `check` skips an unmounted member's features, and
+`check_unmounted` refuses three kinds of entry: one for a member `smear` depends on, directly or
+through another member (`umbrella_closure`); one that names no workspace member, or a member with no
+feature; and one with no reason. Without the second half the first would be an escape hatch: a
+mounted member listed in the table is forwarded and asserted by nobody, which is al8n/smear#84's
+defect again.
 """
 
 from __future__ import annotations
@@ -131,6 +144,8 @@ UMBRELLA = "smear"
 #     (this file)                  must cover every member         table is a finding; the readers
 #                                                                  now run only in audit_selections,
 #                                                                  never under the selftest
+#   UNMOUNTED                      smear does not mount this       check_unmounted: a mounted or
+#     (downstream_pairs)           member                          stale entry fails
 #   EQ_TWIN                        this pair's umbrella twin is    two-sided: a stale entry, and a
 #     (downstream_pairs)           not its namesake                pair with no twin, both fail
 #   ALIAS_VERSION                  this suffix makes a feature a   audit_equivalence: the two copies
@@ -227,6 +242,13 @@ PLANTS = {
   "renamed": "a member feature forwarded under a renamed umbrella feature, which must PASS",
   "alias": "a pure alias of a versioned feature, which holds no state and must PASS",
   "forward": "a single forward that is not an alias, which is a capability and must still FAIL",
+  "mounted-entry": "an unmounted entry for a member the umbrella depends on",
+  "unreachable": "a member with a feature that is mounted by nobody and sits in no class",
+  "unmounted": "the same member listed in UNMOUNTED, which must PASS",
+  "featureless-entry": "an unmounted entry for a member that declares no feature",
+  "closure": "an unmounted entry for a member that only a mounted member depends on",
+  "stale-entry": "an unmounted entry that names no workspace member",
+  "no-reason": "an unmounted entry with an empty reason",
 }
 
 # A PURE ALIAS NEEDS NOTHING OF THE UMBRELLA. A dependency's feature is versioned — `bytes_1`,
@@ -312,8 +334,13 @@ def reachable(umbrella_features: dict[str, list[str]]) -> set[str]:
   return out
 
 
-def check(feature_tables: dict[str, dict[str, list[str]]], verbose: bool = False) -> list[str]:
-  """Every finding, as a list of sentences. Empty means the forwarding layer is complete."""
+def check(feature_tables: dict[str, dict[str, list[str]]], unmounted: dict[str, str],
+          verbose: bool = False) -> list[str]:
+  """Every finding, as a list of sentences. Empty means the forwarding layer is complete.
+
+  `unmounted` is the `UNMOUNTED` table of `ci/downstream_pairs.py`: its members are skipped here,
+  as `EXEMPT_MEMBERS` are, and `check_unmounted` is what checks each entry.
+  """
   findings: list[str] = []
 
   if UMBRELLA not in feature_tables:
@@ -325,6 +352,10 @@ def check(feature_tables: dict[str, dict[str, list[str]]], verbose: bool = False
 
   for member in sorted(feature_tables):
     if member == UMBRELLA or member in EXEMPT_MEMBERS:
+      continue
+    if member in unmounted:
+      if verbose:
+        print(f"  unmounted {member}")
       continue
     for feature in sorted(feature_tables[member]):
       # `default` is not a capability a dependent asks the umbrella to forward: `smear` names
@@ -367,6 +398,74 @@ def check(feature_tables: dict[str, dict[str, list[str]]], verbose: bool = False
 
   if verbose and not findings:
     print(f"  ({checked} member features checked against `{UMBRELLA}`)")
+  return findings
+
+
+def umbrella_closure(meta: dict) -> set[str]:
+  """The workspace members `smear` depends on, directly or through another member.
+
+  The closure of `smear`'s normal dependencies, optional ones included, over the workspace's
+  members, from the same `cargo metadata`: each member's declared dependencies are matched by
+  package name. A member that a mounted member depends on is in every dependent's graph, so it is
+  mounted too. Testing `smear`'s own list alone would let such a member into `UNMOUNTED` with its
+  features forwarded and fenced by nobody.
+
+  `ci/downstream_pairs.py` holds a copy for its C6. One gate never runs another's code, so the copy
+  has no plant of its own: this one does, and the two are kept in step by reading them together.
+  """
+  ids = set(meta["workspace_members"])
+  by_name = {p["name"]: p for p in meta["packages"] if p["id"] in ids}
+  closure: set[str] = set()
+  pending = [UMBRELLA]
+  while pending:
+    package = by_name.get(pending.pop())
+    if package is None:
+      continue
+    for dependency in package["dependencies"]:
+      if dependency.get("kind") is not None:
+        continue
+      name = dependency["name"]
+      if name in by_name and name != UMBRELLA and name not in closure:
+        closure.add(name)
+        pending.append(name)
+  return closure
+
+
+def check_unmounted(feature_tables: dict[str, dict[str, list[str]]], umbrella_deps: set[str],
+                    unmounted: dict[str, str]) -> list[str]:
+  """PROPERTY: every `UNMOUNTED` entry is a member `smear` really does not mount, and says why.
+
+  ARGUMENT-ONLY BY CONSTRUCTION, like every `check_*`: `umbrella_deps` is `umbrella_closure` of the
+  real metadata in `audit_unmounted` and a planted set in the selftest. Three findings, each its own
+  plant:
+
+    1. an entry naming a member in `umbrella_deps`, which `smear` mounts;
+    2. an entry that matches nothing: no workspace member of that name, or a member that declares
+       no feature, which belongs in `EXEMPT_MEMBERS`;
+    3. an entry with an empty reason.
+  """
+  findings: list[str] = []
+  for name, reason in sorted(unmounted.items()):
+    if name in umbrella_deps:
+      findings.append(
+        f"`{UMBRELLA}` mounts `{name}`, so it cannot be unmounted: its features must be forwarded "
+        f"and asserted. The UNMOUNTED entry for it is the escape this table must not be"
+      )
+    if name not in feature_tables:
+      findings.append(
+        f"the UNMOUNTED entry for `{name}` matches nothing: no workspace member has that name, so "
+        f"the member is gone or this gate has stopped seeing it"
+      )
+    elif not [f for f in feature_tables[name] if f != "default"]:
+      findings.append(
+        f"the UNMOUNTED entry for `{name}` matches nothing: that member declares no feature, so it "
+        f"belongs in EXEMPT_MEMBERS"
+      )
+    if not isinstance(reason, str) or not reason.strip():
+      findings.append(
+        f"the UNMOUNTED entry for `{name}` has no reason, so nothing says why `{UMBRELLA}` does not "
+        f"mount it"
+      )
   return findings
 
 
@@ -623,16 +722,27 @@ def _eq_twin() -> dict[tuple[str, str], str]:
   return table
 
 
-def member_roots(meta: dict) -> dict[str, pathlib.Path]:
+def _unmounted() -> dict[str, str]:
+  """`UNMOUNTED` out of `ci/downstream_pairs.py`, the members `smear` does not mount."""
+  table = read_constant(REPO_ROOT / "ci" / "downstream_pairs.py", "UNMOUNTED")
+  if not isinstance(table, dict):
+    raise RuntimeError("UNMOUNTED is not a dict")
+  return table
+
+
+def member_roots(meta: dict, unmounted: dict[str, str]) -> dict[str, pathlib.Path]:
   """Every workspace member with features, other than the umbrella, and its crate root.
 
   DERIVED, and it did not used to be. A hand-written table is a second place a member can be
   missing from, and this gate exists because a pair went missing from one.
+
+  An unmounted member is skipped: `smear` does not depend on it, so it asks that member for no
+  witness and asserts none.
   """
   ids = set(meta["workspace_members"])
   out = {}
   for p in meta["packages"]:
-    if p["id"] not in ids or p["name"] == UMBRELLA:
+    if p["id"] not in ids or p["name"] == UMBRELLA or p["name"] in unmounted:
       continue
     if not [f for f in p["features"] if f != "default"]:
       continue  # `smear-smoke`, `smear-noatomic`, `source-census`: nothing to forward
@@ -640,7 +750,8 @@ def member_roots(meta: dict) -> dict[str, pathlib.Path]:
   return out
 
 
-def audit_equivalence(meta: dict, feature_tables: dict[str, dict[str, list[str]]]) -> list[str]:
+def audit_equivalence(meta: dict, feature_tables: dict[str, dict[str, list[str]]],
+                      unmounted: dict[str, str]) -> list[str]:
   """Every member feature is witnessed by a constant AND pinned by an assertion in the umbrella.
 
   There is no skip. A pair whose umbrella twin is not its namesake declares the twin in
@@ -671,7 +782,7 @@ def audit_equivalence(meta: dict, feature_tables: dict[str, dict[str, list[str]]
     return [f"smear/src/lib.rs is unreadable ({err})"]
   umbrella_features = set(feature_tables.get(UMBRELLA, {}))
 
-  roots = member_roots(meta)
+  roots = member_roots(meta, unmounted)
   if not roots:
     return ["cargo metadata reported no member with features, so this check walked nothing"]
 
@@ -989,6 +1100,20 @@ def audit_exempt_members(feature_tables: dict[str, dict[str, list[str]]]) -> lis
   return findings
 
 
+def audit_unmounted(meta: dict, feature_tables: dict[str, dict[str, list[str]]]) -> list[str]:
+  """PROPERTY: the `UNMOUNTED` table of `ci/downstream_pairs.py` is true of the real workspace.
+
+  `audit_`, not `check_`: it reads the table off disk and derives `umbrella_deps` from the real
+  metadata, so it is reachable from `main()` and never from the selftest. A table that cannot be
+  read is its finding and not a traceback, as `_eq_twin()`'s failure is in `audit_equivalence`.
+  """
+  try:
+    unmounted = _unmounted()
+  except Exception as err:  # noqa: BLE001 — the message is the finding
+    return [f"the UNMOUNTED table could not be read ({err}), so this check knows nothing"]
+  return check_unmounted(feature_tables, umbrella_closure(meta), unmounted)
+
+
 def audit_miri_exclusions(publishable: set[str]) -> list[str]:
   """No member is excluded from the Miri selection for a reason that describes nothing.
 
@@ -1023,14 +1148,62 @@ _BASE = {
 }
 
 
-def _case(name: str, tables: dict, want_findings: bool) -> str | None:
-  findings = check({k: dict(v) for k, v in tables.items()})
+# What the selftest ran, counted as each case runs: the closing line reports these and not a number
+# somebody wrote down, which is how it went stale the last time a plant was added.
+_RAN = {"must fail": 0, "must pass": 0}
+
+
+def _tick(want_findings: bool) -> None:
+  _RAN["must fail" if want_findings else "must pass"] += 1
+
+
+def _verdict(name: str, findings: list[str], want_findings: bool) -> str | None:
+  _tick(want_findings)
   fired = bool(findings)
   if fired != want_findings:
     verdict = "fired" if fired else "did not fire"
     wanted = "should have" if want_findings else "should not have"
     return f"{name}: the verdict {verdict} and {wanted} — {findings}"
   return None
+
+
+def _case(name: str, tables: dict, want_findings: bool) -> str | None:
+  return _verdict(name, check({k: dict(v) for k, v in tables.items()}, {}), want_findings)
+
+
+def _unmounted_case(name: str, tables: dict, umbrella_deps: set[str], unmounted: dict[str, str],
+                    want_findings: bool, because: str = "") -> str | None:
+  """One case of the unmounted class: `check` with its skip, then `check_unmounted`, together.
+
+  Both, because the class is the pair. `check` alone would pass any entry, and `check_unmounted`
+  alone would never show that the entry lets a member's features through.
+
+  A plant that must fail names the finding it must fail ON, in `because`: a defect that reddens the
+  case through some other finding has proved nothing about its own.
+  """
+  findings = (check({k: dict(v) for k, v in tables.items()}, dict(unmounted))
+              + check_unmounted(tables, set(umbrella_deps), dict(unmounted)))
+  if want_findings and not any(because in f for f in findings):
+    _tick(want_findings)
+    return f"{name}: the verdict did not fire on `{because}` — {findings}"
+  return _verdict(name, findings, want_findings)
+
+
+def _meta(dependencies: dict[str, list[tuple[str, str | None]]]) -> dict:
+  """Synthetic `cargo metadata` over workspace members: name -> (dependency, kind) pairs.
+
+  `kind` is `None` for a normal dependency, as cargo writes it, and `"dev"` or `"build"`. A name that
+  is not a key is a package outside the workspace.
+  """
+  packages = [
+    {
+      "id": name,
+      "name": name,
+      "dependencies": [{"name": dep, "kind": kind, "optional": False} for dep, kind in deps],
+    }
+    for name, deps in dependencies.items()
+  ]
+  return {"workspace_members": [p["id"] for p in packages], "packages": packages}
 
 
 # Calls that touch the world, matched as METHOD calls — `path.read_text()`, `subprocess.run()` —
@@ -1184,6 +1357,8 @@ def audit_containment() -> list[str]:
 
 def selftest() -> int:
   problems: list[str] = []
+  _RAN["must fail"] = 0
+  _RAN["must pass"] = 0
 
   # Before any case: the selftest's own containment. A planted case that fails because an `audit_`
   # is in the call graph looks exactly like the gate being wrong, and that misreading has cost two
@@ -1240,6 +1415,71 @@ def selftest() -> int:
   planted[UMBRELLA]["build"] = ["smear-lexer/build"]
   problems.append(_case(f"plant (k) {PLANTS['forward']}", planted, want_findings=True))
 
+  # ── the unmounted class, planted over synthetic tables, umbrella dependencies and metadata ──────
+  #
+  # `smear-x` declares `f` and nothing forwards it. Left in no class that is `check`'s finding, and
+  # listed in `UNMOUNTED` it is the class doing what it says.
+  with_x = {k: dict(v) for k, v in _BASE.items()}
+  with_x["smear-x"] = {"default": ["std"], "std": [], "f": []}
+  why = "the umbrella does not depend on it"
+
+  # (l) listed, and the umbrella depends on it: finding 1.
+  problems.append(_unmounted_case(
+    f"plant (l) {PLANTS['mounted-entry']}", with_x, {"smear-x"}, {"smear-x": why}, True,
+    "mounts `smear-x`"))
+
+  # (m) not mounted and in no class: `check`'s unreachable `smear-x/f`.
+  problems.append(_unmounted_case(
+    f"plant (m) {PLANTS['unreachable']}", with_x, set(), {}, True, "reaches `smear-x/f`"))
+
+  # (n) the same member listed: it must PASS, which is what shows the class does what it says.
+  problems.append(_unmounted_case(
+    f"plant (n) {PLANTS['unmounted']}", with_x, set(), {"smear-x": why}, False))
+
+  # (o) listed with no feature of its own: finding 2's second half.
+  featureless = {k: dict(v) for k, v in _BASE.items()}
+  featureless["smear-x"] = {"default": []}
+  problems.append(_unmounted_case(
+    f"plant (o) {PLANTS['featureless-entry']}", featureless, set(), {"smear-x": why}, True,
+    "declares no feature"))
+
+  # (p) `smear` depends on `smear-a`, and `smear-a` on `smear-y`, which is listed: finding 1,
+  # reached only through `umbrella_closure`. `smear-y` is optional there, and `smear-d` is a
+  # dev-dependency of `smear` and of nothing else. A closure over `smear`'s own list alone would
+  # miss `smear-y`; one that took every kind of edge would take `smear-d`.
+  closure_meta = _meta({
+    "smear": [("smear-a", None), ("smear-d", "dev"), ("tokora", None)],
+    "smear-a": [("smear-y", None)],
+    "smear-y": [],
+    "smear-d": [],
+  })
+  closure_deps = umbrella_closure(closure_meta)
+  closure_tables = {k: dict(v) for k, v in _BASE.items()}
+  closure_tables["smear-a"] = {"default": []}
+  closure_tables["smear-y"] = {"default": [], "f": []}
+  closure_tables["smear-d"] = {"default": []}
+  problems.append(_unmounted_case(
+    f"plant (p) {PLANTS['closure']}", closure_tables, closure_deps, {"smear-y": why}, True,
+    "mounts `smear-y`"))
+  # and its control: a member that only a dev-dependency reaches is not mounted, so it may be listed
+  # (with `smear-y` featureless, so that the mounted pair has nothing for `check` to find)
+  dev_only = {k: dict(v) for k, v in closure_tables.items()}
+  dev_only["smear-y"] = {"default": []}
+  dev_only["smear-d"] = {"default": [], "f": []}
+  problems.append(_unmounted_case(
+    "plant (p) control: a member only a dev-dependency reaches may be unmounted",
+    dev_only, closure_deps, {"smear-d": why}, False))
+
+  # (q) listed, and no workspace member by that name: finding 2's first half. A test of
+  # `member in feature_tables and not declared` passes (o) and misses this one.
+  problems.append(_unmounted_case(
+    f"plant (q) {PLANTS['stale-entry']}", with_x, set(), {"smear-x": why, "smear-gone": why}, True,
+    "no workspace member has that name"))
+
+  # (r) listed with an empty reason: finding 3.
+  problems.append(_unmounted_case(
+    f"plant (r) {PLANTS['no-reason']}", with_x, set(), {"smear-x": ""}, True, "has no reason"))
+
   # ── the selection check, planted the same way ─────────────────────────────────────────────
   #
   # EVERY INPUT IS PLANTED NOW, coverage included. These cases used to pass only `publishable` and
@@ -1256,10 +1496,12 @@ def selftest() -> int:
   EXEMPT_SELECTION.clear()
 
   real = check_selections(members, honest)
+  _tick(False)
   if real:
     problems.append(f"a fully covered tree should have no selection finding and had: {real}")
 
   planted_member = check_selections(members | {"zzz-planted-member"}, honest)
+  _tick(True)
   if len(planted_member) != len(SELECTIONS):
     problems.append(
       f"plant (f) a publishable member outside every selection: expected one finding per "
@@ -1269,6 +1511,7 @@ def selftest() -> int:
   unreadable = dict(honest)
   unreadable["miri"] = "could not be read (planted: the table was renamed)"
   planted_reader = check_selections(members, unreadable)
+  _tick(True)
   if not any("coverage is unknown" in f for f in planted_reader):
     problems.append(
       f"plant (g) an unreadable selection table: the reader failing must be a finding, got "
@@ -1276,6 +1519,7 @@ def selftest() -> int:
     )
 
   missing = {key: set(members) for key in SELECTIONS if key != "miri"}
+  _tick(True)
   if not check_selections(members, missing):
     problems.append(
       "plant (h) a selection with no coverage supplied at all must be a finding, and was not"
@@ -1284,6 +1528,7 @@ def selftest() -> int:
   EXEMPT_SELECTION[("miri", "no-such-member")] = "planted"
   stale = check_selections(members, honest)
   del EXEMPT_SELECTION[("miri", "no-such-member")]
+  _tick(True)
   if not any("matches nothing" in f for f in stale):
     problems.append(f"plant (i) a stale selection exemption must fail, got {stale}")
   EXEMPT_SELECTION.update(real_exemptions)
@@ -1295,7 +1540,9 @@ def selftest() -> int:
       print(f"  - {p}")
     return 1
   print(
-    "feature_reachability selftest OK: 13 cases, 7 planted defect shapes across both checks"
+    f"feature_reachability selftest OK: {sum(_RAN.values())} cases over the forwarding, selection "
+    f"and unmounted checks: {_RAN['must fail']} planted defects that must fail and "
+    f"{_RAN['must pass']} controls that must pass"
   )
   return 0
 
@@ -1316,15 +1563,37 @@ def main() -> int:
     p["name"] for p in meta["packages"] if p["id"] in ids and p.get("publish") != []
   }
 
-  findings = check(tables, args.verbose)
+  # Read once and handed to `check` and `audit_equivalence`, which skip these members. A table that
+  # cannot be read ends the run: with no table, nothing says which members `smear` does not mount.
+  try:
+    unmounted = _unmounted()
+  except Exception as err:  # noqa: BLE001 — the message is the finding
+    print("::error::feature_reachability: the UNMOUNTED table could not be read")
+    print(f"  - {err}")
+    return 1
+
+  findings = check(tables, unmounted, args.verbose)
   if findings:
     print("::error::feature_reachability: the umbrella cannot reach every member feature")
     for f in findings:
       print(f"  - {f}")
     print(
       "  This is al8n/smear#84's defect: a capability declared by a member and unreachable "
-      "through the crate named `smear`. Add the forward, or add an entry to EXEMPT with the "
-      "argument for leaving it unreachable."
+      "through the crate named `smear`. Add the forward, add an entry to EXEMPT with the "
+      "argument for leaving it unreachable, or, for a member `smear` does not depend on, add it to "
+      "UNMOUNTED in ci/downstream_pairs.py."
+    )
+    return 1
+
+  unmounted_findings = audit_unmounted(meta, tables)
+  if unmounted_findings:
+    print("::error::feature_reachability: the UNMOUNTED table is not true of the workspace")
+    for f in unmounted_findings:
+      print(f"  - {f}")
+    print(
+      "  An unmounted member's features are forwarded and asserted by nobody, so the table may "
+      "name only a member `smear` does not depend on, directly or through another member, and "
+      "each entry needs its reason."
     )
     return 1
 
@@ -1344,7 +1613,7 @@ def main() -> int:
     )
     return 1
 
-  equivalence_findings = audit_equivalence(meta, tables)
+  equivalence_findings = audit_equivalence(meta, tables, unmounted)
   if equivalence_findings:
     print("::error::feature_reachability: a member feature has no enforced equivalence")
     for f in equivalence_findings:
@@ -1376,21 +1645,22 @@ def main() -> int:
   counted = sum(
     1
     for m, t in tables.items()
-    if m != UMBRELLA and m not in EXEMPT_MEMBERS
+    if m != UMBRELLA and m not in EXEMPT_MEMBERS and m not in unmounted
     for f in t
     if f != "default" and not is_alias(t, f)
   )
   aliases = sum(
     1
     for m, t in tables.items()
-    if m != UMBRELLA and m not in EXEMPT_MEMBERS
+    if m != UMBRELLA and m not in EXEMPT_MEMBERS and m not in unmounted
     for f in t
     if f != "default" and is_alias(t, f)
   )
   print(
     f"feature_reachability OK: {counted} member features, all reachable through `{UMBRELLA}` and "
     f"all asserted equal to it, and {aliases} pure aliases that carry nothing of their own; "
-    f"{len(publishable)} publishable members, all inside {len(SELECTIONS)} gate selections"
+    f"{len(publishable)} publishable members, all inside {len(SELECTIONS)} gate selections; "
+    f"{len(unmounted)} unmounted, which `{UMBRELLA}` does not depend on"
   )
   return 0
 

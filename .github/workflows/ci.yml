@@ -674,6 +674,14 @@ jobs:
         run: |
           rustup target add thumbv6m-none-eabi
           cargo build -p smear-noatomic --target thumbv6m-none-eabi
+      # The server machine with no tier, on the target that has no compare-and-swap. With no
+      # feature the crate holds only what needs no allocation, and so does every protocol core it
+      # embeds. If a member of that graph cannot build here, this step names `thumbv7em-none-eabihf`
+      # instead and the pull request that changes it says so.
+      - name: the machine builds with no tier
+        run: |
+          rustup target add thumbv6m-none-eabi
+          cargo check -p graphql-http-proto --no-default-features --target thumbv6m-none-eabi
       # An empty `[dependencies]` table is the other half of the claim, and a comment cannot
       # enforce it. Read out of `cargo metadata` so a dependency added to the manifest fails here
       # rather than quietly widening what the target build proves.
@@ -745,6 +753,35 @@ jobs:
           cargo build -p smear --no-default-features
           --features alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_1,bytes_1,hipstr_0_8
           --target thumbv7em-none-eabihf
+      # The server machine's alloc tier, which is the same claim for a crate that is not under
+      # `smear`: it embeds fulmar's protocol cores, and `fulmar/alloc` is what gives them a heap.
+      # The std-leak check is the one above over `-p graphql-http-proto`: no package in the graph
+      # has `std` on, and the control sees `std` when it is asked for. Each graph is captured
+      # before it is searched, so a failing `cargo tree` stops the step rather than reading as
+      # "no leak", and a `grep -q` never closes a pipe a `pipefail` shell is still reading.
+      #
+      # `thumbv7em-none-eabihf` and not `thumbv6m`: the alloc tier needs pointer-width atomics
+      # (`bytes`, and websocket-proto's `alloc`, which `fulmar/alloc` turns on). The machine with no
+      # tier is built on `thumbv6m` by the `noatomic` job.
+      - name: the machine's alloc tier builds on thumbv7em-none-eabihf
+        run: |
+          set -euo pipefail
+          F=alloc,serde,introspection,assert-contracts
+          graph() {
+            cargo tree -p graphql-http-proto --no-default-features --features "$1" \
+              --target thumbv7em-none-eabihf -e normal,no-proc-macro --prefix none --format '{p} [{f}]'
+          }
+          TREE="$(graph "$F")"
+          LEAK="$(grep -E '\[([^]]*,)?std(,[^]]*)?\]' <<<"$TREE" || true)"
+          if [ -n "$LEAK" ]; then
+            echo "::error::a package in the machine's alloc-tier graph has its std feature on:"; echo "$LEAK"; exit 1
+          fi
+          CONTROL="$(graph "$F,std")"
+          if ! grep -qE '^graphql-http-proto v[^ ]+ \([^)]*\) \[([^]]*,)?std(,[^]]*)?\]' <<<"$CONTROL"; then
+            echo "::error::the graph reader did not see graphql-http-proto's own std when it was asked for"; exit 1
+          fi
+          cargo build -p graphql-http-proto --no-default-features --features "$F" \
+            --target thumbv7em-none-eabihf
       - name: the core tier links no allocator
         run: bash ci/noalloc.sh
 
@@ -1745,7 +1782,11 @@ jobs:
         #   - `graphqlx`, `rowan` and `std`: `layer::__pins`' fences over the lossless layer (2)
         #     and on its seal (1)
         #   - `graphqlx`, `rowan`, `std` and `bytes_1`: `layer::__pins`' fences over a `Bytes` body
-        #     (2), which is why `bytes_1` is named below
+        #     (2), which is why `bytes_1` is named below, as `smear/bytes_1`: `graphql-http-proto`
+        #     reaches `bytes` through `dep:` from its tiers, so it has no `bytes_1` feature and a
+        #     bare name makes cargo refuse the workspace-wide list. `smear/bytes_1` forwards to the
+        #     same lexer, parser and compiler features the bare name set, and `std` still turns
+        #     it on for `graphql-http-proto`
         #   - `materialized-numbers`: `IntOverflow::checked`, `MaterializedInt` and the last
         #     `value::nesting` fence (3), all behind `#[cfg(feature = "materialized-numbers")]` or
         #     a `cfg_attr` on it
@@ -1754,7 +1795,7 @@ jobs:
         # smoke member's edge to carry it.
         run: |
           cargo llvm-cov --no-default-features \
-            --features std,graphql,graphqlx,validator,analysis,rowan_0_17,parser,materialized-numbers,bytes_1 \
+            --features std,graphql,graphqlx,validator,analysis,rowan_0_17,parser,materialized-numbers,smear/bytes_1 \
             --doctests --workspace \
             --cobertura --output-path cobertura.xml
       - name: Upload to codecov.io

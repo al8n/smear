@@ -31,11 +31,13 @@ const SLOTS: usize = 64;
 fn applications_that_share_a_complete_type_push_it_once() {
   let mut builder = ModelBuilder::default();
   let package = builder.push_package("app", PackageKind::Root, Tier::Std, Layout::Flat, 1);
-  let module = builder.push_module(package, None, None, ModuleKind::Root);
+  let module = builder
+    .push_module(package, None, None, ModuleKind::Root)
+    .expect("root module");
   let at = Location::entire(0);
-  let tag = builder.intern("tag");
+  let tag = builder.intern("tag").expect("name fits");
   let directive = builder.push_def(module, DefKind::Directive, tag, at, Origin::User);
-  let name = builder.intern("S");
+  let name = builder.intern("S").expect("name fits");
   let scalar = builder.push_def(module, DefKind::Scalar, name, at, Origin::User);
 
   // The slots: `S`, `[S]`, `[[S]]` and on, each a type of its own.

@@ -303,8 +303,8 @@ impl Model {
   /// - a named type satisfies what it is; each interface its definition's `implements` entries
   ///   write, every contribution's, with its own arguments in place of the definition's type
   ///   parameters; and `core`'s `MapKey` intrinsically when it is an integer primitive, `bool`,
-  ///   `string`, `id`, an enum, or `NonZero` of an integer primitive, each told by its definition
-  ///   and never by a spelling;
+  ///   `char`, `string`, `id`, an enum, or `NonZero` of an integer primitive, each told by its
+  ///   definition and never by a spelling;
   /// - a type parameter satisfies each interface one of its definition's bounds on it names, and
   ///   each interface that bound's interface declares, with the bound's arguments in place of the
   ///   interface's parameters;

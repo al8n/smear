@@ -100,6 +100,8 @@ pub(super) const VALUE_LITERAL: u8 = 11;
 pub(super) const VALUE_UNRESOLVED: u8 = 12;
 /// `ValueKind::Bytes`: `run` is the bytes, in the model's byte pool.
 pub(super) const VALUE_BYTES: u8 = 13;
+/// `ValueKind::Char`: `payload` is the character's Unicode scalar value (`u32::from(ch)`).
+pub(super) const VALUE_CHAR: u8 = 14;
 
 // Every row type below derives `PartialEq` and none derives `Eq`: a `Model` is compared whole,
 // by its derive, and it holds floats.

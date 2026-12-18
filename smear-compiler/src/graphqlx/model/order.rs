@@ -221,8 +221,8 @@ fn defs(model: &Model) {
       {
         assert!(
           before.rank() < after.rank(),
-          "definition {index}: the primitives are appended bool, f32, f64, then the signed and the \
-           unsigned widths ascending"
+          "definition {index}: the primitives are appended bool, f32, f64, the signed and the \
+           unsigned widths ascending, then char"
         );
       }
     }
