@@ -1,0 +1,72 @@
+//! The golden cases: a schema in, the file smear-codegen writes for it out (plan §3.5).
+//!
+//! A case is `tests/golden/<case>.graphqlx`, the one file of the root package `app` (`Flat`,
+//! `Std`), and its output, `tests/golden/<case>.rs`. Cargo builds no target from that directory,
+//! and rustfmt never reaches it.
+//!
+//! Each case asserts its design values on the output parsed with syn, in this file and apart from
+//! the golden, before the golden is compared or blessed: a bless never writes an output that
+//! breaks one. Bless with `UPDATE_GOLDEN=1`, read the diff against the schema, and run again
+//! without the variable: an update run writes the file and still fails.
+
+use std::path::PathBuf;
+
+use smear_codegen::{
+  Base, CodegenOptions,
+  build::Schema,
+  graphqlx::{Layout, Limits, Options, Package, SourceFile, Tier, schema},
+  syn,
+};
+
+// The helper is shared by every golden test of this crate, and this one uses `check` alone.
+#[allow(dead_code)]
+#[path = "support/golden.rs"]
+mod golden;
+
+/// The directory of the cases and their goldens.
+fn cases() -> PathBuf {
+  PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    .join("tests")
+    .join("golden")
+}
+
+/// Generates the case `name` under `options`, asserts its design values with `check` on the
+/// output parsed with syn, and then compares the output with its golden.
+fn case(name: &str, options: CodegenOptions, check: impl FnOnce(&syn::File)) {
+  let path = format!("{name}.graphqlx");
+  let schema = std::fs::read_to_string(cases().join(&path))
+    .unwrap_or_else(|error| panic!("the case `{name}` could not be read: {error}"));
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new(path.as_str(), schema.as_str())]);
+  let generator = Base::new(options);
+  let built = Schema::new(&generator, &root, &[]);
+  let analysis = built.analyze(&Limits::new(), &Options::new());
+  let output = built.generate(&analysis);
+  let file = output.file().unwrap_or_else(|| {
+    panic!(
+      "the case `{name}` wrote no file: {:#?}",
+      output.diagnostics()
+    )
+  });
+
+  let parsed = syn::parse_file(file).expect("the output parses");
+  check(&parsed);
+  if let Err(report) = golden::check(&cases().join(format!("{name}.rs")), file) {
+    panic!("{report}");
+  }
+}
+
+#[test]
+fn empty() {
+  // A library of one scalar: no item, so the tree is its scope marker alone (design §10.1).
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("empty", options, |file| {
+    let [syn::Item::Enum(scope)] = file.items.as_slice() else {
+      panic!("the tree is not one enum: {:#?}", file.items);
+    };
+    assert_eq!(scope.ident, "Scope");
+    assert!(matches!(scope.vis, syn::Visibility::Public(_)));
+    assert!(scope.generics.params.is_empty());
+    assert!(scope.variants.is_empty(), "the marker is uninhabited");
+  });
+}

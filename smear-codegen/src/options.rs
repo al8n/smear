@@ -1,0 +1,612 @@
+//! `CodegenOptions`: every switch of a generation run, held as plain values and text, so that
+//! options cross threads.
+
+use std::sync::Arc;
+
+use quote::ToTokens;
+use smear_compiler::graphqlx::Tier;
+use syn::{Ident, Path, parse::Parse};
+use tokora::diagnostic::Code;
+
+use crate::keyword::{self, Names};
+
+/// The base's switches for one run: where its directives come from, the names of the tree's
+/// runtime paths and scope marker, its tier, the waived codes and the derives (design §11, §12).
+///
+/// Every switch is a runtime option, never a Cargo feature, so that two downstreams that generate
+/// in one build cannot change each other's output (design §12).
+///
+/// Each value is held as text or as a plain value, and a getter hands out a parsed one, so the
+/// options are `Send` and `Sync`, which `syn`'s own types are not.
+#[derive(Clone, Debug)]
+pub struct CodegenOptions {
+  base_form: BaseForm,
+  base_names: BaseNames,
+  /// An identifier, printed.
+  scope: String,
+  /// A path, printed.
+  vitrina: String,
+  tier: Option<Tier>,
+  waived: Vec<Code>,
+  derives: Derives,
+}
+
+impl CodegenOptions {
+  /// The design's defaults: the base as a package of its own named `codegen`, the scope marker
+  /// `Scope`, vitrina at `::vitrina`, the tree's tier read off what it emits, no code waived, and
+  /// design §11's derives.
+  pub fn new() -> Self {
+    Self {
+      base_form: BaseForm::Package,
+      base_names: BaseNames::new(),
+      scope: String::from("Scope"),
+      vitrina: String::from("::vitrina"),
+      tier: None,
+      waived: Vec::new(),
+      derives: Derives::new(),
+    }
+  }
+
+  /// Whether the base's directives reach a schema as a package of their own or as one more file of
+  /// the root package (design §2.4).
+  #[inline]
+  pub const fn base_form(&self) -> BaseForm {
+    self.base_form
+  }
+
+  /// The same options, with the base reaching a schema in `form`.
+  #[must_use]
+  pub fn with_base_form(mut self, form: BaseForm) -> Self {
+    self.base_form = form;
+    self
+  }
+
+  /// The names of the base's package, its file and the definitions it holds.
+  #[inline]
+  pub const fn base_names(&self) -> &BaseNames {
+    &self.base_names
+  }
+
+  /// The same options, with the base's definitions under `names`.
+  #[must_use]
+  pub fn with_base_names(mut self, names: BaseNames) -> Self {
+    self.base_names = names;
+    self
+  }
+
+  /// The name of the tree's scope marker, `pub enum Scope {}`, which every tree defines in its root
+  /// module (design §5.4, §10.1).
+  pub fn scope(&self) -> Ident {
+    reparse(&self.scope)
+  }
+
+  /// The same options, with the scope marker named `name`, which may be raw, `r#type`.
+  ///
+  /// # Panics
+  ///
+  /// If `name` does not parse back from its text as an identifier: a keyword that
+  /// `Ident::new` made, which no item can be named. Or if it is `gen`, a keyword of Rust 2024, the
+  /// output's edition, which syn reads as an identifier. Write it raw.
+  #[must_use]
+  pub fn with_scope(mut self, name: Ident) -> Self {
+    self.scope = printed(&name, "the scope marker's name");
+    self
+  }
+
+  /// The path through which the output reaches vitrina's runtime: `::vitrina`, the crate path of
+  /// every model the base builds (design §5.6).
+  pub fn vitrina(&self) -> Path {
+    reparse(&self.vitrina)
+  }
+
+  /// The same options, with vitrina's runtime reached through `path`.
+  ///
+  /// # Panics
+  ///
+  /// If `path` does not parse back from its text as a path: one with a segment that no source can
+  /// spell, a keyword that `Ident::new` made. Or if a segment is `gen`, a keyword of Rust 2024 that
+  /// syn reads as an identifier, written bare.
+  #[must_use]
+  pub fn with_vitrina(mut self, path: Path) -> Self {
+    self.vitrina = printed(&path, "vitrina's path");
+    self
+  }
+
+  /// The tier the tree's heap types are written for, when it is overridden; `None` reads it off
+  /// the definitions the tree emits (design §5.6).
+  #[inline]
+  pub const fn tier(&self) -> Option<Tier> {
+    self.tier
+  }
+
+  /// The same options, with the tree's tier overridden by `tier`, or read off what the tree emits
+  /// when `tier` is `None`.
+  #[must_use]
+  pub fn with_tier(mut self, tier: Option<Tier>) -> Self {
+    self.tier = tier;
+    self
+  }
+
+  /// The codes of the analysis's errors that this run waives (design §2.2).
+  ///
+  /// A waiver is honoured only for a code of smear-codegen's waivable class: a code whose refusal
+  /// keeps in the model what it refuses, so that generating past it drops nothing in silence. An
+  /// error of any other code stops the run whether it is waived or not, and the
+  /// `smear::codegen::analysis-not-ok` it makes says so.
+  #[inline]
+  pub fn waived(&self) -> &[Code] {
+    &self.waived
+  }
+
+  /// The same options, waiving `codes` in place of the codes waived before.
+  #[must_use]
+  pub fn with_waived(mut self, codes: impl IntoIterator<Item = Code>) -> Self {
+    self.waived = codes.into_iter().collect();
+    self
+  }
+
+  /// The derives of each kind of item (design §11).
+  #[inline]
+  pub const fn derives(&self) -> &Derives {
+    &self.derives
+  }
+
+  /// The same options, with `derives`.
+  #[must_use]
+  pub fn with_derives(mut self, derives: Derives) -> Self {
+    self.derives = derives;
+    self
+  }
+}
+
+impl Default for CodegenOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// `CodegenOptions` is its own `AsRef`, so that the base's own generator, `Base`, holds it as its
+/// `Generator::Options`: std has no reflexive `AsRef`.
+impl AsRef<CodegenOptions> for CodegenOptions {
+  #[inline]
+  fn as_ref(&self) -> &CodegenOptions {
+    self
+  }
+}
+
+/// How the base's directives reach a schema (design §2.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BaseForm {
+  /// A package of its own, `codegen`, `Flat` and `Alloc`, which every given package declares:
+  /// GraphQLx's form.
+  #[default]
+  Package,
+  /// One more file of the root package, `codegen.graphqlx`: GraphQL's form, which has no package
+  /// but the root.
+  ///
+  /// The base's text then joins the root package, so a tier rule that judges metadata
+  /// ([`Options::with_judged_metadata`](crate::graphqlx::Options::with_judged_metadata)) judges
+  /// its arguments, each `^::alloc::string` or `^::core::bool`, against the root's tier: a root
+  /// below `Alloc` takes the Package form there.
+  File,
+}
+
+/// The names of the base's package, its file, and the definitions it holds, each renameable so
+/// that a schema which already has one of them keeps it (design §2.4, §9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseNames {
+  package: String,
+  file: String,
+  rust: String,
+  default: String,
+  default_literal: String,
+  /// The base's text under these names, rendered again by each setter that changes one it holds.
+  /// One allocation every clone shares: its address is the injection's identity, which a build
+  /// binds and `generate` finds again.
+  text: Arc<str>,
+}
+
+impl BaseNames {
+  /// The design's names: the package `codegen`, the file `codegen.graphqlx`, the directives `@rust`
+  /// and `@default`, and the scalar `DefaultLiteral`.
+  pub fn new() -> Self {
+    Self {
+      package: String::from("codegen"),
+      file: String::from("codegen.graphqlx"),
+      rust: String::from("rust"),
+      default: String::from("default"),
+      default_literal: String::from("DefaultLiteral"),
+      text: Arc::from(DEFAULT_TEXT),
+    }
+  }
+
+  /// The base's text under these names: the definitions `@rust`, `@default` and the scalar of
+  /// `@default`'s argument, in GraphQLx, which writes the built-ins its arguments take as paths no
+  /// scope shadows (design §9).
+  ///
+  /// For the design's names it is the file `codegen.graphqlx` itself. Under other names it is
+  /// rendered from the same text with only the three names changed: `@rust`'s own argument
+  /// `default` is never renamed with `@default`. Each `with_*` that changes a name renders it
+  /// again.
+  ///
+  /// The text is one allocation, which every clone of these names shares, and which a setter given
+  /// the name it holds already keeps: a build injects it, and [`generate`](crate::generate) knows
+  /// the base by that allocation, never by a file's path or its contents alone.
+  #[inline]
+  pub fn text(&self) -> &str {
+    &self.text
+  }
+
+  /// Renders the text again, once a name it holds has changed.
+  fn render(&mut self) {
+    let defaults = [
+      (&self.rust, "rust"),
+      (&self.default, "default"),
+      (&self.default_literal, "DefaultLiteral"),
+    ];
+    self.text = if defaults.iter().all(|(name, default)| name == default) {
+      Arc::from(DEFAULT_TEXT)
+    } else {
+      Arc::from(fill(
+        TEMPLATE,
+        &[
+          ("RUST", &self.rust),
+          ("DEFAULT", &self.default),
+          ("DEFAULT_LITERAL", &self.default_literal),
+        ],
+      ))
+    };
+  }
+
+  /// The name of the base's package, in the package form.
+  #[inline]
+  pub fn package(&self) -> &str {
+    &self.package
+  }
+
+  /// The same names, with the base's package named `name`.
+  ///
+  /// # Panics
+  ///
+  /// If `name` is not one GraphQL Name, as [`with_rust`](Self::with_rust) says.
+  #[must_use]
+  pub fn with_package(mut self, name: impl Into<String>) -> Self {
+    self.package = one_name(name.into(), "with_package");
+    self
+  }
+
+  /// The path of the base's file: the package's one file, or, in the file form, the root
+  /// package's file that holds the base.
+  #[inline]
+  pub fn file(&self) -> &str {
+    &self.file
+  }
+
+  /// The same names, with the base's file at `path`.
+  ///
+  /// # Panics
+  ///
+  /// If `path` does not name a `.graphqlx` file: a name before the extension, `.graphqlx` itself,
+  /// and nothing after it. The base's text is GraphQLx, which writes its built-ins as paths such as
+  /// `^::alloc::string`, and a `.graphql` name would call it GraphQL. smear reads every file of a
+  /// package as GraphQLx, so the name decides nothing in the analysis; it is refused so that the
+  /// file says what it holds.
+  #[must_use]
+  pub fn with_file(mut self, path: impl Into<String>) -> Self {
+    let path = path.into();
+    let named = path
+      .rsplit('/')
+      .next()
+      .and_then(|name| name.strip_suffix(".graphqlx"))
+      .is_some_and(|stem| !stem.is_empty());
+    assert!(
+      named,
+      "`BaseNames::with_file({path:?})`: the base's file is a `.graphqlx` file, since its text is \
+       GraphQLx: give it a name that ends in `.graphqlx`"
+    );
+    self.file = path;
+    self
+  }
+
+  /// The name of the directive `@rust`, without its `@`.
+  #[inline]
+  pub fn rust(&self) -> &str {
+    &self.rust
+  }
+
+  /// The same names, with `@rust` named `name`.
+  ///
+  /// # Panics
+  ///
+  /// If `name` is not one GraphQL Name, a letter or `_` and then letters, digits and `_`: the
+  /// base's text would define a directive of another name than the one given, or none.
+  ///
+  /// If `name` is one of GraphQL's specified directives: `deprecated`, `specifiedBy`, `oneOf`,
+  /// `skip` or `include`. A GraphQL schema's root module that defines a directive of such a name
+  /// replaces smear's own, so in the File form the base's directive would take GraphQL's place in
+  /// the schema it is given to. The names do not know the form, so the name is refused in both.
+  #[must_use]
+  pub fn with_rust(mut self, name: impl Into<String>) -> Self {
+    let name = unspecified(one_name(name.into(), "with_rust"), "with_rust");
+    if name != self.rust {
+      self.rust = name;
+      self.render();
+    }
+    self
+  }
+
+  /// The name of the directive `@default`, without its `@`.
+  #[inline]
+  pub fn default_directive(&self) -> &str {
+    &self.default
+  }
+
+  /// The same names, with `@default` named `name`.
+  ///
+  /// # Panics
+  ///
+  /// If `name` is not one GraphQL Name, or is one of GraphQL's specified directives, as
+  /// [`with_rust`](Self::with_rust) says.
+  #[must_use]
+  pub fn with_default_directive(mut self, name: impl Into<String>) -> Self {
+    let name = unspecified(
+      one_name(name.into(), "with_default_directive"),
+      "with_default_directive",
+    );
+    if name != self.default {
+      self.default = name;
+      self.render();
+    }
+    self
+  }
+
+  /// The name of the scalar `DefaultLiteral`, the type of `@default`'s argument.
+  #[inline]
+  pub fn default_literal(&self) -> &str {
+    &self.default_literal
+  }
+
+  /// The same names, with `DefaultLiteral` named `name`.
+  ///
+  /// # Panics
+  ///
+  /// If `name` is not one GraphQL Name, as [`with_rust`](Self::with_rust) says.
+  ///
+  /// If `name` is one of GraphQL's built-in scalars: `Int`, `Float`, `String`, `Boolean` or `ID`.
+  /// In the File form a scalar of such a name replaces GraphQL's own, and gives it the base's
+  /// description, and in the Package form it hides GraphQL's within the base's package. The names
+  /// do not know the form, so the name is refused in both.
+  #[must_use]
+  pub fn with_default_literal(mut self, name: impl Into<String>) -> Self {
+    let name = one_name(name.into(), "with_default_literal");
+    assert!(
+      !BUILT_IN_SCALARS.contains(&name.as_str()),
+      "`BaseNames::with_default_literal(\"{name}\")`: `{name}` is one of GraphQL's built-in \
+       scalars, which a scalar of the base's of that name would replace or hide; give the base's \
+       scalar another name"
+    );
+    if name != self.default_literal {
+      self.default_literal = name;
+      self.render();
+    }
+    self
+  }
+}
+
+/// GraphQL's specified directives. A directive of one of these names that a GraphQL schema's root
+/// module defines replaces smear's own (`smear-compiler`'s `SPECIFIED_DIRECTIVES`), and
+/// `base::tests` reads the list off the analyzer.
+pub(crate) const SPECIFIED_DIRECTIVES: [&str; 5] =
+  ["deprecated", "specifiedBy", "oneOf", "skip", "include"];
+
+/// GraphQL's built-in scalars. A scalar of one of these names that a GraphQL schema's root module
+/// defines replaces smear's own, and `base::tests` reads the list off the analyzer.
+pub(crate) const BUILT_IN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
+
+/// `name`, which the setter `setter` was given, once it is checked to be one GraphQL Name: a
+/// letter or `_`, then letters, digits and `_`, nothing before it and nothing after it.
+///
+/// # Panics
+///
+/// If it is not, as [`BaseNames::with_rust`] says.
+fn one_name(name: String, setter: &str) -> String {
+  let mut bytes = name.bytes();
+  let named = bytes
+    .next()
+    .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
+    && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric());
+  assert!(
+    named,
+    "`BaseNames::{setter}({name:?})`: a name of the base's is one GraphQL Name, a letter or `_` \
+     and then letters, digits and `_`, with nothing before or after it"
+  );
+  name
+}
+
+/// `name`, which the setter `setter` was given for one of the base's directives, once it is checked
+/// to name none of GraphQL's specified directives.
+///
+/// # Panics
+///
+/// If it names one, as [`BaseNames::with_rust`] says.
+fn unspecified(name: String, setter: &str) -> String {
+  assert!(
+    !SPECIFIED_DIRECTIVES.contains(&name.as_str()),
+    "`BaseNames::{setter}(\"{name}\")`: `@{name}` is one of GraphQL's specified directives, and \
+     a directive of that name in a GraphQL schema's root module replaces smear's own, so the base's \
+     would never be found and its applications never read; give the base's directive another name"
+  );
+  name
+}
+
+/// The base's text under the design's names: design §9's code block, with its arguments' types
+/// written as the paths of the built-ins they name, `^::alloc::string` and `^::core::bool`, which
+/// no scope shadows.
+const DEFAULT_TEXT: &str = include_str!("base/codegen.graphqlx");
+
+/// The same text with the three names as placeholders: `$RUST$`, `$DEFAULT$` and
+/// `$DEFAULT_LITERAL$`.
+const TEMPLATE: &str = include_str!("base/template.graphqlx");
+
+/// `template`, with each `$NAME$` that `names` holds replaced by its value, in one pass, so that
+/// a value is never read as a placeholder.
+fn fill(template: &str, names: &[(&str, &str)]) -> String {
+  let mut out = String::with_capacity(template.len());
+  let mut rest = template;
+  while let Some(start) = rest.find('$') {
+    out.push_str(&rest[..start]);
+    let after = &rest[start + 1..];
+    let found = after.find('$').and_then(|end| {
+      names
+        .iter()
+        .find(|(name, _)| *name == &after[..end])
+        .map(|(_, value)| (end, *value))
+    });
+    match found {
+      Some((end, value)) => {
+        out.push_str(value);
+        rest = &after[end + 1..];
+      }
+      None => {
+        out.push('$');
+        rest = after;
+      }
+    }
+  }
+  out.push_str(rest);
+  out
+}
+
+impl Default for BaseNames {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// The derives of each kind of item the base emits (design §11): `Debug` and `Clone` for a struct
+/// and for a value enum, and six for a unit enum. `PartialOrd` and `Ord` are each a downstream's
+/// choice.
+///
+/// Every Rust type that a field of such an item holds implements its derives, or rustc reports the
+/// derive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Derives {
+  // Each list holds paths, printed.
+  structs: Vec<String>,
+  unit_enums: Vec<String>,
+  value_enums: Vec<String>,
+}
+
+impl Derives {
+  /// The design's derives: `Debug, Clone` for structs and value enums, and `Debug, Clone, Copy,
+  /// PartialEq, Eq, Hash` for unit enums.
+  pub fn new() -> Self {
+    let texts = |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.into()).collect() };
+    Self {
+      structs: texts(&["Debug", "Clone"]),
+      unit_enums: texts(&["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"]),
+      value_enums: texts(&["Debug", "Clone"]),
+    }
+  }
+
+  /// The derives of a struct.
+  pub fn structs(&self) -> Vec<Path> {
+    self.structs.iter().map(|text| reparse(text)).collect()
+  }
+
+  /// The same derives, with `paths` for a struct.
+  ///
+  /// # Panics
+  ///
+  /// If a path does not parse back from its text, as [`CodegenOptions::with_vitrina`] says.
+  #[must_use]
+  pub fn with_structs(mut self, paths: impl IntoIterator<Item = Path>) -> Self {
+    self.structs = all_printed(paths);
+    self
+  }
+
+  /// The derives of an enum whose every variant is a unit variant.
+  pub fn unit_enums(&self) -> Vec<Path> {
+    self.unit_enums.iter().map(|text| reparse(text)).collect()
+  }
+
+  /// The same derives, with `paths` for a unit enum.
+  ///
+  /// # Panics
+  ///
+  /// If a path does not parse back from its text, as [`CodegenOptions::with_vitrina`] says.
+  #[must_use]
+  pub fn with_unit_enums(mut self, paths: impl IntoIterator<Item = Path>) -> Self {
+    self.unit_enums = all_printed(paths);
+    self
+  }
+
+  /// The derives of an enum with a variant that holds a value, such as a `@oneOf` input object's.
+  pub fn value_enums(&self) -> Vec<Path> {
+    self.value_enums.iter().map(|text| reparse(text)).collect()
+  }
+
+  /// The same derives, with `paths` for a value enum.
+  ///
+  /// # Panics
+  ///
+  /// If a path does not parse back from its text, as [`CodegenOptions::with_vitrina`] says.
+  #[must_use]
+  pub fn with_value_enums(mut self, paths: impl IntoIterator<Item = Path>) -> Self {
+    self.value_enums = all_printed(paths);
+    self
+  }
+}
+
+impl Default for Derives {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// `value` printed, as an option holds it, once its text is checked to parse back as a `T` and to
+/// hold, where its tree holds a name, no keyword of Rust 2024, the output's edition, written bare.
+///
+/// # Panics
+///
+/// If the text does not parse back: a value built from tokens no source spells, such as a keyword
+/// that `Ident::new` made. Or if it names `gen`, a keyword of Rust 2024 that syn reads as an
+/// identifier, written bare. `what` names the value in the message.
+fn printed<T: Parse + ToTokens + Names>(value: &T, what: &str) -> String {
+  let text = value.to_token_stream().to_string();
+  assert!(
+    syn::parse_str::<T>(&text).is_ok(),
+    "{what} `{text}` does not parse back from its text: a keyword made with `Ident::new` names \
+     nothing, so write it raw"
+  );
+  if let Some(bare) = keyword::bare(value) {
+    panic!(
+      "{what} `{text}` names `{}`, a keyword of Rust 2024, the output's edition: {}",
+      bare.word(),
+      bare.advice()
+    );
+  }
+  text
+}
+
+/// Every path of `paths`, printed, as [`printed`] checks each.
+fn all_printed(paths: impl IntoIterator<Item = Path>) -> Vec<String> {
+  paths
+    .into_iter()
+    .map(|path| printed(&path, "the derive"))
+    .collect()
+}
+
+/// The text an option holds, parsed back as a `T`.
+fn reparse<T: Parse>(text: &str) -> T {
+  // An option holds no text but its default, which parses, and what `printed` checked to parse
+  // back when it was stored, so this parse cannot fail.
+  syn::parse_str(text).expect("an option's text was checked to parse back when it was stored")
+}
+
+#[cfg(test)]
+mod tests;

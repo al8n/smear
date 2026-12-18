@@ -1,0 +1,87 @@
+//! The shared Rust code generator for GraphQL and GraphQLx schemas.
+//!
+//! smear-codegen turns an [`Analysis`](graphqlx::Analysis), the answer of smear's analyzer for a
+//! GraphQL or a GraphQLx schema, into one Rust source file of structs and enums with vitrina's
+//! accessors. The base generates the structures every downstream needs, and each downstream
+//! extends them through a trait of hooks.
+//!
+//! A hook's default returns an editable vitrina model, which a downstream changes, adds to or
+//! drops before the base prints every model it holds, once, at the end.
+//!
+//! # Generating
+//!
+//! [`generate`] walks an analysis with a [`Generator`]: [`Base`] is the base's own, and a
+//! downstream implements the trait and overrides the hooks it needs. It runs only on an analysis
+//! with no error left but those of the codes [`CodegenOptions::with_waived`] waives, and it honours
+//! a waiver only of a code whose refusal keeps in the model what it refuses: a library analyzed as
+//! the root package waives its missing query root. An error a hook or a rule reports during the
+//! walk writes no file either, and the [`Output`] then holds the diagnostics alone.
+//!
+//! # The output
+//!
+//! The file needs Rust 1.95 and edition 2024: vitrina's floor is 1.87, and packvec 0.1, which the
+//! default type table names, needs 1.95. It needs the vitrina 0.1 and packvec 0.1 runtimes, which
+//! the including crate depends on. In a no_std tree, depend on both with `default-features =
+//! false` and the `alloc` feature, and write `extern crate alloc;` in the including crate for a
+//! tree whose tier is `Alloc`.
+//!
+//! The [`build`] module is the `build.rs` helper: it reads a directory of schema files, adds the
+//! base's directives, runs smear's analyzer and this generator, and writes the file. The
+//! [`fragment`] module is the door a schema's Rust strings are parsed through, under a stated
+//! limit, which smear-codegen uses for its own and a hook uses for the schema strings it reads.
+//!
+//! # Features and the `analysis` fence
+//!
+//! The crate declares no Cargo feature: every generation switch is a runtime option. It turns
+//! `smear-compiler/graphqlx` on directly, and does not go through `smear`'s `analysis`.
+//!
+//! A graph that holds `smear` without its `analysis` feature beside this crate does not compile:
+//! turn `smear/analysis` on. A `build.rs` user is not affected, since a build-dependency is
+//! resolved apart.
+//!
+//! # Re-exports
+//!
+//! The crates the API names are re-exported, so that a downstream names the versions the API uses:
+//! [`graphqlx`] is `smear_compiler::graphqlx`, [`diagnostic`] is `tokora::diagnostic`, and
+//! `vitrina_codegen`, `syn`, `quote` and `proc_macro2` are the crates of the same names.
+//!
+//! This crate is in progress, and is not published.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod build;
+pub mod fragment;
+
+pub use code::DiagnosticKind;
+pub use cx::GenCx;
+pub use driver::{Output, generate};
+pub use facts::TypeInfo;
+pub use generator::{Base, Generator, Position};
+pub use items::{Item, ItemBody, Items};
+pub use options::{BaseForm, BaseNames, CodegenOptions, Derives};
+pub use proc_macro2;
+pub use quote;
+pub use rust_type::{Role, RoleView, RustType, Shape};
+pub use smear_compiler::graphqlx;
+pub use syn;
+pub use tokora::diagnostic;
+pub use vitrina_codegen;
+
+mod base;
+mod code;
+mod cx;
+mod driver;
+mod facts;
+mod generator;
+mod items;
+mod keyword;
+mod options;
+mod print;
+mod rust_type;
+mod safe_ident;
+#[cfg(test)]
+mod test_support;
+mod tree;
+mod waivers;
+mod walk;

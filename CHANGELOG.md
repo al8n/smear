@@ -1459,6 +1459,10 @@ All notable changes to Smear are documented in this file.
   directives and a `where_clause()` accessor, so `ScalarTypeDefinition::new`
   takes the clause last, and the lossless node may hold a `WhereClause` child,
   read by the typed wrapper's `where_clause`.
+- `smear-compiler`: `Analysis::type_ref_holders` answers the input objects a value of which can
+  hold a `TypeRef`, every package's, in id order, each with the input field of that type a value
+  reaches first: the graph `typeref-misuse` reads, so a backend that leaves such input objects out
+  does not follow the types again with rules of its own. A call computes it; nothing is stored.
 
 ## [0.0.1] - 2026-10-30
 
