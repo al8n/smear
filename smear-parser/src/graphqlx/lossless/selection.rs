@@ -53,7 +53,7 @@ use super::{
   recover,
   recover::{SELECTION_HEADS, SPREAD_TAIL_HEADS, TYPE_CONDITION_HEADS, opener_span},
   trivia::{eat_if, expect, peek_as, peek_kind, try_eat},
-  ty::type_path,
+  ty::{TypeAt, type_path},
   value::Constness,
 };
 
@@ -61,6 +61,7 @@ use crate::lossless::{lossless_drivers, lossless_production};
 
 lossless_production! {
   dialect = graphqlx::lossless;
+  expressions;
 
   /// `on TypePath` — the type condition of an inline fragment or a fragment definition.
   ///
@@ -94,9 +95,10 @@ lossless_production! {
           recover::report_unexpected::<Src, Ctx>(inp, TYPE_CONDITION_HEADS)?;
         }
         match peek_kind::<Src, Ctx>(inp)? {
-          Some(Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret) => {
-            type_path::<Src, Ctx>(inp)
-          }
+          // A leading `::` is the path's to refuse, as the syntactic layer's is.
+          Some(
+            Kind::Identifier | Kind::Tilde | Kind::DotDot | Kind::Caret | Kind::PathSeparator,
+          ) => type_path::<Src, Ctx>(inp, TypeAt::Executable),
           // `on` with nothing after it. Reported, and again nothing is consumed: whatever is here
           // is the next component's, not this one's.
           _ => recover::report_unexpected::<Src, Ctx>(inp, TYPE_CONDITION_HEADS),
@@ -143,7 +145,7 @@ lossless_production! {
         }
         directives::<Src, Ctx>(inp, Constness::NonConst)?;
         if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
-          selection_set::<Src, Ctx>(inp)?;
+          open_selection_set::<Src, Ctx>(inp)?;
         }
         Ok(())
       },
@@ -186,6 +188,9 @@ lossless_production! {
       // such head, so this arm has no counterpart to port and is the one a port would be missing —
       // after which `... ^::ns::F` would report and become an `Error` node that still round-trips.
       Some(Kind::Tilde | Kind::DotDot | Kind::Caret) => fragment_spread_tail::<Src, Ctx>(inp, mark),
+      // A leading `::` roots nothing: the spread's path refuses it as the syntactic layer's does,
+      // `leading-path-separator`, and reads the name behind it.
+      Some(Kind::PathSeparator) => fragment_spread_tail::<Src, Ctx>(inp, mark),
       // No type condition, but a selection set (with or without directives) — an inline fragment
       // on the enclosing type.
       Some(Kind::At | Kind::LBrace) => node_at(
@@ -215,7 +220,7 @@ lossless_production! {
       mark,
       K::FragmentSpread.raw(),
       |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| {
-        type_path::<Src, Ctx>(inp)?;
+        type_path::<Src, Ctx>(inp, TypeAt::Executable)?;
         directives::<Src, Ctx>(inp, Constness::NonConst)
       },
     )
@@ -232,12 +237,37 @@ lossless_production! {
     }
   }
 
+  /// `{ Selection+ }`, with the `{` asked for before a level is taken for it.
+  ///
+  /// An inline fragment's, an operation's and a fragment's body is reached with nothing known of
+  /// the head, and a head that is no `{` has no body to take a frame for. At the parse's wall a
+  /// frame taken for it is refused as the nesting limit, which ends the document, where the
+  /// syntactic layer reports the missing `{` as the unexpected token it is. So the opener is asked
+  /// first, and a head that is none gets what [`open_selection_set`]'s own `expect` gives it, with
+  /// no level behind it: the same report, the same `Err`, the same node.
+  ///
+  /// A caller that has peeked the `{` itself calls [`open_selection_set`], which spares the second
+  /// peek on a field's body.
+  fn selection_set<'inp, Src, Ctx>(inp) {
+    if peek_kind::<Src, Ctx>(inp)? == Some(Kind::LBrace) {
+      return open_selection_set::<Src, Ctx>(inp);
+    }
+    node(
+      K::SelectionSet.raw(),
+      |inp: &mut GraphqlxLosslessInput<'inp, '_, Src, Ctx>| expect::<Src, Ctx>(inp, Kind::LBrace),
+    )
+    .parse_input(inp)
+  }
+
   /// `{ Selection+ }`
+  ///
+  /// **Precondition: the head is a `{`.** The caller has peeked it, so the level this takes is
+  /// taken for a body that is there; [`selection_set`] is the door for a head nobody has asked.
   ///
   /// The loop terminates because every arm consumes at least one token whenever input remains:
   /// [`selection`] dispatches only on heads its arms consume, and `unexpected` guarantees progress
   /// on everything else.
-  fn selection_set<'inp, Src, Ctx>(inp) {
+  fn open_selection_set<'inp, Src, Ctx>(inp) {
     let mut frame = super::descend::<Src, Ctx>(inp)?;
     let inp = &mut *frame;
     node(

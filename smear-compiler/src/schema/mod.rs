@@ -13,7 +13,7 @@
 //! end. So the builder and the introspection door sit behind the crate's `graphql` feature, which is
 //! what pulls `smear-parser` — and a consumer who only reads a schema depends on `smear-compiler`
 //! with `default-features = false` and a tier, and gets `core` + `alloc` with `tokora` as its
-//! dependency, and smol-bytes beside it on a target with pointer-width atomics, for the owned text
+//! dependency, and packvec beside it on a target with pointer-width atomics, for the owned text
 //! this module shares with `graphql-proto`.
 //!
 //! That is a FEATURE boundary and not a crate boundary, and the distinction is the whole reason the

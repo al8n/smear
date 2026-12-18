@@ -28,9 +28,10 @@
 //! # What is enumerated, and why it is more than the two aliases
 //!
 //! The two dialect aliases are not the whole entry surface. Each is generic over the **slice**
-//! type, and `token!` instantiates nine of them per dialect — `&str`, `HipStr` and the two
-//! smol-bytes `Utf8Bytes` over a `str` source, `&[u8]`, `bytes::Bytes`, `HipByt` and the two
-//! smol-bytes `Bytes` over a `[u8]` source. Eighteen cells, and every one is a public path a
+//! type, and `token!` instantiates the generic ones once per dialect, which these cells take at
+//! two budgets each — `&str`, `HipStr` and `packvec::Utf8Vec` at the default and the zero budget
+//! over a `str` source, `&[u8]`, `bytes::Bytes`, `HipByt` and `packvec::Vec<u8>` at both budgets
+//! over a `[u8]` source. Eighteen cells, and every one is a public path a
 //! consumer can name. `smear-parser`'s `GraphqlLosslessLexer` / `GraphqlxLosslessLexer`
 //! and the `Lexer` alias beside each are further aliases *of these*, so they are the same types
 //! rather than more of them.
@@ -60,13 +61,13 @@ const RUN: usize = 400;
 /// Drives one lexer to exhaustion under `ceiling` and counts the items it produced.
 fn items<'a, L>(src: &'a L::Source, ceiling: Option<usize>) -> usize
 where
-  L: Lexer<'a, State = LosslessLimits>,
+  L: Lexer<'a, State: From<LosslessLimits>>,
 {
   let limits = match ceiling {
     Some(max) => LosslessLimits::default().with_max_tokens(max),
     None => LosslessLimits::default(),
   };
-  let mut lexer = L::with_state(src, limits);
+  let mut lexer = L::with_state(src, limits.into());
   let mut n = 0usize;
   while lexer.lex().is_some() {
     n += 1;
@@ -77,7 +78,7 @@ where
 /// Checks one cell across the whole cliff.
 fn cell<'a, L>(label: &str, src: &'a L::Source)
 where
-  L: Lexer<'a, State = LosslessLimits>,
+  L: Lexer<'a, State: From<LosslessLimits>>,
 {
   let total = items::<L>(src, None);
   assert!(
@@ -143,17 +144,14 @@ macro_rules! dialect {
         cell::<LL<'_, hipstr_0_8::HipByt<'_>>>("HipByt", s.as_bytes());
       }
 
-      #[cfg(feature = "smol-bytes_0_2")]
+      #[cfg(feature = "packvec_0_1")]
       #[test]
-      fn smol_bytes_sources() {
+      fn packvec_sources() {
         let s = "-".repeat(RUN);
-        cell::<LL<'_, smol_bytes_0_2::shared::Bytes>>("smol_bytes::shared::Bytes", s.as_bytes());
-        cell::<LL<'_, smol_bytes_0_2::compact::Bytes>>("smol_bytes::compact::Bytes", s.as_bytes());
-        cell::<LL<'_, smol_bytes_0_2::Utf8Bytes>>("smol_bytes::Utf8Bytes", s.as_str());
-        cell::<LL<'_, smol_bytes_0_2::compact::Utf8Bytes>>(
-          "smol_bytes::compact::Utf8Bytes",
-          s.as_str(),
-        );
+        cell::<LL<'_, crate::PackBytes>>("packvec::Vec<u8>", s.as_bytes());
+        cell::<LL<'_, crate::PackHeapBytes>>("packvec::Vec<u8, U0>", s.as_bytes());
+        cell::<LL<'_, crate::PackText>>("packvec::Utf8Bytes", s.as_str());
+        cell::<LL<'_, crate::PackHeapText>>("packvec::Utf8Vec<U0>", s.as_str());
       }
     }
   };
@@ -169,3 +167,31 @@ dialect!(
   "graphqlx",
   smear::lexer::graphqlx::lossless::LosslessLexer
 );
+
+// The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
+// the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
+// inline and so reads everything from shared storage.
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackBytes = packvec_0_1::Vec<u8>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackText = packvec_0_1::Utf8Bytes;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;

@@ -139,36 +139,135 @@ re-finds most often. These are what make the GraphQLx half a checked claim rathe
 one.
 
 ```compile_fail,E0599
-# use smear_lexer::{graphqlx::lossless::LosslessLexer, limits::LosslessLimits, tokora::Lexer as _};
-let lexer = LosslessLexer::<&str>::with_state("---", LosslessLimits::default().with_max_tokens(0));
+# use smear_lexer::{
+#   graphqlx::lossless::{LosslessLexer, LosslessState},
+#   limits::LosslessLimits,
+#   tokora::Lexer as _,
+# };
+let lexer = LosslessLexer::<&str>::with_state("---", LosslessState::new(LosslessLimits::default().with_max_tokens(0)));
 // error[E0599]: no method named `into_inner` found
 let _raw = lexer.into_inner();
 ```
 
 ```compile_fail,E0599
-# use smear_lexer::{graphqlx::lossless::LosslessLexer, limits::LosslessLimits, tokora::Lexer as _};
-let lexer = LosslessLexer::<&str>::with_state("---", LosslessLimits::default().with_max_tokens(0));
+# use smear_lexer::{
+#   graphqlx::lossless::{LosslessLexer, LosslessState},
+#   limits::LosslessLimits,
+#   tokora::Lexer as _,
+# };
+let lexer = LosslessLexer::<&str>::with_state("---", LosslessState::new(LosslessLimits::default().with_max_tokens(0)));
 // error[E0599]: no method named `inner` found
 let _raw = lexer.inner();
 ```
 
 ```compile_fail,E0599
-# use smear_lexer::{graphqlx::lossless::LosslessLexer, limits::LosslessLimits, tokora::Lexer as _};
+# use smear_lexer::{
+#   graphqlx::lossless::{LosslessLexer, LosslessState},
+#   limits::LosslessLimits,
+#   tokora::Lexer as _,
+# };
 let mut lexer =
-  LosslessLexer::<&str>::with_state("---", LosslessLimits::default().with_max_tokens(0));
+  LosslessLexer::<&str>::with_state("---", LosslessState::new(LosslessLimits::default().with_max_tokens(0)));
 // error[E0599]: no method named `inner_mut` found
 let _raw = lexer.inner_mut();
 ```
 
 ```
-# use smear_lexer::{graphqlx::lossless::LosslessLexer, limits::LosslessLimits, tokora::Lexer as _};
+# use smear_lexer::{
+#   graphqlx::lossless::{LosslessLexer, LosslessState},
+#   limits::LosslessLimits,
+#   tokora::Lexer as _,
+# };
 let mut lexer =
-  LosslessLexer::<&str>::with_state("---", LosslessLimits::default().with_max_tokens(0));
+  LosslessLexer::<&str>::with_state("---", LosslessState::new(LosslessLimits::default().with_max_tokens(0)));
 let mut items = 0usize;
 while lexer.lex().is_some() {
   items += 1;
 }
 assert_eq!(items, 1);
+```
+"#
+)]
+#[cfg_attr(
+  all(feature = "graphql", feature = "packvec_0_1"),
+  doc = r#"
+# A packvec budget that cannot hold any length is refused
+
+The lossless token copies the borrowed text of each lexeme into a packvec handle, so the handle's
+budget must take any length: it must be `packvec::SharedSize`. A one-word budget such as `U8`
+cannot, and a lexer over it would panic on a valid token past its inline capacity, so it is refused
+as a token type and no lexer exists for it. Each fence names `FromLogos` for one payload, which is
+the bound `LosslessLexer` carries, and the control names it for budgets that do take any length.
+
+```compile_fail,E0277
+# use smear_lexer::{graphql::lossless::LosslessToken, tokora::lexer::FromLogos};
+# use packvec_0_1::{Vec as PackVec, typenum::U8};
+fn lexes<'a, T: FromLogos<'a>>() {}
+// error[E0277]: the trait bound `LosslessToken<Vec<u8, U8>>: FromLogos<'_>` is not satisfied
+lexes::<LosslessToken<PackVec<u8, U8>>>();
+```
+
+```compile_fail,E0277
+# use smear_lexer::{graphql::lossless::LosslessToken, tokora::lexer::FromLogos};
+# use packvec_0_1::{Utf8Vec, typenum::U8};
+fn lexes<'a, T: FromLogos<'a>>() {}
+// error[E0277]: the trait bound `LosslessToken<Utf8Vec<U8>>: FromLogos<'_>` is not satisfied
+lexes::<LosslessToken<Utf8Vec<U8>>>();
+```
+
+The control, over the same bound, which must compile: the default budget, the empty one and a wide
+one, for both payloads.
+
+```
+# use smear_lexer::{graphql::lossless::LosslessToken, tokora::lexer::FromLogos};
+# use packvec_0_1::{Utf8Bytes, Utf8Vec, Vec as PackVec, typenum::{U0, U64}};
+fn lexes<'a, T: FromLogos<'a>>() {}
+lexes::<LosslessToken<PackVec<u8>>>();
+lexes::<LosslessToken<PackVec<u8, U0>>>();
+lexes::<LosslessToken<PackVec<u8, U64>>>();
+lexes::<LosslessToken<Utf8Bytes>>();
+lexes::<LosslessToken<Utf8Vec<U0>>>();
+lexes::<LosslessToken<Utf8Vec<U64>>>();
+```
+"#
+)]
+#[cfg_attr(
+  all(feature = "graphqlx", feature = "packvec_0_1"),
+  doc = r#"
+# The same packvec budget is refused at GraphQLx
+
+The two dialects build their handles alike, and each has its own copy of the token, so each is
+fenced.
+
+```compile_fail,E0277
+# use smear_lexer::{graphqlx::lossless::LosslessToken, tokora::lexer::FromLogos};
+# use packvec_0_1::{Vec as PackVec, typenum::U8};
+fn lexes<'a, T: FromLogos<'a>>() {}
+// error[E0277]: the trait bound `LosslessToken<Vec<u8, U8>>: FromLogos<'_>` is not satisfied
+lexes::<LosslessToken<PackVec<u8, U8>>>();
+```
+
+```compile_fail,E0277
+# use smear_lexer::{graphqlx::lossless::LosslessToken, tokora::lexer::FromLogos};
+# use packvec_0_1::{Utf8Vec, typenum::U8};
+fn lexes<'a, T: FromLogos<'a>>() {}
+// error[E0277]: the trait bound `LosslessToken<Utf8Vec<U8>>: FromLogos<'_>` is not satisfied
+lexes::<LosslessToken<Utf8Vec<U8>>>();
+```
+
+The control, over the same bound, which must compile: the default budget, the empty one and a wide
+one, for both payloads.
+
+```
+# use smear_lexer::{graphqlx::lossless::LosslessToken, tokora::lexer::FromLogos};
+# use packvec_0_1::{Utf8Bytes, Utf8Vec, Vec as PackVec, typenum::{U0, U64}};
+fn lexes<'a, T: FromLogos<'a>>() {}
+lexes::<LosslessToken<PackVec<u8>>>();
+lexes::<LosslessToken<PackVec<u8, U0>>>();
+lexes::<LosslessToken<PackVec<u8, U64>>>();
+lexes::<LosslessToken<Utf8Bytes>>();
+lexes::<LosslessToken<Utf8Vec<U0>>>();
+lexes::<LosslessToken<Utf8Vec<U64>>>();
 ```
 "#
 )]
@@ -252,3 +351,6 @@ where
     self.0.bump(n);
   }
 }
+
+#[cfg(all(test, feature = "packvec_0_1"))]
+mod tests;

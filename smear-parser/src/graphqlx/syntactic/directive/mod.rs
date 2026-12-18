@@ -20,13 +20,13 @@ use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind};
 
 use super::{
   GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken,
-  argument::{arguments, const_arguments},
+  argument::{arguments, const_arguments, schema_arguments},
   path_after_first, path_root, try_name,
   ty::try_type_generics,
   unexpected_here,
 };
 use crate::{
-  combinator::{ParseCtx, try_at},
+  combinator::{FromExpressionRefusals, ParseCtx, try_at},
   graphqlx::{
     GraphQLx,
     ast::{ConstDirective, ConstDirectives, Directive, Directives, TypePath},
@@ -39,6 +39,24 @@ macro_rules! directive_parser {
     $(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty;
     $body:block
   ) => {
+    directive_parser!(@impl [] $(#[$meta])* $visibility $name, $input, $output; $body);
+  };
+  // A production that can reach a `const { … }` block, whose expression tokora's flat driver
+  // reads: its error converts the driver's four refusals too.
+  (
+    @expressions $(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty;
+    $body:block
+  ) => {
+    directive_parser!(
+      @impl [GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,]
+      $(#[$meta])* $visibility $name, $input, $output; $body
+    );
+  };
+  (
+    @impl [$($bounds:tt)*]
+    $(#[$meta:meta])* $visibility:vis $name:ident, $input:ident, $output:ty;
+    $body:block
+  ) => {
     $(#[$meta])*
     $visibility fn $name<'inp, Src, Ctx>(
       $input: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
@@ -46,6 +64,7 @@ macro_rules! directive_parser {
     where
       Src: Source<usize> + ?Sized,
       GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+      <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
       GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>
         + DowncastRef<ContextualKeyword>,
       GraphqlxLexer<'inp, Src>: Lexer<
@@ -54,9 +73,11 @@ macro_rules! directive_parser {
         Token = GraphqlxToken<'inp, Src>,
         Span = SimpleSpan,
         Offset = usize,
+        State = smear_lexer::graphqlx::syntactic::SyntacticState,
       >,
       Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
       GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+      $($bounds)*
     $body
   };
 }
@@ -67,8 +88,15 @@ fn take_at<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -84,9 +112,16 @@ fn take_directive_type_path<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -120,9 +155,16 @@ fn directive_after_at<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -144,21 +186,37 @@ where
     .parse_input(inp)
 }
 
-fn const_directive_after_at<'inp, Src, Ctx>(
+/// A constant directive after its `@`, its arguments read by an executable document's constant
+/// grammar, or by a schema position's when `SCHEMA` holds.
+fn const_directive_after_at<'inp, Src, Ctx, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   start: usize,
 ) -> Result<ConstDirective<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   take_directive_type_path
-    .then(const_arguments)
+    .then(|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| {
+      if SCHEMA {
+        schema_arguments(inp)
+      } else {
+        const_arguments(inp)
+      }
+    })
     .spanned_trimmed()
     .map(
       |Spanned {
@@ -183,9 +241,16 @@ pub(super) fn directives_after_at<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -202,23 +267,36 @@ where
   Ok(Directives::new(SimpleSpan::new(start, end), parsed))
 }
 
-fn const_directives_after_at<'inp, Src, Ctx>(
+/// A constant directive run after its first `@`, each directive read as
+/// `const_directive_after_at` reads it under the same `SCHEMA`.
+fn const_directives_after_at<'inp, Src, Ctx, const SCHEMA: bool>(
   inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
   first_at: At<SimpleSpan, (), GraphQLx>,
 ) -> Result<ConstDirectives<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let start = first_at.span().start();
-  let mut parsed = Vec::from([const_directive_after_at(inp, start)?]);
+  let mut parsed = Vec::from([const_directive_after_at::<Src, Ctx, SCHEMA>(inp, start)?]);
   while let ParseAttempt::Accept(at) = try_at(inp)? {
-    parsed.push(const_directive_after_at(inp, at.span().start())?);
+    parsed.push(const_directive_after_at::<Src, Ctx, SCHEMA>(
+      inp,
+      at.span().start(),
+    )?);
   }
   let end = parsed
     .last()
@@ -246,6 +324,7 @@ directive_parser!(
 );
 
 directive_parser!(
+  @expressions
   /// Parses one committed constant GraphQLx `Directive` production.
   ///
   /// This has the GraphQL directive shape, with GraphQLx type paths for names
@@ -257,7 +336,7 @@ directive_parser!(
   ConstDirective<GraphqlxSlice<'inp, Src>>;
   {
     let at = take_at(inp)?;
-    const_directive_after_at(inp, at.span().start())
+    const_directive_after_at::<Src, Ctx, false>(inp, at.span().start())
   }
 );
 
@@ -285,6 +364,7 @@ directive_parser!(
 );
 
 directive_parser!(
+  @expressions
   /// Parses a constant GraphQLx `Directives` collection.
   ///
   /// If `@` is absent, this returns an empty zero-width collection without
@@ -301,7 +381,7 @@ directive_parser!(
     // the token that follows it. See tokora's `InputRef::span_since_trimmed`.
     let start = inp.span().end();
     match try_at(inp)? {
-      ParseAttempt::Accept(at) => const_directives_after_at(inp, at),
+      ParseAttempt::Accept(at) => const_directives_after_at::<Src, Ctx, false>(inp, at),
       ParseAttempt::Decline => Ok(ConstDirectives::new(
         SimpleSpan::new(start, start),
         Vec::new(),
@@ -310,20 +390,111 @@ directive_parser!(
   }
 );
 
+/// Parses one committed GraphQLx `Directive` production in a schema position: a directive that a
+/// type-system definition or extension applies.
+///
+/// Every directive [`const_directive`] reads is one here, and its arguments are
+/// [`schema_arguments`].
+pub fn schema_directive<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstDirective<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  let at = take_at(inp)?;
+  const_directive_after_at::<Src, Ctx, true>(inp, at.span().start())
+}
+
+/// Parses a GraphQLx `Directives` collection in a schema position: the directives a type-system
+/// definition or extension applies.
+///
+/// If `@` is absent, this returns an empty zero-width collection without consuming input. Every
+/// collection [`const_directives`] reads is one here, and each directive is a
+/// [`schema_directive`].
+pub fn schema_directives<'inp, Src, Ctx>(
+  inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
+) -> Result<ConstDirectives<GraphqlxSlice<'inp, Src>>, GraphqlxError<'inp, Src, Ctx>>
+where
+  Src: Source<usize> + ?Sized,
+  GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind> + DowncastRef<ContextualKeyword>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
+  Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
+  GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+{
+  // The committed end, as `const_directives` takes it.
+  let start = inp.span().end();
+  match try_at(inp)? {
+    ParseAttempt::Accept(at) => const_directives_after_at::<Src, Ctx, true>(inp, at),
+    ParseAttempt::Decline => Ok(ConstDirectives::new(
+      SimpleSpan::new(start, start),
+      Vec::new(),
+    )),
+  }
+}
+
 macro_rules! impl_directive_api {
   (
     $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident;
+  ) => {
+    impl_directive_api!(@impl graphqlx []; $(#[$meta])* $slice, $node, $parser;);
+  };
+  // A production that can reach a `const { … }` block: its error converts the four refusals of the
+  // block's expression driver too.
+  (
+    @expressions $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident;
+  ) => {
+    impl_directive_api!(
+      @impl graphqlx [GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,];
+      $(#[$meta])* $slice, $node, $parser;
+    );
+  };
+  // A schema position's twin, under the method name the invocation gives, which can reach a block.
+  (
+    $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident as $method:ident;
+  ) => {
+    impl_directive_api!(
+      @impl $method [GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,];
+      $(#[$meta])* $slice, $node, $parser;
+    );
+  };
+  (
+    @impl $method:ident [$($bounds:tt)*]; $(#[$meta:meta])* $slice:ident, $node:ty, $parser:ident;
   ) => {
     impl<$slice> $node {
       $(#[$meta])*
       ///
       /// The lexer source is inferred from `inp`.
-      pub fn graphqlx<'inp, Src, Ctx>(
+      pub fn $method<'inp, Src, Ctx>(
         inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>,
       ) -> Result<Self, GraphqlxError<'inp, Src, Ctx>>
       where
         Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
         $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
+        <$slice as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
         GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>
           + DowncastRef<ContextualKeyword>,
         GraphqlxLexer<'inp, Src>: Lexer<
@@ -332,9 +503,11 @@ macro_rules! impl_directive_api {
           Token = GraphqlxToken<'inp, Src>,
           Span = SimpleSpan,
           Offset = usize,
+          State = smear_lexer::graphqlx::syntactic::SyntacticState,
         >,
         Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
         GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<$slice>>,
+        $($bounds)*
       {
         $parser(inp)
       }
@@ -354,6 +527,7 @@ impl_directive_api!(
   directive;
 );
 impl_directive_api!(
+  @expressions
   /// Parses one committed constant GraphQLx directive.
   ///
   /// GraphQLx extends directive names to generic-capable type paths and admits
@@ -376,6 +550,7 @@ impl_directive_api!(
   directives;
 );
 impl_directive_api!(
+  @expressions
   /// Parses constant GraphQLx directives, returning an empty zero-width list
   /// without consuming input when `@` is absent.
   ///
@@ -385,6 +560,23 @@ impl_directive_api!(
   S,
   ConstDirectives<S>,
   const_directives;
+);
+impl_directive_api!(
+  /// Parses one committed GraphQLx directive in a schema position.
+  ///
+  /// See [`schema_directive`] and the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
+  S,
+  ConstDirective<S>,
+  schema_directive as graphqlx_schema;
+);
+impl_directive_api!(
+  /// Parses GraphQLx directives in a schema position, returning an empty zero-width list without
+  /// consuming input when `@` is absent.
+  ///
+  /// See [`schema_directives`] and the [GraphQL Directives specification](https://spec.graphql.org/draft/#sec-Language.Directives).
+  S,
+  ConstDirectives<S>,
+  schema_directives as graphqlx_schema;
 );
 
 #[cfg(test)]

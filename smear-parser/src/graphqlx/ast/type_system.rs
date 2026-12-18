@@ -7,12 +7,16 @@
 //! Scalars, enums, unions and input objects may implement interfaces here, where
 //! GraphQL gives them no `implements` clause, so their definitions and extensions
 //! bind carriers of GraphQLx's own with an `implements` slot after the name, and
-//! the payloads of their extensions are GraphQLx's own as well.
+//! the payloads of their extensions are GraphQLx's own as well. A field definition
+//! may write a default, and so may an interface, so each binds a carrier of
+//! GraphQLx's own too.
 
 use derive_more::{From, IsVariant, TryUnwrap, Unwrap};
+use std::boxed::Box;
 use tokora::{
   SimpleSpan,
   span::{AsSpan, IntoSpan},
+  utils::IntoComponents,
 };
 
 use super::{
@@ -44,13 +48,48 @@ pub type ImplementInterfaces<
   Container = DefaultVec<TypePath<S, Span, Ty>>,
 > = crate::type_system::ImplementInterfaces<TypePath<S, Span, Ty>, Container, Span>;
 
-/// A GraphQLx union-member clause whose members are generic-capable paths.
-pub type UnionMemberTypes<
-  S,
-  Span = SimpleSpan,
-  Ty = Type<S, Span>,
-  Container = DefaultVec<TypePath<S, Span, Ty>>,
-> = crate::type_system::UnionMemberTypes<TypePath<S, Span, Ty>, Container, Span>;
+/// A GraphQLx union-member clause whose members are types: a generic-capable path, a list, and
+/// either written with `!`.
+///
+/// It holds [`Type`], as `TypeGenerics` does, and takes no `Ty`: a member is a type and nothing
+/// else, so `S` would name nothing in a clause over another one. A union generic over its type
+/// holds [`UnionMemberTypesOf`], the clause over that type.
+pub type UnionMemberTypes<S, Span = SimpleSpan, Container = DefaultVec<Type<S, Span>>> =
+  UnionMemberTypesOf<Type<S, Span>, Span, Container>;
+
+/// A union-member clause over any member type `Ty`, which [`UnionTypeDefinition`] and
+/// [`UnionTypeExtension`] hold where their `Ty` is not [`Type`]: a consumer that stands a type of
+/// its own in for `Ty` builds the clause of a union over it here, from its span and its members.
+///
+/// [`UnionMemberTypes`] is this clause over [`Type`], the one a parser of this dialect reads, and
+/// the name to reach for unless `Ty` is another type.
+///
+/// ```
+/// use smear_parser::graphqlx::ast::{
+///   Constrained, DefinitionName, Name, UnionMemberTypesOf, UnionTypeDefinition,
+/// };
+/// use tokora::SimpleSpan;
+///
+/// // A union over a member type of the caller's own, as a GraphQLx-only consumer builds one.
+/// let members: UnionMemberTypesOf<u32> =
+///   UnionMemberTypesOf::new(SimpleSpan::new(8, 12), std::vec![1, 2]);
+/// assert_eq!(members.members(), [1, 2]);
+///
+/// let at = SimpleSpan::new(6, 7);
+/// let name = DefinitionName::new(at, Name::new(at, "U"), None);
+/// let union: UnionTypeDefinition<&str, SimpleSpan, u32> = UnionTypeDefinition::new(
+///   SimpleSpan::new(0, 12),
+///   name,
+///   None,
+///   None,
+///   Some(Constrained::new(SimpleSpan::new(8, 12), None, members)),
+///   None,
+/// );
+/// let clause = union.member_types().expect("the clause");
+/// assert_eq!(clause.target().members(), [1, 2]);
+/// ```
+pub type UnionMemberTypesOf<Ty, Span = SimpleSpan, Container = DefaultVec<Ty>> =
+  crate::type_system::UnionMemberTypes<Ty, Container, Span>;
 
 /// Definition of the arguments accepted by a field or directive.
 pub type ArgumentsDefinition<
@@ -81,12 +120,13 @@ pub type InputFieldsDefinition<
   Container = DefaultVec<InputValueDefinition<S, Span, Ty>>,
 > = crate::type_system::InputFieldsDefinition<InputValueDefinition<S, Span, Ty>, Container, Span>;
 
-/// A described GraphQLx field definition.
+/// A described GraphQLx field definition, with a default between its type and its directives.
 pub type FieldDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> = Described<
-  crate::type_system::FieldDefinition<
+  crate::generic::FieldDefinition<
     Name<S, Span>,
     ArgumentsDefinition<S, Span, Ty>,
     Ty,
+    DefaultInputValue<S, Span>,
     ConstDirectives<S, Span>,
     Span,
   >,
@@ -125,13 +165,15 @@ pub type EnumValuesDefinition<
 > = crate::type_system::EnumValuesDefinition<EnumValueDefinition<S, Span>, Container, Span>;
 
 /// A GraphQLx scalar type definition with optional generic parameters, an
-/// optional `implements` clause, and an optional `where` clause that ends it.
+/// optional `implements` clause, an optional `where` clause, and an optional
+/// default that ends it.
 pub type ScalarTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   crate::generic::ScalarTypeDefinition<
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
     WhereClause<S, Span, Ty>,
+    DefaultInputValue<S, Span>,
     Span,
   >;
 
@@ -154,14 +196,15 @@ pub type ObjectTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
 pub type DescribedObjectTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   Described<ObjectTypeDefinition<S, Span, Ty>, S, Span>;
 
-/// A GraphQLx interface type definition with generic declaration and optional
-/// `where` clause before its fields.
+/// A GraphQLx interface type definition with generic declaration, optional
+/// `where` clause before its fields, and an optional default that ends it.
 pub type InterfaceTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
-  crate::type_system::InterfaceTypeDefinition<
+  crate::generic::InterfaceTypeDefinition<
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
     ConstrainedFieldsDefinition<S, Span, Ty>,
+    DefaultInputValue<S, Span>,
     Span,
   >;
 
@@ -170,13 +213,15 @@ pub type DescribedInterfaceTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Spa
   Described<InterfaceTypeDefinition<S, Span, Ty>, S, Span>;
 
 /// A GraphQLx union type definition with generic declaration, an optional
-/// `implements` clause, and an optional `where` clause after its member paths.
+/// `implements` clause, an optional `where` clause after its member paths, and
+/// an optional default that ends it.
 pub type UnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   crate::generic::UnionTypeDefinition<
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
-    Constrained<UnionMemberTypes<S, Span, Ty>, WhereClause<S, Span, Ty>, Span>,
+    Constrained<UnionMemberTypesOf<Ty, Span>, WhereClause<S, Span, Ty>, Span>,
+    DefaultInputValue<S, Span>,
     Span,
   >;
 
@@ -184,14 +229,15 @@ pub type UnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
 pub type DescribedUnionTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   Described<UnionTypeDefinition<S, Span, Ty>, S, Span>;
 
-/// A GraphQLx enum type definition with optional generic parameters and an
-/// optional `implements` clause.
+/// A GraphQLx enum type definition with optional generic parameters, an
+/// optional `implements` clause, and an optional default that ends it.
 pub type EnumTypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> =
   crate::generic::EnumTypeDefinition<
     DefinitionName<S, Span, Ty>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
     EnumValuesDefinition<S, Span>,
+    DefaultInputValue<S, Span>,
     Span,
   >;
 
@@ -298,7 +344,7 @@ pub type UnionTypeExtension<S, Span = SimpleSpan, Ty = Type<S, Span>> =
     ExtensionName<S, Span>,
     ImplementInterfaces<S, Span, Ty>,
     ConstDirectives<S, Span>,
-    Constrained<UnionMemberTypes<S, Span, Ty>, WhereClause<S, Span, Ty>, Span>,
+    Constrained<UnionMemberTypesOf<Ty, Span>, WhereClause<S, Span, Ty>, Span>,
     Span,
   >;
 
@@ -350,12 +396,14 @@ pub enum TypeDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> {
   Enum(EnumTypeDefinition<S, Span, Ty>),
   /// An input object type definition.
   InputObject(InputObjectTypeDefinition<S, Span, Ty>),
+  /// A type alias, `type Name = Type`.
+  Alias(Box<TypeAliasDefinition<S, Span, Ty>>),
 }
 
 impl<S, Span, Ty> TypeDefinition<S, Span, Ty> {
   /// Returns the complete type-definition span.
   #[inline]
-  pub const fn span(&self) -> &Span {
+  pub fn span(&self) -> &Span {
     match self {
       Self::Scalar(value) => value.span(),
       Self::Object(value) => value.span(),
@@ -363,6 +411,7 @@ impl<S, Span, Ty> TypeDefinition<S, Span, Ty> {
       Self::Union(value) => value.span(),
       Self::Enum(value) => value.span(),
       Self::InputObject(value) => value.span(),
+      Self::Alias(value) => value.span(),
     }
   }
 }
@@ -384,6 +433,102 @@ impl<S, Span, Ty> IntoSpan<Span> for TypeDefinition<S, Span, Ty> {
       Self::Union(value) => value.into_span(),
       Self::Enum(value) => value.into_span(),
       Self::InputObject(value) => value.into_span(),
+      Self::Alias(value) => value.into_span(),
+    }
+  }
+}
+
+/// A type alias, `type Name TypeParams? = Type WhereClause?`: a name for a type, which its
+/// parameters and its `where` clause may constrain. Its description is the [`Described`] around
+/// the definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasDefinition<S, Span = SimpleSpan, Ty = Type<S, Span>> {
+  span: Span,
+  name: DefinitionName<S, Span, Ty>,
+  ty: Ty,
+  where_clause: Option<WhereClause<S, Span, Ty>>,
+}
+
+impl<S, Span, Ty> TypeAliasDefinition<S, Span, Ty> {
+  /// Creates a type alias from its complete span, its name with its parameters, its type and its
+  /// `where` clause.
+  #[inline]
+  pub const fn new(
+    span: Span,
+    name: DefinitionName<S, Span, Ty>,
+    ty: Ty,
+    where_clause: Option<WhereClause<S, Span, Ty>>,
+  ) -> Self {
+    Self {
+      span,
+      name,
+      ty,
+      where_clause,
+    }
+  }
+
+  /// Returns the complete alias span, from its `type` to its type's or its clause's end.
+  #[inline]
+  pub const fn span(&self) -> &Span {
+    &self.span
+  }
+
+  /// Returns the alias's name, with its type parameters.
+  #[inline]
+  pub const fn name(&self) -> &DefinitionName<S, Span, Ty> {
+    &self.name
+  }
+
+  /// Returns the type the alias names.
+  #[inline]
+  pub const fn ty(&self) -> &Ty {
+    &self.ty
+  }
+
+  /// Returns the alias's `where` clause, if one is written.
+  #[inline]
+  pub const fn where_clause(&self) -> Option<&WhereClause<S, Span, Ty>> {
+    self.where_clause.as_ref()
+  }
+}
+
+impl<S, Span, Ty> AsSpan<Span> for TypeAliasDefinition<S, Span, Ty> {
+  #[inline]
+  fn as_span(&self) -> &Span {
+    self.span()
+  }
+}
+
+impl<S, Span, Ty> IntoSpan<Span> for TypeAliasDefinition<S, Span, Ty> {
+  #[inline]
+  fn into_span(self) -> Span {
+    self.span
+  }
+}
+
+/// `TypeAliasDefinition` taken apart: every field, in the order it is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasDefinitionComponents<S, Span, Ty> {
+  /// The complete alias span, from its `type` to its type's or its clause's end.
+  pub span: Span,
+  /// The alias's name, with its type parameters.
+  pub name: DefinitionName<S, Span, Ty>,
+  /// The type the alias names.
+  pub ty: Ty,
+  /// The alias's `where` clause, if one is written.
+  pub where_clause: Option<WhereClause<S, Span, Ty>>,
+}
+
+impl<S, Span, Ty> IntoComponents for TypeAliasDefinition<S, Span, Ty> {
+  type Components = TypeAliasDefinitionComponents<S, Span, Ty>;
+
+  #[inline]
+  fn into_components(self) -> Self::Components {
+    TypeAliasDefinitionComponents {
+      span: self.span,
+      name: self.name,
+      ty: self.ty,
+      where_clause: self.where_clause,
     }
   }
 }

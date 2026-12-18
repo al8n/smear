@@ -1,7 +1,7 @@
 //! The Sink runner: binds a source to a `cst::Sink`, drives the document production, and
 //! materializes a `rowan` tree.
 
-use smear_lexer::limits::LosslessLimits;
+use smear_lexer::{graphqlx::lossless::LosslessState, limits::LosslessLimits};
 use tokora::{
   Source,
   cst::{CstProfile, KindValidator},
@@ -128,7 +128,7 @@ where
 {
   parse_lossless_document(
     src,
-    limits,
+    LosslessState::new(limits),
     super::document::type_system_document::<str, _>,
     lend,
   )
@@ -210,7 +210,7 @@ pub type Parse = crate::lossless::runner::Parse<crate::graphqlx::kinds::GraphQLx
 /// # Holding something that is not a `&str`
 ///
 /// [`parse_document_from`] is this door over any [`LosslessSource`] — `&[u8]`, `bytes::Bytes`,
-/// `bstr::BStr`, `HipStr`, `HipByt`, the smol-bytes forms — and answers byte-identically to this
+/// `bstr::BStr`, `HipStr`, `HipByt`, the packvec forms — and answers byte-identically to this
 /// one over the same bytes. It is a sibling rather than this signature because a generic parameter
 /// cannot be inferred where a `&str` could be coerced; that door's own note says why.
 ///
@@ -240,12 +240,25 @@ pub fn parse_document(src: &str) -> Parse {
 /// # The ceiling is clamped, and the clamp is not negotiable
 ///
 /// What this installs as the parse's recursion budget is `min(limits.max_nesting_depth(),
-/// `[`HARD_MAX`](smear_lexer::limits::HARD_MAX)`)`. A request above that maximum is answered with a
-/// positioned diagnostic at the maximum rather than with the depth that was asked for, because
-/// this function builds the parse's context and therefore owns whether it returns or aborts — and
-/// smear cannot see the stack its caller is on. The **lexer's** own tally still reads the
-/// unclamped number; see [`HARD_MAX`](smear_lexer::limits::HARD_MAX) for why only one of the two
-/// has a native-stack cost behind it.
+/// `[`HARD_MAX_GRAPHQLX`](smear_lexer::limits::HARD_MAX_GRAPHQLX)`)`. A request above that maximum
+/// is answered with a positioned diagnostic at the maximum rather than with the depth that was
+/// asked for, because this function builds the parse's context and therefore owns whether it
+/// returns or aborts — and smear cannot see the stack its caller is on. The **lexer's** own tally
+/// still reads the unclamped number; see [`HARD_MAX`](smear_lexer::limits::HARD_MAX) for why only
+/// one of the two has a native-stack cost behind it.
+///
+/// So a GraphQLx lossless nesting ceiling can be raised only to
+/// [`HARD_MAX_GRAPHQLX`](smear_lexer::limits::HARD_MAX_GRAPHQLX), which is lower than the
+/// [`HARD_MAX`](smear_lexer::limits::HARD_MAX) GraphQL's doors clamp to: GraphQLx's typed forms and
+/// its `const { … }` blocks cost a lossless parse heavier native frames a level, and the wall keeps
+/// the same 1.9x margin over the stack they need.
+///
+/// **That margin holds only where tokora and this crate are compiled at one optimisation level.**
+/// tokora chooses the layout of the expression driver a block reads through by its own level, and
+/// this crate instantiates it at this crate's. A build that optimises tokora alone, and not this
+/// crate, keeps the large debug frames of the layout before tokora#399, and a chain through a
+/// block returned about 80 to 96 levels on 2 MiB there, short of the wall. See
+/// [`HARD_MAX_GRAPHQLX`](smear_lexer::limits::HARD_MAX_GRAPHQLX).
 ///
 /// # One precondition, and the sibling is the way around it
 ///
@@ -258,13 +271,13 @@ pub fn parse_document_with_limits(src: &str, limits: LosslessLimits) -> Parse {
   // The `&str` half of the root pair. `str` discharges the UTF-8 requirement by type and not the
   // length one, which is why this signature is not a `Result` and why an over-length source still
   // panics at materialisation — the precondition documented above.
-  document_root(src, limits)
+  document_root(src, LosslessState::new(limits))
 }
 
 /// [`parse_document`] over any source [`LosslessSource`] admits.
 ///
 /// `&str`, `&[u8]`, and every backing this crate ships an integration for: `bytes::Bytes`,
-/// `bstr::BStr`, `HipStr`, `HipByt` and the smol-bytes forms, plus `String`, `Vec<u8>`, a `Cow`, a
+/// `bstr::BStr`, `HipStr`, `HipByt` and the packvec forms, plus `String`, `Vec<u8>`, a `Cow`, a
 /// `Box`, an `Rc`, an `Arc` and a reference to any of them.
 ///
 /// # Why this is a sibling and not the door itself
@@ -343,7 +356,7 @@ pub fn parse_document_from_with_limits<Src: LosslessSource + ?Sized>(
   // ONE CALL, AND IT IS THE WHOLE PARSE — and the only place in this root's four doors where a
   // source can be refused. The fallible half of the root pair takes the source's text, validating
   // it once if the source is bytes, and hands it to the `&str` half.
-  document_root_from(src, limits)
+  document_root_from(src, LosslessState::new(limits))
 }
 
 /// Parse a source as a GraphQLx **type-system** (SDL-only) document, losslessly.
@@ -378,7 +391,7 @@ pub fn parse_type_system_document_with_limits(src: &str, limits: LosslessLimits)
   // The `&str` half of the root pair. `str` discharges the UTF-8 requirement by type and not the
   // length one, which is why this signature is not a `Result` and why an over-length source still
   // panics at materialisation — the precondition documented above.
-  type_system_document_root(src, limits)
+  type_system_document_root(src, LosslessState::new(limits))
 }
 
 /// [`parse_type_system_document`] over any source [`LosslessSource`] admits.
@@ -401,7 +414,7 @@ pub fn parse_type_system_document_from_with_limits<Src: LosslessSource + ?Sized>
   // ONE CALL, AND IT IS THE WHOLE PARSE — and the only place in this root's four doors where a
   // source can be refused. The fallible half of the root pair takes the source's text, validating
   // it once if the source is bytes, and hands it to the `&str` half.
-  type_system_document_root_from(src, limits)
+  type_system_document_root_from(src, LosslessState::new(limits))
 }
 
 /// Parse a source as a GraphQLx **executable** document, losslessly.
@@ -429,7 +442,7 @@ pub fn parse_executable_document_with_limits(src: &str, limits: LosslessLimits) 
   // The `&str` half of the root pair. `str` discharges the UTF-8 requirement by type and not the
   // length one, which is why this signature is not a `Result` and why an over-length source still
   // panics at materialisation — the precondition documented above.
-  executable_document_root(src, limits)
+  executable_document_root(src, LosslessState::new(limits))
 }
 
 /// [`parse_executable_document`] over any source [`LosslessSource`] admits.
@@ -452,7 +465,7 @@ pub fn parse_executable_document_from_with_limits<Src: LosslessSource + ?Sized>(
   // ONE CALL, AND IT IS THE WHOLE PARSE — and the only place in this root's four doors where a
   // source can be refused. The fallible half of the root pair takes the source's text, validating
   // it once if the source is bytes, and hands it to the `&str` half.
-  executable_document_root_from(src, limits)
+  executable_document_root_from(src, LosslessState::new(limits))
 }
 
 /// Test-only scaffolding for probing the sink's own kind-validator door.
