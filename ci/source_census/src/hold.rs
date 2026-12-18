@@ -1626,7 +1626,7 @@ fn check_exec_state_takes(
     let start = call.func.span().start();
     let line = start.line;
     verified_calls.insert((start.line, start.column));
-    match verify_restored_in_stmts(&block.stmts[idx + 1..], &recv, &field, &var) {
+    match verify_restored_in_stmts(&block.stmts[idx + 1..], &recv, &field, &var, false) {
       RestoreOutcome::Restored => {
         report.takes_verified += 1;
       }
@@ -1713,7 +1713,13 @@ enum RestoreOutcome {
   Escaped(String),
 }
 
-fn verify_restored_in_stmts(stmts: &[Stmt], recv: &str, field: &str, var: &str) -> RestoreOutcome {
+fn verify_restored_in_stmts(
+  stmts: &[Stmt],
+  recv: &str,
+  field: &str,
+  var: &str,
+  in_loop: bool,
+) -> RestoreOutcome {
   let mut restored = false;
   for stmt in stmts {
     if restored {
@@ -1728,8 +1734,9 @@ fn verify_restored_in_stmts(stmts: &[Stmt], recv: &str, field: &str, var: &str) 
             );
           }
           if let Some((_, diverge)) = &init.diverge {
-            match verify_restored_in_expr(diverge, recv, field, var) {
+            match verify_restored_in_expr(diverge, recv, field, var, in_loop) {
               RestoreOutcome::Restored => {}
+              RestoreOutcome::Open if in_loop && expr_ends_in_unlabeled_loop_jump(diverge) => {}
               RestoreOutcome::Open => {
                 return RestoreOutcome::Escaped(
                   "`let ... else` diverges without restoring field".to_string(),
@@ -1740,7 +1747,7 @@ fn verify_restored_in_stmts(stmts: &[Stmt], recv: &str, field: &str, var: &str) 
           }
         }
       }
-      Stmt::Expr(expr, _) => match verify_restored_in_expr(expr, recv, field, var) {
+      Stmt::Expr(expr, _) => match verify_restored_in_expr(expr, recv, field, var, in_loop) {
         RestoreOutcome::Restored => restored = true,
         RestoreOutcome::Open => {}
         RestoreOutcome::Escaped(reason) => return RestoreOutcome::Escaped(reason),
@@ -1755,7 +1762,13 @@ fn verify_restored_in_stmts(stmts: &[Stmt], recv: &str, field: &str, var: &str) 
   }
 }
 
-fn verify_restored_in_expr(expr: &Expr, recv: &str, field: &str, var: &str) -> RestoreOutcome {
+fn verify_restored_in_expr(
+  expr: &Expr,
+  recv: &str,
+  field: &str,
+  var: &str,
+  in_loop: bool,
+) -> RestoreOutcome {
   match expr {
     Expr::Assign(assign) => {
       if is_field_of(&assign.left, recv, field) && is_bare_ident(&assign.right, var) {
@@ -1772,20 +1785,20 @@ fn verify_restored_in_expr(expr: &Expr, recv: &str, field: &str, var: &str) -> R
       RestoreOutcome::Escaped("`return` reached before restoring field".to_string())
     }
     Expr::Try(_) => RestoreOutcome::Escaped("`?` reached before restoring field".to_string()),
-    Expr::Block(eb) => verify_restored_in_stmts(&eb.block.stmts, recv, field, var),
+    Expr::Block(eb) => verify_restored_in_stmts(&eb.block.stmts, recv, field, var, in_loop),
     Expr::If(eif) => {
       if expr_has_early_exit(&eif.cond) {
         return RestoreOutcome::Escaped(
           "early return or `?` in `if` condition before restoring field".to_string(),
         );
       }
-      let then_out = verify_restored_in_stmts(&eif.then_branch.stmts, recv, field, var);
+      let then_out = verify_restored_in_stmts(&eif.then_branch.stmts, recv, field, var, in_loop);
       if let RestoreOutcome::Escaped(reason) = then_out {
         return RestoreOutcome::Escaped(reason);
       }
       if let Some((_, else_expr)) = &eif.else_branch {
         let then_diverges = block_always_diverges(&eif.then_branch);
-        let else_out = verify_restored_in_expr(else_expr, recv, field, var);
+        let else_out = verify_restored_in_expr(else_expr, recv, field, var, in_loop);
         if let RestoreOutcome::Escaped(reason) = else_out {
           return RestoreOutcome::Escaped(reason);
         }
@@ -1808,7 +1821,7 @@ fn verify_restored_in_expr(expr: &Expr, recv: &str, field: &str, var: &str) -> R
       }
       let mut all_restored = !em.arms.is_empty();
       for arm in &em.arms {
-        let arm_out = verify_restored_in_expr(&arm.body, recv, field, var);
+        let arm_out = verify_restored_in_expr(&arm.body, recv, field, var, in_loop);
         match arm_out {
           RestoreOutcome::Escaped(reason) => return RestoreOutcome::Escaped(reason),
           RestoreOutcome::Open => all_restored = false,
@@ -1828,7 +1841,7 @@ fn verify_restored_in_expr(expr: &Expr, recv: &str, field: &str, var: &str) -> R
         );
       }
       if let RestoreOutcome::Escaped(reason) =
-        verify_restored_in_stmts(&ef.body.stmts, recv, field, var)
+        verify_restored_in_stmts(&ef.body.stmts, recv, field, var, true)
       {
         return RestoreOutcome::Escaped(reason);
       }
@@ -1841,7 +1854,7 @@ fn verify_restored_in_expr(expr: &Expr, recv: &str, field: &str, var: &str) -> R
         );
       }
       if let RestoreOutcome::Escaped(reason) =
-        verify_restored_in_stmts(&ew.body.stmts, recv, field, var)
+        verify_restored_in_stmts(&ew.body.stmts, recv, field, var, true)
       {
         return RestoreOutcome::Escaped(reason);
       }
@@ -1849,7 +1862,7 @@ fn verify_restored_in_expr(expr: &Expr, recv: &str, field: &str, var: &str) -> R
     }
     Expr::Loop(el) => {
       if let RestoreOutcome::Escaped(reason) =
-        verify_restored_in_stmts(&el.body.stmts, recv, field, var)
+        verify_restored_in_stmts(&el.body.stmts, recv, field, var, true)
       {
         return RestoreOutcome::Escaped(reason);
       }
@@ -1862,6 +1875,18 @@ fn verify_restored_in_expr(expr: &Expr, recv: &str, field: &str, var: &str) -> R
         RestoreOutcome::Open
       }
     }
+  }
+}
+
+fn expr_ends_in_unlabeled_loop_jump(expr: &Expr) -> bool {
+  match expr {
+    Expr::Continue(c) => c.label.is_none(),
+    Expr::Break(b) => b.label.is_none() && b.expr.is_none(),
+    Expr::Block(eb) => eb.block.stmts.last().is_some_and(|stmt| match stmt {
+      Stmt::Expr(inner, _) => expr_ends_in_unlabeled_loop_jump(inner),
+      _ => false,
+    }),
+    _ => false,
   }
 }
 
@@ -2138,7 +2163,7 @@ const PLANT_CASES: &[PlantCase] = &[
         "execute/mod.rs",
         r#"
         impl<'h, S, V, H: Hold<'h, S>> ExecState<'h, S, V, H> {
-          fn expand(&mut self, holder: &H, err: bool) -> usize {
+          fn expand(&mut self, holder: &H, err: bool, items: &[Option<u32>]) -> usize {
             let mut sets = core::mem::take(&mut self.scratch_sets);
             let mut scratch = core::mem::take(&mut self.scratch);
             if err {
@@ -2146,6 +2171,14 @@ const PLANT_CASES: &[PlantCase] = &[
               self.scratch_sets = sets;
               self.scratch = scratch;
               return 0;
+            }
+            for item in items {
+              let Some(value) = item else {
+                continue;
+              };
+              if *value == 0 {
+                break;
+              }
             }
             sets.clear();
             self.scratch_sets = sets;
