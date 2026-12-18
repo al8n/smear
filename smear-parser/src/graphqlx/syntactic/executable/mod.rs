@@ -25,15 +25,15 @@ use super::{
     executable_definition_name, try_definition_name, try_executable_definition_type_generics,
     try_where_clause,
   },
-  keyword_of,
+  keyword_of, peek_kind,
   selection::{selection_set, type_condition},
-  ty::ty,
+  ty::{Delimiters, refuse_empty_delimited, ty},
   unexpected_here,
   use_tree::use_definition_after_keyword,
   value::default_value,
 };
 use crate::{
-  combinator::{ParseCtx, try_colon, try_dollar},
+  combinator::{FromExpressionRefusals, ParseCtx, try_colon, try_dollar},
   graphqlx::{
     GraphQLx,
     ast::{
@@ -56,6 +56,7 @@ macro_rules! executable_parser {
     where
       Src: Source<usize> + ?Sized,
       GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+      <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
       GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
       GraphqlxLexer<'inp, Src>: Lexer<
         'inp,
@@ -63,6 +64,7 @@ macro_rules! executable_parser {
         Token = GraphqlxToken<'inp, Src>,
         Span = SimpleSpan,
         Offset = usize,
+        State = smear_lexer::graphqlx::syntactic::SyntacticState,
       >,
       Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
       $($bounds)*
@@ -101,9 +103,16 @@ pub(crate) fn classify_executable_head<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   // `peek_head_map`, not a raw `peek`: this classifier's `None` is its word for "the document ended
@@ -144,9 +153,16 @@ fn classify_use_or_executable_head<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   // `peek_head_map`, not a raw `peek`: this classifier's `None` is its word for "the document ended
@@ -193,8 +209,15 @@ pub(crate) fn refuse_described_shorthand<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -222,8 +245,15 @@ fn take_classified_identifier<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -245,8 +275,15 @@ fn take_name<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -263,8 +300,15 @@ fn take_dollar<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -281,8 +325,15 @@ fn take_colon<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -298,8 +349,15 @@ fn try_description<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   Ok(
@@ -336,12 +394,20 @@ fn variable_definition_core<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   take_dollar
     .ignore_then(take_name)
@@ -374,7 +440,10 @@ executable_parser!(
   pub variable_definition,
   inp,
   DescribedVariableDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     let node_start = inp.cursor_trimmed()?;
     let description = match try_description(inp)? {
@@ -397,8 +466,15 @@ fn decide_variable_definition_tail<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   Ok(match peeked.pop_front() {
@@ -417,8 +493,15 @@ fn decide_variables_definition_opener<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   Ok(match peeked.pop_front() {
@@ -437,12 +520,18 @@ executable_parser!(
   pub variables_definition,
   inp,
   VariablesDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     // The **committed** end, not `inp.offset()`: `offset()` reports the end of the newest *lexed*
     // token, so a caller that left a peek in the cache would anchor this absent collection past
     // the token that follows it. See tokora's `InputRef::span_since_trimmed`.
     let start = inp.span().end();
+    // `()` is refused at its `)`, where the lossless layer reports it. A variable is asked for as
+    // `variable_definition` asks, by its `$`.
+    refuse_empty_delimited(inp, Delimiters::Parens, Expectation::Dollar)?;
     let parsed = (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| variable_definition(inp))
       .repeated_while::<_, U1>(decide_variable_definition_tail::<Src, Ctx>)
       .at_least(1)
@@ -467,10 +556,17 @@ fn constrained_selection_set<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -499,12 +595,20 @@ pub(crate) fn named_operation_after_head<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let name = try_definition_name(inp).map(Into::into)?;
   let variables = variables_definition(inp)?;
@@ -565,10 +669,17 @@ fn fragment_definition_after_keyword<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
@@ -605,12 +716,20 @@ pub(crate) fn executable_definition_after_head<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   match head {
     ExecutableDefinitionHead::Shorthand => selection_set(inp)
@@ -640,7 +759,10 @@ executable_parser!(
   pub operation_definition,
   inp,
   OperationDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     let mut named_head = None;
     let branch: Branch<1> = match classify_executable_head(inp)? {
@@ -700,12 +822,20 @@ fn executable_definition_core<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
   GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
   GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
+  GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
 {
   let mut named_head = None;
   let branch: Branch<2> = match classify_executable_head(inp)? {
@@ -746,7 +876,10 @@ executable_parser!(
   pub executable_definition,
   inp,
   DescribedExecutableDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     let node_start = inp.cursor_trimmed()?;
     let description = match try_description(inp)? {
@@ -775,7 +908,10 @@ executable_parser!(
   pub use_or_executable_definition,
   inp,
   UseOrExecutableDefinition<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
     match try_description(inp)? {
       ParseAttempt::Accept(description) => {
@@ -814,8 +950,15 @@ fn decide_executable_document_tail<'inp, Src, Ctx>(
 where
   Src: Source<usize> + ?Sized,
   GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
-  GraphqlxLexer<'inp, Src>:
-    Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+  <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
+  GraphqlxLexer<'inp, Src>: Lexer<
+      'inp,
+      Source = Src,
+      Token = GraphqlxToken<'inp, Src>,
+      Span = SimpleSpan,
+      Offset = usize,
+      State = smear_lexer::graphqlx::syntactic::SyntacticState,
+    >,
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
 {
   Ok(if peeked.pop_front().is_some() {
@@ -838,8 +981,20 @@ executable_parser!(
   pub executable_document,
   inp,
   ExecutableDocument<GraphqlxSlice<'inp, Src>>,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ],
   {
+    // An empty input holds no entry to count against the repetition's minimum: it is refused at the
+    // end where the first would stand, as the lossless layer reports it and as the entry parser
+    // refuses the end of input behind nothing.
+    if peek_kind(inp)?.is_none() {
+      return unexpected_here(
+        inp,
+        Expectation::Production("a use item or an executable definition"),
+      );
+    }
     let Spanned { span, data: definitions }: Spanned<
       Vec<UseOrExecutableDefinition<GraphqlxSlice<'inp, Src>>>,
       SimpleSpan,
@@ -867,6 +1022,7 @@ macro_rules! impl_executable_api {
       where
         Src: Source<usize, Slice<'inp> = $slice> + ?Sized,
         $slice: Slice<'inp> + Clone + 'inp + $crate::value::Leaf,
+        <$slice as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
         GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
         GraphqlxLexer<'inp, Src>: Lexer<
           'inp,
@@ -874,6 +1030,7 @@ macro_rules! impl_executable_api {
           Token = GraphqlxToken<'inp, Src>,
           Span = SimpleSpan,
           Offset = usize,
+          State = smear_lexer::graphqlx::syntactic::SyntacticState,
         >,
         Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
         $($bounds)*
@@ -892,7 +1049,10 @@ impl_executable_api!(
   S,
   VariableDefinition<S>,
   variable_definition_core,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses a GraphQLx variable definition with its optional description.
@@ -904,7 +1064,10 @@ impl_executable_api!(
   S,
   DescribedVariableDefinition<S>,
   variable_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses optional GraphQLx variable definitions.
@@ -915,7 +1078,10 @@ impl_executable_api!(
   S,
   VariablesDefinition<S>,
   variables_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses a GraphQLx operation definition.
@@ -926,7 +1092,10 @@ impl_executable_api!(
   S,
   OperationDefinition<S>,
   operation_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses a GraphQLx fragment definition.
@@ -947,7 +1116,10 @@ impl_executable_api!(
   S,
   ExecutableDefinition<S>,
   executable_definition_core,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses one GraphQLx executable definition with an optional description.
@@ -959,7 +1131,10 @@ impl_executable_api!(
   S,
   DescribedExecutableDefinition<S>,
   executable_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses one GraphQLx executable definition or `use` item.
@@ -970,7 +1145,10 @@ impl_executable_api!(
   S,
   UseOrExecutableDefinition<S>,
   use_or_executable_definition,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 impl_executable_api!(
   /// Parses a nonempty GraphQLx executable document.
@@ -982,7 +1160,10 @@ impl_executable_api!(
   S,
   ExecutableDocument<S>,
   executable_document,
-  [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,]
+  [
+    GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
+    GraphqlxError<'inp, Src, Ctx>: FromExpressionRefusals<GraphQLx>,
+  ]
 );
 
 impl OperationType {
@@ -997,9 +1178,17 @@ impl OperationType {
   where
     Src: Source<usize> + ?Sized,
     GraphqlxSlice<'inp, Src>: Slice<'inp> + Clone + 'inp + crate::value::Leaf,
+    <GraphqlxSlice<'inp, Src> as Slice<'inp>>::Char: tokora::utils::IsAsciiChar,
     GraphqlxToken<'inp, Src>: Token<'inp, Kind = SyntacticTokenKind>,
     GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,
-    GraphqlxLexer<'inp, Src>: Lexer<'inp, Source = Src, Token = GraphqlxToken<'inp, Src>, Span = SimpleSpan, Offset = usize>,
+    GraphqlxLexer<'inp, Src>: Lexer<
+        'inp,
+        Source = Src,
+        Token = GraphqlxToken<'inp, Src>,
+        Span = SimpleSpan,
+        Offset = usize,
+        State = smear_lexer::graphqlx::syntactic::SyntacticState,
+      >,
     Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
     GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
   {

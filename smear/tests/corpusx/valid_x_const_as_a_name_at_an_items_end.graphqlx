@@ -1,0 +1,6 @@
+enum Mode { const var } = Mode::const
+{ x }
+
+enum Flag { const var } = const { x }
+
+const P: Pair = const { ~::const { a: 1 } }

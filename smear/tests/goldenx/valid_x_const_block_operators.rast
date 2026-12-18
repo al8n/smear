@@ -1,0 +1,540 @@
+Root@0..578
+  Document@0..578
+    InputObjectTypeDefinition@0..577
+      Name@0..5 "input"
+      Space@5..6 " "
+      DefinitionName@6..16
+        Name@6..15 "Operators"
+        Space@15..16 " "
+      InputFieldsDefinition@16..577
+        LBrace@16..17 "{"
+        Newline@17..18 "\n"
+        Space@18..19 " "
+        Space@19..20 " "
+        InputValueDefinition@20..49
+          Name@20..23 "mul"
+          Colon@23..24 ":"
+          Space@24..25 " "
+          DefinitionTypePath@25..29
+            Path@25..29
+              Name@25..28 "Int"
+              Space@28..29 " "
+          DefaultValue@29..46
+            Equal@29..30 "="
+            Space@30..31 " "
+            ConstBlock@31..46
+              Name@31..36 "const"
+              Space@36..37 " "
+              LBrace@37..38 "{"
+              Space@38..39 " "
+              Expression@39..45
+                IntValue@39..40
+                  Int@39..40 "6"
+                Space@40..41 " "
+                Asterisk@41..42 "*"
+                Space@42..43 " "
+                IntValue@43..44
+                  Int@43..44 "7"
+                Space@44..45 " "
+              RBrace@45..46 "}"
+          Newline@46..47 "\n"
+          Space@47..48 " "
+          Space@48..49 " "
+        InputValueDefinition@49..78
+          Name@49..52 "div"
+          Colon@52..53 ":"
+          Space@53..54 " "
+          DefinitionTypePath@54..58
+            Path@54..58
+              Name@54..57 "Int"
+              Space@57..58 " "
+          DefaultValue@58..75
+            Equal@58..59 "="
+            Space@59..60 " "
+            ConstBlock@60..75
+              Name@60..65 "const"
+              Space@65..66 " "
+              LBrace@66..67 "{"
+              Space@67..68 " "
+              Expression@68..74
+                IntValue@68..69
+                  Int@68..69 "6"
+                Space@69..70 " "
+                Slash@70..71 "/"
+                Space@71..72 " "
+                IntValue@72..73
+                  Int@72..73 "7"
+                Space@73..74 " "
+              RBrace@74..75 "}"
+          Newline@75..76 "\n"
+          Space@76..77 " "
+          Space@77..78 " "
+        InputValueDefinition@78..107
+          Name@78..81 "rem"
+          Colon@81..82 ":"
+          Space@82..83 " "
+          DefinitionTypePath@83..87
+            Path@83..87
+              Name@83..86 "Int"
+              Space@86..87 " "
+          DefaultValue@87..104
+            Equal@87..88 "="
+            Space@88..89 " "
+            ConstBlock@89..104
+              Name@89..94 "const"
+              Space@94..95 " "
+              LBrace@95..96 "{"
+              Space@96..97 " "
+              Expression@97..103
+                IntValue@97..98
+                  Int@97..98 "6"
+                Space@98..99 " "
+                Percent@99..100 "%"
+                Space@100..101 " "
+                IntValue@101..102
+                  Int@101..102 "7"
+                Space@102..103 " "
+              RBrace@103..104 "}"
+          Newline@104..105 "\n"
+          Space@105..106 " "
+          Space@106..107 " "
+        InputValueDefinition@107..136
+          Name@107..110 "add"
+          Colon@110..111 ":"
+          Space@111..112 " "
+          DefinitionTypePath@112..116
+            Path@112..116
+              Name@112..115 "Int"
+              Space@115..116 " "
+          DefaultValue@116..133
+            Equal@116..117 "="
+            Space@117..118 " "
+            ConstBlock@118..133
+              Name@118..123 "const"
+              Space@123..124 " "
+              LBrace@124..125 "{"
+              Space@125..126 " "
+              Expression@126..132
+                IntValue@126..127
+                  Int@126..127 "6"
+                Space@127..128 " "
+                Plus@128..129 "+"
+                Space@129..130 " "
+                IntValue@130..131
+                  Int@130..131 "7"
+                Space@131..132 " "
+              RBrace@132..133 "}"
+          Newline@133..134 "\n"
+          Space@134..135 " "
+          Space@135..136 " "
+        InputValueDefinition@136..165
+          Name@136..139 "sub"
+          Colon@139..140 ":"
+          Space@140..141 " "
+          DefinitionTypePath@141..145
+            Path@141..145
+              Name@141..144 "Int"
+              Space@144..145 " "
+          DefaultValue@145..162
+            Equal@145..146 "="
+            Space@146..147 " "
+            ConstBlock@147..162
+              Name@147..152 "const"
+              Space@152..153 " "
+              LBrace@153..154 "{"
+              Space@154..155 " "
+              Expression@155..161
+                IntValue@155..156
+                  Int@155..156 "6"
+                Space@156..157 " "
+                Minus@157..158 "-"
+                Space@158..159 " "
+                IntValue@159..160
+                  Int@159..160 "7"
+                Space@160..161 " "
+              RBrace@161..162 "}"
+          Newline@162..163 "\n"
+          Space@163..164 " "
+          Space@164..165 " "
+        InputValueDefinition@165..195
+          Name@165..168 "shl"
+          Colon@168..169 ":"
+          Space@169..170 " "
+          DefinitionTypePath@170..174
+            Path@170..174
+              Name@170..173 "Int"
+              Space@173..174 " "
+          DefaultValue@174..192
+            Equal@174..175 "="
+            Space@175..176 " "
+            ConstBlock@176..192
+              Name@176..181 "const"
+              Space@181..182 " "
+              LBrace@182..183 "{"
+              Space@183..184 " "
+              Expression@184..191
+                IntValue@184..185
+                  Int@184..185 "6"
+                Space@185..186 " "
+                Shl@186..188 "<<"
+                Space@188..189 " "
+                IntValue@189..190
+                  Int@189..190 "7"
+                Space@190..191 " "
+              RBrace@191..192 "}"
+          Newline@192..193 "\n"
+          Space@193..194 " "
+          Space@194..195 " "
+        InputValueDefinition@195..225
+          Name@195..198 "shr"
+          Colon@198..199 ":"
+          Space@199..200 " "
+          DefinitionTypePath@200..204
+            Path@200..204
+              Name@200..203 "Int"
+              Space@203..204 " "
+          DefaultValue@204..222
+            Equal@204..205 "="
+            Space@205..206 " "
+            ConstBlock@206..222
+              Name@206..211 "const"
+              Space@211..212 " "
+              LBrace@212..213 "{"
+              Space@213..214 " "
+              Expression@214..221
+                IntValue@214..215
+                  Int@214..215 "6"
+                Space@215..216 " "
+                Shr@216..218 ">>"
+                Space@218..219 " "
+                IntValue@219..220
+                  Int@219..220 "7"
+                Space@220..221 " "
+              RBrace@221..222 "}"
+          Newline@222..223 "\n"
+          Space@223..224 " "
+          Space@224..225 " "
+        InputValueDefinition@225..257
+          Name@225..231 "bitand"
+          Colon@231..232 ":"
+          Space@232..233 " "
+          DefinitionTypePath@233..237
+            Path@233..237
+              Name@233..236 "Int"
+              Space@236..237 " "
+          DefaultValue@237..254
+            Equal@237..238 "="
+            Space@238..239 " "
+            ConstBlock@239..254
+              Name@239..244 "const"
+              Space@244..245 " "
+              LBrace@245..246 "{"
+              Space@246..247 " "
+              Expression@247..253
+                IntValue@247..248
+                  Int@247..248 "6"
+                Space@248..249 " "
+                Ampersand@249..250 "&"
+                Space@250..251 " "
+                IntValue@251..252
+                  Int@251..252 "7"
+                Space@252..253 " "
+              RBrace@253..254 "}"
+          Newline@254..255 "\n"
+          Space@255..256 " "
+          Space@256..257 " "
+        InputValueDefinition@257..289
+          Name@257..263 "bitxor"
+          Colon@263..264 ":"
+          Space@264..265 " "
+          DefinitionTypePath@265..269
+            Path@265..269
+              Name@265..268 "Int"
+              Space@268..269 " "
+          DefaultValue@269..286
+            Equal@269..270 "="
+            Space@270..271 " "
+            ConstBlock@271..286
+              Name@271..276 "const"
+              Space@276..277 " "
+              LBrace@277..278 "{"
+              Space@278..279 " "
+              Expression@279..285
+                IntValue@279..280
+                  Int@279..280 "6"
+                Space@280..281 " "
+                Caret@281..282 "^"
+                Space@282..283 " "
+                IntValue@283..284
+                  Int@283..284 "7"
+                Space@284..285 " "
+              RBrace@285..286 "}"
+          Newline@286..287 "\n"
+          Space@287..288 " "
+          Space@288..289 " "
+        InputValueDefinition@289..320
+          Name@289..294 "bitor"
+          Colon@294..295 ":"
+          Space@295..296 " "
+          DefinitionTypePath@296..300
+            Path@296..300
+              Name@296..299 "Int"
+              Space@299..300 " "
+          DefaultValue@300..317
+            Equal@300..301 "="
+            Space@301..302 " "
+            ConstBlock@302..317
+              Name@302..307 "const"
+              Space@307..308 " "
+              LBrace@308..309 "{"
+              Space@309..310 " "
+              Expression@310..316
+                IntValue@310..311
+                  Int@310..311 "6"
+                Space@311..312 " "
+                Pipe@312..313 "|"
+                Space@313..314 " "
+                IntValue@314..315
+                  Int@314..315 "7"
+                Space@315..316 " "
+              RBrace@316..317 "}"
+          Newline@317..318 "\n"
+          Space@318..319 " "
+          Space@319..320 " "
+        InputValueDefinition@320..359
+          Name@320..325 "chain"
+          Colon@325..326 ":"
+          Space@326..327 " "
+          DefinitionTypePath@327..331
+            Path@327..331
+              Name@327..330 "Int"
+              Space@330..331 " "
+          DefaultValue@331..356
+            Equal@331..332 "="
+            Space@332..333 " "
+            ConstBlock@333..356
+              Name@333..338 "const"
+              Space@338..339 " "
+              LBrace@339..340 "{"
+              Space@340..341 " "
+              Expression@341..355
+                IntValue@341..342
+                  Int@341..342 "1"
+                Space@342..343 " "
+                Plus@343..344 "+"
+                Space@344..345 " "
+                IntValue@345..346
+                  Int@345..346 "2"
+                Space@346..347 " "
+                Asterisk@347..348 "*"
+                Space@348..349 " "
+                IntValue@349..350
+                  Int@349..350 "3"
+                Space@350..351 " "
+                Minus@351..352 "-"
+                Space@352..353 " "
+                IntValue@353..354
+                  Int@353..354 "4"
+                Space@354..355 " "
+              RBrace@355..356 "}"
+          Newline@356..357 "\n"
+          Space@357..358 " "
+          Space@358..359 " "
+        InputValueDefinition@359..398
+          Name@359..366 "grouped"
+          Colon@366..367 ":"
+          Space@367..368 " "
+          DefinitionTypePath@368..372
+            Path@368..372
+              Name@368..371 "Int"
+              Space@371..372 " "
+          DefaultValue@372..395
+            Equal@372..373 "="
+            Space@373..374 " "
+            ConstBlock@374..395
+              Name@374..379 "const"
+              Space@379..380 " "
+              LBrace@380..381 "{"
+              Space@381..382 " "
+              Expression@382..394
+                ParenValue@382..389
+                  LParen@382..383 "("
+                  Expression@383..388
+                    IntValue@383..384
+                      Int@383..384 "1"
+                    Space@384..385 " "
+                    Plus@385..386 "+"
+                    Space@386..387 " "
+                    IntValue@387..388
+                      Int@387..388 "2"
+                  RParen@388..389 ")"
+                Space@389..390 " "
+                Asterisk@390..391 "*"
+                Space@391..392 " "
+                IntValue@392..393
+                  Int@392..393 "3"
+                Space@393..394 " "
+              RBrace@394..395 "}"
+          Newline@395..396 "\n"
+          Space@396..397 " "
+          Space@397..398 " "
+        InputValueDefinition@398..431
+          Name@398..405 "negated"
+          Colon@405..406 ":"
+          Space@406..407 " "
+          DefinitionTypePath@407..411
+            Path@407..411
+              Name@407..410 "Int"
+              Space@410..411 " "
+          DefaultValue@411..428
+            Equal@411..412 "="
+            Space@412..413 " "
+            ConstBlock@413..428
+              Name@413..418 "const"
+              Space@418..419 " "
+              LBrace@419..420 "{"
+              Space@420..421 " "
+              Expression@421..427
+                Minus@421..422 "-"
+                Space@422..423 " "
+                Minus@423..424 "-"
+                Space@424..425 " "
+                IntValue@425..426
+                  Int@425..426 "1"
+                Space@426..427 " "
+              RBrace@427..428 "}"
+          Newline@428..429 "\n"
+          Space@429..430 " "
+          Space@430..431 " "
+        InputValueDefinition@431..467
+          Name@431..439 "inverted"
+          Colon@439..440 ":"
+          Space@440..441 " "
+          DefinitionTypePath@441..449
+            Path@441..449
+              Name@441..448 "Boolean"
+              Space@448..449 " "
+          DefaultValue@449..464
+            Equal@449..450 "="
+            Space@450..451 " "
+            ConstBlock@451..464
+              Name@451..456 "const"
+              Space@456..457 " "
+              LBrace@457..458 "{"
+              Space@458..459 " "
+              Expression@459..463
+                Bang@459..460 "!"
+                Bang@460..461 "!"
+                EnumValue@461..463
+                  Path@461..463
+                    Name@461..462 "A"
+                    Space@462..463 " "
+              RBrace@463..464 "}"
+          Newline@464..465 "\n"
+          Space@465..466 " "
+          Space@466..467 " "
+        InputValueDefinition@467..493
+          Name@467..472 "tight"
+          Colon@472..473 ":"
+          Space@473..474 " "
+          DefinitionTypePath@474..478
+            Path@474..478
+              Name@474..477 "Int"
+              Space@477..478 " "
+          DefaultValue@478..490
+            Equal@478..479 "="
+            Space@479..480 " "
+            ConstBlock@480..490
+              Name@480..485 "const"
+              Space@485..486 " "
+              LBrace@486..487 "{"
+              Expression@487..489
+                Minus@487..488 "-"
+                IntValue@488..489
+                  Int@488..489 "1"
+              RBrace@489..490 "}"
+          Newline@490..491 "\n"
+          Space@491..492 " "
+          Space@492..493 " "
+        InputValueDefinition@493..531
+          Name@493..499 "shifts"
+          Colon@499..500 ":"
+          Space@500..501 " "
+          DefinitionTypePath@501..505
+            Path@501..505
+              Name@501..504 "Int"
+              Space@504..505 " "
+          DefaultValue@505..528
+            Equal@505..506 "="
+            Space@506..507 " "
+            ConstBlock@507..528
+              Name@507..512 "const"
+              Space@512..513 " "
+              LBrace@513..514 "{"
+              Space@514..515 " "
+              Expression@515..527
+                IntValue@515..516
+                  Int@515..516 "1"
+                Space@516..517 " "
+                Shl@517..519 "<<"
+                Space@519..520 " "
+                IntValue@520..521
+                  Int@520..521 "4"
+                Space@521..522 " "
+                Shr@522..524 ">>"
+                Space@524..525 " "
+                IntValue@525..526
+                  Int@525..526 "5"
+                Space@526..527 " "
+              RBrace@527..528 "}"
+          Newline@528..529 "\n"
+          Space@529..530 " "
+          Space@530..531 " "
+        InputValueDefinition@531..576
+          Name@531..536 "typed"
+          Colon@536..537 ":"
+          Space@537..538 " "
+          DefinitionTypePath@538..542
+            Path@538..542
+              Name@538..541 "Int"
+              Space@541..542 " "
+          DefaultValue@542..575
+            Equal@542..543 "="
+            Space@543..544 " "
+            ConstBlock@544..575
+              Name@544..549 "const"
+              Space@549..550 " "
+              LBrace@550..551 "{"
+              Space@551..552 " "
+              Expression@552..574
+                TypedValue@552..568
+                  TypePath@552..565
+                    Path@552..556
+                      Name@552..556 "Wrap"
+                    TypeGenerics@556..565
+                      LAngle@556..557 "<"
+                      DefinitionTypePath@557..564
+                        Path@557..560
+                          Name@557..560 "Box"
+                        TypeGenerics@560..564
+                          LAngle@560..561 "<"
+                          DefinitionTypePath@561..563
+                            Path@561..563
+                              Name@561..563 "u8"
+                          RAngle@563..564 ">"
+                      RAngle@564..565 ">"
+                  LParen@565..566 "("
+                  Expression@566..567
+                    IntValue@566..567
+                      Int@566..567 "1"
+                  RParen@567..568 ")"
+                Space@568..569 " "
+                Shr@569..571 ">>"
+                Space@571..572 " "
+                IntValue@572..573
+                  Int@572..573 "1"
+                Space@573..574 " "
+              RBrace@574..575 "}"
+          Newline@575..576 "\n"
+        RBrace@576..577 "}"
+    Newline@577..578 "\n"

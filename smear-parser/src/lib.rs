@@ -76,7 +76,7 @@ pub mod lossless;
 // The predicate is the substrate's own `MAX_DOOR_BRACKETS`, which is
 // `MAX_GREEN_DEPTH / GREEN_LEVELS_PER_BRACKET`; over integers that is the same set of accepted
 // values as `HARD_MAX * GREEN_LEVELS_PER_BRACKET <= MAX_GREEN_DEPTH`, so moving the assertion did
-// not widen it. The plant that proves it is live is a `HARD_MAX` of 342: that value passes
+// not widen it. The plant that proves it is live is a `HARD_MAX` of 257: that value passes
 // `HARD_MAX`'s OWN 1.9x margin assertion, so every gate that predates this invariant admits it,
 // and it is exactly the edit that reopens the projection window.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -262,8 +262,8 @@ pub mod __features {
   pub const MATERIALIZED_NUMBERS: bool = cfg!(feature = "materialized-numbers");
   /// `rowan_0_17`, as this crate resolved it.
   pub const ROWAN_0_17: bool = cfg!(feature = "rowan_0_17");
-  /// `smol-bytes_0_2`, as this crate resolved it.
-  pub const SMOL_BYTES_0_2: bool = cfg!(feature = "smol-bytes_0_2");
+  /// `packvec_0_1`, as this crate resolved it.
+  pub const PACKVEC_0_1: bool = cfg!(feature = "packvec_0_1");
   /// `std`, as this crate resolved it.
   pub const STD: bool = cfg!(feature = "std");
   /// `test-support`, as this crate resolved it.

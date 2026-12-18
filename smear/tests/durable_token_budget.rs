@@ -16,7 +16,9 @@
 //! which lossless recovery's `sync_balanced` **restores** on its no-match exit. A failed recovery
 //! scan therefore refunded every charge it had made, so the ceiling was reached only by lexemes
 //! that *survived* and a lexeme crossed by eight failed scans was charged once. What actually
-//! bounded the parse was smear issue #168's scan allowance, at `8 * committed + 4096`.
+//! bounded the parse was smear issue #168's scan allowance, at `8 * committed + 4096` on a
+//! document that makes no look-ahead; a broken definition header's look-aheads have a meter of the
+//! same figure beside it.
 //!
 //! Measured at `fcd7f5e`, which is the number the issue is about: `[ type ] ` repeated 2 000 times
 //! is 12 000 lexical items, `with_max_tokens(12_000)` **completed** on it, and the parse produced

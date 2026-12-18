@@ -320,7 +320,7 @@ pub mod __private {
 // `origin/feat/proto` too, so the same graph did the same thing before any crate moved. It is a
 // pre-existing bound of the umbrella, now written down.
 //
-// The unversioned names — `bytes`, `bstr`, `hipstr`, `smol-bytes`, `rowan` — are pure
+// The unversioned names — `bytes`, `bstr`, `hipstr`, `packvec`, `rowan` — are pure
 // aliases of the versioned features above and publish no witness of their own: enabling a member's
 // alias turns its versioned feature on, which is the pair asserted, so the alias adds no state for
 // the fence to hold.
@@ -357,8 +357,8 @@ const _: () = {
     "`smear-lexer/hipstr_0_8` and `smear/hipstr_0_8` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/hipstr_0_8` too, or stop enabling\n     `smear-lexer/hipstr_0_8`."
   );
   assert!(
-    smear_lexer::__features::SMOL_BYTES_0_2 == cfg!(feature = "smol-bytes_0_2"),
-    "`smear-lexer/smol-bytes_0_2` and `smear/smol-bytes_0_2` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/smol-bytes_0_2` too, or stop enabling\n     `smear-lexer/smol-bytes_0_2`."
+    smear_lexer::__features::PACKVEC_0_1 == cfg!(feature = "packvec_0_1"),
+    "`smear-lexer/packvec_0_1` and `smear/packvec_0_1` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/packvec_0_1` too, or stop enabling\n     `smear-lexer/packvec_0_1`."
   );
   assert!(
     smear_lexer::__features::STD == cfg!(feature = "std"),
@@ -405,8 +405,8 @@ const _: () = {
     "`smear-parser/rowan_0_17` and `smear/rowan_0_17` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/rowan_0_17` too, or stop enabling\n     `smear-parser/rowan_0_17`."
   );
   assert!(
-    smear_parser::__features::SMOL_BYTES_0_2 == cfg!(feature = "smol-bytes_0_2"),
-    "`smear-parser/smol-bytes_0_2` and `smear/smol-bytes_0_2` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/smol-bytes_0_2` too, or stop enabling\n     `smear-parser/smol-bytes_0_2`."
+    smear_parser::__features::PACKVEC_0_1 == cfg!(feature = "packvec_0_1"),
+    "`smear-parser/packvec_0_1` and `smear/packvec_0_1` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/packvec_0_1` too, or stop enabling\n     `smear-parser/packvec_0_1`."
   );
   assert!(
     smear_parser::__features::STD == cfg!(feature = "std"),
@@ -463,8 +463,8 @@ const _: () = {
     "`smear-compiler/introspection` and `smear/introspection` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/introspection` too, or stop enabling\n     `smear-compiler/introspection`."
   );
   assert!(
-    smear_compiler::__features::SMOL_BYTES_0_2 == cfg!(feature = "smol-bytes_0_2"),
-    "`smear-compiler/smol-bytes_0_2` and `smear/smol-bytes_0_2` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/smol-bytes_0_2` too, or stop enabling\n     `smear-compiler/smol-bytes_0_2`."
+    smear_compiler::__features::PACKVEC_0_1 == cfg!(feature = "packvec_0_1"),
+    "`smear-compiler/packvec_0_1` and `smear/packvec_0_1` disagree. Something in this dependency graph enabled\n     one without the other, and `smear::…` paths gated by it would then appear or vanish\n     behind a consumer who never asked. Enable `smear/packvec_0_1` too, or stop enabling\n     `smear-compiler/packvec_0_1`."
   );
   assert!(
     smear_compiler::__features::STD == cfg!(feature = "std"),

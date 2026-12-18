@@ -14,7 +14,11 @@
 //! A GraphQLx `use` tree owns itself the same way, through its group's trees, and so does a
 //! GraphQLx module, through its items; both were built on the repair from the start: a group holds
 //! its trees, and a module its items, in the same `Nested` container a selection set holds its
-//! selections in.
+//! selections in. A GraphQLx typed form owns a constant value too: a typed object through its
+//! fields, in a `Nested`, and a typed value through the one value it holds in place, behind the
+//! `Nest` its variant stands in. So does a `const { … }` block, through the one value it holds in
+//! place behind a `Nest` of its own, and an expression inside one, through its operands, in a
+//! `Nested`.
 //!
 //! None needs a parse. `Type: From<ListType<Self>>`, every selection carrier's `new`,
 //! `UseTree::new` and `ModDefinition::new` are public, so **the chain is built with a loop and no
@@ -63,8 +67,8 @@
 //! dialect's `ast` module does not exist. A `#![cfg(all(feature = "graphql", feature =
 //! "graphqlx"))]` header would satisfy both of those rows — by compiling a test binary holding
 //! **zero** tests, which exits 0 and pins nothing. So the file's own gate stays at `parser` and
-//! each fixture carries the dialect it actually names: seven run under `graphql` alone, four under
-//! `graphqlx` alone, and twelve with both. The twelfth is `a_deep_graphqlx_list_type_is_released`,
+//! each fixture carries the dialect it actually names: seven run under `graphql` alone, nine under
+//! `graphqlx` alone, and seventeen with both. The twelfth is `a_deep_graphqlx_list_type_is_released`,
 //! which is the one fixture that genuinely needs the pair — and it is not linked here, because a
 //! single-dialect row is a build in which that item does not exist. Its own documentation says
 //! why it needs both.
@@ -288,6 +292,196 @@ fn a_deep_mod_definition_is_released() {
       );
     }
     release(x::TypeSystemItem::Mod(module));
+  });
+}
+
+/// A typed path for the two typed-form fixtures below.
+#[cfg(feature = "graphqlx")]
+fn typed_path(name: &'static str) -> x::TypePath<&'static str> {
+  x::TypePath::new(
+    span(),
+    x::Path::new(
+      span(),
+      x::PathRoot::Relative,
+      Vec::from([x::Name::new(span(), name)]),
+    ),
+    None,
+  )
+}
+
+/// A typed value holds the value it ascribes, which may be a typed value, and every constructor on
+/// the way is public, so a caller nests one however deep with a loop and no parser in sight. The
+/// value stands in place in its node, and the variant's own `Nest` is what releases it.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_deep_typed_value_is_released() {
+  on_a_small_stack(|| {
+    let mut value: x::ConstInputValue<&str> =
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+    for _ in 0..DEPTH {
+      value = x::ConstInputValue::Typed(x::Nest::new(x::TypedValue::new(
+        span(),
+        typed_path("U"),
+        value,
+      )));
+    }
+    release(value);
+  });
+}
+
+/// A typed object's field may hold a typed object, and every constructor on the way is public, so
+/// a caller nests one however deep with a loop and no parser in sight.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_deep_typed_object_is_released() {
+  on_a_small_stack(|| {
+    let mut value: x::ConstInputValue<&str> =
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+    for _ in 0..DEPTH {
+      let field = x::ConstObjectField::new(span(), x::Name::new(span(), "k"), value);
+      value = x::ConstInputValue::TypedObject(Box::new(x::TypedObjectValue::new(
+        span(),
+        typed_path("P"),
+        Vec::from([field]).into(),
+      )));
+    }
+    release(value);
+  });
+}
+
+/// A `const { … }` block holds one value, which may be a block inside it, and its constructor is
+/// public, so a caller nests one however deep with a loop and no parser in sight. The value stands
+/// in place in its node, behind the `Nest` the node holds it in, which is what releases it.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_deep_const_block_is_released() {
+  on_a_small_stack(|| {
+    let mut value: x::ConstInputValue<&str> =
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+    for _ in 0..DEPTH {
+      value = x::ConstInputValue::Block(x::ConstBlock::new(span(), value));
+    }
+    release(value);
+  });
+}
+
+/// An expression's operands are handed over as a list's elements are, and its operators are
+/// leaves, so one of a hundred thousand terms is released whole, built through its public
+/// constructor.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_long_expression_is_released() {
+  on_a_small_stack(|| {
+    let leaf = || -> x::ConstInputValue<&'static str> {
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()))
+    };
+    let plus = || {
+      x::TermOperators::new(
+        Some(x::BinaryOperator::new(span(), x::BinaryOperatorKind::Add)),
+        Vec::new(),
+      )
+    };
+    let mut terms = Vec::with_capacity(DEPTH);
+    terms.push((x::TermOperators::new(None, Vec::new()), leaf()));
+    for _ in 1..DEPTH {
+      terms.push((plus(), leaf()));
+    }
+    release(x::ConstInputValue::Expression(x::Expression::new(
+      span(),
+      terms,
+    )));
+  });
+}
+
+/// A parenthesis holding an expression whose first operand is a parenthesis again: the chain a
+/// block writes as `(… + 1) + 1`, nested however deep through the public constructors, and released
+/// level by level through the expression's operands.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_deep_chain_of_parenthesised_expressions_is_released() {
+  on_a_small_stack(|| {
+    let leaf = || -> x::ConstInputValue<&'static str> {
+      x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()))
+    };
+    let mut value = leaf();
+    for _ in 0..DEPTH {
+      let expression = x::Expression::new(
+        span(),
+        [
+          (x::TermOperators::new(None, Vec::new()), value),
+          (
+            x::TermOperators::new(
+              Some(x::BinaryOperator::new(span(), x::BinaryOperatorKind::Add)),
+              Vec::new(),
+            ),
+            leaf(),
+          ),
+        ],
+      );
+      value = x::ConstInputValue::Paren(x::ParenValue::new(
+        span(),
+        x::ConstInputValue::Expression(expression),
+      ));
+    }
+    release(value);
+  });
+}
+
+/// A list chain [`DEPTH`] deep, built through the public constructors, for the two items below
+/// that hold a value in place.
+#[cfg(feature = "graphqlx")]
+fn list_chain() -> x::ConstInputValue<&'static str> {
+  let mut value: x::ConstInputValue<&'static str> =
+    x::ConstInputValue::List(x::ConstList::new(span(), x::Nested::empty()));
+  for _ in 0..DEPTH {
+    value = x::ConstInputValue::List(x::ConstList::new(span(), Vec::from([value]).into()));
+  }
+  value
+}
+
+/// A constant holds its value in place, and every constructor on the way is public, so a caller
+/// gives one a value however deep with a loop and no parser in sight. The item drops the value
+/// where it stands, and the value's own loop releases it.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_constants_deep_value_is_released() {
+  on_a_small_stack(|| {
+    let constant = x::ConstDefinition::new(
+      span(),
+      None,
+      x::Name::new(span(), "X"),
+      graphqlx_leaf(),
+      x::DefaultInputValue::new(span(), list_chain()),
+    );
+    release(x::TypeSystemItem::Const(Box::new(constant)));
+  });
+}
+
+/// The field a described GraphQLx field definition holds, which the AST names only through the
+/// `Described` around it, and so here through the `Deref` that `Described` answers with.
+#[cfg(feature = "graphqlx")]
+type FieldNode = <x::FieldDefinition<&'static str> as core::ops::Deref>::Target;
+
+/// A field's default holds its value in place, behind the box the field holds the default in, and
+/// every constructor on the way is public. The field drops the default where it stands, and the
+/// value's own loop releases it.
+#[cfg(feature = "graphqlx")]
+#[test]
+fn a_fields_deep_default_is_released() {
+  on_a_small_stack(|| {
+    let field: x::FieldDefinition<&'static str> = x::FieldDefinition::new(
+      span(),
+      None,
+      <FieldNode>::new(
+        span(),
+        x::Name::new(span(), "f"),
+        None,
+        graphqlx_leaf(),
+        Some(Box::new(x::DefaultInputValue::new(span(), list_chain()))),
+        None,
+      ),
+    );
+    release(field);
   });
 }
 
