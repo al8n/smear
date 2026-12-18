@@ -1305,3 +1305,799 @@ fn a_wide_default_formats_as_its_shape() {
     "the tables still say how large they are: {wide}"
   );
 }
+
+// ---------------------------------------------------------------------------------------------
+// aggregate table row limits
+// ---------------------------------------------------------------------------------------------
+
+/// `row_index` and `row_range` accept offsets up to `u32::MAX` and refuse one row past it with
+/// `SchemaErrorKind::TooManyNames` without wrapping or panicking.
+#[test]
+fn row_index_and_row_range_accept_at_u32_max_and_refuse_one_past() {
+  assert_eq!(MAX_TABLE_ROWS, u32::MAX);
+
+  assert_eq!(row_index(0, MAX_TABLE_ROWS), Ok(0));
+  assert_eq!(
+    row_index(u64::from(u32::MAX), MAX_TABLE_ROWS),
+    Ok(u32::MAX),
+    "u32::MAX is the largest representable row count"
+  );
+
+  let past = row_index(u64::from(u32::MAX) + 1, MAX_TABLE_ROWS)
+    .expect_err("u32::MAX + 1 must refuse instead of wrapping to 0")
+    .into_schema_errors();
+  assert_eq!(past.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  assert_eq!(past.len(), 1);
+  assert!(past.is_exhaustive());
+  assert_eq!(past.errors()[0].subject(), "schema");
+
+  let max_u64 = row_index(u64::MAX, MAX_TABLE_ROWS).expect_err("u64::MAX must refuse");
+  assert_eq!(max_u64, TableLimitExceeded);
+
+  assert_eq!(row_index(10, 10), Ok(10));
+  assert_eq!(
+    row_index(11, 10).expect_err("one past a reduced limit must refuse"),
+    TableLimitExceeded
+  );
+
+  let max_usize = u32::MAX as usize;
+  assert_eq!(
+    row_range(max_usize, 0, MAX_TABLE_ROWS),
+    Ok(Range32::new(u32::MAX, u32::MAX))
+  );
+  assert_eq!(
+    row_range(max_usize - 2, 2, MAX_TABLE_ROWS),
+    Ok(Range32::new(u32::MAX - 2, u32::MAX))
+  );
+  assert_eq!(
+    row_range(max_usize, 1, MAX_TABLE_ROWS).expect_err("exclusive end u32::MAX + 1 must refuse"),
+    TableLimitExceeded
+  );
+  assert_eq!(
+    row_range(max_usize - 2, 3, MAX_TABLE_ROWS).expect_err("group crossing u32::MAX must refuse"),
+    TableLimitExceeded
+  );
+  assert_eq!(
+    row_range(usize::MAX, usize::MAX, MAX_TABLE_ROWS)
+      .expect_err("saturated addition must refuse rather than overflow"),
+    TableLimitExceeded
+  );
+  assert_eq!(row_range(3, 4, 7), Ok(Range32::new(3, 7)));
+  assert_eq!(
+    row_range(3, 5, 7).expect_err("group crossing a reduced limit must refuse"),
+    TableLimitExceeded
+  );
+}
+
+/// The implementor prefix sum routes every running total through `row_index`, accepting totals up
+/// to `u32::MAX` and refusing `u32::MAX + 1` — including the 65,536 × 65,536 pair count that
+/// wrapped to zero in `u32`.
+#[test]
+fn implementor_prefix_sum_accepts_at_u32_max_and_refuses_overflow() {
+  let mut at_max = [0, 1u32 << 31, (1u32 << 31) - 1];
+  assert!(
+    implementor_prefix_sum(&mut at_max, MAX_TABLE_ROWS).is_ok(),
+    "exact u32::MAX total fits"
+  );
+  assert_eq!(at_max, [0, 1 << 31, u32::MAX]);
+
+  let mut wraps_to_zero = [0, 1u32 << 31, 1u32 << 31];
+  let err = implementor_prefix_sum(&mut wraps_to_zero, MAX_TABLE_ROWS)
+    .expect_err("2^32 total must refuse rather than wrapping to 0");
+  assert_eq!(err, TableLimitExceeded);
+
+  // 65,536 interfaces each implemented by 65,536 objects = 2^32 pairs (smear#304).
+  let mut exact_grid = std::vec![65_536u32; 65_537];
+  exact_grid[0] = 0;
+  exact_grid[65_536] = 65_535;
+  assert!(
+    implementor_prefix_sum(&mut exact_grid, MAX_TABLE_ROWS).is_ok(),
+    "65,535 * 65,536 + 65,535 = u32::MAX fits"
+  );
+  assert_eq!(exact_grid[65_536], u32::MAX);
+
+  let mut overflow_grid = std::vec![65_536u32; 65_537];
+  overflow_grid[0] = 0;
+  let err = implementor_prefix_sum(&mut overflow_grid, MAX_TABLE_ROWS)
+    .expect_err("65,536 * 65,536 = 2^32 pairs must refuse");
+  assert_eq!(err, TableLimitExceeded);
+
+  // Reduced limit boundary.
+  let mut small = [0, 2, 3];
+  assert!(implementor_prefix_sum(&mut small, 5).is_ok());
+  assert_eq!(small, [0, 2, 5]);
+  let mut small_past = [0, 2, 3];
+  assert_eq!(
+    implementor_prefix_sum(&mut small_past, 4)
+      .expect_err("one past a reduced implementor limit must refuse"),
+    TableLimitExceeded
+  );
+}
+
+/// Every flat aggregate table in `flatten` — fields, interfaces, union members, enum values,
+/// implementor pairs, and all four `inputs` append sites (field arguments, the synthetic `__type`
+/// argument, input-object fields, and directive arguments) — accepts at its exact end and refuses
+/// one row past it with `SchemaErrorKind::TooManyNames`.
+#[test]
+fn each_aggregate_table_accepts_at_its_limit_and_refuses_one_row_past() {
+  const SDL: &str = "
+    type Query {
+      lookup(first: Int, second: Int): Search
+    }
+    input Filter {
+      min: Int
+      max: Int
+    }
+    interface Node { id: ID! }
+    interface Named { name: String! }
+    type Human implements Node & Named { id: ID! name: String! }
+    type Droid implements Node { id: ID! }
+    union Search = Human | Droid
+    enum Episode { NEWHOPE EMPIRE JEDI }
+    directive @tag(label: String, level: Int) on FIELD_DEFINITION
+  ";
+  let doc = parse(SDL);
+
+  let build = |limits: TableLimits| {
+    let mut builder = SchemaBuilder::new();
+    builder.document(&doc);
+    builder.finish_within(limits)
+  };
+
+  let schema = build(TableLimits::DEFAULT).expect("baseline schema builds");
+
+  let total_fields = u32::try_from(schema.fields.len()).expect("small fixture");
+  let total_inputs = u32::try_from(schema.inputs.len()).expect("small fixture");
+  let total_interfaces = u32::try_from(schema.interfaces.len()).expect("small fixture");
+  let total_members = u32::try_from(schema.members.len()).expect("small fixture");
+  let total_enum_values = u32::try_from(schema.enum_values.len()).expect("small fixture");
+  // Human implements Node & Named (2) + Droid implements Node (1); built-ins implement none.
+  assert_eq!(total_interfaces, 3);
+  // Search = Human | Droid (2); built-ins declare no unions.
+  assert_eq!(total_members, 2);
+  // Directive arguments sit at the tail of `inputs`, so `total_inputs - 1` hits that site.
+  assert!(
+    schema
+      .directives()
+      .iter()
+      .any(|directive| directive.args().end() == total_inputs),
+    "expected a directive's arguments to end at total_inputs"
+  );
+
+  // Pin each of the six aggregate tables at exact acceptance and one-row-past refusal.
+  let table_cases: [(&str, TableLimits, TableLimits); 6] = [
+    (
+      "fields",
+      TableLimits {
+        fields: total_fields,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        fields: total_fields - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "inputs (directive arguments at tail)",
+      TableLimits {
+        inputs: total_inputs,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        inputs: total_inputs - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "interfaces",
+      TableLimits {
+        interfaces: total_interfaces,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        interfaces: total_interfaces - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "members",
+      TableLimits {
+        members: total_members,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        members: total_members - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "enum_values",
+      TableLimits {
+        enum_values: total_enum_values,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        enum_values: total_enum_values - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "implementors",
+      TableLimits {
+        implementors: total_interfaces,
+        ..TableLimits::DEFAULT
+      },
+      TableLimits {
+        implementors: total_interfaces - 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+  ];
+
+  for (name, exact, one_short) in table_cases {
+    assert!(
+      build(exact).is_ok(),
+      "{name}: schema must build at its exact row count"
+    );
+    let err = build(one_short).expect_err("schema one row past the limit must refuse");
+    assert_eq!(
+      err.kinds(),
+      std::vec![SchemaErrorKind::TooManyNames],
+      "{name}: expected TooManyNames, got {err}"
+    );
+  }
+
+  // Pin the other three `inputs` append sites individually by verifying their exact Range32
+  // layout in document order:
+  //   1. `Query.lookup` field arguments: `[0, 2)`
+  //   2. `Query.__type` synthetic `name: String!` argument: `[2, 3)`
+  //   3. `Filter` input-object fields: `[3, 5)`
+  let (query_id, _) = schema.type_by_name(b"Query").expect("Query exists");
+  let lookup_sym = schema.sym(b"lookup").expect("lookup interned");
+  let type_sym = schema
+    .sym(builtin::TYPE_FIELD.as_bytes())
+    .expect("__type interned");
+  let lookup_args = schema
+    .field(query_id, lookup_sym)
+    .expect("Query.lookup exists")
+    .args();
+  let synthetic_type_args = schema
+    .field(query_id, type_sym)
+    .expect("Query.__type exists")
+    .args();
+  let (_, filter_def) = schema.type_by_name(b"Filter").expect("Filter exists");
+  let filter_fields = filter_def.fields();
+
+  assert_eq!(lookup_args, Range32::new(0, 2));
+  assert_eq!(synthetic_type_args, Range32::new(2, 3));
+  assert_eq!(filter_fields, Range32::new(3, 5));
+
+  for (label, limit) in [("synthetic __type argument", 2), ("input-object fields", 4)] {
+    let err = build(TableLimits {
+      inputs: limit,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("schema must refuse at this inputs append site");
+    assert_eq!(
+      err.kinds(),
+      std::vec![SchemaErrorKind::TooManyNames],
+      "{label}: expected TooManyNames, got {err}"
+    );
+  }
+
+  // Pin `flatten`'s field-arguments append site on a schema with zero input-object fields so
+  // `check_table_limits` lets the build reach `flatten`.
+  let field_args_doc = parse("type Query { lookup(first: Int, second: Int): Int }");
+  let mut field_args_builder = SchemaBuilder::new();
+  field_args_builder.document(&field_args_doc);
+  let field_args_err = field_args_builder
+    .finish_within(TableLimits {
+      inputs: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("field arguments past inputs limit must refuse in flatten");
+  assert_eq!(
+    field_args_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+}
+
+/// Pre-validation capacity checks refuse oversized merged fields, input-object fields, enum
+/// values, and union members before `validate()` runs, so validation never wraps a merged
+/// declaration position or allocates giant validation tables for an over-limit schema.
+#[test]
+fn pre_validation_table_limits_refuse_before_validate_runs() {
+  // Invalid schema with a circular non-null input object: under DEFAULT it reports
+  // `CircularNonNullInputField`, while under `inputs: 1` `check_table_limits` refuses before
+  // `validate()` runs.
+  let cyclic_input = parse("type Query { ok: Int }\ninput Loop { a: Loop! b: Int }");
+  let mut baseline = SchemaBuilder::new();
+  baseline.document(&cyclic_input);
+  let baseline_err = baseline
+    .finish()
+    .expect_err("cyclic input fails validation");
+  assert!(baseline_err.contains_kind(SchemaErrorKind::CircularNonNullInputField));
+
+  let mut capped_input = SchemaBuilder::new();
+  capped_input.document(&cyclic_input);
+  let capped_input_err = capped_input
+    .finish_within(TableLimits {
+      inputs: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("over-limit input fields must refuse before validate");
+  assert_eq!(
+    capped_input_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Duplicate field on an object: refused by `check_table_limits` before `validate()` runs.
+  let dup_field = parse("type Query { a: Int a: Int }");
+  let mut capped_fields = SchemaBuilder::new();
+  capped_fields.document(&dup_field);
+  let capped_fields_err = capped_fields
+    .finish_within(TableLimits {
+      fields: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("over-limit fields must refuse before validate");
+  assert_eq!(
+    capped_fields_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Duplicate enum value: refused by `check_table_limits` before `validate()` runs.
+  let dup_enum = parse("type Query { ok: Int }\nenum E { A A }");
+  let mut capped_enum = SchemaBuilder::new();
+  capped_enum.document(&dup_enum);
+  let capped_enum_err = capped_enum
+    .finish_within(TableLimits {
+      enum_values: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("over-limit enum values must refuse before validate");
+  assert_eq!(
+    capped_enum_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Extension merging refuses before growing a type's raw declaration list past its limit.
+  let ext_doc = parse("type Query { a: Int }\nextend type Query { b: Int c: Int }");
+  let mut capped_ext = SchemaBuilder::new();
+  capped_ext.document(&ext_doc);
+  let capped_ext_err = capped_ext
+    .finish_within(TableLimits {
+      fields: 2,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("merging an extension past the fields limit must refuse");
+  assert_eq!(
+    capped_ext_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Direct `extend_within` boundary: accepts at exact cap and refuses one past without modifying
+  // the destination vector.
+  let mut dst = std::vec![1u32];
+  assert!(extend_within(&mut dst, std::vec![2, 3], 3).is_ok());
+  assert_eq!(dst, std::vec![1, 2, 3]);
+  let err =
+    extend_within(&mut dst, std::vec![4], 3).expect_err("extending one past the limit must refuse");
+  assert_eq!(err, TableLimitExceeded);
+  assert_eq!(dst, std::vec![1, 2, 3]);
+}
+
+/// The interface and implementor preflight in `check_table_limits` deduplicates resolved targets,
+/// ignores unresolved and self-implementing interface targets, tracks object implementors
+/// separately from interface-to-interface edges, and refuses over-limit schemas before `validate`.
+#[test]
+fn interface_and_implementor_preflight_handles_duplicates_unresolved_and_limits() {
+  // Duplicate and unresolved `implements` entries trip the raw fast-path threshold (`3 > 1`),
+  // but the distinct resolved count is `1 <= 1`, so `validate()` still runs and reports them.
+  let dup_and_missing = parse(
+    "interface Node { id: ID! }
+     type Query implements Node & Node & Missing { id: ID! }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.document(&dup_and_missing);
+  let err = builder
+    .finish_within(TableLimits {
+      interfaces: 1,
+      implementors: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("duplicate and missing interfaces fail validation");
+  assert!(err.contains_kind(SchemaErrorKind::DuplicateImplementsInterface));
+  assert!(err.contains_kind(SchemaErrorKind::UndefinedImplementsInterface));
+  assert!(!err.contains_kind(SchemaErrorKind::TooManyNames));
+
+  // A self-implementing interface is stripped by `compute_closures`, so preflight skips it too
+  // and lets `validate()` report `SelfImplementingInterface`.
+  let self_impl = parse("interface Loop implements Loop { id: ID! }\ntype Query { ok: Int }");
+  let mut builder = SchemaBuilder::new();
+  builder.document(&self_impl);
+  let err = builder
+    .finish_within(TableLimits {
+      interfaces: 0,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("self-implementing interface fails validation");
+  assert!(err.contains_kind(SchemaErrorKind::SelfImplementingInterface));
+  assert!(!err.contains_kind(SchemaErrorKind::TooManyNames));
+
+  // Separate `interfaces` (3: B->A, Human->A, Human->B) and `implementors` (2: Human->A, Human->B)
+  // counts on a valid schema.
+  let valid = parse(
+    "interface A { a: Int }
+     interface B implements A { a: Int }
+     type Human implements A & B { a: Int }
+     type Query { ok: Int }",
+  );
+  let build_valid = |interfaces: u32, implementors: u32| {
+    let mut b = SchemaBuilder::new();
+    b.document(&valid);
+    b.finish_within(TableLimits {
+      interfaces,
+      implementors,
+      ..TableLimits::DEFAULT
+    })
+  };
+  assert!(build_valid(3, 2).is_ok());
+  assert_eq!(
+    build_valid(2, 2)
+      .expect_err("interfaces past limit must refuse")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+  assert_eq!(
+    build_valid(3, 1)
+      .expect_err("implementors past limit must refuse")
+      .kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // Over-limit interfaces or implementors refuse before `validate()` runs (suppressing
+  // `DuplicateFieldName`).
+  let invalid = parse(
+    "interface A { a: Int }
+     interface B implements A { a: Int }
+     type Bad implements A & B { a: Int a: Int }
+     type Query { ok: Int }",
+  );
+  let mut base = SchemaBuilder::new();
+  base.document(&invalid);
+  assert!(
+    base
+      .finish()
+      .expect_err("duplicate field fails validation")
+      .contains_kind(SchemaErrorKind::DuplicateFieldName)
+  );
+
+  for (interfaces, implementors) in [(2, 2), (3, 1)] {
+    let mut b = SchemaBuilder::new();
+    b.document(&invalid);
+    let err = b
+      .finish_within(TableLimits {
+        interfaces,
+        implementors,
+        ..TableLimits::DEFAULT
+      })
+      .expect_err("over-limit implements must refuse before validate");
+    assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  }
+}
+
+/// Bounded field and directive arguments plus synthetic rows (`__typename`, `__schema`, `__type`,
+/// and `__type(name:)`) are counted beside declared rows in `check_table_limits` before
+/// `validate()` runs, while individually refused argument lists (`Args::Refused`) keep their
+/// `TooManyFieldArguments` / `TooManyDirectiveArguments` diagnostics.
+#[test]
+fn argument_totals_preflight_refuses_before_validate_and_preserves_refused_list_errors() {
+  // Count built-in inputs from a minimal schema (`minimal_inputs - 1` declared built-in inputs,
+  // split into directive arguments vs field arguments, plus 1 synthetic `__type(name:)` arg).
+  let minimal_doc = parse("type Query { ok: Int }");
+  let minimal_schema = Schema::build(&minimal_doc).expect("minimal schema builds");
+  let minimal_inputs = u32::try_from(minimal_schema.inputs.len()).expect("small fixture");
+  let built_in_declared_inputs = minimal_inputs - 1;
+  let built_in_directive_args: u32 = minimal_schema
+    .directives()
+    .iter()
+    .map(|directive| directive.args().len())
+    .sum();
+  let built_in_field_args = built_in_declared_inputs - built_in_directive_args;
+
+  // 1. Bounded field arguments alone exceeding a reduced `inputs` ceiling refuse before
+  // `validate()` runs (suppressing `DuplicateFieldName`).
+  let field_args_invalid = parse("type Query { a(x: Int, y: Int): Int a: Int }");
+  let mut base = SchemaBuilder::new();
+  base.document(&field_args_invalid);
+  assert!(
+    base
+      .finish()
+      .expect_err("duplicate field fails validation")
+      .contains_kind(SchemaErrorKind::DuplicateFieldName)
+  );
+  let mut capped = SchemaBuilder::new();
+  capped.document(&field_args_invalid);
+  let err = capped
+    .finish_within(TableLimits {
+      inputs: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("bounded field arguments past inputs limit must refuse before validate");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 2. Mixed input-object field (1) + field arguments (1 + built-ins) + synthetic `__type(name:)`
+  // (1) fit the ceiling, and directive arguments (`@tag(y: Int)` + built-in directives) cross it
+  // inside `check_final_row_totals` before `validate()` runs (suppressing `DuplicateFieldName`).
+  let mixed_invalid = parse(
+    "type Query { a(x: Int): Int a: Int }
+     input In { p: Int }
+     directive @tag(y: Int) on OBJECT",
+  );
+  let mut mixed = SchemaBuilder::new();
+  mixed.document(&mixed_invalid);
+  let err = mixed
+    .finish_within(TableLimits {
+      inputs: 1 + 1 + built_in_field_args + 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("mixed input fields, field args, and directive args past limit must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 3. An individually over-limit field argument list (`MAX_FIELD_ARGUMENTS + 1`) is `Args::Refused`
+  // and contributes 0 in preflight, so `validate()` still reports `TooManyFieldArguments` when all
+  // bounded and synthetic inputs fit.
+  let wide_args = (0..=MAX_FIELD_ARGUMENTS)
+    .map(|i| std::format!("a{i}: Int"))
+    .collect::<Vec<_>>()
+    .join(", ");
+  let refused_list_sdl = std::format!("type Query {{ wide({wide_args}): Int }}");
+  let refused_doc = parse(&refused_list_sdl);
+
+  let mut refused_builder = SchemaBuilder::new();
+  refused_builder.document(&refused_doc);
+  let err = refused_builder
+    .finish_within(TableLimits {
+      inputs: minimal_inputs,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("over-wide field argument list must still report TooManyFieldArguments");
+  assert!(err.contains_kind(SchemaErrorKind::TooManyFieldArguments));
+  assert!(!err.contains_kind(SchemaErrorKind::TooManyNames));
+
+  // 4. Synthetic `__type(name: String!)` pushes a schema whose bounded inputs fill `limits.inputs`
+  // over the limit inside `check_table_limits` before `validate()` runs, while one higher accepts.
+  let synth_input_doc = parse("type Query { q: Int } input X { f: Int! }");
+  let mut synth_exact = SchemaBuilder::new();
+  synth_exact.document(&synth_input_doc);
+  assert!(
+    synth_exact
+      .finish_within(TableLimits {
+        inputs: minimal_inputs + 1,
+        ..TableLimits::DEFAULT
+      })
+      .is_ok(),
+    "exact input total including required field and synthetic __type(name:) must build"
+  );
+
+  let mut synth_over = SchemaBuilder::new();
+  synth_over.document(&synth_input_doc);
+  let synth_err = synth_over
+    .finish_within(TableLimits {
+      inputs: minimal_inputs,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("synthetic __type argument pushing past limit must refuse");
+  assert_eq!(synth_err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  let synth_input_invalid = parse("type Query { q: Int q: Int } input X { f: Int! }");
+  let mut synth_pre_validate = SchemaBuilder::new();
+  synth_pre_validate.document(&synth_input_invalid);
+  let synth_pre_err = synth_pre_validate
+    .finish_within(TableLimits {
+      inputs: minimal_inputs,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("synthetic __type overflow must refuse before validate runs");
+  assert_eq!(
+    synth_pre_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  // 5. Synthetic meta-fields (`__typename`, `__schema`, `__type`) pushing past `fields` refuse
+  // inside `check_table_limits` before `validate()` runs, while exact `minimal_fields` accepts.
+  let minimal_fields = u32::try_from(minimal_schema.fields.len()).expect("small fixture");
+  let mut exact_fields_builder = SchemaBuilder::new();
+  exact_fields_builder.document(&minimal_doc);
+  assert!(
+    exact_fields_builder
+      .finish_within(TableLimits {
+        fields: minimal_fields,
+        ..TableLimits::DEFAULT
+      })
+      .is_ok(),
+    "exact field total including synthetic meta-fields must build"
+  );
+
+  let mut synth_fields_builder = SchemaBuilder::new();
+  synth_fields_builder.document(&minimal_doc);
+  let synth_fields_err = synth_fields_builder
+    .finish_within(TableLimits {
+      fields: minimal_fields - 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("synthetic meta-fields pushing past limit must refuse");
+  assert_eq!(
+    synth_fields_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+
+  let synth_fields_invalid = parse("type Query { ok: Int ok: Int }");
+  let mut synth_fields_pre_validate = SchemaBuilder::new();
+  synth_fields_pre_validate.document(&synth_fields_invalid);
+  let synth_fields_pre_err = synth_fields_pre_validate
+    .finish_within(TableLimits {
+      fields: minimal_fields,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("synthetic meta-field overflow must refuse before validate runs");
+  assert_eq!(
+    synth_fields_pre_err.kinds(),
+    std::vec![SchemaErrorKind::TooManyNames]
+  );
+}
+
+/// Individual declaration and extension lists are guarded before `.collect()` via
+/// `admit_raw_list`, accepting at the target's exact single-allocation/u32 ceiling and recording a
+/// terminal `TooManyNames` refusal one row past it without allocating the destination vector.
+#[test]
+fn admit_raw_list_accepts_at_ceiling_and_records_terminal_refusal_one_past() {
+  fn assert_boundary<T>(limit: u32) {
+    let cap = limit.min(max_table_rows(core::mem::size_of::<T>())) as usize;
+    let mut builder = SchemaBuilder::new();
+    assert!(
+      builder.admit_raw_list::<T>(cap, limit),
+      "exact cap must be admitted"
+    );
+    assert!(!builder.table_refused);
+    assert!(
+      !builder.admit_raw_list::<T>(cap + 1, limit),
+      "one past cap must be refused"
+    );
+    assert!(builder.table_refused);
+    assert!(
+      !builder.admit_raw_list::<T>(0, limit),
+      "refusal must stay terminal for subsequent lists"
+    );
+
+    // Terminal refusal: subsequent documents read no definitions, and `finish()` returns
+    // `TooManyNames`.
+    builder.document(&parse("type Query { ok: Int }"));
+    assert!(builder.types.is_empty());
+    let err = builder
+      .finish()
+      .expect_err("table_refused builder must refuse in finish");
+    assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+  }
+
+  assert_boundary::<Located>(MAX_TABLE_ROWS);
+  assert_boundary::<RawField>(TableLimits::DEFAULT.fields);
+  assert_boundary::<RawInput>(TableLimits::DEFAULT.inputs);
+  assert_boundary::<RawEnumValue>(TableLimits::DEFAULT.enum_values);
+
+  // If an arena already refused first, `admit_raw_list` returns `false` without overwriting the
+  // arena refusal with `TooManyNames`.
+  let located_cap = max_table_rows(core::mem::size_of::<Located>()) as usize;
+  let mut arena_first = SchemaBuilder::new();
+  refuse_names(&mut arena_first);
+  assert!(!arena_first.admit_raw_list::<Located>(located_cap + 1, MAX_TABLE_ROWS));
+  assert!(!arena_first.table_refused);
+  let err = arena_first
+    .finish()
+    .expect_err("earlier arena refusal must stay TooManyInternedBytes");
+  assert_eq!(
+    err.kinds(),
+    std::vec![SchemaErrorKind::TooManyInternedBytes]
+  );
+}
+
+/// Raw-list refusal propagates immediately out of the enclosing definition or extension — including
+/// nested field arguments — skipping remaining directives, fields, type/extension registration,
+/// and later definitions while returning only `TooManyNames`.
+#[test]
+fn raw_list_refusal_stops_ingest_immediately_for_enclosing_definition_and_extension() {
+  // 1. Over-limit `implements` on an object stops before reading its directives, fields, or
+  // subsequent types.
+  let mut obj_builder = SchemaBuilder::new();
+  obj_builder.raw_list_limit = Some(1);
+  obj_builder.document(&parse(
+    "type Query implements A & B @skippedDir(x: 1) { skippedField: Int }
+     type LaterType { laterField: Int }",
+  ));
+  assert!(obj_builder.table_refused);
+  assert!(obj_builder.types.is_empty());
+  assert!(obj_builder.errors.is_empty());
+  assert!(obj_builder.interner.lookup(b"skippedDir").is_none());
+  assert!(obj_builder.interner.lookup(b"skippedField").is_none());
+  assert!(obj_builder.interner.lookup(b"LaterType").is_none());
+  let err = obj_builder
+    .finish()
+    .expect_err("over-limit implements must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 2. Over-limit nested field arguments stop before reading that field's directives, later fields,
+  // or subsequent types.
+  let mut arg_builder = SchemaBuilder::new();
+  arg_builder.raw_list_limit = Some(2);
+  arg_builder.document(&parse(
+    "type Query {
+       first(a: Int, b: Int, c: Int): Int @afterFirst
+       second: Int
+     }
+     type LaterType { laterField: Int }",
+  ));
+  assert!(arg_builder.table_refused);
+  assert!(arg_builder.types.is_empty());
+  assert!(arg_builder.errors.is_empty());
+  assert!(arg_builder.interner.lookup(b"afterFirst").is_none());
+  assert!(arg_builder.interner.lookup(b"second").is_none());
+  assert!(arg_builder.interner.lookup(b"LaterType").is_none());
+  let err = arg_builder
+    .finish()
+    .expect_err("over-limit nested field arguments must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 3. Over-limit `members` on a union stops before reading its directives or recording the union.
+  let mut union_builder = SchemaBuilder::new();
+  union_builder.raw_list_limit = Some(1);
+  union_builder.document(&parse(
+    "union U @skippedUnionDir = A | B
+     type LaterType { laterField: Int }",
+  ));
+  assert!(union_builder.table_refused);
+  assert!(union_builder.types.is_empty());
+  assert!(union_builder.interner.lookup(b"skippedUnionDir").is_none());
+  assert!(union_builder.interner.lookup(b"LaterType").is_none());
+  let err = union_builder
+    .finish()
+    .expect_err("over-limit union members must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 4. Over-limit extension `implements` stops before reading its directives, fields, or pushing
+  // the extension.
+  let mut ext_builder = SchemaBuilder::new();
+  ext_builder.raw_list_limit = Some(1);
+  ext_builder.document(&parse(
+    "type Query { ok: Int }
+     extend type Query implements A & B @skippedExtDir { skippedExtField: Int }
+     type LaterType { laterField: Int }",
+  ));
+  assert!(ext_builder.table_refused);
+  assert_eq!(ext_builder.types.len(), 1);
+  assert!(ext_builder.extensions.is_empty());
+  assert!(ext_builder.interner.lookup(b"skippedExtDir").is_none());
+  assert!(ext_builder.interner.lookup(b"skippedExtField").is_none());
+  assert!(ext_builder.interner.lookup(b"LaterType").is_none());
+  let err = ext_builder
+    .finish()
+    .expect_err("over-limit extension implements must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+
+  // 5. Over-limit directive arguments stop before reading the directive's own directives or
+  // recording the directive.
+  let mut dir_builder = SchemaBuilder::new();
+  dir_builder.raw_list_limit = Some(1);
+  dir_builder.document(&parse(
+    "directive @d(a: Int, b: Int) @skippedMeta on OBJECT
+     type LaterType { laterField: Int }",
+  ));
+  assert!(dir_builder.table_refused);
+  assert!(dir_builder.directives.is_empty());
+  assert!(dir_builder.interner.lookup(b"skippedMeta").is_none());
+  assert!(dir_builder.interner.lookup(b"LaterType").is_none());
+  let err = dir_builder
+    .finish()
+    .expect_err("over-limit directive arguments must refuse");
+  assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+}
