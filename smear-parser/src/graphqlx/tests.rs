@@ -1749,7 +1749,7 @@ fn use_trees_cover_roots_paths_sources_globs_groups_and_aliases() {
       panic!("expected a string source");
     };
     assert!(
-      b"\"./media\""
+      b"\"./store\""
         .as_slice()
         .equivalent(prefix.source().source())
     );
@@ -1757,11 +1757,11 @@ fn use_trees_cover_roots_paths_sources_globs_groups_and_aliases() {
     let ast::UseTreeKind::Simple(Some(alias)) = definition.tree().kind() else {
       panic!("expected an alias");
     };
-    assert!("Img".equivalent(alias.source()));
+    assert!("Ent".equivalent(alias.source()));
   }
   accept_all!(
     ast::UseDefinition::graphqlx,
-    "use \"./media\"::vision::Image as Img",
+    "use \"./store\"::orders::Entry as Ent",
     check_source
   );
 
@@ -1801,7 +1801,7 @@ fn inline_modules_hold_type_system_items_and_their_own_description() {
     // The description is the module's own, and the span starts at it.
     assert!(module.description().is_some());
     assert_eq!(module.span(), &SimpleSpan::new(0, 76));
-    assert!("media".equivalent(module.name().source()));
+    assert!("store".equivalent(module.name().source()));
     let items = module.items();
     assert_eq!(items.len(), 4);
     assert!(items[0].is_use());
@@ -1817,7 +1817,7 @@ fn inline_modules_hold_type_system_items_and_their_own_description() {
   }
   accept_all!(
     ast::TypeSystemDocument::graphqlx,
-    "\"doc\" mod media { use a::b mod empty {} type T { f: Int } extend type T @d }",
+    "\"doc\" mod store { use a::b mod empty {} type T { f: Int } extend type T @d }",
     check_module
   );
 

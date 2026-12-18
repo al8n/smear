@@ -740,7 +740,7 @@ fn the_three_generic_lists_are_told_apart_by_their_members() {
 
 #[test]
 fn a_use_tree_answers_each_part_by_kind_and_only_its_own() {
-  let parse = parse_document("use \"./media\"::vision::{Image as Img, codec::*}");
+  let parse = parse_document("use \"./store\"::orders::{Entry as Ent, codec::*}");
   assert!(!parse.has_errors(), "the use fixture must parse clean");
   let root = parse.syntax();
 
@@ -755,22 +755,22 @@ fn a_use_tree_answers_each_part_by_kind_and_only_its_own() {
     node_text!(definition.use_tree()),
     Some(tree.syntax().text().to_string())
   );
-  assert_eq!(node_text!(tree.source()), Some("\"./media\"".to_string()));
+  assert_eq!(node_text!(tree.source()), Some("\"./store\"".to_string()));
   let source: StringValue = first(&root);
-  assert_eq!(tok(source.string_token()), Some("\"./media\"".to_string()));
-  assert_eq!(node_text!(tree.path()), Some("vision".to_string()));
+  assert_eq!(tok(source.string_token()), Some("\"./store\"".to_string()));
+  assert_eq!(node_text!(tree.path()), Some("orders".to_string()));
   assert_eq!(tok_texts!(tree.path_separators()), vec!["::", "::"]);
   assert_eq!(tok(tree.l_brace_token()), Some("{".to_string()));
   assert_eq!(tok(tree.r_brace_token()), Some("}".to_string()));
-  assert_eq!(texts!(tree.use_trees()), vec!["Image as Img", "codec::*"]);
+  assert_eq!(texts!(tree.use_trees()), vec!["Entry as Ent", "codec::*"]);
   // The alias and the `*` are the members' own: the outer tree holds neither.
   assert!(tok_texts!(tree.names()).is_empty());
   assert!(tree.asterisk_token().is_none());
 
   let mut members = tree.use_trees();
   let aliased = members.next().expect("the group's first tree");
-  assert_eq!(tok_texts!(aliased.names()), vec!["as", "Img"]);
-  assert_eq!(node_text!(aliased.path()), Some("Image ".to_string()));
+  assert_eq!(tok_texts!(aliased.names()), vec!["as", "Ent"]);
+  assert_eq!(node_text!(aliased.path()), Some("Entry ".to_string()));
   let glob = members.next().expect("the group's second tree");
   assert_eq!(tok(glob.asterisk_token()), Some("*".to_string()));
   assert_eq!(tok_texts!(glob.path_separators()), vec!["::"]);

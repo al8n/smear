@@ -105,8 +105,8 @@ fn each_root_starts_where_it_says() {
     Tier::Std,
     &[
       ("schema.graphqlx", "scalar Top\n"),
-      ("media/a.graphqlx", "scalar Image\n"),
-      ("media/vision/b.graphqlx", "scalar Frame\n"),
+      ("store/a.graphqlx", "scalar Entry\n"),
+      ("store/orders/b.graphqlx", "scalar Frame\n"),
     ],
   )
   .with_dependencies(["geo"]);
@@ -121,33 +121,33 @@ fn each_root_starts_where_it_says() {
   all(
     &root,
     &dependencies,
-    "^::app::media::vision",
+    "^::app::store::orders",
     &[
-      ("Frame", Some("^::app::media::vision::Frame")),
+      ("Frame", Some("^::app::store::orders::Frame")),
       ("~::Top", Some("^::app::Top")),
-      ("~::media::Image", Some("^::app::media::Image")),
+      ("~::store::Entry", Some("^::app::store::Entry")),
       (
-        "~::media::vision::Frame",
-        Some("^::app::media::vision::Frame"),
+        "~::store::orders::Frame",
+        Some("^::app::store::orders::Frame"),
       ),
-      ("..::Image", Some("^::app::media::Image")),
+      ("..::Entry", Some("^::app::store::Entry")),
       ("..::..::Top", Some("^::app::Top")),
-      ("..::vision::Frame", Some("^::app::media::vision::Frame")),
+      ("..::orders::Frame", Some("^::app::store::orders::Frame")),
       ("^::geo::Point", Some("^::geo::Point")),
       ("^::geo::shapes::Circle", Some("^::geo::shapes::Circle")),
       ("geo::shapes::Circle", Some("^::geo::shapes::Circle")),
-      ("mod ~::media", Some("mod ^::app::media")),
+      ("mod ~::store", Some("mod ^::app::store")),
       ("mod ^::geo", Some("mod ^::geo")),
       (
-        "mod ..::..::media::vision",
-        Some("mod ^::app::media::vision"),
+        "mod ..::..::store::orders",
+        Some("mod ^::app::store::orders"),
       ),
       // `..` above the root module names nothing, however many are written.
       ("..::..::..::Top", None),
       ("..::..::..::..::..::..::..::..::..::Top", None),
       // A later segment is looked up among its module's own declarations and child modules.
-      ("~::Image", None),
-      ("~::media::Frame", None),
+      ("~::Entry", None),
+      ("~::store::Frame", None),
       ("^::geo::Circle", None),
     ],
   );
@@ -336,7 +336,7 @@ fn types_and_modules_share_a_namespace_and_directives_have_their_own() {
         "schema.graphqlx",
         "scalar flag\ndirective @flag on FIELD_DEFINITION\nscalar Top\n",
       ),
-      ("media/a.graphqlx", "scalar Image\n"),
+      ("store/a.graphqlx", "scalar Entry\n"),
     ],
   );
   assert!(clean(&analyze(&root, &[], &Limits::new(), &Options::new())));
@@ -351,13 +351,13 @@ fn types_and_modules_share_a_namespace_and_directives_have_their_own() {
       ("@~::flag", Some("@^::app::flag")),
       // A directive is found only where a directive has the name.
       ("@Top", None),
-      ("@media", None),
+      ("@store", None),
       // A module is not a type, and a type is not a module.
-      ("media", None),
-      ("mod media", Some("mod ^::app::media")),
+      ("store", None),
+      ("mod store", Some("mod ^::app::store")),
       ("mod Top", None),
-      ("Top::Image", None),
-      ("media::Image", Some("^::app::media::Image")),
+      ("Top::Entry", None),
+      ("store::Entry", Some("^::app::store::Entry")),
       // The prelude's directives.
       ("@deprecated", Some("@^::core::deprecated")),
       ("@^::core::deprecated", Some("@^::core::deprecated")),

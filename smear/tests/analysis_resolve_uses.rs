@@ -146,14 +146,14 @@ fn every_form_binds_what_it_names() {
       ("extra/x.graphqlx", "scalar Extra\n"),
     ],
   );
-  let client = "use ~::media::Image\nuse ~::media::Video as Clip\n\
-                use ^::geo::{Point, Circle as Round}\nuse ^::geo::shape\nuse ~::media\nuse ^::geo\n\
-                use ..::media::*\n";
+  let client = "use ~::store::Entry\nuse ~::store::Video as Clip\n\
+                use ^::geo::{Point, Circle as Round}\nuse ^::geo::shape\nuse ~::store\nuse ^::geo\n\
+                use ..::store::*\n";
   let root = directory(
     "app",
     &[
       ("schema.graphqlx", "scalar Top\n"),
-      ("media/a.graphqlx", "scalar Image\nscalar Video\n"),
+      ("store/a.graphqlx", "scalar Entry\nscalar Video\n"),
       ("client/b.graphqlx", client),
     ],
   )
@@ -167,10 +167,10 @@ fn every_form_binds_what_it_names() {
     &dependencies,
     "^::app::client",
     &[
-      ("Image", Some("^::app::media::Image")),
+      ("Entry", Some("^::app::store::Entry")),
       // An alias renames; the glob gives the name itself.
-      ("Clip", Some("^::app::media::Video")),
-      ("Video", Some("^::app::media::Video")),
+      ("Clip", Some("^::app::store::Video")),
+      ("Video", Some("^::app::store::Video")),
       ("Point", Some("^::geo::Point")),
       ("Round", Some("^::geo::Circle")),
       ("Circle", None),
@@ -178,12 +178,12 @@ fn every_form_binds_what_it_names() {
       ("@shape", Some("@^::geo::shape")),
       ("shape", None),
       // A `use` of a module binds the module, and of a package its root module.
-      ("mod media", Some("mod ^::app::media")),
-      ("media::Image", Some("^::app::media::Image")),
+      ("mod store", Some("mod ^::app::store")),
+      ("store::Entry", Some("^::app::store::Entry")),
       ("mod geo", Some("mod ^::geo")),
       ("geo::extra::Extra", Some("^::geo::extra::Extra")),
       // What a module's `use` items bind is its own: nothing reaches it through a path.
-      ("~::client::Image", None),
+      ("~::client::Entry", None),
     ],
   );
 }
@@ -1008,15 +1008,15 @@ fn a_package_name_answers_a_use_of_it_alone_and_last() {
 
 #[test]
 fn a_string_source_names_the_module_of_a_directory() {
-  let vision = "scalar Frame\nuse \"../shared\"\nuse \"../shared\" as common\n\
+  let orders = "scalar Frame\nuse \"../shared\"\nuse \"../shared\" as common\n\
                 use \"../shared\"::Id\nuse \"..\"::*\nuse \"../..\" as top\nuse \"./\" as here\n";
   let root = directory(
     "app",
     &[
       ("schema.graphqlx", "scalar Root\n"),
-      ("media/m.graphqlx", "scalar InMedia\n"),
-      ("media/shared/s.graphqlx", "scalar Id\n"),
-      ("media/vision/v.graphqlx", vision),
+      ("store/m.graphqlx", "scalar InStore\n"),
+      ("store/shared/s.graphqlx", "scalar Id\n"),
+      ("store/orders/v.graphqlx", orders),
     ],
   );
   let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
@@ -1025,15 +1025,15 @@ fn a_string_source_names_the_module_of_a_directory() {
   all(
     &root,
     &[],
-    "^::app::media::vision",
+    "^::app::store::orders",
     &[
-      ("mod shared", Some("mod ^::app::media::shared")),
-      ("shared::Id", Some("^::app::media::shared::Id")),
-      ("common::Id", Some("^::app::media::shared::Id")),
-      ("Id", Some("^::app::media::shared::Id")),
-      ("InMedia", Some("^::app::media::InMedia")),
+      ("mod shared", Some("mod ^::app::store::shared")),
+      ("shared::Id", Some("^::app::store::shared::Id")),
+      ("common::Id", Some("^::app::store::shared::Id")),
+      ("Id", Some("^::app::store::shared::Id")),
+      ("InStore", Some("^::app::store::InStore")),
       ("top::Root", Some("^::app::Root")),
-      ("here::Frame", Some("^::app::media::vision::Frame")),
+      ("here::Frame", Some("^::app::store::orders::Frame")),
     ],
   );
 }
@@ -1043,7 +1043,7 @@ fn a_string_source_is_refused_where_it_names_no_directory_module() {
   let outside = "use \"../../outside\"\n";
   let named_file = "use \"./c.graphqlx\" as c\n";
   let url = "use \"https://example.com/geo/v1\" as geo\n";
-  let bare = "use \"vision\" as v\n";
+  let bare = "use \"orders\" as v\n";
   let missing = "use \"./nowhere\" as n\n";
   let unnamed = "use \"..\"\n";
   let root = directory(
@@ -1083,7 +1083,7 @@ fn a_string_source_is_refused_where_it_names_no_directory_module() {
       ),
       (
         code(DiagnosticKind::UnresolvedPath),
-        at(source("bad/e.graphqlx"), bare, "\"vision\"", 0)
+        at(source("bad/e.graphqlx"), bare, "\"orders\"", 0)
       ),
       (
         code(DiagnosticKind::UnresolvedPath),
