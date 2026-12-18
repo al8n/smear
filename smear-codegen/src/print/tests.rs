@@ -427,3 +427,30 @@ fn a_published_file_passes_rustcs_lexer() {
   assert!(!golden.starts_with("#!"));
   assert!(lexer::lex(golden).is_some());
 }
+
+#[test]
+fn a_joint_mark_ending_an_items_stream_is_published() {
+  use proc_macro2::{Punct, Spacing, TokenTree};
+  // Codex's reproduction: a hook's `Item::Verbatim` of `struct A` and a `;` held `Joint` that
+  // nothing follows, where rustc hands a macro `Alone` and the published text reads `Alone`.
+  let mut tokens = quote::quote!(struct A);
+  tokens.extend([TokenTree::Punct(Punct::new(';', Spacing::Joint))]);
+  let one = Item::Verbatim(tokens.clone());
+  let text = item(&one, &tokens, 0).expect("the item is published");
+  assert_eq!(text, "struct A ;\n");
+  let flat: Vec<_> = lexer::lex(&text)
+    .expect("a lexed text")
+    .into_iter()
+    .map(|(flat, _)| flat)
+    .collect();
+  assert_eq!(flat.last(), Some(&lexer::Flat::Punct(';', false)));
+
+  // A `Joint` mark before another mark is still exact: `=` `Joint` before `>` is not `= >`.
+  let mut tokens = quote::quote!(struct A);
+  tokens.extend([
+    TokenTree::Punct(Punct::new('=', Spacing::Joint)),
+    TokenTree::Punct(Punct::new('>', Spacing::Alone)),
+  ]);
+  let text = item(&Item::Verbatim(tokens.clone()), &tokens, 0).expect("published");
+  assert_eq!(text, "struct A =>\n");
+}

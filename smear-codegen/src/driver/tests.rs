@@ -735,3 +735,30 @@ fn an_item_no_text_reads_back_as_is_refused_at_its_definition() {
     assert!(output.file().is_none());
   }
 }
+
+#[test]
+fn an_item_ending_in_a_joint_mark_is_published() {
+  // Codex's reproduction: `struct A` and a `;` held `Joint` with no token after it.
+  let item = || {
+    let mut tokens = quote::quote!(struct A);
+    tokens.extend([proc_macro2::TokenTree::Punct(proc_macro2::Punct::new(
+      ';',
+      proc_macro2::Spacing::Joint,
+    ))]);
+    syn::Item::Verbatim(tokens)
+  };
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  let output = generate_with(
+    &Hooked {
+      options: waive_query_root(),
+      item,
+    },
+    &analysis,
+  );
+  assert_eq!(
+    app_items(&output),
+    ["struct A ;"],
+    "{:#?}",
+    output.diagnostics()
+  );
+}

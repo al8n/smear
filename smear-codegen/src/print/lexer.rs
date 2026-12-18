@@ -49,7 +49,8 @@ pub(crate) enum Flat {
 /// lexer writes `Joint` there for ordinary text such as `&'a T` and `='x'`, so an item a hook
 /// parsed with `syn::parse_str` holds `Joint` where no compiled text could. That `Joint` is read
 /// as the `Alone` rustc would hand a macro for the same text; a `Joint` mark before another mark
-/// is kept. Walked with an explicit stack, so that no depth of nesting deepens the call stack.
+/// is kept. The stream's last mark is `Alone` too: `tokens` are one item's own, as
+/// `driver::parse_items` splits them, and no token follows it in the text that spells the item. Walked with an explicit stack, so that no depth of nesting deepens the call stack.
 pub(crate) fn flatten(tokens: &TokenStream) -> Vec<Flat> {
   type Level = (
     std::iter::Peekable<token_stream::IntoIter>,
@@ -95,6 +96,12 @@ pub(crate) fn flatten(tokens: &TokenStream) -> Vec<Flat> {
     {
       *joint = false;
     }
+  }
+  // No token follows the last mark of the stream, which is `Alone` in the text that spells it: the
+  // text's next token, were there one, would be the next item's, and an item is published apart
+  // from the next by its newline.
+  if let Some(Flat::Punct(_, joint)) = out.last_mut() {
+    *joint = false;
   }
   out
 }

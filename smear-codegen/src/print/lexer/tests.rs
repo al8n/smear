@@ -1,4 +1,4 @@
-use proc_macro2::{Delimiter, TokenStream};
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 use super::{Flat, doc_literal, flatten, lex};
 
@@ -224,5 +224,32 @@ fn a_doc_comment_is_the_attribute_rustc_hands_a_macro() {
   assert_eq!(
     flatten(&quote::quote!(#[doc = #literal])),
     flat("/// it's\n").unwrap()
+  );
+}
+
+#[test]
+fn the_last_mark_of_a_stream_is_alone() {
+  use Flat::{Ident, Punct};
+  let mark = |c, spacing| TokenTree::Punct(proc_macro2::Punct::new(c, spacing));
+  let tokens = |trees: Vec<TokenTree>| trees.into_iter().collect::<TokenStream>();
+  let name = || TokenTree::Ident(proc_macro2::Ident::new("A", proc_macro2::Span::call_site()));
+
+  // Codex's reproduction: an ident, then a mark held `Joint` that nothing follows.
+  assert_eq!(
+    flatten(&tokens(vec![name(), mark(';', Spacing::Joint)])),
+    [Ident("A".into()), Punct(';', false)]
+  );
+  // A `Joint` mark before another mark stays exact, and only the last mark is read `Alone`.
+  assert_eq!(
+    flatten(&tokens(vec![
+      mark('=', Spacing::Joint),
+      mark('>', Spacing::Joint)
+    ])),
+    [Punct('=', true), Punct('>', false)]
+  );
+  // A stream of one mark.
+  assert_eq!(
+    flatten(&tokens(vec![mark('#', Spacing::Joint)])),
+    [Punct('#', false)]
   );
 }
