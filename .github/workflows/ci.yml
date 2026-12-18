@@ -225,7 +225,7 @@ jobs:
   # Check that no public entry has narrowed the source type to a concrete one, and that no public
   # error type has slipped out of the diagnostic contract
   #
-  # The crate ships `bstr`, `bytes`, `hipstr` and `smol-bytes` integrations so that a
+  # The crate ships `bstr`, `bytes`, `hipstr` and `packvec` integrations so that a
   # consumer picks its own source representation, and §3, syntactic §5 and §6/§7 all honour that
   # with `S: AsRef<[u8]>`. Nothing failed when three public entries did not: they compile, they
   # pass every test, they read naturally, and the narrowing is discovered by a consumer at a call
@@ -566,7 +566,7 @@ jobs:
         run: rustup update stable && rustup default stable
       # The same tier claim from the crate's own side, and it is a CELL rather than a sentence.
       # `smear-compiler`'s runtime layer, its `schema` module, is `core` + `alloc` with `tokora` and
-      # `derive_more` as its dependencies, plus smol-bytes where the target has pointer-width
+      # `derive_more` as its dependencies, plus packvec where the target has pointer-width
       # atomics — the owned-text seam's buffer, which both tiers turn on and nothing else does —
       # and it needs `std` or `alloc`: with no tier feature the crate keeps only
       # `schema::diagnostic` and `schema::builtin`. This cell is the runtime layer without the
@@ -660,7 +660,7 @@ jobs:
           # parser. Every feature that does not imply `parser` is on, so this also fails if
           # `smear/graphqlx` is ever wired to the compiler's capability of the same name.
           NO_PARSER="$(tree -p smear --no-default-features \
-            --features alloc,std,graphql,graphqlx,serde,bytes_1,bstr_1,hipstr_0_8,smol-bytes_0_2,test-support)"
+            --features alloc,std,graphql,graphqlx,serde,bytes_1,bstr_1,hipstr_0_8,packvec_0_1,test-support)"
           if grep -E '^smear-parser ' <<<"$NO_PARSER"; then
             echo "::error::a smear without \`parser\` pulls smear-parser"
             exit 1
@@ -735,7 +735,7 @@ jobs:
       - name: no package in the alloc-tier graph has `std` on
         run: |
           set -euo pipefail
-          F=alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,smol-bytes_0_2,bytes_1,hipstr_0_8
+          F=alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_1,bytes_1,hipstr_0_8
           graph() {
             cargo tree -p smear --no-default-features --features "$1" --target thumbv7em-none-eabihf \
               -e normal,no-proc-macro --prefix none --format '{p} [{f}]'
@@ -751,7 +751,7 @@ jobs:
       - name: the alloc tier builds on thumbv7em-none-eabihf
         run: >-
           cargo build -p smear --no-default-features
-          --features alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,smol-bytes_0_2,bytes_1,hipstr_0_8
+          --features alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_1,bytes_1,hipstr_0_8
           --target thumbv7em-none-eabihf
       # The server machine's alloc tier, which is the same claim for a crate that is not under
       # `smear`: it embeds fulmar's protocol cores, and `fulmar/alloc` is what gives them a heap.
@@ -827,18 +827,18 @@ jobs:
         # Pass 1 — the core tier: no tier feature, so no allocator. The rows that name a tier
         # (`alloc`, `std`, `default`, `--all-features`) are above it; no other feature implies one.
         #
-        # `bytes`, `bstr`, `hipstr`, `smol-bytes` and `rowan` are pure aliases of the
+        # `bytes`, `bstr`, `hipstr`, `packvec` and `rowan` are pure aliases of the
         # versioned features, so their rows would build what the versioned rows build and double
         # the matrix: they are excluded here and in every pass below. `--exclude-features` also
         # drops cargo-hack's `--all-features` row, so that row is asked for by name.
-        cargo hack build --each-feature --exclude-features bytes,bstr,hipstr,smol-bytes,rowan
+        cargo hack build --each-feature --exclude-features bytes,bstr,hipstr,packvec,rowan
         cargo hack build --all-features
         # Pass 2 — the alloc tier, which is what pass 1 covered until `alloc` became a feature.
         # `alloc` is not in the exclude list: cargo-hack refuses a feature named by both flags.
         # `rowan_0_17` and `lossless-coverage` imply no tier, so with `alloc` each is a row of its
         # own: the rowan crate built, and the tower, whose tier is `std`, compiled out.
         cargo hack build --each-feature --features alloc --ignore-unknown-features \
-          --exclude-features std,default,rowan,bytes,bstr,hipstr,smol-bytes \
+          --exclude-features std,default,rowan,bytes,bstr,hipstr,packvec \
           --exclude-all-features
         # Pass 3 — the pairwise isolation cells the crate split used to provide by accident.
         # `smear-parser`'s own `--each-feature` run was implicitly "parser x feature", because its
@@ -864,7 +864,7 @@ jobs:
         # Eight cells, one per remaining feature, and a feature added to the manifest later joins
         # them without anyone editing this file.
         cargo hack build -p smear --each-feature --features parser,alloc \
-          --exclude-features rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,analysis,default,std,bytes,bstr,hipstr,smol-bytes \
+          --exclude-features rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,analysis,default,std,bytes,bstr,hipstr,packvec \
           --exclude-no-default-features --exclude-all-features
         # Pass 3b — the same lesson for `smear-compiler`, which is one crate where it was four, as
         # `ci/hack.sh` has it and for its reasons. A single-crate `--each-feature` builds each
@@ -872,10 +872,10 @@ jobs:
         # with `graphql`, with `test-support` and with each source feature, on `alloc`; `graphqlx`
         # alone and with each source feature, on `std`; and `graphql` and `introspection`, on `std`.
         cargo hack build -p smear-compiler --each-feature --features alloc,graphqlx \
-          --exclude-features std,default,introspection,bytes,bstr,hipstr,smol-bytes \
+          --exclude-features std,default,introspection,bytes,bstr,hipstr,packvec \
           --exclude-no-default-features --exclude-all-features
         cargo hack build -p smear-compiler --each-feature --features std,graphqlx \
-          --exclude-features alloc,default,graphql,introspection,test-support,bytes,bstr,hipstr,smol-bytes \
+          --exclude-features alloc,default,graphql,introspection,test-support,bytes,bstr,hipstr,packvec \
           --exclude-all-features
         cargo hack build -p smear-compiler --each-feature --features std \
           --include-features graphql,introspection \
@@ -884,7 +884,7 @@ jobs:
         # as `ci/hack.sh` has it and for its reasons. `rowan_0_17` and `lossless-coverage` are NOT
         # excluded: theirs are the rows that build the tower on its own, with only the tier it needs.
         cargo hack build --each-feature --features std --ignore-unknown-features \
-          --exclude-features default,bytes,bstr,hipstr,smol-bytes,rowan,graphql,graphqlx,parser,validator,proto,introspection,analysis,materialized-numbers,test-support \
+          --exclude-features default,bytes,bstr,hipstr,packvec,rowan,graphql,graphqlx,parser,validator,proto,introspection,analysis,materialized-numbers,test-support \
           --exclude-no-default-features --exclude-all-features
         # Pass 5 — the six criterion benches, which NOTHING ELSE IN CI COMPILES.
         #
@@ -1007,6 +1007,37 @@ jobs:
     # unmet `required-features` skips a target in silence, so it is run here by name.
     - name: Run the analysis example
       run: cargo run -p smear --example analysis_model --features analysis
+
+  # `nesting_depth` on aarch64 Linux, beside the x86-64 leg that `test` runs it in.
+  #
+  # The suite's stack cells read native frames, and a frame's size is a codegen fact of the
+  # architecture: a level of GraphQLx's binding cycle, a typed object's fields inside a block, is
+  # 1.18x its x86-64 size on aarch64, so a margin that holds on x86-64 can fail here first.
+  # `smear-lexer/src/limits.rs` derives `HARD_MAX_GRAPHQLX` from both legs, and this one keeps the
+  # aarch64 half of that derivation true on every run. Stable, under the workflow's `RUSTFLAGS`, as
+  # `test` runs. `--test nesting_depth` names the target, so a rename fails here rather than
+  # matching nothing.
+  #
+  # In no `needs:` chain, so it blocks nothing.
+  nesting-depth-arm64:
+    name: nesting_depth (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-${{ runner.arch }}-nesting-depth-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-nesting-depth-
+    - name: Install Rust
+      run: rustup update stable --no-self-update && rustup default stable
+    - name: Run nesting_depth
+      run: cargo test -p smear --all-features --test nesting_depth -- --quiet
 
   # Build the documentation under `-D warnings`.
   #
@@ -1331,6 +1362,46 @@ jobs:
         key: ${{ runner.os }}-publish-dry-run-downloads-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: |
           ${{ runner.os }}-publish-dry-run-downloads-
+    # A package whose dependency comes from git cannot be packaged as it is built. `cargo publish`
+    # refuses a git dependency that has no `version`, and with a `version` beside the `git` key it
+    # drops the git source and verifies against that registry release instead of the pinned
+    # commit. So while the resolved graph takes any package from git, the two dry runs below and
+    # the packaged-README check between them do not run: this step names those packages in a
+    # notice, and the job stays green.
+    #
+    # A git source is the only reason they are skipped. `--all-features` because packaging reads
+    # every declared dependency, an optional one included, so a pin behind a feature counts too.
+    # The release workflow has no such exit, and the same pin keeps it blocked.
+    - name: Find the packages the graph takes from git
+      id: git-pins
+      run: |
+        set -euo pipefail
+        META="$RUNNER_TEMP/publish-dry-run-metadata.json"
+        cargo metadata --format-version 1 --all-features > "$META"
+        python3 - "$META" <<'PY'
+        import json, os, sys
+
+        with open(sys.argv[1]) as handle:
+            packages = json.load(handle)["packages"]
+
+        pins = sorted(
+            f"{pkg['name']} {pkg['version']} ({pkg['source']})"
+            for pkg in packages
+            if (pkg.get("source") or "").startswith("git+")
+        )
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"found={'true' if pins else 'false'}\n")
+
+        if pins:
+            message = (
+                "cargo publish cannot package a dependency taken from git, and the resolved graph "
+                "takes " + ", ".join(pins) + " from git, so the dry runs did not run"
+            )
+            escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::notice title=publish dry run skipped::{escaped}")
+        else:
+            print("ok: the resolved graph takes no package from git")
+        PY
     # `--workspace`, NOT `-p smear`, and the difference is a hard failure rather than a
     # preference. `smear` depends on `smear-lexer` by path plus version, and nothing named
     # `smear-lexer` is on the registry yet, so `cargo publish --dry-run -p smear` exits 1 with
@@ -1341,6 +1412,7 @@ jobs:
     # `publish = false` members are skipped by cargo itself, so `smear-smoke`, `smear-noatomic`
     # and `source-census` are not named here and do not need to be.
     - name: cargo publish --dry-run --workspace
+      if: steps.git-pins.outputs.found != 'true'
       run: cargo publish --dry-run --workspace
     # The dry run passing is necessary and NOT sufficient, and the gap is specific.
     # `smear/README.md` is a symlink to the workspace-root `README.md`, which cargo resolves by
@@ -1354,6 +1426,7 @@ jobs:
     # cargo's temporary archive path has moved between releases (`package/` -> `package/tmp-crate/`
     # as of 1.99) while the extracted tree has not.
     - name: Assert the packaged README is the real one
+      if: steps.git-pins.outputs.found != 'true'
       run: |
         set -euo pipefail
         TD="${CARGO_TARGET_DIR:-target}"
@@ -1383,6 +1456,7 @@ jobs:
     # fallback is `cargo publish --dry-run --workspace --all-features`, which also verifies
     # `graphql-proto` and `smear` once more.
     - name: cargo publish --dry-run, every packaged source of the compiler
+      if: steps.git-pins.outputs.found != 'true'
       run: cargo publish --dry-run -p smear-lexer -p smear-parser -p smear-compiler --all-features
 
   # Build with exactly the MSRV declared in Cargo.toml's `rust-version`, so

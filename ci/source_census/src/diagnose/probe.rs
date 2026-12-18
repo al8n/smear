@@ -74,6 +74,7 @@ pub fn run(
   let lib = library(&rows, &report.trait_paths);
   write_if_changed(&dir.join("Cargo.toml"), &manifest)?;
   write_if_changed(&dir.join("src").join("lib.rs"), &lib)?;
+  remove_stale_lock(dir)?;
 
   let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
   let mut command = Command::new(cargo);
@@ -106,6 +107,23 @@ pub fn run(
     output,
     skipped: None,
   })
+}
+
+/// Deletes the lockfile an earlier run left in the probe directory.
+///
+/// The probe lives under `target`, which CI restores from a cache keyed on a prefix, so the lock
+/// of an older run comes back with it. A lock keeps every version it names, a yanked one too, and
+/// cargo then re-locks only what changed: a `tokora` pin that moved was locked beside the
+/// `packvec` the old lock held, 0.1.1, which is yanked and lacks what the new `tokora` imports,
+/// though the crates.io index had 0.1.2 for a fresh resolve. The probe is generated from the
+/// crate's manifest on every run, so it resolves from nothing on every run.
+fn remove_stale_lock(dir: &Path) -> Result<(), String> {
+  let lock = dir.join("Cargo.lock");
+  match std::fs::remove_file(&lock) {
+    Ok(()) => Ok(()),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(format!("{}: {e}", lock.display())),
+  }
 }
 
 /// The probe crate's manifest, with every feature the crate under census declares.

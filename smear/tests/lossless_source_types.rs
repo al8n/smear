@@ -294,35 +294,35 @@ macro_rules! dialect {
           at_every_root!("hipstr::HipByt", &hipstr_0_8::HipByt::from(REQ.as_bytes()), req);
         }
 
-        #[cfg(feature = "smol-bytes_0_2")]
+        #[cfg(feature = "packvec_0_1")]
         {
           at_every_root!(
-            "smol_bytes::shared::Bytes",
-            &smol_bytes_0_2::shared::Bytes::copy_from_slice(DOC.as_bytes())
+            "packvec::Vec<u8>",
+            &crate::PackBytes::copy_from_slice(DOC.as_bytes())
           );
           at_every_root!(
-            "smol_bytes::compact::Bytes",
-            &smol_bytes_0_2::compact::Bytes::copy_from_slice(DOC.as_bytes())
+            "packvec::Vec<u8, U0>",
+            &crate::PackHeapBytes::copy_from_slice(DOC.as_bytes())
           );
-          at_every_root!("smol_bytes::Utf8Bytes", &smol_bytes_0_2::Utf8Bytes::from(DOC));
+          at_every_root!("packvec::Utf8Bytes", &crate::PackText::copy_from_str(DOC));
           at_every_root!(
-            "smol_bytes::compact::Utf8Bytes",
-            &smol_bytes_0_2::compact::Utf8Bytes::from(DOC)
+            "packvec::Utf8Vec<U0>",
+            &crate::PackHeapText::copy_from_str(DOC)
           );
           at_every_root!(
-            "smol_bytes::shared::Bytes",
-            &smol_bytes_0_2::shared::Bytes::copy_from_slice(SDL.as_bytes()),
+            "packvec::Vec<u8>",
+            &crate::PackBytes::copy_from_slice(SDL.as_bytes()),
             sdl
           );
           at_every_root!(
-            "smol_bytes::compact::Bytes",
-            &smol_bytes_0_2::compact::Bytes::copy_from_slice(REQ.as_bytes()),
+            "packvec::Vec<u8, U0>",
+            &crate::PackHeapBytes::copy_from_slice(REQ.as_bytes()),
             req
           );
-          at_every_root!("smol_bytes::Utf8Bytes", &smol_bytes_0_2::Utf8Bytes::from(SDL), sdl);
+          at_every_root!("packvec::Utf8Bytes", &crate::PackText::copy_from_str(SDL), sdl);
           at_every_root!(
-            "smol_bytes::compact::Utf8Bytes",
-            &smol_bytes_0_2::compact::Utf8Bytes::from(REQ),
+            "packvec::Utf8Vec<U0>",
+            &crate::PackHeapText::copy_from_str(REQ),
             req
           );
         }
@@ -397,15 +397,15 @@ macro_rules! dialect {
           at_each_door!("bstr::BStr", bstr_1::BStr::new(bytes));
           #[cfg(feature = "hipstr_0_8")]
           at_each_door!("hipstr::HipByt", &hipstr_0_8::HipByt::from(bytes));
-          #[cfg(feature = "smol-bytes_0_2")]
+          #[cfg(feature = "packvec_0_1")]
           {
             at_each_door!(
-              "smol_bytes::shared::Bytes",
-              &smol_bytes_0_2::shared::Bytes::copy_from_slice(bytes)
+              "packvec::Vec<u8>",
+              &crate::PackBytes::copy_from_slice(bytes)
             );
             at_each_door!(
-              "smol_bytes::compact::Bytes",
-              &smol_bytes_0_2::compact::Bytes::copy_from_slice(bytes)
+              "packvec::Vec<u8, U0>",
+              &crate::PackHeapBytes::copy_from_slice(bytes)
             );
           }
         }
@@ -530,15 +530,15 @@ macro_rules! dialect {
           "hipstr::HipByt",
           door::parse_document_from(&hipstr_0_8::HipByt::from(BAD)),
         );
-        #[cfg(feature = "smol-bytes_0_2")]
+        #[cfg(feature = "packvec_0_1")]
         {
           refused(
-            "smol_bytes::shared::Bytes",
-            door::parse_document_from(&smol_bytes_0_2::shared::Bytes::copy_from_slice(BAD)),
+            "packvec::Vec<u8>",
+            door::parse_document_from(&crate::PackBytes::copy_from_slice(BAD)),
           );
           refused(
-            "smol_bytes::compact::Bytes",
-            door::parse_document_from(&smol_bytes_0_2::compact::Bytes::copy_from_slice(BAD)),
+            "packvec::Vec<u8, U0>",
+            door::parse_document_from(&crate::PackHeapBytes::copy_from_slice(BAD)),
           );
         }
 
@@ -794,3 +794,31 @@ fn a_refused_source_produces_no_parse_for_anything_downstream() {
 
 dialect!(graphql, "graphql", smear::parser::graphql::lossless);
 dialect!(graphqlx, "graphqlx", smear::parser::graphqlx::lossless);
+
+// The four packvec sources every cell below takes: the byte vector and the UTF-8 handle, each at
+// the default budget, which keeps short texts inline, and at a zero budget, which keeps nothing
+// inline and so reads everything from shared storage.
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackBytes = packvec_0_1::Vec<u8>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapBytes = packvec_0_1::Vec<u8, packvec_0_1::typenum::U0>;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackText = packvec_0_1::Utf8Bytes;
+#[cfg(feature = "packvec_0_1")]
+#[allow(
+  dead_code,
+  reason = "each test target names the aliases its own cells use"
+)]
+type PackHeapText = packvec_0_1::Utf8Vec<packvec_0_1::typenum::U0>;

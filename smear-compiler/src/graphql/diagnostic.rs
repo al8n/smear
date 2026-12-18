@@ -157,7 +157,7 @@ impl core::fmt::Display for MergeConflict {
 ///   rendered or dropped before the request buffer's life ends, and must never cross an FFI
 ///   boundary raw. This is the right default for a Sans-I/O server that renders within the
 ///   request.
-/// - **Refcounted sources** (`smol-bytes`, `bytes`, `hipstr`'s owned states) make it **escaping**:
+/// - **Refcounted sources** (`packvec`, `bytes`, `hipstr`'s owned states) make it **escaping**:
 ///   `'static`, cheap to clone, and safe to hand to a caller with its own lifetime discipline.
 ///
 /// Choose the source type by whether diagnostics escape, not by what looks cheapest. `&[u8]` is

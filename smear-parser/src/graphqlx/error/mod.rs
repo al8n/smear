@@ -17,8 +17,9 @@ use tokora::{
   diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity},
   emitter::FromUnclosed,
   error::{
-    FullContainer, MaybeTerminal, MissingSyntax, MissingToken, SeparatedError, TooFew,
-    Unclosed as TokoraUnclosed, UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
+    FullContainer, MaybeTerminal, MissingSyntax, MissingToken, NonAssociativeChain, PrattStackFull,
+    SeparatedError, TooFew, Unclosed as TokoraUnclosed, UnexpectedEoLhs, UnexpectedEoRhs,
+    UnexpectedEot, UnexpectedToken as TokUnexpectedToken,
   },
   utils::Expected,
 };
@@ -142,6 +143,35 @@ pub enum Expectation {
   /// end of input names. It renders as nothing, so a message drops its "expected …" clause rather
   /// than naming a guess.
   Unspecified,
+  /// An operator or a `,`: what may follow an operand inside a `const { … }` block, where a `,`,
+  /// a closer, a `=>` or the end of input ends the expression and an operator continues it.
+  ///
+  /// Raised at a token that does neither, a second operand written beside the first among them, so
+  /// the message names what is missing between the two.
+  OperatorOrSeparator,
+  /// A `const { … }` block around the expression: what a schema position offers where its value
+  /// would be an expression, which only a block reads.
+  ///
+  /// Raised at the expression's first token: an operator's, or a `(`, at a value's head; and after
+  /// a value where no second value may follow, an operator's, a `>`, a `^` or a number written with
+  /// its `-`.
+  ConstBlock,
+  /// A `const { … }` block around a typed object at an item's end: what a constant's value and a
+  /// definition's default offer where a `{` follows the path at their top, which no typed object may
+  /// stand at.
+  ///
+  /// Raised at the `{`: behind type arguments wherever the item stands, and behind a bare path where
+  /// no query may begin after the item, at a type-system document's root and in a module's body.
+  BlockAtItemEnd,
+  /// The next item, since the default of an object or an input object is derived from its fields:
+  /// what follows an object's or an input object's body in place of a default.
+  ///
+  /// Raised at the `=`.
+  DerivedDefault,
+  /// A `:`, since a constant takes no type parameter: what follows a constant's name.
+  ///
+  /// Raised at a `<` behind the name.
+  ConstantColon,
 }
 
 /// What a message says was expected, as the object of "expected …": punctuation and keywords in
@@ -198,6 +228,16 @@ impl core::fmt::Display for Expectation {
       Self::Keyword(keyword) => write!(f, "`{keyword}`"),
       Self::Production(production) => f.write_str(production),
       Self::Unspecified => Ok(()),
+      Self::OperatorOrSeparator => f.write_str("an operator or `,`"),
+      Self::ConstBlock => f.write_str("a `const { … }` block around the expression"),
+      Self::BlockAtItemEnd => {
+        f.write_str("a `const { … }` block around a typed object at an item's end")
+      }
+      Self::DerivedDefault => f.write_str(
+        "the next item, since the default of an object or an input object is derived from its \
+         fields",
+      ),
+      Self::ConstantColon => f.write_str("`:`, since a constant takes no type parameter"),
     }
   }
 }
@@ -944,6 +984,55 @@ impl<S, Lang: ?Sized, Set: Clone + 'static> From<UnexpectedEot<usize, Lang, Set>
     } else {
       GraphqlxError::maybe_unexpected_token(None, Expectation::Unspecified, span).into()
     }
+  }
+}
+
+// THE FOUR REFUSALS OF TOKORA'S FLAT EXPRESSION DRIVER, which a `const { … }` block's expression is
+// read through, and whose signature bounds the error by a conversion from each. No parse of this
+// dialect raises one: the operand there declines only at a prefix operator, so the driver never
+// finds a term missing; the table writes no non-associative operator and no zero-token one; and
+// the bare mode stacks nothing. A missing operand routes on its terminal mark as the end of input
+// above does, and a full stack is terminal for every value, as tokora classifies it.
+impl<S, Lang: ?Sized> From<UnexpectedEoLhs<usize, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: UnexpectedEoLhs<usize, Lang>) -> Self {
+    missing_operand(err.offset(), err.is_terminal())
+  }
+}
+
+impl<S, Lang: ?Sized> From<UnexpectedEoRhs<usize, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: UnexpectedEoRhs<usize, Lang>) -> Self {
+    missing_operand(err.offset(), err.is_terminal())
+  }
+}
+
+impl<S, Lang: ?Sized> From<NonAssociativeChain<usize, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: NonAssociativeChain<usize, Lang>) -> Self {
+    let offset = err.offset();
+    GraphqlxError::maybe_unexpected_token(None, Expectation::Unspecified, Span::new(offset, offset))
+      .into()
+  }
+}
+
+impl<S, Lang: ?Sized> From<PrattStackFull<usize, Lang>> for GraphqlxErrors<S> {
+  #[inline]
+  fn from(err: PrattStackFull<usize, Lang>) -> Self {
+    let offset = err.offset();
+    GraphqlxError::terminal_end_of_input(Span::new(offset, offset)).into()
+  }
+}
+
+/// An operand the expression driver found missing at `offset`: the end of input that stands in
+/// for a scanner's stop where `terminal` holds, and otherwise a refusal against a constant value.
+#[inline]
+fn missing_operand<S>(offset: usize, terminal: bool) -> GraphqlxErrors<S> {
+  let span = Span::new(offset, offset);
+  if terminal {
+    GraphqlxError::terminal_end_of_input(span).into()
+  } else {
+    GraphqlxError::maybe_unexpected_token(None, Expectation::ConstInputValue, span).into()
   }
 }
 

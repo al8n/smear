@@ -39,24 +39,14 @@ const SOURCES: &[Row] = &[
   ("HipByt<'_>", "hipstr_0_8::HipByt<'h>", Some("hipstr_0_8")),
   ("HipStr<'_>", "hipstr_0_8::HipStr<'h>", Some("hipstr_0_8")),
   (
-    "smol_bytes_0_2::shared::Bytes",
-    "smol_bytes_0_2::shared::Bytes",
-    Some("smol-bytes_0_2"),
+    "packvec_0_1::Vec<u8, S>",
+    "packvec_0_1::Vec<u8, S>",
+    Some("packvec_0_1"),
   ),
   (
-    "smol_bytes_0_2::compact::Bytes",
-    "smol_bytes_0_2::compact::Bytes",
-    Some("smol-bytes_0_2"),
-  ),
-  (
-    "smol_bytes_0_2::Utf8Bytes",
-    "smol_bytes_0_2::Utf8Bytes",
-    Some("smol-bytes_0_2"),
-  ),
-  (
-    "smol_bytes_0_2::compact::Utf8Bytes",
-    "smol_bytes_0_2::compact::Utf8Bytes",
-    Some("smol-bytes_0_2"),
+    "packvec_0_1::Utf8Vec<S>",
+    "packvec_0_1::Utf8Vec<S>",
+    Some("packvec_0_1"),
   ),
   ("BStr", "bstr_1::BStr", Some("bstr_1")),
 ];
@@ -212,12 +202,17 @@ fn layer_entries(file: &str) -> Vec<Entry> {
       attributes.push(String::from(line));
       continue;
     }
-    // An entry is `<generics> source;`. The source starts after the first `> `: an entry's
-    // generics are lifetimes, which hold no `>`.
+    // An entry is `<lifetimes> {type parameters} source;`, the braces optional. The source starts
+    // after the first `> `: an entry's lifetimes hold no `>`. The braced parameters are the
+    // impl's own, which the source names, so they are skipped to the `} ` that closes them.
     let entry = line
       .strip_prefix('<')
       .and_then(|rest: &str| rest.split_once("> "))
-      .and_then(|(_, source): (&str, &str)| source.strip_suffix(';'));
+      .map(|(_, rest): (&str, &str)| match rest.strip_prefix('{') {
+        Some(braced) => braced.split_once("} ").map_or(rest, |(_, source)| source),
+        None => rest,
+      })
+      .and_then(|source: &str| source.strip_suffix(';'));
     let Some(source) = entry else {
       panic!("{file}: {line:?} is neither an attribute nor an entry of the list");
     };
@@ -274,7 +269,7 @@ fn the_lexer_reads_exactly_the_sources_of_the_table() {
     found, expected,
     "the lexer's `DelegateStringError` impls are not the table's sources, in the lexer's order"
   );
-  assert_eq!(found.len(), 10, "ten sources");
+  assert_eq!(found.len(), 8, "eight sources");
 }
 
 #[test]

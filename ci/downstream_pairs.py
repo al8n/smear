@@ -119,7 +119,7 @@ EQ_TWIN = {
   ("smear-compiler", "graphqlx"): "analysis",
 }
 
-# A PURE ALIAS IS NOT A PAIR. A dependency's feature is versioned — `bytes_1`, `smol-bytes_0_2` —
+# A PURE ALIAS IS NOT A PAIR. A dependency's feature is versioned — `bytes_1`, `packvec_0_1` —
 # and the unversioned name is a feature that does nothing but turn the versioned one on:
 # `bytes = ["bytes_1"]`. It carries no state of its own, so there is nothing for a witness to say
 # about it: enabling the alias on a member turns its versioned feature on, which is the pair

@@ -1,0 +1,414 @@
+Root@0..403
+  Document@0..403
+    InputObjectTypeDefinition@0..402
+      Name@0..5 "input"
+      Space@5..6 " "
+      DefinitionName@6..17
+        Name@6..16 "Aggregates"
+        Space@16..17 " "
+      InputFieldsDefinition@17..402
+        LBrace@17..18 "{"
+        Newline@18..19 "\n"
+        Space@19..20 " "
+        Space@20..21 " "
+        InputValueDefinition@21..52
+          Name@21..25 "pair"
+          Colon@25..26 ":"
+          Space@26..27 " "
+          DefinitionTypePath@27..29
+            Path@27..29
+              Name@27..28 "T"
+              Space@28..29 " "
+          DefaultValue@29..49
+            Equal@29..30 "="
+            Space@30..31 " "
+            ConstBlock@31..49
+              Name@31..36 "const"
+              Space@36..37 " "
+              LBrace@37..38 "{"
+              Space@38..39 " "
+              Expression@39..48
+                ListValue@39..47
+                  LBracket@39..40 "["
+                  Expression@40..42
+                    EnumValue@40..42
+                      Path@40..42
+                        Name@40..42 "KB"
+                  Separator@42..43 ","
+                  Space@43..44 " "
+                  Expression@44..46
+                    EnumValue@44..46
+                      Path@44..46
+                        Name@44..46 "KB"
+                  RBracket@46..47 "]"
+                Space@47..48 " "
+              RBrace@48..49 "}"
+          Newline@49..50 "\n"
+          Space@50..51 " "
+          Space@51..52 " "
+        InputValueDefinition@52..86
+          Name@52..60 "trailing"
+          Colon@60..61 ":"
+          Space@61..62 " "
+          DefinitionTypePath@62..64
+            Path@62..64
+              Name@62..63 "T"
+              Space@63..64 " "
+          DefaultValue@64..83
+            Equal@64..65 "="
+            Space@65..66 " "
+            ConstBlock@66..83
+              Name@66..71 "const"
+              Space@71..72 " "
+              LBrace@72..73 "{"
+              Space@73..74 " "
+              Expression@74..82
+                ListValue@74..81
+                  LBracket@74..75 "["
+                  Expression@75..76
+                    IntValue@75..76
+                      Int@75..76 "1"
+                  Separator@76..77 ","
+                  Space@77..78 " "
+                  Expression@78..79
+                    IntValue@78..79
+                      Int@78..79 "2"
+                  Separator@79..80 ","
+                  RBracket@80..81 "]"
+                Space@81..82 " "
+              RBrace@82..83 "}"
+          Newline@83..84 "\n"
+          Space@84..85 " "
+          Space@85..86 " "
+        InputValueDefinition@86..124
+          Name@86..93 "members"
+          Colon@93..94 ":"
+          Space@94..95 " "
+          DefinitionTypePath@95..97
+            Path@95..97
+              Name@95..96 "T"
+              Space@96..97 " "
+          DefaultValue@97..121
+            Equal@97..98 "="
+            Space@98..99 " "
+            ConstBlock@99..121
+              Name@99..104 "const"
+              Space@104..105 " "
+              LBrace@105..106 "{"
+              Space@106..107 " "
+              Expression@107..120
+                SetValue@107..119
+                  Name@107..110 "set"
+                  Bang@110..111 "!"
+                  LBrace@111..112 "{"
+                  Space@112..113 " "
+                  Expression@113..114
+                    IntValue@113..114
+                      Int@113..114 "1"
+                  Separator@114..115 ","
+                  Space@115..116 " "
+                  Expression@116..118
+                    IntValue@116..117
+                      Int@116..117 "2"
+                    Space@117..118 " "
+                  RBrace@118..119 "}"
+                Space@119..120 " "
+              RBrace@120..121 "}"
+          Newline@121..122 "\n"
+          Space@122..123 " "
+          Space@123..124 " "
+        InputValueDefinition@124..174
+          Name@124..129 "table"
+          Colon@129..130 ":"
+          Space@130..131 " "
+          DefinitionTypePath@131..133
+            Path@131..133
+              Name@131..132 "T"
+              Space@132..133 " "
+          DefaultValue@133..171
+            Equal@133..134 "="
+            Space@134..135 " "
+            ConstBlock@135..171
+              Name@135..140 "const"
+              Space@140..141 " "
+              LBrace@141..142 "{"
+              Space@142..143 " "
+              Expression@143..170
+                MapValue@143..169
+                  Name@143..146 "map"
+                  Bang@146..147 "!"
+                  LBrace@147..148 "{"
+                  Space@148..149 " "
+                  MapEntry@149..157
+                    Expression@149..153
+                      StringValue@149..152
+                        InlineString@149..152 "\"a\""
+                      Space@152..153 " "
+                    FatArrow@153..155 "=>"
+                    Space@155..156 " "
+                    Expression@156..157
+                      IntValue@156..157
+                        Int@156..157 "1"
+                  Separator@157..158 ","
+                  Space@158..159 " "
+                  MapEntry@159..168
+                    Expression@159..163
+                      StringValue@159..162
+                        InlineString@159..162 "\"b\""
+                      Space@162..163 " "
+                    FatArrow@163..165 "=>"
+                    Space@165..166 " "
+                    Expression@166..168
+                      IntValue@166..167
+                        Int@166..167 "2"
+                      Space@167..168 " "
+                  RBrace@168..169 "}"
+                Space@169..170 " "
+              RBrace@170..171 "}"
+          Newline@171..172 "\n"
+          Space@172..173 " "
+          Space@173..174 " "
+        InputValueDefinition@174..212
+          Name@174..179 "point"
+          Colon@179..180 ":"
+          Space@180..181 " "
+          DefinitionTypePath@181..183
+            Path@181..183
+              Name@181..182 "T"
+              Space@182..183 " "
+          DefaultValue@183..209
+            Equal@183..184 "="
+            Space@184..185 " "
+            ConstBlock@185..209
+              Name@185..190 "const"
+              Space@190..191 " "
+              LBrace@191..192 "{"
+              Space@192..193 " "
+              Expression@193..208
+                ObjectValue@193..207
+                  LBrace@193..194 "{"
+                  Space@194..195 " "
+                  ObjectField@195..199
+                    Name@195..196 "x"
+                    Colon@196..197 ":"
+                    Space@197..198 " "
+                    Expression@198..199
+                      IntValue@198..199
+                        Int@198..199 "1"
+                  Separator@199..200 ","
+                  Space@200..201 " "
+                  ObjectField@201..206
+                    Name@201..202 "y"
+                    Colon@202..203 ":"
+                    Space@203..204 " "
+                    Expression@204..206
+                      IntValue@204..205
+                        Int@204..205 "2"
+                      Space@205..206 " "
+                  RBrace@206..207 "}"
+                Space@207..208 " "
+              RBrace@208..209 "}"
+          Newline@209..210 "\n"
+          Space@210..211 " "
+          Space@211..212 " "
+        InputValueDefinition@212..249
+          Name@212..217 "mixed"
+          Colon@217..218 ":"
+          Space@218..219 " "
+          DefinitionTypePath@219..221
+            Path@219..221
+              Name@219..220 "T"
+              Space@220..221 " "
+          DefaultValue@221..246
+            Equal@221..222 "="
+            Space@222..223 " "
+            ConstBlock@223..246
+              Name@223..228 "const"
+              Space@228..229 " "
+              LBrace@229..230 "{"
+              Space@230..231 " "
+              Expression@231..245
+                ListValue@231..244
+                  LBracket@231..232 "["
+                  Expression@232..235
+                    EnumValue@232..235
+                      Path@232..235
+                        Name@232..235 "RED"
+                  Separator@235..236 ","
+                  Space@236..237 " "
+                  Expression@237..243
+                    ObjectValue@237..243
+                      LBrace@237..238 "{"
+                      ObjectField@238..242
+                        Name@238..239 "a"
+                        Colon@239..240 ":"
+                        Space@240..241 " "
+                        Expression@241..242
+                          IntValue@241..242
+                            Int@241..242 "1"
+                      RBrace@242..243 "}"
+                  RBracket@243..244 "]"
+                Space@244..245 " "
+              RBrace@245..246 "}"
+          Newline@246..247 "\n"
+          Space@247..248 " "
+          Space@248..249 " "
+        InputValueDefinition@249..286
+          Name@249..255 "rooted"
+          Colon@255..256 ":"
+          Space@256..257 " "
+          DefinitionTypePath@257..259
+            Path@257..259
+              Name@257..258 "T"
+              Space@258..259 " "
+          DefaultValue@259..283
+            Equal@259..260 "="
+            Space@260..261 " "
+            ConstBlock@261..283
+              Name@261..266 "const"
+              Space@266..267 " "
+              LBrace@267..268 "{"
+              Space@268..269 " "
+              Expression@269..282
+                ListValue@269..281
+                  LBracket@269..270 "["
+                  Expression@270..271
+                    EnumValue@270..271
+                      Path@270..271
+                        Name@270..271 "A"
+                  Separator@271..272 ","
+                  Space@272..273 " "
+                  Expression@273..280
+                    EnumValue@273..280
+                      Path@273..280
+                        Caret@273..274 "^"
+                        PathSeparator@274..276 "::"
+                        Name@276..277 "b"
+                        PathSeparator@277..279 "::"
+                        Name@279..280 "C"
+                  RBracket@280..281 "]"
+                Space@281..282 " "
+              RBrace@282..283 "}"
+          Newline@283..284 "\n"
+          Space@284..285 " "
+          Space@285..286 " "
+        InputValueDefinition@286..325
+          Name@286..291 "named"
+          Colon@291..292 ":"
+          Space@292..293 " "
+          DefinitionTypePath@293..295
+            Path@293..295
+              Name@293..294 "T"
+              Space@294..295 " "
+          DefaultValue@295..322
+            Equal@295..296 "="
+            Space@296..297 " "
+            ConstBlock@297..322
+              Name@297..302 "const"
+              Space@302..303 " "
+              LBrace@303..304 "{"
+              Space@304..305 " "
+              Expression@305..321
+                ListValue@305..320
+                  LBracket@305..306 "["
+                  Expression@306..311
+                    EnumValue@306..311
+                      Path@306..311
+                        Name@306..311 "const"
+                  Separator@311..312 ","
+                  Space@312..313 " "
+                  Expression@313..319
+                    ObjectValue@313..319
+                      LBrace@313..314 "{"
+                      ObjectField@314..318
+                        Name@314..315 "a"
+                        Colon@315..316 ":"
+                        Space@316..317 " "
+                        Expression@317..318
+                          IntValue@317..318
+                            Int@317..318 "1"
+                      RBrace@318..319 "}"
+                  RBracket@319..320 "]"
+                Space@320..321 " "
+              RBrace@321..322 "}"
+          Newline@322..323 "\n"
+          Space@323..324 " "
+          Space@324..325 " "
+        InputValueDefinition@325..361
+          Name@325..330 "blobs"
+          Colon@330..331 ":"
+          Space@331..332 " "
+          DefinitionTypePath@332..334
+            Path@332..334
+              Name@332..333 "T"
+              Space@333..334 " "
+          DefaultValue@334..358
+            Equal@334..335 "="
+            Space@335..336 " "
+            ConstBlock@336..358
+              Name@336..341 "const"
+              Space@341..342 " "
+              LBrace@342..343 "{"
+              Space@343..344 " "
+              Expression@344..357
+                ListValue@344..356
+                  LBracket@344..345 "["
+                  Expression@345..349
+                    BytesValue@345..349
+                      PrefixedString@345..349 "b\"x\""
+                  Separator@349..350 ","
+                  Space@350..351 " "
+                  Expression@351..355
+                    BytesValue@351..355
+                      PrefixedString@351..355 "b\"y\""
+                  RBracket@355..356 "]"
+                Space@356..357 " "
+              RBrace@357..358 "}"
+          Newline@358..359 "\n"
+          Space@359..360 " "
+          Space@360..361 " "
+        InputValueDefinition@361..401
+          Name@361..366 "inner"
+          Colon@366..367 ":"
+          Space@367..368 " "
+          DefinitionTypePath@368..370
+            Path@368..370
+              Name@368..369 "T"
+              Space@369..370 " "
+          DefaultValue@370..400
+            Equal@370..371 "="
+            Space@371..372 " "
+            ConstBlock@372..400
+              Name@372..377 "const"
+              Space@377..378 " "
+              LBrace@378..379 "{"
+              Space@379..380 " "
+              Expression@380..399
+                ListValue@380..398
+                  LBracket@380..381 "["
+                  Expression@381..392
+                    ConstBlock@381..392
+                      Name@381..386 "const"
+                      Space@386..387 " "
+                      LBrace@387..388 "{"
+                      Space@388..389 " "
+                      Expression@389..391
+                        IntValue@389..390
+                          Int@389..390 "1"
+                        Space@390..391 " "
+                      RBrace@391..392 "}"
+                  Separator@392..393 ","
+                  Space@393..394 " "
+                  Expression@394..397
+                    ParenValue@394..397
+                      LParen@394..395 "("
+                      Expression@395..396
+                        IntValue@395..396
+                          Int@395..396 "2"
+                      RParen@396..397 ")"
+                  RBracket@397..398 "]"
+                Space@398..399 " "
+              RBrace@399..400 "}"
+          Newline@400..401 "\n"
+        RBrace@401..402 "}"
+    Newline@402..403 "\n"

@@ -71,7 +71,7 @@ absent, it is absent — not partial.
 | §5 Validation | All 30 executable-document rules. Introspection can be switched off too, by an opt-in policy rule that is not a draft rule: `Rule::NoSchemaIntrospection`, which `RuleSet::ALL` leaves out |
 | §6 Execution | **All three operations, behind the non-default `proto` feature.** `smear::proto`'s Sans-I/O executor does collect, coerce arguments, complete, resolve abstract types and propagate nulls. §6.2.2's serial mutation is structural rather than a contract — the top-level fields are withheld from `poll_resolve` rather than queued — and §6.2.3's subscription is a third value of the same at-most-one operation-kind phase, not a second type: `start` runs §6.2.3.1 and hands the driver the one source field to resolve into an event stream, each event it pushes back is one whole execution, and §6.2.3.2's one-result-per-event ordering is owned by the intake. What is still absent is the transport: the crate owns no stream, no clock and no timers, so the connection state machine and backpressure a long-lived operation needs live in a driver |
 | §7 Response | **The tree, and the document written from it.** A finished execution hands back the response as a walkable tree, and its field errors carry §7.1.2's `path` and `locations`; `smear::diagnostic` carries the same response paths for a consumer that has no executor. All three of §7.1's result kinds are modelled — §7.1.1's execution result; §7.1.3's request error result as a distinct type with no `data` accessor at all, whose non-empty `errors` lists the executor's own §6.1 refusal or the driver's request errors — the syntax errors, validation failures and variable coercion failures raised where no executor exists, each a `RequestError` carrying its message, its §7.1.6 `locations` and its own `extensions`, built directly or from any `Diagnose`, under three ceilings of their own (`max_request_errors`, `max_request_error_message_bytes`, `max_request_error_locations`); and §7.1.2's response stream as the state of a running subscription rather than a container, because a crate that owns no stream cannot hold one. The response map's third entry is there too — the driver attaches a §7.1.7 *Extensions* map, a container that cannot hold a non-map, cannot grow past `max_extension_entries` or `max_extension_key_bytes`, and cannot be attached outside the one phase a response could carry it in; the executor hands the values back unread, at both of §7.1.7's sites. The per-*error* `extensions` of §7.1.6's error result format is carried in the same container, on a field error the driver reports through `handle_field_error_with` and on a driver's request error entry — which settles what [#126] had reserved here — while an error the executor raises carries none, field error and §6.1 refusal alike. `graphql-proto`'s `json` module, which `smear` re-exports as `smear::json` behind the same feature, writes both result kinds as §7.2.1 JSON, each error's `locations` and `extensions` included; serialising a driver's leaf stays the driver's, so the leaf is written by the value's own `WriteJson` or by a closure the driver passes |
-| GraphQLx schemas | Analyzed by `smear::analysis`, behind the non-default `analysis` feature: 39 codes of the analyzer's own family, `smear::graphqlx`, one of them reported only by the rule a backend composes, and 68 of GraphQL's, `smear::schema`, listed in `DiagnosticKind::ALL` and `graphqlx::schema::ALL`. On every GraphQL document of smear's corpora, given as one `Flat` package, it gives the schema builder's verdict, but for three capacity ceilings of GraphQL's builder, which GraphQLx has only as `Limits` a consumer tightens to them; a differential test holds that code by code, lists each count it lets differ, and holds that under those limits the analyzer refuses each document the builder refuses for a ceiling |
+| GraphQLx schemas | Parsed in full by both layers: constants, type aliases, a field's and a definition's default, and a union's members as types among the rest. Analyzed by `smear::analysis`, behind the non-default `analysis` feature: 39 codes of the analyzer's own family, `smear::graphqlx`, one of them reported only by the rule a backend composes, and 68 of GraphQL's, `smear::schema`, listed in `DiagnosticKind::ALL` and `graphqlx::schema::ALL`. On every GraphQL document of smear's corpora, given as one `Flat` package, it gives the schema builder's verdict, but for three capacity ceilings of GraphQL's builder, which GraphQLx has only as `Limits` a consumer tightens to them; a differential test holds that code by code, lists each count it lets differ, and holds that under those limits the analyzer refuses each document the builder refuses for a ceiling. Those five forms it gives no meaning yet, and reports each as `smear::graphqlx::unknown-item` |
 
 Both counts are enumerable rather than asserted. `Rule::ALL` holds 33 entries — the 29 §5 rules that
 need a runtime check, three non-specification resource budgets, and the opt-in policy rule that
@@ -136,8 +136,8 @@ than "nothing was looking".
 ### A source type you choose — on both halves of the parser
 
 The syntactic doors are generic over the source type: `&str`, `&[u8]`, `bytes::Bytes`,
-`bstr::BStr`, `hipstr::{HipStr, HipByt}`, smol-bytes 0.2's shared and compact `Bytes` and
-`Utf8Bytes`, or your own. Pick a `Send + Sync + 'static` one and the AST becomes
+`bstr::BStr`, `hipstr::{HipStr, HipByt}`, packvec 0.1's `Vec<u8>` and `Utf8Vec` at any inline
+budget, or your own. Pick a `Send + Sync + 'static` one and the AST becomes
 `Send + Sync + 'static` with it, which is what makes parallel schema compilation and batched query
 processing straightforward.
 
@@ -384,23 +384,23 @@ parser cannot exist without it, and a gate that can only ever be on is not a gat
 | `bytes_1` | Support the `bytes::Bytes` source type, from `bytes` 1. Implies no tier | |
 | `bstr_1` | Support the `bstr::BStr` source type, from `bstr` 1. Implies no tier | |
 | `hipstr_0_8` | Support the `hipstr::{HipStr, HipByt}` source types, from `hipstr` 0.8. Implies no tier | |
-| `smol-bytes_0_2` | Support the smol-bytes 0.2 `smol_bytes::{Bytes, Utf8Bytes}` and `smol_bytes::compact::{Bytes, Utf8Bytes}` source types. Implies no tier | |
+| `packvec_0_1` | Support the packvec 0.1 `packvec::{Vec<u8, S>, Utf8Vec<S>}` source types, at any inline budget `S`. Implies no tier | |
 | `lossless-coverage` | Per-node-kind hit counters for the lossless gates. Implies `rowan_0_17` | |
 | `test-support` | The lossless suites' `test_support` scaffolding, and with `analysis` the analyzer's `test_support`, a hidden door to its model builder, and to analyses of the models it builds, for `smear`'s own tests. Not API | |
 
 No feature but `default` switches a tier on: not a capability (`graphql`, `graphqlx`, `parser`,
 `validator`, `proto`, `introspection`, `analysis`, …), and not a dependency feature, although
-`bytes_1`, `hipstr_0_8` and `smol-bytes_0_2` bring in a crate that links `alloc` on its own. So a
+`bytes_1` and `hipstr_0_8` bring in a crate that links `alloc` on its own. So a
 `default-features = false` consumer names `std` or `alloc` itself, and names `std` beside
 `rowan_0_17`, because the lossless tower is written against the standard library.
 
 A tier brings two crates of its own, and "adds no third-party dependency" above is measured against
 them: on a target with pointer-width atomics, `smear-compiler`'s schema layer holds the text it
-shares with `proto` in smol-bytes 0.2, which brings `bytes` 1. With no tier, neither is compiled.
+shares with `proto` in packvec 0.1, which brings `typenum` 1. With no tier, neither is compiled.
 
 The five dependency features carry the major of the crate they enable, and the dependency is named
 the same way, so a second major of one of them can be added beside it. The unversioned names —
-`bytes`, `bstr`, `hipstr`, `smol-bytes` and `rowan` — are aliases for the current version: each
+`bytes`, `bstr`, `hipstr`, `packvec` and `rowan` — are aliases for the current version: each
 enables its versioned feature and nothing else.
 
 A lexer-only consumer — a syntax highlighter, a formatter front-end, token-level tooling — turns the

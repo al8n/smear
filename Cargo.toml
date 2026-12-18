@@ -88,10 +88,16 @@ rust-version = "1.95"
 [workspace.dependencies]
 bstr_1 = { package = "bstr", version = "1", default-features = false }
 bytes_1 = { package = "bytes", version = "1", default-features = false }
-smol-bytes_0_2 = { package = "smol-bytes", version = "0.2", default-features = false }
+packvec_0_1 = { package = "packvec", version = "0.1", default-features = false }
 derive_more = { version = "2", default-features = false, features = ["unwrap", "is_variant", "try_unwrap", "from", "into", "deref", "deref_mut", "as_ref", "display"] }
 
-tokora = { version = "0.13.2", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
+# smear follows tokora's `main` branch until tokora 0.14 is on crates.io, by the owner's decision of
+# 2026-12-17, so that tokora's open work can merge before 0.14 is released; this row then returns to
+# a registry `version`. No `version` key sits beside `git`, on purpose: with one, `cargo publish`
+# would drop the git source and verify each package against the registry release that key names,
+# not the code every build here uses. Without one, it refuses to package, which is right while the
+# branch dependency stands.
+tokora = { git = "https://github.com/al8n/tokora", branch = "main", default-features = false, features = ["logos", "unstable-raw", "combinators"] }
 
 paste = "1"
 thiserror = { version = "2", default-features = false }

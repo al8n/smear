@@ -284,10 +284,10 @@ fn unterminated(errs: Option<LexemeErrors<StringError<u8>>>) -> StringErrors<u8>
 ///
 /// # `CHECK_UTF8`
 ///
-/// `false` for a text source (`str`, `HipStr`, smol-bytes' `Utf8Bytes`), whose slices are UTF-8
+/// `false` for a text source (`str`, `HipStr`, packvec's `Utf8Vec`), whose slices are UTF-8
 /// by type: the loop is the plain four-needle scan and pays nothing for the rule below.
 ///
-/// `true` for a byte source (`[u8]`, `Bytes`, `BStr`, `HipByt`, smol-bytes' `Bytes`), whose
+/// `true` for a byte source (`[u8]`, `Bytes`, `BStr`, `HipByt`, packvec's `Vec<u8, _>`), whose
 /// string literals must be well-formed UTF-8 (smear#246). The scan also stops at every
 /// non-ASCII byte, measures the maximal non-ASCII run there and checks it with
 /// [`core::str::from_utf8`]. A run is checked whole and alone: no UTF-8 sequence

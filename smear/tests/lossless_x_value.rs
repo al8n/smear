@@ -17,7 +17,9 @@ use smear::parser::graphqlx::{
     ty::test_support::{
       parse_path, parse_path_or_recover, parse_type_generics, parse_type_path, parse_type_ref,
     },
-    value::test_support::{parse_const_value, parse_default_value, parse_map_entry, parse_value},
+    value::test_support::{
+      parse_const_value, parse_default_value, parse_map_entry, parse_schema_value, parse_value,
+    },
   },
 };
 
@@ -176,14 +178,15 @@ fn a_root_sigil_opens_a_rooted_enum_value() {
     );
   }
 
-  // A `::` roots nothing: it only joins, so a value that starts with one is junk in front of the
-  // name after it.
+  // A `::` roots nothing: it only joins, so a value that starts with one is refused at the `::`,
+  // `leading-path-separator` as the syntactic layer reports it, the `::` alone in an `Error` node,
+  // and the path behind it read as the value.
   let parse = parse_value("::ns::Colour");
   assert!(parse.has_errors(), "a leading `::` must report");
   assert_eq!(
     kinds!(parse_value, "::ns::Colour"),
-    vec![K::Root, K::Error],
-    "the leading `::` is recovered as junk, not opened as a path"
+    vec![K::Root, K::Error, K::EnumValue, K::Path],
+    "the leading `::` is taken alone, and the path behind it read"
   );
   assert_eq!(text!(parse_value, "::ns::Colour"), "::ns::Colour");
 }
@@ -401,6 +404,261 @@ fn constness_reaches_every_nested_value_position() {
   }
 }
 
+/// A schema position reads what an executable document's constant position reads, until a form of
+/// its own is written: the same tree, and a variable reported at every depth as there.
+#[test]
+fn a_schema_position_answers_as_a_constant_one_does() {
+  for src in [
+    "$x",
+    "[$x]",
+    "{a: $x}",
+    "set!{ $x }",
+    "map!{ $x => 1 }",
+    "map!{ 1 => $x }",
+    "[1, 'c', {a: ^::b::C}]",
+  ] {
+    assert_eq!(
+      kinds!(parse_schema_value, src),
+      kinds!(parse_const_value, src),
+      "{src}: the two flavours build one tree"
+    );
+    assert_eq!(text!(parse_schema_value, src), src);
+    assert_eq!(
+      parse_schema_value(src).has_errors(),
+      parse_const_value(src).has_errors(),
+      "{src}: the two flavours report alike"
+    );
+  }
+  assert!(parse_schema_value("{a: $x}").has_errors());
+  assert!(!parse_schema_value("[1, 'c', {a: ^::b::C}]").has_errors());
+}
+
+#[test]
+fn a_schema_position_reads_the_typed_forms_and_a_constant_one_does_not() {
+  // A typed object holds its fields directly, after a type path that is always there.
+  assert_eq!(
+    kinds!(parse_schema_value, "P { x: 1 }"),
+    vec![
+      K::Root,
+      K::TypedObjectValue,
+      K::TypePath,
+      K::Path,
+      K::ObjectField,
+      K::IntValue
+    ]
+  );
+  assert_eq!(
+    kinds!(parse_schema_value, "Box<i32> {}"),
+    vec![
+      K::Root,
+      K::TypedObjectValue,
+      K::TypePath,
+      K::Path,
+      K::TypeGenerics,
+      K::DefinitionTypePath,
+      K::Path
+    ]
+  );
+  assert_eq!(
+    kinds!(parse_schema_value, "Url(\"x\")"),
+    vec![K::Root, K::TypedValue, K::TypePath, K::Path, K::StringValue]
+  );
+  // The next significant token decides, whatever trivia stands before it.
+  assert_eq!(
+    kinds!(parse_schema_value, "P # c\n { x: 1 }"),
+    kinds!(parse_schema_value, "P { x: 1 }")
+  );
+  // The corner: one element here, two in an executable document's constant position.
+  assert_eq!(
+    kinds!(parse_schema_value, "[RED {a: 1}]"),
+    vec![
+      K::Root,
+      K::ListValue,
+      K::TypedObjectValue,
+      K::TypePath,
+      K::Path,
+      K::ObjectField,
+      K::IntValue
+    ]
+  );
+  assert_eq!(
+    kinds!(parse_const_value, "[RED {a: 1}]"),
+    vec![
+      K::Root,
+      K::ListValue,
+      K::EnumValue,
+      K::Path,
+      K::ObjectValue,
+      K::ObjectField,
+      K::IntValue
+    ]
+  );
+  for src in [
+    "P { x: 1 }",
+    "Box<i32> {}",
+    "Url(\"x\")",
+    "[RED {a: 1}]",
+    "^::a::P { x: 1 }",
+  ] {
+    assert!(!parse_schema_value(src).has_errors(), "{src}");
+    assert_eq!(text!(parse_schema_value, src), src);
+  }
+  // Type arguments that open neither bracket: one report, and a typed object with no body.
+  let bodiless = parse_schema_value("Box<i32>");
+  assert_eq!(bodiless.diagnostics().len(), 1);
+  assert_eq!(
+    kinds!(parse_schema_value, "Box<i32>"),
+    vec![
+      K::Root,
+      K::TypedObjectValue,
+      K::TypePath,
+      K::Path,
+      K::TypeGenerics,
+      K::DefinitionTypePath,
+      K::Path
+    ]
+  );
+}
+
+/// The children of the first node of `kind` in `src`'s tree, read as a schema position reads it,
+/// each a node's kind or a token's, trivia kept.
+fn children_of(src: &str, kind: K) -> Vec<K> {
+  parse_schema_value(src)
+    .syntax()
+    .descendants()
+    .find(|node| node.kind() == kind)
+    .unwrap_or_else(|| panic!("{src}: no {kind:?}"))
+    .children_with_tokens()
+    .map(|element| element.kind())
+    .collect()
+}
+
+#[test]
+fn an_expressions_operators_are_its_token_children_in_written_order() {
+  for (src, children) in [
+    (
+      "const { 6 * 7 }",
+      vec![
+        K::IntValue,
+        K::Space,
+        K::Asterisk,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    (
+      "const { -1 + 2 }",
+      vec![
+        K::Minus,
+        K::IntValue,
+        K::Space,
+        K::Plus,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    (
+      "const { - - 1 }",
+      vec![
+        K::Minus,
+        K::Space,
+        K::Minus,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    ("const { !!A }", vec![K::Bang, K::Bang, K::EnumValue]),
+    // A path keeps the trivia behind it, which its own read for a `::` crossed.
+    (
+      "const { HOUR-1 }",
+      vec![K::EnumValue, K::Minus, K::IntValue, K::Space],
+    ),
+    (
+      "const { HOUR -1 }",
+      vec![K::EnumValue, K::Minus, K::IntValue, K::Space],
+    ),
+    (
+      "const { HOUR - 1 }",
+      vec![K::EnumValue, K::Minus, K::Space, K::IntValue, K::Space],
+    ),
+    (
+      "const { a ^ ^::b::C }",
+      vec![K::EnumValue, K::Caret, K::Space, K::EnumValue],
+    ),
+    (
+      "const { (1 + 2) * 3 }",
+      vec![
+        K::ParenValue,
+        K::Space,
+        K::Asterisk,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    (
+      "const { 1 << 2 >> 3 }",
+      vec![
+        K::IntValue,
+        K::Space,
+        K::Shl,
+        K::Space,
+        K::IntValue,
+        K::Space,
+        K::Shr,
+        K::Space,
+        K::IntValue,
+        K::Space,
+      ],
+    ),
+    ("const {-1}", vec![K::Minus, K::IntValue]),
+  ] {
+    assert!(!parse_schema_value(src).has_errors(), "{src}");
+    assert_eq!(text!(parse_schema_value, src), src);
+    assert_eq!(children_of(src, K::Expression), children, "{src}");
+  }
+}
+
+#[test]
+fn a_comment_between_an_operand_and_its_operator_stays_in_the_expression() {
+  let src = "const { 1 # c\n + 2 }";
+  assert!(!parse_schema_value(src).has_errors());
+  assert_eq!(
+    children_of(src, K::Expression),
+    vec![
+      K::IntValue,
+      K::Space,
+      K::Comment,
+      K::Newline,
+      K::Space,
+      K::Plus,
+      K::Space,
+      K::IntValue,
+      K::Space,
+    ]
+  );
+}
+
+#[test]
+fn the_comma_after_a_block_of_operators_in_a_list_is_trivia() {
+  let src = "[const { 1 + 2 }, 3]";
+  assert!(!parse_schema_value(src).has_errors());
+  assert_eq!(
+    children_of(src, K::ListValue),
+    vec![
+      K::LBracket,
+      K::ConstBlock,
+      K::Comma,
+      K::Space,
+      K::IntValue,
+      K::RBracket,
+    ]
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Divergences 2, 3, 4 — paths, generics and type references.
 // ---------------------------------------------------------------------------------------------
@@ -607,8 +865,9 @@ fn junk_inside_a_list_is_attributed_to_an_error_node() {
 /// What the depth counting buys, measured both ways: with the pair, the junk `<2>` is **one**
 /// `Error` node; without it, `<` is neutral, the `2` behind it is a depth-zero sync point, and the
 /// same source becomes `Error("<")`, a real `IntValue`, and `Error(">")` — three nodes, one of them
-/// a value the grammar never admitted. The nested form is sharper still: `<<2>>` becomes
-/// `Error("<<")`, an `IntValue` and **two** `Error`s.
+/// a value the grammar never admitted. The nested form is sharper still: `< <2> >` becomes
+/// `Error("< <")`, an `IntValue` and **two** `Error`s. Its `<` are apart because `<<` is one token,
+/// a shift.
 ///
 /// The byte-for-byte text is identical under both, which is why no round-trip gate can see this.
 #[test]
@@ -619,7 +878,7 @@ fn a_skipped_region_counts_angle_depth_like_every_other_pair() {
     "the whole `<2>` is one skipped region, not three"
   );
   assert_eq!(
-    kinds!(parse_value, "[1, <<2>>, 3]"),
+    kinds!(parse_value, "[1, < <2> >, 3]"),
     vec![K::Root, K::ListValue, K::IntValue, K::Error, K::IntValue],
     "nesting inside the skipped region is crossed, not restarted at"
   );
@@ -720,6 +979,7 @@ fn every_named_value_head_actually_opens_a_value() {
     ("1.5", K::FloatValue),
     ("\"s\"", K::StringValue),
     ("\"\"\"b\"\"\"", K::StringValue),
+    ("'c'", K::CharValue),
     ("[]", K::ListValue),
     ("{}", K::ObjectValue),
     ("a", K::EnumValue),
@@ -737,7 +997,7 @@ fn every_named_value_head_actually_opens_a_value() {
 
   // …and a kind the set does *not* name reaches the recovery instead. Without this the loop above
   // would pass for a set that named every kind in the lexer.
-  for src in [")", "!", "=>", "*", "|", "::a"] {
+  for src in [")", "!", "=>", "*", "|"] {
     assert_eq!(
       kinds!(parse_value, src),
       vec![K::Root, K::Error],
@@ -763,13 +1023,23 @@ fn every_named_type_head_actually_opens_a_type() {
     );
   }
 
-  for src in ["!", "$x", "1", "<Int>", "::Int"] {
+  for src in ["!", "$x", "1", "<Int>"] {
     assert_eq!(
       kinds!(parse_type_ref, src),
       vec![K::Root, K::Error],
       "{src:?} is not a type head and must recover"
     );
   }
+
+  // A `::` is a type's head the type-head predicate names and `TYPE_HEADS` does not: the type
+  // reports it, as the syntactic layer's `ty` does, takes it alone into an `Error` node, and reads
+  // the path behind it as the type.
+  assert_eq!(
+    kinds!(parse_type_ref, "::Int"),
+    vec![K::Root, K::Error, K::DefinitionTypePath, K::Path],
+    "a leading `::` is reported and the path behind it read"
+  );
+  assert!(parse_type_ref("::Int").has_errors());
 
   // A closing delimiter is no type head either, and it is the one head a type position leaves: it
   // is the closer of the block the position stands in, so it is reported and no `Error` node takes
