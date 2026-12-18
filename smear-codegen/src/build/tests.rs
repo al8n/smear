@@ -956,12 +956,13 @@ fn a_fragment_at_the_limit_is_read_and_one_byte_longer_is_refused() {
 
 #[test]
 fn a_fragment_at_the_limit_prints_on_the_builds_stack() {
-  // What a later part does with a fragment, in an item it emits: printed through the one boundary
-  // at the deepest depth an item is printed at, its text parsed back and its tokens compared, and
-  // dropped, on the build's thread. Each shape is printed by prettyplease, not kept as written.
+  // What a later part does with a fragment, in an item it emits: printed by prettyplease at the
+  // deepest depth an item is printed at, and published through the one boundary there and past it,
+  // where `Display` writes it, each text lexed back and its tokens compared, and dropped, on the
+  // build's thread.
   use crate::print::{INDENT, MAX_DEPTH};
   for (shape, argument, text) in shapes(crate::fragment::LIMIT) {
-    let (printed, written) = on_stack(|| {
+    let (pretty, published, written) = on_stack(|| {
       let item: syn::Item = match argument {
         "view" => {
           let ty: syn::Type = syn::parse_str(&text).expect("a type");
@@ -972,17 +973,20 @@ fn a_fragment_at_the_limit_prints_on_the_builds_stack() {
           syn::parse_quote!(pub const _: () = { let _ = #expr; };)
         }
       };
-      let written = format!(
-        "{}{}\n",
-        INDENT.repeat(MAX_DEPTH),
-        quote::ToTokens::to_token_stream(&item)
-      );
-      assert!(!crate::print::holds_invisible(&item));
-      Ok((crate::print::item(&item, MAX_DEPTH), written))
+      let tokens = quote::ToTokens::to_token_stream(&item);
+      assert!(!crate::print::invisible(&tokens));
+      Ok((
+        crate::print::pretty(&item, MAX_DEPTH),
+        crate::print::item(&item, &tokens, MAX_DEPTH),
+        // `Display`'s text, which the boundary writes past the deepest depth.
+        crate::print::item(&item, &tokens, MAX_DEPTH + 1),
+      ))
     })
     .unwrap();
-    assert!(printed.starts_with(&INDENT.repeat(MAX_DEPTH)), "{shape}");
-    assert_ne!(printed, written, "{shape} is kept as written");
+    assert!(pretty.is_some(), "{shape}");
+    let published = published.unwrap_or_else(|| panic!("{shape} is not published"));
+    assert!(published.starts_with(&INDENT.repeat(MAX_DEPTH)), "{shape}");
+    assert!(written.is_some(), "{shape}");
   }
 }
 
@@ -993,20 +997,21 @@ fn an_item_at_the_deepest_depth_prints_on_the_builds_stack() {
     let unit: syn::Item = syn::parse_quote!(
       pub struct Unit;
     );
+    let tokens = quote::ToTokens::to_token_stream(&unit);
     Ok((
-      crate::print::item(&unit, MAX_DEPTH),
-      crate::print::item(&unit, MAX_DEPTH + 1),
+      crate::print::item(&unit, &tokens, MAX_DEPTH),
+      crate::print::item(&unit, &tokens, MAX_DEPTH + 1),
     ))
   })
   .unwrap();
   assert_eq!(
-    at,
-    format!("{}pub struct Unit;\n", INDENT.repeat(MAX_DEPTH))
+    at.as_deref(),
+    Some(format!("{}pub struct Unit;\n", INDENT.repeat(MAX_DEPTH)).as_str())
   );
   // One deeper, it is kept as written: its tokens, which their `Display` spaces apart.
   assert_eq!(
-    past,
-    format!("{}pub struct Unit ;\n", INDENT.repeat(MAX_DEPTH + 1))
+    past.as_deref(),
+    Some(format!("{}pub struct Unit ;\n", INDENT.repeat(MAX_DEPTH + 1)).as_str())
   );
 }
 

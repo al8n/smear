@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use proc_macro2::{Literal, Span};
+use quote::ToTokens;
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Model, ModuleId, PackageId, Tier};
 use syn::{
   AttrStyle, Attribute, Expr, ExprLit, Ident, ItemEnum, Lit, LitStr, Meta, MetaNameValue, Path,
@@ -12,7 +13,8 @@ use syn::{
 use tokora::diagnostic::Location;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, print,
+  CodegenOptions, DiagnosticKind,
+  print::{self, Emitted},
   safe_ident::SafeIdent,
   walk::{Disposition, Kind},
 };
@@ -162,16 +164,16 @@ impl Tree {
   /// A module is written when it holds an item, or a module below it does. A module this release
   /// cannot name is `smear::codegen::unsupported` at it, and is not written.
   ///
-  /// Each item, the scope marker's included, crosses the one printing boundary,
-  /// [`print::item`](crate::print::item), at the depth it stands at. A module's own lines, its
-  /// description's doc comments, its `pub mod` line and its closing brace, are the base's, and are
-  /// written here.
+  /// Each item, the scope marker's included, crosses the one printing boundary, [`print::item`],
+  /// at the depth it stands at: an item whose tokens no published text reads back as is
+  /// `smear::codegen::model-error` at its origin, and is not written. A module's own lines, its description's doc comments, its `pub mod` line and its
+  /// closing brace, are the base's, and are written here.
   pub(crate) fn assemble(
     &self,
     cx: &mut Cx<'_>,
     options: &CodegenOptions,
-    mut modules: Vec<Vec<syn::Item>>,
-    program: Vec<syn::Item>,
+    mut modules: Vec<Vec<Emitted>>,
+    program: Vec<Emitted>,
   ) -> String {
     let model = cx.model();
     let count = model.modules().len() as usize;
@@ -229,7 +231,7 @@ impl Tree {
         .map(core::mem::take)
         .unwrap_or_default();
       for item in &items {
-        body.push_str(&print::item(item, depth + 1));
+        body.push_str(&published(cx, item, depth + 1));
       }
       for child in view.children() {
         if let Some(child) = built[child.get() as usize].take() {
@@ -246,7 +248,13 @@ impl Tree {
       built[index] = Some(text);
     }
 
-    let mut out = print::item(&syn::Item::Enum(scope_item(options)), 0);
+    let scope = syn::Item::Enum(scope_item(options));
+    let scope = Emitted {
+      tokens: scope.to_token_stream(),
+      item: scope,
+      at: package_source(model, model.root_package()),
+    };
+    let mut out = published(cx, &scope, 0);
     for package in model.packages() {
       let root = model.package(package).root_module();
       if let Some(module) = built[root.get() as usize].take() {
@@ -254,7 +262,7 @@ impl Tree {
       }
     }
     for item in &program {
-      out.push_str(&print::item(item, 0));
+      out.push_str(&published(cx, item, 0));
     }
     out
   }
@@ -316,16 +324,41 @@ fn collision(cx: &mut Cx<'_>, at: Location, name: &SafeIdent, sibling: &str) {
   );
 }
 
+/// `emitted`'s published text at `depth`, or nothing, `smear::codegen::model-error` at its origin
+/// reported, when no text reads back as its tokens.
+fn published(cx: &mut Cx<'_>, emitted: &Emitted, depth: usize) -> String {
+  if let Some(text) = print::item(&emitted.item, &emitted.tokens, depth) {
+    return text;
+  }
+  let kind = DiagnosticKind::ModelError;
+  cx.report(
+    Diagnostic::builder(kind.code(), emitted.at)
+      .severity(kind.severity())
+      .message(
+        "no text of this item reads back as its tokens, prettyplease's or their own: proc-macro2 \
+         lexes them otherwise, or Rust 2024 reads the text otherwise, so no source spells them",
+      )
+      .help(
+        "a hook returned the item: build its tokens so that their text reads back as them; a \
+         joint `/` before `*`, and a literal that holds a bidi control or a carriage return \
+         written out, are among what does not",
+      )
+      .build(),
+  );
+  String::new()
+}
+
 /// One line of a module's description as a doc comment at `indent`, as prettyplease writes a doc
-/// attribute: `/// line`, or `#[doc = "…"]` for a line that holds a carriage return, which no line
-/// comment may.
+/// attribute: `/// line`; or `#[doc = "…"]`, its value escaped, for a line that holds a carriage
+/// return, which no line comment may, or a bidi control, which rustc refuses written out in a
+/// comment.
 fn doc_line(indent: &str, line: &str) -> String {
   let value = if line.is_empty() {
     String::new()
   } else {
     format!(" {line}")
   };
-  if value.contains('\r') {
+  if print::holds_controls(&value) {
     format!("{indent}#[doc = {}]\n", Literal::string(&value))
   } else {
     format!("{indent}///{value}\n")

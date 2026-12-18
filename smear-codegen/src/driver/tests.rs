@@ -416,7 +416,9 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
   );
 
   // vitrina's struct, and each item that names the field's type, are kept as written, each on one
-  // line; its impls that do not name it are printed.
+  // line. Its impls are too: `quote!` writes the `<` and the `&` before a lifetime, and a `>`
+  // before `;` or `::`, `Alone`, which proc-macro2 lexes back `Joint` from prettyplease's `<'a>`,
+  // `&'a` and `>;`.
   let output = generate_with(
     &Modelled {
       options: waive_query_root(),
@@ -429,9 +431,12 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
     "{file}"
   );
   assert!(
-    file.contains("\n    impl ::vitrina::Viewable for SHeld {\n"),
+    file.contains(
+      "\n    impl :: vitrina :: Viewable for SHeld { type View < 'a > = & 'a Self where Self : 'a ;"
+    ),
     "{file}"
   );
+  syn::parse_file(file).expect("the file parses");
 }
 
 /// A generator whose `extra_items` returns, for each scalar, a vitrina struct with a field of a
@@ -547,7 +552,7 @@ fn an_item_prettyplease_prints_faithfully_is_printed_at_its_depth() {
         parse_quote!(
           pub struct Pair {
             pub a: u8,
-            pub b: &'static str,
+            pub b: bool,
           }
         )
       },
@@ -560,7 +565,7 @@ fn an_item_prettyplease_prints_faithfully_is_printed_at_its_depth() {
       "pub mod app {\n",
       "    pub struct Pair {\n",
       "        pub a: u8,\n",
-      "        pub b: &'static str,\n",
+      "        pub b: bool,\n",
       "    }\n",
       "}\n",
     )),
@@ -623,6 +628,13 @@ fn a_group_with_no_delimiter_is_refused_at_its_definition() {
         const Y: u32 = m!(4 * #group);
       )
     },
+    // Codex's case: an item syn keeps as tokens, the name a derive reads wrapped in the group.
+    // syn's cursor looks through it, so the items syn parses back hold no group: the tokens are
+    // read before syn parses them.
+    || {
+      let group = proc_macro2::Group::new(proc_macro2::Delimiter::None, quote::quote!(S));
+      syn::Item::Verbatim(quote::quote!(#[derive(Check)] struct #group;))
+    },
   ] {
     let output = generate_with(
       &Hooked {
@@ -631,12 +643,62 @@ fn a_group_with_no_delimiter_is_refused_at_its_definition() {
       },
       &analysis,
     );
+    let at = type_location(&analysis, "S");
     assert!(
-      reports(
-        &output,
-        DiagnosticKind::ModelError.code(),
-        type_location(&analysis, "S")
-      ),
+      output.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == DiagnosticKind::ModelError.code()
+          && diagnostic.primary() == at
+          && diagnostic
+            .to_string()
+            .contains("hold a group with no delimiter")
+      }),
+      "{:#?}",
+      output.diagnostics()
+    );
+    assert!(output.file().is_none());
+  }
+}
+
+#[test]
+fn an_item_no_text_reads_back_as_is_refused_at_its_definition() {
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  for item in [
+    // Codex's case: a `/` joint to what follows, before `*`, which `Display` writes as `/*`, the
+    // start of a comment that rustc refuses, or that swallows a macro's input up to a `*/`.
+    (|| {
+      let slash = quote::quote!(/=).into_iter().next().expect("a slash");
+      parse_quote!(
+        probe!(#slash *);
+      )
+    }) as fn() -> syn::Item,
+    // A doc attribute whose raw string, as `quote!` writes a doc comment, holds a bidi control
+    // written out, which rustc refuses in the attribute as in a comment.
+    || {
+      let doc: proc_macro2::Literal = format!("r\"safe{}unsafe\"", '\u{202e}')
+        .parse()
+        .expect("a literal");
+      parse_quote!(
+        #[doc = #doc]
+        pub struct D;
+      )
+    },
+  ] {
+    let output = generate_with(
+      &Hooked {
+        options: waive_query_root(),
+        item,
+      },
+      &analysis,
+    );
+    let at = type_location(&analysis, "S");
+    assert!(
+      output.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == DiagnosticKind::ModelError.code()
+          && diagnostic.primary() == at
+          && diagnostic
+            .to_string()
+            .contains("no text of this item reads back")
+      }),
       "{:#?}",
       output.diagnostics()
     );

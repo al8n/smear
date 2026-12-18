@@ -1,16 +1,21 @@
 use quote::ToTokens;
 use syn::{Item, parse_quote};
 
-use super::{item, printable, round_trips_exactly};
+use super::{INDENT, item, lexically_sound, pretty, printable};
 
 /// The item `text` spells: a string, so that no formatter of this file changes its punctuation.
 fn parsed(text: &str) -> Item {
   syn::parse_str(text).unwrap_or_else(|error| panic!("`{text}`: {error}"))
 }
 
-/// `one`'s tokens, written on one line, as the boundary writes an item it does not print.
-fn written(one: &Item) -> String {
-  format!("{}\n", one.to_token_stream())
+/// `one`'s published text at `depth`, its tokens the ones syn writes of it.
+fn published(one: &Item, depth: usize) -> Option<String> {
+  item(one, &one.to_token_stream(), depth)
+}
+
+/// `one`'s tokens written by `Display`, on one line indented for `depth`.
+fn written(one: &Item, depth: usize) -> String {
+  format!("{}{}\n", INDENT.repeat(depth), one.to_token_stream())
 }
 
 #[test]
@@ -18,51 +23,40 @@ fn a_faithful_item_is_printed_at_its_depth() {
   let unit: Item = parse_quote!(
     pub struct Unit;
   );
-  assert_eq!(item(&unit, 0), "pub struct Unit;\n");
-  assert_eq!(item(&unit, 2), "        pub struct Unit;\n");
-
-  let pair: Item = parse_quote!(
-    pub struct Pair {
-      pub a: u8,
-    }
-  );
+  assert_eq!(published(&unit, 0).as_deref(), Some("pub struct Unit;\n"));
   assert_eq!(
-    item(&pair, 1),
-    "    pub struct Pair {\n        pub a: u8,\n    }\n"
+    published(&unit, 2).as_deref(),
+    Some("        pub struct Unit;\n")
+  );
+
+  let pair = parsed("pub struct Pair { pub a: u8, }");
+  assert_eq!(
+    published(&pair, 1).as_deref(),
+    Some("    pub struct Pair {\n        pub a: u8,\n    }\n")
   );
 }
 
 #[test]
 fn a_literals_lines_are_not_indented() {
   // The literal's second line is the literal's own: indenting it would change its value.
-  let text: Item = syn::parse_str("pub const TEXT: &str = \"one\ntwo\";").expect("an item");
+  let text = parsed("pub const TEXT: &str = \"one\ntwo\";");
   assert_eq!(
-    item(&text, 2),
-    "        pub const TEXT: &str = \"one\ntwo\";\n"
+    published(&text, 2).as_deref(),
+    Some("        pub const TEXT: &str = \"one\ntwo\";\n")
   );
 }
 
 #[test]
-fn an_item_that_holds_verbatim_is_kept_as_written() {
-  // prettyplease prints this grouped import through its `verbatim` feature; the boundary keeps it
-  // as written all the same, since syn holds it as tokens.
-  let grouped: Item = parse_quote!(
-    use {::core::fmt, ::core::mem};
-  );
-  assert!(matches!(grouped, Item::Verbatim(_)));
-  assert_eq!(
-    item(&grouped, 1),
-    format!("    {}\n", grouped.to_token_stream())
-  );
-
-  // A `Verbatim` node deep in an item keeps the whole item as written.
-  let aliased: Item = parse_quote!(
-    pub type T = Vec<unsafe<'a> &'a u8>;
-  );
-  assert_eq!(
-    item(&aliased, 0),
-    format!("{}\n", aliased.to_token_stream())
-  );
+fn an_item_that_holds_verbatim_is_written_from_its_tokens() {
+  // syn keeps a grouped import, and an unsafe binder type deep in an item, as tokens, which
+  // prettyplease may not print.
+  for one in [
+    parsed("use {::core::fmt, ::core::mem};"),
+    parsed("pub type T = Vec<unsafe<'a> &'a u8>;"),
+  ] {
+    assert!(!printable(&one));
+    assert_eq!(published(&one, 1), Some(written(&one, 1)));
+  }
 }
 
 #[test]
@@ -83,7 +77,7 @@ fn an_item_with_a_macro_is_written_from_its_tokens() {
   ] {
     let one = parsed(text);
     assert!(!printable(&one), "{text}");
-    assert_eq!(item(&one, 0), written(&one), "{text}");
+    assert_eq!(published(&one, 0), Some(written(&one, 0)), "{text}");
   }
 }
 
@@ -107,186 +101,174 @@ fn an_attribute_outside_the_typed_built_ins_is_written_from_its_tokens() {
   ] {
     let one = parsed(text);
     assert!(!printable(&one), "{text}");
-    let printed = item(&one, 0);
-    assert_eq!(printed, written(&one), "{text}");
-    assert!(printed.contains(apart), "{printed}");
-    assert!(reserved(&printed).is_empty(), "{printed}");
+    let text = published(&one, 0).expect("a published text");
+    assert_eq!(text, written(&one, 0));
+    assert!(text.contains(apart), "{text}");
+    assert!(lexically_sound(&text), "{text}");
   }
 }
 
 #[test]
-fn a_documented_item_prettyplease_prints_is_printed() {
-  // `quote!` carries `/// …` as a raw string, which the text prettyplease prints reads back as an
-  // escaped one: one value, so the item is printed, its doc comment with it.
-  let documented: Item = parse_quote!(
+fn what_prettyplease_changes_is_a_difference() {
+  // Every item is published exactly as emitted, so a derive reads the tokens it was given, its own
+  // name's shadowing whatever: each of these is written from its tokens, since prettyplease's text
+  // lexes otherwise.
+  for text in [
+    // Codex's case: `.0 .0` printed as `.0.0`, which lexes as a float literal.
+    "#[derive(Check)] struct T([u8; ((1usize,),).0 .0]);",
+    // A `Debug` a hook imports as another derive: prettyplease's field comma.
+    "#[derive(Debug)] struct S { x: u8 }",
+    "impl S { fn f(&self,) -> u8 { 1 } }",
+    "fn g(x: u8) -> u8 { match x { 0 => 1, _ => 2 } }",
+    "#[derive(Debug, Clone,)] pub struct T;",
+    "pub type V = Vec::<u8>;",
+  ] {
+    let one = parsed(text);
+    assert_eq!(published(&one, 0), Some(written(&one, 0)), "{text}");
+  }
+  // An item that holds the punctuation prettyplease writes keeps its formatting.
+  assert_eq!(
+    published(&parsed("#[derive(Debug)] struct S { x: u8, }"), 0).as_deref(),
+    Some("#[derive(Debug)]\nstruct S {\n    x: u8,\n}\n")
+  );
+}
+
+#[test]
+fn spacing_is_compared_as_emitted() {
+  // syn writes a single punctuation mark `Alone`: the `&` and the `<` before a lifetime's `'`, and
+  // a `>` before `,`, `;` or `>`. proc-macro2 lexes each `Joint` back from prettyplease's text,
+  // which writes them together, so the item is written from its tokens. Tokens lexed from that text
+  // are `Joint` there, and prettyplease's text is theirs.
+  for text in [
+    "pub struct P {\n    pub b: &'static str,\n}\n",
+    "pub struct Q<'a> {\n    pub b: Vec<Vec<&'a u8>>,\n}\n",
+    "pub fn f() -> Option<u8> {\n    g()?;\n    None\n}\n",
+  ] {
+    let one = parsed(text);
+    assert_eq!(pretty(&one, 0).as_deref(), Some(text));
+    assert_eq!(published(&one, 0), Some(written(&one, 0)), "{text}");
+    let lexed: proc_macro2::TokenStream = text.parse().expect("the text lexes");
+    assert_eq!(item(&one, &lexed, 0).as_deref(), Some(text));
+  }
+}
+
+#[test]
+fn a_negative_number_is_published() {
+  // `quote!` interpolates a negative number as one literal, `-1i32`, which no text lexes back as
+  // one token. proc-macro2 splits it into a `-` and a literal as it joins a stream, so no item
+  // holds it, and the item publishes.
+  let minus = -1i32;
+  let tokens = quote::quote!(pub const M: i32 = #minus;);
+  assert_eq!(tokens.to_string(), "pub const M : i32 = - 1i32 ;");
+  let kept = Item::Verbatim(tokens);
+  assert_eq!(published(&kept, 0), Some(written(&kept, 0)));
+}
+
+#[test]
+fn a_doc_comment_is_printed_only_from_an_escaped_literal() {
+  // `quote!` carries `/// …` as a raw string, which prettyplease's `///` reads back as an escaped
+  // one: another literal, so the item is written from its tokens. smear-codegen's own docs are
+  // escaped literals, which print.
+  let quoted: Item = parse_quote!(
     /// A unit, "quoted".
     pub struct Unit;
   );
+  assert_eq!(published(&quoted, 0), Some(written(&quoted, 0)));
   assert_eq!(
-    item(&documented, 1),
-    "    /// A unit, \"quoted\".\n    pub struct Unit;\n"
+    published(&parsed("#[doc = \" A unit.\"] pub struct Unit;"), 1).as_deref(),
+    Some("    /// A unit.\n    pub struct Unit;\n")
   );
 }
 
 #[test]
-fn punctuation_prettyplease_lays_out_is_no_difference() {
-  // A trailing comma prettyplease adds where it breaks a list over lines, or drops where it does
-  // not, and a comma it adds after a match arm: each item is printed, not written.
+fn a_doc_attribute_that_holds_a_control_stays_escaped() {
+  // Codex's case: rustc refuses a bidi control written out in a comment, and reads a carriage
+  // return away: prettyplease's `///` would write each out, so the attribute keeps its escapes.
   for text in [
-    "pub struct S { pub a: u8 }",
-    "impl S { fn f(&self,) -> (u8,) { (1,) } }",
-    "fn g(x: u8) -> u8 { match x { 0 => 1, _ => 2 } }",
-    "#[derive(Debug, Clone)] pub struct T { a: u8 }",
+    "#[doc = \"safe\\u{202e}unsafe\"] pub struct Item;",
+    "#[doc = \"isolate \\u{2066}x\\u{2069}\"] pub struct Item;",
+    "#[doc = \"one\\r\\ntwo\"] pub struct Item;",
   ] {
     let one = parsed(text);
-    assert_ne!(item(&one, 0), written(&one), "{text}");
+    let text = published(&one, 0).expect("a published text");
+    assert_eq!(text, written(&one, 0));
+    assert!(
+      text.contains("#[doc =") || text.contains("# [doc ="),
+      "{text}"
+    );
   }
-  assert_eq!(
-    item(&parsed("pub struct S { pub a: u8 }"), 0),
-    "pub struct S {\n    pub a: u8,\n}\n"
-  );
-  assert_eq!(
-    item(&parsed("impl S { fn f(&self,) -> (u8,) { (1,) } }"), 0),
-    "impl S {\n    fn f(&self) -> (u8,) {\n        (1,)\n    }\n}\n"
-  );
-
-  // An attribute's tokens are compared exactly, typed or not: prettyplease drops this comma.
-  let derived = parsed("#[derive(Debug, Clone,)] pub struct T;");
-  assert_eq!(item(&derived, 0), written(&derived));
 }
 
 #[test]
-fn an_item_a_derive_can_read_round_trips_exactly() {
-  // A derive outside std's built-ins sees the whole item, its punctuation included: prettyplease's
-  // field comma would change what it reads, so the item is written as it is.
-  for text in [
-    "#[derive(PunctAware)] pub struct S { value: u8 }",
-    "#[derive(Debug, my::Debug)] pub struct S { value: u8 }",
-    "#[derive(Debug, serde::Serialize)] pub struct S { value: u8 }",
-  ] {
-    let one = parsed(text);
-    assert_eq!(item(&one, 0), written(&one), "{text}");
-  }
-  // One that holds the punctuation prettyplease writes round-trips exactly, and is printed.
-  let exact = parsed("#[derive(PunctAware)] pub struct S { value: u8, }");
-  assert_eq!(
-    item(&exact, 0),
-    "#[derive(PunctAware)]\npub struct S {\n    value: u8,\n}\n"
+fn a_joint_slash_before_a_star_is_no_source() {
+  // Codex's case: a `/` joint to what follows, before `*`, which `Display` writes as `/*`, the
+  // start of a comment that rustc refuses or that swallows the macro's input.
+  let slash = quote::quote!(/=).into_iter().next().expect("a slash");
+  let probe: Item = parse_quote!(
+    probe!(#slash *);
   );
-  // std's derives read the item's shape alone, written bare or through `core` or `std`.
-  for text in [
-    "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)] \
-     pub struct S { value: u8 }",
-    "#[derive(::core::fmt::Debug, std::clone::Clone)] pub struct S { value: u8 }",
-  ] {
-    let one = parsed(text);
-    assert_ne!(item(&one, 0), written(&one), "{text}");
-  }
-}
-
-/// The guarded strings and the reserved prefixes of Rust 2024 in `text`, outside its literals and
-/// comments: `#` or `##` right before `"`, and an identifier right before `#`, `"` or `'` that
-/// begins no literal and no raw identifier.
-fn reserved(text: &str) -> Vec<String> {
-  let chars: Vec<char> = text.chars().collect();
-  let mut found = Vec::new();
-  let mut at = 0;
-  // The end of the string literal whose opening `"` is at `quote`, or of a raw one with `hashes`.
-  let string_end = |quote: usize, hashes: usize| -> usize {
-    let mut at = quote + 1;
-    while at < chars.len() {
-      if hashes == 0 && chars[at] == '\\' {
-        at += 2;
-        continue;
-      }
-      if chars[at] == '"'
-        && chars[at + 1..]
-          .iter()
-          .take(hashes)
-          .filter(|&&c| c == '#')
-          .count()
-          == hashes
-      {
-        return at + 1 + hashes;
-      }
-      at += 1;
-    }
-    at
-  };
-  while at < chars.len() {
-    let c = chars[at];
-    if c == '/' && chars.get(at + 1) == Some(&'/') {
-      while at < chars.len() && chars[at] != '\n' {
-        at += 1;
-      }
-    } else if c == '/' && chars.get(at + 1) == Some(&'*') {
-      at += 2;
-      while at + 1 < chars.len() && !(chars[at] == '*' && chars[at + 1] == '/') {
-        at += 1;
-      }
-      at += 2;
-    } else if c == '"' {
-      at = string_end(at, 0);
-    } else if c == '\'' {
-      // A character literal, or a lifetime's quote.
-      if chars.get(at + 1) == Some(&'\\') {
-        at += 2;
-        while at < chars.len() && chars[at] != '\'' {
-          at += 1;
-        }
-        at += 1;
-      } else if chars.get(at + 2) == Some(&'\'') {
-        at += 3;
-      } else {
-        at += 1;
-      }
-    } else if c == '#' {
-      let mut end = at;
-      while chars.get(end) == Some(&'#') {
-        end += 1;
-      }
-      if chars.get(end) == Some(&'"') {
-        found.push(chars[at..=end].iter().collect());
-      }
-      at = end;
-    } else if c.is_alphabetic() || c == '_' {
-      let start = at;
-      while at < chars.len() && (chars[at].is_alphanumeric() || chars[at] == '_') {
-        at += 1;
-      }
-      let word: String = chars[start..at].iter().collect();
-      let next = chars.get(at).copied();
-      let mut hashes = 0;
-      while chars.get(at + hashes) == Some(&'#') {
-        hashes += 1;
-      }
-      match (word.as_str(), next) {
-        ("r" | "br" | "cr", Some('#' | '"')) if chars.get(at + hashes) == Some(&'"') => {
-          at = string_end(at + hashes, hashes);
-        }
-        ("r", Some('#')) => at += 1,
-        ("b" | "c", Some('"')) => at = string_end(at, 0),
-        ("b", Some('\'')) => {}
-        (_, Some('#' | '"' | '\'')) => found.push(format!("{word}{}", next.unwrap_or(' '))),
-        _ => {}
-      }
-    } else if c.is_ascii_digit() {
-      while at < chars.len()
-        && (chars[at].is_alphanumeric() || chars[at] == '_' || chars[at] == '.')
-      {
-        at += 1;
-      }
-    } else {
-      at += 1;
-    }
-  }
-  found
+  assert!(published(&probe, 0).is_none());
 }
 
 #[test]
-fn an_allowlisted_items_text_holds_no_guarded_string_and_no_reserved_prefix() {
-  // The scanner finds what prettyplease prints of an opaque attribute's `# "x"`, which the
-  // boundary never lets it print.
+fn the_lexical_scan_refuses_what_rust_2024_reads_otherwise() {
+  for text in [
+    "#\"x\"",
+    "##\"x\"##",
+    "k#x",
+    "name#arg",
+    "foo\"bar\"",
+    "foo'bar'",
+    "a\u{202e}b",
+    "\"a\u{2069}b\"",
+    "// a \u{202a} b\n",
+    "a\rb",
+    "a\r\nb",
+    // What no printer writes, which the scan does not read past: unterminated, and a raw identifier
+    // with two `#`.
+    "\"open",
+    "r#\"open\"",
+    "b\"open",
+    "'\\'",
+    "/* open",
+    "r##x",
+    // A character literal's escaped quote does not close it: `x'` after it is a reserved prefix.
+    "'\\''x'",
+  ] {
+    assert!(!lexically_sound(text), "{text:?}");
+  }
+  for text in [
+    "r#\"x\"#",
+    "br##\"y\"##",
+    "cr#\"z\"#",
+    "r#gen",
+    "b'x'",
+    "b\"x\"",
+    "c\"x\"",
+    "'a: loop { break 'a; }",
+    "fn f<'a>(x: &'a u8) {}",
+    "'#'",
+    "\"#\\\"\"",
+    "/// a #\"b\" name#c\n",
+    "/* a #\"b\" /* nested */ */",
+    "1u8 + 2.0f32",
+    "\"a\\u{202e}b\"",
+    // A raw string has no escapes: its backslash ends nothing, and what follows is read.
+    "r\"C:\\\" + x",
+    "br\"\\\"",
+    // An escaped quote in a character literal, and a lifetime after one.
+    "'\\'' 'a",
+    "b'\\'' x",
+    "'\\u{7f}'",
+    "'r#a: loop {}",
+  ] {
+    assert!(lexically_sound(text), "{text:?}");
+  }
+  // A raw string's backslash escapes nothing: the guarded string after it is found.
+  assert!(!lexically_sound("r\"C:\\\" #\""));
+
+  // The scan finds what prettyplease prints of an opaque attribute's `# "x"`, which the boundary
+  // never lets it print.
   let opaque = parsed("#[cfg_attr(any(), dummy(# \"x\", name #arg))] pub struct S;");
   let file = syn::File {
     shebang: None,
@@ -294,10 +276,13 @@ fn an_allowlisted_items_text_holds_no_guarded_string_and_no_reserved_prefix() {
     attrs: Vec::new(),
     items: vec![opaque],
   };
-  assert_eq!(reserved(&prettyplease::unparse(&file)), ["#\"", "name#"]);
+  assert!(!lexically_sound(&prettyplease::unparse(&file)));
+}
 
+#[test]
+fn an_allowlisted_items_text_is_lexically_sound() {
   // Each typed built-in among the attributes, and literals and lifetimes that hold `#`, `"` and `'`
-  // themselves: printed, and none of either in the text.
+  // themselves: whichever printer publishes each, its text passes the scan.
   for text in [
     "#[doc = \"a # \\\"b\\\" ## c\"] pub struct D;",
     "#[doc(alias = \"q#\")] pub struct A;",
@@ -317,57 +302,25 @@ fn an_allowlisted_items_text_holds_no_guarded_string_and_no_reserved_prefix() {
   ] {
     let one = parsed(text);
     assert!(printable(&one), "{text}");
-    let printed = item(&one, 0);
-    assert_ne!(printed, written(&one), "{text}");
-    assert!(
-      reserved(&printed).is_empty(),
-      "{printed}: {:?}",
-      reserved(&printed)
-    );
+    assert!(pretty(&one, 0).is_some(), "{text}");
+    let printed = published(&one, 0).expect("a published text");
+    assert!(lexically_sound(&printed), "{printed}");
   }
 }
 
 #[test]
-fn codegens_own_items_round_trip_exactly() {
-  // The goldens hold smear-codegen's own items as it prints them: each is prettyplease's text,
-  // token for token.
+fn codegens_own_items_are_printed() {
+  // The goldens hold smear-codegen's own items as it publishes them: prettyplease's text, which
+  // lexes back to their tokens exactly.
   for golden in [include_str!("../../tests/golden/empty.rs")] {
     let file = syn::parse_file(golden).expect("a golden parses");
     for one in &file.items {
-      assert!(round_trips_exactly(one), "{}", one.to_token_stream());
+      assert_eq!(
+        published(one, 0),
+        pretty(one, 0),
+        "{}",
+        one.to_token_stream()
+      );
     }
   }
-}
-
-#[test]
-fn a_turbofish_is_no_difference_only_where_the_grammar_drops_it() {
-  // In a type, a bound and a qualified path's trait, prettyplease writes no `::` before generic
-  // arguments; the item is printed all the same. In an expression the `::` stays as written.
-  for (text, printed) in [
-    ("pub type T = Vec::<u8>;", "pub type T = Vec<u8>;\n"),
-    (
-      "pub fn f<I: Iterator::<Item = u8>>(_: I) {}",
-      "pub fn f<I: Iterator<Item = u8>>(_: I) {}\n",
-    ),
-    (
-      "pub const X: u8 = <u8 as Into::<u8>>::into(1);",
-      "pub const X: u8 = <u8 as Into<u8>>::into(1);\n",
-    ),
-    (
-      "pub const V: Vec<u8> = Vec::<u8>::new();",
-      "pub const V: Vec<u8> = Vec::<u8>::new();\n",
-    ),
-  ] {
-    assert_eq!(item(&parsed(text), 0), printed, "{text}");
-  }
-}
-
-#[test]
-fn an_expressions_turbofish_is_compared() {
-  // In an expression the `::` before generic arguments tells a call from a comparison, so the
-  // comparison keeps it; in a type it means nothing, and is set aside.
-  let unlaid = super::unlaid(&parsed("pub const V: u8 = f::<u8>(1);")).to_string();
-  assert!(unlaid.contains("f :: < u8 >"), "{unlaid}");
-  let unlaid = super::unlaid(&parsed("pub type T = Vec::<u8>;")).to_string();
-  assert!(unlaid.contains("Vec < u8 >"), "{unlaid}");
 }

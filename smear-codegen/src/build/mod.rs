@@ -242,7 +242,7 @@ pub fn write_into<G: Generator + Sync + ?Sized>(
 /// to 2 MiB, and four times over what the generation was measured to cost at its stated limits, in
 /// the debug profile a build script compiles in: a Rust fragment of the most bytes smear-codegen
 /// reads, 256, each byte a level of nesting at 45 KiB, in an item printed inside the most modules
-/// an item is printed inside, 65, at 33 KiB each. That is 2 MiB and 4 × 13.3 MiB, 55.4 MiB.
+/// an item is printed inside, 65, at 1 KiB each. That is 2 MiB and 4 × 11.3 MiB, 47.3 MiB.
 pub const STACK: usize = 64 << 20;
 
 // The rule the limits were chosen by, which a change to any of them must keep.

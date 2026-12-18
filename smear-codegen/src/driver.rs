@@ -21,7 +21,7 @@ use vitrina_codegen::{ItemModel, ModelError, Target};
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, RustType, TypeInfo,
   base::{self, Lookups, RustAttrs},
-  print,
+  print::{self, Emitted},
   tree::{self, Tree},
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
@@ -498,7 +498,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       model,
     );
 
-    let mut modules: Vec<Vec<syn::Item>> = Vec::with_capacity(self.filed.len());
+    let mut modules: Vec<Vec<Emitted>> = Vec::with_capacity(self.filed.len());
     for items in core::mem::take(&mut self.filed) {
       let mut emitted = Vec::with_capacity(items.len());
       for Filed { owner, item } in items {
@@ -515,66 +515,59 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
   }
 }
 
-/// Emits `item`, which a hook returned for `owner`, into `out`, as the items syn parses its tokens
-/// back into: a `syn::Item`'s own, and a vitrina model's through `emit_item`. A model vitrina
-/// refuses, tokens that do not parse as items at all, or an item no source can spell, one that
-/// holds a group with no delimiter anywhere
-/// ([`print::holds_invisible`](crate::print::holds_invisible)), are `smear::codegen::model-error`,
-/// and emit nothing.
+/// Emits `item`, which a hook returned for `owner`, into `out`, as the items its tokens spell, each
+/// with its own tokens as emitted: a `syn::Item`'s, and a vitrina model's through `emit_item`. A
+/// model vitrina refuses, tokens that hold a group with no delimiter ([`print::invisible`]),
+/// looked for before syn parses them, and tokens that do not parse as items at all are
+/// `smear::codegen::model-error`, and emit nothing.
 ///
-/// What parses is printed through [`print::item`](crate::print::item), the one boundary every item
-/// crosses, which keeps an item prettyplease cannot print faithfully as written: no valid item is
-/// refused for its formatting.
+/// What parses is published through [`print::item`], the one boundary every item crosses.
 fn emit(
   cx: &mut Cx<'_>,
   tables: &Tables,
   owner: Option<DefId>,
   item: Item,
-  out: &mut Vec<syn::Item>,
+  out: &mut Vec<Emitted>,
 ) {
   let model = cx.model();
   let origin = item.origin();
-  let parsed = match item.into_body() {
-    ItemBody::Syn(item) => parse_items(item.to_token_stream()).map_err(|error| {
-      (
-        definition(model, owner, origin),
-        format!("the tokens of this item do not parse as Rust items: {error}"),
-      )
-    }),
+  let at = definition(model, owner, origin);
+  let (tokens, whose) = match item.into_body() {
+    ItemBody::Syn(item) => (Ok(item.to_token_stream()), "the tokens of this item"),
     ItemBody::Model(model_item) => {
       let emitted = match &model_item {
         ItemModel::Struct(model_item) => model_item.emit_item(),
         ItemModel::Enum(model_item) => model_item.emit_item(),
       };
-      match emitted {
-        Ok(tokens) => parse_items(tokens).map_err(|error| {
-          (
-            definition(model, owner, origin),
-            format!("the tokens vitrina emitted for this item do not parse as Rust items: {error}"),
-          )
-        }),
-        Err(error) => Err((
+      let tokens = emitted.map_err(|error| {
+        (
           site(model, tables, owner, origin, &error),
           format!("vitrina refused the model of this item: {error}"),
-        )),
-      }
+        )
+      });
+      (tokens, "the tokens vitrina emitted for this item")
     }
   };
-  let (at, message) = match parsed {
-    Ok(items) => {
-      if !items.iter().any(print::holds_invisible) {
-        out.extend(items);
+  let (at, message) = match tokens {
+    Err(refusal) => refusal,
+    Ok(tokens) if print::invisible(&tokens) => (
+      at,
+      format!(
+        "{whose} hold a group with no delimiter, which a macro's `$e:expr` leaves and no source \
+         spells: build them without one"
+      ),
+    ),
+    Ok(tokens) => match parse_items(tokens) {
+      Ok(items) => {
+        out.extend(
+          items
+            .into_iter()
+            .map(|(item, tokens)| Emitted { item, tokens, at }),
+        );
         return;
       }
-      (
-        definition(model, owner, origin),
-        String::from(
-          "this item holds a group with no delimiter, which a macro's `$e:expr` leaves and no \
-           source spells: build its tokens without one",
-        ),
-      )
-    }
-    Err(refusal) => refusal,
+      Err(error) => (at, format!("{whose} do not parse as Rust items: {error}")),
+    },
   };
   let kind = DiagnosticKind::ModelError;
   cx.report(
@@ -598,12 +591,26 @@ fn written_in(occurrence: TypeExpr<'_>) -> impl Iterator<Item = TypeExprId> + '_
   occurrence.written_args().iter().copied().chain(element)
 }
 
-/// `tokens` as the items they spell, in order.
-fn parse_items(tokens: TokenStream) -> syn::Result<Vec<syn::Item>> {
-  let items = |input: ParseStream<'_>| -> syn::Result<Vec<syn::Item>> {
+/// `tokens` as the items they spell, in order, each with its own tokens: those between where its
+/// parse begins and where it ends, as they were emitted. The tokens hold no group with no
+/// delimiter, so each item is whole trees of them.
+fn parse_items(tokens: TokenStream) -> syn::Result<Vec<(syn::Item, TokenStream)>> {
+  let items = |input: ParseStream<'_>| -> syn::Result<Vec<(syn::Item, TokenStream)>> {
     let mut items = Vec::new();
     while !input.is_empty() {
-      items.push(input.parse()?);
+      let begin = input.cursor();
+      let item: syn::Item = input.parse()?;
+      let end = input.cursor();
+      let mut own = TokenStream::new();
+      let mut at = begin;
+      while at != end {
+        let Some((tree, next)) = at.token_tree() else {
+          break;
+        };
+        own.extend([tree]);
+        at = next;
+      }
+      items.push((item, own));
     }
     Ok(items)
   };

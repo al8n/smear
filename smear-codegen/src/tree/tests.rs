@@ -296,6 +296,41 @@ fn a_modules_description_is_its_docs() {
 }
 
 #[test]
+fn a_description_that_holds_a_control_stays_an_escaped_attribute() {
+  // rustc refuses a bidi control written out in a comment: a description line that holds one is
+  // `#[doc = "…"]`, escaped, as one that holds a carriage return is.
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    concat!(
+      "\"\"\"\nsafe\u{202e}unsafe\nan \u{2066}isolate\u{2069}\nplain\n\"\"\"\n",
+      "mod money {\n  scalar Money\n}\n",
+    ),
+  )]);
+  let output = generate_with(&Markers::new(waive_query_root()), &analysis);
+  let text = output.file().expect("a file");
+  assert!(
+    text.contains("    #[doc = \" safe\\u{202e}unsafe\"]\n"),
+    "{text}"
+  );
+  assert!(
+    text.contains("    #[doc = \" an \\u{2066}isolate\\u{2069}\"]\n"),
+    "{text}"
+  );
+  assert!(text.contains("    /// plain\n"), "{text}");
+  assert!(crate::print::lexically_sound(text), "{text}");
+  let file = parsed(&output);
+  let money = module(content(module(&file.items, "app")), "money");
+  assert_eq!(
+    docs(&money.attrs),
+    [
+      " safe\u{202e}unsafe",
+      " an \u{2066}isolate\u{2069}",
+      " plain"
+    ]
+  );
+}
+
+#[test]
 fn a_keyword_of_rust_2024_is_written_raw() {
   // syn reads `gen` as an identifier, and Rust 2024, the output's edition, reserves it.
   let analysis = analyze(&[("schema.graphqlx", "mod gen {\n  scalar Money\n}\n")]);
@@ -308,18 +343,20 @@ fn a_keyword_of_rust_2024_is_written_raw() {
 }
 
 #[test]
-fn the_scope_marker_round_trips_exactly() {
-  // smear-codegen's own item carries the punctuation prettyplease writes, so it is printed, and
-  // reads back token for token: under any scope name.
+fn the_scope_marker_is_published_as_prettyplease_prints_it() {
+  // smear-codegen's own item carries the punctuation and the escaped literals prettyplease writes,
+  // so prettyplease's text lexes back to its tokens exactly: it keeps its formatting, under any
+  // scope name.
   for options in [
     CodegenOptions::new(),
     CodegenOptions::new().with_scope(format_ident!("Nullness")),
   ] {
     let scope = syn::Item::Enum(super::scope_item(&options));
-    assert!(
-      crate::print::round_trips_exactly(&scope),
-      "{}",
-      quote::ToTokens::to_token_stream(&scope)
+    let tokens = quote::ToTokens::to_token_stream(&scope);
+    assert_eq!(
+      crate::print::item(&scope, &tokens, 0),
+      crate::print::pretty(&scope, 0),
+      "{tokens}"
     );
   }
 }
