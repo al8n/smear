@@ -480,6 +480,8 @@ mod extensions;
 #[allow(unsafe_code)]
 mod hold;
 #[cfg(any(feature = "std", feature = "alloc"))]
+mod operation;
+#[cfg(any(feature = "std", feature = "alloc"))]
 mod request;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
@@ -489,6 +491,12 @@ mod subscribe;
 #[cfg(any(feature = "std", feature = "alloc"))]
 mod values;
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub mod coerce;
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub mod cost;
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub mod json;
@@ -525,6 +533,9 @@ pub use hold::{Borrowed, Hold, Ref};
   doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
 )]
 pub use hold::{NotUtf8, Owned, OwnedRef};
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use operation::get_operation;
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use request::{
