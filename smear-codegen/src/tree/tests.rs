@@ -304,3 +304,20 @@ fn a_keyword_of_rust_2024_is_written_raw() {
   let text = output.file().expect("a file");
   assert!(text.contains("pub mod r#gen {"), "{text}");
 }
+
+#[test]
+fn the_scope_marker_round_trips_exactly() {
+  // smear-codegen's own item carries the punctuation prettyplease writes, so it is printed, and
+  // reads back token for token: under any scope name.
+  for options in [
+    CodegenOptions::new(),
+    CodegenOptions::new().with_scope(format_ident!("Nullness")),
+  ] {
+    let scope = syn::Item::Enum(super::scope_item(&options));
+    assert!(
+      crate::print::round_trips_exactly(&scope),
+      "{}",
+      quote::ToTokens::to_token_stream(&scope)
+    );
+  }
+}

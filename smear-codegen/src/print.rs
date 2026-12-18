@@ -1,24 +1,31 @@
 //! The one printing boundary every item crosses: a hook's, vitrina's and the base's own, each of
 //! which can carry a schema's Rust syntax, through `@rust` and `@extern` strings among others.
 //!
-//! An item is printed by prettyplease when that is safe and faithful, and otherwise kept as
-//! written, its tokens unformatted, so that valid input is never refused for its formatting:
+//! prettyplease prints an item only where it cannot read the item otherwise than rustc does:
+//! where a walk of the item's tree finds no macro invocation, of any kind, no node syn keeps as
+//! tokens for syntax it does not model, no group with no delimiter, and no attribute but the
+//! built-ins syn models as typed syntax, [`TYPED_ATTRIBUTES`]: `cfg_attr` and every attribute whose
+//! tokens are another's are out. prettyplease reads a macro by its name, which may be another's,
+//! and an opaque attribute's tokens as it likes, so its text could differ from them in meaning or
+//! not lex at all. Every other item is written from its tokens, by proc-macro2's `Display`, which
+//! keeps apart the tokens that are not joint, and so lexes back to them.
 //!
-//! - an item that holds a `Verbatim` node anywhere, which syn keeps as tokens for syntax it does
-//!   not model, is kept as written, since prettyplease reads such tokens again and panics on some;
-//! - any other is printed by prettyplease, with its panic caught, and the text is parsed back and
-//!   its tokens compared with the item's, but for what prettyplease lays out where the grammar of a
-//!   typed node makes it mean nothing: the trailing `,` or `+` of a list, which it writes where it
-//!   breaks the list over lines and leaves out where it does not, the `,` after a match arm, an
+//! What prettyplease prints is parsed back and compared with the item:
+//!
+//! - exactly, token for token, for an item a derive outside std's built-ins can read, since that
+//!   derive sees the whole item, its punctuation included;
+//! - otherwise as a syntax tree, but for what prettyplease lays out where the grammar of a typed
+//!   node makes it mean nothing: the trailing `,` or `+` of a list, which it writes where it breaks
+//!   the list over lines and leaves out where it does not, the `,` after a match arm, an
 //!   or-pattern's leading `|`, the `::` before the generic arguments of a path in a type, a bound
 //!   or an impl's trait, an empty `<>`, and the spelling of a string literal, which a doc comment's
 //!   text changes. syn writes back the `,` a one-element tuple needs, so a tuple that lost it is
-//!   still a difference. A macro's tokens and an attribute's are compared exactly: what they mean
-//!   is the macro's, whose name may be another's;
-//! - a panic, a text that does not parse back, or tokens that differ keep the item as written. A
-//!   `macro_rules!` whose rules prettyplease cannot read, or a `thread_local!` whose last
-//!   declaration prettyplease drops for want of a `;`, is so kept, and so is a doc comment whose
-//!   trailing spaces it trims.
+//!   still a difference.
+//!
+//! A panic, which `catch_unwind` catches as the last net, a text that does not parse back, or a
+//! difference keeps the item as written, as does a doc comment whose trailing spaces prettyplease
+//! trims. smear-codegen's own items carry the punctuation prettyplease writes, so they print and
+//! round-trip exactly.
 //!
 //! An item is printed at the depth it stands at, inside as many modules, so that prettyplease
 //! indents it, a literal's lines and a comment's untouched. Printing recurses once for each of
@@ -35,14 +42,15 @@ use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use smear_compiler::graphqlx::Limits;
 use syn::{
-  AngleBracketedGenericArguments, Arm, AssocConst, AssocType, BoundLifetimes, Constraint,
-  ExprArray, ExprCall, ExprClosure, ExprMethodCall, ExprPath, ExprStruct, ExprTuple, FieldsNamed,
-  FieldsUnnamed, ForeignItem, Generics, Ident, ImplItem, Item, ItemEnum, ItemImpl, ItemMod,
-  ItemTrait, ItemTraitAlias, LifetimeParam, Lit, LitByteStr, LitCStr, LitStr,
-  ParenthesizedGenericArguments, Pat, PatOr, PatSlice, PatStruct, PatTuple, PatTupleStruct, Path,
-  PathArguments, PathSegment, PreciseCapture, PredicateLifetime, PredicateType, QSelf, Signature,
-  TraitBound, TraitItem, TraitItemType, Type, TypeFnPtr, TypeImplTrait, TypeParam, TypeParamBound,
-  TypePath, TypeTraitObject, TypeTuple, UseGroup, Visibility,
+  AngleBracketedGenericArguments, Arm, AssocConst, AssocType, Attribute, BoundLifetimes,
+  Constraint, Expr, ExprArray, ExprCall, ExprClosure, ExprMethodCall, ExprPath, ExprStruct,
+  ExprTuple, FieldsNamed, FieldsUnnamed, ForeignItem, Generics, Ident, ImplItem, Item, ItemEnum,
+  ItemImpl, ItemMod, ItemTrait, ItemTraitAlias, LifetimeParam, Lit, LitByteStr, LitCStr, LitStr,
+  Macro, ParenthesizedGenericArguments, Pat, PatOr, PatSlice, PatStruct, PatTuple, PatTupleStruct,
+  Path, PathArguments, PathSegment, PreciseCapture, PredicateLifetime, PredicateType, QSelf,
+  Signature, Token, TraitBound, TraitItem, TraitItemType, Type, TypeFnPtr, TypeImplTrait,
+  TypeParam, TypeParamBound, TypePath, TypeTraitObject, TypeTuple, UseGroup, Visibility,
+  punctuated::Punctuated,
   visit::Visit,
   visit_mut::{self, VisitMut},
 };
@@ -95,7 +103,7 @@ fn invisible(tokens: TokenStream) -> bool {
 /// literal's continuation is indented for `depth`, and the text ends in a newline.
 pub(crate) fn item(item: &Item, depth: usize) -> String {
   if depth <= MAX_DEPTH
-    && !holds_verbatim(item)
+    && printable(item)
     && let Some(text) = pretty(item, depth)
   {
     return text;
@@ -110,34 +118,16 @@ fn written(item: &Item, depth: usize) -> String {
 
 /// prettyplease's text of `item`, printed inside `depth` modules and those modules' lines taken
 /// off; `None` when prettyplease panics, when the text does not parse back, or when what it parses
-/// back to differs from `item` in more than the punctuation prettyplease lays out.
+/// back to differs from `item`: in any token for an item a derive outside std's built-ins can read,
+/// and otherwise in more than the punctuation prettyplease lays out.
 pub(crate) fn pretty(item: &Item, depth: usize) -> Option<String> {
-  let mut wrapped = item.clone();
-  for _ in 0..depth {
-    wrapped = Item::Mod(wrapper(wrapped));
-  }
-  let file = syn::File {
-    shebang: None,
-    frontmatter: None,
-    attrs: Vec::new(),
-    items: vec![wrapped],
+  let (text, back) = reprint(item, depth)?;
+  let faithful = if derived(item) {
+    same(back.to_token_stream(), item.to_token_stream())
+  } else {
+    same(unlaid(&back), unlaid(item))
   };
-  let text = panic::catch_unwind(AssertUnwindSafe(|| prettyplease::unparse(&file))).ok()?;
-
-  // The text parses back to the same item, inside the same modules.
-  let back = syn::parse_file(&text).ok()?;
-  let mut items = back.items;
-  for _ in 0..depth {
-    let [Item::Mod(module)] = <[Item; 1]>::try_from(items).ok()? else {
-      return None;
-    };
-    if module.ident != WRAPPER {
-      return None;
-    }
-    items = module.content?.1;
-  }
-  let [inner] = <[Item; 1]>::try_from(items).ok()?;
-  if !same(unlaid(&inner), unlaid(item)) {
+  if !faithful {
     return None;
   }
 
@@ -154,6 +144,47 @@ pub(crate) fn pretty(item: &Item, depth: usize) -> Option<String> {
     end -= text.get(..end)?.ends_with(&close).then_some(close.len())?;
   }
   text.get(start..end).map(str::to_owned)
+}
+
+/// Whether prettyplease may print `item` and its text parses back to `item` token for token: what
+/// smear-codegen's own items do, since they carry the punctuation prettyplease writes.
+#[cfg(test)]
+pub(crate) fn round_trips_exactly(item: &Item) -> bool {
+  printable(item)
+    && reprint(item, 0)
+      .is_some_and(|(_, back)| same(back.to_token_stream(), item.to_token_stream()))
+}
+
+/// prettyplease's text of `item` printed inside `depth` modules, and the item it parses back to
+/// inside them; `None` when prettyplease panics or the text does not parse back to one item in as
+/// many modules.
+fn reprint(item: &Item, depth: usize) -> Option<(String, Item)> {
+  let mut wrapped = item.clone();
+  for _ in 0..depth {
+    wrapped = Item::Mod(wrapper(wrapped));
+  }
+  let file = syn::File {
+    shebang: None,
+    frontmatter: None,
+    attrs: Vec::new(),
+    items: vec![wrapped],
+  };
+  let text = panic::catch_unwind(AssertUnwindSafe(|| prettyplease::unparse(&file))).ok()?;
+
+  // The text parses back to one item, inside the same modules.
+  let back = syn::parse_file(&text).ok()?;
+  let mut items = back.items;
+  for _ in 0..depth {
+    let [Item::Mod(module)] = <[Item; 1]>::try_from(items).ok()? else {
+      return None;
+    };
+    if module.ident != WRAPPER {
+      return None;
+    }
+    items = module.content?.1;
+  }
+  let [back] = <[Item; 1]>::try_from(items).ok()?;
+  Some((text, back))
 }
 
 /// The module an item is printed inside: `mod __smear_codegen_print { item }`.
@@ -395,62 +426,149 @@ fn same(left: TokenStream, right: TokenStream) -> bool {
   true
 }
 
-/// Whether `item` holds a `Verbatim` node anywhere syn's walk reaches: an item, a foreign, trait or
-/// impl item, an expression, a pattern, a type, a bound or a literal syn keeps as tokens.
-fn holds_verbatim(item: &Item) -> bool {
-  let mut found = Verbatim(false);
-  found.visit_item(item);
-  found.0
+/// The attributes prettyplease may print: built-ins syn models as typed syntax, each written
+/// as itself whatever the item. `cfg_attr`, a tool's attribute, and an attribute macro are none of
+/// them.
+pub(crate) const TYPED_ATTRIBUTES: [&str; 13] = [
+  "doc",
+  "derive",
+  "allow",
+  "warn",
+  "deny",
+  "forbid",
+  "expect",
+  "cfg",
+  "inline",
+  "must_use",
+  "repr",
+  "non_exhaustive",
+  "deprecated",
+];
+
+/// The derives of std's built-in traits, which read no token of the item they derive for but its
+/// shape.
+const STD_DERIVES: [&str; 9] = [
+  "Debug",
+  "Clone",
+  "Copy",
+  "PartialEq",
+  "Eq",
+  "PartialOrd",
+  "Ord",
+  "Hash",
+  "Default",
+];
+
+/// Whether prettyplease may print `item`, as the module's docs say: a walk of its tree finds no
+/// macro invocation, no node syn keeps as tokens, no group with no delimiter, and no attribute but
+/// [`TYPED_ATTRIBUTES`].
+fn printable(item: &Item) -> bool {
+  let mut walk = Printable(true);
+  walk.visit_item(item);
+  walk.0
 }
 
-/// The walk of [`holds_verbatim`].
-struct Verbatim(bool);
+/// The walk of [`printable`]: `false` once it finds what prettyplease may not print.
+struct Printable(bool);
 
-impl<'ast> Visit<'ast> for Verbatim {
+impl<'ast> Visit<'ast> for Printable {
+  fn visit_macro(&mut self, _: &'ast Macro) {
+    self.0 = false;
+  }
+
+  fn visit_attribute(&mut self, node: &'ast Attribute) {
+    if !TYPED_ATTRIBUTES
+      .iter()
+      .any(|name| node.path().is_ident(name))
+    {
+      self.0 = false;
+    }
+    syn::visit::visit_attribute(self, node);
+  }
+
   fn visit_item(&mut self, node: &'ast Item) {
-    self.0 |= matches!(node, Item::Verbatim(_));
+    self.0 &= !matches!(node, Item::Verbatim(_));
     syn::visit::visit_item(self, node);
   }
 
   fn visit_foreign_item(&mut self, node: &'ast ForeignItem) {
-    self.0 |= matches!(node, ForeignItem::Verbatim(_));
+    self.0 &= !matches!(node, ForeignItem::Verbatim(_));
     syn::visit::visit_foreign_item(self, node);
   }
 
   fn visit_trait_item(&mut self, node: &'ast TraitItem) {
-    self.0 |= matches!(node, TraitItem::Verbatim(_));
+    self.0 &= !matches!(node, TraitItem::Verbatim(_));
     syn::visit::visit_trait_item(self, node);
   }
 
   fn visit_impl_item(&mut self, node: &'ast ImplItem) {
-    self.0 |= matches!(node, ImplItem::Verbatim(_));
+    self.0 &= !matches!(node, ImplItem::Verbatim(_));
     syn::visit::visit_impl_item(self, node);
   }
 
-  fn visit_expr(&mut self, node: &'ast syn::Expr) {
-    self.0 |= matches!(node, syn::Expr::Verbatim(_));
+  fn visit_expr(&mut self, node: &'ast Expr) {
+    self.0 &= !matches!(node, Expr::Verbatim(_) | Expr::Group(_));
     syn::visit::visit_expr(self, node);
   }
 
   fn visit_pat(&mut self, node: &'ast Pat) {
-    self.0 |= matches!(node, Pat::Verbatim(_));
+    self.0 &= !matches!(node, Pat::Verbatim(_));
     syn::visit::visit_pat(self, node);
   }
 
   fn visit_type(&mut self, node: &'ast Type) {
-    self.0 |= matches!(node, Type::Verbatim(_));
+    self.0 &= !matches!(node, Type::Verbatim(_) | Type::Group(_));
     syn::visit::visit_type(self, node);
   }
 
   fn visit_type_param_bound(&mut self, node: &'ast TypeParamBound) {
-    self.0 |= matches!(node, TypeParamBound::Verbatim(_));
+    self.0 &= !matches!(node, TypeParamBound::Verbatim(_));
     syn::visit::visit_type_param_bound(self, node);
   }
 
   fn visit_lit(&mut self, node: &'ast Lit) {
-    self.0 |= matches!(node, Lit::Verbatim(_));
+    self.0 &= !matches!(node, Lit::Verbatim(_));
     syn::visit::visit_lit(self, node);
   }
+}
+
+/// Whether a derive outside std's built-ins can read `item`: a `derive` anywhere in it names one,
+/// or names what does not parse as paths. Such an item round-trips exactly, or is written as it is.
+fn derived(item: &Item) -> bool {
+  let mut walk = Derived(false);
+  walk.visit_item(item);
+  walk.0
+}
+
+/// The walk of [`derived`].
+struct Derived(bool);
+
+impl<'ast> Visit<'ast> for Derived {
+  fn visit_attribute(&mut self, node: &'ast Attribute) {
+    if node.path().is_ident("derive") {
+      let paths = node.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated);
+      self.0 |= !paths.is_ok_and(|paths| paths.iter().all(std_derive));
+    }
+  }
+}
+
+/// Whether `path` names a derive of std's built-in traits: one of [`STD_DERIVES`], written bare or
+/// through `core`, `alloc` or `std`.
+fn std_derive(path: &Path) -> bool {
+  let mut segments = path.segments.iter();
+  let (Some(first), Some(last)) = (segments.next(), path.segments.last()) else {
+    return false;
+  };
+  let named = STD_DERIVES.iter().any(|name| last.ident == name)
+    && path
+      .segments
+      .iter()
+      .all(|segment| segment.arguments.is_none());
+  let bare = path.leading_colon.is_none() && path.segments.len() == 1;
+  let rooted = ["core", "alloc", "std"]
+    .iter()
+    .any(|root| first.ident == root);
+  named && (bare || rooted)
 }
 
 #[cfg(test)]
