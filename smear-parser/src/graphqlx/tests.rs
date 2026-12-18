@@ -3102,6 +3102,8 @@ fn nothing_a_block_holds_is_lexed_twice_in_either_layer() {
 /// without fabricating a closer token.
 #[test]
 fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
+  use std::vec::Vec;
+
   use smear_lexer::SyntaxErrorKind;
   use tokora::{
     ParserContext,
