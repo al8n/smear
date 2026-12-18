@@ -347,6 +347,20 @@ mod sealed {
     where
       Self: 'r,
       'h: 'r;
+
+    /// Reads a schema argument default in the form this holder keeps across calls.
+    ///
+    /// Safe on every holder: [`Borrowed`](super::Borrowed) calls `Schema::input_default` directly,
+    /// and `Owned` checks that the schema declares a default at `(args, at)` and keeps only those
+    /// coordinates in a `DefaultAt`, with no pointer and no `unsafe`.
+    fn input_default<'r>(
+      &'r self,
+      args: smear_compiler::schema::Range32,
+      at: usize,
+      _: Token,
+    ) -> Option<<Self::Store as Store<'h>>::Default>
+    where
+      'h: 'r;
   }
 
   /// A kept reference of the owned holder: the pointer of the `OwnedRef` it was stored from, and
@@ -561,6 +575,19 @@ impl<'a, S: 'a> Raw<'a, S> for Borrowed<'a, S> {
     'a: 'r,
   {
     o
+  }
+
+  #[inline(always)]
+  fn input_default<'r>(
+    &'r self,
+    args: smear_compiler::schema::Range32,
+    at: usize,
+    _: Token,
+  ) -> Option<DefaultValue<'a>>
+  where
+    'a: 'r,
+  {
+    self.schema.input_default(args, at)
   }
 }
 
@@ -843,6 +870,24 @@ impl<S: 'static> Raw<'static, S> for Owned<S> {
     'static: 'r,
   {
     o.r
+  }
+
+  /// Safe: verifies that `self.schema` declares a default at `(args, at)` and refuses (`None`)
+  /// when `at` does not fit `u32`, recording only `(args, at)` coordinates in `DefaultAt` with no
+  /// pointer and no `unsafe`.
+  #[inline]
+  fn input_default<'r>(
+    &'r self,
+    args: smear_compiler::schema::Range32,
+    at: usize,
+    _: Token,
+  ) -> Option<DefaultAt>
+  where
+    'static: 'r,
+  {
+    let at_u32 = u32::try_from(at).ok()?;
+    self.schema.input_default(args, at)?;
+    Some(DefaultAt::new(args, at_u32))
   }
 }
 

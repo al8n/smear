@@ -84,32 +84,36 @@ jobs:
           ASAN_OPTIONS: detect_odr_violation=0 detect_leaks=0
         run: |
           set +e -uo pipefail
-          LOG="$(mktemp)"
-          cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- hold:: 2>&1 | tee "$LOG"
-          STATUS=${PIPESTATUS[0]}
-          if [ "$STATUS" -ne 0 ]; then
-            echo "::error::hold's tests failed under AddressSanitizer (exit $STATUS)"
-            exit 1
-          fi
-          if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
-            echo "::error::the filter 'hold::' ran no test, so this step checked nothing"
-            exit 1
-          fi
-          grep -E '^running [0-9]+ tests?' "$LOG" || true
+          for FILTER in 'hold::' 'execute::tests::owned_'; do
+            LOG="$(mktemp)"
+            cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- "$FILTER" 2>&1 | tee "$LOG"
+            STATUS=${PIPESTATUS[0]}
+            if [ "$STATUS" -ne 0 ]; then
+              echo "::error::${FILTER} tests failed under AddressSanitizer (exit $STATUS)"
+              exit 1
+            fi
+            if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
+              echo "::error::the filter '${FILTER}' ran no test, so this step checked nothing"
+              exit 1
+            fi
+            grep -E '^running [0-9]+ tests?' "$LOG" || true
+          done
       - name: LeakSanitizer
         env:
           RUSTFLAGS: -Dwarnings -Zsanitizer=leak
         run: |
           set +e -uo pipefail
-          LOG="$(mktemp)"
-          cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- hold:: 2>&1 | tee "$LOG"
-          STATUS=${PIPESTATUS[0]}
-          if [ "$STATUS" -ne 0 ]; then
-            echo "::error::hold's tests failed under LeakSanitizer (exit $STATUS)"
-            exit 1
-          fi
-          if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
-            echo "::error::the filter 'hold::' ran no test, so this step checked nothing"
-            exit 1
-          fi
-          grep -E '^running [0-9]+ tests?' "$LOG" || true
+          for FILTER in 'hold::' 'execute::tests::owned_'; do
+            LOG="$(mktemp)"
+            cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- "$FILTER" 2>&1 | tee "$LOG"
+            STATUS=${PIPESTATUS[0]}
+            if [ "$STATUS" -ne 0 ]; then
+              echo "::error::${FILTER} tests failed under LeakSanitizer (exit $STATUS)"
+              exit 1
+            fi
+            if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
+              echo "::error::the filter '${FILTER}' ran no test, so this step checked nothing"
+              exit 1
+            fi
+            grep -E '^running [0-9]+ tests?' "$LOG" || true
+          done
