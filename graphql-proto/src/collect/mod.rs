@@ -53,6 +53,9 @@ use super::{
 use groups::{Appending, Groups};
 use table::Table;
 
+/// Result of looking up a named fragment in the document's fragment table.
+type FragmentLookup<T> = Result<Option<(u32, T)>, Fault<'static>>;
+
 /// The fragment index's storage, and the receipt that is the only way to reserve it.
 ///
 /// # What this is defending against
@@ -780,7 +783,7 @@ where
     name: &[u8],
     visits: &mut Visits,
     location: SimpleSpan,
-  ) -> Result<Option<(u32, H::Out<'r, FragmentDefinition<S>>)>, Fault<'static>>
+  ) -> FragmentLookup<H::Out<'r, FragmentDefinition<S>>>
   where
     H: Hold<'h, S, Store = St>,
     'h: 'r,

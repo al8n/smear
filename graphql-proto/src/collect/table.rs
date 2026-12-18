@@ -7,7 +7,7 @@ use std::vec::Vec;
 
 use crate::hold::{Hold, Store, TOKEN};
 
-use super::{Compared, Fault, NONE, Visits, byte_units, metered_eq};
+use super::{Compared, Fault, FragmentLookup, NONE, Visits, byte_units, metered_eq};
 
 /// One accepted charge, and the fragments it was taken over.
 ///
@@ -316,7 +316,7 @@ where
     name: &[u8],
     visits: &mut Visits,
     location: SimpleSpan,
-  ) -> Result<Option<(u32, H::Out<'r, FragmentDefinition<S>>)>, Fault<'static>>
+  ) -> FragmentLookup<H::Out<'r, FragmentDefinition<S>>>
   where
     H: Hold<'h, S, Store = St>,
     'h: 'r,

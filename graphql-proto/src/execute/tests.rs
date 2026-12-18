@@ -5815,7 +5815,7 @@ mod owned_support {
     request: &crate::FieldRequest<'_, 'static, S, ParityValue, Owned<S>>,
   ) -> CapturedLend {
     let args = request.arguments();
-    assert_eq!(args.is_empty(), args.len() == 0);
+    assert_eq!(args.is_empty(), args.iter().next().is_none());
     let mut captured_args = Vec::with_capacity(args.len());
     for (index, arg) in args.iter().enumerate() {
       let by_index = args.get(index).expect("in-bounds index yields Some");
@@ -5841,7 +5841,7 @@ mod owned_support {
     assert!(args.get(args.len()).is_none());
 
     let merged = request.merged();
-    assert_eq!(merged.is_empty(), merged.len() == 0);
+    assert_eq!(merged.is_empty(), merged.iter().next().is_none());
     let mut captured_merged = Vec::with_capacity(merged.len());
     for (index, field) in merged.iter().enumerate() {
       let by_index = merged
@@ -5914,7 +5914,7 @@ mod owned_support {
     source_field: &crate::SourceField<'_, 'static, S, ParityValue, Owned<S>>,
   ) -> CapturedLend {
     let args = source_field.arguments();
-    assert_eq!(args.is_empty(), args.len() == 0);
+    assert_eq!(args.is_empty(), args.iter().next().is_none());
     let mut captured_args = Vec::with_capacity(args.len());
     for (index, arg) in args.iter().enumerate() {
       assert!(args.get(index).is_some());
@@ -5938,7 +5938,7 @@ mod owned_support {
     assert!(args.get(args.len()).is_none());
 
     let merged = source_field.merged();
-    assert_eq!(merged.is_empty(), merged.len() == 0);
+    assert_eq!(merged.is_empty(), merged.iter().next().is_none());
     let mut captured_merged = Vec::with_capacity(merged.len());
     for (index, field) in merged.iter().enumerate() {
       assert!(merged.get(index).is_some());
