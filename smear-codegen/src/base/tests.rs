@@ -666,3 +666,47 @@ fn a_bare_generation_claims_no_users_file_as_the_base() {
     assert_eq!(codes, [DiagnosticKind::RustMisuse.code()], "{form:?}");
   }
 }
+
+#[test]
+fn a_cloned_generator_claims_the_base_its_original_injected() {
+  // Codex's case: `@rust` renamed, so the text is rendered, in the File form; the build injects the
+  // original's text and a clone generates. The clone shares the text's allocation, so it claims the
+  // base, and refuses `name` on a scalar.
+  let options = CodegenOptions::new()
+    .with_base_form(BaseForm::File)
+    .with_base_names(BaseNames::new().with_rust("native"))
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  let generator = Base::new(options);
+  let subject = "scalar Money @native(name: \"x\")\n";
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", subject)]);
+  let built = Schema::new(&generator, &root, &[]);
+  let analysis = built.analyze(&Limits::new(), &Options::new());
+  let texts = built.bind(&analysis);
+  for one in [generator.clone(), generator.clone().clone()] {
+    let codes: Vec<_> = crate::generate(&one, &analysis, &texts)
+      .diagnostics()
+      .iter()
+      .map(|diagnostic| diagnostic.code())
+      .collect();
+    assert_eq!(codes, [DiagnosticKind::RustMisuse.code()]);
+  }
+
+  // A file of the same rendered text that the build did not add is never claimed, whichever
+  // generator of those names reads it.
+  let text = generator.options().base_names().text().to_owned();
+  let own: Package<&str> = Package::new("app", Layout::Flat, Tier::Std).with_files([
+    SourceFile::new("schema.graphqlx", subject),
+    SourceFile::new("codegen.graphqlx", text.as_str()),
+  ]);
+  let analysis = analyze_packages(&own, &[], &Limits::new(), &Options::new());
+  let texts = analysis.sources().bind(&own, &[]);
+  for one in [generator.clone(), Base::new(generator.options().clone())] {
+    let output = crate::generate(&one, &analysis, &texts);
+    assert!(
+      output.diagnostics().is_empty(),
+      "{:#?}",
+      output.diagnostics()
+    );
+  }
+}

@@ -1,7 +1,7 @@
 //! `CodegenOptions`: every switch of a generation run, held as plain values and text, so that
 //! options cross threads.
 
-use std::borrow::Cow;
+use std::sync::Arc;
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::Tier;
@@ -203,8 +203,9 @@ pub struct BaseNames {
   default: String,
   default_literal: String,
   /// The base's text under these names, rendered again by each setter that changes one it holds.
-  /// `Cow`, so that the names stay `Send` and `Sync` and the default text is the file itself.
-  text: Cow<'static, str>,
+  /// One allocation every clone shares: its address is the injection's identity, which a build
+  /// binds and `generate` finds again.
+  text: Arc<str>,
 }
 
 impl BaseNames {
@@ -217,17 +218,22 @@ impl BaseNames {
       rust: String::from("rust"),
       default: String::from("default"),
       default_literal: String::from("DefaultLiteral"),
-      text: Cow::Borrowed(DEFAULT_TEXT),
+      text: Arc::from(DEFAULT_TEXT),
     }
   }
 
   /// The base's text under these names: the definitions `@rust`, `@default` and the scalar of
-  /// `@default`'s argument, in GraphQL's spellings, which both dialects read (design §9).
+  /// `@default`'s argument, in GraphQLx, which writes the built-ins its arguments take as paths no
+  /// scope shadows (design §9).
   ///
   /// For the design's names it is the file `codegen.graphqlx` itself. Under other names it is
   /// rendered from the same text with only the three names changed: `@rust`'s own argument
   /// `default` is never renamed with `@default`. Each `with_*` that changes a name renders it
   /// again.
+  ///
+  /// The text is one allocation, which every clone of these names shares: a build injects it, and
+  /// [`generate`](crate::generate) knows the base by that allocation, never by a file's path or
+  /// its contents alone.
   #[inline]
   pub fn text(&self) -> &str {
     &self.text
@@ -241,9 +247,9 @@ impl BaseNames {
       (&self.default_literal, "DefaultLiteral"),
     ];
     self.text = if defaults.iter().all(|(name, default)| name == default) {
-      Cow::Borrowed(DEFAULT_TEXT)
+      Arc::from(DEFAULT_TEXT)
     } else {
-      Cow::Owned(fill(
+      Arc::from(fill(
         TEMPLATE,
         &[
           ("RUST", &self.rust),
