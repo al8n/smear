@@ -1782,7 +1782,11 @@ jobs:
         #   - `graphqlx`, `rowan` and `std`: `layer::__pins`' fences over the lossless layer (2)
         #     and on its seal (1)
         #   - `graphqlx`, `rowan`, `std` and `bytes_1`: `layer::__pins`' fences over a `Bytes` body
-        #     (2), which is why `bytes_1` is named below
+        #     (2), which is why `bytes_1` is named below, as `smear/bytes_1`: `graphql-http-proto`
+        #     reaches `bytes` through `dep:` from its tiers, so it has no `bytes_1` feature and a
+        #     bare name makes cargo refuse the workspace-wide list. `smear/bytes_1` forwards to the
+        #     same lexer, parser and compiler features the bare name set, and `std` still turns
+        #     it on for `graphql-http-proto`
         #   - `materialized-numbers`: `IntOverflow::checked`, `MaterializedInt` and the last
         #     `value::nesting` fence (3), all behind `#[cfg(feature = "materialized-numbers")]` or
         #     a `cfg_attr` on it
@@ -1791,7 +1795,7 @@ jobs:
         # smoke member's edge to carry it.
         run: |
           cargo llvm-cov --no-default-features \
-            --features std,graphql,graphqlx,validator,analysis,rowan_0_17,parser,materialized-numbers,bytes_1 \
+            --features std,graphql,graphqlx,validator,analysis,rowan_0_17,parser,materialized-numbers,smear/bytes_1 \
             --doctests --workspace \
             --cobertura --output-path cobertura.xml
       - name: Upload to codecov.io
