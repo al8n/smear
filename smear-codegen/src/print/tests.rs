@@ -1,7 +1,7 @@
 use quote::ToTokens;
 use syn::{Item, parse_quote};
 
-use super::{INDENT, item, lexically_sound, pretty, printable, publishes};
+use super::{INDENT, item, lexer, pretty, printable};
 
 /// The item `text` spells: a string, so that no formatter of this file changes its punctuation.
 fn parsed(text: &str) -> Item {
@@ -104,7 +104,7 @@ fn an_attribute_outside_the_typed_built_ins_is_written_from_its_tokens() {
     let text = published(&one, 0).expect("a published text");
     assert_eq!(text, written(&one, 0));
     assert!(text.contains(apart), "{text}");
-    assert!(lexically_sound(&text), "{text}");
+    assert!(lexer::lex(&text).is_some(), "{text}");
   }
 }
 
@@ -140,111 +140,116 @@ fn lexed(text: &str) -> proc_macro2::TokenStream {
     .unwrap_or_else(|error| panic!("`{text}`: {error}"))
 }
 
+/// `one`'s published text at `depth`, its tokens lexed from `text`.
+fn published_as_lexed(one: &Item, text: &str, depth: usize) -> Option<String> {
+  item(one, &lexed(text), depth)
+}
+
 #[test]
-fn an_item_rustc_reads_alike_prints_through_prettyplease() {
+fn prettyplease_spacing_is_repaired() {
   // syn writes each single punctuation mark `Alone`, and prettyplease writes `&'a`, `<'a>`,
-  // `Vec<u8>,`, `x?;`, `::<` and `Vec<Vec<u8>>` against the mark that follows, which proc-macro2
-  // lexes back `Joint`. rustc reads both as the same tokens: it glues none of them but `>>`, which
-  // its parser splits as a generic's brackets.
+  // `Vec<u8>,`, `x?;`, `::<` and `Vec<Vec<u8>>` against the mark that follows: a space after each
+  // such mark, and the text keeps prettyplease's layout.
   let all = parsed(
     "pub fn f<'a>(x: &'a u8, v: Vec<u8>, w: Vec<Vec<u8>>) -> Option<u8> { g()?; h::<u8>(x); None }",
   );
-  let printed = pretty(&all, 0).expect("prettyplease prints it");
-  for spelling in [
-    "&'a",
-    "<'a>",
-    "Vec<u8>,",
-    "g()?;",
-    "h::<u8>",
-    "Vec<Vec<u8>>",
-  ] {
-    assert!(printed.contains(spelling), "{printed}");
-  }
-  assert_eq!(published(&all, 0), Some(printed));
+  assert_eq!(
+    published(&all, 0).as_deref(),
+    Some(concat!(
+      "pub fn f< 'a>(x: & 'a u8, v: Vec<u8> , w: Vec<Vec<u8> >) -> Option<u8> {\n",
+      "    g()? ;\n",
+      "    h:: <u8>(x);\n",
+      "    None\n",
+      "}\n",
+    ))
+  );
 
-  for text in [
-    "pub struct P {\n    pub b: &'static str,\n}\n",
-    "pub struct Q<'a> {\n    pub b: Vec<Vec<&'a u8>>,\n}\n",
-    "pub fn f(a: bool, b: bool) -> bool {\n    a && b || !a\n}\n",
-    "pub fn g(a: u8, b: u32) -> u8 {\n    a >> b\n}\n",
+  // The same item lexed from prettyplease's text holds those marks `Joint`: nothing to repair.
+  let text = pretty(&all, 0).expect("prettyplease prints it");
+  assert_eq!(published_as_lexed(&all, &text, 0), Some(text));
+
+  for (text, repaired) in [
+    (
+      "pub struct P {\n    pub b: &'static str,\n}\n",
+      "pub struct P {\n    pub b: & 'static str,\n}\n",
+    ),
+    (
+      "pub struct Q<'a> {\n    pub b: Vec<Vec<&'a u8>>,\n}\n",
+      "pub struct Q< 'a> {\n    pub b: Vec<Vec< & 'a u8> > ,\n}\n",
+    ),
+    (
+      "pub fn f(a: bool, b: bool) -> bool {\n    a && b || !a\n}\n",
+      "pub fn f(a: bool, b: bool) -> bool {\n    a && b || !a\n}\n",
+    ),
+    (
+      "pub type U = Vec<<u8 as Tr>::A>;\n",
+      "pub type U = Vec< <u8 as Tr> ::A> ;\n",
+    ),
   ] {
     let one = parsed(text);
     assert_eq!(pretty(&one, 0).as_deref(), Some(text));
-    assert_eq!(published(&one, 0).as_deref(), Some(text));
-    // Tokens lexed from that text, `Joint` where it writes marks together, read alike.
-    assert_eq!(item(&one, &lexed(text), 0).as_deref(), Some(text));
+    assert_eq!(published(&one, 0).as_deref(), Some(repaired), "{text}");
   }
 }
 
 #[test]
-fn a_glued_token_against_its_split_spelling_is_a_difference() {
-  // A token rustc glues and the marks it glues from, held apart, are other tokens, each way round:
-  // an item emitted with one is never published as the other.
-  for (glued, apart) in [
-    ("&&", "& &"),
-    ("::", ": :"),
-    ("..=", ".. ="),
-    ("->", "- >"),
-    ("=>", "= >"),
-    ("==", "= ="),
-    ("!=", "! ="),
-    ("<=", "< ="),
-    ("||", "| |"),
-    ("+=", "+ ="),
-    ("<<=", "<< ="),
-  ] {
-    let (glued, apart) = (format!("a {glued} b"), format!("a {apart} b"));
-    assert!(publishes(&glued, &lexed(&glued)), "{glued}");
-    assert!(publishes(&apart, &lexed(&apart)), "{apart}");
-    assert!(
-      !publishes(&apart, &lexed(&glued)),
-      "{glued} printed as {apart}"
-    );
-    assert!(
-      !publishes(&glued, &lexed(&apart)),
-      "{apart} printed as {glued}"
-    );
-  }
+fn a_derive_reads_the_spacing_the_hook_wrote() {
+  // Codex's case: a derive can tell `>` `Joint` from `>` `Alone`. syn holds the two closing marks
+  // apart, prettyplease writes them together, and the text published holds them apart.
+  let one = parsed("#[derive(Probe)] struct S(Option<Option<u8> >);");
+  let text = published(&one, 0).expect("a published text");
+  assert!(text.contains("Option<Option<u8> >"), "{text}");
+  assert!(text.starts_with("#[derive(Probe)]\nstruct S("), "{text}");
 
-  // syn holds a reference to a reference, and an empty closure's bars, as marks apart, which
-  // prettyplease writes together: each item is written from its tokens.
+  // Emitted `Joint`, they are published together.
+  let joint = "#[derive(Probe)] struct S(Option<Option<u8>>);";
+  let text = published_as_lexed(&parsed(joint), joint, 0).expect("a published text");
+  assert!(text.contains("Option<Option<u8>>"), "{text}");
+}
+
+#[test]
+fn a_joint_pair_the_text_separates_falls_back() {
+  // Lexed from `=-1`, the `=` is `Joint`, and prettyplease writes `= -1`: no space is removed, so
+  // the item is written from its tokens, which keep the pair together.
+  let text = "pub const A: i8 =-1;";
+  let one = parsed(text);
+  assert_eq!(pretty(&one, 0).as_deref(), Some("pub const A: i8 = -1;\n"));
+  let published = published_as_lexed(&one, text, 0).expect("a published text");
+  assert_eq!(published, format!("{}\n", lexed(text)));
+  assert!(published.contains("=-"), "{published}");
+}
+
+#[test]
+fn what_rustc_refuses_is_no_source() {
+  // Codex's cases, each emitted as tokens proc-macro2 lexes and `Display` writes back, and each
+  // refused by rustc's lexer: Rust 2024's reserved `##`; a raw tab and a raw line feed in a
+  // character and a byte literal; an exponent with no digits; and proc-macro2's synthetic error
+  // literal, which rustc reads as an empty group.
   for text in [
-    "pub const X: &&u8 = &&1;",
-    "pub fn f() -> impl Fn() -> u8 { || 1 }",
+    "m!(##);",
+    "m!('\t');",
+    "m!('\n');",
+    "m!(b'\t');",
+    "m!(b'\n');",
+    "const S: &str = stringify!(1e);",
+    "m!((/*ERROR*/));",
   ] {
+    let one = parsed(text);
+    assert_eq!(published(&one, 0), None, "{text:?}");
+  }
+  // proc-macro2 reads the synthetic error literal as a literal.
+  let error = lexed("(/*ERROR*/)").into_iter().next().expect("a token");
+  assert!(
+    matches!(
+      &error,
+      proc_macro2::TokenTree::Literal(literal) if literal.to_string() == "(/*ERROR*/)"
+    ),
+    "{error:?}"
+  );
+  // Hashes apart are kept, as are a raw string's.
+  for text in ["m!(# #);", "m!(r#\"x\"#);"] {
     let one = parsed(text);
     assert_eq!(published(&one, 0), Some(written(&one, 0)), "{text}");
-  }
-}
-
-#[test]
-fn a_nested_generic_is_glued_and_a_shift_apart_reads_alike() {
-  // rustc glues `>>`, `>=`, `>>=` and `<<`, and its parser splits each as a generic's brackets: a
-  // nested generic prettyplease writes glued is published as it prints it.
-  for text in [
-    "pub type T = Vec<Vec<u8>>;\n",
-    "pub type U = Vec<<u8 as Tr>::A>;\n",
-    "pub fn f() -> Vec<Vec<u8>> {\n    g::<Vec<Vec<u8>>>()\n}\n",
-  ] {
-    let one = parsed(text);
-    assert_eq!(pretty(&one, 0).as_deref(), Some(text));
-    assert_eq!(published(&one, 0).as_deref(), Some(text), "{text}");
-  }
-
-  // The other way round, a shift printed apart reads as the shift: no printer writes it so, and
-  // rustc refuses it (`print::SPLIT`'s `compile_fail` example), as syn does.
-  for (glued, apart) in [
-    ("a >> b", "a > > b"),
-    ("a >= b", "a > = b"),
-    ("a >>= b", "a > > = b"),
-    ("a << b", "a < < b"),
-  ] {
-    assert!(
-      publishes(apart, &lexed(glued)),
-      "{glued} printed as {apart}"
-    );
-    assert!(syn::parse_str::<syn::Expr>(glued).is_ok(), "{glued}");
-    assert!(syn::parse_str::<syn::Expr>(apart).is_err(), "{apart}");
   }
 }
 
@@ -261,10 +266,11 @@ fn a_negative_number_is_published() {
 }
 
 #[test]
-fn a_doc_comment_is_printed_only_from_an_escaped_literal() {
-  // `quote!` carries `/// …` as a raw string, which prettyplease's `///` reads back as an escaped
-  // one: another literal, so the item is written from its tokens. smear-codegen's own docs are
-  // escaped literals, which print.
+fn a_doc_comment_prints_from_the_literal_rustc_hands_back() {
+  // rustc hands a procedural macro `/// text` as `#[doc = "…"]`, each character escaped by
+  // `char::escape_debug`: prettyplease's doc comment publishes only an attribute of that literal.
+  // `quote!` carries `/// …` as a raw string, and proc-macro2 leaves a `'` unescaped: each is
+  // written from its tokens.
   let quoted: Item = parse_quote!(
     /// A unit, "quoted".
     pub struct Unit;
@@ -273,6 +279,19 @@ fn a_doc_comment_is_printed_only_from_an_escaped_literal() {
   assert_eq!(
     published(&parsed("#[doc = \" A unit.\"] pub struct Unit;"), 1).as_deref(),
     Some("    /// A unit.\n    pub struct Unit;\n")
+  );
+  let apostrophe = parsed("#[doc = \" A unit's.\"] pub struct Unit;");
+  assert_eq!(published(&apostrophe, 0), Some(written(&apostrophe, 0)));
+
+  // smear-codegen's own doc literal prints.
+  let literal = lexer::doc_literal(" A unit's.");
+  let own: Item = parse_quote!(
+    #[doc = #literal]
+    pub struct Unit;
+  );
+  assert_eq!(
+    published(&own, 0).as_deref(),
+    Some("/// A unit's.\npub struct Unit;\n")
   );
 }
 
@@ -307,64 +326,9 @@ fn a_joint_slash_before_a_star_is_no_source() {
 }
 
 #[test]
-fn the_lexical_scan_refuses_what_rust_2024_reads_otherwise() {
-  for text in [
-    "#\"x\"",
-    "##\"x\"##",
-    "k#x",
-    "name#arg",
-    "foo\"bar\"",
-    "foo'bar'",
-    "a\u{202e}b",
-    "\"a\u{2069}b\"",
-    "// a \u{202a} b\n",
-    "a\rb",
-    "a\r\nb",
-    // What no printer writes, which the scan does not read past: unterminated, and a raw identifier
-    // with two `#`.
-    "\"open",
-    "r#\"open\"",
-    "b\"open",
-    "'\\'",
-    "/* open",
-    "r##x",
-    // A character literal's escaped quote does not close it: `x'` after it is a reserved prefix.
-    "'\\''x'",
-  ] {
-    assert!(!lexically_sound(text), "{text:?}");
-  }
-  for text in [
-    "r#\"x\"#",
-    "br##\"y\"##",
-    "cr#\"z\"#",
-    "r#gen",
-    "b'x'",
-    "b\"x\"",
-    "c\"x\"",
-    "'a: loop { break 'a; }",
-    "fn f<'a>(x: &'a u8) {}",
-    "'#'",
-    "\"#\\\"\"",
-    "/// a #\"b\" name#c\n",
-    "/* a #\"b\" /* nested */ */",
-    "1u8 + 2.0f32",
-    "\"a\\u{202e}b\"",
-    // A raw string has no escapes: its backslash ends nothing, and what follows is read.
-    "r\"C:\\\" + x",
-    "br\"\\\"",
-    // An escaped quote in a character literal, and a lifetime after one.
-    "'\\'' 'a",
-    "b'\\'' x",
-    "'\\u{7f}'",
-    "'r#a: loop {}",
-  ] {
-    assert!(lexically_sound(text), "{text:?}");
-  }
-  // A raw string's backslash escapes nothing: the guarded string after it is found.
-  assert!(!lexically_sound("r\"C:\\\" #\""));
-
-  // The scan finds what prettyplease prints of an opaque attribute's `# "x"`, which the boundary
-  // never lets it print.
+fn prettyplease_on_an_opaque_attribute_is_refused_by_rustc() {
+  // What prettyplease prints of an opaque attribute's `# "x"` and `name #arg`, which the boundary
+  // never lets it print: a guarded string and a reserved prefix.
   let opaque = parsed("#[cfg_attr(any(), dummy(# \"x\", name #arg))] pub struct S;");
   let file = syn::File {
     shebang: None,
@@ -372,13 +336,13 @@ fn the_lexical_scan_refuses_what_rust_2024_reads_otherwise() {
     attrs: Vec::new(),
     items: vec![opaque],
   };
-  assert!(!lexically_sound(&prettyplease::unparse(&file)));
+  assert!(lexer::lex(&prettyplease::unparse(&file)).is_none());
 }
 
 #[test]
-fn an_allowlisted_items_text_is_lexically_sound() {
+fn an_allowlisted_items_text_passes_rustcs_lexer() {
   // Each typed built-in among the attributes, and literals and lifetimes that hold `#`, `"` and `'`
-  // themselves: whichever printer publishes each, its text passes the scan.
+  // themselves: whichever printer publishes each, its text passes rustc's lexer.
   for text in [
     "#[doc = \"a # \\\"b\\\" ## c\"] pub struct D;",
     "#[doc(alias = \"q#\")] pub struct A;",
@@ -400,23 +364,14 @@ fn an_allowlisted_items_text_is_lexically_sound() {
     assert!(printable(&one), "{text}");
     assert!(pretty(&one, 0).is_some(), "{text}");
     let printed = published(&one, 0).expect("a published text");
-    assert!(lexically_sound(&printed), "{printed}");
+    assert!(lexer::lex(&printed).is_some(), "{printed}");
   }
 }
 
 #[test]
-fn codegens_own_items_are_printed() {
-  // The goldens hold smear-codegen's own items as it publishes them: prettyplease's text, which
-  // lexes back to their tokens exactly.
-  for golden in [include_str!("../../tests/golden/empty.rs")] {
-    let file = syn::parse_file(golden).expect("a golden parses");
-    for one in &file.items {
-      assert_eq!(
-        published(one, 0),
-        pretty(one, 0),
-        "{}",
-        one.to_token_stream()
-      );
-    }
-  }
+fn a_published_file_passes_rustcs_lexer() {
+  // The golden, a whole file as smear-codegen publishes it, no shebang before it.
+  let golden = include_str!("../../tests/golden/empty.rs");
+  assert!(!golden.starts_with("#!"));
+  assert!(lexer::lex(golden).is_some());
 }

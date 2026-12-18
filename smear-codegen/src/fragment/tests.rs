@@ -78,7 +78,7 @@ fn work(name: &str, depth: usize) {
     }
   };
   let tokens = quote::ToTokens::to_token_stream(&item);
-  assert!(!crate::print::invisible(&tokens));
+  assert!(crate::print::unspellable(&tokens).is_none());
   for depth in [3, crate::print::MAX_DEPTH + 1] {
     let printed = crate::print::item(&item, &tokens, depth).expect("a published text");
     assert!(printed.ends_with('\n'));

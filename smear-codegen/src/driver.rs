@@ -517,9 +517,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
 
 /// Emits `item`, which a hook returned for `owner`, into `out`, as the items its tokens spell, each
 /// with its own tokens as emitted: a `syn::Item`'s, and a vitrina model's through `emit_item`. A
-/// model vitrina refuses, tokens that hold a group with no delimiter ([`print::invisible`]),
-/// looked for before syn parses them, and tokens that do not parse as items at all are
-/// `smear::codegen::model-error`, and emit nothing.
+/// model vitrina refuses, tokens that hold what no source spells ([`print::unspellable`]), a group
+/// with no delimiter or proc-macro2's error literal, looked for before syn parses them, and tokens
+/// that do not parse as items at all are `smear::codegen::model-error`, and emit nothing.
 ///
 /// What parses is published through [`print::item`], the one boundary every item crosses.
 fn emit(
@@ -550,12 +550,18 @@ fn emit(
   };
   let (at, message) = match tokens {
     Err(refusal) => refusal,
-    Ok(tokens) if print::invisible(&tokens) => (
+    Ok(tokens) if let Some(unspellable) = print::unspellable(&tokens) => (
       at,
-      format!(
-        "{whose} hold a group with no delimiter, which a macro's `$e:expr` leaves and no source \
-         spells: build them without one"
-      ),
+      match unspellable {
+        print::Unspellable::InvisibleGroup => format!(
+          "{whose} hold a group with no delimiter, which a macro's `$e:expr` leaves and no \
+           source spells: build them without one"
+        ),
+        print::Unspellable::ErrorLiteral => format!(
+          "{whose} hold proc-macro2's error literal `(/*ERROR*/)`, which rustc reads as an empty \
+           group and no source spells as a literal: build them without it"
+        ),
+      },
     ),
     Ok(tokens) => match parse_items(tokens) {
       Ok(items) => {

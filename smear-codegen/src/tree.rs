@@ -7,8 +7,8 @@ use proc_macro2::{Literal, Span};
 use quote::ToTokens;
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Model, ModuleId, PackageId, Tier};
 use syn::{
-  AttrStyle, Attribute, Expr, ExprLit, Ident, ItemEnum, Lit, LitStr, Meta, MetaNameValue, Path,
-  Visibility, ext::IdentExt,
+  AttrStyle, Attribute, Expr, ExprLit, Ident, ItemEnum, Lit, Meta, MetaNameValue, Path, Visibility,
+  ext::IdentExt,
 };
 use tokora::diagnostic::Location;
 
@@ -167,8 +167,9 @@ impl Tree {
   ///
   /// Each item, the scope marker's included, crosses the one printing boundary, [`print::item`],
   /// at the depth it stands at: an item whose tokens no published text reads back as is
-  /// `smear::codegen::model-error` at its origin, and is not written. A module's own lines, its description's doc comments, its `pub mod` line and its
-  /// closing brace, are the base's, and are written here.
+  /// `smear::codegen::model-error` at its origin, and is not written. A module's own lines, its
+  /// description's doc comments, its `pub mod` line and its closing brace, are the base's, and are
+  /// written here.
   pub(crate) fn assemble(
     &self,
     cx: &mut Cx<'_>,
@@ -336,13 +337,14 @@ fn published(cx: &mut Cx<'_>, emitted: &Emitted, depth: usize) -> String {
     Diagnostic::builder(kind.code(), emitted.at)
       .severity(kind.severity())
       .message(
-        "no text of this item reads back as its tokens, prettyplease's or their own: proc-macro2 \
-         lexes them otherwise, or Rust 2024 reads the text otherwise, so no source spells them",
+        "no text of this item reads back as its tokens, prettyplease's or their own: rustc's \
+         lexer refuses the text under Rust 2024, or reads other tokens from it, so no source \
+         spells them",
       )
       .help(
         "a hook returned the item: build its tokens so that their text reads back as them; a \
-         joint `/` before `*`, and a literal that holds a bidi control or a carriage return \
-         written out, are among what does not",
+         joint `/` before `*`, `##`, a mark joint before a token that is no mark, and a literal \
+         that holds a bidi control or a carriage return written out, are among what does not",
       )
       .build(),
   );
@@ -394,7 +396,8 @@ fn scope_item(options: &CodegenOptions) -> ItemEnum {
   }
 }
 
-/// `#[doc = " line"]`, which prints as `/// line`; an empty line prints as `///`.
+/// `#[doc = " line"]`, which prints as `/// line`, its literal escaped as rustc hands that doc
+/// comment to a procedural macro ([`print::lexer::doc_literal`]); an empty line prints as `///`.
 fn doc(line: &str) -> Attribute {
   let text = if line.is_empty() {
     String::new()
@@ -410,7 +413,7 @@ fn doc(line: &str) -> Attribute {
       eq_token: Default::default(),
       value: Expr::Lit(ExprLit {
         attrs: Vec::new(),
-        lit: Lit::Str(LitStr::new(&text, Span::call_site())),
+        lit: Lit::new(print::lexer::doc_literal(&text)),
       }),
     }),
   }

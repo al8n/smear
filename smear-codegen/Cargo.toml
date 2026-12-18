@@ -18,6 +18,10 @@ quote = "1"
 proc-macro2 = "1"
 prettyplease = { version = "0.3", features = ["verbatim"] }
 heck = "0.5"
+# rustc 1.100.1's lexer: `ra-ap-rustc_lexer` 0.174.0's source is its `compiler/rustc_lexer`.
+ra-ap-rustc_lexer = "=0.174.0"
+# The version rustc 1.100.1's `rustc_parse` uses.
+rustc-literal-escaper = "=0.0.8"
 
 [lints]
 workspace = true

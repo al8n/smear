@@ -3,20 +3,17 @@
 //!
 //! # The invariant
 //!
-//! An item's published text, whichever printer wrote it, is checked as text:
+//! An item's published text, whichever printer wrote it, reads back as exactly the tokens the item
+//! was emitted as, as rustc hands them to a procedural macro ([`lexer`]):
 //!
-//! - proc-macro2 lexes it back to the item's tokens, as they were emitted, token for token as rustc
-//!   reads them: identifiers by their spelling, literals by their source text, groups by their
-//!   delimiter, and punctuation as rustc glues it, `>>`, `>=`, `>>=` and `<<` taken as their marks,
-//!   which rustc's parser splits as a generic's brackets ([`same`]); and
-//! - a lexical scan finds in it no Rust 2024 guarded string and no reserved prefix, which
-//!   proc-macro2's lexer reads where rustc's does not, no bidi control written out, and no carriage
-//!   return ([`lexically_sound`]).
+//! - rustc's own lexer tokenizes the text, and a token `rustc_parse`'s lexer refuses under Rust
+//!   2024 refuses the text, as does a control character [`holds_controls`] finds;
+//! - the text's tokens and the item's, each flattened, are compared exactly: delimiters,
+//!   identifiers, lifetimes, literals by their source text, and each punctuation mark with its
+//!   spacing.
 //!
-//! So what is published is what was emitted, as rustc reads both: a derive or an attribute macro
-//! that reads the item reads the same tokens, its punctuation glued as it was. A mark's `Joint`
-//! flag where rustc glues nothing, a `>` before `,` or a `&` before a lifetime, is no part of it:
-//! rustc reads `&'a` and `& 'a` as the same tokens.
+//! So a derive or an attribute macro that reads the item reads what was emitted, its spacing
+//! included. No derive is classified, by its name or otherwise.
 //!
 //! # The printers
 //!
@@ -25,16 +22,19 @@
 //! model, no group with no delimiter, and no attribute but the built-ins syn models as typed
 //! syntax, [`TYPED_ATTRIBUTES`]. prettyplease reads a macro by its name, which may be another's,
 //! and an opaque attribute's tokens as it likes; `catch_unwind` stays as the last net for a panic.
-//! Its text that fails the invariant, a doc comment it writes of a raw string or of a bidi control
-//! among them, falls back to the item's tokens written by proc-macro2's `Display`, on one line. A
-//! `Display` text that fails it, a joint `/` before `*` that it writes as a comment's start among
-//! them, is no source of the item: the item is `smear::codegen::model-error` at its origin.
 //!
-//! smear-codegen's own items carry the escaped literals prettyplease writes, so they print, and
-//! keep their formatting, as does a hook's item built with syn or `quote!`, `&'a`, `<'a>`,
-//! `Vec<u8>,`, `x?;`, `::<` and `Vec<Vec<u8>>` among it. An item prettyplease glues two marks of
-//! that the item kept apart, `& &x` printed `&&x`, or adds a comma to or drops one from, is written
-//! from its tokens.
+//! prettyplease writes marks together that the item holds apart, as in `&'a`, `<'a>`, `Vec<u8>,`,
+//! `x?;`, `::<` and `Vec<Vec<u8>>`. Its text is repaired, a space after each mark the item holds
+//! `Alone` and the text joins to the next mark, so that `Vec<Vec<u8> >` keeps prettyplease's
+//! layout. Its text that fails the invariant still, a mark the item holds `Joint` that the text
+//! separates, `.0.0` that rustc reads as a float, a comma prettyplease adds or drops, or a doc
+//! comment for a literal rustc would hand back otherwise among them, falls back to the item's
+//! tokens written by proc-macro2's `Display`, on one line. A `Display` text that fails it, a joint
+//! `/` before `*` that it writes as a comment's start, or `##` among them, is no source of the
+//! item: the item is `smear::codegen::model-error` at its origin.
+//!
+//! smear-codegen's own items carry doc literals escaped as rustc hands a doc comment to a
+//! procedural macro ([`lexer::doc_literal`]), so they print, and keep their formatting.
 //!
 //! An item is printed at the depth it stands at, inside as many modules, so that prettyplease
 //! indents it, a literal's lines and a comment's untouched. Printing recurses once for each of
@@ -47,13 +47,17 @@
 
 use std::panic::{self, AssertUnwindSafe};
 
-use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 use smear_compiler::graphqlx::Limits;
 use syn::{
   Attribute, Expr, ForeignItem, Ident, ImplItem, Item, ItemMod, Lit, Macro, Pat, TraitItem, Type,
   TypeParamBound, Visibility, visit::Visit,
 };
 use tokora::diagnostic::Location;
+
+use self::lexer::Flat;
+
+pub(crate) mod lexer;
 
 /// The name of the modules an item is printed inside, which no item of the output has.
 const WRAPPER: &str = "__smear_codegen_print";
@@ -84,50 +88,101 @@ pub(crate) struct Emitted {
   pub(crate) at: Location,
 }
 
-/// Whether `tokens` hold a group with no delimiter, `Delimiter::None`, at any depth, found with an
-/// explicit stack: what a macro's `$e:expr` leaves, which no source spells. Parentheses in its
-/// place are right or wrong by the grammar around them, `Array<(N)>` and `#[doc = (…)]` among the
-/// wrong, so tokens that hold one are refused, before syn parses them and drops what it skips.
-pub(crate) fn invisible(tokens: &TokenStream) -> bool {
+/// What no source spells, among tokens as they were emitted.
+pub(crate) enum Unspellable {
+  /// A group with no delimiter, `Delimiter::None`: what a macro's `$e:expr` leaves. Parentheses in
+  /// its place are right or wrong by the grammar around them, `Array<(N)>` and `#[doc = (…)]`
+  /// among the wrong.
+  InvisibleGroup,
+  /// proc-macro2's synthetic error literal, `(/*ERROR*/)`, which rustc reads as an empty group.
+  ErrorLiteral,
+}
+
+/// proc-macro2's synthetic error literal's source text.
+const ERROR_LITERAL: &str = "(/*ERROR*/)";
+
+/// What `tokens` hold that no source spells, at any depth, a macro's body among them, found with
+/// an explicit stack before syn parses them and drops what it skips.
+pub(crate) fn unspellable(tokens: &TokenStream) -> Option<Unspellable> {
   let mut stack = vec![tokens.clone().into_iter()];
-  while let Some(mut trees) = stack.pop() {
-    while let Some(tree) = trees.next() {
-      if let TokenTree::Group(group) = tree {
-        if group.delimiter() == Delimiter::None {
-          return true;
+  while let Some(trees) = stack.pop() {
+    for tree in trees {
+      match tree {
+        TokenTree::Group(group) if group.delimiter() == Delimiter::None => {
+          return Some(Unspellable::InvisibleGroup);
         }
-        stack.push(trees);
-        stack.push(group.stream().into_iter());
-        break;
+        TokenTree::Group(group) => stack.push(group.stream().into_iter()),
+        TokenTree::Literal(literal) if literal.to_string() == ERROR_LITERAL => {
+          return Some(Unspellable::ErrorLiteral);
+        }
+        TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
       }
     }
   }
-  false
+  None
 }
 
 /// The published text of `item`, emitted as `tokens`, standing `depth` modules below the file's
-/// root: prettyplease's when prettyplease may print it and the text holds the invariant, else
-/// `tokens` written by `Display`, on one line indented for `depth`, when that text holds it;
-/// `None` when neither does, as the module's docs say. The text ends in a newline.
+/// root: prettyplease's, repaired, when prettyplease may print it and the text holds the
+/// invariant, else `tokens` written by `Display`, on one line indented for `depth`, when that text
+/// holds it; `None` when neither does, as the module's docs say. The text ends in a newline.
 pub(crate) fn item(item: &Item, tokens: &TokenStream, depth: usize) -> Option<String> {
+  let emitted = lexer::flatten(tokens);
   if depth <= MAX_DEPTH
     && printable(item)
     && let Some(text) = pretty(item, depth)
-    && publishes(&text, tokens)
+    && let Some(text) = respaced(&text, &emitted)
   {
     return Some(text);
   }
   let text = format!("{}{tokens}\n", INDENT.repeat(depth));
-  publishes(&text, tokens).then_some(text)
+  publishes(&text, &emitted).then_some(text)
 }
 
-/// Whether `text` publishes `tokens`: it passes the lexical scan, and proc-macro2 lexes it back
-/// to exactly `tokens`.
-fn publishes(text: &str, tokens: &TokenStream) -> bool {
-  lexically_sound(text)
-    && text
-      .parse::<TokenStream>()
-      .is_ok_and(|lexed| same(lexed, tokens.clone()))
+/// Whether `text` publishes `emitted`: it holds no character [`holds_controls`] finds, rustc's
+/// lexer accepts it, and its tokens are exactly `emitted`, spacing included.
+fn publishes(text: &str, emitted: &[Flat]) -> bool {
+  !holds_controls(text)
+    && lexer::lex(text).is_some_and(|lexed| {
+      lexed.len() == emitted.len()
+        && lexed
+          .iter()
+          .zip(emitted)
+          .all(|((flat, _), want)| flat == want)
+    })
+}
+
+/// prettyplease's `text`, with a space after each mark the item, `emitted`, holds `Alone` and the
+/// text joins to the next mark, when the text then publishes `emitted`. `None` when it does not: a
+/// mark the item holds `Joint` and the text separates is not repaired, nor is any other token.
+fn respaced(text: &str, emitted: &[Flat]) -> Option<String> {
+  if holds_controls(text) {
+    return None;
+  }
+  let lexed = lexer::lex(text)?;
+  if lexed.len() != emitted.len() {
+    return None;
+  }
+  let mut cuts = Vec::new();
+  for ((flat, end), want) in lexed.iter().zip(emitted) {
+    match (flat, want) {
+      (Flat::Punct(mark, true), Flat::Punct(wanted, false)) if mark == wanted => cuts.push(*end),
+      (flat, want) if flat == want => {}
+      _ => return None,
+    }
+  }
+  if cuts.is_empty() {
+    return Some(text.to_owned());
+  }
+  let mut respaced = String::with_capacity(text.len() + cuts.len());
+  let mut from = 0;
+  for cut in cuts {
+    respaced.push_str(text.get(from..cut)?);
+    respaced.push(' ');
+    from = cut;
+  }
+  respaced.push_str(text.get(from..)?);
+  publishes(&respaced, emitted).then_some(respaced)
 }
 
 /// prettyplease's text of `item`, printed inside `depth` modules and those modules' lines taken
@@ -173,282 +228,6 @@ fn wrapper(item: Item) -> ItemMod {
   }
 }
 
-/// Whether two token streams hold the same tokens as rustc reads them: identifiers by their
-/// spelling, lifetimes by theirs, literals by their source text, groups by their delimiter and
-/// their tokens, and punctuation as [`rustc_tokens`] glues it. No spacing flag is compared but
-/// through the gluing it decides. Compared level by level with an explicit stack, so that no depth
-/// of nesting deepens the call stack.
-fn same(left: TokenStream, right: TokenStream) -> bool {
-  let mut stack = vec![(left, right)];
-  while let Some((left, right)) = stack.pop() {
-    let (left, right) = (rustc_tokens(left), rustc_tokens(right));
-    if left.len() != right.len() {
-      return false;
-    }
-    for pair in left.into_iter().zip(right) {
-      match pair {
-        (Rustc::Group(one, inner), Rustc::Group(other, other_inner)) => {
-          if one != other {
-            return false;
-          }
-          stack.push((inner, other_inner));
-        }
-        (Rustc::Ident(one), Rustc::Ident(other))
-        | (Rustc::Lifetime(one), Rustc::Lifetime(other))
-        | (Rustc::Literal(one), Rustc::Literal(other))
-        | (Rustc::Punct(one), Rustc::Punct(other))
-          if one == other => {}
-        _ => return false,
-      }
-    }
-  }
-  true
-}
-
-/// One token of a level as rustc reads it.
-enum Rustc {
-  /// An identifier, by its spelling, `r#` and all.
-  Ident(String),
-  /// A lifetime or a label: its `'` and its name.
-  Lifetime(String),
-  /// A literal, by its source text.
-  Literal(String),
-  /// Punctuation, as glued: one token rustc reads, or one mark of a token [`SPLIT`] splits.
-  Punct(String),
-  /// A group: its delimiter, and its tokens, compared after.
-  Group(Delimiter, TokenStream),
-}
-
-/// The tokens of one level of `stream` as rustc reads them. A `Joint` mark glues with the mark
-/// after it where rustc's [`GLUE`] makes one token, and the glued token with the next where it
-/// makes one again, so that `.` `.` `=` is `..=`; a joint `'` glues with the identifier after it
-/// into a lifetime. A glued token in [`SPLIT`] is then split back into its marks.
-fn rustc_tokens(stream: TokenStream) -> Vec<Rustc> {
-  let mut out = Vec::new();
-  // The punctuation being glued, and whether its last mark is `Joint`.
-  let mut pending: Option<(String, bool)> = None;
-  for tree in stream {
-    match tree {
-      TokenTree::Punct(mark) => {
-        let joint = mark.spacing() == Spacing::Joint;
-        if let Some((text, true)) = &pending
-          && let Some(glued) = glue(text, mark.as_char())
-        {
-          pending = Some((String::from(glued), joint));
-          continue;
-        }
-        settle(&mut out, pending.take());
-        pending = Some((String::from(mark.as_char()), joint));
-      }
-      TokenTree::Ident(ident) => {
-        if let Some((text, true)) = &pending
-          && text == "'"
-        {
-          pending = None;
-          out.push(Rustc::Lifetime(format!("'{ident}")));
-          continue;
-        }
-        settle(&mut out, pending.take());
-        out.push(Rustc::Ident(ident.to_string()));
-      }
-      TokenTree::Literal(literal) => {
-        settle(&mut out, pending.take());
-        out.push(Rustc::Literal(literal.to_string()));
-      }
-      TokenTree::Group(group) => {
-        settle(&mut out, pending.take());
-        out.push(Rustc::Group(group.delimiter(), group.stream()));
-      }
-    }
-  }
-  settle(&mut out, pending.take());
-  out
-}
-
-/// Pushes the glued punctuation `pending` onto `out`: as one token, or as its marks when it is in
-/// [`SPLIT`].
-fn settle(out: &mut Vec<Rustc>, pending: Option<(String, bool)>) {
-  let Some((text, _)) = pending else {
-    return;
-  };
-  if SPLIT.contains(&text.as_str()) {
-    out.extend(text.chars().map(|mark| Rustc::Punct(String::from(mark))));
-  } else {
-    out.push(Rustc::Punct(text));
-  }
-}
-
-/// The token rustc glues `left`, a token, and `next`, the mark after it, into, when `left` is
-/// `Joint`.
-fn glue(left: &str, next: char) -> Option<&'static str> {
-  let mut buffer = [0; 4];
-  let next: &str = next.encode_utf8(&mut buffer);
-  GLUE
-    .iter()
-    .find(|&&(one, other, _)| one == left && other == next)
-    .map(|&(_, _, glued)| glued)
-}
-
-/// rustc's gluing of punctuation: `Token::glue` in `compiler/rustc_ast/src/token.rs` of rustc
-/// 1.100.1 (`20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`), the same in the nightly of 2026-12-10
-/// (`e25a27c333ec51e8c440bb867f8f2995dcca69c3`). Each row is a token, the token after it, and the
-/// token they glue into, in its order, each kind written as its doc comment there spells it. Its
-/// one other arm, `SingleQuote` and an identifier into a lifetime, is [`rustc_tokens`]' own. A row
-/// whose second token is two marks long, `<` and `<=` among them, glues tokens rustc has glued
-/// already; gluing one mark at a time from the left reaches the same tokens through the row before
-/// it.
-const GLUE: [(&str, &str, &str); 28] = [
-  ("=", "=", "=="),
-  ("=", ">", "=>"),
-  ("<", "=", "<="),
-  ("<", "<", "<<"),
-  ("<", "<=", "<<="),
-  ("<", "-", "<-"),
-  (">", "=", ">="),
-  (">", ">", ">>"),
-  (">", ">=", ">>="),
-  ("!", "=", "!="),
-  ("+", "=", "+="),
-  ("-", "=", "-="),
-  ("-", ">", "->"),
-  ("*", "=", "*="),
-  ("/", "=", "/="),
-  ("%", "=", "%="),
-  ("^", "=", "^="),
-  ("&", "=", "&="),
-  ("&", "&", "&&"),
-  ("|", "=", "|="),
-  ("|", "|", "||"),
-  ("<<", "=", "<<="),
-  (">>", "=", ">>="),
-  (".", ".", ".."),
-  (".", "..", "..."),
-  ("..", ".", "..."),
-  ("..", "=", "..="),
-  (":", ":", "::"),
-];
-
-/// The glued tokens compared as their marks: rustc's parser splits each where it reads a generic's
-/// brackets, so `Vec<Vec<u8>>` printed glued reads as the item's `>` `>`. Where the item held one
-/// of them as an operator, a shift or a comparison, the text that holds its marks apart fails to
-/// compile; it never compiles to something else.
-///
-/// ```
-/// fn shift(a: u8, b: u32) -> u8 { a >> b }
-/// ```
-///
-/// ```compile_fail
-/// fn shift(a: u8, b: u32) -> u8 { a > > b }
-/// ```
-const SPLIT: [&str; 4] = [">>", ">=", ">>=", "<<"];
-
-/// Whether rustc reads `text` under Rust 2024 as proc-macro2 does: it holds no guarded string, `#`
-/// or `##` right before `"`; no reserved prefix, an identifier right before `#`, `"` or `'` that
-/// begins no literal and no raw identifier; no unterminated literal or block comment; and no
-/// character [`holds_controls`] finds, which is read wherever it stands. Literals and comments are
-/// passed over otherwise.
-pub(crate) fn lexically_sound(text: &str) -> bool {
-  if holds_controls(text) {
-    return false;
-  }
-  let chars: Vec<char> = text.chars().collect();
-  let at = |index: usize| chars.get(index).copied();
-  let starts_identifier = |c: Option<char>| c.is_some_and(|c| c.is_alphabetic() || c == '_');
-  let mut index = 0;
-  while let Some(c) = at(index) {
-    if c == '/' && at(index + 1) == Some('/') {
-      while at(index).is_some_and(|c| c != '\n') {
-        index += 1;
-      }
-    } else if c == '/' && at(index + 1) == Some('*') {
-      // Block comments nest.
-      let mut depth = 0usize;
-      loop {
-        match (at(index), at(index + 1)) {
-          (Some('/'), Some('*')) => {
-            depth += 1;
-            index += 2;
-          }
-          (Some('*'), Some('/')) => {
-            depth -= 1;
-            index += 2;
-            if depth == 0 {
-              break;
-            }
-          }
-          (Some(_), _) => index += 1,
-          (None, _) => return false,
-        }
-      }
-    } else if c == '"' {
-      let Some(end) = string_end(&chars, index, None) else {
-        return false;
-      };
-      index = end;
-    } else if c == '\'' {
-      // A character literal, or the quote of a lifetime or a label.
-      if at(index + 1) == Some('\\') {
-        // The quote, the backslash and the character it escapes, then up to the closing quote.
-        index += 3;
-        while at(index).is_some_and(|c| c != '\'') {
-          index += 1;
-        }
-        if at(index).is_none() {
-          return false;
-        }
-        index += 1;
-      } else if at(index + 2) == Some('\'') {
-        index += 3;
-      } else {
-        index += 1;
-      }
-    } else if c == '#' {
-      while at(index) == Some('#') {
-        index += 1;
-      }
-      if at(index) == Some('"') {
-        return false;
-      }
-    } else if starts_identifier(Some(c)) {
-      let start = index;
-      while at(index).is_some_and(|c| c.is_alphanumeric() || c == '_') {
-        index += 1;
-      }
-      let word: String = chars[start..index].iter().collect();
-      let mut hashes = 0;
-      while at(index + hashes) == Some('#') {
-        hashes += 1;
-      }
-      match (word.as_str(), at(index)) {
-        ("r" | "br" | "cr", Some('#' | '"')) if at(index + hashes) == Some('"') => {
-          let Some(end) = string_end(&chars, index + hashes, Some(hashes)) else {
-            return false;
-          };
-          index = end;
-        }
-        ("r", Some('#')) if hashes == 1 && starts_identifier(at(index + 1)) => index += 1,
-        ("b" | "c", Some('"')) => {
-          let Some(end) = string_end(&chars, index, None) else {
-            return false;
-          };
-          index = end;
-        }
-        // A byte literal: its quote is read next.
-        ("b", Some('\'')) => {}
-        (_, Some('#' | '"' | '\'')) => return false,
-        _ => {}
-      }
-    } else if c.is_ascii_digit() {
-      while at(index).is_some_and(|c| c.is_alphanumeric() || c == '_') {
-        index += 1;
-      }
-    } else {
-      index += 1;
-    }
-  }
-  true
-}
-
 /// Whether `text` holds a character rustc does not read as written: a carriage return, which it
 /// reads away before a line feed and refuses alone, or a bidi control, U+202A to U+202E or U+2066
 /// to U+2069, which it refuses written out in a literal or a comment.
@@ -456,29 +235,6 @@ pub(crate) fn holds_controls(text: &str) -> bool {
   text
     .chars()
     .any(|c| matches!(c, '\r' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
-}
-
-/// The index past the string literal whose opening `"` is at `quote` in `chars`: raw, with no
-/// escapes, and closed by `"` and that many `#`, when `raw` is `Some`. `None` when it is not
-/// closed.
-fn string_end(chars: &[char], quote: usize, raw: Option<usize>) -> Option<usize> {
-  let hashes = raw.unwrap_or(0);
-  let mut index = quote + 1;
-  while let Some(&c) = chars.get(index) {
-    if raw.is_none() && c == '\\' {
-      index += 2;
-      continue;
-    }
-    if c == '"'
-      && chars
-        .get(index + 1..index + 1 + hashes)
-        .is_some_and(|run| run.iter().all(|&c| c == '#'))
-    {
-      return Some(index + 1 + hashes);
-    }
-    index += 1;
-  }
-  None
 }
 
 /// The attributes prettyplease may print: built-ins syn models as typed syntax, each written

@@ -416,8 +416,8 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
   );
 
   // vitrina's struct, and each item that names the field's type, are kept as written, each on one
-  // line; its impls that do not name it are printed. rustc reads prettyplease's `<'a>`, `&'a` and
-  // `>;` as the tokens `quote!` wrote apart.
+  // line; its impls that do not name it are printed, a space after each mark `quote!` wrote apart
+  // and prettyplease writes against the next: `< 'a`, `& 'a`.
   let output = generate_with(
     &Modelled {
       options: waive_query_root(),
@@ -432,7 +432,7 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
   for printed in [
     concat!(
       "\n    impl ::vitrina::Viewable for SHeld {\n",
-      "        type View<'a> = &'a Self where Self: 'a;\n",
+      "        type View< 'a> = & 'a Self where Self: 'a;\n",
     ),
     "\n    impl ::vitrina::ViewableMut for SHeld {\n",
     "\n    impl ::vitrina::ConstViewable for SHeld {\n",
@@ -568,7 +568,7 @@ fn an_item_prettyplease_prints_faithfully_is_printed_at_its_depth() {
       "pub mod app {\n",
       "    pub struct Pair {\n",
       "        pub a: u8,\n",
-      "        pub b: &'static str,\n",
+      "        pub b: & 'static str,\n",
       "    }\n",
       "}\n",
     )),
@@ -660,6 +660,33 @@ fn a_group_with_no_delimiter_is_refused_at_its_definition() {
     );
     assert!(output.file().is_none());
   }
+}
+
+#[test]
+fn proc_macro2s_error_literal_is_refused_at_its_definition() {
+  // Codex's case: proc-macro2 reads `(/*ERROR*/)` as a literal, which rustc reads as an empty
+  // group. The tokens are read for it before syn parses them, a macro's body among them.
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  let output = generate_with(
+    &Hooked {
+      options: waive_query_root(),
+      item: || syn::parse_str("m!((/*ERROR*/));").expect("an item"),
+    },
+    &analysis,
+  );
+  let at = type_location(&analysis, "S");
+  assert!(
+    output.diagnostics().iter().any(|diagnostic| {
+      diagnostic.code() == DiagnosticKind::ModelError.code()
+        && diagnostic.primary() == at
+        && diagnostic
+          .to_string()
+          .contains("proc-macro2's error literal `(/*ERROR*/)`")
+    }),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(output.file().is_none());
 }
 
 #[test]

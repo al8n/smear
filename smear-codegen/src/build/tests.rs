@@ -1059,7 +1059,7 @@ fn a_fragment_at_the_limit_prints_on_the_builds_stack() {
         }
       };
       let tokens = quote::ToTokens::to_token_stream(&item);
-      assert!(!crate::print::invisible(&tokens));
+      assert!(crate::print::unspellable(&tokens).is_none());
       Ok((
         crate::print::pretty(&item, MAX_DEPTH),
         crate::print::item(&item, &tokens, MAX_DEPTH),

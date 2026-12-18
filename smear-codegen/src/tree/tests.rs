@@ -317,7 +317,7 @@ fn a_description_that_holds_a_control_stays_an_escaped_attribute() {
     "{text}"
   );
   assert!(text.contains("    /// plain\n"), "{text}");
-  assert!(crate::print::lexically_sound(text), "{text}");
+  assert!(crate::print::lexer::lex(text).is_some(), "{text}");
   let file = parsed(&output);
   let money = module(content(module(&file.items, "app")), "money");
   assert_eq!(
