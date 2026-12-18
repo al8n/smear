@@ -710,3 +710,36 @@ fn a_cloned_generator_claims_the_base_its_original_injected() {
     );
   }
 }
+
+#[test]
+fn a_name_set_to_itself_keeps_the_bases_identity() {
+  // Codex's case: a File-form library analyzed with the base; its bound texts reused by cloned
+  // options whose names passed through a setter given the name they hold. The text keeps its
+  // allocation, so the clone claims the base, and refuses `name` on a scalar.
+  let options = CodegenOptions::new()
+    .with_base_form(BaseForm::File)
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  let generator = Base::new(options.clone());
+  let root: Package<&str> =
+    Package::new("app", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+      "schema.graphqlx",
+      "scalar S @rust(name: \"X\")\n",
+    )]);
+  let built = Schema::new(&generator, &root, &[]);
+  let analysis = built.analyze(&Limits::new(), &Options::new());
+  let texts = built.bind(&analysis);
+  let names = options.base_names().clone();
+  for same in [
+    names.clone().with_rust("rust"),
+    names.clone().with_default_directive("default"),
+    names.clone().with_default_literal("DefaultLiteral"),
+  ] {
+    let reused = Base::new(options.clone().with_base_names(same));
+    let codes: Vec<_> = crate::generate(&reused, &analysis, &texts)
+      .diagnostics()
+      .iter()
+      .map(|diagnostic| diagnostic.code())
+      .collect();
+    assert_eq!(codes, [DiagnosticKind::RustMisuse.code()]);
+  }
+}

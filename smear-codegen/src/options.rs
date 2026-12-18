@@ -231,9 +231,9 @@ impl BaseNames {
   /// `default` is never renamed with `@default`. Each `with_*` that changes a name renders it
   /// again.
   ///
-  /// The text is one allocation, which every clone of these names shares: a build injects it, and
-  /// [`generate`](crate::generate) knows the base by that allocation, never by a file's path or
-  /// its contents alone.
+  /// The text is one allocation, which every clone of these names shares, and which a setter given
+  /// the name it holds already keeps: a build injects it, and [`generate`](crate::generate) knows
+  /// the base by that allocation, never by a file's path or its contents alone.
   #[inline]
   pub fn text(&self) -> &str {
     &self.text
@@ -329,8 +329,11 @@ impl BaseNames {
   /// the schema it is given to. The names do not know the form, so the name is refused in both.
   #[must_use]
   pub fn with_rust(mut self, name: impl Into<String>) -> Self {
-    self.rust = unspecified(one_name(name.into(), "with_rust"), "with_rust");
-    self.render();
+    let name = unspecified(one_name(name.into(), "with_rust"), "with_rust");
+    if name != self.rust {
+      self.rust = name;
+      self.render();
+    }
     self
   }
 
@@ -348,11 +351,14 @@ impl BaseNames {
   /// [`with_rust`](Self::with_rust) says.
   #[must_use]
   pub fn with_default_directive(mut self, name: impl Into<String>) -> Self {
-    self.default = unspecified(
+    let name = unspecified(
       one_name(name.into(), "with_default_directive"),
       "with_default_directive",
     );
-    self.render();
+    if name != self.default {
+      self.default = name;
+      self.render();
+    }
     self
   }
 
@@ -381,8 +387,10 @@ impl BaseNames {
        scalars, which a scalar of the base's of that name would replace or hide; give the base's \
        scalar another name"
     );
-    self.default_literal = name;
-    self.render();
+    if name != self.default_literal {
+      self.default_literal = name;
+      self.render();
+    }
     self
   }
 }
