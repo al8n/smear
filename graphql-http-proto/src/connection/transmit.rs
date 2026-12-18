@@ -1,0 +1,271 @@
+//! Outbound transmit queue of byte runs and splice points (§5.5, §6.3, re-read 10).
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use core::num::NonZeroU32;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use std::collections::VecDeque;
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use bytes_1::{Buf, BytesMut};
+
+use crate::ids::ExchangeId;
+
+/// A splice segment at the head of the transmit queue: `n` payload octets of `exchange`'s
+/// representation starting at `offset` (§5.5, §6.3, re-read 10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Splice {
+  /// The exchange whose download representation is being spliced.
+  pub exchange: ExchangeId,
+  /// Byte offset into the representation where the remaining octets begin.
+  pub offset: u64,
+  /// Number of payload octets remaining in this splice segment.
+  pub n: u64,
+}
+
+/// What remains of the head segment of the transmit queue (§6.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transmit<'a> {
+  /// Unsent bytes of the head byte run.
+  Bytes(&'a [u8]),
+  /// Unsent payload octets of the head splice point, with `offset` advanced and `n` shrunk by
+  /// prior `handle_spliced` reports.
+  Splice(Splice),
+  /// The transmit queue is empty.
+  Empty,
+}
+
+/// Driver acknowledgement for the head segment of [`TxQueue`].
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(
+  dead_code,
+  reason = "used by Connection::handle_transmitted / handle_spliced in PR 8b"
+)]
+pub(crate) enum Advance {
+  /// `n` bytes of the head byte run were written to the socket.
+  Bytes(usize),
+  /// `n` payload octets of the head splice point were written to the socket.
+  Splice(u64),
+}
+
+/// Refusal returned when a driver progress report violates the transmit queue's state.
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "checked by Connection in PR 8b")]
+pub(crate) enum AdvanceError {
+  /// The queue has no head segment to advance.
+  Empty,
+  /// The report kind (`Bytes` vs `Splice`) did not match the head segment.
+  WrongSegment,
+  /// The report exceeded the remaining bytes/octets of the head segment.
+  OverAdvance,
+  /// Advancing a splice point's offset would overflow `u64`.
+  OffsetOverflow,
+}
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[allow(dead_code, reason = "stored in TxQueue, owned by Connection in PR 8b")]
+enum Segment {
+  Bytes(BytesMut),
+  Splice(Splice),
+}
+
+/// FIFO transmit queue holding in-memory byte runs and zero-copy splice points (§5.5).
+///
+/// Spliced payload is not held in memory and does not count toward [`bytes`](Self::bytes) or
+/// [`under_high_water`](Self::under_high_water).
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[allow(dead_code, reason = "owned by Connection in PR 8b")]
+pub(crate) struct TxQueue {
+  segments: VecDeque<Segment>,
+  bytes: usize,
+  high_water: usize,
+}
+
+/// Writable reservation at the tail byte run of a [`TxQueue`].
+///
+/// Dropping without calling [`commit`](Self::commit) rolls the tail byte run back to its previous
+/// length so a refused or retried encode queues nothing.
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[allow(dead_code, reason = "used by fulmar/respond.rs")]
+pub(crate) struct RunReservation<'a> {
+  queue: &'a mut TxQueue,
+  start: usize,
+  pushed_new: bool,
+  committed: bool,
+}
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[allow(dead_code, reason = "used by fulmar/respond.rs")]
+impl RunReservation<'_> {
+  /// The reserved writable slice at the tail of the byte run.
+  pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+    match self.queue.segments.back_mut() {
+      Some(Segment::Bytes(buf)) => buf.get_mut(self.start..).unwrap_or(&mut []),
+      _ => &mut [],
+    }
+  }
+
+  /// Commits the first `written` bytes of the reservation into the transmit queue.
+  pub(crate) fn commit(mut self, written: usize) {
+    self.committed = true;
+    if let Some(Segment::Bytes(buf)) = self.queue.segments.back_mut() {
+      let max_written = buf.len().saturating_sub(self.start);
+      let written = written.min(max_written);
+      let final_len = self.start.saturating_add(written);
+      buf.truncate(final_len);
+      self.queue.bytes = self.queue.bytes.saturating_add(written);
+      if self.pushed_new && final_len == 0 {
+        let _ = self.queue.segments.pop_back();
+      }
+    }
+  }
+}
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+impl Drop for RunReservation<'_> {
+  fn drop(&mut self) {
+    if !self.committed {
+      if let Some(Segment::Bytes(buf)) = self.queue.segments.back_mut() {
+        buf.truncate(self.start);
+      }
+      if self.pushed_new && self.start == 0 {
+        let _ = self.queue.segments.pop_back();
+      }
+    }
+  }
+}
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[allow(dead_code, reason = "driven by Connection and fulmar/respond.rs")]
+impl TxQueue {
+  /// Creates an empty transmit queue with the configured high-water mark in bytes.
+  pub(crate) fn new(high_water: NonZeroU32) -> Self {
+    Self {
+      segments: VecDeque::new(),
+      bytes: 0,
+      high_water: usize::try_from(high_water.get()).unwrap_or(usize::MAX),
+    }
+  }
+
+  /// Appends `data` to the tail byte run, or pushes a new byte run when the queue is empty or ends
+  /// with a splice point. Empty slices are ignored.
+  pub(crate) fn push_run(&mut self, data: &[u8]) {
+    if data.is_empty() {
+      return;
+    }
+    if let Some(Segment::Bytes(buf)) = self.segments.back_mut() {
+      buf.extend_from_slice(data);
+    } else {
+      let mut buf = BytesMut::with_capacity(data.len());
+      buf.extend_from_slice(data);
+      self.segments.push_back(Segment::Bytes(buf));
+    }
+    self.bytes = self.bytes.saturating_add(data.len());
+  }
+
+  /// Reserves `min_bytes` of writable tail space in the tail byte run (creating one if needed).
+  ///
+  /// Returns `None` only if adding `min_bytes` to the tail run's length would overflow `usize`.
+  pub(crate) fn reserve_run(&mut self, min_bytes: usize) -> Option<RunReservation<'_>> {
+    let pushed_new = !matches!(self.segments.back(), Some(Segment::Bytes(_)));
+    if pushed_new {
+      self
+        .segments
+        .push_back(Segment::Bytes(BytesMut::with_capacity(min_bytes)));
+    }
+    let Some(Segment::Bytes(buf)) = self.segments.back_mut() else {
+      return None;
+    };
+    let start = buf.len();
+    let Some(new_len) = start.checked_add(min_bytes) else {
+      if pushed_new {
+        let _ = self.segments.pop_back();
+      }
+      return None;
+    };
+    buf.resize(new_len, 0);
+    Some(RunReservation {
+      queue: self,
+      start,
+      pushed_new,
+      committed: false,
+    })
+  }
+
+  /// Appends a splice point. Zero-length splices are ignored; spliced payload does not add to
+  /// [`bytes`](Self::bytes).
+  pub(crate) fn push_splice(&mut self, splice: Splice) {
+    if splice.n == 0 {
+      return;
+    }
+    self.segments.push_back(Segment::Splice(splice));
+  }
+
+  /// Returns what remains of the head segment (§6.3).
+  pub(crate) fn head(&self) -> Transmit<'_> {
+    match self.segments.front() {
+      Some(Segment::Bytes(buf)) => Transmit::Bytes(buf.as_ref()),
+      Some(Segment::Splice(splice)) => Transmit::Splice(*splice),
+      None => Transmit::Empty,
+    }
+  }
+
+  /// Advances the head segment by the reported progress, popping it once drained.
+  ///
+  /// For a partial splice report, advances `offset` by `n` and reduces `n` by `n` (re-read 10).
+  pub(crate) fn advance(&mut self, progress: Advance) -> Result<(), AdvanceError> {
+    match (self.segments.front_mut(), progress) {
+      (None, _) => Err(AdvanceError::Empty),
+      (Some(Segment::Bytes(buf)), Advance::Bytes(n)) => {
+        if n > buf.len() {
+          return Err(AdvanceError::OverAdvance);
+        }
+        buf.advance(n);
+        self.bytes = self.bytes.saturating_sub(n);
+        if buf.is_empty() {
+          let _ = self.segments.pop_front();
+        }
+        Ok(())
+      }
+      (Some(Segment::Splice(splice)), Advance::Splice(n)) => {
+        let Some(remaining) = splice.n.checked_sub(n) else {
+          return Err(AdvanceError::OverAdvance);
+        };
+        let Some(next_offset) = splice.offset.checked_add(n) else {
+          return Err(AdvanceError::OffsetOverflow);
+        };
+        splice.offset = next_offset;
+        splice.n = remaining;
+        if splice.n == 0 {
+          let _ = self.segments.pop_front();
+        }
+        Ok(())
+      }
+      (Some(Segment::Bytes(_)), Advance::Splice(_))
+      | (Some(Segment::Splice(_)), Advance::Bytes(_)) => Err(AdvanceError::WrongSegment),
+    }
+  }
+
+  /// Total queued in-memory bytes (excluding spliced payload).
+  #[inline]
+  pub(crate) const fn bytes(&self) -> usize {
+    self.bytes
+  }
+
+  /// Whether production may admit one more item: stops strictly above `transmit_high_water`,
+  /// admitting one item at or below high-water (§5.5).
+  #[inline]
+  pub(crate) const fn under_high_water(&self) -> bool {
+    self.bytes <= self.high_water
+  }
+
+  /// Whether no byte runs or splice points are queued.
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.segments.is_empty()
+  }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests;

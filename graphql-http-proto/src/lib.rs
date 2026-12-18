@@ -33,14 +33,17 @@ extern crate alloc as std;
 #[allow(unused_extern_crates)]
 extern crate std;
 
+mod connection;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod cors;
 mod fulmar;
+mod http;
 mod ids;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod options;
 mod time;
 
+pub use crate::connection::{Splice, Transmit, TransportState};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(
   docsrs,
