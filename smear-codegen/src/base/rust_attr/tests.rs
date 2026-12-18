@@ -276,64 +276,31 @@ fn gen_is_judged_where_a_name_stands_and_not_in_a_macros_body() {
 }
 
 #[test]
-fn gen_is_judged_among_the_tokens_syn_keeps_as_written() {
-  // syn keeps a grouped import of absolute paths, and an unsafe binder type, as tokens: each
-  // identifier among them is a name, each lifetime's too, but a macro invocation's body.
+fn gen_among_the_tokens_syn_keeps_is_left_to_rustc() {
+  // syn keeps a grouped import, a bodyless function and their attributes as tokens, which the
+  // check does not read: each default is kept, and rustc reports the bare `gen` in the file.
   let run = Run::new(
     "type Query {\n\
        a: Int @rust(default: \"{ use {::core::mem::size_of as gen}; 0 }\")\n\
-       b: Int @rust(default: \"{ use {::core::mem::size_of as r#gen}; 0 }\")\n\
-     }\n\
-     scalar S @extern(lang: \"rust\", type: \"s::S\") \
-       @rust(view: \"unsafe<'a> &'a [u8; n!(gen)]\", via: \"s::view\")\n\
-     scalar T @extern(lang: \"rust\", type: \"t::T\") \
-       @rust(view: \"unsafe<'gen> &'gen u8\", via: \"t::view\")\n",
-  );
-  assert_eq!(
-    run.spots(DiagnosticKind::InvalidRustType),
-    [
-      run.at("default: \"{ use {::core::mem::size_of as gen}"),
-      run.arg("scalar T", "view")
-    ]
-  );
-  assert_eq!(run.reported.len(), 2, "{:#?}", run.reported);
-  let messages: Vec<String> = run.reported.iter().map(ToString::to_string).collect();
-  assert!(messages[0].contains("`r#gen`"), "{}", messages[0]);
-  assert!(messages[1].contains("names no lifetime"), "{}", messages[1]);
-  assert!(
-    run
-      .tables
-      .rust_attrs()
-      .default(run.member("Query", "b"))
-      .is_some()
-  );
-}
-
-#[test]
-fn a_bang_is_a_macros_only_after_a_macro_path() {
-  // Codex's case: a bodyless function syn keeps as tokens, whose `if !(gen)` is a negation and
-  // names `gen`; and its neighbours, a comparison `!=`, and a macro whose body is its own.
-  let run = Run::new(
-    "type Query {\n\
-       a: Int @rust(default: \"{ #[cfg(any())] fn a(x: [u8; if !(gen) {1} else {2}]); 0 }\")\n\
-       b: Int @rust(default: \"{ #[cfg(any())] fn b(x: [u8; if x != (gen) {1} else {2}]); 0 }\")\n\
-       c: Int @rust(default: \"{ #[cfg(any())] fn c(x: [u8; m!(gen)]); 0 }\")\n\
+       b: Int @rust(default: \"{ #[cfg(any())] fn b(x: [u8; if !(gen) {1} else {2}]); 0 }\")\n\
+       c: Int @rust(default: \"{ #[cfg(any())] #[gen] use {::std::mem}; 0 }\")\n\
      }\n",
   );
-  assert_eq!(
-    run.spots(DiagnosticKind::InvalidRustType),
-    [
-      run.at("default: \"{ #[cfg(any())] fn a"),
-      run.at("default: \"{ #[cfg(any())] fn b")
-    ]
-  );
   assert!(
-    run
-      .tables
-      .rust_attrs()
-      .default(run.member("Query", "c"))
-      .is_some()
+    run.spots(DiagnosticKind::InvalidRustType).is_empty(),
+    "{:#?}",
+    run.reported
   );
+  for member in ["a", "b", "c"] {
+    assert!(
+      run
+        .tables
+        .rust_attrs()
+        .default(run.member("Query", member))
+        .is_some(),
+      "{member}"
+    );
+  }
 }
 
 #[test]

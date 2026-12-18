@@ -100,8 +100,12 @@ impl core::error::Error for Refused {
 }
 
 /// `text` parsed as a `T`, once it is checked to hold at most [`LIMIT`] bytes, and the parsed tree
-/// to name no keyword of Rust 2024, the output's edition, bare: where the tree holds a name, and
-/// among the tokens of syntax syn keeps as written, but in a macro's body or an attribute's tokens.
+/// to name no keyword of Rust 2024, the output's edition, bare where syn models a name: each
+/// identifier, lifetime and label, a macro's path and an attribute's among them.
+///
+/// That check is early and finite. What syn keeps as tokens is not judged: a macro's body, an
+/// attribute's tokens, and syntax syn does not model, a grouped import among it. A bare `gen` there
+/// reaches the generated file, and rustc reports it there.
 ///
 /// # Errors
 ///
