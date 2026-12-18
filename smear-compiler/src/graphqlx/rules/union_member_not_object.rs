@@ -14,11 +14,11 @@
 //!
 //! The rule reads the public model and nothing else.
 
-use std::format;
+use std::{format, string::String};
 
 use crate::graphqlx::{
-  Cx, DefId, DefKind, Diagnostic, NamedTypeExpr, TypeExprKind, Visitor, code::schema,
-  diagnostic::Excerpt,
+  Cx, DefId, DefKind, Diagnostic, NamedTy, NamedTypeExpr, TyKind, TypeExprKind, Visitor,
+  code::schema, diagnostic::Excerpt,
 };
 
 use super::supplied;
@@ -53,25 +53,50 @@ impl Visitor for UnionMemberNotObject {
       }
       for member in part.union_members() {
         let occurrence = model.type_expr(*member);
-        let TypeExprKind::Named(NamedTypeExpr { def: named, .. }) = occurrence.kind() else {
-          continue;
-        };
-        let named = model.def(named);
-        let kind = match named.kind() {
-          DefKind::Object => continue,
-          DefKind::Interface => "an interface",
-          DefKind::Scalar => "a scalar",
-          DefKind::Union => "a union",
-          DefKind::Enum => "an enum",
-          DefKind::InputObject => "an input object",
-          DefKind::Directive => "a directive",
+        let what: String = match occurrence.kind() {
+          TypeExprKind::Named(NamedTypeExpr { def: named, .. }) => {
+            let named = model.def(named);
+            let kind = match named.kind() {
+              DefKind::Object => continue,
+              DefKind::Interface => "an interface",
+              DefKind::Scalar => "a scalar",
+              DefKind::Union => "a union",
+              DefKind::Enum => "an enum",
+              DefKind::InputObject => "an input object",
+              DefKind::Directive => "a directive",
+              DefKind::Alias => "a type alias",
+            };
+            format!(
+              "`{}`, which is {kind} and no object type",
+              Excerpt(named.name().as_bytes())
+            )
+          }
+          TypeExprKind::Alias(_) => match model.ty(occurrence.ty()).kind() {
+            TyKind::Named(NamedTy { def: named, .. }) => {
+              let named = model.def(named);
+              let kind = match named.kind() {
+                DefKind::Object => continue,
+                DefKind::Interface => "an interface",
+                DefKind::Scalar => "a scalar",
+                DefKind::Union => "a union",
+                DefKind::Enum => "an enum",
+                DefKind::InputObject => "an input object",
+                DefKind::Directive => "a directive",
+                DefKind::Alias => "a type alias",
+              };
+              format!(
+                "`{}`, which is {kind} and no object type",
+                Excerpt(named.name().as_bytes())
+              )
+            }
+            TyKind::List(_) => String::from("a list type, which is no object type"),
+            TyKind::Param(_) | TyKind::Unresolved => continue,
+          },
+          TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => continue,
         };
         cx.report(
           Diagnostic::builder(schema::UNION_MEMBER_NOT_OBJECT, occurrence.location())
-            .message(format!(
-              "the union `{union}` holds `{}`, which is {kind} and no object type",
-              Excerpt(named.name().as_bytes())
-            ))
+            .message(format!("the union `{union}` holds {what}"))
             .primary_label("union member is not an object type")
             .help(
               "a union's members must be object types: a union of interfaces or of unions has no \

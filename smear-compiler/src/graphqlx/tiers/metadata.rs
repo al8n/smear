@@ -104,7 +104,7 @@ use crate::graphqlx::{
   id::{ApplicationId, DefId, TyId, TypeExprId, dense},
   model::{
     DefKind, DirectiveLocation, ModelBuilder, Occurrence, Origin, Root, Shape, TypeBound,
-    TypeParamRef, WrittenParam,
+    TypeParamRef, Written, WrittenParam,
   },
 };
 
@@ -148,11 +148,13 @@ pub(super) fn metadata(builder: &ModelBuilder) -> Metadata {
 /// through lists and every type argument, and what each such definition's occurrences name in
 /// turn.
 fn reached(builder: &ModelBuilder) -> Vec<bool> {
+  let has_aliases = builder.has_aliases();
   let mut reached: Vec<bool> = vec![false; builder.def_count() as usize];
   let mut seen: Vec<bool> = vec![false; builder.ty_count() as usize];
   let mut types: Vec<TyId> = Vec::new();
   let mut defs: Vec<DefId> = Vec::new();
   let mut written: Vec<TypeExprId> = Vec::new();
+  let mut expr_stack: Vec<TypeExprId> = Vec::new();
 
   // Every type a type-system directive writes.
   for index in 0..builder.def_count() {
@@ -163,11 +165,28 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
         if let Some(ty) = typed(builder, occurrence) {
           push(&mut seen, &mut types, ty);
         }
+        if has_aliases {
+          reach_written_aliases(
+            builder,
+            occurrence,
+            &mut expr_stack,
+            &mut reached,
+            &mut defs,
+          );
+        }
       }
     }
   }
   // Every type argument of every application.
-  application_roots(builder, &mut seen, &mut types);
+  application_roots(
+    builder,
+    has_aliases,
+    &mut seen,
+    &mut types,
+    &mut expr_stack,
+    &mut reached,
+    &mut defs,
+  );
 
   loop {
     while let Some(ty) = types.pop() {
@@ -197,9 +216,51 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
       if let Some(ty) = typed(builder, occurrence) {
         push(&mut seen, &mut types, ty);
       }
+      if has_aliases {
+        reach_written_aliases(
+          builder,
+          occurrence,
+          &mut expr_stack,
+          &mut reached,
+          &mut defs,
+        );
+      }
     }
   }
   reached
+}
+
+/// Walks the written type expression tree rooted at `root` and marks every user-defined type alias
+/// it names as metadata-reached, queueing each newly reached alias into `defs`.
+fn reach_written_aliases(
+  builder: &ModelBuilder,
+  root: TypeExprId,
+  stack: &mut Vec<TypeExprId>,
+  reached: &mut [bool],
+  defs: &mut Vec<DefId>,
+) {
+  stack.clear();
+  stack.push(root);
+  while let Some(id) = stack.pop() {
+    let Some(occurrence) = builder.occurrence(id) else {
+      continue;
+    };
+    match occurrence.written {
+      Written::Alias(def) => {
+        if builder.def_origin(def) == Some(Origin::User)
+          && let Some(slot) = reached.get_mut(def.get() as usize)
+          && !*slot
+        {
+          *slot = true;
+          defs.push(def);
+        }
+        stack.extend_from_slice(occurrence.args);
+      }
+      Written::Named(_) => stack.extend_from_slice(occurrence.args),
+      Written::List(element) => stack.push(element),
+      Written::Param(_) | Written::Unresolved => {}
+    }
+  }
 }
 
 /// Pushes onto `types` the roots every application gives, each unless `seen` says it was pushed
@@ -214,12 +275,23 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
 /// reads its arguments once, when it reaches it. Its directive, which is no input kind, never joins
 /// what metadata reaches. So each application costs one push, and one for each type argument it
 /// writes, however many slots its directive's defaults fill.
-fn application_roots(builder: &ModelBuilder, seen: &mut [bool], types: &mut Vec<TyId>) {
+fn application_roots(
+  builder: &ModelBuilder,
+  has_aliases: bool,
+  seen: &mut [bool],
+  types: &mut Vec<TyId>,
+  expr_stack: &mut Vec<TypeExprId>,
+  reached: &mut [bool],
+  defs: &mut Vec<DefId>,
+) {
   for index in 0..builder.application_count() {
     let application = ApplicationId::new(index);
     for &argument in builder.application_type_args(application) {
       if let Some(ty) = typed(builder, argument) {
         push(seen, types, ty);
+      }
+      if has_aliases {
+        reach_written_aliases(builder, argument, expr_stack, reached, defs);
       }
     }
     if let Some(ty) = builder.application_ty(application) {
@@ -239,9 +311,11 @@ fn used(builder: &ModelBuilder, reached: &[bool]) -> Vec<Option<Location>> {
   let mut walk = Walk {
     builder,
     reached,
+    has_aliases: builder.has_aliases(),
     entered: vec![None; builder.def_count() as usize],
     looked: vec![false; builder.ty_count() as usize],
     stack: Vec::new(),
+    expr_stack: Vec::new(),
     queue: Vec::new(),
     flooded: false,
   };
@@ -288,12 +362,16 @@ struct Walk<'a> {
   builder: &'a ModelBuilder,
   /// What metadata reaches, by definition id.
   reached: &'a [bool],
+  /// Whether the model holds any type alias.
+  has_aliases: bool,
   /// For each definition of `reached` the walk made runtime, by id, where that reach entered.
   entered: Vec<Option<Location>>,
   /// Each type the walk pushed, by id.
   looked: Vec<bool>,
   /// The types still to look at.
   stack: Vec<TyId>,
+  /// Scratch stack for walking written occurrences for aliases.
+  expr_stack: Vec<TypeExprId>,
   /// Each definition the walk made runtime, with where that reach entered, in that order, each
   /// read in turn, first in, first out.
   queue: Vec<(DefId, Location)>,
@@ -317,6 +395,38 @@ impl Walk<'_> {
     };
     let entry = at.unwrap_or(occurrence.location);
     self.walk(ty, entry, own);
+    if self.has_aliases {
+      self.walk_written_aliases(written, entry);
+    }
+  }
+
+  /// Marks every metadata-reached type alias named anywhere in the written occurrence tree rooted
+  /// at `root` as runtime, with `at` as its entry.
+  fn walk_written_aliases(&mut self, root: TypeExprId, at: Location) {
+    let builder = self.builder;
+    self.expr_stack.clear();
+    self.expr_stack.push(root);
+    while let Some(id) = self.expr_stack.pop() {
+      let Some(occurrence) = builder.occurrence(id) else {
+        continue;
+      };
+      match occurrence.written {
+        Written::Alias(def) => {
+          let index = def.get() as usize;
+          if self.reached.get(index).copied().unwrap_or(false)
+            && let Some(slot) = self.entered.get_mut(index)
+            && slot.is_none()
+          {
+            *slot = Some(at);
+            self.queue.push((def, at));
+          }
+          self.expr_stack.extend_from_slice(occurrence.args);
+        }
+        Written::Named(_) => self.expr_stack.extend_from_slice(occurrence.args),
+        Written::List(element) => self.expr_stack.push(element),
+        Written::Param(_) | Written::Unresolved => {}
+      }
+    }
   }
 
   /// Walks `ty` and every type under it, each that the walk has not pushed before: a list leads to
@@ -409,6 +519,11 @@ fn occurrences(builder: &ModelBuilder, def: DefId, into: &mut Vec<TypeExprId>) {
     }
   }
   into.extend_from_slice(builder.def_union_members(def));
+  if builder.has_aliases()
+    && let Some(aliased) = builder.def_aliased(def)
+  {
+    into.push(aliased);
+  }
   into.extend_from_slice(builder.def_implements(def));
   for index in 0..builder.type_param_count(def) {
     if let Some(WrittenParam {
@@ -427,26 +542,26 @@ fn occurrences(builder: &ModelBuilder, def: DefId, into: &mut Vec<TypeExprId>) {
   );
 }
 
-/// Whether a definition of `kind` may be compile-time metadata: a scalar, an enum or an input
-/// object. A match with no wildcard arm, so that a kind added later stops the build here until it
-/// is said what it is.
+/// Whether a definition of `kind` may be compile-time metadata: a scalar, an enum, an input
+/// object or a type alias. A match with no wildcard arm, so that a kind added later stops the
+/// build here until it is said what it is.
 fn input_kind(kind: DefKind) -> bool {
   match kind {
-    DefKind::Scalar | DefKind::Enum | DefKind::InputObject => true,
+    DefKind::Scalar | DefKind::Enum | DefKind::InputObject | DefKind::Alias => true,
     DefKind::Object | DefKind::Interface | DefKind::Union | DefKind::Directive => false,
   }
 }
 
 /// Whether `def` is a root of what is used outside metadata, before any reach, given what
-/// metadata reaches, `reached`: a scalar, an enum or an input object `reached` does not hold;
-/// every object, interface and union; and an executable directive. A match with no wildcard arm,
-/// so that a kind added later stops the build here until it is said what it is.
+/// metadata reaches, `reached`: a scalar, an enum, an input object or a type alias `reached` does
+/// not hold; every object, interface and union; and an executable directive. A match with no
+/// wildcard arm, so that a kind added later stops the build here until it is said what it is.
 fn runtime_root(builder: &ModelBuilder, def: DefId, reached: &[bool]) -> bool {
   let Some(kind) = builder.def_kind(def) else {
     return false;
   };
   match kind {
-    DefKind::Scalar | DefKind::Enum | DefKind::InputObject => {
+    DefKind::Scalar | DefKind::Enum | DefKind::InputObject | DefKind::Alias => {
       !reached.get(def.get() as usize).copied().unwrap_or(false)
     }
     DefKind::Object | DefKind::Interface | DefKind::Union => true,

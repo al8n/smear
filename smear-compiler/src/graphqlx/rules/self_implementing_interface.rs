@@ -21,7 +21,7 @@ use std::{format, vec::Vec};
 use crate::kernel::scc;
 
 use crate::graphqlx::{
-  Contribution, Cx, DefId, DefKind, Diagnostic, NamedTypeExpr, TypeExprKind, Visitor, code::schema,
+  Contribution, Cx, DefId, DefKind, Diagnostic, NamedTy, TyKind, Visitor, code::schema,
   diagnostic::Excerpt, id::dense,
 };
 
@@ -56,8 +56,8 @@ impl Visitor for SelfImplementingInterface {
         return;
       }
       for entry in definition.implements() {
-        if let TypeExprKind::Named(NamedTypeExpr { def: named, .. }) =
-          model.type_expr(*entry).kind()
+        if let TyKind::Named(NamedTy { def: named, .. }) =
+          model.ty(model.type_expr(*entry).ty()).kind()
           && model.def(named).kind() == DefKind::Interface
         {
           reaches.push(named.get());

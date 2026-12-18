@@ -32,8 +32,9 @@ use std::{format, vec::Vec};
 use crate::kernel::scc;
 
 use crate::graphqlx::{
-  ApplicationId, Contribution, Cx, Def, DefId, DefKind, Diagnostic, Model, NamedTypeExpr,
-  Resolution, TypeExprId, TypeExprKind, Visitor, code::schema, diagnostic::Excerpt, id::dense,
+  ApplicationId, Contribution, Cx, Def, DefId, DefKind, Diagnostic, Model, NamedTy, NamedTypeExpr,
+  Resolution, TyId, TyKind, TypeExprId, TypeExprKind, Visitor, code::schema, diagnostic::Excerpt,
+  id::dense,
 };
 
 /// Reports each directive on a cycle of the graph the module's header describes.
@@ -159,11 +160,28 @@ fn named(model: &Model, root: TypeExprId, stack: &mut Vec<TypeExprId>, reaches: 
   stack.clear();
   stack.push(root);
   while let Some(id) = stack.pop() {
-    match model.type_expr(id).kind() {
+    let occurrence = model.type_expr(id);
+    match occurrence.kind() {
       TypeExprKind::Named(NamedTypeExpr { def, args }) => {
         reaches.push(def.get());
         if !opaque(model.def(def)) {
           stack.extend_from_slice(args);
+        }
+      }
+      TypeExprKind::Alias(_) => {
+        let mut expanded: Vec<TyId> = Vec::new();
+        expanded.push(occurrence.ty());
+        while let Some(ty) = expanded.pop() {
+          match model.ty(ty).kind() {
+            TyKind::Named(NamedTy { def, args }) => {
+              reaches.push(def.get());
+              if !opaque(model.def(def)) {
+                expanded.extend_from_slice(args);
+              }
+            }
+            TyKind::List(element) => expanded.push(element),
+            TyKind::Param(_) | TyKind::Unresolved => {}
+          }
         }
       }
       TypeExprKind::List(element) => stack.push(element),

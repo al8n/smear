@@ -139,9 +139,9 @@ use std::{
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  ApplicationId, DefId, DefKind, MemberId, MemberKind, Model, NamedTy, NamedTypeExpr, Resolution,
-  SourceMap, TyId, TyKind, TypeExprId, TypeExprKind, TypeParamRef, diagnostic::Excerpt, id::dense,
-  rules::one_of_in, types::TyCursor,
+  AliasTypeExpr, ApplicationId, DefId, DefKind, MemberId, MemberKind, Model, NamedTy,
+  NamedTypeExpr, Resolution, SourceMap, TyId, TyKind, TypeExprId, TypeExprKind, TypeParamRef,
+  diagnostic::Excerpt, id::dense, rules::one_of_in, types::TyCursor,
 };
 
 /// A class of type a position takes.
@@ -1336,6 +1336,16 @@ impl Fits {
           TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => {
             given.get(index as usize).copied()
           }
+          // An alias writes arguments to the alias, not to the expanded collection: the way stops
+          // at the alias occurrence and is not filled from a default of the expanded collection.
+          TypeExprKind::Alias(_) => {
+            return Check::Answer(Some(Misfit {
+              leaf: way.leaf,
+              nested: way.nested,
+              at: Some(occurrence),
+              filled: None,
+            }));
+          }
           _ => None,
         };
         if let Some(child) = child {
@@ -1579,6 +1589,64 @@ impl<V: Copy> Derived<V> {
     found
   }
 
+  /// The first failure, by `judge`, among the generic instantiations introduced by expanding an
+  /// occurrence of the type alias `alias` with `written` arguments to `ty`.
+  ///
+  /// Skips closed-body aliases, aliases whose own aliased type or omitted defaults already fail
+  /// `judge` (reported at the alias's definition), and sub-types matching one of `written` (which
+  /// the visitor judges at that written argument).
+  pub(crate) fn alias_verdict(
+    &mut self,
+    model: &Model,
+    alias: DefId,
+    ty: TyId,
+    written: &[TypeExprId],
+    mut judge: impl FnMut(TyId) -> Option<V>,
+  ) -> Option<(TyId, V)> {
+    let aliased = model.def(alias).aliased()?;
+    let body = model.type_expr(aliased).ty();
+    if model.ty(body).is_closed() {
+      return None;
+    }
+    if self.under(model, body, Look::Default, &mut judge).is_some() {
+      return None;
+    }
+    if self
+      .refused(model, alias, &mut judge)
+      .is_some_and(|last: u32| last >= dense(written.len()))
+    {
+      return None;
+    }
+    let mut seen: BTreeSet<TyId> = BTreeSet::new();
+    let mut stack: Vec<TyId> = vec![ty];
+    while let Some(next) = stack.pop() {
+      if !seen.insert(next) {
+        continue;
+      }
+      if written
+        .iter()
+        .any(|arg: &TypeExprId| same_named_or_list(model, next, model.type_expr(*arg).ty()))
+      {
+        continue;
+      }
+      match model.ty(next).kind() {
+        TyKind::Named(NamedTy { def, args }) => {
+          if !args.is_empty() && model.def(def).type_params().next().is_some() {
+            if let Some(verdict) = judge(next) {
+              return Some((next, verdict));
+            }
+          }
+          for &arg in args.iter().rev() {
+            stack.push(arg);
+          }
+        }
+        TyKind::List(element) => stack.push(element),
+        TyKind::Param(_) | TyKind::Unresolved => {}
+      }
+    }
+    None
+  }
+
   /// The greatest index of a type parameter of `def`, of `model`, whose default `judge` refuses,
   /// kept for the walk; `None` when it refuses none. A default is refused when its complete type,
   /// or a type it holds, is a named type of a definition that has type parameters that `judge`
@@ -1720,24 +1788,65 @@ fn held_at(model: &Model, ty: TyId, index: u32) -> Option<TyId> {
 /// among them.
 fn written_types(model: &Model) -> Vec<TyId> {
   let mut written: Vec<TyId> = Vec::new();
+  let mut stack: Vec<TyId> = Vec::new();
   for id in model.type_exprs() {
     let occurrence = model.type_expr(id);
-    let TypeExprKind::Named(NamedTypeExpr { args: given, .. }) = occurrence.kind() else {
-      continue;
-    };
-    let ty = occurrence.ty();
-    let TyKind::Named(NamedTy { args, .. }) = model.ty(ty).kind() else {
-      continue;
-    };
-    if args.is_empty() {
-      continue;
+    match occurrence.kind() {
+      TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => {
+        let ty = occurrence.ty();
+        let TyKind::Named(NamedTy { args, .. }) = model.ty(ty).kind() else {
+          continue;
+        };
+        if args.is_empty() {
+          continue;
+        }
+        written.push(ty);
+        written.extend(args.iter().take(given.len()).copied());
+      }
+      TypeExprKind::Alias(AliasTypeExpr { .. }) => {
+        stack.clear();
+        stack.push(occurrence.ty());
+        while let Some(ty) = stack.pop() {
+          match model.ty(ty).kind() {
+            TyKind::Named(NamedTy { args, .. }) => {
+              if !args.is_empty() {
+                written.push(ty);
+                stack.extend_from_slice(args);
+              }
+            }
+            TyKind::List(element) => stack.push(element),
+            TyKind::Param(_) | TyKind::Unresolved => {}
+          }
+        }
+      }
+      TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
     }
-    written.push(ty);
-    written.extend(args.iter().take(given.len()).copied());
   }
   written.sort_unstable();
   written.dedup();
   written
+}
+
+/// Whether `a` and `b` have the same underlying shape ignoring outermost `!`: used to recognize
+/// when a sub-type of an alias expansion is directly one of the alias's written arguments.
+fn same_named_or_list(model: &Model, a: TyId, b: TyId) -> bool {
+  if a == b {
+    return true;
+  }
+  match (model.ty(a).kind(), model.ty(b).kind()) {
+    (
+      TyKind::Named(NamedTy {
+        def: def_a,
+        args: args_a,
+      }),
+      TyKind::Named(NamedTy {
+        def: def_b,
+        args: args_b,
+      }),
+    ) => def_a == def_b && args_a == args_b,
+    (TyKind::List(elem_a), TyKind::List(elem_b)) => elem_a == elem_b,
+    _ => false,
+  }
 }
 
 /// Who takes what an occurrence or an application is refused for, and where to say so: what a rule
@@ -1770,13 +1879,14 @@ pub(crate) struct DerivedFill {
 }
 
 /// Who takes the argument at `slot` of the type `ty`, of `model`, of an occurrence or an
-/// application that writes the type arguments `written` and is written at `whole`; or, when
-/// `derived` is the slot of `ty` a default fills and the type that fill derives, the argument at
-/// `slot` of that type. A directive is named with its `@`.
+/// application that writes the type arguments `written` (or `None` when `ty` comes from expanding
+/// a type alias) and is written at `whole`; or, when `derived` is the slot of `ty` a default fills
+/// and the type that fill derives, the argument at `slot` of that type. A directive is named with
+/// its `@`.
 pub(crate) fn taking(
   model: &Model,
   ty: TyId,
-  written: &[TypeExprId],
+  written: Option<&[TypeExprId]>,
   whole: Location,
   slot: u32,
   derived: Option<DerivedFill>,
@@ -1796,25 +1906,35 @@ pub(crate) fn taking(
   }) = derived
   else {
     let argument = *args.get(slot as usize)?;
-    return Some(match written.get(slot as usize) {
-      Some(given) => Taking {
-        def,
-        slot,
-        argument,
-        lead: format!("`{sign}{definition}` takes"),
-        at: model.type_expr(*given).location(),
-        filled: None,
-      },
+    return Some(match written {
       None => Taking {
         def,
         slot,
         argument,
-        lead: format!(
-          "`{sign}{definition}` takes, from the default of `{}`,",
-          Excerpt(parameter(model, def, slot).as_bytes())
-        ),
+        lead: format!("`{sign}{definition}` takes"),
         at: whole,
-        filled: default_of(model, def, slot),
+        filled: None,
+      },
+      Some(written) => match written.get(slot as usize) {
+        Some(given) => Taking {
+          def,
+          slot,
+          argument,
+          lead: format!("`{sign}{definition}` takes"),
+          at: model.type_expr(*given).location(),
+          filled: None,
+        },
+        None => Taking {
+          def,
+          slot,
+          argument,
+          lead: format!(
+            "`{sign}{definition}` takes, from the default of `{}`,",
+            Excerpt(parameter(model, def, slot).as_bytes())
+          ),
+          at: whole,
+          filled: default_of(model, def, slot),
+        },
       },
     });
   };
@@ -1849,6 +1969,7 @@ pub(crate) fn named(kind: DefKind) -> &'static str {
     DefKind::Scalar => "the scalar",
     DefKind::Enum => "the enum",
     DefKind::Directive => "the directive",
+    DefKind::Alias => "the type alias",
   }
 }
 

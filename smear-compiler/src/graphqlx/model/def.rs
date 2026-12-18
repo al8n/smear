@@ -35,6 +35,8 @@ pub enum DefKind {
   InputObject,
   /// A directive definition.
   Directive,
+  /// A type alias.
+  Alias,
 }
 
 impl DefKind {
@@ -46,7 +48,7 @@ impl DefKind {
       Self::InputObject => Some(MemberKind::InputField),
       Self::Enum => Some(MemberKind::EnumValue),
       Self::Directive => Some(MemberKind::Argument),
-      Self::Scalar | Self::Union => None,
+      Self::Scalar | Self::Union | Self::Alias => None,
     }
   }
 }
@@ -468,6 +470,12 @@ impl<'a> Def<'a> {
     self.row().union_members.of(&model.union_members)
   }
 
+  /// An alias's aliased type, as written. `None` for any other kind.
+  #[inline]
+  pub fn aliased(&self) -> Option<TypeExprId> {
+    self.row().aliased
+  }
+
   /// The locations a directive definition lists, as written; empty for every other kind.
   #[inline]
   pub fn locations(&self) -> &'a [DirectiveLocation] {
@@ -510,8 +518,9 @@ impl<'a> Def<'a> {
     self.row().tier
   }
 
-  /// Whether it is compile-time metadata: a scalar, an enum or an input object a supplied package
-  /// defines that compile-time metadata reaches and that nothing outside it reaches.
+  /// Whether it is compile-time metadata: a scalar, an enum, an input object or a type alias a
+  /// supplied package defines that compile-time metadata reaches and that nothing outside it
+  /// reaches.
   ///
   /// Compile-time metadata is every type a type-system directive writes, its arguments' types and
   /// its type parameters' defaults and bounds, a type-system directive being one that lists no

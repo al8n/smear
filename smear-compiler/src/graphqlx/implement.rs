@@ -737,10 +737,11 @@ impl Implementing<'_> {
     }
     let written = self.builder.member_ty(argument)?;
     let occurrence = self.builder.occurrence(written)?;
-    if occurrence.non_null {
+    let ty = occurrence.ty?;
+    if occurrence.non_null || self.builder.ty_non_null(ty) {
       return None;
     }
-    match self.builder.ty_shape(occurrence.ty?)? {
+    match self.builder.ty_shape(ty)? {
       Shape::Param(TypeParamRef { def: owner, index }) if owner == def => Some(index),
       _ => None,
     }
@@ -788,7 +789,12 @@ impl Implementing<'_> {
       .builder
       .member_ty(argument)
       .and_then(|written: TypeExprId| self.builder.occurrence(written))
-      .is_some_and(|occurrence: Occurrence<'_>| occurrence.non_null);
+      .is_some_and(|occurrence: Occurrence<'_>| {
+        occurrence.non_null
+          || occurrence
+            .ty
+            .is_some_and(|ty: TyId| self.builder.ty_non_null(ty))
+      });
     non_null && self.builder.member_default(argument).is_none()
   }
 
@@ -916,12 +922,46 @@ impl Implementing<'_> {
     else {
       return;
     };
-    let (Written::Named(def), Some(ty)) = (written, ty) else {
+    let Some(ty) = ty else {
       return;
     };
-    if !matches!(self.builder.ty_shape(ty), Some(Shape::Named(named)) if named == def) {
-      return;
+    match written {
+      Written::Named(def) => {
+        if !matches!(self.builder.ty_shape(ty), Some(Shape::Named(named)) if named == def) {
+          return;
+        }
+        self.check_occurrence_ty(at, ty, def);
+      }
+      Written::Alias(_) => {
+        let mut stack: Vec<TyId> = vec![ty];
+        let mut seen: BTreeSet<TyId> = BTreeSet::new();
+        let mut targets: Vec<(DefId, TyId)> = Vec::new();
+        while let Some(current) = stack.pop() {
+          if !seen.insert(current) {
+            continue;
+          }
+          match self.builder.ty_shape(current) {
+            Some(Shape::Named(def)) => {
+              if self.builder.type_param_count(def) > 0 {
+                targets.push((def, current));
+                stack.extend(self.builder.ty_args(current).iter().rev().copied());
+              }
+            }
+            Some(Shape::List(element)) => stack.push(element),
+            Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+          }
+        }
+        for (def, target) in targets {
+          self.check_occurrence_ty(at, target, def);
+        }
+      }
+      Written::Param(_) | Written::List(_) | Written::Unresolved => {}
     }
+  }
+
+  /// Checks `ty`, an instantiation of `def` reached at `at`, for latent required arguments and
+  /// duplicate `implements` entries or union members.
+  fn check_occurrence_ty(&mut self, at: Location, ty: TyId, def: DefId) {
     self.required_by(at, ty, def);
     let Some(listed) = self.listed(def) else {
       return;

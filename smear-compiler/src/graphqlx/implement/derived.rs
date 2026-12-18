@@ -29,7 +29,13 @@
 //! types one kind across the phases. A root whose failure blamed is a stop of a kind said where it
 //! is already reports its first confirmed failure instead, so that a stop said once hides nothing.
 
-use std::{collections::BTreeMap, format, string::String, vec::Vec};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  format,
+  string::String,
+  vec,
+  vec::Vec,
+};
 
 use tokora::diagnostic::Location;
 
@@ -122,11 +128,43 @@ impl Implementing<'_> {
       else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (written, ty) else {
+      let Some(ty) = ty else {
         continue;
       };
-      if at.source() >= supplied {
-        self.report_derived(&closure, &blamed, &mut roots, at, def, ty);
+      if at.source() < supplied {
+        continue;
+      }
+      match written {
+        Written::Named(def) => {
+          self.report_derived(&closure, &blamed, &mut roots, at, def, ty);
+        }
+        Written::Alias(_) => {
+          if !self.builder.ty_closed(ty) {
+            continue;
+          }
+          let mut stack: Vec<TyId> = vec![ty];
+          let mut seen: BTreeSet<TyId> = BTreeSet::new();
+          let mut targets: Vec<(DefId, TyId)> = Vec::new();
+          while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+              continue;
+            }
+            match self.builder.ty_shape(current) {
+              Some(Shape::Named(def)) => {
+                if self.builder.type_param_count(def) > 0 {
+                  targets.push((def, current));
+                  stack.extend(self.builder.ty_args(current).iter().rev().copied());
+                }
+              }
+              Some(Shape::List(element)) => stack.push(element),
+              Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+            }
+          }
+          for (def, target) in targets {
+            self.report_derived(&closure, &blamed, &mut roots, at, def, target);
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
       }
     }
     for index in 0..self.builder.application_count() {

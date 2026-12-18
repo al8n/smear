@@ -249,16 +249,47 @@ impl Coercion<'_, '_, '_> {
   fn derive_closure(&mut self) -> Closure {
     let mut closure = Closure::default();
     let mut roots = Roots::default();
+    let mut stack: Vec<TyId> = Vec::new();
+    let mut seen: BTreeSet<TyId> = BTreeSet::new();
     for index in 0..self.builder.type_expr_count() {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (occurrence.written, occurrence.ty) else {
+      let Some(ty) = occurrence.ty else {
         continue;
       };
       let at = occurrence.location;
-      let written = dense(occurrence.args.len());
-      self.root(&mut closure, &mut roots, at, def, ty, written);
+      match occurrence.written {
+        Written::Named(def) => {
+          let written = dense(occurrence.args.len());
+          self.root(&mut closure, &mut roots, at, def, ty, written);
+        }
+        Written::Alias(_) => {
+          if at.source() < self.supplied || !self.builder.ty_closed(ty) {
+            continue;
+          }
+          stack.clear();
+          seen.clear();
+          stack.push(ty);
+          while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+              continue;
+            }
+            match self.builder.ty_shape(current) {
+              Some(Shape::Named(def)) => {
+                if self.builder.type_param_count(def) > 0 {
+                  let count = dense(self.builder.ty_args(current).len());
+                  self.root(&mut closure, &mut roots, at, def, current, count);
+                  stack.extend(self.builder.ty_args(current).iter().rev().copied());
+                }
+              }
+              Some(Shape::List(element)) => stack.push(element),
+              Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+            }
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
     }
     for index in 0..self.builder.application_count() {
       let application = ApplicationId::new(index);
@@ -1086,15 +1117,48 @@ impl Coercion<'_, '_, '_> {
     // already, reports its first confirmed failure instead.
     let confirmed = (confirmed.len() < failing.len()).then(|| closure.blame(&confirmed));
     let confirmed = confirmed.as_deref();
+    let mut expanded: Vec<(DefId, TyId)> = Vec::new();
+    let mut stack: Vec<TyId> = Vec::new();
+    let mut seen: BTreeSet<TyId> = BTreeSet::new();
     for index in 0..self.builder.type_expr_count() {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (occurrence.written, occurrence.ty) else {
+      let Some(ty) = occurrence.ty else {
         continue;
       };
       let at = occurrence.location;
-      self.report_derived(closure, &blamed, confirmed, at, def, ty);
+      match occurrence.written {
+        Written::Named(def) => self.report_derived(closure, &blamed, confirmed, at, def, ty),
+        Written::Alias(_) => {
+          if at.source() < self.supplied || !self.builder.ty_closed(ty) {
+            continue;
+          }
+          expanded.clear();
+          stack.clear();
+          seen.clear();
+          stack.push(ty);
+          while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+              continue;
+            }
+            match self.builder.ty_shape(current) {
+              Some(Shape::Named(def)) => {
+                if self.builder.type_param_count(def) > 0 {
+                  expanded.push((def, current));
+                  stack.extend(self.builder.ty_args(current).iter().rev().copied());
+                }
+              }
+              Some(Shape::List(element)) => stack.push(element),
+              Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+            }
+          }
+          for &(def, target) in &expanded {
+            self.report_derived(closure, &blamed, confirmed, at, def, target);
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
     }
     for index in 0..self.builder.application_count() {
       let application = ApplicationId::new(index);

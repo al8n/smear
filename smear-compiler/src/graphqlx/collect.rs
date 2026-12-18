@@ -33,7 +33,7 @@
 //! An item of a kind the walk does not know, or one holding a part the width pass does not know,
 //! which only a parser newer than the walk can make, is reported once per file, at the first such
 //! item, in every build; a debug build also refuses it once the walk ends. A form the analyzer gives
-//! no meaning yet is reported by the same report: a constant and a type alias at the item, and a
+//! no meaning yet is reported by the same report: a constant at the item, and a
 //! default, a union member that is a list or written with `!`, a typed form or a block where the
 //! width pass finds it, the first of an item's by where it starts. So a file's one report stands
 //! at the first such item or form the walk meets, whether or not lowering reaches what holds it.
@@ -550,12 +550,7 @@ impl<'d> Walk<'d, '_> {
         TypeDefinition::Union(union) => (DefKind::Union, union.name().name()),
         TypeDefinition::Enum(enumeration) => (DefKind::Enum, enumeration.name().name()),
         TypeDefinition::InputObject(input) => (DefKind::InputObject, input.name().name()),
-        // A type alias has no meaning yet: it is reported where the item stands, and declares
-        // nothing.
-        TypeDefinition::Alias(_) => {
-          self.interim = self.interim.saturating_add(1);
-          return;
-        }
+        TypeDefinition::Alias(alias) => (DefKind::Alias, alias.name().name()),
         // `TypeDefinition` is `#[non_exhaustive]`: a kind of definition this walk does not know is
         // counted, as an unknown item is, and a debug build refuses the count.
         _ => {

@@ -68,7 +68,7 @@
 //! type argument labelled where the application writes it or at the directive's default that
 //! filled it.
 
-use std::{collections::BTreeMap, format, string::String};
+use std::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 
 use tokora::diagnostic::Location;
 
@@ -106,6 +106,8 @@ pub(super) struct Judging {
   /// is written non-null only, with what its bounds come to. Keyed by the type, which the loop
   /// looks up for each occurrence.
   verdicts: BTreeMap<TyId, Verdict>,
+  /// Each bounded type alias occurrence's verdict, keyed by the alias and its complete slot list.
+  alias_verdicts: BTreeMap<(DefId, Box<[TyId]>), Verdict>,
   /// Each pair of an argument and an interface type asked, with whether the argument satisfies
   /// it. Keyed by the pair, which a verdict looks up before it asks the routine.
   pairs: BTreeMap<BoundKey, bool>,
@@ -126,6 +128,7 @@ impl Judging {
     Self {
       keys,
       verdicts: BTreeMap::new(),
+      alias_verdicts: BTreeMap::new(),
       pairs: BTreeMap::new(),
     }
   }
@@ -192,47 +195,94 @@ impl Typing<'_> {
           directive,
           bound,
         );
-        self.report_unsatisfied(at, written, "@", ty, directive, bound);
+        let arg_ty = self.bound_arg_ty(ty, directive, bound);
+        self.report_unsatisfied(at, written, "@", arg_ty, directive, bound);
       }
       Verdict::Stopped(stop) => self.report_unjudged(at, stop),
     }
   }
 
-  /// Judges the occurrence `id`, when it names a definition that has a bound and its type is that
-  /// definition's: one lookup of its type's verdict, which is made the first time it is asked.
+  /// Judges the occurrence `id`, when it names a definition or a type alias that has a bound and
+  /// its type resolved: one lookup of its verdict, which is made the first time it is asked.
   fn judge_occurrence(&mut self, judging: &mut Judging, id: TypeExprId) {
     let Some(occurrence) = self.builder.occurrence(id) else {
       return;
     };
-    let Written::Named(def) = occurrence.written else {
-      return;
-    };
-    // Every occurrence has a type once the fourth step has ended: `None`, no type yet, is not met.
     let Some(ty) = occurrence.ty else {
       return;
     };
     let location = occurrence.location;
-    if self.builder.def_bounds(def).is_empty() {
-      return;
-    }
-    // An occurrence whose type is the unresolved one is skipped: whoever left it so reported it.
-    match self.builder.ty_shape(ty) {
-      Some(Shape::Named(named)) if named == def => {}
-      _ => return,
-    }
-    match self.verdict(judging, ty, def, location) {
-      Verdict::Holds => {}
-      Verdict::Fails(bound) => {
-        let written = self
-          .builder
-          .occurrence(id)
-          .and_then(|occurrence: Occurrence<'_>| {
-            self.written_argument(occurrence.args, def, bound)
-          });
-        self.report_unsatisfied(location, written, "", ty, def, bound);
+    match occurrence.written {
+      Written::Named(def) => {
+        if self.builder.def_bounds(def).is_empty() {
+          return;
+        }
+        // An occurrence whose type is the unresolved one is skipped: whoever left it so reported it.
+        match self.builder.ty_shape(ty) {
+          Some(Shape::Named(named)) if named == def => {}
+          _ => return,
+        }
+        match self.verdict(judging, ty, def, location) {
+          Verdict::Holds => {}
+          Verdict::Fails(bound) => {
+            let written = self
+              .builder
+              .occurrence(id)
+              .and_then(|occurrence: Occurrence<'_>| {
+                self.written_argument(occurrence.args, def, bound)
+              });
+            let arg_ty = self.bound_arg_ty(ty, def, bound);
+            self.report_unsatisfied(location, written, "", arg_ty, def, bound);
+          }
+          Verdict::Stopped(stop) => self.report_unjudged(location, stop),
+        }
       }
-      Verdict::Stopped(stop) => self.report_unjudged(location, stop),
+      Written::Alias(def) => {
+        if self.builder.def_bounds(def).is_empty()
+          || matches!(self.builder.ty_shape(ty), Some(Shape::Unresolved) | None)
+        {
+          return;
+        }
+        let Some(&range) = self.alias_occurrence_slots.get(&id) else {
+          return;
+        };
+        let slots: Vec<TyId> = self
+          .alias_slots
+          .get(range.start as usize..range.end as usize)
+          .unwrap_or_default()
+          .to_vec();
+        match self.alias_verdict(judging, def, &slots, location) {
+          Verdict::Holds => {}
+          Verdict::Fails(bound) => {
+            let written = self
+              .builder
+              .occurrence(id)
+              .and_then(|occurrence: Occurrence<'_>| {
+                self.written_argument(occurrence.args, def, bound)
+              });
+            let arg_ty = self
+              .builder
+              .def_bounds(def)
+              .get(bound as usize)
+              .and_then(|b: &TypeBound| slots.get(b.parameter() as usize).copied());
+            self.report_unsatisfied(location, written, "", arg_ty, def, bound);
+          }
+          Verdict::Stopped(stop) => self.report_unjudged(location, stop),
+        }
+      }
+      Written::Param(_) | Written::List(_) | Written::Unresolved => {}
     }
+  }
+
+  /// The type argument of `ty`, an instantiation of `def`, for the parameter bounded by `def`'s
+  /// bound at `bound`.
+  fn bound_arg_ty(&self, ty: TyId, def: DefId, bound: u32) -> Option<TyId> {
+    let parameter = self
+      .builder
+      .def_bounds(def)
+      .get(bound as usize)?
+      .parameter();
+    self.builder.ty_args(ty).get(parameter as usize).copied()
   }
 
   /// The type argument of `args`, the type arguments an occurrence or an application of `def`
@@ -279,9 +329,40 @@ impl Typing<'_> {
     verdict
   }
 
+  /// The verdict of a bounded type alias `def` instantiated with complete slots `slots`, written at
+  /// `location`: kept once made, and shared across occurrences of the alias with the same slots.
+  fn alias_verdict(
+    &mut self,
+    judging: &mut Judging,
+    def: DefId,
+    slots: &[TyId],
+    location: Location,
+  ) -> Verdict {
+    let key = (def, Box::from(slots));
+    if let Some(&verdict) = judging.alias_verdicts.get(&key) {
+      return verdict;
+    }
+    self.library = location.source() < self.supplied;
+    let verdict = self.judged_args(judging, def, None, slots);
+    judging.alias_verdicts.insert(key, verdict);
+    verdict
+  }
+
   /// What the bounds of `ty`, a nullable instantiation of `def`, come to: each in the definition's
   /// order, one step for each taken under `ty`'s arguments, until one fails.
   fn judged(&mut self, judging: &mut Judging, ty: TyId, def: DefId) -> Verdict {
+    self.judged_args(judging, def, Some(ty), &[])
+  }
+
+  /// Shared bound check for either an interned instantiation `ty` (`Some(ty)`) or an alias's
+  /// complete slot slice `slots` (`ty == None`).
+  fn judged_args(
+    &mut self,
+    judging: &mut Judging,
+    def: DefId,
+    ty: Option<TyId>,
+    slots: &[TyId],
+  ) -> Verdict {
     let count = dense(self.builder.def_bounds(def).len());
     for index in 0..count {
       if !self.types.bound_steps.charge(1) {
@@ -298,26 +379,39 @@ impl Typing<'_> {
         written
       } else {
         let types = &mut *self.types;
-        let rebuilt = types.derived.rebuild(
-          self.builder,
-          &mut types.bound_steps,
-          self.library,
-          written,
-          ty,
-          def,
-        );
+        let rebuilt = match ty {
+          Some(ty) => types.derived.rebuild(
+            self.builder,
+            &mut types.bound_steps,
+            self.library,
+            written,
+            ty,
+            def,
+          ),
+          None => types.derived.rebuild_with_args(
+            self.builder,
+            &mut types.bound_steps,
+            self.library,
+            written,
+            slots,
+            def,
+          ),
+        };
         match rebuilt {
           Ok(Some(goal)) => goal,
           Ok(None) => continue,
           Err(stop) => return Verdict::Stopped(stop),
         }
       };
-      let Some(argument) = self
-        .builder
-        .ty_args(ty)
-        .get(bound.parameter() as usize)
-        .copied()
-      else {
+      let argument = match ty {
+        Some(ty) => self
+          .builder
+          .ty_args(ty)
+          .get(bound.parameter() as usize)
+          .copied(),
+        None => slots.get(bound.parameter() as usize).copied(),
+      };
+      let Some(argument) = argument else {
         continue;
       };
       let key = BoundKey {
@@ -362,35 +456,29 @@ impl Typing<'_> {
     Verdict::Holds
   }
 
-  /// The interface `bound`'s right side names, and its type, when it names an interface and its
-  /// type is a named type. A right side that names none was refused where it is written, and one
-  /// that could not be typed was reported where it is written: either way the bound is passed over.
+  /// The interface `bound`'s right side names, and its type, when it expands to an interface type.
+  /// A right side that names none was refused where it is written, and one that could not be typed
+  /// was reported where it is written: either way the bound is passed over.
   fn interface_of(&self, bound: TypeBound) -> Option<(DefId, TyId)> {
     let occurrence = self.builder.occurrence(bound.interface())?;
-    let Written::Named(interface) = occurrence.written else {
+    let written = occurrence.ty?;
+    let Shape::Named(interface) = self.builder.ty_shape(written)? else {
       return None;
     };
-    let written = occurrence.ty?;
-    if self.builder.def_kind(interface) != Some(DefKind::Interface) {
-      return None;
-    }
-    match self.builder.ty_shape(written) {
-      Some(Shape::Named(_)) => Some((interface, written)),
-      _ => None,
-    }
+    (self.builder.def_kind(interface) == Some(DefKind::Interface)).then_some((interface, written))
   }
 
   /// Reports `unsatisfied-bound` at `at`, where an occurrence of `def` is written, or an
-  /// application of the directive `def`, `sigil` being what names `def` there, whose type `ty`, an
-  /// instantiation of `def`, fails `def`'s bound at `bound`: naming the definition, the parameter
-  /// and the bound's interface, labelled at the bound and at the type argument, at `argument` where
-  /// it is written, or else at the default that filled it.
+  /// application of the directive `def`, `sigil` being what names `def` there, whose argument
+  /// `arg_ty` fails `def`'s bound at `bound`: naming the definition, the parameter and the bound's
+  /// interface, labelled at the bound and at the type argument, at `argument` where it is written,
+  /// or else at the default that filled it.
   fn report_unsatisfied(
     &mut self,
     at: Location,
     argument: Option<TypeExprId>,
     sigil: &str,
-    ty: TyId,
+    arg_ty: Option<TyId>,
     def: DefId,
     bound: u32,
   ) {
@@ -401,7 +489,8 @@ impl Typing<'_> {
     let Some(bounding) = self.builder.occurrence(written.interface()) else {
       return;
     };
-    let Written::Named(interface) = bounding.written else {
+    let Some(Shape::Named(interface)) = bounding.ty.and_then(|ty: TyId| self.builder.ty_shape(ty))
+    else {
       return;
     };
     let bounding = bounding.location;
@@ -418,12 +507,7 @@ impl Typing<'_> {
         .and_then(|root: TypeExprId| self.builder.occurrence(root))
         .map(|filled: Occurrence<'_>| (filled.location, "filled from this default")),
     };
-    let help = match self
-      .builder
-      .ty_args(ty)
-      .get(parameter as usize)
-      .and_then(|argument: &TyId| self.builder.ty_shape(*argument))
-    {
+    let help = match arg_ty.and_then(|ty: TyId| self.builder.ty_shape(ty)) {
       Some(Shape::Param(_)) => PARAM_HELP,
       Some(Shape::List(_)) => LIST_HELP,
       Some(Shape::Named(_) | Shape::Unresolved) | None => NAMED_HELP,

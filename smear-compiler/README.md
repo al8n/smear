@@ -122,14 +122,14 @@ and checks a GraphQLx program against smear's own rules and the rules GraphQLx s
 | Declaration | Numbers every module and definition, and checks each module's names | `smear::schema`: 5; `smear::graphqlx`: 1 |
 | Name resolution | Builds every module's scope, resolves its `use` items, and resolves each path where it stands | `smear::schema`: 6; `smear::graphqlx`: 11 |
 | Lowering | Writes what each definition holds: its contributions, type parameters, members, type occurrences and applications, its values as written (checking suffixed integer widths), and the schema | `smear::schema`: 5; `smear::graphqlx`: 5 |
-| Instantiation | Gives every type occurrence its type and every application its complete type arguments, judges the bounds of every instantiation the program writes, and finds which generic definitions grow | `smear::graphqlx`: 4 |
+| Instantiation | Gives every type occurrence its type (expanding type aliases transparently and rejecting alias cycles) and every application its complete type arguments, judges the bounds of every instantiation the program writes, and finds which generic definitions grow | `smear::graphqlx`: 6 |
 | Coercion | Coerces every value to the type expected where it stands (including exact-type suffixed numbers and `char`, with one-character strings under `Options::char_from_string`), filling what is left out from its default; a value of a custom scalar that is no collection but `null`, or of a type that still names a type parameter, is kept as written, and judged at each instantiation the program writes or derives through the definitions that do not grow; an extern collection's other literal is kept as written too, under `Options::extern_collections_as_written` | `smear::schema`: 6; `smear::graphqlx`: 4 |
 | Binding | Binds each scalar to its host types | none |
 | Implementation | Checks what each definition says it implements, transitively and field by field, and a union's members, at each instantiation the program writes or derives through the definitions that do not grow | `smear::schema`: 9; `smear::graphqlx`: 1 |
 | Tiers | Marks what only compile-time metadata reaches, and gives every definition and every type the tier it requires | none |
-| smear's rules | 33 rules, each a visitor over the model: smear's own on GraphQLx, and the type-system rules GraphQLx shares with GraphQL | `smear::graphqlx`: 11; `smear::schema`: 39 |
+| smear's rules | 34 rules, each a visitor over the model: smear's own on GraphQLx, and the type-system rules GraphQLx shares with GraphQL | `smear::graphqlx`: 12; `smear::schema`: 39 |
 
-`graphqlx::DiagnosticKind::ALL` lists the 39 codes of the analyzer's own family, and
+`graphqlx::DiagnosticKind::ALL` lists the 41 codes of the analyzer's own family, and
 `graphqlx::schema::ALL` the 68 of GraphQL's it shares; the module's documentation names each
 phase's codes and each rule's.
 

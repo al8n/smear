@@ -4,6 +4,21 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx type aliases analysis.
+  - **Model and visitor:** `DefKind::Alias`, `Def::aliased()`, `TypeExprKind::Alias(AliasTypeExpr)`
+    (`def()` and `args()`), and `Site::AliasedType`. `TypeExpr::ty()` holds the fully expanded
+    type (`TyKind` never names an alias), and `Model::instantiations` records closed generic
+    instantiations produced through alias expansions under the expanded definition.
+  - **Expansion and positions:** type aliases expand transparently everywhere a type may stand
+    (members, type arguments, union members, root operations, `implements`, `where` bounds,
+    qualified enum value prefixes, `TypeRef` values, `NonZero`, collections, and generics with
+    trailing defaults and `where` clauses), with `!` over an already non-null alias staying
+    non-null silently. Alias expansions share `max_substitutions`, `max_generic_depth`, and
+    `max_instantiations`. An alias's tier and compile-time metadata reach follow its expansion.
+  - **Diagnostics:** `DiagnosticKind::AliasCycle` (`smear::graphqlx::alias-cycle`, reported once
+    per cyclic group at its least member's name) and `DiagnosticKind::AliasMisuse`
+    (`smear::graphqlx::alias-misuse`, reported by the `AliasMisuse` rule when extending a type
+    alias, with help naming the expanded definition).
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)

@@ -98,11 +98,11 @@ use super::{
   schema::{Root, RootOperation},
   table::{
     AliasRow, ApplicationRow, BUILTIN_DIRECTIVES, BUILTIN_TYPES, BuiltinsRow, ContributionRow,
-    DefRow, DescriptionRow, ExternRow, FloatRow, IntRow, KIND_LIST, KIND_NAMED, KIND_PARAM,
-    KIND_UNRESOLVED, LiteralRow, MemberRow, ModuleRow, NO_DEF, PackageRow, PathRow, Run, TyRow,
-    TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL, VALUE_BYTES, VALUE_CHAR,
-    VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL, VALUE_MAP, VALUE_NULL,
-    VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED, ValueRow,
+    DefRow, DescriptionRow, ExternRow, FloatRow, IntRow, KIND_ALIAS, KIND_LIST, KIND_NAMED,
+    KIND_PARAM, KIND_UNRESOLVED, LiteralRow, MemberRow, ModuleRow, NO_DEF, PackageRow, PathRow,
+    Run, TyRow, TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL, VALUE_BYTES,
+    VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL, VALUE_MAP,
+    VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED, ValueRow,
   },
   ty::PathRoot,
   value::{LiteralKind, ObjectEntry},
@@ -146,6 +146,8 @@ pub struct ModelBuilder {
   /// names, in id order: what lowering knew of it that its row does not hold. No row of the model,
   /// it is dropped when the model is finished.
   non_zero: Vec<(TypeExprId, DefId)>,
+  /// Whether any type alias definition has had its aliased type recorded or been resolved to.
+  has_aliases: bool,
 }
 
 impl Default for ModelBuilder {
@@ -162,6 +164,7 @@ impl Default for ModelBuilder {
       instantiations: Vec::new(),
       marks: Vec::new(),
       non_zero: Vec::new(),
+      has_aliases: false,
     }
   }
 }
@@ -389,6 +392,7 @@ impl ModelBuilder {
       bounds: Run::default(),
       implements: Run::default(),
       union_members: Run::default(),
+      aliased: None,
       applications: Run::default(),
       members: IdRange::new(0, 0),
       locations: Run::default(),
@@ -589,6 +593,24 @@ impl ModelBuilder {
     self.model.defs[def.get() as usize].collection = Some(collection);
   }
 
+  /// Records `ty` as the aliased type of the type alias `def`.
+  pub fn set_aliased(&mut self, def: DefId, ty: TypeExprId) {
+    let row = &mut self.model.defs[def.get() as usize];
+    debug_assert_eq!(
+      row.kind,
+      DefKind::Alias,
+      "only a type alias has an aliased type"
+    );
+    row.aliased = Some(ty);
+    self.has_aliases = true;
+  }
+
+  /// Whether any type alias definition has been lowered into this builder.
+  #[inline]
+  pub(crate) const fn has_aliases(&self) -> bool {
+    self.has_aliases
+  }
+
   /// Makes `name` in `module` a second name of `def`, as `Int` is of `i32`. Second names are added
   /// in any order. A module may give one name to a type and to a directive, which are named in two
   /// namespaces; when it gives one name twice in one namespace, the first added is kept.
@@ -778,6 +800,14 @@ impl ModelBuilder {
     let row = &mut self.model.type_exprs[type_expr.get() as usize];
     row.shape = KIND_NAMED;
     row.def = def;
+  }
+
+  /// Resolves `type_expr` to the type alias `def`.
+  pub fn resolve_alias(&mut self, type_expr: TypeExprId, def: DefId) {
+    let row = &mut self.model.type_exprs[type_expr.get() as usize];
+    row.shape = KIND_ALIAS;
+    row.def = def;
+    self.has_aliases = true;
   }
 
   /// Resolves `type_expr` to `def`'s type parameter `index`.

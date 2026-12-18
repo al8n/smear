@@ -65,11 +65,14 @@ impl Visitor for UnsupportedDirectiveLocation {
     let Resolution::Resolved(directive) = applied.directive() else {
       return;
     };
-    let Place {
+    let Some(Place {
       location,
       what,
       written: keyword,
-    } = place(cx);
+    }) = place(cx)
+    else {
+      return;
+    };
     let listed = usize::try_from(directive.get())
       .ok()
       .and_then(|index: usize| self.masks.get(index))
@@ -112,10 +115,10 @@ struct Place {
 ///
 /// An application stands on the innermost member the walk is in, a field's argument within it; on
 /// the definition the walk is in when it is in no member; and on the schema when it is in neither.
-fn place(cx: &Cx<'_>) -> Place {
+fn place(cx: &Cx<'_>) -> Option<Place> {
   let model = cx.model();
   if let Some(member) = cx.member() {
-    return match model.member(member).kind() {
+    return Some(match model.member(member).kind() {
       MemberKind::Field => Place {
         location: DirectiveLocation::FieldDefinition,
         what: "a field",
@@ -136,16 +139,16 @@ fn place(cx: &Cx<'_>) -> Place {
         what: "an enum value",
         written: "ENUM_VALUE",
       },
-    };
+    });
   }
   let Some(def) = cx.def() else {
-    return Place {
+    return Some(Place {
       location: DirectiveLocation::Schema,
       what: "the schema",
       written: "SCHEMA",
-    };
+    });
   };
-  match model.def(def).kind() {
+  Some(match model.def(def).kind() {
     DefKind::Scalar => Place {
       location: DirectiveLocation::Scalar,
       what: "a scalar",
@@ -181,7 +184,8 @@ fn place(cx: &Cx<'_>) -> Place {
       what: "a directive definition",
       written: "DIRECTIVE_DEFINITION",
     },
-  }
+    DefKind::Alias => return None,
+  })
 }
 
 /// The bit of `location` in a word of locations: one of twenty, each its own.

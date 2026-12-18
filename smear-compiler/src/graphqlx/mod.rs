@@ -63,7 +63,7 @@
 //! | Declaration | Every module and every definition, numbered, the built-in library's and the primitives the program writes included; a GraphQL built-in the root package's root module defines again, replaced; each module's names | `smear::schema`: `duplicate-type-name`, `duplicate-directive-definition`, `reserved-type-name`, `reserved-directive-name`, `redefined-built-in-type`; `smear::graphqlx`: `module-type-collision` |
 //! | Name resolution | Every module's scope, its `use` items resolved to a fixpoint; and each path, resolved where it stands for the phases after it | `smear::schema`: `undefined-type`, `undefined-directive`, `undefined-extension-target`, `undefined-implements-interface`, `undefined-union-member`, `undefined-root-operation-type`; `smear::graphqlx`: `unknown-package`, `unresolved-path`, `ambiguous-glob`, `url-unsupported`, `file-path-use`, `use-resolution-changed`, `use-declaration-collision`, `use-name-collision`, `shadowed-primitive`, `unknown-item`, `resource-limit` |
 //! | Lowering | What each definition holds beyond its identity: its contributions, its type parameters and bounds, a directive's locations, and its members; every type occurrence and application, its path resolved where it is written; every value, as written (including suffixed integer widths); and the schema's contributions and roots | `smear::schema`: `extension-kind-mismatch`, `undefined-extension-target`, `undefined-directive-argument`, `undefined-type`, `duplicate-root-operation-type`; `smear::graphqlx`: `generic-arity`, `invalid-bound`, `unresolved-path`, `unknown-item`, `resource-limit` |
-//! | Instantiation | Each definition's built-in meaning and its defaults; every occurrence's type, each type interned once; each application's complete type arguments; the bounds of every instantiation the program writes; and, last, which generic definitions grow | `smear::graphqlx`: `generic-arity`, `generic-default`, `unsatisfied-bound`, `resource-limit` |
+//! | Instantiation | Each definition's built-in meaning, its defaults, and type alias cycles; every occurrence's type (expanding type aliases transparently), each type interned once; each application's complete type arguments; the bounds of every instantiation the program writes; and, last, which generic definitions grow | `smear::graphqlx`: `alias-cycle`, `generic-arity`, `generic-default`, `invalid-bound`, `unsatisfied-bound`, `resource-limit` |
 //! | Coercion | Every value, by the type expected where it stands, an argument or a field left out filled from its default; and a generic definition's values, at each closed instantiation of it a supplied package writes, and at each one such an instantiation derives through the definitions that do not grow | `smear::schema`: `invalid-default-value`, `invalid-directive-argument-value`, `missing-required-directive-argument`, `undefined-input-object-field`, `missing-required-input-object-field`, `input-object-default-value-cycle`; `smear::graphqlx`: `width-overflow`, `nonzero-zero`, `collection-literal`, `resource-limit` |
 //! | Binding | Each scalar's host types, from the `@extern`s its own package writes on it | none |
 //! | Implementation | What each definition says it is: its `implements` entries, transitively, with the fields and arguments each interface asks for, and a union's members; and each written instantiation's entries and members, and the arguments it makes required, and each derived one's, as coercion does | `smear::schema`: `duplicate-implements-interface`, `duplicate-union-member`, `missing-transitive-interface`, `missing-interface-field`, `invalid-interface-field-type`, `interface-field-not-deprecated`, `missing-interface-field-argument`, `invalid-interface-field-argument-type`, `unexpected-required-argument`; `smear::graphqlx`: `resource-limit` |
@@ -86,7 +86,7 @@
 //! and the primitives the program writes included: its kind, name, module, location, origin and
 //! description; its contributions, its own and then its extensions', each a [`Contribution`] with
 //! its location, its extent and what it wrote; its type parameters with their defaults, and its
-//! bounds; its `implements` entries, union members and applications; a directive definition's
+//! bounds; its `implements` entries, union members, aliased type ([`Def::aliased`]) and applications; a directive definition's
 //! locations and whether it is repeatable; its members, by kind; what the language makes of it, an
 //! intrinsic primitive, or a marker or a collection when its own package says so; a scalar's host
 //! types, each `@extern` its own package writes on it whose values fit, an [`Extern`], a built-in
@@ -106,12 +106,14 @@
 //! arguments, and its applications.
 //!
 //! [`Model::type_expr`] answers each written type occurrence, a [`TypeExpr`]: what it resolved to,
-//! a [`TypeExprKind`], its path and its arguments as written, whether it is written non-null, its
+//! a [`TypeExprKind`] (including [`TypeExprKind::Alias`] for a type alias occurrence, carrying an
+//! [`AliasTypeExpr`]), its path and its arguments as written, whether it is written non-null, its
 //! location, and its type. [`Model::ty`] answers each type, a [`Ty`], interned once, so `==` on
 //! [`TyId`] is type equality: a [`TyKind`], the complete instantiation with defaults filled and
-//! substituted and an alias such as `NonZeroU32` expanded, with its nullness, its tier and whether
-//! it is closed. [`Model::instantiations`] lists the closed instantiations of a generic definition
-//! that the program's occurrences resolve to, and [`Model::satisfies`] and [`Model::satisfies_ty`]
+//! substituted and every type alias (including `NonZeroU32` and user-defined aliases) expanded,
+//! with its nullness, its tier and whether it is closed. [`Model::instantiations`] lists the
+//! closed instantiations of a generic definition that the program's occurrences resolve to
+//! (including through type aliases), and [`Model::satisfies`] and [`Model::satisfies_ty`]
 //! answer what a type satisfies, read off what it declares, and for `core`'s `MapKey` off what it
 //! is.
 //!
@@ -400,6 +402,7 @@
 //! | `smear::graphqlx`: `repr-misuse` | An `@repr` on the schema with no `for`, one elsewhere that writes `for`, and one that chooses twice for a language at a position, or for a type and a language on the schema |
 //! | `smear::graphqlx`: `tier` | Below `std`, a use above the tier its package declares: a list in a `core` package, another package's definition that needs more, `@heap` in a `core` package, an extern's `tier` above its package's. What a directive definition writes, an application's type arguments, and what a definition holds that only those of a directive no operation can apply and application type arguments reach, [`is_metadata`](Def::is_metadata), are compile-time metadata and count nowhere, but under [`Options::judged_metadata`]; a definition a type outside metadata names too is judged where it is written, and while a directive an operation can apply holds one of its own type parameters in an argument's type, every such definition is judged, since an operation can fill that parameter with any of them |
 //! | `smear::schema`: `circular-non-null-input-field`, `circular-one-of-input-field` | An input object that requires a value of itself, through fields each non-null and no list, or by way of a OneOf none of whose fields can be given a finite value, a generic input object requiring what its type arguments must hold; never one a finite value satisfies, and in a program with type parameters it may miss one |
+//! | `smear::graphqlx`: `alias-misuse` | An extension whose target is a type alias |
 //!
 //! # A rule a backend composes
 //!
@@ -536,12 +539,12 @@ pub use id::{
 };
 pub use limits::Limits;
 pub use model::{
-  Application, ApplicationArgument, Builtins, CanonicalName, Collection, Contribution,
-  Contributions, Def, DefKind, Description, DirectiveLocation, EnumValueRef, Extern, Externs,
-  FloatValue, IntPrimitive, IntValue, Literal, LiteralKind, Member, MemberKind, Model, Module,
-  ModuleKind, NamedTy, NamedTypeExpr, Namespace, ObjectEntry, Origin, PackageInfo, PackageKind,
-  Path, PathRoot, Primitive, Resolution, Root, RootOperation, Schema, Ty, TyKind, TypeBound,
-  TypeExpr, TypeExprKind, TypeParam, TypeParamRef, TypeParams, Value, ValueKind,
+  AliasTypeExpr, Application, ApplicationArgument, Builtins, CanonicalName, Collection,
+  Contribution, Contributions, Def, DefKind, Description, DirectiveLocation, EnumValueRef, Extern,
+  Externs, FloatValue, IntPrimitive, IntValue, Literal, LiteralKind, Member, MemberKind, Model,
+  Module, ModuleKind, NamedTy, NamedTypeExpr, Namespace, ObjectEntry, Origin, PackageInfo,
+  PackageKind, Path, PathRoot, Primitive, Resolution, Root, RootOperation, Schema, Ty, TyKind,
+  TypeBound, TypeExpr, TypeExprKind, TypeParam, TypeParamRef, TypeParams, Value, ValueKind,
 };
 pub use options::Options;
 pub use package::{IntegerProvider, Layout, Package, SourceFile, Tier};

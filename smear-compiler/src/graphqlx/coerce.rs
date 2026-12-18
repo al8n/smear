@@ -1095,6 +1095,17 @@ const ID_RANGE: Range = Range {
   non_zero: false,
 };
 
+/// What a type alias named as the prefix of a qualified enum value expands to.
+#[derive(Clone, Copy)]
+enum EnumAlias {
+  /// The named definition its expansion points to.
+  Enum(DefId),
+  /// Its expansion failed (e.g. an alias cycle or unresolved target); stay silent.
+  Unresolved,
+  /// A generic alias or one expanding to a non-named type (e.g. a list): does not fit.
+  Other,
+}
+
 /// What a named type takes.
 #[derive(Clone, Copy)]
 enum Base {
@@ -1765,7 +1776,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     match occurrence {
       Some(occurrence) => MemberOccurrence {
         ty: occurrence.ty,
-        non_null: occurrence.non_null,
+        non_null: occurrence.non_null
+          || occurrence
+            .ty
+            .is_some_and(|ty: TyId| self.builder.ty_non_null(ty)),
       },
       None => MemberOccurrence {
         ty: None,
@@ -1983,22 +1997,45 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// `instantiation` makes: linear in the occurrences, and paid as the walk over them is, by the
   /// source that wrote them.
   fn list_written(&mut self) {
+    let mut stack: Vec<TyId> = Vec::new();
     for index in 0..self.builder.type_expr_count() {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (occurrence.written, occurrence.ty) else {
+      let Some(ty) = occurrence.ty else {
         continue;
       };
-      if occurrence.location.source() < self.supplied
-        || self.builder.type_param_count(def) == 0
-        || !self.builder.ty_closed(ty)
-        || !self.is_named(ty, def)
-      {
+      if occurrence.location.source() < self.supplied || !self.builder.ty_closed(ty) {
         continue;
       }
-      let nullable = self.nullable(ty, def);
-      self.written.insert(nullable);
+      match occurrence.written {
+        Written::Named(def) => {
+          if self.builder.type_param_count(def) == 0 || !self.is_named(ty, def) {
+            continue;
+          }
+          let nullable = self.nullable(ty, def);
+          self.written.insert(nullable);
+        }
+        Written::Alias(_) => {
+          stack.clear();
+          stack.push(ty);
+          while let Some(current) = stack.pop() {
+            match self.builder.ty_shape(current) {
+              Some(Shape::Named(def)) => {
+                if self.builder.type_param_count(def) > 0 {
+                  let nullable = self.nullable(current, def);
+                  if self.written.insert(nullable) {
+                    stack.extend_from_slice(self.builder.ty_args(current));
+                  }
+                }
+              }
+              Some(Shape::List(element)) => stack.push(element),
+              Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+            }
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
     }
   }
 
@@ -2027,15 +2064,48 @@ impl<'p> Coercion<'_, 'p, '_> {
     if self.recorded.is_empty() {
       return;
     }
+    let mut expanded: Vec<(DefId, TyId)> = Vec::new();
+    let mut stack: Vec<TyId> = Vec::new();
+    let mut seen: BTreeSet<TyId> = BTreeSet::new();
     for index in 0..self.builder.type_expr_count() {
       let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
         continue;
       };
-      let (Written::Named(def), Some(ty)) = (occurrence.written, occurrence.ty) else {
+      let Some(ty) = occurrence.ty else {
         continue;
       };
       let at = occurrence.location;
-      self.instantiation(at, def, ty);
+      match occurrence.written {
+        Written::Named(def) => self.instantiation(at, def, ty),
+        Written::Alias(_) => {
+          if at.source() < self.supplied || !self.builder.ty_closed(ty) {
+            continue;
+          }
+          expanded.clear();
+          stack.clear();
+          seen.clear();
+          stack.push(ty);
+          while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+              continue;
+            }
+            match self.builder.ty_shape(current) {
+              Some(Shape::Named(def)) => {
+                if self.builder.type_param_count(def) > 0 {
+                  expanded.push((def, current));
+                  stack.extend(self.builder.ty_args(current).iter().rev().copied());
+                }
+              }
+              Some(Shape::List(element)) => stack.push(element),
+              Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+            }
+          }
+          for &(def, target) in &expanded {
+            self.instantiation(at, def, target);
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
     }
     for index in 0..self.builder.application_count() {
       let application = ApplicationId::new(index);
@@ -5014,7 +5084,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       DefKind::Enum => Some(Base::Enum(def)),
       DefKind::InputObject => Some(Base::Object(def)),
       DefKind::Scalar => Some(Base::Kept),
-      DefKind::Object | DefKind::Interface | DefKind::Union | DefKind::Directive => None,
+      DefKind::Object
+      | DefKind::Interface
+      | DefKind::Union
+      | DefKind::Directive
+      | DefKind::Alias => None,
     }
   }
 
@@ -5385,6 +5459,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       match self.prefix(row, path, tree) {
         Resolved::Def(found) if found == def => {}
+        Resolved::Def(found) if self.builder.def_kind(found) == Some(DefKind::Alias) => {
+          match self.enum_alias(found) {
+            EnumAlias::Enum(target) if target == def => {}
+            EnumAlias::Unresolved => return Ok(None),
+            EnumAlias::Enum(_) | EnumAlias::Other => return Err(refused(Why::Kind)),
+          }
+        }
         Resolved::Unresolved => return Ok(None),
         Resolved::Def(_) | Resolved::NonZero(_) | Resolved::Module(_) | Resolved::Param(_) => {
           return Err(refused(Why::Kind));
@@ -5399,6 +5480,30 @@ impl<'p> Coercion<'_, 'p, '_> {
         Ok(Some(Ident::Member(member)))
       }
       None => Err(refused(Why::NoValue(NoSuchValue { def, name: last }))),
+    }
+  }
+
+  /// What a type alias `alias`, used as the prefix of a qualified enum value (so with no type
+  /// arguments), expands to: its named definition when it takes no type parameter and expands to
+  /// one, `Unresolved` when its expansion failed, and `Other` otherwise.
+  fn enum_alias(&self, alias: DefId) -> EnumAlias {
+    if self.builder.type_param_count(alias) != 0 {
+      return EnumAlias::Other;
+    }
+    let Some(aliased) = self.builder.def_aliased(alias) else {
+      return EnumAlias::Unresolved;
+    };
+    let Some(ty) = self
+      .builder
+      .occurrence(aliased)
+      .and_then(|occurrence| occurrence.ty)
+    else {
+      return EnumAlias::Unresolved;
+    };
+    match self.builder.ty_shape(ty) {
+      Some(Shape::Named(target)) => EnumAlias::Enum(target),
+      Some(Shape::Unresolved) | None => EnumAlias::Unresolved,
+      Some(Shape::List(_) | Shape::Param(_)) => EnumAlias::Other,
     }
   }
 

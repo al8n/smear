@@ -56,8 +56,8 @@ use std::{collections::BTreeMap, format};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  ApplicationId, Contribution, Cx, Diagnostic, DiagnosticKind, MemberId, MemberKind, Model,
-  NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId, TypeExprKind, Visitor,
+  AliasTypeExpr, ApplicationId, Contribution, Cx, DefId, Diagnostic, DiagnosticKind, MemberId,
+  MemberKind, Model, NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId, TypeExprKind, Visitor,
   diagnostic::Excerpt,
   id::dense,
   positions::{Derived, DerivedFill, Fill, Place, Positions, Taking, parameter, taking},
@@ -190,20 +190,8 @@ impl Visitor for TypeRefMisuse {
       return;
     }
     let occurrence = model.type_expr(ty);
-    let TypeExprKind::Named(NamedTypeExpr { def, args: written }) = occurrence.kind() else {
-      return;
-    };
-    if def != model.builtins().type_ref() {
-      // `TypeRef` takes no type parameter, so only another definition's instantiation is judged.
-      let complete = occurrence.ty();
-      let Some(found) = self.judge(model, complete, dense(written.len())) else {
-        return;
-      };
-      if let Some(report) = self.report(model, found, complete, written, occurrence.location()) {
-        cx.report(report);
-      }
-      return;
-    }
+    let type_ref = model.builtins().type_ref();
+    let complete = occurrence.ty();
     // A directive definition's argument has no field above it; a field's argument does.
     let holds = |member: MemberId| -> bool {
       let member = model.member(member);
@@ -213,7 +201,64 @@ impl Visitor for TypeRefMisuse {
         _ => false,
       }
     };
-    if place.lists && cx.site() == Some(Site::MemberType) && cx.member().is_some_and(holds) {
+    let is_direct_type_ref = match occurrence.kind() {
+      TypeExprKind::Named(NamedTypeExpr { def, args: written }) => {
+        if def != type_ref {
+          // `TypeRef` takes no type parameter, so only another definition's instantiation is judged.
+          let Some(found) = self.judge(model, complete, dense(written.len())) else {
+            return;
+          };
+          if let Some(report) =
+            self.report(model, found, complete, Some(written), occurrence.location())
+          {
+            cx.report(report);
+          }
+          return;
+        }
+        true
+      }
+      TypeExprKind::Alias(AliasTypeExpr {
+        def: alias,
+        args: written,
+      }) => {
+        if alias_is_type_ref(model, alias, type_ref) {
+          true
+        } else {
+          let Self {
+            positions,
+            reach,
+            verdicts,
+            derived,
+            ..
+          } = self;
+          if let Some((expanded, held)) =
+            derived.alias_verdict(model, alias, complete, written, |next: TyId| {
+              verdict(model, positions, reach, verdicts, next)
+            })
+            && let Some(report) = self.report(
+              model,
+              Found::Own(held),
+              expanded,
+              None,
+              occurrence.location(),
+            )
+          {
+            cx.report(report);
+          }
+          return;
+        }
+      }
+      TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => return,
+    };
+    if !is_direct_type_ref {
+      return;
+    }
+    let allowed_site = match cx.site() {
+      Some(Site::MemberType) => cx.member().is_some_and(holds),
+      Some(Site::AliasedType) => true,
+      _ => false,
+    };
+    if place.lists && allowed_site {
       return;
     }
     let kind = DiagnosticKind::TypeRefMisuse;
@@ -249,7 +294,13 @@ impl Visitor for TypeRefMisuse {
     let Some(found) = self.judge(model, complete, dense(written.len())) else {
       return;
     };
-    if let Some(report) = self.report(model, found, complete, written, applied.path_location()) {
+    if let Some(report) = self.report(
+      model,
+      found,
+      complete,
+      Some(written),
+      applied.path_location(),
+    ) {
       cx.report(report);
     }
   }
@@ -296,7 +347,7 @@ impl TypeRefMisuse {
     model: &Model,
     found: Found,
     ty: TyId,
-    written: &[TypeExprId],
+    written: Option<&[TypeExprId]>,
     whole: Location,
   ) -> Option<Diagnostic> {
     let (slot, field, derived) = match found {
@@ -351,6 +402,21 @@ impl TypeRefMisuse {
       report = report.label(default, "filled from this default");
     }
     Some(report.help(HELP).build())
+  }
+}
+
+/// Whether the type alias `alias`'s own aliased type is, under lists alone, `type_ref`.
+fn alias_is_type_ref(model: &Model, alias: DefId, type_ref: DefId) -> bool {
+  let Some(aliased) = model.def(alias).aliased() else {
+    return false;
+  };
+  let mut ty = model.type_expr(aliased).ty();
+  loop {
+    match model.ty(ty).kind() {
+      TyKind::List(element) => ty = element,
+      TyKind::Named(NamedTy { def, .. }) => return def == type_ref,
+      TyKind::Param(_) | TyKind::Unresolved => return false,
+    }
   }
 }
 

@@ -40,7 +40,8 @@ pub(crate) use satisfy::{Keys, Steps};
 pub use schema::{Builtins, Root, RootOperation, Schema};
 pub(crate) use table::Run;
 pub use ty::{
-  NamedTy, NamedTypeExpr, Path, PathRoot, Ty, TyKind, TypeExpr, TypeExprKind, TypeParamRef,
+  AliasTypeExpr, NamedTy, NamedTypeExpr, Path, PathRoot, Ty, TyKind, TypeExpr, TypeExprKind,
+  TypeParamRef,
 };
 pub use value::{
   EnumValueRef, FloatValue, IntValue, Literal, LiteralKind, ObjectEntry, Value, ValueKind,
@@ -391,6 +392,7 @@ const _: () = {
   let _ = assert_send_sync::<TypeExpr<'static>>;
   let _ = assert_send_sync::<TypeExprKind<'static>>;
   let _ = assert_send_sync::<NamedTypeExpr<'static>>;
+  let _ = assert_send_sync::<AliasTypeExpr<'static>>;
   let _ = assert_send_sync::<Ty<'static>>;
   let _ = assert_send_sync::<TyKind<'static>>;
   let _ = assert_send_sync::<NamedTy<'static>>;

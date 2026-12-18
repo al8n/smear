@@ -50,8 +50,8 @@ use std::{vec, vec::Vec};
 
 use crate::{
   graphqlx::{
-    ApplicationId, DefId, MemberId, Model, NamedTy, NamedTypeExpr, SourceMap, Ty, TyId, TyKind,
-    TypeExprId, TypeExprKind, TypeParam, TypeParamRef,
+    AliasTypeExpr, ApplicationId, DefId, MemberId, Model, NamedTy, NamedTypeExpr, SourceMap, Ty,
+    TyId, TyKind, TypeExprId, TypeExprKind, TypeParam, TypeParamRef,
     rules::{Accepted, Meanings, accepted, accepts_application},
   },
   kernel::scc,
@@ -385,7 +385,10 @@ impl<'a> Build<'a> {
       let occurrence = model.type_expr(id);
       self.enter(occurrence.ty())?;
       match occurrence.kind() {
-        TypeExprKind::Named(NamedTypeExpr { args, .. }) => self.occurrences.extend_from_slice(args),
+        TypeExprKind::Named(NamedTypeExpr { args, .. })
+        | TypeExprKind::Alias(AliasTypeExpr { args, .. }) => {
+          self.occurrences.extend_from_slice(args);
+        }
         TypeExprKind::List(element) => self.occurrences.push(element),
         TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
       }

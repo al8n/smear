@@ -21,8 +21,8 @@
 use std::format;
 
 use crate::graphqlx::{
-  Contribution, Cx, DefId, DefKind, Diagnostic, Model, NamedTy, NamedTypeExpr, Root, RootOperation,
-  TyId, TyKind, TypeExprId, TypeExprKind, Visitor, code::schema, diagnostic::Excerpt,
+  Contribution, Cx, DefId, DefKind, Diagnostic, Model, NamedTy, Root, RootOperation, TyId, TyKind,
+  TypeExprId, Visitor, code::schema, diagnostic::Excerpt,
 };
 
 /// Reports each root operation type that is one type with an earlier root's.
@@ -147,13 +147,11 @@ fn takes_part(model: &Model, root: Option<Root>) -> Option<Taking> {
     Root::Presumed(def) => Some(Taking::Presumed(def)),
     Root::Written(occurrence) => {
       let written = model.type_expr(occurrence);
-      let TypeExprKind::Named(NamedTypeExpr { def, .. }) = written.kind() else {
+      let ty = written.ty();
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(ty).kind() else {
         return None;
       };
-      let ty = written.ty();
-      if model.def(def).kind() != DefKind::Object
-        || matches!(model.ty(ty).kind(), TyKind::Unresolved)
-      {
+      if model.def(def).kind() != DefKind::Object {
         return None;
       }
       Some(Taking::Written(WrittenRoot {
@@ -165,12 +163,26 @@ fn takes_part(model: &Model, root: Option<Root>) -> Option<Taking> {
   }
 }
 
-/// Whether the roots `a` and `b`, of `model`, are one type: both written, of one type; or one
-/// presumed, and the other written as that definition with no type argument.
+/// Whether the roots `a` and `b`, of `model`, are one type: both written, of one named object
+/// instantiation (ignoring `!` from a non-null alias); or one presumed, and the other written as
+/// that definition with no type argument.
 fn one(model: &Model, a: Taking, b: Taking) -> bool {
   match (a, b) {
     (Taking::Written(WrittenRoot { ty: x, .. }), Taking::Written(WrittenRoot { ty: y, .. })) => {
       x == y
+        || matches!(
+          (model.ty(x).kind(), model.ty(y).kind()),
+          (
+            TyKind::Named(NamedTy {
+              def: dx,
+              args: ax,
+            }),
+            TyKind::Named(NamedTy {
+              def: dy,
+              args: ay,
+            }),
+          ) if dx == dy && ax == ay
+        )
     }
     (Taking::Presumed(def), Taking::Written(WrittenRoot { ty, .. }))
     | (Taking::Written(WrittenRoot { ty, .. }), Taking::Presumed(def)) => matches!(

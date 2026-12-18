@@ -308,6 +308,18 @@ impl Visitor for Invariants<'_> {
           ));
         }
       }
+      TypeExprKind::Alias(alias) => {
+        let (def, args) = (alias.def(), alias.args());
+        let params = model.def(def).type_params().len();
+        if args.len() > params {
+          self.fail(format!(
+            "occurrence {} writes {} arguments of alias `{}`, which takes {params}",
+            ty.get(),
+            args.len(),
+            model.def(def).name()
+          ));
+        }
+      }
       _ => {}
     }
     self.walk(model, occurrence.ty(), ("occurrence", ty.get()));
@@ -380,7 +392,7 @@ impl Visitor for Invariants<'_> {
           }
         }
         None => {
-          if occurrence.non_null() && declared.default().is_none() {
+          if model.ty(occurrence.ty()).non_null() && declared.default().is_none() {
             self.fail(format!(
               "application {id} leaves out the required `{}`",
               declared.name()
@@ -559,6 +571,28 @@ fn programs() -> Vec<Program> {
        scalar Url @extern(lang: \"rust\", type: \"url::Url\", tier: ALLOC)\n\
        scalar Dict<K, V> @map\ninput Tag {\n  name: string!\n}\n\
        directive @meta(o: Outer) on OBJECT\n",
+    ),
+    // Type aliases: chained, parameterized with defaults and bounds, non-null alias, and
+    // metadata-only alias in a `core` package.
+    one_file(
+      "type_aliases_in_ok_analysis",
+      Tier::Std,
+      "type Id = id!\n\
+       type Ids = [Id]\n\
+       type Dict<K, V = string> = HashMap<K, V> where K: MapKey\n\
+       interface Node { id: Id }\n\
+       type NodeAlias = Node\n\
+       enum Shade { RED GREEN }\n\
+       type Color = Shade\n\
+       type User implements NodeAlias { id: Id }\n\
+       type Query {\n  ids: Ids\n  dict: Dict<string>\n  user(c: Color = Color::RED): User\n}\n",
+    ),
+    one_file(
+      "metadata_type_alias_in_core_package",
+      Tier::Core,
+      "type Tags = [string!]\n\
+       directive @tagged(tags: Tags) on OBJECT\n\
+       type Query @tagged(tags: [\"a\"]) {\n  ok: Int\n}\n",
     ),
   ]
 }
