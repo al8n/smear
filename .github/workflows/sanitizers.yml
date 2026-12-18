@@ -1,0 +1,115 @@
+name: Sanitizers
+
+# ── ADDRESSSANITIZER AND LEAKSANITIZER OVER `graphql_proto::hold` ───────────────────────────
+#
+# `graphql-proto/src/hold.rs` holds all of that crate's `unsafe`: the load of a kept pointer and
+# the two `unsafe impl`s on it. Miri reads the module's tests under both aliasing models in
+# `.github/workflows/miri.yml`; this lane reads the same tests natively, where a pointer that
+# outlived its allocation is a `heap-use-after-free` report. The cases are `hold`'s controls: every
+# backing of the owned holder's source text, the holder moved by slab growth and by value through
+# a call. A red run here is a soundness defect, not a flaky test.
+#
+# `ci/sanitizer.sh` runs four sanitizers over the whole workspace and no workflow calls it; this
+# job is narrower on purpose. It names its package and its tests, so its verdict is about this
+# module and nothing else, and it compiles none of the plants: those are
+# `.github/workflows/plants.yml`'s, where each must fail.
+#
+# `--target` is named because a sanitizer instruments only the crates built for the target, so
+# build scripts and proc-macros, which run on the host, stay out of it. The filter is `hold::`, the
+# module path, rather than a bare word another test's name could contain.
+#
+# LeakSanitizer is not a gate, since the module manages no memory by hand, and it costs one more
+# build of the same tests, so it runs here as the second step.
+
+on:
+  push:
+    # The same list as `.github/workflows/ci.yml`: `ci/check_workflow_triggers.sh` requires every
+    # workflow with a push filter to carry the one list, and that file says why.
+    branches:
+      - main
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'docs/**.md'
+      - '**.txt'
+  pull_request:
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'docs/**.md'
+      - '**.txt'
+  workflow_dispatch:
+
+concurrency:
+  # As in `.github/workflows/ci.yml`: one run per ref, except that every push to an integration
+  # branch keeps its own.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  asan-graphql-proto:
+    name: asan-graphql-proto
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-sanitizers-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-sanitizers-
+      - name: Install nightly
+        run: rustup toolchain install nightly --profile minimal --no-self-update
+      # Each step refuses a run in which the filter matched no test, as `plants.yml`'s
+      # `hold-controls` does: cargo exits 0 on `running 0 tests`, and a sanitizer green over nothing
+      # would read as a clean module.
+      - name: AddressSanitizer
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address
+          # Leaks are the next step's question, and `detect_odr_violation=0` as in
+          # `ci/sanitizer.sh`.
+          ASAN_OPTIONS: detect_odr_violation=0 detect_leaks=0
+        run: |
+          set +e -uo pipefail
+          LOG="$(mktemp)"
+          cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- hold:: 2>&1 | tee "$LOG"
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::hold's tests failed under AddressSanitizer (exit $STATUS)"
+            exit 1
+          fi
+          if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
+            echo "::error::the filter 'hold::' ran no test, so this step checked nothing"
+            exit 1
+          fi
+          grep -E '^running [0-9]+ tests?' "$LOG" || true
+      - name: LeakSanitizer
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=leak
+        run: |
+          set +e -uo pipefail
+          LOG="$(mktemp)"
+          cargo +nightly test -p graphql-proto --target x86_64-unknown-linux-gnu --lib -- hold:: 2>&1 | tee "$LOG"
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::hold's tests failed under LeakSanitizer (exit $STATUS)"
+            exit 1
+          fi
+          if grep -q 'running 0 tests' "$LOG" || ! grep -q 'test result: ok' "$LOG"; then
+            echo "::error::the filter 'hold::' ran no test, so this step checked nothing"
+            exit 1
+          fi
+          grep -E '^running [0-9]+ tests?' "$LOG" || true

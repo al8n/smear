@@ -305,6 +305,19 @@ pub const EXEMPTIONS: &[Exemption] = &[
              back the substrate's own enum, which is the machine-readable part a code would \
              otherwise have carried.",
   },
+  // ── The owned holder's door: a refusal of the source text a caller handed it ────────────────
+  Exemption {
+    path: "smear::proto::NotUtf8",
+    kind: Kind::Verdict,
+    element: None,
+    issue: None,
+    reason: "Why `Owned::new` refused to build a holder: the source text the caller handed it, \
+             beside a document the caller had already parsed, is not UTF-8. Its subject is a value \
+             the caller assembled rather than a span of a document this crate parsed, which is the \
+             class `MintError` records, so `Diagnose::primary` would have to invent a position \
+             for a refusal about the whole value. It carries nothing but the refusal, and nothing \
+             in this crate puts it in a response.",
+  },
   // ── §6 execution — al8n/smear#126 phase D ────────────────────────────────────────────────────
   //
   // The two are recorded separately and for different reasons, because they are different animals:
