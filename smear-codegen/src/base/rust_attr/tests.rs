@@ -310,6 +310,33 @@ fn gen_is_judged_among_the_tokens_syn_keeps_as_written() {
 }
 
 #[test]
+fn a_bang_is_a_macros_only_after_a_macro_path() {
+  // Codex's case: a bodyless function syn keeps as tokens, whose `if !(gen)` is a negation and
+  // names `gen`; and its neighbours, a comparison `!=`, and a macro whose body is its own.
+  let run = Run::new(
+    "type Query {\n\
+       a: Int @rust(default: \"{ #[cfg(any())] fn a(x: [u8; if !(gen) {1} else {2}]); 0 }\")\n\
+       b: Int @rust(default: \"{ #[cfg(any())] fn b(x: [u8; if x != (gen) {1} else {2}]); 0 }\")\n\
+       c: Int @rust(default: \"{ #[cfg(any())] fn c(x: [u8; m!(gen)]); 0 }\")\n\
+     }\n",
+  );
+  assert_eq!(
+    run.spots(DiagnosticKind::InvalidRustType),
+    [
+      run.at("default: \"{ #[cfg(any())] fn a"),
+      run.at("default: \"{ #[cfg(any())] fn b")
+    ]
+  );
+  assert!(
+    run
+      .tables
+      .rust_attrs()
+      .default(run.member("Query", "c"))
+      .is_some()
+  );
+}
+
+#[test]
 fn view_and_via_go_together_on_a_scalar_with_a_rust_extern() {
   let run = Run::new(
     "type Query { a: Int }\n\

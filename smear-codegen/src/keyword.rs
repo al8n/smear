@@ -172,10 +172,21 @@ impl<'ast> Visit<'ast> for Finder {
           }
           TokenTree::Ident(ident) => {
             self.name(ident, false);
-            // `name!(…)`, and `macro_rules! name {…}`: a macro's body, which is the macro's.
-            if matches!(trees.get(at), Some(TokenTree::Punct(bang)) if bang.as_char() == '!') {
+            // `path!(…)`: a macro's body, which is the macro's. A macro's path ends in an
+            // identifier no keyword spells, so `if !(x)` is a negation, and its `!` stands apart,
+            // so `x != y` is a comparison. Only `macro_rules! name {…}` names what it defines
+            // between the `!` and the body.
+            let word = ident.to_string();
+            let bang = matches!(
+              trees.get(at),
+              Some(TokenTree::Punct(bang))
+                if bang.as_char() == '!' && bang.spacing() == Spacing::Alone
+            );
+            if bang && !KEYWORDS.contains(&word.as_str()) {
               at += 1;
-              if let Some(TokenTree::Ident(defined)) = trees.get(at) {
+              if word == "macro_rules"
+                && let Some(TokenTree::Ident(defined)) = trees.get(at)
+              {
                 self.name(defined, false);
                 at += 1;
               }
