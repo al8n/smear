@@ -147,6 +147,8 @@ const fn max_table_rows(row_bytes: usize) -> u32 {
 struct TableLimits {
   fields: u32,
   inputs: u32,
+  input_field_ranks: u32,
+  input_attention: u32,
   interfaces: u32,
   members: u32,
   enum_values: u32,
@@ -172,6 +174,8 @@ impl TableLimits {
       ),
       core::mem::size_of::<u32>(),
     )),
+    input_field_ranks: max_table_rows(core::mem::size_of::<u32>()),
+    input_attention: max_table_rows(core::mem::size_of::<u32>()),
     interfaces: max_table_rows(max_size(
       core::mem::size_of::<TypeId>(),
       core::mem::size_of::<u32>(),
@@ -197,6 +201,8 @@ impl TableLimits {
     Self {
       fields: min_u32(self.fields, Self::DEFAULT.fields),
       inputs: min_u32(self.inputs, Self::DEFAULT.inputs),
+      input_field_ranks: min_u32(self.input_field_ranks, Self::DEFAULT.input_field_ranks),
+      input_attention: min_u32(self.input_attention, Self::DEFAULT.input_attention),
       interfaces: min_u32(self.interfaces, Self::DEFAULT.interfaces),
       members: min_u32(self.members, Self::DEFAULT.members),
       enum_values: min_u32(self.enum_values, Self::DEFAULT.enum_values),
@@ -204,6 +210,12 @@ impl TableLimits {
     }
   }
 }
+
+const _: () = {
+  // Per-type `Range32` offset tables (`input_rank_of`, `input_attention_of`) are bounded by
+  // `types: Vec<TypeDef>` so they cannot exceed a single allocation on 32-bit targets.
+  assert!(core::mem::size_of::<Range32>() <= core::mem::size_of::<TypeDef>());
+};
 
 /// The growable half of the name arena.
 ///
@@ -2598,12 +2610,13 @@ struct SplitIndexed<'a> {
 ///
 /// Every flat aggregate table in a finished [`Schema`] — fields, input values (field arguments,
 /// input-object fields, directive arguments, and the synthetic `__type(name:)` argument),
-/// implemented interfaces, union members, enum values, and the flatten-time implementor table —
-/// holds at most `u32::MAX` rows (and, on a 32-bit target, no more than one allocation of a table,
-/// its parallel metadata, or a raw declaration or extension list can hold). A build past any of
-/// those limits refuses with [`SchemaErrorKind::TooManyNames`], the same refusal path used past
-/// [`MAX_SYMBOLS`], and never wraps or panics. An allocator that refuses memory below the stated
-/// limits aborts the build, as `std`'s collections do.
+/// input-object field ranks and attention lists, implemented interfaces, union members, enum
+/// values, and the flatten-time implementor table — holds at most `u32::MAX` rows (and, on a
+/// 32-bit target, no more than one allocation of a table, its parallel metadata, or a raw
+/// declaration or extension list can hold). A build past any of those limits refuses with
+/// [`SchemaErrorKind::TooManyNames`], the same refusal path used past [`MAX_SYMBOLS`], and never
+/// wraps or panics. An allocator that refuses memory below the stated limits aborts the build, as
+/// `std`'s collections do.
 #[derive(Debug, Default)]
 pub struct SchemaBuilder {
   interner: Interner,
@@ -2725,10 +2738,10 @@ impl SchemaBuilder {
   /// Consumes the builder and produces a schema, or every reason it is not one.
   ///
   /// Refuses with [`SchemaErrorKind::TooManyNames`] if distinct names exceed [`MAX_SYMBOLS`] or if
-  /// any flat aggregate table — fields, input values, implemented interfaces, union members, enum
-  /// values, or implementor pairs — exceeds `u32::MAX` rows (or, on a 32-bit target, what one
-  /// allocation of the table, its parallel metadata, or a raw declaration or extension list can
-  /// hold).
+  /// any flat aggregate table — fields, input values, input-object field ranks and attention lists,
+  /// implemented interfaces, union members, enum values, or implementor pairs — exceeds `u32::MAX`
+  /// rows (or, on a 32-bit target, what one allocation of the table, its parallel metadata, or a
+  /// raw declaration or extension list can hold).
   pub fn finish(self) -> Result<Schema, SchemaErrors> {
     self.finish_within(TableLimits::DEFAULT)
   }
@@ -4397,7 +4410,11 @@ impl SchemaBuilder {
       let raw = &mut self.types[index];
       extend_within(&mut raw.implements, extension.implements, MAX_TABLE_ROWS)?;
       extend_within(&mut raw.fields, extension.fields, limits.fields)?;
-      extend_within(&mut raw.input_fields, extension.input_fields, limits.inputs)?;
+      extend_within(
+        &mut raw.input_fields,
+        extension.input_fields,
+        limits.inputs.min(limits.input_field_ranks),
+      )?;
       extend_within(&mut raw.members, extension.members, MAX_TABLE_ROWS)?;
       extend_within(
         &mut raw.enum_values,
@@ -4463,6 +4480,10 @@ impl SchemaBuilder {
     }
     row_index(fields, limits.fields)?;
     row_index(input_fields, limits.inputs)?;
+    row_index(input_fields, limits.input_field_ranks)?;
+    if input_fields > u64::from(limits.input_attention) {
+      self.check_input_attention_limit(limits.input_attention)?;
+    }
     row_index(enum_values, limits.enum_values)?;
     row_index(members, limits.members)?;
     let max_fields = fields.saturating_add(composite_types).saturating_add(2);
@@ -4570,6 +4591,25 @@ impl SchemaBuilder {
         total_inputs =
           total_inputs.saturating_add(u64::try_from(declared.len()).unwrap_or(u64::MAX));
         row_index(total_inputs, limits.inputs)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Counts required or defaulted input-object fields across all input objects, refusing past
+  /// `limit` before `validate` or `flatten` allocates `InputObjectTables::attention`.
+  #[cold]
+  #[inline(never)]
+  fn check_input_attention_limit(&self, limit: u32) -> Result<(), TableLimitExceeded> {
+    let mut attention: u64 = 0;
+    for raw in &self.types {
+      if raw.kind == TypeKind::InputObject {
+        for field in &raw.input_fields {
+          if field.ty.packed.is_non_null() || field.default.is_present() {
+            attention = attention.saturating_add(1);
+            row_index(attention, limit)?;
+          }
+        }
       }
     }
     Ok(())
@@ -8423,11 +8463,47 @@ impl SchemaBuilder {
     // Each declared default's root in the default tables, copied from its input value as the
     // value is placed.
     let mut default_of = vec![NO_DEFAULT; inputs.len()];
+    // Per-input-object tables built in a single sized allocation each so schemas without input
+    // objects (or without required/defaulted input fields) pay no allocation at all:
+    // `input_attention` lists required or defaulted fields in declaration order, and
+    // `input_field_ranks` is the O(1) inverse of `input_order` for each input object.
+    let mut total_input_object_fields: u64 = 0;
+    let mut total_input_attention: u64 = 0;
+    for def in &types {
+      if def.kind() == TypeKind::InputObject {
+        let rows = def.fields().slice(&inputs);
+        total_input_object_fields =
+          total_input_object_fields.saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+        for field_def in rows {
+          if field_def.ty().is_non_null() || field_def.default_kind().is_present() {
+            total_input_attention = total_input_attention.saturating_add(1);
+          }
+        }
+      }
+    }
+    let total_input_object_fields = row_index(total_input_object_fields, limits.input_field_ranks)
+      .map_err(TableLimitExceeded::into_schema_errors)?
+      as usize;
+    let total_input_attention = row_index(total_input_attention, limits.input_attention)
+      .map_err(TableLimitExceeded::into_schema_errors)? as usize;
+    let mut input_rank_of: Vec<Range32> = if total_input_object_fields > 0 {
+      vec![Range32::EMPTY; types.len()]
+    } else {
+      Vec::new()
+    };
+    let mut input_field_ranks: Vec<u32> = vec![0u32; total_input_object_fields];
+    let mut input_attention_of: Vec<Range32> = if total_input_attention > 0 {
+      vec![Range32::EMPTY; types.len()]
+    } else {
+      Vec::new()
+    };
+    let mut input_attention: Vec<u32> = Vec::with_capacity(total_input_attention);
+    let mut rank_cursor = 0usize;
 
     // The meta-fields come after a group's declared fields, in the order the loop above appended
     // them, which is also the order their names were interned in.
     let meta_fields = [typename_sym, schema_field_sym, type_field_sym];
-    for (raw, def) in raw_types.iter().zip(&types) {
+    for (type_idx, (raw, def)) in raw_types.iter().zip(&types).enumerate() {
       match raw.kind {
         TypeKind::Object | TypeKind::Interface | TypeKind::Union => {
           let group = def.fields();
@@ -8460,16 +8536,45 @@ impl SchemaBuilder {
           }
           positions.finish();
         }
-        TypeKind::InputObject => place_inputs(
-          Placed {
-            meta: &mut input_meta,
-            order: &mut input_order,
-            default_of: &mut default_of,
-          },
-          &inputs,
-          def.fields(),
-          &raw.input_fields,
-        ),
+        TypeKind::InputObject => {
+          let group = def.fields();
+          place_inputs(
+            Placed {
+              meta: &mut input_meta,
+              order: &mut input_order,
+              default_of: &mut default_of,
+            },
+            &inputs,
+            group,
+            &raw.input_fields,
+          );
+          let rows = group.slice(&inputs);
+          if !rows.is_empty() {
+            let rank_range = row_range(rank_cursor, rows.len(), limits.input_field_ranks)
+              .map_err(TableLimitExceeded::into_schema_errors)?;
+            let ranks =
+              &mut input_field_ranks[rank_range.start() as usize..rank_range.end() as usize];
+            let attn_start = input_attention.len();
+            for (decl_rank, &at_u32) in group.slice(&input_order).iter().enumerate() {
+              let at = at_u32 as usize;
+              ranks[at] = decl_rank as u32;
+              let field_def = rows[at];
+              if field_def.ty().is_non_null() || field_def.default_kind().is_present() {
+                row_range(input_attention.len(), 1, limits.input_attention)
+                  .map_err(TableLimitExceeded::into_schema_errors)?;
+                input_attention.push(at_u32);
+              }
+            }
+            input_rank_of[type_idx] = rank_range;
+            rank_cursor = rank_range.end() as usize;
+            let attn_count = input_attention.len() - attn_start;
+            if attn_count > 0 {
+              input_attention_of[type_idx] =
+                row_range(attn_start, attn_count, limits.input_attention)
+                  .map_err(TableLimitExceeded::into_schema_errors)?;
+            }
+          }
+        }
         TypeKind::Enum => {
           let group = def.enum_values();
           let values = group.slice(&enum_values);
@@ -8596,6 +8701,16 @@ impl SchemaBuilder {
       default_nodes: defaults.nodes.into_boxed_slice(),
       default_strings: defaults.strings.into_boxed_str(),
       default_of: default_of.into_boxed_slice(),
+      input_tables: if input_field_ranks.is_empty() {
+        None
+      } else {
+        Some(std::boxed::Box::new(super::repr::InputObjectTables {
+          attention_of: input_attention_of.into_boxed_slice(),
+          attention: input_attention.into_boxed_slice(),
+          rank_of: input_rank_of.into_boxed_slice(),
+          field_ranks: input_field_ranks.into_boxed_slice(),
+        }))
+      },
     })
   }
 }
