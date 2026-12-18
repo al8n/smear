@@ -1153,9 +1153,9 @@ fn callback_check(
     Type::Reference(r) => callback_check(&r.elem, fn_bounds, pred),
     Type::Paren(p) => callback_check(&p.elem, fn_bounds, pred),
     Type::Group(g) => callback_check(&g.elem, fn_bounds, pred),
-    Type::BareFn(bf) => {
+    Type::FnPtr(bf) => {
       bf.inputs.iter().any(|arg| pred(&arg.ty))
-        || matches!(&bf.output, ReturnType::Type(_, out) if pred(out))
+        || matches!(&bf.output, ReturnType::Type(_, out) if pred(out.as_ref()))
     }
     Type::ImplTrait(it) => it.bounds.iter().any(|b| fn_bound_matches(b, pred)),
     Type::TraitObject(to) => to.bounds.iter().any(|b| fn_bound_matches(b, pred)),
@@ -1192,8 +1192,8 @@ fn fn_bound_matches(bound: &TypeParamBound, pred: &dyn Fn(&Type) -> bool) -> boo
   }
   match &last.arguments {
     PathArguments::Parenthesized(paren) => {
-      paren.inputs.iter().any(pred)
-        || matches!(&paren.output, ReturnType::Type(_, out) if pred(out))
+      paren.inputs.iter().any(|arg| pred(&arg.ty))
+        || matches!(&paren.output, ReturnType::Type(_, out) if pred(out.as_ref()))
     }
     _ => false,
   }
