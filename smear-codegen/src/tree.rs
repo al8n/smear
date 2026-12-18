@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use heck::ToSnakeCase;
 use proc_macro2::{Literal, Span};
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Model, ModuleId, PackageId, Tier};
 use syn::{
@@ -13,7 +12,8 @@ use syn::{
 use tokora::diagnostic::Location;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, keyword, print,
+  CodegenOptions, DiagnosticKind, print,
+  safe_ident::SafeIdent,
   walk::{Disposition, Kind},
 };
 
@@ -27,34 +27,68 @@ pub(crate) struct Tree {
   )]
   tier: Tier,
   /// Each module's name, by id: the package's name in snake_case for a package's root module, and
-  /// its last path segment's otherwise. `None` for a name this release cannot write in Rust.
-  modules: Vec<Option<Ident>>,
+  /// its last path segment's otherwise.
+  modules: Vec<ModuleName>,
   /// The name of each emitted definition's item: as written, since a type keeps its schema name.
-  items: BTreeMap<DefId, Ident>,
+  items: BTreeMap<DefId, SafeIdent>,
+}
+
+/// A module's Rust name, or why it has none.
+enum ModuleName {
+  /// Its name, spelled.
+  Named(SafeIdent),
+  /// A name no identifier spells, which this release does not write.
+  Unwritable,
+  /// A spelling a sibling's name has already, refused as `smear::codegen::model-error`.
+  Taken,
 }
 
 impl Tree {
-  /// The tree of `model`'s definitions, as `dispositions` emit them, under `options`.
+  /// The tree of the model's definitions, as `dispositions` emit them, under `options`.
   ///
   /// The tier is `options`' override, or else the greatest tier among the definitions emitted,
   /// `Core` when there is none.
+  ///
+  /// Each name is a [`SafeIdent`]. Rust holds a module's child modules and its items in one
+  /// namespace, and the file's root holds the scope marker and each package's module: a name that
+  /// reaches the spelling of one before it in the same scope, in id order, is
+  /// `smear::codegen::model-error` at itself, and has no name.
   pub(crate) fn build(
-    model: &Model,
+    cx: &mut Cx<'_>,
     dispositions: &[Disposition],
     options: &CodegenOptions,
   ) -> Self {
-    let modules = model
-      .modules()
-      .into_iter()
-      .map(|id| {
-        let module = model.module(id);
-        let name = match module.path().last() {
-          Some(&segment) => model.name(segment),
-          None => model.package(module.package()).name(),
-        };
-        identifier(&name.to_snake_case())
-      })
-      .collect();
+    let model = cx.model();
+    // Each scope's spellings, a scope by the module that holds it, and the file's root by `None`.
+    let mut taken: BTreeMap<(Option<ModuleId>, String), String> = BTreeMap::new();
+    taken.insert(
+      (None, options.scope().to_string()),
+      String::from("the scope marker"),
+    );
+
+    let mut modules = Vec::with_capacity(model.modules().len() as usize);
+    for id in model.modules() {
+      let module = model.module(id);
+      let name = match module.path().last() {
+        Some(&segment) => model.name(segment),
+        None => model.package(module.package()).name(),
+      };
+      let Some(name) = SafeIdent::snake_case(name) else {
+        modules.push(ModuleName::Unwritable);
+        continue;
+      };
+      let key = (module.parent(), name.ident().to_string());
+      if let Some(sibling) = taken.get(&key) {
+        let at = module
+          .location()
+          .unwrap_or_else(|| package_source(model, module.package()));
+        collision(cx, at, &name, sibling);
+        modules.push(ModuleName::Taken);
+        continue;
+      }
+      taken.insert(key, format!("the module `{}`", name.original()));
+      modules.push(ModuleName::Named(name));
+    }
 
     let mut emitted: Option<Tier> = None;
     let mut items = BTreeMap::new();
@@ -65,11 +99,19 @@ impl Tree {
       let def = model.def(id);
       emitted = emitted.max(Some(def.tier()));
       // A kind this release does not know has no naming rule, and so no item a path reaches.
-      if kind != Kind::Other
-        && let Some(name) = identifier(def.name())
-      {
-        items.insert(id, name);
+      if kind == Kind::Other {
+        continue;
       }
+      let Some(name) = SafeIdent::as_written(def.name()) else {
+        continue;
+      };
+      let key = (Some(def.module()), name.ident().to_string());
+      if let Some(sibling) = taken.get(&key) {
+        collision(cx, def.location(), &name, sibling);
+        continue;
+      }
+      taken.insert(key, format!("the definition `{}`", name.original()));
+      items.insert(id, name);
     }
 
     Self {
@@ -79,9 +121,20 @@ impl Tree {
     }
   }
 
-  /// `module`'s Rust name, or `None` when this release cannot write it.
+  /// `module`'s Rust name, or `None` when it has none.
   pub(crate) fn module_name(&self, module: ModuleId) -> Option<&Ident> {
-    self.modules.get(module.get() as usize)?.as_ref()
+    match self.modules.get(module.get() as usize)? {
+      ModuleName::Named(name) => Some(name.ident()),
+      ModuleName::Unwritable | ModuleName::Taken => None,
+    }
+  }
+
+  /// Whether `module`'s name is one no identifier spells: a collision was refused already.
+  fn unwritable(&self, module: ModuleId) -> bool {
+    matches!(
+      self.modules.get(module.get() as usize),
+      Some(ModuleName::Unwritable)
+    )
   }
 
   /// The path to `def`'s item from the module `from`, or from the tree's root module when `from` is
@@ -90,7 +143,7 @@ impl Tree {
   /// module path, even into `from` itself. `None` when `def` has no Rust item, or a name on the way
   /// cannot be written.
   pub(crate) fn path_to(&self, model: &Model, from: Option<ModuleId>, def: DefId) -> Option<Path> {
-    let mut down = vec![self.items.get(&def)?.clone()];
+    let mut down = vec![self.items.get(&def)?.ident().clone()];
     let mut module = Some(model.def(def).module());
     while let Some(at) = module {
       down.push(self.module_name(at)?.clone());
@@ -147,6 +200,9 @@ impl Tree {
       }
       let view = model.module(module);
       let Some(name) = self.module_name(module) else {
+        if !self.unwritable(module) {
+          continue;
+        }
         let at = view
           .location()
           .unwrap_or_else(|| package_source(model, view.package()));
@@ -241,15 +297,23 @@ fn path(segments: Vec<Ident>) -> Path {
   }
 }
 
-/// `text` as a Rust identifier of Rust 2024, the output's edition: as it is, or raw when it is a
-/// keyword that a raw identifier may spell, `gen` among them, which syn reads as an identifier.
-/// `None` when it can be neither, as `self` and `_` cannot.
-fn identifier(text: &str) -> Option<Ident> {
-  let raw = || syn::parse_str::<Ident>(&format!("r#{text}")).ok();
-  if keyword::unread(text) {
-    return raw();
-  }
-  syn::parse_str::<Ident>(text).ok().or_else(raw)
+/// Reports `name`, whose spelling `sibling` holds in the same scope already, at `at`.
+fn collision(cx: &mut Cx<'_>, at: Location, name: &SafeIdent, sibling: &str) {
+  let kind = DiagnosticKind::ModelError;
+  cx.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(format!(
+        "`{}` is spelled `{}` in Rust, which {sibling} is spelled in the same scope already",
+        name.original(),
+        name.ident()
+      ))
+      .help(
+        "Rust holds a module's modules and items in one namespace: rename one of them in the \
+         schema",
+      )
+      .build(),
+  );
 }
 
 /// One line of a module's description as a doc comment at `indent`, as prettyplease writes a doc

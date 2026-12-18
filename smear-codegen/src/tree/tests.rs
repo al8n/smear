@@ -7,9 +7,11 @@ use smear_compiler::graphqlx::{
 };
 use syn::{Attribute, Expr, Lit, Meta, Visibility, parse_quote};
 
+use tokora::diagnostic::Diagnose;
+
 use crate::{
-  CodegenOptions, GenCx, Generator, Items, Output,
-  test_support::{Markers, analyze, generate, generate_with},
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Output,
+  test_support::{Markers, analyze, begin, generate, generate_with},
 };
 
 /// The options that waive the query root a library has not.
@@ -320,4 +322,112 @@ fn the_scope_marker_round_trips_exactly() {
       quote::ToTokens::to_token_stream(&scope)
     );
   }
+}
+
+#[test]
+fn a_name_no_raw_identifier_spells_is_renamed_not_refused() {
+  // A package named so that no identifier, raw or not, spells it was refused ("this release writes
+  // no Rust name for this module"): it is written with a `_` after it now.
+  for (name, spelled) in [
+    ("crate", "crate_"),
+    ("self", "self_"),
+    ("super", "super_"),
+    ("_", "__"),
+    ("Self", "self_"),
+    ("type", "r#type"),
+  ] {
+    let root: Package<&str> = Package::new(name, Layout::Flat, Tier::Std)
+      .with_files([SourceFile::new("schema.graphqlx", "scalar A\n")]);
+    let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
+    let output = generate_with(&Markers::new(waive_query_root()), &analysis);
+    let file = output
+      .file()
+      .unwrap_or_else(|| panic!("{name}: {:#?}", output.diagnostics()));
+    assert!(file.contains(&format!("pub mod {spelled} {{")), "{file}");
+    syn::parse_file(file).expect("the file parses");
+  }
+
+  // A type's item, on the paths to it: `Self` is `Self_`.
+  let analysis = analyze(&[("schema.graphqlx", "type Self { a: Int }\n")]);
+  let (tables, _) = begin(&analysis, &waive_query_root());
+  let model = analysis.model();
+  let def = model
+    .lookup(Namespace::Type, "^::app::Self")
+    .expect("the type");
+  let path = tables.tree().path_to(model, None, def).expect("a path");
+  assert_eq!(
+    quote::ToTokens::to_token_stream(&path).to_string(),
+    "self :: app :: Self_"
+  );
+}
+
+#[test]
+fn two_names_one_spelling_reaches_are_refused() {
+  // A renamed `self` meets a sibling `self_`, and `FooBar` and `foo_bar` are one module in
+  // snake_case, which the file would write twice.
+  for (one, other, spelled) in [("self", "self_", "self_"), ("FooBar", "foo_bar", "foo_bar")] {
+    let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+      .with_files([SourceFile::new("schema.graphqlx", "scalar A\n")])
+      .with_dependencies([one, other]);
+    let packages: Vec<Package<&str>> = [one, other]
+      .into_iter()
+      .map(|name| {
+        Package::new(name, Layout::Flat, Tier::Std)
+          .with_files([SourceFile::new("lib.graphqlx", "scalar B\n")])
+      })
+      .collect();
+    let analysis = analyze_packages(&root, &packages, &Limits::new(), &Options::new());
+    let output = generate_with(&Markers::new(waive_query_root()), &analysis);
+    let refused: Vec<String> = output
+      .diagnostics()
+      .iter()
+      .filter(|diagnostic| diagnostic.code() == DiagnosticKind::ModelError.code())
+      .map(ToString::to_string)
+      .collect();
+    assert_eq!(refused.len(), 1, "{:#?}", output.diagnostics());
+    assert!(
+      refused[0].contains(&format!("is spelled `{spelled}` in Rust")),
+      "{}",
+      refused[0]
+    );
+    assert!(output.file().is_none());
+  }
+
+  // A module's child module and its item share Rust's namespace: a directory `foo` beside a type
+  // `foo`.
+  let root: Package<&str> = Package::new("app", Layout::Directory, Tier::Std).with_files([
+    SourceFile::new("schema.graphqlx", "type foo { a: Int }\n"),
+    SourceFile::new("foo/a.graphqlx", "scalar A\n"),
+  ]);
+  let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
+  let (_, reported) = begin(&analysis, &waive_query_root());
+  let refused: Vec<String> = reported
+    .iter()
+    .filter(|diagnostic| diagnostic.code() == DiagnosticKind::ModelError.code())
+    .map(ToString::to_string)
+    .collect();
+  assert_eq!(refused.len(), 1, "{reported:#?}");
+  assert!(
+    refused[0].contains("is spelled `foo` in Rust"),
+    "{}",
+    refused[0]
+  );
+
+  // The scope marker holds its name at the file's root, beside each package's module.
+  let analysis = analyze(&[("schema.graphqlx", "scalar A\n")]);
+  let (_, reported) = begin(
+    &analysis,
+    &waive_query_root().with_scope(format_ident!("app")),
+  );
+  let refused: Vec<String> = reported
+    .iter()
+    .filter(|diagnostic| diagnostic.code() == DiagnosticKind::ModelError.code())
+    .map(ToString::to_string)
+    .collect();
+  assert_eq!(refused.len(), 1, "{reported:#?}");
+  assert!(
+    refused[0].contains("which the scope marker is spelled"),
+    "{}",
+    refused[0]
+  );
 }

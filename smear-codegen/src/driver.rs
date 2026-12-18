@@ -380,7 +380,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // 3. Each definition's disposition.
     let dispositions = walk::dispositions(model, &self.holders);
     // 5. The tree: its tier, and the names of its modules and items.
-    let tree = Tree::build(model, &dispositions, self.options);
+    let tree = Tree::build(cx, &dispositions, self.options);
     self.tables = Some(Tables {
       rust_attrs,
       dispositions,
