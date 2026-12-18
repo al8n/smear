@@ -803,7 +803,7 @@ impl Coercion<'_, '_, '_> {
     let mut child = node.saturating_add(1);
     let mut index = 0usize;
     while child < raw.after {
-      let ty = if index % 2 == 0 {
+      let ty = if index.is_multiple_of(2) {
         Some(types.key)
       } else {
         Some(types.value)

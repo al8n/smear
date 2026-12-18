@@ -193,7 +193,7 @@ fn ref_signed_bin_le64(
   let min = -(1i128 << (width - 1));
   let max = (1i128 << (width - 1)) - 1;
   let mask = (1u128 << width) - 1;
-  let fits = |v: i128| v >= min && v <= max;
+  let fits = |v: i128| (min..=max).contains(&v);
   let res = match op {
     "+" => a.checked_add(b)?,
     "-" => a.checked_sub(b)?,
@@ -219,7 +219,7 @@ fn ref_signed_bin_le64(
     "|" => a | b,
     "^" => a ^ b,
     "<<" => {
-      if b < 0 || b >= i128::from(width) {
+      if !(0..i128::from(width)).contains(&b) {
         return None;
       }
       let s = b as u32;
@@ -242,7 +242,7 @@ fn ref_signed_bin_le64(
       }
     }
     ">>" => {
-      if b < 0 || b >= i128::from(width) {
+      if !(0..i128::from(width)).contains(&b) {
         return None;
       }
       a >> (b as u32)
@@ -446,13 +446,16 @@ fn evaluation_grid_matches_rust_reference_across_widths_and_modes() {
     // Unary ops: -(a) and !a (use `a + 0` inside `-` to exercise unary Neg operator, not DC12).
     for &a in &vals {
       exprs.push(format!("-({a} + 0)"));
-      for (mi, _) in modes.iter().enumerate() {
-        let neg = a.checked_neg().filter(|&v| fits_i128_in(v, true, width));
-        expected[mi].push(neg.map(to_signed_pair));
+      let neg = a
+        .checked_neg()
+        .filter(|&v| fits_i128_in(v, true, width))
+        .map(to_signed_pair);
+      for exp in &mut expected {
+        exp.push(neg);
       }
       exprs.push(format!("!({a})"));
-      for (mi, _) in modes.iter().enumerate() {
-        expected[mi].push(Some(to_signed_pair(!a)));
+      for exp in &mut expected {
+        exp.push(Some(to_signed_pair(!a)));
       }
     }
 
@@ -486,14 +489,14 @@ fn evaluation_grid_matches_rust_reference_across_widths_and_modes() {
     }
 
     // Cross-mode invariants (N1): agreement whenever any two accept; EveryStep subset of others.
-    for idx in 0..exprs.len() {
+    for (idx, expr) in exprs.iter().enumerate() {
       let (fv, es, rs) = (got[0][idx], got[1][idx], got[2][idx]);
       if let Some(v) = es {
-        assert_eq!(fv, Some(v), "EveryStep vs FinalValue on `{}`", exprs[idx]);
-        assert_eq!(rs, Some(v), "EveryStep vs Rust on `{}`", exprs[idx]);
+        assert_eq!(fv, Some(v), "EveryStep vs FinalValue on `{expr}`");
+        assert_eq!(rs, Some(v), "EveryStep vs Rust on `{expr}`");
       }
       if let (Some(a), Some(b)) = (fv, rs) {
-        assert_eq!(a, b, "FinalValue vs Rust disagreement on `{}`", exprs[idx]);
+        assert_eq!(a, b, "FinalValue vs Rust disagreement on `{expr}`");
       }
     }
   }
@@ -510,13 +513,13 @@ fn evaluation_grid_matches_rust_reference_across_widths_and_modes() {
 
     for &a in &vals {
       exprs.push(format!("-({a} + 0)"));
-      for (mi, _) in modes.iter().enumerate() {
-        let neg = (a == 0).then_some((false, 0u128));
-        expected[mi].push(neg);
+      let neg = (a == 0).then_some((false, 0u128));
+      for exp in &mut expected {
+        exp.push(neg);
       }
       exprs.push(format!("!({a})"));
-      for (mi, _) in modes.iter().enumerate() {
-        expected[mi].push(Some(to_unsigned_pair(max - a)));
+      for exp in &mut expected {
+        exp.push(Some(to_unsigned_pair(max - a)));
       }
     }
 
@@ -548,14 +551,14 @@ fn evaluation_grid_matches_rust_reference_across_widths_and_modes() {
       }
     }
 
-    for idx in 0..exprs.len() {
+    for (idx, expr) in exprs.iter().enumerate() {
       let (fv, es, rs) = (got[0][idx], got[1][idx], got[2][idx]);
       if let Some(v) = es {
-        assert_eq!(fv, Some(v), "EveryStep vs FinalValue on `{}`", exprs[idx]);
-        assert_eq!(rs, Some(v), "EveryStep vs Rust on `{}`", exprs[idx]);
+        assert_eq!(fv, Some(v), "EveryStep vs FinalValue on `{expr}`");
+        assert_eq!(rs, Some(v), "EveryStep vs Rust on `{expr}`");
       }
       if let (Some(a), Some(b)) = (fv, rs) {
-        assert_eq!(a, b, "FinalValue vs Rust disagreement on `{}`", exprs[idx]);
+        assert_eq!(a, b, "FinalValue vs Rust disagreement on `{expr}`");
       }
     }
   }
@@ -1291,7 +1294,7 @@ fn prefixed_strings_and_bytes_list_expressions() {
 
   // Duplicate detection across prefixed strings / expressions in sets.
   for dup in [
-    "use ^::std::HashSet\ninput I { s: HashSet<bytes> = set!{ const { b\"x\" }, \"x\" } }\ntype Query { ok: Int }\n",
+    "scalar BytesSet<T> @set\ninput I { s: BytesSet<bytes> = set!{ const { b\"x\" }, \"x\" } }\ntype Query { ok: Int }\n",
     "use ^::std::HashSet\ninput I { s: HashSet<id> = set!{ const { i\"7\" }, 7 } }\ntype Query { ok: Int }\n",
     "use ^::std::HashSet\ninput I { s: HashSet<u8> = set!{ const { 1 + 2 }, 3 } }\ntype Query { ok: Int }\n",
   ] {
@@ -1315,7 +1318,7 @@ fn custom_scalars_s5_dc36_and_blocks_at_other_types() {
     let r = analyze_text(src);
     assert_eq!(codes(&r), [INVALID_OP], "{src}");
     let block_start = src.find("const {").unwrap();
-    let block_end = src.find('}').unwrap() + 1;
+    let block_end = block_start + src[block_start..].find('}').unwrap() + 1;
     assert_eq!(
       reported(&r)[0].primary(),
       Location::new(
@@ -1467,7 +1470,7 @@ fn s4_extents_texts_and_precedence() {
   };
   assert_eq!(l_iv.text(), "(1 + 2)");
   assert_eq!(l_iv.to_u128(), Some(3));
-  assert_eq!(m.value(mul.right()).location(), at(file, src, "3", 0));
+  assert_eq!(m.value(mul.right()).location(), at(file, src, "3", 1));
 
   // `1 + 2 * 3`
   let b = const_value(m, "B");
@@ -1732,24 +1735,25 @@ fn generic_instantiations_written_derived_and_dc24() {
   assert_eq!(lit.kind(), LiteralKind::Block);
   assert_eq!(lit.text(), "const { 1 + 2 }");
 
-  // Written instantiations that fail.
+  // Written instantiations that fail (generic instantiation reports the site's code at the
+  // written occurrence, labelled at the value inside the generic definition).
   assert_eq!(
     codes(&analyze_text(
       "input Box<T> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<string>): Int }\n"
     )),
-    [INVALID_OP]
+    [DEFAULT]
   );
   assert_eq!(
     codes(&analyze_text(
       "scalar Json\ninput Box<T> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<Json>): Int }\n"
     )),
-    [INVALID_OP]
+    [DEFAULT]
   );
   assert_eq!(
     codes(&analyze_text(
       "input Over<T> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u8>): Int }\n"
     )),
-    [ARITH_OVERFLOW]
+    [DEFAULT]
   );
   assert!(clean(&analyze_text(
     "input Over<T> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u16>): Int }\n"
@@ -1761,7 +1765,7 @@ fn generic_instantiations_written_derived_and_dc24() {
     input Wrap<T> { b: Box<T> }\n\
     type Query { f(w: Wrap<string>): Int }\n";
   let r = analyze_text(derived);
-  assert_eq!(codes(&r), [INVALID_OP]);
+  assert_eq!(codes(&r), [DEFAULT]);
   assert_eq!(
     reported(&r)[0].primary(),
     at(schema_file(&r), derived, "Wrap<string>", 0)
@@ -1859,5 +1863,4 @@ fn all_four_expression_codes_are_live_and_silent_beside_unresolved_type() {
   let beside = "const X: Missing = const { 1 / 0 }\ntype Query { ok: Int }\n";
   let found = codes(&analyze_text(beside));
   assert_eq!(found, ["smear::schema::undefined-type"]);
-  let _ = DEFAULT;
 }

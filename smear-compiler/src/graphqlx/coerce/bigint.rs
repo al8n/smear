@@ -69,13 +69,10 @@ impl BigInt {
     let trimmed = &bytes[..len];
     let limb_count = len.div_ceil(8);
     let mut limbs = Vec::with_capacity(limb_count);
-    let mut chunks = trimmed.chunks_exact(8);
-    for chunk in &mut chunks {
-      let mut arr = [0u8; 8];
-      arr.copy_from_slice(chunk);
-      limbs.push(u64::from_le_bytes(arr));
+    let (chunks, rem) = trimmed.as_chunks::<8>();
+    for &chunk in chunks {
+      limbs.push(u64::from_le_bytes(chunk));
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
       let mut arr = [0u8; 8];
       arr[..rem.len()].copy_from_slice(rem);
@@ -783,8 +780,7 @@ fn add_mag(a: &[u64], b: &[u64]) -> Vec<u64> {
 fn sub_mag(larger: &[u64], smaller: &[u64]) -> Vec<u64> {
   let mut out = Vec::with_capacity(larger.len());
   let mut borrow = 0u64;
-  for i in 0..larger.len() {
-    let x = larger[i];
+  for (i, &x) in larger.iter().enumerate() {
     let y = smaller.get(i).copied().unwrap_or(0);
     let (d1, b1) = x.overflowing_sub(y);
     let (d2, b2) = d1.overflowing_sub(borrow);

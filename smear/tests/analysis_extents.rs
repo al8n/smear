@@ -660,6 +660,7 @@ mod lossless {
       (DefKind::Directive, true) => K::DirectiveExtension,
       (DefKind::Alias, false) => K::TypeAliasDefinition,
       (DefKind::Alias, true) => K::ObjectTypeExtension,
+      (DefKind::Constant, false) => K::ConstDefinition,
       (other, _) => panic!("a definition of a kind this sweep does not know: {other:?}"),
     }
   }

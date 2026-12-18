@@ -2143,8 +2143,8 @@ impl Lowering<'_, '_, '_> {
           }
           (value, ctx)
         }
-        Read::Expr(idx, ctx) => match &expr_arena[idx as usize] {
-          &ExprNode::Operand {
+        Read::Expr(idx, ctx) => match expr_arena[idx as usize] {
+          ExprNode::Operand {
             value,
             span,
             negated,
@@ -2162,7 +2162,7 @@ impl Lowering<'_, '_, '_> {
             pending.push(Read::Enter(value, next_ctx));
             continue;
           }
-          &ExprNode::Unary {
+          ExprNode::Unary {
             op,
             operator,
             operand,
@@ -2193,7 +2193,7 @@ impl Lowering<'_, '_, '_> {
             ));
             continue;
           }
-          &ExprNode::Binary {
+          ExprNode::Binary {
             op,
             operator,
             left,
@@ -3400,29 +3400,28 @@ fn known_expression<S>(expr: &Expression<S>) -> bool {
 /// explicit heap stack, folding a single prefix `-` directly before a number literal (with or
 /// without parentheses, DC12) into the operand. Returns the root index in `arena`.
 fn resolve_expression<'v, S>(expr: &'v Expression<S>, arena: &mut Vec<ExprNode<'v, S>>) -> u32 {
+  type Reduction = PrattReduction<
+    u32,
+    (UnaryOp, SimpleSpan),
+    (BinaryOp, SimpleSpan),
+    Infallible,
+    Infallible,
+    (),
+    u8,
+  >;
+
   type Resolver = PrattResolver<
     u32,
     (UnaryOp, SimpleSpan),
     (BinaryOp, SimpleSpan),
     Infallible,
     Infallible,
-    Infallible,
+    (),
     u8,
     Vec<PrattFrame<u32, (UnaryOp, SimpleSpan), (BinaryOp, SimpleSpan), Infallible, Infallible, u8>>,
   >;
 
-  fn reduce<S>(
-    reduction: PrattReduction<
-      u32,
-      (UnaryOp, SimpleSpan),
-      (BinaryOp, SimpleSpan),
-      Infallible,
-      Infallible,
-      Infallible,
-      u8,
-    >,
-    arena: &mut Vec<ExprNode<'_, S>>,
-  ) -> u32 {
+  fn reduce<S>(reduction: Reduction, arena: &mut Vec<ExprNode<'_, S>>) -> u32 {
     match reduction {
       PrattReduction::Prefix(prefix) => {
         let (operand, op) = prefix.into_components();
@@ -3457,7 +3456,7 @@ fn resolve_expression<'v, S>(expr: &'v Expression<S>, arena: &mut Vec<ExprNode<'
         });
         idx
       }
-      PrattReduction::Postfix(postfix) => match postfix.into_components().1.into_data() {},
+      PrattReduction::Postfix(_) => unreachable!("no postfix operators are offered"),
     }
   }
 
