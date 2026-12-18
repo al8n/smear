@@ -147,16 +147,17 @@ fn published_as_lexed(one: &Item, text: &str, depth: usize) -> Option<String> {
 
 #[test]
 fn prettyplease_spacing_is_repaired() {
-  // syn writes each single punctuation mark `Alone`, and prettyplease writes `&'a`, `<'a>`,
-  // `Vec<u8>,`, `x?;`, `::<` and `Vec<Vec<u8>>` against the mark that follows: a space after each
-  // such mark, and the text keeps prettyplease's layout.
+  // syn writes each single punctuation mark `Alone`, and prettyplease writes `Vec<u8>,`, `x?;`,
+  // `::<` and `Vec<Vec<u8>>` against the mark that follows: a space after each such mark, and the
+  // text keeps prettyplease's layout. `&'a` and `<'a>` need none: a mark before a lifetime is
+  // `Alone` for rustc, and the text reads so.
   let all = parsed(
     "pub fn f<'a>(x: &'a u8, v: Vec<u8>, w: Vec<Vec<u8>>) -> Option<u8> { g()?; h::<u8>(x); None }",
   );
   assert_eq!(
     published(&all, 0).as_deref(),
     Some(concat!(
-      "pub fn f< 'a>(x: & 'a u8, v: Vec<u8> , w: Vec<Vec<u8> >) -> Option<u8> {\n",
+      "pub fn f<'a>(x: &'a u8, v: Vec<u8> , w: Vec<Vec<u8> >) -> Option<u8> {\n",
       "    g()? ;\n",
       "    h:: <u8>(x);\n",
       "    None\n",
@@ -171,11 +172,11 @@ fn prettyplease_spacing_is_repaired() {
   for (text, repaired) in [
     (
       "pub struct P {\n    pub b: &'static str,\n}\n",
-      "pub struct P {\n    pub b: & 'static str,\n}\n",
+      "pub struct P {\n    pub b: &'static str,\n}\n",
     ),
     (
       "pub struct Q<'a> {\n    pub b: Vec<Vec<&'a u8>>,\n}\n",
-      "pub struct Q< 'a> {\n    pub b: Vec<Vec< & 'a u8> > ,\n}\n",
+      "pub struct Q<'a> {\n    pub b: Vec<Vec< &'a u8> > ,\n}\n",
     ),
     (
       "pub fn f(a: bool, b: bool) -> bool {\n    a && b || !a\n}\n",
@@ -205,6 +206,57 @@ fn a_derive_reads_the_spacing_the_hook_wrote() {
   let joint = "#[derive(Probe)] struct S(Option<Option<u8>>);";
   let text = published_as_lexed(&parsed(joint), joint, 0).expect("a published text");
   assert!(text.contains("Option<Option<u8>>"), "{text}");
+}
+
+#[test]
+fn a_mark_before_a_lifetime_is_alone_as_rustc_hands_it() {
+  use lexer::Flat::{Ident, Lifetime, Literal, Punct};
+  // Codex's reproduction: `syn::parse_str` keeps proc-macro2's `Joint` `&` in the macro's tokens,
+  // where rustc hands a macro `Alone`. The item publishes, and its text reads `&` `Alone`.
+  for (text, tail) in [
+    ("m!(&'a T);", vec![Lifetime("'a".into()), Ident("T".into())]),
+    (
+      "m!(&'r#a T);",
+      vec![Lifetime("'r#a".into()), Ident("T".into())],
+    ),
+    ("m!(='x');", vec![Literal("'x'".into())]),
+  ] {
+    let one = parsed(text);
+    let published = published(&one, 0).unwrap_or_else(|| panic!("`{text}` is refused"));
+    let flat: Vec<_> = lexer::lex(&published)
+      .expect("a lexed text")
+      .into_iter()
+      .map(|(flat, _)| flat)
+      .collect();
+    let mark = flat
+      .iter()
+      .position(|flat| matches!(flat, Punct('&' | '=', _)))
+      .expect("a mark");
+    assert_eq!(
+      flat[mark],
+      Punct(if text.contains('&') { '&' } else { '=' }, false)
+    );
+    assert_eq!(flat[mark + 1..mark + 1 + tail.len()], tail[..], "{text}");
+  }
+
+  // An item `quote!` built holds `&` `Alone` already, and is unchanged.
+  let one: Item = parse_quote!(
+    fn f<'a>(x: &'a u8) -> &'a u8 {
+      x
+    }
+  );
+  let text = published(&one, 0).expect("a published text");
+  assert!(text.contains("&'a u8"), "{text}");
+
+  // A mark before a mark stays exact: `&&` held `Joint` is published `Joint`, and `& &` is not.
+  for text in ["m!(&&x);", "m!(& &x);"] {
+    let published = published(&parsed(text), 0).unwrap_or_else(|| panic!("`{text}` is refused"));
+    assert_eq!(
+      published.contains("&&"),
+      text.contains("&&"),
+      "{text}: {published}"
+    );
+  }
 }
 
 #[test]

@@ -11,8 +11,8 @@
 //!
 //! The flat sequence is what a procedural macro reads: a group's delimiters as tokens of their own,
 //! identifiers by their spelling, raw ones raw, a lifetime as one token, literals by their source
-//! text, and each punctuation mark with its spacing, `Joint` when the next token is a mark or a
-//! lifetime with no whitespace and no comment between them. A doc comment is the attribute rustc
+//! text, and each punctuation mark with its spacing, `Joint` when the next token is a mark with no
+//! whitespace and no comment between them, and `Alone` before any other token, a lifetime among them. A doc comment is the attribute rustc
 //! hands a procedural macro for it (`compiler/rustc_expand/src/proc_macro_server.rs` of rustc
 //! 1.100.1).
 
@@ -38,8 +38,18 @@ pub(crate) enum Flat {
 }
 
 /// `tokens` flattened, as they were emitted: each group's delimiters as tokens of their own, a
-/// joint `'` and the identifier after it as one lifetime, and each mark with its own spacing.
-/// Walked with an explicit stack, so that no depth of nesting deepens the call stack.
+/// joint `'` and the identifier after it as one lifetime, and each mark with its own spacing,
+/// read as rustc hands it to a procedural macro: a mark held `Joint` before a token that is no
+/// mark is `Alone`.
+///
+/// rustc spaces a mark `Joint` only before a token that `Token::is_punct` accepts
+/// (`compiler/rustc_ast/src/token.rs` of rustc 1.100.1); before an identifier, a literal, a
+/// lifetime, a raw lifetime or a delimiter it is `JointHidden`, which the proc-macro conversion
+/// (`compiler/rustc_expand/src/proc_macro_server.rs`) hands over as `Alone`. proc-macro2's fallback
+/// lexer writes `Joint` there for ordinary text such as `&'a T` and `='x'`, so an item a hook
+/// parsed with `syn::parse_str` holds `Joint` where no compiled text could. That `Joint` is read
+/// as the `Alone` rustc would hand a macro for the same text; a `Joint` mark before another mark
+/// is kept. Walked with an explicit stack, so that no depth of nesting deepens the call stack.
 pub(crate) fn flatten(tokens: &TokenStream) -> Vec<Flat> {
   type Level = (
     std::iter::Peekable<token_stream::IntoIter>,
@@ -77,6 +87,13 @@ pub(crate) fn flatten(tokens: &TokenStream) -> Vec<Flat> {
     }
     if !descended && let Some(delimiter) = close {
       out.push(Flat::Close(delimiter));
+    }
+  }
+  for at in 1..out.len() {
+    if !matches!(out[at], Flat::Punct(..))
+      && let Flat::Punct(_, joint) = &mut out[at - 1]
+    {
+      *joint = false;
     }
   }
   out
@@ -189,9 +206,11 @@ pub(crate) fn lex(text: &str) -> Option<Vec<(Flat, usize)>> {
       TokenKind::Caret => Flat::Punct('^', false),
       TokenKind::Percent => Flat::Punct('%', false),
     };
-    // A mark is `Joint` when the next token is a mark or a lifetime, nothing between them.
+    // A mark is `Joint` when the next token is a mark, nothing between them. rustc spaces a mark
+    // before a lifetime `JointHidden`, which a macro receives as `Alone`: `Token::is_punct`
+    // refuses a lifetime (`compiler/rustc_ast/src/token.rs`, rustc 1.100.1).
     if !apart
-      && matches!(flat, Flat::Punct(..) | Flat::Lifetime(_))
+      && matches!(flat, Flat::Punct(..))
       && let Some((Flat::Punct(_, joint), _)) = out.last_mut()
     {
       *joint = true;

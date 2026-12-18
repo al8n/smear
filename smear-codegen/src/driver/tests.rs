@@ -416,8 +416,8 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
   );
 
   // vitrina's struct, and each item that names the field's type, are kept as written, each on one
-  // line; its impls that do not name it are printed, a space after each mark `quote!` wrote apart
-  // and prettyplease writes against the next: `< 'a`, `& 'a`.
+  // line; its impls that do not name it are printed, and prettyplease's `<'a` and `&'a` stand, a
+  // mark before a lifetime being `Alone` for rustc and `quote!` alike.
   let output = generate_with(
     &Modelled {
       options: waive_query_root(),
@@ -432,7 +432,7 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
   for printed in [
     concat!(
       "\n    impl ::vitrina::Viewable for SHeld {\n",
-      "        type View< 'a> = & 'a Self where Self: 'a;\n",
+      "        type View<'a> = &'a Self where Self: 'a;\n",
     ),
     "\n    impl ::vitrina::ViewableMut for SHeld {\n",
     "\n    impl ::vitrina::ConstViewable for SHeld {\n",
@@ -568,7 +568,7 @@ fn an_item_prettyplease_prints_faithfully_is_printed_at_its_depth() {
       "pub mod app {\n",
       "    pub struct Pair {\n",
       "        pub a: u8,\n",
-      "        pub b: & 'static str,\n",
+      "        pub b: &'static str,\n",
       "    }\n",
       "}\n",
     )),

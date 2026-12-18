@@ -105,12 +105,12 @@ fn each_rule_refuses_its_text() {
 }
 
 #[test]
-fn a_mark_is_joint_before_a_mark_or_a_lifetime() {
+fn a_mark_is_joint_only_before_a_mark() {
   use Flat::{Ident, Lifetime, Punct};
   assert_eq!(
     flat("&'a x"),
     Some(vec![
-      Punct('&', true),
+      Punct('&', false),
       Lifetime("'a".into()),
       Ident("x".into())
     ])
@@ -131,10 +131,52 @@ fn a_mark_is_joint_before_a_mark_or_a_lifetime() {
       Flat::Literal("'x'".into()),
     ])
   );
-  // proc-macro2's flattening reads the same.
-  for text in ["&'a x", "& 'a", "a >> = b", "x::<u8>"] {
+  // proc-macro2's flattening reads the same, a mark it holds `Joint` before a lifetime, a literal
+  // or an identifier read as the `Alone` rustc hands a macro.
+  for text in [
+    "&'a x",
+    "& 'a",
+    "a >> = b",
+    "x::<u8>",
+    "&'a T",
+    "='x'",
+    "&'r#a T",
+    "&&'a T",
+    "m!(&'a T)",
+  ] {
     assert_eq!(Some(flatten(&lexed(text))), flat(text), "{text}");
   }
+  // A mark before another mark stays exact: `&&` is `Joint`, `& &` is not.
+  assert_eq!(
+    flat("&&'a"),
+    Some(vec![
+      Punct('&', true),
+      Punct('&', false),
+      Lifetime("'a".into())
+    ])
+  );
+  assert_eq!(
+    flatten(&lexed("& &")),
+    vec![Punct('&', false), Punct('&', false)]
+  );
+  assert_eq!(
+    flatten(&lexed("&&")),
+    vec![Punct('&', true), Punct('&', false)]
+  );
+  // `quote!` writes `&'a` `Alone` already.
+  assert_eq!(
+    flatten(&quote::quote!(&'a T)),
+    vec![Punct('&', false), Lifetime("'a".into()), Ident("T".into())]
+  );
+  // A mark held `Joint` before a delimiter is `Alone` as well.
+  assert_eq!(
+    flatten(&lexed("(&)")),
+    vec![
+      Flat::Open(Delimiter::Parenthesis),
+      Punct('&', false),
+      Flat::Close(Delimiter::Parenthesis)
+    ]
+  );
   // The groups' delimiters are tokens of their own.
   assert_eq!(
     flat("(a)"),
