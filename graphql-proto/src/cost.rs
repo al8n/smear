@@ -1525,3 +1525,907 @@ fn prepare_interface_fields(
 
   ChunkedSlice::from_chunked_vec(entries)
 }
+
+/// Measures `operation`'s selection depth and estimated complexity under `prepared`.
+///
+/// Introspection admission is checked first, then depth, then complexity, so an operation crossing
+/// both depth and complexity ceilings reports [`CostRefusal::Depth`].
+///
+/// # Preconditions
+///
+/// `prepared` must have been constructed from `schema` via [`PreparedCost::new`], and `document`
+/// and `operation` should be validated against `schema` with `variables` coerced for `operation`.
+/// Measuring with a [`Schema`] or [`CostPolicy`] other than the ones `prepared` was built from is
+/// a logic error; the result is unspecified, though memory-safe.
+///
+/// # Errors
+///
+/// - [`CostRefusal::IntrospectionDisabled`] when `!prepared.policy().introspection()` and a
+///   reachable selection requests `__schema` or `__type`.
+/// - [`CostRefusal::Depth`] when the operation's depth exceeds `prepared.policy().max_depth()`.
+/// - [`CostRefusal::Complexity`] when the estimated complexity exceeds
+///   `prepared.policy().max_complexity()`.
+pub fn measure<S, V>(
+  schema: &Schema,
+  prepared: &PreparedCost,
+  document: &ExecutableDocument<S>,
+  operation: &OperationDefinition<S>,
+  variables: &Coerced<V>,
+) -> Result<Shape, CostRefusal>
+where
+  S: AsRef<[u8]>,
+{
+  let policy = &prepared.policy;
+  let (root_op, root_selections) = match operation {
+    OperationDefinition::Shorthand(selection_set) => {
+      (RootOperation::Query, selection_set.selections())
+    }
+    OperationDefinition::Named(named) => {
+      let kind = match named.operation_type() {
+        OperationType::Query(_) => RootOperation::Query,
+        OperationType::Mutation(_) => RootOperation::Mutation,
+        OperationType::Subscription(_) => RootOperation::Subscription,
+      };
+      (kind, named.selection_set().selections())
+    }
+  };
+  let root_type = schema.root(root_op);
+
+  // Build one document fragment index lazily on the first reachable spread, and allocate memo
+  // entries only for fragments actually reached from `operation`. Spread-free operations run
+  // entirely on inline stack storage without heap allocation.
+  let mut frag_index: Option<FragmentIndex<'_, S>> = None;
+  let mut memo: ChunkedVec<MemoState> = ChunkedVec::new();
+  let env = MeasureEnv {
+    schema,
+    prepared,
+    variables,
+  };
+
+  let assumed = u64::from(policy.assumed_list_size.get());
+
+  let mut stack = FrameStack::new();
+  stack.push(Frame::new(FrameKind::Root, root_type, root_selections));
+
+  let mut root_result = FieldResult::LEAF;
+
+  while let Some(top) = stack.last_mut() {
+    if top.cursor >= top.selections.len() {
+      let finished = stack.pop().expect("top frame exists");
+      match finished.kind {
+        FrameKind::Root => {
+          root_result = FieldResult {
+            cost: eval_terms(finished.a, finished.b, finished.c, assumed, assumed),
+            depth: finished.depth,
+            has_introspection: finished.has_introspection,
+          };
+          break;
+        }
+        FrameKind::Fragment(frag_idx) => {
+          let res = Memo {
+            a: finished.a,
+            b: finished.b,
+            c: finished.c,
+            depth: finished.depth,
+            has_introspection: finished.has_introspection,
+          };
+          memo[frag_idx] = MemoState::Done(res);
+          if let Some(parent) = stack.last_mut() {
+            merge_memo(parent, res);
+          }
+        }
+        FrameKind::Inline => {
+          if let Some(parent) = stack.last_mut() {
+            parent.a = parent.a.saturating_add(finished.a);
+            parent.b = parent.b.saturating_add(finished.b);
+            parent.c = parent.c.saturating_add(finished.c);
+            parent.depth = parent.depth.max(finished.depth);
+            parent.has_introspection |= finished.has_introspection;
+          }
+        }
+        FrameKind::Field(info) => {
+          if let Some(parent) = stack.last_mut() {
+            let child = FieldResult {
+              cost: eval_terms(finished.a, finished.b, finished.c, info.child_k, assumed),
+              depth: finished.depth,
+              has_introspection: finished.has_introspection,
+            };
+            merge_field(parent, info, child);
+          }
+        }
+      }
+      continue;
+    }
+
+    let selections = top.selections;
+    let selection = &selections[top.cursor];
+    top.cursor += 1;
+    let current_parent = top.parent_type;
+
+    match selection {
+      Selection::Field(field) => {
+        let field_bytes = field.name().source().as_ref();
+        let is_introspection = field_bytes == builtin::SCHEMA_FIELD.as_bytes()
+          || field_bytes == builtin::TYPE_FIELD.as_bytes();
+        let (accum, child_parent_type) =
+          classify_field(&env, current_parent, field, is_introspection);
+
+        if let Some(child_ss) = field.selection_set() {
+          stack.push(Frame::new(
+            FrameKind::Field(accum),
+            child_parent_type,
+            child_ss.selections(),
+          ));
+        } else {
+          merge_field(top, accum, FieldResult::LEAF);
+        }
+      }
+      Selection::InlineFragment(inline) => {
+        let next_parent = match inline.type_condition() {
+          Some(tc) => schema
+            .type_by_name(tc.name().source().as_ref())
+            .map(|(id, _)| id),
+          None => current_parent,
+        };
+        stack.push(Frame::new(
+          FrameKind::Inline,
+          next_parent,
+          inline.selection_set().selections(),
+        ));
+      }
+      Selection::FragmentSpread(spread) => {
+        let frag_name = spread.name().source().as_ref();
+        let index = frag_index.get_or_insert_with(|| FragmentIndex::build(document));
+        let Some(entry) = index.get_mut(frag_name) else {
+          continue;
+        };
+        if let Some(frag_idx) = entry.memo_idx {
+          match memo[frag_idx] {
+            MemoState::Done(res) => {
+              merge_memo(top, res);
+            }
+            MemoState::Visiting => {
+              // Break fragment cycles on unvalidated documents without looping.
+            }
+          }
+          continue;
+        }
+
+        let frag_idx = memo.len();
+        memo.push(MemoState::Visiting);
+        entry.memo_idx = Some(frag_idx);
+        let frag_def = entry.def;
+        let frag_type = schema
+          .type_by_name(frag_def.type_condition().name().source().as_ref())
+          .map(|(id, _)| id);
+        stack.push(Frame::new(
+          FrameKind::Fragment(frag_idx),
+          frag_type,
+          frag_def.selection_set().selections(),
+        ));
+      }
+    }
+  }
+
+  let complexity = root_result.cost;
+
+  if !policy.introspection && root_result.has_introspection {
+    return Err(CostRefusal::IntrospectionDisabled);
+  }
+  if root_result.depth > policy.max_depth.get() {
+    return Err(CostRefusal::Depth {
+      depth: root_result.depth,
+      max: policy.max_depth.get(),
+    });
+  }
+  if complexity > policy.max_complexity.get() {
+    return Err(CostRefusal::Complexity {
+      estimated: complexity,
+      max: policy.max_complexity.get(),
+    });
+  }
+
+  Ok(Shape {
+    depth: root_result.depth,
+    complexity,
+  })
+}
+
+/// Completed cost summary for a `Root` or `Field` selection set.
+#[derive(Clone, Copy)]
+struct FieldResult {
+  cost: u64,
+  depth: u32,
+  has_introspection: bool,
+}
+
+impl FieldResult {
+  const LEAF: Self = Self {
+    cost: 0,
+    depth: 0,
+    has_introspection: false,
+  };
+}
+
+/// Three-term summary of one fragment definition built in a single pass:
+/// `cost(F, k) = a + k * b + max(k, assumed_list_size) * c`.
+#[derive(Clone, Copy)]
+struct Memo {
+  a: u64,
+  b: u64,
+  c: u64,
+  depth: u32,
+  has_introspection: bool,
+}
+
+#[inline]
+fn eval_terms(a: u64, b: u64, c: u64, k: u64, assumed: u64) -> u64 {
+  a.saturating_add(k.saturating_mul(b))
+    .saturating_add(k.max(assumed).saturating_mul(c))
+}
+
+struct FragEntry<'d, S> {
+  def: &'d FragmentDefinition<S>,
+  memo_idx: Option<usize>,
+}
+
+struct RadixNode<'d, S> {
+  edge: &'d [u8],
+  entry: Option<FragEntry<'d, S>>,
+  children: Vec<(u8, usize)>,
+}
+
+/// Compressed byte radix tree indexing a document's fragment definitions in one pass, built lazily
+/// on the first reachable spread.
+///
+/// Each insertion and lookup inspects at most `|name| + 1` bytes across a constant-bounded
+/// (`<= 256`) child alphabet, giving deterministic `O(|document|)` build time, `O(|name|)` lookup
+/// time, and `O(|fragments|)` node storage under both `std` and `alloc`.
+struct FragmentIndex<'d, S> {
+  nodes: ChunkedVec<RadixNode<'d, S>>,
+}
+
+impl<'d, S: AsRef<[u8]>> FragmentIndex<'d, S> {
+  fn build(document: &'d ExecutableDocument<S>) -> Self {
+    let mut nodes = ChunkedVec::new();
+    nodes.push(RadixNode {
+      edge: &[],
+      entry: None,
+      children: Vec::new(),
+    });
+    let mut index = Self { nodes };
+    for described in document.definitions() {
+      if let ExecutableDefinition::Fragment(frag) = described.node() {
+        index.insert(frag.name().source().as_ref(), frag);
+      }
+    }
+    index
+  }
+
+  fn insert(&mut self, mut rem: &'d [u8], def: &'d FragmentDefinition<S>) {
+    let mut node_idx = 0usize;
+    loop {
+      if rem.is_empty() {
+        if self.nodes[node_idx].entry.is_none() {
+          self.nodes[node_idx].entry = Some(FragEntry {
+            def,
+            memo_idx: None,
+          });
+        }
+        return;
+      }
+
+      let first = rem[0];
+      match self.nodes[node_idx]
+        .children
+        .binary_search_by_key(&first, |&(b, _)| b)
+      {
+        Err(slot) => {
+          let leaf_idx = self.nodes.len();
+          self.nodes.push(RadixNode {
+            edge: rem,
+            entry: Some(FragEntry {
+              def,
+              memo_idx: None,
+            }),
+            children: Vec::new(),
+          });
+          self.nodes[node_idx]
+            .children
+            .insert(slot, (first, leaf_idx));
+          return;
+        }
+        Ok(slot) => {
+          let child_idx = self.nodes[node_idx].children[slot].1;
+          let edge = self.nodes[child_idx].edge;
+          let lcp = common_prefix_len(rem, edge);
+
+          if lcp == edge.len() {
+            rem = &rem[lcp..];
+            node_idx = child_idx;
+            continue;
+          }
+
+          let split_prefix = &edge[..lcp];
+          let old_suffix = &edge[lcp..];
+          let old_first = old_suffix[0];
+          self.nodes[child_idx].edge = old_suffix;
+
+          let split_idx = self.nodes.len();
+          let new_rem = &rem[lcp..];
+          if new_rem.is_empty() {
+            self.nodes.push(RadixNode {
+              edge: split_prefix,
+              entry: Some(FragEntry {
+                def,
+                memo_idx: None,
+              }),
+              children: vec![(old_first, child_idx)],
+            });
+          } else {
+            let new_first = new_rem[0];
+            let leaf_idx = split_idx + 1;
+            let split_children = if old_first < new_first {
+              vec![(old_first, child_idx), (new_first, leaf_idx)]
+            } else {
+              vec![(new_first, leaf_idx), (old_first, child_idx)]
+            };
+            self.nodes.push(RadixNode {
+              edge: split_prefix,
+              entry: None,
+              children: split_children,
+            });
+            self.nodes.push(RadixNode {
+              edge: new_rem,
+              entry: Some(FragEntry {
+                def,
+                memo_idx: None,
+              }),
+              children: Vec::new(),
+            });
+          }
+          self.nodes[node_idx].children[slot].1 = split_idx;
+          return;
+        }
+      }
+    }
+  }
+
+  fn get_mut(&mut self, mut rem: &[u8]) -> Option<&mut FragEntry<'d, S>> {
+    let mut node_idx = 0usize;
+    while !rem.is_empty() {
+      let first = rem[0];
+      let slot = self.nodes[node_idx]
+        .children
+        .binary_search_by_key(&first, |&(b, _)| b)
+        .ok()?;
+      let child_idx = self.nodes[node_idx].children[slot].1;
+      let edge = self.nodes[child_idx].edge;
+      rem = rem.strip_prefix(edge)?;
+      node_idx = child_idx;
+    }
+    self.nodes[node_idx].entry.as_mut()
+  }
+}
+
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+  a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+#[derive(Clone, Copy)]
+enum MemoState {
+  Visiting,
+  Done(Memo),
+}
+
+#[derive(Clone, Copy)]
+enum FieldMult {
+  /// Constant multiplier `factor` (`m_const * extra`), added to `parent.a`.
+  Const(u64),
+  /// Inherited-`k` multiplier `extra` (`k * extra`), added to `parent.b`.
+  Inherited(u64),
+  /// Three-term ceiling `(const_add + max(k, assumed_list_size)) * extra` for sized fields whose
+  /// runtime types mix a no-slicing-argument implementor (inheriting `k`) with a floor `D > 1`:
+  /// - `D <= assumed_list_size`: `const_add == 0`, priced as `max(k, assumed_list_size) * extra`;
+  /// - `D > assumed_list_size`: `const_add == D - assumed_list_size`, priced as
+  ///   `((D - assumed_list_size) + max(k, assumed_list_size)) * extra`.
+  ///
+  /// Applied identically inline and in named fragments.
+  MaxAssumedOrInherited { const_add: u64, extra: u64 },
+}
+
+#[derive(Clone, Copy)]
+struct FieldAccum {
+  child_k: u64,
+  mult: FieldMult,
+  is_introspection: bool,
+}
+
+struct MeasureEnv<'a, V> {
+  schema: &'a Schema,
+  prepared: &'a PreparedCost,
+  variables: &'a Coerced<V>,
+}
+
+#[derive(Clone, Copy)]
+enum FrameKind {
+  Root,
+  Fragment(usize),
+  Inline,
+  Field(FieldAccum),
+}
+
+struct Frame<'d, S> {
+  kind: FrameKind,
+  parent_type: Option<TypeId>,
+  selections: &'d [Selection<S>],
+  cursor: usize,
+  a: u64,
+  b: u64,
+  c: u64,
+  depth: u32,
+  has_introspection: bool,
+}
+
+impl<S> Clone for Frame<'_, S> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<S> Copy for Frame<'_, S> {}
+
+impl<'d, S> Frame<'d, S> {
+  const EMPTY: Self = Self::new(FrameKind::Root, None, &[]);
+
+  #[inline]
+  const fn new(
+    kind: FrameKind,
+    parent_type: Option<TypeId>,
+    selections: &'d [Selection<S>],
+  ) -> Self {
+    Self {
+      kind,
+      parent_type,
+      selections,
+      cursor: 0,
+      a: 0,
+      b: 0,
+      c: 0,
+      depth: 0,
+      has_introspection: false,
+    }
+  }
+}
+
+/// Inline traversal frame capacity, well above both the parser's default nesting limit (24) and
+/// the default cost depth ceiling (32) so spread-free operations never allocate on the heap.
+const INLINE_FRAMES: usize = 64;
+
+struct FrameStack<'d, S> {
+  inline: [Frame<'d, S>; INLINE_FRAMES],
+  inline_len: usize,
+  overflow: ChunkedVec<Frame<'d, S>>,
+}
+
+impl<'d, S> FrameStack<'d, S> {
+  #[inline]
+  const fn new() -> Self {
+    Self {
+      inline: [Frame::EMPTY; INLINE_FRAMES],
+      inline_len: 0,
+      overflow: ChunkedVec::new(),
+    }
+  }
+
+  #[inline]
+  fn push(&mut self, frame: Frame<'d, S>) {
+    if self.overflow.is_empty() && self.inline_len < INLINE_FRAMES {
+      self.inline[self.inline_len] = frame;
+      self.inline_len += 1;
+    } else {
+      self.overflow.push(frame);
+    }
+  }
+
+  #[inline]
+  fn last_mut(&mut self) -> Option<&mut Frame<'d, S>> {
+    if let Some(frame) = self.overflow.last_mut() {
+      Some(frame)
+    } else if self.inline_len > 0 {
+      Some(&mut self.inline[self.inline_len - 1])
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  fn pop(&mut self) -> Option<Frame<'d, S>> {
+    if let Some(frame) = self.overflow.pop() {
+      Some(frame)
+    } else if self.inline_len > 0 {
+      self.inline_len -= 1;
+      Some(self.inline[self.inline_len])
+    } else {
+      None
+    }
+  }
+}
+
+#[inline]
+fn merge_memo<S>(parent: &mut Frame<'_, S>, res: Memo) {
+  parent.a = parent.a.saturating_add(res.a);
+  parent.b = parent.b.saturating_add(res.b);
+  parent.c = parent.c.saturating_add(res.c);
+  parent.depth = parent.depth.max(res.depth);
+  parent.has_introspection |= res.has_introspection;
+}
+
+#[inline]
+fn merge_field<S>(parent: &mut Frame<'_, S>, info: FieldAccum, child: FieldResult) {
+  let unit = 1u64.saturating_add(child.cost);
+  match info.mult {
+    FieldMult::Const(factor) => {
+      parent.a = parent.a.saturating_add(factor.saturating_mul(unit));
+    }
+    FieldMult::Inherited(extra) => {
+      parent.b = parent.b.saturating_add(extra.saturating_mul(unit));
+    }
+    FieldMult::MaxAssumedOrInherited { const_add, extra } => {
+      let w = extra.saturating_mul(unit);
+      if const_add > 0 {
+        parent.a = parent.a.saturating_add(const_add.saturating_mul(w));
+      }
+      parent.c = parent.c.saturating_add(w);
+    }
+  }
+  parent.depth = parent.depth.max(1u32.saturating_add(child.depth));
+  parent.has_introspection |= info.is_introspection || child.has_introspection;
+}
+
+/// Counts the number of list wrappers in `ty`.
+fn list_depth(mut ty: PackedType) -> u32 {
+  let mut lists = 0u32;
+  while let Some(inner) = ty.strip_outer() {
+    if ty.is_list() {
+      lists += 1;
+    }
+    ty = inner;
+  }
+  lists
+}
+
+/// Computes the cost multiplier classification and child parent type for one field selection.
+fn classify_field<S, V>(
+  env: &MeasureEnv<'_, V>,
+  parent_type: Option<TypeId>,
+  field: &Field<S>,
+  is_introspection: bool,
+) -> (FieldAccum, Option<TypeId>)
+where
+  S: AsRef<[u8]>,
+{
+  let assumed = u64::from(env.prepared.policy.assumed_list_size.get());
+  let field_bytes = field.name().source().as_ref();
+
+  let Some((parent_id, field_ord, field_sym, field_def)) = parent_type.and_then(|ty_id| {
+    let sym = env.schema.sym(field_bytes)?;
+    let fields = env.schema.fields_of(ty_id);
+    let ord = fields
+      .binary_search_by_key(&sym.get(), |f| f.name().get())
+      .ok()?;
+    Some((ty_id, ord, sym, fields[ord]))
+  }) else {
+    return (
+      FieldAccum {
+        child_k: assumed,
+        mult: FieldMult::Const(1),
+        is_introspection,
+      },
+      None,
+    );
+  };
+
+  let field_ty = field_def.ty();
+  let child_parent = Some(field_ty.base_id());
+  let lists = list_depth(field_ty);
+
+  // Non-list leaf selections always cost `Const(1)` and have no child selection set to inherit
+  // `child_k`, so skip slicing argument classification.
+  if lists == 0 && field.selection_set().is_none() {
+    return (
+      FieldAccum {
+        child_k: assumed,
+        mult: FieldMult::Const(1),
+        is_introspection,
+      },
+      child_parent,
+    );
+  }
+
+  let (sliced_max, inherits_k) = if env.schema.type_def(parent_id).kind() == TypeKind::Interface {
+    interface_slicing(env, parent_id, field_ord, field)
+  } else {
+    concrete_slicing(env, parent_id, field_ord, field)
+  };
+
+  if lists == 0 {
+    let mut child_k = sliced_max.unwrap_or(assumed);
+    if inherits_k {
+      child_k = child_k.max(assumed);
+    }
+    return (
+      FieldAccum {
+        child_k,
+        mult: FieldMult::Const(1),
+        is_introspection,
+      },
+      child_parent,
+    );
+  }
+
+  let extra = assumed.saturating_pow(lists - 1);
+
+  if let Some(slice_size) = sliced_max
+    && !inherits_k
+  {
+    return (
+      FieldAccum {
+        child_k: assumed,
+        mult: FieldMult::Const(slice_size.saturating_mul(extra)),
+        is_introspection,
+      },
+      child_parent,
+    );
+  }
+
+  if let Some(intro_size) = env.prepared.introspection_list_size(parent_id, field_sym) {
+    let base = intro_size.max(1);
+    let m = sliced_max.map_or(base, |s| s.max(base));
+    return (
+      FieldAccum {
+        child_k: assumed,
+        mult: FieldMult::Const(m.saturating_mul(extra)),
+        is_introspection,
+      },
+      child_parent,
+    );
+  }
+
+  if env.prepared.is_sized_field(field_sym) {
+    let mult = match sliced_max {
+      Some(slice) if slice > 1 => FieldMult::MaxAssumedOrInherited {
+        const_add: slice.saturating_sub(assumed),
+        extra,
+      },
+      _ => FieldMult::Inherited(extra),
+    };
+    return (
+      FieldAccum {
+        child_k: assumed,
+        mult,
+        is_introspection,
+      },
+      child_parent,
+    );
+  }
+
+  let m = sliced_max.map_or(assumed, |s| s.max(assumed));
+  (
+    FieldAccum {
+      child_k: assumed,
+      mult: FieldMult::Const(m.saturating_mul(extra)),
+      is_introspection,
+    },
+    child_parent,
+  )
+}
+
+#[inline]
+fn max_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+  match (a, b) {
+    (Some(x), Some(y)) => Some(x.max(y)),
+    (Some(x), None) | (None, Some(x)) => Some(x),
+    (None, None) => None,
+  }
+}
+
+/// Resolution of one AST argument value for a slicing argument.
+#[derive(Clone, Copy)]
+enum AstArgResolution {
+  /// Concrete integer slicing multiplier (already clamped to `>= 1`).
+  Int(u64),
+  /// Explicit `null` (literal, present null variable, or non-Int literal on an unvalidated
+  /// document): contributes `assumed_list_size`.
+  ExplicitNull,
+  /// Variable reference absent from [`Coerced`], so the schema argument default applies.
+  AbsentVariable,
+}
+
+fn eval_ast_arg_value<S, V>(value: &InputValue<S>, variables: &Coerced<V>) -> AstArgResolution
+where
+  S: AsRef<[u8]>,
+{
+  match value {
+    InputValue::Int(lit) => core::str::from_utf8(lit.source().as_ref())
+      .ok()
+      .and_then(parse_graphql_int)
+      .map_or(AstArgResolution::ExplicitNull, |n| {
+        AstArgResolution::Int(n.max(1) as u64)
+      }),
+    InputValue::Variable(var) => match crate::variable_key(var.name().source().as_ref())
+      .and_then(|var_name| variables.entry_int(var_name))
+    {
+      Some(Some(n)) => AstArgResolution::Int(n.max(1) as u64),
+      Some(None) => AstArgResolution::ExplicitNull,
+      None => AstArgResolution::AbsentVariable,
+    },
+    _ => AstArgResolution::ExplicitNull,
+  }
+}
+
+/// Scans `ast_args` against a sorted slicing-argument table (`<= MAX_SLICING_ARGUMENTS` slots) in
+/// `O(ast_args.len())` time without heap allocation.
+///
+/// Uses the first AST occurrence of each argument name (matching `Executor`'s argument lookup on
+/// unvalidated documents with duplicate arguments) and returns `(ast_max, has_int_slice,
+/// overridden_mask)` where bit `idx` is set iff slot `idx`'s first occurrence was a concrete
+/// integer or explicit `null` (so its schema default does not apply).
+fn scan_present_ast_args<S, V, F>(
+  env: &MeasureEnv<'_, V>,
+  ast_args: &[Argument<S>],
+  slot_count: usize,
+  assumed: u64,
+  lookup_idx: F,
+) -> (Option<u64>, bool, u8)
+where
+  S: AsRef<[u8]>,
+  F: Fn(Sym) -> Option<usize>,
+{
+  debug_assert!(slot_count <= MAX_SLICING_ARGUMENTS);
+  if ast_args.is_empty() {
+    return (None, false, 0);
+  }
+
+  let mut seen: [Option<AstArgResolution>; MAX_SLICING_ARGUMENTS] = [None; MAX_SLICING_ARGUMENTS];
+  for ast_arg in ast_args {
+    let Some(sym) = env.schema.sym(ast_arg.name().source().as_ref()) else {
+      continue;
+    };
+    let Some(idx) = lookup_idx(sym) else {
+      continue;
+    };
+    if seen[idx].is_none() {
+      seen[idx] = Some(eval_ast_arg_value(ast_arg.value(), env.variables));
+    }
+  }
+
+  let mut ast_max: Option<u64> = None;
+  let mut has_int_slice = false;
+  let mut overridden_mask = 0u8;
+  for (idx, res) in seen.iter().take(slot_count).enumerate() {
+    match *res {
+      Some(AstArgResolution::Int(v)) => {
+        ast_max = max_opt(ast_max, Some(v));
+        has_int_slice = true;
+        overridden_mask |= 1u8 << idx;
+      }
+      Some(AstArgResolution::ExplicitNull) => {
+        ast_max = max_opt(ast_max, Some(assumed));
+        overridden_mask |= 1u8 << idx;
+      }
+      Some(AstArgResolution::AbsentVariable) | None => {}
+    }
+  }
+
+  (ast_max, has_int_slice, overridden_mask)
+}
+
+/// Evaluates an interface field's slicing state from its precomputed summary in time bounded by
+/// the AST arguments on `field`.
+fn interface_slicing<S, V>(
+  env: &MeasureEnv<'_, V>,
+  parent_id: TypeId,
+  field_ord: usize,
+  field: &Field<S>,
+) -> (Option<u64>, bool)
+where
+  S: AsRef<[u8]>,
+{
+  let Some(summary) = env.prepared.iface_field(parent_id, field_ord) else {
+    return (None, true);
+  };
+  let assumed = u64::from(env.prepared.policy.assumed_list_size.get());
+
+  let mut sliced_max = summary.impl_only_max_default;
+  let mut all_impls_int_sliced = false;
+
+  if !summary.iface_args.is_empty() {
+    let ast_args = field
+      .arguments()
+      .map(|args| args.arguments())
+      .unwrap_or(&[]);
+    let (ast_max, has_ast_int, overridden_mask) =
+      scan_present_ast_args(env, ast_args, summary.iface_args.len(), assumed, |sym| {
+        summary
+          .iface_args
+          .binary_search_by_key(&sym, |arg| arg.sym)
+          .ok()
+      });
+    sliced_max = max_opt(sliced_max, ast_max);
+    all_impls_int_sliced = has_ast_int;
+
+    for &idx_u32 in &summary.default_order {
+      let idx = idx_u32 as usize;
+      if (overridden_mask & (1u8 << idx)) == 0 {
+        sliced_max = max_opt(sliced_max, summary.iface_args[idx].max_default);
+        break;
+      }
+    }
+  }
+
+  if !all_impls_int_sliced && summary.always_gives_a {
+    sliced_max = max_opt(sliced_max, Some(assumed));
+  }
+
+  (sliced_max, summary.always_inherits_k)
+}
+
+/// Evaluates a concrete object field's slicing state from its precomputed summary in time bounded
+/// by the AST arguments on `field`.
+///
+/// Returns `(sliced_max, inherits_k)`: `inherits_k` is `true` only when the field declares no
+/// slicing arguments. When slicing arguments are declared and none resolve to a concrete integer
+/// or default, the field falls back to `assumed_list_size` (`A`) without inheriting `k`.
+fn concrete_slicing<S, V>(
+  env: &MeasureEnv<'_, V>,
+  parent_id: TypeId,
+  field_ord: usize,
+  field: &Field<S>,
+) -> (Option<u64>, bool)
+where
+  S: AsRef<[u8]>,
+{
+  let Some(summary) = env.prepared.concrete_field(parent_id, field_ord) else {
+    return (None, true);
+  };
+  let assumed = u64::from(env.prepared.policy.assumed_list_size.get());
+  let ast_args = field
+    .arguments()
+    .map(|args| args.arguments())
+    .unwrap_or(&[]);
+
+  let (mut best, _, overridden_mask) =
+    scan_present_ast_args(env, ast_args, summary.args.len(), assumed, |sym| {
+      summary.args.binary_search_by_key(&sym, |arg| arg.sym).ok()
+    });
+
+  for &idx_u32 in &summary.default_order {
+    let idx = idx_u32 as usize;
+    if (overridden_mask & (1u8 << idx)) == 0 {
+      best = max_opt(best, summary.args[idx].default.effective_value(assumed));
+      break;
+    }
+  }
+
+  (Some(best.unwrap_or(assumed)), false)
+}
+
+/// Reads an integer or explicit-null schema default through [`Literal`].
+fn default_slicing_value(schema: &Schema, args: Range32, at: usize) -> DefaultSlicing {
+  let Some(default_val) = schema.input_default(args, at) else {
+    return DefaultSlicing::None;
+  };
+  let root = default_val.root();
+  match Literal::kind(&root) {
+    LiteralKind::Int => root
+      .as_int()
+      .and_then(parse_graphql_int)
+      .map_or(DefaultSlicing::ExplicitNull, |n| {
+        DefaultSlicing::Int(n.max(1) as u64)
+      }),
+    _ => DefaultSlicing::ExplicitNull,
+  }
+}
