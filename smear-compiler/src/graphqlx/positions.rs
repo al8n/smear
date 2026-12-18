@@ -1636,14 +1636,14 @@ impl<V: Copy> Derived<V> {
   /// Judges an open, clean-body alias's expanded type `ty` against `judge`, memoizing clean
   /// expanded subgraphs purely by `TyId` and suppression-aware verdicts per
   /// `(subtree_ty, failing_written_set)`.
-  fn expanded_alias_verdict(
+  fn expanded_alias_verdict<F: FnMut(TyId) -> Option<V>>(
     &mut self,
     model: &Model,
     alias: DefId,
     body: TyId,
     ty: TyId,
     written: &[TypeExprId],
-    judge: &mut impl FnMut(TyId) -> Option<V>,
+    judge: &mut F,
   ) -> Option<(TyId, V)> {
     let first = self.under(model, ty, Look::Default, &mut *judge)?;
     let written_len = dense(written.len());
@@ -1694,14 +1694,14 @@ impl<V: Copy> Derived<V> {
     }
     let mut written_tys: BTreeSet<TyId> = BTreeSet::new();
     let mut written_lists: BTreeSet<TyId> = BTreeSet::new();
-    let mut written_named: BTreeSet<(DefId, usize, &[TyId])> = BTreeSet::new();
+    let mut written_named: BTreeSet<(DefId, &[TyId])> = BTreeSet::new();
     for &arg_ty in &failing {
       written_tys.insert(arg_ty);
       let view = model.ty(arg_ty);
       if !view.non_null() {
         match view.kind() {
           TyKind::Named(NamedTy { def, args }) => {
-            written_named.insert((def, args.len(), args));
+            written_named.insert((def, args));
           }
           TyKind::List(element) => {
             written_lists.insert(element);
@@ -1717,17 +1717,14 @@ impl<V: Copy> Derived<V> {
       let view = model.ty(ty);
       if view.non_null() {
         return match view.kind() {
-          TyKind::Named(NamedTy { def, args }) => written_named.contains(&(def, args.len(), args)),
+          TyKind::Named(NamedTy { def, args }) => written_named.contains(&(def, args)),
           TyKind::List(element) => written_lists.contains(&element),
           TyKind::Param(_) | TyKind::Unresolved => false,
         };
       }
       false
     };
-    let settle_node = |this: &mut Self,
-                       next: TyId,
-                       judge: &mut impl FnMut(TyId) -> Option<V>|
-     -> Option<Option<Failure<V>>> {
+    let settle_node = |this: &mut Self, next: TyId, judge: &mut F| -> Option<Option<Failure<V>>> {
       if suppressed(next)
         || this
           .under(model, next, Look::Default, &mut *judge)
