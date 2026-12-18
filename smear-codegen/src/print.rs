@@ -12,6 +12,9 @@
 //!   identifiers, lifetimes, literals by their source text, and each punctuation mark with its
 //!   spacing.
 //!
+//! An identifier not in NFC, the name of a raw identifier and of a lifetime among them, cannot hold
+//! that: rustc hands a macro its NFC spelling, so the item is refused ([`unspellable`]).
+//!
 //! So a derive or an attribute macro that reads the item reads what was emitted, its spacing
 //! included. No derive is classified, by its name or otherwise.
 //!
@@ -96,10 +99,34 @@ pub(crate) enum Unspellable {
   InvisibleGroup,
   /// proc-macro2's synthetic error literal, `(/*ERROR*/)`, which rustc reads as an empty group.
   ErrorLiteral,
+  /// An identifier, as spelled, that is not in Unicode normalization form C: rustc hands a macro
+  /// its NFC spelling, so the item cannot be published as emitted. The name of a raw identifier
+  /// and of a lifetime are identifiers, and checked as such.
+  NotNfc(String),
 }
 
 /// proc-macro2's synthetic error literal's source text.
 const ERROR_LITERAL: &str = "(/*ERROR*/)";
+
+/// Whether rustc keeps the identifier `name`, without its `r#`, as it is: it normalizes an
+/// identifier to NFC when it lexes it (`nfc_normalize`, `compiler/rustc_span/src/symbol.rs` of
+/// rustc 1.100.1, called by `rustc_parse`'s lexer for an identifier, a raw identifier's name and a
+/// lifetime's), so a macro reads an identifier not in NFC as its NFC spelling. An ASCII name is NFC
+/// and never reaches the check.
+fn is_normalized(name: &str) -> bool {
+  if name.is_ascii() {
+    return true;
+  }
+  #[cfg(test)]
+  CHECKED.with(|checked| checked.set(checked.get() + 1));
+  unicode_normalization::is_nfc(name)
+}
+
+// The names `is_normalized` put to the NFC check, on this thread.
+#[cfg(test)]
+std::thread_local! {
+  static CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// What `tokens` hold that no source spells, at any depth, a macro's body among them, found with
 /// an explicit stack before syn parses them and drops what it skips.
@@ -115,7 +142,13 @@ pub(crate) fn unspellable(tokens: &TokenStream) -> Option<Unspellable> {
         TokenTree::Literal(literal) if literal.to_string() == ERROR_LITERAL => {
           return Some(Unspellable::ErrorLiteral);
         }
-        TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        TokenTree::Ident(ident) => {
+          let spelling = ident.to_string();
+          if !is_normalized(spelling.strip_prefix("r#").unwrap_or(&spelling)) {
+            return Some(Unspellable::NotNfc(spelling));
+          }
+        }
+        TokenTree::Punct(_) | TokenTree::Literal(_) => {}
       }
     }
   }

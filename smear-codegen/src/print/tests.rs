@@ -454,3 +454,31 @@ fn a_joint_mark_ending_an_items_stream_is_published() {
   let text = item(&Item::Verbatim(tokens.clone()), &tokens, 0).expect("published");
   assert_eq!(text, "struct A =>\n");
 }
+
+#[test]
+fn an_ascii_identifier_never_reaches_the_nfc_check() {
+  use super::{CHECKED, Unspellable, unspellable};
+  let checked = || CHECKED.with(std::cell::Cell::get);
+  let tokens = |text: &str| -> proc_macro2::TokenStream { text.parse().expect("tokens") };
+
+  let before = checked();
+  assert!(unspellable(&tokens("struct A<'a> { r#type: &'a B_2 }")).is_none());
+  assert_eq!(
+    checked(),
+    before,
+    "an ASCII name is NFC, and is not checked"
+  );
+
+  // A name with a character outside ASCII is checked: in NFC it is kept, and not, it is refused.
+  assert!(unspellable(&tokens("struct caf\u{e9};")).is_none());
+  assert_eq!(checked(), before + 1);
+  assert!(matches!(
+    unspellable(&tokens("m!(r#cafe\u{301});")),
+    Some(Unspellable::NotNfc(name)) if name == "r#cafe\u{301}"
+  ));
+  assert!(matches!(
+    unspellable(&tokens("m!('cafe\u{301});")),
+    Some(Unspellable::NotNfc(_))
+  ));
+  assert_eq!(checked(), before + 3);
+}

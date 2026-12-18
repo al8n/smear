@@ -518,7 +518,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
 /// Emits `item`, which a hook returned for `owner`, into `out`, as the items its tokens spell, each
 /// with its own tokens as emitted: a `syn::Item`'s, and a vitrina model's through `emit_item`. A
 /// model vitrina refuses, tokens that hold what no source spells ([`print::unspellable`]), a group
-/// with no delimiter or proc-macro2's error literal, looked for before syn parses them, and tokens
+/// with no delimiter, proc-macro2's error literal or an identifier not in NFC, looked for before
+/// syn parses them, and tokens
 /// that do not parse as items at all are `smear::codegen::model-error`, and emit nothing.
 ///
 /// What parses is published through [`print::item`], the one boundary every item crosses.
@@ -560,6 +561,11 @@ fn emit(
         print::Unspellable::ErrorLiteral => format!(
           "{whose} hold proc-macro2's error literal `(/*ERROR*/)`, which rustc reads as an empty \
            group and no source spells as a literal: build them without it"
+        ),
+        print::Unspellable::NotNfc(identifier) => format!(
+          "{whose} hold the identifier `{}`, which is not in Unicode normalization form C: rustc \
+           hands a macro its NFC spelling, so no text publishes it as emitted: spell it in NFC",
+          identifier.escape_default()
         ),
       },
     ),

@@ -762,3 +762,62 @@ fn an_item_ending_in_a_joint_mark_is_published() {
     output.diagnostics()
   );
 }
+
+#[test]
+fn an_identifier_not_in_nfc_is_refused_at_its_definition() {
+  // Codex's case: `inspect!(café, café)` with the two spellings of the `é`, which rustc hands a
+  // macro as one name. The raw identifier's name and a lifetime's are identifiers too.
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  for item in [
+    (|| syn::parse_str("inspect!(cafe\u{301}, caf\u{e9});").expect("an item")) as fn() -> syn::Item,
+    || syn::parse_str("inspect!(r#cafe\u{301});").expect("an item"),
+    || syn::parse_str("inspect!(&'cafe\u{301} T);").expect("an item"),
+    || syn::parse_str("struct cafe\u{301};").expect("an item"),
+  ] {
+    let output = generate_with(
+      &Hooked {
+        options: waive_query_root(),
+        item,
+      },
+      &analysis,
+    );
+    let at = type_location(&analysis, "S");
+    assert!(
+      output.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == DiagnosticKind::ModelError.code()
+          && diagnostic.primary() == at
+          && diagnostic
+            .to_string()
+            .contains("not in Unicode normalization form C")
+          && diagnostic.to_string().contains("cafe\\u{301}")
+      }),
+      "{:#?}",
+      output.diagnostics()
+    );
+    assert!(output.file().is_none());
+  }
+}
+
+#[test]
+fn an_identifier_in_nfc_is_published() {
+  // `café` with U+00E9, in a macro's tokens, a raw identifier and a lifetime.
+  let analysis = analyze(&[("schema.graphqlx", "scalar S\n")]);
+  for item in [
+    (|| syn::parse_str("inspect!(caf\u{e9}, caf\u{e9});").expect("an item")) as fn() -> syn::Item,
+    || syn::parse_str("inspect!(r#caf\u{e9}, &'caf\u{e9} T);").expect("an item"),
+  ] {
+    let output = generate_with(
+      &Hooked {
+        options: waive_query_root(),
+        item,
+      },
+      &analysis,
+    );
+    assert_eq!(app_items(&output).len(), 1, "{:#?}", output.diagnostics());
+    assert!(
+      output.file().is_some_and(|file| file.contains("caf\u{e9}")),
+      "{:#?}",
+      output.diagnostics()
+    );
+  }
+}
