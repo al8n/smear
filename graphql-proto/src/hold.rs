@@ -507,7 +507,7 @@ impl<'a, S: 'a> Raw<'a, S> for Borrowed<'a, S> {
     out
   }
 
-  #[inline(always)]
+  #[inline(never)]
   fn load<'r, T: ?Sized + 'a>(&'r self, stored: &'a T, _: Token) -> &'a T
   where
     'a: 'r,
