@@ -1,7 +1,7 @@
 //! Outbound transmit queue of byte runs and splice points (§5.5, §6.3, re-read 10).
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-use core::num::NonZeroU32;
+use core::{alloc::Layout, num::NonZeroU32};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use std::collections::VecDeque;
 
@@ -9,6 +9,18 @@ use std::collections::VecDeque;
 use bytes_1::{Buf, BytesMut};
 
 use crate::ids::ExchangeId;
+
+/// Upper bound on any single byte-run allocation so `BytesMut::with_capacity` and `Vec`'s 2x
+/// growth never exceed `isize::MAX` and panic with capacity overflow.
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[allow(dead_code, reason = "used by TxQueue, owned by Connection in PR 8b")]
+const MAX_ALLOC_BYTES: usize = (isize::MAX as usize) >> 1;
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[allow(dead_code, reason = "used by TxQueue, owned by Connection in PR 8b")]
+fn layout_fits(len: usize) -> bool {
+  len <= MAX_ALLOC_BYTES && Layout::array::<u8>(len).is_ok()
+}
 
 /// A splice segment at the head of the transmit queue: `n` payload octets of `exchange`'s
 /// representation starting at `offset` (§5.5, §6.3, re-read 10).
@@ -66,7 +78,12 @@ pub(crate) enum AdvanceError {
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[allow(dead_code, reason = "stored in TxQueue, owned by Connection in PR 8b")]
 enum Segment {
-  Bytes(BytesMut),
+  Bytes {
+    buf: BytesMut,
+    /// Conservative upper bound on the consumed prefix retained by `buf` after `Buf::advance`,
+    /// used to verify total underlying allocation size before growing `buf`.
+    consumed: usize,
+  },
   Splice(Splice),
 }
 
@@ -101,7 +118,7 @@ impl RunReservation<'_> {
   /// The reserved writable slice at the tail of the byte run.
   pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
     match self.queue.segments.back_mut() {
-      Some(Segment::Bytes(buf)) => buf.get_mut(self.start..).unwrap_or(&mut []),
+      Some(Segment::Bytes { buf, .. }) => buf.get_mut(self.start..).unwrap_or(&mut []),
       _ => &mut [],
     }
   }
@@ -109,7 +126,7 @@ impl RunReservation<'_> {
   /// Commits the first `written` bytes of the reservation into the transmit queue.
   pub(crate) fn commit(mut self, written: usize) {
     self.committed = true;
-    if let Some(Segment::Bytes(buf)) = self.queue.segments.back_mut() {
+    if let Some(Segment::Bytes { buf, .. }) = self.queue.segments.back_mut() {
       let max_written = buf.len().saturating_sub(self.start);
       let written = written.min(max_written);
       let final_len = self.start.saturating_add(written);
@@ -126,7 +143,7 @@ impl RunReservation<'_> {
 impl Drop for RunReservation<'_> {
   fn drop(&mut self) {
     if !self.committed {
-      if let Some(Segment::Bytes(buf)) = self.queue.segments.back_mut() {
+      if let Some(Segment::Bytes { buf, .. }) = self.queue.segments.back_mut() {
         buf.truncate(self.start);
       }
       if self.pushed_new && self.start == 0 {
@@ -148,33 +165,58 @@ impl TxQueue {
     }
   }
 
-  /// Appends `data` to the tail byte run, or pushes a new byte run when the queue is empty or ends
-  /// with a splice point. Empty slices are ignored.
+  /// Appends `data` to the tail byte run, or pushes a new byte run when the queue is empty, ends
+  /// with a splice point, or extending the tail run would exceed a representable layout. Empty
+  /// slices are ignored.
   pub(crate) fn push_run(&mut self, data: &[u8]) {
     if data.is_empty() {
       return;
     }
-    if let Some(Segment::Bytes(buf)) = self.segments.back_mut() {
-      buf.extend_from_slice(data);
-    } else {
-      let mut buf = BytesMut::with_capacity(data.len());
-      buf.extend_from_slice(data);
-      self.segments.push_back(Segment::Bytes(buf));
+    for chunk in data.chunks(MAX_ALLOC_BYTES) {
+      let can_coalesce = matches!(
+        self.segments.back(),
+        Some(Segment::Bytes { buf, consumed })
+          if consumed
+            .checked_add(buf.len())
+            .and_then(|used| used.checked_add(chunk.len()))
+            .is_some_and(layout_fits)
+      );
+      if can_coalesce && let Some(Segment::Bytes { buf, .. }) = self.segments.back_mut() {
+        buf.extend_from_slice(chunk);
+      } else {
+        let mut buf = BytesMut::with_capacity(chunk.len());
+        buf.extend_from_slice(chunk);
+        self.segments.push_back(Segment::Bytes { buf, consumed: 0 });
+      }
+      self.bytes = self.bytes.saturating_add(chunk.len());
     }
-    self.bytes = self.bytes.saturating_add(data.len());
   }
 
-  /// Reserves `min_bytes` of writable tail space in the tail byte run (creating one if needed).
+  /// Reserves `min_bytes` of writable tail space in the tail byte run (or a fresh byte run when
+  /// extending the existing tail would exceed a representable allocation layout).
   ///
-  /// Returns `None` only if adding `min_bytes` to the tail run's length would overflow `usize`.
+  /// Returns `None` without mutating queue state if `min_bytes` cannot fit a safe heap allocation
+  /// layout.
   pub(crate) fn reserve_run(&mut self, min_bytes: usize) -> Option<RunReservation<'_>> {
-    let pushed_new = !matches!(self.segments.back(), Some(Segment::Bytes(_)));
-    if pushed_new {
-      self
-        .segments
-        .push_back(Segment::Bytes(BytesMut::with_capacity(min_bytes)));
+    if !layout_fits(min_bytes) {
+      return None;
     }
-    let Some(Segment::Bytes(buf)) = self.segments.back_mut() else {
+    let can_reuse = matches!(
+      self.segments.back(),
+      Some(Segment::Bytes { buf, consumed })
+        if consumed
+          .checked_add(buf.len())
+          .and_then(|used| used.checked_add(min_bytes))
+          .is_some_and(layout_fits)
+    );
+    let pushed_new = !can_reuse;
+    if pushed_new {
+      self.segments.push_back(Segment::Bytes {
+        buf: BytesMut::with_capacity(min_bytes),
+        consumed: 0,
+      });
+    }
+    let Some(Segment::Bytes { buf, .. }) = self.segments.back_mut() else {
       return None;
     };
     let start = buf.len();
@@ -205,7 +247,7 @@ impl TxQueue {
   /// Returns what remains of the head segment (§6.3).
   pub(crate) fn head(&self) -> Transmit<'_> {
     match self.segments.front() {
-      Some(Segment::Bytes(buf)) => Transmit::Bytes(buf.as_ref()),
+      Some(Segment::Bytes { buf, .. }) => Transmit::Bytes(buf.as_ref()),
       Some(Segment::Splice(splice)) => Transmit::Splice(*splice),
       None => Transmit::Empty,
     }
@@ -217,11 +259,12 @@ impl TxQueue {
   pub(crate) fn advance(&mut self, progress: Advance) -> Result<(), AdvanceError> {
     match (self.segments.front_mut(), progress) {
       (None, _) => Err(AdvanceError::Empty),
-      (Some(Segment::Bytes(buf)), Advance::Bytes(n)) => {
+      (Some(Segment::Bytes { buf, consumed }), Advance::Bytes(n)) => {
         if n > buf.len() {
           return Err(AdvanceError::OverAdvance);
         }
         buf.advance(n);
+        *consumed = consumed.saturating_add(n);
         self.bytes = self.bytes.saturating_sub(n);
         if buf.is_empty() {
           let _ = self.segments.pop_front();
@@ -242,7 +285,7 @@ impl TxQueue {
         }
         Ok(())
       }
-      (Some(Segment::Bytes(_)), Advance::Splice(_))
+      (Some(Segment::Bytes { .. }), Advance::Splice(_))
       | (Some(Segment::Splice(_)), Advance::Bytes(_)) => Err(AdvanceError::WrongSegment),
     }
   }

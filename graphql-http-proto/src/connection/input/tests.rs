@@ -48,7 +48,7 @@ fn compaction_is_lazy() {
   write_bytes(&mut input, &filler);
   assert_eq!(input.len(), 64_536);
 
-  // Consume enough to free half the buffer, then request spare space: one reclamation.
+  // Consume enough to free half the buffer, then request spare space: one in-place reclamation.
   input.consume(40_000).unwrap();
   let before_reclaim = input.buffered().as_ptr() as usize;
   let spare = input.read_buffer().expect("space must be reclaimable");
@@ -63,7 +63,7 @@ fn compaction_is_lazy() {
 }
 
 #[test]
-fn full_buffer_applies_backpressure_and_reclaims_when_partially_full() {
+fn full_buffer_refill_defers_until_amortized_reclaim() {
   let max = NonZeroU32::new(128).unwrap();
   let mut input = InputBuffer::new(max);
 
@@ -72,20 +72,61 @@ fn full_buffer_applies_backpressure_and_reclaims_when_partially_full() {
   assert_eq!(input.len(), 128);
   assert!(input.read_buffer().is_none());
 
-  // Consume 16 bytes (< half of 128, so `off < filled`): reclaiming must still make 16 bytes
-  // readable without exceeding `max` bytes of unread data or doubling capacity.
-  input.consume(16).unwrap();
-  assert_eq!(input.buffered(), &data[16..]);
-  let spare = input
-    .read_buffer()
-    .expect("16 bytes freed should be readable");
-  assert_eq!(spare.len(), 16);
-  spare.copy_from_slice(&[0xEE; 16]);
-  input.commit_read(16).unwrap();
+  // Consuming 1 byte from a full buffer must NOT copy the 127-byte backlog on every byte;
+  // `read_buffer` defers refilling until at least half the buffer is reclaimable.
+  input.consume(1).unwrap();
+  let ptr_after_one = input.buffered().as_ptr();
+  assert!(input.read_buffer().is_none());
+  assert_eq!(input.buffered().as_ptr(), ptr_after_one);
+
+  // Explicit `compact()` makes those bytes available when a caller cannot make progress without
+  // more bytes, while keeping capacity within `input_buffer_max`.
+  input.compact();
+  let spare = input.read_buffer().expect("explicit compact frees 1 byte");
+  assert_eq!(spare.len(), 1);
+  spare[0] = 0xEE;
+  input.commit_read(1).unwrap();
   assert_eq!(input.len(), 128);
   assert!(input.capacity() <= 128);
-  assert_eq!(&input.buffered()[..112], &data[16..]);
-  assert_eq!(&input.buffered()[112..], &[0xEE; 16]);
+  assert_eq!(&input.buffered()[..127], &data[1..]);
+  assert_eq!(input.buffered()[127], 0xEE);
+
+  // Consuming half the buffer (64 bytes) lets `read_buffer` reclaim in place automatically.
+  input.consume(64).unwrap();
+  let spare = input
+    .read_buffer()
+    .expect("half-consumed buffer reclaims in place");
+  assert_eq!(spare.len(), 64);
+  assert!(input.capacity() <= 128);
+}
+
+#[test]
+fn short_reads_and_repeated_polls_keep_initialized_spare_space() {
+  let mut input = InputBuffer::new(NonZeroU32::new(64).unwrap());
+
+  // Plant a non-zero marker in the unconsumed spare tail beyond the committed byte.
+  let first = input.read_buffer().unwrap();
+  assert_eq!(first.len(), 64);
+  first[0] = b'A';
+  first[1] = 0xA5;
+  first[2] = 0x5A;
+  // Repeated poll without committing must not re-zero the spare tail.
+  let polled = input.read_buffer().unwrap();
+  assert_eq!(polled[1], 0xA5);
+  assert_eq!(polled[2], 0x5A);
+
+  // Committing 1 byte and consuming 1 byte must leave the remaining spare tail untouched.
+  input.commit_read(1).unwrap();
+  assert_eq!(input.buffered(), b"A");
+  input.consume(1).unwrap();
+
+  let next = input.read_buffer().unwrap();
+  assert_eq!(next.len(), 63);
+  assert_eq!(
+    next[0], 0xA5,
+    "short read/consume must not re-zero already initialized spare space"
+  );
+  assert_eq!(next[1], 0x5A);
 }
 
 #[test]
@@ -104,6 +145,8 @@ fn out_of_bounds_commit_and_consume_are_refused() {
   let buf = input.read_buffer().unwrap();
   buf[..4].copy_from_slice(b"ping");
   input.commit_read(4).unwrap();
+  // Calling `commit_read` again without a new `read_buffer()` offer is refused.
+  assert_eq!(input.commit_read(1), Err(InputError::ReadOverflow));
   assert_eq!(input.buffered(), b"ping");
   assert_eq!(input.consume(5), Err(InputError::ConsumeOverflow));
   input.consume(4).unwrap();

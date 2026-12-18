@@ -198,6 +198,20 @@ fn buffer_too_small_grows_once() {
     tx2.head(),
     Transmit::Bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
   );
+
+  // An unrepresentable `BufferTooSmall { need: usize::MAX, .. }` must propagate as
+  // `RespondError::InvalidState` without panicking or mutating queued bytes.
+  let mut tx3 = make_tx();
+  tx3.push_run(b"existing");
+  let err = super::encode_into_tx::<()>(&mut tx3, 8, |out| {
+    Err(::fulmar::proto::h1::Error::BufferTooSmall {
+      need: usize::MAX,
+      have: out.len(),
+    })
+  });
+  assert!(matches!(err, Err(RespondError::InvalidState(_))));
+  assert_eq!(tx3.bytes(), 8);
+  assert_eq!(tx3.head(), Transmit::Bytes(b"existing"));
 }
 
 #[test]

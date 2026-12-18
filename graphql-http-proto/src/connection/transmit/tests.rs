@@ -172,3 +172,18 @@ fn dropped_reservation_rolls_back_without_queuing_bytes() {
   assert_eq!(tx.bytes(), 4);
   assert_eq!(tx.head(), Transmit::Bytes(b"head"));
 }
+
+#[test]
+fn oversized_reservation_returns_none_without_mutating_queue() {
+  let mut tx = TxQueue::new(NonZeroU32::new(1_024).unwrap());
+  assert!(tx.reserve_run(usize::MAX).is_none());
+  assert!(tx.reserve_run(isize::MAX as usize).is_none());
+  assert!(tx.is_empty());
+  assert_eq!(tx.bytes(), 0);
+
+  tx.push_run(b"keep");
+  assert!(tx.reserve_run(usize::MAX).is_none());
+  assert!(tx.reserve_run(isize::MAX as usize).is_none());
+  assert_eq!(tx.bytes(), 4);
+  assert_eq!(tx.head(), Transmit::Bytes(b"keep"));
+}
