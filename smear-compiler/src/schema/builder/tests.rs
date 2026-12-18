@@ -2101,3 +2101,189 @@ fn raw_list_refusal_stops_ingest_immediately_for_enclosing_definition_and_extens
     .expect_err("over-limit directive arguments must refuse");
   assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
 }
+
+/// The #333 witness at a reduced budget: omitted required input-object field diagnostics stop at
+/// the budget, mark `SchemaErrors` non-exhaustive, and preserve declaration order.
+#[test]
+fn omitted_input_fields_stop_at_reduced_budget_and_mark_truncated() {
+  use core::fmt::Write as _;
+
+  assert_eq!(
+    crate::schema::MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS,
+    16_384
+  );
+  assert_eq!(
+    OmittedInputFields::default().ceiling(),
+    MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS
+  );
+  let clamped = OmittedInputFields {
+    limit: core::num::NonZeroUsize::new(usize::MAX),
+    ..OmittedInputFields::default()
+  };
+  assert_eq!(clamped.ceiling(), MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS);
+
+  let mut sdl = String::from("input Big {\n");
+  for i in 0..16 {
+    let _ = writeln!(sdl, "  f{i}: Int!");
+  }
+  sdl.push_str("}\ntype Query { f(xs: [Big!]! = [");
+  for i in 0..16 {
+    if i > 0 {
+      sdl.push_str(", ");
+    }
+    sdl.push_str("{}");
+  }
+  sdl.push_str("]): Int }\n");
+
+  let doc = parse(&sdl);
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(10);
+  builder.document(&doc);
+
+  let errors = builder
+    .finish()
+    .expect_err("omitted required input fields must refuse");
+  assert!(!errors.is_exhaustive());
+  assert_eq!(errors.len(), 10);
+  assert!(
+    errors
+      .to_string()
+      .contains("a ceiling stopped the list; more remain")
+  );
+  for (i, error) in errors.iter().enumerate() {
+    assert_eq!(
+      error.kind(),
+      SchemaErrorKind::MissingRequiredInputObjectField
+    );
+    assert_eq!(error.owner(), Some("Big"));
+    assert_eq!(error.subject(), std::format!("f{i}"));
+  }
+}
+
+/// Reaching the omitted-field ceiling exactly stays exhaustive — even when followed by complete
+/// object literals — and exceeding it by one marks the error list truncated.
+#[test]
+fn omitted_input_fields_at_exact_budget_stay_exhaustive() {
+  let at_budget = parse(
+    "input In { a: Int!, b: Int!, c: Int! }
+     type Query { f(xs: [In!]! = [{}, {}, { a: 1, b: 2, c: 3 }]): Int }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(6);
+  builder.document(&at_budget);
+  let exact = builder.finish().expect_err("six omissions must refuse");
+  assert!(exact.is_exhaustive());
+  assert_eq!(exact.len(), 6);
+
+  let over_budget = parse(
+    "input In { a: Int!, b: Int!, c: Int! }
+     type Query { f(xs: [In!]! = [{}, {}, {}]): Int }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(6);
+  builder.document(&over_budget);
+  let truncated = builder.finish().expect_err("nine omissions must refuse");
+  assert!(!truncated.is_exhaustive());
+  assert_eq!(truncated.len(), 6);
+}
+
+/// A small schema under the shipped ceiling keeps every omitted-field diagnostic as before and
+/// stays exhaustive.
+#[test]
+fn small_schema_keeps_all_omitted_input_field_diagnostics() {
+  let doc = parse(
+    "input Pair { a: Int!, b: Int!, opt: Int }
+     type Query { f(xs: [Pair!]! = [{}, { a: 1 }, {}]): Int }",
+  );
+  let errors = Schema::build(&doc).expect_err("omitted fields must refuse");
+  assert!(errors.is_exhaustive());
+  let subjects: Vec<&str> = errors
+    .iter()
+    .map(|error| {
+      assert_eq!(
+        error.kind(),
+        SchemaErrorKind::MissingRequiredInputObjectField
+      );
+      assert_eq!(error.owner(), Some("Pair"));
+      error.subject()
+    })
+    .collect();
+  assert_eq!(subjects, std::vec!["a", "b", "b", "a", "b"]);
+}
+
+/// Explicit `null` values for required fields stay uncharged, written-field checks keep running
+/// after omitted-field truncation, and interface budgets remain independent.
+#[test]
+fn explicit_null_and_other_diagnostics_survive_omitted_field_truncation() {
+  let doc = parse(
+    "input In { a: Int!, b: Int!, c: Int! }
+     interface I { req: Int }
+     type Impl implements I { other: Int }
+     type Query { f(xs: [In!]! = [{}, { a: null, ghost: 1 }, {}]): Int }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(2);
+  builder.document(&doc);
+
+  let errors = builder
+    .finish()
+    .expect_err("omissions, explicit null, undefined field, and missing interface field");
+  assert!(!errors.is_exhaustive());
+
+  let summary: Vec<(SchemaErrorKind, Option<&str>, &str)> = errors
+    .iter()
+    .map(|e| (e.kind(), e.owner(), e.subject()))
+    .collect();
+  assert_eq!(
+    summary,
+    std::vec![
+      (
+        SchemaErrorKind::MissingRequiredInputObjectField,
+        Some("In"),
+        "a",
+      ),
+      (
+        SchemaErrorKind::MissingRequiredInputObjectField,
+        Some("In"),
+        "b",
+      ),
+      (
+        SchemaErrorKind::MissingRequiredInputObjectField,
+        Some("In"),
+        "a",
+      ),
+      (
+        SchemaErrorKind::UndefinedInputObjectField,
+        Some("In"),
+        "ghost",
+      ),
+      (SchemaErrorKind::MissingInterfaceField, Some("Impl"), "req"),
+    ]
+  );
+}
+
+/// The omitted-field budget is build-wide across field argument defaults, input-field defaults,
+/// directive argument defaults, and applied directive arguments.
+#[test]
+fn omitted_input_field_budget_spans_all_constant_value_callers() {
+  let doc = parse(
+    "input In { a: Int!, b: Int! }
+     directive @d(x: In = {}) on FIELD_DEFINITION
+     input Holder { y: In = {} }
+     type Query { f(z: In = {}): Int @d(x: {}) }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(6);
+  builder.document(&doc);
+
+  let errors = builder
+    .finish()
+    .expect_err("eight omissions across four callers must truncate at six");
+  assert!(!errors.is_exhaustive());
+  assert_eq!(errors.len(), 6);
+  assert!(
+    errors
+      .iter()
+      .all(|e| e.kind() == SchemaErrorKind::MissingRequiredInputObjectField)
+  );
+}
