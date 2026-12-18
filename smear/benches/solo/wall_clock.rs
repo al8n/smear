@@ -84,6 +84,9 @@ const BATCH: Duration = Duration::from_millis(20);
 const MAX_ITERS: u64 = 100_000;
 
 fn main() {
+  // Control anchor for the F2 structural `nm` check in `ci/perf/run.sh`: keeps `perf_marker` live
+  // in the release binary so the check can prove the binary is not stripped.
+  execute::perf_marker();
   let args: Vec<String> = std::env::args().skip(1).collect();
   // `perf`'s workloads, then the executor's: the order `--list` prints and the tables keep.
   let rows: Vec<&'static Workload> = WORKLOADS.iter().chain(execute::WORKLOADS).collect();

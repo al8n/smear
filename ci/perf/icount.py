@@ -423,6 +423,11 @@ def main():
   parser.add_argument("--j1-rows", default="", help="comma-separated workloads with J1's verdict")
   parser.add_argument("--j1-threshold", type=float, help="J1's allowance, in per cent")
   parser.add_argument("--spread-share", type=float, help="the share of its finest line a reading may spread")
+  parser.add_argument(
+    "--owned-ratio",
+    action="store_true",
+    help="print each <row>_owned twin's Ir/iter ratio against <row> (F3)",
+  )
   args = parser.parse_args()
 
   n = args.iterations
@@ -582,7 +587,55 @@ def main():
     with open(os.path.join(args.out, f"{side}.json"), "w", encoding="utf-8") as handle:
       json.dump(document, handle, indent=2)
       handle.write("\n")
+
+  if args.owned_ratio:
+    lines, ok = owned_ratio_lines(workloads["head"])
+    print("icount: === owned / borrowed ratios (F3) ===")
+    for line in lines:
+      print(line)
+      if "[OVER BOUND]" in line or "MISSING BORROWED TWIN" in line or "NOT MEASURED" in line:
+        print(f"::warning::{line}")
+    with open(os.path.join(args.out, "owned_ratio.txt"), "w", encoding="utf-8") as handle:
+      for line in lines:
+        handle.write(line + "\n")
+    if not any(name.endswith("_owned") for name in workloads["head"]):
+      fail(args.outcome, "--owned-ratio was requested but no *_owned rows were built")
+    if not ok:
+      print("icount: one or more owned/borrowed ratios exceeded 1.02 or were not measured (see lines above)")
   return 0
+
+
+def owned_ratio_lines(workloads, bound=1.02):
+  """Returns `(lines, ok)` comparing each `<row>_owned` twin's `Ir/iter` against `<row>`."""
+  owned_rows = [name for name in workloads if name.endswith("_owned")]
+  if not owned_rows:
+    return ["owned_ratio: no *_owned rows in reading"], False
+  lines = []
+  ok = True
+  for owned_name in owned_rows:
+    base_name = owned_name[: -len("_owned")]
+    if base_name not in workloads:
+      lines.append(f"{base_name} owned/borrowed = MISSING BORROWED TWIN (bound {bound:.2f})")
+      ok = False
+      continue
+    owned_row = workloads[owned_name]
+    base_row = workloads[base_name]
+    if owned_row.get("not_measured") or base_row.get("not_measured"):
+      why = owned_row.get("not_measured") or base_row.get("not_measured")
+      lines.append(f"{base_name} owned/borrowed = NOT MEASURED ({why}; bound {bound:.2f})")
+      ok = False
+      continue
+    lo_ratio = owned_row["lo"] / base_row["lo"]
+    hi_ratio = owned_row["hi"] / base_row["hi"]
+    ratio = max(lo_ratio, hi_ratio)
+    flag = " [OVER BOUND]" if ratio > bound else ""
+    if ratio > bound:
+      ok = False
+    lines.append(
+      f"{base_name} owned/borrowed = {ratio:.4f} (bound {bound:.2f}) "
+      f"[lo={lo_ratio:.4f}, hi={hi_ratio:.4f}]{flag}"
+    )
+  return lines, ok
 
 
 if __name__ == "__main__":

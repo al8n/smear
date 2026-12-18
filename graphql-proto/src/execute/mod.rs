@@ -63,32 +63,32 @@
 //! under a ceiling narrowed by however many it has left there. That ceiling never reaches zero —
 //! see [`Limits::max_in_flight`] for the bound — so the cost is concurrency and not progress.
 //!
-//! See [`Executor::release_serial`], and, for the measurements as tests,
+//! See [`ExecState::release_serial`], and, for the measurements as tests,
 //! `an_abandoned_nested_request_does_not_withhold_the_next_mutation_field`,
 //! `an_undrained_abandonment_narrows_the_ceiling_without_stopping_the_mutation` and
 //! `an_abandonment_can_never_take_the_last_in_flight_slot`.
 
 use core::{fmt, num::NonZeroU32};
 
-use std::vec::Vec;
-
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::{SimpleSpan, span::AsSpan};
 
-use smear_compiler::schema::{PackedType, RootOperation, Schema, Sym, TypeId, TypeKind, builtin};
+use smear_compiler::schema::{PackedType, RootOperation, Schema, Sym, TypeId, TypeKind};
 use smear_parser::graphql::ast::{
-  ExecutableDefinition, ExecutableDocument, Field, InputValue, OperationDefinition, OperationType,
-  SelectionSet,
+  ExecutableDocument, Field, InputValue, OperationDefinition, OperationType, SelectionSet,
 };
 
-use crate::request::NamedVariable;
+use crate::{
+  hold::{Borrowed, Hold, Store, TOKEN},
+  request::NamedVariable,
+};
 
 use super::{
   Argument, ArgumentSource, Error, Extensions, FieldRequest, Leaf, Node, ReqId, ResponseStream,
   SourceEventError, SourceField, Values,
   collect::{
-    Admission, Allowance, Compared, Fragments, Grouped, Interner, InternerMark, Scratch, Unstored,
-    Visits, collect_fields, metered_variable_key, scan_eq, variable_key,
+    Admission, Allowance, Compared, Grouped, InternerMark, Unstored, Visits, collect_fields,
+    metered_variable_key, scan_eq, variable_key,
   },
   error::{
     AbstractNotPossible, AbstractNotPossibleUnnamed, AbstractUnresolved, ArgumentRef,
@@ -100,6 +100,10 @@ use super::{
 };
 
 mod introspect;
+mod split;
+
+use split::ExecState;
+pub use split::Executor;
 
 #[cfg(test)]
 mod tests;
@@ -1308,7 +1312,7 @@ struct Mark {
 ///
 /// The gate this exists for compares two runs of one request on one executor and requires them to
 /// have cost the same, which is the general form of "nothing an executor keeps across
-/// [`reset`](Executor::reset) may make the second cheaper". A gate like that is only as wide as the
+/// [`reset`](ExecState::reset) may make the second cheaper". A gate like that is only as wide as the
 /// quantities it reads, and the first version read [`Limits::max_selection_visits`] alone — so a
 /// table kept across a reset that fed slots, metadata or the arena instead was invisible to it,
 /// while the sentence next to it claimed the whole class.
@@ -1339,7 +1343,7 @@ struct Charges {
   interned: usize,
 }
 
-/// The **capacity** every buffer an [`Executor`] carries across a [`reset`](Executor::reset) is
+/// The **capacity** every buffer an [`Executor`] carries across a [`reset`](ExecState::reset) is
 /// holding, buffer by buffer.
 ///
 /// # Why this is not [`Charges`] with different arithmetic
@@ -1422,7 +1426,7 @@ enum Exhausted {
 ///
 /// This used to be a `bool`. [`poll_resolve`](Executor::poll_resolve) does not care — a field
 /// error and a refused ledger both mean "already nulled, take the next ready slot" — but
-/// [`create_source_event_stream`](Executor::create_source_event_stream) does: it discards the row
+/// [`create_source_event_stream`](ExecState::create_source_event_stream) does: it discards the row
 /// and returns a [`StartError`], and with one bit to read it returned
 /// [`SourceFieldArguments`](StartError::SourceFieldArguments) for both. A subscription that merely
 /// exhausted [`max_selection_visits`](Limits::max_selection_visits) was told its request does not
@@ -1814,10 +1818,10 @@ impl<V> core::error::Error for UnattachedExtensions<V> {}
 
 /// What a slot needs from the document, kept out of [`Slot`] so the response types stay free of
 /// the source type `S`.
-struct Meta<'a, S> {
+struct Meta<'h, S: 'h, St: Store<'h>> {
   /// The field draft §6.4 takes the name and arguments from — `fields[0]` of the group. `None`
   /// only for the root, which has no field.
-  field: Option<&'a Field<S>>,
+  field: Option<St::Stored<Field<S>>>,
   /// The whole group, as a run of the executor's flat `merged` vector. Draft §6.4's
   /// `MergeSelectionSets` reads it when the value comes back.
   merged: FlatRun,
@@ -1938,7 +1942,7 @@ impl Stage {
 /// its own in-flight table, ready chain, ceilings and §6.4.4 propagation.
 ///
 /// The posture was already here and implicit before this type existed. `start` matched on
-/// [`RootOperation`] to decide whether [`withhold_serial`](Executor::withhold_serial) ran and then
+/// [`RootOperation`] to decide whether [`withhold_serial`](ExecState::withhold_serial) ran and then
 /// threw the answer away, so "which operation kind is this" was a fact the machine knew for one
 /// statement. Making it a field is what let subscription be its third value instead of its
 /// refusal.
@@ -1951,7 +1955,7 @@ impl Stage {
 /// selection set and the root type have to survive every `reset`, and they live here rather than in
 /// fields beside a discriminant that could disagree with them. Both are `Copy`: a borrow into the
 /// document, which outlives the executor, and a [`TypeId`]. Nothing is allocated and no `V` is held.
-enum Phase<'a, S> {
+enum Phase<'h, S, St: Store<'h>> {
   /// No operation: before the first [`start`](Executor::start), or after one that refused.
   Idle,
   /// Draft §6.2.1 `ExecuteQuery`.
@@ -1959,23 +1963,23 @@ enum Phase<'a, S> {
   /// Draft §6.2.2 `ExecuteMutation`, whose top-level fields are withheld.
   Mutation,
   /// Draft §6.2.3 `Subscribe`.
-  Subscription(Subscribing<'a, S>),
+  Subscription(Subscribing<'h, S, St>),
 }
 
-impl<S> Clone for Phase<'_, S> {
+impl<'h, S: 'h, St: Store<'h>> Clone for Phase<'h, S, St> {
   #[inline]
   fn clone(&self) -> Self {
     *self
   }
 }
 
-/// `Copy` written out rather than derived, because a derive would bound `S: Copy`.
+/// `Copy` written out rather than derived, because a derive would bound `S: Copy` and `St: Copy`.
 ///
-/// The only `S` this holds is behind a `&'a`, which is `Copy` whatever `S` is — the same
+/// The only `S` this holds is behind a `St::Stored`, which is `Copy` whatever `S` is — the same
 /// over-bound [`Extensions`]'s hand-written `Debug` avoids so that [`Response`] can keep its own.
-impl<S> Copy for Phase<'_, S> {}
+impl<'h, S: 'h, St: Store<'h>> Copy for Phase<'h, S, St> {}
 
-impl<S> fmt::Debug for Phase<'_, S> {
+impl<'h, S: 'h, St: Store<'h>> fmt::Debug for Phase<'h, S, St> {
   /// Renders the discriminant and the response stream's state, and no borrow of the document.
   ///
   /// Unbounded in `S` for the reason [`Copy`] above is, and the selection set would be noise: it is
@@ -1994,13 +1998,13 @@ impl<S> fmt::Debug for Phase<'_, S> {
 /// next.
 ///
 /// Its `Clone`, `Copy` and `Debug` are written out for [`Phase`]'s reason: a derive would bound
-/// `S`, and the only `S` here is behind a `&'a`.
-struct Subscribing<'a, S> {
+/// `S` and `St`, and the only `S` here is behind a `St::Stored`.
+struct Subscribing<'h, S: 'h, St: Store<'h>> {
   /// Draft §7.1.2's response stream, as a state — see [`Stage`], which is the public
   /// [`ResponseStream`] plus the one state §7.1.2 does not name.
   stage: Stage,
   /// The operation's root selection set, re-collected once per event by §6.2.3.2.
-  set: &'a SelectionSet<S>,
+  set: St::Stored<SelectionSet<S>>,
   /// The root Subscription type.
   root: TypeId,
   /// The source field's position while §6.2.3.1 is still running, and [`NONE`] afterwards.
@@ -2013,16 +2017,16 @@ struct Subscribing<'a, S> {
   source: u32,
 }
 
-impl<S> Clone for Subscribing<'_, S> {
+impl<'h, S: 'h, St: Store<'h>> Clone for Subscribing<'h, S, St> {
   #[inline]
   fn clone(&self) -> Self {
     *self
   }
 }
 
-impl<S> Copy for Subscribing<'_, S> {}
+impl<'h, S: 'h, St: Store<'h>> Copy for Subscribing<'h, S, St> {}
 
-impl<S> fmt::Debug for Subscribing<'_, S> {
+impl<'h, S: 'h, St: Store<'h>> fmt::Debug for Subscribing<'h, S, St> {
   /// The response stream's state and the source field's position, and no borrow of the document,
   /// for [`Phase`]'s `Debug`'s reason.
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2050,322 +2054,9 @@ struct Entry {
   state: Slotted,
 }
 
-/// Draft §6's executor, for a query, a mutation or a subscription.
-///
-/// See [the crate root](crate) for the shape, why it has that shape, and a worked example.
-///
-/// # What every public `&mut self` method owes, on two axes
-///
-/// ## Axis 1 — the release
-///
-/// A driver's call in is the first moment the executor learns that the *previous* call's borrows
-/// have ended: the [`FieldRequest`] it handed out is gone, so the arguments it carried can be
-/// retired, and the object value the last offer parked can be settled. Neither release can happen
-/// when the lend ends, because at that instant the driver still holds the borrow. **So every public
-/// method taking `&mut self` must call `on_entry` before it does anything else** — or discharge the
-/// same obligation another way and say which.
-///
-/// ## Axis 2 — the phase, which is now two axes
-///
-/// One *execution* is in one of three phases: **Idle** (`!started`), **Running**
-/// (`started && !delivered`), **Delivered** (`started && delivered`). A method is not owed a call
-/// in every one of them, and accepting a call from a phase where it cannot mean anything is not
-/// harmless — it is a success return for work that will never happen. A phase a method excludes has
-/// to be kept out by a flag test, or be impossible for a stated structural reason.
-///
-/// The **operation kind** is the second axis and it is outer: the private `Phase` slot — named
-/// rather than linked, being private, the way `request/error/mod.rs` names its own module header
-/// — says whether the executor is running a query, a mutation or a subscription, and for a
-/// subscription which [`ResponseStream`] state it is in. Draft §6.2.3's five entry points read it
-/// and the other nine do not, which is the column the last two rows of the table below add. The two
-/// axes are not the same question — a subscription's `Idle` is "between events", where a query's
-/// is "before the operation" — and collapsing them is how a machine ends up delivering an event's
-/// response into a stream that has already completed.
-///
-/// | method | discharge | execution phases | stream states | how the rest are kept out |
-/// |---|---|---|---|---|
-/// | [`start`](Executor::start) | `on_entry`, and then `reset` on every path that begins an operation — which retires the arguments and drops the whole slot vector, parked object included | all three | the three **endings** | tests the stream state and **refuses** an open one, because a `reset` would delete the §6.2.3.3 obligation before the driver could read it |
-/// | [`poll_resolve`](Executor::poll_resolve) | `on_entry` | Running | — | tests `started`; Delivered needs none, since delivery implies an empty ready chain and no live requests |
-/// | [`handle_resolved`](Executor::handle_resolved) | `on_entry` | Running | — | the [`ReqId`]'s epoch and generation — an id from another phase is stale and ignored |
-/// | [`handle_field_error`](Executor::handle_field_error) | `on_entry` | Running | — | the same id validation |
-/// | [`handle_field_error_with`](Executor::handle_field_error_with) | `on_entry` | Running | — | the same id validation, and a stale id hands the map back as `Stale` rather than recording anything |
-/// | [`poll_abandoned`](Executor::poll_abandoned) | `on_entry` | Running **and Delivered** | — | the abandoned count, which `reset` zeroes. Delivered is deliberate: `poll_response` does not withhold on abandoned entries, so this is how they are retired afterwards |
-/// | [`set_extensions`](Executor::set_extensions) | `on_entry` | Running | — | tests both flags and **refuses**, because a map accepted outside Running is one no response will ever carry |
-/// | [`take_extensions`](Executor::take_extensions) | `on_entry` | all three | — | — outside Running there is no map, and `None` is the truthful answer |
-/// | [`poll_response`](Executor::poll_response) | `on_entry` | Running | Streaming | tests both flags; the stream test is a **transition** rather than a guard — taking the result is what discharges a §6.2.3.2 ending recorded while the event was running |
-/// | [`handle_source_stream`](Executor::handle_source_stream) | `on_entry` | Idle | Creating | tests the stream state; Creating implies `!started`, since §6.2.3.1 begins no execution |
-/// | [`handle_source_event`](Executor::handle_source_event) | `on_entry` | Idle **and Delivered** | Streaming | tests the stream state, and Running is kept out by the conjunction of both flags — that pair *is* draft §6.2.3.2's ordering |
-/// | [`handle_source_complete`](Executor::handle_source_complete) | `on_entry` | all three | Streaming | tests the stream state; every execution phase is reachable when a source stream ends, including mid-event — and in Running the two flags decide whether the ending is *performed* or *recorded* |
-/// | [`handle_source_error`](Executor::handle_source_error) | `on_entry` | all three | Streaming | the same |
-/// | [`unsubscribe`](Executor::unsubscribe) | `on_entry` | all three | Creating **and** Streaming | tests the stream state; §6.2.3.3 may arrive at any moment, which is what cancellation is |
-///
-/// A row with no stream state performs no `Phase` test, and means the same thing under every
-/// operation kind. That is a claim about the code and it is checked as one, in both directions.
-///
-/// **Two rows read the slot without gating on it, and both arrived in the same review round.**
-/// `start` refuses the states it does not name, and `poll_response` performs a transition in the
-/// one it does. Neither is the column drifting: both are the claim it exists to make — that the
-/// method does not mean the same thing under every operation kind — and a row that read `Phase`
-/// while naming no state would fail the check either way.
-///
-/// ## What holds the table to the code
-///
-/// Two tests, and neither is sufficient alone — a table can be complete and wrong, and a release
-/// can be real and unlisted.
-/// `execute::tests::every_public_entry_point_declares_its_discharge_and_its_phases` derives the set
-/// of public `&mut self` methods from this file's own source and fails on one the table does not
-/// name, one whose body does not *open* with the discharge it claims, one whose declared flag tests
-/// are not the flag tests the body performs, an excluded phase with neither a guard nor a
-/// structural reason, or a row whose stream-state column disagrees with whether the body reads
-/// `Phase` at all.
-/// `execute::tests::every_public_entry_point_settles_the_previous_call` drives each of them with
-/// both lends open and fails on one that does not close them.
-///
-/// **Both axes are here because review found a defect on each, and they were one mistake.**
-/// `set_extensions` and `take_extensions` shipped without `on_entry`, so a driver could drop a
-/// `FieldRequest`, call one of them, and leave a handle open with nothing in the response to show
-/// for it. `set_extensions` then also accepted a map before `start` — which the next `start`
-/// dropped — and after delivery, where no response could carry it. The first table was complete
-/// along the release axis and blind along the phase one. The obligation had been written down for
-/// years, on `on_entry` itself, in a comment that even predicted which later phases would inherit
-/// it. Prose one level away from the decision is not a mechanism, and **a table is only as wide as
-/// its columns**: when a ninth entry point arrives, the failure to expect is not a missing row.
-///
-/// Five arrived, and the prediction held exactly. Draft §6.2.3's entry points are legal or illegal
-/// on a dimension the two flags cannot express — a subscription that has completed still has
-/// `started` and `delivered` saying whatever the last event left them saying — so the stream-state
-/// column is the third one, added with the rows rather than after them. It carries its own
-/// two-way check for the reason the other two do: a column whose entries nothing compares against
-/// the code is a list, and a list is what this table exists instead of.
-pub struct Executor<'a, S, V>
-where
-  V: Values,
-{
-  schema: &'a Schema,
-  document: &'a ExecutableDocument<S>,
-  /// The document's named fragments, indexed by name so that a spread costs a probe rather than a
-  /// scan of every definition.
-  ///
-  /// Indexed on the first fragment spread and **charged against
-  /// [`max_selection_visits`](Limits::max_selection_visits) when it is**, then kept across every
-  /// [`reset`](Self::reset). Indexing in the constructor instead made an executor built per
-  /// execution pay `executions × definitions` before any ceiling existed, and filling a table from
-  /// names the *document* chooses without charging for it is a hole a charged lookup does not
-  /// close. See `collect::Fragments`.
-  ///
-  /// The **table** survives a reset; the **charge** does not. Every operation pays the pass, and an
-  /// operation that finds the table already built pays exactly what building it would have cost, so
-  /// a request's answer does not depend on what this executor was asked before it. See
-  /// `collect::Fragments::build` for the retry that used to be admitted.
-  fragments: Fragments<'a, S>,
-  limits: Limits,
-  /// `__typename`'s symbol in this schema, resolved once so that `expand` recognises the
-  /// meta-field with an integer comparison rather than a name lookup per collected group.
-  ///
-  /// `None` means the schema never interned the name, which [`Schema::build`] cannot produce — it
-  /// interns all three meta-field names unconditionally. Treating it as "no meta-field here" keeps
-  /// the branch total instead of resting on that.
-  typename: Option<Sym>,
-  /// `__schema`'s and `__type`'s symbols, resolved once for the reason `typename` is, and `None`
-  /// under the same terms.
-  ///
-  /// `expand` compares a group against these before it asks whether the object is the query root
-  /// type, so two integer comparisons are all an ordinary field pays for them.
-  schema_field: Option<Sym>,
-  type_field: Option<Sym>,
-
-  slots: Vec<Slot<V::Value>>,
-  /// The greatest [`Slot::depth`] any position in `slots` carries.
-  ///
-  /// A high-water mark and not a scan, for the reason [`Slot::depth`] is a field and not a walk:
-  /// the only two places a position is created both know its depth as they write it, so keeping the
-  /// maximum costs one comparison and reading it costs nothing. It is what
-  /// [`Response::depth`](Response::depth) answers, and what lets a serialiser size a per-level
-  /// structure — one frame per open container — before it descends.
-  ///
-  /// **Over the positions this executor CREATED, which is not quite the positions a reader will
-  /// see.** Draft §6.4.4's discard marks a subtree and leaves it in place — that is the whole of
-  /// how it is cheap — so a chain that was built and then nulled still counts here while it renders
-  /// as a single `null`. Lowering it again would need the number of live positions at each depth,
-  /// which is a table on the executor's hot path; what it is instead is an upper bound, bounded in
-  /// turn by [`Limits::max_response_slots`] like the slab it is a fact about. `Response::depth`
-  /// says the same thing to a caller.
-  max_depth: u32,
-  meta: Vec<Meta<'a, S>>,
-  merged: Vec<&'a Field<S>>,
-  locations: Vec<SimpleSpan>,
-  interner: Interner,
-  /// Definitions the draft §6.1 operation lookup has read, over the executor's whole life.
-  ///
-  /// Counted for the reason `collect::Fragments`'s `walked` is: the lookup charges one unit before
-  /// each definition it reads, so the budget and the read count agree by construction and a
-  /// version that charged *after* the read — or charged the slice length and then walked it —
-  /// would agree with itself just as well. Only a count taken at the read itself can say a refused
-  /// lookup read nothing.
-  #[cfg(test)]
-  operation_definitions_walked: u64,
-  errors: Vec<Row>,
-  /// Draft §7.1.6's per-error `extensions` maps, which a [`Row`] indexes by position.
-  ///
-  /// # A side table, so the error that carries no map pays for none
-  ///
-  /// [`Row`] holds a `u32` index here rather than a map, with `NONE` for none. Every error the
-  /// executor raises, and every driver error reported without a map, is therefore four bytes and no
-  /// allocation, which is the property `error.rs`'s header keeps for messages; only
-  /// [`handle_field_error_with`](Self::handle_field_error_with) pushes, and only for the error it
-  /// records.
-  ///
-  /// # It lives and dies with the rows
-  ///
-  /// A map is the response's — [`Error::extensions`] reads it — and not the tree's, so it is
-  /// released the way `extensions` is: by name, in `reset`, at the next `start` or source event, or
-  /// with the executor. A row whose position draft §6.4.4 later discards is still a row, so its map
-  /// is still read and is kept with it. `restore` truncates this with the rows, which a refused
-  /// expansion cannot in fact reach, for the reason [`Mark`] gives.
-  ///
-  /// Each map arrived re-checked against this executor's two extension ceilings and with its
-  /// allocations re-derived, so what this holds is bounded by `max_response_slots` maps of bounded
-  /// size — [`Limits::max_extension_entries`] states the product.
-  error_extensions: Vec<Extensions<V::Value>>,
-  /// The draft §7.1.7 *Extensions* entry for this operation, or `None` when the response has none.
-  ///
-  /// # `proto` owns the top level, the driver owns every value under it
-  ///
-  /// §7.1.7 makes one structural demand — "if set, must have a map as its value" — and then stops:
-  /// "there are no additional restrictions on its contents". Those two clauses draw the seam. The
-  /// top level is where the specification requires a shape, so `Extensions` owns it and the illegal
-  /// shapes cannot be written; everything below is representation, so each value is one `V::Value`
-  /// the driver hands over and nothing here reads.
-  ///
-  /// This was an opaque `V::Value` for the whole entry first, and review corrected it. That version
-  /// let safe driver code reach a `Response` carrying `"extensions": null` with no error anywhere,
-  /// and `proto` could not detect it: `Values` has no `is_map`, and must not grow one, because each
-  /// of its methods discharges a numbered draft §6 step. `extensions.rs` carries the full argument
-  /// and prices the container.
-  ///
-  /// # It is released like an argument, not like a slot
-  ///
-  /// The response *tree* releases its values by being cleared, and this one is not in the tree, so
-  /// `reset` drops it by name. A value in it may be a wasm or FFI handle — `scratch_args` carries
-  /// that argument at length — and one kept past the operation it belongs to holds open whatever it
-  /// names.
-  extensions: Option<Extensions<V::Value>>,
-
-  inflight: Vec<Entry>,
-  epoch: u64,
-  free: u32,
-  live: u32,
-  abandoned: u32,
-  abandon_cursor: u32,
-
-  ready_head: u32,
-  ready_tail: u32,
-
-  /// The one object whose last reader departed during the offer being returned, or [`NONE`].
-  ///
-  /// `poll_resolve` cannot transition that object on the spot: the `FieldRequest` it is about to
-  /// return borrows the very value the transition would drop. So the slot is parked here and every
-  /// entry point settles it before doing anything else — the discipline `retire_arguments` already
-  /// implements, for the same reason, because the executor first learns a lend has ended when the
-  /// driver calls back in.
-  ///
-  /// One cell is enough: an offer takes one slot out of Ready, so at most one parent can reach zero
-  /// per offer.
-  deferred: u32,
-
-  /// The next top-level field draft §6.2.2's serial rule is withholding, or [`NONE`].
-  ///
-  /// # It is the ready chain, cut
-  ///
-  /// A mutation's root expands exactly as a query's does and enqueues every top-level field;
-  /// [`withhold_serial`](Self::withhold_serial) then severs the chain after its head. The withheld
-  /// fields keep their `next_ready` links — they are still a list, just not one `ready_head`
-  /// reaches — and [`release_serial`](Self::release_serial) splices one back each time the previous
-  /// field's subtree is complete or cancelled. That is the whole of serial execution: no queue is
-  /// allocated, no flag is consulted, and no ordering contract is handed to a driver, because
-  /// `poll_resolve` cannot offer what is not on the chain.
-  ///
-  /// # The cost, because this is where the product would have been
-  ///
-  /// A splice is one link and the cursor only moves forward, so a mutation of `M` top-level fields
-  /// spends `M` steps over the whole operation however many positions the driver's answers build.
-  /// The shape being avoided is the obvious implementation: deciding *which field is next* by
-  /// scanning the root's children, or *whether the previous subtree is done with* by walking it.
-  /// Either is paid once per offer — and offers are the **driver's** quantity while `M` and the
-  /// subtree's shape are the **document's**, which is the product [`Limits`] refuses to meet a
-  /// fourth time. There is no ceiling here because there is no product: `release_serial` reads two
-  /// counters and follows one link. `serial_steps` is what keeps that measured rather than claimed.
-  serial_next: u32,
-
-  /// Links [`release_serial`](Self::release_serial) has followed, over this executor's whole life.
-  ///
-  /// Counted for the reason `collect::Fragments::compares` is. A serial gate that costs `M` and one
-  /// that costs `M` per offer produce the same response, so no assertion on a response separates
-  /// them and a clock is not a gate.
-  serial_steps: u64,
-
-  /// Which of draft §6.2's three operations is running. See [`Phase`].
-  ///
-  /// The at-most-one operation-kind slot, and the *outer* of the executor's two phase axes: this
-  /// says which operation, and `started`/`delivered` say where one execution of it has got to. For
-  /// a query or a mutation the two collapse — there is exactly one execution — and for a
-  /// subscription they do not, which is the whole of draft §6.2.3.2 inside this machine.
-  phase: Phase<'a, S>,
-
-  /// Whether an execution is running: one query, one mutation, or **one draft §6.2.3.2 event**.
-  ///
-  /// It is per *execution* and not per operation, which is what lets a subscription reuse every
-  /// other field here unchanged. A subscription's `start` leaves this `false` — §6.2.3.1 begins no
-  /// execution, so there is nothing for `poll_resolve` to offer and nothing for `poll_response` to
-  /// deliver — and each `handle_source_event` sets it, exactly as `start` does for the other two.
-  started: bool,
-  /// Whether the running execution's response has been taken.
-  ///
-  /// For a query or a mutation this is terminal. For a subscription it is the intake gate: it is
-  /// what makes `handle_source_event` refuse while the previous event's draft §7.1.1 execution
-  /// result is still undelivered, and the next accepted event clears it by resetting.
-  delivered: bool,
-
-  /// Everything one draft §6.3 collection reuses from the last. See `collect::Scratch`.
-  scratch: Scratch<'a, S>,
-  scratch_sets: Vec<&'a SelectionSet<S>>,
-  /// What is left of [`Limits::max_selection_visits`] for this operation.
-  visits: Visits,
-  /// Draft §6.4.1's surviving arguments, for the one request `poll_resolve` is offering.
-  ///
-  /// The only driver values the executor owns that are not part of the response at all, and so not
-  /// released by the response tree — nor are `extensions` and `error_extensions`, which *are* part
-  /// of the response and still outside the tree. Those three are the executor's only values that
-  /// have to be dropped by name.
-  ///
-  /// An [`ArgumentSource::Variable`] carries the very value §6.4.1 checked rather than the name to
-  /// look it up by — see that variant for why it must — which makes this vector the owner of a
-  /// `V::Value` that may be a wasm or FFI handle, and a handle held past the position it was
-  /// checked for holds open whatever it names.
-  ///
-  /// It has exactly one reader, and [`retire_arguments`](Self::retire_arguments) is what that
-  /// buys.
-  scratch_args: Vec<Argument<'a, S, V::Value>>,
-  /// How deep into each written argument's spelling draft §6.4.1's scan has already been charged,
-  /// in [`byte_units`](crate::collect::byte_units), parallel to the entries the scan has admitted.
-  ///
-  /// **A high-water mark per entry, because the scan reads one entry once per *declared*
-  /// argument.** The entry's opening unit is taken once — that is what `paid` counts — and the
-  /// runs past it are taken as a comparison reaches them and never again, so the ledger reads the
-  /// deepest prefix of each written spelling that any comparison examined. Charging each
-  /// comparison in full instead would put the schema's argument count into the caller's ledger a
-  /// second time: sixty-four declared names sharing an eight-byte prefix with sixty-four written
-  /// ones of the same length is 4,096 full comparisons at one position, and
-  /// [`max_response_slots`](Limits::max_response_slots) admits `2^20` positions.
-  ///
-  /// Cleared with `scratch_args` at every coercion, so it is one field's population and never an
-  /// operation's.
-  arg_prefix: Vec<u32>,
-}
-
 impl<'a, S, V> Executor<'a, S, V>
 where
-  S: AsRef<[u8]>,
+  S: AsRef<[u8]> + 'a,
   V: Values,
 {
   /// Creates an executor over a validated document and the schema it was validated against.
@@ -2388,47 +2079,16 @@ where
     document: &'a ExecutableDocument<S>,
     limits: Limits,
   ) -> Self {
-    Self {
-      schema,
-      document,
-      scratch: Scratch::default(),
-      fragments: Fragments::new(document),
-      limits,
-      typename: schema.sym(builtin::TYPENAME_FIELD.as_bytes()),
-      schema_field: schema.sym(builtin::SCHEMA_FIELD.as_bytes()),
-      type_field: schema.sym(builtin::TYPE_FIELD.as_bytes()),
-      slots: Vec::new(),
-      max_depth: 0,
-      meta: Vec::new(),
-      merged: Vec::new(),
-      locations: Vec::new(),
-      interner: Interner::new(limits.max_interned_bytes.get()),
-      #[cfg(test)]
-      operation_definitions_walked: 0,
-      errors: Vec::new(),
-      error_extensions: Vec::new(),
-      extensions: None,
-      inflight: Vec::new(),
-      epoch: 0,
-      free: NONE,
-      live: 0,
-      abandoned: 0,
-      abandon_cursor: 0,
-      ready_head: NONE,
-      ready_tail: NONE,
-      phase: Phase::Idle,
-      started: false,
-      delivered: false,
-      scratch_sets: Vec::new(),
-      deferred: NONE,
-      serial_next: NONE,
-      serial_steps: 0,
-      visits: Visits::new(limits.max_selection_visits.get()),
-      scratch_args: Vec::new(),
-      arg_prefix: Vec::new(),
-    }
+    Self::from_holder(Borrowed::new(schema, document), limits)
   }
+}
 
+impl<'h, S, V, H> Executor<'h, S, V, H>
+where
+  S: AsRef<[u8]> + 'h,
+  V: Values,
+  H: Hold<'h, S>,
+{
   /// Begins draft §6.2.1 `ExecuteQuery`, §6.2.2 `ExecuteMutation` or §6.2.3 `Subscribe` on `root`,
   /// which is their `initialValue`.
   ///
@@ -2507,212 +2167,65 @@ where
     operation: Option<&str>,
     root: V::Value,
   ) -> Result<(), StartError> {
-    self.on_entry();
+    let (holder, state) = self.split();
+    state.on_entry();
     // Before the reset, because the reset is what would destroy the evidence. `on_entry` above is
     // the discharge every entry point owes; this refusal performs no state change of its own, so
     // "settle the previous call before doing anything else" still holds over it.
-    if let Phase::Subscription(Subscribing { stage, .. }) = self.phase
+    if let Phase::Subscription(Subscribing { stage, .. }) = state.phase
       && stage.published().is_open()
     {
       return Err(StartError::ResponseStreamOpen);
     }
-    self.reset();
-    let op = self.operation_definition(operation)?;
+    state.reset();
+    let op = state.operation_definition(holder, operation)?;
     // Enumerated rather than tested with `is_query()`, so that a fourth operation keyword would be
     // a compile error here instead of an operation silently executed as a query.
-    let (set, operation, missing) = match op {
-      OperationDefinition::Shorthand(set) => (set, RootOperation::Query, StartError::NoQueryRoot),
+    let (operation, missing) = match &*op {
+      OperationDefinition::Shorthand(_) => (RootOperation::Query, StartError::NoQueryRoot),
       OperationDefinition::Named(named) => match named.operation_type() {
-        OperationType::Query(_) => (
-          named.selection_set(),
-          RootOperation::Query,
-          StartError::NoQueryRoot,
-        ),
-        OperationType::Mutation(_) => (
-          named.selection_set(),
-          RootOperation::Mutation,
-          StartError::NoMutationRoot,
-        ),
-        OperationType::Subscription(_) => (
-          named.selection_set(),
-          RootOperation::Subscription,
-          StartError::NoSubscriptionRoot,
-        ),
+        OperationType::Query(_) => (RootOperation::Query, StartError::NoQueryRoot),
+        OperationType::Mutation(_) => (RootOperation::Mutation, StartError::NoMutationRoot),
+        OperationType::Subscription(_) => {
+          (RootOperation::Subscription, StartError::NoSubscriptionRoot)
+        }
       },
     };
-    let root_type = self.schema.root(operation).ok_or(missing)?;
+    let set = H::store(
+      H::project(
+        op,
+        |op| match op {
+          OperationDefinition::Shorthand(set) => set,
+          OperationDefinition::Named(named) => named.selection_set(),
+        },
+        TOKEN,
+      ),
+      TOKEN,
+    );
+    let root_type = H::get(holder.schema(TOKEN), TOKEN)
+      .root(operation)
+      .ok_or(missing)?;
 
     // Draft §6.2.3.1 begins no execution: `CreateSourceEventStream` collects and coerces, and the
     // first thing that could be resolved belongs to the first *event*. Leaving the flag false is
     // what makes `poll_resolve` and `poll_response` answer `None` while the stream is being
     // created, without either of them learning about subscriptions.
-    self.started = operation != RootOperation::Subscription;
-    let collected = self.root_selection_set(ctx, root_type, set, root);
+    state.started = operation != RootOperation::Subscription;
+    let collected = state.root_selection_set(holder, ctx, root_type, set, root);
     match operation {
-      RootOperation::Query => self.phase = Phase::Query,
+      RootOperation::Query => state.phase = Phase::Query,
       RootOperation::Mutation => {
         // Draft §6.2.2 runs the top-level selection set serially. The expansion above enqueued
         // every top-level field, exactly as a query's does; this takes all but the first back off
         // the chain.
-        self.withhold_serial();
-        self.phase = Phase::Mutation;
+        state.withhold_serial();
+        state.phase = Phase::Mutation;
       }
       RootOperation::Subscription => {
-        self.create_source_event_stream(ctx, set, root_type, collected)?
+        state.create_source_event_stream(holder, ctx, set, root_type, collected)?
       }
     }
     Ok(())
-  }
-
-  /// Draft §6.2.3.1 `CreateSourceEventStream` steps 5 to 8, over the root expansion `start` has
-  /// just run.
-  ///
-  /// Steps 1 to 4 are the caller's — the root type, the top level selection set, and `CollectFields`
-  /// — because they are the same four things a query's `start` does and are done by the same code.
-  /// Step 9 `ResolveFieldEventStream` is the **driver's**: it is a resolver call, and this crate
-  /// never makes one.
-  ///
-  /// # Step 5 counts collected entries, and so does this
-  ///
-  /// "If {collectedFieldsMap} does not have exactly one entry, raise a *request error*." The entry
-  /// count is `collected`, taken from the collection itself, and it is deliberately not
-  /// "how many child positions did the expansion create": `expand` skips a group whose field the
-  /// schema does not define — omitting the key being the only response that cannot invent one — so
-  /// `{ undefinedField newMessage }` creates one position out of **two** collected entries, and a
-  /// count of positions would accept a document step 5 refuses.
-  ///
-  /// # Every refusal resets first
-  ///
-  /// [`start`](Executor::start) promises that a refusal leaves the executor holding nothing, and
-  /// these refusals happen *after* the root value has been stored and the root selection set
-  /// expanded. So each of them resets before returning, which releases the `initialValue`, the
-  /// throwaway tree, and any argument coercion had already pushed. Without it a refused
-  /// subscription would leave a driver handle alive with no operation to release it.
-  fn create_source_event_stream(
-    &mut self,
-    ctx: &mut V,
-    set: &'a SelectionSet<S>,
-    root: TypeId,
-    collected: usize,
-  ) -> Result<(), StartError> {
-    let source = match self.one_source_field(collected) {
-      Ok(source) => source,
-      Err(refusal) => {
-        self.reset();
-        return Err(refusal);
-      }
-    };
-    // Step 8. Its failure is a *request* error here and a field error everywhere else in draft §6,
-    // for the reason `SourceFieldArguments` gives: there is no response yet to null a field in.
-    //
-    // **Two failures, two refusals.** The row `coerce_arguments` recorded is about to be discarded
-    // by the `reset`, so whatever a caller is going to learn has to be read off the return value
-    // before it — which is why `Coercion::Refused` carries the ceiling rather than leaving it to be
-    // fetched from a ledger the next line replaces. A valid subscription that ran out of budget is
-    // not a subscription with a bad argument, and it used to be told it was.
-    match self.coerce_arguments(ctx, source) {
-      Coercion::Coerced => {}
-      Coercion::FieldError => {
-        self.reset();
-        return Err(StartError::SourceFieldArguments);
-      }
-      Coercion::Refused(limit) => {
-        self.reset();
-        return Err(StartError::SourceFieldArgumentBudget(limit));
-      }
-    }
-    // The root still holds the `initialValue` and `scratch_args` holds step 8's answer, and both
-    // are lent by `source_field` for as long as this state lasts. `on_entry` is what would
-    // otherwise retire the second of them, and it does not while the stream is `Creating`.
-    //
-    // **There is deliberately no assertion here, and it is a repair rather than an omission.** One
-    // was written — that the root is still `State::Object` — and it duplicated `source_field`'s
-    // own `unreachable!`, which covers the identical condition unconditionally and at the reader.
-    // A duplicate check one step earlier on the same path is not free: measured, it *moved* where
-    // two planted faults fired. Accepting `__typename` as a source field leaves the root expired,
-    // and accepting two collected entries leaves it holding two children — both tripped the new
-    // line rather than the checks that own them, so the step 5 count's own gate went green under a
-    // fault it exists to catch. Put the guard where the value is read, once.
-    self.phase = Phase::Subscription(Subscribing {
-      stage: Stage::Creating,
-      set,
-      root,
-      source,
-    });
-    Ok(())
-  }
-
-  /// Draft §6.2.3.1 steps 5 to 7: the position of the one source field, or why there is not one.
-  fn one_source_field(&self, collected: usize) -> Result<u32, StartError> {
-    // A refused collection has no `collectedFieldsMap` to count at all, so it is answered before
-    // the count rather than through it. `expand` records its refusal as a field error at the root
-    // and §6.4.4 discards it, which is the flag read here.
-    if self.slots[0].discarded {
-      return Err(StartError::SourceSelectionRefused);
-    }
-    if collected != 1 {
-      return Err(StartError::NoSourceField);
-    }
-    let source = self.slots[0].first_child;
-    // Two shapes reach this with one collected entry and no field to resolve: the schema does not
-    // define the field, so `expand` created no position for it; and draft §4.4's `__typename`,
-    // which the executor answers itself and never enqueues. §5.2.3.1 rules the second one out by
-    // name — the single entry "must not be an introspection field".
-    if source == NONE || !matches!(self.slots[source as usize].state, State::Ready) {
-      return Err(StartError::NoSourceField);
-    }
-    Ok(source)
-  }
-
-  /// Pushes the root position over `value` and runs draft §6.3 on `set`, returning how many entries
-  /// the collection produced.
-  ///
-  /// Everything `start` does once for a query or a mutation, and once **per source event** for a
-  /// subscription: draft §6.2.3.2's `ExecuteSubscriptionEvent` is `ExecuteRootSelectionSet` over
-  /// the same operation with the event as `initialValue`, so an event's execution is this
-  /// executor's ordinary one and §6.2.3 adds no execution code at all.
-  ///
-  /// The caller has already `reset`, which is what makes each event pay the same ceilings as the
-  /// first. See [`handle_source_event`](Executor::handle_source_event).
-  fn root_selection_set(
-    &mut self,
-    ctx: &mut V,
-    root_type: TypeId,
-    set: &'a SelectionSet<S>,
-    value: V::Value,
-  ) -> usize {
-    let root_ty = PackedType::named(self.schema.type_def(root_type).name(), root_type);
-    self.slots.push(Slot::new(
-      NONE,
-      // Draft §7.1.2's path of the root is the empty one, so its depth is zero and every depth
-      // under it is counted from here — see `push_child`, the only other place the number is set.
-      0,
-      Key::Root,
-      root_ty,
-      State::Object(PendingObject {
-        value,
-        ty: root_type,
-        // `expand` writes the real count on its way out, and does so for the root through the very
-        // same path it uses for every other object — which is why the root needed no special case.
-        pending: 0,
-      }),
-    ));
-    self.meta.push(Meta {
-      field: None,
-      merged: FlatRun { start: 0, len: 0 },
-      locations: FlatRun { start: 0, len: 0 },
-      parent_type: root_type,
-      field_sym: self.schema.type_def(root_type).name(),
-    });
-
-    self.scratch_sets.clear();
-    self.scratch_sets.push(set);
-    let entries = self.expand(ctx, 0);
-    // Draft §4's `__schema` and `__type` are answered here, whole, when the root is the query root
-    // type — so a root selection that is nothing else is complete before `start` returns, with
-    // nothing on the ready chain, exactly as a `__typename`-only one is.
-    self.introspect(ctx, 0, root_type);
-    entries
   }
 
   /// Returns the next field the driver must resolve, or `None`.
@@ -2724,23 +2237,24 @@ where
   ///
   /// Draft §6.4.1 runs *here*, before the request is handed out, so an argument the specification
   /// rejects becomes a field error and its field is never offered at all.
-  pub fn poll_resolve(&mut self, ctx: &mut V) -> Option<FieldRequest<'_, 'a, S, V::Value>> {
-    self.on_entry();
-    if !self.started {
+  pub fn poll_resolve(&mut self, ctx: &mut V) -> Option<FieldRequest<'_, 'h, S, V::Value, H>> {
+    let (holder, state) = self.split();
+    state.on_entry();
+    if !state.started {
       return None;
     }
     let found = loop {
       // Draft §6.2.2's next top-level field becomes available the moment the previous one's subtree
       // is complete or cancelled, and this is where that is noticed. A no-op for a query, and for a
       // mutation with work still outstanding that could reach the response.
-      self.release_serial();
-      if self.live + self.abandoned >= self.limits.max_in_flight.get() {
+      state.release_serial();
+      if state.live + state.abandoned >= state.limits.max_in_flight.get() {
         break None;
       }
-      let Some(slot) = self.pop_ready() else {
+      let Some(slot) = state.pop_ready() else {
         break None;
       };
-      if self.discarded(slot) {
+      if state.discarded(slot) {
         // No decrement, and the reason is load-bearing rather than an omission. A slot on the ready
         // chain carrying the flag always has a flagged parent: a chain slot is flagged only by a
         // discard rooted at itself or an ancestor, and it cannot be its own root, because the only
@@ -2748,7 +2262,7 @@ where
         // parent was flagged with it — its state is already `Null`, holding no value and no count.
         continue;
       }
-      if self.coerce_arguments(ctx, slot) == Coercion::Coerced {
+      if state.coerce_arguments(holder, ctx, slot) == Coercion::Coerced {
         break Some(slot);
       }
       // Argument coercion raised a field error, which nulled the field and may have nulled an
@@ -2760,32 +2274,32 @@ where
       //
       // This candidate left Ready without ever being offered, so it is a read that will not happen.
       // Nothing borrows the parent's value here, so the expiry is immediate rather than parked.
-      let parent = self.slots[slot as usize].parent;
-      self.child_departed(parent, false);
+      let parent = state.slots[slot as usize].parent;
+      state.child_departed(parent, false);
     };
     let Some(slot) = found else {
       // Withholding is not offering, so there is no `FieldRequest` to read `scratch_args` and the
       // last candidate coerced must not leave its values in it. The reachable case is a field whose
       // draft §6.4.1 raised on one argument after earlier ones had already been checked and pushed.
-      self.retire_arguments();
+      state.retire_arguments();
       return None;
     };
 
-    let id = self.acquire(slot);
-    self.slots[slot as usize].state = State::InFlight;
+    let id = state.acquire(slot);
+    state.slots[slot as usize].state = State::InFlight;
 
     // The offered child is this parent's last read if the count reaches zero — but the request
     // returned below borrows the value, so the expiry is parked for the next call in rather than
     // done here.
-    let parent = self.slots[slot as usize].parent;
-    self.child_departed(parent, true);
+    let parent = state.slots[slot as usize].parent;
+    state.child_departed(parent, true);
 
-    let meta = &self.meta[slot as usize];
+    let meta = &state.meta[slot as usize];
     let FlatRun { start, len } = meta.merged;
     let field = meta
       .field
       .expect("only the root has no field, and it is never ready");
-    let parent_value = match &self.slots[parent as usize].state {
+    let parent_value = match &state.slots[parent as usize].state {
       State::Object(PendingObject { value, .. }) => value,
       // Enumerated rather than a `_`, and that is a decision. A wildcard here would have absorbed
       // `Expanded` silently and handed the driver a `parent_value` from a different object; the
@@ -2815,21 +2329,23 @@ where
       | State::MetaObject(_)
       | State::MetaLeaf(_) => unreachable!("a field slot's parent is an object"),
     };
-    Some(FieldRequest {
+    Some(FieldRequest::new(
       id,
-      schema: self.schema,
-      slots: &self.slots,
-      names: self.interner.names(),
-      name_spans: self.interner.spans(),
+      holder.lend(TOKEN),
+      H::get(holder.schema(TOKEN), TOKEN),
+      &state.slots,
+      state.interner.names(),
+      state.interner.spans(),
       slot,
       field,
-      merged: &self.merged[start as usize..(start + len) as usize],
-      field_sym: meta.field_sym,
-      parent_type: meta.parent_type,
+      &state.merged[start as usize..(start + len) as usize],
+      meta.field_sym,
+      meta.parent_type,
       parent_value,
-      field_type: self.slots[slot as usize].ty,
-      arguments: &self.scratch_args,
-    })
+      state.slots[slot as usize].ty,
+      &state.scratch_args,
+      TOKEN,
+    ))
   }
 
   /// Supplies the value of a field, running draft §6.4.3 `CompleteValue` on it.
@@ -2865,15 +2381,16 @@ where
   /// the resolver's value into [`Values::coerce_leaf`](super::Values::coerce_leaf), and the value
   /// that comes back is what the position then owns.
   pub fn handle_resolved(&mut self, ctx: &mut V, id: ReqId, value: V::Value) {
-    self.on_entry();
-    let Some(slot) = self.release(id) else {
+    let (holder, state) = self.split();
+    state.on_entry();
+    let Some(slot) = state.release(id) else {
       return;
     };
-    if self.discarded(slot) {
+    if state.discarded(slot) {
       return;
     }
-    let ty = self.slots[slot as usize].ty;
-    self.complete(ctx, slot, ty, value);
+    let ty = state.slots[slot as usize].ty;
+    state.complete(holder, ctx, slot, ty, value);
   }
 
   /// Reports that resolving a field raised a field error (draft §6.4.2).
@@ -2885,15 +2402,16 @@ where
   /// for it. [`handle_field_error_with`](Executor::handle_field_error_with) is the same report with
   /// a map.
   pub fn handle_field_error(&mut self, id: ReqId, message: &str) {
-    self.on_entry();
-    let Some(slot) = self.release(id) else {
+    let (_, state) = self.split();
+    state.on_entry();
+    let Some(slot) = state.release(id) else {
       return;
     };
-    if self.discarded(slot) {
+    if state.discarded(slot) {
       return;
     }
-    let raw = self.resolver_error(message);
-    self.fail(slot, raw);
+    let raw = state.resolver_error(message);
+    state.fail(slot, raw);
   }
 
   /// Reports that resolving a field raised a field error (draft §6.4.2), with a draft §7.1.6
@@ -2973,31 +2491,32 @@ where
     message: &str,
     mut extensions: Extensions<V::Value>,
   ) -> Result<(), UnattachedExtensions<V::Value>> {
-    self.on_entry();
-    let Some(slot) = self.release(id) else {
+    let (_, state) = self.split();
+    state.on_entry();
+    let Some(slot) = state.release(id) else {
       return Err(UnattachedExtensions::Stale(extensions));
     };
-    if self.discarded(slot) {
+    if state.discarded(slot) {
       return Err(UnattachedExtensions::Stale(extensions));
     }
-    let raw = self.resolver_error(message);
+    let raw = state.resolver_error(message);
     // The re-check `set_extensions` performs, against this executor's ceilings rather than the
     // ones the map was built under. A refusal still records the error; only the map goes back.
-    if extensions.len() as u64 > u64::from(self.limits.max_extension_entries.get())
-      || u64::from(extensions.key_bytes()) > u64::from(self.limits.max_extension_key_bytes.get())
+    if extensions.len() as u64 > u64::from(state.limits.max_extension_entries.get())
+      || u64::from(extensions.key_bytes()) > u64::from(state.limits.max_extension_key_bytes.get())
     {
-      self.fail(slot, raw);
+      state.fail(slot, raw);
       return Err(UnattachedExtensions::TooLarge(extensions));
     }
     // After the refusal, so a map this call is not going to keep is not reallocated on its way
     // back out to the driver.
-    extensions.shrink_to_ceiling(self.limits.max_extension_entries.get());
+    extensions.shrink_to_ceiling(state.limits.max_extension_entries.get());
     // Exact: a map is pushed only here and only for the row recorded below, a row's position is
     // failed at most once, and positions are bounded by `max_response_slots` — so the index is
     // below the slot count and never `NONE`.
-    let index = self.error_extensions.len() as u32;
-    self.error_extensions.push(extensions);
-    self.fail_with(slot, raw, index);
+    let index = state.error_extensions.len() as u32;
+    state.error_extensions.push(extensions);
+    state.fail_with(slot, raw, index);
     Ok(())
   }
 
@@ -3023,20 +2542,21 @@ where
   ///
   /// Answering a retired request afterwards is harmless: the id is stale and ignored.
   pub fn poll_abandoned(&mut self) -> Option<ReqId> {
-    self.on_entry();
-    if self.abandoned == 0 {
+    let (_, state) = self.split();
+    state.on_entry();
+    if state.abandoned == 0 {
       return None;
     }
-    let len = self.inflight.len() as u32;
+    let len = state.inflight.len() as u32;
     for offset in 0..len {
-      let index = (self.abandon_cursor + offset) % len;
-      if self.inflight[index as usize].state == Slotted::Abandoned {
-        self.abandon_cursor = (index + 1) % len;
-        let generation = self.inflight[index as usize].generation;
-        self.release_entry(index);
-        self.abandoned -= 1;
+      let index = (state.abandon_cursor + offset) % len;
+      if state.inflight[index as usize].state == Slotted::Abandoned {
+        state.abandon_cursor = (index + 1) % len;
+        let generation = state.inflight[index as usize].generation;
+        state.release_entry(index);
+        state.abandoned -= 1;
         return Some(ReqId {
-          epoch: self.epoch,
+          epoch: state.epoch,
           index,
           generation,
         });
@@ -3051,7 +2571,7 @@ where
   /// against: `Extensions::new(executor.limits())`.
   #[inline]
   pub const fn limits(&self) -> &Limits {
-    &self.limits
+    &self.split_ref().1.limits
   }
 
   /// Attaches the draft §7.1.7 *Extensions* map to the response this operation will produce, and
@@ -3148,22 +2668,23 @@ where
     &mut self,
     mut extensions: Extensions<V::Value>,
   ) -> Result<Option<Extensions<V::Value>>, SetExtensionsError<V::Value>> {
-    self.on_entry();
-    if !self.started {
+    let (_, state) = self.split();
+    state.on_entry();
+    if !state.started {
       return Err(SetExtensionsError::NoOperation(extensions));
     }
-    if self.delivered {
+    if state.delivered {
       return Err(SetExtensionsError::AlreadyDelivered(extensions));
     }
-    if extensions.len() as u64 > u64::from(self.limits.max_extension_entries.get())
-      || u64::from(extensions.key_bytes()) > u64::from(self.limits.max_extension_key_bytes.get())
+    if extensions.len() as u64 > u64::from(state.limits.max_extension_entries.get())
+      || u64::from(extensions.key_bytes()) > u64::from(state.limits.max_extension_key_bytes.get())
     {
       return Err(SetExtensionsError::TooLarge(extensions));
     }
     // After the refusals, so a map this call is not going to keep is not reallocated on its way
     // back out to the driver.
-    extensions.shrink_to_ceiling(self.limits.max_extension_entries.get());
-    Ok(self.extensions.replace(extensions))
+    extensions.shrink_to_ceiling(state.limits.max_extension_entries.get());
+    Ok(state.extensions.replace(extensions))
   }
 
   /// Removes the draft §7.1.7 *Extensions* map, returning it, so that the response carries no such
@@ -3181,8 +2702,9 @@ where
   /// An entry point, on the same terms as [`set_extensions`](Executor::set_extensions).
   #[inline]
   pub fn take_extensions(&mut self) -> Option<Extensions<V::Value>> {
-    self.on_entry();
-    self.extensions.take()
+    let (_, state) = self.split();
+    state.on_entry();
+    state.extensions.take()
   }
 
   /// Returns the finished response, once nothing that could still change it is outstanding.
@@ -3216,17 +2738,18 @@ where
   /// keeps them off both on purpose. A response delivered over them would be missing a field the
   /// document asked for, with no error to say so, so this releases the next one before it decides.
   pub fn poll_response(&mut self) -> Option<Response<'_, V::Value>> {
-    self.on_entry();
-    if !self.started || self.delivered {
+    let (holder, state) = self.split();
+    state.on_entry();
+    if !state.started || state.delivered {
       return None;
     }
-    self.drain_ready();
+    state.drain_ready();
     // A mutation with fields still withheld is not finished, even though none of them is on the
     // chain. Releasing here rather than testing the cursor keeps one decision point: the same code
     // that consumes the cursor is the code that retires it, so a mutation whose root draft §6.4.4
     // nulled ends instead of stalling on fields that can no longer be part of any response.
-    self.release_serial();
-    if self.live > 0 || self.ready_head != NONE {
+    state.release_serial();
+    if state.live > 0 || state.ready_head != NONE {
       return None;
     }
     // Invariant: at delivery no object value is still held — every one has expired on the success
@@ -3239,7 +2762,7 @@ where
     // path, which stays unconditional because *there* the alternative is handing a resolver the
     // wrong object's value.
     debug_assert!(
-      !self
+      !state
         .slots
         .iter()
         .any(|slot| matches!(slot.state, State::Object(_))),
@@ -3251,7 +2774,7 @@ where
     // `node` would render as a `null` nothing in `errors` accounts for. Debug-only, for the reason
     // the assertion above is.
     debug_assert!(
-      !self
+      !state
         .slots
         .iter()
         .any(|slot| matches!(slot.state, State::MetaField(_) | State::MetaObject(_))),
@@ -3269,26 +2792,26 @@ where
       set,
       root,
       ..
-    }) = self.phase
+    }) = state.phase
     {
-      self.phase = Phase::Subscription(Subscribing {
+      state.phase = Phase::Subscription(Subscribing {
         stage: ending.ended(),
         set,
         root,
         source: NONE,
       });
     }
-    self.delivered = true;
+    state.delivered = true;
     Some(Response {
-      schema: self.schema,
-      slots: &self.slots,
-      depth: self.max_depth,
-      names: self.interner.names(),
-      name_spans: self.interner.spans(),
-      locations: &self.locations,
-      errors: &self.errors,
-      error_extensions: &self.error_extensions,
-      extensions: self.extensions.as_ref(),
+      schema: H::get(holder.schema(TOKEN), TOKEN),
+      slots: &state.slots,
+      depth: state.max_depth,
+      names: state.interner.names(),
+      name_spans: state.interner.spans(),
+      locations: &state.locations,
+      errors: &state.errors,
+      error_extensions: &state.error_extensions,
+      extensions: state.extensions.as_ref(),
     })
   }
 
@@ -3311,7 +2834,7 @@ where
   /// settles nothing, because it lends nothing.
   #[inline]
   pub const fn response_stream(&self) -> Option<ResponseStream> {
-    match self.phase {
+    match self.split_ref().1.phase {
       Phase::Idle | Phase::Query | Phase::Mutation => None,
       Phase::Subscription(Subscribing { stage, .. }) => Some(stage.published()),
     }
@@ -3342,36 +2865,39 @@ where
   /// values are still where step 8 left them, and `on_entry` does not retire them while the stream
   /// is `Creating` for exactly that reason.
   #[inline]
-  pub fn source_field(&self) -> Option<SourceField<'_, 'a, S, V::Value>> {
+  pub fn source_field(&self) -> Option<SourceField<'_, 'h, S, V::Value, H>> {
+    let (holder, state) = self.split_ref();
     let Phase::Subscription(Subscribing {
       stage: Stage::Creating,
       source,
       ..
-    }) = self.phase
+    }) = state.phase
     else {
       return None;
     };
-    let meta = &self.meta[source as usize];
+    let meta = &state.meta[source as usize];
     let FlatRun { start, len } = meta.merged;
     let field = meta
       .field
       .expect("draft §6.2.3.1's source field is a collected field and has a node");
-    let State::Object(PendingObject { value, .. }) = &self.slots[0].state else {
+    let State::Object(PendingObject { value, .. }) = &state.slots[0].state else {
       // Enumerated by its opposite for the reason the offer path enumerates every variant: the root
       // holds the `initialValue` for as long as `Creating` lasts, because `expand` enqueued exactly
       // one child and nothing has departed. `create_source_event_stream` asserts it on the way in.
       unreachable!("draft §6.2.3.1's root holds its `initialValue` while the stream is created")
     };
-    Some(SourceField {
-      schema: self.schema,
+    Some(SourceField::new(
+      holder.lend(TOKEN),
+      H::get(holder.schema(TOKEN), TOKEN),
       field,
-      merged: &self.merged[start as usize..(start + len) as usize],
-      field_sym: meta.field_sym,
-      parent_type: meta.parent_type,
-      parent_value: value,
-      field_type: self.slots[source as usize].ty,
-      arguments: &self.scratch_args,
-    })
+      &state.merged[start as usize..(start + len) as usize],
+      meta.field_sym,
+      meta.parent_type,
+      value,
+      state.slots[source as usize].ty,
+      &state.scratch_args,
+      TOKEN,
+    ))
   }
 
   /// Reports that draft §6.2.3.1 step 9 `ResolveFieldEventStream` returned a source stream, opening
@@ -3399,18 +2925,19 @@ where
   /// restarts the executor; [`unsubscribe`](Executor::unsubscribe) is available if it wants the
   /// state to say so.
   pub fn handle_source_stream(&mut self) -> bool {
-    self.on_entry();
+    let (_, state) = self.split();
+    state.on_entry();
     let Phase::Subscription(Subscribing {
       stage: Stage::Creating,
       set,
       root,
       ..
-    }) = self.phase
+    }) = state.phase
     else {
       return false;
     };
-    self.reset();
-    self.phase = Phase::Subscription(Subscribing {
+    state.reset();
+    state.phase = Phase::Subscription(Subscribing {
       stage: Stage::Streaming,
       set,
       root,
@@ -3468,33 +2995,34 @@ where
     ctx: &mut V,
     event: V::Value,
   ) -> Result<(), SourceEventError<V::Value>> {
-    self.on_entry();
+    let (holder, state) = self.split();
+    state.on_entry();
     let Phase::Subscription(Subscribing {
       stage: Stage::Streaming,
       set,
       root,
       ..
-    }) = self.phase
+    }) = state.phase
     else {
       return Err(SourceEventError::NotStreaming(event));
     };
     // Draft §6.2.3.2's one-result-per-event, as the two flags rather than as a rule. An execution
     // that has begun and not been delivered is the previous event's, and taking this one would
     // discard it.
-    if self.started && !self.delivered {
+    if state.started && !state.delivered {
       return Err(SourceEventError::Outstanding(event));
     }
-    self.reset();
-    self.phase = Phase::Subscription(Subscribing {
+    state.reset();
+    state.phase = Phase::Subscription(Subscribing {
       stage: Stage::Streaming,
       set,
       root,
       source: NONE,
     });
-    self.started = true;
+    state.started = true;
     // `ExecuteSubscriptionEvent` is `ExecuteRootSelectionSet` over the same operation, so this is
     // the very call `start` makes — one execution, indistinguishable from a query's from here on.
-    let _ = self.root_selection_set(ctx, root, set, event);
+    let _ = state.root_selection_set(holder, ctx, root, set, event);
     Ok(())
   }
 
@@ -3547,26 +3075,27 @@ where
   /// second stream state and discards rather than defers, cancellation being the one ending that
   /// owes no result.
   pub fn handle_source_complete(&mut self) -> bool {
-    self.on_entry();
+    let (_, state) = self.split();
+    state.on_entry();
     let Phase::Subscription(Subscribing {
       stage: Stage::Streaming,
       set,
       root,
       ..
-    }) = self.phase
+    }) = state.phase
     else {
       return false;
     };
     // Draft §6.2.3.2 maps the accepted event to an execution result, and this completion is queued
     // behind it. The two branches are the whole of the repair: one ends the stream, and the other
     // records that it is ending and leaves the execution alone for `poll_response`.
-    let stage = if self.started && !self.delivered {
+    let stage = if state.started && !state.delivered {
       Stage::Owed(Ending::Completed)
     } else {
-      self.reset();
+      state.reset();
       Stage::Completed
     };
-    self.phase = Phase::Subscription(Subscribing {
+    state.phase = Phase::Subscription(Subscribing {
       stage,
       set,
       root,
@@ -3604,23 +3133,24 @@ where
   /// the ending is recorded, `poll_response` still emits the event's execution result, and the
   /// response stream reads [`Failed`](ResponseStream::Failed) once it has.
   pub fn handle_source_error(&mut self) -> bool {
-    self.on_entry();
+    let (_, state) = self.split();
+    state.on_entry();
     let Phase::Subscription(Subscribing {
       stage: Stage::Streaming,
       set,
       root,
       ..
-    }) = self.phase
+    }) = state.phase
     else {
       return false;
     };
-    let stage = if self.started && !self.delivered {
+    let stage = if state.started && !state.delivered {
       Stage::Owed(Ending::Failed)
     } else {
-      self.reset();
+      state.reset();
       Stage::Failed
     };
-    self.phase = Phase::Subscription(Subscribing {
+    state.phase = Phase::Subscription(Subscribing {
       stage,
       set,
       root,
@@ -3676,24 +3206,313 @@ where
   /// has already ended, which costs a driver one no-op cancellation and keeps one rule instead of
   /// two.
   pub fn unsubscribe(&mut self) -> bool {
-    self.on_entry();
+    let (_, state) = self.split();
+    state.on_entry();
     let Phase::Subscription(Subscribing {
       stage, set, root, ..
-    }) = self.phase
+    }) = state.phase
     else {
       return false;
     };
     if !stage.published().is_open() {
       return false;
     }
-    self.reset();
-    self.phase = Phase::Subscription(Subscribing {
+    state.reset();
+    state.phase = Phase::Subscription(Subscribing {
       stage: Stage::Cancelled,
       set,
       root,
       source: NONE,
     });
     true
+  }
+
+  /// How many units of [`Limits::max_selection_visits`] this operation has spent.
+  ///
+  /// The gate that pins collection's *cost* reads this. Nothing outside the crate can: a quadratic
+  /// collection and a linear one produce the same response, so the only black-box separator is a
+  /// clock, and a clock is a flaky gate rather than a strict one.
+  #[cfg(test)]
+  fn collection_work(&self) -> u32 {
+    self.split_ref().1.visits.spent()
+  }
+
+  /// Entries the fragment lookups have compared, counted independently of what they charged.
+  ///
+  /// The two agree whenever the charge is taken *before* the comparison, which is the property — so
+  /// the budget cannot be the witness for it, a version charging afterwards agreeing with itself
+  /// just as well. This count is the only thing that separates them.
+  #[cfg(test)]
+  fn fragment_compares(&self) -> u64 {
+    self.split_ref().1.fragments.compares()
+  }
+
+  /// Definitions the fragment index pass has read, counted independently of what it charged.
+  ///
+  /// One walk is what the pass is charged for, and the charge is spent up front out of a slice
+  /// length — so the budget reads the same over one walk and over two, and a version that walked
+  /// the definitions again to sieve the fragments out of them agrees with itself. This count is the
+  /// only thing that separates them. See `collect::table`.
+  #[cfg(test)]
+  fn fragment_definitions_walked(&self) -> u64 {
+    self.split_ref().1.fragments.walked()
+  }
+
+  /// Fragment-name bytes the index pass has hashed, counted independently of what it charged.
+  ///
+  /// The charge in front of a pass and the pass itself agree by construction, so a ledger that
+  /// priced this one in *definitions* read as consistent with itself while `Table::fill` hashed
+  /// whatever the document wrote. Only this count separates "the pass was refused" from "the pass
+  /// ran and the refusal came afterwards". See `collect::table`.
+  #[cfg(test)]
+  fn fragment_name_bytes_hashed(&self) -> u64 {
+    self.split_ref().1.fragments.hashed()
+  }
+
+  /// Entries the name lookups have compared, counted independently of what they charged.
+  #[cfg(test)]
+  fn interner_compares(&self) -> u64 {
+    self.split_ref().1.interner.compares()
+  }
+
+  /// Definitions the draft §6.1 operation lookup has read, counted independently of what it
+  /// charged. See the field.
+  #[cfg(test)]
+  fn operation_definitions_walked(&self) -> u64 {
+    self.split_ref().1.operation_definitions_walked
+  }
+
+  /// Links draft §6.2.2's serial release has followed. See [`ExecState::serial_next`].
+  ///
+  /// The separator for the one product a mutation could have brought back: a scan over the root's
+  /// children per offer, or a walk of the running subtree per event, answers every query and
+  /// mutation exactly as the cursor does. Only a count says which one ran.
+  #[cfg(test)]
+  fn serial_steps(&self) -> u64 {
+    self.split_ref().1.serial_steps
+  }
+
+  /// What this operation has charged against each of the four cumulative ceilings.
+  ///
+  /// One value rather than four accessors, so the gate compares all four in one `assert_eq!` and
+  /// cannot quietly compare three. Nothing here makes a *fifth* ceiling automatic: adding one to
+  /// [`Limits`] still means adding a field, and `collect::Visits` records that obligation with the
+  /// rest of what the gate does not reach on its own.
+  #[cfg(test)]
+  fn charges(&self) -> Charges {
+    let (_, state) = self.split_ref();
+    Charges {
+      visits: state.visits.spent(),
+      slots: state.slots.len(),
+      metadata: state.merged.len() + state.locations.len(),
+      interned: state.interner.names().len(),
+    }
+  }
+
+  /// What every buffer this executor carries across a [`reset`](ExecState::reset) is holding.
+  ///
+  /// The lifetime census's mechanical half. [`Charges`] reads what an operation spent, this reads
+  /// what is still allocated afterwards, and only the second can see a stream that grows without
+  /// end — `reset` clears without shrinking on purpose, so the reported quantities go back to zero
+  /// while the capacities do not.
+  #[cfg(test)]
+  fn retained(&self) -> Retained {
+    let (_, state) = self.split_ref();
+    Retained {
+      slots: state.slots.capacity(),
+      meta: state.meta.capacity(),
+      merged: state.merged.capacity(),
+      locations: state.locations.capacity(),
+      interner: state.interner.capacity(),
+      errors: state.errors.capacity(),
+      error_extensions: state.error_extensions.capacity(),
+      inflight: state.inflight.capacity(),
+      scratch: state.scratch.capacities(),
+      scratch_sets: state.scratch_sets.capacity(),
+      scratch_args: state.scratch_args.capacity(),
+      arg_prefix: state.arg_prefix.capacity(),
+      fragments: state.fragments.reserved(),
+    }
+  }
+
+  /// Entries the fragment index has reserved room for, which no ceiling bounds and
+  /// [`reset`](ExecState::reset) does not clear.
+  ///
+  /// Not part of [`Charges`], and deliberately: the table is *meant* to outlive an operation, so
+  /// its capacity is not a quantity two operations have to agree on. What must hold is narrower —
+  /// a **refused** pass reserves none of it. See `collect::table`.
+  #[cfg(test)]
+  fn fragment_reserved(&self) -> usize {
+    self.split_ref().1.fragments.reserved()
+  }
+}
+
+impl<'h, S, V, H> ExecState<'h, S, V, H>
+where
+  S: AsRef<[u8]> + 'h,
+  V: Values,
+  H: Hold<'h, S>,
+{
+  /// Draft §6.2.3.1 `CreateSourceEventStream` steps 5 to 8, over the root expansion `start` has
+  /// just run.
+  ///
+  /// Steps 1 to 4 are the caller's — the root type, the top level selection set, and `CollectFields`
+  /// — because they are the same four things a query's `start` does and are done by the same code.
+  /// Step 9 `ResolveFieldEventStream` is the **driver's**: it is a resolver call, and this crate
+  /// never makes one.
+  ///
+  /// # Step 5 counts collected entries, and so does this
+  ///
+  /// "If {collectedFieldsMap} does not have exactly one entry, raise a *request error*." The entry
+  /// count is `collected`, taken from the collection itself, and it is deliberately not
+  /// "how many child positions did the expansion create": `expand` skips a group whose field the
+  /// schema does not define — omitting the key being the only response that cannot invent one — so
+  /// `{ undefinedField newMessage }` creates one position out of **two** collected entries, and a
+  /// count of positions would accept a document step 5 refuses.
+  ///
+  /// # Every refusal resets first
+  ///
+  /// [`start`](Executor::start) promises that a refusal leaves the executor holding nothing, and
+  /// these refusals happen *after* the root value has been stored and the root selection set
+  /// expanded. So each of them resets before returning, which releases the `initialValue`, the
+  /// throwaway tree, and any argument coercion had already pushed. Without it a refused
+  /// subscription would leave a driver handle alive with no operation to release it.
+  fn create_source_event_stream<'r>(
+    &mut self,
+    holder: &'r H,
+    ctx: &mut V,
+    set: <H::Store as Store<'h>>::Stored<SelectionSet<S>>,
+    root: TypeId,
+    collected: usize,
+  ) -> Result<(), StartError>
+  where
+    'h: 'r,
+  {
+    let source = match self.one_source_field(collected) {
+      Ok(source) => source,
+      Err(refusal) => {
+        self.reset();
+        return Err(refusal);
+      }
+    };
+    // Step 8. Its failure is a *request* error here and a field error everywhere else in draft §6,
+    // for the reason `SourceFieldArguments` gives: there is no response yet to null a field in.
+    //
+    // **Two failures, two refusals.** The row `coerce_arguments` recorded is about to be discarded
+    // by the `reset`, so whatever a caller is going to learn has to be read off the return value
+    // before it — which is why `Coercion::Refused` carries the ceiling rather than leaving it to be
+    // fetched from a ledger the next line replaces. A valid subscription that ran out of budget is
+    // not a subscription with a bad argument, and it used to be told it was.
+    match self.coerce_arguments(holder, ctx, source) {
+      Coercion::Coerced => {}
+      Coercion::FieldError => {
+        self.reset();
+        return Err(StartError::SourceFieldArguments);
+      }
+      Coercion::Refused(limit) => {
+        self.reset();
+        return Err(StartError::SourceFieldArgumentBudget(limit));
+      }
+    }
+    // The root still holds the `initialValue` and `scratch_args` holds step 8's answer, and both
+    // are lent by `source_field` for as long as this state lasts. `on_entry` is what would
+    // otherwise retire the second of them, and it does not while the stream is `Creating`.
+    //
+    // **There is deliberately no assertion here, and it is a repair rather than an omission.** One
+    // was written — that the root is still `State::Object` — and it duplicated `source_field`'s
+    // own `unreachable!`, which covers the identical condition unconditionally and at the reader.
+    // A duplicate check one step earlier on the same path is not free: measured, it *moved* where
+    // two planted faults fired. Accepting `__typename` as a source field leaves the root expired,
+    // and accepting two collected entries leaves it holding two children — both tripped the new
+    // line rather than the checks that own them, so the step 5 count's own gate went green under a
+    // fault it exists to catch. Put the guard where the value is read, once.
+    self.phase = Phase::Subscription(Subscribing {
+      stage: Stage::Creating,
+      set,
+      root,
+      source,
+    });
+    Ok(())
+  }
+
+  /// Draft §6.2.3.1 steps 5 to 7: the position of the one source field, or why there is not one.
+  fn one_source_field(&self, collected: usize) -> Result<u32, StartError> {
+    // A refused collection has no `collectedFieldsMap` to count at all, so it is answered before
+    // the count rather than through it. `expand` records its refusal as a field error at the root
+    // and §6.4.4 discards it, which is the flag read here.
+    if self.slots[0].discarded {
+      return Err(StartError::SourceSelectionRefused);
+    }
+    if collected != 1 {
+      return Err(StartError::NoSourceField);
+    }
+    let source = self.slots[0].first_child;
+    // Two shapes reach this with one collected entry and no field to resolve: the schema does not
+    // define the field, so `expand` created no position for it; and draft §4.4's `__typename`,
+    // which the executor answers itself and never enqueues. §5.2.3.1 rules the second one out by
+    // name — the single entry "must not be an introspection field".
+    if source == NONE || !matches!(self.slots[source as usize].state, State::Ready) {
+      return Err(StartError::NoSourceField);
+    }
+    Ok(source)
+  }
+
+  /// Pushes the root position over `value` and runs draft §6.3 on `set`, returning how many entries
+  /// the collection produced.
+  ///
+  /// Everything `start` does once for a query or a mutation, and once **per source event** for a
+  /// subscription: draft §6.2.3.2's `ExecuteSubscriptionEvent` is `ExecuteRootSelectionSet` over
+  /// the same operation with the event as `initialValue`, so an event's execution is this
+  /// executor's ordinary one and §6.2.3 adds no execution code at all.
+  ///
+  /// The caller has already `reset`, which is what makes each event pay the same ceilings as the
+  /// first. See [`handle_source_event`](Executor::handle_source_event).
+  fn root_selection_set<'r>(
+    &mut self,
+    holder: &'r H,
+    ctx: &mut V,
+    root_type: TypeId,
+    set: <H::Store as Store<'h>>::Stored<SelectionSet<S>>,
+    value: V::Value,
+  ) -> usize
+  where
+    'h: 'r,
+  {
+    let root_name = H::get(holder.schema(TOKEN), TOKEN)
+      .type_def(root_type)
+      .name();
+    let root_ty = PackedType::named(root_name, root_type);
+    self.slots.push(Slot::new(
+      NONE,
+      // Draft §7.1.2's path of the root is the empty one, so its depth is zero and every depth
+      // under it is counted from here — see `push_child`, the only other place the number is set.
+      0,
+      Key::Root,
+      root_ty,
+      State::Object(PendingObject {
+        value,
+        ty: root_type,
+        // `expand` writes the real count on its way out, and does so for the root through the very
+        // same path it uses for every other object — which is why the root needed no special case.
+        pending: 0,
+      }),
+    ));
+    self.meta.push(Meta {
+      field: None,
+      merged: FlatRun { start: 0, len: 0 },
+      locations: FlatRun { start: 0, len: 0 },
+      parent_type: root_type,
+      field_sym: root_name,
+    });
+
+    self.scratch_sets.clear();
+    self.scratch_sets.push(set);
+    let entries = self.expand(holder, ctx, 0);
+    // Draft §4's `__schema` and `__type` are answered here, whole, when the root is the query root
+    // type — so a root selection that is nothing else is complete before `start` returns, with
+    // nothing on the ready chain, exactly as a `__typename`-only one is.
+    self.introspect(holder, ctx, 0, root_type);
+    entries
   }
 
   // ---------------------------------------------------------------------------------------
@@ -3707,7 +3526,10 @@ where
   /// recurse, they become ready slots and come back through `poll_resolve`. That is what keeps a
   /// deeply nested query from being a deeply nested call stack, which is the property a Sans-I/O
   /// machine is supposed to have.
-  fn complete(&mut self, ctx: &mut V, slot: u32, ty: PackedType, value: V::Value) {
+  fn complete<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32, ty: PackedType, value: V::Value)
+  where
+    'h: 'r,
+  {
     // Steps 1 and 2 are one question — is this value null — asked once, because the two steps
     // differ only in what they do with the answer. Stripping the non-null wrapper and re-entering
     // to ask again would let a second answer that disagreed with the first write `State::Null`
@@ -3773,7 +3595,7 @@ where
           return;
         };
         let element = ctx.list_item(&value, index);
-        self.complete(ctx, child, item, element);
+        self.complete(holder, ctx, child, item, element);
         // An element of a `[T!]` that completed to null nulls the whole list, and there is no
         // point completing the rest of it.
         if self.slots[slot as usize].discarded {
@@ -3783,10 +3605,11 @@ where
       return;
     }
     // Steps 4 and 5.
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
     let base = ty.base_id();
-    let kind = self.schema.type_def(base).kind();
+    let kind = schema.type_def(base).kind();
     if kind.is_leaf() {
-      let leaf = self.leaf(base, kind);
+      let leaf = Self::leaf(schema, base, kind);
       // Declining and answering null are one outcome. Draft §6.4.3 step 4 raises a field error
       // when `CoerceResult` "raises an exception or returns a value other than a legal GraphQL
       // value", and null is not a legal serialised leaf — so a serialiser reports the same failure
@@ -3812,7 +3635,7 @@ where
         }
         _ => {
           let (parent, field) = self.owner(slot);
-          let leaf = self.schema.type_def(base).name();
+          let leaf = schema.type_def(base).name();
           self.fail(
             slot,
             Raw::LeafCoercion(LeafCoercion {
@@ -3870,12 +3693,11 @@ where
         );
         return;
       }
-      let resolved = self
-        .schema
+      let resolved = schema
         .sym(name_bytes)
-        .and_then(|sym| self.schema.type_of_sym(sym))
-        .filter(|&id| self.schema.type_def(id).kind() == TypeKind::Object)
-        .filter(|&id| self.schema.is_possible_object(base, id));
+        .and_then(|sym| schema.type_of_sym(sym))
+        .filter(|&id| schema.type_def(id).kind() == TypeKind::Object)
+        .filter(|&id| schema.is_possible_object(base, id));
       match resolved {
         // The success path does not intern, and must not. The runtime spelling is wanted for one
         // thing only — quoting it in the error below — so interning it here would put a *storage*
@@ -3919,17 +3741,18 @@ where
     // sub-selections, and §6.3 collects over the concatenation.
     let FlatRun { start, len } = self.meta[slot as usize].merged;
     self.scratch_sets.clear();
-    for field in &self.merged[start as usize..(start + len) as usize] {
-      if let Some(set) = field.selection_set() {
-        self.scratch_sets.push(set);
+    for &field in &self.merged[start as usize..(start + len) as usize] {
+      let field = holder.load(field, TOKEN);
+      if let Some(set) = H::project_opt(field, |field| field.selection_set(), TOKEN) {
+        self.scratch_sets.push(H::store(set, TOKEN));
       }
     }
     // Draft §6.2.3.1 step 5's entry count is the only reader of this, and only for the *root*
     // expansion of a subscription. Below the root nothing counts entries.
-    let _ = self.expand(ctx, slot);
+    let _ = self.expand(holder, ctx, slot);
     // An object of the query root type answers draft §4's `__schema` and `__type` wherever it
     // stands, which is draft §4.4's placement of them — and before this answer returns.
-    self.introspect(ctx, slot, object);
+    self.introspect(holder, ctx, slot, object);
   }
 
   /// Draft §6.3 over `self.scratch_sets`, creating one ready slot per response key, and returning
@@ -3954,7 +3777,10 @@ where
   /// `CollectFields` produced, not the part of it this expansion managed to commit. A refused
   /// expansion is answered by the root's discard flag instead, which is a different question with
   /// a different remedy.
-  fn expand(&mut self, ctx: &mut V, slot: u32) -> usize {
+  fn expand<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32) -> usize
+  where
+    'h: 'r,
+  {
     // A draft §4 meta object's type is its position's own — every meta type is an object, so there
     // is no abstract type to resolve — and the entity it stands for is what its fields are answered
     // from.
@@ -3988,7 +3814,7 @@ where
     let mut sets = core::mem::take(&mut self.scratch_sets);
     let mut scratch = core::mem::take(&mut self.scratch);
     let collected = collect_fields(
-      self.schema,
+      holder,
       &mut self.fragments,
       object_type,
       &sets,
@@ -4055,6 +3881,7 @@ where
     // Draft §6.2.3.1 step 5's `collectedFieldsMap` size, read before the commit loop can refuse
     // any of it.
     let entries = scratch.groups().len();
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
 
     // Counted, not inferred from the group list: a `__typename` child is never enqueued and a
     // group whose field the schema does not define is skipped, so "groups collected" and "reads
@@ -4064,25 +3891,27 @@ where
     for group in scratch.groups() {
       let selections = &scratch.fields[group.start as usize..(group.start + group.len) as usize];
       let first = selections[0].field;
+      let first_ref = holder.load(first, TOKEN);
+      let first_name = name_bytes(&first_ref);
       // The probe hashes the field's *document* spelling, and this runs once per object position.
       // The response key collection interned is the **alias** when there is one, so `{ a: <a
       // megabyte of name> }` charges a byte or two at collection and hashes a megabyte here, per
       // position — a factor the query never pays for. Charged before the pass, in the budget that
       // already prices every other read of a document-chosen name; a refusal is the collection
       // budget's, which is exactly what `Exhausted::Unstored` renders.
-      if !self.visits.take_bytes(name_bytes(first).len()) {
+      if !self.visits.take_bytes(first_name.len()) {
         exhausted = Some((
           Exhausted::Unstored(Unstored::Budget(self.visits.limit())),
           group.first,
         ));
         break;
       }
-      let Some(sym) = self.schema.sym(name_bytes(first)) else {
+      let Some(sym) = schema.sym(first_name) else {
         // Draft 5.3.1 makes a field the type does not define a validation failure, so a validated
         // document cannot reach this. Omitting the key is the only response that cannot invent one.
         continue;
       };
-      let Some(definition) = self.schema.field(object_type, sym) else {
+      let Some(definition) = schema.field(object_type, sym) else {
         continue;
       };
       // Decided before a single entry is appended, and it has to be: a group that is refused
@@ -4119,8 +3948,9 @@ where
         break;
       }
       for &Grouped { field, .. } in selections {
+        let field_ref = holder.load(field, TOKEN);
         self.merged.push(field);
-        self.locations.push(*field.span());
+        self.locations.push(*field_ref.span());
       }
       // Draft §4.4's `__typename` is answered here, complete, and never offered to the driver.
       // `object_type` is the executor's own conclusion — draft §6.3 has already used it to decide
@@ -4134,13 +3964,10 @@ where
       // call that collected them returns — see `execute::introspect`.
       let typename = match self.typename {
         Some(meta) if meta == sym => {
-          let name = self.schema.type_def(object_type).name();
+          let name = schema.type_def(object_type).name();
           // A `__typename` whose answer cannot be stored must not become a field with no name or
           // a name that is somebody else's: the position simply cannot be built.
-          let interned = match self
-            .interner
-            .intern(self.schema.name(name), &mut self.visits)
-          {
+          let interned = match self.interner.intern(schema.name(name), &mut self.visits) {
             Ok(interned) => interned,
             Err(unstored) => {
               exhausted = Some((Exhausted::Unstored(unstored), group.first));
@@ -4155,7 +3982,7 @@ where
         (Some(_), _) => None,
         (None, Some(entity)) => Some(entity),
         (None, None) => self
-          .answers_at_root(object_type, sym)
+          .answers_at_root(schema, object_type, sym)
           .then_some(Entity::Schema),
       };
       let state = match (typename, answered) {
@@ -4254,26 +4081,37 @@ where
   /// Leaving "was this variable provided" to the driver would put a conformance decision on the
   /// far side of the boundary for every driver to re-derive; [`Values::variable`] already answers
   /// it, and the `Option` it returns is exactly §6.4.1's `hasValue`.
-  fn coerce_arguments(&mut self, ctx: &mut V, slot: u32) -> Coercion {
+  fn coerce_arguments<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32) -> Coercion
+  where
+    'h: 'r,
+  {
     // Also the release point for a candidate that raised at step 5 with earlier arguments already
     // pushed: `poll_resolve` loops on to the next ready slot, and that slot's coercion starts here.
     self.retire_arguments();
     let meta = &self.meta[slot as usize];
     let field_sym = meta.field_sym;
     let parent_type = meta.parent_type;
-    let Some(node) = meta.field else {
+    let Some(node_stored) = meta.field else {
       return Coercion::Coerced;
     };
-    let Some(definition) = self.schema.field(parent_type, field_sym) else {
+    let schema_out = holder.schema(TOKEN);
+    let schema = H::get(schema_out, TOKEN);
+    let Some(definition) = schema.field(parent_type, field_sym) else {
       return Coercion::Coerced;
     };
     let args = definition.args();
-    let count = self.schema.inputs(args).len();
+    let count = schema.inputs(args).len();
     if count == 0 {
       return Coercion::Coerced;
     }
 
-    let written = node.arguments().map(|list| list.arguments()).unwrap_or(&[]);
+    let node_out = holder.load(node_stored, TOKEN);
+    let node_span = *node_out.span();
+    let written_out = H::project_slice(
+      node_out,
+      |node| node.arguments().map(|list| list.arguments()).unwrap_or(&[]),
+      TOKEN,
+    );
 
     // **The written list, charged once, in front of the scan that reads it `count` times.**
     //
@@ -4367,11 +4205,12 @@ where
     let mut paid = 0usize;
 
     for index in 0..count {
-      let argument = self.schema.inputs(args)[index];
-      let name_bytes = self.schema.name_bytes(argument.name());
+      let argument = schema.inputs(args)[index];
+      let arg_sym = argument.name();
+      let name_bytes = schema.name_bytes(arg_sym);
       let mut supplied = None;
       let mut refused = false;
-      for (entry, written) in written.iter().enumerate() {
+      for (entry, written) in H::each(written_out, TOKEN).enumerate() {
         if entry >= paid {
           // The entry's opening unit: the loop step, the length test, and the first run of bytes
           // any comparison here reads. Taken once per entry, which is what keeps the *count* of
@@ -4424,6 +4263,7 @@ where
         // the whole reason this returns a `Coercion` and not a `bool`.
         return Coercion::Refused(limit);
       }
+      let value_out = supplied.map(|argument| H::project(argument, |arg| arg.value(), TOKEN));
       let ty = argument.ty();
       let non_null = ty.is_non_null();
       let default = argument.default_kind().is_present();
@@ -4443,47 +4283,67 @@ where
       // that invented name in `ArgumentSource::Variable` for the resolver to read, and printed it
       // as `$` with nothing after it — while §6.3's condition, three hundred lines away, refused
       // the same input. al8n/smear#139.
-      let (variable, has_value, is_null) = match supplied.map(|argument| argument.value()) {
+      let (variable, has_value, is_null) = match value_out {
         None => (None, false, false),
-        Some(InputValue::Variable(spelled)) => {
-          // **The value's own spelling, which the precharge above does not measure.**
-          //
-          // That charge is over `argument.name()` — the key §6.4.1 step 5's scan compares — and a
-          // variable written for it is a *second*, independent name the request chose. Every byte
-          // of it is read twice more: once by `variable_key`'s draft §2.1.9 pass, and once by the
-          // driver's lookup, which hashes or compares the whole key. Both run here, once per
-          // runtime position.
-          //
-          // So `a: $<L bytes>` over `P` list elements performed `P × L` bytes of work for about `P`
-          // units, and the ledger could not see it: measured at `P` = 4,096 with the schema
-          // declaring one argument, the smallest `max_selection_visits` that accepts the operation
-          // was **24,580 at every one of `L` = 1 k, 4 k, 16 k and 64 k** — 0.000 in the exponent —
-          // while the wall clock went 8.7 ms to 751 ms, 1.06 in the same one. Charged, the ledger
-          // reads 540,676 to 32,796,676 over that ladder, which is 0.99. A list child's arguments
-          // are written **once** in the document and the same node is re-read at every element, so
-          // the position count says nothing whatever about how much the client had to write. Draft
-          // §6.3's condition reads a variable the same way and is charged in
-          // `collect::condition_is_true`. al8n/smear#198.
-          let spelling = spelled.name().source().as_ref();
-          // **Metered as the §2.1.9 pass examines bytes, and not over the assembled length.**
-          //
-          // `is_name` stops at the first byte outside the production, so a spelling rejected at
-          // its *first* one does about one byte of work — and charging the whole length in front
-          // of it turned that spelling into a resource refusal. The consequence is worse here than
-          // at §6.3's site, because step 5.d's answer for an unreadable spelling is
-          // `hasValue = false`, which for an **optional** argument with no default is `continue`:
-          // a request this executor was about to serve was instead given `ArgumentBudget` with the
-          // field nulled, or — at a subscription's source field —
-          // `StartError::SourceFieldArgumentBudget`. That is exactly the
-          // `Coercion::FieldError`-versus-`Coercion::Refused` distinction two rounds of this issue
-          // built, defeated by the charge standing in front of the work rather than beside it.
-          // al8n/smear#198.
-          let key = metered_variable_key(spelling, &mut self.visits);
-          match key {
-            // The one resource exit on this arm, and it is reached only with bytes still
-            // unexamined — the ledger ran out of room for work this position was about to do,
-            // which is what `Coercion::Refused` means and the only thing it may mean.
-            Admission::Refused => {
+        Some(val_out) => match &*val_out {
+          InputValue::Variable(_) => {
+            // **The value's own spelling, which the precharge above does not measure.**
+            //
+            // That charge is over `argument.name()` — the key §6.4.1 step 5's scan compares — and a
+            // variable written for it is a *second*, independent name the request chose. Every byte
+            // of it is read twice more: once by `variable_key`'s draft §2.1.9 pass, and once by the
+            // driver's lookup, which hashes or compares the whole key. Both run here, once per
+            // runtime position.
+            //
+            // So `a: $<L bytes>` over `P` list elements performed `P × L` bytes of work for about `P`
+            // units, and the ledger could not see it: measured at `P` = 4,096 with the schema
+            // declaring one argument, the smallest `max_selection_visits` that accepts the operation
+            // was **24,580 at every one of `L` = 1 k, 4 k, 16 k and 64 k** — 0.000 in the exponent —
+            // while the wall clock went 8.7 ms to 751 ms, 1.06 in the same one. Charged, the ledger
+            // reads 540,676 to 32,796,676 over that ladder, which is 0.99. A list child's arguments
+            // are written **once** in the document and the same node is re-read at every element, so
+            // the position count says nothing whatever about how much the client had to write. Draft
+            // §6.3's condition reads a variable the same way and is charged in
+            // `collect::condition_is_true`. al8n/smear#198.
+            //
+            // **Metered as the §2.1.9 pass examines bytes, and not over the assembled length.**
+            //
+            // `is_name` stops at the first byte outside the production, so a spelling rejected at
+            // its *first* one does about one byte of work — and charging the whole length in front
+            // of it turned that spelling into a resource refusal. The consequence is worse here than
+            // at §6.3's site, because step 5.d's answer for an unreadable spelling is
+            // `hasValue = false`, which for an **optional** argument with no default is `continue`:
+            // a request this executor was about to serve was instead given `ArgumentBudget` with the
+            // field nulled, or — at a subscription's source field —
+            // `StartError::SourceFieldArgumentBudget`. That is exactly the
+            // `Coercion::FieldError`-versus-`Coercion::Refused` distinction two rounds of this issue
+            // built, defeated by the charge standing in front of the work rather than beside it.
+            // al8n/smear#198.
+            let spelling_out = H::project(
+              val_out,
+              |val| match val {
+                InputValue::Variable(spelled) => spelled.name().source().as_ref(),
+                _ => unreachable!("matched `InputValue::Variable` above"),
+              },
+              TOKEN,
+            );
+            let mut var_refused = false;
+            let key_out = H::project_opt(
+              spelling_out,
+              |bytes| match metered_variable_key(bytes, &mut self.visits) {
+                Admission::Key(name) => Some(name),
+                Admission::Unreadable => None,
+                Admission::Refused => {
+                  var_refused = true;
+                  None
+                }
+              },
+              TOKEN,
+            );
+            if var_refused {
+              // The one resource exit on this arm, and it is reached only with bytes still
+              // unexamined — the ledger ran out of room for work this position was about to do,
+              // which is what `Coercion::Refused` means and the only thing it may mean.
               let limit = self.visits.limit();
               self.fail(
                 slot,
@@ -4495,44 +4355,51 @@ where
               );
               return Coercion::Refused(limit);
             }
-            // A variable *was* written, so this is step 5.d and not step 5.b: the outer `Some`
-            // keeps the error `ArgumentVariableMissing` rather than `ArgumentMissing`, which is
-            // the truthful one — the argument names a variable, and the variable has no value.
-            Admission::Unreadable => (Some((None, None)), false, false),
-            Admission::Key(name) => match ctx.variable(name) {
-              None => (Some((Some(name), None)), false, false),
-              Some(value) => {
-                let null = ctx.is_null(&value);
-                (Some((Some(name), Some(value))), true, null)
-              }
-            },
+            match key_out {
+              // A variable *was* written, so this is step 5.d and not step 5.b: the outer `Some`
+              // keeps the error `ArgumentVariableMissing` rather than `ArgumentMissing`, which is
+              // the truthful one — the argument names a variable, and the variable has no value.
+              None => (Some((None, None)), false, false),
+              Some(name_out) => match ctx.variable(&name_out) {
+                None => (Some((Some(name_out), None)), false, false),
+                Some(value) => {
+                  let null = ctx.is_null(&value);
+                  (Some((Some(name_out), Some(value))), true, null)
+                }
+              },
+            }
           }
-        }
-        Some(InputValue::Null(_)) => (None, true, true),
-        Some(_) => (None, true, false),
+          InputValue::Null(_) => (None, true, true),
+          _ => (None, true, false),
+        },
       };
 
-      let value_span = supplied.map(|argument| *argument.value().as_span());
+      let value_span = value_out.map(|val| *val.as_span());
 
       if !has_value {
         // Step 5.h.i: a declared default applies whatever the type is, so it precedes the non-null
         // check rather than following it. The driver is handed the literal from the row `default`
         // was read off, which the build keeps for every default it reduces to a present
         // `DefaultKind`; a row without one would read as declaring no default.
-        if default && let Some(literal) = self.schema.input_default(args, index) {
-          self.scratch_args.push(Argument {
-            name: self.schema.name(argument.name()),
+        if default && let Some(literal) = holder.input_default(args, index, TOKEN) {
+          let arg_name = H::store(
+            H::project(schema_out, move |schema| schema.name(arg_sym), TOKEN),
+            TOKEN,
+          );
+          self.scratch_args.push(Argument::from_parts(
+            arg_name,
             ty,
-            source: ArgumentSource::SchemaDefault(literal),
-          });
+            ArgumentSource::SchemaDefault(literal),
+            TOKEN,
+          ));
           continue;
         }
         if !non_null {
           continue;
         }
         match variable {
-          Some((name, _)) => {
-            let location = value_span.unwrap_or(*node.span());
+          Some((name_out, _)) => {
+            let location = value_span.unwrap_or(node_span);
             // Not `let Some(..) else`: the argument is missing either way, and a table with no
             // room must shorten this message rather than replace it with one about storage.
             //
@@ -4547,12 +4414,13 @@ where
             //
             // `and_then` for the same reason: a spelling that is not a name shortens the sentence
             // exactly as a full arena does, and for a better reason — there is nothing to quote.
-            let variable = name.and_then(|name| self.interner.intern(name, &mut self.visits).ok());
+            let variable =
+              name_out.and_then(|name| self.interner.intern(&name, &mut self.visits).ok());
             self.fail_at(
               slot,
               Raw::ArgumentVariableMissing(ArgumentVariableMissing {
                 field: field_sym,
-                argument: argument.name(),
+                argument: arg_sym,
                 ty,
                 variable,
               }),
@@ -4563,10 +4431,10 @@ where
             slot,
             Raw::ArgumentMissing(ArgumentRef {
               field: field_sym,
-              argument: argument.name(),
+              argument: arg_sym,
               ty,
             }),
-            *node.span(),
+            node_span,
           ),
         }
         return Coercion::FieldError;
@@ -4578,22 +4446,21 @@ where
           slot,
           Raw::ArgumentNull(ArgumentRef {
             field: field_sym,
-            argument: argument.name(),
+            argument: arg_sym,
             ty,
           }),
-          value_span.unwrap_or(*node.span()),
+          value_span.unwrap_or(node_span),
         );
         return Coercion::FieldError;
       }
 
-      let source = match (variable, supplied.map(|argument| argument.value())) {
+      let source = match (variable, value_out) {
         // The inner `Some` is the reader: `has_value` is true, so the key was readable and the
         // driver answered about it. An unreadable one never reaches here — it left at step 5.d.
-        (Some((Some(variable), Some(value))), _) => ArgumentSource::Variable(NamedVariable {
-          name: variable,
-          value,
-        }),
-        (None, Some(literal)) => ArgumentSource::Literal(literal),
+        (Some((Some(name_out), Some(value))), _) => ArgumentSource::Variable(
+          NamedVariable::from_stored(H::store(name_out, TOKEN), value, TOKEN),
+        ),
+        (None, Some(literal)) => ArgumentSource::Literal(H::store(literal, TOKEN)),
         // `has_value` is true, so one of the arms above always matches: a variable with no value
         // returned at the step 5.d branch above — whether the driver said so or the spelling was
         // never a key — and an absent argument at 5.b. The fourth combination is not a state the
@@ -4601,15 +4468,17 @@ where
         // driver, so it cannot come back carrying a value.
         (Some((_, None)), _) | (Some((None, Some(_))), _) | (None, None) => continue,
       };
-      self.scratch_args.push(Argument {
-        // The *schema's* name for the argument, which its own arena already holds as a `str`: the
-        // builder admits nothing outside draft §2.1.9 (`smear_compiler::schema::is_name`), so there is no
-        // conversion to get wrong. The two `from_utf8(..).unwrap_or("")`s that used to stand here
-        // read the same arena the long way round.
-        name: self.schema.name(argument.name()),
-        ty,
-        source,
-      });
+      // The *schema's* name for the argument, which its own arena already holds as a `str`: the
+      // builder admits nothing outside draft §2.1.9 (`smear_compiler::schema::is_name`), so there
+      // is no conversion to get wrong. The two `from_utf8(..).unwrap_or("")`s that used to stand
+      // here read the same arena the long way round.
+      let arg_name = H::store(
+        H::project(schema_out, move |schema| schema.name(arg_sym), TOKEN),
+        TOKEN,
+      );
+      self
+        .scratch_args
+        .push(Argument::from_parts(arg_name, ty, source, TOKEN));
     }
     Coercion::Coerced
   }
@@ -4639,7 +4508,7 @@ where
   /// [`fail`](Self::fail), with the row naming `extensions` — an index into `error_extensions`, or
   /// [`NONE`] for none.
   ///
-  /// Only [`handle_field_error_with`](Self::handle_field_error_with) passes anything else, and it
+  /// Only [`handle_field_error_with`](Executor::handle_field_error_with) passes anything else, and it
   /// pushes the map in the same breath, so the index always names the map this row was reported
   /// with.
   fn fail_with(&mut self, slot: u32, raw: Raw, extensions: u32) {
@@ -4649,8 +4518,8 @@ where
 
   /// The [`Raw`] for a field error the driver reported, with `message` interned when it can be.
   ///
-  /// Shared by [`handle_field_error`](Self::handle_field_error) and
-  /// [`handle_field_error_with`](Self::handle_field_error_with), which differ in the map and in
+  /// Shared by [`handle_field_error`](Executor::handle_field_error) and
+  /// [`handle_field_error_with`](Executor::handle_field_error_with), which differ in the map and in
   /// nothing about the message.
   fn resolver_error(&mut self, message: &str) -> Raw {
     // The driver's failure is reported whether or not its text can be kept. Dropping the text is
@@ -4746,14 +4615,16 @@ where
     // It is a property of *where* a field error may be raised rather than of anything here:
     // `abandon_under` moves entries from `live` to `abandoned` and leaves the sum alone, so what
     // the bound needs is that every path into `record` already holds a free slot.
-    // [`handle_resolved`](Self::handle_resolved), [`handle_field_error`](Self::handle_field_error)
-    // and [`handle_field_error_with`](Self::handle_field_error_with) release their own request
+    // [`handle_resolved`](Executor::handle_resolved),
+    // [`handle_field_error`](Executor::handle_field_error) and
+    // [`handle_field_error_with`](Executor::handle_field_error_with) release their own request
     // before they can fail; a draft §6.4.1 argument error is raised past
-    // [`poll_resolve`](Self::poll_resolve)'s gate, which has already refused to pop at the ceiling;
-    // and [`expand`](Self::expand)'s budget refusals run from the root with nothing outstanding at
-    // all. Move the gate behind `coerce_arguments` and the third of those stops holding: an
-    // argument error at a full ceiling would promote every live sibling, and `poll_resolve` would
-    // go on returning `None` to a driver that had answered everything it was asked.
+    // [`poll_resolve`](Executor::poll_resolve)'s gate, which has already refused to pop at the
+    // ceiling; and [`expand`](Self::expand)'s budget refusals run from the root with nothing
+    // outstanding at all. Move the gate behind `coerce_arguments` and the third of those stops
+    // holding: an argument error at a full ceiling would promote every live sibling, and
+    // `poll_resolve` would go on returning `None` to a driver that had answered everything it was
+    // asked.
     //
     // Three paths, three different reasons, one predicate — which is why it is checked rather than
     // argued. Debug-only: the same argument bounds the release build, and nothing here is a
@@ -4916,123 +4787,6 @@ where
     self.arg_prefix.clear();
   }
 
-  /// How many units of [`Limits::max_selection_visits`] this operation has spent.
-  ///
-  /// The gate that pins collection's *cost* reads this. Nothing outside the crate can: a quadratic
-  /// collection and a linear one produce the same response, so the only black-box separator is a
-  /// clock, and a clock is a flaky gate rather than a strict one.
-  #[cfg(test)]
-  fn collection_work(&self) -> u32 {
-    self.visits.spent()
-  }
-
-  /// Entries the fragment lookups have compared, counted independently of what they charged.
-  ///
-  /// The two agree whenever the charge is taken *before* the comparison, which is the property — so
-  /// the budget cannot be the witness for it, a version charging afterwards agreeing with itself
-  /// just as well. This count is the only thing that separates them.
-  #[cfg(test)]
-  fn fragment_compares(&self) -> u64 {
-    self.fragments.compares()
-  }
-
-  /// Definitions the fragment index pass has read, counted independently of what it charged.
-  ///
-  /// One walk is what the pass is charged for, and the charge is spent up front out of a slice
-  /// length — so the budget reads the same over one walk and over two, and a version that walked
-  /// the definitions again to sieve the fragments out of them agrees with itself. This count is the
-  /// only thing that separates them. See `collect::table`.
-  #[cfg(test)]
-  fn fragment_definitions_walked(&self) -> u64 {
-    self.fragments.walked()
-  }
-
-  /// Fragment-name bytes the index pass has hashed, counted independently of what it charged.
-  ///
-  /// The charge in front of a pass and the pass itself agree by construction, so a ledger that
-  /// priced this one in *definitions* read as consistent with itself while `Table::fill` hashed
-  /// whatever the document wrote. Only this count separates "the pass was refused" from "the pass
-  /// ran and the refusal came afterwards". See `collect::table`.
-  #[cfg(test)]
-  fn fragment_name_bytes_hashed(&self) -> u64 {
-    self.fragments.hashed()
-  }
-
-  /// Entries the name lookups have compared, counted independently of what they charged.
-  #[cfg(test)]
-  fn interner_compares(&self) -> u64 {
-    self.interner.compares()
-  }
-
-  /// Definitions the draft §6.1 operation lookup has read, counted independently of what it
-  /// charged. See the field.
-  #[cfg(test)]
-  fn operation_definitions_walked(&self) -> u64 {
-    self.operation_definitions_walked
-  }
-
-  /// Links draft §6.2.2's serial release has followed. See [`serial_next`](Self::serial_next).
-  ///
-  /// The separator for the one product a mutation could have brought back: a scan over the root's
-  /// children per offer, or a walk of the running subtree per event, answers every query and
-  /// mutation exactly as the cursor does. Only a count says which one ran.
-  #[cfg(test)]
-  fn serial_steps(&self) -> u64 {
-    self.serial_steps
-  }
-
-  /// What this operation has charged against each of the four cumulative ceilings.
-  ///
-  /// One value rather than four accessors, so the gate compares all four in one `assert_eq!` and
-  /// cannot quietly compare three. Nothing here makes a *fifth* ceiling automatic: adding one to
-  /// [`Limits`] still means adding a field, and `collect::Visits` records that obligation with the
-  /// rest of what the gate does not reach on its own.
-  #[cfg(test)]
-  fn charges(&self) -> Charges {
-    Charges {
-      visits: self.visits.spent(),
-      slots: self.slots.len(),
-      metadata: self.merged.len() + self.locations.len(),
-      interned: self.interner.names().len(),
-    }
-  }
-
-  /// What every buffer this executor carries across a [`reset`](Self::reset) is holding.
-  ///
-  /// The lifetime census's mechanical half. [`Charges`] reads what an operation spent, this reads
-  /// what is still allocated afterwards, and only the second can see a stream that grows without
-  /// end — `reset` clears without shrinking on purpose, so the reported quantities go back to zero
-  /// while the capacities do not.
-  #[cfg(test)]
-  fn retained(&self) -> Retained {
-    Retained {
-      slots: self.slots.capacity(),
-      meta: self.meta.capacity(),
-      merged: self.merged.capacity(),
-      locations: self.locations.capacity(),
-      interner: self.interner.capacity(),
-      errors: self.errors.capacity(),
-      error_extensions: self.error_extensions.capacity(),
-      inflight: self.inflight.capacity(),
-      scratch: self.scratch.capacities(),
-      scratch_sets: self.scratch_sets.capacity(),
-      scratch_args: self.scratch_args.capacity(),
-      arg_prefix: self.arg_prefix.capacity(),
-      fragments: self.fragments.reserved(),
-    }
-  }
-
-  /// Entries the fragment index has reserved room for, which no ceiling bounds and
-  /// [`reset`](Self::reset) does not clear.
-  ///
-  /// Not part of [`Charges`], and deliberately: the table is *meant* to outlive an operation, so
-  /// its capacity is not a quantity two operations have to agree on. What must hold is narrower —
-  /// a **refused** pass reserves none of it. See `collect::table`.
-  #[cfg(test)]
-  fn fragment_reserved(&self) -> usize {
-    self.fragments.reserved()
-  }
-
   /// Puts every per-operation population back to empty, keeping only what is a function of the
   /// document or the schema.
   ///
@@ -5102,7 +4856,7 @@ where
   /// # It is a walk over a quantity the client controls, so it is charged like every other one
   ///
   /// This used to be the module's one uncharged scan (al8n/smear#144), performed once per
-  /// [`start`](Self::start) over `definitions()` — an amount the *document* chooses, against no
+  /// [`start`](Executor::start) over `definitions()` — an amount the *document* chooses, against no
   /// ceiling at all. Everything else that walks a document-sized population charges
   /// [`max_selection_visits`](Limits::max_selection_visits) for it, and this now does too, in the
   /// unit the rest of the module uses: one per definition.
@@ -5121,56 +4875,50 @@ where
   /// The standing preference is to delete a walk rather than price it. An index over the
   /// operations would have to be built by the same walk, and it can only live on the **executor** —
   /// `Executor` borrows the document and cannot attach anything to it. So it amortises only across
-  /// repeated [`start`](Self::start) calls on one executor, and it is pure loss under the pattern
+  /// repeated [`start`](Executor::start) calls on one executor, and it is pure loss under the pattern
   /// `collect::Fragments` documents, where a service caches the *parse* and builds an executor per
   /// execution: there the table is built once, probed once, and dropped. The charge is right under
   /// both patterns; the index is right under one.
   ///
   /// What the walk being unnecessary *did* delete is the second lookup. This returned a `u32` that
   /// `start` immediately resolved back through `definitions()` and re-matched against
-  /// [`ExecutableDefinition::Operation`] — an arm that cannot fail, guarded by a refusal that
+  /// `ExecutableDefinition::Operation` — an arm that cannot fail, guarded by a refusal that
   /// cannot run — which is the same shape `collect::Fragments` removed by carrying the definition
   /// instead of a key to one. It also removes an `as u32` narrowing whose only bound was the
   /// document's own length, which is the row [`Limits::max_response_slots`]'s table no longer has
   /// to answer for.
-  fn operation_definition(
+  fn operation_definition<'r>(
     &mut self,
+    holder: &'r H,
     name: Option<&str>,
-  ) -> Result<&'a OperationDefinition<S>, StartError> {
-    let mut found = None;
-    for described in self.document.definitions() {
-      if !self.visits.take(1) {
-        return Err(StartError::OperationLookupRefused);
-      }
-      #[cfg(test)]
-      {
-        self.operation_definitions_walked += 1;
-      }
-      let ExecutableDefinition::Operation(operation) = described.node() else {
-        continue;
-      };
-      match name {
-        None => {
-          if found.is_some() {
-            return Err(StartError::AmbiguousOperation);
-          }
-          found = Some(operation);
+  ) -> Result<H::Out<'r, OperationDefinition<S>>, StartError>
+  where
+    'h: 'r,
+  {
+    let mut err = StartError::NoOperation;
+    let visits = &mut self.visits;
+    #[cfg(test)]
+    let walked = &mut self.operation_definitions_walked;
+    match H::project_opt(
+      holder.document(TOKEN),
+      |document| match crate::operation::find(document, name, || {
+        let taken = visits.take(1);
+        #[cfg(test)]
+        if taken {
+          *walked += 1;
         }
-        Some(wanted) => {
-          if let OperationDefinition::Named(named) = operation
-            && named
-              .name()
-              .is_some_and(|name| name.source().as_ref() == wanted.as_bytes())
-          {
-            return Ok(operation);
-          }
+        taken
+      }) {
+        Ok(operation) => Some(operation),
+        Err(refusal) => {
+          err = refusal;
+          None
         }
-      }
-    }
-    match (name, found) {
-      (Some(_), _) => Err(StartError::UnknownOperation),
-      (None, Some(operation)) => Ok(operation),
-      (None, None) => Err(StartError::NoOperation),
+      },
+      TOKEN,
+    ) {
+      Some(operation) => Ok(operation),
+      None => Err(err),
     }
   }
 
@@ -5359,10 +5107,10 @@ where
   ///
   /// `retire_arguments` releases *a lend that has ended*, and while draft §7.1.2's response stream
   /// is [`Creating`](ResponseStream::Creating) it has not. Those arguments are §6.2.3.1 step 8's,
-  /// coerced by [`start`](Self::start) and lent by [`source_field`](Self::source_field) for as long
-  /// as the state lasts — so their owner is the state, not an offer, and every transition out of it
-  /// resets, which retires them. That keeps [`Limits`]'s rule 1 intact: the release is a transition
-  /// on the owner rather than a call at a site.
+  /// coerced by [`start`](Executor::start) and lent by [`source_field`](Executor::source_field)
+  /// for as long as the state lasts — so their owner is the state, not an offer, and every
+  /// transition out of it resets, which retires them. That keeps [`Limits`]'s rule 1 intact: the
+  /// release is a transition on the owner rather than a call at a site.
   ///
   /// Without the test this is a **silent wrong answer** rather than a leak, which is why it is a
   /// condition here and not a note somewhere. Six entry points are no-ops while the stream is being
@@ -5390,8 +5138,9 @@ where
   /// Total by construction: if the parked slot was discarded in between, its state is already
   /// `Null` and there is nothing left to release.
   fn settle_deferred(&mut self) {
-    let slot = core::mem::replace(&mut self.deferred, NONE);
+    let slot = self.deferred;
     if slot != NONE {
+      self.deferred = NONE;
       self.expire(slot);
     }
   }
@@ -5489,16 +5238,16 @@ where
   ///
   /// Waiting for `abandoned` too was the alternative and it was rejected on evidence, not taste:
   ///
-  /// - [`poll_response`](Self::poll_response) already applies the same reasoning — §6.4.4 has
+  /// - [`poll_response`](Executor::poll_response) already applies the same reasoning — §6.4.4 has
   ///   discarded the positions those requests would have filled, so no answer to one can change a
   ///   byte of the response.
   /// - **It adds no wait on work the driver has been told to stop doing, and waiting would.**
   ///   Under a gate on `abandoned` the next top-level field is reachable exactly two ways, and
   ///   both of them are that work: retiring the entries through
-  ///   [`poll_abandoned`](Self::poll_abandoned), or *answering* them, since
+  ///   [`poll_abandoned`](Executor::poll_abandoned), or *answering* them, since
   ///   [`release`](Self::release)'s `Slotted::Abandoned` arm decrements the count for a late
-  ///   [`handle_resolved`](Self::handle_resolved) or
-  ///   [`handle_field_error`](Self::handle_field_error) —
+  ///   [`handle_resolved`](Executor::handle_resolved) or
+  ///   [`handle_field_error`](Executor::handle_field_error) —
   ///   `answering_an_abandoned_request_frees_its_in_flight_entry` is that second path as a test.
   ///   There is no third: a larger ceiling does not open the gate, which is on the count and not
   ///   on the room. So a driver that neither polls the channel nor completes the cancelled work is
@@ -5513,7 +5262,7 @@ where
   ///   drives the bound to its edge.
   ///
   ///   The gate's failure is a wrong answer before it is a wait, which is worth knowing because a
-  ///   gate is not what a reader expects that from. [`poll_response`](Self::poll_response) has no
+  ///   gate is not what a reader expects that from. [`poll_response`](Executor::poll_response) has no
   ///   other view of a withheld field than the splice below, so a `release_serial` that declined
   ///   would let it deliver — and what it delivers is a **null, not an absence**. §6.2.2's cut
   ///   takes a top-level field off the ready chain and off nothing else, so its slot is still the
@@ -5692,8 +5441,8 @@ where
     (meta.parent_type, meta.field_sym)
   }
 
-  fn leaf(&self, base: TypeId, kind: TypeKind) -> Leaf<'a> {
-    let name = self.schema.name(self.schema.type_def(base).name());
+  fn leaf<'r>(schema: &'r Schema, base: TypeId, kind: TypeKind) -> Leaf<'r> {
+    let name = schema.name(schema.type_def(base).name());
     if kind == TypeKind::Enum {
       return Leaf::Enum(name);
     }
