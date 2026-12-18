@@ -6,9 +6,9 @@
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, Cx, DefId, DefKind, Diagnostic, DiagnosticKind, Layout, Limits, MemberId, Model,
-    Namespace, Options, Package, Packages, Site, SourceFile, Tier, TyKind, TypeExprId,
-    TypeExprKind, UnboundedInstantiation, ValueKind, Visitor, analyze, visit,
+    Analysis, Cx, DefId, DefKind, Diagnostic, DiagnosticKind, IntegerProvider, Layout, Limits,
+    MemberId, Model, Namespace, Options, Package, Packages, Site, SourceFile, Tier, TyKind,
+    TypeExprId, TypeExprKind, UnboundedInstantiation, ValueKind, Visitor, analyze, visit,
   },
   diagnostic::Diagnose,
 };
@@ -92,7 +92,10 @@ fn basic_chained_non_null_and_instantiations() {
       small: Small\n\
       nz: MyNZ\n\
     }\n";
-  let analysis = analyze_one(text);
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_integers(IntegerProvider::numo())
+    .with_files([SourceFile::new("schema.graphqlx", text)]);
+  let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
   let model = analysis.model();
 
@@ -188,7 +191,10 @@ fn visitor_reaches_aliased_type_site() {
   let text = "\
     type Wrap<T = i32> = [T!]\n\
     type Query { xs: Wrap }\n";
-  let analysis = analyze_one(text);
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_integers(IntegerProvider::numo())
+    .with_files([SourceFile::new("schema.graphqlx", text)]);
+  let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
 
   #[derive(Default)]
@@ -228,7 +234,7 @@ fn parameterized_aliases_defaults_arity_and_bounds() {
     type Same<A, B = A> = HashMap<A, B> where A: MapKey\n\
     type Query {\n\
       d1: Dict<string>\n\
-      d2: Dict<i32, boolean>\n\
+      d2: Dict<i32, bool>\n\
       s: Same<i32>\n\
     }\n",
   );
@@ -675,10 +681,10 @@ fn alias_cycles_and_non_cycles() {
   );
   assert_eq!(codes(&mutual), [ALIAS_CYCLE]);
   let diag = mutual.diagnostics().iter().next().expect("diagnostic");
+  let msg = diag.to_string();
   assert!(
-    diag.message().contains("`A`"),
-    "expected report at least member `A`, got: {}",
-    diag.message()
+    msg.contains("`A`"),
+    "expected report at least member `A`, got: {msg}"
   );
 
   // Cycle through a definition body is NOT an alias cycle.
@@ -967,7 +973,7 @@ fn permutation_determinism_with_aliases() {
   );
   let root1 = Package::new("app", Layout::Flat, Tier::Std)
     .with_dependencies(["alpha", "beta"])
-    .with_files([f1, f2]);
+    .with_files([f1.clone(), f2.clone()]);
   let root2 = Package::new("app", Layout::Flat, Tier::Std)
     .with_dependencies(["beta", "alpha"])
     .with_files([f2, f1]);

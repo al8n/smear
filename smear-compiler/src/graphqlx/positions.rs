@@ -1631,10 +1631,11 @@ impl<V: Copy> Derived<V> {
       }
       match model.ty(next).kind() {
         TyKind::Named(NamedTy { def, args }) => {
-          if !args.is_empty() && model.def(def).type_params().next().is_some() {
-            if let Some(verdict) = judge(next) {
-              return Some((next, verdict));
-            }
+          if !args.is_empty()
+            && model.def(def).type_params().next().is_some()
+            && let Some(verdict) = judge(next)
+          {
+            return Some((next, verdict));
           }
           for &arg in args.iter().rev() {
             stack.push(arg);

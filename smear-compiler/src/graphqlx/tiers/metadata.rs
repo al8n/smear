@@ -178,15 +178,15 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
     }
   }
   // Every type argument of every application.
-  application_roots(
-    builder,
-    has_aliases,
-    &mut seen,
-    &mut types,
-    &mut expr_stack,
-    &mut reached,
-    &mut defs,
-  );
+  application_roots(builder, &mut seen, &mut types);
+  if has_aliases {
+    for index in 0..builder.application_count() {
+      let application = ApplicationId::new(index);
+      for &argument in builder.application_type_args(application) {
+        reach_written_aliases(builder, argument, &mut expr_stack, &mut reached, &mut defs);
+      }
+    }
+  }
 
   loop {
     while let Some(ty) = types.pop() {
@@ -275,23 +275,12 @@ fn reach_written_aliases(
 /// reads its arguments once, when it reaches it. Its directive, which is no input kind, never joins
 /// what metadata reaches. So each application costs one push, and one for each type argument it
 /// writes, however many slots its directive's defaults fill.
-fn application_roots(
-  builder: &ModelBuilder,
-  has_aliases: bool,
-  seen: &mut [bool],
-  types: &mut Vec<TyId>,
-  expr_stack: &mut Vec<TypeExprId>,
-  reached: &mut [bool],
-  defs: &mut Vec<DefId>,
-) {
+fn application_roots(builder: &ModelBuilder, seen: &mut [bool], types: &mut Vec<TyId>) {
   for index in 0..builder.application_count() {
     let application = ApplicationId::new(index);
     for &argument in builder.application_type_args(application) {
       if let Some(ty) = typed(builder, argument) {
         push(seen, types, ty);
-      }
-      if has_aliases {
-        reach_written_aliases(builder, argument, expr_stack, reached, defs);
       }
     }
     if let Some(ty) = builder.application_ty(application) {
@@ -390,11 +379,10 @@ impl Walk<'_> {
     let Some(occurrence) = builder.occurrence(written) else {
       return;
     };
-    let Some(ty) = occurrence.ty else {
-      return;
-    };
     let entry = at.unwrap_or(occurrence.location);
-    self.walk(ty, entry, own);
+    if let Some(ty) = occurrence.ty {
+      self.walk(ty, entry, own);
+    }
     if self.has_aliases {
       self.walk_written_aliases(written, entry);
     }
