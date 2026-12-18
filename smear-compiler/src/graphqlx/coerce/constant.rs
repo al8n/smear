@@ -66,9 +66,9 @@ const MAX_CYCLE_LABELS: usize = 16;
 /// least one constant.
 pub(super) struct Constants {
   /// Constant entries sorted by ascending `DefId`.
-  entries: Vec<ConstEntry>,
+  pub(super) entries: Vec<ConstEntry>,
   /// Flat pool of evaluated constant values.
-  vals: Vec<ConstVal>,
+  pub(super) vals: Vec<ConstVal>,
   /// Child `ConstVal` indices for `List` and `Set`.
   items: Vec<u32>,
   /// `(key, value)` `ConstVal` indices for `Map`.
@@ -84,16 +84,16 @@ pub(super) struct Constants {
 }
 
 /// One constant definition tracked by coercion.
-struct ConstEntry {
+pub(super) struct ConstEntry {
   def: DefId,
   tree: u32,
   ty: Option<TyId>,
-  state: ConstState,
+  pub(super) state: ConstState,
 }
 
 /// Evaluation state of a constant definition.
 #[derive(Clone, Copy)]
-enum ConstState {
+pub(super) enum ConstState {
   /// Not yet evaluated.
   Pending,
   /// Member of a cyclic constant SCC (`constant-cycle` already reported).
@@ -104,15 +104,15 @@ enum ConstState {
 
 /// One evaluated value node inside [`Constants::vals`].
 #[derive(Clone, Copy)]
-struct ConstVal {
+pub(super) struct ConstVal {
   /// Location inside the constant's definition (used as the location of non-root copied rows).
   at: Location,
-  kind: ConstValKind,
+  pub(super) kind: ConstValKind,
 }
 
 /// Payload of an evaluated [`ConstVal`].
 #[derive(Clone, Copy)]
-enum ConstValKind {
+pub(super) enum ConstValKind {
   Unresolved,
   Null,
   Bool(bool),
@@ -268,7 +268,7 @@ enum WriteTask {
 
 impl Constants {
   /// Looks up a constant entry index by its `DefId`.
-  fn index_of(&self, def: DefId) -> Option<usize> {
+  pub(super) fn index_of(&self, def: DefId) -> Option<usize> {
     self
       .entries
       .binary_search_by_key(&def, |entry: &ConstEntry| entry.def)
@@ -574,6 +574,10 @@ impl Coercion<'_, '_, '_> {
         };
         match raw.kind {
           RawKind::Refused => continue,
+          RawKind::Unary(_) | RawKind::Binary(_) => {
+            self.push_raw_children(node, raw, None, tree, &mut scan_stack);
+            continue;
+          }
           RawKind::Path(row) => {
             if let ConstantLookup::Found(target_def) = self.lookup_constant(row, tree)
               && let Some(target_idx) = self.constants.as_ref().and_then(|c| c.index_of(target_def))
@@ -1098,6 +1102,18 @@ impl Coercion<'_, '_, '_> {
             continue;
           }
 
+          // A `const { … }` block directly where a custom scalar is expected is always refused
+          // (S5), even if it wraps a constant reference.
+          if self.raw.is_block(node) && self.is_kept_scalar_ty(ty) {
+            let val = self
+              .constants
+              .as_mut()
+              .expect("constants")
+              .push_val(at, ConstValKind::Unresolved);
+            results.push((val, None));
+            continue;
+          }
+
           // Check constant reference BEFORE `classify` (so list constants aren't lone-wrapped).
           if let RawKind::Path(row) = raw.kind
             && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t)))
@@ -1418,6 +1434,8 @@ impl Coercion<'_, '_, '_> {
     let source = tree.source;
     let kind = self.kind(node);
     let (val_kind, ident): (ConstValKind, Option<Ident>) = match (base, kind) {
+      (Base::Kept, _) if self.raw.in_block(node) => (ConstValKind::Unresolved, None),
+      (_, RawKind::Unary(_) | RawKind::Binary(_)) => self.eval_expr_for_const(node, tree, ty, base),
       (Base::Kept, _) => {
         let def = match ty.and_then(|t| self.builder.ty_shape(t)) {
           Some(Shape::Named(def)) => def,
@@ -1453,10 +1471,12 @@ impl Coercion<'_, '_, '_> {
           None => (ConstValKind::Unresolved, None),
         }
       }
-      (Base::String | Base::Id, RawKind::String) => match self.cooked(node, source) {
-        Some(text) => (ConstValKind::String(text), Some(Ident::Text(text))),
-        None => (ConstValKind::Unresolved, None),
-      },
+      (Base::String | Base::Id, RawKind::String) | (Base::Id, RawKind::Id) => {
+        match self.cooked(node, source) {
+          Some(text) => (ConstValKind::String(text), Some(Ident::Text(text))),
+          None => (ConstValKind::Unresolved, None),
+        }
+      }
       (Base::Int(range), RawKind::Int(IntSpelling { radix, suffix_len })) => {
         if suffix_len > 0
           && self.int_suffix(node, source, suffix_len)
@@ -1529,10 +1549,12 @@ impl Coercion<'_, '_, '_> {
       (Base::Float(FloatBase { single }), RawKind::Int(IntSpelling { suffix_len: 0, .. })) => {
         self.eval_float_leaf(node, tree, single)
       }
-      (Base::Bytes, RawKind::String | RawKind::List) => match self.bytes(node, tree) {
-        Ok(bytes) => (ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))),
-        Err(_) => (ConstValKind::Unresolved, None),
-      },
+      (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
+        match self.bytes(node, tree) {
+          Ok(bytes) => (ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))),
+          Err(_) => (ConstValKind::Unresolved, None),
+        }
+      }
       _ => (ConstValKind::Unresolved, None),
     };
     let val = self
@@ -2222,7 +2244,13 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Cached `FloatRow` made when an integer or rounded float constant is used at `f32`/`f64`.
-  fn cached_const_float_row(&mut self, src_idx: u32, single: bool, value: f64, text: Text) -> u32 {
+  pub(super) fn cached_const_float_row(
+    &mut self,
+    src_idx: u32,
+    single: bool,
+    value: f64,
+    text: Text,
+  ) -> u32 {
     if let Some(&row) = self
       .constants
       .as_ref()

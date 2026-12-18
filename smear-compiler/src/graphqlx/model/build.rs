@@ -1000,6 +1000,7 @@ impl ModelBuilder {
       location,
       ty: UNSET_TY,
       written,
+      out_of_range: false,
       path: None,
       expr: NO_EXPR,
     });
@@ -1197,9 +1198,30 @@ impl ModelBuilder {
 
   /// Gives `value` the expression it was written as: a constant's name, or an operator.
   pub(crate) fn set_value_expr(&mut self, value: ValueId, expr: Expr) {
+    match expr {
+      Expr::Constant(_) => {}
+      Expr::Unary(unary) => {
+        debug_assert!(
+          unary.operand() > value,
+          "what a value holds is appended after it"
+        );
+      }
+      Expr::Binary(binary) => {
+        debug_assert!(
+          binary.left() > value && binary.right() > binary.left(),
+          "what a value holds is appended after it, left before right"
+        );
+      }
+    }
     let index = dense(self.model.exprs.len());
     self.model.exprs.push(expr);
     self.value_row(value).expr = index;
+  }
+
+  /// Marks `value` as out of its type's range: an intermediate operand under
+  /// `IntegerArithmetic::FinalValue`.
+  pub(crate) fn set_value_out_of_range(&mut self, value: ValueId) {
+    self.value_row(value).out_of_range = true;
   }
 
   /// Gives `value` the type it was coerced against.

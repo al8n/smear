@@ -4,6 +4,31 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx constants and constant expressions analysis.
+  - **Constants:** `DefKind::Constant`, `Def::constant()` (`Constant`), `Site::ConstantType`,
+    `Site::ConstantValue`, `Expr::Constant(ConstantUse)`, and `Value::expr()`. Constants share the
+    type namespace (visible through `use`, aliases, globs, and cross-package paths), are refused in
+    type positions, match value positions by exact value (with `Options::rounded_float_constants`
+    opting into rounding float constants while keeping integers exact), copy structural aggregates
+    while sharing integer magnitude storage, and detect dependency cycles (including through omitted
+    input-object defaults) and bare-name enum collisions.
+  - **Constant expressions and prefixed strings:** `const { … }` blocks with precedence-resolved
+    unary (`-`, `!`) and binary (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`) operators
+    (`Expr::Unary(UnaryExpr)`, `Expr::Binary(BinaryExpr)`, `UnaryOp`, `BinaryOp`,
+    `LiteralKind::Block`, `Value::is_in_range()`), plus `b"…"` / `b"""…"""` byte strings and
+    `i"…"` / `i"""…"""` id strings inside blocks. Controlled by `Options::integer_arithmetic`
+    (`IntegerArithmetic::{FinalValue, EveryStep, Rust}`), `Options::integer_operands_in_floats`, and
+    the limb-charged `Limits::max_expression_steps` budget (`2^20` default). Every lowering,
+    graph, evaluation, emission, copy, and visitor pass is strictly iterative (zero recursion).
+  - **Diagnostics:** `DiagnosticKind::ConstantTypeNotInputType`
+    (`smear::graphqlx::constant-type-not-input-type`), `DiagnosticKind::InvalidConstantValue`
+    (`smear::graphqlx::invalid-constant-value`), `DiagnosticKind::ConstantCycle`
+    (`smear::graphqlx::constant-cycle`), `DiagnosticKind::ConstantEnumCollision`
+    (`smear::graphqlx::constant-enum-collision`), `DiagnosticKind::ArithmeticOverflow`
+    (`smear::graphqlx::arithmetic-overflow`), `DiagnosticKind::DivisionByZero`
+    (`smear::graphqlx::division-by-zero`), `DiagnosticKind::ShiftOutOfRange`
+    (`smear::graphqlx::shift-out-of-range`), and `DiagnosticKind::InvalidOperand`
+    (`smear::graphqlx::invalid-operand`).
 - `smear-compiler`: GraphQLx type aliases analysis.
   - **Model and visitor:** `DefKind::Alias`, `Def::aliased()`, `TypeExprKind::Alias(AliasTypeExpr)`
     (`def()` and `args()`), and `Site::AliasedType`. `TypeExpr::ty()` holds the fully expanded

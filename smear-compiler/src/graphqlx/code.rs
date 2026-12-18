@@ -191,6 +191,24 @@ pub enum DiagnosticKind {
   /// name. Reported at the use, labelled at the constant and at the enum's value; write
   /// `Enum::VALUE` for the enum value, or rename the constant with `use … as`.
   ConstantEnumCollision,
+  /// A constant expression's computed value overflows its expected type: at an operator under
+  /// [`IntegerArithmetic::EveryStep`](crate::graphqlx::IntegerArithmetic::EveryStep) or
+  /// [`IntegerArithmetic::Rust`](crate::graphqlx::IntegerArithmetic::Rust), at a left shift or an
+  /// unsigned `!`'s operand under
+  /// [`IntegerArithmetic::FinalValue`](crate::graphqlx::IntegerArithmetic::FinalValue), at a
+  /// position's final check, or when a float operation produces infinity or NaN.
+  ArithmeticOverflow,
+  /// Division or remainder by zero in a constant expression, integer or float. Reported at the
+  /// operator.
+  DivisionByZero,
+  /// A shift's amount in a constant expression is outside `0..width` for the type being shifted.
+  /// Reported at the shift operator.
+  ShiftOutOfRange,
+  /// An operator where no operator may stand, an operand of another kind than the one computed
+  /// (including mixing integers and floats unless
+  /// [`Options::integer_operands_in_floats`](crate::graphqlx::Options::integer_operands_in_floats)
+  /// is on), or a `const { … }` block or literal inside one where a custom scalar is expected.
+  InvalidOperand,
 
   // -- smear's rules -----------------------------------------------------------------------------
   /// A package other than the root package writes a `schema` definition or a schema extension. A
@@ -364,6 +382,10 @@ impl DiagnosticKind {
     Self::InvalidConstantValue,
     Self::ConstantCycle,
     Self::ConstantEnumCollision,
+    Self::ArithmeticOverflow,
+    Self::DivisionByZero,
+    Self::ShiftOutOfRange,
+    Self::InvalidOperand,
     Self::SchemaOutsideRoot,
     Self::OrphanExtension,
     Self::GenericEnum,
@@ -415,6 +437,10 @@ impl DiagnosticKind {
       Self::InvalidConstantValue => Code::new("smear::graphqlx::invalid-constant-value"),
       Self::ConstantCycle => Code::new("smear::graphqlx::constant-cycle"),
       Self::ConstantEnumCollision => Code::new("smear::graphqlx::constant-enum-collision"),
+      Self::ArithmeticOverflow => Code::new("smear::graphqlx::arithmetic-overflow"),
+      Self::DivisionByZero => Code::new("smear::graphqlx::division-by-zero"),
+      Self::ShiftOutOfRange => Code::new("smear::graphqlx::shift-out-of-range"),
+      Self::InvalidOperand => Code::new("smear::graphqlx::invalid-operand"),
       Self::SchemaOutsideRoot => Code::new("smear::graphqlx::schema-outside-root"),
       Self::OrphanExtension => Code::new("smear::graphqlx::orphan-extension"),
       Self::GenericEnum => Code::new("smear::graphqlx::generic-enum"),
@@ -466,6 +492,10 @@ impl DiagnosticKind {
       Self::InvalidConstantValue => "invalid constant value",
       Self::ConstantCycle => "constant cycle",
       Self::ConstantEnumCollision => "constant collides with enum value",
+      Self::ArithmeticOverflow => "arithmetic overflow",
+      Self::DivisionByZero => "division by zero",
+      Self::ShiftOutOfRange => "shift amount out of range",
+      Self::InvalidOperand => "invalid operand",
       Self::SchemaOutsideRoot => "schema outside the root package",
       Self::OrphanExtension => "orphan extension",
       Self::GenericEnum => "generic enum",
@@ -517,6 +547,10 @@ impl DiagnosticKind {
       | Self::InvalidConstantValue
       | Self::ConstantCycle
       | Self::ConstantEnumCollision
+      | Self::ArithmeticOverflow
+      | Self::DivisionByZero
+      | Self::ShiftOutOfRange
+      | Self::InvalidOperand
       | Self::SchemaOutsideRoot
       | Self::OrphanExtension
       | Self::GenericEnum

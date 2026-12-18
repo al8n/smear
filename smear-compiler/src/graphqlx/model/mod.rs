@@ -44,8 +44,8 @@ pub use ty::{
   TypeParamRef,
 };
 pub use value::{
-  ConstantUse, EnumValueRef, Expr, FloatValue, IntValue, Literal, LiteralKind, ObjectEntry, Value,
-  ValueKind,
+  BinaryExpr, BinaryOp, ConstantUse, EnumValueRef, Expr, FloatValue, IntValue, Literal,
+  LiteralKind, ObjectEntry, UnaryExpr, UnaryOp, Value, ValueKind,
 };
 
 use super::{
@@ -418,6 +418,10 @@ const _: () = {
   let _ = assert_send_sync::<ValueKind<'static>>;
   let _ = assert_send_sync::<Expr>;
   let _ = assert_send_sync::<ConstantUse>;
+  let _ = assert_send_sync::<UnaryExpr>;
+  let _ = assert_send_sync::<BinaryExpr>;
+  let _ = assert_send_sync::<UnaryOp>;
+  let _ = assert_send_sync::<BinaryOp>;
   let _ = assert_send_sync::<IntValue<'static>>;
   let _ = assert_send_sync::<FloatValue<'static>>;
   let _ = assert_send_sync::<Literal<'static>>;
