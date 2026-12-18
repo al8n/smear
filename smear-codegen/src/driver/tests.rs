@@ -211,6 +211,11 @@ fn a_code_outside_the_waivable_class_cannot_be_waived() {
     "input Range<T = Int> { max: T = 10 }\ndirective @d(r: Range<String>) on OBJECT\n",
   )]);
   not_honoured(&analysis, schema::INVALID_DEFAULT_VALUE);
+
+  // A construct of Z the analyzer gives no meaning yet, an object field's default: nothing of it
+  // is declared.
+  let analysis = analyze(&[("schema.graphqlx", "type Query { a: Int = 1 }\n")]);
+  not_honoured(&analysis, SmearKind::UnknownItem.code());
 }
 
 #[test]
