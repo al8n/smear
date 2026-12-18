@@ -4,6 +4,28 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx output field defaults, `Ty::has_default()`, and default-leaning
+  object literals (defaults part 1).
+  - **Field defaults:** output fields on `type`, `interface`, `extend type`, and `extend interface`
+    lower and coerce their default values (`Member::default()`, walked under `Site::Default`),
+    supporting scalars, enums, lists, sets, maps, constants, `const { … }` expressions, and
+    position-dependent object literals. Union- and interface-typed field defaults remain interim
+    `smear::graphqlx::unknown-item` (`ValueKind::Unresolved`) until their respective follow-ups.
+  - **Least fixed point (`Ty::has_default()`):** computes whether each interned type has a default
+    iteratively (zero recursion) across nullable types, lists/sets/maps, primitives, `string`,
+    `bytes`, non-`@oneOf` input objects, and objects whose fields all have defaults or field
+    defaults without self-cycles. Returns `false` for open types, `TyKind::Unresolved`, `id`,
+    `NonZero`, `TypeRef`, `@oneOf` input objects, enums, custom scalars, interfaces, unions, and
+    non-null derived instantiations of growing generic definitions.
+  - **Fill by position and block transparency:** in default-leaning positions (field defaults),
+    object literals for both object types and non-`@oneOf` input objects hold only the fields
+    written in `ValueKind::Object` (no copies of omitted fields) and validate omitted fields
+    against the least fixed point; `@oneOf` keeps its single-field non-null rule everywhere; and an
+    operator-free `const { … }` block or parenthesis is transparent to both the fixed point and
+    fill-by-position.
+  - **Diagnostics:** `DiagnosticKind::MissingDefault` (`smear::graphqlx::missing-default`),
+    reported at the object literal (or instantiating type) and labelled at the first omitted field
+    without a default, with link-by-link self-cycle chains or growing-definition guidance in help.
 - `smear-compiler`: GraphQLx constants and constant expressions analysis.
   - **Constants:** `DefKind::Constant`, `Def::constant()` (`Constant`), `Site::ConstantType`,
     `Site::ConstantValue`, `Expr::Constant(ConstantUse)`, and `Value::expr()`. Constants share the
