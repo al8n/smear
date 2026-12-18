@@ -4,6 +4,24 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx typed number literals and `char` analysis.
+  - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
+    suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)
+    with no widening or conversion, fit custom non-collection scalars kept as written with their
+    suffix, apply the lone-value rule in lists, and stay kept as written under a type parameter to
+    be judged at each closed instantiation. `IntValue::text` and `FloatValue::text` return the
+    literal as written, suffix included. A type mismatch reports the site's code with a help naming
+    both types; out of range reports `smear::graphqlx::width-overflow` (including suffixed `i32`
+    and `f64`), and zero for `NonZero` reports `smear::graphqlx::nonzero-zero`.
+  - **Widths pre-pass:** reads integer and float literal suffixes so a width written only as a
+    suffix materializes in `core`; a width neither `core` nor the package's `IntegerProvider`
+    supplies does not materialize and is reported as `smear::schema::undefined-type` at the suffix.
+  - **`char`:** `Primitive::Char` joins `core`'s intrinsic primitives ranked last (after unsigned
+    widths, preserving every existing primitive `DefId`), satisfies `MapKey` intrinsically, and
+    warns `smear::graphqlx::shadowed-primitive` when a schema declares `scalar char`. `ValueKind`
+    gains `Char(char)` and `LiteralKind` gains `Char`. `Options::char_from_string` and
+    `Options::with_char_from_string` (`const fn`, off by default) opt in to coercing a
+    one-character string where `char` itself is expected; a `char` literal fits `string` nowhere.
 - `smear-parser`!: GraphQLx constants and type aliases, in both layers.
   - **A constant,** `Description? const Name : Type = Value`, is an item as a module is, at a
     type-system document's root, a mixed document's and a module's body. Its value is read at an

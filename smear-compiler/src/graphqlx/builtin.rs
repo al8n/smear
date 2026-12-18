@@ -17,8 +17,8 @@
 //!
 //! What source cannot say is a table here, keyed by what the model answers:
 //!
-//! - the intrinsic families, `bool`, `f32`, `f64`, `iN` and `uN`, recognised by pattern, of which
-//!   the analysis materialises in `core` each one a program writes and may have (`intrinsic`,
+//! - the intrinsic families, `bool`, `char`, `f32`, `f64`, `iN` and `uN`, recognised by pattern, of
+//!   which the analysis materialises in `core` each one a program writes and may have (`intrinsic`,
 //!   `written`, `available`), with `NonZeroIN` and `NonZeroUN` as names of `NonZero<iN>` and
 //!   `NonZero<uN>`;
 //! - GraphQL's five scalar names, each a second name of one definition (`ALIASES`);
@@ -111,7 +111,7 @@ scalar NonZero<T>
 scalar TypeRef
 
 """
-The marker a map's key type and a set's element type satisfy. Every integer primitive, `bool`, `string`, `id`, every enum and `NonZero` of an integer primitive satisfy it without saying so.
+The marker a map's key type and a set's element type satisfy. Every integer primitive, `bool`, `char`, `string`, `id`, every enum and `NonZero` of an integer primitive satisfy it without saying so.
 """
 interface MapKey @marker
 
@@ -532,10 +532,11 @@ pub(crate) fn replaced(kind: DefKind, name: &[u8]) -> Option<Replaced> {
   }
 }
 
-/// The spelling of `primitive`'s definition: `bool`, `f32`, `f64`, `iN` or `uN`.
+/// The spelling of `primitive`'s definition: `bool`, `char`, `f32`, `f64`, `iN` or `uN`.
 pub(crate) fn spelled(primitive: Primitive) -> String {
   match primitive {
     Primitive::Bool => String::from("bool"),
+    Primitive::Char => String::from("char"),
     Primitive::F32 => String::from("f32"),
     Primitive::F64 => String::from("f64"),
     Primitive::Int(IntPrimitive { signed, width }) => {
@@ -544,12 +545,13 @@ pub(crate) fn spelled(primitive: Primitive) -> String {
   }
 }
 
-/// The intrinsic primitive `spelling` names, recognised by pattern: `bool`, `f32`, `f64`, and
-/// `iN` or `uN` whose width `N` is written in decimal with no leading zero, `0` itself included,
-/// and fits a `u32`. Whether a package may have the width is [`available`]'s question.
+/// The intrinsic primitive `spelling` names, recognised by pattern: `bool`, `char`, `f32`, `f64`,
+/// and `iN` or `uN` whose width `N` is written in decimal with no leading zero, `0` itself
+/// included, and fits a `u32`. Whether a package may have the width is [`available`]'s question.
 pub(crate) fn intrinsic(spelling: &[u8]) -> Option<Primitive> {
   match spelling {
     b"bool" => Some(Primitive::Bool),
+    b"char" => Some(Primitive::Char),
     b"f32" => Some(Primitive::F32),
     b"f64" => Some(Primitive::F64),
     [b'i', digits @ ..] => width(digits).map(Primitive::signed),
@@ -590,9 +592,9 @@ pub(crate) fn written(spelling: &[u8]) -> Option<Primitive> {
   }
 }
 
-/// Whether a package whose integer provider is `integers` may have `primitive`: `bool`, `f32`,
-/// `f64` and `core`'s own widths always, and any other width only inside the range the provider
-/// gives that signedness.
+/// Whether a package whose integer provider is `integers` may have `primitive`: `bool`, `char`,
+/// `f32`, `f64` and `core`'s own widths always, and any other width only inside the range the
+/// provider gives that signedness.
 pub(crate) fn available(primitive: Primitive, integers: Option<&IntegerProvider>) -> bool {
   match primitive {
     Primitive::Int(IntPrimitive { signed, width }) => {
@@ -606,7 +608,7 @@ pub(crate) fn available(primitive: Primitive, integers: Option<&IntegerProvider>
           range.contains(&width)
         })
     }
-    Primitive::Bool | Primitive::F32 | Primitive::F64 => true,
+    Primitive::Bool | Primitive::Char | Primitive::F32 | Primitive::F64 => true,
   }
 }
 

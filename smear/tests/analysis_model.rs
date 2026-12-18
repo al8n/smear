@@ -1653,7 +1653,12 @@ fn every_enum_is_built_as_the_design_says() {
     }
   }
   assert_ne!(Primitive::signed(8), Primitive::unsigned(8));
-  for primitive in [Primitive::Bool, Primitive::F32, Primitive::F64] {
+  for primitive in [
+    Primitive::Bool,
+    Primitive::Char,
+    Primitive::F32,
+    Primitive::F64,
+  ] {
     assert!(!matches!(primitive, Primitive::Int(_)));
   }
 

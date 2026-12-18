@@ -100,9 +100,9 @@ use super::{
     AliasRow, ApplicationRow, BUILTIN_DIRECTIVES, BUILTIN_TYPES, BuiltinsRow, ContributionRow,
     DefRow, DescriptionRow, ExternRow, FloatRow, IntRow, KIND_LIST, KIND_NAMED, KIND_PARAM,
     KIND_UNRESOLVED, LiteralRow, MemberRow, ModuleRow, NO_DEF, PackageRow, PathRow, Run, TyRow,
-    TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL, VALUE_BYTES, VALUE_ENUM,
-    VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL, VALUE_MAP, VALUE_NULL, VALUE_OBJECT,
-    VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED, ValueRow,
+    TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL, VALUE_BYTES, VALUE_CHAR,
+    VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL, VALUE_MAP, VALUE_NULL,
+    VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED, ValueRow,
   },
   ty::PathRoot,
   value::{LiteralKind, ObjectEntry},
@@ -1071,6 +1071,13 @@ impl ModelBuilder {
     let row = self.value_row(value);
     row.shape = VALUE_BOOL;
     row.payload = u32::from(flag);
+  }
+
+  /// Makes `value` the character `ch`.
+  pub fn set_char(&mut self, value: ValueId, ch: char) {
+    let row = self.value_row(value);
+    row.shape = VALUE_CHAR;
+    row.payload = u32::from(ch);
   }
 
   /// Makes `value` the type value naming `def`.

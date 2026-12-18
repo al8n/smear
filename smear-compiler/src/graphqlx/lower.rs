@@ -182,7 +182,7 @@ use std::{
 
 use smear_lexer::{
   decode_string_value_to_string,
-  graphqlx::{LitFloat, LitInt},
+  graphqlx::{FloatSuffix, LitFloat, LitInt},
 };
 use smear_parser::graphqlx::ast::{
   self, ConstArgument, ConstDirective, ConstDirectives, ConstInputValue, DefaultInputValue,
@@ -203,9 +203,12 @@ use super::{
   id::{ApplicationId, DefId, IdRange, MemberId, ModuleId, SourceId, Sym, TypeExprId, dense},
   limits::Limits,
   model::{
-    DefKind, DirectiveLocation, MemberKind, ModelBuilder, PathRoot, Root, RootOperation, Written,
+    DefKind, DirectiveLocation, IntPrimitive, MemberKind, ModelBuilder, PathRoot, Primitive, Root,
+    RootOperation, Written,
   },
-  raw::{FloatSpelling, Radix, RawArgument, RawField, RawKind, RawValues},
+  raw::{
+    FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawField, RawKind, RawValues,
+  },
   resolve::{self, NonZeroAlias, ParamName, Position, Request, Resolved, Scopes, Wanted},
   set::{PackageView, ROOT},
   source::SourceMap,
@@ -1980,29 +1983,57 @@ impl Lowering<'_, '_, '_> {
       let kind = match value {
         ConstInputValue::Boolean(boolean) => RawKind::Boolean(boolean.value()),
         ConstInputValue::String(_) => RawKind::String,
-        // A number with a suffix is a typed literal, which lowering does not read: reported once
-        // for the source, at the number, and lowered as the one refused node it counts as.
-        ConstInputValue::Float(float) => match float.source().suffix() {
-          Some(_) => {
-            self.unknown(source, span);
-            RawKind::Refused
+        ConstInputValue::Float(float) => {
+          let hex = matches!(float.source(), LitFloat::Hex(_));
+          match float.source().suffix() {
+            None => RawKind::Float(FloatSpelling {
+              hex,
+              suffix_len: 0,
+              suffix: None,
+            }),
+            Some(FloatSuffix::F32) => RawKind::Float(FloatSpelling {
+              hex,
+              suffix_len: u8::try_from(float.source().suffix_len()).unwrap_or(0),
+              suffix: Some(FloatSuffixKind::F32),
+            }),
+            Some(FloatSuffix::F64) => RawKind::Float(FloatSpelling {
+              hex,
+              suffix_len: u8::try_from(float.source().suffix_len()).unwrap_or(0),
+              suffix: Some(FloatSuffixKind::F64),
+            }),
+            Some(_) => {
+              self.unknown(source, span);
+              RawKind::Refused
+            }
           }
-          None => RawKind::Float(FloatSpelling {
-            hex: matches!(float.source(), LitFloat::Hex(_)),
-          }),
-        },
-        ConstInputValue::Int(int) => match int.source().suffix() {
-          Some(_) => {
-            self.unknown(source, span);
-            RawKind::Refused
-          }
-          None => RawKind::Int(match int.source() {
+        }
+        ConstInputValue::Int(int) => {
+          let radix = match int.source() {
             LitInt::Decimal(_) => Radix::Decimal,
             LitInt::Hex(_) => Radix::Hex,
             LitInt::Octal(_) => Radix::Octal,
             LitInt::Binary(_) => Radix::Binary,
-          }),
-        },
+          };
+          match int.source().suffix() {
+            Some(suffix) => {
+              let primitive = Primitive::Int(IntPrimitive::new(suffix.is_signed(), suffix.width()));
+              if self
+                .scopes
+                .check_width(site.module, source, span, primitive, self.reporter)
+              {
+                // A suffix is at most `_` + `i`/`u` + 10 digits of `u32::MAX` (12 bytes).
+                let suffix_len = u8::try_from(int.source().suffix_len()).unwrap_or(0);
+                RawKind::Int(IntSpelling { radix, suffix_len })
+              } else {
+                RawKind::Refused
+              }
+            }
+            None => RawKind::Int(IntSpelling {
+              radix,
+              suffix_len: 0,
+            }),
+          }
+        }
         ConstInputValue::Enum(path) => {
           let path = path.source();
           let written = self.written_path(path);
@@ -2030,12 +2061,7 @@ impl Lowering<'_, '_, '_> {
           ))
         }
         ConstInputValue::Null(_) => RawKind::Null,
-        // A `char` literal is a value lowering does not read yet: reported once for the source,
-        // at the literal, and lowered as the one refused node it counts as.
-        ConstInputValue::Char(_) => {
-          self.unknown(source, span);
-          RawKind::Refused
-        }
+        ConstInputValue::Char(ch) => RawKind::Char(ch.value().value()),
         // A typed form is a value lowering does not read yet either: reported once for the source,
         // at the form, and lowered as one refused node whatever it holds. What it holds is not in
         // the model, so `held` answers none for it and nothing of it is entered.

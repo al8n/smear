@@ -3,8 +3,9 @@
 //! A type satisfies an interface type by declaration, as an identity of types: a named type
 //! satisfies what it is, each interface type its definition's `implements` entries write with the
 //! type's own arguments in place of the definition's parameters, and `core`'s `MapKey`
-//! intrinsically when it is an integer primitive, `bool`, `string`, `id`, an enum, or `NonZero` of
-//! an integer primitive; a type parameter satisfies each of its bounds, and what each bound's
+//! intrinsically when it is an integer primitive, `bool`, `char`, `string`, `id`, an enum, or
+//! `NonZero` of an integer primitive; a type parameter satisfies each of its bounds, and what each
+//! bound's
 //! interface declares with the bound's arguments in place of the interface's parameters; a list and
 //! the unresolved type satisfy nothing. Non-null is transparent on the type asked about, and the
 //! interface type is compared as one type, the `!` of each of its arguments included.
@@ -228,15 +229,17 @@ impl Model {
   }
 
   /// Whether a named type of `def`, whose arguments are `args`, satisfies `core`'s `MapKey`
-  /// intrinsically: an integer primitive, `bool`, `string`, `id`, an enum, or `NonZero` of an
-  /// integer primitive, each told by its definition and never by a spelling. A `NonZero`'s argument
-  /// is told by its definition alone: its `!` and its width are another rule's to judge.
+  /// intrinsically: an integer primitive, `bool`, `char`, `string`, `id`, an enum, or `NonZero` of
+  /// an integer primitive, each told by its definition and never by a spelling. A `NonZero`'s
+  /// argument is told by its definition alone: its `!` and its width are another rule's to judge.
   fn is_key(&self, keys: &Keys, def: DefId, args: &[TyId]) -> bool {
     let Some(row) = self.defs.get(def.get() as usize) else {
       return false;
     };
-    if matches!(row.intrinsic, Some(Primitive::Int(_) | Primitive::Bool))
-      || keys.string == Some(def)
+    if matches!(
+      row.intrinsic,
+      Some(Primitive::Int(_) | Primitive::Bool | Primitive::Char)
+    ) || keys.string == Some(def)
       || keys.id == Some(def)
       || row.kind == DefKind::Enum
     {
