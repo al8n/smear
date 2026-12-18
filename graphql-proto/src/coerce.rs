@@ -744,3 +744,958 @@ impl<'b, B> CoerceState<'b, B> {
     Self { build, budget }
   }
 }
+
+/// Draft §6.1 `CoerceVariableValues`: coerces `provided` against `operation`'s declared variable
+/// definitions and `schema`, building driver values through `build`.
+///
+/// An [`InputKind::Null`] `provided` is treated as an empty variable map, matching GraphQL over
+/// HTTP; any other non-object `provided` is refused.
+///
+/// # Errors
+///
+/// Returns [`VariableErrors`] with one entry per failing variable definition (anchored at that
+/// variable definition's span), stopping after 128 entries or at the first exhausted coercion
+/// budget. Returns a single entry at the operation's span if `provided` is neither an object nor
+/// `null`, contains a duplicate top-level key, or exhausts a coercion budget while reading the
+/// provided map.
+///
+/// A single coercion call enforces three fixed budgets:
+///
+/// - [`MAX_COERCION_DEPTH`] (`128`): maximum nesting depth across request values, default
+///   literals, implicit list wrapping, and schema default expansion.
+/// - [`MAX_COERCION_WORK`] (`1_048_576`): maximum total work units (visited nodes, sparse input
+///   fields, expanded defaults, and built values).
+/// - [`MAX_COERCION_BYTES`] (`4 MiB`): maximum total scalar and key payload bytes processed.
+pub fn coerce_variable_values<S, B: Build>(
+  schema: &Schema,
+  operation: &OperationDefinition<S>,
+  provided: &impl Input,
+  build: &mut B,
+) -> Result<Coerced<B::Value>, VariableErrors>
+where
+  S: AsRef<[u8]>,
+{
+  coerce_variable_values_with_budget(schema, operation, provided, build, CoercionBudget::new())
+}
+
+fn coerce_variable_values_with_budget<S, B: Build>(
+  schema: &Schema,
+  operation: &OperationDefinition<S>,
+  provided: &impl Input,
+  build: &mut B,
+  budget: CoercionBudget,
+) -> Result<Coerced<B::Value>, VariableErrors>
+where
+  S: AsRef<[u8]>,
+{
+  let mut state = CoerceState::with_budget(build, budget);
+
+  let provided_map = match provided.kind() {
+    InputKind::Null => BTreeMap::new(),
+    InputKind::Object => {
+      let Some(members) = provided.members() else {
+        return Err(VariableErrors {
+          entries: vec![VariableError::new(
+            "Variables must be a JSON object or null.",
+            *operation.span(),
+          )],
+        });
+      };
+      let mut map = BTreeMap::new();
+      for (k, v) in members {
+        if let Err(msg) = state
+          .budget
+          .charge_work(1)
+          .and_then(|()| state.budget.charge_bytes(k.len()))
+        {
+          return Err(VariableErrors {
+            entries: vec![VariableError::new(msg, *operation.span())],
+          });
+        }
+        if map.insert(k, v).is_some() {
+          return Err(VariableErrors {
+            entries: vec![VariableError::new(
+              format!(
+                "Duplicate variable \"{}\" in provided variables.",
+                Truncated(k)
+              ),
+              *operation.span(),
+            )],
+          });
+        }
+      }
+      map
+    }
+    _ => {
+      return Err(VariableErrors {
+        entries: vec![VariableError::new(
+          "Variables must be a JSON object or null.",
+          *operation.span(),
+        )],
+      });
+    }
+  };
+
+  let OperationDefinition::Named(named) = operation else {
+    return Ok(Coerced::new());
+  };
+  let Some(var_defs) = named.variable_definitions() else {
+    return Ok(Coerced::new());
+  };
+
+  let mut coerced = Coerced::new();
+  let mut errors = Vec::new();
+
+  for described in var_defs.variable_definitions() {
+    let var_def = described.node();
+    let span = *var_def.span();
+    if let Err(msg) = state.budget.charge_work(1) {
+      errors.push(VariableError::new(msg, span));
+      break;
+    }
+
+    let raw_var_name = var_def.variable().name().source().as_ref();
+    if let Err(msg) = state.budget.charge_source_bytes(raw_var_name.len()) {
+      errors.push(VariableError::new(msg, span));
+      break;
+    }
+    let Some(var_name) = crate::variable_key(raw_var_name) else {
+      if push_var_error(&mut errors, "Variable has an invalid GraphQL name.", span) {
+        break;
+      }
+      continue;
+    };
+
+    let ty = match pack_ast_type(schema, var_def.ty(), &mut state.budget) {
+      Ok(Some(ty)) => ty,
+      Ok(None) => {
+        if push_var_error(
+          &mut errors,
+          format!(
+            "Variable \"${}\" has an unknown or over-nested type.",
+            Truncated(var_name)
+          ),
+          span,
+        ) {
+          break;
+        }
+        continue;
+      }
+      Err(msg) => {
+        errors.push(VariableError::new(msg, span));
+        break;
+      }
+    };
+    if !schema.type_def(ty.base_id()).kind().is_input() {
+      if push_var_error(
+        &mut errors,
+        format!(
+          "Variable \"${}\" cannot be of non-input type \"{}\".",
+          Truncated(var_name),
+          DisplayType(schema, ty)
+        ),
+        span,
+      ) {
+        break;
+      }
+      continue;
+    }
+
+    let provided_value = provided_map.get(var_name);
+    let has_value = provided_value.is_some();
+
+    // Draft §6.1 step 3.f: absent variable with a default literal.
+    if !has_value && let Some(default_val) = var_def.default_value() {
+      let before = state.budget.begin_var();
+      match coerce_literal_inner(schema, ty, default_val.value(), &NoVars, &mut state, 0) {
+        Ok((value, int, is_null)) => {
+          let (work_spent, byte_units, max_depth) = state.budget.finish_var(before);
+          coerced.entries.insert(
+            var_name.into(),
+            CoercedEntry {
+              value,
+              ty,
+              int: if is_int_type(schema, ty) { int } else { None },
+              is_null,
+              work_units: work_spent.max(1),
+              byte_units,
+              max_depth,
+            },
+          );
+        }
+        Err(err) => {
+          if push_var_error(
+            &mut errors,
+            format!(
+              "Variable \"${}\" default value is invalid: {err}",
+              Truncated(var_name)
+            ),
+            span,
+          ) || state.budget.is_exhausted()
+          {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Draft §6.1 step 3.g: absent variable (no default) or explicitly null.
+    match provided_value {
+      None => {
+        if ty.is_non_null()
+          && push_var_error(
+            &mut errors,
+            format!(
+              "Variable \"${}\" of required type \"{}\" was not provided.",
+              Truncated(var_name),
+              DisplayType(schema, ty)
+            ),
+            span,
+          )
+        {
+          break;
+        }
+      }
+      Some(value) if value.kind() == InputKind::Null => {
+        if ty.is_non_null() {
+          if push_var_error(
+            &mut errors,
+            format!(
+              "Variable \"${}\" of non-null type \"{}\" must not be null.",
+              Truncated(var_name),
+              DisplayType(schema, ty)
+            ),
+            span,
+          ) {
+            break;
+          }
+        } else {
+          if let Err(msg) = state.budget.charge_work(1) {
+            errors.push(VariableError::new(msg, span));
+            break;
+          }
+          coerced.entries.insert(
+            var_name.into(),
+            CoercedEntry {
+              value: state.build.null(),
+              ty,
+              int: None,
+              is_null: true,
+              work_units: 1,
+              byte_units: 0,
+              max_depth: 0,
+            },
+          );
+        }
+      }
+      Some(value) => {
+        // Draft §6.1 step 3.h: present non-null value.
+        let before = state.budget.begin_var();
+        match coerce_input_value(schema, ty, value, &mut state, 0) {
+          Ok((val, int)) => {
+            let (work_spent, byte_units, max_depth) = state.budget.finish_var(before);
+            coerced.entries.insert(
+              var_name.into(),
+              CoercedEntry {
+                value: val,
+                ty,
+                int: if is_int_type(schema, ty) { int } else { None },
+                is_null: false,
+                work_units: work_spent.max(1),
+                byte_units,
+                max_depth,
+              },
+            );
+          }
+          Err(msg) => {
+            if push_var_error(
+              &mut errors,
+              format!(
+                "Variable \"${}\" got invalid value: {msg}",
+                Truncated(var_name)
+              ),
+              span,
+            ) || state.budget.is_exhausted()
+            {
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if errors.is_empty() {
+    Ok(coerced)
+  } else {
+    Err(VariableErrors { entries: errors })
+  }
+}
+
+/// Coerces a GraphQL [`Literal`] (AST value or schema default) against `ty` and `variables`,
+/// building the driver's value through `build`.
+///
+/// A top-level [`LiteralKind::Variable`] that `variables` does not provide evaluates to `null`
+/// (refused if `ty` is non-null). When coercing a field or directive argument, the argument's own
+/// absence and default-value rule belongs to the caller: the executor's
+/// [`ArgumentSource`](crate::ArgumentSource) decides that case first, so an absent top-level
+/// variable with a schema default must not be passed here.
+///
+/// # Errors
+///
+/// Returns [`LiteralError`] when `ty` does not belong to `schema`, is not an input type, or is
+/// malformed, or when `literal` cannot be coerced to `ty` (including a `null` or missing variable
+/// at a non-null type, an out-of-range integer, a non-finite float, an unknown enum value or input
+/// object field, a `@oneOf` violation, a custom scalar [`Refusal`], or exhaustion of any coercion
+/// budget).
+///
+/// A single coercion call enforces three fixed budgets:
+///
+/// - [`MAX_COERCION_DEPTH`] (`128`): maximum nesting depth across literals, implicit list wrapping,
+///   schema default expansion, and substituted variables' depths.
+/// - [`MAX_COERCION_WORK`] (`1_048_576`): maximum total work units (visited nodes, sparse input
+///   fields, expanded defaults, and cloned variable work).
+/// - [`MAX_COERCION_BYTES`] (`4 MiB`): maximum total scalar and key payload bytes processed or
+///   cloned (including variables referenced inside custom scalar literals).
+pub fn coerce_literal<B: Build>(
+  schema: &Schema,
+  ty: PackedType,
+  literal: &impl Literal,
+  variables: &Coerced<B::Value>,
+  build: &mut B,
+) -> Result<B::Value, LiteralError>
+where
+  B::Value: Clone,
+{
+  coerce_literal_with_budget(schema, ty, literal, variables, build, CoercionBudget::new())
+}
+
+fn coerce_literal_with_budget<B: Build>(
+  schema: &Schema,
+  ty: PackedType,
+  literal: &impl Literal,
+  variables: &Coerced<B::Value>,
+  build: &mut B,
+  budget: CoercionBudget,
+) -> Result<B::Value, LiteralError>
+where
+  B::Value: Clone,
+{
+  if !validate_packed_type(schema, ty) {
+    return Err(LiteralError::new("Invalid or unknown schema type."));
+  }
+  if !schema.type_def(ty.base_id()).kind().is_input() {
+    return Err(LiteralError::new(format!(
+      "Type \"{}\" is not a valid GraphQL input type.",
+      TruncatedSym(schema, ty.base())
+    )));
+  }
+  let mut state = CoerceState::with_budget(build, budget);
+  let (value, _, _) =
+    coerce_literal_inner(schema, ty, literal, &WithVars(variables), &mut state, 0)?;
+  Ok(value)
+}
+
+/// Validates that a caller-supplied [`PackedType`] resolves cleanly against `schema` and carries
+/// well-formed wrapper codes so indexing and diagnostic rendering cannot panic.
+fn validate_packed_type(schema: &Schema, ty: PackedType) -> bool {
+  let Some(resolved) = schema.type_of_sym(ty.base()) else {
+    return false;
+  };
+  if resolved != ty.base_id() || (resolved.get() as usize) >= schema.types().len() {
+    return false;
+  }
+  let depth = ty.depth();
+  if depth > MAX_WRAPPERS {
+    return false;
+  }
+  let raw = ty.wrappers();
+  if (raw >> (2 * depth)) != 0 {
+    return false;
+  }
+  let mut prev_non_null = false;
+  for level in 0..depth {
+    match (raw >> (2 * level)) & 0b11 {
+      0b01 => {
+        if prev_non_null {
+          return false;
+        }
+        prev_non_null = true;
+      }
+      0b10 => {
+        prev_non_null = false;
+      }
+      _ => return false,
+    }
+  }
+  true
+}
+
+/// Whether `ty` is bare `Int` or `Int!` (no list wrappers).
+#[inline]
+fn is_int_type(schema: &Schema, ty: PackedType) -> bool {
+  let nullable = ty.nullable();
+  nullable.depth() == 0 && schema.name_bytes(nullable.base()) == b"Int"
+}
+
+/// Flattens an AST [`Type`] into a schema [`PackedType`], iteratively, charging the base type
+/// name's raw byte length before consulting [`Schema::sym`].
+fn pack_ast_type<S: AsRef<[u8]>>(
+  schema: &Schema,
+  ty: &Type<Name<S>>,
+  budget: &mut CoercionBudget,
+) -> Result<Option<PackedType>, &'static str> {
+  let mut list_required = [false; MAX_WRAPPERS as usize];
+  let mut depth = 0usize;
+  let mut cursor = ty;
+  let named = loop {
+    match cursor {
+      Type::Name(named) => break named,
+      Type::List(list) => {
+        if depth >= list_required.len() {
+          return Ok(None);
+        }
+        list_required[depth] = list.required();
+        depth += 1;
+        cursor = list.ty();
+      }
+    }
+  };
+  let raw_name = named.name().source().as_ref();
+  budget.charge_source_bytes(raw_name.len())?;
+  let Some(sym) = schema.sym(raw_name) else {
+    return Ok(None);
+  };
+  let Some(id) = schema.type_of_sym(sym) else {
+    return Ok(None);
+  };
+  let mut packed = PackedType::named(sym, id);
+  if named.required() {
+    let Some(next) = packed.push_non_null() else {
+      return Ok(None);
+    };
+    packed = next;
+  }
+  for &required in list_required[..depth].iter().rev() {
+    let Some(next) = packed.push_list() else {
+      return Ok(None);
+    };
+    packed = next;
+    if required {
+      let Some(next) = packed.push_non_null() else {
+        return Ok(None);
+      };
+      packed = next;
+    }
+  }
+  Ok(Some(packed))
+}
+
+/// Checks whether a coerced variable's declared [`PackedType`] is compatible with a literal
+/// substitution site's `target_ty`.
+///
+/// Allows outer nullability to widen or narrow (runtime `is_null` checks enforce non-null targets
+/// while preserving valid draft §5.8.5 variable/location default exceptions), and enforces strict
+/// compatibility on every inner list layer and the base named type.
+fn is_var_type_compatible(var_ty: PackedType, target_ty: PackedType) -> bool {
+  let mut var_cur = var_ty.nullable();
+  let mut target_cur = target_ty.nullable();
+  loop {
+    match (var_cur.list_item(), target_cur.list_item()) {
+      (Some(v_item), Some(t_item)) => {
+        if t_item.is_non_null() && !v_item.is_non_null() {
+          return false;
+        }
+        var_cur = v_item.nullable();
+        target_cur = t_item.nullable();
+      }
+      (None, None) => {
+        return var_cur.base_id() == target_cur.base_id() && var_cur.base() == target_cur.base();
+      }
+      _ => return false,
+    }
+  }
+}
+
+/// Charges a literal's raw source length (when available in `O(1)`) against `budget` before any
+/// UTF-8 validation, cooked-length scan, or decoding runs, returning the bytes charged.
+#[inline]
+fn charge_raw_source<L: Literal>(
+  literal: &L,
+  budget: &mut CoercionBudget,
+) -> Result<usize, &'static str> {
+  if let Some(raw_len) = literal.raw_source_len() {
+    budget.charge_source_bytes(raw_len)?;
+    Ok(raw_len)
+  } else {
+    Ok(0)
+  }
+}
+
+/// Coerces a request [`Input`] value against `ty`.
+///
+/// Returns `(value, maybe_int)` where `maybe_int` is `Some(n)` when `ty` (ignoring outer `!`) is
+/// the built-in `Int` scalar.
+fn coerce_input_value<I: Input, B: Build>(
+  schema: &Schema,
+  ty: PackedType,
+  input: &I,
+  state: &mut CoerceState<'_, B>,
+  depth: usize,
+) -> Result<(B::Value, Option<i32>), String> {
+  state.budget.charge_work(1).map_err(str::to_string)?;
+
+  if input.kind() == InputKind::Null {
+    if ty.is_non_null() {
+      return Err(format!(
+        "Expected non-null value of type \"{}\", found null.",
+        DisplayType(schema, ty)
+      ));
+    }
+    return Ok((state.build.null(), None));
+  }
+
+  let nullable = ty.nullable();
+  if let Some(item_ty) = nullable.list_item() {
+    let next_depth = state.budget.descend(depth).map_err(str::to_string)?;
+    if input.kind() == InputKind::List {
+      let Some(elements) = input.elements() else {
+        return Err(format!(
+          "Expected list value for type \"{}\".",
+          DisplayType(schema, ty)
+        ));
+      };
+      let mut items = Vec::new();
+      for elem in elements {
+        let (val, _) = coerce_input_value(schema, item_ty, &elem, state, next_depth)?;
+        state
+          .budget
+          .try_push(&mut items, val)
+          .map_err(str::to_string)?;
+      }
+      return Ok((state.build.list(items), None));
+    }
+    // Draft §3.11 single-value-to-list input coercion.
+    let (item, _) = coerce_input_value(schema, item_ty, input, state, next_depth)?;
+    let items = state.budget.try_singleton(item).map_err(str::to_string)?;
+    return Ok((state.build.list(items), None));
+  }
+
+  let type_id = nullable.base_id();
+  let type_def = schema.type_def(type_id);
+  let type_sym = type_def.name();
+
+  match type_def.kind() {
+    TypeKind::Scalar => coerce_input_scalar(schema, type_sym, input, state, depth),
+    TypeKind::Enum => {
+      if input.kind() != InputKind::String {
+        return Err(format!(
+          "Expected string for enum \"{}\".",
+          TruncatedSym(schema, type_sym)
+        ));
+      }
+      let Some(name) = input.as_str() else {
+        return Err(format!(
+          "Expected string for enum \"{}\".",
+          TruncatedSym(schema, type_sym)
+        ));
+      };
+      state
+        .budget
+        .charge_bytes(name.len())
+        .map_err(str::to_string)?;
+      let Some(sym) = schema.sym(name.as_bytes()) else {
+        return Err(format!(
+          "Value \"{}\" does not exist in \"{}\" enum.",
+          Truncated(name),
+          TruncatedSym(schema, type_sym)
+        ));
+      };
+      if !schema.has_enum_value(type_id, sym) {
+        return Err(format!(
+          "Value \"{}\" does not exist in \"{}\" enum.",
+          Truncated(name),
+          TruncatedSym(schema, type_sym)
+        ));
+      }
+      Ok((state.build.enum_value(schema.name(sym)), None))
+    }
+    TypeKind::InputObject => {
+      let val = coerce_input_object(schema, type_id, input, state, depth)?;
+      Ok((val, None))
+    }
+    TypeKind::Object | TypeKind::Interface | TypeKind::Union => Err(format!(
+      "Type \"{}\" is not a valid GraphQL input type.",
+      TruncatedSym(schema, type_sym)
+    )),
+  }
+}
+
+/// Coerces a scalar from a request [`Input`].
+fn coerce_input_scalar<I: Input, B: Build>(
+  schema: &Schema,
+  type_sym: Sym,
+  input: &I,
+  state: &mut CoerceState<'_, B>,
+  depth: usize,
+) -> Result<(B::Value, Option<i32>), String> {
+  match schema.name_bytes(type_sym) {
+    b"Int" => {
+      if input.kind() != InputKind::Number {
+        return Err("Int cannot represent non-integer value.".to_string());
+      }
+      let Some(spelling) = input.as_number() else {
+        return Err("Int cannot represent non-integer value.".to_string());
+      };
+      state
+        .budget
+        .charge_source_bytes(spelling.len())
+        .map_err(str::to_string)?;
+      let Some(n) = parse_json_int(spelling) else {
+        return Err(format!(
+          "Int cannot represent value: {}.",
+          Truncated(spelling)
+        ));
+      };
+      Ok((state.build.int(n), Some(n)))
+    }
+    b"Float" => {
+      if input.kind() != InputKind::Number {
+        return Err("Float cannot represent non-numeric value.".to_string());
+      }
+      let Some(spelling) = input.as_number() else {
+        return Err("Float cannot represent non-numeric value.".to_string());
+      };
+      state
+        .budget
+        .charge_source_bytes(spelling.len())
+        .map_err(str::to_string)?;
+      let Some(v) = parse_json_float(spelling) else {
+        return Err(format!(
+          "Float cannot represent non-finite value: {}.",
+          Truncated(spelling)
+        ));
+      };
+      Ok((state.build.float(v), None))
+    }
+    b"String" => {
+      if input.kind() != InputKind::String {
+        return Err("String cannot represent a non-string value.".to_string());
+      }
+      let Some(s) = input.as_str() else {
+        return Err("String cannot represent a non-string value.".to_string());
+      };
+      state.budget.charge_bytes(s.len()).map_err(str::to_string)?;
+      Ok((state.build.string(s), None))
+    }
+    b"Boolean" => {
+      if input.kind() != InputKind::Bool {
+        return Err("Boolean cannot represent a non-boolean value.".to_string());
+      }
+      let Some(b) = input.as_bool() else {
+        return Err("Boolean cannot represent a non-boolean value.".to_string());
+      };
+      Ok((state.build.boolean(b), None))
+    }
+    b"ID" => match input.kind() {
+      InputKind::String => {
+        let Some(s) = input.as_str() else {
+          return Err("ID cannot represent a non-string value.".to_string());
+        };
+        state.budget.charge_bytes(s.len()).map_err(str::to_string)?;
+        Ok((state.build.string(s), None))
+      }
+      InputKind::Number => {
+        let Some(spelling) = input.as_number() else {
+          return Err("ID cannot represent non-integer value.".to_string());
+        };
+        state
+          .budget
+          .charge_source_bytes(spelling.len())
+          .map_err(str::to_string)?;
+        let Some(digits) = parse_id_int(spelling) else {
+          return Err(format!(
+            "ID cannot represent value: {}.",
+            Truncated(spelling)
+          ));
+        };
+        state
+          .budget
+          .commit_retained_bytes(spelling.len(), digits.len())
+          .map_err(str::to_string)?;
+        Ok((state.build.string(digits), None))
+      }
+      _ => Err("ID cannot represent value; expected string or integer.".to_string()),
+    },
+    _ => {
+      // An `Opaque` nested inside a list or object handed to a custom scalar is refused before
+      // calling `Build::custom_scalar`; an `Opaque` as the whole value reaches `custom_scalar`.
+      if scan_custom_scalar_input(input, &mut state.budget, depth).map_err(str::to_string)? {
+        return Err(format!(
+          "Opaque value is not allowed inside custom scalar \"{}\".",
+          TruncatedSym(schema, type_sym)
+        ));
+      }
+      state
+        .budget
+        .charge_bytes(schema.name_bytes(type_sym).len())
+        .map_err(str::to_string)?;
+      let custom = schema.name(type_sym);
+      let val = state
+        .build
+        .custom_scalar(custom, input)
+        .map_err(|refusal| {
+          truncate_to_bytes(refusal.message(), MAX_ERROR_MESSAGE_BYTES).to_string()
+        })?;
+      Ok((val, None))
+    }
+  }
+}
+
+/// Accounts for the full subtree of a custom scalar request [`Input`] against `budget` (work,
+/// payload bytes, and nesting depth) and returns whether [`InputKind::Opaque`] appears at any
+/// depth below `root` itself.
+///
+/// The root node's own work unit is already charged by [`coerce_input_value`].
+fn scan_custom_scalar_input<I: Input>(
+  root: &I,
+  budget: &mut CoercionBudget,
+  root_depth: usize,
+) -> Result<bool, &'static str> {
+  let mut stack: Vec<(I, usize)> = Vec::new();
+  match root.kind() {
+    InputKind::String => {
+      if let Some(s) = root.as_str() {
+        budget.charge_bytes(s.len())?;
+      }
+      return Ok(false);
+    }
+    InputKind::Number => {
+      if let Some(n) = root.as_number() {
+        budget.charge_bytes(n.len())?;
+      }
+      return Ok(false);
+    }
+    InputKind::List => {
+      let next_depth = budget.descend(root_depth)?;
+      if let Some(elements) = root.elements() {
+        for elem in elements {
+          budget.charge_work(1)?;
+          budget.try_push(&mut stack, (elem, next_depth))?;
+        }
+      }
+    }
+    InputKind::Object => {
+      let next_depth = budget.descend(root_depth)?;
+      if let Some(members) = root.members() {
+        for (name, value) in members {
+          budget.charge_work(1)?;
+          budget.charge_bytes(name.len())?;
+          budget.try_push(&mut stack, (value, next_depth))?;
+        }
+      }
+    }
+    _ => return Ok(false),
+  }
+  while let Some((node, depth)) = stack.pop() {
+    match node.kind() {
+      InputKind::Opaque(_) => return Ok(true),
+      InputKind::String => {
+        if let Some(s) = node.as_str() {
+          budget.charge_bytes(s.len())?;
+        }
+      }
+      InputKind::Number => {
+        if let Some(n) = node.as_number() {
+          budget.charge_bytes(n.len())?;
+        }
+      }
+      InputKind::List => {
+        let next_depth = budget.descend(depth)?;
+        if let Some(elements) = node.elements() {
+          for elem in elements {
+            budget.charge_work(1)?;
+            budget.try_push(&mut stack, (elem, next_depth))?;
+          }
+        }
+      }
+      InputKind::Object => {
+        let next_depth = budget.descend(depth)?;
+        if let Some(members) = node.members() {
+          for (name, value) in members {
+            budget.charge_work(1)?;
+            budget.charge_bytes(name.len())?;
+            budget.try_push(&mut stack, (value, next_depth))?;
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  Ok(false)
+}
+
+/// Coerces an input object from a request [`Input`].
+fn coerce_input_object<I: Input, B: Build>(
+  schema: &Schema,
+  type_id: TypeId,
+  input: &I,
+  state: &mut CoerceState<'_, B>,
+  depth: usize,
+) -> Result<B::Value, String> {
+  let type_sym = schema.type_def(type_id).name();
+  if input.kind() != InputKind::Object {
+    return Err(format!(
+      "Expected input object of type \"{}\".",
+      TruncatedSym(schema, type_sym)
+    ));
+  }
+  let Some(members) = input.members() else {
+    return Err(format!(
+      "Expected input object of type \"{}\".",
+      TruncatedSym(schema, type_sym)
+    ));
+  };
+  let next_depth = state.budget.descend(depth).map_err(str::to_string)?;
+
+  let input_fields = schema.input_fields_of(type_id);
+  let mut provided: BTreeMap<u32, (usize, I)> = BTreeMap::new();
+
+  for (name, value) in members {
+    state.budget.charge_work(1).map_err(str::to_string)?;
+    state
+      .budget
+      .charge_bytes(name.len())
+      .map_err(str::to_string)?;
+    let Some(sym) = schema.sym(name.as_bytes()) else {
+      return Err(format!(
+        "Field \"{}\" is not defined by type \"{}\".",
+        Truncated(name),
+        TruncatedSym(schema, type_sym)
+      ));
+    };
+    let Ok(at) = input_fields.binary_search_by_key(&sym.get(), |f| f.name().get()) else {
+      return Err(format!(
+        "Field \"{}\" is not defined by type \"{}\".",
+        Truncated(name),
+        TruncatedSym(schema, type_sym)
+      ));
+    };
+    let rank = schema.input_field_rank(type_id, at).unwrap_or(at as u32);
+    if provided.insert(rank, (at, value)).is_some() {
+      return Err(format!(
+        "Duplicate field \"{}\" in input object \"{}\".",
+        Truncated(name),
+        TruncatedSym(schema, type_sym)
+      ));
+    }
+  }
+
+  let is_one_of = schema.type_def(type_id).is_one_of();
+  if is_one_of && provided.len() != 1 {
+    return Err(format!(
+      "OneOf input object \"{}\" must specify exactly one field.",
+      TruncatedSym(schema, type_sym)
+    ));
+  }
+
+  let attention = schema.input_field_required_or_defaulted_of(type_id);
+  let mut out_fields: Vec<(&str, B::Value)> = Vec::new();
+  let mut prov_iter = provided.into_iter();
+  let mut next_prov = prov_iter.next();
+  let mut attn_idx = 0usize;
+
+  loop {
+    let next_attn = attention.get(attn_idx).map(|&at_u32| {
+      let at = at_u32 as usize;
+      let rank = schema.input_field_rank(type_id, at).unwrap_or(at_u32);
+      (rank, at)
+    });
+
+    let (at, provided_val) = match (next_prov.take(), next_attn) {
+      (None, None) => break,
+      (Some((p_rank, (p_at, val))), Some((a_rank, _))) if p_rank <= a_rank => {
+        if p_rank == a_rank {
+          state.budget.charge_work(1).map_err(str::to_string)?;
+          attn_idx += 1;
+        }
+        next_prov = prov_iter.next();
+        (p_at, Some(val))
+      }
+      (Some((_, (p_at, val))), None) => {
+        next_prov = prov_iter.next();
+        (p_at, Some(val))
+      }
+      (prov, Some((_, a_at))) => {
+        next_prov = prov;
+        state.budget.charge_work(1).map_err(str::to_string)?;
+        attn_idx += 1;
+        (a_at, None)
+      }
+    };
+
+    let field_def = input_fields[at];
+    let field_sym = field_def.name();
+    let field_ty = field_def.ty();
+
+    if let Some(ref field_val) = provided_val {
+      if field_val.kind() == InputKind::Null {
+        if is_one_of {
+          return Err(format!(
+            "OneOf input object field \"{}.{}\" must not be null.",
+            TruncatedSym(schema, type_sym),
+            TruncatedSym(schema, field_sym)
+          ));
+        }
+        if field_ty.is_non_null() {
+          return Err(format!(
+            "Field \"{}.{}\" of non-null type \"{}\" must not be null.",
+            TruncatedSym(schema, type_sym),
+            TruncatedSym(schema, field_sym),
+            DisplayType(schema, field_ty)
+          ));
+        }
+        state.budget.charge_work(1).map_err(str::to_string)?;
+        let null_val = state.build.null();
+        state
+          .budget
+          .try_push(&mut out_fields, (schema.name(field_sym), null_val))
+          .map_err(str::to_string)?;
+      } else {
+        let (coerced_val, _) = coerce_input_value(schema, field_ty, field_val, state, next_depth)?;
+        state
+          .budget
+          .try_push(&mut out_fields, (schema.name(field_sym), coerced_val))
+          .map_err(str::to_string)?;
+      }
+    } else if let Some(default_val) = schema.input_field_default(type_id, at) {
+      state
+        .budget
+        .charge_bytes(schema.name_bytes(field_sym).len())
+        .map_err(str::to_string)?;
+      let (coerced_val, _, _) = coerce_literal_inner(
+        schema,
+        field_ty,
+        &default_val.root(),
+        &NoVars,
+        state,
+        next_depth,
+      )
+      .map_err(|err| err.message().to_string())?;
+      state
+        .budget
+        .try_push(&mut out_fields, (schema.name(field_sym), coerced_val))
+        .map_err(str::to_string)?;
+    } else if field_ty.is_non_null() {
+      return Err(format!(
+        "Field \"{}.{}\" of required type \"{}\" was not provided.",
+        TruncatedSym(schema, type_sym),
+        TruncatedSym(schema, field_sym),
+        DisplayType(schema, field_ty)
+      ));
+    }
+  }
+
+  Ok(state.build.object(out_fields))
+}
