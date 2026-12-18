@@ -26,7 +26,7 @@
 //!
 //! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
 //! also where a form with no meaning yet is found: a definition's or a field's default, a union
-//! member that is a list or written with `!`, and a typed form or a block among the values. The
+//! member that is a list or written with `!`, and a typed form among the values. The
 //! first of an item's, by where it starts, is what
 //! [`Widths::interim`] answers, so that the walk reports it where it is written whether or not the
 //! item's extension finds its target, or its schema definition gives the schema anything.
@@ -39,10 +39,10 @@ use std::{
 
 use smear_lexer::graphqlx::FloatSuffix;
 use smear_parser::graphqlx::ast::{
-  ConstDirectives, ConstInputValue, DefinitionName, FieldDefinition, ImplementInterfaces,
-  InputValueDefinition, Name, Path, Type, TypeDefinition, TypeExtension, TypePath,
-  TypeSystemDefinition, TypeSystemExtension, UseDefinition, UsePrefix, UseTree, UseTreeKind,
-  WhereClause,
+  BinaryOperatorKind, ConstDefinition, ConstDirectives, ConstInputValue, DefinitionName,
+  FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path, Type, TypeDefinition,
+  TypeExtension, TypePath, TypeSystemDefinition, TypeSystemExtension, UseDefinition, UsePrefix,
+  UseTree, UseTreeKind, WhereClause,
 };
 use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan};
 
@@ -328,6 +328,12 @@ impl<'p> Widths<'p> {
     }
   }
 
+  /// Reads a constant definition: its type and its value.
+  pub(crate) fn constant<S: AsRef<[u8]>>(&mut self, constant: &ConstDefinition<S>) {
+    self.ty(constant.ty());
+    self.value(constant.value().value());
+  }
+
   /// Reads a `use` item: the last name of every path it binds an item by.
   pub(crate) fn use_item<S: AsRef<[u8]>>(&mut self, item: &UseDefinition<S>) {
     let mut stack: Vec<&UseTree<S>> = vec![item.tree()];
@@ -427,12 +433,23 @@ impl<'p> Widths<'p> {
   }
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
-  /// `TypeRef` argument's does, and a suffixed number's suffix writes its primitive width. A typed
-  /// form and a block have no meaning yet: each is noted, and nothing a form or a block holds is
-  /// read.
+  /// `TypeRef` argument's does, a suffixed number's suffix writes its primitive width, and a shift
+  /// operator writes `u32` for its right operand's position. A typed form has no meaning yet: it
+  /// is noted, and nothing it holds is read.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
-    let mut stack: Vec<&ConstInputValue<S>> = vec![value];
-    while let Some(value) = stack.pop() {
+    enum Step<'v, S> {
+      Value(&'v ConstInputValue<S>),
+      Shift(SimpleSpan),
+    }
+    let mut stack: Vec<Step<'_, S>> = vec![Step::Value(value)];
+    while let Some(step) = stack.pop() {
+      let value = match step {
+        Step::Value(value) => value,
+        Step::Shift(span) => {
+          self.record(Primitive::Int(IntPrimitive::new(false, 32)), span);
+          continue;
+        }
+      };
       match value {
         ConstInputValue::Int(int) => {
           if let Some(suffix) = int.source().suffix() {
@@ -454,30 +471,41 @@ impl<'p> Widths<'p> {
             }
           }
         }
-        ConstInputValue::TypedObject(_)
-        | ConstInputValue::Typed(_)
-        | ConstInputValue::Block(_)
-        | ConstInputValue::Paren(_)
-        | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_)
-        | ConstInputValue::Expression(_) => self.form(*value.as_span()),
+        ConstInputValue::TypedObject(_) | ConstInputValue::Typed(_) => self.form(*value.as_span()),
+        ConstInputValue::Block(block) => stack.push(Step::Value(block.value())),
+        ConstInputValue::Paren(paren) => stack.push(Step::Value(paren.value())),
+        ConstInputValue::Expression(expr) => {
+          for (ops, operand) in expr.operators().iter().zip(expr.operands().iter()).rev() {
+            stack.push(Step::Value(operand));
+            if let Some(binary) = ops.binary()
+              && matches!(
+                binary.kind(),
+                BinaryOperatorKind::Shl | BinaryOperatorKind::Shr
+              )
+            {
+              stack.push(Step::Shift(*binary.span()));
+            }
+          }
+        }
         ConstInputValue::Enum(path) => self.path(path.source()),
-        ConstInputValue::List(list) => stack.extend(list.values().iter().rev()),
-        ConstInputValue::Set(set) => stack.extend(set.values().iter().rev()),
+        ConstInputValue::List(list) => stack.extend(list.values().iter().rev().map(Step::Value)),
+        ConstInputValue::Set(set) => stack.extend(set.values().iter().rev().map(Step::Value)),
         ConstInputValue::Map(map) => {
           for entry in map.entries().iter().rev() {
-            stack.push(entry.value());
-            stack.push(entry.key());
+            stack.push(Step::Value(entry.value()));
+            stack.push(Step::Value(entry.key()));
           }
         }
         ConstInputValue::Object(object) => {
           for field in object.fields().iter().rev() {
-            stack.push(field.value());
+            stack.push(Step::Value(field.value()));
           }
         }
         ConstInputValue::Boolean(_)
         | ConstInputValue::Char(_)
         | ConstInputValue::String(_)
+        | ConstInputValue::Bytes(_)
+        | ConstInputValue::Id(_)
         | ConstInputValue::Null(_) => {}
       }
     }

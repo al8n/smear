@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, ApplicationId, Contribution, Cx, DefId, DefKind, Diagnostic, Layout, Limits,
+    Analysis, ApplicationId, Contribution, Cx, DefId, DefKind, Diagnostic, Expr, Layout, Limits,
     MemberId, Model, ModuleId, Namespace, ObjectEntry, Options, Origin, Package, PackageId,
     PackageKind, Packages, SourceFile, SourceId, Tier, TyKind, TypeExprId, ValueId, ValueKind,
     Visitor, analyze,
@@ -518,6 +518,9 @@ fn owners(model: &Model, count: u32) -> Vec<Location> {
   let mut owner: Vec<Option<Location>> = vec![None; count as usize];
   for def in model.defs() {
     let definition = model.def(def);
+    if let Some(constant) = definition.constant() {
+      own(model, &mut owner, constant.value(), definition.location());
+    }
     for &application in definition.applications() {
       own_arguments(model, &mut owner, application);
     }
@@ -574,7 +577,8 @@ fn own(model: &Model, owner: &mut [Option<Location>], root: ValueId, at: Locatio
       .unwrap_or_else(|| panic!("value {} is past the model's values", id.get()));
     assert!(slot.is_none(), "value {} has two owners", id.get());
     *slot = Some(at);
-    match model.value(id).kind() {
+    let value = model.value(id);
+    match value.kind() {
       ValueKind::List(items) | ValueKind::Set(items) => stack.extend(items.iter().copied()),
       ValueKind::Map(entries) => {
         for &(key, item) in entries {
@@ -586,6 +590,17 @@ fn own(model: &Model, owner: &mut [Option<Location>], root: ValueId, at: Locatio
         stack.extend(entries.iter().map(|entry: &ObjectEntry| entry.value()));
       }
       _ => {}
+    }
+    if let Some(expr) = value.expr() {
+      match expr {
+        Expr::Constant(_) => {}
+        Expr::Unary(unary) => stack.push(unary.operand()),
+        Expr::Binary(binary) => {
+          stack.push(binary.left());
+          stack.push(binary.right());
+        }
+        _ => {}
+      }
     }
   }
 }

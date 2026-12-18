@@ -171,7 +171,7 @@
 //! spelling the model keeps, so the model it builds borrows nothing; the trees it answers borrow
 //! the sources' texts and no document, and everything after it is compiled once.
 
-use core::num::NonZeroU32;
+use core::{convert::Infallible, num::NonZeroU32};
 use std::{
   collections::{BTreeMap, BTreeSet},
   format,
@@ -185,14 +185,23 @@ use smear_lexer::{
   graphqlx::{FloatSuffix, LitFloat, LitInt},
 };
 use smear_parser::graphqlx::ast::{
-  self, ConstArgument, ConstDirective, ConstDirectives, ConstInputValue, DefaultInputValue,
-  DefinitionName, DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation,
-  ExtensionName, FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path,
-  RootOperationTypeDefinition, StringValue, Type, TypeDefinition, TypeExtension, TypePath,
-  TypeSystemDefinition, TypeSystemDirectiveLocation, TypeSystemExtension, TypeSystemItem,
+  self, BinaryOperatorKind, ConstArgument, ConstDefinition, ConstDirective, ConstDirectives,
+  ConstInputValue, DefaultInputValue, DefinitionName, DescribedTypeSystemDefinition,
+  EnumValueDefinition, ExecutableDirectiveLocation, Expression, ExtensionName, FieldDefinition,
+  ImplementInterfaces, InputValueDefinition, Name, Path, PrefixOperatorKind,
+  RootOperationTypeDefinition, StringValue, TermOperators, Type, TypeDefinition, TypeExtension,
+  TypePath, TypeSystemDefinition, TypeSystemDirectiveLocation, TypeSystemExtension, TypeSystemItem,
   WhereClause,
 };
-use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan};
+use tokora::{
+  SimpleSpan,
+  diagnostic::Location,
+  pratt::{
+    PrattFrame, PrattInfix, PrattOffer, PrattPoll, PrattRHS, PrattReduction, PrattResolver,
+    Precedenced,
+  },
+  span::AsSpan,
+};
 
 use super::{
   builtin::{TYPE, spelled},
@@ -203,11 +212,12 @@ use super::{
   id::{ApplicationId, DefId, IdRange, MemberId, ModuleId, SourceId, Sym, TypeExprId, dense},
   limits::Limits,
   model::{
-    DefKind, DirectiveLocation, IntPrimitive, MemberKind, ModelBuilder, PathRoot, Primitive, Root,
-    RootOperation, Written,
+    BinaryOp, DefKind, DirectiveLocation, IntPrimitive, MemberKind, ModelBuilder, PathRoot,
+    Primitive, Root, RootOperation, UnaryOp, Written,
   },
   raw::{
-    FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawField, RawKind, RawValues,
+    BlockNodeMeta, FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawField,
+    RawKind, RawValues,
   },
   resolve::{self, NonZeroAlias, ParamName, Position, Request, Resolved, Scopes, Wanted},
   set::{PackageView, ROOT},
@@ -438,6 +448,8 @@ enum Occurrences {
   UnionMembers,
   /// An alias's aliased type.
   AliasedType,
+  /// A constant's type and value.
+  Constant,
   /// The applications.
   Applications,
   /// What each member holds, each direct member's and then its arguments'.
@@ -486,6 +498,8 @@ struct Shape<'d, S> {
   union_members: &'d [Type<S>],
   /// An alias's aliased type.
   aliased: Option<&'d Type<S>>,
+  /// A constant definition.
+  constant: Option<&'d ConstDefinition<S>>,
   /// Its applications.
   directives: Option<&'d ConstDirectives<S>>,
   /// An object's or an interface's fields.
@@ -496,10 +510,59 @@ struct Shape<'d, S> {
   enum_values: &'d [EnumValueDefinition<S>],
 }
 
+/// Context carried while lowering a value tree inside or outside a `const { … }` block.
+#[derive(Clone, Copy, Default)]
+struct LowerCtx {
+  /// Whether this node was written inside a `const { … }` block.
+  in_block: bool,
+  /// Whether this node is directly the top-level value of a `const { … }` block.
+  is_block: bool,
+  /// Outer span override from enclosing `Block`, `Paren`, or a DC12 folded `-`.
+  outer_span: Option<SimpleSpan>,
+  /// Whether a prefix `-` inside a block was folded into this number literal (DC12).
+  negated: bool,
+}
+
+/// One node in the precedence-resolved tree of a flat `Expression`, stored in a flat arena so
+/// lowering walks it iteratively without recursion.
+enum ExprNode<'v, S> {
+  /// An operand of the flat expression.
+  Operand {
+    value: &'v ConstInputValue<S>,
+    span: SimpleSpan,
+    negated: bool,
+  },
+  /// A prefix operator application.
+  Unary {
+    op: UnaryOp,
+    operator: SimpleSpan,
+    operand: u32,
+    span: SimpleSpan,
+  },
+  /// A binary operator application.
+  Binary {
+    op: BinaryOp,
+    operator: SimpleSpan,
+    left: u32,
+    right: u32,
+    span: SimpleSpan,
+  },
+}
+
+impl<S> ExprNode<'_, S> {
+  fn span(&self) -> SimpleSpan {
+    match self {
+      Self::Operand { span, .. } | Self::Unary { span, .. } | Self::Binary { span, .. } => *span,
+    }
+  }
+}
+
 /// What the walk of one written value has still to do.
 enum Read<'v, S> {
   /// Read this value into the next node.
-  Enter(&'v ConstInputValue<S>),
+  Enter(&'v ConstInputValue<S>, LowerCtx),
+  /// Emit this resolved expression node from the local arena.
+  Expr(u32, LowerCtx),
   /// Close the node at this index: everything under it is read.
   Leave(u32),
 }
@@ -1263,6 +1326,7 @@ impl Lowering<'_, '_, '_> {
       Occurrences::Implements,
       Occurrences::UnionMembers,
       Occurrences::AliasedType,
+      Occurrences::Constant,
       Occurrences::Applications,
       Occurrences::Members,
     ] {
@@ -1404,6 +1468,21 @@ impl Lowering<'_, '_, '_> {
             return;
           };
           self.builder.set_aliased(part.def, ty);
+        }
+      }
+      Occurrences::Constant => {
+        if let Some(constant) = shape.constant {
+          let Some(ty) = self.ty(part.site, constant.ty(), Position::Type) else {
+            return;
+          };
+          self.builder.set_constant_ty(part.def, ty);
+          if self.builder.names_refused() {
+            return;
+          }
+          let Some(tree) = self.value(part.site, constant.value().value()) else {
+            return;
+          };
+          self.values.constants.push((part.def, tree));
         }
       }
       Occurrences::Applications => {
@@ -1617,7 +1696,12 @@ impl Lowering<'_, '_, '_> {
         // A schema extension is the schema's.
         TypeSystemExtension::Schema(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(constant) => {
+        let mut shape = shape_of(None, None, None, None);
+        shape.constant = Some(constant);
+        Some(shape)
+      }
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2010,19 +2094,149 @@ impl Lowering<'_, '_, '_> {
       None
     };
     let root = dense(self.values.nodes.len());
-    let mut pending: Vec<Read<'_, S>> = vec![Read::Enter(value)];
+    let mut expr_arena: Vec<ExprNode<'_, S>> = Vec::new();
+    let mut pending: Vec<Read<'_, S>> = vec![Read::Enter(value, LowerCtx::default())];
     while let Some(next) = pending.pop() {
-      let value = match next {
-        Read::Enter(value) => value,
+      let (value, ctx) = match next {
+        Read::Enter(mut value, mut ctx) => {
+          // Unwrap enclosing `Block` and `Paren` wrappers iteratively: neither emits a `RawNode`
+          // of its own, and the outermost wrapper supplies the S4 extent.
+          loop {
+            match value {
+              ConstInputValue::Block(block) => {
+                ctx.in_block = true;
+                ctx.is_block = true;
+                if ctx.outer_span.is_none() {
+                  ctx.outer_span = Some(*block.span());
+                }
+                value = block.value();
+              }
+              ConstInputValue::Paren(paren) => {
+                if ctx.outer_span.is_none() {
+                  ctx.outer_span = Some(*paren.span());
+                }
+                value = paren.value();
+              }
+              _ => break,
+            }
+          }
+          if let ConstInputValue::Expression(expr) = value {
+            if !known_expression(expr) {
+              let span = ctx.outer_span.unwrap_or_else(|| *expr.span());
+              self.unknown(source, span);
+              let at = self.values.push_node(RawKind::Refused, span);
+              if ctx.in_block {
+                self.values.push_block_meta(
+                  at,
+                  BlockNodeMeta {
+                    is_block: ctx.is_block,
+                    negated: false,
+                    literal_span: None,
+                  },
+                );
+              }
+              continue;
+            }
+            let resolved_root = resolve_expression(expr, &mut expr_arena);
+            pending.push(Read::Expr(resolved_root, ctx));
+            continue;
+          }
+          (value, ctx)
+        }
+        Read::Expr(idx, ctx) => match expr_arena[idx as usize] {
+          ExprNode::Operand {
+            value,
+            span,
+            negated,
+          } => {
+            let next_ctx = LowerCtx {
+              in_block: ctx.in_block,
+              is_block: ctx.is_block,
+              outer_span: if negated {
+                ctx.outer_span.or(Some(span))
+              } else {
+                ctx.outer_span
+              },
+              negated: ctx.negated || negated,
+            };
+            pending.push(Read::Enter(value, next_ctx));
+            continue;
+          }
+          ExprNode::Unary {
+            op,
+            operator,
+            operand,
+            span,
+          } => {
+            let node_span = ctx.outer_span.unwrap_or(span);
+            let unary = self.values.push_unary(op, operator);
+            let at = self.values.push_node(RawKind::Unary(unary), node_span);
+            if ctx.in_block {
+              self.values.push_block_meta(
+                at,
+                BlockNodeMeta {
+                  is_block: ctx.is_block,
+                  negated: false,
+                  literal_span: None,
+                },
+              );
+            }
+            pending.push(Read::Leave(at));
+            pending.push(Read::Expr(
+              operand,
+              LowerCtx {
+                in_block: ctx.in_block,
+                is_block: false,
+                outer_span: None,
+                negated: false,
+              },
+            ));
+            continue;
+          }
+          ExprNode::Binary {
+            op,
+            operator,
+            left,
+            right,
+            span,
+          } => {
+            let node_span = ctx.outer_span.unwrap_or(span);
+            let binary = self.values.push_binary(op, operator);
+            let at = self.values.push_node(RawKind::Binary(binary), node_span);
+            if ctx.in_block {
+              self.values.push_block_meta(
+                at,
+                BlockNodeMeta {
+                  is_block: ctx.is_block,
+                  negated: false,
+                  literal_span: None,
+                },
+              );
+            }
+            let child_ctx = LowerCtx {
+              in_block: ctx.in_block,
+              is_block: false,
+              outer_span: None,
+              negated: false,
+            };
+            pending.push(Read::Leave(at));
+            pending.push(Read::Expr(right, child_ctx));
+            pending.push(Read::Expr(left, child_ctx));
+            continue;
+          }
+        },
         Read::Leave(at) => {
           self.values.close_node(at);
           continue;
         }
       };
-      let span = *value.as_span();
+      let raw_span = *value.as_span();
+      let span = ctx.outer_span.unwrap_or(raw_span);
       let kind = match value {
         ConstInputValue::Boolean(boolean) => RawKind::Boolean(boolean.value()),
         ConstInputValue::String(_) => RawKind::String,
+        ConstInputValue::Bytes(_) => RawKind::Bytes,
+        ConstInputValue::Id(_) => RawKind::Id,
         ConstInputValue::Float(float) => {
           let hex = matches!(float.source(), LitFloat::Hex(_));
           match float.source().suffix() {
@@ -2059,7 +2273,7 @@ impl Lowering<'_, '_, '_> {
               let primitive = Primitive::Int(IntPrimitive::new(suffix.is_signed(), suffix.width()));
               if self
                 .scopes
-                .check_width(site.module, source, span, primitive, self.reporter)
+                .check_width(site.module, source, raw_span, primitive, self.reporter)
               {
                 // A suffix is at most `_` + `i`/`u` + 10 digits of `u32::MAX` (12 bytes).
                 let suffix_len = u8::try_from(int.source().suffix_len()).unwrap_or(0);
@@ -2102,23 +2316,16 @@ impl Lowering<'_, '_, '_> {
         }
         ConstInputValue::Null(_) => RawKind::Null,
         ConstInputValue::Char(ch) => RawKind::Char(ch.value().value()),
-        // A typed form is a value lowering does not read yet either: reported once for the source,
+        // A typed form is a value lowering does not read yet: reported once for the source,
         // at the form, and lowered as one refused node whatever it holds. What it holds is not in
         // the model, so `held` answers none for it and nothing of it is entered.
         ConstInputValue::TypedObject(_) | ConstInputValue::Typed(_) => {
-          self.unknown(source, span);
+          self.unknown(source, raw_span);
           RawKind::Refused
         }
-        // A block is the same: one refused node, and nothing of it entered. Lowering never enters
-        // a block, so the four forms only a block holds reach this match through no parse; their
-        // arms are the match's.
-        ConstInputValue::Block(_)
-        | ConstInputValue::Paren(_)
-        | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_)
-        | ConstInputValue::Expression(_) => {
-          self.unknown(source, span);
-          RawKind::Refused
+        // `Block`, `Paren`, and `Expression` were handled above.
+        ConstInputValue::Block(_) | ConstInputValue::Paren(_) | ConstInputValue::Expression(_) => {
+          unreachable!("blocks, parens, and expressions are unwrapped before node emission")
         }
         ConstInputValue::List(_) => RawKind::List,
         ConstInputValue::Set(_) => RawKind::Set,
@@ -2140,32 +2347,62 @@ impl Lowering<'_, '_, '_> {
         }
       };
       let at = self.values.push_node(kind, span);
+      if ctx.in_block {
+        self.values.push_block_meta(
+          at,
+          BlockNodeMeta {
+            is_block: ctx.is_block,
+            negated: ctx.negated,
+            literal_span: (span != raw_span).then_some(raw_span),
+          },
+        );
+      }
       // What a value holds is entered after it, in written order, so it is pushed in reverse over
       // the entry that closes it.
+      let child_ctx = LowerCtx {
+        in_block: ctx.in_block,
+        is_block: false,
+        outer_span: None,
+        negated: false,
+      };
       match value {
         ConstInputValue::List(list) => {
           pending.push(Read::Leave(at));
-          pending.extend(list.values().iter().rev().map(Read::Enter));
+          pending.extend(
+            list
+              .values()
+              .iter()
+              .rev()
+              .map(|child| Read::Enter(child, child_ctx)),
+          );
         }
         ConstInputValue::Set(set) => {
           pending.push(Read::Leave(at));
-          pending.extend(set.values().iter().rev().map(Read::Enter));
+          pending.extend(
+            set
+              .values()
+              .iter()
+              .rev()
+              .map(|child| Read::Enter(child, child_ctx)),
+          );
         }
         ConstInputValue::Map(map) => {
           pending.push(Read::Leave(at));
           for entry in map.entries().iter().rev() {
-            pending.push(Read::Enter(entry.value()));
-            pending.push(Read::Enter(entry.key()));
+            pending.push(Read::Enter(entry.value(), child_ctx));
+            pending.push(Read::Enter(entry.key(), child_ctx));
           }
         }
         ConstInputValue::Object(object) => {
           pending.push(Read::Leave(at));
           for field in object.fields().iter().rev() {
-            pending.push(Read::Enter(field.value()));
+            pending.push(Read::Enter(field.value(), child_ctx));
           }
         }
         ConstInputValue::Boolean(_)
         | ConstInputValue::String(_)
+        | ConstInputValue::Bytes(_)
+        | ConstInputValue::Id(_)
         | ConstInputValue::Float(_)
         | ConstInputValue::Int(_)
         | ConstInputValue::Enum(_)
@@ -2175,8 +2412,6 @@ impl Lowering<'_, '_, '_> {
         | ConstInputValue::Typed(_)
         | ConstInputValue::Block(_)
         | ConstInputValue::Paren(_)
-        | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_)
         | ConstInputValue::Expression(_) => {}
       }
     }
@@ -2929,7 +3164,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2991,7 +3226,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -3049,6 +3284,7 @@ fn shape_of<'d, S>(
     implements,
     union_members: &[],
     aliased: None,
+    constant: None,
     directives,
     fields: &[],
     input_values: &[],
@@ -3074,19 +3310,295 @@ fn wrappers<S>(ty: &Type<S>) -> u32 {
   }
 }
 
-/// How many literals `value` writes, itself and each value nested in it, as `Lowering::value`
-/// reads them, a map's entry being its key and its value: `None` when they are more than `cap`.
-/// It walks no further than past `cap` literals, counting in `u64` so that `cap = u32::MAX` cannot
-/// overflow, with an explicit stack of the values it is inside, each with its place among what it
-/// holds, so it holds no more than the nesting the parser admitted.
+/// Unwraps transparent `Block` and `Paren` wrappers iteratively.
+fn unwrap_transparent<S>(mut value: &ConstInputValue<S>) -> &ConstInputValue<S> {
+  loop {
+    match value {
+      ConstInputValue::Block(block) => value = block.value(),
+      ConstInputValue::Paren(paren) => value = paren.value(),
+      _ => return value,
+    }
+  }
+}
+
+/// Unwraps `Paren` wrappers alone to test whether `value` is a number literal (`Int` or `Float`),
+/// for DC12 sign folding. Does not unwrap `Block` or `Expression`.
+fn unwrap_paren_number<S>(mut value: &ConstInputValue<S>) -> Option<&ConstInputValue<S>> {
+  loop {
+    match value {
+      ConstInputValue::Paren(paren) => value = paren.value(),
+      ConstInputValue::Int(_) | ConstInputValue::Float(_) => return Some(value),
+      _ => return None,
+    }
+  }
+}
+
+/// Whether `ops` and `operand` fold the last prefix `-` into the number literal (DC12).
+fn folds_sign<S>(ops: &TermOperators, operand: &ConstInputValue<S>) -> bool {
+  ops
+    .prefixes()
+    .last()
+    .is_some_and(|prefix| prefix.kind() == PrefixOperatorKind::Neg)
+    && unwrap_paren_number(operand).is_some()
+}
+
+/// Converts a parser prefix operator kind to the model's [`UnaryOp`].
+fn unary_op(kind: PrefixOperatorKind) -> Option<UnaryOp> {
+  match kind {
+    PrefixOperatorKind::Neg => Some(UnaryOp::Neg),
+    PrefixOperatorKind::Not => Some(UnaryOp::Not),
+    _ => None,
+  }
+}
+
+/// Converts a parser binary operator kind to the model's [`BinaryOp`].
+fn binary_op(kind: BinaryOperatorKind) -> Option<BinaryOp> {
+  match kind {
+    BinaryOperatorKind::Mul => Some(BinaryOp::Mul),
+    BinaryOperatorKind::Div => Some(BinaryOp::Div),
+    BinaryOperatorKind::Rem => Some(BinaryOp::Rem),
+    BinaryOperatorKind::Add => Some(BinaryOp::Add),
+    BinaryOperatorKind::Sub => Some(BinaryOp::Sub),
+    BinaryOperatorKind::Shl => Some(BinaryOp::Shl),
+    BinaryOperatorKind::Shr => Some(BinaryOp::Shr),
+    BinaryOperatorKind::BitAnd => Some(BinaryOp::BitAnd),
+    BinaryOperatorKind::BitXor => Some(BinaryOp::BitXor),
+    BinaryOperatorKind::BitOr => Some(BinaryOp::BitOr),
+    _ => None,
+  }
+}
+
+/// Whether `expr` satisfies the `Expression` terms contract and uses only operators known to this
+/// lowering.
+fn known_expression<S>(expr: &Expression<S>) -> bool {
+  let ops = expr.operators();
+  if ops.is_empty() || ops.len() != expr.operands().len() {
+    return false;
+  }
+  if ops[0].binary().is_some() {
+    return false;
+  }
+  for (idx, term) in ops.iter().enumerate() {
+    if idx > 0 {
+      let Some(bin) = term.binary() else {
+        return false;
+      };
+      if binary_op(bin.kind()).is_none() {
+        return false;
+      }
+    }
+    for prefix in term.prefixes() {
+      if unary_op(prefix.kind()).is_none() {
+        return false;
+      }
+    }
+  }
+  true
+}
+
+/// Precedence-resolves the flat `expr` into `arena` using `tokora::pratt::PrattResolver` with an
+/// explicit heap stack, folding a single prefix `-` directly before a number literal (with or
+/// without parentheses, DC12) into the operand. Returns the root index in `arena`.
+fn resolve_expression<'v, S>(expr: &'v Expression<S>, arena: &mut Vec<ExprNode<'v, S>>) -> u32 {
+  type Reduction = PrattReduction<
+    u32,
+    (UnaryOp, SimpleSpan),
+    (BinaryOp, SimpleSpan),
+    Infallible,
+    Infallible,
+    (),
+    u8,
+  >;
+
+  type Resolver = PrattResolver<
+    u32,
+    (UnaryOp, SimpleSpan),
+    (BinaryOp, SimpleSpan),
+    Infallible,
+    Infallible,
+    (),
+    u8,
+    Vec<PrattFrame<u32, (UnaryOp, SimpleSpan), (BinaryOp, SimpleSpan), Infallible, Infallible, u8>>,
+  >;
+
+  fn reduce<S>(reduction: Reduction, arena: &mut Vec<ExprNode<'_, S>>) -> u32 {
+    match reduction {
+      PrattReduction::Prefix(prefix) => {
+        let (operand, op) = prefix.into_components();
+        let (op, operator) = op.into_data();
+        let span = SimpleSpan::new(operator.start(), arena[operand as usize].span().end());
+        let idx = dense(arena.len());
+        arena.push(ExprNode::Unary {
+          op,
+          operator,
+          operand,
+          span,
+        });
+        idx
+      }
+      PrattReduction::Infix(infix) => {
+        let (left, right, op) = infix.into_components();
+        let (op, operator) = match op.into_data() {
+          PrattInfix::Left(pair) => pair,
+          PrattInfix::Right(never) | PrattInfix::Neither(never) => match never {},
+        };
+        let span = SimpleSpan::new(
+          arena[left as usize].span().start(),
+          arena[right as usize].span().end(),
+        );
+        let idx = dense(arena.len());
+        arena.push(ExprNode::Binary {
+          op,
+          operator,
+          left,
+          right,
+          span,
+        });
+        idx
+      }
+      PrattReduction::Postfix(_) => unreachable!("no postfix operators are offered"),
+    }
+  }
+
+  let mut resolver: Resolver = PrattResolver::with_stack(Vec::new());
+  for (ops, operand) in expr.terms() {
+    if let Some(bin) = ops.binary() {
+      let op = binary_op(bin.kind()).expect("checked by known_expression");
+      let power = bin.kind().binding_power();
+      let rhs = PrattRHS::Infix(Precedenced::new(PrattInfix::Left(()), power));
+      loop {
+        match resolver.offer(&rhs) {
+          PrattOffer::Take => break,
+          PrattOffer::Reduce => {
+            resolver
+              .close()
+              .expect("closing a pending operator in Operator phase");
+            match resolver.poll() {
+              PrattPoll::Reduce(reduction) => {
+                let reduced = reduce(reduction, arena);
+                resolver
+                  .handle_reduced(reduced)
+                  .expect("returning reduced value in Reducing phase");
+              }
+              _ => unreachable!("close with a pending operator owes a reduction"),
+            }
+          }
+          PrattOffer::Decline | PrattOffer::Chain => {
+            unreachable!("binary powers are >= 1 and left-associative")
+          }
+        }
+      }
+      resolver
+        .handle_infix(Precedenced::new(PrattInfix::Left((op, *bin.span())), power))
+        .expect("offer returned Take");
+    }
+    let prefixes = ops.prefixes();
+    let folded_neg = if folds_sign(ops, operand) {
+      prefixes.last()
+    } else {
+      None
+    };
+    let emit_prefixes = if folded_neg.is_some() {
+      &prefixes[..prefixes.len() - 1]
+    } else {
+      prefixes
+    };
+    for prefix in emit_prefixes {
+      let op = unary_op(prefix.kind()).expect("checked by known_expression");
+      let power = prefix.kind().binding_power();
+      resolver
+        .handle_prefix(Precedenced::new((op, *prefix.span()), power))
+        .expect("prefix accepted in Term phase");
+    }
+    let span = match folded_neg {
+      Some(neg) => SimpleSpan::new(neg.span().start(), operand.as_span().end()),
+      None => *operand.as_span(),
+    };
+    let idx = dense(arena.len());
+    arena.push(ExprNode::Operand {
+      value: operand,
+      span,
+      negated: folded_neg.is_some(),
+    });
+    resolver
+      .handle_operand(idx)
+      .expect("operand accepted in Term phase");
+  }
+  resolver
+    .finish()
+    .expect("expression ends in Operator phase");
+  loop {
+    match resolver.poll() {
+      PrattPoll::Reduce(reduction) => {
+        let reduced = reduce(reduction, arena);
+        resolver
+          .handle_reduced(reduced)
+          .expect("returning reduced value in Reducing phase");
+      }
+      PrattPoll::Done(root) => return root,
+      _ => unreachable!("finish produces only Reduce then Done"),
+    }
+  }
+}
+
+/// How many literals and operator applications `value` writes, itself and each value nested in it,
+/// as `Lowering::value` reads them, a map's entry being its key and its value: `None` when they
+/// are more than `cap`. It walks no further than past `cap` nodes, counting in `u64` so that
+/// `cap = u32::MAX` cannot overflow, with an explicit stack of the values it is inside, each with
+/// its place among what it holds, so it holds no more than the nesting the parser admitted.
 fn literals<S>(value: &ConstInputValue<S>, cap: u32) -> Option<u32> {
   if cap == 0 {
     return None;
   }
   let cap = u64::from(cap);
-  let mut count: u64 = 1;
-  let mut inside: Vec<(&ConstInputValue<S>, usize)> = vec![(value, 0)];
+  let mut count: u64 = 0;
+  let mut inside: Vec<(&ConstInputValue<S>, usize)> = Vec::new();
+  let first = unwrap_transparent(value);
+  if let ConstInputValue::Expression(expr) = first {
+    if !known_expression(expr) {
+      return Some(1);
+    }
+    inside.push((first, 0));
+  } else {
+    count = 1;
+    inside.push((first, 0));
+  }
   while let Some(&(holder, next)) = inside.last() {
+    if let ConstInputValue::Expression(expr) = holder {
+      let Some(ops) = expr.operators().get(next) else {
+        inside.pop();
+        continue;
+      };
+      let operand = &expr.operands()[next];
+      if let Some(frame) = inside.last_mut() {
+        frame.1 = next.saturating_add(1);
+      }
+      let folded = usize::from(folds_sign(ops, operand));
+      let op_nodes = u64::from(ops.binary().is_some())
+        .saturating_add((ops.prefixes().len().saturating_sub(folded)) as u64);
+      count = count.saturating_add(op_nodes);
+      if count > cap {
+        return None;
+      }
+      let inner = unwrap_transparent(operand);
+      if let ConstInputValue::Expression(inner_expr) = inner {
+        if !known_expression(inner_expr) {
+          count = count.saturating_add(1);
+          if count > cap {
+            return None;
+          }
+        } else {
+          inside.push((inner, 0));
+        }
+      } else {
+        count = count.saturating_add(1);
+        if count > cap {
+          return None;
+        }
+        inside.push((inner, 0));
+      }
+      continue;
+    }
     let Some(child) = held(holder, next) else {
       inside.pop();
       continue;
@@ -3094,11 +3606,23 @@ fn literals<S>(value: &ConstInputValue<S>, cap: u32) -> Option<u32> {
     if let Some(frame) = inside.last_mut() {
       frame.1 = next.saturating_add(1);
     }
-    count = count.saturating_add(1);
-    if count > cap {
-      return None;
+    let inner = unwrap_transparent(child);
+    if let ConstInputValue::Expression(inner_expr) = inner {
+      if !known_expression(inner_expr) {
+        count = count.saturating_add(1);
+        if count > cap {
+          return None;
+        }
+      } else {
+        inside.push((inner, 0));
+      }
+    } else {
+      count = count.saturating_add(1);
+      if count > cap {
+        return None;
+      }
+      inside.push((inner, 0));
     }
-    inside.push((child, 0));
   }
   u32::try_from(count).ok()
 }
@@ -3175,6 +3699,7 @@ fn keyword_of(kind: DefKind) -> &'static str {
     DefKind::Enum => "enum",
     DefKind::InputObject => "input",
     DefKind::Directive => "directive",
+    DefKind::Constant => "const",
     DefKind::Alias => "type",
   }
 }
@@ -3189,6 +3714,7 @@ fn noun_of(kind: DefKind) -> &'static str {
     DefKind::Enum => "an enum",
     DefKind::InputObject => "an input object",
     DefKind::Directive => "a directive",
+    DefKind::Constant => "a constant",
     DefKind::Alias => "a type alias",
   }
 }

@@ -167,6 +167,8 @@ pub(crate) enum Spent {
   /// kind at an application's path, an object literal or a lone value it makes, and makes a value
   /// lowering refused one unresolved value and says nothing of it: the two never meet at one place.
   Values,
+  /// `Limits::max_expression_steps`, the steps coercion spends evaluating operators.
+  ExpressionSteps,
   /// `Limits::max_implementation_steps`, the implementation check's.
   Implementation,
   /// A limit on the types a phase builds or derives.

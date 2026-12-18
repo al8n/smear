@@ -1,0 +1,961 @@
+//! Constants (§4.4, §6.5, §6.6, §7.3): definitions, namespace & C2 path resolution,
+//! `constant-enum-collision`, matching by value with `Options::rounded_float_constants` (and 2M4's
+//! integer exactness), custom scalars, structural aggregate copies, cycles including through
+//! omitted input-object defaults (gate S5), cost/memory reuse (gate M4), generics & D11, visitor
+//! sites, layer agreement, and permutation determinism.
+#![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
+
+use smear::{
+  analysis::graphqlx::{
+    Analysis, Cx, DefId, DefKind, Diagnostic, DiagnosticKind, Expr, IntegerProvider, Layout,
+    Limits, Model, Namespace, Options, Package, PackageId, Packages, PathRoot, Site, SourceFile,
+    SourceId, Tier, TypeExprId, ValueId, ValueKind, Visitor, analyze, test_support, visit,
+  },
+  diagnostic::{Diagnose, Location, Severity},
+  lexer::tokora::SimpleSpan,
+};
+
+const NO_QUERY_ROOT: &str = "smear::schema::missing-query-root-operation-type";
+const DEFAULT: &str = "smear::schema::invalid-default-value";
+const ARGUMENT: &str = "smear::schema::invalid-directive-argument-value";
+const MISSING_FIELD: &str = "smear::schema::missing-required-input-object-field";
+const DEFAULT_CYCLE: &str = "smear::schema::input-object-default-value-cycle";
+const DUPLICATE_TYPE: &str = "smear::schema::duplicate-type-name";
+const UNDEFINED_TYPE: &str = "smear::schema::undefined-type";
+const UNDEFINED_EXT: &str = "smear::schema::undefined-extension-target";
+const UNDEFINED_IFACE: &str = "smear::schema::undefined-implements-interface";
+const UNDEFINED_UNION: &str = "smear::schema::undefined-union-member";
+const UNDEFINED_ROOT: &str = "smear::schema::undefined-root-operation-type";
+
+const CONST_TYPE_NOT_INPUT: &str = DiagnosticKind::ConstantTypeNotInputType.code().as_str();
+const INVALID_CONST: &str = DiagnosticKind::InvalidConstantValue.code().as_str();
+const CONST_CYCLE: &str = DiagnosticKind::ConstantCycle.code().as_str();
+const CONST_ENUM_COLLISION: &str = DiagnosticKind::ConstantEnumCollision.code().as_str();
+const WIDTH: &str = DiagnosticKind::WidthOverflow.code().as_str();
+const ZERO: &str = DiagnosticKind::NonZeroZero.code().as_str();
+const COLLECTION: &str = DiagnosticKind::CollectionLiteral.code().as_str();
+const TYPEREF_MISUSE: &str = DiagnosticKind::TypeRefMisuse.code().as_str();
+const MARKER_MISUSE: &str = DiagnosticKind::MarkerMisuse.code().as_str();
+const TIER: &str = DiagnosticKind::Tier.code().as_str();
+const UNRESOLVED_PATH: &str = DiagnosticKind::UnresolvedPath.code().as_str();
+const UNKNOWN_PACKAGE: &str = DiagnosticKind::UnknownPackage.code().as_str();
+const AMBIGUOUS_GLOB: &str = DiagnosticKind::AmbiguousGlob.code().as_str();
+const MODULE_COLLISION: &str = DiagnosticKind::ModuleTypeCollision.code().as_str();
+const SHADOWED_PRIMITIVE: &str = DiagnosticKind::ShadowedPrimitive.code().as_str();
+const LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
+
+fn analyze_text(text: &str) -> Analysis {
+  analyze_with_opts(text, &Limits::new(), &Options::new())
+}
+
+fn analyze_with_opts(text: &str, limits: &Limits, options: &Options) -> Analysis {
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", text)]);
+  analyze(&root, &[], limits, options)
+}
+
+fn analyze_wide(text: &str, limits: &Limits, options: &Options) -> Analysis {
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", text)])
+    .with_integers(IntegerProvider::numo());
+  analyze(&root, &[], limits, options)
+}
+
+fn schema_file(analysis: &Analysis) -> SourceId {
+  let sources = analysis.sources();
+  analysis
+    .model()
+    .package(PackageId::new(3))
+    .sources()
+    .into_iter()
+    .find(|id: &SourceId| sources.source(*id).path() == "schema.graphqlx")
+    .expect("schema.graphqlx")
+}
+
+fn reported(analysis: &Analysis) -> Vec<&Diagnostic> {
+  analysis
+    .diagnostics()
+    .iter()
+    .filter(|d: &&Diagnostic| d.code().as_str() != NO_QUERY_ROOT)
+    .collect()
+}
+
+fn codes(analysis: &Analysis) -> Vec<&'static str> {
+  reported(analysis)
+    .into_iter()
+    .map(|d: &Diagnostic| d.code().as_str())
+    .collect()
+}
+
+fn clean(analysis: &Analysis) -> bool {
+  reported(analysis).is_empty()
+}
+
+fn at(source: SourceId, text: &str, needle: &str, occurrence: usize) -> Location {
+  let start = text
+    .match_indices(needle)
+    .nth(occurrence)
+    .unwrap_or_else(|| panic!("`{needle}` occurrence {occurrence} not found"))
+    .0;
+  Location::new(source.get(), SimpleSpan::new(start, start + needle.len()))
+}
+
+fn lookup_def(model: &Model, canonical: &str) -> DefId {
+  model
+    .lookup(Namespace::Type, canonical)
+    .unwrap_or_else(|| panic!("definition `{canonical}` not found"))
+}
+
+fn default_of(model: &Model, owner: &str, field: &str) -> ValueId {
+  let def = lookup_def(model, &format!("^::app::{owner}"));
+  let member = model
+    .def(def)
+    .input_fields()
+    .into_iter()
+    .find(|m| model.member(*m).name() == field)
+    .unwrap_or_else(|| panic!("input field `{owner}.{field}` not found"));
+  model
+    .member(member)
+    .default()
+    .unwrap_or_else(|| panic!("default of `{owner}.{field}` not found"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model surface, namespace, visibility, and Visitor sites
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn constant_definition_model_and_visitor_sites() {
+  let text = "\"Kilobyte\"\nconst KB: u32 = 1024\n\
+              input Config {\n  size: u64 = KB\n}\n\
+              type Query {\n  ok: Int\n}\n";
+  let analysis = analyze_text(text);
+  assert!(clean(&analysis), "{:#?}", analysis.diagnostics());
+  let model = analysis.model();
+  let kb = lookup_def(model, "^::app::KB");
+  let def = model.def(kb);
+  assert_eq!(def.kind(), DefKind::Constant);
+  assert_eq!(def.name(), "KB");
+  assert_eq!(def.description().map(|d| d.text()), Some("Kilobyte"));
+  assert_eq!(model.canonical_name(kb).to_string(), "^::app::KB");
+  let constant = def.constant().expect("Def::constant() for Constant");
+  assert_eq!(constant.def(), kb);
+  let ValueKind::Int(int) = model.value(constant.value()).kind() else {
+    panic!("expected Int value on KB");
+  };
+  assert_eq!(int.to_u128(), Some(1024));
+  assert!(model.value(constant.value()).expr().is_none());
+
+  // Use on Config.size carries Expr::Constant(KB) and path "KB".
+  let used = default_of(model, "Config", "size");
+  let used_val = model.value(used);
+  assert!(used_val.written());
+  let Some(Expr::Constant(cuse)) = used_val.expr() else {
+    panic!("expected Expr::Constant on Config.size");
+  };
+  assert_eq!(cuse.def(), kb);
+  let path = used_val.path().expect("written path on constant use");
+  assert_eq!(path.root(), PathRoot::Relative);
+  assert_eq!(path.segments().len(), 1);
+  assert_eq!(model.name(path.segments()[0]), "KB");
+  let ValueKind::Int(copied_int) = used_val.kind() else {
+    panic!("expected Int on Config.size");
+  };
+  assert_eq!(copied_int.to_u128(), Some(1024));
+
+  // Non-constant definitions return None from Def::constant().
+  assert!(
+    model
+      .def(lookup_def(model, "^::app::Query"))
+      .constant()
+      .is_none()
+  );
+
+  // Visitor reaches Site::ConstantType and Site::ConstantValue.
+  #[derive(Default)]
+  struct Sites {
+    const_types: Vec<(DefId, TypeExprId)>,
+    const_values: Vec<(DefId, ValueId)>,
+  }
+  impl Visitor for Sites {
+    fn type_expr(&mut self, cx: &mut Cx<'_>, ty: TypeExprId) {
+      if cx.site() == Some(Site::ConstantType) {
+        self.const_types.push((cx.def().expect("def"), ty));
+      }
+    }
+    fn value(&mut self, cx: &mut Cx<'_>, value: ValueId) {
+      if cx.site() == Some(Site::ConstantValue) {
+        self.const_values.push((cx.def().expect("def"), value));
+      }
+    }
+  }
+  let mut sites = Sites::default();
+  let diags = visit(&analysis, Packages::Root, &mut sites);
+  assert!(diags.is_empty());
+  assert_eq!(sites.const_types, [(kb, constant.ty())]);
+  assert_eq!(sites.const_values, [(kb, constant.value())]);
+}
+
+#[test]
+fn cross_module_and_cross_package_constant_visibility() {
+  let dep = Package::new("shared", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+    "shared.graphqlx",
+    "const LIMIT: u32 = 500\n",
+  )]);
+  let root = Package::new("app", Layout::Directory, Tier::Std)
+    .with_dependencies(["shared"])
+    .with_files([
+      SourceFile::new(
+        "schema.graphqlx",
+        "use net::PORT\n\
+         use net::TIMEOUT as T_MS\n\
+         use ~::net::*\n\
+         use ^::shared::LIMIT\n\
+         const ROOT_VAL: i32 = 7\n\
+         input I {\n\
+           a: u32 = PORT\n\
+           b: u32 = T_MS\n\
+           c: u32 = RETRIES\n\
+           d: u32 = LIMIT\n\
+           e: u32 = ^::shared::LIMIT\n\
+           f: u32 = net::PORT\n\
+           g: i32 = ~::ROOT_VAL\n\
+         }\n\
+         type Query { ok: Int }\n",
+      ),
+      SourceFile::new(
+        "net/mod.graphqlx",
+        "const PORT: u16 = 8080\n\
+         const TIMEOUT: u32 = 3000\n\
+         const RETRIES: u8 = 3\n\
+         input NetCfg {\n\
+           r: i32 = ..::ROOT_VAL\n\
+         }\n",
+      ),
+    ]);
+  let analysis = analyze(&root, &[dep], &Limits::new(), &Options::new());
+  assert!(clean(&analysis), "{:#?}", analysis.diagnostics());
+  let model = analysis.model();
+  for (field, want) in [
+    ("a", 8080u128),
+    ("b", 3000),
+    ("c", 3),
+    ("d", 500),
+    ("e", 500),
+    ("f", 8080),
+    ("g", 7),
+  ] {
+    let ValueKind::Int(v) = model.value(default_of(model, "I", field)).kind() else {
+      panic!("expected int for {field}");
+    };
+    assert_eq!(v.to_u128(), Some(want), "field {field}");
+  }
+  let net_cfg = lookup_def(model, "^::app::net::NetCfg");
+  let r_member = model
+    .def(net_cfg)
+    .input_fields()
+    .into_iter()
+    .next()
+    .unwrap();
+  let ValueKind::Int(r_val) = model
+    .value(model.member(r_member).default().unwrap())
+    .kind()
+  else {
+    panic!("expected int for NetCfg.r");
+  };
+  assert_eq!(r_val.to_u128(), Some(7));
+}
+
+#[test]
+fn constants_share_type_namespace_and_are_refused_in_type_positions() {
+  // Duplicate with another constant or a type.
+  let dup = analyze_text("const X: i32 = 1\nconst X: i32 = 2\n");
+  assert_eq!(codes(&dup), [DUPLICATE_TYPE]);
+
+  let dup_type = analyze_text("const Foo: i32 = 1\ntype Foo { a: Int }\n");
+  assert_eq!(codes(&dup_type), [DUPLICATE_TYPE]);
+
+  // Collision with a submodule.
+  let mod_col = analyze_text("const m: i32 = 1\nmod m { type T { a: Int } }\n");
+  assert_eq!(codes(&mod_col), [MODULE_COLLISION]);
+
+  // Shadowing a primitive warns `shadowed-primitive` naming "constant".
+  let shadow = analyze_text("const bool: i32 = 1\ntype Query { ok: Int }\n");
+  let diags = reported(&shadow);
+  assert_eq!(diags.len(), 1);
+  assert_eq!(diags[0].code().as_str(), SHADOWED_PRIMITIVE);
+  assert_eq!(diags[0].severity(), Severity::Warning);
+  let msg = diags[0].to_string();
+  assert!(msg.contains("constant"), "{msg}");
+
+  // Refused in every type position.
+  for (text, expected_code) in [
+    (
+      "const KB: u32 = 1024\ntype Query { a: KB }\n",
+      UNDEFINED_TYPE,
+    ),
+    (
+      "const KB: u32 = 1024\nextend type KB { x: Int }\n",
+      UNDEFINED_EXT,
+    ),
+    ("const KB: u32 = 1024\ntype A = KB\n", UNDEFINED_TYPE),
+    (
+      "const KB: u32 = 1024\ntype G<T> where T: KB { a: T }\n",
+      UNDEFINED_TYPE,
+    ),
+    ("const KB: u32 = 1024\nunion U = KB\n", UNDEFINED_UNION),
+    (
+      "const KB: u32 = 1024\ntype T implements KB { a: Int }\n",
+      UNDEFINED_IFACE,
+    ),
+    (
+      "const KB: u32 = 1024\nschema { query: KB }\n",
+      UNDEFINED_ROOT,
+    ),
+    (
+      "mod m { const KB: u32 = 1024 }\ntype Query { a: m::KB }\n",
+      UNRESOLVED_PATH,
+    ),
+  ] {
+    let analysis = analyze_text(text);
+    assert!(
+      codes(&analysis).contains(&expected_code),
+      "{text}: expected `{expected_code}`, got {:?}",
+      codes(&analysis)
+    );
+  }
+}
+
+#[test]
+fn type_parameter_shadows_module_constant() {
+  let text = "const T: i32 = 1\n\
+              input Box<T> {\n  v: i32 = T\n}\n";
+  let analysis = analyze_text(text);
+  // `T` in `Box<T>` is shadowed by the type parameter, so it is NOT the constant `T`.
+  assert_eq!(codes(&analysis), [DEFAULT]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Constant type rules: input type, TypeRef, marker, tier, metadata
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn constant_type_must_be_input_type_no_typeref_no_marker() {
+  for text in [
+    "type User { id: Int }\nconst U: User = 1\n",
+    "type User { id: Int }\nconst US: [User] = [1]\n",
+    "interface Node { id: Int }\nconst N: Node = 1\n",
+    "type A { a: Int }\nunion U = A\nconst X: U = 1\n",
+    "type User { id: Int }\nconst M: HashMap<string, User> = map!{}\n",
+    "type User { id: Int }\ntype UAlias = User\nconst U: UAlias = 1\n",
+  ] {
+    let analysis = analyze_text(text);
+    assert_eq!(codes(&analysis), [CONST_TYPE_NOT_INPUT], "{text}");
+  }
+
+  // Direct and indirect `TypeRef` are refused with `typeref-misuse`.
+  let direct = analyze_text("const R: TypeRef = Int\n");
+  assert_eq!(codes(&direct), [TYPEREF_MISUSE]);
+
+  let list_ref = analyze_text("const R: [TypeRef] = [Int]\n");
+  assert_eq!(codes(&list_ref), [TYPEREF_MISUSE]);
+
+  let indirect = analyze_text("input Binding { t: TypeRef }\nconst B: Binding = { t: Int }\n");
+  assert_eq!(codes(&indirect), [TYPEREF_MISUSE]);
+
+  // Marker interface is refused by both `constant-type-not-input-type` and `marker-misuse`.
+  let marker = analyze_text("interface Mark @marker\nconst M: Mark = 1\n");
+  let c = codes(&marker);
+  assert!(c.contains(&CONST_TYPE_NOT_INPUT), "{c:?}");
+  assert!(c.contains(&MARKER_MISUSE), "{c:?}");
+
+  // Constant's tier is its type's tier (`string` needs `alloc` in a `core` package).
+  let core_pkg = Package::new("app", Layout::Flat, Tier::Core).with_files([SourceFile::new(
+    "schema.graphqlx",
+    "const S: string = \"hi\"\ntype Query { ok: i32 }\n",
+  )]);
+  let tier_analysis = analyze(&core_pkg, &[], &Limits::new(), &Options::new());
+  assert_eq!(codes(&tier_analysis), [TIER]);
+
+  // A constant using an input object also reached by a type-system directive makes it runtime.
+  let meta_pkg = Package::new("app", Layout::Flat, Tier::Core).with_files([SourceFile::new(
+    "schema.graphqlx",
+    "directive @tag(m: Meta) on OBJECT\n\
+     input Meta { s: string }\n\
+     const M: Meta = { s: \"x\" }\n\
+     type Query @tag(m: M) { ok: i32 }\n",
+  )]);
+  let meta_analysis = analyze(&meta_pkg, &[], &Limits::new(), &Options::new());
+  assert!(
+    codes(&meta_analysis).contains(&TIER),
+    "{:?}",
+    codes(&meta_analysis)
+  );
+}
+
+#[test]
+fn invalid_constant_value_fires_on_constant_definition() {
+  let analysis = analyze_text("const X: i32 = \"not an int\"\n");
+  assert_eq!(codes(&analysis), [INVALID_CONST]);
+
+  let overflow_i32 = analyze_text("const X: i32 = 3000000000\n");
+  assert_eq!(codes(&overflow_i32), [INVALID_CONST]);
+
+  let overflow_u8 = analyze_text("const X: u8 = 300\n");
+  assert_eq!(codes(&overflow_u8), [WIDTH]);
+
+  let zero_nz = analyze_text("const X: NonZeroU32 = 0\n");
+  assert_eq!(codes(&zero_nz), [ZERO]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// C2: constant-enum-collision, qualified paths, ambiguous globs, nearest constant help
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn constant_enum_collision_rules() {
+  let text = "enum Color { RED GREEN }\n\
+              const RED: Color = Color::RED\n\
+              const GREEN: i32 = 1\n\
+              use ~::RED as MY_RED\n\
+              input I {\n\
+                collide_same: Color = RED\n\
+                collide_other: Color = GREEN\n\
+                collide_list: [Color] = RED\n\
+                ok_enum: Color = Color::RED\n\
+                ok_qualified: Color = ~::RED\n\
+                ok_renamed: Color = MY_RED\n\
+              }\n";
+  let analysis = analyze_text(text);
+  let schema = schema_file(&analysis);
+  let diags = reported(&analysis);
+  assert_eq!(
+    diags
+      .iter()
+      .map(|d| (d.code().as_str(), d.primary()))
+      .collect::<Vec<_>>(),
+    [
+      (CONST_ENUM_COLLISION, at(schema, text, "RED", 5)),
+      (CONST_ENUM_COLLISION, at(schema, text, "GREEN", 2)),
+      (CONST_ENUM_COLLISION, at(schema, text, "RED", 6)),
+    ]
+  );
+  // Check labels point to constant definition and enum value, and help offers both fixes.
+  let first = diags[0];
+  assert_eq!(first.labels(), 2);
+  let help = first.help().expect("help on collision");
+  assert!(help.contains("Color::RED"), "{help}");
+  assert!(help.contains("use"), "{help}");
+
+  let model = analysis.model();
+  let color_def = lookup_def(model, "^::app::Color");
+  for field in ["ok_enum", "ok_qualified", "ok_renamed"] {
+    let val = model.value(default_of(model, "I", field));
+    let ValueKind::Enum(ev) = val.kind() else {
+      panic!("expected Enum value on `I.{field}`, got {:?}", val.kind());
+    };
+    assert_eq!(ev.def(), color_def);
+    assert_eq!(model.member(ev.value()).name(), "RED");
+  }
+
+  // Renaming another constant TO an enum value name collides as well.
+  let renamed_into = analyze_text(
+    "enum Color { RED }\n\
+     mod m { const OTHER: ~::Color = ~::Color::RED }\n\
+     use m::OTHER as RED\n\
+     input I { c: Color = RED }\n",
+  );
+  assert_eq!(codes(&renamed_into), [CONST_ENUM_COLLISION]);
+}
+
+#[test]
+fn qualified_unknown_paths_ambiguous_globs_and_nearest_constant() {
+  let text = "mod m { const KB: u32 = 1024 }\n\
+              input I {\n\
+                a: u32 = m::NOPE\n\
+                b: u32 = ^::missing::X\n\
+              }\n";
+  let analysis = analyze_text(text);
+  assert_eq!(codes(&analysis), [UNRESOLVED_PATH, UNKNOWN_PACKAGE]);
+
+  // Ambiguous glob constant reports once.
+  let ambig = analyze_text(
+    "mod a { const X: i32 = 1 }\n\
+     mod b { const X: i32 = 2 }\n\
+     use a::*\n\
+     use b::*\n\
+     input I { v: i32 = X }\n",
+  );
+  assert_eq!(codes(&ambig), [AMBIGUOUS_GLOB]);
+
+  // Bare unknown name keeps site code and suggests nearest constant.
+  let near = analyze_text(
+    "const MAX_ITEMS: u32 = 100\n\
+     input I { n: u32 = MAX_ITEM }\n",
+  );
+  let diags = reported(&near);
+  assert_eq!(diags.len(), 1);
+  assert_eq!(diags[0].code().as_str(), DEFAULT);
+  assert!(
+    diags[0].help().is_some_and(|h| h.contains("MAX_ITEMS")),
+    "{:?}",
+    diags[0].help()
+  );
+
+  // Constant of non-TypeRef type used at TypeRef is refused (C2 resolves constant first).
+  let const_at_typeref = analyze_text(
+    "const KB: u32 = 1024\n\
+     directive @tag(t: TypeRef) on OBJECT\n\
+     type Query @tag(t: KB) { ok: Int }\n",
+  );
+  assert_eq!(codes(&const_at_typeref), [ARGUMENT]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Matching by value, float rounding switch, 2M4 integer exactness, custom scalars
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn constants_match_by_value_across_scalar_types() {
+  let text = "const KB: u32 = 1024\n\
+              const ZERO: i32 = 0\n\
+              const BIG_ID: i64 = 3000000000\n\
+              const MSG: string = \"hi\"\n\
+              const ONE_CH: string = \"a\"\n\
+              const RAW: bytes = [1, 2]\n\
+              const B: u8 = 42\n\
+              const BS_WITH_CONST: bytes = [B, 7]\n\
+              const FLAG: bool = true\n\
+              const CH: char = 'z'\n\
+              const NOTHING: i32 = null\n\
+              input Ok {\n\
+                as_u64: u64 = KB\n\
+                as_f64: f64 = KB\n\
+                as_f32: f32 = KB\n\
+                as_id: id = KB\n\
+                as_nz: NonZeroU32 = KB\n\
+                s_id: id = MSG\n\
+                s_bytes: bytes = MSG\n\
+                b_bytes: bytes = RAW\n\
+                b_list: bytes = BS_WITH_CONST\n\
+                flag: bool = FLAG\n\
+                ch: char = CH\n\
+                opt: [i32] = NOTHING\n\
+              }\n\
+              input Bad {\n\
+                narrow: u8 = KB\n\
+                nz_zero: NonZeroU32 = ZERO\n\
+                wide_id: id = BIG_ID\n\
+                non_null: i32! = NOTHING\n\
+              }\n";
+  let analysis = analyze_text(text);
+  let diags = reported(&analysis);
+  assert_eq!(
+    diags.iter().map(|d| d.code().as_str()).collect::<Vec<_>>(),
+    [WIDTH, ZERO, DEFAULT, DEFAULT]
+  );
+  // Every constant mismatch is labelled at the constant's definition.
+  for d in &diags {
+    assert!(
+      d.labels() > 0,
+      "expected constant-definition label on {d:?}"
+    );
+  }
+  let model = analysis.model();
+  let ValueKind::Float(f64_v) = model.value(default_of(model, "Ok", "as_f64")).kind() else {
+    panic!("expected float");
+  };
+  assert_eq!(f64_v.to_f64(), 1024.0);
+  let ValueKind::Bytes(b_from_str) = model.value(default_of(model, "Ok", "s_bytes")).kind() else {
+    panic!("expected bytes");
+  };
+  assert_eq!(b_from_str, b"hi");
+  let ValueKind::Bytes(b_list) = model.value(default_of(model, "Ok", "b_list")).kind() else {
+    panic!("expected bytes");
+  };
+  assert_eq!(b_list, &[42, 7]);
+  assert!(matches!(
+    model.value(default_of(model, "Ok", "opt")).kind(),
+    ValueKind::Null
+  ));
+
+  // String constant to `char` respects `Options::char_from_string`.
+  let ch_text = "const A: string = \"a\"\ninput I { c: char = A }\n";
+  assert_eq!(codes(&analyze_text(ch_text)), [DEFAULT]);
+  let ch_ok = analyze_with_opts(
+    ch_text,
+    &Limits::new(),
+    &Options::new().with_char_from_string(true),
+  );
+  assert!(clean(&ch_ok), "{:#?}", ch_ok.diagnostics());
+}
+
+#[test]
+fn float_constants_exact_by_default_and_2m4_integers_stay_exact() {
+  let pi_text = "const PI: f64 = 3.141592653589793\n\
+                 const HALF: f64 = 0.5\n\
+                 const HUGE: f64 = 1e40\n\
+                 input I {\n\
+                   exact: f32 = HALF\n\
+                   inexact: f32 = PI\n\
+                   overflow: f32 = HUGE\n\
+                 }\n";
+  // Default (rounded_float_constants = false): HALF ok, PI site error with exact value + switch help, HUGE width-overflow.
+  let off = analyze_text(pi_text);
+  let diags_off = reported(&off);
+  assert_eq!(
+    diags_off
+      .iter()
+      .map(|d| d.code().as_str())
+      .collect::<Vec<_>>(),
+    [DEFAULT, WIDTH]
+  );
+  let pi_help = diags_off[0].help().expect("PI help");
+  assert!(pi_help.contains("3.141592653589793"), "{pi_help}");
+  assert!(pi_help.contains("rounded_float_constants"), "{pi_help}");
+
+  // With rounded_float_constants = true: HALF ok, PI rounds to nearest f32, HUGE still width-overflow!
+  let on = analyze_with_opts(
+    pi_text,
+    &Limits::new(),
+    &Options::new().with_rounded_float_constants(true),
+  );
+  assert_eq!(codes(&on), [WIDTH]);
+  let ValueKind::Float(pi_f32) = on
+    .model()
+    .value(default_of(on.model(), "I", "inexact"))
+    .kind()
+  else {
+    panic!("expected rounded f32 for PI");
+  };
+  assert_eq!(pi_f32.to_f64(), f64::from(core::f64::consts::PI as f32));
+
+  // Ruling 2 (2M4): integer constants past 2^53 (for f64) or 2^24 (for f32) stay exact even
+  // with `rounded_float_constants` enabled!
+  let int_text = "const EXACT53: u64 = 9007199254740992\n\
+                  const INEXACT53: u64 = 9007199254740993\n\
+                  const EXACT24: u32 = 16777216\n\
+                  const INEXACT24: u32 = 16777217\n\
+                  input I {\n\
+                    ok64: f64 = EXACT53\n\
+                    bad64: f64 = INEXACT53\n\
+                    ok32: f32 = EXACT24\n\
+                    bad32: f32 = INEXACT24\n\
+                  }\n";
+  for rounded in [false, true] {
+    let analysis = analyze_with_opts(
+      int_text,
+      &Limits::new(),
+      &Options::new().with_rounded_float_constants(rounded),
+    );
+    let diags = reported(&analysis);
+    assert_eq!(
+      diags.iter().map(|d| d.code().as_str()).collect::<Vec<_>>(),
+      [DEFAULT, DEFAULT],
+      "rounded={rounded}"
+    );
+    assert!(
+      diags[0]
+        .help()
+        .is_some_and(|h| h.contains("9007199254740993") && !h.contains("rounded_float_constants")),
+      "rounded={rounded}: {:?}",
+      diags[0].help()
+    );
+  }
+}
+
+#[test]
+fn custom_scalar_constant_fits_own_scalar_only() {
+  let text = "scalar Json\n\
+              scalar Url\n\
+              const J: Json = { a: 1 }\n\
+              const N: i32 = 1\n\
+              input I {\n\
+                ok: Json = J\n\
+                wrong_custom: Url = J\n\
+                wrong_prim: string = J\n\
+                prim_to_custom: Json = N\n\
+              }\n";
+  let analysis = analyze_text(text);
+  assert_eq!(codes(&analysis), [DEFAULT, DEFAULT, DEFAULT]);
+  let model = analysis.model();
+  let ValueKind::Literal(lit) = model.value(default_of(model, "I", "ok")).kind() else {
+    panic!("expected Literal for custom scalar copy");
+  };
+  assert_eq!(lit.text(), "{ a: 1 }");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Aggregates, lone-value list wraps, locations/written flags, uniqueness, generic objects
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn aggregate_constants_copy_structurally_with_locations_and_written_flags() {
+  let text = "const ONE: i32 = 1\n\
+              const XS: [i32] = [10, 20]\n\
+              input Point { x: i32, y: i32 = 2 }\n\
+              const ORIGIN: Point = { x: 0 }\n\
+              const SET_C: HashSet<i32> = set!{ 1, 2 }\n\
+              const MAP_C: HashMap<string, i32> = map!{ \"a\" => 1 }\n\
+              input I {\n\
+                lone: [i32] = ONE\n\
+                list: [i32] = XS\n\
+                nested: [[i32]] = XS\n\
+                pt: Point = ORIGIN\n\
+                s: HashSet<u64> = SET_C\n\
+                m: HashMap<string, u64> = MAP_C\n\
+              }\n";
+  let analysis = analyze_text(text);
+  assert!(clean(&analysis), "{:#?}", analysis.diagnostics());
+  let model = analysis.model();
+  let one_def = lookup_def(model, "^::app::ONE");
+  let xs_def = lookup_def(model, "^::app::XS");
+  let origin_def = lookup_def(model, "^::app::ORIGIN");
+
+  // `lone: [i32] = ONE` wraps ONE in a written List whose single child has Expr::Constant(ONE).
+  let lone = model.value(default_of(model, "I", "lone"));
+  assert!(lone.written());
+  assert!(lone.expr().is_none());
+  assert!(lone.path().is_none());
+  let ValueKind::List(&[lone_inner]) = lone.kind() else {
+    panic!("expected List");
+  };
+  let lone_inner_val = model.value(lone_inner);
+  assert!(lone_inner_val.written());
+  assert!(matches!(lone_inner_val.expr(), Some(Expr::Constant(c)) if c.def() == one_def));
+
+  // `list: [i32] = XS` has written root with Expr::Constant(XS), non-written children inside XS.
+  let list = model.value(default_of(model, "I", "list"));
+  assert!(list.written());
+  assert!(matches!(list.expr(), Some(Expr::Constant(c)) if c.def() == xs_def));
+  let ValueKind::List(&[e0, e1]) = list.kind() else {
+    panic!("expected List of 2");
+  };
+  assert!(!model.value(e0).written());
+  assert!(!model.value(e1).written());
+  assert!(model.value(e0).expr().is_none());
+  assert!(model.value(e1).expr().is_none());
+
+  // `nested: [[i32]] = XS` wraps each element in a non-written single-element list.
+  let ValueKind::List(&[n0, n1]) = model.value(default_of(model, "I", "nested")).kind() else {
+    panic!("expected nested List of 2");
+  };
+  assert!(matches!(model.value(n0).kind(), ValueKind::List(&[_])));
+  assert!(matches!(model.value(n1).kind(), ValueKind::List(&[_])));
+
+  // `pt: Point = ORIGIN` carries both `x` (written in ORIGIN) and `y` (default-filled in ORIGIN).
+  let pt = model.value(default_of(model, "I", "pt"));
+  assert!(pt.written());
+  assert!(matches!(pt.expr(), Some(Expr::Constant(c)) if c.def() == origin_def));
+  let ValueKind::Object(entries) = pt.kind() else {
+    panic!("expected Object");
+  };
+  assert_eq!(entries.len(), 2);
+  assert!(entries[0].name().is_some());
+  assert!(entries[1].name().is_none());
+}
+
+#[test]
+fn set_and_map_uniqueness_with_constants_and_generic_objects() {
+  // Literal + constant with same value in one set -> duplicate detected.
+  let dup = analyze_text(
+    "const KB: u32 = 1024\n\
+     input I { s: HashSet<u32> = set!{ KB, 1024 } }\n",
+  );
+  assert_eq!(codes(&dup), [COLLECTION]);
+
+  // Float set constant whose elements collide when rounded to f32.
+  let rounded_dup = analyze_with_opts(
+    "scalar FloatSet<T> @set\n\
+     const S: FloatSet<f64> = set!{ 1.0, 1.00000001 }\n\
+     input I { s: FloatSet<f32> = S }\n",
+    &Limits::new(),
+    &Options::new().with_rounded_float_constants(true),
+  );
+  assert_eq!(codes(&rounded_dup), [COLLECTION]);
+
+  // Generic input object constant copied to a compatible and an incompatible instantiation.
+  let gen_obj = analyze_text(
+    "input Box<T> { v: T }\n\
+     const SMALL: Box<u8> = { v: 10 }\n\
+     const EMPTY: Box<u8> = {}\n\
+     input Use {\n\
+       ok: Box<u32> = SMALL\n\
+       missing_req: Box<u8!> = EMPTY\n\
+     }\n",
+  );
+  assert_eq!(codes(&gen_obj), [MISSING_FIELD]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cycles: direct, mutual, through omitted input-object default fills (gate S5), pure default cycle
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn constant_cycles_direct_mutual_and_through_default_fill() {
+  // Direct self-cycle.
+  let direct = analyze_text("const A: i32 = A\ninput I { x: i32 = A }\n");
+  assert_eq!(codes(&direct), [CONST_CYCLE]);
+
+  // Mutual cycle reports once at the least constant (`A`), with labels along the cycle.
+  let mutual = analyze_text(
+    "const A: i32 = B\n\
+     const B: i32 = C\n\
+     const C: i32 = A\n\
+     const D: i32 = A\n",
+  );
+  let diags = reported(&mutual);
+  assert_eq!(diags.len(), 1);
+  assert_eq!(diags[0].code().as_str(), CONST_CYCLE);
+  assert_eq!(diags[0].labels(), 3);
+
+  // Gate S5: cycle through omitted input-object default fill reports `constant-cycle` once at
+  // `ROOTS`, and NEITHER `resource-limit` NOR `input-object-default-value-cycle`.
+  let fill_cycle = analyze_text(
+    "const ROOTS: [Node] = [{}]\n\
+     input Node {\n  next: [Node] = ROOTS\n}\n",
+  );
+  assert_eq!(codes(&fill_cycle), [CONST_CYCLE]);
+
+  // Reverse declaration order gives the same single `constant-cycle`.
+  let fill_cycle_rev = analyze_text(
+    "input Node {\n  next: [Node] = ROOTS\n}\n\
+     const ROOTS: [Node] = [{}]\n",
+  );
+  assert_eq!(codes(&fill_cycle_rev), [CONST_CYCLE]);
+
+  // Gate S5 through a generic input object whose field type is rebuilt under the fill's arguments.
+  let generic_fill_cycle = analyze_text(
+    "input Wrap<T> {\n  next: [T] = ROOTS\n}\n\
+     const ROOTS: [Wrap<Wrap<i32>>] = [{}]\n",
+  );
+  assert_eq!(codes(&generic_fill_cycle), [CONST_CYCLE]);
+
+  // Pure default cycle (no constant on the cycle) still reports `input-object-default-value-cycle`.
+  let pure_default = analyze_text(
+    "input Loop { next: Loop = {} }\n\
+     const X: Loop = {}\n",
+  );
+  assert_eq!(codes(&pure_default), [DEFAULT_CYCLE]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Generics (written & D11 derived instantiations)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn constants_in_generic_and_derived_instantiations() {
+  let text = "const KB: u32 = 1024\n\
+              enum Color { RED }\n\
+              const RED: Color = Color::RED\n\
+              input Box<T> { v: T = KB }\n\
+              input EnumBox<T> { v: T = RED }\n\
+              input Wrap<T> { b: Box<T> }\n\
+              type Query {\n\
+                ok(b: Box<u32>): Int\n\
+                bad(b: Box<u8>): Int\n\
+                derived_bad(w: Wrap<i8>): Int\n\
+                collide(e: EnumBox<Color>): Int\n\
+              }\n";
+  let analysis = analyze_text(text);
+  assert_eq!(codes(&analysis), [DEFAULT, DEFAULT, DEFAULT]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cost and memory reuse (gate M4)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn constant_copies_reuse_int_row_and_cap_at_max_values() {
+  // Wide u1024 constant copied 100 times adds zero extra IntRows and zero extra magnitude bytes!
+  let mut one_use = String::from(
+    "const BIG: u1024 = 0x123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0\n\
+     input One {\n  f0: u1024 = BIG\n}\n\
+     type Query { ok: Int }\n",
+  );
+  let a1 = analyze_wide(&one_use, &Limits::new(), &Options::new());
+  assert!(clean(&a1), "{:#?}", a1.diagnostics());
+  let ints_1 = test_support::int_count(a1.model());
+  let mags_1 = test_support::magnitudes_len(a1.model());
+  assert_eq!(ints_1, 1);
+  assert!(mags_1 > 0);
+
+  one_use.push_str("input Many {\n");
+  for i in 0..100 {
+    one_use.push_str(&format!("  f{i}: u1024 = BIG\n"));
+  }
+  one_use.push_str("}\n");
+  let a100 = analyze_wide(&one_use, &Limits::new(), &Options::new());
+  assert!(clean(&a100), "{:#?}", a100.diagnostics());
+  assert_eq!(test_support::int_count(a100.model()), ints_1);
+  assert_eq!(test_support::magnitudes_len(a100.model()), mags_1);
+
+  // Copying a list constant past `Limits::max_values` stops with `resource-limit`.
+  let mut list_text =
+    String::from("const XS: [i32] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\ninput I {\n");
+  for i in 0..10 {
+    list_text.push_str(&format!("  f{i}: [i32] = XS\n"));
+  }
+  list_text.push_str("}\ntype Query { ok: Int }\n");
+  let capped = analyze_with_opts(
+    &list_text,
+    &Limits::new().with_max_values(50),
+    &Options::new(),
+  );
+  assert!(codes(&capped).contains(&LIMIT), "{:?}", codes(&capped));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Both parser layers agree & permutation determinism
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn syntactic_and_lossless_agree_on_constants() {
+  use smear::{analysis::graphqlx::analyze_with, parser::graphqlx::Lossless};
+
+  for text in [
+    "const KB: u32 = 1024\ninput I { a: u64 = KB b: u8 = KB }\n",
+    "const ROOTS: [Node] = [{}]\ninput Node { next: [Node] = ROOTS }\n",
+    "enum Color { RED }\nconst RED: Color = Color::RED\ninput I { c: Color = RED }\n",
+    "type User { id: Int }\nconst U: User = 1\n",
+  ] {
+    let syn = analyze_text(text);
+    let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+      .with_files([SourceFile::new("schema.graphqlx", text)]);
+    let (lossless, _) = analyze_with(
+      &Lossless::new(),
+      &root,
+      &[],
+      &Limits::new(),
+      &Options::new(),
+    );
+    assert_eq!(codes(&lossless), codes(&syn), "{text}");
+  }
+}
+
+#[test]
+fn permuting_files_keeps_constant_ids_and_diagnostics_identical() {
+  let f1 = SourceFile::new("a.graphqlx", "const B: u32 = A\ntype Query { ok: Int }\n");
+  let f2 = SourceFile::new("b.graphqlx", "const A: u32 = 42\ninput I { x: u64 = B }\n");
+  let p1 = Package::new("app", Layout::Flat, Tier::Std).with_files([f1, f2]);
+  let f1b = SourceFile::new("a.graphqlx", "const B: u32 = A\ntype Query { ok: Int }\n");
+  let f2b = SourceFile::new("b.graphqlx", "const A: u32 = 42\ninput I { x: u64 = B }\n");
+  let p2 = Package::new("app", Layout::Flat, Tier::Std).with_files([f2b, f1b]);
+
+  let a1 = analyze(&p1, &[], &Limits::new(), &Options::new());
+  let a2 = analyze(&p2, &[], &Limits::new(), &Options::new());
+  assert!(clean(&a1) && clean(&a2));
+  assert_eq!(
+    lookup_def(a1.model(), "^::app::A"),
+    lookup_def(a2.model(), "^::app::A")
+  );
+  assert_eq!(
+    lookup_def(a1.model(), "^::app::B"),
+    lookup_def(a2.model(), "^::app::B")
+  );
+  assert_eq!(
+    default_of(a1.model(), "I", "x"),
+    default_of(a2.model(), "I", "x")
+  );
+}

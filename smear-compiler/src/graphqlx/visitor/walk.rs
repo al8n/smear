@@ -9,7 +9,7 @@ use crate::graphqlx::{
   diagnostic::Reporter,
   id::{ApplicationId, DefId, MemberId, ModuleId, PackageId, TypeExprId, ValueId, dense},
   model::{
-    Application, Contribution, Def, Member, Model, Root, RootOperation, Schema, TypeExpr,
+    Application, Contribution, Def, Expr, Member, Model, Root, RootOperation, Schema, TypeExpr,
     TypeExprKind, ValueKind,
   },
   source::SourceMap,
@@ -222,6 +222,14 @@ impl<'a> Walk<'a> {
       self.cx.contribution = Some(own);
       self.walk_types(visitor, aliased, Site::AliasedType);
     }
+    if let Some(constant) = def.constant()
+      && let Some(own) = def.contributions().next()
+      && self.writes(&own, home)
+    {
+      self.cx.contribution = Some(own);
+      self.walk_types(visitor, constant.ty(), Site::ConstantType);
+      self.walk_values(visitor, constant.value(), Site::ConstantValue);
+    }
     for part in def.contributions() {
       if self.writes(&part, home) {
         self.cx.contribution = Some(part);
@@ -319,7 +327,8 @@ impl<'a> Walk<'a> {
     self.values.push(root);
     while let Some(id) = self.values.pop() {
       visitor.value(&mut self.cx, id);
-      match model.value(id).kind() {
+      let value = model.value(id);
+      match value.kind() {
         ValueKind::List(items) | ValueKind::Set(items) => {
           self.values.extend(items.iter().rev().copied());
         }
@@ -335,6 +344,16 @@ impl<'a> Walk<'a> {
           }
         }
         _ => {}
+      }
+      if let Some(expr) = value.expr() {
+        match expr {
+          Expr::Constant(_) => {}
+          Expr::Unary(unary) => self.values.push(unary.operand()),
+          Expr::Binary(binary) => {
+            self.values.push(binary.right());
+            self.values.push(binary.left());
+          }
+        }
       }
     }
     self.cx.site = None;

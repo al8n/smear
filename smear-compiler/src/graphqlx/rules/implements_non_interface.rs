@@ -49,6 +49,7 @@ impl Visitor for ImplementsNonInterface {
       | DefKind::Enum
       | DefKind::InputObject
       | DefKind::Directive
+      | DefKind::Constant
       | DefKind::Alias => return,
     };
     if definition.implements().is_empty() || !supplied(cx, def) {
@@ -72,6 +73,7 @@ impl Visitor for ImplementsNonInterface {
               DefKind::Enum => "an enum",
               DefKind::InputObject => "an input object",
               DefKind::Directive => "a directive",
+              DefKind::Constant => "a constant",
               DefKind::Alias => "a type alias",
             };
             format!(
@@ -98,6 +100,7 @@ impl Visitor for ImplementsNonInterface {
                     DefKind::Enum => "an enum",
                     DefKind::InputObject => "an input object",
                     DefKind::Directive => "a directive",
+                    DefKind::Constant => "a constant",
                     DefKind::Alias => "a type alias",
                   };
                   format!(

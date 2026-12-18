@@ -33,10 +33,10 @@
 //! An item of a kind the walk does not know, or one holding a part the width pass does not know,
 //! which only a parser newer than the walk can make, is reported once per file, at the first such
 //! item, in every build; a debug build also refuses it once the walk ends. A form the analyzer gives
-//! no meaning yet is reported by the same report: a constant at the item, and a
-//! default, a union member that is a list or written with `!`, a typed form or a block where the
-//! width pass finds it, the first of an item's by where it starts. So a file's one report stands
-//! at the first such item or form the walk meets, whether or not lowering reaches what holds it.
+//! no meaning yet is reported by the same report: a field or type default, a union member that is
+//! a list or written with `!`, a typed form or a block where the width pass finds it, the first of
+//! an item's by where it starts. So a file's one report stands at the first such item or form the
+//! walk meets, whether or not lowering reaches what holds it.
 //!
 //! The walk is written generic over the slice type of a parsed document, and nothing it does
 //! depends on which parser made a document. Every document it is handed is one of text: a byte text
@@ -49,7 +49,7 @@ use std::{
 };
 
 use smear_parser::graphqlx::ast::{
-  DescribedTypeSystemDefinition, ModDefinition, Name, StringValue, TypeDefinition,
+  ConstDefinition, DescribedTypeSystemDefinition, ModDefinition, Name, StringValue, TypeDefinition,
   TypeSystemDefinition, TypeSystemDocument, TypeSystemExtension, TypeSystemItem,
 };
 use tokora::{diagnostic::Location, span::AsSpan};
@@ -197,7 +197,6 @@ pub(crate) fn items<'d, 'a: 'd>(
     extensions: Vec::new(),
     schemas: Vec::new(),
     unknown: 0,
-    interim: 0,
     reported: Vec::new(),
   };
   let mut items: Vec<Option<Items<'d, 'a>>> = Vec::new();
@@ -350,10 +349,6 @@ struct Walk<'d, 'r> {
   schemas: Vec<Placed>,
   /// How many items of a kind it does not know the walk met.
   unknown: u32,
-  /// How many items of a kind it knows, and whose meaning the analyzer does not give yet, the walk
-  /// met: a constant and a type alias. Each is reported as an item of a kind it does not know, and
-  /// declares nothing, but no debug build refuses it.
-  interim: u32,
   /// The sources the walk reported such an item in, in the order it read them: lowering reports
   /// nothing more in them.
   reported: Vec<u32>,
@@ -494,8 +489,7 @@ impl<'d> Walk<'d, '_> {
           self.admit_written();
           self.uses.push(placed);
         }
-        // A constant has no meaning yet: it is reported below, and declares nothing.
-        TypeSystemItem::Const(_) => self.interim = self.interim.saturating_add(1),
+        TypeSystemItem::Const(constant) => self.constant(constant, placed),
         // `TypeSystemItem` is `#[non_exhaustive]`, and an item of a kind this walk does not know
         // may declare what it cannot place. It is counted, and reported below, once per file; and a
         // debug build refuses the count once the walk ends, so a parser that grows a kind fails
@@ -529,10 +523,38 @@ impl<'d> Walk<'d, '_> {
     self.unknown.saturating_add(self.widths.unknown())
   }
 
-  /// How many items it reports the walk has met so far: those of a kind it does not know, and
-  /// those of a kind whose meaning the analyzer does not give yet.
+  /// How many items it reports the walk has met so far: those of a kind it does not know.
   fn reportable(&self) -> u32 {
-    self.unknown_nodes().saturating_add(self.interim)
+    self.unknown_nodes()
+  }
+
+  /// Keeps the constant `constant`, at `placed`, when the model may hold it.
+  fn constant<S: AsRef<[u8]>>(&mut self, constant: &'d ConstDefinition<S>, placed: Placed) {
+    let source = placed.source.get();
+    let name = constant.name();
+    let spelling: &'d [u8] = name.source().as_ref();
+    let location = Location::new(source, *name.as_span());
+    let replaces = self.replaces(DefKind::Constant, spelling, placed.module);
+    if !self.admit(DefKind::Constant, spelling, location, replaces) {
+      return;
+    }
+    self.widths.constant(constant);
+    self.admit_written();
+    let description: Option<(&'d [u8], Location)> =
+      constant
+        .description()
+        .map(|text: &'d StringValue<S>| -> (&'d [u8], Location) {
+          (text.source().as_ref(), Location::new(source, *text.span()))
+        });
+    self.definitions.push(Found {
+      placed,
+      kind: DefKind::Constant,
+      name: spelling,
+      location,
+      extent: Location::new(source, *constant.span()),
+      description,
+      replaces,
+    });
   }
 
   /// Keeps the definition `described`, at `placed`: a type or a directive, when the model may hold
@@ -806,6 +828,12 @@ impl<'d> Walk<'d, '_> {
         name,
       }) => {
         format!("the directive `@{}`", Excerpt(name))
+      }
+      Counted::Definition(CountedDefinition {
+        kind: DefKind::Constant,
+        name,
+      }) => {
+        format!("the constant `{}`", Excerpt(name))
       }
       Counted::Definition(CountedDefinition { name, .. }) => {
         format!("the type `{}`", Excerpt(name))

@@ -36,14 +36,14 @@ use crate::graphqlx::{
 };
 
 use super::{
-  DefKind, Model, PackageKind, Resolution,
+  DefKind, Expr, Model, PackageKind, Resolution,
   member::MemberKind,
   module::ModuleKind,
   schema::Root,
   table::{
     ApplicationRow, ContributionRow, DefRow, KIND_LIST, KIND_NAMED, KIND_UNRESOLVED, MemberRow,
-    ModuleRow, PackageRow, Run, UNSET_MODULE, UNSET_TY, VALUE_LIST, VALUE_MAP, VALUE_OBJECT,
-    VALUE_SET,
+    ModuleRow, NO_EXPR, PackageRow, Run, UNSET_MODULE, UNSET_TY, VALUE_LIST, VALUE_MAP,
+    VALUE_OBJECT, VALUE_SET,
   },
 };
 
@@ -489,6 +489,22 @@ fn walk(model: &Model) {
       );
       cursor.type_expr(model, aliased);
     }
+    if let Some(ty) = def.constant_ty {
+      assert_eq!(
+        def.kind,
+        DefKind::Constant,
+        "only a constant has a constant type"
+      );
+      cursor.type_expr(model, ty);
+    }
+    if let Some(value) = def.constant_value {
+      assert_eq!(
+        def.kind,
+        DefKind::Constant,
+        "only a constant has a constant value"
+      );
+      cursor.value(model, value);
+    }
     for application in def.applications.of(&model.listed_applications) {
       cursor.application(model, *application);
     }
@@ -578,6 +594,11 @@ fn types(model: &Model) {
         DefKind::Alias,
         "type {index} names a type alias; every alias occurrence expands"
       );
+      assert_ne!(
+        model.defs[row.def.get() as usize].kind,
+        DefKind::Constant,
+        "type {index} names a constant; constants are never types"
+      );
       assert_eq!(
         args.len(),
         model.defs[row.def.get() as usize].type_params.len as usize,
@@ -643,6 +664,16 @@ impl Cursor {
           }
         }
         _ => {}
+      }
+      if row.expr != NO_EXPR {
+        match model.exprs[row.expr as usize] {
+          Expr::Constant(_) => {}
+          Expr::Unary(unary) => stack.push(unary.operand()),
+          Expr::Binary(binary) => {
+            stack.push(binary.right());
+            stack.push(binary.left());
+          }
+        }
       }
     }
   }

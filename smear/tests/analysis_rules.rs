@@ -89,6 +89,7 @@ const ARGUMENT_TYPE_NOT_INPUT_TYPE: &str = "smear::schema::argument-type-not-inp
 const INPUT_FIELD_TYPE_NOT_INPUT_TYPE: &str = "smear::schema::input-field-type-not-input-type";
 const DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE: &str =
   "smear::schema::directive-argument-type-not-input-type";
+const CONSTANT_TYPE_NOT_INPUT_TYPE: &str = "smear::graphqlx::constant-type-not-input-type";
 
 /// GraphQL's code for an `implements` entry that names what is no interface.
 const IMPLEMENTS_NON_INTERFACE: &str = "smear::schema::implements-non-interface";
@@ -3020,6 +3021,10 @@ const FIXTURES: &[(Code, Fixture)] = &[
     a_directives_argument_typed_by_an_object,
   ),
   (
+    Code::new(CONSTANT_TYPE_NOT_INPUT_TYPE),
+    a_constant_typed_by_an_object,
+  ),
+  (
     Code::new(IMPLEMENTS_NON_INTERFACE),
     an_object_implementing_an_object,
   ),
@@ -3252,6 +3257,11 @@ fn a_field_typed_by_an_input() -> Analysis {
 /// A field's argument typed by an object.
 fn an_argument_typed_by_an_object() -> Analysis {
   analyze_one("type Query { ok(a: Query): Int }")
+}
+
+/// A constant typed by an object.
+fn a_constant_typed_by_an_object() -> Analysis {
+  analyze_one("type Query { ok: Int } const C: Query = 1")
 }
 
 /// An input field typed by an object.

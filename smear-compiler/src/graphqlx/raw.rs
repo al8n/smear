@@ -22,8 +22,8 @@ use std::{collections::BTreeMap, vec::Vec};
 use tokora::{SimpleSpan, diagnostic::Location};
 
 use super::{
-  id::{ApplicationId, MemberId, ModuleId, Sym, dense},
-  model::{PathRoot, Run, Segments},
+  id::{ApplicationId, DefId, MemberId, ModuleId, Sym, dense},
+  model::{BinaryOp, PathRoot, Run, Segments, UnaryOp},
   resolve::{Failed, Resolved, Root},
   types::Counter,
 };
@@ -47,6 +47,10 @@ pub(crate) enum RawKind {
   /// A float literal, hexadecimal when `hex`, with its optional suffix.
   Float(FloatSpelling),
   String,
+  /// A `b"…"` prefixed byte string literal, inside a `const { … }` block.
+  Bytes,
+  /// An `i"…"` prefixed id string literal, inside a `const { … }` block.
+  Id,
   /// A path: its row of the table's paths.
   Path(u32),
   List,
@@ -55,12 +59,17 @@ pub(crate) enum RawKind {
   /// An object: its first row of the table's fields, the row of its first field, each later field
   /// the next row.
   Object(u32),
+  /// A prefix operator application: its row of the table's unaries. Its one operand is the node
+  /// directly after it.
+  Unary(u32),
+  /// A binary operator application: its row of the table's binaries. Its left operand is the node
+  /// directly after it, and its right operand starts at the left operand's `after`.
+  Binary(u32),
   /// A value lowering did not read: one with its literals past `Limits::max_values`, as the one
   /// node of its tree, where the whole value is written; a suffixed integer whose width the
-  /// package may not have, reported as `undefined-type`; or a typed form or a `const { … }` block,
-  /// each of which lowering reports as an item of a kind it does not know, a typed form and a
-  /// block as one node whatever they hold. Coercion makes it one unresolved row, and says nothing,
-  /// lowering having said why.
+  /// package may not have, reported as `undefined-type`; or a typed form, which lowering reports
+  /// as an item of a kind it does not know, as one node whatever it holds. Coercion makes it one
+  /// unresolved row, and says nothing, lowering having said why.
   Refused,
 }
 
@@ -159,6 +168,32 @@ pub(crate) struct RawField {
   pub(crate) at: SimpleSpan,
 }
 
+/// A prefix operator application: its operator and where the operator token is written.
+#[derive(Clone, Copy)]
+pub(crate) struct RawUnary {
+  pub(crate) op: UnaryOp,
+  pub(crate) operator: SimpleSpan,
+}
+
+/// A binary operator application: its operator and where the operator token is written.
+#[derive(Clone, Copy)]
+pub(crate) struct RawBinary {
+  pub(crate) op: BinaryOp,
+  pub(crate) operator: SimpleSpan,
+}
+
+/// Metadata kept for a node written inside a `const { … }` block.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockNodeMeta {
+  /// Whether this node is directly the top-level value of a `const { … }` block.
+  pub(crate) is_block: bool,
+  /// Whether a prefix `-` inside a block was folded into this number literal (DC12).
+  pub(crate) negated: bool,
+  /// The span of the underlying literal token when `node.span` was widened by enclosing
+  /// parentheses, a block, or a folded `-`.
+  pub(crate) literal_span: Option<SimpleSpan>,
+}
+
 /// One written value: its first node, and the module and the source it is written in.
 #[derive(Clone, Copy)]
 pub(crate) struct RawTree {
@@ -189,10 +224,19 @@ pub(crate) struct RawValues<'p> {
   pub(crate) segments: Vec<(Sym, SimpleSpan)>,
   /// Every field an object writes, each object's one run, in written order.
   pub(crate) fields: Vec<RawField>,
+  /// Every prefix operator application, indexed by [`RawKind::Unary`].
+  pub(crate) unaries: Vec<RawUnary>,
+  /// Every binary operator application, indexed by [`RawKind::Binary`].
+  pub(crate) binaries: Vec<RawBinary>,
+  /// Block metadata for nodes inside a `const { … }` block, sorted by node index. Empty (zero
+  /// allocations) for programs that write no block.
+  pub(crate) block_meta: Vec<(u32, BlockNodeMeta)>,
   /// Every written value.
   pub(crate) trees: Vec<RawTree>,
   /// Each member's default, by the member: what the walk of the members looks a default up by.
   pub(crate) defaults: BTreeMap<MemberId, u32>,
+  /// Each constant's value tree, in `DefId` order.
+  pub(crate) constants: Vec<(DefId, u32)>,
   /// Every argument the applications write, in the order lowering appends them: application by
   /// application in id order, and each one's in the order of its directive's arguments, an
   /// argument written twice twice, in written order.
@@ -214,8 +258,12 @@ impl<'p> RawValues<'p> {
       paths: Vec::new(),
       segments: Vec::new(),
       fields: Vec::new(),
+      unaries: Vec::new(),
+      binaries: Vec::new(),
+      block_meta: Vec::new(),
       trees: Vec::new(),
       defaults: BTreeMap::new(),
+      constants: Vec::new(),
       arguments: Vec::new(),
       texts,
       budget: Counter::new(max_values),
@@ -300,5 +348,73 @@ impl<'p> RawValues<'p> {
   /// no path has.
   pub(crate) fn path_segments(&self, path: RawPath) -> &[(Sym, SimpleSpan)] {
     path.segments.of(&self.segments)
+  }
+
+  /// Appends a prefix operator application and returns its index.
+  pub(crate) fn push_unary(&mut self, op: UnaryOp, operator: SimpleSpan) -> u32 {
+    let index = dense(self.unaries.len());
+    self.unaries.push(RawUnary { op, operator });
+    index
+  }
+
+  /// Appends a binary operator application and returns its index.
+  pub(crate) fn push_binary(&mut self, op: BinaryOp, operator: SimpleSpan) -> u32 {
+    let index = dense(self.binaries.len());
+    self.binaries.push(RawBinary { op, operator });
+    index
+  }
+
+  /// Records block metadata for `node`, called in strictly increasing `node` order.
+  pub(crate) fn push_block_meta(&mut self, node: u32, meta: BlockNodeMeta) {
+    debug_assert!(
+      self
+        .block_meta
+        .last()
+        .is_none_or(|&(last, _): &(u32, BlockNodeMeta)| last < node),
+      "block metadata is appended in node order"
+    );
+    self.block_meta.push((node, meta));
+  }
+
+  /// The block metadata for `node`, or `None` when `node` was written outside any `const { … }`
+  /// block.
+  #[inline]
+  pub(crate) fn block_meta(&self, node: u32) -> Option<BlockNodeMeta> {
+    if self.block_meta.is_empty() {
+      return None;
+    }
+    let idx = self
+      .block_meta
+      .binary_search_by_key(&node, |&(n, _): &(u32, BlockNodeMeta)| n)
+      .ok()?;
+    Some(self.block_meta[idx].1)
+  }
+
+  /// Whether `node` was written inside a `const { … }` block.
+  #[inline]
+  pub(crate) fn in_block(&self, node: u32) -> bool {
+    self.block_meta(node).is_some()
+  }
+
+  /// Whether `node` is directly the top-level value of a `const { … }` block.
+  #[inline]
+  pub(crate) fn is_block(&self, node: u32) -> bool {
+    self.block_meta(node).is_some_and(|meta| meta.is_block)
+  }
+
+  /// Whether a prefix `-` inside a block was folded into `node` (DC12).
+  #[inline]
+  pub(crate) fn is_negated(&self, node: u32) -> bool {
+    self.block_meta(node).is_some_and(|meta| meta.negated)
+  }
+
+  /// The span of the underlying literal token for `node`: stripped of enclosing parentheses, a
+  /// block, or a folded `-` when `node` is inside a block.
+  #[inline]
+  pub(crate) fn literal_span(&self, node: u32) -> SimpleSpan {
+    self
+      .block_meta(node)
+      .and_then(|meta| meta.literal_span)
+      .unwrap_or_else(|| self.nodes[node as usize].span)
   }
 }

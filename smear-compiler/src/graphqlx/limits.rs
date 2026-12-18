@@ -32,6 +32,8 @@ const DEFAULT_BOUND_STEPS: u32 = 1 << 20;
 const DEFAULT_VALUE_STEPS: u32 = 1 << 20;
 /// See [`Limits::max_values`].
 const DEFAULT_VALUES: u32 = 1 << 20;
+/// See [`Limits::max_expression_steps`].
+const DEFAULT_EXPRESSION_STEPS: u32 = 1 << 20;
 /// See [`Limits::max_implementation_steps`].
 const DEFAULT_IMPLEMENTATION_STEPS: u32 = 1 << 20;
 /// See [`Limits::max_source_bytes`].
@@ -133,6 +135,7 @@ pub struct Limits {
   max_bound_steps: u32,
   max_value_steps: u32,
   max_values: u32,
+  max_expression_steps: u32,
   max_implementation_steps: u32,
   max_source_bytes: u32,
   max_diagnostics: u32,
@@ -169,6 +172,7 @@ impl Limits {
       max_bound_steps: DEFAULT_BOUND_STEPS,
       max_value_steps: DEFAULT_VALUE_STEPS,
       max_values: DEFAULT_VALUES,
+      max_expression_steps: DEFAULT_EXPRESSION_STEPS,
       max_implementation_steps: DEFAULT_IMPLEMENTATION_STEPS,
       max_source_bytes: DEFAULT_SOURCE_BYTES,
       max_diagnostics: DEFAULT_DIAGNOSTICS,
@@ -605,6 +609,23 @@ impl Limits {
     self.max_values
   }
 
+  /// How many steps evaluating operators in `const { … }` blocks may take, over the whole
+  /// analysis: one step for each float or boolean operator application; for an integer `+`, `-`,
+  /// `&`, `|`, `^`, `<<`, `>>`, prefix `-` or `!`, `1` plus its operands' limbs plus its result's
+  /// limbs (where one limb is 64 bits and zero has none); and for `*`, `/` or `%`, `1` plus the
+  /// product of its two operands' limbs plus its result's limbs.
+  ///
+  /// The operands' side is charged before the operator computes, and the result's side before the
+  /// result is kept, bounding the bytes of computed magnitudes to at most eight bytes for each
+  /// charged step (8 MiB at the default). Past the bound at either point, the operator is reported
+  /// as `resource-limit`.
+  ///
+  /// The default is 2^20.
+  #[inline]
+  pub const fn max_expression_steps(&self) -> u32 {
+    self.max_expression_steps
+  }
+
   /// How many steps the analysis may take to check implementations, over the whole analysis:
   /// that each definition implements the interfaces its own package's `implements` entries name,
   /// markers alone where it is no object and no interface, under the type arguments each entry
@@ -825,6 +846,15 @@ impl Limits {
   #[must_use]
   pub const fn with_max_values(mut self, max: u32) -> Self {
     self.max_values = max;
+    self
+  }
+
+  /// The same limits with `max` as their [`max_expression_steps`](Self::max_expression_steps)
+  /// bound.
+  #[inline]
+  #[must_use]
+  pub const fn with_max_expression_steps(mut self, max: u32) -> Self {
+    self.max_expression_steps = max;
     self
   }
 

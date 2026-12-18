@@ -1766,6 +1766,74 @@ fn a_consumers_walk_marks_nothing() {
   assert!(analysis.is_ok(), "the consumer's errors are its own");
 }
 
+/// The walk reaches a constant's type (`Site::ConstantType`), its value (`Site::ConstantValue`),
+/// and every operand of `Expr::Unary` and `Expr::Binary` in pre-order left-to-right, carrying the
+/// root value's `Site`.
+#[test]
+fn constant_and_expression_values_walk_preorder_left_to_right() {
+  use smear::analysis::graphqlx::{Expr, Options, Package, SourceFile, analyze};
+
+  let root = Package::new("app", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+    "schema.graphqlx",
+    "const BASE: u32 = 10\n\
+     const SUM: u32 = const { (BASE + 2) * !0xFFFF_FFFC }\n\
+     type Query { ok: Int }\n",
+  )]);
+  let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+
+  #[derive(Default)]
+  struct Log {
+    events: Vec<(Option<Site>, ValueId)>,
+    const_types: usize,
+  }
+  impl Visitor for Log {
+    fn type_expr(&mut self, cx: &mut Cx<'_>, _ty: TypeExprId) {
+      if cx.site() == Some(Site::ConstantType) {
+        self.const_types += 1;
+      }
+    }
+    fn value(&mut self, cx: &mut Cx<'_>, value: ValueId) {
+      self.events.push((cx.site(), value));
+    }
+  }
+
+  let mut log = Log::default();
+  let diags = visit(&analysis, Packages::Root, &mut log);
+  assert!(diags.is_empty());
+  assert_eq!(log.const_types, 2);
+
+  let model = analysis.model();
+  let sum = model
+    .lookup(smear::analysis::graphqlx::Namespace::Type, "^::app::SUM")
+    .expect("SUM");
+  let sum_val = model.def(sum).constant().expect("SUM constant").value();
+  let Some(Expr::Binary(mul)) = model.value(sum_val).expr() else {
+    panic!("expected Binary Mul on SUM");
+  };
+  let Some(Expr::Binary(add)) = model.value(mul.left()).expr() else {
+    panic!("expected Binary Add on mul.left");
+  };
+  let Some(Expr::Unary(not)) = model.value(mul.right()).expr() else {
+    panic!("expected Unary BitNot on mul.right");
+  };
+  let base = model
+    .lookup(smear::analysis::graphqlx::Namespace::Type, "^::app::BASE")
+    .expect("BASE");
+  let base_val = model.def(base).constant().expect("BASE constant").value();
+
+  let expected: Vec<(Option<Site>, ValueId)> = vec![
+    (Some(Site::ConstantValue), base_val),
+    (Some(Site::ConstantValue), sum_val),
+    (Some(Site::ConstantValue), mul.left()),
+    (Some(Site::ConstantValue), add.left()),
+    (Some(Site::ConstantValue), add.right()),
+    (Some(Site::ConstantValue), mul.right()),
+    (Some(Site::ConstantValue), not.operand()),
+  ];
+  assert_eq!(log.events, expected);
+}
+
 // Every type this file's walk adds may cross threads.
 const _: () = {
   const fn assert_send_sync<T: Send + Sync>() {}

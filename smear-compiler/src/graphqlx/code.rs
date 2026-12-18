@@ -179,6 +179,36 @@ pub enum DiagnosticKind {
   /// later occurrence, with a label at the first, where the literal is written; the literal keeps
   /// everything it holds.
   CollectionLiteral,
+  /// A constant's value does not fit the type the constant declares. Reported at the value, whose
+  /// value row is unresolved.
+  InvalidConstantValue,
+  /// A group of constants whose values need one another, directly or through defaults filled for
+  /// omitted fields of input object literals. Reported once per cyclic group, at the name of its
+  /// least constant, labelled where each next member is named or filled. Every constant in the
+  /// group has no value, and uses of it are unresolved without further diagnostics.
+  ConstantCycle,
+  /// A bare constant name used where the expected type is an enum that declares a value of that
+  /// name. Reported at the use, labelled at the constant and at the enum's value; write
+  /// `Enum::VALUE` for the enum value, or rename the constant with `use … as`.
+  ConstantEnumCollision,
+  /// A constant expression's computed value overflows its expected type: at an operator under
+  /// [`IntegerArithmetic::EveryStep`](crate::graphqlx::IntegerArithmetic::EveryStep) or
+  /// [`IntegerArithmetic::Rust`](crate::graphqlx::IntegerArithmetic::Rust), at a left shift or an
+  /// unsigned `!`'s operand under
+  /// [`IntegerArithmetic::FinalValue`](crate::graphqlx::IntegerArithmetic::FinalValue), at a
+  /// position's final check, or when a float operation produces infinity or NaN.
+  ArithmeticOverflow,
+  /// Division or remainder by zero in a constant expression, integer or float. Reported at the
+  /// operator.
+  DivisionByZero,
+  /// A shift's amount in a constant expression is outside `0..width` for the type being shifted.
+  /// Reported at the shift operator.
+  ShiftOutOfRange,
+  /// An operator where no operator may stand, an operand of another kind than the one computed
+  /// (including mixing integers and floats unless
+  /// [`Options::integer_operands_in_floats`](crate::graphqlx::Options::integer_operands_in_floats)
+  /// is on), or a `const { … }` block or literal inside one where a custom scalar is expected.
+  InvalidOperand,
 
   // -- smear's rules -----------------------------------------------------------------------------
   /// A package other than the root package writes a `schema` definition or a schema extension. A
@@ -282,6 +312,10 @@ pub enum DiagnosticKind {
   /// A type alias used where an alias may not stand: as the target of an `extend` item. Reported
   /// at the target, with a help naming the definition the alias expands to.
   AliasMisuse,
+  /// A constant's declared type is not an input type: under its lists, it names an object, an
+  /// interface or a union, or a collection holding one. Reported at the type occurrence that names
+  /// the non-input type.
+  ConstantTypeNotInputType,
 
   // -- The rule a backend composes ---------------------------------------------------------------
   /// A generic definition that reaches itself with a type argument that grows, so that a backend
@@ -345,6 +379,13 @@ impl DiagnosticKind {
     Self::WidthOverflow,
     Self::NonZeroZero,
     Self::CollectionLiteral,
+    Self::InvalidConstantValue,
+    Self::ConstantCycle,
+    Self::ConstantEnumCollision,
+    Self::ArithmeticOverflow,
+    Self::DivisionByZero,
+    Self::ShiftOutOfRange,
+    Self::InvalidOperand,
     Self::SchemaOutsideRoot,
     Self::OrphanExtension,
     Self::GenericEnum,
@@ -357,6 +398,7 @@ impl DiagnosticKind {
     Self::ReprMisuse,
     Self::Tier,
     Self::AliasMisuse,
+    Self::ConstantTypeNotInputType,
     Self::UnboundedInstantiation,
     Self::ResourceLimit,
   ];
@@ -392,6 +434,13 @@ impl DiagnosticKind {
       Self::WidthOverflow => Code::new("smear::graphqlx::width-overflow"),
       Self::NonZeroZero => Code::new("smear::graphqlx::nonzero-zero"),
       Self::CollectionLiteral => Code::new("smear::graphqlx::collection-literal"),
+      Self::InvalidConstantValue => Code::new("smear::graphqlx::invalid-constant-value"),
+      Self::ConstantCycle => Code::new("smear::graphqlx::constant-cycle"),
+      Self::ConstantEnumCollision => Code::new("smear::graphqlx::constant-enum-collision"),
+      Self::ArithmeticOverflow => Code::new("smear::graphqlx::arithmetic-overflow"),
+      Self::DivisionByZero => Code::new("smear::graphqlx::division-by-zero"),
+      Self::ShiftOutOfRange => Code::new("smear::graphqlx::shift-out-of-range"),
+      Self::InvalidOperand => Code::new("smear::graphqlx::invalid-operand"),
       Self::SchemaOutsideRoot => Code::new("smear::graphqlx::schema-outside-root"),
       Self::OrphanExtension => Code::new("smear::graphqlx::orphan-extension"),
       Self::GenericEnum => Code::new("smear::graphqlx::generic-enum"),
@@ -404,6 +453,7 @@ impl DiagnosticKind {
       Self::ReprMisuse => Code::new("smear::graphqlx::repr-misuse"),
       Self::Tier => Code::new("smear::graphqlx::tier"),
       Self::AliasMisuse => Code::new("smear::graphqlx::alias-misuse"),
+      Self::ConstantTypeNotInputType => Code::new("smear::graphqlx::constant-type-not-input-type"),
       Self::UnboundedInstantiation => Code::new("smear::graphqlx::unbounded-instantiation"),
       Self::ResourceLimit => Code::new("smear::graphqlx::resource-limit"),
     }
@@ -439,6 +489,13 @@ impl DiagnosticKind {
       Self::WidthOverflow => "out of the type's range",
       Self::NonZeroZero => "zero where `NonZero` is expected",
       Self::CollectionLiteral => "collection literal out of place",
+      Self::InvalidConstantValue => "invalid constant value",
+      Self::ConstantCycle => "constant cycle",
+      Self::ConstantEnumCollision => "constant collides with enum value",
+      Self::ArithmeticOverflow => "arithmetic overflow",
+      Self::DivisionByZero => "division by zero",
+      Self::ShiftOutOfRange => "shift amount out of range",
+      Self::InvalidOperand => "invalid operand",
       Self::SchemaOutsideRoot => "schema outside the root package",
       Self::OrphanExtension => "orphan extension",
       Self::GenericEnum => "generic enum",
@@ -451,6 +508,7 @@ impl DiagnosticKind {
       Self::ReprMisuse => "`@repr` misused",
       Self::Tier => "above the package's tier",
       Self::AliasMisuse => "type alias misused",
+      Self::ConstantTypeNotInputType => "constant type is not an input type",
       Self::UnboundedInstantiation => "unbounded instantiation",
       Self::ResourceLimit => "resource limit exceeded",
     }
@@ -486,6 +544,13 @@ impl DiagnosticKind {
       | Self::WidthOverflow
       | Self::NonZeroZero
       | Self::CollectionLiteral
+      | Self::InvalidConstantValue
+      | Self::ConstantCycle
+      | Self::ConstantEnumCollision
+      | Self::ArithmeticOverflow
+      | Self::DivisionByZero
+      | Self::ShiftOutOfRange
+      | Self::InvalidOperand
       | Self::SchemaOutsideRoot
       | Self::OrphanExtension
       | Self::GenericEnum
@@ -498,6 +563,7 @@ impl DiagnosticKind {
       | Self::ReprMisuse
       | Self::Tier
       | Self::AliasMisuse
+      | Self::ConstantTypeNotInputType
       | Self::UnboundedInstantiation
       | Self::ResourceLimit => Severity::Error,
       Self::ShadowedPrimitive => Severity::Warning,

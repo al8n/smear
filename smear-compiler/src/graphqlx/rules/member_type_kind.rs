@@ -54,16 +54,16 @@ use std::{collections::BTreeMap, format, string::String};
 use tokora::diagnostic::{Code, Location};
 
 use crate::graphqlx::{
-  AliasTypeExpr, ApplicationId, Contribution, Cx, DefId, DefKind, Diagnostic, Member, MemberId,
-  MemberKind, Model, NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId, TypeExprKind,
-  TypeParamRef, Visitor,
+  AliasTypeExpr, ApplicationId, Contribution, Cx, DefId, DefKind, Diagnostic, DiagnosticKind,
+  Member, MemberId, MemberKind, Model, NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId,
+  TypeExprKind, TypeParamRef, Visitor,
   code::schema,
   diagnostic::Excerpt,
   id::dense,
   positions::{Class, Derived, Fill, Fits, Place, Positions, default_of, named, parameter},
 };
 
-use super::{Silence, supplied};
+use super::{Silence, own_contribution, supplied};
 
 /// The positions whose places this rule judges an instantiation's arguments at, in the order it
 /// reads them.
@@ -151,6 +151,17 @@ impl Visitor for MemberTypeKind {
 
   fn enter_def(&mut self, cx: &mut Cx<'_>, def: DefId) {
     self.judged = supplied(cx, def);
+    if !self.judged {
+      return;
+    }
+    let model = cx.model();
+    let Some(constant) = model.def(def).constant() else {
+      return;
+    };
+    if own_contribution(cx, def).is_none_or(|(part, _): (Contribution<'_>, _)| part.has_errors()) {
+      return;
+    }
+    self.check_constant_type(cx, def, constant.ty());
   }
 
   fn enter_member(&mut self, cx: &mut Cx<'_>, member: MemberId) {
@@ -328,6 +339,82 @@ impl Visitor for MemberTypeKind {
 }
 
 impl MemberTypeKind {
+  /// Judges a constant's type against [`Class::Input`], reporting
+  /// [`DiagnosticKind::ConstantTypeNotInputType`] when its base or a collection argument is not an
+  /// input type.
+  fn check_constant_type(&mut self, cx: &mut Cx<'_>, def: DefId, ty: TypeExprId) {
+    let model = cx.model();
+    let mut base = model.type_expr(ty);
+    while let TypeExprKind::List(element) = base.kind() {
+      base = model.type_expr(element);
+    }
+    let named_def = match base.kind() {
+      TypeExprKind::Named(NamedTypeExpr { def, .. }) => def,
+      TypeExprKind::Alias(_) => {
+        let mut expanded = base.ty();
+        while let TyKind::List(element) = model.ty(expanded).kind() {
+          expanded = element;
+        }
+        match model.ty(expanded).kind() {
+          TyKind::Named(NamedTy { def, .. }) => def,
+          TyKind::Param(_) | TyKind::Unresolved | TyKind::List(_) => return,
+        }
+      }
+      TypeExprKind::Param(_) | TypeExprKind::Unresolved | TypeExprKind::List(_) => return,
+    };
+    let definition = model.def(named_def);
+    let constant_name = Excerpt(model.def(def).name().as_bytes());
+    let kind = DiagnosticKind::ConstantTypeNotInputType;
+    let help = "a constant's type must be a scalar, enum or input object.";
+    if definition.collection().is_some() {
+      let Some(misfit) = self
+        .fits
+        .misfit(model, base.ty(), Class::Input, Some(base.id()))
+      else {
+        return;
+      };
+      let leaf = model.def(misfit.leaf);
+      let at = misfit.at.unwrap_or(base.id());
+      let mut report = Diagnostic::builder(kind.code(), model.type_expr(at).location())
+        .severity(kind.severity())
+        .message(format!(
+          "the constant `{constant_name}` is typed by the collection `{}`, whose argument is {} \
+           `{}`, and a constant's type is an input type",
+          Excerpt(definition.name().as_bytes()),
+          named(leaf.kind()),
+          Excerpt(leaf.name().as_bytes()),
+        ))
+        .primary_label(kind.title());
+      if let Some(default) = misfit
+        .filled
+        .and_then(|param: TypeParamRef| default_of(model, param.def(), param.index()))
+      {
+        report = report.label(default, "filled from this default");
+      }
+      cx.report(report.help(help).build());
+      return;
+    }
+    if !matches!(
+      definition.kind(),
+      DefKind::Object | DefKind::Interface | DefKind::Union
+    ) {
+      return;
+    }
+    cx.report(
+      Diagnostic::builder(kind.code(), base.location())
+        .severity(kind.severity())
+        .message(format!(
+          "the constant `{constant_name}` is typed by {} `{}`, and a constant's type is an input \
+           type",
+          named(definition.kind()),
+          Excerpt(definition.name().as_bytes()),
+        ))
+        .primary_label(kind.title())
+        .help(help)
+        .build(),
+    );
+  }
+
   /// What an occurrence or an application whose type is `ty`, of `model`, and that writes
   /// `written` type arguments is refused for: its type's own failure, else one among what its
   /// fill derives.

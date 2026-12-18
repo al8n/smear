@@ -2148,6 +2148,7 @@ pub(crate) fn named(kind: DefKind) -> &'static str {
     DefKind::Scalar => "the scalar",
     DefKind::Enum => "the enum",
     DefKind::Directive => "the directive",
+    DefKind::Constant => "the constant",
     DefKind::Alias => "the type alias",
   }
 }

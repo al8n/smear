@@ -93,7 +93,7 @@ impl Visitor for EmptyDefinition {
         "input object defines no fields",
         None,
       ),
-      DefKind::Scalar | DefKind::Directive | DefKind::Alias => return,
+      DefKind::Scalar | DefKind::Directive | DefKind::Constant | DefKind::Alias => return,
     };
     if !empty || !supplied(cx, def) {
       return;
