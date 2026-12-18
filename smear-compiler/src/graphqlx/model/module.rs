@@ -14,8 +14,8 @@ pub enum ModuleKind {
   /// A package's root module: `~::` inside the package, and `^::name` from a package that reaches
   /// it.
   Root,
-  /// A directory of a `Directory` package, by its path: the files of `media/vision/` are the
-  /// module `~::media::vision`, and a directory that holds no file of its own, only directories, is
+  /// A directory of a `Directory` package, by its path: the files of `store/orders/` are the
+  /// module `~::store::orders`, and a directory that holds no file of its own, only directories, is
   /// an empty module on the way to them. Every file of one directory is one module.
   Directory,
   /// A module only an inline `mod name { … }` declares. A `mod` of a directory module's path

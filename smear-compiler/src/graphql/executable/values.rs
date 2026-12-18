@@ -1411,12 +1411,18 @@ fn fits_i32(spelling: &str) -> bool {
   spelling.parse::<i32>().is_ok()
 }
 
-/// Whether an `Int` literal may stand for an `ID`.
+/// Whether an `Int` literal's spelling may stand for an `ID`.
 ///
-/// The specification's `ID` input coercion accepts integer values, and the range that matters is
-/// the one an `Int` literal is allowed to carry in the first place.
+/// Draft §3.5.5 accepts any integer input value for an `ID` without `Int`'s 32-bit range bound,
+/// while refusing float or non-integer spellings.
 fn fits_id(spelling: &str) -> bool {
-  fits_i32(spelling)
+  let bytes = spelling.as_bytes();
+  let rest = bytes.strip_prefix(b"-").unwrap_or(bytes);
+  match rest {
+    [b'0'] => true,
+    [b'1'..=b'9', tail @ ..] => tail.iter().all(u8::is_ascii_digit),
+    _ => false,
+  }
 }
 
 /// Whether a numeric literal's spelling, a `Float`'s or an `Int`'s, names a finite double: a zero,
@@ -1434,7 +1440,7 @@ fn is_finite(spelling: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-  use super::{are_types_compatible, fits_i32, is_finite};
+  use super::{are_types_compatible, fits_i32, fits_id, is_finite};
   use crate::schema::{PackedType, Sym, TypeId};
 
   fn named(id: u32) -> PackedType {
@@ -1472,6 +1478,27 @@ mod tests {
     assert!(!fits_i32("2147483648"));
     assert!(!fits_i32("-2147483649"));
     assert!(!fits_i32("99999999999999999999"));
+  }
+
+  #[test]
+  fn id_accepts_any_integer_and_refuses_floats() {
+    assert!(fits_id("0"));
+    assert!(fits_id("-0"));
+    assert!(fits_id("42"));
+    assert!(fits_id("2147483647"));
+    assert!(fits_id("-2147483648"));
+    assert!(fits_id("2147483648"));
+    assert!(fits_id("-2147483649"));
+    assert!(fits_id("3000000000"));
+    assert!(fits_id("99999999999999999999"));
+    assert!(fits_id("-99999999999999999999"));
+    assert!(!fits_id("4.0"));
+    assert!(!fits_id("1e2"));
+    assert!(!fits_id("1.5"));
+    assert!(!fits_id("01"));
+    assert!(!fits_id("-01"));
+    assert!(!fits_id(""));
+    assert!(!fits_id("-"));
   }
 
   #[test]

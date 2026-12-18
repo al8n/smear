@@ -139,9 +139,9 @@ fn a_directory_package_has_a_module_per_directory_and_its_files_share_it() {
     Layout::Directory,
     &[
       ("schema.graphqlx", "scalar Root\n"),
-      ("media/a.graphqlx", "scalar A\n"),
-      ("media/b.graphqlx", "scalar B\n"),
-      ("media/vision/c.graphqlx", "scalar C\n"),
+      ("store/a.graphqlx", "scalar A\n"),
+      ("store/b.graphqlx", "scalar B\n"),
+      ("store/orders/c.graphqlx", "scalar C\n"),
       // `deep` holds no file of its own: it is an empty module on the way to `deep::er`.
       ("deep/er/d.graphqlx", "scalar D\n"),
     ],
@@ -156,27 +156,27 @@ fn a_directory_package_has_a_module_per_directory_and_its_files_share_it() {
       (3, vec![], ModuleKind::Root),
       (3, vec!["deep"], ModuleKind::Directory),
       (3, vec!["deep", "er"], ModuleKind::Directory),
-      (3, vec!["media"], ModuleKind::Directory),
-      (3, vec!["media", "vision"], ModuleKind::Directory),
+      (3, vec!["store"], ModuleKind::Directory),
+      (3, vec!["store", "orders"], ModuleKind::Directory),
     ]
   );
 
   let app = model.package(model.root_package()).root_module();
   let deep = module(model, "^::app::deep");
   let er = module(model, "^::app::deep::er");
-  let media = module(model, "^::app::media");
-  let vision = module(model, "^::app::media::vision");
+  let store = module(model, "^::app::store");
+  let orders = module(model, "^::app::store::orders");
   assert_eq!(module(model, "^::app"), app);
-  assert_eq!(model.module(app).children(), &[deep, media]);
+  assert_eq!(model.module(app).children(), &[deep, store]);
   assert_eq!(model.module(deep).parent(), Some(app));
   assert_eq!(model.module(deep).children(), &[er]);
   assert_eq!(model.module(er).parent(), Some(deep));
-  assert_eq!(model.module(media).children(), &[vision]);
-  assert_eq!(model.module(vision).parent(), Some(media));
-  assert!(model.module(vision).children().is_empty());
+  assert_eq!(model.module(store).children(), &[orders]);
+  assert_eq!(model.module(orders).parent(), Some(store));
+  assert!(model.module(orders).children().is_empty());
 
   // Only a `mod` gives a module a location, an extent and a description.
-  for id in [app, deep, er, media, vision] {
+  for id in [app, deep, er, store, orders] {
     let module: Module<'_> = model.module(id);
     assert_eq!(module.location(), None);
     assert_eq!(module.description(), None);
@@ -191,8 +191,8 @@ fn a_flat_package_has_every_file_in_its_root_module() {
     Layout::Flat,
     &[
       ("schema.graphqlx", "scalar Root\n"),
-      ("media/a.graphqlx", "scalar A\n"),
-      ("media/vision/c.graphqlx", "scalar C\n"),
+      ("store/a.graphqlx", "scalar A\n"),
+      ("store/orders/c.graphqlx", "scalar C\n"),
       // Not a Name, and no matter: a flat package's paths name no module.
       ("not-a-name/d.graphqlx", "scalar D\n"),
     ],
@@ -359,13 +359,13 @@ fn a_mod_in_two_files_of_one_directory_is_one_module_declared_twice() {
 
 #[test]
 fn a_mod_of_a_directory_module_declares_that_module_twice() {
-  let schema = "mod media {\n  scalar M\n}\n";
+  let schema = "mod store {\n  scalar M\n}\n";
   let root = package(
     "app",
     Layout::Directory,
     &[
       ("schema.graphqlx", schema),
-      ("media/photo.graphqlx", "scalar Photo\n"),
+      ("store/order.graphqlx", "scalar Order\n"),
     ],
   );
   let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
@@ -375,9 +375,9 @@ fn a_mod_of_a_directory_module_declares_that_module_twice() {
   // The directory has no position of its own: the label is at the package source, and names it.
   defined_twice(
     diagnostics[0],
-    mod_name(written, schema, "media", 0),
+    mod_name(written, schema, "store", 0),
     package_source(&analysis, 3),
-    "the directory `media` is this module",
+    "the directory `store` is this module",
   );
 
   // The directory declares the module, which keeps no `mod`'s location.
@@ -386,11 +386,11 @@ fn a_mod_of_a_directory_module_declares_that_module_twice() {
     tree(model),
     [
       (3, vec![], ModuleKind::Root),
-      (3, vec!["media"], ModuleKind::Directory),
+      (3, vec!["store"], ModuleKind::Directory),
     ]
   );
   assert_eq!(
-    model.module(module(model, "^::app::media")).location(),
+    model.module(module(model, "^::app::store")).location(),
     None
   );
 }
