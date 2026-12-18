@@ -539,12 +539,13 @@ pub use id::{
 };
 pub use limits::Limits;
 pub use model::{
-  AliasTypeExpr, Application, ApplicationArgument, Builtins, CanonicalName, Collection,
-  Contribution, Contributions, Def, DefKind, Description, DirectiveLocation, EnumValueRef, Extern,
-  Externs, FloatValue, IntPrimitive, IntValue, Literal, LiteralKind, Member, MemberKind, Model,
-  Module, ModuleKind, NamedTy, NamedTypeExpr, Namespace, ObjectEntry, Origin, PackageInfo,
-  PackageKind, Path, PathRoot, Primitive, Resolution, Root, RootOperation, Schema, Ty, TyKind,
-  TypeBound, TypeExpr, TypeExprKind, TypeParam, TypeParamRef, TypeParams, Value, ValueKind,
+  AliasTypeExpr, Application, ApplicationArgument, Builtins, CanonicalName, Collection, Constant,
+  ConstantUse, Contribution, Contributions, Def, DefKind, Description, DirectiveLocation,
+  EnumValueRef, Expr, Extern, Externs, FloatValue, IntPrimitive, IntValue, Literal, LiteralKind,
+  Member, MemberKind, Model, Module, ModuleKind, NamedTy, NamedTypeExpr, Namespace, ObjectEntry,
+  Origin, PackageInfo, PackageKind, Path, PathRoot, Primitive, Resolution, Root, RootOperation,
+  Schema, Ty, TyKind, TypeBound, TypeExpr, TypeExprKind, TypeParam, TypeParamRef, TypeParams,
+  Value, ValueKind,
 };
 pub use options::Options;
 pub use package::{IntegerProvider, Layout, Package, SourceFile, Tier};

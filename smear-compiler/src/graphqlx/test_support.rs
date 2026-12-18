@@ -65,6 +65,16 @@ pub fn text_len(model: &Model) -> usize {
   model.text_len()
 }
 
+/// How many integer records `model`'s integer table holds.
+pub fn int_count(model: &Model) -> usize {
+  model.int_count()
+}
+
+/// How many bytes `model`'s integer magnitude pool holds.
+pub fn magnitudes_len(model: &Model) -> usize {
+  model.magnitudes_len()
+}
+
 /// The definitions that grow by the graph [`UnboundedInstantiation`] builds in its `begin` over
 /// the finished `model`, whose files `sources` holds, in id order: empty when that graph cannot be
 /// numbered. For the test that holds the rule and `Def::grows`, which the analysis reads off the

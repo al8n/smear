@@ -185,6 +185,10 @@ pub(super) struct DefRow {
   pub(super) union_members: Run,
   /// An alias's aliased type, as written: `None` for any other kind.
   pub(super) aliased: Option<TypeExprId>,
+  /// A constant's type, as written: `None` for any other kind.
+  pub(super) constant_ty: Option<TypeExprId>,
+  /// A constant's value, coerced against its type: `None` for any other kind.
+  pub(super) constant_value: Option<ValueId>,
   /// Its applications, every contribution's, in the model's listed-application pool.
   pub(super) applications: Run,
   /// Its direct members: fields, input fields, enum values, or a directive's arguments.
@@ -360,7 +364,12 @@ pub(super) struct ValueRow {
   pub(super) written: bool,
   /// The path it is written as, for a value written as a path.
   pub(super) path: Option<PathRow>,
+  /// Its expression in the model's expression table, or [`NO_EXPR`] for a literal.
+  pub(super) expr: u32,
 }
+
+/// Sentinel for a value row with no [`Expr`](super::Expr).
+pub(super) const NO_EXPR: u32 = u32::MAX;
 
 /// An integer literal's value.
 #[derive(Debug, Clone, Copy, PartialEq)]

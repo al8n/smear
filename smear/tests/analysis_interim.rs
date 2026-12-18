@@ -309,32 +309,6 @@ fn a_list_or_non_null_union_member_is_an_unknown_item() {
   }
 }
 
-/// A constant is one `unknown-item`, at the item, from the collect walk, which declares nothing of
-/// it. The walk finds every other form with no meaning yet too, so a file holding one and then a
-/// constant has its one report at the form, the first: a field's default, or a typed form.
-#[test]
-fn a_constant_is_an_unknown_item() {
-  for (text, at) in [
-    ("const KB: u32 = 1024\n", (0, 20)),
-    ("\"doc\" const X: i32 = 1\n", (0, 22)),
-    ("mod m { const X: i32 = 1 }\n", (8, 24)),
-    ("type T { f: Int = 1 }\nconst X: i32 = 1\n", (16, 19)),
-    ("input I { n: u8 = u8(1) }\nconst X: i32 = 1\n", (18, 23)),
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
-      )],
-      "{text:?}"
-    );
-    assert!(!analysis.is_ok(), "{text:?}: a reported item is an error");
-  }
-}
-
 /// A form with no meaning yet that lowering never reaches is reported all the same, once, where
 /// it is written: inside an extension whose type is not found, beside the extension's own refusal,
 /// and inside a schema definition that gives the schema nothing, a second one. The collect walk
@@ -371,8 +345,8 @@ fn a_form_lowering_never_reaches_is_still_reported() {
   }
 }
 
-/// The two parser layers lower a typed form, a block, a default, a list or non-null union member,
-/// and a constant alike: the same codes at the same places.
+/// The two parser layers lower a typed form, a block, a default, and a list or non-null union
+/// member alike: the same codes at the same places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn both_layers_agree() {
@@ -400,11 +374,6 @@ fn both_layers_agree() {
     "union U = [A] | B\ntype A { a: Int }\ntype B { b: Int }\n",
     "union U = A! | B\ntype A { a: Int }\ntype B { b: Int }\n",
     "union U = [A] | B!\ntype A { a: Int }\ntype B { b: Int }\n",
-    "const KB: u32 = 1024\n",
-    "\"doc\" const X: i32 = 1\n",
-    "mod m { const X: i32 = 1 }\n",
-    "type T { f: Int = 1 }\nconst X: i32 = 1\n",
-    "input I { n: u8 = u8(1) }\nconst X: i32 = 1\n",
     "extend type Missing { f: Int = 1 }\n",
     "extend interface Missing { f: Int = 1 }\n",
     "extend union Missing = [A]\n",

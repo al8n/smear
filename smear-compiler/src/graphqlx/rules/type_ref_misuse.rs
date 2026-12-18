@@ -64,7 +64,7 @@ use crate::graphqlx::{
   reach::Reach,
 };
 
-use super::{Nesting, Silence};
+use super::{Nesting, Silence, own_contribution};
 
 /// Reports each occurrence of `TypeRef` that is not, under lists alone, the type of a directive
 /// definition's argument or of an input field; each field's argument a value of whose type can
@@ -137,6 +137,37 @@ impl Visitor for TypeRefMisuse {
     self.reach = Reach::of(model, &self.positions);
     self.verdicts = BTreeMap::new();
     self.derived = Derived::default();
+  }
+
+  fn enter_def(&mut self, cx: &mut Cx<'_>, def: DefId) {
+    let model = cx.model();
+    let Some(constant) = model.def(def).constant() else {
+      return;
+    };
+    if own_contribution(cx, def).is_none_or(|(part, _): (Contribution<'_>, _)| part.has_errors()) {
+      return;
+    }
+    let occurrence = model.type_expr(constant.ty());
+    let Some(held) = self.reach.type_ref(model, &self.positions, occurrence.ty()) else {
+      return;
+    };
+    let held = model.member(held);
+    let kind = DiagnosticKind::TypeRefMisuse;
+    cx.report(
+      Diagnostic::builder(kind.code(), occurrence.location())
+        .severity(kind.severity())
+        .message(format!(
+          "the constant `{}` has a type whose value can hold the input field `{}` of `{}`, \
+           whose type is `TypeRef`, which only a directive's arguments may reach",
+          Excerpt(model.def(def).name().as_bytes()),
+          Excerpt(held.name().as_bytes()),
+          Excerpt(model.def(held.owner()).name().as_bytes())
+        ))
+        .primary_label(kind.title())
+        .label(held.location(), "a value of `TypeRef` stands here")
+        .help(HELP)
+        .build(),
+    );
   }
 
   fn enter_member(&mut self, cx: &mut Cx<'_>, member: MemberId) {

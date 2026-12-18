@@ -64,6 +64,7 @@ impl Visitor for RootOperationTypeNotObject {
             DefKind::Enum => "an enum",
             DefKind::InputObject => "an input object",
             DefKind::Directive => "a directive",
+            DefKind::Constant => "a constant",
             DefKind::Alias => "a type alias",
           };
           format!(
@@ -84,6 +85,7 @@ impl Visitor for RootOperationTypeNotObject {
               DefKind::Enum => "an enum",
               DefKind::InputObject => "an input object",
               DefKind::Directive => "a directive",
+              DefKind::Constant => "a constant",
               DefKind::Alias => "a type alias",
             };
             format!(

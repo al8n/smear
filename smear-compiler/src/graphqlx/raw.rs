@@ -22,7 +22,7 @@ use std::{collections::BTreeMap, vec::Vec};
 use tokora::{SimpleSpan, diagnostic::Location};
 
 use super::{
-  id::{ApplicationId, MemberId, ModuleId, Sym, dense},
+  id::{ApplicationId, DefId, MemberId, ModuleId, Sym, dense},
   model::{PathRoot, Run, Segments},
   resolve::{Failed, Resolved, Root},
   types::Counter,
@@ -193,6 +193,8 @@ pub(crate) struct RawValues<'p> {
   pub(crate) trees: Vec<RawTree>,
   /// Each member's default, by the member: what the walk of the members looks a default up by.
   pub(crate) defaults: BTreeMap<MemberId, u32>,
+  /// Each constant's value tree, in `DefId` order.
+  pub(crate) constants: Vec<(DefId, u32)>,
   /// Every argument the applications write, in the order lowering appends them: application by
   /// application in id order, and each one's in the order of its directive's arguments, an
   /// argument written twice twice, in written order.
@@ -216,6 +218,7 @@ impl<'p> RawValues<'p> {
       fields: Vec::new(),
       trees: Vec::new(),
       defaults: BTreeMap::new(),
+      constants: Vec::new(),
       arguments: Vec::new(),
       texts,
       budget: Counter::new(max_values),

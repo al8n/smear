@@ -184,7 +184,7 @@ fn place(cx: &Cx<'_>) -> Option<Place> {
       what: "a directive definition",
       written: "DIRECTIVE_DEFINITION",
     },
-    DefKind::Alias => return None,
+    DefKind::Constant | DefKind::Alias => return None,
   })
 }
 

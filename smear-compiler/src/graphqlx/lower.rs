@@ -185,12 +185,12 @@ use smear_lexer::{
   graphqlx::{FloatSuffix, LitFloat, LitInt},
 };
 use smear_parser::graphqlx::ast::{
-  self, ConstArgument, ConstDirective, ConstDirectives, ConstInputValue, DefaultInputValue,
-  DefinitionName, DescribedTypeSystemDefinition, EnumValueDefinition, ExecutableDirectiveLocation,
-  ExtensionName, FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path,
-  RootOperationTypeDefinition, StringValue, Type, TypeDefinition, TypeExtension, TypePath,
-  TypeSystemDefinition, TypeSystemDirectiveLocation, TypeSystemExtension, TypeSystemItem,
-  WhereClause,
+  self, ConstArgument, ConstDefinition, ConstDirective, ConstDirectives, ConstInputValue,
+  DefaultInputValue, DefinitionName, DescribedTypeSystemDefinition, EnumValueDefinition,
+  ExecutableDirectiveLocation, ExtensionName, FieldDefinition, ImplementInterfaces,
+  InputValueDefinition, Name, Path, RootOperationTypeDefinition, StringValue, Type, TypeDefinition,
+  TypeExtension, TypePath, TypeSystemDefinition, TypeSystemDirectiveLocation, TypeSystemExtension,
+  TypeSystemItem, WhereClause,
 };
 use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan};
 
@@ -438,6 +438,8 @@ enum Occurrences {
   UnionMembers,
   /// An alias's aliased type.
   AliasedType,
+  /// A constant's type and value.
+  Constant,
   /// The applications.
   Applications,
   /// What each member holds, each direct member's and then its arguments'.
@@ -486,6 +488,8 @@ struct Shape<'d, S> {
   union_members: &'d [Type<S>],
   /// An alias's aliased type.
   aliased: Option<&'d Type<S>>,
+  /// A constant definition.
+  constant: Option<&'d ConstDefinition<S>>,
   /// Its applications.
   directives: Option<&'d ConstDirectives<S>>,
   /// An object's or an interface's fields.
@@ -1263,6 +1267,7 @@ impl Lowering<'_, '_, '_> {
       Occurrences::Implements,
       Occurrences::UnionMembers,
       Occurrences::AliasedType,
+      Occurrences::Constant,
       Occurrences::Applications,
       Occurrences::Members,
     ] {
@@ -1404,6 +1409,21 @@ impl Lowering<'_, '_, '_> {
             return;
           };
           self.builder.set_aliased(part.def, ty);
+        }
+      }
+      Occurrences::Constant => {
+        if let Some(constant) = shape.constant {
+          let Some(ty) = self.ty(part.site, constant.ty(), Position::Type) else {
+            return;
+          };
+          self.builder.set_constant_ty(part.def, ty);
+          if self.builder.names_refused() {
+            return;
+          }
+          let Some(tree) = self.value(part.site, constant.value().value()) else {
+            return;
+          };
+          self.values.constants.push((part.def, tree));
         }
       }
       Occurrences::Applications => {
@@ -1617,7 +1637,12 @@ impl Lowering<'_, '_, '_> {
         // A schema extension is the schema's.
         TypeSystemExtension::Schema(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(constant) => {
+        let mut shape = shape_of(None, None, None, None);
+        shape.constant = Some(constant);
+        Some(shape)
+      }
+      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2929,7 +2954,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -2991,7 +3016,7 @@ impl Lowering<'_, '_, '_> {
         }),
         TypeSystemExtension::Type(_) | TypeSystemExtension::Directive(_) => None,
       },
-      TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) | TypeSystemItem::Const(_) => None,
+      TypeSystemItem::Const(_) | TypeSystemItem::Use(_) | TypeSystemItem::Mod(_) => None,
       // `TypeSystemItem` is `#[non_exhaustive]`: an item of a kind lowering does not know is
       // reported, and nothing of it is lowered.
       _ => {
@@ -3049,6 +3074,7 @@ fn shape_of<'d, S>(
     implements,
     union_members: &[],
     aliased: None,
+    constant: None,
     directives,
     fields: &[],
     input_values: &[],
@@ -3175,6 +3201,7 @@ fn keyword_of(kind: DefKind) -> &'static str {
     DefKind::Enum => "enum",
     DefKind::InputObject => "input",
     DefKind::Directive => "directive",
+    DefKind::Constant => "const",
     DefKind::Alias => "type",
   }
 }
@@ -3189,6 +3216,7 @@ fn noun_of(kind: DefKind) -> &'static str {
     DefKind::Enum => "an enum",
     DefKind::InputObject => "an input object",
     DefKind::Directive => "a directive",
+    DefKind::Constant => "a constant",
     DefKind::Alias => "a type alias",
   }
 }

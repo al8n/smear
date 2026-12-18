@@ -99,13 +99,14 @@ use super::{
   table::{
     AliasRow, ApplicationRow, BUILTIN_DIRECTIVES, BUILTIN_TYPES, BuiltinsRow, ContributionRow,
     DefRow, DescriptionRow, ExternRow, FloatRow, IntRow, KIND_ALIAS, KIND_LIST, KIND_NAMED,
-    KIND_PARAM, KIND_UNRESOLVED, LiteralRow, MemberRow, ModuleRow, NO_DEF, PackageRow, PathRow,
-    Run, TyRow, TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL, VALUE_BYTES,
-    VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL, VALUE_MAP,
-    VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED, ValueRow,
+    KIND_PARAM, KIND_UNRESOLVED, LiteralRow, MemberRow, ModuleRow, NO_DEF, NO_EXPR, PackageRow,
+    PathRow, Run, TyRow, TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL,
+    VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL,
+    VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED,
+    ValueRow,
   },
   ty::PathRoot,
-  value::{LiteralKind, ObjectEntry},
+  value::{Expr, LiteralKind, ObjectEntry},
 };
 
 impl Symbol for Sym {
@@ -393,6 +394,8 @@ impl ModelBuilder {
       implements: Run::default(),
       union_members: Run::default(),
       aliased: None,
+      constant_ty: None,
+      constant_value: None,
       applications: Run::default(),
       members: IdRange::new(0, 0),
       locations: Run::default(),
@@ -603,6 +606,28 @@ impl ModelBuilder {
     );
     row.aliased = Some(ty);
     self.has_aliases = true;
+  }
+
+  /// Records `ty` as the type of the constant `def`.
+  pub fn set_constant_ty(&mut self, def: DefId, ty: TypeExprId) {
+    let row = &mut self.model.defs[def.get() as usize];
+    debug_assert_eq!(
+      row.kind,
+      DefKind::Constant,
+      "only a constant has a constant type"
+    );
+    row.constant_ty = Some(ty);
+  }
+
+  /// Records `value` as the value of the constant `def`.
+  pub fn set_constant_value(&mut self, def: DefId, value: ValueId) {
+    let row = &mut self.model.defs[def.get() as usize];
+    debug_assert_eq!(
+      row.kind,
+      DefKind::Constant,
+      "only a constant has a constant value"
+    );
+    row.constant_value = Some(value);
   }
 
   /// Whether any type alias definition has been lowered into this builder.
@@ -976,6 +1001,7 @@ impl ModelBuilder {
       ty: UNSET_TY,
       written,
       path: None,
+      expr: NO_EXPR,
     });
     id
   }
@@ -1167,6 +1193,13 @@ impl ModelBuilder {
       start,
       len: dense(entries.len()),
     };
+  }
+
+  /// Gives `value` the expression it was written as: a constant's name, or an operator.
+  pub(crate) fn set_value_expr(&mut self, value: ValueId, expr: Expr) {
+    let index = dense(self.model.exprs.len());
+    self.model.exprs.push(expr);
+    self.value_row(value).expr = index;
   }
 
   /// Gives `value` the type it was coerced against.

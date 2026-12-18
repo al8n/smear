@@ -201,7 +201,12 @@ fn initial(builder: &ModelBuilder, def: DefId, heap: Option<DefId>) -> InitialTi
       reached: false,
     },
     Some(
-      DefKind::Object | DefKind::Interface | DefKind::InputObject | DefKind::Union | DefKind::Alias,
+      DefKind::Object
+      | DefKind::Interface
+      | DefKind::InputObject
+      | DefKind::Union
+      | DefKind::Alias
+      | DefKind::Constant,
     ) => {
       let mut on_heap = false;
       for member in builder.def_members(def) {
@@ -311,6 +316,16 @@ fn edges(builder: &ModelBuilder, defs: usize, pairs: &mut Vec<Edge>) {
       Some(DefKind::Alias) => {
         if let Some(aliased) = builder.def_aliased(def)
           && let Some(ty) = typed(aliased)
+        {
+          pairs.push(Edge {
+            from: node(ty),
+            to: index,
+          });
+        }
+      }
+      Some(DefKind::Constant) => {
+        if let Some(constant_ty) = builder.def_constant_ty(def)
+          && let Some(ty) = typed(constant_ty)
         {
           pairs.push(Edge {
             from: node(ty),

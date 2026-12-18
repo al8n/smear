@@ -489,6 +489,22 @@ fn walk(model: &Model) {
       );
       cursor.type_expr(model, aliased);
     }
+    if let Some(ty) = def.constant_ty {
+      assert_eq!(
+        def.kind,
+        DefKind::Constant,
+        "only a constant has a constant type"
+      );
+      cursor.type_expr(model, ty);
+    }
+    if let Some(value) = def.constant_value {
+      assert_eq!(
+        def.kind,
+        DefKind::Constant,
+        "only a constant has a constant value"
+      );
+      cursor.value(model, value);
+    }
     for application in def.applications.of(&model.listed_applications) {
       cursor.application(model, *application);
     }
@@ -577,6 +593,11 @@ fn types(model: &Model) {
         model.defs[row.def.get() as usize].kind,
         DefKind::Alias,
         "type {index} names a type alias; every alias occurrence expands"
+      );
+      assert_ne!(
+        model.defs[row.def.get() as usize].kind,
+        DefKind::Constant,
+        "type {index} names a constant; constants are never types"
       );
       assert_eq!(
         args.len(),

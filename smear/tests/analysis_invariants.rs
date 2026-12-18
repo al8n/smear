@@ -594,6 +594,17 @@ fn programs() -> Vec<Program> {
        directive @tagged(tags: Tags) on OBJECT\n\
        type Query @tagged(tags: [\"a\"]) {\n  ok: Int\n}\n",
     ),
+    one_file(
+      "constants_copies_and_aggregates",
+      Tier::Std,
+      "const KB: u32 = 1024\n\
+       const PAIR: [u32] = [KB, 2048]\n\
+       enum Color { RED GREEN }\n\
+       const DEFAULT_COLOR: Color = Color::RED\n\
+       input Config { limit: u64 = KB  sizes: [u32] = PAIR  color: Color = DEFAULT_COLOR }\n\
+       directive @cap(limit: u64 = KB) on OBJECT\n\
+       type Query @cap {\n  ok(c: Config = {}): Int\n}\n",
+    ),
   ]
 }
 

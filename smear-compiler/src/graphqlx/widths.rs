@@ -39,10 +39,10 @@ use std::{
 
 use smear_lexer::graphqlx::FloatSuffix;
 use smear_parser::graphqlx::ast::{
-  ConstDirectives, ConstInputValue, DefinitionName, FieldDefinition, ImplementInterfaces,
-  InputValueDefinition, Name, Path, Type, TypeDefinition, TypeExtension, TypePath,
-  TypeSystemDefinition, TypeSystemExtension, UseDefinition, UsePrefix, UseTree, UseTreeKind,
-  WhereClause,
+  ConstDefinition, ConstDirectives, ConstInputValue, DefinitionName, FieldDefinition,
+  ImplementInterfaces, InputValueDefinition, Name, Path, Type, TypeDefinition, TypeExtension,
+  TypePath, TypeSystemDefinition, TypeSystemExtension, UseDefinition, UsePrefix, UseTree,
+  UseTreeKind, WhereClause,
 };
 use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan};
 
@@ -326,6 +326,12 @@ impl<'p> Widths<'p> {
         }
       }
     }
+  }
+
+  /// Reads a constant definition: its type and its value.
+  pub(crate) fn constant<S: AsRef<[u8]>>(&mut self, constant: &ConstDefinition<S>) {
+    self.ty(constant.ty());
+    self.value(constant.value().value());
   }
 
   /// Reads a `use` item: the last name of every path it binds an item by.

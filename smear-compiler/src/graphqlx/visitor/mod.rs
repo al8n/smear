@@ -75,6 +75,10 @@ pub enum Site {
   UnionMember,
   /// An alias's aliased type, as written.
   AliasedType,
+  /// A constant's type, as written.
+  ConstantType,
+  /// A constant's value.
+  ConstantValue,
   /// The interface or marker a bound on a type parameter names.
   Bound,
   /// A type parameter's default.

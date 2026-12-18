@@ -410,6 +410,33 @@ impl ModelBuilder {
       .and_then(|row: &DefRow| row.aliased)
   }
 
+  /// A constant's type, as written: `None` for any other kind, and for an id the builder did not
+  /// issue.
+  pub(crate) fn def_constant_ty(&self, def: DefId) -> Option<TypeExprId> {
+    self
+      .model
+      .defs
+      .get(def.get() as usize)
+      .and_then(|row: &DefRow| row.constant_ty)
+  }
+
+  /// The integer row at `index`: whether it is negative, its little-endian magnitude bytes, and
+  /// its kept text run.
+  pub(crate) fn int_row(&self, index: u32) -> Option<(bool, &[u8], Text)> {
+    let row = self.model.ints.get(index as usize)?;
+    Some((
+      row.negative,
+      row.magnitude.of(&self.model.magnitudes),
+      Text(row.text),
+    ))
+  }
+
+  /// The float row at `index`: its `f64` value and its kept text run.
+  pub(crate) fn float_row(&self, index: u32) -> Option<(f64, Text)> {
+    let row = self.model.floats.get(index as usize)?;
+    Some((row.value, Text(row.text)))
+  }
+
   /// Where `def` comes from.
   pub(crate) fn def_origin(&self, def: DefId) -> Option<Origin> {
     self

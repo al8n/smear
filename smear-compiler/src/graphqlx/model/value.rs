@@ -8,7 +8,7 @@ use crate::graphqlx::id::{DefId, MemberId, TyId, ValueId};
 use super::{
   Model,
   table::{
-    VALUE_BOOL, VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST,
+    NO_EXPR, VALUE_BOOL, VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST,
     VALUE_LITERAL, VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE,
     VALUE_UNRESOLVED, ValueRow,
   },
@@ -265,6 +265,36 @@ impl<'a> FloatValue<'a> {
   }
 }
 
+/// How a value was written, when it was more than a literal: a constant's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IsVariant, Unwrap, TryUnwrap)]
+#[unwrap(ref, ref_mut)]
+#[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
+pub enum Expr {
+  /// A constant's name: `KB`. The value is the constant's, copied for this use.
+  Constant(ConstantUse),
+}
+
+/// A use of a constant: [`Expr::Constant`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConstantUse {
+  def: DefId,
+}
+
+impl ConstantUse {
+  /// Creates a use of the constant `def`.
+  #[inline]
+  pub(crate) const fn new(def: DefId) -> Self {
+    Self { def }
+  }
+
+  /// The constant.
+  #[inline]
+  pub const fn def(&self) -> DefId {
+    self.def
+  }
+}
+
 /// A value kept as written: its syntactic kind, its text and where it is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Literal<'a> {
@@ -402,12 +432,22 @@ impl<'a> Value<'a> {
   }
 
   /// The path a value written as a path writes, whatever it was coerced to: an enum value's, a type
-  /// value's, and a literal's that is one. `None` for every other value, among them the lists a
-  /// value written alone where a list is expected stands for.
+  /// value's, a constant use's, and a literal's that is one. `None` for every other value, among
+  /// them the lists a value written alone where a list is expected stands for.
   #[inline]
   pub fn path(&self) -> Option<Path<'a>> {
     let row = self.row().path?;
     Some(Path::of(self.model, row))
+  }
+
+  /// How the value was written, when it was more than a literal: a constant's name.
+  #[inline]
+  pub fn expr(&self) -> Option<Expr> {
+    let index = self.row().expr;
+    if index == NO_EXPR {
+      return None;
+    }
+    self.model.exprs.get(index as usize).copied()
   }
 
   /// The model's record of this value.

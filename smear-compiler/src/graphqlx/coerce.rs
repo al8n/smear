@@ -426,6 +426,7 @@
 use core::fmt::Write as _;
 use std::{
   borrow::Cow,
+  boxed::Box,
   collections::{BTreeMap, BTreeSet},
   format,
   string::String,
@@ -460,17 +461,21 @@ use super::{
     FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawKind, RawNode, RawPath,
     RawTree, RawValues, UNREAD,
   },
-  resolve::{ParamName, Position, Request, Resolved, Root, Scopes, Segment, Wanted},
+  resolve::{
+    ConstantLookup, ParamName, Position, Request, Resolved, Root, Scopes, Segment, Wanted,
+  },
   rules::{Accepted, Meanings, accepted, accepts_application},
   set::ROOT,
   source::SourceMap,
   types::{Counter, Limit, Spent, Stop, Types},
 };
 
+mod constant;
 mod derived;
 mod number;
 mod spelling;
 
+use constant::Constants;
 use number::{Float, Scanned};
 use spelling::Growth;
 
@@ -640,14 +645,24 @@ pub(crate) fn coerce(
     chain: Vec::new(),
     enum_aliases: BTreeMap::new(),
     bare_aliases: None,
+    constants: None,
   };
   coercion.list_arguments();
   coercion.list_fields();
   coercion.list_cycled();
   coercion.list_written();
   coercion.list_refused();
+  if !coercion.raw.constants.is_empty() {
+    coercion.prepare_constants();
+  }
   for index in 0..coercion.builder.def_count() {
     let def = DefId::new(index);
+    if let Some(tree) = coercion.constant_tree(def) {
+      let ty = coercion.constant_type(def);
+      if let Some(value) = coercion.value(tree, ty, Mode::Written(Site::Constant)) {
+        coercion.builder.set_constant_value(def, value);
+      }
+    }
     // A generic definition's values that name its type parameters are recorded under it: a
     // type's, and those of the applications on a directive and on its arguments. A directive's
     // own arguments' defaults are judged where its applications leave them out.
@@ -701,6 +716,8 @@ enum Site {
   Default,
   /// An application's argument: GraphQL's code for an invalid directive argument.
   Argument,
+  /// A constant's value: `smear::graphqlx::invalid-constant-value`.
+  Constant,
 }
 
 impl Site {
@@ -711,6 +728,10 @@ impl Site {
       Self::Argument => (
         schema::INVALID_DIRECTIVE_ARGUMENT_VALUE,
         "invalid directive argument value",
+      ),
+      Self::Constant => (
+        DiagnosticKind::InvalidConstantValue.code(),
+        DiagnosticKind::InvalidConstantValue.title(),
       ),
     }
   }
@@ -1305,8 +1326,12 @@ enum Ident {
   /// An integer: its sign, kept for a magnitude that is not zero alone, so that `-0` is `0`, and
   /// its magnitude, a run of the phase's own.
   Int(Digits),
+  /// An integer backed by an existing `model.ints` row (for constant copies and computed ints).
+  IntRow(u32),
   /// An `id`'s integer, read as its decimal digits, so that it is one with the string of them.
   Decimal(Digits),
+  /// An `id`'s integer backed by an existing `model.ints` row.
+  DecimalRow(u32),
   /// A float's bits, of its value in its type: an `f64`'s, or an `f32`'s, the literal rounded once
   /// to `f32`; `-0.0` is `0.0`.
   Float(u64),
@@ -1755,6 +1780,8 @@ struct Coercion<'c, 'p, 'x> {
   levels: BTreeMap<TyId, ListLevels>,
   /// The list types whose levels are being read.
   chain: Vec<TyId>,
+  /// Evaluated constants and constant copy caches (`None` when the program declares no constant).
+  constants: Option<Box<Constants>>,
 }
 
 impl<'p> Coercion<'_, 'p, '_> {
@@ -3281,6 +3308,26 @@ impl<'p> Coercion<'_, 'p, '_> {
     if pay && !paid && !self.charge(1) {
       return Err(Count::Past);
     }
+    if let RawKind::Path(row) = raw.kind
+      && self.constants.is_some()
+      && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t)))
+      && let Some(tree) = self
+        .frames
+        .last()
+        .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied())
+    {
+      match self.lookup_constant(row, tree) {
+        ConstantLookup::Found(const_def) => {
+          return self.count_constant_use(row, closed_ty, tree, const_def, slot, charged, judged);
+        }
+        ConstantLookup::Ambiguous(ambig) => {
+          self.report_ambiguous_constant_once(row, ambig);
+          self.add_rows(1, charged)?;
+          return Ok(());
+        }
+        ConstantLookup::NotConstant => {}
+      }
+    }
     self.add_rows(1, charged)?;
     match self.classify(raw.kind, ty) {
       // A value lowering refused is one row of its copy, and fits whatever the type.
@@ -3569,8 +3616,12 @@ impl<'p> Coercion<'_, 'p, '_> {
       Ident::Bool(_) => 1,
       Ident::Char(_) => 4,
       Ident::Int(Digits { len, .. }) => (len as usize).saturating_add(1),
+      Ident::IntRow(row) => self
+        .builder
+        .int_row(row)
+        .map_or(1, |(_, mag, _)| mag.len().saturating_add(1)),
       // An `id`'s integer is in `i32`'s range: a sign and at most ten digits.
-      Ident::Decimal(_) => 11,
+      Ident::Decimal(_) | Ident::DecimalRow(_) => 11,
       Ident::Float(_) => 8,
       Ident::Text(text) => self.builder.kept_text(text).len(),
       Ident::Bytes(bytes) => self.builder.kept_bytes(bytes).len(),
@@ -4234,6 +4285,28 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
     };
+    if let RawKind::Path(row) = raw.kind
+      && self.constants.is_some()
+      && self.takes_value(ty)
+    {
+      match self.lookup_constant(row, tree) {
+        ConstantLookup::Found(const_def) => {
+          self.make_constant_use(making, row, const_def);
+          return;
+        }
+        ConstantLookup::Ambiguous(ambig) => {
+          let at = Location::new(tree.source, raw.span);
+          let id = self.push(at, mode, node);
+          if let Some(ty) = ty {
+            self.builder.set_value_ty(id, ty);
+          }
+          self.path(id, raw.kind);
+          self.report_ambiguous_constant_once(row, ambig);
+          return;
+        }
+        ConstantLookup::NotConstant => {}
+      }
+    }
     let source = tree.source;
     let at = Location::new(source, raw.span);
     let id = self.push(at, mode, node);
@@ -4251,7 +4324,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           node,
           why: Why::Null,
         },
-        source,
+        tree,
         ty,
         mode,
       ),
@@ -4307,7 +4380,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               last.ident = ident;
             }
           }
-          Err(refused) => self.refuse(refused, source, ty, mode),
+          Err(refused) => self.refuse(refused, tree, ty, mode),
         }
       }
       // Lowering refused it, and said why: the row stays unresolved, and holds nothing.
@@ -4466,6 +4539,14 @@ impl<'p> Coercion<'_, 'p, '_> {
         let magnitude = run_of(&self.magnitudes, start, len);
         self.key_bytes.extend_from_slice(magnitude);
       }
+      Ident::IntRow(row) => {
+        if let Some((negative, magnitude, _)) = self.builder.int_row(row) {
+          self
+            .key_bytes
+            .push(u8::from(negative && !magnitude.is_empty()));
+          self.key_bytes.extend_from_slice(magnitude);
+        }
+      }
       Ident::Decimal(Digits {
         negative,
         start,
@@ -4495,6 +4576,30 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
         if let Some(written) = self.key_bytes.get_mut(digits..) {
           written.reverse();
+        }
+      }
+      Ident::DecimalRow(row) => {
+        if let Some((negative, magnitude, _)) = self.builder.int_row(row) {
+          let mut value: u64 = 0;
+          for (place, byte) in magnitude.iter().enumerate().take(8) {
+            value |= u64::from(*byte) << (8 * place);
+          }
+          if negative && !magnitude.is_empty() {
+            self.key_bytes.push(b'-');
+          }
+          let digits = self.key_bytes.len();
+          loop {
+            self
+              .key_bytes
+              .push(b'0'.saturating_add(u8::try_from(value % 10).unwrap_or_default()));
+            value /= 10;
+            if value == 0 {
+              break;
+            }
+          }
+          if let Some(written) = self.key_bytes.get_mut(digits..) {
+            written.reverse();
+          }
         }
       }
       Ident::Float(bits) => self.key_bytes.extend_from_slice(&bits.to_le_bytes()),
@@ -4574,7 +4679,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           def,
           written: fields.written,
         });
-        self.refuse(Refused { node, why }, source, making.ty, mode);
+        self.refuse(Refused { node, why }, tree, making.ty, mode);
       }
       if !self.required_left_out(def, fields, at, library, env) {
         merge.default = merge.default_end;
@@ -5021,7 +5126,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     // A row of a written path keeps its path, whatever it becomes.
     self.path(id, raw.kind);
-    self.refuse(Refused { node, why }, tree.source, ty, mode);
+    self.refuse(Refused { node, why }, tree, ty, mode);
   }
 
   /// Appends the row of `node`, located at `at`, made as `mode` says, to the model's values and to
@@ -5179,6 +5284,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       | DefKind::Interface
       | DefKind::Union
       | DefKind::Directive
+      | DefKind::Constant
       | DefKind::Alias => None,
     }
   }
@@ -5317,7 +5423,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         Ok(Some(Ident::Float(bits)))
       }
       (Base::Bytes, RawKind::String | RawKind::List) => {
-        let bytes = self.bytes(node, source)?;
+        let bytes = self.bytes(node, tree)?;
         if let Some(id) = id {
           self.builder.give_bytes(id, bytes);
         }
@@ -5326,6 +5432,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       // Every literal a base does not take: a collection takes its own literal alone, and a
       // collection literal is a value of its collection alone.
       _ => {
+        if let RawKind::Path(row) = kind
+          && let Some(resolved) = self.check_non_constant_qualified_path(row, tree)
+        {
+          return resolved;
+        }
         let expected = match base {
           Base::Set(_) => Some(Collection::Set),
           Base::Map(..) => Some(Collection::Map),
@@ -5420,17 +5531,18 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// The bytes `node`, a string or a list, is as a `bytes` value, kept: a string's cooked text's
   /// UTF-8 encoding, or a list's elements, each an integer from 0 to 255.
-  fn bytes(&mut self, node: u32, source: u32) -> Result<Bytes, Refused> {
+  fn bytes(&mut self, node: u32, tree: RawTree) -> Result<Bytes, Refused> {
     if let Some(&bytes) = self.byte_strings.get(&node) {
       return bytes;
     }
-    let bytes = self.read_bytes(node, source);
+    let bytes = self.read_bytes(node, tree);
     self.byte_strings.insert(node, bytes);
     bytes
   }
 
   /// Reads the bytes of `node`, a string or a list, as [`bytes`](Self::bytes) keeps them.
-  fn read_bytes(&mut self, node: u32, source: u32) -> Result<Bytes, Refused> {
+  fn read_bytes(&mut self, node: u32, tree: RawTree) -> Result<Bytes, Refused> {
+    let source = tree.source;
     let refused = move |why: Why| Refused { node, why };
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Err(refused(Why::Kind));
@@ -5471,6 +5583,16 @@ impl<'p> Coercion<'_, 'p, '_> {
                 .byte(child, source, radix)
                 .map_err(|why: Why| Refused { node: child, why })?;
               self.octets.push(byte);
+            }
+            RawKind::Path(row) if self.constants.is_some() => {
+              match self.const_byte(child, row, tree)? {
+                Some(byte) => self.octets.push(byte),
+                None => {
+                  if reported.is_none() {
+                    reported = Some(child);
+                  }
+                }
+              }
             }
             RawKind::Refused => {
               if reported.is_none() {
@@ -5853,39 +5975,43 @@ impl<'p> Coercion<'_, 'p, '_> {
     spelling::offset(growths, dense(at).saturating_sub(kept.start))
   }
 
+  /// Materializes or reuses the `model.literals` row of `node`, one of `tree`'s.
+  fn literal_row(&mut self, node: u32, tree: RawTree) -> Option<u32> {
+    let slot = self.slot(node);
+    if let Some(row) = self.read(slot).literal {
+      return Some(row);
+    }
+    let kind = self.kind(node);
+    debug_assert!(
+      !matches!(kind, RawKind::Refused),
+      "no literal is read of a value lowering refused: `classify` answers it first"
+    );
+    let kind = match kind {
+      RawKind::Null => LiteralKind::Null,
+      RawKind::Boolean(_) => LiteralKind::Boolean,
+      RawKind::Char(_) => LiteralKind::Char,
+      RawKind::Int(_) => LiteralKind::Int,
+      RawKind::Float(_) => LiteralKind::Float,
+      RawKind::String => LiteralKind::String,
+      RawKind::Path(_) => LiteralKind::Enum,
+      RawKind::List => LiteralKind::List,
+      RawKind::Set => LiteralKind::Set,
+      RawKind::Map => LiteralKind::Map,
+      RawKind::Object(_) => LiteralKind::Object,
+      RawKind::Refused => return None,
+    };
+    let text = self.text(node, tree);
+    let row = self.builder.push_literal(kind, text);
+    self.update(slot, |kept: &mut Kept| kept.literal = Some(row));
+    Some(row)
+  }
+
   /// Makes `id` the literal `node`, one of `tree`'s, is: its syntactic kind and its text as
   /// written.
   fn literal(&mut self, id: ValueId, node: u32, tree: RawTree) {
-    let slot = self.slot(node);
-    let row = match self.read(slot).literal {
-      Some(row) => row,
-      None => {
-        let kind = self.kind(node);
-        debug_assert!(
-          !matches!(kind, RawKind::Refused),
-          "no literal is read of a value lowering refused: `classify` answers it first"
-        );
-        let kind = match kind {
-          RawKind::Null => LiteralKind::Null,
-          RawKind::Boolean(_) => LiteralKind::Boolean,
-          RawKind::Char(_) => LiteralKind::Char,
-          RawKind::Int(_) => LiteralKind::Int,
-          RawKind::Float(_) => LiteralKind::Float,
-          RawKind::String => LiteralKind::String,
-          RawKind::Path(_) => LiteralKind::Enum,
-          RawKind::List => LiteralKind::List,
-          RawKind::Set => LiteralKind::Set,
-          RawKind::Map => LiteralKind::Map,
-          RawKind::Object(_) => LiteralKind::Object,
-          RawKind::Refused => return,
-        };
-        let text = self.text(node, tree);
-        let row = self.builder.push_literal(kind, text);
-        self.update(slot, |kept: &mut Kept| kept.literal = Some(row));
-        row
-      }
-    };
-    self.builder.give_literal(id, row);
+    if let Some(row) = self.literal_row(node, tree) {
+      self.builder.give_literal(id, row);
+    }
   }
 
   /// Gives `id` the path its node is written as, when `kind` is a path whose root lowering knows.
@@ -6314,11 +6440,12 @@ impl<'p> Coercion<'_, 'p, '_> {
     Ok(())
   }
 
-  /// Reports `refused`, a node written in the source `source`, that does not fit, the value it
+  /// Reports `refused`, a node written in `tree`, that does not fit, the value it
   /// stands in being expected of `ty`, when `mode` is written; a copy says nothing and searches for
   /// no near miss. A node lowering reported says nothing either, as
   /// [`reported_by_lowering`](Self::reported_by_lowering) says.
-  fn refuse(&mut self, refused: Refused, source: u32, ty: Option<TyId>, mode: Mode) {
+  fn refuse(&mut self, refused: Refused, tree: RawTree, ty: Option<TyId>, mode: Mode) {
+    let source = tree.source;
     let Mode::Written(site) = mode else {
       return;
     };
@@ -6372,6 +6499,16 @@ impl<'p> Coercion<'_, 'p, '_> {
               "a `char` literal uses single quotes, such as `'a'`; a one-character string fits \
                only under `Options::char_from_string`"
             }))
+          } else if let RawKind::Path(row) = raw.kind
+            && self.constants.is_some()
+            && let Some(path) = self.raw.paths.get(row as usize).copied()
+            && matches!(path.root, Root::Relative)
+            && self.raw.path_segments(path).len() == 1
+          {
+            self
+              .scopes
+              .nearest_constant(&*self.builder, tree.module, self.raw.text(source, raw.span))
+              .map(|spelled: &[u8]| format!("did you mean the constant `{}`?", Excerpt(spelled)))
           } else {
             None
           };
@@ -6578,6 +6715,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     }
     .message(message);
+    if matches!(refused.why, Why::Byte | Why::ByteRange)
+      && let RawKind::Path(row) = raw.kind
+      && let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree)
+    {
+      let const_loc = self.builder.def_location(const_def);
+      if !const_loc.is_entire() {
+        report = report.label(const_loc, "constant defined here");
+      }
+    }
     if let Some(help) = help {
       report = report.help(help);
     }

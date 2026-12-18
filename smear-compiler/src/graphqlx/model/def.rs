@@ -6,7 +6,7 @@ use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  id::{ApplicationId, DefId, IdRange, MemberId, ModuleId, Sym, TypeExprId, dense},
+  id::{ApplicationId, DefId, IdRange, MemberId, ModuleId, Sym, TypeExprId, ValueId, dense},
   package::Tier,
 };
 
@@ -35,6 +35,8 @@ pub enum DefKind {
   InputObject,
   /// A directive definition.
   Directive,
+  /// A constant.
+  Constant,
   /// A type alias.
   Alias,
 }
@@ -48,7 +50,7 @@ impl DefKind {
       Self::InputObject => Some(MemberKind::InputField),
       Self::Enum => Some(MemberKind::EnumValue),
       Self::Directive => Some(MemberKind::Argument),
-      Self::Scalar | Self::Union | Self::Alias => None,
+      Self::Scalar | Self::Union | Self::Constant | Self::Alias => None,
     }
   }
 }
@@ -476,6 +478,21 @@ impl<'a> Def<'a> {
     self.row().aliased
   }
 
+  /// A constant's view. `None` for any other kind.
+  #[inline]
+  pub fn constant(&self) -> Option<Constant<'a>> {
+    let row = self.row();
+    if row.kind != DefKind::Constant {
+      return None;
+    }
+    Some(Constant {
+      model: self.model,
+      def: self.id,
+      ty: row.constant_ty?,
+      value: row.constant_value?,
+    })
+  }
+
   /// The locations a directive definition lists, as written; empty for every other kind.
   #[inline]
   pub fn locations(&self) -> &'a [DirectiveLocation] {
@@ -727,6 +744,48 @@ impl core::fmt::Debug for Def<'_> {
       .field("kind", &self.kind())
       .field("name", &self.name())
       .field("module", &self.module())
+      .finish()
+  }
+}
+
+/// A constant.
+///
+/// `Copy`: it holds the model and an id, and everything it answers is borrowed from the model.
+#[derive(Clone, Copy)]
+pub struct Constant<'a> {
+  model: &'a Model,
+  def: DefId,
+  ty: TypeExprId,
+  value: ValueId,
+}
+
+impl Constant<'_> {
+  /// The constant's definition id.
+  #[inline]
+  pub const fn def(&self) -> DefId {
+    self.def
+  }
+
+  /// Its type, as written.
+  #[inline]
+  pub fn ty(&self) -> TypeExprId {
+    self.ty
+  }
+
+  /// Its value, coerced against its type.
+  #[inline]
+  pub fn value(&self) -> ValueId {
+    self.value
+  }
+}
+
+impl core::fmt::Debug for Constant<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Constant")
+      .field("def", &self.def)
+      .field("name", &self.model.def(self.def).name())
+      .field("ty", &self.ty)
+      .field("value", &self.value)
       .finish()
   }
 }

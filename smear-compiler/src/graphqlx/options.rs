@@ -19,6 +19,7 @@
 /// | [`extern_collections_as_written`](Self::extern_collections_as_written) | relaxes | A collection takes its own literal or `null`, an extern one as any other; any other literal is `smear::graphqlx::collection-literal` | An extern collection keeps a literal that is neither `set!{…}`, `map!{…}` nor `null` as written |
 /// | [`judged_metadata`](Self::judged_metadata) | tightens | The tier rule judges no compile-time metadata: the types a directive definition writes, every application's type arguments, written or left to a default, and the definitions `Def::is_metadata` marks | The tier rule judges them as it judges any other use, `@heap` on a directive's argument included, and never a value |
 /// | [`char_from_string`](Self::char_from_string) | relaxes | A `char` takes a `char` literal alone; a string is refused | A string of one character fits where `char` itself is expected |
+/// | [`rounded_float_constants`](Self::rounded_float_constants) | relaxes | A float constant fits another float type only when represented exactly | A float constant rounds to nearest (ties to even), refused only out of range; integer constants stay exact |
 ///
 /// [`Limits`](crate::graphqlx::Limits) is the other half of an analysis's configuration: it bounds
 /// what the analysis spends and the shapes it admits, where these switches relax or tighten what
@@ -36,23 +37,27 @@
 /// const MINE: Options = Options::new()
 ///   .with_extern_collections_as_written(true)
 ///   .with_judged_metadata(true)
-///   .with_char_from_string(true);
+///   .with_char_from_string(true)
+///   .with_rounded_float_constants(true);
 ///
 /// assert!(
 ///   MINE.extern_collections_as_written()
 ///     && MINE.judged_metadata()
 ///     && MINE.char_from_string()
+///     && MINE.rounded_float_constants()
 /// );
 /// assert_eq!(Options::new(), Options::default());
 /// assert!(!Options::new().extern_collections_as_written());
 /// assert!(!Options::new().judged_metadata());
 /// assert!(!Options::new().char_from_string());
+/// assert!(!Options::new().rounded_float_constants());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Options {
   extern_collections_as_written: bool,
   judged_metadata: bool,
   char_from_string: bool,
+  rounded_float_constants: bool,
 }
 
 impl Default for Options {
@@ -72,6 +77,7 @@ impl Options {
       extern_collections_as_written: false,
       judged_metadata: false,
       char_from_string: false,
+      rounded_float_constants: false,
     }
   }
 
@@ -158,6 +164,27 @@ impl Options {
   #[must_use]
   pub const fn with_char_from_string(mut self, allow: bool) -> Self {
     self.char_from_string = allow;
+    self
+  }
+
+  /// Whether a float constant is rounded where another float type is expected, as a literal of its
+  /// value is: to nearest, a tie to even, and refused only out of the type's range.
+  ///
+  /// Off, a float constant fits another float type only when that type represents its value
+  /// exactly: an `f64` constant at `f32` is refused unless some `f32` equals it. On, the float
+  /// constant is rounded to `f32` and refused only when out of `f32`'s finite range. An integer
+  /// constant where a float is expected stays exact, with this switch on or off.
+  #[inline]
+  pub const fn rounded_float_constants(&self) -> bool {
+    self.rounded_float_constants
+  }
+
+  /// The same options with [`rounded_float_constants`](Self::rounded_float_constants) set to
+  /// `allow`.
+  #[inline]
+  #[must_use]
+  pub const fn with_rounded_float_constants(mut self, allow: bool) -> Self {
+    self.rounded_float_constants = allow;
     self
   }
 }
