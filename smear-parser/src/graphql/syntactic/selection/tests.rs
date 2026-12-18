@@ -8,6 +8,7 @@
 //! `parse_selection_set` verdicts — excluding the empty-`{}` row, which parser-next
 //! rejects per the spec-cardinality rule (plan Amendment 2).
 
+use smear_lexer::graphql::syntactic::SyntacticTokenKind;
 use tokora::{FatalContext, Parse, ParseAttempt, Parser, SimpleSpan, utils::Equivalent};
 
 use super::{
@@ -650,17 +651,29 @@ fn selection_set_empty_braces_error_per_spec() {
   // parser, whose `while` loop accepted it.
   reject_all!(selection_set, "{}");
   reject_all!(selection_set, "{ }");
-  // The native `at_least(1)` delimiter pipeline maps Tokora's `TooFew` to the
-  // dialect's generic repetition diagnostic.
+  // An empty selection set is refused at its `}` as an unexpected token against
+  // `Expectation::Selection`, matching the lossless layer.
+  assert_str_expectation(
+    drive_str(|inp| selection_set(inp).map(|_| ()), "{}"),
+    Expectation::Selection,
+    SimpleSpan::new(1, 2),
+  );
+  assert_str_expectation(
+    drive_str(|inp| selection_set(inp).map(|_| ()), "{ }"),
+    Expectation::Selection,
+    SimpleSpan::new(2, 3),
+  );
   let error = drive_str(|inp| selection_set(inp).map(|_| ()), "{}")
     .expect_err("empty selection set should fail")
     .into_iter()
     .next()
     .expect("fatal context emits one error");
-  assert_eq!(error.span(), SimpleSpan::new(0, 2));
+  assert_eq!(error.span(), SimpleSpan::new(1, 2));
   assert!(matches!(
     error.data(),
-    ErrorData::Other(message) if message == "too few elements"
+    ErrorData::UnexpectedToken(token)
+      if token.found() == Some(&SyntacticTokenKind::RBrace)
+        && token.expected() == &Expectation::Selection
   ));
 }
 

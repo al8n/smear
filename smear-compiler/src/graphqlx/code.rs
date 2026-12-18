@@ -82,10 +82,10 @@ pub enum DiagnosticKind {
   /// bound twice is no error.
   UseNameCollision,
   /// A supplied package declares a type with the name of a primitive of the prelude: `bool`,
-  /// `f32`, `f64`, `iN`, `uN`, `string`, `bytes`, `NonZeroIN` or `NonZeroUN`. Within its module
-  /// the name then names the declaration. A warning: GraphQL schemas declare such names freely. A
-  /// root package's definition that replaces a GraphQL built-in shadows nothing, and is not
-  /// reported.
+  /// `char`, `f32`, `f64`, `iN`, `uN`, `string`, `bytes`, `NonZeroIN` or `NonZeroUN`. Within its
+  /// module the name then names the declaration. A warning: GraphQL schemas declare such names
+  /// freely. A root package's definition that replaces a GraphQL built-in shadows nothing, and is
+  /// not reported.
   ShadowedPrimitive,
 
   // -- Lowering ----------------------------------------------------------------------------------
@@ -148,13 +148,14 @@ pub enum DiagnosticKind {
 
   // -- Values ------------------------------------------------------------------------------------
   /// A number out of the range of the type expected where it is written. An integer out of the
-  /// range of an integer primitive of any width but the 32-bit signed one, or of the primitive a
-  /// `NonZero` holds when that is not `i32`; a float, or an integer where a float is expected, out
-  /// of `f32`'s range; and an element of a `bytes` list out of a byte's range, 0 to 255. `i32`,
-  /// `Int`, `id`'s integers, `NonZero<i32>`, `f64` and `Float` keep GraphQL's own code, the one of
-  /// the place the value is written in. Reported at the literal, whose value is unresolved, or for
-  /// a `bytes` element at the element, the list being the one unresolved value; the help gives
-  /// the type's range as a formula.
+  /// range of an integer primitive of any width but an unsuffixed 32-bit signed one, or of the
+  /// primitive a `NonZero` holds when that is not an unsuffixed `i32`; a float, or an integer
+  /// where a float is expected, out of `f32`'s range, or a suffixed `f64` out of `f64`'s range;
+  /// and an element of a `bytes` list out of a byte's range, 0 to 255. Unsuffixed `i32`, `Int`,
+  /// `id`'s integers, `NonZero<i32>`, `f64` and `Float` keep GraphQL's own code, the one of the
+  /// place the value is written in. Reported at the literal, whose value is unresolved, or for a
+  /// `bytes` element at the element, the list being the one unresolved value; the help gives the
+  /// type's range as a formula.
   WidthOverflow,
   /// A zero where `core`'s `NonZero` is expected, of any width, in any radix and with either sign,
   /// in a default or in a directive's argument. Reported at the literal, whose value is unresolved.
@@ -165,7 +166,7 @@ pub enum DiagnosticKind {
   /// literal; one whose expected type takes no value, or still names a type parameter, is kept as
   /// written, and nothing is said. And a set or a map, an extern one among them, takes its own
   /// literal and `null` alone: any other literal is reported at the literal, with the collection's
-  /// form in the help, unless the switch
+  /// form in the help (and, for a suffixed number, both types), unless the switch
   /// [`extern_collections_as_written`](crate::graphqlx::Options::extern_collections_as_written)
   /// keeps an extern one's literal that is no collection literal as written. Either is
   /// unresolved, and nothing it holds is a value of its own. Or a set literal that holds

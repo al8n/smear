@@ -422,6 +422,17 @@ impl<S: Symbol> Interner<S> {
   pub fn strings(&self) -> &[u8] {
     &self.strings
   }
+
+  /// Marks this arena as refused with symbol 0, as [`refuse`](Self::refuse) does when the `u32`
+  /// symbol space is full, without allocating `2^32` spans.
+  #[cfg(all(test, feature = "graphqlx"))]
+  pub(crate) fn refuse_full_symbol_space(&mut self) {
+    debug_assert!(
+      !self.spans.is_empty(),
+      "symbol 0 exists only after an accepted intern"
+    );
+    self.refused = Some(S::from_index(0));
+  }
 }
 
 #[cfg(test)]

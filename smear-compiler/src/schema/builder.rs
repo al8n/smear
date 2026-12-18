@@ -111,6 +111,100 @@ const BARE_DEPRECATION: Deprecation = Deprecation::Deprecated(Text::new(u32::MAX
 /// build, as `std`'s collections do.
 const MAX_POSSIBLE_WORDS: u32 = u32::MAX;
 
+/// The largest number of rows one flat aggregate table in a [`Schema`] may hold.
+///
+/// Every group of fields, input values, implemented interfaces, union members or enum values is
+/// addressed by a [`Range32`] of two `u32` row offsets, and the flatten-time implementor counting
+/// sort accumulates `u32` offsets of the same width. Past this limit — or, on a 32-bit target,
+/// past what one allocation of a table, its parallel metadata, or its merged raw declaration list
+/// can hold — the build refuses rather than wrapping or panicking. An allocator refusal below
+/// those limits aborts, as `std`'s collections do.
+const MAX_TABLE_ROWS: u32 = u32::MAX;
+
+/// The larger of two sizes, usable in `const` contexts.
+const fn max_size(a: usize, b: usize) -> usize {
+  if a > b { a } else { b }
+}
+
+/// The most rows a flat aggregate table may hold on this target when its widest parallel table
+/// stores rows of `row_bytes` bytes: [`MAX_TABLE_ROWS`], capped on a 32-bit target at what one
+/// allocation of that width can hold.
+const fn max_table_rows(row_bytes: usize) -> u32 {
+  let limit = semantics::interner::MAX_ALLOCATION_BYTES / row_bytes;
+  if limit < MAX_TABLE_ROWS as usize {
+    limit as u32
+  } else {
+    MAX_TABLE_ROWS
+  }
+}
+
+/// Per-table row ceilings enforced during [`SchemaBuilder::flatten`].
+///
+/// Passed as a parameter rather than read from constants inside so unit tests can stand at each
+/// table's exact boundary — acceptance at the largest representable end and typed refusal one row
+/// past it — without allocating four billion rows.
+#[derive(Debug, Clone, Copy)]
+struct TableLimits {
+  fields: u32,
+  inputs: u32,
+  interfaces: u32,
+  members: u32,
+  enum_values: u32,
+  implementors: u32,
+}
+
+impl TableLimits {
+  /// The shipped ceilings: [`MAX_TABLE_ROWS`] (`u32::MAX`) on 64-bit targets, and on 32-bit
+  /// targets the smaller of `u32::MAX` and what one allocation of the table or its parallel
+  /// metadata can hold.
+  const DEFAULT: Self = Self {
+    fields: max_table_rows(max_size(
+      max_size(
+        core::mem::size_of::<FieldDef>(),
+        core::mem::size_of::<FieldMeta>(),
+      ),
+      core::mem::size_of::<u32>(),
+    )),
+    inputs: max_table_rows(max_size(
+      max_size(
+        core::mem::size_of::<InputValueDef>(),
+        core::mem::size_of::<InputValueMeta>(),
+      ),
+      core::mem::size_of::<u32>(),
+    )),
+    interfaces: max_table_rows(max_size(
+      core::mem::size_of::<TypeId>(),
+      core::mem::size_of::<u32>(),
+    )),
+    members: max_table_rows(core::mem::size_of::<TypeId>()),
+    enum_values: max_table_rows(max_size(
+      max_size(
+        core::mem::size_of::<Sym>(),
+        core::mem::size_of::<EnumValueMeta>(),
+      ),
+      core::mem::size_of::<u32>(),
+    )),
+    implementors: max_table_rows(core::mem::size_of::<u32>()),
+  };
+
+  /// Clamps every field to [`Self::DEFAULT`] so even an injected limit on a 32-bit target cannot
+  /// exceed what one allocation of the table or its parallel metadata can hold.
+  #[inline]
+  const fn clamped(self) -> Self {
+    const fn min_u32(a: u32, b: u32) -> u32 {
+      if a < b { a } else { b }
+    }
+    Self {
+      fields: min_u32(self.fields, Self::DEFAULT.fields),
+      inputs: min_u32(self.inputs, Self::DEFAULT.inputs),
+      interfaces: min_u32(self.interfaces, Self::DEFAULT.interfaces),
+      members: min_u32(self.members, Self::DEFAULT.members),
+      enum_values: min_u32(self.enum_values, Self::DEFAULT.enum_values),
+      implementors: min_u32(self.implementors, Self::DEFAULT.implementors),
+    }
+  }
+}
+
 /// The growable half of the name arena.
 ///
 /// The finished [`Schema`] keeps `strings` and `spans` and a probe-only [`NameIndex`]; this map
@@ -894,14 +988,14 @@ enum Names {
   /// At or below [`NARROW_LIST`] asks: the scan, whose per-lookup cost that ceiling is what bounds,
   /// exactly as it bounds the declared argument lists'.
   Scan,
-  /// Past it: the names and their positions, sorted once, so a lookup is a binary search.
-  Sorted(Vec<NamePosition>),
+  /// Past it: the names sorted once, so membership is a binary search.
+  Sorted(Vec<Sym>),
 }
 
 /// A name and the position of the list entry that wrote it.
 ///
 /// Ordered by name, and by position among equal names — the field order is the key order, so the
-/// derived `Ord` is the sort [`Names`] and [`DeclaredNames`] rely on for `first`.
+/// derived `Ord` is the sort [`DeclaredNames`] relies on for `first`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct NamePosition {
   /// The name the entry wrote.
@@ -911,34 +1005,23 @@ struct NamePosition {
 }
 
 impl Names {
-  /// Resolves one list of `len` positions, `name` addressing it, against the `asks` lookups that
+  /// Indexes one list of `len` entries, `name` addressing it, against the `asks` lookups that
   /// are coming.
   fn over(len: usize, asks: usize, name: impl Fn(usize) -> Sym) -> Self {
     if asks <= NARROW_LIST {
       return Self::Scan;
     }
-    let mut order: Vec<NamePosition> = (0..len)
-      .map(|at| NamePosition {
-        name: name(at),
-        position: at as u32,
-      })
-      .collect();
+    let mut order: Vec<Sym> = (0..len).map(name).collect();
     order.sort_unstable();
     Self::Sorted(order)
   }
 
-  /// The first position that wrote `wanted`, or `None`. `name` is the accessor `over` was given,
-  /// because the narrow arm stores nothing.
-  fn first(&self, len: usize, wanted: Sym, name: impl Fn(usize) -> Sym) -> Option<usize> {
+  /// Whether any entry wrote `wanted`. `name` is the accessor `over` was given, because the narrow
+  /// arm stores nothing.
+  fn contains(&self, len: usize, wanted: Sym, name: impl Fn(usize) -> Sym) -> bool {
     match self {
-      Self::Scan => (0..len).find(|&at| name(at) == wanted),
-      Self::Sorted(order) => {
-        let at = order.partition_point(|entry| entry.name < wanted);
-        match order.get(at) {
-          Some(entry) if entry.name == wanted => Some(entry.position as usize),
-          _ => None,
-        }
-      }
+      Self::Scan => (0..len).any(|at| name(at) == wanted),
+      Self::Sorted(order) => order.binary_search(&wanted).is_ok(),
     }
   }
 }
@@ -2510,6 +2593,17 @@ struct SplitIndexed<'a> {
 /// Documents are read in the order they are given; extensions are applied only once every
 /// document has been read, so an `extend type Foo` may precede `type Foo` and may live in a
 /// different document.
+///
+/// # Stated capacity limits
+///
+/// Every flat aggregate table in a finished [`Schema`] — fields, input values (field arguments,
+/// input-object fields, directive arguments, and the synthetic `__type(name:)` argument),
+/// implemented interfaces, union members, enum values, and the flatten-time implementor table —
+/// holds at most `u32::MAX` rows (and, on a 32-bit target, no more than one allocation of a table,
+/// its parallel metadata, or a raw declaration or extension list can hold). A build past any of
+/// those limits refuses with [`SchemaErrorKind::TooManyNames`], the same refusal path used past
+/// [`MAX_SYMBOLS`], and never wraps or panics. An allocator that refuses memory below the stated
+/// limits aborts the build, as `std`'s collections do.
 #[derive(Debug, Default)]
 pub struct SchemaBuilder {
   interner: Interner,
@@ -2570,6 +2664,14 @@ pub struct SchemaBuilder {
   /// [`SchemaBuilder::resolve_bare_deprecations`] walks the tables, and writes the reason they
   /// share, for a build that has one to resolve and for no other.
   bare_deprecations: bool,
+  /// Set when ingest met a single declaration or extension list past its row ceiling (or, on a
+  /// 32-bit target, past what one allocation of its raw rows can hold), and read by
+  /// [`SchemaBuilder::finish`] as [`SchemaErrorKind::TooManyNames`].
+  table_refused: bool,
+  /// Optional test-only override capping [`SchemaBuilder::admit_raw_list`] so unit tests can
+  /// exercise raw-list short-circuiting without multi-million-element AST fixtures.
+  #[cfg(test)]
+  raw_list_limit: Option<u32>,
   /// The `schema` definition's description, decoded into [`SchemaBuilder::texts`].
   schema_description: Text,
   /// Every declared default's values. See [`DefaultTables`].
@@ -2604,7 +2706,7 @@ impl SchemaBuilder {
     for entry in doc.definitions() {
       // A refused build reads nothing more: no arena grows again, and every row a definition adds
       // would be dropped with the build. See [`SchemaBuilder::refused`].
-      if self.refused() {
+      if self.refused() || self.table_refused {
         break;
       }
       match entry {
@@ -2621,7 +2723,18 @@ impl SchemaBuilder {
   }
 
   /// Consumes the builder and produces a schema, or every reason it is not one.
-  pub fn finish(mut self) -> Result<Schema, SchemaErrors> {
+  ///
+  /// Refuses with [`SchemaErrorKind::TooManyNames`] if distinct names exceed [`MAX_SYMBOLS`] or if
+  /// any flat aggregate table — fields, input values, implemented interfaces, union members, enum
+  /// values, or implementor pairs — exceeds `u32::MAX` rows (or, on a 32-bit target, what one
+  /// allocation of the table, its parallel metadata, or a raw declaration or extension list can
+  /// hold).
+  pub fn finish(self) -> Result<Schema, SchemaErrors> {
+    self.finish_within(TableLimits::DEFAULT)
+  }
+
+  fn finish_within(mut self, limits: TableLimits) -> Result<Schema, SchemaErrors> {
+    let limits = limits.clamped();
     // The arenas are asked after each of the steps that write to them: ingest reads the document's
     // own names and literals, injection reads the built-ins', resolving the bare `@deprecated`s
     // writes the one reason they share, and applying an extension only resolves symbols already
@@ -2629,6 +2742,9 @@ impl SchemaBuilder {
     // built-in name would come back as the same placeholder, and `type_definition` would file each
     // one as a redefinition of the last — and the second keeps the extensions from being applied
     // to a build injection refused.
+    if self.table_refused {
+      return Err(too_many_names());
+    }
     if let Some(refusal) = self.arena_refusal() {
       return Err(refusal);
     }
@@ -2644,7 +2760,9 @@ impl SchemaBuilder {
     // The presumed roots precede extension too: an `extend schema` beside no `schema` definition
     // extends the schema that omitting one defines, so that schema's roots are in place first.
     self.presume_default_roots();
-    self.apply_extensions();
+    self
+      .apply_extensions(limits)
+      .map_err(TableLimitExceeded::into_schema_errors)?;
     // Last of the steps that complete the definitions, because it reads the effective
     // `@deprecated`, which injection decides, and patches what the extensions carried in with them.
     self.resolve_bare_deprecations();
@@ -2652,6 +2770,10 @@ impl SchemaBuilder {
     if let Some(refusal) = self.arena_refusal() {
       return Err(refusal);
     }
+
+    self
+      .check_table_limits(limits)
+      .map_err(TableLimitExceeded::into_schema_errors)?;
 
     self.validate();
 
@@ -2667,7 +2789,7 @@ impl SchemaBuilder {
         SchemaErrors::new(self.errors)
       });
     }
-    self.flatten()
+    self.flatten(limits)
   }
 
   /// The one diagnostic a build whose arena stopped growing can honestly make.
@@ -2701,6 +2823,60 @@ impl SchemaBuilder {
   #[inline]
   fn refused(&self) -> bool {
     self.interner.refused().is_some() || self.literals.refused().is_some() || self.texts.refused
+  }
+
+  /// Checks whether a single declaration or extension list of `len` raw rows of `T` fits under
+  /// `limit` (and, on a 32-bit target, within one allocation of `T`). Sets `self.table_refused`
+  /// when over the limit so ingest skips collecting the list and [`SchemaBuilder::finish`] returns
+  /// [`SchemaErrorKind::TooManyNames`].
+  #[inline]
+  fn admit_raw_list<T>(&mut self, len: usize, limit: u32) -> bool {
+    let cap = limit.min(max_table_rows(core::mem::size_of::<T>()));
+    #[cfg(test)]
+    let cap = self
+      .raw_list_limit
+      .map_or(cap, |override_cap| cap.min(override_cap));
+    if !self.table_refused && row_index(u64::try_from(len).unwrap_or(u64::MAX), cap).is_ok() {
+      return true;
+    }
+    self.reject_raw_list()
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn reject_raw_list(&mut self) -> bool {
+    if !self.refused() {
+      self.table_refused = true;
+    }
+    false
+  }
+
+  /// Checks a type or extension's field list and every nested field argument list against their
+  /// raw-row ceilings before ingest allocates any raw vectors or records diagnostics for that
+  /// declaration.
+  #[inline]
+  fn admit_fields<S>(&mut self, fields: Option<&FieldsDefinition<S>>) -> bool
+  where
+    S: AsRef<[u8]>,
+  {
+    let Some(fields) = fields else {
+      return true;
+    };
+    let entries = fields.field_definitions();
+    if !self.admit_raw_list::<RawField>(entries.len(), TableLimits::DEFAULT.fields) {
+      return false;
+    }
+    for field in entries {
+      if let Some(arguments) = field.arguments_definition()
+        && !self.admit_raw_list::<RawInput>(
+          arguments.input_value_definitions().len(),
+          TableLimits::DEFAULT.inputs,
+        )
+      {
+        return false;
+      }
+    }
+    true
   }
 
   // -- error helpers --------------------------------------------------------------------------
@@ -3083,14 +3259,20 @@ impl SchemaBuilder {
   ) where
     S: AsRef<[u8]>,
   {
-    let mut raw = match definition {
-      TypeDefinition::Scalar(def) => self.scalar(def, built_in),
-      TypeDefinition::Object(def) => self.object(def, built_in),
-      TypeDefinition::Interface(def) => self.interface(def, built_in),
-      TypeDefinition::Union(def) => self.union(def, built_in),
-      TypeDefinition::Enum(def) => self.enumeration(def, built_in),
-      TypeDefinition::InputObject(def) => self.input_object(def, built_in),
-    };
+    match definition {
+      TypeDefinition::Scalar(def) => self.scalar(def, description, built_in),
+      TypeDefinition::Object(def) => self.object(def, description, built_in),
+      TypeDefinition::Interface(def) => self.interface(def, description, built_in),
+      TypeDefinition::Union(def) => self.union(def, description, built_in),
+      TypeDefinition::Enum(def) => self.enumeration(def, description, built_in),
+      TypeDefinition::InputObject(def) => self.input_object(def, description, built_in),
+    }
+  }
+
+  fn finish_type<S>(&mut self, mut raw: RawType, description: Option<&StringValue<S>>)
+  where
+    S: AsRef<[u8]>,
+  {
     raw.description = self.describe(description, Head::Named(raw.name.sym));
     self.record_type(raw);
   }
@@ -3138,72 +3320,133 @@ impl SchemaBuilder {
     self.directive_of_sym[slot] = index;
   }
 
-  fn scalar<S>(&mut self, def: &ScalarTypeDefinition<S>, built_in: bool) -> RawType
-  where
+  fn scalar<S>(
+    &mut self,
+    def: &ScalarTypeDefinition<S>,
+    description: Option<&StringValue<S>>,
+    built_in: bool,
+  ) where
     S: AsRef<[u8]>,
   {
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::Scalar, built_in);
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Scalar);
     raw.specified_by = self.specified_by(def.directives(), name.sym);
-    raw
+    self.finish_type(raw, description);
   }
 
-  fn object<S>(&mut self, def: &ObjectTypeDefinition<S>, built_in: bool) -> RawType
-  where
+  fn object<S>(
+    &mut self,
+    def: &ObjectTypeDefinition<S>,
+    description: Option<&StringValue<S>>,
+    built_in: bool,
+  ) where
     S: AsRef<[u8]>,
   {
+    if let Some(list) = def.implements()
+      && !self.admit_raw_list::<Located>(list.interfaces().len(), MAX_TABLE_ROWS)
+    {
+      return;
+    }
+    if !self.admit_fields(def.fields_definition()) {
+      return;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::Object, built_in);
     raw.implements = self.implements(def.implements());
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Object);
     raw.fields = self.fields(def.fields_definition());
-    raw
+    self.finish_type(raw, description);
   }
 
-  fn interface<S>(&mut self, def: &InterfaceTypeDefinition<S>, built_in: bool) -> RawType
-  where
+  fn interface<S>(
+    &mut self,
+    def: &InterfaceTypeDefinition<S>,
+    description: Option<&StringValue<S>>,
+    built_in: bool,
+  ) where
     S: AsRef<[u8]>,
   {
+    if let Some(list) = def.implements()
+      && !self.admit_raw_list::<Located>(list.interfaces().len(), MAX_TABLE_ROWS)
+    {
+      return;
+    }
+    if !self.admit_fields(def.fields_definition()) {
+      return;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::Interface, built_in);
     raw.implements = self.implements(def.implements());
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Interface);
     raw.fields = self.fields(def.fields_definition());
-    raw
+    self.finish_type(raw, description);
   }
 
-  fn union<S>(&mut self, def: &UnionTypeDefinition<S>, built_in: bool) -> RawType
-  where
+  fn union<S>(
+    &mut self,
+    def: &UnionTypeDefinition<S>,
+    description: Option<&StringValue<S>>,
+    built_in: bool,
+  ) where
     S: AsRef<[u8]>,
   {
+    if let Some(list) = def.member_types()
+      && !self.admit_raw_list::<Located>(list.members().len(), MAX_TABLE_ROWS)
+    {
+      return;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::Union, built_in);
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Union);
     raw.members = self.members(def.member_types());
-    raw
+    self.finish_type(raw, description);
   }
 
-  fn enumeration<S>(&mut self, def: &EnumTypeDefinition<S>, built_in: bool) -> RawType
-  where
+  fn enumeration<S>(
+    &mut self,
+    def: &EnumTypeDefinition<S>,
+    description: Option<&StringValue<S>>,
+    built_in: bool,
+  ) where
     S: AsRef<[u8]>,
   {
+    if let Some(values) = def.enum_values_definition()
+      && !self.admit_raw_list::<RawEnumValue>(
+        values.enum_value_definitions().len(),
+        TableLimits::DEFAULT.enum_values,
+      )
+    {
+      return;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::Enum, built_in);
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Enum);
     raw.enum_values = self.enum_values(def.enum_values_definition());
-    raw
+    self.finish_type(raw, description);
   }
 
-  fn input_object<S>(&mut self, def: &InputObjectTypeDefinition<S>, built_in: bool) -> RawType
-  where
+  fn input_object<S>(
+    &mut self,
+    def: &InputObjectTypeDefinition<S>,
+    description: Option<&StringValue<S>>,
+    built_in: bool,
+  ) where
     S: AsRef<[u8]>,
   {
+    if let Some(fields) = def.fields_definition()
+      && !self.admit_raw_list::<RawInput>(
+        fields.input_value_definitions().len(),
+        TableLimits::DEFAULT.inputs,
+      )
+    {
+      return;
+    }
     let name = self.located(def.name());
     let mut raw = RawType::new(name, TypeKind::InputObject, built_in);
     raw.directives = self.directive_uses(def.directives(), DirectiveLocation::InputObject);
     raw.input_fields = self.input_fields(def.fields_definition());
-    raw
+    self.finish_type(raw, description);
   }
 
   fn directive_definition<S>(
@@ -3214,6 +3457,14 @@ impl SchemaBuilder {
   ) where
     S: AsRef<[u8]>,
   {
+    if let Some(arguments) = def.arguments_definition()
+      && !self.admit_raw_list::<RawInput>(
+        arguments.input_value_definitions().len(),
+        TableLimits::DEFAULT.inputs,
+      )
+    {
+      return;
+    }
     let name = self.located(def.name());
     let description = self.describe(description, Head::Named(name.sym));
     let args = match def.arguments_definition() {
@@ -3912,6 +4163,14 @@ impl SchemaBuilder {
           raw.specified_by = self.specified_by(Some(def.directives()), target.sym);
         }
         TypeExtension::Object(def) => {
+          if let Some(list) = def.implements()
+            && !self.admit_raw_list::<Located>(list.interfaces().len(), MAX_TABLE_ROWS)
+          {
+            return;
+          }
+          if !self.admit_fields(def.fields_definition()) {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::Object);
           raw.implements = self.implements(def.implements());
@@ -3919,6 +4178,14 @@ impl SchemaBuilder {
           raw.fields = self.fields(def.fields_definition());
         }
         TypeExtension::Interface(def) => {
+          if let Some(list) = def.implements()
+            && !self.admit_raw_list::<Located>(list.interfaces().len(), MAX_TABLE_ROWS)
+          {
+            return;
+          }
+          if !self.admit_fields(def.fields_definition()) {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::Interface);
           raw.implements = self.implements(def.implements());
@@ -3926,18 +4193,39 @@ impl SchemaBuilder {
           raw.fields = self.fields(def.fields_definition());
         }
         TypeExtension::Union(def) => {
+          if let Some(list) = def.member_types()
+            && !self.admit_raw_list::<Located>(list.members().len(), MAX_TABLE_ROWS)
+          {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::Union);
           raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Union);
           raw.members = self.members(def.member_types());
         }
         TypeExtension::Enum(def) => {
+          if let Some(values) = def.enum_values_definition()
+            && !self.admit_raw_list::<RawEnumValue>(
+              values.enum_value_definitions().len(),
+              TableLimits::DEFAULT.enum_values,
+            )
+          {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::Enum);
           raw.directives = self.directive_uses(def.directives(), DirectiveLocation::Enum);
           raw.enum_values = self.enum_values(def.enum_values_definition());
         }
         TypeExtension::InputObject(def) => {
+          if let Some(fields) = def.fields_definition()
+            && !self.admit_raw_list::<RawInput>(
+              fields.input_value_definitions().len(),
+              TableLimits::DEFAULT.inputs,
+            )
+          {
+            return;
+          }
           raw.target = Some(self.located(def.name()));
           raw.kind = Some(TypeKind::InputObject);
           raw.directives = self.directive_uses(def.directives(), DirectiveLocation::InputObject);
@@ -3987,7 +4275,7 @@ impl SchemaBuilder {
     }
   }
 
-  fn apply_extensions(&mut self) {
+  fn apply_extensions(&mut self, limits: TableLimits) -> Result<(), TableLimitExceeded> {
     // Draft §3.3.2: "The Schema must already be defined." A `schema` definition defines it, and so
     // does omitting one beside an object type named `Query`, which `presume_default_roots` has
     // just made the query root (§3.3.1, Example 41). Decided once, before any extension adds a
@@ -4107,11 +4395,15 @@ impl SchemaBuilder {
       }
 
       let raw = &mut self.types[index];
-      raw.implements.extend(extension.implements);
-      raw.fields.extend(extension.fields);
-      raw.input_fields.extend(extension.input_fields);
-      raw.members.extend(extension.members);
-      raw.enum_values.extend(extension.enum_values);
+      extend_within(&mut raw.implements, extension.implements, MAX_TABLE_ROWS)?;
+      extend_within(&mut raw.fields, extension.fields, limits.fields)?;
+      extend_within(&mut raw.input_fields, extension.input_fields, limits.inputs)?;
+      extend_within(&mut raw.members, extension.members, MAX_TABLE_ROWS)?;
+      extend_within(
+        &mut raw.enum_values,
+        extension.enum_values,
+        limits.enum_values,
+      )?;
       raw.directives.extend(extension.directives);
       // A second `@specifiedBy` is `DuplicateDirectiveUse`, so at most one of the two is written on
       // any schema that builds.
@@ -4119,6 +4411,204 @@ impl SchemaBuilder {
         raw.specified_by = extension.specified_by;
       }
     }
+    Ok(())
+  }
+
+  /// Checks aggregate row-count limits once extensions are merged, before
+  /// [`SchemaBuilder::validate`] runs.
+  ///
+  /// Running this pass up front guarantees two invariants for validation:
+  /// - each type's merged `fields`, `input_fields`, and `enum_values` list has length at most
+  ///   `u32::MAX`, so validation indices (`Positions`, `DeclaredNames`, `required_input_fields`,
+  ///   `coverable`, and `supplied_here`) never wrap a position or collide with `Positions::ABSENT`;
+  /// - schemas whose final fields (including synthetic `__typename`, `__schema`, and `__type`),
+  ///   input values (input-object fields, bounded field and directive arguments, and synthetic
+  ///   `__type(name:)`), enum values, resolved union members, implemented interfaces, or object
+  ///   implementor pairs already exceed their limits refuse before validation or flattening
+  ///   allocates tables proportional to those totals (`compute_closures`, `index_union_members`,
+  ///   `collect_required_input_fields`, `finite_input_objects`,
+  ///   `validate_input_object_default_cycles`, and `flatten`).
+  fn check_table_limits(&self, limits: TableLimits) -> Result<(), TableLimitExceeded> {
+    let mut fields: u64 = 0;
+    let mut composite_types: u64 = 0;
+    let mut input_fields: u64 = 0;
+    let mut enum_values: u64 = 0;
+    let mut members: u64 = 0;
+    let mut raw_interfaces: u64 = 0;
+    let mut raw_implementors: u64 = 0;
+    for raw in &self.types {
+      fields = fields.saturating_add(u64::try_from(raw.fields.len()).unwrap_or(u64::MAX));
+      if raw.kind.is_composite() {
+        composite_types = composite_types.saturating_add(1);
+      }
+      input_fields =
+        input_fields.saturating_add(u64::try_from(raw.input_fields.len()).unwrap_or(u64::MAX));
+      enum_values =
+        enum_values.saturating_add(u64::try_from(raw.enum_values.len()).unwrap_or(u64::MAX));
+      if !raw.members.is_empty() {
+        let resolved = raw
+          .members
+          .iter()
+          .filter(|member| self.type_index(member.sym).is_some())
+          .count();
+        members = members.saturating_add(u64::try_from(resolved).unwrap_or(u64::MAX));
+      }
+      if !raw.implements.is_empty() {
+        let count = u64::try_from(raw.implements.len()).unwrap_or(u64::MAX);
+        raw_interfaces = raw_interfaces.saturating_add(count);
+        if raw.kind == TypeKind::Object {
+          raw_implementors = raw_implementors.saturating_add(count);
+        }
+      }
+    }
+    row_index(fields, limits.fields)?;
+    row_index(input_fields, limits.inputs)?;
+    row_index(enum_values, limits.enum_values)?;
+    row_index(members, limits.members)?;
+    let max_fields = fields.saturating_add(composite_types).saturating_add(2);
+    let max_inputs = input_fields
+      .saturating_add(fields.saturating_mul(u64::from(MAX_FIELD_ARGUMENTS)))
+      .saturating_add(
+        u64::try_from(self.directives.len())
+          .unwrap_or(u64::MAX)
+          .saturating_mul(u64::from(MAX_DIRECTIVE_ARGUMENTS)),
+      )
+      .saturating_add(1);
+    if max_fields > u64::from(limits.fields) || max_inputs > u64::from(limits.inputs) {
+      self.check_final_row_totals(limits)?;
+    }
+    if raw_interfaces > u64::from(limits.interfaces)
+      || raw_implementors > u64::from(limits.implementors)
+    {
+      self.check_interface_limits(limits)?;
+    }
+    Ok(())
+  }
+
+  /// Computes the exact final `fields` and `inputs` row counts — including bounded field and
+  /// directive arguments plus synthetic `__typename`, `__schema`, `__type`, and `__type(name:)`
+  /// rows — before validation or flattening allocates tables proportional to those totals.
+  ///
+  /// Refused argument lists (`Args::Refused`) contribute zero here so an individually over-limit
+  /// list still reaches validation and reports `TooManyFieldArguments` or
+  /// `TooManyDirectiveArguments` when the bounded and synthetic rows fit.
+  #[cold]
+  #[inline(never)]
+  fn check_final_row_totals(&self, limits: TableLimits) -> Result<(), TableLimitExceeded> {
+    let type_id_of = |name: &[u8]| -> TypeId {
+      self
+        .interner
+        .lookup(name)
+        .and_then(|sym| self.type_index(sym))
+        .map(|index| TypeId::new(index as u32))
+        .unwrap_or(UNRESOLVED)
+    };
+    let string_id = type_id_of(b"String");
+    let schema_type_id = type_id_of(b"__Schema");
+    let type_type_id = type_id_of(b"__Type");
+    let typename_sym = self.interner.lookup(builtin::TYPENAME_FIELD.as_bytes());
+    let schema_field_sym = self.interner.lookup(builtin::SCHEMA_FIELD.as_bytes());
+    let type_field_sym = self.interner.lookup(builtin::TYPE_FIELD.as_bytes());
+    let type_arg_sym = self
+      .interner
+      .lookup(builtin::TYPE_FIELD_ARGUMENT.as_bytes());
+    let query_root = self.roots[RootOperation::Query.index()]
+      .and_then(|root| self.type_index(root.sym))
+      .filter(|&index| self.types[index].kind == TypeKind::Object)
+      .map(|index| TypeId::new(index as u32))
+      .unwrap_or(UNRESOLVED);
+
+    let mut total_fields: u64 = 0;
+    let mut total_inputs: u64 = 0;
+    for (index, raw) in self.types.iter().enumerate() {
+      let id = TypeId::new(index as u32);
+      match raw.kind {
+        TypeKind::Object | TypeKind::Interface | TypeKind::Union => {
+          let mut group_fields = u64::try_from(raw.fields.len()).unwrap_or(u64::MAX);
+          for field in &raw.fields {
+            if let Args::Bounded(declared) = field.args.read() {
+              total_inputs =
+                total_inputs.saturating_add(u64::try_from(declared.len()).unwrap_or(u64::MAX));
+              row_index(total_inputs, limits.inputs)?;
+            }
+          }
+          if let (Some(typename), true) = (typename_sym, string_id != UNRESOLVED)
+            && !raw.fields.iter().any(|field| field.name.sym == typename)
+          {
+            group_fields = group_fields.saturating_add(1);
+          }
+          if id == query_root {
+            if let (Some(name), true) = (schema_field_sym, schema_type_id != UNRESOLVED)
+              && !raw.fields.iter().any(|field| field.name.sym == name)
+            {
+              group_fields = group_fields.saturating_add(1);
+            }
+            if let (Some(name), Some(_), true) = (
+              type_field_sym,
+              type_arg_sym,
+              type_type_id != UNRESOLVED && string_id != UNRESOLVED,
+            ) && !raw.fields.iter().any(|field| field.name.sym == name)
+            {
+              group_fields = group_fields.saturating_add(1);
+              total_inputs = total_inputs.saturating_add(1);
+              row_index(total_inputs, limits.inputs)?;
+            }
+          }
+          total_fields = total_fields.saturating_add(group_fields);
+          row_index(total_fields, limits.fields)?;
+        }
+        TypeKind::InputObject => {
+          total_inputs =
+            total_inputs.saturating_add(u64::try_from(raw.input_fields.len()).unwrap_or(u64::MAX));
+          row_index(total_inputs, limits.inputs)?;
+        }
+        _ => {}
+      }
+    }
+    for raw in &self.directives {
+      if let Args::Bounded(declared) = raw.args.read() {
+        total_inputs =
+          total_inputs.saturating_add(u64::try_from(declared.len()).unwrap_or(u64::MAX));
+        row_index(total_inputs, limits.inputs)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Counts distinct resolved `implements` entries per owner using one reusable scratch buffer,
+  /// refusing past `limits.interfaces` or `limits.implementors` before `compute_closures` retains
+  /// every owner's closure.
+  #[cold]
+  #[inline(never)]
+  fn check_interface_limits(&self, limits: TableLimits) -> Result<(), TableLimitExceeded> {
+    let mut interfaces: u64 = 0;
+    let mut implementors: u64 = 0;
+    let mut scratch: Vec<u32> = Vec::new();
+    for (index, raw) in self.types.iter().enumerate() {
+      if raw.implements.is_empty() {
+        continue;
+      }
+      scratch.clear();
+      let self_id = (raw.kind == TypeKind::Interface).then_some(index as u32);
+      for declared in &raw.implements {
+        if let Some(target) = self.type_index(declared.sym) {
+          let target = target as u32;
+          if self_id != Some(target) {
+            scratch.push(target);
+          }
+        }
+      }
+      scratch.sort_unstable();
+      scratch.dedup();
+      let count = u64::try_from(scratch.len()).unwrap_or(u64::MAX);
+      interfaces = interfaces.saturating_add(count);
+      row_index(interfaces, limits.interfaces)?;
+      if raw.kind == TypeKind::Object {
+        implementors = implementors.saturating_add(count);
+        row_index(implementors, limits.implementors)?;
+      }
+    }
+    Ok(())
   }
 
   // -- built-ins ------------------------------------------------------------------------------
@@ -5680,10 +6170,7 @@ impl SchemaBuilder {
             let of_written = Names::over(written.len(), required.len(), |at| written[at].name.sym);
             for &position in required {
               let declared = &model.types[base].input_fields[position as usize];
-              if of_written
-                .first(written.len(), declared.name.sym, |at| written[at].name.sym)
-                .is_some()
-              {
+              if of_written.contains(written.len(), declared.name.sym, |at| written[at].name.sym) {
                 continue;
               }
               let name = model.text(declared.name.sym).to_owned();
@@ -6489,10 +6976,11 @@ impl SchemaBuilder {
     let mut finite = vec![false; count];
     // Per ordinary input object, how many of its links still name an object not known to be
     // finite. A OneOf needs only one of its links, so its count is never read.
-    let mut waiting = vec![0u32; count];
+    let mut waiting = vec![0usize; count];
     // The links grouped by target: the owners of the links into `t` are
-    // `owners[start[t] as usize..start[t + 1] as usize]`.
-    let mut start = vec![0u32; count + 1];
+    // `owners[start[t]..start[t + 1]]`. `usize` rather than `u32` because links summed across all
+    // input objects can exceed `u32::MAX` before `flatten` refuses the `inputs` table.
+    let mut start = vec![0usize; count + 1];
     // Each object is pushed once, as it is found finite.
     let mut ready: Vec<usize> = Vec::with_capacity(objects);
 
@@ -6523,7 +7011,7 @@ impl SchemaBuilder {
     for target in 0..count {
       start[target + 1] += start[target];
     }
-    let mut owners = vec![0u32; start[count] as usize];
+    let mut owners = vec![0u32; start[count]];
     let mut next = start.clone();
     for owner in 0..count {
       if self.types[owner].kind != TypeKind::InputObject {
@@ -6531,14 +7019,14 @@ impl SchemaBuilder {
       }
       for field in &self.types[owner].input_fields {
         if let Some(InputLink { target, .. }) = self.input_link(owner, field.ty.packed) {
-          owners[next[target] as usize] = owner as u32;
+          owners[next[target]] = owner as u32;
           next[target] += 1;
         }
       }
     }
 
     while let Some(target) = ready.pop() {
-      for &owner in &owners[start[target] as usize..start[target + 1] as usize] {
+      for &owner in &owners[start[target]..start[target + 1]] {
         let owner = owner as usize;
         if finite[owner] {
           continue;
@@ -7470,7 +7958,8 @@ impl SchemaBuilder {
 
   // -- flattening -------------------------------------------------------------------------------
 
-  fn flatten(self) -> Result<Schema, SchemaErrors> {
+  fn flatten(self, limits: TableLimits) -> Result<Schema, SchemaErrors> {
+    let limits = limits.clamped();
     // The interner's map is released last of everything `flatten` owns, which is why its slot is
     // declared first. Releasing a `RawValue` allocates, so where the map sits in that teardown is
     // part of the build's allocation timeline, and `smear/tests/validator_allocation.rs` reads
@@ -7498,12 +7987,29 @@ impl SchemaBuilder {
       }
     };
     if symbol_count > MAX_SYMBOLS {
-      return Err(SchemaErrors::new(vec![SchemaError::new(
-        SchemaErrorKind::TooManyNames,
-        "schema",
-        SimpleSpan::default(),
-      )]));
+      return Err(too_many_names());
     }
+
+    let string_id = interner
+      .lookup(b"String")
+      .and_then(id_of)
+      .unwrap_or(UNRESOLVED);
+    let schema_type_id = interner
+      .lookup(b"__Schema")
+      .and_then(id_of)
+      .unwrap_or(UNRESOLVED);
+    let type_type_id = interner
+      .lookup(b"__Type")
+      .and_then(id_of)
+      .unwrap_or(UNRESOLVED);
+    let typename_sym = interner.lookup(builtin::TYPENAME_FIELD.as_bytes());
+    let schema_field_sym = interner.lookup(builtin::SCHEMA_FIELD.as_bytes());
+    let type_field_sym = interner.lookup(builtin::TYPE_FIELD.as_bytes());
+    let type_arg_sym = interner.lookup(builtin::TYPE_FIELD_ARGUMENT.as_bytes());
+
+    let query_root = raw_roots[RootOperation::Query.index()]
+      .and_then(|root| id_of(root.sym))
+      .unwrap_or(UNRESOLVED);
 
     // Object ordinals, in type-id order.
     let mut objects: Vec<TypeId> = Vec::new();
@@ -7605,9 +8111,8 @@ impl SchemaBuilder {
         }
       }
     }
-    for at in 0..raw_types.len() {
-      implementor_base[at + 1] += implementor_base[at];
-    }
+    implementor_prefix_sum(&mut implementor_base, limits.implementors)
+      .map_err(TableLimitExceeded::into_schema_errors)?;
     let mut implementors: Vec<u32> = vec![0; implementor_base[raw_types.len()] as usize];
     {
       let mut cursor = implementor_base.clone();
@@ -7621,27 +8126,6 @@ impl SchemaBuilder {
       }
     }
 
-    let string_id = interner
-      .lookup(b"String")
-      .and_then(id_of)
-      .unwrap_or(UNRESOLVED);
-    let schema_type_id = interner
-      .lookup(b"__Schema")
-      .and_then(id_of)
-      .unwrap_or(UNRESOLVED);
-    let type_type_id = interner
-      .lookup(b"__Type")
-      .and_then(id_of)
-      .unwrap_or(UNRESOLVED);
-    let typename_sym = interner.lookup(builtin::TYPENAME_FIELD.as_bytes());
-    let schema_field_sym = interner.lookup(builtin::SCHEMA_FIELD.as_bytes());
-    let type_field_sym = interner.lookup(builtin::TYPE_FIELD.as_bytes());
-    let type_arg_sym = interner.lookup(builtin::TYPE_FIELD_ARGUMENT.as_bytes());
-
-    let query_root = raw_roots[RootOperation::Query.index()]
-      .and_then(|root| id_of(root.sym))
-      .unwrap_or(UNRESOLVED);
-
     let mut types: Vec<TypeDef> = Vec::with_capacity(raw_types.len());
     let mut type_meta: Vec<TypeMeta> = Vec::with_capacity(raw_types.len());
     let mut fields: Vec<FieldDef> = Vec::new();
@@ -7653,33 +8137,67 @@ impl SchemaBuilder {
     for (index, raw) in raw_types.iter().enumerate() {
       let id = TypeId::new(index as u32);
 
-      let interfaces_range = {
-        let start = interfaces.len() as u32;
+      let interfaces_range = if raw.closure.is_empty() {
+        Range32::EMPTY
+      } else {
+        let range = row_range(interfaces.len(), raw.closure.len(), limits.interfaces)
+          .map_err(TableLimitExceeded::into_schema_errors)?;
+        semantics::interner::reserve_within(
+          &mut interfaces,
+          raw.closure.len(),
+          limits.interfaces as usize,
+        );
         interfaces.extend(raw.closure.iter().map(|i| TypeId::new(*i)));
-        Range32::new(start, interfaces.len() as u32)
+        range
       };
 
-      let members_range = {
-        let start = members.len() as u32;
-        for member in &raw.members {
-          if let Some(target) = id_of(member.sym) {
-            members.push(target);
+      let members_range = if raw.members.is_empty() {
+        Range32::EMPTY
+      } else {
+        let count = raw
+          .members
+          .iter()
+          .filter(|member| id_of(member.sym).is_some())
+          .count();
+        if count == 0 {
+          Range32::EMPTY
+        } else {
+          let range = row_range(members.len(), count, limits.members)
+            .map_err(TableLimitExceeded::into_schema_errors)?;
+          semantics::interner::reserve_within(&mut members, count, limits.members as usize);
+          for member in &raw.members {
+            if let Some(target) = id_of(member.sym) {
+              members.push(target);
+            }
           }
+          range
         }
-        Range32::new(start, members.len() as u32)
       };
 
-      let enum_range = {
-        let start = enum_values.len() as u32;
+      let enum_range = if raw.enum_values.is_empty() {
+        Range32::EMPTY
+      } else {
+        let range = row_range(enum_values.len(), raw.enum_values.len(), limits.enum_values)
+          .map_err(TableLimitExceeded::into_schema_errors)?;
         let mut values: Vec<Sym> = raw.enum_values.iter().map(|value| value.name.sym).collect();
         values.sort_unstable();
+        semantics::interner::reserve_within(
+          &mut enum_values,
+          values.len(),
+          limits.enum_values as usize,
+        );
         enum_values.extend(values);
-        Range32::new(start, enum_values.len() as u32)
+        range
       };
 
       let fields_range = match raw.kind {
         TypeKind::Object | TypeKind::Interface | TypeKind::Union => {
-          let mut rows: Vec<FieldDef> = Vec::with_capacity(raw.fields.len() + 3);
+          let rows_cap = raw
+            .fields
+            .len()
+            .saturating_add(3)
+            .min(limits.fields as usize);
+          let mut rows: Vec<FieldDef> = Vec::with_capacity(rows_cap);
           for field in &raw.fields {
             // Unreachable, and reported rather than assumed. `finish` returns `Err` for any
             // recorded error and an over-limit list records one, so flattening never meets a
@@ -7696,21 +8214,30 @@ impl SchemaBuilder {
                 .in_document(field.name.document),
               ]));
             };
-            let args_start = inputs.len() as u32;
-            let mut args: Vec<InputValueDef> = declared
-              .iter()
-              .map(|arg| InputValueDef::new(arg.name.sym, arg.ty.packed, arg.default))
-              .collect();
-            args.sort_unstable_by_key(|arg| arg.name().get());
-            inputs.extend(args);
-            let args_range = Range32::new(args_start, inputs.len() as u32);
+            let args_range = if declared.is_empty() {
+              Range32::EMPTY
+            } else {
+              let range = row_range(inputs.len(), declared.len(), limits.inputs)
+                .map_err(TableLimitExceeded::into_schema_errors)?;
+              let mut args: Vec<InputValueDef> = declared
+                .iter()
+                .map(|arg| InputValueDef::new(arg.name.sym, arg.ty.packed, arg.default))
+                .collect();
+              args.sort_unstable_by_key(|arg| arg.name().get());
+              semantics::interner::reserve_within(&mut inputs, args.len(), limits.inputs as usize);
+              inputs.extend(args);
+              range
+            };
             rows.push(FieldDef::new(field.name.sym, field.ty.packed, args_range));
           }
 
-          // The meta-fields, on the types draft §4.4 puts them on.
+          // The meta-fields, on the types draft §4.4 puts them on. Check the fields limit before
+          // each push so `rows` never grows past `limits.fields` (or `isize::MAX` on 32-bit).
           if let (Some(typename), true) = (typename_sym, string_id != UNRESOLVED)
             && !rows.iter().any(|row| row.name() == typename)
           {
+            row_range(fields.len(), rows.len().saturating_add(1), limits.fields)
+              .map_err(TableLimitExceeded::into_schema_errors)?;
             let ty = PackedType::named(raw_types[string_id.get() as usize].name.sym, string_id);
             let ty = ty.push_non_null().unwrap_or(ty);
             rows.push(FieldDef::new(typename, ty, Range32::EMPTY));
@@ -7719,6 +8246,8 @@ impl SchemaBuilder {
             if let (Some(name), true) = (schema_field_sym, schema_type_id != UNRESOLVED)
               && !rows.iter().any(|row| row.name() == name)
             {
+              row_range(fields.len(), rows.len().saturating_add(1), limits.fields)
+                .map_err(TableLimitExceeded::into_schema_errors)?;
               let ty = PackedType::named(
                 raw_types[schema_type_id.get() as usize].name.sym,
                 schema_type_id,
@@ -7732,12 +8261,15 @@ impl SchemaBuilder {
               type_type_id != UNRESOLVED && string_id != UNRESOLVED,
             ) && !rows.iter().any(|row| row.name() == name)
             {
-              let args_start = inputs.len() as u32;
+              row_range(fields.len(), rows.len().saturating_add(1), limits.fields)
+                .map_err(TableLimitExceeded::into_schema_errors)?;
+              let args_range = row_range(inputs.len(), 1, limits.inputs)
+                .map_err(TableLimitExceeded::into_schema_errors)?;
               let arg_ty =
                 PackedType::named(raw_types[string_id.get() as usize].name.sym, string_id);
               let arg_ty = arg_ty.push_non_null().unwrap_or(arg_ty);
+              semantics::interner::reserve_within(&mut inputs, 1, limits.inputs as usize);
               inputs.push(InputValueDef::new(arg, arg_ty, DefaultKind::Absent));
-              let args_range = Range32::new(args_start, inputs.len() as u32);
               let ty = PackedType::named(
                 raw_types[type_type_id.get() as usize].name.sym,
                 type_type_id,
@@ -7746,21 +8278,29 @@ impl SchemaBuilder {
             }
           }
 
+          let range = row_range(fields.len(), rows.len(), limits.fields)
+            .map_err(TableLimitExceeded::into_schema_errors)?;
           rows.sort_unstable_by_key(|row| row.name().get());
-          let start = fields.len() as u32;
+          semantics::interner::reserve_within(&mut fields, rows.len(), limits.fields as usize);
           fields.extend(rows);
-          Range32::new(start, fields.len() as u32)
+          range
         }
         TypeKind::InputObject => {
-          let mut rows: Vec<InputValueDef> = raw
-            .input_fields
-            .iter()
-            .map(|field| InputValueDef::new(field.name.sym, field.ty.packed, field.default))
-            .collect();
-          rows.sort_unstable_by_key(|row| row.name().get());
-          let start = inputs.len() as u32;
-          inputs.extend(rows);
-          Range32::new(start, inputs.len() as u32)
+          if raw.input_fields.is_empty() {
+            Range32::EMPTY
+          } else {
+            let range = row_range(inputs.len(), raw.input_fields.len(), limits.inputs)
+              .map_err(TableLimitExceeded::into_schema_errors)?;
+            let mut rows: Vec<InputValueDef> = raw
+              .input_fields
+              .iter()
+              .map(|field| InputValueDef::new(field.name.sym, field.ty.packed, field.default))
+              .collect();
+            rows.sort_unstable_by_key(|row| row.name().get());
+            semantics::interner::reserve_within(&mut inputs, rows.len(), limits.inputs as usize);
+            inputs.extend(rows);
+            range
+          }
         }
         _ => Range32::EMPTY,
       };
@@ -7835,14 +8375,20 @@ impl SchemaBuilder {
           .in_document(raw.name.document),
         ]));
       };
-      let args_start = inputs.len() as u32;
-      let mut args: Vec<InputValueDef> = declared
-        .iter()
-        .map(|arg| InputValueDef::new(arg.name.sym, arg.ty.packed, arg.default))
-        .collect();
-      args.sort_unstable_by_key(|arg| arg.name().get());
-      inputs.extend(args);
-      let args_range = Range32::new(args_start, inputs.len() as u32);
+      let args_range = if declared.is_empty() {
+        Range32::EMPTY
+      } else {
+        let range = row_range(inputs.len(), declared.len(), limits.inputs)
+          .map_err(TableLimitExceeded::into_schema_errors)?;
+        let mut args: Vec<InputValueDef> = declared
+          .iter()
+          .map(|arg| InputValueDef::new(arg.name.sym, arg.ty.packed, arg.default))
+          .collect();
+        args.sort_unstable_by_key(|arg| arg.name().get());
+        semantics::interner::reserve_within(&mut inputs, args.len(), limits.inputs as usize);
+        inputs.extend(args);
+        range
+      };
       directives.push(DirectiveDef::new(
         raw.name.sym,
         raw.locations,
@@ -8008,11 +8554,7 @@ impl SchemaBuilder {
       })
     };
     let Some(index) = index else {
-      return Err(SchemaErrors::new(vec![SchemaError::new(
-        SchemaErrorKind::TooManyNames,
-        "schema",
-        SimpleSpan::default(),
-      )]));
+      return Err(too_many_names());
     };
 
     let roots = [
@@ -8056,6 +8598,79 @@ impl SchemaBuilder {
       default_of: default_of.into_boxed_slice(),
     })
   }
+}
+
+/// Internal zero-sized marker returned when an aggregate table row count or offset exceeds its
+/// stated limit, converted once to [`SchemaErrors`] via [`TableLimitExceeded::into_schema_errors`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TableLimitExceeded;
+
+impl TableLimitExceeded {
+  #[cold]
+  #[inline(never)]
+  fn into_schema_errors(self) -> SchemaErrors {
+    too_many_names()
+  }
+}
+
+/// The typed refusal shared by [`MAX_SYMBOLS`] and the flat aggregate tables' row limits.
+#[cold]
+#[inline(never)]
+fn too_many_names() -> SchemaErrors {
+  SchemaErrors::new(vec![SchemaError::new(
+    SchemaErrorKind::TooManyNames,
+    "schema",
+    SimpleSpan::default(),
+  )])
+}
+
+/// Narrows an aggregate table offset or row count to `u32`, refusing past `limit`.
+///
+/// Every narrowing of an aggregate table's offset or count — fields, input values, implemented
+/// interfaces, union members, enum values, and the implementor prefix sum — routes through this
+/// helper so that no table silently wraps or panics past [`MAX_TABLE_ROWS`].
+#[inline]
+fn row_index(len: u64, limit: u32) -> Result<u32, TableLimitExceeded> {
+  match u32::try_from(len) {
+    Ok(index) if index <= limit => Ok(index),
+    _ => Err(TableLimitExceeded),
+  }
+}
+
+/// Computes the `[start, start + count)` range for a group about to be appended to an aggregate
+/// table, checking both endpoints against `limit` through [`row_index`] before any row is
+/// appended.
+#[inline]
+fn row_range(start: usize, count: usize, limit: u32) -> Result<Range32, TableLimitExceeded> {
+  let start_u64 = u64::try_from(start).unwrap_or(u64::MAX);
+  let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+  let end = row_index(start_u64.saturating_add(count_u64), limit)?;
+  let start = row_index(start_u64, limit)?;
+  Ok(Range32::new(start, end))
+}
+
+/// Appends `src` to `dst`, refusing through [`row_range`] before growing `dst` if the merged
+/// length would pass `limit` or, on a 32-bit target, what one allocation of `T` can hold.
+fn extend_within<T>(dst: &mut Vec<T>, src: Vec<T>, limit: u32) -> Result<(), TableLimitExceeded> {
+  if src.is_empty() {
+    return Ok(());
+  }
+  let cap = limit.min(max_table_rows(core::mem::size_of::<T>()));
+  row_range(dst.len(), src.len(), cap)?;
+  semantics::interner::reserve_within(dst, src.len(), cap as usize);
+  dst.extend(src);
+  Ok(())
+}
+
+/// Turns per-interface implementor counts into exclusive prefix offsets, routing every running
+/// total through [`row_index`] so the prefix sum refuses past `limit` rather than wrapping.
+fn implementor_prefix_sum(counts: &mut [u32], limit: u32) -> Result<(), TableLimitExceeded> {
+  let mut sum: u64 = 0;
+  for slot in counts.iter_mut() {
+    sum = sum.saturating_add(u64::from(*slot));
+    *slot = row_index(sum, limit)?;
+  }
+  Ok(())
 }
 
 /// The position of a name in a field group — a binary search, the group being sorted by symbol.

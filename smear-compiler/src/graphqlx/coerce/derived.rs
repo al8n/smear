@@ -132,7 +132,7 @@ use std::{
 
 use tokora::diagnostic::Location;
 
-use super::{Checked, Coercion, CountKey, OmittedArgument, Owed, OwedValue, Recorded};
+use super::{Checked, Coercion, CountKey, OmittedArgument, Owed, OwedValue, Recorded, UnfitRow};
 use crate::graphqlx::{
   code::schema,
   diagnostic::{DefName, Diagnostic, Excerpt, Message},
@@ -1137,37 +1137,32 @@ impl Coercion<'_, '_, '_> {
     let mut from = start;
     let verdict = loop {
       let verdict = self.check(def, ty, from, end);
-      let Checked::Unfit(row) = verdict else {
+      let Checked::Unfit(unfit) = verdict else {
         break verdict;
       };
-      if !self.owned_row(def, ty, row) {
+      if !self.owned_row(unfit) {
         break verdict;
       }
-      from = (row as usize).saturating_add(1);
+      from = (unfit.row as usize).saturating_add(1);
     };
     self.checked.insert(ty, verdict);
     verdict
   }
 
-  /// Whether the row recorded at `row`, of `def`, is a value whose count against the type it takes
-  /// under `ty` a report owns already. That type was rebuilt, and kept, when the row was checked,
-  /// and is read again for nothing.
-  fn owned_row(&mut self, def: DefId, ty: TyId, row: u32) -> bool {
+  /// Whether the row recorded at `unfit.row` is a value whose count against `unfit.ty` a report
+  /// owns already.
+  fn owned_row(&self, unfit: UnfitRow) -> bool {
     let Some(Recorded {
-      ty: written,
       owed: Owed::Value(OwedValue { tree, .. }),
       ..
-    }) = self.recorded.get(row as usize).copied()
+    }) = self.recorded.get(unfit.row as usize).copied()
     else {
       return false;
     };
-    match self.rebuilt(written, ty, def, false) {
-      Ok(Some(under)) => self.owned_counts.contains(&CountKey {
-        tree,
-        ty: Some(under),
-      }),
-      Ok(None) | Err(_) => false,
-    }
+    self.owned_counts.contains(&CountKey {
+      tree,
+      ty: Some(unfit.ty),
+    })
   }
 
   /// Reports at `at`, an occurrence or an application of `ty`, an instantiation of `user`, the
@@ -1225,7 +1220,7 @@ impl Coercion<'_, '_, '_> {
       return;
     };
     match self.checked.get(&failed.ty).copied() {
-      Some(Checked::Unfit(row)) => self.report_derived_unfit(at, user, failed.def, row, place),
+      Some(Checked::Unfit(unfit)) => self.report_derived_unfit(at, user, failed.def, unfit, place),
       Some(Checked::Stopped(stop)) => self.report_derived_unchecked(at, user, failed.def, stop),
       Some(Checked::Fits) | None => {}
     }
@@ -1250,10 +1245,10 @@ impl Coercion<'_, '_, '_> {
     at: Location,
     user: DefId,
     def: DefId,
-    row: u32,
+    unfit: UnfitRow,
     place: Option<Place>,
   ) {
-    let Some(recorded) = self.recorded.get(row as usize).copied() else {
+    let Some(recorded) = self.recorded.get(unfit.row as usize).copied() else {
       return;
     };
     let used = self.used(user);
@@ -1279,11 +1274,14 @@ impl Coercion<'_, '_, '_> {
         if let Some(derives) = derives {
           report = report.label(derives, DERIVES);
         }
-        self.reporter.report(
-          report
-            .label(Location::new(source, node.span), "this value")
-            .build(),
-        );
+        report = report.label(Location::new(source, node.span), "this value");
+        if let Some(help) = self.suffixed_mismatch_help(CountKey {
+          tree,
+          ty: Some(unfit.ty),
+        }) {
+          report = report.help(help);
+        }
+        self.reporter.report(report.build());
       }
       Owed::Omitted(OmittedArgument {
         application,

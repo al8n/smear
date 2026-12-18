@@ -23,8 +23,8 @@
 //! among the library's own members: a program's spelling is never read.
 //!
 //! It writes no text and interns no name. An extern holds the runs coercion kept for its strings,
-//! so coercion stays the last phase that writes the model's arenas, and the check of them it makes
-//! when it ends covers every text the model keeps. It reports nothing, and nothing recurses: it
+//! so coercion stays the last phase that writes the model's arenas, and the check of them that
+//! follows coercion covers every text the model keeps. It reports nothing, and nothing recurses: it
 //! looks once at each application of each scalar a supplied package defines, and once at each of
 //! that application's arguments, and appends one row for each binding, definition by definition
 //! in id order, each definition's in its applications' order.

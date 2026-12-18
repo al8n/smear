@@ -46,14 +46,16 @@ definition_parser!(
   ArgumentsDefinition<GraphqlSlice<'inp, Src>>,
   [contextual],
   {
-    input_value_definition
+    let Spanned { span, data } = input_value_definition
       .repeated_while::<_, U1>(decide_paren_tail::<Src, Ctx>)
-      .at_least(1)
       .delimited_by_parens()
       .collect_with(Vec::new())
       .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data }| ArgumentsDefinition::new(span, data))
+      .parse_input(inp)?;
+    if data.is_empty() {
+      refuse_empty_delimited(inp, span, SyntacticTokenKind::RParen, Expectation::Name)?;
+    }
+    Ok(ArgumentsDefinition::new(span, data))
   }
 );
 

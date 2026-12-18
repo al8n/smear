@@ -8,9 +8,9 @@ use crate::graphqlx::id::{DefId, MemberId, TyId, ValueId};
 use super::{
   Model,
   table::{
-    VALUE_BOOL, VALUE_BYTES, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL,
-    VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED,
-    ValueRow,
+    VALUE_BOOL, VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST,
+    VALUE_LITERAL, VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE,
+    VALUE_UNRESOLVED, ValueRow,
   },
   ty::Path,
 };
@@ -21,6 +21,8 @@ use super::{
 pub enum LiteralKind {
   /// `true` or `false`.
   Boolean,
+  /// A `char` literal, `'…'`.
+  Char,
   /// A string or a block string.
   String,
   /// A float literal.
@@ -106,6 +108,8 @@ pub enum ValueKind<'a> {
   Null,
   /// `true` or `false`.
   Bool(bool),
+  /// A `char`.
+  Char(char),
   /// An integer, of any width.
   Int(IntValue<'a>),
   /// A float.
@@ -217,7 +221,7 @@ impl<'a> IntValue<'a> {
     self.magnitude
   }
 
-  /// The literal as written.
+  /// The literal as written, suffix included.
   #[inline]
   pub const fn text(&self) -> &'a str {
     self.text
@@ -254,7 +258,7 @@ impl<'a> FloatValue<'a> {
     self.value
   }
 
-  /// The literal as written.
+  /// The literal as written, suffix included.
   #[inline]
   pub const fn text(&self) -> &'a str {
     self.text
@@ -332,6 +336,7 @@ impl<'a> Value<'a> {
     match row.shape {
       VALUE_NULL => ValueKind::Null,
       VALUE_BOOL => ValueKind::Bool(row.payload != 0),
+      VALUE_CHAR => char::from_u32(row.payload).map_or(ValueKind::Unresolved, ValueKind::Char),
       VALUE_INT => {
         let int = &model.ints[row.payload as usize];
         ValueKind::Int(IntValue {

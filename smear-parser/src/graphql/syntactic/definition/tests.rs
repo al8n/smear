@@ -1500,3 +1500,282 @@ fn a_rejected_definition_head_names_the_production_it_expected() {
     assert_eq!(rendered, expected, "{what}");
   }
 }
+
+/// Under an accepting (`Verbose`) emitter, normalized empty-collection and empty-document errors
+/// flow through `inp.emit_error`: recovery continues past empty bodies, earlier lexer errors stay
+/// first in emission order, and unclosed openers / bare closers keep their primary diagnostic
+/// without fabricating a closer token.
+#[test]
+fn empty_collections_and_documents_honor_verbose_emitter_recovery() {
+  use smear_lexer::SyntaxErrorKind;
+  use tokora::{
+    ParserContext,
+    cache::DefaultCache,
+    emitter::{DiagnosticKind, Verbose},
+  };
+
+  type Lx<'inp> = GraphqlLexer<'inp, str>;
+  type Vx<'inp> = ParserContext<
+    'inp,
+    Lx<'inp>,
+    Verbose<GraphqlErrors<&'inp str>, SimpleSpan, GraphQL>,
+    DefaultCache<'inp, Lx<'inp>>,
+    GraphQL,
+  >;
+
+  fn drive_verbose<'inp, O>(
+    mut f: impl for<'c> FnMut(
+      &mut GraphqlInput<'inp, 'c, str, Vx<'inp>>,
+    ) -> Result<O, GraphqlErrors<&'inp str>>,
+    src: &'inp str,
+  ) -> (O, Vec<(SimpleSpan, SyntaxErrorKind)>) {
+    Parser::with_parser_and_context::<'inp, Lx<'inp>, _, Vx<'inp>, _, GraphQL>(
+      |inp: &mut GraphqlInput<'inp, '_, str, Vx<'inp>>| {
+        let out = f(inp)?;
+        let mut recorded = Vec::new();
+        for diag in inp.emitter_ref().diagnostics() {
+          if let DiagnosticKind::Error(errs) = diag.kind() {
+            for err in errs.iter() {
+              recorded.push((err.span(), err.kind()));
+            }
+          }
+        }
+        Ok((out, recorded))
+      },
+      ParserContext::of(Verbose::default()),
+    )
+    .parse_str(src)
+    .expect("Verbose emitter recovers without returning Err")
+  }
+
+  // Empty `{}` inside a multi-definition document records `UnexpectedToken` at `}` and continues
+  // to parse the following definition.
+  let (doc, diags) = drive_verbose(
+    TypeSystemDocument::<_>::graphql,
+    "type A {} type B { f: Int }",
+  );
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(8, 9), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  // `{?}` preserves the lexer error at `1..2` ahead of the empty-collection diagnostic at `2..3`.
+  let (_, diags) = drive_verbose(FieldsDefinition::<_>::graphql, "{?}");
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(1, 2), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(2, 3), SyntaxErrorKind::UnexpectedToken),
+    ]
+  );
+
+  // `?` at a document root preserves the lexer error ahead of the empty-document diagnostic.
+  let (doc, diags) = drive_verbose(TypeSystemDocument::<_>::graphql, "?");
+  assert!(doc.definitions().is_empty());
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(0, 0), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+
+  // Unclosed `{` and bare `}` keep tokora's primary diagnostic without fabricating a closer error.
+  for (source, expected) in [
+    (
+      "{",
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnclosedDelimiter),
+    ),
+    (
+      "   {",
+      (SimpleSpan::new(3, 4), SyntaxErrorKind::UnclosedDelimiter),
+    ),
+    (
+      "}",
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnexpectedToken),
+    ),
+    (
+      "   }",
+      (SimpleSpan::new(3, 4), SyntaxErrorKind::UnexpectedToken),
+    ),
+  ] {
+    let (_, diags) = drive_verbose(FieldsDefinition::<_>::graphql, source);
+    assert_eq!(
+      diags,
+      [expected],
+      "{source:?}: Verbose must keep only its primary diagnostic"
+    );
+  }
+
+  // Adjacent directive locations without `|` are rejected under Fatal and recovered under Verbose,
+  // while a following type definition is left unread.
+  assert_unexpected(
+    drive_str(
+      |inp| DirectiveLocations::<Location>::graphql(inp).map(|_| ()),
+      "FIELD QUERY",
+    ),
+    Expectation::Pipe,
+    Some(SyntacticTokenKind::Identifier),
+  );
+  assert_unexpected(
+    drive_str(
+      |inp| DirectiveDefinition::<_>::graphql(inp).map(|_| ()),
+      "directive @d on FIELD QUERY",
+    ),
+    Expectation::Pipe,
+    Some(SyntacticTokenKind::Identifier),
+  );
+  let (locs, diags) = drive_verbose(DirectiveLocations::<Location>::graphql, "FIELD QUERY");
+  assert_eq!(locs.locations().len(), 2);
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 11));
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(6, 11), SyntaxErrorKind::UnexpectedToken)]
+  );
+  let doc = drive_str(
+    TypeSystemDocument::<_>::graphql,
+    "directive @d on FIELD\ntype T { f: Int }",
+  )
+  .expect("directive followed by a type definition parses cleanly");
+  assert_eq!(doc.definitions().len(), 2);
+
+  // Trailing `|` or missing first location under Verbose leaves a following definition unread
+  // and recovers both definitions in the document with disjoint spans.
+  let (doc, diags) = drive_verbose(
+    TypeSystemDocument::<_>::graphql,
+    "directive @d on FIELD | type B { f: Int }",
+  );
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    *doc.definitions()[0].span::<SimpleSpan>(),
+    SimpleSpan::new(0, 23)
+  );
+  assert_eq!(
+    *doc.definitions()[1].span::<SimpleSpan>(),
+    SimpleSpan::new(24, 41)
+  );
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(24, 28), SyntaxErrorKind::UnexpectedToken)]
+  );
+  let (doc, diags) = drive_verbose(
+    TypeSystemDocument::<_>::graphql,
+    "directive @d on type B { f: Int }",
+  );
+  assert_eq!(doc.definitions().len(), 2);
+  assert_eq!(
+    *doc.definitions()[0].span::<SimpleSpan>(),
+    SimpleSpan::new(0, 15)
+  );
+  assert_eq!(
+    *doc.definitions()[1].span::<SimpleSpan>(),
+    SimpleSpan::new(16, 33)
+  );
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(16, 20), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  // Bare `on`, `on |`, and consecutive pipes recover under Verbose and keep failing under Fatal.
+  let (doc, diags) = drive_verbose(TypeSystemDocument::<_>::graphql, "directive @d on");
+  assert_eq!(doc.definitions().len(), 1);
+  assert_eq!(
+    diags,
+    [(
+      SimpleSpan::new(15, 15),
+      SyntaxErrorKind::UnexpectedEndOfInput
+    )]
+  );
+  let (doc, diags) = drive_verbose(TypeSystemDocument::<_>::graphql, "directive @d on |");
+  assert_eq!(doc.definitions().len(), 1);
+  assert_eq!(
+    diags,
+    [(
+      SimpleSpan::new(17, 17),
+      SyntaxErrorKind::UnexpectedEndOfInput
+    )]
+  );
+
+  assert_unexpected(
+    drive_str(
+      |inp| DirectiveLocations::<Location>::graphql(inp).map(|_| ()),
+      "FIELD | | QUERY",
+    ),
+    Expectation::DirectiveLocation,
+    Some(SyntacticTokenKind::Pipe),
+  );
+  let (locs, diags) = drive_verbose(DirectiveLocations::<Location>::graphql, "FIELD | | QUERY");
+  assert_eq!(locs.locations().len(), 2);
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 15));
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(8, 9), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  let (locs, diags) = drive_verbose(DirectiveLocations::<Location>::graphql, "| | QUERY");
+  assert_eq!(locs.locations().len(), 1);
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 9));
+  assert_eq!(
+    diags,
+    [(SimpleSpan::new(2, 3), SyntaxErrorKind::UnexpectedToken)]
+  );
+
+  // Bounded Verbose recovery must not re-probe malformed EOF suffixes and trip a tight TokenBudget.
+  fn drive_bounded<'inp>(
+    src: &'inp str,
+    budget: usize,
+  ) -> (
+    DirectiveLocations<Location>,
+    Vec<(SimpleSpan, SyntaxErrorKind)>,
+  ) {
+    Parser::with_parser_and_context::<'inp, Lx<'inp>, _, Vx<'inp>, _, GraphQL>(
+      |inp: &mut GraphqlInput<'inp, '_, str, Vx<'inp>>| {
+        let out = DirectiveLocations::<Location>::graphql(inp)?;
+        let mut recorded = Vec::new();
+        for diag in inp.emitter_ref().diagnostics() {
+          if let DiagnosticKind::Error(errs) = diag.kind() {
+            for err in errs.iter() {
+              recorded.push((err.span(), err.kind()));
+            }
+          }
+        }
+        Ok((out, recorded))
+      },
+      ParserContext::of(Verbose::default())
+        .with_token_budget(tokora::input::TokenBudget::with_limitation(budget)),
+    )
+    .parse_str(src)
+    .expect("tight TokenBudget recovers without re-probing EOF")
+  }
+  let (locs, diags) = drive_bounded("|?", 3);
+  assert!(locs.locations().is_empty());
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 1));
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(1, 2), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(1, 1), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+  let (locs, diags) = drive_bounded("FIELD | ?", 3);
+  assert_eq!(locs.locations().len(), 1);
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 7));
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(8, 9), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(7, 7), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+  let (locs, diags) = drive_bounded("?", 1);
+  assert!(locs.locations().is_empty());
+  assert_eq!(*locs.span(), SimpleSpan::new(0, 0));
+  assert_eq!(
+    diags,
+    [
+      (SimpleSpan::new(0, 1), SyntaxErrorKind::UnknownCharacter),
+      (SimpleSpan::new(0, 0), SyntaxErrorKind::UnexpectedEndOfInput),
+    ]
+  );
+}
