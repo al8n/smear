@@ -187,3 +187,120 @@ fn oversized_reservation_returns_none_without_mutating_queue() {
   assert_eq!(tx.bytes(), 4);
   assert_eq!(tx.head(), Transmit::Bytes(b"keep"));
 }
+
+#[test]
+fn partially_drained_run_without_tail_spare_starts_fresh_segment() {
+  let mut tx = TxQueue::new(NonZeroU32::new(262_144).unwrap());
+  let initial = vec![b'A'; 262_144];
+  tx.push_run(&initial);
+
+  let initial_ptr = match tx.head() {
+    Transmit::Bytes(s) => s.as_ptr() as usize,
+    other => panic!("expected head byte run, got {other:?}"),
+  };
+
+  // Drain 1 byte so the head run is partially consumed with zero contiguous tail spare.
+  tx.advance(Advance::Bytes(1)).unwrap();
+  let mut appended = Vec::new();
+
+  // Repeatedly append via both `push_run` and `reserve_run` while draining 1 byte per step:
+  // the partially drained head run must stay in place without shifting, and FIFO order plus
+  // byte accounting must hold across segments.
+  for i in 0..128u8 {
+    let expected_ptr = initial_ptr + 1 + usize::from(i);
+    tx.push_run(&[i]);
+    appended.push(i);
+
+    let mut run = tx.reserve_run(33).unwrap();
+    run.as_mut_slice().fill(i.wrapping_add(1));
+    run.commit(33);
+    appended.extend(core::iter::repeat_n(i.wrapping_add(1), 33));
+
+    match tx.head() {
+      Transmit::Bytes(s) => {
+        assert_eq!(
+          s.as_ptr() as usize,
+          expected_ptr,
+          "appending after partial drain must not shift or reallocate the head run"
+        );
+      }
+      other => panic!("expected head byte run, got {other:?}"),
+    }
+
+    tx.advance(Advance::Bytes(1)).unwrap();
+  }
+
+  let remaining_initial = 262_144 - 1 - 128;
+  assert_eq!(tx.bytes(), remaining_initial + appended.len());
+
+  // Drain the rest of the initial run, then verify all appended bytes arrive in exact FIFO order.
+  match tx.head() {
+    Transmit::Bytes(s) => {
+      assert_eq!(s.len(), remaining_initial);
+      assert!(s.iter().all(|&b| b == b'A'));
+    }
+    other => panic!("expected remaining initial run, got {other:?}"),
+  }
+  tx.advance(Advance::Bytes(remaining_initial)).unwrap();
+
+  let mut drained = Vec::new();
+  while let Transmit::Bytes(chunk) = tx.head() {
+    let len = chunk.len();
+    drained.extend_from_slice(chunk);
+    tx.advance(Advance::Bytes(len)).unwrap();
+  }
+  assert_eq!(drained, appended);
+  assert_eq!(tx.bytes(), 0);
+  assert_eq!(tx.head(), Transmit::Empty);
+  assert!(tx.is_empty());
+
+  // Reproduce the partial-spare reservation case: 32 spare tail bytes + 1 consumed prefix byte
+  // satisfies a 32-byte write in place, while a 33-byte reservation starts a fresh segment
+  // (including clean rollback if dropped uncommitted) without shifting the head run.
+  {
+    let mut run = tx.reserve_run(64).unwrap();
+    run.as_mut_slice()[..32].fill(b'X');
+    run.commit(32);
+  }
+  let spare_head_ptr = match tx.head() {
+    Transmit::Bytes(s) => s.as_ptr() as usize,
+    other => panic!("expected head byte run, got {other:?}"),
+  };
+  tx.advance(Advance::Bytes(1)).unwrap();
+  let after_one_ptr = spare_head_ptr + 1;
+
+  // Dropped 33-byte reservation starts a fresh segment and rolls it back cleanly.
+  {
+    let mut run = tx.reserve_run(33).unwrap();
+    run.as_mut_slice().fill(b'Z');
+  }
+  assert_eq!(tx.bytes(), 31);
+  match tx.head() {
+    Transmit::Bytes(s) => {
+      assert_eq!(s.as_ptr() as usize, after_one_ptr);
+      assert_eq!(s.len(), 31);
+    }
+    other => panic!("expected untouched head byte run, got {other:?}"),
+  }
+
+  // Committed 33-byte reservation goes into a fresh segment without shifting the head run.
+  {
+    let mut run = tx.reserve_run(33).unwrap();
+    run.as_mut_slice().fill(b'Y');
+    run.commit(33);
+  }
+  assert_eq!(tx.bytes(), 64);
+  match tx.head() {
+    Transmit::Bytes(s) => {
+      assert_eq!(s.as_ptr() as usize, after_one_ptr);
+      assert_eq!(s.len(), 31);
+      assert!(s.iter().all(|&b| b == b'X'));
+    }
+    other => panic!("expected head byte run of 31 'X' bytes, got {other:?}"),
+  }
+  tx.advance(Advance::Bytes(31)).unwrap();
+  assert_eq!(tx.head(), Transmit::Bytes(&[b'Y'; 33]));
+  tx.advance(Advance::Bytes(33)).unwrap();
+  assert_eq!(tx.head(), Transmit::Empty);
+  assert!(tx.is_empty());
+}

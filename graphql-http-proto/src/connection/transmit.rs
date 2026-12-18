@@ -165,23 +165,34 @@ impl TxQueue {
     }
   }
 
+  /// Whether `add` bytes can be appended to the tail byte run without triggering an in-place shift
+  /// on a partially drained run (in older `bytes 1.x` releases) or exceeding a representable
+  /// allocation layout.
+  fn can_coalesce_tail(&self, add: usize) -> bool {
+    let Some(Segment::Bytes { buf, consumed }) = self.segments.back() else {
+      return false;
+    };
+    let tail_spare = buf.capacity().saturating_sub(buf.len());
+    if *consumed > 0 && tail_spare < add {
+      return false;
+    }
+    consumed
+      .checked_add(buf.len())
+      .and_then(|used| used.checked_add(add))
+      .is_some_and(layout_fits)
+  }
+
   /// Appends `data` to the tail byte run, or pushes a new byte run when the queue is empty, ends
-  /// with a splice point, or extending the tail run would exceed a representable layout. Empty
-  /// slices are ignored.
+  /// with a splice point, ends with a partially drained run lacking contiguous tail space, or
+  /// extending the tail run would exceed a representable layout. Empty slices are ignored.
   pub(crate) fn push_run(&mut self, data: &[u8]) {
     if data.is_empty() {
       return;
     }
     for chunk in data.chunks(MAX_ALLOC_BYTES) {
-      let can_coalesce = matches!(
-        self.segments.back(),
-        Some(Segment::Bytes { buf, consumed })
-          if consumed
-            .checked_add(buf.len())
-            .and_then(|used| used.checked_add(chunk.len()))
-            .is_some_and(layout_fits)
-      );
-      if can_coalesce && let Some(Segment::Bytes { buf, .. }) = self.segments.back_mut() {
+      if self.can_coalesce_tail(chunk.len())
+        && let Some(Segment::Bytes { buf, .. }) = self.segments.back_mut()
+      {
         buf.extend_from_slice(chunk);
       } else {
         let mut buf = BytesMut::with_capacity(chunk.len());
@@ -193,7 +204,8 @@ impl TxQueue {
   }
 
   /// Reserves `min_bytes` of writable tail space in the tail byte run (or a fresh byte run when
-  /// extending the existing tail would exceed a representable allocation layout).
+  /// the tail run is partially drained without contiguous tail space, or extending it would exceed
+  /// a representable allocation layout).
   ///
   /// Returns `None` without mutating queue state if `min_bytes` cannot fit a safe heap allocation
   /// layout.
@@ -201,15 +213,7 @@ impl TxQueue {
     if !layout_fits(min_bytes) {
       return None;
     }
-    let can_reuse = matches!(
-      self.segments.back(),
-      Some(Segment::Bytes { buf, consumed })
-        if consumed
-          .checked_add(buf.len())
-          .and_then(|used| used.checked_add(min_bytes))
-          .is_some_and(layout_fits)
-    );
-    let pushed_new = !can_reuse;
+    let pushed_new = !self.can_coalesce_tail(min_bytes);
     if pushed_new {
       self.segments.push_back(Segment::Bytes {
         buf: BytesMut::with_capacity(min_bytes),
