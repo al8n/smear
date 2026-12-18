@@ -941,7 +941,9 @@ if [ "$want_icount" -eq 1 ]; then
 import re, sys
 
 nm_path, hits_path = sys.argv[1], sys.argv[2]
-pattern = re.compile(r"<graphql_proto::hold::Borrowed<.* as graphql_proto::hold::sealed::Raw<")
+pattern = re.compile(
+  r"<graphql_proto::hold::Borrowed(?:<.*)? as graphql_proto::hold::sealed::Raw(?:<|>)"
+)
 
 def normalize_rust_legacy(line):
   return (
