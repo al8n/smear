@@ -590,7 +590,7 @@ fn is_token_refusal<Char>(errors: &LexerErrors<Char, LimitExceeded>) -> bool {
 /// Drives a lossless lexer whose token ceiling is spent when it reaches a comment: `before` tokens,
 /// then the ceiling's refusal, whose token must be all of `comment`, then nothing, twice.
 ///
-/// The span is read from the lexer rather than from the error, whose own span is `0..0`.
+/// Both the error's own span and the lexer's span must cover the whole comment.
 fn assert_ceiling_refusal<'a, L, T, Char>(
   mut lexer: L,
   before: usize,
@@ -607,13 +607,21 @@ fn assert_ceiling_refusal<'a, L, T, Char>(
       "{label}: item {item} is not a token"
     );
   }
+  let want = SimpleSpan::new(comment.start, comment.end);
   match lexer.lex() {
-    Some(Err(errors)) => assert!(is_token_refusal(&errors), "{label}: {errors:?}"),
+    Some(Err(errors)) => {
+      assert!(is_token_refusal(&errors), "{label}: {errors:?}");
+      assert_eq!(
+        errors[0].span(),
+        want,
+        "{label}: the refusal's own span is not the whole comment"
+      );
+    }
     other => panic!("{label}: expected the ceiling's refusal, got {other:?}"),
   }
   assert_eq!(
     lexer.span(),
-    SimpleSpan::new(comment.start, comment.end),
+    want,
     "{label}: the refusal is not the whole comment"
   );
   assert!(lexer.lex().is_none(), "{label}: the lexer did not latch");

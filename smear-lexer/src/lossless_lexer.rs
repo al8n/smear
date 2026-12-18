@@ -1,9 +1,12 @@
 //! The lossless lexer both dialects ship, declared once.
 
 use tokora::{
-  Lexer, ReadFrontier, Source, Token,
+  Lexer, ReadFrontier, SimpleSpan, Source, Token,
   lexer::{FromLogos, LogosLexer},
+  state::State,
 };
+
+use crate::error::BadStateError;
 
 /// The lexer behind both dialects' `LosslessLexer` — a newtype over
 /// [`LogosLexer`] that publishes [`Lexer`] and nothing else.
@@ -277,7 +280,9 @@ pub struct LosslessLexer<'inp, T: FromLogos<'inp>>(LogosLexer<'inp, T>);
 impl<'inp, T> Lexer<'inp> for LosslessLexer<'inp, T>
 where
   T: FromLogos<'inp>,
-  LogosLexer<'inp, T>: Lexer<'inp>,
+  LogosLexer<'inp, T>: Lexer<'inp, Token = T, Span = SimpleSpan, Offset = usize>,
+  T::Error:
+    BadStateError<StateError = <<LogosLexer<'inp, T> as Lexer<'inp>>::State as State>::Error>,
 {
   type State = <LogosLexer<'inp, T> as Lexer<'inp>>::State;
   type Source = <LogosLexer<'inp, T> as Lexer<'inp>>::Source;
@@ -336,9 +341,17 @@ where
 
   /// The checked door, and now the **only** door: one post-scan [`check`](Lexer::check) whose
   /// failure latches the adapter. What this newtype buys is that a caller cannot step around it.
+  ///
+  /// When that post-scan check trips, [`LogosLexer`]'s [`lex`](Lexer::lex) builds the error
+  /// through `From<State::Error>`, which carries no span and stamps `0..0`. The offending lexeme's
+  /// span is still in [`span`](Lexer::span), so a tripped refusal is rebuilt through
+  /// [`BadStateError`] with that span before it leaves here.
   #[inline(always)]
   fn lex(&mut self) -> Option<Result<Self::Token, <Self::Token as Token<'inp>>::Error>> {
-    self.0.lex()
+    match self.0.lex() {
+      Some(Err(err)) => Some(Err(position_trip(&self.0, err))),
+      other => other,
+    }
   }
 
   #[inline(always)]
@@ -352,5 +365,30 @@ where
   }
 }
 
+/// Rebuilds a tripped state refusal at `lexer.span()`, leaving ordinary lexical errors untouched.
+///
+/// [`LogosLexer`]'s [`lex`](Lexer::lex) runs one post-scan [`State::check`] and latches on
+/// failure, converting the state error through `From`, which carries no span and mints `0..0`. On
+/// that path `lexer.span()` holds the offending lexeme and `lexer.state().check()` returns the
+/// same refusal, so this replaces the unpositioned error with one positioned at that lexeme.
+/// Ordinary lexical errors arrive with a clean state and pass straight through.
+#[cold]
+#[inline(never)]
+fn position_trip<'inp, T>(lexer: &LogosLexer<'inp, T>, err: T::Error) -> T::Error
+where
+  T: FromLogos<'inp>,
+  LogosLexer<'inp, T>: Lexer<'inp, Token = T, Span = SimpleSpan, Offset = usize>,
+  T::Error:
+    BadStateError<StateError = <<LogosLexer<'inp, T> as Lexer<'inp>>::State as State>::Error>,
+{
+  match lexer.state().check() {
+    Ok(()) => err,
+    Err(state_err) => T::Error::bad_state(lexer.span(), state_err),
+  }
+}
+
 #[cfg(all(test, feature = "packvec_0_1"))]
 mod tests;
+
+#[cfg(test)]
+mod trip_span_tests;
