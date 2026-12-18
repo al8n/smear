@@ -25,7 +25,7 @@ use super::{
   GraphqlError, GraphqlInput, GraphqlLexer, GraphqlSlice, GraphqlToken,
   argument::committed_arguments,
   directive::{directives, directives_after_at},
-  fragment_name, try_name,
+  fragment_name, refuse_empty_delimited, try_name,
 };
 use crate::{
   combinator::{ParseCtx, at, try_colon, try_spread},
@@ -581,25 +581,33 @@ selection_parser!(
   inp,
   SelectionSet<GraphqlSlice<'inp, Src>>,
   {
-    selection
+    let Spanned { span, data } = selection
       .repeated_while::<_, U1>(decide_selection_set_tail::<Src, Ctx>)
-      .at_least(1)
       .delimited_by_braces()
       // `Nested`, by way of `Default`, exactly as the value productions collect theirs: the
       // container is where a selection set's release lives.
       .collect_with(Default::default())
       .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data }| SelectionSet::new(span, data))
+      .parse_input(inp)?;
+    let set = SelectionSet::new(span, data);
+    if set.selections().is_empty() {
+      refuse_empty_delimited(
+        inp,
+        span,
+        SyntacticTokenKind::RBrace,
+        Expectation::Selection,
+      )?;
+    }
+    Ok(set)
   }
 );
 
 selection_parser!(
   /// Parses a nonempty GraphQL selection set (`{ Selection+ }`).
   ///
-  /// The native `at_least(1)` repetition enforces the `+` cardinality. The
-  /// delimiter combinator emits `Unclosed<Brace>` when a real opener has no
-  /// closer.
+  /// An empty `{}` is refused at its `}` against [`Expectation::Selection`],
+  /// matching the lossless layer. The delimiter combinator emits
+  /// `Unclosed<Brace>` when a real opener has no closer.
   ///
   /// See the [GraphQL Selection Sets specification](https://spec.graphql.org/draft/#SelectionSet).
   pub selection_set,
