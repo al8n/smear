@@ -169,7 +169,7 @@ fn def(
   location: Location,
   origin: Origin,
 ) -> DefId {
-  let name = b.intern(name);
+  let name = b.intern(name).expect("name fits");
   b.push_def(module, kind, name, location, origin)
 }
 
@@ -183,7 +183,7 @@ fn member(
   location: Location,
   extent: Location,
 ) -> MemberId {
-  let name = b.intern(name);
+  let name = b.intern(name).expect("name fits");
   b.push_member(owner, contribution, kind, name, location, extent)
 }
 
@@ -197,7 +197,7 @@ fn named(
   ty: TyId,
 ) -> TypeExprId {
   let id = b.push_type_expr(location, non_null);
-  let segment = b.intern(name);
+  let segment = b.intern(name).expect("name fits");
   b.set_type_expr_path(id, PathRoot::Relative, &[segment], location);
   b.resolve_named(id, def);
   b.set_type_expr_ty(id, ty);
@@ -207,7 +207,7 @@ fn named(
 /// Appends a type occurrence whose relative path `name` resolved to nothing.
 fn unresolved(b: &mut ModelBuilder, location: Location, name: &str) -> TypeExprId {
   let id = b.push_type_expr(location, false);
-  let segment = b.intern(name);
+  let segment = b.intern(name).expect("name fits");
   b.set_type_expr_path(id, PathRoot::Relative, &[segment], location);
   id
 }
@@ -243,7 +243,7 @@ fn enum_value(
 ) -> ValueId {
   let id = b.push_value(location, written);
   b.set_enum(id, def, value);
-  let segment = b.intern(name);
+  let segment = b.intern(name).expect("name fits");
   b.set_value_path(id, PathRoot::Relative, &[segment]);
   id
 }
@@ -255,7 +255,7 @@ fn application(
   name: &str,
   path_location: Location,
 ) -> ApplicationId {
-  let segment = b.intern(name);
+  let segment = b.intern(name).expect("name fits");
   b.push_application(location, PathRoot::Relative, &[segment], path_location)
 }
 
@@ -308,22 +308,34 @@ fn fixture() -> Model {
   b.set_integers(GEO, IntegerProvider::numo());
 
   // Modules, by package, then path.
-  assert_eq!(b.push_module(CORE, None, None, ModuleKind::Root), CORE_ROOT);
+  assert_eq!(
+    b.push_module(CORE, None, None, ModuleKind::Root),
+    Some(CORE_ROOT)
+  );
   assert_eq!(
     b.push_module(ALLOC, None, None, ModuleKind::Root),
-    ALLOC_ROOT
+    Some(ALLOC_ROOT)
   );
-  assert_eq!(b.push_module(STD, None, None, ModuleKind::Root), STD_ROOT);
-  assert_eq!(b.push_module(APP, None, None, ModuleKind::Root), APP_ROOT);
+  assert_eq!(
+    b.push_module(STD, None, None, ModuleKind::Root),
+    Some(STD_ROOT)
+  );
+  assert_eq!(
+    b.push_module(APP, None, None, ModuleKind::Root),
+    Some(APP_ROOT)
+  );
   assert_eq!(
     b.push_module(APP, Some(APP_ROOT), Some("media"), ModuleKind::Directory),
-    MEDIA
+    Some(MEDIA)
   );
   assert_eq!(
     b.push_module(APP, Some(MEDIA), Some("vision"), ModuleKind::Inline),
-    VISION
+    Some(VISION)
   );
-  assert_eq!(b.push_module(GEO, None, None, ModuleKind::Root), GEO_ROOT);
+  assert_eq!(
+    b.push_module(GEO, None, None, ModuleKind::Root),
+    Some(GEO_ROOT)
+  );
   b.set_module_declaration(VISION, at(APP_MEDIA, 100, 106), at(APP_MEDIA, 90, 140));
   b.set_module_description(VISION, "Vision.", at(APP_MEDIA, 90, 99));
 
@@ -506,7 +518,7 @@ fn fixture() -> Model {
   b.push_directive_location(CACHE, DirectiveLocation::Object);
   b.push_directive_location(CACHE, DirectiveLocation::FieldDefinition);
   b.set_repeatable(CACHE);
-  let t = b.intern("T");
+  let t = b.intern("T").expect("name fits");
   assert_eq!(b.push_type_param(PAGE, t, at(APP_SCHEMA, 605, 606)), 0);
 
   // Members, owner by owner: direct members by contribution, then each field's arguments.
@@ -554,7 +566,7 @@ fn fixture() -> Model {
       expected
     );
   }
-  let id = b.intern("id");
+  let id = b.intern("id").expect("name fits");
   assert_eq!(
     b.push_argument(
       QUERY_NODE,
@@ -1017,8 +1029,8 @@ fn fixture() -> Model {
   );
   assert_eq!(b.push_value(at(APP_SCHEMA, 1079, 1080), true), V_TYPE);
   b.set_type_value(V_TYPE, POINT);
-  let geo = b.intern("geo");
-  let point = b.intern("Point");
+  let geo = b.intern("geo").expect("name fits");
+  let point = b.intern("Point").expect("name fits");
   b.set_value_path(V_TYPE, PathRoot::Dependency, &[geo, point]);
   assert_eq!(b.push_value(at(APP_SCHEMA, 1081, 1084), true), V_LIST);
   assert_eq!(
@@ -1112,7 +1124,7 @@ fn fixture() -> Model {
   );
 
   // A second name, and one reported error.
-  let int_alias = b.intern("Int");
+  let int_alias = b.intern("Int").expect("name fits");
   b.push_alias(CORE_ROOT, int_alias, I32);
   b.mark(at(APP_SCHEMA, 912, 915));
 
@@ -2244,7 +2256,8 @@ fn second_names(aliases: &[(&str, DefId)]) -> Model {
     ("app", PackageKind::Root, Tier::Std, 2),
   ] {
     let package = b.push_package(name, kind, tier, Layout::Directory, sources);
-    b.push_module(package, None, None, ModuleKind::Root);
+    b.push_module(package, None, None, ModuleKind::Root)
+      .expect("root module");
   }
   // `app`'s root module and its one file, numbered after the built-ins' as in the fixture.
   let (module, file) = (APP_ROOT, 4);
@@ -2260,7 +2273,7 @@ fn second_names(aliases: &[(&str, DefId)]) -> Model {
     );
   }
   for &(name, target) in aliases {
-    let name = b.intern(name);
+    let name = b.intern(name).expect("name fits");
     b.push_alias(module, name, target);
   }
   b.finish()

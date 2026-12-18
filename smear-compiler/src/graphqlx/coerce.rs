@@ -667,12 +667,6 @@ pub(crate) fn coerce(
     coercion.paid, coercion.copied,
     "the copies make exactly the rows they were counted to"
   );
-  let root = sources.package_sources(ROOT);
-  arenas(
-    coercion.builder,
-    coercion.reporter,
-    Location::entire(root.start()),
-  );
 }
 
 /// The built-in definitions coercion keys on, each found by its name in its package's root module.
@@ -5995,23 +5989,4 @@ fn range_help(range: Range) -> String {
   } else {
     format!("it holds the integers from 0 to 2^{width} - 1{except}")
   }
-}
-
-/// Reports, once and at `at`, a spelling the model's arenas could not keep.
-fn arenas(builder: &ModelBuilder, reporter: &mut Reporter, at: Location) {
-  if !builder.arenas_overflowed() {
-    return;
-  }
-  let kind = DiagnosticKind::ResourceLimit;
-  reporter.report(
-    Diagnostic::builder(kind.code(), at)
-      .severity(kind.severity())
-      .message(
-        "the names and texts the model keeps pass the four gigabytes its `u32` offsets address, \
-         so some of the spellings it answers are not the ones written",
-      )
-      .primary_label(kind.title())
-      .help("lower `Limits::max_source_bytes`, or supply less source")
-      .build(),
-  );
 }

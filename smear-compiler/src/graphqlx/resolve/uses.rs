@@ -103,7 +103,7 @@ pub(super) fn resolve<'x>(
 ) {
   let entries: &'x [Entry] = declarations.uses.as_slice();
   let mut start = 0;
-  while start < entries.len() {
+  while start < entries.len() && !names.names_refused() {
     let module = entries[start].module;
     let end = start
       + entries[start..]
@@ -259,7 +259,13 @@ impl<'x> Run<'_, 'x> {
   /// Resolves the module's items, checks what they bind, and reports.
   fn resolve(&mut self, declarations: &'x Declarations<'_, '_>) {
     self.explicit(declarations);
+    if self.names.names_refused() {
+      return;
+    }
     self.globs(declarations);
+    if self.names.names_refused() {
+      return;
+    }
     self.recheck();
     self.collisions();
     self.report();
@@ -272,6 +278,9 @@ impl<'x> Run<'_, 'x> {
     let mut queue: Vec<usize> = (0..self.items.len()).rev().collect();
     let mut waiting: BTreeMap<&'x [u8], Vec<usize>> = BTreeMap::new();
     while let Some(at) = queue.pop() {
+      if self.names.names_refused() {
+        return;
+      }
       let item = &self.items[at];
       if !matches!(item.state, State::Pending) {
         continue;
@@ -288,6 +297,9 @@ impl<'x> Run<'_, 'x> {
         }
       };
       self.apply(declarations, at, found);
+      if self.names.names_refused() {
+        return;
+      }
       for sym in core::mem::take(&mut self.fresh) {
         if let Some(woken) = waiting.remove(self.names.spelling(sym)) {
           queue.extend(woken);
@@ -337,6 +349,9 @@ impl<'x> Run<'_, 'x> {
       rounds += 1;
       for (at, found) in decided {
         self.apply(declarations, at, Some(found));
+        if self.names.names_refused() {
+          return;
+        }
       }
       let fresh: Vec<Sym> = core::mem::take(&mut self.fresh);
       let targets: Vec<ModuleId> = core::mem::take(&mut self.targets);
@@ -728,6 +743,9 @@ impl<'x> Run<'_, 'x> {
       depth: 0,
     }];
     while let Some(frame) = stack.pop() {
+      if self.names.names_refused() {
+        break;
+      }
       let whole = location(source, *frame.tree.span());
       let Some((start, segments)) = self.start(cursor, &frame) else {
         continue;
@@ -1154,7 +1172,9 @@ impl<'x> Run<'_, 'x> {
     at: Location,
     target: Target,
   ) {
-    let sym = self.names.intern(&String::from_utf8_lossy(name));
+    let Some(sym) = self.names.intern(&String::from_utf8_lossy(name)) else {
+      return;
+    };
     self.bind(cursor, namespace, sym, at, target);
   }
 

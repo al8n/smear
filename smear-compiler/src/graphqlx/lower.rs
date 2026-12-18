@@ -264,6 +264,9 @@ pub(crate) fn lower<'p>(
     let def = DefId::new(dense(index));
     let end = run_end(&attached, next, def);
     lowering.definition(declarations, def, declaration, &attached[next..end]);
+    if lowering.builder.names_refused() {
+      return lowering.values;
+    }
     next = end;
   }
   let mut next = 0;
@@ -271,6 +274,9 @@ pub(crate) fn lower<'p>(
     let def = DefId::new(dense(index));
     let end = run_end(&attached, next, def);
     lowering.occurrences(declarations, def, declaration, &attached[next..end]);
+    if lowering.builder.names_refused() {
+      return lowering.values;
+    }
     next = end;
   }
   lowering.schema(declarations, sources.package_sources(ROOT));
@@ -741,6 +747,9 @@ impl Lowering<'_, '_, '_> {
         replaces,
       };
       self.walk(declarations, item, at, Step::Members);
+      if self.builder.names_refused() {
+        return;
+      }
     }
     for extension in attached {
       let contribution = self
@@ -753,6 +762,9 @@ impl Lowering<'_, '_, '_> {
         replaces: false,
       };
       self.walk(declarations, extension.entry.item, at, Step::Members);
+      if self.builder.names_refused() {
+        return;
+      }
     }
     let argument = self.next_member;
     if let Some(item) = declaration.item {
@@ -763,6 +775,9 @@ impl Lowering<'_, '_, '_> {
         replaces,
       };
       self.walk(declarations, item, at, Step::Arguments);
+      if self.builder.names_refused() {
+        return;
+      }
     }
     // Each extension is the contribution after the one before it.
     for (contribution, extension) in (own.saturating_add(1)..).zip(attached) {
@@ -773,6 +788,9 @@ impl Lowering<'_, '_, '_> {
         replaces: false,
       };
       self.walk(declarations, extension.entry.item, at, Step::Arguments);
+      if self.builder.names_refused() {
+        return;
+      }
     }
     self.firsts.push(Firsts { direct, argument });
   }
@@ -826,12 +844,18 @@ impl Lowering<'_, '_, '_> {
         }
         TypeDefinition::Object(object) => {
           self.type_params(at, object.name());
+          if self.builder.names_refused() {
+            return;
+          }
           if let Some(fields) = object.fields_definition() {
             self.fields(at, fields.target().field_definitions());
           }
         }
         TypeDefinition::Interface(interface) => {
           self.type_params(at, interface.name());
+          if self.builder.names_refused() {
+            return;
+          }
           if let Some(fields) = interface.fields_definition() {
             self.fields(at, fields.target().field_definitions());
           }
@@ -843,6 +867,9 @@ impl Lowering<'_, '_, '_> {
         }
         TypeDefinition::Enum(enumeration) => {
           self.type_params(at, enumeration.name());
+          if self.builder.names_refused() {
+            return;
+          }
           if let Some(values) = enumeration.enum_values_definition() {
             self.enum_values(at, values.enum_value_definitions());
           }
@@ -850,6 +877,9 @@ impl Lowering<'_, '_, '_> {
         }
         TypeDefinition::InputObject(input) => {
           self.type_params(at, input.name());
+          if self.builder.names_refused() {
+            return;
+          }
           if let Some(fields) = input.fields_definition() {
             self.input_values(
               at,
@@ -864,6 +894,9 @@ impl Lowering<'_, '_, '_> {
       },
       TypeSystemDefinition::Directive(directive) => {
         self.type_params(at, directive.name());
+        if self.builder.names_refused() {
+          return;
+        }
         for location in directive.locations().target().locations() {
           self
             .builder
@@ -976,6 +1009,9 @@ impl Lowering<'_, '_, '_> {
   /// each field is the next of the ids its definition's direct members noted.
   fn field_arguments<S: AsRef<[u8]>>(&mut self, at: Writer, fields: &[FieldDefinition<S>]) {
     for field in fields {
+      if self.builder.names_refused() {
+        return;
+      }
       let Some(&id) = self.field_ids.get(self.next_field) else {
         return;
       };
@@ -987,7 +1023,9 @@ impl Lowering<'_, '_, '_> {
       self.past_arguments(Declared::Field, field.name(), values, at.source);
       for argument in values {
         let name = argument.name();
-        let sym = self.intern(name);
+        let Some(sym) = self.intern(name) else {
+          return;
+        };
         let member = self.builder.push_argument(
           id,
           sym,
@@ -1013,7 +1051,9 @@ impl Lowering<'_, '_, '_> {
     }
     for parameter in generics.params() {
       let written = parameter.name();
-      let sym = self.intern(written);
+      let Some(sym) = self.intern(written) else {
+        return;
+      };
       self
         .builder
         .push_type_param(at.def, sym, Location::new(at.source, *written.as_span()));
@@ -1034,13 +1074,15 @@ impl Lowering<'_, '_, '_> {
   /// nothing of it is lowered.
   fn fields<S: AsRef<[u8]>>(&mut self, at: Writer, fields: &[FieldDefinition<S>]) {
     for field in fields {
-      let id = self.member(
+      let Some(id) = self.member(
         at,
         MemberKind::Field,
         field.name(),
         *field.span(),
         field.description(),
-      );
+      ) else {
+        return;
+      };
       self.field_ids.push(id);
       if let Some(default) = field.default_value() {
         self.unknown(at.source, *default.span());
@@ -1051,13 +1093,18 @@ impl Lowering<'_, '_, '_> {
   /// The enum values `values`, which `at` writes, as direct members.
   fn enum_values<S: AsRef<[u8]>>(&mut self, at: Writer, values: &[EnumValueDefinition<S>]) {
     for value in values {
-      self.member(
-        at,
-        MemberKind::EnumValue,
-        value.value(),
-        *value.span(),
-        value.description(),
-      );
+      if self
+        .member(
+          at,
+          MemberKind::EnumValue,
+          value.value(),
+          *value.span(),
+          value.description(),
+        )
+        .is_none()
+      {
+        return;
+      }
     }
   }
 
@@ -1070,7 +1117,12 @@ impl Lowering<'_, '_, '_> {
     values: &[InputValueDefinition<S>],
   ) {
     for value in values {
-      self.member(at, kind, value.name(), *value.span(), value.description());
+      if self
+        .member(at, kind, value.name(), *value.span(), value.description())
+        .is_none()
+      {
+        return;
+      }
     }
   }
 
@@ -1084,8 +1136,8 @@ impl Lowering<'_, '_, '_> {
     name: &Name<S>,
     extent: SimpleSpan,
     description: Option<&StringValue<S>>,
-  ) -> MemberId {
-    let sym = self.intern(name);
+  ) -> Option<MemberId> {
+    let sym = self.intern(name)?;
     let member = self.builder.push_member(
       at.def,
       at.contribution,
@@ -1099,7 +1151,7 @@ impl Lowering<'_, '_, '_> {
       self.arguments.entry((at.def, sym)).or_insert(member);
     }
     self.describe(member, at.source, description);
-    member
+    Some(member)
   }
 
   /// Gives `member` its description, written in the source `source`, cooked: none when none is
@@ -1124,8 +1176,9 @@ impl Lowering<'_, '_, '_> {
     }
   }
 
-  /// The symbol of `name`'s spelling, each sequence of it that is not UTF-8 replaced by U+FFFD.
-  fn intern<S: AsRef<[u8]>>(&mut self, name: &Name<S>) -> Sym {
+  /// The symbol of `name`'s spelling, each sequence of it that is not UTF-8 replaced by U+FFFD, or
+  /// `None` once the name arena has refused.
+  fn intern<S: AsRef<[u8]>>(&mut self, name: &Name<S>) -> Option<Sym> {
     self
       .builder
       .intern(&String::from_utf8_lossy(name.source().as_ref()))
@@ -1199,6 +1252,9 @@ impl Lowering<'_, '_, '_> {
           },
         };
         self.visit(declarations, part, step);
+        if self.builder.names_refused() {
+          return;
+        }
       }
     }
   }
@@ -1275,10 +1331,15 @@ impl Lowering<'_, '_, '_> {
       Occurrences::Implements => {
         if let Some(implements) = shape.implements {
           for interface in implements.interfaces() {
-            let entry = self.type_path(part.site, interface, Position::Implements);
+            let Some(entry) = self.type_path(part.site, interface, Position::Implements) else {
+              return;
+            };
             self
               .builder
               .push_implements(part.def, part.contribution, entry);
+            if self.builder.names_refused() {
+              return;
+            }
           }
         }
       }
@@ -1286,16 +1347,21 @@ impl Lowering<'_, '_, '_> {
         for member in shape.union_members {
           match member {
             Type::Path(path) if !path.required() => {
-              let entry = self.path_with_arguments(
+              let Some(entry) = self.path_with_arguments(
                 part.site,
                 *path.span(),
                 path.path(),
                 path.type_generics().map(|generics| generics.params()),
                 Position::UnionMember,
-              );
+              ) else {
+                return;
+              };
               self
                 .builder
                 .push_union_member(part.def, part.contribution, entry);
+              if self.builder.names_refused() {
+                return;
+              }
             }
             // A list member, or a member written with `!`, has no meaning yet: it is reported where
             // it is written, and nothing of it is lowered.
@@ -1306,10 +1372,15 @@ impl Lowering<'_, '_, '_> {
       Occurrences::Applications => {
         if let Some(directives) = shape.directives {
           for directive in directives.directives() {
-            let application = self.application(part.site, directive);
+            let Some(application) = self.application(part.site, directive) else {
+              return;
+            };
             self
               .builder
               .push_def_application(part.def, part.contribution, application);
+            if self.builder.names_refused() {
+              return;
+            }
           }
         }
       }
@@ -1539,7 +1610,9 @@ impl Lowering<'_, '_, '_> {
         let mut names: Vec<(Sym, Location)> = Vec::with_capacity(list.params().len());
         for parameter in list.params() {
           let name = parameter.name();
-          let sym = self.intern(name);
+          let Some(sym) = self.intern(name) else {
+            return;
+          };
           names.push((sym, Location::new(source, *name.as_span())));
         }
         self
@@ -1569,10 +1642,15 @@ impl Lowering<'_, '_, '_> {
     {
       for (index, parameter) in generics.params().iter().enumerate() {
         if let Some(default) = parameter.default() {
-          let ty = self.ty(part.site, default, Position::Type);
+          let Some(ty) = self.ty(part.site, default, Position::Type) else {
+            return;
+          };
           self
             .builder
             .set_type_param_default(part.def, dense(index), ty);
+          if self.builder.names_refused() {
+            return;
+          }
         }
       }
     }
@@ -1608,11 +1686,16 @@ impl Lowering<'_, '_, '_> {
         };
       let location = Location::new(source, *predicate.span());
       for bound in predicate.bounds() {
-        let interface = self.type_path(part.site, bound, Position::Type);
-        self.bound_interface(interface);
+        let Some(interface) = self.type_path(part.site, bound, Position::Type) else {
+          return;
+        };
         self
           .builder
           .push_bound(part.def, parameter, interface, location);
+        if self.builder.names_refused() {
+          return;
+        }
+        self.bound_interface(interface);
       }
     }
   }
@@ -1621,22 +1704,42 @@ impl Lowering<'_, '_, '_> {
   /// member's type, default and applications, and right after a field's, each of its arguments'.
   fn member_occurrences<S: AsRef<[u8]>>(&mut self, site: Site<'_>, shape: &Shape<'_, S>) {
     for field in shape.fields {
+      if self.builder.names_refused() {
+        return;
+      }
       let member = self.next_direct();
-      let ty = self.ty(site, field.ty(), Position::Type);
+      let Some(ty) = self.ty(site, field.ty(), Position::Type) else {
+        return;
+      };
       self.builder.set_member_type(member, ty);
+      if self.builder.names_refused() {
+        return;
+      }
       self.member_applications(site, member, field.directives());
+      if self.builder.names_refused() {
+        return;
+      }
       if let Some(arguments) = field.arguments_definition() {
         for argument in arguments.input_value_definitions() {
+          if self.builder.names_refused() {
+            return;
+          }
           let member = self.next_argument();
           self.input_value(site, member, argument);
         }
       }
     }
     for value in shape.input_values {
+      if self.builder.names_refused() {
+        return;
+      }
       let member = self.next_direct();
       self.input_value(site, member, value);
     }
     for value in shape.enum_values {
+      if self.builder.names_refused() {
+        return;
+      }
       let member = self.next_direct();
       self.member_applications(site, member, value.directives());
     }
@@ -1650,10 +1753,17 @@ impl Lowering<'_, '_, '_> {
     member: MemberId,
     value: &InputValueDefinition<S>,
   ) {
-    let ty = self.ty(site, value.ty(), Position::Type);
+    let Some(ty) = self.ty(site, value.ty(), Position::Type) else {
+      return;
+    };
     self.builder.set_member_type(member, ty);
+    if self.builder.names_refused() {
+      return;
+    }
     if let Some(default) = value.default_value() {
-      let tree = self.value(site, default.value());
+      let Some(tree) = self.value(site, default.value()) else {
+        return;
+      };
       self.values.defaults.insert(member, tree);
     }
     self.member_applications(site, member, value.directives());
@@ -1670,25 +1780,35 @@ impl Lowering<'_, '_, '_> {
       return;
     };
     for directive in directives.directives() {
-      let application = self.application(site, directive);
+      let Some(application) = self.application(site, directive) else {
+        return;
+      };
       self.builder.push_member_application(member, application);
+      if self.builder.names_refused() {
+        return;
+      }
     }
   }
 
   /// Lowers the application `directive`, written where `site` says: itself, and, once its
   /// directive resolves, its type arguments, then its arguments. One whose directive names nothing
-  /// keeps its path, and nothing written inside it is lowered. Answers its id.
+  /// keeps its path, and nothing written inside it is lowered. Answers its id, or `None` when the
+  /// name arena refused the directive's own path before the application was pushed.
   fn application<S: AsRef<[u8]>>(
     &mut self,
     site: Site<'_>,
     directive: &ConstDirective<S>,
-  ) -> ApplicationId {
+  ) -> Option<ApplicationId> {
     let source = site.source.get();
     let name = directive.name();
     let path = name.path();
     // A root of a kind lowering does not know is recorded as none: name resolution reports it,
     // as `unknown-item`, and leaves the application unresolved.
-    let root = self.written_path(path).unwrap_or(PathRoot::Relative);
+    let root = self.written_path(path);
+    if self.builder.names_refused() {
+      return None;
+    }
+    let root = root.unwrap_or(PathRoot::Relative);
     let application = self.builder.push_application(
       Location::new(source, *directive.span()),
       root,
@@ -1710,14 +1830,19 @@ impl Lowering<'_, '_, '_> {
       // Name resolution has reported a path that names nothing; a directive is wanted, which no
       // type, module or parameter is.
       Resolved::NonZero(_) | Resolved::Module(_) | Resolved::Param(_) | Resolved::Unresolved => {
-        return application;
+        return Some(application);
       }
     };
     self.builder.resolve_application(application, def);
     if let Some(generics) = name.type_generics() {
       let from = self.type_args.len();
       for argument in generics.params() {
-        let argument = self.ty(site, argument, Position::Type);
+        if self.builder.names_refused() {
+          break;
+        }
+        let Some(argument) = self.ty(site, argument, Position::Type) else {
+          break;
+        };
         self.type_args.push(argument);
       }
       self
@@ -1725,10 +1850,12 @@ impl Lowering<'_, '_, '_> {
         .set_application_type_args(application, self.type_args.get(from..).unwrap_or_default());
       self.type_args.truncate(from);
     }
-    if let Some(arguments) = directive.arguments() {
+    if !self.builder.names_refused()
+      && let Some(arguments) = directive.arguments()
+    {
       self.application_arguments(site, application, def, path, arguments.arguments());
     }
-    application
+    Some(application)
   }
 
   /// The arguments `written`, where `site` says, of `application`, whose directive is
@@ -1764,7 +1891,9 @@ impl Lowering<'_, '_, '_> {
     // A stable sort: two of one name keep their written order.
     kept.sort_by_key(|&(member, _, _): &(MemberId, Location, &ConstInputValue<S>)| member);
     for (member, at, value) in kept {
-      let tree = self.value(site, value);
+      let Some(tree) = self.value(site, value) else {
+        return;
+      };
       self.values.arguments.push(RawArgument {
         application,
         argument: member,
@@ -1822,12 +1951,15 @@ impl Lowering<'_, '_, '_> {
   /// A supplied package's value is charged its literals first, all of them, as [`literals`] counts
   /// them: one whose literals are more than `Limits::max_values` has left is refused whole, as
   /// [`refused_value`](Self::refused_value) says, and none of it is read.
-  fn value<S: AsRef<[u8]>>(&mut self, site: Site<'_>, value: &ConstInputValue<S>) -> u32 {
+  fn value<S: AsRef<[u8]>>(&mut self, site: Site<'_>, value: &ConstInputValue<S>) -> Option<u32> {
+    if self.builder.names_refused() {
+      return None;
+    }
     let source = site.source.get();
     let charged = if source >= self.supplied {
       let left = self.values.budget.left();
       let Some(count) = literals(value, left) else {
-        return self.refused_value(site, value, left);
+        return Some(self.refused_value(site, value, left));
       };
       self.values.budget.take(count);
       Some(count)
@@ -1874,6 +2006,9 @@ impl Lowering<'_, '_, '_> {
         ConstInputValue::Enum(path) => {
           let path = path.source();
           let written = self.written_path(path);
+          if self.builder.names_refused() {
+            return None;
+          }
           // `PathRoot` is `#[non_exhaustive]`: a root of a kind lowering does not know is reported,
           // and the path is kept without it.
           if written.is_none() {
@@ -1986,7 +2121,7 @@ impl Lowering<'_, '_, '_> {
         "a value reads exactly the literals it was charged for"
       );
     }
-    self.values.push_tree(root, source, site.module)
+    Some(self.values.push_tree(root, source, site.module))
   }
 
   /// The tree of `value`, written where `site` says, whose literals are more than the `left` that
@@ -2029,20 +2164,33 @@ impl Lowering<'_, '_, '_> {
   /// Lowers the written type `ty`, standing at `position`, where `site` says: one occurrence for
   /// each type written, each before what it nests, its arguments in order and each with everything
   /// it nests before the next. Answers the outermost.
-  fn ty<S: AsRef<[u8]>>(&mut self, site: Site<'_>, ty: &Type<S>, position: Position) -> TypeExprId {
+  fn ty<S: AsRef<[u8]>>(
+    &mut self,
+    site: Site<'_>,
+    ty: &Type<S>,
+    position: Position,
+  ) -> Option<TypeExprId> {
+    if self.builder.names_refused() {
+      return None;
+    }
     self.past_wrappers(site, ty);
-    let root = self.occurrence(site, ty, position);
+    let root = self.occurrence(site, ty, position)?;
     let mut pending: Vec<Pending<'_, S>> = Vec::new();
     nested(ty, root, self.type_args.len(), &mut pending);
     while let Some(next) = pending.pop() {
       match next {
         Pending::Type(PendingType { ty, list }) => {
+          if self.builder.names_refused() {
+            continue;
+          }
           // A type argument starts a chain of its own, counted where it is written; a list's
           // element is part of its list's chain.
           if list.is_none() {
             self.past_wrappers(site, ty);
           }
-          let id = self.occurrence(site, ty, Position::Type);
+          let Some(id) = self.occurrence(site, ty, Position::Type) else {
+            continue;
+          };
           match list {
             Some(list) => self.builder.set_type_expr_list(list, id),
             None => self.type_args.push(id),
@@ -2057,7 +2205,7 @@ impl Lowering<'_, '_, '_> {
         }
       }
     }
-    root
+    Some(root)
   }
 
   /// Reports, once, the field or directive `name`, whose `arguments` the source `source` writes,
@@ -2144,30 +2292,44 @@ impl Lowering<'_, '_, '_> {
   }
 
   /// Appends the occurrence `ty`, standing at `position` where `site` says, and resolves its path:
-  /// what it nests is the caller's.
+  /// what it nests is the caller's. Answers `None` when the name arena refused `ty`'s path before
+  /// the occurrence was pushed.
   fn occurrence<S: AsRef<[u8]>>(
     &mut self,
     site: Site<'_>,
     ty: &Type<S>,
     position: Position,
-  ) -> TypeExprId {
+  ) -> Option<TypeExprId> {
+    let resolved = match ty {
+      Type::Path(path) => {
+        // A root of a kind lowering does not know is recorded as none: name resolution reports it,
+        // as `unknown-item`, and leaves the occurrence unresolved.
+        let root = self.written_path(path.path());
+        if self.builder.names_refused() {
+          return None;
+        }
+        Some((root.unwrap_or(PathRoot::Relative), path.path()))
+      }
+      _ => None,
+    };
     let id = self
       .builder
       .push_type_expr(Location::new(site.source.get(), *ty.span()), ty.required());
-    if let Type::Path(path) = ty {
-      self.path(site, id, path.path(), position);
+    if let Some((root, path)) = resolved {
+      self.finish_path(site, id, root, path, position);
     }
-    id
+    Some(id)
   }
 
   /// Lowers a written path with type arguments, which is never non-null: an `implements` entry, a
   /// union member, a bound or a root operation's type, standing at `position` where `site` says.
+  /// Answers `None` when the name arena refused the outer path before the occurrence was pushed.
   fn type_path<S: AsRef<[u8]>>(
     &mut self,
     site: Site<'_>,
     path: &TypePath<S>,
     position: Position,
-  ) -> TypeExprId {
+  ) -> Option<TypeExprId> {
     self.path_with_arguments(
       site,
       *path.span(),
@@ -2179,7 +2341,8 @@ impl Lowering<'_, '_, '_> {
 
   /// Lowers the path `path`, written over `span` with the type arguments `arguments`, as an
   /// occurrence that is never non-null: [`Self::type_path`]'s, and a union member's that is a path
-  /// written with no `!`.
+  /// written with no `!`. Answers `None` when the name arena refused `path` before the occurrence
+  /// was pushed.
   fn path_with_arguments<S: AsRef<[u8]>>(
     &mut self,
     site: Site<'_>,
@@ -2187,15 +2350,24 @@ impl Lowering<'_, '_, '_> {
     path: &Path<S>,
     arguments: Option<&[Type<S>]>,
     position: Position,
-  ) -> TypeExprId {
+  ) -> Option<TypeExprId> {
+    let root = self.written_path(path);
+    if self.builder.names_refused() {
+      return None;
+    }
     let id = self
       .builder
       .push_type_expr(Location::new(site.source.get(), span), false);
-    self.path(site, id, path, position);
+    self.finish_path(site, id, root.unwrap_or(PathRoot::Relative), path, position);
     if let Some(arguments) = arguments {
       let from = self.type_args.len();
       for argument in arguments {
-        let argument = self.ty(site, argument, Position::Type);
+        if self.builder.names_refused() {
+          break;
+        }
+        let Some(argument) = self.ty(site, argument, Position::Type) else {
+          break;
+        };
         self.type_args.push(argument);
       }
       self
@@ -2203,21 +2375,19 @@ impl Lowering<'_, '_, '_> {
         .set_type_expr_args(id, self.type_args.get(from..).unwrap_or_default());
       self.type_args.truncate(from);
     }
-    id
+    Some(id)
   }
 
-  /// Records `path`, which the occurrence `id` writes, as written, and resolves it once, standing
-  /// at `position` where `site` says.
-  fn path<S: AsRef<[u8]>>(
+  /// Records `path`, whose segments are already interned in `self.segments` under `root`, on `id`,
+  /// and resolves it once, standing at `position` where `site` says.
+  fn finish_path<S: AsRef<[u8]>>(
     &mut self,
     site: Site<'_>,
     id: TypeExprId,
+    root: PathRoot,
     path: &Path<S>,
     position: Position,
   ) {
-    // A root of a kind lowering does not know is recorded as none: name resolution reports it,
-    // as `unknown-item`, and leaves the occurrence unresolved.
-    let root = self.written_path(path).unwrap_or(PathRoot::Relative);
     self.builder.set_type_expr_path(
       id,
       root,
@@ -2259,11 +2429,15 @@ impl Lowering<'_, '_, '_> {
 
   /// Interns `path`'s segments into `segments`, as written, and answers its root as the model
   /// records it: `None` for a root of a kind lowering does not know, which the caller reports or
-  /// leaves to name resolution.
+  /// leaves to name resolution, or when the name arena refused a segment (leaving `segments`
+  /// empty).
   fn written_path<S: AsRef<[u8]>>(&mut self, path: &Path<S>) -> Option<PathRoot> {
     self.segments.clear();
     for segment in path.segments() {
-      let sym = self.intern(segment);
+      let Some(sym) = self.intern(segment) else {
+        self.segments.clear();
+        return None;
+      };
       self.segments.push(sym);
     }
     match path.root() {
@@ -2443,6 +2617,9 @@ impl Lowering<'_, '_, '_> {
       RootOperation::Subscription,
     ];
     for (operation, slot) in operations.into_iter().zip(kept) {
+      if self.builder.names_refused() {
+        return;
+      }
       match slot {
         Some(Kept::Written(WrittenKept { part, index, .. })) => {
           if let Some(written) = parts.get(part)
@@ -2459,6 +2636,9 @@ impl Lowering<'_, '_, '_> {
     }
 
     for (index, part) in parts.iter().enumerate() {
+      if self.builder.names_refused() {
+        return;
+      }
       if gives(part, index, first, root) {
         self.schema_applications(declarations, part.entry, part.contribution);
       }
@@ -2595,7 +2775,7 @@ impl Lowering<'_, '_, '_> {
       source: entry.item.source,
       params: &[],
     };
-    Some(self.type_path(site, root.name(), Position::RootOperation))
+    self.type_path(site, root.name(), Position::RootOperation)
   }
 
   /// Lowers the applications the schema item `entry`, the schema's contribution `contribution`,
@@ -2637,10 +2817,15 @@ impl Lowering<'_, '_, '_> {
       params: &[],
     };
     for directive in directives.directives() {
-      let application = self.application(site, directive);
+      let Some(application) = self.application(site, directive) else {
+        return;
+      };
       self
         .builder
         .push_schema_application(contribution, application);
+      if self.builder.names_refused() {
+        return;
+      }
     }
   }
 

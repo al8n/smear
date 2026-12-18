@@ -76,6 +76,8 @@ pub(crate) struct Bytes(Run);
 use std::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
 use crate::kernel::interner::{Interner, InternerParts, Symbol};
+#[cfg(test)]
+use crate::kernel::interner::{MAX_ARENA_BYTES, MAX_ARENA_SYMBOLS};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
@@ -126,6 +128,14 @@ pub struct ModelBuilder {
   model: Model,
   /// The name arena while it grows. The finished model keeps its spellings and spans.
   names: Interner<Sym>,
+  /// The most bytes the name arena may hold: [`MAX_ARENA_BYTES`], lowered only by tests standing
+  /// at the boundary.
+  #[cfg(test)]
+  name_max_bytes: u32,
+  /// The most distinct spellings the name arena may hold: [`MAX_ARENA_SYMBOLS`], lowered only by
+  /// tests standing at the boundary.
+  #[cfg(test)]
+  name_max_symbols: u32,
   /// Every type interned so far, keyed by its shape as words: see `intern_type`.
   types: BTreeMap<Box<[u32]>, TyId>,
   /// Every closed instantiation added, in any order: sorted into runs when the model is finished.
@@ -144,6 +154,10 @@ impl Default for ModelBuilder {
     Self {
       model: Model::empty(),
       names: Interner::default(),
+      #[cfg(test)]
+      name_max_bytes: MAX_ARENA_BYTES,
+      #[cfg(test)]
+      name_max_symbols: MAX_ARENA_SYMBOLS,
       types: BTreeMap::new(),
       instantiations: Vec::new(),
       marks: Vec::new(),
@@ -204,18 +218,20 @@ impl ModelBuilder {
   }
 
   /// Appends a module of `package`, of `kind`: its root module when `parent` and `name` are
-  /// `None`, and otherwise the module `name` inside `parent`.
+  /// `None`, and otherwise the module `name` inside `parent`. Answers `None` when the name arena
+  /// refuses `name` (or has already refused), committing neither the module nor any path segment.
   ///
   /// Modules are appended in id order: package by package, each package's root module first, then
   /// by path, compared segment by segment, each segment bytewise, so a module comes before its
-  /// descendants.
+  /// descendants. A root module interns no name and succeeds even after a name refusal so every
+  /// package can hold its root module.
   pub fn push_module(
     &mut self,
     package: PackageId,
     parent: Option<ModuleId>,
     name: Option<&str>,
     kind: ModuleKind,
-  ) -> ModuleId {
+  ) -> Option<ModuleId> {
     let id = ModuleId::new(dense(self.model.modules.len()));
     debug_assert_eq!(
       parent.is_none(),
@@ -224,7 +240,7 @@ impl ModelBuilder {
     );
     let path = match (parent, name) {
       (Some(parent), Some(name)) => {
-        let segment = self.names.intern(name.as_bytes());
+        let segment = self.intern(name)?;
         let inherited = self.model.modules[parent.get() as usize].path;
         let start = dense(self.model.paths.len());
         self
@@ -258,7 +274,7 @@ impl ModelBuilder {
       defs: IdRange::new(0, 0),
       children: Run::default(),
     });
-    id
+    Some(id)
   }
 
   /// Records the inline `mod` that declares `module`: where it names the module, `location`, and
@@ -276,14 +292,54 @@ impl ModelBuilder {
     self.model.modules[module.get() as usize].description = Some(description);
   }
 
-  /// Interns `name`: the symbol it already has, or a new one.
+  /// Interns `name`: the symbol it already has, or a new one; `None` when the name arena refuses
+  /// it at its stated limit (byte ceiling, symbol ceiling, or what one allocation can hold) or has
+  /// already refused an earlier spelling.
+  ///
+  /// The first refusal is terminal: once the arena has refused, every later call answers `None`
+  /// without growing the arena, even for a spelling already interned, so no refusal placeholder —
+  /// empty or aliasing symbol 0 when the symbol space is full — is ever handed out or committed.
   ///
   /// Symbols are numbered in the order the analysis first interns them, phase by phase: the
   /// module tree, the declarations, the names `use` items bind, then lowering, each phase in its
   /// own order. That order is a function of the program alone, never of the order its files and
   /// dependencies are passed in, and it is not an order over spellings.
-  pub fn intern(&mut self, name: &str) -> Sym {
-    self.names.intern(name.as_bytes())
+  pub fn intern(&mut self, name: &str) -> Option<Sym> {
+    if self.names.refused().is_some() {
+      return None;
+    }
+    #[cfg(not(test))]
+    let sym = self.names.intern(name.as_bytes());
+    #[cfg(test)]
+    let sym = self
+      .names
+      .intern_within(name.as_bytes(), self.name_max_bytes, self.name_max_symbols);
+    self.names.refused().is_none().then_some(sym)
+  }
+
+  /// Whether the name arena has refused a spelling at its stated limit.
+  #[inline]
+  pub(crate) fn names_refused(&self) -> bool {
+    self.names.refused().is_some()
+  }
+
+  /// Lowers the name arena's byte and symbol ceilings so tests can stand at either boundary.
+  #[cfg(test)]
+  pub(crate) fn set_name_limits(&mut self, max_bytes: u32, max_symbols: u32) {
+    self.name_max_bytes = max_bytes;
+    self.name_max_symbols = max_symbols;
+  }
+
+  /// The test-configured name arena byte and symbol ceilings.
+  #[cfg(test)]
+  pub(crate) fn name_limits(&self) -> (u32, u32) {
+    (self.name_max_bytes, self.name_max_symbols)
+  }
+
+  /// Marks the name arena as refused with symbol 0, as a full `u32` symbol space does.
+  #[cfg(test)]
+  pub(crate) fn refuse_full_symbol_space(&mut self) {
+    self.names.refuse_full_symbol_space();
   }
 
   /// The symbol `name` was interned with, or `None` when no name so spelled was: a query that
@@ -1221,12 +1277,11 @@ impl ModelBuilder {
     self.model.listed_applications.push(application);
   }
 
-  /// Whether a spelling the model keeps was lost: the name arena refused one, as it does past the
-  /// four gigabytes its `u32` offsets address, answering one shared placeholder for it; or the
-  /// text arena holds more bytes than a `u32` addresses, so that a run of it saturates. Either way
-  /// some spelling the model answers is not the one written.
+  /// Whether either arena reached its limit: the name arena refused a spelling at its byte,
+  /// symbol, or allocation ceiling, or the text arena holds more bytes than a `u32` addresses so
+  /// that a run of it saturates.
   pub(crate) fn arenas_overflowed(&self) -> bool {
-    self.names.refused().is_some() || u32::try_from(self.model.text.len()).is_err()
+    self.names_refused() || u32::try_from(self.model.text.len()).is_err()
   }
 
   /// The finished model.
@@ -1246,7 +1301,20 @@ impl ModelBuilder {
     let ModelBuilder {
       mut model, names, ..
     } = self;
-    let InternerParts { bytes, spans, .. } = names.into_parts();
+    // An ordinary interner refusal appends an unregistered empty span slot at the end of `spans`;
+    // a full-symbol-space refusal reuses genuine symbol 0, which stays registered in the map.
+    // Drop only an unregistered trailing refusal slot so no placeholder enters `model.spans`.
+    let drop_placeholder = names
+      .refused()
+      .filter(|&sym: &Sym| names.lookup(names.bytes(sym)) != Some(sym));
+    let InternerParts {
+      bytes, mut spans, ..
+    } = names.into_parts();
+    if let Some(sym) = drop_placeholder
+      && spans.len().checked_sub(1) == Some(sym.index() as usize)
+    {
+      spans.pop();
+    }
     // Every spelling was interned from a `&str`, so the arena is UTF-8 and every span falls on a
     // character boundary.
     model.names = String::from_utf8(bytes).unwrap_or_default();
@@ -1432,6 +1500,13 @@ impl ModelBuilder {
 }
 
 impl Model {
+  /// How many name spans the finished model keeps, for unit tests verifying no refusal
+  /// placeholder span remains.
+  #[cfg(test)]
+  pub(crate) fn name_count(&self) -> usize {
+    self.spans.len()
+  }
+
   /// Marks every contribution and member whose extent holds one of `marks`, the locations errors
   /// were reported at; a definition one of whose contributions is marked has errors.
   ///
@@ -1659,3 +1734,6 @@ fn extend(run: &mut Run, index: u32) {
   );
   run.len = run.len.saturating_add(1);
 }
+
+#[cfg(test)]
+mod tests;
