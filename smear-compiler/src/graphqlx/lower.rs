@@ -57,12 +57,11 @@
 //! written, and no argument of the built-in library is counted.
 //!
 //! A kind of definition this lowering does not know, which only a parser newer than the analyzer
-//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is a
-//! field's default, and the default a scalar, an enum, an interface or a union writes at its end,
-//! which the analyzer gives no meaning yet: the report stands at the default, from its `=`, and is
-//! the file's one `unknown-item` with every other. The collect walk has reported every such form
-//! already, where it met the first of a file's, so lowering's report is made only where the walk
-//! made none.
+//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is the
+//! default a scalar, an enum, an interface or a union writes at its end, which the analyzer gives
+//! no meaning yet: the report stands at the default, from its `=`, and is the file's one
+//! `unknown-item` with every other. The collect walk has reported every such form already, where
+//! it met the first of a file's, so lowering's report is made only where the walk made none.
 //!
 //! # The occurrences
 //!
@@ -293,6 +292,7 @@ pub(crate) fn lower<'p>(
     next = end;
   }
   lowering.schema(declarations, sources.package_sources(ROOT));
+  lowering.values.reported_unknown = lowering.reported_unknown;
   lowering.values
 }
 
@@ -1159,8 +1159,6 @@ impl Lowering<'_, '_, '_> {
   }
 
   /// The fields `fields`, which `at` writes, as direct members, each id noted for its arguments.
-  /// A field's default has no meaning yet: it is reported where it is written, from its `=`, and
-  /// nothing of it is lowered.
   fn fields<S: AsRef<[u8]>>(&mut self, at: Writer, fields: &[FieldDefinition<S>]) {
     for field in fields {
       let Some(id) = self.member(
@@ -1173,9 +1171,6 @@ impl Lowering<'_, '_, '_> {
         return;
       };
       self.field_ids.push(id);
-      if let Some(default) = field.default_value() {
-        self.unknown(at.source, *default.span());
-      }
     }
   }
 
@@ -1841,6 +1836,13 @@ impl Lowering<'_, '_, '_> {
       self.builder.set_member_type(member, ty);
       if self.builder.names_refused() {
         return;
+      }
+      if let Some(default) = field.default_value() {
+        let Some(tree) = self.value(site, default.value()) else {
+          return;
+        };
+        self.values.defaults.insert(member, tree);
+        self.values.has_field_defaults = true;
       }
       self.member_applications(site, member, field.directives());
       if self.builder.names_refused() {

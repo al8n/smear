@@ -540,6 +540,14 @@ impl<'a> Ty<'a> {
     self.row().closed
   }
 
+  /// Whether the type has a default: the least answer over what each default derives, so a default
+  /// that needs itself is none. `false` for a type that names a type parameter, for the unresolved
+  /// type, and for a non-null instantiation only substitution derives of a definition that grows.
+  #[inline]
+  pub fn has_default(&self) -> bool {
+    self.row().has_default
+  }
+
   /// The model's record of this type.
   fn row(&self) -> &'a TyRow {
     let model: &'a Model = self.model;

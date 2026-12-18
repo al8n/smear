@@ -892,7 +892,7 @@ fn finish_with<'a>(
   // The model's built-ins answer nothing until it is finished: `core`'s declarations do.
   let meanings = Meanings::declared(&declarations, &builder);
   types::grow(&mut builder, &sources, meanings);
-  coerce::coerce(
+  let defaults_pass = coerce::coerce(
     raw,
     &declarations,
     &scopes,
@@ -911,6 +911,15 @@ fn finish_with<'a>(
   bind::bind(&declarations, &sources, &mut builder);
   implement::implement(
     &declarations,
+    &sources,
+    &mut types,
+    &mut builder,
+    &mut reporter,
+  );
+  coerce::populate_has_default(
+    defaults_pass,
+    &declarations,
+    &scopes,
     &sources,
     &mut types,
     &mut builder,

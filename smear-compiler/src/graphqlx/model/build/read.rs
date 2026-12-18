@@ -12,8 +12,8 @@ use crate::graphqlx::{
     dense,
   },
   model::{
-    ApplicationArgument, Collection, DefKind, DirectiveLocation, Model, Origin, Resolution, Root,
-    TypeBound, TypeParamRef,
+    ApplicationArgument, Collection, DefKind, DirectiveLocation, MemberKind, Model, Origin,
+    Resolution, Root, TypeBound, TypeParamRef,
     satisfy::{Keys, Steps, Wanted},
     table::{
       DefRow, ExternRow, KIND_ALIAS, KIND_LIST, KIND_NAMED, KIND_PARAM, MemberRow, PackageRow,
@@ -179,6 +179,24 @@ impl ModelBuilder {
       .members
       .get(member.get() as usize)
       .map(|row: &MemberRow| row.name)
+  }
+
+  /// What kind of member `member` is.
+  pub(crate) fn member_kind(&self, member: MemberId) -> Option<MemberKind> {
+    self
+      .model
+      .members
+      .get(member.get() as usize)
+      .map(|row: &MemberRow| row.kind)
+  }
+
+  /// The definition `member` belongs to.
+  pub(crate) fn member_owner(&self, member: MemberId) -> Option<DefId> {
+    self
+      .model
+      .members
+      .get(member.get() as usize)
+      .map(|row: &MemberRow| row.owner)
   }
 
   /// Where `member`'s name is written.

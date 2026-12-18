@@ -298,8 +298,9 @@ impl Coercion<'_, '_, '_> {
     constants.entries[idx].ty
   }
 
-  /// Whether `ty` is a closed type whose innermost non-list type can take a value.
-  pub(super) fn takes_value(&self, ty: Option<TyId>) -> bool {
+  /// Whether `ty` is a closed type whose innermost non-list type can take a value (including
+  /// output objects when `leans` is true).
+  pub(super) fn takes_value(&self, ty: Option<TyId>, leans: bool) -> bool {
     let Some(mut ty) = ty else {
       return false;
     };
@@ -315,7 +316,7 @@ impl Coercion<'_, '_, '_> {
           }
           ty = element;
         }
-        Some(Shape::Named(def)) => return self.base(def, ty).is_some(),
+        Some(Shape::Named(def)) => return self.base(def, ty, leans).is_some(),
         Some(Shape::Param(_) | Shape::Unresolved) | None => return false,
       }
     }
@@ -606,7 +607,7 @@ impl Coercion<'_, '_, '_> {
               self.push_raw_children(node, raw, None, tree, &mut scan_stack);
             }
           }
-          Some(ty) => match self.classify(raw.kind, Some(ty)) {
+          Some(ty) => match self.classify(raw.kind, Some(ty), false) {
             Class::Lone(element) => {
               let ListLevels { element: under, .. } = self.list_levels(element);
               if !self.is_list(under) {
@@ -673,7 +674,12 @@ impl Coercion<'_, '_, '_> {
             Class::Leaf(Base::Kept) => {
               // Custom scalar non-path literals are kept verbatim and do not evaluate inner paths.
             }
-            Class::NoValue | Class::Null | Class::NotNull | Class::Leaf(_) | Class::Refused => {}
+            Class::NoValue
+            | Class::Null
+            | Class::NotNull
+            | Class::Leaf(_)
+            | Class::Refused
+            | Class::Interim => {}
           },
         }
       }
@@ -1116,7 +1122,7 @@ impl Coercion<'_, '_, '_> {
 
           // Check constant reference BEFORE `classify` (so list constants aren't lone-wrapped).
           if let RawKind::Path(row) = raw.kind
-            && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t)))
+            && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t), false))
           {
             match self.lookup_constant(row, tree) {
               ConstantLookup::Found(target_def) => {
@@ -1137,8 +1143,8 @@ impl Coercion<'_, '_, '_> {
             }
           }
 
-          match self.classify(raw.kind, ty) {
-            Class::NoValue | Class::NotNull | Class::Refused => {
+          match self.classify(raw.kind, ty, false) {
+            Class::NoValue | Class::NotNull | Class::Refused | Class::Interim => {
               let val = self
                 .constants
                 .as_mut()
@@ -1875,7 +1881,7 @@ impl Coercion<'_, '_, '_> {
                   });
                 }
               },
-              Some(Shape::Named(def)) => match (self.base(def, ty), src_val.kind) {
+              Some(Shape::Named(def)) => match (self.base(def, ty, false), src_val.kind) {
                 (Some(Base::Set(element)), ConstValKind::Set { start, len }) => {
                   let from = results.len();
                   stack.push(CoerceTask::CloseItems {
@@ -2309,6 +2315,7 @@ impl Coercion<'_, '_, '_> {
     source: u32,
     charged: bool,
     judged: bool,
+    leans: bool,
   ) -> Result<CopyPlan, Stop> {
     let library = source < self.supplied;
     let max_rows = if charged { self.values.max() } else { u32::MAX };
@@ -2437,7 +2444,7 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
               },
-              Some(Shape::Named(def)) => match (self.base(def, ty), kind) {
+              Some(Shape::Named(def)) => match (self.base(def, ty, leans), kind) {
                 (Some(Base::Set(element)), ConstValKind::Set { start, len }) => {
                   let items: Vec<u32> = {
                     let c = self.constants.as_ref().expect("constants");
@@ -2610,6 +2617,7 @@ impl Coercion<'_, '_, '_> {
     slot: Option<u32>,
     charged: bool,
     judged: bool,
+    leans: bool,
   ) -> Result<(), Count> {
     if self.constant_enum_collision(row, ty).is_some() {
       self.add_rows(1, charged)?;
@@ -2643,7 +2651,7 @@ impl Coercion<'_, '_, '_> {
     };
 
     let plan = self
-      .plan_const_copy(root_val, ty, tree.source, charged, judged)
+      .plan_const_copy(root_val, ty, tree.source, charged, judged, leans)
       .map_err(unbuilt_count)?;
     self.add_rows(plan.total_rows, charged)?;
     if let Some(slot) = slot
@@ -2719,7 +2727,7 @@ impl Coercion<'_, '_, '_> {
     };
 
     // Step 3: plan the copy so we know exact `total_rows` and `list_wrappers` before charging.
-    let plan = match self.plan_const_copy(root_val, ty, source, false, false) {
+    let plan = match self.plan_const_copy(root_val, ty, source, false, false, mode.leans()) {
       Ok(plan) => plan,
       Err(stop) => {
         let id = self.push(use_at, mode, node);
@@ -2890,7 +2898,7 @@ impl Coercion<'_, '_, '_> {
                   });
                 }
               },
-              Some(Shape::Named(def)) => match (self.base(def, cur_ty), cval.kind) {
+              Some(Shape::Named(def)) => match (self.base(def, cur_ty, mode.leans()), cval.kind) {
                 (Some(Base::Set(element)), ConstValKind::Set { start, len }) => {
                   let from = self.items.len();
                   write_stack.push(WriteTask::CloseItems {

@@ -30,6 +30,7 @@ DiagnosticKind::InvalidFilePath = smear::graphqlx::invalid-file-path
 DiagnosticKind::InvalidOperand = smear::graphqlx::invalid-operand
 DiagnosticKind::InvalidPackageName = smear::graphqlx::invalid-package-name
 DiagnosticKind::MarkerMisuse = smear::graphqlx::marker-misuse
+DiagnosticKind::MissingDefault = smear::graphqlx::missing-default
 DiagnosticKind::MissingDependency = smear::graphqlx::missing-dependency
 DiagnosticKind::ModuleDefinedTwice = smear::graphqlx::module-defined-twice
 DiagnosticKind::ModuleTypeCollision = smear::graphqlx::module-type-collision

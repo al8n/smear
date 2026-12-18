@@ -17,7 +17,10 @@
 //! whole value is written. The budget travels with the trees: lowering spends it on the literals it
 //! reads, and coercion goes on spending it on the values it makes that no literal writes.
 
-use std::{collections::BTreeMap, vec::Vec};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  vec::Vec,
+};
 
 use tokora::{SimpleSpan, diagnostic::Location};
 
@@ -235,6 +238,10 @@ pub(crate) struct RawValues<'p> {
   pub(crate) trees: Vec<RawTree>,
   /// Each member's default, by the member: what the walk of the members looks a default up by.
   pub(crate) defaults: BTreeMap<MemberId, u32>,
+  /// Whether any output field (`MemberKind::Field`) wrote a default.
+  pub(crate) has_field_defaults: bool,
+  /// Sources for which `unknown-item` has already been reported during collection or lowering.
+  pub(crate) reported_unknown: BTreeSet<u32>,
   /// Each constant's value tree, in `DefId` order.
   pub(crate) constants: Vec<(DefId, u32)>,
   /// Every argument the applications write, in the order lowering appends them: application by
@@ -263,6 +270,8 @@ impl<'p> RawValues<'p> {
       block_meta: Vec::new(),
       trees: Vec::new(),
       defaults: BTreeMap::new(),
+      has_field_defaults: false,
+      reported_unknown: BTreeSet::new(),
       constants: Vec::new(),
       arguments: Vec::new(),
       texts,
