@@ -512,7 +512,7 @@ impl<'a, S: 'a> Raw<'a, S> for Borrowed<'a, S> {
   where
     'a: 'r,
   {
-    stored
+    core::hint::black_box(stored)
   }
 
   #[inline(always)]
