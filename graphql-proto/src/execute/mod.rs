@@ -75,8 +75,7 @@ use tokora::{SimpleSpan, span::AsSpan};
 
 use smear_compiler::schema::{PackedType, RootOperation, Schema, Sym, TypeId, TypeKind};
 use smear_parser::graphql::ast::{
-  ExecutableDefinition, ExecutableDocument, Field, InputValue, OperationDefinition, OperationType,
-  SelectionSet,
+  ExecutableDocument, Field, InputValue, OperationDefinition, OperationType, SelectionSet,
 };
 
 use crate::{
@@ -4883,7 +4882,7 @@ where
   ///
   /// What the walk being unnecessary *did* delete is the second lookup. This returned a `u32` that
   /// `start` immediately resolved back through `definitions()` and re-matched against
-  /// [`ExecutableDefinition::Operation`] — an arm that cannot fail, guarded by a refusal that
+  /// `ExecutableDefinition::Operation` — an arm that cannot fail, guarded by a refusal that
   /// cannot run — which is the same shape `collect::Fragments` removed by carrying the definition
   /// instead of a key to one. It also removes an `as u32` narrowing whose only bound was the
   /// document's own length, which is the row [`Limits::max_response_slots`]'s table no longer has
@@ -4896,52 +4895,30 @@ where
   where
     'h: 'r,
   {
-    let mut found = None;
-    let definitions = H::project_slice(
+    let mut err = StartError::NoOperation;
+    let visits = &mut self.visits;
+    #[cfg(test)]
+    let walked = &mut self.operation_definitions_walked;
+    match H::project_opt(
       holder.document(TOKEN),
-      |document| document.definitions(),
+      |document| match crate::operation::find(document, name, || {
+        let taken = visits.take(1);
+        #[cfg(test)]
+        if taken {
+          *walked += 1;
+        }
+        taken
+      }) {
+        Ok(operation) => Some(operation),
+        Err(refusal) => {
+          err = refusal;
+          None
+        }
+      },
       TOKEN,
-    );
-    for described in H::each(definitions, TOKEN) {
-      if !self.visits.take(1) {
-        return Err(StartError::OperationLookupRefused);
-      }
-      #[cfg(test)]
-      {
-        self.operation_definitions_walked += 1;
-      }
-      let Some(operation) = H::project_opt(
-        described,
-        |described| match described.node() {
-          ExecutableDefinition::Operation(operation) => Some(operation),
-          ExecutableDefinition::Fragment(_) => None,
-        },
-        TOKEN,
-      ) else {
-        continue;
-      };
-      match name {
-        None => {
-          if found.is_some() {
-            return Err(StartError::AmbiguousOperation);
-          }
-          found = Some(operation);
-        }
-        Some(wanted) => {
-          if let OperationDefinition::Named(named) = &*operation
-            && named
-              .name()
-              .is_some_and(|name| name.source().as_ref() == wanted.as_bytes())
-          {
-            return Ok(operation);
-          }
-        }
-      }
-    }
-    match (name, found) {
-      (Some(_), _) => Err(StartError::UnknownOperation),
-      (None, Some(operation)) => Ok(operation),
-      (None, None) => Err(StartError::NoOperation),
+    ) {
+      Some(operation) => Ok(operation),
+      None => Err(err),
     }
   }
 
