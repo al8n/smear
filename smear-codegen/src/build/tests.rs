@@ -4,7 +4,8 @@ use std::{
 };
 
 use smear_compiler::graphqlx::{
-  Diagnostic, Layout, Limits, Namespace, Options, Package, SourceFile, SourceId, Tier, schema,
+  Diagnostic, Layout, Limits, Model, Namespace, Options, Package, SourceFile, SourceId, Tier,
+  schema,
 };
 use tokora::{
   SimpleSpan,
@@ -692,7 +693,8 @@ fn warnings_print_as_cargo_warnings() {
   ]
   .into_iter()
   .collect();
-  let lines = warning_lines(&list, &texts, analysis.model());
+  let blocks = render::blocks(&list, &texts, analysis.model());
+  let lines = warning_lines(&list, &blocks);
   assert_eq!(
     lines,
     [
@@ -1240,4 +1242,143 @@ fn the_base_holds_under_judged_metadata() {
     .collect();
   assert_eq!(refused.len(), 6, "{:#?}", analysis.diagnostics());
   assert!(refused.iter().all(|&(_, at)| at == Some(base)));
+}
+
+/// The 1-based line and column of byte `offset` in `text`, found the way the first renderer did: a
+/// count from byte zero for each location.
+fn naive_line_and_column(text: &str, offset: usize) -> (usize, usize) {
+  let mut end = offset.min(text.len());
+  while !text.is_char_boundary(end) {
+    end -= 1;
+  }
+  let before = &text[..end];
+  let line = 1 + before.matches('\n').count();
+  let column = 1
+    + before
+      .rsplit('\n')
+      .next()
+      .map_or(0, |last| last.chars().count());
+  (line, column)
+}
+
+#[test]
+fn rendering_scans_each_source_once_however_many_diagnostics_stand_in_it() {
+  use super::render::counters::{RENDERED, SCANNED};
+
+  // A source of some 1 MiB, each line's `é` two bytes, with the diagnostics at its very end.
+  let mut text = String::new();
+  while text.len() < (1 << 20) {
+    text.push_str("# é a comment line\n");
+  }
+  text.push_str("scalar Last\n");
+  let generator = Base::new(CodegenOptions::new());
+  let root = package("app", &[("schema.graphqlx", text.as_str())], &[]);
+  let schema = Schema::new(&generator, &root, &[]);
+  let analysis = schema.analyze(&Limits::new(), &Options::new());
+  let texts = schema.bind(&analysis);
+  let id = analysis
+    .sources()
+    .sources()
+    .into_iter()
+    .find(|&id| {
+      texts
+        .text(id)
+        .is_some_and(|bound| bound.len() == text.len())
+    })
+    .expect("the root's file");
+
+  // 16,384 locations from the last 2 KiB, deliberately out of order, with an offset inside the
+  // `é` of a line and one past the end, and a label on every other diagnostic.
+  const COUNT: usize = 16_384;
+  let tail = text.len() - 2048;
+  let offsets: Vec<usize> = (0..COUNT)
+    .map(|index| match index {
+      0 => text.len() + 100,
+      1 => tail + 3,
+      _ => tail + (index * 7919) % 2048,
+    })
+    .collect();
+  let list: Diagnostics = offsets
+    .iter()
+    .enumerate()
+    .map(|(index, &offset)| {
+      let at = |offset| Location::new(id.get(), SimpleSpan::new(offset, offset + 1));
+      let mut builder = Diagnostic::builder(DiagnosticKind::Unsupported.code(), at(offset))
+        .message(format!("d{index}"));
+      if index % 2 == 0 {
+        builder = builder.label(at(offsets[COUNT - 1 - index]), "l");
+      }
+      builder.build()
+    })
+    .collect();
+  let held: Vec<Diagnostic> = list.iter().cloned().collect();
+  assert_eq!(held.len(), COUNT, "the list holds every diagnostic");
+
+  SCANNED.with(|scanned| scanned.set(0));
+  RENDERED.with(|rendered| rendered.set(0));
+  let rendered = render(&list, &texts, analysis.model());
+  let scanned = SCANNED.with(std::cell::Cell::get);
+  // One forward pass up to the furthest offset: never more bytes than the source holds. A rescan
+  // for each location would read some 16 GiB.
+  assert!(
+    scanned <= text.len(),
+    "scanned {scanned} bytes of a {} byte source",
+    text.len()
+  );
+  assert!(scanned > text.len() - 4096, "scanned {scanned}");
+  assert_eq!(RENDERED.with(std::cell::Cell::get), COUNT);
+
+  // The text is the one the per-location count writes, in the list's order.
+  let mut expected = String::new();
+  for (index, diagnostic) in list.iter().enumerate() {
+    if index != 0 {
+      expected.push('\n');
+    }
+    let span = diagnostic.primary().span().expect("a span");
+    let (line, column) = naive_line_and_column(&text, span.start());
+    expected.push_str(&format!(
+      "error[smear::codegen::unsupported]: {diagnostic}\n  --> schema.graphqlx:{line}:{column}\n"
+    ));
+    for label in 0..diagnostic.labels() {
+      let label = diagnostic.label(label).expect("a label");
+      let span = label.location().span().expect("a span");
+      let (line, column) = naive_line_and_column(&text, span.start());
+      expected.push_str(&format!(
+        "  --> schema.graphqlx:{line}:{column}: {}\n",
+        label.text()
+      ));
+    }
+  }
+  assert!(
+    rendered == expected,
+    "the rendering differs from the per-location count"
+  );
+}
+
+#[test]
+fn a_failed_build_renders_each_diagnostic_once() {
+  use super::render::counters::RENDERED;
+
+  let scratch = Scratch::new("once");
+  // A warning and an error, as the stdout test builds them.
+  let generator = Base::new(CodegenOptions::new());
+  let root = package(
+    "app",
+    &[(
+      "schema.graphqlx",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ntype Query { ok: Int }\n",
+    )],
+    &[],
+  );
+  let schema = Schema::new(&generator, &root, &[]);
+  let path = scratch.0.join("out.rs");
+  RENDERED.with(|rendered| rendered.set(0));
+  let built = build(&schema, &Limits::new(), &Options::new(), &path);
+  let rendered = RENDERED.with(std::cell::Cell::get);
+  let failed = publish(built, path, &mut Vec::new()).unwrap_err();
+  let text = failed.to_string();
+  let warnings = text.matches("\nwarning[").count() + usize::from(text.starts_with("warning["));
+  let errors = text.matches("\nerror[").count() + usize::from(text.starts_with("error["));
+  assert!(warnings > 0 && errors > 0, "{text}");
+  assert_eq!(rendered, warnings + errors, "{text}");
 }

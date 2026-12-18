@@ -72,7 +72,7 @@ use std::{
 };
 
 use smear_compiler::graphqlx::{
-  Analysis, Bound, Diagnostics, Layout, Limits, Model, Options, Package, SourceFile, Tier, analyze,
+  Analysis, Bound, Diagnostics, Layout, Limits, Options, Package, SourceFile, Tier, analyze,
 };
 use tokora::diagnostic::{Diagnose, Severity};
 
@@ -320,10 +320,12 @@ pub(crate) fn build<G: Generator + ?Sized>(
   diagnostics.merge(walked);
 
   let texts = schema.bind(&analysis);
-  let lines = warning_lines(&diagnostics, &texts, model);
+  // Each diagnostic is rendered once: the warnings' lines and a failure's text share the blocks.
+  let blocks = render::blocks(&diagnostics, &texts, model);
+  let lines = warning_lines(&diagnostics, &blocks);
   match file {
     None => {
-      let mut rendered = render(&diagnostics, &texts, model);
+      let mut rendered = blocks.join("\n");
       if let Some(omitted) = omitted {
         if !rendered.is_empty() {
           rendered.push('\n');
@@ -456,19 +458,15 @@ fn beside(path: &Path) -> io::Result<(PathBuf, fs::File)> {
   }
 }
 
-/// The warnings of `diagnostics`, rendered, as the lines `cargo:warning=<line>` that cargo prints
-/// as warnings of the build.
-pub(crate) fn warning_lines(
-  diagnostics: &Diagnostics,
-  texts: &Bound<'_>,
-  model: &Model,
-) -> Vec<String> {
-  let warnings: Diagnostics = diagnostics
+/// The warnings of `diagnostics`, as the lines `cargo:warning=<line>` that cargo prints as
+/// warnings of the build, from `blocks`, the diagnostics rendered, one each, in the list's order.
+pub(crate) fn warning_lines(diagnostics: &Diagnostics, blocks: &[String]) -> Vec<String> {
+  diagnostics
     .iter()
-    .filter(|diagnostic| diagnostic.severity() == Severity::Warning)
-    .cloned()
-    .collect();
-  cargo_warnings(&render(&warnings, texts, model))
+    .zip(blocks)
+    .filter(|(diagnostic, _)| diagnostic.severity() == Severity::Warning)
+    .flat_map(|(_, block)| cargo_warnings(block))
+    .collect()
 }
 
 /// Each line of `text` that holds something, as `cargo:warning=<line>`.

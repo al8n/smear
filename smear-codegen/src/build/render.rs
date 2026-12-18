@@ -1,6 +1,6 @@
 //! The rendering of diagnostics for a build log (plan §1 row 12), one block for each.
 
-use std::fmt::Write as _;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 use smear_compiler::graphqlx::{Bound, Diagnostics, Model, SourceId};
 use tokora::diagnostic::{Diagnose, Location, Severity};
@@ -23,41 +23,73 @@ use tokora::diagnostic::{Diagnose, Location, Severity};
 /// `` in package `<name>` ``, so that two packages' files of one path never render alike. A
 /// package source, which has no text, is written `` package `<name>` ``.
 pub fn render(diagnostics: &Diagnostics, texts: &Bound<'_>, model: &Model) -> String {
-  let mut out = String::new();
-  for (index, diagnostic) in diagnostics.iter().enumerate() {
-    if index != 0 {
-      out.push('\n');
+  blocks(diagnostics, texts, model).join("\n")
+}
+
+/// The block of each diagnostic of `diagnostics`, in the list's order, each ending in a newline:
+/// [`render()`]'s text is the blocks apart by a newline.
+///
+/// Every location is placed in one forward pass over its source, so that the cost is the size of
+/// the sources and the number of locations, and no source is read again for each location.
+pub(crate) fn blocks(diagnostics: &Diagnostics, texts: &Bound<'_>, model: &Model) -> Vec<String> {
+  #[cfg(test)]
+  counters::RENDERED.with(|rendered| rendered.set(rendered.get() + diagnostics.len()));
+  let mut locations = Vec::new();
+  for diagnostic in diagnostics.iter() {
+    locations.push(diagnostic.primary());
+    for index in 0..diagnostic.labels() {
+      if let Some(label) = diagnostic.label(index) {
+        locations.push(label.location());
+      }
     }
+  }
+  let mut placed = locate_all(&locations, texts).into_iter();
+  let mut out = Vec::with_capacity(diagnostics.len());
+  for diagnostic in diagnostics.iter() {
+    let mut block = String::new();
     let word = match diagnostic.severity() {
       Severity::Warning => "warning",
       Severity::Advice => "advice",
       _ => "error",
     };
-    let _ = writeln!(out, "{word}[{}]: {diagnostic}", diagnostic.code());
-    let _ = write!(out, "  --> {}", place(diagnostic.primary(), texts, model));
+    let _ = writeln!(block, "{word}[{}]: {diagnostic}", diagnostic.code());
+    let at = placed.next().flatten();
+    let _ = write!(
+      block,
+      "  --> {}",
+      place(diagnostic.primary(), at, texts, model)
+    );
     if let Some(label) = diagnostic.primary_label() {
-      let _ = write!(out, ": {label}");
+      let _ = write!(block, ": {label}");
     }
-    out.push('\n');
+    block.push('\n');
     for index in 0..diagnostic.labels() {
       if let Some(label) = diagnostic.label(index) {
+        let at = placed.next().flatten();
         let _ = writeln!(
-          out,
+          block,
           "  --> {}: {}",
-          place(label.location(), texts, model),
+          place(label.location(), at, texts, model),
           label.text()
         );
       }
     }
     if let Some(help) = diagnostic.help() {
-      let _ = writeln!(out, "  = help: {help}");
+      let _ = writeln!(block, "  = help: {help}");
     }
+    out.push(block);
   }
   out
 }
 
-/// How a location is written: see [`render()`].
-fn place(at: Location, texts: &Bound<'_>, model: &Model) -> String {
+/// How a location is written, `line_and_column` its line and column when it has them: see
+/// [`render()`].
+fn place(
+  at: Location,
+  line_and_column: Option<(usize, usize)>,
+  texts: &Bound<'_>,
+  model: &Model,
+) -> String {
   let id = SourceId::new(at.source());
   let Some(path) = texts.path(id) else {
     // A source of the consumer's own, past the analysis's.
@@ -75,8 +107,7 @@ fn place(at: Location, texts: &Bound<'_>, model: &Model) -> String {
     );
   }
   let mut out = String::from(path);
-  if let (Some(span), Some(text)) = (at.span(), texts.text(id)) {
-    let (line, column) = line_and_column(text, span.start());
+  if let Some((line, column)) = line_and_column {
     let _ = write!(out, ":{line}:{column}");
   }
   if let Some((package, name)) = named
@@ -87,19 +118,67 @@ fn place(at: Location, texts: &Bound<'_>, model: &Model) -> String {
   out
 }
 
-/// The 1-based line and column of byte `offset` in `text`, the column counting `char`s. An offset
-/// past the end, or inside a character, is read as the nearest boundary before it.
-fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
-  let mut end = offset.min(text.len());
-  while !text.is_char_boundary(end) {
-    end -= 1;
+/// The 1-based line and column of the start of each location of `locations` that has one, in the
+/// order of `locations`: a location of a source whose text is bound and path is not empty, and
+/// that holds a span.
+fn locate_all(locations: &[Location], texts: &Bound<'_>) -> Vec<Option<(usize, usize)>> {
+  let mut found = vec![None; locations.len()];
+  let mut wanted = BTreeMap::new();
+  for (index, at) in locations.iter().enumerate() {
+    let id = SourceId::new(at.source());
+    if let Some(span) = at.span()
+      && texts.path(id).is_some_and(|path| !path.is_empty())
+      && texts.text(id).is_some()
+    {
+      wanted
+        .entry(at.source())
+        .or_insert_with(Vec::new)
+        .push((span.start(), index));
+    }
   }
-  let before = &text[..end];
-  let line = 1 + before.matches('\n').count();
-  let column = 1
-    + before
-      .rsplit('\n')
-      .next()
-      .map_or(0, |last| last.chars().count());
-  (line, column)
+  for (source, mut offsets) in wanted {
+    if let Some(text) = texts.text(SourceId::new(source)) {
+      locate(text, &mut offsets, &mut found);
+    }
+  }
+  found
+}
+
+/// Answers each `(offset, index)` of `wanted`, sorted by offset here, with the 1-based line and
+/// column of byte `offset` in `text`, the column counting `char`s, into `found[index]`, in one
+/// forward pass over `text`. An offset past the end, or inside a character, is read as the
+/// nearest boundary before it.
+fn locate(text: &str, wanted: &mut [(usize, usize)], found: &mut [Option<(usize, usize)>]) {
+  wanted.sort_unstable_by_key(|&(offset, _)| offset);
+  let (mut at, mut line, mut column) = (0, 1, 1);
+  for &(offset, index) in wanted.iter() {
+    let target = offset.min(text.len());
+    while let Some(next) = text[at..].chars().next().map(|c| (c, at + c.len_utf8()))
+      && next.1 <= target
+    {
+      #[cfg(test)]
+      counters::SCANNED.with(|scanned| scanned.set(scanned.get() + next.0.len_utf8()));
+      at = next.1;
+      if next.0 == '\n' {
+        line += 1;
+        column = 1;
+      } else {
+        column += 1;
+      }
+    }
+    found[index] = Some((line, column));
+  }
+}
+
+/// What the tests read of the work a rendering did, on the thread that rendered.
+#[cfg(test)]
+pub(super) mod counters {
+  use std::cell::Cell;
+
+  std::thread_local! {
+    /// The bytes of sources that the forward passes walked.
+    pub(in crate::build) static SCANNED: Cell<usize> = const { Cell::new(0) };
+    /// The diagnostics rendered.
+    pub(in crate::build) static RENDERED: Cell<usize> = const { Cell::new(0) };
+  }
 }
