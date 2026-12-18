@@ -19,11 +19,13 @@ ratio is gated by the code that gates the other two instruments' ratios.
 ITS SPREAD. The cost of one iteration is not a constant on every row: where an iteration builds and
 frees many heap objects, it depends on where the allocator's free lists left them, and that moves
 from iteration to iteration even after the warm-up. So each reading carries how far its two halves
-disagree, `|(Ir(3n) - Ir(2n)) - (Ir(2n) - Ir(n))|` over half of `Ir(3n) - Ir(n)`, in per cent.
-`compare.py` holds a reading to a bound for the lines it is read against, and `run.sh` says how the
-bound was set. Given the same bound here (`--spread-share` and the lines), a row whose reading is
-past it, on either side at either size, is read again on BOTH sides at `ESCALATION` times n, and
-that reading replaces the first; each row's readings say the n it was read at.
+disagree, `|(Ir(3n) - Ir(2n)) - (Ir(2n) - Ir(n))|` over half of `Ir(3n) - Ir(n)`, in per cent, and
+its raw totals at n, 2n and 3n. `compare.py` holds the spread of the head-minus-base difference to
+a bound for the lines it is read against (falling back to each side's own spread when raw totals
+are absent), and `run.sh` says how the bound was set. Given the same bound here (`--spread-share`
+and the lines), a row whose difference spreads past it at either size is read again on BOTH sides
+at `ESCALATION` times n, and that reading replaces the first; each row's readings say the n it was
+read at.
 
 WHAT A ROW HAS TO SHOW BEFORE IT IS A READING AT ALL. Each (side, row, size) is run four times: at
 n, 2n and 3n, and at n again; a row read again is run at its longer n, 2n and 3n. Every run's
@@ -61,10 +63,11 @@ import subprocess
 import sys
 import time
 
-# `compare.py` holds the bound a reading's spread is held to; the row this reads again is the row
-# that gate would refuse. Imported without leaving bytecode beside the scripts.
+# `compare.py` holds the bound a reading's spread is held to and the paired-difference spread
+# itself; the row this reads again is the row that gate would refuse. Imported without leaving
+# bytecode beside the scripts.
 sys.dont_write_bytecode = True
-from compare import spread_bound  # noqa: E402
+from compare import paired_spread, spread_bound  # noqa: E402
 
 NOT_MEASURED = 3
 
@@ -384,17 +387,24 @@ def read_row(results, side, binary, name, row, points, data, label):
 
 
 def escalations(workloads, bound_of):
-  """The workloads to read again at a longer baseline: a reading on both sides whose spread, on
-  either side at either size, is past `bound_of(name)`."""
+  """The workloads to read again at a longer baseline: a reading on both sides whose
+  head-minus-base difference spreads past `bound_of(name)` at either size (falling back to each
+  side's own spread when raw totals are absent)."""
   again = []
   for name in workloads["head"]:
-    sides = [workloads[side][name] for side in ("head", "base")]
-    if any(row["not_measured"] for row in sides):
+    head, base = workloads["head"][name], workloads["base"][name]
+    if head["not_measured"] or base["not_measured"]:
       continue
-    if any(
-      (row.get(f"{size}_spread") or 0.0) > bound_of(name) for row in sides for size in ("lo", "hi")
-    ):
-      again.append(name)
+    bound = bound_of(name)
+    for size in ("lo", "hi"):
+      diff = paired_spread(base, head, size, GATED)
+      if diff is not None:
+        past = diff > bound
+      else:
+        past = any((row.get(f"{size}_spread") or 0.0) > bound for row in (base, head))
+      if past:
+        again.append(name)
+        break
   return again
 
 
@@ -511,8 +521,9 @@ def main():
     for side, binary in binaries.items()
   }
 
-  # The rows whose reading spreads past its bound, read again on both sides at a longer baseline.
-  # The repeat at n has already shown each of them deterministic, so the longer reading takes none.
+  # The rows whose head-minus-base difference spreads past its bound, read again on both sides at a
+  # longer baseline. The repeat at n has already shown each of them deterministic, so the longer
+  # reading takes none.
   again = []
   if args.spread_share is not None:
     again = escalations(
@@ -525,7 +536,7 @@ def main():
     longer = ESCALATION * n
     print(
       f"icount: read again at n = {longer}, {2 * longer} and {3 * longer}, on both sides, for the "
-      f"spread past their bound: {', '.join(again)}"
+      f"head-minus-base spread past their bound: {', '.join(again)}"
     )
     results = run_all(
       [
