@@ -1,7 +1,7 @@
 use quote::ToTokens;
 use syn::{Item, parse_quote};
 
-use super::{INDENT, item, lexically_sound, pretty, printable};
+use super::{INDENT, item, lexically_sound, pretty, printable, publishes};
 
 /// The item `text` spells: a string, so that no formatter of this file changes its punctuation.
 fn parsed(text: &str) -> Item {
@@ -110,9 +110,9 @@ fn an_attribute_outside_the_typed_built_ins_is_written_from_its_tokens() {
 
 #[test]
 fn what_prettyplease_changes_is_a_difference() {
-  // Every item is published exactly as emitted, so a derive reads the tokens it was given, its own
-  // name's shadowing whatever: each of these is written from its tokens, since prettyplease's text
-  // lexes otherwise.
+  // Every item is published as rustc reads what was emitted, so a derive reads the tokens it was
+  // given, its own name's shadowing whatever: each of these is written from its tokens, since
+  // prettyplease's text lexes otherwise.
   for text in [
     // Codex's case: `.0 .0` printed as `.0.0`, which lexes as a float literal.
     "#[derive(Check)] struct T([u8; ((1usize,),).0 .0]);",
@@ -133,22 +133,118 @@ fn what_prettyplease_changes_is_a_difference() {
   );
 }
 
+/// The tokens `text` lexes to.
+fn lexed(text: &str) -> proc_macro2::TokenStream {
+  text
+    .parse()
+    .unwrap_or_else(|error| panic!("`{text}`: {error}"))
+}
+
 #[test]
-fn spacing_is_compared_as_emitted() {
-  // syn writes a single punctuation mark `Alone`: the `&` and the `<` before a lifetime's `'`, and
-  // a `>` before `,`, `;` or `>`. proc-macro2 lexes each `Joint` back from prettyplease's text,
-  // which writes them together, so the item is written from its tokens. Tokens lexed from that text
-  // are `Joint` there, and prettyplease's text is theirs.
+fn an_item_rustc_reads_alike_prints_through_prettyplease() {
+  // syn writes each single punctuation mark `Alone`, and prettyplease writes `&'a`, `<'a>`,
+  // `Vec<u8>,`, `x?;`, `::<` and `Vec<Vec<u8>>` against the mark that follows, which proc-macro2
+  // lexes back `Joint`. rustc reads both as the same tokens: it glues none of them but `>>`, which
+  // its parser splits as a generic's brackets.
+  let all = parsed(
+    "pub fn f<'a>(x: &'a u8, v: Vec<u8>, w: Vec<Vec<u8>>) -> Option<u8> { g()?; h::<u8>(x); None }",
+  );
+  let printed = pretty(&all, 0).expect("prettyplease prints it");
+  for spelling in [
+    "&'a",
+    "<'a>",
+    "Vec<u8>,",
+    "g()?;",
+    "h::<u8>",
+    "Vec<Vec<u8>>",
+  ] {
+    assert!(printed.contains(spelling), "{printed}");
+  }
+  assert_eq!(published(&all, 0), Some(printed));
+
   for text in [
     "pub struct P {\n    pub b: &'static str,\n}\n",
     "pub struct Q<'a> {\n    pub b: Vec<Vec<&'a u8>>,\n}\n",
-    "pub fn f() -> Option<u8> {\n    g()?;\n    None\n}\n",
+    "pub fn f(a: bool, b: bool) -> bool {\n    a && b || !a\n}\n",
+    "pub fn g(a: u8, b: u32) -> u8 {\n    a >> b\n}\n",
   ] {
     let one = parsed(text);
     assert_eq!(pretty(&one, 0).as_deref(), Some(text));
+    assert_eq!(published(&one, 0).as_deref(), Some(text));
+    // Tokens lexed from that text, `Joint` where it writes marks together, read alike.
+    assert_eq!(item(&one, &lexed(text), 0).as_deref(), Some(text));
+  }
+}
+
+#[test]
+fn a_glued_token_against_its_split_spelling_is_a_difference() {
+  // A token rustc glues and the marks it glues from, held apart, are other tokens, each way round:
+  // an item emitted with one is never published as the other.
+  for (glued, apart) in [
+    ("&&", "& &"),
+    ("::", ": :"),
+    ("..=", ".. ="),
+    ("->", "- >"),
+    ("=>", "= >"),
+    ("==", "= ="),
+    ("!=", "! ="),
+    ("<=", "< ="),
+    ("||", "| |"),
+    ("+=", "+ ="),
+    ("<<=", "<< ="),
+  ] {
+    let (glued, apart) = (format!("a {glued} b"), format!("a {apart} b"));
+    assert!(publishes(&glued, &lexed(&glued)), "{glued}");
+    assert!(publishes(&apart, &lexed(&apart)), "{apart}");
+    assert!(
+      !publishes(&apart, &lexed(&glued)),
+      "{glued} printed as {apart}"
+    );
+    assert!(
+      !publishes(&glued, &lexed(&apart)),
+      "{apart} printed as {glued}"
+    );
+  }
+
+  // syn holds a reference to a reference, and an empty closure's bars, as marks apart, which
+  // prettyplease writes together: each item is written from its tokens.
+  for text in [
+    "pub const X: &&u8 = &&1;",
+    "pub fn f() -> impl Fn() -> u8 { || 1 }",
+  ] {
+    let one = parsed(text);
     assert_eq!(published(&one, 0), Some(written(&one, 0)), "{text}");
-    let lexed: proc_macro2::TokenStream = text.parse().expect("the text lexes");
-    assert_eq!(item(&one, &lexed, 0).as_deref(), Some(text));
+  }
+}
+
+#[test]
+fn a_nested_generic_is_glued_and_a_shift_apart_reads_alike() {
+  // rustc glues `>>`, `>=`, `>>=` and `<<`, and its parser splits each as a generic's brackets: a
+  // nested generic prettyplease writes glued is published as it prints it.
+  for text in [
+    "pub type T = Vec<Vec<u8>>;\n",
+    "pub type U = Vec<<u8 as Tr>::A>;\n",
+    "pub fn f() -> Vec<Vec<u8>> {\n    g::<Vec<Vec<u8>>>()\n}\n",
+  ] {
+    let one = parsed(text);
+    assert_eq!(pretty(&one, 0).as_deref(), Some(text));
+    assert_eq!(published(&one, 0).as_deref(), Some(text), "{text}");
+  }
+
+  // The other way round, a shift printed apart reads as the shift: no printer writes it so, and
+  // rustc refuses it (`print::SPLIT`'s `compile_fail` example), as syn does.
+  for (glued, apart) in [
+    ("a >> b", "a > > b"),
+    ("a >= b", "a > = b"),
+    ("a >>= b", "a > > = b"),
+    ("a << b", "a < < b"),
+  ] {
+    assert!(
+      publishes(apart, &lexed(glued)),
+      "{glued} printed as {apart}"
+    );
+    assert!(syn::parse_str::<syn::Expr>(glued).is_ok(), "{glued}");
+    assert!(syn::parse_str::<syn::Expr>(apart).is_err(), "{apart}");
   }
 }
 

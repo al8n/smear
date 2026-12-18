@@ -5,15 +5,18 @@
 //!
 //! An item's published text, whichever printer wrote it, is checked as text:
 //!
-//! - proc-macro2 lexes it back to exactly the item's tokens, as they were emitted: identifiers by
-//!   their spelling, punctuation by its character and its spacing, literals by their source text,
-//!   and groups by their delimiter, with no normalization at all; and
+//! - proc-macro2 lexes it back to the item's tokens, as they were emitted, token for token as rustc
+//!   reads them: identifiers by their spelling, literals by their source text, groups by their
+//!   delimiter, and punctuation as rustc glues it, `>>`, `>=`, `>>=` and `<<` taken as their marks,
+//!   which rustc's parser splits as a generic's brackets ([`same`]); and
 //! - a lexical scan finds in it no Rust 2024 guarded string and no reserved prefix, which
 //!   proc-macro2's lexer reads where rustc's does not, no bidi control written out, and no carriage
 //!   return ([`lexically_sound`]).
 //!
-//! So what is published is what was emitted, token for token: a derive or an attribute macro that
-//! reads the item reads the same tokens, its punctuation included.
+//! So what is published is what was emitted, as rustc reads both: a derive or an attribute macro
+//! that reads the item reads the same tokens, its punctuation glued as it was. A mark's `Joint`
+//! flag where rustc glues nothing, a `>` before `,` or a `&` before a lifetime, is no part of it:
+//! rustc reads `&'a` and `& 'a` as the same tokens.
 //!
 //! # The printers
 //!
@@ -27,12 +30,11 @@
 //! `Display` text that fails it, a joint `/` before `*` that it writes as a comment's start among
 //! them, is no source of the item: the item is `smear::codegen::model-error` at its origin.
 //!
-//! smear-codegen's own items carry the punctuation and the escaped literals prettyplease writes,
-//! so they print, and keep their formatting. syn writes a single punctuation mark `Alone` wherever
-//! it stands, and prettyplease writes one against a mark that follows, as in `&'a`, `<'a>`,
-//! `Vec<u8>,`, `x?;` and `::<`: proc-macro2 lexes each such mark back `Joint`, so a hook's item
-//! that holds one is written from its tokens, as is one prettyplease adds a comma to or drops one
-//! from.
+//! smear-codegen's own items carry the escaped literals prettyplease writes, so they print, and
+//! keep their formatting, as does a hook's item built with syn or `quote!`, `&'a`, `<'a>`,
+//! `Vec<u8>,`, `x?;`, `::<` and `Vec<Vec<u8>>` among it. An item prettyplease glues two marks of
+//! that the item kept apart, `& &x` printed `&&x`, or adds a comma to or drops one from, is written
+//! from its tokens.
 //!
 //! An item is printed at the depth it stands at, inside as many modules, so that prettyplease
 //! indents it, a literal's lines and a comment's untouched. Printing recurses once for each of
@@ -45,7 +47,7 @@
 
 use std::panic::{self, AssertUnwindSafe};
 
-use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
 use smear_compiler::graphqlx::Limits;
 use syn::{
   Attribute, Expr, ForeignItem, Ident, ImplItem, Item, ItemMod, Lit, Macro, Pat, TraitItem, Type,
@@ -171,35 +173,174 @@ fn wrapper(item: Item) -> ItemMod {
   }
 }
 
-/// Whether two token streams hold the same tokens: identifiers by their spelling, punctuation by
-/// its character and its spacing, `Joint` or `Alone`, literals by their source text, and groups by
-/// their delimiter and their tokens, with no normalization, compared with an explicit stack, so
-/// that no depth of nesting deepens the call stack.
+/// Whether two token streams hold the same tokens as rustc reads them: identifiers by their
+/// spelling, lifetimes by theirs, literals by their source text, groups by their delimiter and
+/// their tokens, and punctuation as [`rustc_tokens`] glues it. No spacing flag is compared but
+/// through the gluing it decides. Compared level by level with an explicit stack, so that no depth
+/// of nesting deepens the call stack.
 fn same(left: TokenStream, right: TokenStream) -> bool {
-  let mut stack = vec![(left.into_iter(), right.into_iter())];
-  while let Some((mut left, mut right)) = stack.pop() {
-    loop {
-      match (left.next(), right.next()) {
-        (None, None) => break,
-        (Some(TokenTree::Group(one)), Some(TokenTree::Group(other))) => {
-          if one.delimiter() != other.delimiter() {
+  let mut stack = vec![(left, right)];
+  while let Some((left, right)) = stack.pop() {
+    let (left, right) = (rustc_tokens(left), rustc_tokens(right));
+    if left.len() != right.len() {
+      return false;
+    }
+    for pair in left.into_iter().zip(right) {
+      match pair {
+        (Rustc::Group(one, inner), Rustc::Group(other, other_inner)) => {
+          if one != other {
             return false;
           }
-          stack.push((left, right));
-          stack.push((one.stream().into_iter(), other.stream().into_iter()));
-          break;
+          stack.push((inner, other_inner));
         }
-        (Some(TokenTree::Ident(one)), Some(TokenTree::Ident(other))) if one == other => {}
-        (Some(TokenTree::Punct(one)), Some(TokenTree::Punct(other)))
-          if one.as_char() == other.as_char() && one.spacing() == other.spacing() => {}
-        (Some(TokenTree::Literal(one)), Some(TokenTree::Literal(other)))
-          if one.to_string() == other.to_string() => {}
+        (Rustc::Ident(one), Rustc::Ident(other))
+        | (Rustc::Lifetime(one), Rustc::Lifetime(other))
+        | (Rustc::Literal(one), Rustc::Literal(other))
+        | (Rustc::Punct(one), Rustc::Punct(other))
+          if one == other => {}
         _ => return false,
       }
     }
   }
   true
 }
+
+/// One token of a level as rustc reads it.
+enum Rustc {
+  /// An identifier, by its spelling, `r#` and all.
+  Ident(String),
+  /// A lifetime or a label: its `'` and its name.
+  Lifetime(String),
+  /// A literal, by its source text.
+  Literal(String),
+  /// Punctuation, as glued: one token rustc reads, or one mark of a token [`SPLIT`] splits.
+  Punct(String),
+  /// A group: its delimiter, and its tokens, compared after.
+  Group(Delimiter, TokenStream),
+}
+
+/// The tokens of one level of `stream` as rustc reads them. A `Joint` mark glues with the mark
+/// after it where rustc's [`GLUE`] makes one token, and the glued token with the next where it
+/// makes one again, so that `.` `.` `=` is `..=`; a joint `'` glues with the identifier after it
+/// into a lifetime. A glued token in [`SPLIT`] is then split back into its marks.
+fn rustc_tokens(stream: TokenStream) -> Vec<Rustc> {
+  let mut out = Vec::new();
+  // The punctuation being glued, and whether its last mark is `Joint`.
+  let mut pending: Option<(String, bool)> = None;
+  for tree in stream {
+    match tree {
+      TokenTree::Punct(mark) => {
+        let joint = mark.spacing() == Spacing::Joint;
+        if let Some((text, true)) = &pending
+          && let Some(glued) = glue(text, mark.as_char())
+        {
+          pending = Some((String::from(glued), joint));
+          continue;
+        }
+        settle(&mut out, pending.take());
+        pending = Some((String::from(mark.as_char()), joint));
+      }
+      TokenTree::Ident(ident) => {
+        if let Some((text, true)) = &pending
+          && text == "'"
+        {
+          pending = None;
+          out.push(Rustc::Lifetime(format!("'{ident}")));
+          continue;
+        }
+        settle(&mut out, pending.take());
+        out.push(Rustc::Ident(ident.to_string()));
+      }
+      TokenTree::Literal(literal) => {
+        settle(&mut out, pending.take());
+        out.push(Rustc::Literal(literal.to_string()));
+      }
+      TokenTree::Group(group) => {
+        settle(&mut out, pending.take());
+        out.push(Rustc::Group(group.delimiter(), group.stream()));
+      }
+    }
+  }
+  settle(&mut out, pending.take());
+  out
+}
+
+/// Pushes the glued punctuation `pending` onto `out`: as one token, or as its marks when it is in
+/// [`SPLIT`].
+fn settle(out: &mut Vec<Rustc>, pending: Option<(String, bool)>) {
+  let Some((text, _)) = pending else {
+    return;
+  };
+  if SPLIT.contains(&text.as_str()) {
+    out.extend(text.chars().map(|mark| Rustc::Punct(String::from(mark))));
+  } else {
+    out.push(Rustc::Punct(text));
+  }
+}
+
+/// The token rustc glues `left`, a token, and `next`, the mark after it, into, when `left` is
+/// `Joint`.
+fn glue(left: &str, next: char) -> Option<&'static str> {
+  let mut buffer = [0; 4];
+  let next: &str = next.encode_utf8(&mut buffer);
+  GLUE
+    .iter()
+    .find(|&&(one, other, _)| one == left && other == next)
+    .map(|&(_, _, glued)| glued)
+}
+
+/// rustc's gluing of punctuation: `Token::glue` in `compiler/rustc_ast/src/token.rs` of rustc
+/// 1.100.1 (`20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`), the same in the nightly of 2026-12-10
+/// (`e25a27c333ec51e8c440bb867f8f2995dcca69c3`). Each row is a token, the token after it, and the
+/// token they glue into, in its order, each kind written as its doc comment there spells it. Its
+/// one other arm, `SingleQuote` and an identifier into a lifetime, is [`rustc_tokens`]' own. A row
+/// whose second token is two marks long, `<` and `<=` among them, glues tokens rustc has glued
+/// already; gluing one mark at a time from the left reaches the same tokens through the row before
+/// it.
+const GLUE: [(&str, &str, &str); 28] = [
+  ("=", "=", "=="),
+  ("=", ">", "=>"),
+  ("<", "=", "<="),
+  ("<", "<", "<<"),
+  ("<", "<=", "<<="),
+  ("<", "-", "<-"),
+  (">", "=", ">="),
+  (">", ">", ">>"),
+  (">", ">=", ">>="),
+  ("!", "=", "!="),
+  ("+", "=", "+="),
+  ("-", "=", "-="),
+  ("-", ">", "->"),
+  ("*", "=", "*="),
+  ("/", "=", "/="),
+  ("%", "=", "%="),
+  ("^", "=", "^="),
+  ("&", "=", "&="),
+  ("&", "&", "&&"),
+  ("|", "=", "|="),
+  ("|", "|", "||"),
+  ("<<", "=", "<<="),
+  (">>", "=", ">>="),
+  (".", ".", ".."),
+  (".", "..", "..."),
+  ("..", ".", "..."),
+  ("..", "=", "..="),
+  (":", ":", "::"),
+];
+
+/// The glued tokens compared as their marks: rustc's parser splits each where it reads a generic's
+/// brackets, so `Vec<Vec<u8>>` printed glued reads as the item's `>` `>`. Where the item held one
+/// of them as an operator, a shift or a comparison, the text that holds its marks apart fails to
+/// compile; it never compiles to something else.
+///
+/// ```
+/// fn shift(a: u8, b: u32) -> u8 { a >> b }
+/// ```
+///
+/// ```compile_fail
+/// fn shift(a: u8, b: u32) -> u8 { a > > b }
+/// ```
+const SPLIT: [&str; 4] = [">>", ">=", ">>=", "<<"];
 
 /// Whether rustc reads `text` under Rust 2024 as proc-macro2 does: it holds no guarded string, `#`
 /// or `##` right before `"`; no reserved prefix, an identifier right before `#`, `"` or `'` that

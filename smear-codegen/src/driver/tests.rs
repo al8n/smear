@@ -416,9 +416,8 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
   );
 
   // vitrina's struct, and each item that names the field's type, are kept as written, each on one
-  // line. Its impls are too: `quote!` writes the `<` and the `&` before a lifetime, and a `>`
-  // before `;` or `::`, `Alone`, which proc-macro2 lexes back `Joint` from prettyplease's `<'a>`,
-  // `&'a` and `>;`.
+  // line; its impls that do not name it are printed. rustc reads prettyplease's `<'a>`, `&'a` and
+  // `>;` as the tokens `quote!` wrote apart.
   let output = generate_with(
     &Modelled {
       options: waive_query_root(),
@@ -430,12 +429,16 @@ fn a_type_syn_holds_as_verbatim_is_kept_as_written() {
     file.contains("\n    struct SHeld { held : unsafe <'a > &'a u8 , }\n"),
     "{file}"
   );
-  assert!(
-    file.contains(
-      "\n    impl :: vitrina :: Viewable for SHeld { type View < 'a > = & 'a Self where Self : 'a ;"
+  for printed in [
+    concat!(
+      "\n    impl ::vitrina::Viewable for SHeld {\n",
+      "        type View<'a> = &'a Self where Self: 'a;\n",
     ),
-    "{file}"
-  );
+    "\n    impl ::vitrina::ViewableMut for SHeld {\n",
+    "\n    impl ::vitrina::ConstViewable for SHeld {\n",
+  ] {
+    assert!(file.contains(printed), "{file}");
+  }
   syn::parse_file(file).expect("the file parses");
 }
 
@@ -552,7 +555,7 @@ fn an_item_prettyplease_prints_faithfully_is_printed_at_its_depth() {
         parse_quote!(
           pub struct Pair {
             pub a: u8,
-            pub b: bool,
+            pub b: &'static str,
           }
         )
       },
@@ -565,7 +568,7 @@ fn an_item_prettyplease_prints_faithfully_is_printed_at_its_depth() {
       "pub mod app {\n",
       "    pub struct Pair {\n",
       "        pub a: u8,\n",
-      "        pub b: bool,\n",
+      "        pub b: &'static str,\n",
       "    }\n",
       "}\n",
     )),
