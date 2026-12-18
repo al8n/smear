@@ -331,9 +331,7 @@ fn ref_signed_bin_128(op: &str, a: i128, b: i128, mode: IntegerArithmetic) -> Op
       }
       let s = b as u32;
       let shifted = a.checked_shl(s)?;
-      if mode == IntegerArithmetic::Rust {
-        Some(shifted)
-      } else if (shifted >> s) == a {
+      if mode == IntegerArithmetic::Rust || (shifted >> s) == a {
         Some(shifted)
       } else {
         None
@@ -366,9 +364,7 @@ fn ref_unsigned_bin_128(op: &str, a: u128, b: u128, mode: IntegerArithmetic) -> 
       }
       let s = b as u32;
       let shifted = a.checked_shl(s)?;
-      if mode == IntegerArithmetic::Rust {
-        Some(shifted)
-      } else if (shifted >> s) == a {
+      if mode == IntegerArithmetic::Rust || (shifted >> s) == a {
         Some(shifted)
       } else {
         None
@@ -1088,7 +1084,7 @@ fn float_expressions_and_options() {
   let ValueKind::Float(tau) = m.value(const_value(m, "TAU")).kind() else {
     panic!("TAU is not float");
   };
-  assert_eq!(tau.to_f64(), 2.0 * 3.141592653589793_f64);
+  assert_eq!(tau.to_f64(), 2.0 * core::f64::consts::PI);
 
   // 2M4: integer constant past 2^53 is NEVER rounded even when both switches are on.
   let exact_int = "const BIG: u64 = 9007199254740993\n\
@@ -1117,7 +1113,7 @@ fn float_expressions_and_options() {
   };
   assert_eq!(
     half.to_f64(),
-    f64::from((3.141592653589793_f64 as f32) / 2.0_f32)
+    f64::from((core::f64::consts::PI as f32) / 2.0_f32)
   );
 }
 

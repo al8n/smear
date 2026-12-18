@@ -628,7 +628,7 @@ fn float_constants_exact_by_default_and_2m4_integers_stay_exact() {
   else {
     panic!("expected rounded f32 for PI");
   };
-  assert_eq!(pi_f32.to_f64(), f64::from(3.141592653589793_f64 as f32));
+  assert_eq!(pi_f32.to_f64(), f64::from(core::f64::consts::PI as f32));
 
   // Ruling 2 (2M4): integer constants past 2^53 (for f64) or 2^24 (for f32) stay exact even
   // with `rounded_float_constants` enabled!
