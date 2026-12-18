@@ -219,7 +219,7 @@ fn watched_paths_cover_files_and_directories() {
       root.join("b").join("c.graphqlx"),
     ]
   );
-  let lines = directory.rerun_lines();
+  let lines = directory.rerun_lines().unwrap();
   assert_eq!(lines.len(), 5);
   assert!(
     lines
@@ -782,6 +782,91 @@ fn a_write_to_stdout_that_fails_is_returned() {
       .starts_with("could not write `cargo:rerun-if-changed` lines to stdout: "),
     "{error}"
   );
+}
+
+#[test]
+fn a_path_no_line_carries_is_refused_before_any_line() {
+  use super::directory::rerun_line;
+  use std::{io::ErrorKind, path::Path};
+
+  for (path, why) in [
+    ("schema/a\nb.graphqlx", "holds a line break"),
+    ("schema/a\rb.graphqlx", "holds a line break"),
+    ("schema/a\u{2028}b.graphqlx", "holds a line break"),
+    ("schema/a\u{85}b", "holds a line break"),
+    ("schema/dir ", "ends in whitespace"),
+    ("schema/dir\t", "ends in whitespace"),
+    ("schema/dir\u{3000}", "ends in whitespace"),
+  ] {
+    let error = rerun_line(Path::new(path)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{path:?}");
+    let message = error.to_string();
+    assert!(
+      message.starts_with(&format!("the watched path {:?} {why}", Path::new(path))),
+      "{message}"
+    );
+    // The path is written with its escapes: the message is one line.
+    assert!(!message.contains(['\n', '\r']), "{message}");
+  }
+  // What cargo reads back as written: a leading space, `=` and `#`, and a space inside.
+  for path in [
+    " schema/a.graphqlx",
+    "schema/a=b#c.graphqlx",
+    "my schema/a b.graphqlx",
+  ] {
+    assert_eq!(
+      rerun_line(Path::new(path)).unwrap(),
+      format!("cargo:rerun-if-changed={path}")
+    );
+  }
+
+  #[cfg(unix)]
+  {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let path = Path::new(OsStr::from_bytes(b"schema/a\xffb.graphqlx"));
+    let error = rerun_line(path).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(
+      error
+        .to_string()
+        .starts_with("the watched path \"schema/a\\xFFb.graphqlx\" is not UTF-8"),
+      "{error}"
+    );
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_with_a_path_no_line_carries_writes_no_line() {
+  // A file whose name holds a line feed: its line would end there and cargo would read a second
+  // line from the rest. Every path is checked before the first line is written.
+  let scratch = Scratch::new("rerun-newline");
+  scratch.write("a.graphqlx", "scalar A\n");
+  scratch.write("z\ncargo:rustc-cfg=injected.graphqlx", "scalar Z\n");
+  let directory = Directory::read("app", &scratch.0, Layout::Flat, Tier::Std).unwrap();
+  let mut out = Vec::new();
+  let error = directory.write_rerun_lines(&mut out).unwrap_err();
+  assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+  assert!(error.to_string().contains("holds a line break"), "{error}");
+  assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_whose_name_is_not_utf8_writes_no_line() {
+  // Codex's case: a directory under the package's, which holds no schema file, so that no relative
+  // path of a file is read from it. Linux names a directory with any bytes, and `display` would
+  // write another name in its line.
+  use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+  let scratch = Scratch::new("rerun-not-utf8");
+  scratch.write("a.graphqlx", "scalar A\n");
+  fs::create_dir(scratch.0.join(OsStr::from_bytes(b"d\xff"))).unwrap();
+  let directory = Directory::read("app", &scratch.0, Layout::Flat, Tier::Std).unwrap();
+  let mut out = Vec::new();
+  let error = directory.write_rerun_lines(&mut out).unwrap_err();
+  assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+  assert!(error.to_string().contains("is not UTF-8"), "{error}");
+  assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
 }
 
 /// A generator that records the name of the thread its `program` hook runs on, and panics there

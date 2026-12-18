@@ -124,19 +124,25 @@ impl Directory {
   }
 
   /// Prints one `cargo:rerun-if-changed=<path>` line for each [`watched`](Self::watched) path, to
-  /// stdout, where cargo reads a build script's directives.
+  /// stdout, where cargo reads a build script's directives, once every path is checked: no line is
+  /// printed when one path cannot be.
   ///
   /// # Errors
   ///
-  /// The I/O error of a write to stdout, of the kind the operating system gave, whose message says
-  /// that the lines could not be written there. It never panics.
+  /// An error of kind [`InvalidData`](io::ErrorKind::InvalidData), naming the path, for a watched
+  /// path that no line carries as cargo reads it back: one that is not UTF-8, since cargo skips a
+  /// line that is not; one that holds a line break, which ends cargo's line or a terminal's; or one
+  /// that ends in whitespace, which cargo trims off a directive's value. Otherwise, the I/O error
+  /// of a write to stdout, of the kind the operating system gave, whose message says that the
+  /// lines could not be written there. It never panics.
   pub fn rerun_if_changed(&self) -> io::Result<()> {
     self.write_rerun_lines(&mut io::stdout())
   }
 
   /// Writes the lines [`rerun_if_changed`](Self::rerun_if_changed) prints to `out`, which is
-  /// stdout's place.
+  /// stdout's place, once every path is checked.
   pub(crate) fn write_rerun_lines(&self, out: &mut dyn Write) -> io::Result<()> {
+    let lines = self.rerun_lines()?;
     let wrote = |error| {
       failed(
         "write `cargo:rerun-if-changed` lines to",
@@ -144,20 +150,41 @@ impl Directory {
         error,
       )
     };
-    for line in self.rerun_lines() {
+    for line in lines {
       writeln!(out, "{line}").map_err(wrote)?;
     }
     out.flush().map_err(wrote)
   }
 
-  /// The lines [`rerun_if_changed`](Self::rerun_if_changed) prints.
-  pub(crate) fn rerun_lines(&self) -> Vec<String> {
-    self
-      .watched
-      .iter()
-      .map(|path| format!("cargo:rerun-if-changed={}", path.display()))
-      .collect()
+  /// The lines [`rerun_if_changed`](Self::rerun_if_changed) prints, or the error of the first path
+  /// no line carries.
+  pub(crate) fn rerun_lines(&self) -> io::Result<Vec<String>> {
+    self.watched.iter().map(|path| rerun_line(path)).collect()
   }
+}
+
+/// The `cargo:rerun-if-changed` line that carries `path`, as cargo reads it back: cargo splits a
+/// build script's output at each line feed, skips a line that is not UTF-8, and trims the
+/// whitespace off the end of a directive's value. A path that is not UTF-8, that holds a line
+/// break, a line feed, a carriage return, a vertical tab, a form feed, U+0085, U+2028 or U+2029,
+/// or that ends in whitespace, is an error of kind [`InvalidData`](io::ErrorKind::InvalidData)
+/// that names it, written with its escapes.
+pub(super) fn rerun_line(path: &Path) -> io::Result<String> {
+  let refused = |why: &str| {
+    invalid(format!(
+      "the watched path {path:?} {why}, so no `cargo:rerun-if-changed` line carries it"
+    ))
+  };
+  let text = path.to_str().ok_or_else(|| refused("is not UTF-8"))?;
+  if text.contains([
+    '\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}',
+  ]) {
+    return Err(refused("holds a line break"));
+  }
+  if text.ends_with(char::is_whitespace) {
+    return Err(refused("ends in whitespace, which cargo trims off"));
+  }
+  Ok(format!("cargo:rerun-if-changed={text}"))
 }
 
 /// Whether `path` names a schema file: it ends in `.graphqlx` or `.graphql`.
