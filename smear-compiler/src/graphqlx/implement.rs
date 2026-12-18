@@ -145,7 +145,6 @@ use std::{
   collections::{BTreeMap, BTreeSet},
   format,
   string::String,
-  vec,
   vec::Vec,
 };
 
@@ -226,6 +225,8 @@ pub(crate) fn implement(
     verdicts: BTreeMap::new(),
     latent: Vec::new(),
     made: BTreeMap::new(),
+    alias_occur: BTreeMap::new(),
+    alias_stack: Vec::new(),
   };
   implementing.definitions();
   implementing.occurrences();
@@ -342,6 +343,21 @@ struct Duplicate {
   ty: TyId,
 }
 
+/// Memoized first finding for a type alias expansion tree during the occurrence check.
+#[derive(Clone, Copy)]
+enum AliasOccur {
+  /// No generic instantiation inside the expansion tree triggers an occurrence finding.
+  Clean,
+  /// A latent required argument on an instantiation in the tree.
+  Required(u32),
+  /// A limit stopped checking latent required arguments on `def`.
+  RequiredStopped(DefId, Stop),
+  /// Duplicate `implements` entries or union members under an instantiation of `def`.
+  Meeting(DefId, List, Twin),
+  /// A limit stopped comparing entries or members on `def`.
+  Uncompared(DefId, Stop),
+}
+
 /// What the phase keeps from one definition to the next, beside the type services, whose rebuild
 /// it pays for from its own budget.
 struct Implementing<'p> {
@@ -414,6 +430,10 @@ struct Implementing<'p> {
   /// Each type an occurrence of a definition with latent arguments has, with what it makes
   /// required.
   made: BTreeMap<TyId, Made>,
+  /// Memoized occurrence verdicts for expanded alias `TyId` trees.
+  alias_occur: BTreeMap<TyId, AliasOccur>,
+  /// Scratch cursor stack for iterative alias expansion traversal.
+  alias_stack: Vec<crate::graphqlx::types::TyCursor>,
 }
 
 impl Implementing<'_> {
@@ -539,6 +559,7 @@ impl Implementing<'_> {
         continue;
       };
       if interface == def
+        || self.builder.ty_non_null(ty)
         || self.builder.def_kind(interface) != Some(DefKind::Interface)
         || (!wide && !self.builder.def_marker(interface))
       {
@@ -601,6 +622,7 @@ impl Implementing<'_> {
           continue;
         };
         if interface == root.def
+          || self.builder.ty_non_null(needed)
           || self.builder.def_kind(interface) != Some(DefKind::Interface)
           || (!wide && !self.builder.def_marker(interface))
           || self.reached.contains(&needed)
@@ -933,31 +955,135 @@ impl Implementing<'_> {
         }
         self.check_occurrence_ty(at, ty, def);
       }
-      Written::Alias(_) => {
-        let mut stack: Vec<TyId> = vec![ty];
-        let mut seen: BTreeSet<TyId> = BTreeSet::new();
-        let mut targets: Vec<(DefId, TyId)> = Vec::new();
-        while let Some(current) = stack.pop() {
-          if !seen.insert(current) {
-            continue;
-          }
-          match self.builder.ty_shape(current) {
-            Some(Shape::Named(def)) => {
-              if self.builder.type_param_count(def) > 0 {
-                targets.push((def, current));
-                stack.extend(self.builder.ty_args(current).iter().rev().copied());
-              }
-            }
-            Some(Shape::List(element)) => stack.push(element),
-            Some(Shape::Param(_) | Shape::Unresolved) | None => {}
-          }
+      Written::Alias(_) => match self.alias_occur_verdict(ty) {
+        AliasOccur::Clean => {}
+        AliasOccur::Required(index) => self.report_made_required(at, index),
+        AliasOccur::RequiredStopped(def, stop) => {
+          let subject = format!(
+            "the arguments `{}`'s fields require under the type arguments it is instantiated with \
+             here",
+            Excerpt(self.builder.def_name(def))
+          );
+          self.report_limit(at, &subject, stop);
         }
-        for (def, target) in targets {
-          self.check_occurrence_ty(at, target, def);
+        AliasOccur::Meeting(def, list, Twin { earlier, later }) => {
+          self.report_meeting(at, def, list, earlier, later);
         }
-      }
+        AliasOccur::Uncompared(def, stop) => self.report_uncompared(at, def, stop),
+      },
       Written::Param(_) | Written::List(_) | Written::Unresolved => {}
     }
+  }
+
+  /// Checks one generic instantiation `ty` of `def` without reporting, returning its first
+  /// finding for memoization across alias occurrences.
+  fn single_occur_verdict(&mut self, ty: TyId, def: DefId) -> AliasOccur {
+    let from = self
+      .latent
+      .partition_point(|latent: &Latent| latent.def < def);
+    let to = self
+      .latent
+      .partition_point(|latent: &Latent| latent.def <= def);
+    if from < to {
+      let made = match self.made.get(&ty).copied() {
+        Some(known) => known,
+        None => {
+          let found = self.make(ty, from, to);
+          self.made.insert(ty, found);
+          found
+        }
+      };
+      match made {
+        Made::Nothing => {}
+        Made::Required(index) => return AliasOccur::Required(index),
+        Made::Stopped(stop) => return AliasOccur::RequiredStopped(def, stop),
+      }
+    }
+    if let Some(listed) = self.listed(def) {
+      match self.verdict(ty, def, listed) {
+        Verdict::Compared(Comparison { entries, members }) => {
+          if let Some(twin) = entries {
+            return AliasOccur::Meeting(def, List::Implements, twin);
+          }
+          if let Some(twin) = members {
+            return AliasOccur::Meeting(def, List::Members, twin);
+          }
+        }
+        Verdict::Stopped(stop) => return AliasOccur::Uncompared(def, stop),
+      }
+    }
+    AliasOccur::Clean
+  }
+
+  /// Memoized iterative DAG walk finding the first occurrence finding under an expanded alias type
+  /// `root`, caching every visited `TyId` so shared DAGs and repeated alias uses are checked once.
+  fn alias_occur_verdict(&mut self, root: TyId) -> AliasOccur {
+    if let Some(&cached) = self.alias_occur.get(&root) {
+      return cached;
+    }
+    let settle_node = |this: &mut Self, ty: TyId| -> Option<AliasOccur> {
+      match this.builder.ty_shape(ty) {
+        Some(Shape::Named(def)) => {
+          if this.builder.type_param_count(def) > 0 {
+            let own = this.single_occur_verdict(ty, def);
+            if !matches!(own, AliasOccur::Clean) {
+              return Some(own);
+            }
+          }
+          if this.builder.ty_args(ty).is_empty() {
+            Some(AliasOccur::Clean)
+          } else {
+            None
+          }
+        }
+        Some(Shape::List(_)) => None,
+        Some(Shape::Param(_) | Shape::Unresolved) | None => Some(AliasOccur::Clean),
+      }
+    };
+    if let Some(answer) = settle_node(self, root) {
+      self.alias_occur.insert(root, answer);
+      return answer;
+    }
+    self.alias_stack.clear();
+    self
+      .alias_stack
+      .push(crate::graphqlx::types::TyCursor { ty: root, next: 0 });
+    while let Some(&crate::graphqlx::types::TyCursor { ty, next }) = self.alias_stack.last() {
+      let child = match self.builder.ty_shape(ty) {
+        Some(Shape::Named(_)) => self.builder.ty_args(ty).get(next as usize).copied(),
+        Some(Shape::List(element)) => (next == 0).then_some(element),
+        _ => None,
+      };
+      let Some(child) = child else {
+        self.alias_occur.insert(ty, AliasOccur::Clean);
+        self.alias_stack.pop();
+        continue;
+      };
+      match self.alias_occur.get(&child).copied() {
+        Some(AliasOccur::Clean) => {
+          if let Some(top) = self.alias_stack.last_mut() {
+            top.next = next.saturating_add(1);
+          }
+        }
+        Some(hit) => {
+          self.alias_occur.insert(ty, hit);
+          self.alias_stack.pop();
+        }
+        None => match settle_node(self, child) {
+          Some(answer) => {
+            self.alias_occur.insert(child, answer);
+          }
+          None => self
+            .alias_stack
+            .push(crate::graphqlx::types::TyCursor { ty: child, next: 0 }),
+        },
+      }
+    }
+    self
+      .alias_occur
+      .get(&root)
+      .copied()
+      .unwrap_or(AliasOccur::Clean)
   }
 
   /// Checks `ty`, an instantiation of `def` reached at `at`, for latent required arguments and

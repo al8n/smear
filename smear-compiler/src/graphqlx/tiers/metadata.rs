@@ -170,6 +170,8 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
             builder,
             occurrence,
             &mut expr_stack,
+            &mut seen,
+            &mut types,
             &mut reached,
             &mut defs,
           );
@@ -183,7 +185,15 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
     for index in 0..builder.application_count() {
       let application = ApplicationId::new(index);
       for &argument in builder.application_type_args(application) {
-        reach_written_aliases(builder, argument, &mut expr_stack, &mut reached, &mut defs);
+        reach_written_aliases(
+          builder,
+          argument,
+          &mut expr_stack,
+          &mut seen,
+          &mut types,
+          &mut reached,
+          &mut defs,
+        );
       }
     }
   }
@@ -221,6 +231,8 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
           builder,
           occurrence,
           &mut expr_stack,
+          &mut seen,
+          &mut types,
           &mut reached,
           &mut defs,
         );
@@ -230,12 +242,15 @@ fn reached(builder: &ModelBuilder) -> Vec<bool> {
   reached
 }
 
-/// Walks the written type expression tree rooted at `root` and marks every user-defined type alias
-/// it names as metadata-reached, queueing each newly reached alias into `defs`.
+/// Walks the written type expression tree rooted at `root`, marks every user-defined type alias it
+/// names as metadata-reached, and queues the complete types of written alias arguments (including
+/// arguments erased by alias substitution) so equivalent spellings reach the same metadata set.
 fn reach_written_aliases(
   builder: &ModelBuilder,
   root: TypeExprId,
   stack: &mut Vec<TypeExprId>,
+  seen: &mut [bool],
+  types: &mut Vec<TyId>,
   reached: &mut [bool],
   defs: &mut Vec<DefId>,
 ) {
@@ -254,7 +269,12 @@ fn reach_written_aliases(
           *slot = true;
           defs.push(def);
         }
-        stack.extend_from_slice(occurrence.args);
+        for &arg in occurrence.args {
+          if let Some(arg_ty) = typed(builder, arg) {
+            push(seen, types, arg_ty);
+          }
+          stack.push(arg);
+        }
       }
       Written::Named(_) => stack.extend_from_slice(occurrence.args),
       Written::List(element) => stack.push(element),
@@ -384,13 +404,14 @@ impl Walk<'_> {
       self.walk(ty, entry, own);
     }
     if self.has_aliases {
-      self.walk_written_aliases(written, entry);
+      self.walk_written_aliases(written, entry, own);
     }
   }
 
   /// Marks every metadata-reached type alias named anywhere in the written occurrence tree rooted
-  /// at `root` as runtime, with `at` as its entry.
-  fn walk_written_aliases(&mut self, root: TypeExprId, at: Location) {
+  /// at `root` as runtime, and follows the complete types of written alias arguments (including
+  /// arguments erased by alias substitution), with `at` as their entry.
+  fn walk_written_aliases(&mut self, root: TypeExprId, at: Location, own: Option<DefId>) {
     let builder = self.builder;
     self.expr_stack.clear();
     self.expr_stack.push(root);
@@ -408,7 +429,12 @@ impl Walk<'_> {
             *slot = Some(at);
             self.queue.push((def, at));
           }
-          self.expr_stack.extend_from_slice(occurrence.args);
+          for &arg in occurrence.args {
+            if let Some(arg_ty) = typed(builder, arg) {
+              self.walk(arg_ty, at, own);
+            }
+            self.expr_stack.push(arg);
+          }
         }
         Written::Named(_) => self.expr_stack.extend_from_slice(occurrence.args),
         Written::List(element) => self.expr_stack.push(element),

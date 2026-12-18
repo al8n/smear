@@ -79,28 +79,38 @@ impl Visitor for ImplementsNonInterface {
               Excerpt(named.name().as_bytes())
             )
           }
-          TypeExprKind::Alias(_) => match model.ty(occurrence.ty()).kind() {
-            TyKind::Named(NamedTy { def: named, .. }) => {
-              let named = model.def(named);
-              let kind = match named.kind() {
-                DefKind::Interface => continue,
-                DefKind::Object => "an object type",
-                DefKind::Scalar => "a scalar",
-                DefKind::Union => "a union",
-                DefKind::Enum => "an enum",
-                DefKind::InputObject => "an input object",
-                DefKind::Directive => "a directive",
-                DefKind::Alias => "a type alias",
-              };
-              format!(
-                "`{}`, which is {kind} and no interface",
-                Excerpt(named.name().as_bytes())
-              )
+          TypeExprKind::Alias(_) => {
+            let expanded = model.ty(occurrence.ty());
+            match expanded.kind() {
+              TyKind::Named(NamedTy { def: named, .. }) => {
+                let named = model.def(named);
+                if expanded.non_null() {
+                  format!(
+                    "`{}!`, which is a non-null type and no interface",
+                    Excerpt(named.name().as_bytes())
+                  )
+                } else {
+                  let kind = match named.kind() {
+                    DefKind::Interface => continue,
+                    DefKind::Object => "an object type",
+                    DefKind::Scalar => "a scalar",
+                    DefKind::Union => "a union",
+                    DefKind::Enum => "an enum",
+                    DefKind::InputObject => "an input object",
+                    DefKind::Directive => "a directive",
+                    DefKind::Alias => "a type alias",
+                  };
+                  format!(
+                    "`{}`, which is {kind} and no interface",
+                    Excerpt(named.name().as_bytes())
+                  )
+                }
+              }
+              TyKind::List(_) => String::from("a list type, which is no interface"),
+              TyKind::Param(_) => String::from("a type parameter, which is no interface"),
+              TyKind::Unresolved => continue,
             }
-            TyKind::List(_) => String::from("a list type, which is no interface"),
-            TyKind::Param(_) => String::from("a type parameter, which is no interface"),
-            TyKind::Unresolved => continue,
-          },
+          }
           // The type parameter as the entry writes it: an extension's own name for its target's
           // parameter is its own.
           TypeExprKind::Param(_) => {

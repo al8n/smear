@@ -108,6 +108,9 @@ pub(super) struct Judging {
   verdicts: BTreeMap<TyId, Verdict>,
   /// Each bounded type alias occurrence's verdict, keyed by the alias and its complete slot list.
   alias_verdicts: BTreeMap<(DefId, Box<[TyId]>), Verdict>,
+  /// Fast-path cache from `(alias, range.start, range.end)` into `alias_slots` to its verdict,
+  /// avoiding copying pooled slots on repeated occurrences that share a canonical slot range.
+  alias_range_verdicts: BTreeMap<(DefId, u32, u32), Verdict>,
   /// Each pair of an argument and an interface type asked, with whether the argument satisfies
   /// it. Keyed by the pair, which a verdict looks up before it asks the routine.
   pairs: BTreeMap<BoundKey, bool>,
@@ -129,6 +132,7 @@ impl Judging {
       keys,
       verdicts: BTreeMap::new(),
       alias_verdicts: BTreeMap::new(),
+      alias_range_verdicts: BTreeMap::new(),
       pairs: BTreeMap::new(),
     }
   }
@@ -246,29 +250,7 @@ impl Typing<'_> {
         let Some(&range) = self.alias_occurrence_slots.get(&id) else {
           return;
         };
-        let slots: Vec<TyId> = self
-          .alias_slots
-          .get(range.start as usize..range.end as usize)
-          .unwrap_or_default()
-          .to_vec();
-        match self.alias_verdict(judging, def, &slots, location) {
-          Verdict::Holds => {}
-          Verdict::Fails(bound) => {
-            let written = self
-              .builder
-              .occurrence(id)
-              .and_then(|occurrence: Occurrence<'_>| {
-                self.written_argument(occurrence.args, def, bound)
-              });
-            let arg_ty = self
-              .builder
-              .def_bounds(def)
-              .get(bound as usize)
-              .and_then(|b: &TypeBound| slots.get(b.parameter() as usize).copied());
-            self.report_unsatisfied(location, written, "", arg_ty, def, bound);
-          }
-          Verdict::Stopped(stop) => self.report_unjudged(location, stop),
-        }
+        self.judge_alias_range(judging, Some(id), def, range, location);
       }
       Written::Param(_) | Written::List(_) | Written::Unresolved => {}
     }
@@ -329,23 +311,67 @@ impl Typing<'_> {
     verdict
   }
 
-  /// The verdict of a bounded type alias `def` instantiated with complete slots `slots`, written at
-  /// `location`: kept once made, and shared across occurrences of the alias with the same slots.
-  fn alias_verdict(
+  /// Judges a bounded type alias `def` whose complete slots sit at `range` in `self.alias_slots`,
+  /// reporting at `location` (`occurrence` is `Some` for a type occurrence and `None` for a bare
+  /// enum-prefix alias with zero written arguments).
+  pub(super) fn judge_alias_range(
     &mut self,
     judging: &mut Judging,
+    occurrence: Option<TypeExprId>,
     def: DefId,
-    slots: &[TyId],
+    range: crate::graphqlx::id::PoolRange,
     location: Location,
-  ) -> Verdict {
-    let key = (def, Box::from(slots));
-    if let Some(&verdict) = judging.alias_verdicts.get(&key) {
-      return verdict;
+  ) {
+    if self.builder.def_bounds(def).is_empty() {
+      return;
     }
-    self.library = location.source() < self.supplied;
-    let verdict = self.judged_args(judging, def, None, slots);
-    judging.alias_verdicts.insert(key, verdict);
-    verdict
+    let range_key = (def, range.start, range.end);
+    let verdict = match judging.alias_range_verdicts.get(&range_key).copied() {
+      Some(verdict) => verdict,
+      None => {
+        let slots: Box<[TyId]> = Box::from(
+          self
+            .alias_slots
+            .get(range.start as usize..range.end as usize)
+            .unwrap_or_default(),
+        );
+        let key = (def, slots);
+        let verdict = match judging.alias_verdicts.get(&key).copied() {
+          Some(verdict) => verdict,
+          None => {
+            self.library = location.source() < self.supplied;
+            let verdict = self.judged_args(judging, def, None, &key.1);
+            judging.alias_verdicts.insert(key, verdict);
+            verdict
+          }
+        };
+        judging.alias_range_verdicts.insert(range_key, verdict);
+        verdict
+      }
+    };
+    match verdict {
+      Verdict::Holds => {}
+      Verdict::Fails(bound) => {
+        let written = occurrence.and_then(|id: TypeExprId| {
+          self
+            .builder
+            .occurrence(id)
+            .and_then(|occ: Occurrence<'_>| self.written_argument(occ.args, def, bound))
+        });
+        let arg_ty = self
+          .builder
+          .def_bounds(def)
+          .get(bound as usize)
+          .and_then(|b: &TypeBound| {
+            self
+              .alias_slots
+              .get(range.start as usize..range.end as usize)
+              .and_then(|slice: &[TyId]| slice.get(b.parameter() as usize).copied())
+          });
+        self.report_unsatisfied(location, written, "", arg_ty, def, bound);
+      }
+      Verdict::Stopped(stop) => self.report_unjudged(location, stop),
+    }
   }
 
   /// What the bounds of `ty`, a nullable instantiation of `def`, come to: each in the definition's
@@ -462,6 +488,9 @@ impl Typing<'_> {
   fn interface_of(&self, bound: TypeBound) -> Option<(DefId, TyId)> {
     let occurrence = self.builder.occurrence(bound.interface())?;
     let written = occurrence.ty?;
+    if self.builder.ty_non_null(written) {
+      return None;
+    }
     let Shape::Named(interface) = self.builder.ty_shape(written)? else {
       return None;
     };

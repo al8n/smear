@@ -2,7 +2,12 @@
 //! [`Diagnostics`], the list of them in one total order.
 
 use core::cmp::Ordering;
-use std::{borrow::Cow, collections::BinaryHeap, string::String, vec::Vec};
+use std::{
+  borrow::Cow,
+  collections::{BTreeSet, BinaryHeap},
+  string::String,
+  vec::Vec,
+};
 
 use tokora::diagnostic::{Code, Diagnose, Label, Location, PathSegment, Severity};
 
@@ -500,6 +505,8 @@ pub(crate) struct Reporter {
   /// The primary location of every error reported since the marks were last taken; always empty
   /// when it is not marking.
   marks: Vec<Location>,
+  /// Distinct locations already pushed into `marks` since the marks were last taken.
+  marked: BTreeSet<(u32, Option<(usize, usize)>)>,
 }
 
 impl Reporter {
@@ -511,6 +518,7 @@ impl Reporter {
       collector: Collector::new(ceiling),
       marking: true,
       marks: Vec::new(),
+      marked: BTreeSet::new(),
     }
   }
 
@@ -521,6 +529,7 @@ impl Reporter {
       collector: Collector::new(ceiling),
       marking: false,
       marks: Vec::new(),
+      marked: BTreeSet::new(),
     }
   }
 
@@ -528,7 +537,16 @@ impl Reporter {
   /// then hands it to the list.
   pub(crate) fn report(&mut self, diagnostic: Diagnostic) {
     if self.marking && diagnostic.severity == Severity::Error {
-      self.marks.push(diagnostic.primary);
+      let key = (
+        diagnostic.primary.source(),
+        diagnostic
+          .primary
+          .span()
+          .map(|span| (span.start(), span.end())),
+      );
+      if self.marked.insert(key) {
+        self.marks.push(diagnostic.primary);
+      }
     }
     self.collector.report(diagnostic);
   }
@@ -555,6 +573,7 @@ impl Reporter {
   /// Where the errors reported since the marks were last taken point, in the order they were
   /// reported: none, when the reporter is not marking.
   pub(crate) fn take_marks(&mut self) -> Vec<Location> {
+    self.marked.clear();
     core::mem::take(&mut self.marks)
   }
 

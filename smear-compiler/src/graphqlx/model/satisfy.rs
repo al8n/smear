@@ -293,6 +293,7 @@ impl Model {
         continue;
       };
       if bounding_row.shape != KIND_NAMED
+        || bounding_row.non_null
         || self.kind_of(bounding_row.def) != Some(DefKind::Interface)
       {
         continue;
@@ -342,7 +343,7 @@ impl Model {
       let Some(written) = self.tys.get(declared.get() as usize) else {
         continue;
       };
-      if written.shape != KIND_NAMED || written.def != interface {
+      if written.shape != KIND_NAMED || written.non_null || written.def != interface {
         continue;
       }
       let Some(goal) = exact else {

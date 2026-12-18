@@ -122,33 +122,44 @@ impl Visitor for MarkerMisuse {
       TypeExprKind::Param(_) => None,
       _ => return,
     };
+    let non_null = model.ty(occurrence.ty()).non_null();
     if let Some(interface) = interface
       && interface.is_marker()
     {
-      if root
-        && matches!(
-          site,
-          Some(Site::Implements | Site::Bound | Site::AliasedType)
-        )
-      {
+      if root && matches!(site, Some(Site::Bound | Site::AliasedType)) {
         return;
       }
-      cx.report(
-        Diagnostic::builder(kind.code(), occurrence.location())
-          .severity(kind.severity())
-          .message(format!(
-            "the marker `{}` is named here, and a marker is named only in an `implements` list \
-             or as a bound's interface",
-            Excerpt(interface.name().as_bytes())
-          ))
-          .primary_label(kind.title())
-          .help(
-            "a marker says what a type is, and holds no value: name it in an `implements` list or \
-             in a `where` clause, and an interface or a type here",
+      if root && site == Some(Site::Implements) {
+        if !non_null {
+          return;
+        }
+        // Object/interface non-null implements entries are reported by `implements-non-interface`.
+        if cx.def().is_some_and(|owner| {
+          matches!(
+            model.def(owner).kind(),
+            DefKind::Object | DefKind::Interface
           )
-          .build(),
-      );
-      return;
+        }) {
+          return;
+        }
+      } else {
+        cx.report(
+          Diagnostic::builder(kind.code(), occurrence.location())
+            .severity(kind.severity())
+            .message(format!(
+              "the marker `{}` is named here, and a marker is named only in an `implements` list \
+               or as a bound's interface",
+              Excerpt(interface.name().as_bytes())
+            ))
+            .primary_label(kind.title())
+            .help(
+              "a marker says what a type is, and holds no value: name it in an `implements` list or \
+               in a `where` clause, and an interface or a type here",
+            )
+            .build(),
+        );
+        return;
+      }
     }
     // What a scalar, an enum, an input object or a union implements: markers, so neither another
     // interface nor a type parameter.
@@ -167,6 +178,7 @@ impl Visitor for MarkerMisuse {
       _ => return,
     };
     let entry = match interface {
+      Some(interface) if non_null => format!("`{}!`", Excerpt(interface.name().as_bytes())),
       Some(interface) => format!("`{}`", Excerpt(interface.name().as_bytes())),
       // The type parameter as the entry writes it, or an alias expanding to a list or parameter.
       None => match occurrence.kind() {

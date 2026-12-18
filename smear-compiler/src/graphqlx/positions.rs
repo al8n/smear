@@ -129,6 +129,7 @@
 //! types of the defaults. Nothing recurses, and every table is keyed by the model's ids.
 
 use std::{
+  boxed::Box,
   collections::{BTreeMap, BTreeSet},
   format,
   string::String,
@@ -1484,6 +1485,14 @@ enum Look {
   Default,
 }
 
+/// Cache key for an alias occurrence with written arguments judged by [`Derived::alias_verdict`].
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct AliasJudged {
+  alias: DefId,
+  ty: TyId,
+  written: Box<[TyId]>,
+}
+
 /// A rule's verdicts on what the slots an occurrence leaves to their defaults derive, each type and
 /// count of written arguments judged once.
 ///
@@ -1523,6 +1532,9 @@ enum Look {
 pub(crate) struct Derived<V> {
   /// Each type and count of written arguments judged, with the first failure found.
   judged: BTreeMap<Filled, Option<Fill<V>>>,
+  /// Each alias occurrence with written arguments judged, keyed by the alias, its expanded type,
+  /// and its written argument types.
+  alias_judged: BTreeMap<AliasJudged, Option<Failure<V>>>,
   /// Each type looked under, and how, with the first failure under it.
   under: BTreeMap<(TyId, Look), Option<Failure<V>>>,
   /// Each definition a fill of which was judged, with the greatest index of its type parameters
@@ -1539,6 +1551,7 @@ impl<V> Default for Derived<V> {
   fn default() -> Self {
     Self {
       judged: BTreeMap::new(),
+      alias_judged: BTreeMap::new(),
       under: BTreeMap::new(),
       refused: BTreeMap::new(),
       written: None,
@@ -1617,25 +1630,68 @@ impl<V: Copy> Derived<V> {
     {
       return None;
     }
+    if written.is_empty() {
+      return self.under(model, ty, Look::Default, &mut judge);
+    }
+    let arg_tys: Box<[TyId]> = written
+      .iter()
+      .map(|arg: &TypeExprId| model.type_expr(*arg).ty())
+      .collect();
+    let key = AliasJudged {
+      alias,
+      ty,
+      written: arg_tys,
+    };
+    if let Some(&kept) = self.alias_judged.get(&key) {
+      return kept;
+    }
+    let mut written_tys: BTreeSet<TyId> = BTreeSet::new();
+    let mut written_lists: BTreeSet<TyId> = BTreeSet::new();
+    let mut written_named: BTreeSet<(DefId, usize, &[TyId])> = BTreeSet::new();
+    for &arg_ty in &key.written {
+      written_tys.insert(arg_ty);
+      let view = model.ty(arg_ty);
+      if !view.non_null() {
+        match view.kind() {
+          TyKind::Named(NamedTy { def, args }) => {
+            written_named.insert((def, args.len(), args));
+          }
+          TyKind::List(element) => {
+            written_lists.insert(element);
+          }
+          TyKind::Param(_) | TyKind::Unresolved => {}
+        }
+      }
+    }
+    let mut found: Option<(TyId, V)> = None;
     let mut seen: BTreeSet<TyId> = BTreeSet::new();
     let mut stack: Vec<TyId> = vec![ty];
     while let Some(next) = stack.pop() {
-      if !seen.insert(next) {
+      if !seen.insert(next) || written_tys.contains(&next) {
         continue;
       }
-      if written
-        .iter()
-        .any(|arg: &TypeExprId| same_named_or_list(model, next, model.type_expr(*arg).ty()))
-      {
+      let view = model.ty(next);
+      if view.non_null() {
+        let matched = match view.kind() {
+          TyKind::Named(NamedTy { def, args }) => written_named.contains(&(def, args.len(), args)),
+          TyKind::List(element) => written_lists.contains(&element),
+          TyKind::Param(_) | TyKind::Unresolved => false,
+        };
+        if matched {
+          continue;
+        }
+      }
+      if self.under.get(&(next, Look::Default)) == Some(&None) {
         continue;
       }
-      match model.ty(next).kind() {
+      match view.kind() {
         TyKind::Named(NamedTy { def, args }) => {
           if !args.is_empty()
             && model.def(def).type_params().next().is_some()
             && let Some(verdict) = judge(next)
           {
-            return Some((next, verdict));
+            found = Some((next, verdict));
+            break;
           }
           for &arg in args.iter().rev() {
             stack.push(arg);
@@ -1645,7 +1701,8 @@ impl<V: Copy> Derived<V> {
         TyKind::Param(_) | TyKind::Unresolved => {}
       }
     }
-    None
+    self.alias_judged.insert(key, found);
+    found
   }
 
   /// The greatest index of a type parameter of `def`, of `model`, whose default `judge` refuses,
@@ -1790,6 +1847,7 @@ fn held_at(model: &Model, ty: TyId, index: u32) -> Option<TyId> {
 fn written_types(model: &Model) -> Vec<TyId> {
   let mut written: Vec<TyId> = Vec::new();
   let mut stack: Vec<TyId> = Vec::new();
+  let mut seen: BTreeSet<TyId> = BTreeSet::new();
   for id in model.type_exprs() {
     let occurrence = model.type_expr(id);
     match occurrence.kind() {
@@ -1805,17 +1863,28 @@ fn written_types(model: &Model) -> Vec<TyId> {
         written.extend(args.iter().take(given.len()).copied());
       }
       TypeExprKind::Alias(AliasTypeExpr { .. }) => {
-        stack.clear();
-        stack.push(occurrence.ty());
+        let root = occurrence.ty();
+        if !seen.insert(root) {
+          continue;
+        }
+        stack.push(root);
         while let Some(ty) = stack.pop() {
           match model.ty(ty).kind() {
             TyKind::Named(NamedTy { args, .. }) => {
               if !args.is_empty() {
                 written.push(ty);
-                stack.extend_from_slice(args);
+                for &arg in args {
+                  if seen.insert(arg) {
+                    stack.push(arg);
+                  }
+                }
               }
             }
-            TyKind::List(element) => stack.push(element),
+            TyKind::List(element) => {
+              if seen.insert(element) {
+                stack.push(element);
+              }
+            }
             TyKind::Param(_) | TyKind::Unresolved => {}
           }
         }
@@ -1826,28 +1895,6 @@ fn written_types(model: &Model) -> Vec<TyId> {
   written.sort_unstable();
   written.dedup();
   written
-}
-
-/// Whether `a` and `b` have the same underlying shape ignoring outermost `!`: used to recognize
-/// when a sub-type of an alias expansion is directly one of the alias's written arguments.
-fn same_named_or_list(model: &Model, a: TyId, b: TyId) -> bool {
-  if a == b {
-    return true;
-  }
-  match (model.ty(a).kind(), model.ty(b).kind()) {
-    (
-      TyKind::Named(NamedTy {
-        def: def_a,
-        args: args_a,
-      }),
-      TyKind::Named(NamedTy {
-        def: def_b,
-        args: args_b,
-      }),
-    ) => def_a == def_b && args_a == args_b,
-    (TyKind::List(elem_a), TyKind::List(elem_b)) => elem_a == elem_b,
-    _ => false,
-  }
 }
 
 /// Who takes what an occurrence or an application is refused for, and where to say so: what a rule

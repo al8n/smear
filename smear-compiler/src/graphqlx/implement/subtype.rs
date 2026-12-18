@@ -386,7 +386,8 @@ impl Implementing<'_> {
       let Some(declared) = self.rebuilt(written, ty, holder)? else {
         continue;
       };
-      if matches!(self.builder.ty_shape(declared), Some(Shape::Named(named)) if named == interface)
+      if !self.builder.ty_non_null(declared)
+        && matches!(self.builder.ty_shape(declared), Some(Shape::Named(named)) if named == interface)
       {
         self.alternatives.push(Alternative::Arguments(TyPair {
           left: declared,
@@ -440,7 +441,8 @@ impl Implementing<'_> {
     let Shape::Named(bounding) = self.builder.ty_shape(ty)? else {
       return None;
     };
-    (self.builder.def_kind(bounding) == Some(DefKind::Interface)).then_some((bounding, ty))
+    (!self.builder.ty_non_null(ty) && self.builder.def_kind(bounding) == Some(DefKind::Interface))
+      .then_some((bounding, ty))
   }
 
   /// Pushes the one pair `(sub, member)` for each member of `union` its own package writes that

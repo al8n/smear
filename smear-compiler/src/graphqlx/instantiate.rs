@@ -217,6 +217,95 @@ pub(crate) fn instantiate(
   typing.bounds(&mut judging);
   typing.complete_applications();
   typing.application_bounds(&mut judging);
+  if typing.has_aliases {
+    typing.types.alias_context = Some(crate::graphqlx::types::AliasContext {
+      least: typing.least,
+      roots: typing.roots,
+      cyclic: typing.cyclic,
+      keys,
+    });
+  }
+}
+
+/// Reusable instantiation and bound-checking cache for expanding zero-argument generic type
+/// aliases used as qualified enum value prefixes during coercion.
+pub(crate) struct BareAliases {
+  least: Vec<u32>,
+  roots: BTreeSet<TypeExprId>,
+  cyclic: BTreeSet<DefId>,
+  table: BTreeMap<Box<[u32]>, Result<TyId, Failure>>,
+  alias_slots: Vec<TyId>,
+  alias_slot_cache: BTreeMap<Box<[u32]>, PoolRange>,
+  judging: bounds::Judging,
+}
+
+impl BareAliases {
+  /// Builds a bare-alias expander from the context saved at the end of instantiation.
+  pub(crate) fn from_context(ctx: crate::graphqlx::types::AliasContext) -> Self {
+    Self {
+      least: ctx.least,
+      roots: ctx.roots,
+      cyclic: ctx.cyclic,
+      table: BTreeMap::new(),
+      alias_slots: Vec::new(),
+      alias_slot_cache: BTreeMap::new(),
+      judging: bounds::Judging::new(ctx.keys),
+    }
+  }
+}
+
+/// Expands a type alias `alias` used with zero written arguments at `at` (as the prefix of a
+/// qualified enum value) through the normal default-filling, cycle-checking, bound-checking and
+/// resource-accounting machinery. Returns `None` when expansion failed or produced the unresolved
+/// type (after reporting any new error at `at`).
+pub(crate) fn expand_bare_alias(
+  bare: &mut BareAliases,
+  sources: &SourceMap,
+  types: &mut Types,
+  builder: &mut ModelBuilder,
+  reporter: &mut Reporter,
+  alias: DefId,
+  at: Location,
+) -> Option<TyId> {
+  let supplied = sources.package_sources(ROOT).start();
+  let mut typing = Typing {
+    builder,
+    reporter,
+    types,
+    least: core::mem::take(&mut bare.least),
+    roots: core::mem::take(&mut bare.roots),
+    has_aliases: true,
+    cyclic: core::mem::take(&mut bare.cyclic),
+    supplied,
+    table: core::mem::take(&mut bare.table),
+    alias_slots: core::mem::take(&mut bare.alias_slots),
+    alias_slot_cache: core::mem::take(&mut bare.alias_slot_cache),
+    alias_occurrence_slots: BTreeMap::new(),
+    progress: BTreeSet::new(),
+    frames: Vec::new(),
+    values: Vec::new(),
+    key: Vec::new(),
+    library: at.source() < supplied,
+    in_default: false,
+  };
+  typing.push(Of::BareAlias(alias, at), None);
+  typing.walk();
+  let expanded = typing.values.pop().flatten();
+  let unresolved = typing.types.derived.interned_unresolved();
+  let resolved = expanded.filter(|ty: &TyId| Some(*ty) != unresolved);
+  if resolved.is_some() && !typing.builder.def_bounds(alias).is_empty() {
+    let key = [alias.get()];
+    if let Some(&range) = typing.alias_slot_cache.get(key.as_slice()) {
+      typing.judge_alias_range(&mut bare.judging, None, alias, range, at);
+    }
+  }
+  bare.least = typing.least;
+  bare.roots = typing.roots;
+  bare.cyclic = typing.cyclic;
+  bare.table = typing.table;
+  bare.alias_slots = typing.alias_slots;
+  bare.alias_slot_cache = typing.alias_slot_cache;
+  resolved
 }
 
 /// Gives each definition its built-in meaning: an interface its own package applies `core`'s
@@ -800,6 +889,9 @@ enum Of {
   /// A directive application, typed as an occurrence of its directive would be: its written type
   /// arguments, typed before it, are its first slots.
   Application(ApplicationId),
+  /// A zero-written-argument type alias occurrence expanded on demand for a qualified enum value
+  /// prefix at `Location`.
+  BareAlias(DefId, Location),
 }
 
 /// An occurrence being typed, or an application.
@@ -1046,6 +1138,15 @@ impl Typing<'_> {
     let application = match of {
       Of::Occurrence(id) => return self.seen(id),
       Of::Application(application) => application,
+      Of::BareAlias(def, location) => {
+        return Some(Seen {
+          written: Written::Alias(def),
+          args: 0,
+          non_null: false,
+          location,
+          application: false,
+        });
+      }
     };
     let Applied {
       directive: Resolution::Resolved(directive),
@@ -1758,6 +1859,7 @@ impl Typing<'_> {
       match visit.of {
         Of::Occurrence(id) => self.builder.set_type_expr_ty(id, ty),
         Of::Application(application) => self.builder.set_application_ty(application, ty),
+        Of::BareAlias(..) => {}
       }
     }
     self.values.truncate(visit.start as usize);
@@ -1905,7 +2007,10 @@ impl Typing<'_> {
         };
         let refused = match self.builder.ty_shape(ty) {
           Some(Shape::Unresolved) | None => false,
-          Some(Shape::Named(target)) => self.builder.def_kind(target) != Some(DefKind::Interface),
+          Some(Shape::Named(target)) => {
+            self.builder.def_kind(target) != Some(DefKind::Interface)
+              || self.builder.ty_non_null(ty)
+          }
           Some(Shape::List(_) | Shape::Param(_)) => true,
         };
         if refused {

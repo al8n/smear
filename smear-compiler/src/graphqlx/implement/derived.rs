@@ -29,13 +29,7 @@
 //! types one kind across the phases. A root whose failure blamed is a stop of a kind said where it
 //! is already reports its first confirmed failure instead, so that a stop said once hides nothing.
 
-use std::{
-  collections::{BTreeMap, BTreeSet},
-  format,
-  string::String,
-  vec,
-  vec::Vec,
-};
+use std::{collections::BTreeMap, format, string::String, vec::Vec};
 
 use tokora::diagnostic::Location;
 
@@ -120,6 +114,8 @@ impl Implementing<'_> {
     let supplied = self.sources.package_sources(ROOT).start();
     // The root of each type an occurrence or an application has, by that type, either nullness.
     let mut roots: BTreeMap<TyId, Option<u32>> = BTreeMap::new();
+    let mut alias_blamed: BTreeMap<TyId, Option<(DefId, TyId)>> = BTreeMap::new();
+    let mut stack: Vec<crate::graphqlx::types::TyCursor> = Vec::new();
     for index in 0..self.builder.type_expr_count() {
       let Some((written, ty, at)) = self
         .builder
@@ -139,28 +135,14 @@ impl Implementing<'_> {
           self.report_derived(&closure, &blamed, &mut roots, at, def, ty);
         }
         Written::Alias(_) => {
-          if !self.builder.ty_closed(ty) {
-            continue;
-          }
-          let mut stack: Vec<TyId> = vec![ty];
-          let mut seen: BTreeSet<TyId> = BTreeSet::new();
-          let mut targets: Vec<(DefId, TyId)> = Vec::new();
-          while let Some(current) = stack.pop() {
-            if !seen.insert(current) {
-              continue;
-            }
-            match self.builder.ty_shape(current) {
-              Some(Shape::Named(def)) => {
-                if self.builder.type_param_count(def) > 0 {
-                  targets.push((def, current));
-                  stack.extend(self.builder.ty_args(current).iter().rev().copied());
-                }
-              }
-              Some(Shape::List(element)) => stack.push(element),
-              Some(Shape::Param(_) | Shape::Unresolved) | None => {}
-            }
-          }
-          for (def, target) in targets {
+          if let Some((def, target)) = self.alias_blamed_target(
+            &closure,
+            &blamed,
+            &mut roots,
+            &mut alias_blamed,
+            &mut stack,
+            ty,
+          ) {
             self.report_derived(&closure, &blamed, &mut roots, at, def, target);
           }
         }
@@ -208,6 +190,97 @@ impl Implementing<'_> {
     let found = self.make(ty, from, to);
     self.made.insert(ty, found);
     found
+  }
+
+  /// Finds and memoizes the first closed generic instantiation inside `root` whose closure root
+  /// has a blamed derived failure in `blamed`, traversing open outer nodes as well as closed ones.
+  fn alias_blamed_target(
+    &self,
+    closure: &Closure,
+    blamed: &Blamed,
+    roots: &mut BTreeMap<TyId, Option<u32>>,
+    cache: &mut BTreeMap<TyId, Option<(DefId, TyId)>>,
+    stack: &mut Vec<crate::graphqlx::types::TyCursor>,
+    root: TyId,
+  ) -> Option<(DefId, TyId)> {
+    if let Some(&cached) = cache.get(&root) {
+      return cached;
+    }
+    let settle =
+      |ty: TyId, roots: &mut BTreeMap<TyId, Option<u32>>| -> Option<Option<(DefId, TyId)>> {
+        match self.builder.ty_shape(ty) {
+          Some(Shape::Named(def)) => {
+            if self.builder.type_param_count(def) > 0 && self.builder.ty_closed(ty) {
+              let found = if let Some(&known) = roots.get(&ty) {
+                known
+              } else {
+                let nullable = if self.builder.ty_non_null(ty) {
+                  self
+                    .builder
+                    .find_named(def, self.builder.ty_args(ty), false)
+                    .unwrap_or(ty)
+                } else {
+                  ty
+                };
+                let found = closure.find(nullable);
+                roots.insert(ty, found);
+                found
+              };
+              if let Some(root_idx) = found {
+                let r = root_idx as usize;
+                let has_blame = blamed.met.get(r).copied().flatten().is_some()
+                  || blamed.made.get(r).copied().flatten().is_some();
+                if has_blame {
+                  return Some(Some((def, ty)));
+                }
+              }
+            }
+            if self.builder.ty_args(ty).is_empty() {
+              Some(None)
+            } else {
+              None
+            }
+          }
+          Some(Shape::List(_)) => None,
+          Some(Shape::Param(_) | Shape::Unresolved) | None => Some(None),
+        }
+      };
+    if let Some(answer) = settle(root, roots) {
+      cache.insert(root, answer);
+      return answer;
+    }
+    stack.clear();
+    stack.push(crate::graphqlx::types::TyCursor { ty: root, next: 0 });
+    while let Some(&crate::graphqlx::types::TyCursor { ty, next }) = stack.last() {
+      let child = match self.builder.ty_shape(ty) {
+        Some(Shape::Named(_)) => self.builder.ty_args(ty).get(next as usize).copied(),
+        Some(Shape::List(element)) => (next == 0).then_some(element),
+        _ => None,
+      };
+      let Some(child) = child else {
+        cache.insert(ty, None);
+        stack.pop();
+        continue;
+      };
+      match cache.get(&child).copied() {
+        Some(Some(hit)) => {
+          cache.insert(ty, Some(hit));
+          stack.pop();
+        }
+        Some(None) => {
+          if let Some(top) = stack.last_mut() {
+            top.next = next.saturating_add(1);
+          }
+        }
+        None => match settle(child, roots) {
+          Some(answer) => {
+            cache.insert(child, answer);
+          }
+          None => stack.push(crate::graphqlx::types::TyCursor { ty: child, next: 0 }),
+        },
+      }
+    }
+    cache.get(&root).copied().flatten()
   }
 
   /// Reports at `at`, an occurrence or an application of `ty`, an instantiation of `user`, what its

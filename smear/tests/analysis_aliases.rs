@@ -1016,3 +1016,224 @@ fn both_layers_agree_on_aliases() {
     assert_eq!(lossless, syntactic, "{text:?}");
   }
 }
+
+/// Regression tests for shared exponential alias DAGs (`written_types` and
+/// `self_referential_directive`), open alias expansions hiding closed invalid defaults, repeated
+/// wide alias diagnostic amplification, non-null interface aliases, defaulted bound-cache hits,
+/// fully defaulted generic enum alias prefixes, erased metadata arguments, and wide generic alias
+/// rule checks.
+#[test]
+fn shared_dag_scaling_and_directive_cycle_with_aliases() {
+  use std::fmt::Write as _;
+
+  // 35-level doubling DAG (2^35 - 1 paths, 36 distinct nodes): exercises both `written_types`
+  // (via omitted default on `Box`) and `self_referential_directive` (via `input Pair`).
+  let mut src = String::from(
+    "input Pair<X, Y> { x: X y: Y }\n\
+     input Box<T = Int> { t: T }\n\
+     type A0 = Int\n",
+  );
+  for i in 1..=35 {
+    let _ = writeln!(src, "type A{i} = Pair<A{}, A{}>", i - 1, i - 1);
+  }
+  src.push_str(
+    "input Payload { x: A35 b: Box }\n\
+     type Query { ok(p: Payload): Int }\n",
+  );
+  let analysis = analyze_one(&src);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+}
+
+#[test]
+fn open_alias_expansion_validates_closed_inner_defaults_and_bounds_amplification() {
+  use std::fmt::Write as _;
+
+  // Open outer alias expansion holding a closed inner instantiation with an invalid default must
+  // match writing the expanded type directly.
+  let direct = analyze_one(
+    "\
+    input Bad<T> { x: T = 1 }\n\
+    input Pair<X, Y> { x: X y: Y }\n\
+    input Unused<T> { p: Pair<T, Bad<string>> }\n\
+    type Query { ok: Int }\n",
+  );
+  let aliased = analyze_one(
+    "\
+    input Bad<T> { x: T = 1 }\n\
+    input Pair<X, Y> { x: X y: Y }\n\
+    type A<X, Y> = Pair<X, Bad<Y>>\n\
+    input Unused<T> { p: A<T, string> }\n\
+    type Query { ok: Int }\n",
+  );
+  assert_eq!(codes(&aliased), codes(&direct));
+  assert_eq!(codes(&aliased), ["smear::schema::invalid-default-value"]);
+
+  // Wide failing alias used M times reports at most one error per occurrence (not N*M).
+  let mut wide = String::from("input Bad<T> { x: T = 1 }\n");
+  let n = 12;
+  let m = 10;
+  for i in 0..n {
+    let _ = writeln!(wide, "enum E{i} {{ V }}");
+  }
+  let _ = write!(wide, "input Wide<");
+  for i in 0..n {
+    if i > 0 {
+      wide.push_str(", ");
+    }
+    let _ = write!(wide, "T{i}");
+  }
+  wide.push_str("> { ");
+  for i in 0..n {
+    let _ = write!(wide, "f{i}: T{i} ");
+  }
+  wide.push_str("}\ntype BadWide = Wide<");
+  for i in 0..n {
+    if i > 0 {
+      wide.push_str(", ");
+    }
+    let _ = write!(wide, "Bad<E{i}>");
+  }
+  wide.push_str(">\ninput Uses { ");
+  for j in 0..m {
+    let _ = write!(wide, "u{j}: BadWide ");
+  }
+  wide.push_str("}\ntype Query { ok: Int }\n");
+  let capped = analyze_limits(&wide, &Limits::new().with_max_diagnostics(0));
+  // One report at each Bad<Ei> written on `BadWide`'s RHS (n) plus at most 1 per `Uses` field (m).
+  assert!(
+    capped.diagnostics().error_count() <= n + m,
+    "expected <= {} errors, got {}",
+    n + m,
+    capped.diagnostics().error_count()
+  );
+}
+
+#[test]
+fn non_null_interface_aliases_rejected_consistently() {
+  // `where T: NI` where `type NI = I!` -> `invalid-bound`.
+  let bad_bound = analyze_one(
+    "\
+    interface I { id: ID }\n\
+    type NI = I!\n\
+    type Box<T> where T: NI { x: T }\n\
+    type Obj implements I { id: ID }\n\
+    type Query { b: Box<Obj> }\n",
+  );
+  assert_eq!(codes(&bad_bound), [INVALID_BOUND]);
+
+  // `type Obj implements NI` where `type NI = I!` -> `implements-non-interface`, and neither
+  // `satisfies` nor `satisfies_ty` treats `Obj` as implementing `I`.
+  let bad_impl = analyze_one(
+    "\
+    interface I { id: ID }\n\
+    type NI = I!\n\
+    type Obj implements NI { id: ID }\n\
+    type Box<T> where T: I { x: T }\n\
+    type Query { b: Box<Obj> }\n",
+  );
+  let bad_codes = codes(&bad_impl);
+  assert!(
+    bad_codes.contains(&"smear::schema::implements-non-interface"),
+    "expected implements-non-interface, got: {bad_codes:?}"
+  );
+  let model = bad_impl.model();
+  let iface = model.lookup(Namespace::Type, "^::app::I").expect("I");
+  let obj_ty = model
+    .type_expr(field_type(model, "^::app::Query", "b"))
+    .ty();
+  let TyKind::Named(named) = model.ty(obj_ty).kind() else {
+    panic!("expected named Box<Obj>");
+  };
+  let obj_arg = named.args()[0];
+  assert!(!model.satisfies(obj_arg, iface));
+
+  // `scalar S implements NM` where `type NM = M!` -> `marker-misuse`.
+  let bad_marker = analyze_one(
+    "\
+    interface M @marker\n\
+    type NM = M!\n\
+    scalar S implements NM\n\
+    type Query { s: S }\n",
+  );
+  assert_eq!(codes(&bad_marker), [MARKER_MISUSE]);
+}
+
+#[test]
+fn defaulted_generic_enum_alias_prefix_and_erased_metadata_args() {
+  // Fully defaulted generic alias works as a qualified enum value prefix.
+  let ok_enum = analyze_one(
+    "\
+    enum Color { RED BLUE }\n\
+    type ColorName<T = Color> = T\n\
+    type ReqColorName<A = Color, B = A> = B!\n\
+    input Filter {\n\
+      c1: Color = ColorName::RED\n\
+      c2: Color = ReqColorName::BLUE\n\
+    }\n\
+    type Query { ok(f: Filter): Int }\n",
+  );
+  assert!(ok_enum.is_ok(), "{:#?}", ok_enum.diagnostics());
+
+  // Generic alias with a required parameter reports `generic-arity` when used as enum prefix.
+  let missing_arg = analyze_one(
+    "\
+    enum Color { RED }\n\
+    type Need<T> = T\n\
+    input Filter { c: Color = Need::RED }\n\
+    type Query { ok(f: Filter): Int }\n",
+  );
+  assert_eq!(codes(&missing_arg), [GENERIC_ARITY]);
+
+  // Defaulted generic enum alias whose bound fails reports `unsatisfied-bound`.
+  let bad_bound = analyze_one(
+    "\
+    interface Node { id: ID }\n\
+    enum Color { RED }\n\
+    type Bounded<T = Color> = T where T: Node\n\
+    input Filter { c: Color = Bounded::RED }\n\
+    type Query { ok(f: Filter): Int }\n",
+  );
+  assert_eq!(codes(&bad_bound), [UNSATISFIED_BOUND]);
+
+  // Erased type arguments receive identical metadata exemptions whether spelled directly or
+  // through an alias, and runtime uses revoke both identically.
+  let direct_meta = analyze_tier(
+    Tier::Core,
+    "\
+    type Erase<T> = i32\n\
+    input Meta { text: string }\n\
+    directive @d(v: Erase<Meta>) on OBJECT\n\
+    type Query @d(v: 1) { ok: i32 }\n",
+  );
+  let alias_meta = analyze_tier(
+    Tier::Core,
+    "\
+    type Erase<T> = i32\n\
+    input Meta { text: string }\n\
+    type M = Meta\n\
+    directive @d(v: Erase<M>) on OBJECT\n\
+    type Query @d(v: 1) { ok: i32 }\n",
+  );
+  assert!(direct_meta.is_ok(), "{:#?}", direct_meta.diagnostics());
+  assert!(alias_meta.is_ok(), "{:#?}", alias_meta.diagnostics());
+
+  let direct_revoked = analyze_tier(
+    Tier::Core,
+    "\
+    type Erase<T> = i32\n\
+    input Meta { text: string }\n\
+    directive @d(v: Meta) on OBJECT\n\
+    type Query @d(v: { text: \"a\" }) { ok: Erase<Meta> }\n",
+  );
+  let alias_revoked = analyze_tier(
+    Tier::Core,
+    "\
+    type Erase<T> = i32\n\
+    input Meta { text: string }\n\
+    type M = Meta\n\
+    directive @d(v: Meta) on OBJECT\n\
+    type Query @d(v: { text: \"a\" }) { ok: Erase<M> }\n",
+  );
+  assert_eq!(codes(&direct_revoked), [TIER_CODE]);
+  assert_eq!(codes(&alias_revoked), [TIER_CODE]);
+}
