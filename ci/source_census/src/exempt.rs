@@ -814,6 +814,116 @@ pub const EXEMPTIONS: &[Exemption] = &[
              takes `&str` (smear I/O design §9.1) and the machine is its caller. Test 3 does not \
              acquit it because a free function with a `usize` beside it has no source type to hold.",
   },
+  // ── Draft §6.1 coercion: builder outputs, refusal messages, and variable lookup keys ─────────
+  Exemption {
+    module: "smear::proto::coerce",
+    entry: "Refusal::new",
+    param: "message",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: "A custom-scalar refusal message composed by the driver's `Build` implementation \
+             about why a value failed coercion, never a GraphQL document. It mirrors \
+             `RequestError::new`'s `message` one module over; test 3 does not acquit it because \
+             `Refusal` carries no source type parameter.",
+  },
+  Exemption {
+    module: "smear::proto::coerce",
+    entry: "Build::string",
+    param: "v",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: "A decoded GraphQL `String` or coerced `ID` value passed out to the driver's value \
+             builder during coercion, already decoded to UTF-8 text from either RFC 8259 JSON or \
+             a GraphQL `StringValue` literal. It is a coerced scalar datum on the way out, not a \
+             caller's document on the way in, and `Build` carries no source type parameter.",
+  },
+  Exemption {
+    module: "smear::proto::coerce",
+    entry: "Build::enum_value",
+    param: "name",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: "A schema-verified GraphQL enum value name borrowed from the schema's ASCII name \
+             arena and passed out to the driver's value builder. It is a schema identifier on the \
+             way out, not a caller's document, and `Build` carries no source type parameter.",
+  },
+  Exemption {
+    module: "smear::proto::coerce",
+    entry: "Build::object",
+    param: "fields",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: "The schema-defined field names paired with coerced values passed out to the driver's \
+             value builder for an input object. Every field name is borrowed from the schema's \
+             ASCII name arena, not from a caller's document, and `Build` carries no source type \
+             parameter.",
+  },
+  Exemption {
+    module: "smear::proto::coerce",
+    entry: "Build::custom_scalar",
+    param: "name",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: "The schema-defined GraphQL scalar type name borrowed from the schema's ASCII name \
+             arena so the driver's `Build` implementation can dispatch custom scalar coercion by \
+             name. It is a schema identifier, not a document, and `Build` has no source parameter.",
+  },
+  Exemption {
+    module: "smear::proto::coerce",
+    entry: "Build::custom_scalar_literal",
+    param: "name",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: "The schema-defined GraphQL scalar type name borrowed from the schema's ASCII name \
+             arena so the driver's `Build` implementation can dispatch custom scalar literal \
+             coercion by name. It is a schema identifier, not a document, and `Build` has no \
+             source parameter.",
+  },
+  Exemption {
+    module: "smear::proto::coerce",
+    entry: "Coerced::get",
+    param: "name",
+    kind: Kind::Structural,
+    issue: None,
+    reason: "A GraphQL variable lookup key in the request's coerced variable map, the same key \
+             space as `Values::variable`'s `name`. Variable names are ASCII `Name` tokens \
+             admitted through `proto::variable_key` and stored as `Box<str>` keys; `Coerced<V>` \
+             is parameterised by the driver's value type and carries no source type parameter.",
+  },
+  Exemption {
+    module: "smear::proto::coerce",
+    entry: "Coerced::int",
+    param: "name",
+    kind: Kind::Structural,
+    issue: None,
+    reason: "A GraphQL variable lookup key in the request's coerced variable map, identical to \
+             `Coerced::get`'s `name` and `Values::variable`'s `name`. Variable names are ASCII \
+             `Name` tokens admitted through `proto::variable_key`; `Coerced<V>` is parameterised \
+             by the driver's value type and carries no source type parameter.",
+  },
+  // ── Query cost policy: server-configured argument and field names ───────────────────────────
+  Exemption {
+    module: "smear::proto::cost",
+    entry: "CostPolicy::with_slicing_arguments",
+    param: "names",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: "The operator-configured list of GraphQL slicing argument names (such as `first`, \
+             `last`, `limit`) stored inside `CostPolicy` and serialised through `serde`. It is \
+             deployment configuration, never a request document, and `CostPolicy` carries no \
+             source type parameter.",
+  },
+  Exemption {
+    module: "smear::proto::cost",
+    entry: "CostPolicy::with_sized_fields",
+    param: "names",
+    kind: Kind::NotSource,
+    issue: None,
+    reason: "The operator-configured list of GraphQL sized list-field names (such as `edges`, \
+             `nodes`) stored inside `CostPolicy` and serialised through `serde`. It is \
+             deployment configuration, never a request document, and `CostPolicy` carries no \
+             source type parameter.",
+  },
 ];
 
 /// The writer's output-side `&str`s: not a caller's document in either direction.
