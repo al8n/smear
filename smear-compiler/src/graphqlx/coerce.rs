@@ -37,20 +37,23 @@
 //!    at the node; a set, a scalar its own package makes one, an extern one among them, a set
 //!    literal, each element coerced against the type's one argument, and a map a map literal, each
 //!    key coerced against the type's first argument and each value against its second, a key or
-//!    an element non-null there however it is written; `bool` a boolean; an integer primitive an
-//!    integer in its width's range, read at any length; `f32` and `f64` a float, or an integer,
-//!    whose value, the literal rounded once to that type, is finite, an `f32` kept widened to an
-//!    `f64`, which is exact; `string` a string, cooked; `id` a string, or an integer in `i32`'s
-//!    range, kept an integer; `bytes` a string, its UTF-8 encoding, or a list of integers from 0
-//!    to 255, one value of its bytes either way; `NonZero` of an integer primitive an integer in
-//!    that primitive's range that is not zero; an enum a path that names one of its values;
-//!    `core`'s `TypeRef` a path that names a definition, and an input object an object literal,
-//!    each read as below. Any other scalar takes any literal, kept as written, a set or a map
-//!    literal among them. A collection given any other literal but `null`, and a set or a map
-//!    literal given to what is no collection of its shape, does not fit, with
-//!    `collection-literal`, but for an extern collection, one its own package binds with `core`'s
-//!    `@extern`, under `Options::extern_collections_as_written`: it keeps any literal that is no
-//!    collection literal and not `null` as written, a `Literal`.
+//!    an element non-null there however it is written; `bool` a boolean; `char` a `char` literal
+//!    (or, under `Options::char_from_string`, a one-character string); an integer primitive an
+//!    integer in its width's range, read at any length (a suffixed integer matching that exact
+//!    width and signedness alone); `f32` and `f64` a float of no other suffix, or an unsuffixed
+//!    integer, whose value, the literal rounded once to that type, is finite, an `f32` kept
+//!    widened to an `f64`, which is exact; `string` a string, cooked; `id` a string, or an
+//!    unsuffixed integer in `i32`'s range, kept an integer; `bytes` a string, its UTF-8 encoding,
+//!    or a list of unsuffixed or `u8`-suffixed integers from 0 to 255, one value of its bytes
+//!    either way; `NonZero` of an integer primitive an integer of that width (unsuffixed or
+//!    suffixed with that primitive) in that primitive's range that is not zero; an enum a path
+//!    that names one of its values; `core`'s `TypeRef` a path that names a definition, and an
+//!    input object an object literal, each read as below. Any other scalar takes any literal, kept
+//!    as written, a set or a map literal among them. A collection given any other literal but
+//!    `null`, and a set or a map literal given to what is no collection of its shape, does not fit,
+//!    with `collection-literal`, but for an extern collection, one its own package binds with
+//!    `core`'s `@extern`, under `Options::extern_collections_as_written`: it keeps any literal
+//!    that is no collection literal and not `null` as written, a `Literal`.
 //!
 //! A set literal that holds one element twice, and a map literal that holds one key twice, is
 //! `collection-literal`, where it is written, at the later occurrence, with a label at the first;
@@ -115,8 +118,9 @@
 //! A node that does not fit is one row, unresolved, typed with its type, and is not descended: an
 //! element of a list does not fit on its own, and the list keeps the others. It is reported where
 //! it is written, with GraphQL's code for a default or for a directive's argument that does not
-//! fit, but for a number out of range of any width but the 32-bit signed one, or out of `f32`'s,
-//! which is `width-overflow`, and a zero where `NonZero` is expected, which is `nonzero-zero`. A
+//! fit, but for a number out of range of any width but an unsuffixed 32-bit signed one, or out of
+//! `f32`'s (or a suffixed `f64`'s), which is `width-overflow`, and a zero where `NonZero` is
+//! expected, which is `nonzero-zero`. A
 //! required argument, one written non-null with no default, given `null` is
 //! `missing-required-directive-argument`, at its name, once. A path whose root lowering does not
 //! know was reported there, and does not fit silently. A row made of a written path keeps its
@@ -419,6 +423,7 @@
 //! at the whole of the root package's package source: otherwise the model would answer a wrong
 //! spelling with no diagnostic.
 
+use core::fmt::Write as _;
 use std::{
   borrow::Cow,
   collections::{BTreeMap, BTreeSet},
@@ -429,14 +434,17 @@ use std::{
 };
 
 use crate::kernel::duplicates::Duplicates;
-use smear_lexer::decode_string_value_to_string;
+use smear_lexer::{
+  decode_string_value_to_string,
+  graphqlx::{IntSuffix, LitInt},
+};
 use tokora::{
   SimpleSpan,
   diagnostic::{Code, Location},
 };
 
 use super::{
-  builtin::{ALLOC, CORE, DIRECTIVE, TYPE},
+  builtin::{ALLOC, CORE, DIRECTIVE, TYPE, spelled},
   code::{DiagnosticKind, schema},
   declare::Declarations,
   diagnostic::{DefName, Diagnostic, Excerpt, Message, Reporter},
@@ -448,7 +456,10 @@ use super::{
     Applied, Bytes, Collection, DefKind, IntPrimitive, LiteralKind, ModelBuilder, ObjectEntry,
     Primitive, Resolution, Shape, Text, TypeParamRef, Written,
   },
-  raw::{FloatSpelling, Radix, RawArgument, RawKind, RawNode, RawPath, RawTree, RawValues, UNREAD},
+  raw::{
+    FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawKind, RawNode, RawPath,
+    RawTree, RawValues, UNREAD,
+  },
   resolve::{ParamName, Position, Request, Resolved, Root, Scopes, Segment, Wanted},
   rules::{Accepted, Meanings, accepted, accepts_application},
   set::ROOT,
@@ -591,6 +602,7 @@ pub(crate) fn coerce(
     scratch: String::new(),
     octets: Vec::new(),
     byte_strings: BTreeMap::new(),
+    char_strings: BTreeMap::new(),
     stack: Vec::new(),
     items: Vec::new(),
     idents: Vec::new(),
@@ -604,6 +616,7 @@ pub(crate) fn coerce(
     runs: Vec::new(),
     counts: BTreeMap::new(),
     unfit: BTreeSet::new(),
+    mismatches: BTreeMap::new(),
     counting: Vec::new(),
     frames: Vec::new(),
     met: false,
@@ -666,12 +679,6 @@ pub(crate) fn coerce(
   debug_assert_eq!(
     coercion.paid, coercion.copied,
     "the copies make exactly the rows they were counted to"
-  );
-  let root = sources.package_sources(ROOT);
-  arenas(
-    coercion.builder,
-    coercion.reporter,
-    Location::entire(root.start()),
   );
 }
 
@@ -829,11 +836,46 @@ struct OmittedArgument {
 enum Checked {
   /// Each holds.
   Fits,
-  /// The recorded row at this index, the first in the walk's order, does not hold: a value that
-  /// does not fit, or an argument left out that the arguments make required.
-  Unfit(u32),
+  /// The recorded row at `row`, the first in the walk's order, does not hold under `ty`: a value
+  /// that does not fit `ty`, or an argument left out that the arguments make required.
+  Unfit(UnfitRow),
   /// A limit stopped the check before it was known.
   Stopped(Stop),
+}
+
+/// A recorded row that does not hold under an instantiation's arguments: [`Checked::Unfit`]'s
+/// payload.
+#[derive(Clone, Copy)]
+struct UnfitRow {
+  /// The recorded row's index.
+  row: u32,
+  /// The row's type rebuilt under the instantiation's arguments.
+  ty: TyId,
+}
+
+/// What kind of mismatch a suffixed literal met in a judged count.
+#[derive(Clone, Copy)]
+enum MismatchContext {
+  /// A literal given where a non-collection type is expected.
+  Value,
+  /// An element of a `bytes` list (expected `u8`).
+  Byte,
+  /// A literal given where a strict set or map is expected.
+  Collection(Collection),
+}
+
+/// The first suffixed number mismatch a judged count met: kept beside [`Coercion::unfit`] so a
+/// generic instantiation or omitted-default report can name both types in its help.
+#[derive(Clone, Copy)]
+struct SuffixedMismatch {
+  /// The failing suffixed literal node.
+  node: u32,
+  /// The source `node` is written in.
+  source: u32,
+  /// The type expected at `node`.
+  expected: Option<TyId>,
+  /// Which refusal context produced the mismatch.
+  context: MismatchContext,
 }
 
 /// A default's count: how many rows a copy of it makes, or why no copy is made.
@@ -921,6 +963,7 @@ struct Frame {
   rows: u32,
   judged: bool,
   fits: bool,
+  mismatch: Option<SuffixedMismatch>,
   poisoned: bool,
   owned: bool,
 }
@@ -1056,6 +1099,7 @@ const ID_RANGE: Range = Range {
 #[derive(Clone, Copy)]
 enum Base {
   Bool,
+  Char,
   /// An integer primitive, or `NonZero` of one.
   Int(Range),
   /// `f32` when `single`, and `f64` otherwise.
@@ -1232,6 +1276,7 @@ struct Refused {
 #[derive(Clone, Copy)]
 enum Ident {
   Bool(bool),
+  Char(char),
   /// An integer: its sign, kept for a magnitude that is not zero alone, so that `-0` is `0`, and
   /// its magnitude, a run of the phase's own.
   Int(Digits),
@@ -1576,6 +1621,9 @@ struct Coercion<'c, 'p, 'x> {
   /// Each node read as a `bytes` value, by its index: its bytes in the model's byte pool, or why
   /// it is none.
   byte_strings: BTreeMap<u32, Result<Bytes, Refused>>,
+  /// Each string node read as a `char` under `Options::char_from_string`, by its index: the one
+  /// character it decodes to, or `None` for any other length or a spelling the decoder refuses.
+  char_strings: BTreeMap<u32, Option<char>>,
   /// What making the current tree has still to do.
   stack: Vec<Task>,
   /// The rows made of the values that are open, lists, sets, maps and input objects, each one's
@@ -1607,6 +1655,9 @@ struct Coercion<'c, 'p, 'x> {
   /// The counts, by the same key, made under a type their default is not written against whose
   /// copy does not fit it.
   unfit: BTreeSet<CountKey>,
+  /// For each judged count in `unfit` whose failure met a suffixed number mismatch, the earliest
+  /// failing suffixed literal and its expected type, so generic reports carry the wrong-type help.
+  mismatches: BTreeMap<CountKey, SuffixedMismatch>,
   /// What the count being made has still to count: nodes, and reads of other counts.
   counting: Vec<Counted>,
   /// The defaults the count being made is counting: the one asked for first, and each later one
@@ -2033,7 +2084,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     match verdict {
       Checked::Fits => {}
-      Checked::Unfit(row) => self.report_unfit(at, def, row),
+      Checked::Unfit(unfit) => self.report_unfit(at, def, unfit),
       Checked::Stopped(stop) => self.report_unchecked(at, def, stop),
     }
   }
@@ -2063,7 +2114,10 @@ impl<'p> Coercion<'_, 'p, '_> {
         // Required where the arguments make its type non-null.
         Owed::Omitted(_) => {
           if self.builder.ty_non_null(under) {
-            return Checked::Unfit(dense(row));
+            return Checked::Unfit(UnfitRow {
+              row: dense(row),
+              ty: under,
+            });
           }
           continue;
         }
@@ -2074,7 +2128,10 @@ impl<'p> Coercion<'_, 'p, '_> {
             tree,
             ty: Some(under),
           }) {
-            return Checked::Unfit(dense(row));
+            return Checked::Unfit(UnfitRow {
+              row: dense(row),
+              ty: under,
+            });
           }
         }
         Count::Past => return Checked::Stopped(Stop::Steps),
@@ -2101,13 +2158,13 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// the code of the site it is written at, labelled at the value; or an argument an application
   /// leaves out that they make required, labelled at the application and at the argument's
   /// declaration.
-  fn report_unfit(&mut self, at: Location, def: DefId, row: u32) {
-    let Some(recorded) = self.recorded.get(row as usize).copied() else {
+  fn report_unfit(&mut self, at: Location, def: DefId, unfit: UnfitRow) {
+    let Some(recorded) = self.recorded.get(unfit.row as usize).copied() else {
       return;
     };
     let used = self.used(def);
     match recorded.owed {
-      Owed::Value(OwedValue { tree, site }) => self.report_value(at, &used, tree, site),
+      Owed::Value(OwedValue { tree, site }) => self.report_value(at, &used, tree, unfit.ty, site),
       Owed::Omitted(OmittedArgument {
         application,
         argument,
@@ -2116,9 +2173,9 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Reports, at `at`, a use `used` says begins the report with, that the value of the tree
-  /// `tree`, written at `site`, does not fit the type the use's type arguments give it: with the
-  /// site's code, labelled at the value.
-  fn report_value(&mut self, at: Location, used: &str, tree: u32, site: Site) {
+  /// `tree`, written at `site`, does not fit `ty`, the type the use's type arguments give it: with
+  /// the site's code, labelled at the value.
+  fn report_value(&mut self, at: Location, used: &str, tree: u32, ty: TyId, site: Site) {
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
     };
@@ -2131,13 +2188,14 @@ impl<'p> Coercion<'_, 'p, '_> {
       Excerpt(self.raw.text(source, node.span))
     );
     let (code, label) = site.refusal();
-    self.reporter.report(
-      Diagnostic::builder(code, at)
-        .message(message)
-        .primary_label(label)
-        .label(Location::new(source, node.span), "this value")
-        .build(),
-    );
+    let mut report = Diagnostic::builder(code, at)
+      .message(message)
+      .primary_label(label)
+      .label(Location::new(source, node.span), "this value");
+    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty: Some(ty) }) {
+      report = report.help(help);
+    }
+    self.reporter.report(report.build());
   }
 
   /// Reports, at `at`, a use `used` says begins the report with, that `argument`, which the
@@ -2429,7 +2487,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     if !fits && !*reported && !owned {
       *reported = true;
-      self.unfit_default(at, left.argument, tree);
+      self.unfit_default(at, left.argument, tree, ty);
       // The report owns each count beneath the default's that does not fit, whether or not a copy
       // is made (W:979); the default's own count is this application's omission alone.
       self.claim_beneath(CountKey { tree, ty });
@@ -2693,18 +2751,16 @@ impl<'p> Coercion<'_, 'p, '_> {
         } else {
           Count::Rows(frame.rows)
         };
-        self.counts.insert(
-          CountKey {
-            tree: frame.tree,
-            ty: frame.ty,
-          },
-          done,
-        );
+        let key = CountKey {
+          tree: frame.tree,
+          ty: frame.ty,
+        };
+        self.counts.insert(key, done);
         if !frame.fits {
-          self.unfit.insert(CountKey {
-            tree: frame.tree,
-            ty: frame.ty,
-          });
+          self.unfit.insert(key);
+          if let Some(mismatch) = frame.mismatch {
+            self.mismatches.insert(key, mismatch);
+          }
         }
         if self.frames.is_empty() {
           return done;
@@ -2712,10 +2768,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         // A copy that holds one that does not fit does not fit, but for one whose declaration
         // refuses it, which owns that.
         if !frame.fits && !frame.owned {
-          self.misfit_by(CountKey {
-            tree: frame.tree,
-            ty: frame.ty,
-          });
+          self.misfit_by(key);
         }
         // One that holds a copy of itself is poisoned.
         if frame.poisoned {
@@ -2814,6 +2867,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       rows: 0,
       judged,
       fits: true,
+      mismatch: None,
       poisoned: false,
       owned,
     });
@@ -2858,10 +2912,29 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
+  /// Records `mismatch` on the judged frame on top, keeping the earliest failing node within the
+  /// same source.
+  fn record_mismatch(&mut self, mismatch: SuffixedMismatch) {
+    let Some(frame) = self.frames.last_mut() else {
+      return;
+    };
+    if !frame.judged {
+      return;
+    }
+    let replace = match frame.mismatch {
+      None => true,
+      Some(prev) => prev.source == mismatch.source && mismatch.node < prev.node,
+    };
+    if replace {
+      frame.mismatch = Some(mismatch);
+    }
+  }
+
   /// The copy of the default counted on top does not fit because the one `child` counts does not,
   /// when it is judged: as [`misfit`](Self::misfit), and `child` kept beneath it, so that a report
   /// that owns the top one owns `child` too. Each read is kept once: a count is made once.
   fn misfit_by(&mut self, child: CountKey) {
+    let child_mismatch = self.mismatches.get(&child).copied();
     let Some(frame) = self.frames.last_mut() else {
       return;
     };
@@ -2869,6 +2942,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       return;
     }
     frame.fits = false;
+    if let Some(mismatch) = child_mismatch {
+      let replace = match frame.mismatch {
+        None => true,
+        Some(prev) => prev.source == mismatch.source && mismatch.node < prev.node,
+      };
+      if replace {
+        frame.mismatch = Some(mismatch);
+      }
+    }
     let parent = CountKey {
       tree: frame.tree,
       ty: frame.ty,
@@ -3045,7 +3127,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       Class::NotNull => self.misfit(),
       Class::Leaf(base) => {
         if judged {
-          self.judge_leaf(node, base, slot)?;
+          self.judge_leaf(node, ty, base, slot)?;
         }
       }
       Class::List(element) => {
@@ -3154,7 +3236,13 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// it and writing no row: one it refuses does not fit, but for a node lowering reported, as
   /// [`reported_by_lowering`](Self::reported_by_lowering) says. A conversion the budget cannot pay
   /// for is past it. Its identity, an element's or a key's, goes in `slot`.
-  fn judge_leaf(&mut self, node: u32, base: Base, slot: Option<u32>) -> Result<(), Count> {
+  fn judge_leaf(
+    &mut self,
+    node: u32,
+    ty: Option<TyId>,
+    base: Base,
+    slot: Option<u32>,
+  ) -> Result<(), Count> {
     let tree = self
       .frames
       .last()
@@ -3177,6 +3265,22 @@ impl<'p> Coercion<'_, 'p, '_> {
       Err(refused) => {
         if !self.reported_by_lowering(refused.node) {
           self.misfit();
+          let context = match refused.why {
+            Why::Kind => Some(MismatchContext::Value),
+            Why::Byte => Some(MismatchContext::Byte),
+            Why::Collection(Some(collection)) => Some(MismatchContext::Collection(collection)),
+            _ => None,
+          };
+          if let Some(context) = context
+            && self.literal_suffix(refused.node, tree.source).is_some()
+          {
+            self.record_mismatch(SuffixedMismatch {
+              node: refused.node,
+              source: tree.source,
+              expected: ty,
+              context,
+            });
+          }
         }
       }
     }
@@ -3302,6 +3406,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   fn rendered_len(&self, ident: Ident) -> usize {
     match ident {
       Ident::Bool(_) => 1,
+      Ident::Char(_) => 4,
       Ident::Int(Digits { len, .. }) => (len as usize).saturating_add(1),
       // An `id`'s integer is in `i32`'s range: a sign and at most ten digits.
       Ident::Decimal(_) => 11,
@@ -3316,7 +3421,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// root lowering does not know, or a value lowering refused whole. [`classify`](Self::classify)
   /// answers the second before any reading, but a reader that reads a child directly meets it
   /// unasked: a `bytes` list reads each of its elements as an integer, and lowering refuses a
-  /// suffixed number inside one.
+  /// suffixed integer of an unavailable width or an interim form inside one.
   fn reported_by_lowering(&self, node: u32) -> bool {
     self.unknown_root(node) || matches!(self.kind(node), RawKind::Refused)
   }
@@ -3729,7 +3834,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// Reports, at the object literal `at` that leaves `field` out, whose type a rebuild under type
   /// arguments made, that the copy of its default, whose tree is `tree`, does not fit the type
   /// those arguments give it, labelled at the default: the one diagnostic of that copy.
-  fn unfit_field(&mut self, at: Location, field: MemberId, tree: u32) {
+  fn unfit_field(&mut self, at: Location, field: MemberId, tree: u32, ty: Option<TyId>) {
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
     };
@@ -3747,19 +3852,20 @@ impl<'p> Coercion<'_, 'p, '_> {
       Excerpt(self.raw.text(source, node.span))
     );
     let (code, label) = Site::Default.refusal();
-    self.reporter.report(
-      Diagnostic::builder(code, at)
-        .message(message)
-        .primary_label(label)
-        .label(Location::new(source, node.span), "this default")
-        .build(),
-    );
+    let mut report = Diagnostic::builder(code, at)
+      .message(message)
+      .primary_label(label)
+      .label(Location::new(source, node.span), "this default");
+    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty }) {
+      report = report.help(help);
+    }
+    self.reporter.report(report.build());
   }
 
   /// Reports, at the path `at` of an application that leaves `argument` out, that the copy of its
-  /// default, whose tree is `tree`, does not fit the type the application's type arguments give
-  /// it, labelled at the default: the one diagnostic of that copy.
-  fn unfit_default(&mut self, at: Location, argument: MemberId, tree: u32) {
+  /// default, whose tree is `tree`, does not fit `ty`, the type the application's type arguments
+  /// give it, labelled at the default: the one diagnostic of that copy.
+  fn unfit_default(&mut self, at: Location, argument: MemberId, tree: u32, ty: Option<TyId>) {
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
     };
@@ -3777,13 +3883,14 @@ impl<'p> Coercion<'_, 'p, '_> {
       Excerpt(self.raw.text(source, node.span))
     );
     let (code, label) = Site::Default.refusal();
-    self.reporter.report(
-      Diagnostic::builder(code, at)
-        .message(message)
-        .primary_label(label)
-        .label(Location::new(source, node.span), "this default")
-        .build(),
-    );
+    let mut report = Diagnostic::builder(code, at)
+      .message(message)
+      .primary_label(label)
+      .label(Location::new(source, node.span), "this default");
+    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty }) {
+      report = report.help(help);
+    }
+    self.reporter.report(report.build());
   }
 
   /// The argument `argument` of the application `applying` says, as written: its value coerced
@@ -4179,12 +4286,16 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Appends `ident`'s canonical bytes to the buffer of keys: a boolean as one byte; an integer as
-  /// its sign and its magnitude; an `id`'s integer as its decimal digits, `-` first below zero;
-  /// a float as its bits; a text or a byte string as its bytes; an enum value as its member.
+  /// Appends `ident`'s canonical bytes to the buffer of keys: a boolean as one byte; a character
+  /// as its four-byte scalar value; an integer as its sign and its magnitude; an `id`'s integer as
+  /// its decimal digits, `-` first below zero; a float as its bits; a text or a byte string as its
+  /// bytes; an enum value as its member.
   fn render(&mut self, ident: Ident) {
     match ident {
       Ident::Bool(flag) => self.key_bytes.push(u8::from(flag)),
+      Ident::Char(ch) => self
+        .key_bytes
+        .extend_from_slice(&u32::from(ch).to_le_bytes()),
       Ident::Int(Digits {
         negative,
         start,
@@ -4393,7 +4504,7 @@ impl<'p> Coercion<'_, 'p, '_> {
             && *written.get_or_insert_with(|| self.checked_where_written(making.ty, def));
           if !left {
             met = true;
-            self.unfit_field(at, field, default);
+            self.unfit_field(at, field, default, ty);
             // The literal owns the default's count, and each one beneath it that does not fit
             // (W:979).
             self.claim(CountKey { tree: default, ty });
@@ -4790,9 +4901,10 @@ impl<'p> Coercion<'_, 'p, '_> {
   fn classify(&self, kind: RawKind, ty: Option<TyId>) -> Class {
     // Asked before the type, so that no type that keeps a literal as written keeps the text of a
     // value lowering refused whole. A refused node nested in a list a custom scalar keeps whole is
-    // never asked about: the list's text is kept with it, a suffixed number's among it, and
-    // lowering has reported that number. One nested in a list a `bytes` value reads is met by that
-    // reading, unasked, and `reported_by_lowering` keeps its refusal silent.
+    // never asked about: the list's text is kept with it, a suffixed integer of an unavailable
+    // width or an interim form among it, and lowering has reported that node. One nested in a list
+    // a `bytes` value reads is met by that reading, unasked, and `reported_by_lowering` keeps its
+    // refusal silent.
     if matches!(kind, RawKind::Refused) {
       return Class::Refused;
     }
@@ -4872,6 +4984,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Some(primitive) = self.primitive(def) {
       return Some(match primitive {
         Primitive::Bool => Base::Bool,
+        Primitive::Char => Base::Char,
         Primitive::F32 => Base::Float(FloatBase { single: true }),
         Primitive::F64 => Base::Float(FloatBase { single: false }),
         Primitive::Int(IntPrimitive { signed, width }) => Base::Int(Range {
@@ -4966,6 +5079,19 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
         Ok(Some(Ident::Bool(flag)))
       }
+      (Base::Char, RawKind::Char(ch)) => {
+        if let Some(id) = id {
+          self.builder.set_char(id, ch);
+        }
+        Ok(Some(Ident::Char(ch)))
+      }
+      (Base::Char, RawKind::String) if self.types.options().char_from_string() => {
+        let ch = self.single_char(node, source).ok_or(refused(Why::Kind))?;
+        if let Some(id) = id {
+          self.builder.set_char(id, ch);
+        }
+        Ok(Some(Ident::Char(ch)))
+      }
       (Base::String | Base::Id, RawKind::String) => {
         let text = self.cooked(node, source).ok_or(refused(Why::Kind))?;
         if let Some(id) = id {
@@ -4973,7 +5099,13 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
         Ok(Some(Ident::Text(text)))
       }
-      (Base::Int(range), RawKind::Int(radix)) => {
+      (Base::Int(range), RawKind::Int(IntSpelling { radix, suffix_len })) => {
+        if suffix_len > 0
+          && self.int_suffix(node, source, suffix_len)
+            != Some(IntPrimitive::new(range.signed, range.width))
+        {
+          return Err(refused(Why::Kind));
+        }
         let SignedConversion {
           negative,
           converted,
@@ -4984,7 +5116,13 @@ impl<'p> Coercion<'_, 'p, '_> {
           len: converted.len,
         })))
       }
-      (Base::Id, RawKind::Int(radix)) => {
+      (
+        Base::Id,
+        RawKind::Int(IntSpelling {
+          radix,
+          suffix_len: 0,
+        }),
+      ) => {
         let SignedConversion {
           negative,
           converted,
@@ -4995,7 +5133,21 @@ impl<'p> Coercion<'_, 'p, '_> {
           len: converted.len,
         })))
       }
-      (Base::Float(FloatBase { single }), RawKind::Float(_) | RawKind::Int(_)) => {
+      (Base::Float(FloatBase { single }), RawKind::Float(FloatSpelling { suffix, .. })) => {
+        if let Some(suffix) = suffix {
+          let expected = if single {
+            FloatSuffixKind::F32
+          } else {
+            FloatSuffixKind::F64
+          };
+          if suffix != expected {
+            return Err(refused(Why::Kind));
+          }
+        }
+        let bits = self.float(id, node, tree, single)?;
+        Ok(Some(Ident::Float(bits)))
+      }
+      (Base::Float(FloatBase { single }), RawKind::Int(IntSpelling { suffix_len: 0, .. })) => {
         let bits = self.float(id, node, tree, single)?;
         Ok(Some(Ident::Float(bits)))
       }
@@ -5130,10 +5282,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       RawKind::List => {
         self.octets.clear();
-        // The first element lowering refused, a suffixed number: it was reported there, so the
-        // reading goes on past it, and an element after it that is no byte is still refused aloud.
-        // With none, the refusal is at this one, which says nothing more, and the value is left
-        // unresolved.
+        // The first element lowering refused, such as an unavailable width suffix or an interim
+        // form: it was reported there, so the reading goes on past it, and an element after it
+        // that is no byte is still refused aloud. With none, the refusal is at this one, which
+        // says nothing more, and the value is left unresolved.
         let mut reported: Option<u32> = None;
         let mut child = node.saturating_add(1);
         while child < raw.after {
@@ -5141,7 +5293,15 @@ impl<'p> Coercion<'_, 'p, '_> {
             break;
           };
           match element.kind {
-            RawKind::Int(radix) => {
+            RawKind::Int(IntSpelling { radix, suffix_len }) => {
+              if suffix_len > 0
+                && self.int_suffix(child, source, suffix_len) != Some(IntPrimitive::new(false, 8))
+              {
+                return Err(Refused {
+                  node: child,
+                  why: Why::Byte,
+                });
+              }
               let byte = self
                 .byte(child, source, radix)
                 .map_err(|why: Why| Refused { node: child, why })?;
@@ -5494,6 +5654,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         let kind = match kind {
           RawKind::Null => LiteralKind::Null,
           RawKind::Boolean(_) => LiteralKind::Boolean,
+          RawKind::Char(_) => LiteralKind::Char,
           RawKind::Int(_) => LiteralKind::Int,
           RawKind::Float(_) => LiteralKind::Float,
           RawKind::String => LiteralKind::String,
@@ -5563,13 +5724,225 @@ impl<'p> Coercion<'_, 'p, '_> {
     cooked
   }
 
+  /// The one character `node`, a string literal in `source`, decodes to, when it decodes to
+  /// exactly one Unicode scalar value: `None` for any other length, or for a spelling the decoder
+  /// refuses. Kept by node so a string read under `Options::char_from_string` is decoded at most
+  /// once across repeated instantiations, without keeping its text in the model's text arena.
+  fn single_char(&mut self, node: u32, source: u32) -> Option<char> {
+    if let Some(&ch) = self.char_strings.get(&node) {
+      return ch;
+    }
+    let ch = self.read_single_char(node, source);
+    self.char_strings.insert(node, ch);
+    ch
+  }
+
+  /// Reads the one character of `node`, a string literal in `source`, as
+  /// [`single_char`](Self::single_char) keeps it.
+  fn read_single_char(&mut self, node: u32, source: u32) -> Option<char> {
+    if let Some(raw) = self.raw.nodes.get(node as usize)
+      && raw.kept != UNREAD
+      && let Some(cooked) = self.read(raw.kept as usize).cooked
+    {
+      let text = cooked?;
+      let mut chars = self.builder.kept_text(text).chars();
+      return match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+      };
+    }
+    self.scratch.clear();
+    decode_string_value_to_string(self.written(node, source), &mut self.scratch).ok()?;
+    let mut chars = self.scratch.chars();
+    match (chars.next(), chars.next()) {
+      (Some(ch), None) => Some(ch),
+      _ => None,
+    }
+  }
+
+  /// The bytes of `node`, a number literal in `source`, without any trailing type suffix.
+  fn digits(&self, node: u32, source: u32) -> &'p [u8] {
+    let written = self.written(node, source);
+    let trim = match self.kind(node) {
+      RawKind::Int(IntSpelling { suffix_len, .. })
+      | RawKind::Float(FloatSpelling { suffix_len, .. }) => usize::from(suffix_len),
+      _ => 0,
+    };
+    written
+      .get(..written.len().saturating_sub(trim))
+      .unwrap_or_default()
+  }
+
+  /// The integer primitive a suffixed integer node names, or `None` when it has no suffix.
+  fn int_suffix(&self, node: u32, source: u32, suffix_len: u8) -> Option<IntPrimitive> {
+    if suffix_len == 0 {
+      return None;
+    }
+    LitInt::Decimal(self.written(node, source))
+      .suffix()
+      .map(|suffix: IntSuffix| IntPrimitive::new(suffix.is_signed(), suffix.width()))
+  }
+
+  /// The primitive a suffixed number literal names, or `None` for an unsuffixed literal.
+  fn literal_suffix(&self, node: u32, source: u32) -> Option<Primitive> {
+    match self.kind(node) {
+      RawKind::Int(IntSpelling { suffix_len, .. }) if suffix_len > 0 => self
+        .int_suffix(node, source, suffix_len)
+        .map(Primitive::Int),
+      RawKind::Float(FloatSpelling {
+        suffix: Some(FloatSuffixKind::F32),
+        ..
+      }) => Some(Primitive::F32),
+      RawKind::Float(FloatSpelling {
+        suffix: Some(FloatSuffixKind::F64),
+        ..
+      }) => Some(Primitive::F64),
+      _ => None,
+    }
+  }
+
+  /// The type `ty` as shown in a wrong-type refusal for a suffixed literal: formats named types
+  /// with their complete type arguments (such as `NonZero<u16>`, `BTreeSet<u8>`,
+  /// `HashMap<u8, i32>`) and lists iteratively under a fixed node bound so diagnostic text stays
+  /// bounded whatever the type's nesting or arity.
+  fn expected_name(&self, ty: Option<TyId>) -> String {
+    const MAX_NODES: usize = 16;
+    const MAX_ARGS: usize = 8;
+
+    #[derive(Clone, Copy)]
+    enum Part {
+      Ty { ty: TyId, show_non_null: bool },
+      Text(&'static str),
+    }
+
+    let Some(root) = ty else {
+      return String::new();
+    };
+    let mut out = String::new();
+    let mut stack: Vec<Part> = vec![Part::Ty {
+      ty: root,
+      show_non_null: false,
+    }];
+    let mut budget: usize = MAX_NODES;
+    while let Some(part) = stack.pop() {
+      match part {
+        Part::Text(text) => out.push_str(text),
+        Part::Ty { ty, show_non_null } => {
+          let non_null = show_non_null && self.builder.ty_non_null(ty);
+          if budget == 0 {
+            out.push('…');
+            if non_null {
+              out.push('!');
+            }
+            continue;
+          }
+          budget -= 1;
+          match self.builder.ty_shape(ty) {
+            Some(Shape::Named(def)) => {
+              let _ = core::write!(out, "{}", Excerpt(self.builder.def_name(def)));
+              if non_null {
+                stack.push(Part::Text("!"));
+              }
+              let args = self.builder.ty_args(ty);
+              if !args.is_empty() {
+                let forced_first = self.builder.def_collection(def).is_some();
+                let shown = args.len().min(MAX_ARGS);
+                stack.push(Part::Text(">"));
+                if args.len() > shown {
+                  stack.push(Part::Text(", …"));
+                }
+                for index in (0..shown).rev() {
+                  stack.push(Part::Ty {
+                    ty: args[index],
+                    show_non_null: !(forced_first && index == 0),
+                  });
+                  if index > 0 {
+                    stack.push(Part::Text(", "));
+                  }
+                }
+                stack.push(Part::Text("<"));
+              }
+            }
+            Some(Shape::List(element)) => {
+              out.push('[');
+              if non_null {
+                stack.push(Part::Text("!"));
+              }
+              stack.push(Part::Text("]"));
+              stack.push(Part::Ty {
+                ty: element,
+                show_non_null: true,
+              });
+            }
+            Some(Shape::Param(param)) => {
+              if let Some(written) = self.builder.type_param(param.def(), param.index()) {
+                let _ = core::write!(out, "{}", Excerpt(self.builder.spelling(written.name)));
+              } else {
+                out.push('_');
+              }
+              if non_null {
+                out.push('!');
+              }
+            }
+            Some(Shape::Unresolved) | None => out.push('_'),
+          }
+        }
+      }
+    }
+    out
+  }
+
+  /// The wrong-type help for a suffixed number literal `literal` of primitive type `actual` given
+  /// where `expected` is expected, in `context`. Qualifies the primitive with `^::core::` when a
+  /// shadowing type shares its spelling.
+  fn suffix_mismatch_help(
+    &self,
+    literal: Excerpt<'_>,
+    actual: Primitive,
+    expected: Option<TyId>,
+    context: MismatchContext,
+  ) -> String {
+    let actual_name = spelled(actual);
+    if matches!(context, MismatchContext::Byte) {
+      return format!(
+        "`{literal}` has type `{actual_name}`, which does not match `u8`; a byte is an integer \
+         from 0 to 2^8 - 1"
+      );
+    }
+    let expected = self.expected_name(expected);
+    let tail = match context {
+      MismatchContext::Value => "typed literals do not widen or convert",
+      MismatchContext::Collection(Collection::Set) => "a set is written `set!{ … }`",
+      MismatchContext::Collection(Collection::Map) => "a map is written `map!{ key => value }`",
+      MismatchContext::Byte => "",
+    };
+    if actual_name == expected {
+      format!(
+        "`{literal}` has primitive type `^::core::{actual_name}`, which does not match \
+         `{expected}`; {tail}"
+      )
+    } else {
+      format!("`{literal}` has type `{actual_name}`, which does not match `{expected}`; {tail}")
+    }
+  }
+
+  /// The wrong-type help for a judged count `key` whose failure met a suffixed number mismatch, if
+  /// any.
+  fn suffixed_mismatch_help(&self, key: CountKey) -> Option<String> {
+    let mismatch = *self.mismatches.get(&key)?;
+    let raw = self.raw.nodes.get(mismatch.node as usize).copied()?;
+    let actual = self.literal_suffix(mismatch.node, mismatch.source)?;
+    let literal = Excerpt(self.raw.text(mismatch.source, raw.span));
+    Some(self.suffix_mismatch_help(literal, actual, mismatch.expected, mismatch.context))
+  }
+
   /// `node`, an integer of `radix`, as scanned, kept.
   fn scanned(&mut self, node: u32, source: u32, radix: Radix) -> Option<Scanned> {
     let slot = self.slot(node);
     if let Some(scanned) = self.read(slot).scanned {
       return scanned;
     }
-    let scanned = number::scan(self.written(node, source), radix);
+    let scanned = number::scan(self.digits(node, source), radix);
     self.update(slot, |kept: &mut Kept| kept.scanned = Some(scanned));
     scanned
   }
@@ -5598,7 +5971,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     let start = self.magnitudes.len();
     number::magnitude(
-      self.written(node, source),
+      self.digits(node, source),
       radix,
       scanned.significant,
       &mut self.magnitudes,
@@ -5654,11 +6027,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       return read;
     }
     let read = match self.kind(node) {
-      RawKind::Float(FloatSpelling { hex: false }) | RawKind::Int(Radix::Decimal) => {
-        number::decimal_float(self.written(node, source))
+      RawKind::Float(FloatSpelling { hex: false, .. })
+      | RawKind::Int(IntSpelling {
+        radix: Radix::Decimal,
+        ..
+      }) => number::decimal_float(self.digits(node, source)),
+      RawKind::Float(FloatSpelling { hex: true, .. }) => {
+        number::hex_float(self.digits(node, source))
       }
-      RawKind::Float(FloatSpelling { hex: true }) => number::hex_float(self.written(node, source)),
-      RawKind::Int(radix) => match self.scanned(node, source, radix) {
+      RawKind::Int(IntSpelling { radix, .. }) => match self.scanned(node, source, radix) {
         // A hexadecimal, octal or binary integer, which costs nothing to convert.
         Some(scanned) if scanned.significant <= number::max_digits(radix, FLOAT_BITS) => self
           .converted(node, source, radix, scanned)
@@ -5760,13 +6137,39 @@ impl<'p> Coercion<'_, 'p, '_> {
         String::from("`null` is given where a non-null value is expected"),
         None,
       ),
-      Why::Kind => (
-        Coded::Site,
-        format!("`{literal}` is no value of `{name}`"),
-        None,
-      ),
+      Why::Kind => {
+        if let Some(actual) = self.literal_suffix(refused.node, source) {
+          let expected = self.expected_name(ty);
+          (
+            Coded::Site,
+            format!("`{literal}` is no value of `{expected}`"),
+            Some(self.suffix_mismatch_help(literal, actual, ty, MismatchContext::Value)),
+          )
+        } else {
+          let expects_char = ty.and_then(|ty: TyId| match self.builder.ty_shape(ty) {
+            Some(Shape::Named(def)) => self.primitive(def),
+            _ => None,
+          }) == Some(Primitive::Char);
+          let help = if expects_char && matches!(raw.kind, RawKind::String) {
+            Some(String::from(if self.types.options().char_from_string() {
+              "a string given for `char` under `Options::char_from_string` must contain exactly \
+               one character"
+            } else {
+              "a `char` literal uses single quotes, such as `'a'`; a one-character string fits \
+               only under `Options::char_from_string`"
+            }))
+          } else {
+            None
+          };
+          (
+            Coded::Site,
+            format!("`{literal}` is no value of `{name}`"),
+            help,
+          )
+        }
+      }
       Why::Range(range) => (
-        if range.signed && range.width == 32 {
+        if !raw.kind.is_suffixed() && range.signed && range.width == 32 {
           Coded::Site
         } else {
           width
@@ -5774,11 +6177,24 @@ impl<'p> Coercion<'_, 'p, '_> {
         format!("`{literal}` is out of the range of `{name}`"),
         Some(range_help(range)),
       ),
-      Why::Infinite => (
-        Coded::Site,
-        format!("`{literal}` is not finite as a 64-bit float, which `{name}` is"),
-        None,
-      ),
+      Why::Infinite => {
+        if raw.kind.is_suffixed() {
+          (
+            width,
+            format!("`{literal}` is out of the range of `{name}`, a 64-bit float"),
+            Some(String::from(
+              "a 64-bit float holds the values below 2^1024 - 2^970 in magnitude; one of that \
+               magnitude or more rounds to infinity",
+            )),
+          )
+        } else {
+          (
+            Coded::Site,
+            format!("`{literal}` is not finite as a 64-bit float, which `{name}` is"),
+            None,
+          )
+        }
+      }
       Why::Single => (
         width,
         format!("`{literal}` is out of the range of `{name}`, a 32-bit float"),
@@ -5792,11 +6208,25 @@ impl<'p> Coercion<'_, 'p, '_> {
         format!("`{literal}` is zero, and `{name}` is never zero"),
         None,
       ),
-      Why::Byte => (
-        Coded::Site,
-        format!("each element of a list given for `{name}` is a byte, and `{literal}` is none"),
-        Some(String::from("a byte is an integer from 0 to 2^8 - 1")),
-      ),
+      Why::Byte => {
+        if let Some(actual) = self.literal_suffix(refused.node, source) {
+          let actual_name = spelled(actual);
+          (
+            Coded::Site,
+            format!(
+              "each element of a list given for `{name}` is a byte (`u8`), and `{literal}` has \
+               type `{actual_name}`"
+            ),
+            Some(self.suffix_mismatch_help(literal, actual, ty, MismatchContext::Byte)),
+          )
+        } else {
+          (
+            Coded::Site,
+            format!("each element of a list given for `{name}` is a byte, and `{literal}` is none"),
+            Some(String::from("a byte is an integer from 0 to 2^8 - 1")),
+          )
+        }
+      }
       Why::ByteRange => (
         width,
         format!(
@@ -5877,14 +6307,26 @@ impl<'p> Coercion<'_, 'p, '_> {
       ),
       Why::Collection(expected) => {
         let (message, help) = match expected {
-          Some(Collection::Set) => (
-            format!("`{literal}` is no value of `{name}`, a set, which takes a set literal"),
-            Some(String::from("a set is written `set!{ … }`")),
-          ),
-          Some(Collection::Map) => (
-            format!("`{literal}` is no value of `{name}`, a map, which takes a map literal"),
-            Some(String::from("a map is written `map!{ key => value }`")),
-          ),
+          Some(collection) => {
+            let (kind_name, syntax) = match collection {
+              Collection::Set => ("set", "a set is written `set!{ … }`"),
+              Collection::Map => ("map", "a map is written `map!{ key => value }`"),
+            };
+            let message = format!(
+              "`{literal}` is no value of `{name}`, a {kind_name}, which takes a {kind_name} \
+               literal"
+            );
+            let help = match self.literal_suffix(refused.node, source) {
+              Some(actual) => self.suffix_mismatch_help(
+                literal,
+                actual,
+                ty,
+                MismatchContext::Collection(collection),
+              ),
+              None => String::from(syntax),
+            };
+            (message, Some(help))
+          }
           None if matches!(raw.kind, RawKind::Set) => (
             format!("`{literal}` is a set literal, and `{name}` is no set"),
             None,
@@ -5995,23 +6437,4 @@ fn range_help(range: Range) -> String {
   } else {
     format!("it holds the integers from 0 to 2^{width} - 1{except}")
   }
-}
-
-/// Reports, once and at `at`, a spelling the model's arenas could not keep.
-fn arenas(builder: &ModelBuilder, reporter: &mut Reporter, at: Location) {
-  if !builder.arenas_overflowed() {
-    return;
-  }
-  let kind = DiagnosticKind::ResourceLimit;
-  reporter.report(
-    Diagnostic::builder(kind.code(), at)
-      .severity(kind.severity())
-      .message(
-        "the names and texts the model keeps pass the four gigabytes its `u32` offsets address, \
-         so some of the spellings it answers are not the ones written",
-      )
-      .primary_label(kind.title())
-      .help("lower `Limits::max_source_bytes`, or supply less source")
-      .build(),
-  );
 }

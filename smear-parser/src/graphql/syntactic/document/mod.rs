@@ -25,7 +25,7 @@ use super::{
   GraphqlError, GraphqlInput, GraphqlLexer, GraphqlSlice, GraphqlToken,
   definition::{type_system_definition_after_keyword, type_system_extension_after_extend},
   executable::{fragment_definition_body, named_operation_after_classified_head},
-  peeks_where,
+  peeks_where, refuse_empty_document,
   selection::selection_set,
 };
 use crate::{
@@ -434,11 +434,16 @@ document_parser!(
       SimpleSpan,
     > = definition_or_extension
       .repeated_while::<_, U1>(decide_definition_or_extension_head::<Src, Ctx>)
-      .at_least(1)
       .collect_with(Vec::new())
       .map(|definitions: Vec<DefinitionOrExtension<GraphqlSlice<'inp, Src>>>| definitions)
       .spanned_trimmed()
       .parse_input(inp)?;
+    if definitions.is_empty() {
+      refuse_empty_document(
+        inp,
+        Expectation::Production("a definition or an extension"),
+      )?;
+    }
     Ok(Document::new(span, definitions))
   }
 );

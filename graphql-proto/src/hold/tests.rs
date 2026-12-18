@@ -10,7 +10,7 @@
 //!
 //! The backings are chosen for where their bytes live. `&str` and `String` keep them apart from
 //! the handle, so a moved handle proves nothing about them by itself. [`InlineText`], an inline
-//! `hipstr` and an inline `smol-bytes` keep them inside the handle, so they move with it unless the
+//! `hipstr` and an inline `packvec` keep them inside the handle, so they move with it unless the
 //! handle is in the holder's `Arc`. `bytes::Bytes` writes its own handle when it is cloned, while
 //! the captured pointer is live. [`Flipping`] answers `as_ref` differently after a flip.
 
@@ -22,6 +22,7 @@ use std::{
 
 use bytes_1::Bytes;
 use hipstr_0_8::HipStr;
+use packvec_0_1::Vec as PackBytes;
 use smear_compiler::schema::Schema;
 use smear_parser::{
   graphql::{
@@ -32,7 +33,6 @@ use smear_parser::{
   },
   lexer::tokora::{Parse as _, Parser},
 };
-use smol_bytes_0_2::Bytes as SmolBytes;
 use tokora::SimpleSpan;
 
 use super::{Borrowed, Brand, BrandCounter, Hold, NotUtf8, Owned, Raw, Store, StoredPtr, TOKEN};
@@ -198,14 +198,27 @@ fn an_inline_source_survives_every_move() {
 
 /// The two first-class backings that keep a short text inside their handle.
 #[test]
-fn an_inline_hipstr_and_an_inline_smol_bytes_survive_every_move() {
+fn an_inline_hipstr_and_an_inline_packvec_survive_every_move() {
   let source = HipStr::from(TEXT);
   assert!(source.is_inline(), "the case needs an inline hipstr");
   moved(source, TEXT, |holder| assert!(holder.source.is_inline()));
 
-  let source = SmolBytes::new_inline(TEXT.as_bytes());
-  assert!(source.is_inline(), "the case needs an inline smol-bytes");
-  moved(source, TEXT, |holder| assert!(holder.source.is_inline()));
+  let source = PackBytes::<u8>::copy_from_slice(TEXT.as_bytes());
+  assert!(
+    stays_in_its_handle(&source),
+    "the case needs an inline packvec"
+  );
+  moved(source, TEXT, |holder| {
+    assert!(stays_in_its_handle(&holder.source))
+  });
+}
+
+/// Whether a packvec's bytes lie inside the handle itself, which has no public predicate: the
+/// pointer of its slice falls in the handle's own address range.
+fn stays_in_its_handle(source: &PackBytes<u8>) -> bool {
+  let handle = ptr::from_ref(source) as usize;
+  let bytes = source.as_ref().as_ptr() as usize;
+  (handle..handle + size_of::<PackBytes<u8>>()).contains(&bytes)
 }
 
 /// `as_ref` was asked once, at the capture, so its later answers change nothing.

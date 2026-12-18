@@ -1,0 +1,66 @@
+#![doc = include_str!("../README.md")]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(docsrs, allow(unused_attributes))]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![cfg_attr(
+  not(test),
+  deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::integer_division,
+    clippy::arithmetic_side_effects,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::string_slice
+  )
+)]
+
+// The alloc-as-std alias: heap code spells its types `std::boxed::Box` and so on, which is the
+// real `std` in a `std` build and `alloc` in a build with `alloc` alone. Nothing here names a heap
+// type through it yet, so the lint is allowed on the alias rather than on its users.
+#[cfg(all(not(feature = "std"), feature = "alloc"))]
+#[allow(unused_extern_crates)]
+extern crate alloc as std;
+
+#[cfg(feature = "std")]
+#[allow(unused_extern_crates)]
+extern crate std;
+
+mod fulmar;
+mod ids;
+mod time;
+
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use crate::fulmar::RequestHead;
+pub use ids::{ExchangeId, PartId, UploadId};
+pub use time::{Instant, Now};
+
+/// The features this crate was compiled with, as constants the facade asserts against.
+///
+/// **Not public API.** Cargo unifies a package's features across the whole graph, so a second
+/// dependency naming this crate directly could switch a capability on behind a `smear` consumer who
+/// never asked for it. The facade reads these constants and refuses to compile when one disagrees
+/// with its own matching feature.
+#[doc(hidden)]
+pub mod __features {
+  /// `alloc`, as this crate resolved it.
+  pub const ALLOC: bool = cfg!(feature = "alloc");
+  /// `assert-contracts`, as this crate resolved it.
+  pub const ASSERT_CONTRACTS: bool = cfg!(feature = "assert-contracts");
+  /// `introspection`, as this crate resolved it.
+  pub const INTROSPECTION: bool = cfg!(feature = "introspection");
+  /// `serde`, as this crate resolved it.
+  pub const SERDE: bool = cfg!(feature = "serde");
+  /// `std`, as this crate resolved it.
+  pub const STD: bool = cfg!(feature = "std");
+}

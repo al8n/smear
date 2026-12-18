@@ -11,8 +11,10 @@ use smear_parser::{
 use tokora::diagnostic::Location;
 
 use super::{
-  bind, check, coerce, collect, declare,
-  diagnostic::{Diagnostics, Reporter},
+  bind, check,
+  code::DiagnosticKind,
+  coerce, collect, declare,
+  diagnostic::{Diagnostic, Diagnostics, Reporter},
   id::{PackageId, SourceId},
   implement, instantiate,
   limits::Limits,
@@ -163,8 +165,8 @@ impl Analysis {
 ///   bindings, then its globs, then the prelude, the root modules of `core`, `alloc` and `std`
 ///   whatever the package's tier, then, where a module is wanted, the packages its package may
 ///   reach. A type a supplied package declares with the name of a primitive of the prelude, `bool`,
-///   `f32`, `f64`, `iN`, `uN`, `string`, `bytes`, `NonZeroIN` or `NonZeroUN`, shadows it in its
-///   module, and is a warning.
+///   `char`, `f32`, `f64`, `iN`, `uN`, `string`, `bytes`, `NonZeroIN` or `NonZeroUN`, shadows it
+///   in its module, and is a warning.
 /// - Resolves every `use` item, each module's to a fixpoint, which `use` cycles do not disturb. A
 ///   path that names nothing is reported once, as is a package the item's package may not reach, a
 ///   string source that is a URL, names a file, leaves its package or stands in a `Flat` package,
@@ -277,12 +279,15 @@ impl Analysis {
 ///   member's type for its default and an argument's for its value, with its `!`: `null` where it
 ///   is nullable; a list's elements each against its element, and any other value where a list is
 ///   expected the one-element list that holds it, a list for each level, each list a step of
-///   [`Limits::max_value_steps`] and a value of [`Limits::max_values`]; a boolean; an integer in
-///   its width's range, read at any length, a decimal one of more than 38 significant digits
-///   converted within the step budget; a float, or
-///   an integer, rounded once to `f32` or `f64` and finite there; a string, cooked; for `id` a
-///   string or an integer in `i32`'s range; for `bytes` a string's UTF-8 encoding or a list of
-///   integers from 0 to 255; for `NonZero` an integer that is not zero; for an enum one of its
+///   [`Limits::max_value_steps`] and a value of [`Limits::max_values`]; a boolean; a `char`
+///   literal (or, under [`Options::char_from_string`](super::Options::char_from_string), a
+///   one-character string); an integer in its width's range, read at any length (a suffixed
+///   integer matching that exact width and signedness alone), a decimal one of more than 38
+///   significant digits converted within the step budget; a float of no other suffix, or an
+///   unsuffixed integer, rounded once to `f32` or `f64` and finite there; a string, cooked; for
+///   `id` a string or an unsuffixed integer in `i32`'s range; for `bytes` a string's UTF-8
+///   encoding or a list of unsuffixed or `u8`-suffixed integers from 0 to 255; for `NonZero` an
+///   integer of that width that is not zero; for an enum one of its
 ///   values, a bare name looked up under that enum alone, and a qualified one whose prefix names
 ///   that enum where the value is written, through any path or alias, the nearest value in its
 ///   help when it names none; for an
@@ -307,8 +312,9 @@ impl Analysis {
 ///   reported once. A value
 ///   that does not fit is reported where it is written, with GraphQL's
 ///   `invalid-default-value` or `invalid-directive-argument-value`, but for a number out of the
-///   range of any width but the 32-bit signed one, or of `f32`, which is `width-overflow`, and
-///   zero for `NonZero`, which is `nonzero-zero`, and is unresolved, or kept with the structure it
+///   range of any width but an unsuffixed 32-bit signed one, or of `f32` (or a suffixed `f64`),
+///   which is `width-overflow`, and zero for `NonZero`, which is `nonzero-zero`, and is unresolved,
+///   or kept with the structure it
 ///   was written with though refused, as a OneOf literal that gives two fields is; a required
 ///   argument given `null` is `missing-required-directive-argument`, at its name. An application's
 ///   arguments are in its
@@ -384,9 +390,9 @@ impl Analysis {
 ///   of a copy is a value of [`Limits::max_values`] as well, a copy's values charged with its
 ///   steps, all or none and the steps asked first: past that bound the application, or the object
 ///   literal, is starved as past the steps, the report naming the bound. Last,
-///   names and texts
-///   past what the model's `u32` offsets address, which only a [`Limits::max_source_bytes`] far
-///   above its default admits, are reported at the root package's package source.
+///   a name interner refusal at the arena's stated limit stops the analysis immediately without
+///   committing any placeholder, and text past what the model's `u32` offsets address is reported
+///   after coercion, each as `resource-limit` at the root package's package source.
 /// - Binds each scalar a supplied package defines to its host types: each application of `core`'s
 ///   `@extern` its own package writes on it, in its definition or in an extension of its own, told
 ///   by what the application resolved to, is one of its externs, in application order, a `lang`
@@ -789,6 +795,23 @@ fn finish<'a>(
   limits: &Limits,
   options: &Options,
 ) -> Analysis {
+  let builder = builder_of(
+    &prepared.packages,
+    &prepared.sources,
+    &prepared.dependencies,
+  );
+  finish_with(prepared, documents, limits, options, builder)
+}
+
+/// Runs the post-parse phases over `builder`, stopping at the first name interner refusal with a
+/// resource diagnostic and the paths committed before it.
+fn finish_with<'a>(
+  prepared: Prepared<'a>,
+  documents: &Documents<'a>,
+  limits: &Limits,
+  options: &Options,
+  mut builder: ModelBuilder,
+) -> Analysis {
   let Prepared {
     packages,
     mut reporter,
@@ -805,9 +828,30 @@ fn finish<'a>(
   // `analyze_with`.
   sources.note_read(documents);
 
-  let mut builder = builder_of(&packages, &sources, &dependencies);
+  let already_refused = builder.names_refused();
   let collected = collect::items(&packages, &sources, documents, limits, &mut reporter);
-  let declarations = declare::declarations(collected, &sources, &mut builder, &mut reporter);
+  let declarations = match declare::declarations(collected, &sources, &mut builder, &mut reporter) {
+    declare::DeclaredOutcome::Ready(declarations) => declarations,
+    declare::DeclaredOutcome::Refused => {
+      return refuse_name_arena(builder, sources, reporter, limits, options);
+    }
+    declare::DeclaredOutcome::EarlyRefusal(early) => {
+      #[cfg(test)]
+      let (max_bytes, max_symbols) = builder.name_limits();
+      drop(builder);
+      let mut fallback = builder_of(&packages, &sources, &dependencies);
+      #[cfg(test)]
+      fallback.set_name_limits(max_bytes, max_symbols);
+      declare::rebuild_with_builtins(
+        &early.tree,
+        &early.definitions,
+        already_refused,
+        &mut fallback,
+      );
+      drop(early);
+      return refuse_name_arena(fallback, sources, reporter, limits, options);
+    }
+  };
   let scopes = resolve::scopes(
     &packages,
     &sources,
@@ -817,6 +861,11 @@ fn finish<'a>(
     &mut builder,
     &mut reporter,
   );
+  if builder.names_refused() {
+    drop(scopes);
+    drop(declarations);
+    return refuse_name_arena(builder, sources, reporter, limits, options);
+  }
   let raw = lower::lower(
     &packages,
     &declarations,
@@ -826,6 +875,12 @@ fn finish<'a>(
     &mut reporter,
     limits,
   );
+  if builder.names_refused() {
+    drop(raw);
+    drop(scopes);
+    drop(declarations);
+    return refuse_name_arena(builder, sources, reporter, limits, options);
+  }
   let mut types = Types::new(*limits, *options);
   instantiate::instantiate(
     &declarations,
@@ -846,6 +901,13 @@ fn finish<'a>(
     &mut builder,
     &mut reporter,
   );
+  if builder.arenas_overflowed() {
+    report_arena_limit(
+      false,
+      &mut reporter,
+      Location::entire(sources.package_sources(ROOT).start()),
+    );
+  }
   bind::bind(&declarations, &sources, &mut builder);
   implement::implement(
     &declarations,
@@ -864,6 +926,52 @@ fn finish<'a>(
     options,
     &mut Rules::of(options),
   )
+}
+
+/// Ends an analysis after a terminal name-arena refusal: reports the resource diagnostic, finishes
+/// the model with the rows committed before the refusal, and skips the later phases and rules.
+fn refuse_name_arena(
+  builder: ModelBuilder,
+  sources: SourceMap,
+  mut reporter: Reporter,
+  limits: &Limits,
+  options: &Options,
+) -> Analysis {
+  report_arena_limit(
+    true,
+    &mut reporter,
+    Location::entire(sources.package_sources(ROOT).start()),
+  );
+  let mut model = builder.finish();
+  let (diagnostics, marks) = reporter.finish();
+  model.mark(&marks);
+  Analysis {
+    model,
+    diagnostics,
+    sources,
+    limits: *limits,
+    options: *options,
+  }
+}
+
+/// Reports, once and at `at`, that the name arena (`name_arena == true`) or the text arena reached
+/// its stated limit.
+fn report_arena_limit(name_arena: bool, reporter: &mut Reporter, at: Location) {
+  let kind = DiagnosticKind::ResourceLimit;
+  let message = if name_arena {
+    "the names the model keeps pass the name arena's limit, so analysis stopped"
+  } else {
+    "the texts the model keeps pass the four gigabytes its `u32` offsets address, so some of the \
+     spellings it answers are not the ones written"
+  };
+  reporter.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(message)
+      .primary_label(kind.title())
+      .help("lower `Limits::max_source_bytes`, or supply less source")
+      .build(),
+  );
 }
 
 /// The model of `root` beside `dependencies` as name resolution leaves it, before lowering, and
@@ -899,7 +1007,11 @@ pub(crate) fn resolve_door<S: SourceText>(
   } = prepared;
   let mut builder = builder_of(&packages, &sources, &resolved);
   let collected = collect::items(&packages, &sources, &documents, &limits, &mut reporter);
-  let declarations = declare::declarations(collected, &sources, &mut builder, &mut reporter);
+  let declare::DeclaredOutcome::Ready(declarations) =
+    declare::declarations(collected, &sources, &mut builder, &mut reporter)
+  else {
+    return None;
+  };
   let scopes = resolve::scopes(
     &packages,
     &sources,
@@ -909,6 +1021,9 @@ pub(crate) fn resolve_door<S: SourceText>(
     &mut builder,
     &mut reporter,
   );
+  if builder.names_refused() {
+    return None;
+  }
   let at = scopes.module_at(&builder, module)?;
   let answer = scopes.door(&builder, at, params, path);
   Some((builder.finish(), answer))
@@ -1111,3 +1226,6 @@ fn builder_of(
   }
   builder
 }
+
+#[cfg(test)]
+mod tests;
