@@ -26,7 +26,7 @@ use crate::{
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
-  types::Reprs,
+  types::{Reprs, recursion::Boxes},
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
 };
@@ -253,8 +253,10 @@ pub(crate) struct Tables {
   names: Names,
   /// Stage 5: the tree.
   tree: Tree,
-  /// Stage 7: each field and input field's Rust type.
+  /// Stage 7: each field and input field's Rust type (with Stage 8 recursion boxes applied).
   field_types: BTreeMap<MemberId, RustType>,
+  /// Stage 8: the fields and `@oneOf` variants marked for recursion boxing.
+  boxes: Boxes,
 }
 
 impl Tables {
@@ -264,12 +266,17 @@ impl Tables {
   }
 
   /// Stage 2's facts table.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "B4 and C4 read recorded type facts")
-  )]
   pub(crate) const fn facts(&self) -> &Facts {
     &self.facts
+  }
+
+  /// Stage 8's recursion boxes.
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "tests and later parts query recursion boxes")
+  )]
+  pub(crate) const fn boxes(&self) -> &Boxes {
+    &self.boxes
   }
 
   /// Pre-parsed `@repr(for:)` and `@extern(lang: "rust")` routes.
@@ -432,6 +439,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       names,
       tree,
       field_types: BTreeMap::new(),
+      boxes: Boxes::empty(),
     };
     // 7. Each field and input field's `RustType`, through `Generator::rust_type`.
     let mut field_types = BTreeMap::new();
@@ -464,7 +472,17 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         }
       }
     }
+    // 8. Recursion boxes: iterative DFS over structs and `@oneOf` enums.
+    let boxes = Boxes::build(
+      cx,
+      &tables.dispositions,
+      &tables.facts,
+      &tables.tree,
+      self.options,
+      &mut field_types,
+    );
     tables.field_types = field_types;
+    tables.boxes = boxes;
     self.tables = Some(tables);
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
     self.file = None;

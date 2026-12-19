@@ -1,0 +1,324 @@
+use quote::ToTokens;
+use smear_compiler::graphqlx::{DefId, MemberId, Model, Namespace, schema};
+use syn::{Type, parse_quote};
+use vitrina_codegen::{PinnedView, ViewSpec};
+
+use crate::{
+  CodegenOptions, Derives, Role, RoleView, RustType, Shape,
+  test_support::{analyze, begin},
+};
+
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+fn field_rt<'t>(
+  tables: &'t crate::driver::Tables,
+  model: &Model,
+  owner: &str,
+  name: &str,
+) -> &'t RustType {
+  let def: DefId = model
+    .lookup(Namespace::Type, owner)
+    .unwrap_or_else(|| panic!("no type `{owner}`"));
+  let view = model.def(def);
+  let member: MemberId = view
+    .fields()
+    .into_iter()
+    .chain(view.input_fields())
+    .find(|&id| model.member(id).name() == name)
+    .unwrap_or_else(|| panic!("no field `{owner}.{name}`"));
+  tables
+    .field_type(member)
+    .unwrap_or_else(|| panic!("no RustType for `{owner}.{name}`"))
+}
+
+fn ty_str(ty: &Type) -> String {
+  ty.to_token_stream().to_string()
+}
+
+#[test]
+fn views_follow_section_5_5_row_by_row() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "scalar Custom @extern(lang: \"rust\", type: \"crate::Custom\")\n\
+     enum Color { RED }\n\
+     type Inner { x: Int }\n\
+     input Choice @oneOf { a: Int  b: String }\n\
+     input Holder { valEnum: Choice! }\n\
+     type Query {\n\
+       prim: Int!\n\
+       unitEnum: Color!\n\
+       obj: Inner!\n\
+       strField: String!\n\
+       bytesField: bytes!\n\
+       stdStr: String! @repr(lang: \"rust\", type: \"String\")\n\
+       custom: Custom!\n\
+       mapField: HashMap<string, Int>!\n\
+       boxed: Inner! @heap\n\
+       list: [Int!]!\n\
+       optPrim: Int\n\
+       optObj: Inner\n\
+       optStr: String\n\
+       optStdStr: String @repr(lang: \"rust\", type: \"String\")\n\
+       optList: [Int!]\n\
+       optBoxed: Inner @heap\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let rt = |name| field_rt(&tables, model, "^::app::Query", name);
+
+  let by_copy = RoleView::new(ViewSpec::ByCopy, true);
+  let by_ref = RoleView::new(ViewSpec::ByRef, true);
+  let as_ref = RoleView::new(ViewSpec::AsRef, true);
+  let trait_const = RoleView::new(ViewSpec::Trait, true);
+
+  // Copy built-in & unit enum with Copy.
+  for name in ["prim", "unitEnum"] {
+    assert_eq!(rt(name).view(Role::Get), &by_copy, "{name}");
+    assert_eq!(rt(name).view(Role::Mut), &by_ref, "{name}");
+    assert_eq!(rt(name).view(Role::Ref), &by_ref, "{name}");
+    assert_eq!(rt(name).view(Role::RefMut), &by_ref, "{name}");
+  }
+
+  // Generated struct, value enum, custom opaque type, map.
+  for name in ["obj", "custom", "mapField"] {
+    assert_eq!(rt(name).view(Role::Get), &by_ref, "{name}");
+    assert_eq!(rt(name).view(Role::Mut), &by_ref, "{name}");
+  }
+  let val_enum = field_rt(&tables, model, "^::app::Holder", "valEnum");
+  assert_eq!(val_enum.view(Role::Get), &by_ref, "valEnum");
+  assert_eq!(val_enum.view(Role::Mut), &by_ref, "valEnum");
+
+  // Packvec string & bytes: pinned, non-const get, const ByRef mut.
+  assert_eq!(
+    rt("strField").view(Role::Get),
+    &RoleView::new(
+      ViewSpec::Pinned(PinnedView::new(
+        parse_quote!(&::core::primitive::str),
+        parse_quote!(<::packvec::Utf8Bytes>::as_str),
+      )),
+      false,
+    )
+  );
+  assert_eq!(rt("strField").view(Role::Mut), &by_ref);
+  assert_eq!(
+    rt("bytesField").view(Role::Get),
+    &RoleView::new(
+      ViewSpec::Pinned(PinnedView::new(
+        parse_quote!(&[::core::primitive::u8]),
+        parse_quote!(<::packvec::Bytes>::as_slice),
+      )),
+      false,
+    )
+  );
+
+  // Recorded std String: pinned, const get, const ByRef mut.
+  assert_eq!(
+    rt("stdStr").view(Role::Get),
+    &RoleView::new(
+      ViewSpec::Pinned(PinnedView::new(
+        parse_quote!(&::core::primitive::str),
+        parse_quote!(::std::string::String::as_str),
+      )),
+      true,
+    )
+  );
+
+  // Box<T>: Trait (BoxViewer / BoxMutViewer), const.
+  assert_eq!(rt("boxed").view(Role::Get), &trait_const);
+  assert_eq!(rt("boxed").view(Role::Mut), &trait_const);
+  assert_eq!(rt("boxed").view(Role::Ref), &by_ref);
+
+  // Vec<T>: Pinned Vec::as_slice / Vec::as_mut_slice, const.
+  assert_eq!(
+    rt("list").view(Role::Get),
+    &RoleView::new(
+      ViewSpec::Pinned(PinnedView::new(
+        parse_quote!(&[::core::primitive::i32]),
+        parse_quote!(::std::vec::Vec::as_slice),
+      )),
+      true,
+    )
+  );
+  assert_eq!(
+    rt("list").view(Role::Mut),
+    &RoleView::new(
+      ViewSpec::Pinned(PinnedView::new(
+        parse_quote!(&mut [::core::primitive::i32]),
+        parse_quote!(::std::vec::Vec::as_mut_slice),
+      )),
+      true,
+    )
+  );
+
+  // Option<Copy>: ByCopy get, AsRef mut/ref/ref_mut.
+  assert_eq!(rt("optPrim").view(Role::Get), &by_copy);
+  assert_eq!(rt("optPrim").view(Role::Mut), &as_ref);
+  assert_eq!(rt("optPrim").view(Role::Ref), &as_ref);
+  assert_eq!(rt("optPrim").view(Role::RefMut), &as_ref);
+
+  // Option<ByRef>: AsRef everywhere.
+  assert_eq!(rt("optObj").view(Role::Get), &as_ref);
+  assert_eq!(rt("optObj").view(Role::Mut), &as_ref);
+
+  // Option<Pinned>: inside_option pinned get, AsRef mut.
+  assert_eq!(
+    rt("optStr").view(Role::Get),
+    &RoleView::new(
+      ViewSpec::Pinned(
+        PinnedView::new(
+          parse_quote!(&::core::primitive::str),
+          parse_quote!(<::packvec::Utf8Bytes>::as_str),
+        )
+        .with_inside_option(true),
+      ),
+      false,
+    )
+  );
+  assert_eq!(rt("optStr").view(Role::Mut), &as_ref);
+
+  assert_eq!(
+    rt("optStdStr").view(Role::Get),
+    &RoleView::new(
+      ViewSpec::Pinned(
+        PinnedView::new(
+          parse_quote!(&::core::primitive::str),
+          parse_quote!(::std::string::String::as_str),
+        )
+        .with_inside_option(true),
+      ),
+      true,
+    )
+  );
+
+  assert_eq!(
+    rt("optList").view(Role::Get),
+    &RoleView::new(
+      ViewSpec::Pinned(
+        PinnedView::new(
+          parse_quote!(&[::core::primitive::i32]),
+          parse_quote!(::std::vec::Vec::as_slice),
+        )
+        .with_inside_option(true),
+      ),
+      true,
+    )
+  );
+  assert_eq!(rt("optList").view(Role::Mut), &as_ref);
+
+  // Option<Box<T>>: Trait (OptionBoxViewer / OptionBoxMutViewer) get & mut, AsRef ref & ref_mut.
+  assert_eq!(rt("optBoxed").view(Role::Get), &trait_const);
+  assert_eq!(rt("optBoxed").view(Role::Mut), &trait_const);
+  assert_eq!(rt("optBoxed").view(Role::Ref), &as_ref);
+  assert_eq!(rt("optBoxed").view(Role::RefMut), &as_ref);
+}
+
+#[test]
+fn a_unit_enum_without_copy_views_by_ref() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "enum Color { RED }\ntype Box { color: Color!  maybe: Color }\n",
+  )]);
+  let options = waive_query_root()
+    .with_derives(Derives::new().with_unit_enums([parse_quote!(Debug), parse_quote!(Clone)]));
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let color = field_rt(&tables, model, "^::app::Box", "color");
+  let maybe = field_rt(&tables, model, "^::app::Box", "maybe");
+
+  assert!(!color.is_copy());
+  assert_eq!(color.view(Role::Get), &RoleView::new(ViewSpec::ByRef, true));
+  assert!(!maybe.is_copy());
+  assert_eq!(maybe.view(Role::Get), &RoleView::new(ViewSpec::AsRef, true));
+}
+
+#[test]
+fn shapes_follow_the_outermost_wrapper() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Item { id: ID }\n\
+     type Query {\n\
+       plain: Item!\n\
+       flag: Boolean!\n\
+       optFlag: Boolean\n\
+       vecField: [Item]!\n\
+       mapField: HashMap<string, Int>!\n\
+       setField: BTreeSet<string>!\n\
+       optMap: HashMap<string, Int>\n\
+       routedPlain: [Int]! @repr(lang: \"rust\", type: \"crate::MyList\")\n\
+       routedOpt: [Int] @repr(lang: \"rust\", type: \"crate::MyList\")\n\
+       routedMap: String! @repr(lang: \"rust\", type: \"std::collections::HashMap<String, i32>\")\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let shape = |name| field_rt(&tables, model, "^::app::Query", name).shape();
+
+  assert_eq!(shape("plain"), &Shape::Plain);
+  assert_eq!(shape("flag"), &Shape::Bool);
+  assert!(
+    matches!(shape("optFlag"), Shape::Option { inner } if ty_str(inner) == ty_str(&parse_quote!(::core::primitive::bool)))
+  );
+  assert!(
+    matches!(shape("vecField"), Shape::Vec { element } if ty_str(element) == ty_str(&parse_quote!(::core::option::Option<super::app::Item>)))
+  );
+  assert!(matches!(
+    shape("mapField"),
+    Shape::Map { key: Some(k), value: Some(v) }
+      if ty_str(k) == ty_str(&parse_quote!(::packvec::Utf8Bytes))
+      && ty_str(v) == ty_str(&parse_quote!(::core::option::Option<::core::primitive::i32>))
+  ));
+  assert!(matches!(
+    shape("setField"),
+    Shape::Set { member: Some(m) } if ty_str(m) == ty_str(&parse_quote!(::packvec::Utf8Bytes))
+  ));
+  assert!(matches!(shape("optMap"), Shape::Option { .. }));
+  assert_eq!(shape("routedPlain"), &Shape::Plain);
+  assert!(matches!(shape("routedOpt"), Shape::Option { .. }));
+  // CG11: a routed position whose Rust type is a recorded collection states no key/value types.
+  assert_eq!(
+    shape("routedMap"),
+    &Shape::Map {
+      key: None,
+      value: None
+    }
+  );
+}
+
+#[test]
+fn copy_and_default_follow_section_5_2() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "enum Color { RED }\n\
+     type Inner { id: ID }\n\
+     type Query {\n\
+       prim: Int!\n\
+       nz: NonZeroU32!\n\
+       optNz: NonZeroU32\n\
+       strField: String!\n\
+       obj: Inner!\n\
+       optObj: Inner\n\
+       unitEnum: Color!\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let rt = |name| field_rt(&tables, model, "^::app::Query", name);
+
+  assert!(rt("prim").is_copy() && rt("prim").is_default());
+  assert!(rt("nz").is_copy() && !rt("nz").is_default());
+  assert!(rt("optNz").is_copy() && rt("optNz").is_default());
+  assert!(!rt("strField").is_copy() && rt("strField").is_default());
+  assert!(!rt("obj").is_copy() && !rt("obj").is_default());
+  assert!(!rt("optObj").is_copy() && rt("optObj").is_default());
+  assert!(rt("unitEnum").is_copy() && !rt("unitEnum").is_default());
+}

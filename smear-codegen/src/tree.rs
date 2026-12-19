@@ -25,10 +25,6 @@ pub(crate) enum Heap {
   /// `Vec`.
   Vec,
   /// `Box`.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "B4 wraps @heap and recursion boxes")
-  )]
   Box,
   /// `vec!` macro path.
   #[cfg_attr(

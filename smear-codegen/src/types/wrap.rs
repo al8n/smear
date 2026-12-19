@@ -1,0 +1,71 @@
+//! Outside-in wrappers (`Option`, `Vec`, `@heap`'s `Box`) and recursion-edge extraction
+//! (design §5.3).
+
+use smear_compiler::graphqlx::{DefId, DefKind, Member, Model, Resolution};
+use syn::{Path, Type, parse_quote};
+
+use crate::rust_type::{Leaf, Lower};
+
+/// Whether `member` carries `@heap`.
+pub(crate) fn has_heap(model: &Model, member: Member<'_>) -> bool {
+  let heap = model.builtins().heap();
+  member
+    .applications()
+    .iter()
+    .any(|&id| model.application(id).directive() == Resolution::Resolved(heap))
+}
+
+/// Wraps `(inner_ty, inner)` in `::core::option::Option<…>`.
+pub(crate) fn wrap_option(inner_ty: Type, inner: Lower) -> (Type, Lower) {
+  let ty = parse_quote!(::core::option::Option<#inner_ty>);
+  (ty, Lower::Option(inner_ty, Box::new(inner)))
+}
+
+/// Wraps `(inner_ty, inner)` in `#box_path<…>`.
+pub(crate) fn wrap_box(box_path: &Path, inner_ty: Type, inner: Lower) -> (Type, Lower) {
+  let ty = parse_quote!(#box_path<#inner_ty>);
+  (ty, Lower::Box(inner_ty, Box::new(inner)))
+}
+
+/// Wraps `(elem_ty, elem)` in `#vec_path<…>`.
+pub(crate) fn wrap_vec(vec_path: &Path, elem_ty: Type, elem: Lower) -> (Type, Lower) {
+  let ty = parse_quote!(#vec_path<#elem_ty>);
+  (ty, Lower::Vec(elem_ty, Box::new(elem)))
+}
+
+/// Collects every recursion-graph node (`Object` or `InputObject`, `@oneOf` included) held by
+/// value inside `lower`: through `Option` and through an extern generic scalar that is no
+/// collection, and never through `Box`, `Vec`, a collection, or a routed type.
+pub(crate) fn holds_of(model: &Model, lower: &Lower) -> Vec<DefId> {
+  let mut out = Vec::new();
+  let mut stack = vec![lower];
+  while let Some(current) = stack.pop() {
+    match current {
+      Lower::Option(_, inner) => stack.push(inner),
+      Lower::Box(_, _) | Lower::Vec(_, _) => {}
+      Lower::Leaf(Leaf::Generated { def }) => {
+        if matches!(
+          model.def(*def).kind(),
+          DefKind::Object | DefKind::InputObject
+        ) && !out.contains(def)
+        {
+          out.push(*def);
+        }
+      }
+      Lower::Leaf(Leaf::ExternGeneric {
+        collection: None,
+        args,
+        ..
+      }) => {
+        for arg in args.iter().rev() {
+          stack.push(arg);
+        }
+      }
+      Lower::Leaf(_) => {}
+    }
+  }
+  out
+}
+
+#[cfg(test)]
+mod tests;

@@ -11,16 +11,18 @@ use syn::{
   AngleBracketedGenericArguments, GenericArgument, Ident, Path, PathArguments, Type, parse_quote,
 };
 use tokora::diagnostic::Location;
-use vitrina_codegen::ViewSpec;
 
 use crate::{
-  DiagnosticKind, GenCx, Generator, Position, RoleView, RustType, Shape, base,
+  DiagnosticKind, GenCx, Generator, Position, RustType, base,
   facts::{canonical, canonical_path},
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::Heap,
 };
 
+pub(crate) mod recursion;
 pub(crate) mod rust_string;
+pub(crate) mod views;
+pub(crate) mod wrap;
 
 use rust_string::{RustString, parse_type_string};
 
@@ -194,6 +196,8 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         return None;
       }
 
+      let heap = wrap::has_heap(model, member);
+
       // Precedence step 1: the position's own `@repr(lang: "rust", type: …)`.
       if let Some((text, arg_at)) = position_repr(model, member) {
         let parsed = match parse_type_string(text, arg_at, false) {
@@ -204,18 +208,30 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
             return None;
           }
         };
-        let non_null = force_non_null || model.ty(ty_id).non_null();
         let key = canonical(&parsed);
-        let final_ty = if non_null {
-          parsed
+        let (mut inner_ty, mut inner_lower) = (parsed, Lower::Leaf(Leaf::Routed(key)));
+        if heap {
+          let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
+            report_unsupported(
+              cx,
+              expr.location(),
+              "this tree's tier has no `Box` path for `@heap`",
+            );
+            return None;
+          };
+          (inner_ty, inner_lower) = wrap::wrap_box(&box_path, inner_ty, inner_lower);
+        }
+        let non_null = force_non_null || model.ty(ty_id).non_null();
+        let (final_ty, final_lower) = if non_null {
+          (inner_ty, inner_lower)
         } else {
-          parse_quote!(::core::option::Option<#parsed>)
+          wrap::wrap_option(inner_ty, inner_lower)
         };
-        return Some(provisional_rust_type(final_ty, Leaf::Routed(key)));
+        return Some(complete_rust_type(cx, final_ty, final_lower));
       }
 
-      let (ty, leaf) = map_ty(cx, ty_id, expr_id, force_non_null)?;
-      Some(provisional_rust_type(ty, leaf))
+      let (ty, lower) = map_ty(cx, ty_id, expr_id, force_non_null, heap)?;
+      Some(complete_rust_type(cx, ty, lower))
     }
     Position::TypeParamDefault { param, .. } => {
       let expr_id = param.default()?;
@@ -226,8 +242,8 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         report_unresolved(cx, unresolved_location(model, expr_id));
         return None;
       }
-      let (ty, leaf) = map_ty(cx, expr.ty(), expr_id, false)?;
-      Some(provisional_rust_type(ty, leaf))
+      let (ty, lower) = map_ty(cx, expr.ty(), expr_id, false, false)?;
+      Some(complete_rust_type(cx, ty, lower))
     }
     Position::UnionMember { member, .. } => {
       let expr_id = member.id();
@@ -237,8 +253,8 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
         report_unresolved(cx, unresolved_location(model, expr_id));
         return None;
       }
-      let (ty, leaf) = map_ty(cx, member.ty(), expr_id, true)?;
-      Some(provisional_rust_type(ty, leaf))
+      let (ty, lower) = map_ty(cx, member.ty(), expr_id, true, false)?;
+      Some(complete_rust_type(cx, ty, lower))
     }
     Position::Aliased(def) => {
       report_unsupported(
@@ -259,32 +275,34 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
   }
 }
 
-/// Maps `ty_id` (whose written occurrence is `expr_id`) to a `syn::Type` and its [`Leaf`].
+/// Maps `ty_id` (whose written occurrence is `expr_id`) to a `syn::Type` and its [`Lower`].
 fn map_ty(
   cx: &mut GenCx<'_, '_>,
   ty_id: TyId,
   expr_id: TypeExprId,
   force_non_null: bool,
-) -> Option<(Type, Leaf)> {
+  heap: bool,
+) -> Option<(Type, Lower)> {
   let model = cx.model();
   let at = model.type_expr(expr_id).location();
-  map_ty_at(cx, ty_id, at, Some(expr_id), force_non_null)
+  map_ty_at(cx, ty_id, at, Some(expr_id), force_non_null, heap)
 }
 
 /// Maps `ty_id` at diagnostic location `at` (optionally with its written `expr_id` for precise
-/// unresolved locations).
+/// unresolved locations). Wraps outside-in: `Option`, `@heap`'s `Box`, then `Vec`.
 fn map_ty_at(
   cx: &mut GenCx<'_, '_>,
   ty_id: TyId,
   at: Location,
   expr_id: Option<TypeExprId>,
   force_non_null: bool,
-) -> Option<(Type, Leaf)> {
+  heap: bool,
+) -> Option<(Type, Lower)> {
   let model = cx.model();
   let ty = model.ty(ty_id);
   let non_null = force_non_null || ty.non_null();
 
-  let (inner_ty, leaf) = match ty.kind() {
+  let (mut inner_ty, mut inner_lower) = match ty.kind() {
     TyKind::Unresolved => {
       let spot = expr_id.map_or(at, |id| unresolved_location(model, id));
       report_unresolved(cx, spot);
@@ -304,12 +322,13 @@ fn map_ty_at(
         _ => None,
       });
       let elem_at = elem_expr.map_or(at, |id| model.type_expr(id).location());
-      let (elem_ty, _) = map_ty_at(cx, elem_id, elem_at, elem_expr, false)?;
-      let list_ty: Type = parse_quote!(#vec_path<#elem_ty>);
-      let key = canonical(&list_ty);
-      (list_ty, Leaf::Routed(key))
+      let (elem_ty, elem_lower) = map_ty_at(cx, elem_id, elem_at, elem_expr, false, false)?;
+      wrap::wrap_vec(&vec_path, elem_ty, elem_lower)
     }
-    TyKind::Named(named) => map_named(cx, named, at, expr_id)?,
+    TyKind::Named(named) => {
+      let (leaf_ty, leaf) = map_named(cx, named, at, expr_id)?;
+      (leaf_ty, Lower::Leaf(leaf))
+    }
     _ => {
       report_unsupported(
         cx,
@@ -320,12 +339,19 @@ fn map_ty_at(
     }
   };
 
-  let final_ty = if non_null {
-    inner_ty
+  if heap {
+    let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
+      report_unsupported(cx, at, "this tree's tier has no `Box` path for `@heap`");
+      return None;
+    };
+    (inner_ty, inner_lower) = wrap::wrap_box(&box_path, inner_ty, inner_lower);
+  }
+
+  if non_null {
+    Some((inner_ty, inner_lower))
   } else {
-    parse_quote!(::core::option::Option<#inner_ty>)
-  };
-  Some((final_ty, leaf))
+    Some(wrap::wrap_option(inner_ty, inner_lower))
+  }
 }
 
 /// Maps a named type (`NamedTy`) by design §5.1's four-step precedence:
@@ -450,7 +476,8 @@ fn apply_route(
       Some((ty, Leaf::Routed(key)))
     }
     ParsedRoute::Ok(RustString::Path(path)) => {
-      let arg_tys = map_type_args(cx, named, at, expr_id)?;
+      let mapped = map_type_args(cx, named, at, expr_id)?;
+      let (arg_tys, args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
       let ty = apply_path_args(path.clone(), &arg_tys);
       let key = canonical_path(&path, arg_tys.len());
       let collection = cx.model().def(def_id).collection();
@@ -460,6 +487,7 @@ fn apply_route(
           def: def_id,
           key,
           collection,
+          args,
           arg_tys,
         },
       ))
@@ -474,7 +502,7 @@ fn map_type_args(
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
-) -> Option<Vec<Type>> {
+) -> Option<Vec<(Type, Lower)>> {
   let model = cx.model();
   let written: &[TypeExprId] = expr_id
     .and_then(|id| match model.type_expr(id).kind() {
@@ -487,8 +515,8 @@ fn map_type_args(
   for (index, &arg_ty_id) in named.args().iter().enumerate() {
     let arg_expr = written.get(index).copied();
     let arg_at = arg_expr.map_or(at, |id| model.type_expr(id).location());
-    let (arg_ty, _) = map_ty_at(cx, arg_ty_id, arg_at, arg_expr, false)?;
-    out.push(arg_ty);
+    let pair = map_ty_at(cx, arg_ty_id, arg_at, arg_expr, false, false)?;
+    out.push(pair);
   }
   Some(out)
 }
@@ -630,18 +658,20 @@ fn map_builtin_map(
     report_unsupported(cx, at, &format!("this tree's tier has no {what} path"));
     return None;
   };
-  let args = map_type_args(cx, named, at, expr_id)?;
-  if args.len() != 2 {
+  let mut args = map_type_args(cx, named, at, expr_id)?.into_iter();
+  let (Some((key_ty, key)), Some((value_ty, value)), None) =
+    (args.next(), args.next(), args.next())
+  else {
     report_unsupported(cx, at, "a map type must carry two type arguments");
     return None;
-  }
-  let key_ty = args[0].clone();
-  let value_ty = args[1].clone();
+  };
   let ty = parse_quote!(#path<#key_ty, #value_ty>);
   Some((
     ty,
     Leaf::Map {
       kind,
+      key: Box::new(key),
+      value: Box::new(value),
       key_ty,
       value_ty,
     },
@@ -665,28 +695,37 @@ fn map_builtin_set(
     report_unsupported(cx, at, &format!("this tree's tier has no {what} path"));
     return None;
   };
-  let args = map_type_args(cx, named, at, expr_id)?;
-  if args.len() != 1 {
+  let mut args = map_type_args(cx, named, at, expr_id)?.into_iter();
+  let (Some((member_ty, member)), None) = (args.next(), args.next()) else {
     report_unsupported(cx, at, "a set type must carry one type argument");
     return None;
-  }
-  let member_ty = args[0].clone();
+  };
   let ty = parse_quote!(#path<#member_ty>);
-  Some((ty, Leaf::Set { kind, member_ty }))
+  Some((
+    ty,
+    Leaf::Set {
+      kind,
+      member: Box::new(member),
+      member_ty,
+    },
+  ))
 }
 
-/// Builds a provisional `RustType` (B4 fills wrappers, views, shapes and recursion edges).
-fn provisional_rust_type(ty: Type, leaf: Leaf) -> RustType {
-  let by_ref = || RoleView::new(ViewSpec::ByRef, true);
-  RustType::from_base(
-    ty,
-    Shape::Plain,
-    [by_ref(), by_ref(), by_ref(), by_ref()],
-    false,
-    false,
-    Vec::new(),
-    Lower::Leaf(leaf),
-  )
+/// Builds a complete `RustType` with its shape, four views, `Copy`/`Default` flags, recursion
+/// edges and lowering recipe.
+fn complete_rust_type(cx: &GenCx<'_, '_>, ty: Type, lower: Lower) -> RustType {
+  let model = cx.model();
+  let tables = cx.tables();
+  let (shape, role_views, copy, default) = views::classify(
+    model,
+    tables.facts(),
+    tables.tree(),
+    cx.options(),
+    &ty,
+    &lower,
+  );
+  let holds = wrap::holds_of(model, &lower);
+  RustType::from_base(ty, shape, role_views, copy, default, holds, lower)
 }
 
 /// Finds the innermost unresolved written `TypeExpr` inside `expr_id`.

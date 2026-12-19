@@ -43,10 +43,6 @@ impl TypeInfo {
   }
 
   /// Whether the recorded view's function is a `const fn`.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "B4 reads view constness for pinned views")
-  )]
   #[inline]
   pub(crate) const fn is_view_const(&self) -> bool {
     self.view_const
@@ -601,10 +597,6 @@ impl Facts {
   }
 
   /// Looks up a fact directly by canonical [`TypeKey`].
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "B4 and C4 look up facts by canonical key")
-  )]
   pub(crate) fn get(&self, key: &TypeKey) -> Option<&TypeInfo> {
     self.entries.get(key)
   }

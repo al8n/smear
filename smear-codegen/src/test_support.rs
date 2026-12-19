@@ -99,6 +99,16 @@ pub(crate) fn begin(analysis: &Analysis, options: &CodegenOptions) -> (Tables, D
   begin_with(analysis, &base, injected)
 }
 
+/// `begin` alone, as `generate` runs it for `generator`: the tables it builds, and what it
+/// reported.
+pub(crate) fn begin_for<G: Generator + ?Sized>(
+  generator: &G,
+  analysis: &Analysis,
+) -> (Tables, Diagnostics) {
+  let injected = injected(generator, analysis);
+  begin_with(analysis, generator, injected)
+}
+
 /// `begin` alone under `options`, with `claimed` taken for the base's file whatever its text: a
 /// stand-in for an injection of another text than the options', which no build makes.
 pub(crate) fn begin_claiming(
@@ -109,13 +119,13 @@ pub(crate) fn begin_claiming(
   begin_with(analysis, &Base::new(options.clone()), Some(claimed))
 }
 
-/// `begin` alone under `base`, with `injected` for the base's file.
-fn begin_with(
+/// `begin` alone under `generator`, with `injected` for the base's file.
+fn begin_with<G: Generator + ?Sized>(
   analysis: &Analysis,
-  base: &Base,
+  generator: &G,
   injected: Option<SourceId>,
 ) -> (Tables, Diagnostics) {
-  let mut driver = Driver::new(base, base.options(), analysis, injected);
+  let mut driver = Driver::new(generator, generator.options().as_ref(), analysis, injected);
   let reported = visit(analysis, Packages::Supplied, &mut BeginOnly(&mut driver));
   let tables = driver.into_tables().expect("`begin` builds the tables");
   (tables, reported)

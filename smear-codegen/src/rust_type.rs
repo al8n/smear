@@ -77,6 +77,18 @@ impl RustType {
     &self.ty
   }
 
+  /// The definitions the type holds by value: the recursion graph's edges out of the position.
+  #[inline]
+  pub(crate) fn holds(&self) -> &[DefId] {
+    &self.holds
+  }
+
+  /// How a value lowers at this type, or `None` for an opaque override type (PG6).
+  #[inline]
+  pub(crate) const fn lower(&self) -> Option<&Lower> {
+    self.lower.as_ref()
+  }
+
   /// Replaces the type with `ty`, which makes it opaque as [`new`](Self::new) says: the recursion
   /// graph sees no definition in it, and a value lowers at it as at a type a route chose, through
   /// the literal constructor recorded for the Rust type or as `smear::codegen::unlowered-value`,
@@ -262,24 +274,45 @@ pub(crate) enum SetKind {
 
 /// The leaf answer of design §5.1 and §5.2 before wrappers (`Option`, `Vec`, `Box`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-  not(test),
-  expect(
-    dead_code,
-    reason = "B4 and C4 inspect every leaf variant for views, edges and lowering"
-  )
-)]
 pub(crate) enum Leaf {
   /// `bool`.
   Bool,
   /// `char`.
   Char,
   /// `f32` or `f64`.
-  Float(FloatWidth),
+  Float(
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "C4 reads the float width when lowering")
+    )]
+    FloatWidth,
+  ),
   /// Native integer `iN` or `uN` (`N` in `{8, 16, 32, 64, 128}`).
-  Int { signed: bool, width: u32 },
+  Int {
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "C4 reads integer signedness when lowering")
+    )]
+    signed: bool,
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "C4 reads integer width when lowering")
+    )]
+    width: u32,
+  },
   /// `::core::num::NonZero<iN | uN>` of a native width.
-  NonZero { signed: bool, width: u32 },
+  NonZero {
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "C4 reads NonZero signedness when lowering")
+    )]
+    signed: bool,
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "C4 reads NonZero width when lowering")
+    )]
+    width: u32,
+  },
   /// `string` (`::packvec::Utf8Bytes`).
   String,
   /// `id` (`::packvec::Utf8Bytes`).
@@ -288,19 +321,38 @@ pub(crate) enum Leaf {
   Bytes,
   /// Built-in map (`BTreeMap` or `HashMap`), with its mapped key and value types.
   Map {
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "C4 reads map kind when lowering")
+    )]
     kind: MapKind,
+    #[cfg_attr(not(test), expect(dead_code, reason = "C4 reads map key lowering"))]
+    key: Box<Lower>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "C4 reads map value lowering"))]
+    value: Box<Lower>,
     key_ty: Type,
     value_ty: Type,
   },
   /// Built-in set (`BTreeSet` or `HashSet`), with its mapped member type.
-  Set { kind: SetKind, member_ty: Type },
+  Set {
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "C4 reads set kind when lowering")
+    )]
+    kind: SetKind,
+    #[cfg_attr(not(test), expect(dead_code, reason = "C4 reads set member lowering"))]
+    member: Box<Lower>,
+    member_ty: Type,
+  },
   /// A generated item (struct or enum).
   Generated { def: DefId },
   /// An extern generic scalar with its canonical path key, collection flag, and mapped arguments.
   ExternGeneric {
+    #[cfg_attr(not(test), expect(dead_code, reason = "D2 reads the scalar's DefId"))]
     def: DefId,
     key: TypeKey,
     collection: Option<Collection>,
+    args: Vec<Lower>,
     arg_tys: Vec<Type>,
   },
   /// A type chosen by a route (`@repr` at position, `@repr(for:)`, or non-generic `@extern`).
@@ -308,9 +360,29 @@ pub(crate) enum Leaf {
 }
 
 /// How a value lowers at a type the base built, which the lowering of defaults reads (design
-/// §8.2). B4 adds the wrapper variants around [`Lower::Leaf`].
+/// §8.2), and which B4's views and recursion graph inspect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lower {
+  /// `::core::option::Option<T>`, holding the inner type and its lowering.
+  Option(Type, Box<Lower>),
+  /// `::std::boxed::Box<T>` or `::alloc::boxed::Box<T>`, holding the inner type and its lowering.
+  Box(
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "C4 reads the boxed inner type when lowering")
+    )]
+    Type,
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "C4 lowers the value inside the box")
+    )]
+    Box<Lower>,
+  ),
+  /// `::std::vec::Vec<T>` or `::alloc::vec::Vec<T>`, holding the element type and its lowering.
+  Vec(
+    Type,
+    #[cfg_attr(not(test), expect(dead_code, reason = "C4 lowers each list element"))] Box<Lower>,
+  ),
   /// A leaf type from design §5.1 or §5.2.
   Leaf(Leaf),
 }
