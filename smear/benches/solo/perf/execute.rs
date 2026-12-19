@@ -77,7 +77,15 @@ use bytes_1::Bytes;
 #[cfg(smear_perf_owned_rows)]
 use smear::{
   lexer::tokora::utils::IntoComponents as _,
-  proto::{Limits, Owned},
+  proto::{
+    FieldRequest, Limits, Owned, SourceField,
+    coerce::{Build, Input, Literal, Refusal},
+    json::{DEFAULT_MAX_DEPTH, read as read_json},
+    session::{
+      FieldCx, Flow, OpRequest, OperationKinds, Output, Resolution, Resolve, Session,
+      SessionLimits, Space as SessionSpace,
+    },
+  },
 };
 use smear::{
   parser::{
@@ -459,6 +467,22 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 256,
     hi: 512,
     run: owned::lends_bytes,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "session_leaves_str",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: owned::session_leaves_str,
+  },
+  #[cfg(smear_perf_owned_rows)]
+  Workload {
+    name: "session_leaves_bytes",
+    family: Family::Execute,
+    lo: 10_000,
+    hi: 20_000,
+    run: owned::session_leaves_bytes,
   },
 ];
 
@@ -2385,5 +2409,175 @@ mod owned {
     let source = Bytes::from(lends_source(n));
     let document = parse_bytes(&source).into_components().document;
     lends("execute_lends_bytes_owned", document, source, n, region);
+  }
+
+  impl Build for Space {
+    type Value = Value;
+
+    fn null(&mut self) -> Value {
+      Value::Plain
+    }
+
+    fn int(&mut self, _: i32) -> Value {
+      Value::Plain
+    }
+
+    fn float(&mut self, _: f64) -> Value {
+      Value::Plain
+    }
+
+    fn string(&mut self, _: &str) -> Value {
+      Value::Plain
+    }
+
+    fn boolean(&mut self, _: bool) -> Value {
+      Value::Plain
+    }
+
+    fn enum_value(&mut self, _: &str) -> Value {
+      Value::Plain
+    }
+
+    fn list(&mut self, _: Vec<Value>) -> Value {
+      Value::Plain
+    }
+
+    fn object(&mut self, _: Vec<(&str, Value)>) -> Value {
+      Value::Plain
+    }
+
+    fn custom_scalar(&mut self, _: &str, _: &impl Input) -> Result<Value, Refusal> {
+      Ok(Value::Plain)
+    }
+
+    fn custom_scalar_literal(&mut self, _: &str, _: &impl Literal) -> Result<Value, Refusal> {
+      Ok(Value::Plain)
+    }
+  }
+
+  impl SessionSpace for Space {
+    fn is_null(&self, value: &Value) -> bool {
+      <Self as Values>::is_null(self, value)
+    }
+
+    fn as_bool(&self, value: &Value) -> Option<bool> {
+      <Self as Values>::as_bool(self, value)
+    }
+
+    fn as_str<'a>(&'a self, value: &'a Value) -> Option<&'a str> {
+      <Self as Values>::as_str(self, value)
+    }
+
+    fn list_len(&self, value: &Value) -> Option<usize> {
+      <Self as Values>::list_len(self, value)
+    }
+
+    fn list_item(&mut self, value: &Value, index: usize) -> Value {
+      <Self as Values>::list_item(self, value, index)
+    }
+
+    fn type_name<'a>(&'a self, value: &'a Value) -> Option<&'a str> {
+      <Self as Values>::type_name(self, value)
+    }
+
+    fn coerce_leaf(&mut self, value: Value, leaf: Leaf<'_>) -> Option<Value> {
+      <Self as Values>::coerce_leaf(self, value, leaf)
+    }
+  }
+
+  struct LeafResolver {
+    offered: usize,
+  }
+
+  impl<S: AsRef<[u8]> + 'static> Resolve<'static, S, Space, (), Owned<S>> for LeafResolver {
+    fn field(
+      &mut self,
+      _: &mut FieldCx<'_, S, Space, ()>,
+      _: &FieldRequest<'_, 'static, S, Value, Owned<S>>,
+    ) -> Resolution<Value> {
+      self.offered += 1;
+      Resolution::Value(Value::Plain)
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, S, Space, ()>,
+      _: &SourceField<'_, 'static, S, Value, Owned<S>>,
+    ) -> Resolution<()> {
+      Resolution::Value(())
+    }
+  }
+
+  fn session_leaves<S>(
+    row: &str,
+    document: ExecutableDocument<S>,
+    source: S,
+    n: usize,
+    region: &mut Region<'_>,
+  ) where
+    S: AsRef<[u8]> + Clone + 'static,
+  {
+    let schema = build_schema(LEAF_SDL);
+    valid(row, &schema, &document);
+    let schema = Arc::new(schema);
+    let document = Arc::new(document);
+    let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+    let mut session: Session<S, Space, ()> = Session::new(SessionLimits::new(1));
+    let mut operation = || {
+      let mut tally = Tally::default();
+      let holder = Owned::new(Arc::clone(&schema), Arc::clone(&document), source.clone())
+        .expect("benchmark source is UTF-8");
+      let op = session.reserve(None).expect("session has room");
+      let req = OpRequest::new(
+        holder,
+        None,
+        &vars.root(),
+        Space,
+        Value::Root,
+        (),
+        OperationKinds::QUERY,
+        None,
+        Limits::default(),
+      );
+      let _ = session.open(op, req).expect("operation opens");
+      let mut resolver = LeafResolver { offered: 0 };
+      while session.poll_resolve(&mut resolver, 256) > 0 {}
+      tally.offered = resolver.offered;
+      let _ = session.poll_output(&mut |_, output| {
+        if let Output::Next(next) = output {
+          tally.errors = next.response().error_count();
+        }
+        Flow::Continue
+      });
+      while let Some(action) = session.poll_action() {
+        black_box(action);
+      }
+      tally
+    };
+    let expected = Tally {
+      offered: n,
+      ..Tally::default()
+    };
+    checked(row, operation(), expected);
+    region(&mut || {
+      black_box(operation());
+    });
+  }
+
+  pub(super) fn session_leaves_str(n: usize, region: &mut Region<'_>) {
+    let source: &'static str = Box::leak(leaves_source(n).into_boxed_str());
+    session_leaves(
+      "session_leaves_str",
+      parse_executable_document(source),
+      source,
+      n,
+      region,
+    );
+  }
+
+  pub(super) fn session_leaves_bytes(n: usize, region: &mut Region<'_>) {
+    let source = Bytes::from(leaves_source(n));
+    let document = parse_bytes(&source).into_components().document;
+    session_leaves("session_leaves_bytes", document, source, n, region);
   }
 }

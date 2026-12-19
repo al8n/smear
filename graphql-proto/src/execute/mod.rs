@@ -3347,6 +3347,136 @@ where
   }
 }
 
+#[cfg(target_has_atomic = "ptr")]
+impl<'h, S, V, H> Executor<'h, S, V, H>
+where
+  S: 'h,
+  V: Values,
+  H: Hold<'h, S>,
+{
+  /// Returns whether `poll_resolve` can currently make progress without waiting on an in-flight
+  /// answer or hitting `max_in_flight`.
+  pub(crate) fn has_ready_resolve(&self) -> bool {
+    let (_, state) = self.split_ref();
+    if !state.started || state.delivered {
+      return false;
+    }
+    if state.live + state.abandoned >= state.limits.max_in_flight.get() {
+      return false;
+    }
+    state.has_ready_slot()
+  }
+
+  /// Returns whether `poll_response` (or `poll_response_with_source`) would immediately yield a
+  /// finished response.
+  pub(crate) fn has_ready_response(&self) -> bool {
+    let (_, state) = self.split_ref();
+    state.started && !state.delivered && state.live == 0 && !state.has_ready_slot()
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<'h, S, V, H> ExecState<'h, S, V, H>
+where
+  S: 'h,
+  V: Values,
+  H: Hold<'h, S>,
+{
+  fn slot_discarded(&self, mut slot: u32) -> bool {
+    while slot != NONE {
+      if self.slots[slot as usize].discarded {
+        return true;
+      }
+      slot = self.slots[slot as usize].parent;
+    }
+    false
+  }
+
+  fn has_ready_slot(&self) -> bool {
+    let mut cursor = self.ready_head;
+    while cursor != NONE {
+      if !self.slot_discarded(cursor) {
+        return true;
+      }
+      cursor = self.slots[cursor as usize].next_ready;
+    }
+    if self.live == 0 {
+      let mut cursor = self.serial_next;
+      while cursor != NONE {
+        if !self.slots[cursor as usize].discarded {
+          return true;
+        }
+        cursor = self.slots[cursor as usize].next_ready;
+      }
+    }
+    false
+  }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl<S, V> Executor<'static, S, V, crate::Owned<S>>
+where
+  S: AsRef<[u8]> + 'static,
+  V: Values,
+{
+  /// Returns the finished response paired with the owned holder's source text, following the exact
+  /// protocol and subscription ending transition of [`Executor::poll_response`].
+  pub(crate) fn poll_response_with_source(&mut self) -> Option<(Response<'_, V::Value>, &str)> {
+    let (holder, state) = self.split();
+    state.on_entry();
+    if !state.started || state.delivered {
+      return None;
+    }
+    state.drain_ready();
+    state.release_serial();
+    if state.live > 0 || state.ready_head != NONE {
+      return None;
+    }
+    debug_assert!(
+      !state
+        .slots
+        .iter()
+        .any(|slot| matches!(slot.state, State::Object(_))),
+      "a response was delivered with an object value still held: some enqueue or departure path \
+       is not accounted"
+    );
+    debug_assert!(
+      !state
+        .slots
+        .iter()
+        .any(|slot| matches!(slot.state, State::MetaField(_) | State::MetaObject(_))),
+      "a response was delivered with a draft §4 meta position unanswered"
+    );
+    if let Phase::Subscription(Subscribing {
+      stage: Stage::Owed(ending),
+      set,
+      root,
+      ..
+    }) = state.phase
+    {
+      state.phase = Phase::Subscription(Subscribing {
+        stage: ending.ended(),
+        set,
+        root,
+        source: NONE,
+      });
+    }
+    state.delivered = true;
+    let response = Response {
+      schema: holder.schema(),
+      slots: &state.slots,
+      depth: state.max_depth,
+      names: state.interner.names(),
+      name_spans: state.interner.spans(),
+      locations: &state.locations,
+      errors: &state.errors,
+      error_extensions: &state.error_extensions,
+      extensions: state.extensions.as_ref(),
+    };
+    Some((response, holder.source()))
+  }
+}
+
 impl<'h, S, V, H> ExecState<'h, S, V, H>
 where
   S: AsRef<[u8]> + 'h,

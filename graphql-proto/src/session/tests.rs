@@ -4,6 +4,7 @@
 use core::num::NonZeroU32;
 use std::{
   boxed::Box,
+  collections::BTreeMap,
   rc::Rc,
   string::{String, ToString as _},
   sync::Arc,
@@ -22,14 +23,18 @@ use smear_parser::{
 };
 
 use super::{
-  OpRequest, OpSpace, OpenRefusal, OperationKind, OperationKinds, ReserveRefusal, Session,
-  SessionLimits, Space,
+  FieldCx, FieldError, Flow, OpId, OpRequest, OpSpace, OpenRefusal, OperationKind, OperationKinds,
+  Output, ReserveRefusal, Resolution, Resolve, ResolveToken, Session, SessionAction, SessionLimits,
+  SourceEnd, Space,
 };
 use crate::{
-  Leaf, Limits, Owned, Values,
+  ArgumentSourceRef, Extensions, FieldRequest, Leaf, Limits, Owned, SourceField, Values,
   coerce::{Build, Input, Literal, Refusal, coerce_variable_values},
   cost::{CostPolicy, PreparedCost},
-  json::{DEFAULT_MAX_DEPTH, read as read_json},
+  json::{
+    DEFAULT_MAX_DEPTH, Error as JsonError, Json, read as read_json,
+    write_request_error_result_with, write_response_with,
+  },
   operation::get_operation,
 };
 
@@ -225,6 +230,32 @@ fn the_kind_check_comes_before_any_resolver() {
     "expected KindNotAllowed(Mutation), got {err2:?}"
   );
   assert_eq!(session.live(), 0, "both refused opens released their slots");
+
+  struct CountingResolver {
+    calls: usize,
+  }
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for CountingResolver {
+    fn field(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      self.calls += 1;
+      Resolution::Value(Val::Null)
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      self.calls += 1;
+      Resolution::Value(())
+    }
+  }
+  let mut resolver = CountingResolver { calls: 0 };
+  assert_eq!(session.poll_resolve(&mut resolver, 8), 0);
+  assert_eq!(resolver.calls, 0);
 }
 
 #[test]
@@ -615,4 +646,1197 @@ fn session_send_bounds() {
 
   // Compile-time check that non-Send context is allowed when Send is not required.
   let _local: Session<&'static str, TestSpace, Rc<u32>> = Session::new(SessionLimits::new(1));
+}
+
+fn write_val<W: core::fmt::Write>(value: &Val, json: &mut Json<W>) -> Result<(), JsonError> {
+  match value {
+    Val::Null => json.null(),
+    Val::Bool(b) => json.bool(*b),
+    Val::Int(n) => json.number(i64::from(*n)),
+    Val::Float(f) => json.double(*f),
+    Val::Str(s) => json.string(s),
+    Val::List(items) => {
+      let mut arr = json.array()?;
+      for item in items {
+        write_val(item, arr.element()?)?;
+      }
+      arr.end()
+    }
+    Val::Obj(entries) => {
+      let mut obj = json.object()?;
+      for (k, v) in entries {
+        write_val(v, obj.key(k)?)?;
+      }
+      obj.end()
+    }
+  }
+}
+
+fn encode_next<S, C>(next: &super::Next<'_, S, TestSpace, C>) -> String {
+  let mut out = String::new();
+  write_response_with(&mut out, next.response(), next.source(), write_val)
+    .expect("encoding response succeeds");
+  out
+}
+
+fn encode_failed(failed: &super::Failed<'_, Val>) -> String {
+  let mut out = String::new();
+  write_request_error_result_with(&mut out, failed.errors(), "", write_val)
+    .expect("encoding request error result succeeds");
+  out
+}
+
+fn drain_actions<S: 'static, C>(session: &mut Session<S, TestSpace, C>) -> Vec<SessionAction> {
+  let mut out = Vec::new();
+  while let Some(action) = session.poll_action() {
+    out.push(action);
+  }
+  out
+}
+
+#[test]
+fn the_visitor_always_encodes_what_it_is_handed() {
+  let schema = build_schema("type Query { a: String b: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
+
+  let op0 = session.reserve(None).expect("room");
+  session
+    .open(
+      op0,
+      OpRequest::new(
+        build_holder(&schema, "{ a }"),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::QUERY,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("op0 opens");
+
+  let op1 = session.reserve(None).expect("room");
+  session
+    .open(
+      op1,
+      OpRequest::new(
+        build_holder(&schema, "{ b }"),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::QUERY,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("op1 opens");
+
+  struct SyncResolver;
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for SyncResolver {
+    fn field(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      let text = match field.name() {
+        "a" => "alpha",
+        "b" => "beta",
+        other => other,
+      };
+      Resolution::Value(Val::Str(text.to_string()))
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      Resolution::Value(())
+    }
+  }
+
+  let mut resolver = SyncResolver;
+  assert_eq!(session.poll_resolve(&mut resolver, 8), 2);
+  assert!(!session.has_ready_work());
+  assert!(session.has_ready_output());
+
+  // Offer 1: encodes op0's Next, then returns Pause.
+  let mut log: Vec<(OpId, String)> = Vec::new();
+  let offered1 = session.poll_output(&mut |op, out| {
+    let encoded = match out {
+      Output::Next(next) => encode_next(&next),
+      Output::Complete => "COMPLETE".to_string(),
+      Output::Failed(f) => encode_failed(&f),
+    };
+    log.push((op, encoded));
+    Flow::Pause
+  });
+  assert_eq!(offered1, 1);
+  assert_eq!(log, [(op0, r#"{"data":{"a":"alpha"}}"#.to_string())]);
+  assert!(session.has_ready_output());
+
+  // Offer 2: next call offers op1's Next, then pauses.
+  let offered2 = session.poll_output(&mut |op, out| {
+    let encoded = match out {
+      Output::Next(next) => encode_next(&next),
+      Output::Complete => "COMPLETE".to_string(),
+      Output::Failed(f) => encode_failed(&f),
+    };
+    log.push((op, encoded));
+    Flow::Pause
+  });
+  assert_eq!(offered2, 1);
+  assert_eq!(log[1], (op1, r#"{"data":{"b":"beta"}}"#.to_string()));
+
+  // Offer 3+: Continue drains both Complete outputs and releases both ops.
+  let offered3 = session.poll_output(&mut |op, out| {
+    let encoded = match out {
+      Output::Next(next) => encode_next(&next),
+      Output::Complete => "COMPLETE".to_string(),
+      Output::Failed(f) => encode_failed(&f),
+    };
+    log.push((op, encoded));
+    Flow::Continue
+  });
+  assert_eq!(offered3, 2);
+  assert_eq!(
+    log,
+    [
+      (op0, r#"{"data":{"a":"alpha"}}"#.to_string()),
+      (op1, r#"{"data":{"b":"beta"}}"#.to_string()),
+      (op0, "COMPLETE".to_string()),
+      (op1, "COMPLETE".to_string()),
+    ]
+  );
+  assert!(!session.has_ready_output());
+  assert_eq!(session.live(), 0);
+  assert_eq!(
+    drain_actions(&mut session),
+    [SessionAction::Ended(op0), SessionAction::Ended(op1)]
+  );
+}
+
+#[test]
+fn answer_order_does_not_change_an_ops_bytes() {
+  let schema = build_schema("type Query { a: String b: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+
+  let run_with_order = |answer_b_first: bool| -> String {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+    let op = session.reserve(None).expect("room");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, "{ a b }"),
+          None,
+          &vars.root(),
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::QUERY,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("opens");
+
+    struct PendingCollector {
+      tokens: BTreeMap<String, ResolveToken>,
+    }
+    impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for PendingCollector {
+      fn field(
+        &mut self,
+        cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<Val> {
+        self.tokens.insert(field.name().to_string(), cx.token());
+        Resolution::Pending
+      }
+
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Pending
+      }
+    }
+
+    let mut collector = PendingCollector {
+      tokens: BTreeMap::new(),
+    };
+    assert_eq!(session.poll_resolve(&mut collector, 8), 2);
+    let tok_a = collector.tokens["a"];
+    let tok_b = collector.tokens["b"];
+
+    if answer_b_first {
+      session.handle_resolved(tok_b, Val::Str("two".to_string()));
+      session.handle_resolved(tok_a, Val::Str("one".to_string()));
+    } else {
+      session.handle_resolved(tok_a, Val::Str("one".to_string()));
+      session.handle_resolved(tok_b, Val::Str("two".to_string()));
+    }
+
+    let mut encoded = None;
+    let mut completed = false;
+    let offered = session.poll_output(&mut |got_op, out| {
+      assert_eq!(got_op, op);
+      match out {
+        Output::Next(next) => encoded = Some(encode_next(&next)),
+        Output::Complete => completed = true,
+        Output::Failed(f) => panic!("unexpected failure: {f:?}"),
+      }
+      Flow::Continue
+    });
+    assert_eq!(offered, 2);
+    assert!(completed);
+    assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
+    encoded.expect("Next was offered")
+  };
+
+  let ab = run_with_order(false);
+  let ba = run_with_order(true);
+  assert_eq!(ab, r#"{"data":{"a":"one","b":"two"}}"#);
+  assert_eq!(ab, ba);
+}
+
+#[test]
+fn a_stale_token_is_ignored() {
+  let schema = build_schema("type Query { a: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+
+  struct TakeOne {
+    token: Option<ResolveToken>,
+  }
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for TakeOne {
+    fn field(
+      &mut self,
+      cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      self.token = Some(cx.token());
+      Resolution::Pending
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      Resolution::Pending
+    }
+  }
+
+  let op1 = session.reserve(Some(b"k")).expect("room");
+  session
+    .open(
+      op1,
+      OpRequest::new(
+        build_holder(&schema, "{ a }"),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::QUERY,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("op1 opens");
+  let mut take1 = TakeOne { token: None };
+  assert_eq!(session.poll_resolve(&mut take1, 4), 1);
+  let tok1 = take1.token.expect("token minted");
+
+  // End op1 and reuse the same slot index for op2.
+  session.cancel(op1);
+  assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op1)]);
+
+  let op2 = session.reserve(Some(b"k")).expect("slot reused");
+  assert_eq!(op2.index(), op1.index());
+  assert_ne!(op2, op1);
+  session
+    .open(
+      op2,
+      OpRequest::new(
+        build_holder(&schema, "{ a }"),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::QUERY,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("op2 opens");
+  let mut take2 = TakeOne { token: None };
+  assert_eq!(session.poll_resolve(&mut take2, 4), 1);
+  let tok2 = take2.token.expect("token2 minted");
+
+  // Late answers for op1's token must not affect op2.
+  session.handle_resolved(tok1, Val::Str("from-op1".to_string()));
+  session.handle_field_error(tok1, FieldError::new("stale error"));
+  assert!(!session.has_ready_output());
+  assert_eq!(session.poll_output(&mut |_, _| Flow::Continue), 0);
+
+  // Answering op2's own token completes op2 cleanly.
+  session.handle_resolved(tok2, Val::Str("from-op2".to_string()));
+  let mut encoded = None;
+  let offered = session.poll_output(&mut |op, out| {
+    assert_eq!(op, op2);
+    if let Output::Next(next) = out {
+      encoded = Some(encode_next(&next));
+    }
+    Flow::Continue
+  });
+  assert_eq!(offered, 2);
+  assert_eq!(encoded.as_deref(), Some(r#"{"data":{"a":"from-op2"}}"#));
+  assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op2)]);
+}
+
+#[test]
+fn round_robin_shares_the_budget() {
+  const DOC: &str = "{ \
+    f0: a f1: a f2: a f3: a f4: a f5: a f6: a f7: a f8: a f9: a \
+    f10: a f11: a f12: a f13: a f14: a f15: a f16: a f17: a f18: a f19: a \
+    f20: a f21: a f22: a f23: a f24: a f25: a f26: a f27: a f28: a f29: a \
+    f30: a f31: a f32: a f33: a f34: a f35: a f36: a f37: a f38: a f39: a \
+  }";
+  let schema = build_schema("type Query { a: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
+  let op0 = session.reserve(None).expect("room");
+  let op1 = session.reserve(None).expect("room");
+  assert_eq!(op0.index(), 0);
+  assert_eq!(op1.index(), 1);
+
+  for op in [op0, op1] {
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, DOC),
+          None,
+          &vars.root(),
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::QUERY,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("op opens");
+  }
+
+  struct TraceResolver {
+    order: Vec<OpId>,
+  }
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for TraceResolver {
+    fn field(
+      &mut self,
+      cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      self.order.push(cx.op());
+      Resolution::Value(Val::Str("ok".to_string()))
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      Resolution::Value(())
+    }
+  }
+
+  // Budget 32 with default quantum 16: first 16 go to op0, next 16 to op1, in index order.
+  let mut trace = TraceResolver { order: Vec::new() };
+  assert_eq!(session.poll_resolve(&mut trace, 32), 32);
+  assert_eq!(trace.order.len(), 32);
+  assert!(trace.order[..16].iter().all(|&id| id == op0));
+  assert!(trace.order[16..32].iter().all(|&id| id == op1));
+  assert!(session.has_ready_work());
+
+  // Second budget 32: 16 more to op0, 16 more to op1.
+  trace.order.clear();
+  assert_eq!(session.poll_resolve(&mut trace, 32), 32);
+  assert!(trace.order[..16].iter().all(|&id| id == op0));
+  assert!(trace.order[16..32].iter().all(|&id| id == op1));
+
+  // Final 16 fields (8 + 8).
+  trace.order.clear();
+  assert_eq!(session.poll_resolve(&mut trace, 32), 16);
+  assert!(trace.order[..8].iter().all(|&id| id == op0));
+  assert!(trace.order[8..16].iter().all(|&id| id == op1));
+  assert!(!session.has_ready_work());
+  assert!(session.has_ready_output());
+
+  let mut completes = 0usize;
+  let offered = session.poll_output(&mut |_, out| {
+    if out.is_complete() {
+      completes += 1;
+    }
+    Flow::Continue
+  });
+  assert_eq!(offered, 4);
+  assert_eq!(completes, 2);
+  assert_eq!(session.live(), 0);
+}
+
+#[test]
+fn a_subscription_runs_its_life() {
+  let schema = build_schema(
+    "type Query { ok: String } \
+     type Subscription { ticks(channel: String): Int }",
+  );
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
+
+  let op = session.reserve(Some(b"sub-1")).expect("room");
+  let kind = session
+    .open(
+      op,
+      OpRequest::new(
+        build_holder(
+          &schema,
+          r#"subscription ($ch: String = "main") { ticks(channel: $ch) }"#,
+        ),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::SUBSCRIPTION,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("subscription opens");
+  assert_eq!(kind, OperationKind::Subscription);
+  assert!(session.has_ready_work());
+  assert!(!session.has_ready_output());
+
+  struct SubResolver {
+    saw_source: bool,
+    source_channel: Option<String>,
+  }
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for SubResolver {
+    fn field(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      assert_eq!(field.name(), "ticks");
+      Resolution::Value(field.parent_value().clone())
+    }
+
+    fn source(
+      &mut self,
+      cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      field: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      assert_eq!(field.name(), "ticks");
+      assert_eq!(cx.try_token(), None);
+      assert_eq!(
+        cx.variables().get("ch"),
+        Some(&Val::Str("main".to_string()))
+      );
+      let arg = field.arguments().get(0).expect("channel argument");
+      assert_eq!(arg.name(), "channel");
+      if let ArgumentSourceRef::Variable(v) = arg.source() {
+        assert_eq!(v.name(), "ch");
+        if let Val::Str(s) = v.value() {
+          self.source_channel = Some(s.clone());
+        }
+      }
+      self.saw_source = true;
+      Resolution::Pending
+    }
+  }
+
+  let mut resolver = SubResolver {
+    saw_source: false,
+    source_channel: None,
+  };
+  assert_eq!(session.poll_resolve(&mut resolver, 8), 1);
+  assert!(resolver.saw_source);
+  assert_eq!(resolver.source_channel.as_deref(), Some("main"));
+  assert!(!session.has_ready_work());
+  assert_eq!(drain_actions(&mut session), []);
+
+  // Source finishes opening asynchronously -> emits SourceDemand once.
+  session.handle_source_opened(op, Ok(()));
+  assert_eq!(
+    drain_actions(&mut session),
+    [SessionAction::SourceDemand(op)]
+  );
+
+  // Event 1: resolve completes, but NO SourceDemand may be emitted while output waits untaken.
+  session.handle_source_event(op, Val::Int(1));
+  assert!(session.has_ready_work());
+  assert_eq!(session.poll_resolve(&mut resolver, 8), 1);
+  assert!(!session.has_ready_work());
+  assert!(session.has_ready_output());
+  assert_eq!(
+    drain_actions(&mut session),
+    [],
+    "no SourceDemand before poll_output takes the event's Next"
+  );
+
+  let mut outputs = Vec::new();
+  let offered = session.poll_output(&mut |got_op, out| {
+    assert_eq!(got_op, op);
+    if let Output::Next(next) = out {
+      outputs.push(encode_next(&next));
+    } else {
+      panic!("expected Next, got {out:?}");
+    }
+    Flow::Continue
+  });
+  assert_eq!(offered, 1);
+  assert_eq!(outputs, [r#"{"data":{"ticks":1}}"#]);
+  assert_eq!(
+    drain_actions(&mut session),
+    [SessionAction::SourceDemand(op)]
+  );
+
+  // Event 2.
+  session.handle_source_event(op, Val::Int(2));
+  assert_eq!(session.poll_resolve(&mut resolver, 8), 1);
+  assert_eq!(drain_actions(&mut session), []);
+  let offered2 = session.poll_output(&mut |got_op, out| {
+    assert_eq!(got_op, op);
+    if let Output::Next(next) = out {
+      outputs.push(encode_next(&next));
+    }
+    Flow::Continue
+  });
+  assert_eq!(offered2, 1);
+  assert_eq!(
+    outputs,
+    [r#"{"data":{"ticks":1}}"#, r#"{"data":{"ticks":2}}"#]
+  );
+  assert_eq!(
+    drain_actions(&mut session),
+    [SessionAction::SourceDemand(op)]
+  );
+
+  // Cancel unsubscribes, releases the slot and key, and queues Ended.
+  session.cancel(op);
+  assert_eq!(session.live(), 0);
+  assert_eq!(session.op_by_key(b"sub-1"), None);
+  assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
+  // A second cancel on the stale id is a no-op and emits nothing.
+  session.cancel(op);
+  assert_eq!(drain_actions(&mut session), []);
+}
+
+#[test]
+fn abandoned_fields_become_actions() {
+  let schema = build_schema(
+    "type Query { holder: Holder } \
+     type Holder { fatal: String! siblingA: String siblingB: String }",
+  );
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+
+  let op = session.reserve(None).expect("room");
+  session
+    .open(
+      op,
+      OpRequest::new(
+        build_holder(&schema, "{ holder { fatal siblingA siblingB } }"),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::QUERY,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("opens");
+
+  struct B11Resolver {
+    pending: BTreeMap<String, ResolveToken>,
+  }
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for B11Resolver {
+    fn field(
+      &mut self,
+      cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      if field.name() == "holder" {
+        return Resolution::Value(Val::Obj(Vec::new()));
+      }
+      self.pending.insert(field.name().to_string(), cx.token());
+      Resolution::Pending
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      Resolution::Pending
+    }
+  }
+
+  let mut resolver = B11Resolver {
+    pending: BTreeMap::new(),
+  };
+  assert_eq!(session.poll_resolve(&mut resolver, 16), 4);
+  let fatal_tok = resolver.pending["fatal"];
+  let sib_a_tok = resolver.pending["siblingA"];
+  let sib_b_tok = resolver.pending["siblingB"];
+
+  // Failing the non-null `fatal` field nulls `holder` and abandons both siblings.
+  session.handle_field_error(fatal_tok, FieldError::new("boom"));
+  let actions = drain_actions(&mut session);
+  assert_eq!(actions.len(), 2);
+  assert!(actions.contains(&SessionAction::Abandon(sib_a_tok)));
+  assert!(actions.contains(&SessionAction::Abandon(sib_b_tok)));
+
+  let mut next_json = None;
+  let offered = session.poll_output(&mut |got_op, out| {
+    assert_eq!(got_op, op);
+    if let Output::Next(next) = out {
+      next_json = Some(encode_next(&next));
+    }
+    Flow::Continue
+  });
+  assert_eq!(offered, 2);
+  let body = next_json.expect("Next offered");
+  assert!(body.contains(r#""message":"boom""#), "body={body}");
+  assert!(body.contains(r#""data":{"holder":null}"#), "body={body}");
+  assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
+}
+
+#[test]
+fn subscription_source_end_and_failures() {
+  let schema = build_schema("type Query { ok: String } type Subscription { ticks: Int }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+
+  // 1. Synchronous Resolve::source error -> Output::Failed + Ended, no SourceDemand.
+  {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+    let op = session.reserve(None).expect("room");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, "subscription { ticks }"),
+          None,
+          &vars.root(),
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::SUBSCRIPTION,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("opens");
+
+    struct FailSync;
+    impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for FailSync {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<Val> {
+        Resolution::Value(Val::Null)
+      }
+
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Error(FieldError::new("denied"))
+      }
+    }
+
+    assert_eq!(session.poll_resolve(&mut FailSync, 4), 1);
+    assert_eq!(drain_actions(&mut session), []);
+    assert!(session.has_ready_output());
+
+    let mut err_json = None;
+    let offered = session.poll_output(&mut |got_op, out| {
+      assert_eq!(got_op, op);
+      let Output::Failed(failed) = out else {
+        panic!("expected Failed, got {out:?}");
+      };
+      err_json = Some(encode_failed(&failed));
+      Flow::Continue
+    });
+    assert_eq!(offered, 1);
+    assert_eq!(
+      err_json.as_deref(),
+      Some(r#"{"errors":[{"message":"denied"}]}"#)
+    );
+    assert_eq!(session.live(), 0);
+    assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
+  }
+
+  // 2. Async handle_source_opened(Err) with extensions -> Output::Failed preserves extensions.
+  {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+    let op = session.reserve(None).expect("room");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, "subscription { ticks }"),
+          None,
+          &vars.root(),
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::SUBSCRIPTION,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("opens");
+
+    struct PendingOpen;
+    impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for PendingOpen {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<Val> {
+        Resolution::Value(Val::Null)
+      }
+
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Pending
+      }
+    }
+    assert_eq!(session.poll_resolve(&mut PendingOpen, 4), 1);
+    let mut ext = Extensions::new(&Limits::default());
+    ext
+      .insert("code", Val::Str("UNAUTH".to_string()))
+      .expect("fits");
+    session.handle_source_opened(op, Err(FieldError::new("unauth").with_extensions(ext)));
+
+    let mut err_json = None;
+    let offered = session.poll_output(&mut |_, out| {
+      let Output::Failed(failed) = out else {
+        panic!("expected Failed, got {out:?}");
+      };
+      err_json = Some(encode_failed(&failed));
+      Flow::Continue
+    });
+    assert_eq!(offered, 1);
+    assert_eq!(
+      err_json.as_deref(),
+      Some(r#"{"errors":[{"message":"unauth","extensions":{"code":"UNAUTH"}}]}"#)
+    );
+    assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
+  }
+
+  // 3. Sync source open + SourceEnd::Complete arriving mid-event sequences Next then Complete with
+  //    no extra SourceDemand.
+  {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+    let op = session.reserve(None).expect("room");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, "subscription { ticks }"),
+          None,
+          &vars.root(),
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::SUBSCRIPTION,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("opens");
+
+    struct SyncOpenAsyncField {
+      token: Option<ResolveToken>,
+    }
+    impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for SyncOpenAsyncField {
+      fn field(
+        &mut self,
+        cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<Val> {
+        self.token = Some(cx.token());
+        Resolution::Pending
+      }
+
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Value(())
+      }
+    }
+
+    let mut resolver = SyncOpenAsyncField { token: None };
+    assert_eq!(session.poll_resolve(&mut resolver, 4), 1);
+    assert_eq!(
+      drain_actions(&mut session),
+      [SessionAction::SourceDemand(op)]
+    );
+
+    session.handle_source_event(op, Val::Int(9));
+    assert_eq!(session.poll_resolve(&mut resolver, 4), 1);
+    let tok = resolver.token.expect("field pending");
+
+    // Source completes while the event's field is still in flight.
+    session.handle_source_ended(op, SourceEnd::Complete);
+    session.handle_resolved(tok, Val::Int(9));
+
+    let mut events = Vec::new();
+    let offered = session.poll_output(&mut |_, out| {
+      match out {
+        Output::Next(next) => events.push(encode_next(&next)),
+        Output::Complete => events.push("COMPLETE".to_string()),
+        Output::Failed(f) => panic!("unexpected failure: {f:?}"),
+      }
+      Flow::Continue
+    });
+    assert_eq!(offered, 2);
+    assert_eq!(events, [r#"{"data":{"ticks":9}}"#, "COMPLETE"]);
+    assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
+  }
+
+  // 4. SourceEnd::Error mid-event sequences Next then Failed (carrying extensions) with no extra
+  //    SourceDemand.
+  {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+    let op = session.reserve(None).expect("room");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, "subscription { ticks }"),
+          None,
+          &vars.root(),
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::SUBSCRIPTION,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("opens");
+
+    struct SyncAll;
+    impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for SyncAll {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<Val> {
+        Resolution::Value(field.parent_value().clone())
+      }
+
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Value(())
+      }
+    }
+
+    assert_eq!(session.poll_resolve(&mut SyncAll, 4), 1);
+    assert_eq!(
+      drain_actions(&mut session),
+      [SessionAction::SourceDemand(op)]
+    );
+
+    session.handle_source_event(op, Val::Int(42));
+    assert_eq!(session.poll_resolve(&mut SyncAll, 4), 1);
+    // Source fails before poll_output takes event 42's Next.
+    let mut ext = Extensions::new(&Limits::default());
+    ext
+      .insert("reason", Val::Str("BROKEN".to_string()))
+      .expect("fits");
+    session.handle_source_ended(
+      op,
+      SourceEnd::Error(FieldError::new("stream failed").with_extensions(ext)),
+    );
+
+    let mut events = Vec::new();
+    let offered = session.poll_output(&mut |_, out| {
+      match out {
+        Output::Next(next) => events.push(encode_next(&next)),
+        Output::Failed(failed) => events.push(encode_failed(&failed)),
+        Output::Complete => panic!("expected Failed, not Complete"),
+      }
+      Flow::Continue
+    });
+    assert_eq!(offered, 2);
+    assert_eq!(
+      events,
+      [
+        r#"{"data":{"ticks":42}}"#,
+        r#"{"errors":[{"message":"stream failed","extensions":{"reason":"BROKEN"}}]}"#,
+      ]
+    );
+    assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
+  }
+}
+
+#[test]
+fn field_error_extensions_and_context_reach_output() {
+  let schema = build_schema("type Query { syncErr: String asyncErr: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut session: Session<&'static str, TestSpace, &'static str> =
+    Session::new(SessionLimits::new(2));
+
+  let op = session.reserve(None).expect("room");
+  let source = "{ syncErr asyncErr }";
+  session
+    .open(
+      op,
+      OpRequest::new(
+        build_holder(&schema, source),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        "req-ctx-42",
+        OperationKinds::QUERY,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("opens");
+
+  struct MixedErrResolver {
+    async_token: Option<ResolveToken>,
+  }
+  impl Resolve<'static, &'static str, TestSpace, &'static str, Owned<&'static str>>
+    for MixedErrResolver
+  {
+    fn field(
+      &mut self,
+      cx: &mut FieldCx<'_, &'static str, TestSpace, &'static str>,
+      field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      assert_eq!(*cx.context(), "req-ctx-42");
+      match field.name() {
+        "syncErr" => {
+          let mut ext = Extensions::new(&Limits::default());
+          ext
+            .insert("code", Val::Str("E1".to_string()))
+            .expect("fits");
+          Resolution::Error(FieldError::new("sync boom").with_extensions(ext))
+        }
+        "asyncErr" => {
+          self.async_token = Some(cx.token());
+          Resolution::Pending
+        }
+        other => panic!("unexpected field {other}"),
+      }
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, &'static str>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      Resolution::Value(())
+    }
+  }
+
+  let mut resolver = MixedErrResolver { async_token: None };
+  assert_eq!(session.poll_resolve(&mut resolver, 8), 2);
+  let mut ext = Extensions::new(&Limits::default());
+  ext
+    .insert("code", Val::Str("E2".to_string()))
+    .expect("fits");
+  session.handle_field_error(
+    resolver.async_token.expect("token"),
+    FieldError::new("async boom").with_extensions(ext),
+  );
+
+  let mut body = None;
+  let offered = session.poll_output(&mut |_, out| {
+    if let Output::Next(next) = out {
+      assert_eq!(*next.context(), "req-ctx-42");
+      assert_eq!(next.source(), source);
+      assert_eq!(next.space().build_calls, 0);
+      body = Some(encode_next(&next));
+    }
+    Flow::Continue
+  });
+  assert_eq!(offered, 2);
+  let body = body.expect("Next offered");
+  assert!(body.contains(r#""message":"sync boom""#), "body={body}");
+  assert!(body.contains(r#""code":"E1""#), "body={body}");
+  assert!(body.contains(r#""message":"async boom""#), "body={body}");
+  assert!(body.contains(r#""code":"E2""#), "body={body}");
+}
+
+#[test]
+fn zero_field_query_has_ready_output_without_poll_resolve() {
+  let schema = build_schema("type Query { a: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+
+  let op = session.reserve(None).expect("room");
+  session
+    .open(
+      op,
+      OpRequest::new(
+        build_holder(&schema, "{ __typename }"),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::QUERY,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("opens");
+  assert!(!session.has_ready_work());
+  assert!(session.has_ready_output());
+
+  let mut body = None;
+  let offered = session.poll_output(&mut |_, out| {
+    if let Output::Next(next) = out {
+      body = Some(encode_next(&next));
+    }
+    Flow::Continue
+  });
+  assert_eq!(offered, 2);
+  assert_eq!(body.as_deref(), Some(r#"{"data":{"__typename":"Query"}}"#));
+  assert!(!session.has_ready_output());
+  assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
+}
+
+#[test]
+#[should_panic(expected = "minted by one session was used on another")]
+fn foreign_session_op_id_panics() {
+  let mut s1: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+  let mut s2: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+  let op = s1.reserve(None).expect("room");
+  s2.cancel(op);
+}
+
+#[test]
+#[should_panic(expected = "minted by one session was used on another")]
+fn foreign_session_token_panics() {
+  let schema = build_schema("type Query { a: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut s1: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+  let mut s2: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+  let op = s1.reserve(None).expect("room");
+  s1.open(
+    op,
+    OpRequest::new(
+      build_holder(&schema, "{ a }"),
+      None,
+      &vars.root(),
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::QUERY,
+      None,
+      Limits::default(),
+    ),
+  )
+  .expect("opens");
+
+  struct Grab(Option<ResolveToken>);
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for Grab {
+    fn field(
+      &mut self,
+      cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      self.0 = Some(cx.token());
+      Resolution::Pending
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      Resolution::Pending
+    }
+  }
+  let mut grab = Grab(None);
+  assert_eq!(s1.poll_resolve(&mut grab, 4), 1);
+  s2.handle_resolved(grab.0.expect("token"), Val::Null);
+}
+
+#[test]
+#[should_panic(expected = "FieldCx::token() is only available in Resolve::field")]
+fn calling_token_in_source_resolver_panics() {
+  let schema = build_schema("type Query { a: String } type Subscription { s: Int }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+  let op = session.reserve(None).expect("room");
+  session
+    .open(
+      op,
+      OpRequest::new(
+        build_holder(&schema, "subscription { s }"),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::SUBSCRIPTION,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("opens");
+
+  struct BadSource;
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for BadSource {
+    fn field(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      Resolution::Pending
+    }
+
+    fn source(
+      &mut self,
+      cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      let _ = cx.token();
+      Resolution::Pending
+    }
+  }
+  let _ = session.poll_resolve(&mut BadSource, 4);
 }

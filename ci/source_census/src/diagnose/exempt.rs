@@ -491,6 +491,17 @@ pub const EXEMPTIONS: &[Exemption] = &[
              diagnostic, and its error arms answer through their own `RequestErrorResult` \
              payloads while `KindNotAllowed` names the disallowed `OperationKind`.",
   },
+  Exemption {
+    path: "smear::proto::session::FieldError",
+    kind: Kind::NotDiagnostic,
+    element: None,
+    issue: None,
+    reason: "The application's own resolver or source error message (plus optional per-error \
+             `extensions`) on its way into a `proto::Error` or `RequestErrorResult`, not a \
+             diagnostic this crate raised about a GraphQL document. Like `proto::RequestError`, \
+             it is a carrier for caller-authored wire text with no source span of its own, so \
+             answering `Diagnose` would invent a code and severity for application text.",
+  },
   // ── Draft §2 syntax errors: the containers ──────────────────────────────────────────────────
   //
   // Phase E of al8n/smear#126 closed with each dialect's `LexerError` and parser `Error` answering

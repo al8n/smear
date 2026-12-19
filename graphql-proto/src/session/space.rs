@@ -95,10 +95,6 @@ impl<Sp: Space> OpSpace<Sp> {
 
   /// Borrows the application's value space mutably and the coerced variable map immutably at once.
   #[inline]
-  #[allow(
-    dead_code,
-    reason = "used by session::resolve in E2 to lend &mut Sp and &Coerced<Sp::Value> disjointly"
-  )]
   pub(crate) fn split_mut(&mut self) -> (&mut Sp, &Coerced<Sp::Value>) {
     (&mut self.app, &self.variables)
   }
