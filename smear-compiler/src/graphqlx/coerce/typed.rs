@@ -14,7 +14,7 @@ use crate::graphqlx::{
   diagnostic::{Diagnostic, Excerpt},
   id::{DefId, SourceId, Sym, TyId, TypeExprId, ValueId},
   instantiate::{self, BareAliases},
-  model::{DefKind, ModelBuilder, Origin, PathRoot, Shape, Steps, VariantValue, Written},
+  model::{DefKind, ModelBuilder, Origin, PathRoot, Shape, Steps, Written},
   raw::{RawKind, RawPath, RawTree, RawType, RawTypeKind, RawTypedObject},
   resolve::{NonZeroAlias, ParamName, Position, Request, Resolved, Root, Segment, Wanted},
   types::Stop,
@@ -887,9 +887,7 @@ impl Coercion<'_, '_, '_> {
         }
       }
     }
-    self
-      .builder
-      .set_variant(id, VariantValue::new(nullable_impl, None, None));
+    self.builder.set_variant(id, nullable_impl, None, None);
   }
 
   /// Counts and judges `RawKind::Path(row)` against a closed interface `iface_def` (`iface_ty`)
@@ -1848,9 +1846,7 @@ impl Coercion<'_, '_, '_> {
   /// Closes a `Variant` value row `variant` with `member` and its single inner row pushed at `from`.
   pub(super) fn close_variant(&mut self, variant: ValueId, member: TyId, from: usize) {
     let inner = self.items.get(from).copied();
-    self
-      .builder
-      .set_variant(variant, VariantValue::new(member, None, inner));
+    self.builder.set_variant(variant, member, None, inner);
     self.items.truncate(from);
     self.idents.truncate(from);
   }

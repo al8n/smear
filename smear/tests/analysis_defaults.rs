@@ -12,9 +12,9 @@
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, Cx, Diagnostic, DiagnosticKind, IntegerArithmetic, Layout, Limits, LiteralKind,
-    MemberId, Model, Namespace, Options, Package, PackageId, Packages, Site, SourceFile, SourceId,
-    Tier, TyId, TyKind, ValueId, ValueKind, Visitor, analyze, visit,
+    Analysis, Cx, Diagnostic, DiagnosticKind, Layout, Limits, LiteralKind, MemberId, Model,
+    Namespace, Options, Package, PackageId, Packages, Site, SourceFile, SourceId, Tier, TyId,
+    TyKind, ValueId, ValueKind, Visitor, analyze, visit,
   },
   diagnostic::{Diagnose, Location, Severity},
   lexer::tokora::SimpleSpan,
@@ -2044,6 +2044,8 @@ fn d9_misfit_and_missing_default_under_default_type_arguments() {
 #[cfg(feature = "std")]
 #[test]
 fn non_recursive_2_pow_17_operator_chain_under_type_parameter_all_modes() {
+  use smear::analysis::graphqlx::IntegerArithmetic;
+
   const OPS: usize = 1 << 17;
   let mut src = String::with_capacity(OPS * 2 + 128);
   src.push_str("type Chain<T = i64> {\n  v: T = const { 1");

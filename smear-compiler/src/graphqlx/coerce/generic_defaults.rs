@@ -19,7 +19,7 @@
 //! Every traversal here is iterative (explicit heap stacks only, zero recursion). Non-generic
 //! schemas and closed defaults never enter this module.
 
-use std::{borrow::Cow, collections::BTreeSet, format, string::String, vec, vec::Vec};
+use std::{borrow::Cow, collections::BTreeSet, format, vec, vec::Vec};
 
 use tokora::diagnostic::Location;
 

@@ -393,7 +393,7 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Nullable `TyId` of `core`'s `u8` primitive, cached for `bytes` list expressions.
-  fn u8_ty(&mut self) -> Option<TyId> {
+  pub(super) fn u8_ty(&mut self) -> Option<TyId> {
     if let Some(ty) = self.exprs.as_ref().and_then(|e| e.u8_ty) {
       return Some(ty);
     }
@@ -566,9 +566,9 @@ impl Coercion<'_, '_, '_> {
     charged: bool,
     judged: bool,
   ) -> Result<(), Count> {
-    let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+    if self.raw.nodes.get(node as usize).is_none() {
       return Ok(());
-    };
+    }
     let Some(frame) = self.frames.last().copied() else {
       return Ok(());
     };
