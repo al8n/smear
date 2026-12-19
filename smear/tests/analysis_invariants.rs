@@ -508,11 +508,11 @@ fn programs() -> Vec<Program> {
       Tier::Std,
       "type Query @d<Int>(a: 1) @d<String>(a: \"s\") {\n  x(i: In<Int> = { v: 2 }): Int\n  \
        g: G<Int>\n}\ndirective @d<T>(a: T, l: [T] = []) repeatable on OBJECT\n\
-       input In<T> {\n  v: T\n  w: [T] = [4]\n  b: Box<T> = {}\n}\n\
-       input Box<U> {\n  u: U = 5\n}\ninput Wrap<W> {\n  w: Box<W>\n}\n\
+       input In<T = Int> {\n  v: T\n  w: [T] = [4]\n  b: Box<T> = {}\n}\n\
+       input Box<U = Int> {\n  u: U = 5\n}\ninput Wrap<W> {\n  w: Box<W>\n}\n\
        input H {\n  h: Wrap<Int> = { w: {} }\n  m: Dict<Int> = map!{ 1 => {} }\n}\n\
        scalar Dict<K, V = Box<K>> @map\n\
-       type G<T> @d<T>(a: 6) {\n  f(y: T = 7): Int\n}\n",
+       type G<T = Int> @d<T>(a: 6) {\n  f(y: T = 7): Int\n}\n",
     ),
     // `analysis_type_arguments.rs`,
     // `an_applications_type_arguments_are_completed_from_its_directives_defaults`.
@@ -656,7 +656,7 @@ fn programs() -> Vec<Program> {
        const FLAG: bool = const { !false }\n\
        const HDR: bytes = const { b\"\\x89PNG\" }\n\
        const IDENT: id = const { i\"7\" }\n\
-       input Box<T> { v: T = const { 1 + 2 } }\n\
+       input Box<T = u8> { v: T = const { 1 + 2 } }\n\
        type Query {\n  ok(b: Box<u8> = {}): Int\n}\n",
     ),
     one_file(
@@ -677,6 +677,24 @@ fn programs() -> Vec<Program> {
          id_val: id! = ID(\"abc\")\n  \
          sum: u8! = const { u8(1) + u8(2) }\n\
        }\n",
+    ),
+    one_file(
+      "analysis_defaults::generic_defaults_d9_and_d10",
+      Tier::Std,
+      "scalar Tags<T> @set = set!{}\n\
+       scalar Dict<K, V> @map = map!{}\n\
+       scalar Meters<T> = 0\n\
+       interface BoxI<T = i32> { x: T! } = BoxImpl\n\
+       type BoxImpl implements BoxI<i32> { x: i32! = 0 }\n\
+       type Bag<T> {\n  \
+         xs: [T] = []\n  \
+         nested: [[T]] = [[]]\n  \
+         s: Tags<T> = set!{}\n  \
+         m: Dict<string, T> = map!{}\n  \
+         blk: [T] = const { [] }\n  \
+       }\n\
+       type Range<T = i32> {\n  max: T = 100\n}\n\
+       type Query {\n  b: Bag<string>\n  r: Range<i32>\n  m: Meters<string>\n  i: BoxI<i32>!\n}\n",
     ),
   ]
 }

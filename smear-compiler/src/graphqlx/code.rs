@@ -215,6 +215,10 @@ pub enum DiagnosticKind {
   /// field that has none), or at a generic instantiation whose arguments expose the missing
   /// default.
   MissingDefault,
+  /// A default whose type names a type parameter (and is not exempt under D10) references one or
+  /// more type parameters that declare no default type (D9). Reported at the default, labelled at
+  /// each referenced type parameter that lacks a default type.
+  ParameterTypedDefault,
 
   // -- smear's rules -----------------------------------------------------------------------------
   /// A package other than the root package writes a `schema` definition or a schema extension. A
@@ -393,6 +397,7 @@ impl DiagnosticKind {
     Self::ShiftOutOfRange,
     Self::InvalidOperand,
     Self::MissingDefault,
+    Self::ParameterTypedDefault,
     Self::SchemaOutsideRoot,
     Self::OrphanExtension,
     Self::GenericEnum,
@@ -449,6 +454,7 @@ impl DiagnosticKind {
       Self::ShiftOutOfRange => Code::new("smear::graphqlx::shift-out-of-range"),
       Self::InvalidOperand => Code::new("smear::graphqlx::invalid-operand"),
       Self::MissingDefault => Code::new("smear::graphqlx::missing-default"),
+      Self::ParameterTypedDefault => Code::new("smear::graphqlx::parameter-typed-default"),
       Self::SchemaOutsideRoot => Code::new("smear::graphqlx::schema-outside-root"),
       Self::OrphanExtension => Code::new("smear::graphqlx::orphan-extension"),
       Self::GenericEnum => Code::new("smear::graphqlx::generic-enum"),
@@ -505,6 +511,7 @@ impl DiagnosticKind {
       Self::ShiftOutOfRange => "shift amount out of range",
       Self::InvalidOperand => "invalid operand",
       Self::MissingDefault => "missing default",
+      Self::ParameterTypedDefault => "default under a type parameter without a default type",
       Self::SchemaOutsideRoot => "schema outside the root package",
       Self::OrphanExtension => "orphan extension",
       Self::GenericEnum => "generic enum",
@@ -561,6 +568,7 @@ impl DiagnosticKind {
       | Self::ShiftOutOfRange
       | Self::InvalidOperand
       | Self::MissingDefault
+      | Self::ParameterTypedDefault
       | Self::SchemaOutsideRoot
       | Self::OrphanExtension
       | Self::GenericEnum

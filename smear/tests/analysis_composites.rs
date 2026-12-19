@@ -958,8 +958,9 @@ fn a_default_that_needs_itself_is_a_cycle() {
 /// through closed types alone (`[U8]`), and a report for each instantiation.
 #[test]
 fn a_cycle_of_defaults_under_type_arguments_is_reported_once() {
-  let text = "type Query {\n  x: Int\n}\ninput A {\n  b: Box<A> = {}\n}\n\
-              input Box<T> {\n  v: T = {}\n}\n";
+  let text = "type Query {\n  x: Int\n}\ninput Empty {\n  x: Int = 1\n}\n\
+              input A {\n  b: Box<A> = {}\n}\n\
+              input Box<T = Empty> {\n  v: T = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   assert_eq!(
@@ -980,16 +981,17 @@ fn a_cycle_of_defaults_under_type_arguments_is_reported_once() {
   );
 
   for text in [
-    "type Query {\n  x(a: P<Int>): Int\n}\ninput P<T> {\n  f: Q<T> = {}\n}\n\
-     input Q<T> {\n  g: P<T> = {}\n}\n",
-    "type Query {\n  x(a: P<Int>): Int\n  y(b: P<String>): Int\n}\ninput P<T> {\n  f: Q<T> = {}\n}\n\
-     input Q<T> {\n  g: P<T> = {}\n}\n",
+    "type Query {\n  x(a: P<Int>): Int\n}\ninput P<T = Int> {\n  f: Q<T> = {}\n}\n\
+     input Q<T = Int> {\n  g: P<T> = {}\n}\n",
+    "type Query {\n  x(a: P<Int>): Int\n  y(b: P<String>): Int\n}\n\
+     input P<T = Int> {\n  f: Q<T> = {}\n}\n\
+     input Q<T = Int> {\n  g: P<T> = {}\n}\n",
   ] {
     let analysis = analyze_text(text, &Limits::new());
     let schema = schema_file(&analysis);
     assert_eq!(
       found(&analysis),
-      [(CYCLE, after(schema, text, "input P<T> {\n  ", "f"))],
+      [(CYCLE, after(schema, text, "input P<T = Int> {\n  ", "f"))],
       "{:#?}",
       analysis.diagnostics()
     );
@@ -1001,7 +1003,7 @@ fn a_cycle_of_defaults_under_type_arguments_is_reported_once() {
 /// (`[U3]`), and growth taken for a cycle.
 #[test]
 fn a_finite_fill_and_a_growing_one_are_no_cycle() {
-  let text = "type Query {\n  x(y: P<Q> = {}): Int\n}\ninput P<T> {\n  f: T = {}\n}\n\
+  let text = "type Query {\n  x(y: P<Q> = {}): Int\n}\ninput P<T = R> {\n  f: T = {}\n}\n\
               input Q {\n  p: P<R> = {}\n}\ninput R {\n  z: Int = 1\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   assert!(
@@ -1009,7 +1011,7 @@ fn a_finite_fill_and_a_growing_one_are_no_cycle() {
     "{:#?}",
     analysis.diagnostics()
   );
-  let text = "type Query {\n  f(x: G<Int> = {}): Int\n}\ninput G<T> {\n  g: G<[T]> = {}\n}\n";
+  let text = "type Query {\n  f(x: G<Int> = {}): Int\n}\ninput G<T = Int> {\n  g: G<[T]> = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   assert!(
     found_of(&analysis, &[CYCLE]).is_empty(),
@@ -1023,15 +1025,22 @@ fn a_finite_fill_and_a_growing_one_are_no_cycle() {
   );
 }
 
-/// A cycle in a generic definition that no closed instantiation reaches is never counted, and not
-/// reported (`[G12]`): what each closed instantiation the program writes holds is what is checked.
+/// A cycle in a generic definition whose type parameters declare no default type is never counted
+/// when no closed instantiation reaches it: D9 refuses the parameter-typed defaults before any
+/// cycle count runs.
 #[test]
 fn a_cycle_no_instantiation_reaches_is_not_counted() {
   let text = "type Query {\n  x: Int\n}\ninput P<T> {\n  f: Q<T> = {}\n}\n\
               input Q<T> {\n  g: P<T> = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   assert!(
-    analysis.diagnostics().is_empty(),
+    found_of(&analysis, &[CYCLE]).is_empty(),
+    "{:#?}",
+    analysis.diagnostics()
+  );
+  assert_eq!(
+    found_of(&analysis, &["smear::graphqlx::parameter-typed-default"]).len(),
+    2,
     "{:#?}",
     analysis.diagnostics()
   );
@@ -1045,15 +1054,18 @@ fn a_cycle_no_instantiation_reaches_is_not_counted() {
 #[test]
 fn a_judged_count_reports_its_cycle_once() {
   let text = "type Query {\n  f(a: Chain0<Int>): Int\n}\n\
-              input Chain0<T> {\n  next: Chain1<T> = {}\n}\n\
-              input Chain1<T> {\n  next: Chain2<T> = {}\n}\n\
-              input Chain2<T> {\n  next: Fan<T> = {}\n}\n\
-              input Fan<T> {\n  b1: Chain0<T> = {}\n  b2: Chain0<T> = {}\n  b3: Chain0<T> = {}\n}\n";
+              input Chain0<T = Int> {\n  next: Chain1<T> = {}\n}\n\
+              input Chain1<T = Int> {\n  next: Chain2<T> = {}\n}\n\
+              input Chain2<T = Int> {\n  next: Fan<T> = {}\n}\n\
+              input Fan<T = Int> {\n  b1: Chain0<T> = {}\n  b2: Chain0<T> = {}\n  b3: Chain0<T> = {}\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   assert_eq!(
     found(&analysis),
-    [(CYCLE, after(schema, text, "input Chain0<T> {\n  ", "next"))],
+    [(
+      CYCLE,
+      after(schema, text, "input Chain0<T = Int> {\n  ", "next")
+    )],
     "{:#?}",
     analysis.diagnostics()
   );
@@ -1622,11 +1634,14 @@ fn the_switch_leaves_every_other_collection_strict() {
 fn the_switch_is_judged_at_each_instantiation() {
   let text = "type Query {\n  f(g: G<Int>): Int\n}\n\
               scalar IndexSet<T> @set @extern(lang: \"rust\", type: \"indexmap::IndexSet\")\n\
-              input G<T> {\n  s: IndexSet<T> = [1]\n}\n";
+              input G<T = Int> {\n  s: IndexSet<T> = [1]\n}\n";
   let off = analyze_under(text, &Options::new());
   let schema = schema_file(&off);
   let occurrence = at(schema, text, "G<Int>", 0);
-  assert_eq!(found_of(&off, &PHASE), [(DEFAULT, occurrence)]);
+  assert_eq!(
+    found_of(&off, &PHASE),
+    [(DEFAULT, at(schema, text, "[1]", 0)), (DEFAULT, occurrence)]
+  );
   assert_eq!(
     labelled(&off, DEFAULT, occurrence),
     [at(schema, text, "[1]", 0)]

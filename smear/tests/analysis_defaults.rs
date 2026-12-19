@@ -4,16 +4,17 @@
 //! DC36, 2N2, typed operands in constant expressions, least-fixed-point `Ty::has_default()`
 //! (D6–D8), fill-by-position for object and input-object literals (gate M3), operator-free
 //! `const { … }` block and parenthesis transparency (2M2), `missing-default` with self-cycle
-//! chains and growing-definition help, DC33 part 1 & part 2 fixtures, generics and derived
-//! instantiations (D11), Z5 union interim refusal, layer agreement, deep non-recursive traversal,
-//! and permutation determinism.
+//! chains and growing-definition help, DC33 part 1 & part 2 fixtures, parameter-typed defaults
+//! (D9, D10, gate S1, §4.5:880 empties-alone coercion, `parameter-typed-default`), generics and
+//! derived instantiations (D11), Z5 union interim refusal, layer agreement, deep non-recursive
+//! traversal (incl. 2S4), and permutation determinism.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, Cx, Diagnostic, DiagnosticKind, Layout, Limits, MemberId, Model, Namespace, Options,
-    Package, PackageId, Packages, Site, SourceFile, SourceId, Tier, TyId, TyKind, ValueId,
-    ValueKind, Visitor, analyze, visit,
+    Analysis, Cx, Diagnostic, DiagnosticKind, IntegerArithmetic, Layout, Limits, LiteralKind,
+    MemberId, Model, Namespace, Options, Package, PackageId, Packages, Site, SourceFile, SourceId,
+    Tier, TyId, TyKind, ValueId, ValueKind, Visitor, analyze, visit,
   },
   diagnostic::{Diagnose, Location, Severity},
   lexer::tokora::SimpleSpan,
@@ -28,6 +29,7 @@ const FIELD_TYPE_NOT_OUTPUT: &str = "smear::schema::field-type-not-output-type";
 const ARGUMENT_NOT_INPUT: &str = "smear::schema::argument-type-not-input-type";
 
 const MISSING_DEFAULT: &str = DiagnosticKind::MissingDefault.code().as_str();
+const PARAMETER_TYPED_DEFAULT: &str = DiagnosticKind::ParameterTypedDefault.code().as_str();
 const UNKNOWN_ITEM: &str = DiagnosticKind::UnknownItem.code().as_str();
 const WIDTH_OVERFLOW: &str = DiagnosticKind::WidthOverflow.code().as_str();
 const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
@@ -884,7 +886,7 @@ fn generic_field_default_checked_at_written_and_derived_instantiations() {
     type Point { x: i32!, y: i32! }
     type User { id: id!, name: string! }
     type Admin { id: id!, name: string! }
-    type Box<T> { value: T! = {} }
+    type Box<T = Point> { value: T! = {} }
     type Holder<U> { inner: Box<U> }
 
     type Query {
@@ -913,7 +915,7 @@ fn generic_field_default_checked_at_written_and_derived_instantiations() {
 #[test]
 fn generic_self_cyclic_field_default_reports_missing_default_with_chain() {
   let text = r#"
-    type Node<T> {
+    type Node<T = i32> {
       val: T!
       next: Node<T>! = {}
     }
@@ -922,12 +924,14 @@ fn generic_self_cyclic_field_default_reports_missing_default_with_chain() {
     }
   "#;
   let analysis = analyze_text(text);
-  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
-  let help = reported(&analysis)[0].help().expect("help");
-  assert!(
-    help.contains("`Node.next` -> `Node.next`"),
-    "expected generic self-cycle chain, got: {help}"
-  );
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT, MISSING_DEFAULT]);
+  for diag in reported(&analysis) {
+    let help = diag.help().expect("help");
+    assert!(
+      help.contains("`Node.next` -> `Node.next`"),
+      "expected generic self-cycle chain, got: {help}"
+    );
+  }
   assert!(
     !analysis
       .model()
@@ -974,7 +978,7 @@ fn union_field_defaults_are_interim_unknown_item() {
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = A }\n",
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = null }\n",
     "type A { x: i32! }\nunion U = A\ntype Query { us: [U] = [A] }\n",
-    "type A { x: i32! }\nunion U = A\ntype Box<T> { v: T = {} }\ntype Query { b: Box<U> }\n",
+    "type A { x: i32! }\nunion U = A\ntype Box<T = A> { v: T = {} }\ntype Query { b: Box<U> }\n",
   ] {
     let analysis = analyze_text(text);
     assert_eq!(codes(&analysis), [UNKNOWN_ITEM], "{text}");
@@ -1584,6 +1588,7 @@ fn both_parser_layers_produce_identical_models_and_diagnostics() {
     "type A { next: A! = A {} }\ntype Query { a: A! }\n",
     "enum Color { RED GREEN } = RED\nscalar Duration = 0\ninterface I { x: i32! } = const { A { x: i32(1) } }\ntype A implements I { x: i32! }\ntype Query { c: Color!  i: I! = A  u: u8! = const { u8(1) + u8(2) } }\n",
     "type User { id: id! name: string! }\ntype Box<T> { v: T! = {} }\ntype Query { b: Box<User> }\n",
+    "scalar Tags<T> @set = set!{}\nscalar Dict<K, V> @map = map!{}\nscalar Meters<T> = 0\ntype Bag<T> { xs: [T] = []  nested: [[T]] = [[]]  s: Tags<T> = set!{}  m: Dict<string, T> = map!{}  blk: [T] = const { [] } }\ntype Range<T = string> { max: T = 10 }\ninterface GI<T> { x: T! } = A\ntype A implements GI<i32> { x: i32! = 0 }\ntype Query { b: Bag<i32>  m: Meters<string>  r: Range<i32> }\n",
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = A }\n",
   ] {
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
@@ -1619,4 +1624,465 @@ fn file_order_permutation_is_deterministic() {
     codes(&a),
     [MISSING_DEFAULT, MISSING_DEFAULT, MISSING_DEFAULT]
   );
+}
+
+// -----------------------------------------------------------------------------------------------
+// 11. Part 3: parameter-typed defaults (D9, D10, gate S1, §4.5:880 empties-alone coercion)
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn d10_exempt_cells_require_no_default_type_and_coerce_empties_alone() {
+  let text = r#"
+    scalar Tags<T> @set = set!{}
+    scalar Dict<K, V> @map = map!{}
+    scalar Meters<T> = 0
+    type Pair<A, B> {
+      first: A
+      second: B
+    }
+    type Bag<T> {
+      xs: [T] = []
+      s: Tags<T> = set!{}
+      m: Dict<string, T> = map!{}
+      nested: [[T]] = [[]]
+      list_of_sets: [Tags<T>] = [set!{}]
+      map_of_empty_list: Dict<string, [T]> = map!{ "k" => [] }
+      blk: [T] = const { [] }
+      null_list: [T] = null
+      null_set: Tags<T> = null
+      null_map: Dict<string, T> = null
+      null_pair: Pair<i32, T> = null
+    }
+    type Query {
+      b: Bag<string>
+      m: Meters<string>
+      t: Tags<i32>!
+      d: Dict<string, i32>!
+    }
+  "#;
+  let analysis = analyze_text(text);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let model = analysis.model();
+
+  // §4.5:880: empties-alone defaults written outside a block are coerced once into real
+  // `List` / `Set` / `Map` values of their open types.
+  let xs = model
+    .member(field_of(model, "Bag", "xs"))
+    .default()
+    .expect("xs default");
+  assert_eq!(model.value(xs).kind(), ValueKind::List(&[]));
+  assert!(matches!(
+    model.ty(model.value(xs).ty()).kind(),
+    TyKind::List(_)
+  ));
+
+  let s = model
+    .member(field_of(model, "Bag", "s"))
+    .default()
+    .expect("s default");
+  assert_eq!(model.value(s).kind(), ValueKind::Set(&[]));
+
+  let m = model
+    .member(field_of(model, "Bag", "m"))
+    .default()
+    .expect("m default");
+  assert_eq!(model.value(m).kind(), ValueKind::Map(&[]));
+
+  let nested = model
+    .member(field_of(model, "Bag", "nested"))
+    .default()
+    .expect("nested default");
+  let ValueKind::List(&[inner]) = model.value(nested).kind() else {
+    panic!(
+      "expected outer List with one inner empty List, got {:?}",
+      model.value(nested).kind()
+    );
+  };
+  assert_eq!(model.value(inner).kind(), ValueKind::List(&[]));
+
+  let list_of_sets = model
+    .member(field_of(model, "Bag", "list_of_sets"))
+    .default()
+    .expect("list_of_sets default");
+  let ValueKind::List(&[inner_set]) = model.value(list_of_sets).kind() else {
+    panic!(
+      "expected List holding empty Set, got {:?}",
+      model.value(list_of_sets).kind()
+    );
+  };
+  assert_eq!(model.value(inner_set).kind(), ValueKind::Set(&[]));
+
+  // Generic collection definition defaults made of empties alone also coerce once into Set / Map.
+  let tags_def = model.lookup(Namespace::Type, "^::app::Tags").unwrap();
+  let tags_default = model.def(tags_def).default().expect("Tags default");
+  assert_eq!(model.value(tags_default).kind(), ValueKind::Set(&[]));
+
+  let dict_def = model.lookup(Namespace::Type, "^::app::Dict").unwrap();
+  let dict_default = model.def(dict_def).default().expect("Dict default");
+  assert_eq!(model.value(dict_default).kind(), ValueKind::Map(&[]));
+
+  // DC24: `const { [] }` stays a whole `Literal(Block)` under a type parameter.
+  let blk = model
+    .member(field_of(model, "Bag", "blk"))
+    .default()
+    .expect("blk default");
+  let ValueKind::Literal(lit) = model.value(blk).kind() else {
+    panic!(
+      "DC24: expected Literal(Block), got {:?}",
+      model.value(blk).kind()
+    );
+  };
+  assert_eq!(lit.kind(), LiteralKind::Block);
+  assert_eq!(lit.text(), "const { [] }");
+
+  // DC25: `scalar Meters<T> = 0` keeps the literal as written and gives `Meters<string>` a default.
+  let meters_def = model.lookup(Namespace::Type, "^::app::Meters").unwrap();
+  let meters_default = model.def(meters_def).default().expect("Meters default");
+  assert!(matches!(
+    model.value(meters_default).kind(),
+    ValueKind::Literal(_)
+  ));
+  assert!(model.ty(field_ty(model, "Query", "m")).has_default());
+  assert!(model.ty(field_ty(model, "Query", "t")).has_default());
+  assert!(model.ty(field_ty(model, "Query", "d")).has_default());
+}
+
+#[test]
+fn d9_non_exempt_cells_fire_parameter_typed_default_labelled_at_missing_params() {
+  // Every non-union "Not exempt" cell of §4.5's table, plus §4.5:878 object literals and open
+  // typed forms, multi-parameter, transitive parameter dependencies, and gate S1 definition
+  // defaults.
+  let cases: &[(&str, &str, &[&str])] = &[
+    // `opt: T = null`
+    (
+      "type Box<T> { opt: T = null }\ntype Query { ok: i32 }\n",
+      "null",
+      &["T"],
+    ),
+    // `bad: T = []`
+    (
+      "type Box<T> { bad: T = [] }\ntype Query { ok: i32 }\n",
+      "[]",
+      &["T"],
+    ),
+    // `type Pair<T> { first: T = 1 }`
+    (
+      "type Pair<T> { first: T = 1 }\ntype Query { ok: i32 }\n",
+      "1",
+      &["T"],
+    ),
+    // `max: T = const { LIMIT - 1 }`
+    (
+      "const LIMIT: i32 = 10\ntype Range<T> { max: T = const { LIMIT - 1 } }\ntype Query { ok: i32 }\n",
+      "const { LIMIT - 1 }",
+      &["T"],
+    ),
+    // `max: T = TEN`
+    (
+      "const TEN: i32 = 10\ntype Range<T> { max: T = TEN }\ntype Query { ok: i32 }\n",
+      "TEN",
+      &["T"],
+    ),
+    // `p: Pair<i32, T> = { first: 1 }` (§4.5:878)
+    (
+      "type Pair<A, B> { first: A  second: B }\ntype Holder<T> { p: Pair<i32, T> = { first: 1 } }\ntype Query { ok: i32 }\n",
+      "{ first: 1 }",
+      &["T"],
+    ),
+    // Typed form naming a type parameter (`Box<T> { v: 1 }`)
+    (
+      "type Box<T> { v: T }\ntype Holder<T> { x: Box<T> = Box<T> { v: 1 } }\ntype Query { ok: i32 }\n",
+      "Box<T> { v: 1 }",
+      &["T"],
+    ),
+    // Closed field type holding an open typed form (`i: I! = A<T> {}`)
+    (
+      "interface I { x: i32! }\ntype A<T> implements I { x: i32!  tag: T }\ntype Holder<T> { i: I! = A<T> {} }\ntype Query { ok: i32 }\n",
+      "A<T> {}",
+      &["T"],
+    ),
+    // Multiple missing type parameters labelled on one diagnostic
+    (
+      "type Pair<A, B> { a: A  b: B }\ntype Holder<A, B> { p: Pair<A, B> = {} }\ntype Query { ok: i32 }\n",
+      "{}",
+      &["A", "B"],
+    ),
+    // Transitive missing type parameter (`B = [A]`, `A` has no default)
+    (
+      "type Wrap<A, B = [A]> { b: B = [1] }\ntype Query { ok: i32 }\n",
+      "[1]",
+      &["A"],
+    ),
+    // Gate S1: generic interface definition default `= A`
+    (
+      "interface I<T> { x: T! } = A\ntype A implements I<i32> { x: i32! = 0 }\ntype Query { ok: i32 }\n",
+      "A",
+      &["T"],
+    ),
+    // Gate S1: generic interface definition default `= A<T> {}`
+    (
+      "interface I<T> { x: T! } = A<T> {}\ntype A<T = i32> implements I<T> { x: T! = 0 }\ntype Query { ok: i32 }\n",
+      "A<T> {}",
+      &["T"],
+    ),
+    // Gate S1: non-empty generic `@set` definition default
+    (
+      "scalar Tags<T> @set = set!{ 1 }\ntype Query { ok: i32 }\n",
+      "set!{ 1 }",
+      &["T"],
+    ),
+    // Gate S1: non-empty generic `@map` definition defaults (both params missing, and partial)
+    (
+      "scalar Dict<K, V> @map = map!{ \"a\" => 1 }\ntype Query { ok: i32 }\n",
+      "map!{ \"a\" => 1 }",
+      &["K", "V"],
+    ),
+    (
+      "scalar Dict<K, V = i32> @map = map!{ \"a\" => 1 }\ntype Query { ok: i32 }\n",
+      "map!{ \"a\" => 1 }",
+      &["K"],
+    ),
+  ];
+
+  for &(text, default_text, expected_params) in cases {
+    let analysis = analyze_text(text);
+    assert_eq!(
+      codes(&analysis),
+      [PARAMETER_TYPED_DEFAULT],
+      "unexpected diagnostics for:\n{text}\ngot: {:#?}",
+      analysis.diagnostics()
+    );
+    let diag = reported(&analysis)[0];
+    let schema = schema_file(&analysis);
+    assert_eq!(
+      diag.primary(),
+      after(schema, text, "= ", default_text),
+      "primary span mismatch for:\n{text}"
+    );
+    assert_eq!(
+      diag.labels(),
+      expected_params.len(),
+      "expected {} parameter label(s) for:\n{text}\ngot: {diag:#?}",
+      expected_params.len()
+    );
+    for idx in 0..diag.labels() {
+      let label = diag.label(idx).expect("label");
+      assert_eq!(label.text(), "this type parameter has no default type");
+    }
+  }
+}
+
+#[test]
+fn d9_valid_defaults_partial_params_and_gate_s1_definition_defaults() {
+  let text = r#"
+    type Range<T = i32> {
+      max: T = 100
+    }
+    type Pair<A, B = i32> {
+      a: A
+      b: B = 1
+    }
+    type Wrap<A = i32, B = [A]> {
+      b: B = [1]
+    }
+    interface I<T = i32> {
+      x: T!
+    } = Impl
+    type Impl implements I<i32> {
+      x: i32! = 0
+    }
+    interface GI<T = i32> {
+      x: T!
+    } = GImpl<T> {}
+    type GImpl<T = i32> implements GI<T> {
+      x: T! = 0
+    }
+    scalar Tags<T = i32> @set = set!{ 1 }
+    type Query {
+      r: Range<i32>
+      p: Pair<string, i32>
+      w: Wrap
+      i: I<i32>!
+      gi: GI<i32>!
+      t: Tags<i32>!
+    }
+  "#;
+  let analysis = analyze_text(text);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let model = analysis.model();
+  // Non-empty parameter-typed default still stays kept as written on the generic definition.
+  let max_val = model
+    .member(field_of(model, "Range", "max"))
+    .default()
+    .expect("Range.max default");
+  let ValueKind::Literal(lit) = model.value(max_val).kind() else {
+    panic!(
+      "expected Literal(Int), got {:?}",
+      model.value(max_val).kind()
+    );
+  };
+  assert_eq!(lit.kind(), LiteralKind::Int);
+  assert_eq!(lit.text(), "100");
+  assert!(model.ty(field_ty(model, "Query", "i")).has_default());
+  assert!(model.ty(field_ty(model, "Query", "gi")).has_default());
+  assert!(model.ty(field_ty(model, "Query", "t")).has_default());
+}
+
+#[test]
+fn d9_misfit_and_missing_default_under_default_type_arguments() {
+  // Value misfit under default type arguments (`invalid-default-value`).
+  let bad_val = "input Range<T = string> {\n  max: T = 10\n}\ntype Query { ok: i32 }\n";
+  let analysis = analyze_text(bad_val);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+  let diag = reported(&analysis)[0];
+  let schema = schema_file(&analysis);
+  assert_eq!(diag.primary(), after(schema, bad_val, "max: T = ", "10"));
+  assert!(
+    diag
+      .to_string()
+      .contains("under the default type arguments"),
+    "got: {diag}"
+  );
+
+  // `null` misfit when default type is non-null (`<T = i32!>`).
+  let bad_null = "input Box<T = i32!> {\n  opt: T = null\n}\ntype Query { ok: i32 }\n";
+  let analysis = analyze_text(bad_null);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+  assert!(
+    reported(&analysis)[0]
+      .to_string()
+      .contains("under the default type arguments"),
+    "got: {}",
+    reported(&analysis)[0]
+  );
+
+  // `missing-default` under default type arguments (`User` has `id: id!` with no default).
+  let bad_missing = r#"
+    type User { id: id! }
+    type Box<T = User> { v: T! = {} }
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(bad_missing);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
+  let diag = reported(&analysis)[0];
+  assert!(
+    diag
+      .to_string()
+      .contains("under the default type arguments"),
+    "got: {diag}"
+  );
+  assert!(has_label(diag, "this field has no default"));
+
+  // Gate S1: generic interface definition default failing under default type arguments.
+  let bad_iface = r#"
+    interface I<T = string> { x: T! } = A
+    type A implements I<i32> { x: i32! = 0 }
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(bad_iface);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+  assert!(
+    reported(&analysis)[0]
+      .to_string()
+      .contains("under the default type arguments"),
+    "got: {}",
+    reported(&analysis)[0]
+  );
+
+  // Gate S1: generic interface definition default whose impl lacks a default under default type
+  // arguments.
+  let bad_iface_missing = r#"
+    interface I<T = i32> { x: T! } = A
+    type A implements I<i32> { x: i32! }
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(bad_iface_missing);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
+  let diag = reported(&analysis)[0];
+  assert!(
+    diag
+      .to_string()
+      .contains("under the default type arguments"),
+    "got: {diag}"
+  );
+  assert!(has_label(diag, "this field has no default"));
+
+  // Valid under default type arguments, refused at written and derived closed instantiations
+  // (§4.5:864).
+  let closed_checks = r#"
+    input Range<T = i32> { max: T = 10 }
+    input Wrap<U> { r: Range<U> }
+    type Query {
+      good(r: Range<i32>): i32
+      bad_written(r: Range<string>): i32
+      bad_derived(w: Wrap<string>): i32
+    }
+  "#;
+  let analysis = analyze_text(closed_checks);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT, INVALID_DEFAULT]);
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    reported(&analysis)[0].primary(),
+    after(schema, closed_checks, "bad_written(r: ", "Range<string>")
+  );
+  assert_eq!(
+    reported(&analysis)[1].primary(),
+    after(schema, closed_checks, "bad_derived(w: ", "Wrap<string>")
+  );
+
+  // DC36 under generic custom scalar: `scalar Meters<T> = const { 0 }` is refused with
+  // `invalid-operand` once at the definition even when instantiated.
+  let blocked_generic_scalar = "scalar Meters<T> = const { 0 }\ntype Query { m: Meters<i32> }\n";
+  let analysis = analyze_text(blocked_generic_scalar);
+  assert_eq!(codes(&analysis), [INVALID_OPERAND]);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 12. 2S4: non-recursive 2^17 operator chain under a type parameter on a 2 MiB thread
+// -----------------------------------------------------------------------------------------------
+
+#[cfg(feature = "std")]
+#[test]
+fn non_recursive_2_pow_17_operator_chain_under_type_parameter_all_modes() {
+  const OPS: usize = 1 << 17;
+  let mut src = String::with_capacity(OPS * 2 + 128);
+  src.push_str("type Chain<T = i64> {\n  v: T = const { 1");
+  for _ in 0..OPS {
+    src.push_str("+1");
+  }
+  src.push_str(" }\n}\ntype Query {\n  a: Chain<i64>\n  b: Chain<u64>\n}\n");
+
+  for mode in [
+    IntegerArithmetic::FinalValue,
+    IntegerArithmetic::EveryStep,
+    IntegerArithmetic::Rust,
+  ] {
+    let text = src.clone();
+    let handle = std::thread::Builder::new()
+      .name(format!("z4-2s4-{mode:?}"))
+      .stack_size(2 * 1024 * 1024)
+      .spawn(move || {
+        let limits = Limits::new().with_max_expression_steps(4_000_000);
+        let options = Options::new().with_integer_arithmetic(mode);
+        let analysis = analyze_with_opts(&text, &limits, &options);
+        assert!(analysis.is_ok(), "{mode:?}: {:?}", analysis.diagnostics());
+        let model = analysis.model();
+        let def_val = model
+          .member(field_of(model, "Chain", "v"))
+          .default()
+          .expect("Chain.v default");
+        assert!(
+          model.value(def_val).expr().is_none(),
+          "DC24: uninstantiated generic block keeps expr() == None"
+        );
+        let ValueKind::Literal(lit) = model.value(def_val).kind() else {
+          panic!("DC24: expected Literal(Block)");
+        };
+        assert_eq!(lit.kind(), LiteralKind::Block);
+      })
+      .expect("spawn 2 MiB thread");
+    handle
+      .join()
+      .expect("2 MiB thread panicked or overflowed stack");
+  }
 }

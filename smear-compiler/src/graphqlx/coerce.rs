@@ -475,6 +475,7 @@ mod constant;
 mod defaults;
 mod derived;
 mod expr;
+mod generic_defaults;
 mod number;
 mod spelling;
 mod typed;
@@ -2098,16 +2099,34 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       // A default that is a whole `null` no instantiation takes is refused as it is made, once,
       // and recorded nowhere: this declaration owns every copy of it.
-      if let Some(value) = self.value(tree, ty, Mode::Written(site), None) {
+      let val = if !self.refusing
+        && !self.refused_tree(tree)
+        && let Some(open_ty) = ty
+        && self.is_empties_alone(tree, open_ty)
+      {
+        self.make_empties_alone(tree, open_ty, Mode::Written(site))
+      } else {
+        self.value(tree, ty, Mode::Written(site), None)
+      };
+      if let Some(value) = val {
         self.builder.set_member_default(member, value);
       }
       self.current_default = prev_default;
+      if let (Some(owner), Some(open_ty)) = (self.owner, ty) {
+        self.check_generic_default(owner, tree, open_ty, site);
+      }
       // A generic directive's argument's default is judged otherwise where an application leaves
       // the argument out, under that application's type arguments, and is recorded nowhere.
       let argument = self
         .owner
         .is_some_and(|owner: DefId| self.builder.def_kind(owner) == Some(DefKind::Directive));
-      if !argument && !self.owned(member, tree) {
+      let blocked_scalar = self
+        .raw
+        .trees
+        .get(tree as usize)
+        .is_some_and(|raw_tree| self.raw.is_block(raw_tree.root))
+        && self.is_kept_scalar_ty(ty);
+      if !argument && !self.owned(member, tree) && !blocked_scalar {
         self.record(tree, ty, site);
       }
     }
@@ -6169,18 +6188,23 @@ impl<'p> Coercion<'_, 'p, '_> {
       .map(|&(primitive, _): &(Primitive, DefId)| primitive)
   }
 
-  /// Whether `ty` is a closed custom scalar (not a collection, primitive, `string`, `id`, `bytes`,
+  /// Whether `ty` is a custom scalar (not a collection, primitive, `string`, `id`, `bytes`,
   /// `NonZero`, or `TypeRef`) that keeps literals as written and takes no `const { … }` block (S5).
   pub(super) fn is_kept_scalar_ty(&self, ty: Option<TyId>) -> bool {
     let Some(ty) = ty else {
       return false;
     };
-    if !self.builder.ty_closed(ty) {
-      return false;
-    }
     matches!(
       self.builder.ty_shape(ty),
-      Some(Shape::Named(def)) if matches!(self.base(def, ty, false), Some(Base::Kept))
+      Some(Shape::Named(def))
+        if self.builder.def_kind(def) == Some(DefKind::Scalar)
+          && self.builder.def_collection(def).is_none()
+          && self.primitive(def).is_none()
+          && Some(def) != self.builtins.string
+          && Some(def) != self.builtins.id
+          && Some(def) != self.builtins.bytes
+          && Some(def) != self.builtins.non_zero
+          && Some(def) != self.builtins.type_ref
     )
   }
 

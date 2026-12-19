@@ -4,28 +4,47 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
-- `smear-compiler`: GraphQLx output field defaults, `Ty::has_default()`, and default-leaning
-  object literals (defaults part 1).
-  - **Field defaults:** output fields on `type`, `interface`, `extend type`, and `extend interface`
-    lower and coerce their default values (`Member::default()`, walked under `Site::Default`),
-    supporting scalars, enums, lists, sets, maps, constants, `const { … }` expressions, and
-    position-dependent object literals. Union- and interface-typed field defaults remain interim
-    `smear::graphqlx::unknown-item` (`ValueKind::Unresolved`) until their respective follow-ups.
+- `smear-compiler`: GraphQLx defaults, typed ascriptions, `Ty::has_default()`, and parameter-typed
+  defaults.
+  - **Field and definition defaults:** output fields on `type`, `interface`, `extend type`, and
+    `extend interface` (`Member::default()`, `Site::Default`) and definitions on `enum`, custom
+    `scalar`, and `interface` (`Def::default()`, `Site::TypeDefault`) lower and coerce their default
+    values, supporting scalars, enums, lists, sets, maps, constants, `const { … }` expressions,
+    position-dependent object literals, and bare/typed interface defaults (`= Impl`, `= Impl { … }`,
+    `= Impl({ … })`). Replaced GraphQL built-in scalar defaults (`scalar Int = …`) are refused
+    with `invalid-default-value` and D7 guidance. Union defaults, union-typed field defaults, typed
+    forms against unions, and list/non-null union members remain interim
+    `smear::graphqlx::unknown-item` (`ValueKind::Unresolved`) until their union follow-up.
+  - **Typed forms as ascriptions (`T(…)` and `T { … }`):** typed forms ascribe their expected type
+    (never converting) and construct interface variants (`ValueKind::Variant(VariantValue)`),
+    recording their written type on `Value::typed()` (walked under `Site::ValueType`), supporting
+    typed operands in constant expressions, `ID("…")` / `id("…")` in blocks, DC26 non-type/unknown
+    head guidance, and DC36 custom-scalar block refusals.
   - **Least fixed point (`Ty::has_default()`):** computes whether each interned type has a default
     iteratively (zero recursion) across nullable types, lists/sets/maps, primitives, `string`,
-    `bytes`, non-`@oneOf` input objects, and objects whose fields all have defaults or field
-    defaults without self-cycles. Returns `false` for open types, `TyKind::Unresolved`, `id`,
-    `NonZero`, `TypeRef`, `@oneOf` input objects, enums, custom scalars, interfaces, unions, and
-    non-null derived instantiations of growing generic definitions.
-  - **Fill by position and block transparency:** in default-leaning positions (field defaults),
-    object literals for both object types and non-`@oneOf` input objects hold only the fields
-    written in `ValueKind::Object` (no copies of omitted fields) and validate omitted fields
+    `bytes`, non-`@oneOf` input objects, enums/custom scalars/interfaces with valid defaults, and
+    objects whose fields all have defaults or field defaults without self-cycles. Returns `false`
+    for open types, `TyKind::Unresolved`, `id`, `NonZero`, `TypeRef`, `@oneOf` input objects,
+    default-less enums/custom scalars/interfaces, unions, and non-null derived instantiations of
+    growing generic definitions.
+  - **Fill by position and block transparency:** in default-leaning positions (field and definition
+    defaults), object literals for both object types and non-`@oneOf` input objects hold only the
+    fields written in `ValueKind::Object` (no copies of omitted fields) and validate omitted fields
     against the least fixed point; `@oneOf` keeps its single-field non-null rule everywhere; and an
     operator-free `const { … }` block or parenthesis is transparent to both the fixed point and
     fill-by-position.
+  - **Parameter-typed defaults (D9, D10):** non-exempt defaults whose type or typed form names a
+    type parameter (including generic definition defaults) require every referenced type parameter
+    to declare a default type and are judged at the definition under those default type arguments
+    as well as at each closed written and derived instantiation; defaults made of empty collections
+    alone outside a block (`[]`, `set!{}`, `map!{}`, `[[]]`, …) coerce once into `ValueKind::List` /
+    `Set` / `Map` of their open type while `const { … }` blocks stay `LiteralKind::Block`.
   - **Diagnostics:** `DiagnosticKind::MissingDefault` (`smear::graphqlx::missing-default`),
-    reported at the object literal (or instantiating type) and labelled at the first omitted field
-    without a default, with link-by-link self-cycle chains or growing-definition guidance in help.
+    reported at the object literal, bare interface default, or instantiating type and labelled at
+    the first omitted field without a default (with link-by-link self-cycle chains or
+    growing-definition guidance in help), and `DiagnosticKind::ParameterTypedDefault`
+    (`smear::graphqlx::parameter-typed-default`), reported at the default and labelled at each
+    referenced type parameter lacking a default type.
 - `smear-compiler`: GraphQLx constants and constant expressions analysis.
   - **Constants:** `DefKind::Constant`, `Def::constant()` (`Constant`), `Site::ConstantType`,
     `Site::ConstantValue`, `Expr::Constant(ConstantUse)`, and `Value::expr()`. Constants share the

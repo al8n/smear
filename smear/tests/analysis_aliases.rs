@@ -1052,14 +1052,14 @@ fn open_alias_expansion_validates_closed_inner_defaults_and_bounds_amplification
   // match writing the expanded type directly.
   let direct = analyze_one(
     "\
-    input Bad<T> { x: T = 1 }\n\
+    input Bad<T = Int> { x: T = 1 }\n\
     input Pair<X, Y> { x: X y: Y }\n\
     input Unused<T> { p: Pair<T, Bad<string>> }\n\
     type Query { ok: Int }\n",
   );
   let aliased = analyze_one(
     "\
-    input Bad<T> { x: T = 1 }\n\
+    input Bad<T = Int> { x: T = 1 }\n\
     input Pair<X, Y> { x: X y: Y }\n\
     type A<X, Y> = Pair<X, Bad<Y>>\n\
     input Unused<T> { p: A<T, string> }\n\
@@ -1069,7 +1069,7 @@ fn open_alias_expansion_validates_closed_inner_defaults_and_bounds_amplification
   assert_eq!(codes(&aliased), ["smear::schema::invalid-default-value"]);
 
   // Wide failing alias used M times reports at most one error per occurrence (not N*M).
-  let mut wide = String::from("input Bad<T> { x: T = 1 }\n");
+  let mut wide = String::from("input Bad<T = Int> { x: T = 1 }\n");
   let n = 12;
   let m = 10;
   for i in 0..n {
@@ -1304,7 +1304,7 @@ fn discarded_args_budget_sharing_scaling_and_non_null_union() {
   // written type (`Wrap<bool>` -> `Bad<bool>`).
   let no_suppression = analyze_one(
     "\
-    input Bad<T> { n: T = 1 }\n\
+    input Bad<T = Int> { n: T = 1 }\n\
     input Wrap<A, B = Bad<A>> { a: A }\n\
     type Flag<T, U = Wrap<T>> = bool\n\
     type Query { f(x: Wrap<bool>): bool other: Flag<bool> }\n",

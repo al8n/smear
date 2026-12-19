@@ -1156,11 +1156,11 @@ fn a_refused_argument_spends_no_step() {
 /// value checked before the values that were read.
 #[test]
 fn a_refused_default_spends_no_step_at_an_instantiation() {
-  let text = "input Box<T> {\n  dropped: T = [1, 2]\n  kept: T = \"x\"\n}\n\
+  let text = "input Box<T = String> {\n  dropped: T = [1, 2]\n  kept: T = \"x\"\n}\n\
               type Query {\n  f(b: Box<Int>): Int\n}\n";
   let analysis = analyze_text(
     text,
-    &Limits::new().with_max_values(1).with_max_value_steps(3),
+    &Limits::new().with_max_values(1).with_max_value_steps(4),
     &Options::new(),
   );
   let schema = schema_file(&analysis);
@@ -1192,7 +1192,7 @@ fn a_refused_default_spends_no_step_at_an_instantiation() {
 /// value that was read is judged.
 #[test]
 fn a_refused_default_left_out_is_one_row_in_a_check() {
-  const TYPES: &str = "input Outer<T> {\n  i: Inner<T> = {}\n  bad: T = 0\n}\n\
+  const TYPES: &str = "input Outer<T = Int> {\n  i: Inner<T> = {}\n  bad: T = 0\n}\n\
                        input Inner<U> {\n  v: [[U]] = [true, true]\n}\n";
   let limits = Limits::new().with_max_values(2).with_max_generic_depth(2);
   // In each program: lowering's report at `[true, true]`, and nothing past the one
@@ -1278,7 +1278,7 @@ fn a_count_pays_a_step_for_each_refused_default_it_passes() {
   let text = format!(
     "type Query {{\n  a(x: Holder<Int>): Int\n  b(x: Holder<Float>): Int\n  \
      c(x: Holder<String>): Int\n  d(x: Holder<Boolean>): Int\n  e(x: Holder<ID>): Int\n}}\n\
-     input Holder<T> {{\n  h: In<T> = {{}}\n}}\ninput In<T> {{\n{fields}}}\n"
+     input Holder<T = Int> {{\n  h: In<T> = {{}}\n}}\ninput In<T> {{\n{fields}}}\n"
   );
   let analysis = analyze_text(
     &text,
@@ -1330,17 +1330,17 @@ fn a_count_pays_a_step_for_each_refused_default_it_passes() {
 /// values that were.
 #[test]
 fn a_copy_never_made_is_checked_at_no_instantiation() {
-  let text = "directive @d<U>(a: U = true) on OBJECT\n\
-              type Box<T> @d<T> {\n  f(x: T = 0): Boolean\n}\ntype Query {\n  b: Box<Boolean>\n}\n";
+  let text = "directive @d<U = Boolean>(a: U = true) on OBJECT\n\
+              type Box<T = Int> @d<T> {\n  f(x: T = 0): Boolean\n}\ntype Query {\n  b: Box<Boolean>\n}\n";
   let analysis = analyze_text(
     text,
-    &Limits::new().with_max_values(2).with_max_value_steps(5),
+    &Limits::new().with_max_values(2).with_max_value_steps(7),
     &Options::new(),
   );
   let schema = schema_file(&analysis);
   assert_eq!(
     found(&analysis, LIMIT),
-    [(after(schema, text, "type Box<T> @", "d"), None)],
+    [(after(schema, text, "type Box<T = Int> @", "d"), None)],
     "{:#?}",
     analysis.diagnostics()
   );
@@ -1364,11 +1364,11 @@ fn a_copy_never_made_is_checked_at_no_instantiation() {
 /// that each use then reports again, `resource-limit` at it.
 #[test]
 fn a_starved_copy_is_checked_at_no_instantiation() {
-  let text = "directive @d<U>(a: U = true) on OBJECT\n\
+  let text = "directive @d<U = Boolean>(a: U = true) on OBJECT\n\
               type Box<T> @d<T> {\n  f: Boolean\n}\ntype Query {\n  b: Box<Boolean>\n}\n";
   let analysis = analyze_text(
     text,
-    &Limits::new().with_max_value_steps(1),
+    &Limits::new().with_max_value_steps(2),
     &Options::new(),
   );
   let schema = schema_file(&analysis);
@@ -1380,7 +1380,7 @@ fn a_starved_copy_is_checked_at_no_instantiation() {
   );
   let message = only(messages(&analysis, LIMIT));
   assert!(
-    message.contains("`Limits::max_value_steps`, 1"),
+    message.contains("`Limits::max_value_steps`, 2"),
     "{message}"
   );
 }
@@ -1396,7 +1396,7 @@ fn a_starved_copy_is_checked_at_no_instantiation() {
 #[test]
 fn a_full_application_and_its_stopped_reading_are_two_limits_at_its_path() {
   let text = "directive @d<T>(a: Int = 1, x: Box<T>) on OBJECT\n\
-              input Box<V> {\n  v: V = \"s\"\n}\n\
+              input Box<V = String> {\n  v: V = \"s\"\n}\n\
               type Query @d<String> {\n  f: Int\n}\n";
   let limits =
     |steps: u32| -> Limits { Limits::new().with_max_values(2).with_max_value_steps(steps) };
@@ -1447,7 +1447,7 @@ fn what_a_count_reports_stands_whether_or_not_its_copy_is_made() {
   const TIER: &str = "smear::graphqlx::tier";
   let program = |default: &str| -> String {
     format!(
-      "enum E {{\n  A\n}}\ndirective @d<T>(v: T = {default}, label: string) on OBJECT\n\
+      "enum E {{\n  A\n}}\ndirective @d<T = E>(v: T = {default}, label: string) on OBJECT\n\
        type Query @d<E> {{\n  ok: Boolean\n}}\n"
     )
   };

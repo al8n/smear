@@ -826,7 +826,7 @@ fn constant_cycles_direct_mutual_and_through_default_fill() {
 
   // Gate S5 through a generic input object whose field type is rebuilt under the fill's arguments.
   let generic_fill_cycle = analyze_text(
-    "input Wrap<T> {\n  next: [T] = ROOTS\n}\n\
+    "input Wrap<T = Wrap<Wrap<i32>>> {\n  next: [T] = ROOTS\n}\n\
      const ROOTS: [Wrap<Wrap<i32>>] = [{}]\n",
   );
   assert_eq!(codes(&generic_fill_cycle), [CONST_CYCLE]);
@@ -848,8 +848,8 @@ fn constants_in_generic_and_derived_instantiations() {
   let text = "const KB: u32 = 1024\n\
               enum Color { RED }\n\
               const RED: Color = Color::RED\n\
-              input Box<T> { v: T = KB }\n\
-              input EnumBox<T> { v: T = RED }\n\
+              input Box<T = u32> { v: T = KB }\n\
+              input EnumBox<T = Color> { v: T = RED }\n\
               input Wrap<T> { b: Box<T> }\n\
               type Query {\n\
                 ok(b: Box<u32>): Int\n\
@@ -858,7 +858,7 @@ fn constants_in_generic_and_derived_instantiations() {
                 collide(e: EnumBox<Color>): Int\n\
               }\n";
   let analysis = analyze_text(text);
-  assert_eq!(codes(&analysis), [DEFAULT, DEFAULT, DEFAULT]);
+  assert_eq!(codes(&analysis), [DEFAULT, DEFAULT, DEFAULT, DEFAULT]);
 }
 
 // ---------------------------------------------------------------------------------------------

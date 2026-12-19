@@ -81,11 +81,25 @@ impl Coercion<'_, '_, '_> {
         ty: def_ty,
       });
     }
-    if let Some(value) = self.value(tree, Some(def_ty), Mode::Written(Site::TypeDefault), None) {
+    let val = if !self.refused_tree(tree) && self.is_empties_alone(tree, def_ty) {
+      self.make_empties_alone(tree, def_ty, Mode::Written(Site::TypeDefault))
+    } else {
+      self.value(tree, Some(def_ty), Mode::Written(Site::TypeDefault), None)
+    };
+    if let Some(value) = val {
       self.builder.set_def_default(def, value);
     }
     self.current_default = prev_default;
-    if !self.whole_null(tree, Some(def_ty)) {
+    if param_count > 0 {
+      self.check_generic_default(def, tree, def_ty, Site::TypeDefault);
+    }
+    let blocked_scalar = self
+      .raw
+      .trees
+      .get(tree as usize)
+      .is_some_and(|raw_tree| self.raw.is_block(raw_tree.root))
+      && self.is_kept_scalar_ty(Some(def_ty));
+    if !self.whole_null(tree, Some(def_ty)) && !blocked_scalar {
       self.record(tree, Some(def_ty), Site::TypeDefault);
     }
   }
@@ -535,7 +549,11 @@ impl Coercion<'_, '_, '_> {
 
   /// Silently computes and caches the un-substituted `TyId` of `root_rt` in `self.raw_type_tys`,
   /// using an explicit heap stack (zero recursion) and materializing zero `TypeExprRow`s.
-  fn resolve_raw_type_silent_base(&mut self, root_rt: u32, tree: RawTree) -> Option<TyId> {
+  pub(super) fn resolve_raw_type_silent_base(
+    &mut self,
+    root_rt: u32,
+    tree: RawTree,
+  ) -> Option<TyId> {
     if let Some(&cached) = self.raw_type_tys.get(&root_rt) {
       return cached;
     }
@@ -1088,6 +1106,17 @@ impl Coercion<'_, '_, '_> {
       return;
     };
 
+    if !self.builder.ty_closed(t_ty) {
+      self.tree_saw_open_typed = true;
+      let id = self.push(at, mode, node);
+      self.builder.set_value_ty(id, expected_ty);
+      if let Some(te) = row_te {
+        self.builder.set_value_typed(id, te);
+      }
+      self.literal(id, node, tree);
+      return;
+    }
+
     // Case 1: exact ascription (`T == E`, ignoring outermost `!`).
     if self.same_nullable(t_ty, expected_ty) {
       // If `T` is non-null (from a non-null type alias) and inner is `null`, refuse it.
@@ -1393,6 +1422,17 @@ impl Coercion<'_, '_, '_> {
       }
       return;
     };
+
+    if !self.builder.ty_closed(t_ty) {
+      self.tree_saw_open_typed = true;
+      let id = self.push(at, mode, node);
+      self.builder.set_value_ty(id, expected_ty);
+      if let Some(te) = row_te {
+        self.builder.set_value_typed(id, te);
+      }
+      self.literal(id, node, tree);
+      return;
+    }
 
     // Case 1: exact ascription (`T == E`, ignoring outermost `!`).
     if self.same_nullable(t_ty, expected_ty) {
