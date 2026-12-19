@@ -337,6 +337,9 @@ pub enum DiagnosticKind {
   /// beside closed members that no output position takes. Reported at the first member of the
   /// second side, labelled at one of the first.
   MixedUnion,
+  /// A value matches more than one member of a union at the same step of union value matching
+  /// (U3). Reported at the value, with a hint showing how to disambiguate the chosen member.
+  AmbiguousUnionValue,
 
   // -- The rule a backend composes ---------------------------------------------------------------
   /// A generic definition that reaches itself with a type argument that grows, so that a backend
@@ -425,6 +428,7 @@ impl DiagnosticKind {
     Self::UnionMemberNonNull,
     Self::UnionCycle,
     Self::MixedUnion,
+    Self::AmbiguousUnionValue,
     Self::UnboundedInstantiation,
     Self::ResourceLimit,
   ];
@@ -485,6 +489,7 @@ impl DiagnosticKind {
       Self::UnionMemberNonNull => Code::new("smear::graphqlx::union-member-non-null"),
       Self::UnionCycle => Code::new("smear::graphqlx::union-cycle"),
       Self::MixedUnion => Code::new("smear::graphqlx::mixed-union"),
+      Self::AmbiguousUnionValue => Code::new("smear::graphqlx::ambiguous-union-value"),
       Self::UnboundedInstantiation => Code::new("smear::graphqlx::unbounded-instantiation"),
       Self::ResourceLimit => Code::new("smear::graphqlx::resource-limit"),
     }
@@ -545,6 +550,7 @@ impl DiagnosticKind {
       Self::UnionMemberNonNull => "union member is non-null",
       Self::UnionCycle => "union contains itself",
       Self::MixedUnion => "union mixes input and output types",
+      Self::AmbiguousUnionValue => "ambiguous union value",
       Self::UnboundedInstantiation => "unbounded instantiation",
       Self::ResourceLimit => "resource limit exceeded",
     }
@@ -605,6 +611,7 @@ impl DiagnosticKind {
       | Self::UnionMemberNonNull
       | Self::UnionCycle
       | Self::MixedUnion
+      | Self::AmbiguousUnionValue
       | Self::UnboundedInstantiation
       | Self::ResourceLimit => Severity::Error,
       Self::ShadowedPrimitive => Severity::Warning,

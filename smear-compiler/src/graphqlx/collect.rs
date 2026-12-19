@@ -496,19 +496,9 @@ impl<'d> Walk<'d, '_> {
         // every analysis test until the walk places it.
         _ => self.unknown = self.unknown.saturating_add(1),
       }
-      // A form with no meaning yet that the item holds, which the width pass noted as it read
-      // the item. It is reported here, where it is written, and not where lowering would meet it:
-      // lowering reaches no extension whose target is not found, and no schema definition but the
-      // one that gives the schema its parts.
-      let form = self.widths.interim();
       // An item's span is the parser's to give whatever its kind, so it is where the report goes.
       if unknown_at.is_none() && self.reportable() != before {
         unknown_at = Some(Location::new(source.get(), *item.span()));
-      }
-      if unknown_at.is_none()
-        && let Some(span) = form
-      {
-        unknown_at = Some(Location::new(source.get(), span));
       }
     }
     if let Some(at) = unknown_at {

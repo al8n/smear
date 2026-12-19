@@ -23,12 +23,6 @@
 //!
 //! Every walk here is written once, generic over a document's slice type, and nested types,
 //! values and `use` groups are walked with explicit stacks.
-//!
-//! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
-//! also where a form with no meaning yet is found: a union's default, and a union member that is a
-//! list or written with `!`. The first of an item's, by where it starts, is what [`Widths::interim`]
-//! answers, so that the walk reports it where it is written whether or not the item's extension
-//! finds its target, or its schema definition gives the schema anything.
 
 use std::{
   collections::{BTreeMap, btree_map::Entry},
@@ -74,8 +68,6 @@ pub(crate) struct Widths<'p> {
   fresh: Vec<(Primitive, Location)>,
   /// How many nodes of a kind it does not know the pass met.
   unknown: u32,
-  /// The form with no meaning yet that starts first among those of the item being read.
-  interim: Option<SimpleSpan>,
 }
 
 impl<'p> Widths<'p> {
@@ -87,7 +79,6 @@ impl<'p> Widths<'p> {
       written: BTreeMap::new(),
       fresh: Vec::new(),
       unknown: 0,
-      interim: None,
     }
   }
 
@@ -127,23 +118,6 @@ impl<'p> Widths<'p> {
   /// How many nodes of a kind it does not know the pass has met so far.
   pub(crate) fn unknown(&self) -> u32 {
     self.unknown
-  }
-
-  /// Where the form with no meaning yet that starts first in the item read last is written, if it
-  /// holds one; the next item is read from none.
-  pub(crate) fn interim(&mut self) -> Option<SimpleSpan> {
-    self.interim.take()
-  }
-
-  /// Notes a form with no meaning yet written at `span`, kept where it starts before every other
-  /// the item holds.
-  fn form(&mut self, span: SimpleSpan) {
-    if self
-      .interim
-      .is_none_or(|first: SimpleSpan| span.start() < first.start())
-    {
-      self.interim = Some(span);
-    }
   }
 
   /// Every primitive written, keyed by its place among `core`'s materialised definitions, and how
@@ -201,7 +175,7 @@ impl<'p> Widths<'p> {
             }
           }
           if let Some(default) = union.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Enum(enumeration) => {

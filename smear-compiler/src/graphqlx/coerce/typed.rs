@@ -28,7 +28,7 @@ use super::{
 
 /// Result of silently probing the head path of a `TypedObject` (`Head { … }`) before deciding
 /// whether to materialize a `TypeExprRow` or emit a DC26 non-type refusal.
-enum HeadProbe {
+pub(super) enum HeadProbe {
   /// The head resolved in `Wanted::Type` (a type, type parameter, `NonZero` alias, or type alias).
   Type,
   /// The head resolved to a `DefKind::Constant` (DC26: site's code, no `TypeExprRow`).
@@ -244,7 +244,7 @@ impl Coercion<'_, '_, '_> {
   /// Instantiates a bare definition `def` (alias or named type with zero written arguments) at
   /// `at`, reporting any arity, default, bound, or resource error and recording closed generic
   /// instantiations for post-walk checks.
-  fn instantiate_bare_in_coerce(&mut self, def: DefId, at: Location) -> Option<TyId> {
+  pub(super) fn instantiate_bare_in_coerce(&mut self, def: DefId, at: Location) -> Option<TyId> {
     let resolved = self.with_bare_aliases(|this, bare| {
       instantiate::instantiate_bare_def(
         bare,
@@ -691,7 +691,7 @@ impl Coercion<'_, '_, '_> {
 
   /// Probes the root path of a `TypedObject` silently to distinguish a type, a constant, a module,
   /// or an unresolved name for DC26.
-  fn probe_typed_object_head(&self, root_rt: u32, tree: RawTree) -> HeadProbe {
+  pub(super) fn probe_typed_object_head(&self, root_rt: u32, tree: RawTree) -> HeadProbe {
     let Some(raw_ty) = self.raw.raw_types.get(root_rt as usize).copied() else {
       return HeadProbe::Unresolved;
     };
@@ -719,7 +719,7 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Builds the DC26 help message for a `TypedObject` (`Head { … }`) whose head is not a type.
-  fn dc26_help(
+  pub(super) fn dc26_help(
     &self,
     root_rt: u32,
     tree: RawTree,
@@ -992,21 +992,6 @@ impl Coercion<'_, '_, '_> {
       return;
     }
 
-    // Union target stays interim `unknown-item` until Z5 Part 2 (no `TypeExprRow`).
-    if let Some(Shape::Named(def)) = self.builder.ty_shape(expected_ty)
-      && self.builder.def_kind(def) == Some(DefKind::Union)
-    {
-      let id = self.push(at, mode, node);
-      self.builder.set_value_ty(id, expected_ty);
-      if let Some(te) = outer_typed {
-        self.builder.set_value_typed(id, te);
-      }
-      if mode.written() {
-        self.unknown_interim(at);
-      }
-      return;
-    }
-
     // List target: peek silently first to distinguish `Ints([1, 2])` from lone-value `u8(1)`.
     if let Some(Shape::List(elem)) = self.builder.ty_shape(expected_ty) {
       let peeked = self
@@ -1156,6 +1141,7 @@ impl Coercion<'_, '_, '_> {
         self.stack.push(Task::CloseVariant(CloseVariantTask {
           variant: variant_id,
           member: nullable_impl,
+          index: None,
           from,
         }));
         self.stack.push(Task::Make(Making {
@@ -1254,21 +1240,6 @@ impl Coercion<'_, '_, '_> {
         self.builder.set_value_typed(id, te);
       }
       self.literal(id, node, tree);
-      return;
-    }
-
-    // Union target stays interim `unknown-item` until Z5 Part 2 (no `TypeExprRow`).
-    if let Some(Shape::Named(def)) = self.builder.ty_shape(expected_ty)
-      && self.builder.def_kind(def) == Some(DefKind::Union)
-    {
-      let id = self.push(at, mode, node);
-      self.builder.set_value_ty(id, expected_ty);
-      if let Some(te) = outer_typed {
-        self.builder.set_value_typed(id, te);
-      }
-      if mode.written() {
-        self.unknown_interim(at);
-      }
       return;
     }
 
@@ -1497,6 +1468,7 @@ impl Coercion<'_, '_, '_> {
         self.stack.push(Task::CloseVariant(CloseVariantTask {
           variant: variant_id,
           member: nullable_impl,
+          index: None,
           from,
         }));
         let inner_id = self.push(Location::new(source, raw.span), mode, node);
@@ -1570,18 +1542,6 @@ impl Coercion<'_, '_, '_> {
     };
     if !self.builder.ty_closed(expected_ty) {
       self.add_rows(1, charged)?;
-      return Ok(());
-    }
-    if let Some(Shape::Named(def)) = self.builder.ty_shape(expected_ty)
-      && self.builder.def_kind(def) == Some(DefKind::Union)
-    {
-      self.add_rows(1, charged)?;
-      if let Some(top) = self.frames.last_mut()
-        && top.judged
-      {
-        top.interim = true;
-        top.fits = false;
-      }
       return Ok(());
     }
     if let Some(Shape::List(elem)) = self.builder.ty_shape(expected_ty) {
@@ -1684,18 +1644,6 @@ impl Coercion<'_, '_, '_> {
     };
     if !self.builder.ty_closed(expected_ty) {
       self.add_rows(1, charged)?;
-      return Ok(());
-    }
-    if let Some(Shape::Named(def)) = self.builder.ty_shape(expected_ty)
-      && self.builder.def_kind(def) == Some(DefKind::Union)
-    {
-      self.add_rows(1, charged)?;
-      if let Some(top) = self.frames.last_mut()
-        && top.judged
-      {
-        top.interim = true;
-        top.fits = false;
-      }
       return Ok(());
     }
     if let Some(Shape::List(elem)) = self.builder.ty_shape(expected_ty) {
@@ -1826,10 +1774,17 @@ impl Coercion<'_, '_, '_> {
     );
   }
 
-  /// Closes a `Variant` value row `variant` with `member` and its single inner row pushed at `from`.
-  pub(super) fn close_variant(&mut self, variant: ValueId, member: TyId, from: usize) {
+  /// Closes a `Variant` value row `variant` with `member`, optional union member `index`, and its
+  /// single inner row pushed at `from`.
+  pub(super) fn close_variant(
+    &mut self,
+    variant: ValueId,
+    member: TyId,
+    index: Option<u32>,
+    from: usize,
+  ) {
     let inner = self.items.get(from).copied();
-    self.builder.set_variant(variant, member, None, inner);
+    self.builder.set_variant(variant, member, index, inner);
     self.items.truncate(from);
     self.idents.truncate(from);
   }

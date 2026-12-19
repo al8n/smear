@@ -479,12 +479,14 @@ mod generic_defaults;
 mod number;
 mod spelling;
 mod typed;
+mod union;
 
 use constant::Constants;
 use defaults::{DefaultNode, DefaultsState, MissingDefaultHit};
 use expr::ExprState;
 use number::{Float, Scanned};
 use spelling::Growth;
+use union::UnionState;
 
 /// The width an integer is read in where a float is expected: an integer longer than one of this
 /// many bits is no finite float.
@@ -669,6 +671,7 @@ pub(crate) fn coerce<'a>(
     checking_instantiations: false,
     current_default: None,
     defaults: DefaultsState::default(),
+    unions: UnionState::default(),
     raw_type_tys: BTreeMap::new(),
     bare_instantiations: Vec::new(),
     tree_saw_open_typed: false,
@@ -861,6 +864,7 @@ pub(crate) fn populate_has_default(
     checking_instantiations: false,
     current_default: None,
     defaults: pass.defaults,
+    unions: UnionState::default(),
     raw_type_tys: pass.raw_type_tys,
     bare_instantiations: Vec::new(),
     tree_saw_open_typed: false,
@@ -1216,7 +1220,6 @@ struct Frame {
   fits: bool,
   mismatch: Option<SuffixedMismatch>,
   missing_default: Option<MissingDefaultHit>,
-  interim: bool,
   root_default: Option<DefaultNode>,
   poisoned: bool,
   owned: bool,
@@ -1445,9 +1448,6 @@ enum Class {
   Map(MapTypes),
   /// Any other node against a named type: one row, its kind told by what the type takes.
   Leaf(Base),
-  /// A value coerced against a union or interface in a default-leaning position before Z4 Part 2 /
-  /// Z5 Part 2 gives it meaning: reported as `unknown-item`, one unresolved row.
-  Interim,
   /// A value lowering did not read: one unresolved row, and nothing said.
   Refused,
 }
@@ -1710,11 +1710,12 @@ enum Task {
   CloseVariant(CloseVariantTask),
 }
 
-/// An interface variant to give its inner value row: [`Task::CloseVariant`]'s payload.
+/// A union or interface variant to give its inner value row: [`Task::CloseVariant`]'s payload.
 #[derive(Clone, Copy)]
 pub(super) struct CloseVariantTask {
   pub(super) variant: ValueId,
   pub(super) member: TyId,
+  pub(super) index: Option<u32>,
   pub(super) from: usize,
 }
 
@@ -2071,6 +2072,8 @@ struct Coercion<'c, 'p, 'x> {
   /// Closed generic instantiations created by bare `= Impl` interface defaults during the walk,
   /// checked by `instantiations()` and rooted in `derived()`.
   bare_instantiations: Vec<(Location, DefId, TyId)>,
+  /// Cached flattened union views and operator-expression operand scans for U3.
+  unions: UnionState,
   /// Set while coercing a written value tree if a materialized typed form produced an open type.
   tree_saw_open_typed: bool,
 }
@@ -2701,8 +2704,7 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Reports, at `at`, a use `used` says begins the report with, that the value of the tree
   /// `tree`, written at `site`, does not fit `ty`, the type the use's type arguments give it: with
-  /// the site's code, labelled at the value (or `missing-default` / interim `unknown-item` when
-  /// applicable).
+  /// the site's code, labelled at the value (or `missing-default` when applicable).
   fn report_value(
     &mut self,
     at: Location,
@@ -2717,10 +2719,6 @@ impl<'p> Coercion<'_, 'p, '_> {
       ty: Some(ty),
       env,
     };
-    if self.defaults.interim_counts.contains(&key) {
-      self.unknown_interim(at);
-      return;
-    }
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
     };
@@ -3268,7 +3266,8 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// Normalized nullable environment key for `tree` when `has_typed_forms` is true and `env`
   /// belongs to `tree.owner`; `None` otherwise so plain GraphQL and untyped schemas share keys.
   pub(super) fn count_env(&mut self, tree: u32, env: Option<(TyId, DefId)>) -> Option<TyId> {
-    if !self.raw.has_typed_forms {
+    if !self.raw.has_typed_forms && !self.raw.has_field_defaults && self.raw.def_defaults.is_empty()
+    {
       return None;
     }
     let owner = self.raw.trees.get(tree as usize).and_then(|t| t.owner)?;
@@ -3415,9 +3414,6 @@ impl<'p> Coercion<'_, 'p, '_> {
           }
           if let Some(hit) = frame.missing_default {
             self.defaults.missing_defaults.insert(key, hit);
-          }
-          if frame.interim {
-            self.defaults.interim_counts.insert(key);
           }
         }
         if self.frames.is_empty() {
@@ -3573,7 +3569,6 @@ impl<'p> Coercion<'_, 'p, '_> {
       fits: true,
       mismatch: None,
       missing_default: None,
-      interim: false,
       root_default,
       poisoned: false,
       owned,
@@ -3841,6 +3836,17 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       return Ok(());
     }
+    if let Some(union_ty) = ty
+      && self.builder.ty_closed(union_ty)
+      && let Some(Shape::Named(u_def)) = self.builder.ty_shape(union_ty)
+      && self.builder.def_kind(u_def) == Some(DefKind::Union)
+    {
+      if self.union_takes_value(union_ty, leans) {
+        return self.count_union(node, union_ty, charged, judged, leans, root_default);
+      }
+      self.add_rows(1, charged)?;
+      return Ok(());
+    }
     match raw.kind {
       RawKind::Typed(raw_type) => {
         return self.count_typed(node, raw_type, ty, slot, charged, judged, leans);
@@ -3877,14 +3883,6 @@ impl<'p> Coercion<'_, 'p, '_> {
       // A value lowering refused is one row of its copy, and fits whatever the type.
       Class::NoValue | Class::Null | Class::Refused => {}
       Class::NotNull => self.misfit(),
-      Class::Interim => {
-        if let Some(frame) = self.frames.last_mut()
-          && frame.judged
-        {
-          frame.interim = true;
-          frame.fits = false;
-        }
-      }
       Class::Leaf(Base::Interface) => {
         if judged {
           if let (RawKind::Path(row), Some(iface_ty)) = (raw.kind, ty)
@@ -4980,8 +4978,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         Task::CloseVariant(CloseVariantTask {
           variant,
           member,
+          index,
           from,
-        }) => self.close_variant(variant, member, from),
+        }) => self.close_variant(variant, member, index, from),
       }
     }
     let value = self.items.get(base).copied();
@@ -5005,6 +5004,27 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
     };
+    if let Some(union_ty) = ty
+      && self.builder.ty_closed(union_ty)
+      && let Some(Shape::Named(u_def)) = self.builder.ty_shape(union_ty)
+      && self.builder.def_kind(u_def) == Some(DefKind::Union)
+    {
+      if self.union_takes_value(union_ty, mode.leans()) {
+        self.make_union(making, union_ty);
+        return;
+      }
+      let at = Location::new(tree.source, typed_span.unwrap_or(raw.span));
+      let id = self.push(at, mode, node);
+      self.builder.set_value_ty(id, union_ty);
+      if let Some(te) = typed {
+        self.builder.set_value_typed(id, te);
+      }
+      if !matches!(raw.kind, RawKind::Refused) {
+        self.literal(id, node, tree);
+        self.path(id, raw.kind);
+      }
+      return;
+    }
     match raw.kind {
       RawKind::Typed(raw_type) => {
         self.make_typed(making, raw_type);
@@ -5175,13 +5195,6 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       // Lowering refused it, and said why: the row stays unresolved, and holds nothing.
       Class::Refused => {}
-      // Z4 Part 1 interim: union- and interface-typed field defaults report `unknown-item` once
-      // per source and leave the value unresolved.
-      Class::Interim => {
-        if mode.written() {
-          self.unknown_interim(at);
-        }
-      }
     }
   }
 
@@ -6049,12 +6062,6 @@ impl<'p> Coercion<'_, 'p, '_> {
         Class::NoValue
       };
     }
-    if let Some(Shape::Named(def)) = builder.ty_shape(ty)
-      && builder.def_kind(def) == Some(DefKind::Union)
-      && (leans || self.union_fits_input(ty))
-    {
-      return Class::Interim;
-    }
     let class = match builder.ty_shape(ty) {
       Some(Shape::Named(def)) => match (self.base(def, ty, leans), kind) {
         (Some(Base::Object(def)), RawKind::Object(first)) => {
@@ -6182,55 +6189,6 @@ impl<'p> Coercion<'_, 'p, '_> {
       .get(def.get() as usize)
       .filter(|&&(_, at): &&(Primitive, DefId)| at == def)
       .map(|&(primitive, _): &(Primitive, DefId)| primitive)
-  }
-
-  /// Whether `ty` is a closed union whose flattened members are all input types (Z5 Part 1 RN3
-  /// interim check; removed in Part 2 when U3 coercion replaces `Class::Interim`).
-  fn union_fits_input(&self, root: TyId) -> bool {
-    let builder: &ModelBuilder = &*self.builder;
-    let mut stack: Vec<TyId> = vec![root];
-    let mut visited_unions: BTreeSet<DefId> = BTreeSet::new();
-    let mut saw_member = false;
-    while let Some(ty) = stack.pop() {
-      match builder.ty_shape(ty) {
-        Some(Shape::List(elem)) => stack.push(elem),
-        Some(Shape::Named(def)) => {
-          if builder.def_collection(def).is_some() {
-            stack.extend_from_slice(builder.ty_args(ty));
-          } else {
-            match builder.def_kind(def) {
-              Some(DefKind::Union) => {
-                if !visited_unions.insert(def) {
-                  continue;
-                }
-                let args = builder.ty_args(ty);
-                for &member in builder.def_union_members(def) {
-                  let Some(m_ty) = builder.occurrence(member).and_then(|occ| occ.ty) else {
-                    continue;
-                  };
-                  if builder.ty_closed(m_ty) {
-                    saw_member = true;
-                    stack.push(m_ty);
-                  } else if let Some(Shape::Param(TypeParamRef { def: pdef, index })) =
-                    builder.ty_shape(m_ty)
-                    && pdef == def
-                    && let Some(&arg) = args.get(index as usize)
-                  {
-                    saw_member = true;
-                    stack.push(arg);
-                  }
-                }
-              }
-              Some(DefKind::Object | DefKind::Interface) => return false,
-              Some(_) => saw_member = true,
-              None => return false,
-            }
-          }
-        }
-        Some(Shape::Param(_) | Shape::Unresolved) | None => return false,
-      }
-    }
-    saw_member
   }
 
   /// Whether `ty` is a custom scalar (not a collection, primitive, `string`, `id`, `bytes`,

@@ -1,0 +1,1259 @@
+//! Unions (§4.7, §4.5, §7.2–§7.3): generalized union members of any type, `union-member-non-null`,
+//! `union-cycle`, `mixed-union`, flattened `duplicate-union-member`, `[Z2]` pins, input/output
+//! union places (U2, RN3), U3 two-step coercion row by row, `ambiguous-union-value` with tailored
+//! hints, nested `VariantValue` (`index()` & `value()`), typed forms & `ID`/`id` (2N2), union
+//! defaults (D4), D8 fixed point through union defaults & `Ty::has_default()`, fill-by-position
+//! for input objects & OneOf (gate M3), all four union cells of §4.5's D10 exemptions table,
+//! union halves of RN6 tests (2M4 `2^53 + 1` against `f32 | u64`, 2M2 block/paren transparency,
+//! DC36 `META` in union default, RN2 custom scalar in block, 2N11 `char_from_string`, DC31
+//! disagreeing suffixed operands, DC18 shift RHS, `constant-enum-collision`), `max_value_steps`
+//! bound on wide unions, 2S4 `2^17` zero-recursion test under a union, and layer agreement.
+#![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
+
+use smear::{
+  analysis::graphqlx::{
+    Analysis, DefId, Diagnostic, DiagnosticKind, Layout, Limits, Model, Namespace, Options,
+    Package, PackageId, SourceFile, SourceId, Tier, TyId, ValueId, ValueKind, analyze,
+  },
+  diagnostic::{Diagnose, Location},
+  lexer::tokora::SimpleSpan,
+};
+
+const NO_QUERY_ROOT: &str = "smear::schema::missing-query-root-operation-type";
+const INVALID_DEFAULT: &str = "smear::schema::invalid-default-value";
+const INVALID_DIRECTIVE_ARG: &str = "smear::schema::invalid-directive-argument-value";
+const DUPLICATE_UNION_MEMBER: &str = "smear::schema::duplicate-union-member";
+const ARGUMENT_NOT_INPUT: &str = "smear::schema::argument-type-not-input-type";
+const FIELD_NOT_OUTPUT: &str = "smear::schema::field-type-not-output-type";
+const MISSING_REQUIRED_INPUT_FIELD: &str = "smear::schema::missing-required-input-object-field";
+
+const UNION_MEMBER_NON_NULL: &str = DiagnosticKind::UnionMemberNonNull.code().as_str();
+const UNION_CYCLE: &str = DiagnosticKind::UnionCycle.code().as_str();
+const MIXED_UNION: &str = DiagnosticKind::MixedUnion.code().as_str();
+const AMBIGUOUS_UNION: &str = DiagnosticKind::AmbiguousUnionValue.code().as_str();
+const MISSING_DEFAULT: &str = DiagnosticKind::MissingDefault.code().as_str();
+const PARAMETER_TYPED_DEFAULT: &str = DiagnosticKind::ParameterTypedDefault.code().as_str();
+const CONSTANT_ENUM_COLLISION: &str = DiagnosticKind::ConstantEnumCollision.code().as_str();
+const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
+const INVALID_CONSTANT_VALUE: &str = DiagnosticKind::InvalidConstantValue.code().as_str();
+const TYPEREF_MISUSE: &str = DiagnosticKind::TypeRefMisuse.code().as_str();
+const RESOURCE_LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
+const UNDEFINED_TYPE: &str = "smear::schema::undefined-type";
+
+fn analyze_text(text: &str) -> Analysis {
+  analyze_with_opts(text, &Limits::new(), &Options::new())
+}
+
+fn analyze_with_opts(text: &str, limits: &Limits, options: &Options) -> Analysis {
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("schema.graphqlx", text)]);
+  analyze(&root, &[], limits, options)
+}
+
+fn schema_file(analysis: &Analysis) -> SourceId {
+  let sources = analysis.sources();
+  analysis
+    .model()
+    .package(PackageId::new(3))
+    .sources()
+    .into_iter()
+    .find(|id: &SourceId| sources.source(*id).path() == "schema.graphqlx")
+    .expect("schema.graphqlx")
+}
+
+fn reported(analysis: &Analysis) -> Vec<&Diagnostic> {
+  analysis
+    .diagnostics()
+    .iter()
+    .filter(|d: &&Diagnostic| d.code().as_str() != NO_QUERY_ROOT)
+    .collect()
+}
+
+fn codes(analysis: &Analysis) -> Vec<&'static str> {
+  reported(analysis)
+    .into_iter()
+    .map(|d: &Diagnostic| d.code().as_str())
+    .collect()
+}
+
+fn after(source: SourceId, text: &str, before: &str, literal: &str) -> Location {
+  let written = format!("{before}{literal}");
+  let start = text
+    .find(written.as_str())
+    .unwrap_or_else(|| panic!("`{written}` not found in:\n{text}"))
+    + before.len();
+  Location::new(source.get(), SimpleSpan::new(start, start + literal.len()))
+}
+
+fn lookup_def(model: &Model, name: &str) -> DefId {
+  let canonical = format!("^::app::{name}");
+  model
+    .lookup(Namespace::Type, &canonical)
+    .unwrap_or_else(|| panic!("missing type `{canonical}`"))
+}
+
+fn def_default_val(model: &Model, name: &str) -> ValueId {
+  let def = lookup_def(model, name);
+  model
+    .def(def)
+    .default()
+    .unwrap_or_else(|| panic!("missing definition default on `{name}`"))
+}
+
+fn field_default_val(model: &Model, type_name: &str, field_name: &str) -> ValueId {
+  let def = lookup_def(model, type_name);
+  let member = model
+    .def(def)
+    .fields()
+    .into_iter()
+    .find(|&m| model.member(m).name() == field_name)
+    .unwrap_or_else(|| panic!("missing field `{field_name}` on `{type_name}`"));
+  model
+    .member(member)
+    .default()
+    .unwrap_or_else(|| panic!("missing default on `{type_name}.{field_name}`"))
+}
+
+fn field_ty(model: &Model, type_name: &str, field_name: &str) -> TyId {
+  let def = lookup_def(model, type_name);
+  let member = model
+    .def(def)
+    .fields()
+    .into_iter()
+    .find(|&m| model.member(m).name() == field_name)
+    .unwrap_or_else(|| panic!("missing field `{field_name}` on `{type_name}`"));
+  let te = model
+    .member(member)
+    .ty()
+    .unwrap_or_else(|| panic!("missing type on `{type_name}.{field_name}`"));
+  model.type_expr(te).ty()
+}
+
+fn arg_ty(model: &Model, type_name: &str, field_name: &str, arg_name: &str) -> TyId {
+  let def = lookup_def(model, type_name);
+  let field = model
+    .def(def)
+    .fields()
+    .into_iter()
+    .find(|&m| model.member(m).name() == field_name)
+    .unwrap_or_else(|| panic!("missing field `{field_name}` on `{type_name}`"));
+  let arg = model
+    .member(field)
+    .arguments()
+    .into_iter()
+    .find(|&a| model.member(a).name() == arg_name)
+    .unwrap_or_else(|| panic!("missing arg `{arg_name}` on `{type_name}.{field_name}`"));
+  let te = model
+    .member(arg)
+    .ty()
+    .unwrap_or_else(|| panic!("missing type on `{type_name}.{field_name}({arg_name})`"));
+  model.type_expr(te).ty()
+}
+
+fn variant_of(model: &Model, val: ValueId) -> (TyId, Option<u32>, Option<ValueId>) {
+  let ValueKind::Variant(var) = model.value(val).kind() else {
+    panic!(
+      "expected ValueKind::Variant, got {:?}",
+      model.value(val).kind()
+    );
+  };
+  (var.member(), var.index(), var.value())
+}
+
+// -----------------------------------------------------------------------------------------------
+// 1. Part 1: generalized union members, the three refusals, flattening, places (U1, U2, U6, [Z2])
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn part1_generalized_union_members_and_recursive_json() {
+  let src = r#"
+    union Json = string | f64 | bool | [Json] | HashMap<string, Json>
+    enum Color { RED GREEN }
+    type AliasStr = string
+    union Inner = i32 | Color
+    union Outer = Inner | AliasStr
+
+    type Query {
+      j: Json
+      o: Outer
+      accept_json(x: Json): Json
+      accept_outer(x: Outer): Outer
+    }
+  "#;
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+}
+
+#[test]
+fn part1_union_member_non_null_direct_alias_generic_and_derived() {
+  let src = r#"
+    type Req = i32!
+    union Direct = i32! | string
+    union ViaAlias = Req | string
+    union Either<A, B> = A | B
+    type Wrap<T> { x: Either<T, string> }
+
+    type Query {
+      d: Direct
+      a: ViaAlias
+      g: Either<i32!, string>
+      w: Wrap<i32!>
+    }
+  "#;
+  let analysis = analyze_text(src);
+  assert_eq!(
+    codes(&analysis),
+    [
+      UNION_MEMBER_NON_NULL,
+      UNION_MEMBER_NON_NULL,
+      UNION_MEMBER_NON_NULL,
+      UNION_MEMBER_NON_NULL,
+    ]
+  );
+
+  // Silent beside an unresolved member phase error.
+  let beside = "union U = Missing!\ntype Query { u: U }\n";
+  let analysis = analyze_text(beside);
+  assert_eq!(codes(&analysis), [UNDEFINED_TYPE]);
+}
+
+#[test]
+fn part1_union_cycle_direct_mutual_three_way_and_silent() {
+  let src = r#"
+    union SelfCyc = SelfCyc | i32
+    union M1 = M2 | string
+    union M2 = M1
+    union C1 = C2
+    union C2 = C3
+    union C3 = C1 | bool
+    type Query { s: SelfCyc  m: M1  c: C1 }
+  "#;
+  let analysis = analyze_text(src);
+  assert_eq!(codes(&analysis), [UNION_CYCLE, UNION_CYCLE, UNION_CYCLE]);
+
+  // Silent when a cycle contains an unresolved member? No, a direct cycle still fires; an
+  // unresolved member alone does not produce a spurious cycle.
+  let no_cyc = "union U = Missing | i32\ntype Query { u: U }\n";
+  let analysis = analyze_text(no_cyc);
+  assert_eq!(codes(&analysis), [UNDEFINED_TYPE]);
+}
+
+#[test]
+fn part1_mixed_union_direct_interface_and_nested() {
+  let src = r#"
+    type User { id: id! }
+    interface Node { id: id! }
+    input InA { x: i32 }
+    union OutU = User
+    union InU = InA
+
+    union MixObj = User | InA
+    union MixIface = Node | InA
+    union MixNested = OutU | InU
+
+    type Query { a: MixObj  b: MixIface  c: MixNested }
+  "#;
+  let analysis = analyze_text(src);
+  assert_eq!(codes(&analysis), [MIXED_UNION, MIXED_UNION, MIXED_UNION]);
+  for diag in reported(&analysis) {
+    assert!(diag.labels() >= 1, "expected secondary label: {diag}");
+  }
+
+  // Silent beside unresolved member.
+  let beside = "type User { id: id! }\nunion U = User | Missing\ntype Query { u: U }\n";
+  let analysis = analyze_text(beside);
+  assert_eq!(codes(&analysis), [UNDEFINED_TYPE]);
+}
+
+#[test]
+fn part1_flattened_duplicates_and_z2_generic_pins() {
+  let src = r#"
+    type User { id: id! }
+    type Post { title: string! }
+    union Inner = User | Post
+    union Outer = Inner | User
+    union Either<A, B> = A | B
+
+    type Query {
+      dup_flat: Outer
+      z2_ok: Either<User, Int>
+      z2_arg(x: Either<User, Int>): Int
+      z2_dup: Either<User, User>
+    }
+  "#;
+  let analysis = analyze_text(src);
+  let got = codes(&analysis);
+  assert!(
+    got.contains(&DUPLICATE_UNION_MEMBER),
+    "expected duplicate-union-member: {got:?}"
+  );
+  assert!(
+    got.contains(&ARGUMENT_NOT_INPUT),
+    "expected argument-type-not-input-type: {got:?}"
+  );
+  // Expect exactly 2 duplicate-union-member (Outer and Either<User, User>) + 1 argument-not-input.
+  let dup_count = got.iter().filter(|&&c| c == DUPLICATE_UNION_MEMBER).count();
+  let arg_count = got.iter().filter(|&&c| c == ARGUMENT_NOT_INPUT).count();
+  assert_eq!((dup_count, arg_count), (2, 1), "got: {got:?}");
+}
+
+#[test]
+fn part1_places_input_and_output_unions_and_typeref_reachability() {
+  let src = r#"
+    type User { id: id! }
+    input InA { x: i32 }
+    input Binding { t: TypeRef! }
+    union OutU = User | string
+    union InU = InA | string
+    union Pure = i32 | string
+    union HasRef = Binding | i32
+    union DirectRef = TypeRef | i32
+
+    directive @tag(v: Pure) on FIELD_DEFINITION
+    const C: Pure = 42
+
+    input Filter {
+      ok_in: InU
+      ok_pure: Pure
+      bad_out: OutU
+    }
+
+    type Query {
+      ok_out: OutU @tag(v: "hi")
+      ok_pure: Pure
+      bad_in: InU
+      ok_arg(a: InU, b: Pure): Int
+      bad_arg(a: OutU): Int
+      bad_ref_arg(a: HasRef): Int
+    }
+  "#;
+  let analysis = analyze_text(src);
+  let got = codes(&analysis);
+  assert_eq!(
+    got.iter().filter(|&&c| c == FIELD_NOT_OUTPUT).count(),
+    1,
+    "got: {got:?}"
+  );
+  assert_eq!(
+    got.iter().filter(|&&c| c == ARGUMENT_NOT_INPUT).count(),
+    1,
+    "got: {got:?}"
+  );
+  assert!(
+    got.contains(&"smear::schema::input-field-type-not-input-type"),
+    "got: {got:?}"
+  );
+  assert!(
+    got.contains(&TYPEREF_MISUSE),
+    "expected typeref-misuse through union: {got:?}"
+  );
+}
+
+// -----------------------------------------------------------------------------------------------
+// 2. Part 2: U3 Steps 0 and 1 (null, typed forms, nested Variants, interface members, 2N2, = A)
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn u3_step0_and_step1_typed_forms_nested_variants_interfaces_and_2n2() {
+  let src = r#"
+    interface Shape { area: i32! }
+    type Circle implements Shape { area: i32! = 1  r: i32! = 2 }
+    type Square { s: i32! = 3 }
+    union Inner = i32 | string
+    union Outer = Inner | bool
+    union IdOrStr = id | string
+    union ShapeOrSq = Shape | Square
+
+    type Query {
+      n: Outer = null
+      self_null: Outer = Outer(null)
+      self_val: Outer = Outer(true)
+      sub_union: Outer = Inner(42)
+      deep_leaf: Outer = i32(7)
+      id_upper: IdOrStr = ID("abc")
+      id_lower: IdOrStr = id("xyz")
+      iface_obj: ShapeOrSq = Circle { r: 5 }
+      iface_call: ShapeOrSq = Circle({ r: 6 })
+      iface_bare: ShapeOrSq = Circle
+      sq_bare: ShapeOrSq = Square
+    }
+  "#;
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+
+  // Step 0: null on nullable union.
+  assert!(matches!(
+    model.value(field_default_val(model, "Query", "n")).kind(),
+    ValueKind::Null
+  ));
+  assert!(matches!(
+    model
+      .value(field_default_val(model, "Query", "self_null"))
+      .kind(),
+    ValueKind::Null
+  ));
+
+  // Exact self `Outer(true)` -> Variant(bool, index: Some(1), value: Some(Bool(true))).
+  let (_, idx, inner) = variant_of(model, field_default_val(model, "Query", "self_val"));
+  assert_eq!(idx, Some(1));
+  assert!(matches!(
+    model.value(inner.unwrap()).kind(),
+    ValueKind::Boolean(true)
+  ));
+
+  // Nested sub-union `Inner(42)` -> Outer Variant(Inner, Some(0)) -> Inner Variant(i32, Some(0)) -> 42.
+  let (_, idx1, v1) = variant_of(model, field_default_val(model, "Query", "sub_union"));
+  assert_eq!(idx1, Some(0));
+  let (_, idx2, v2) = variant_of(model, v1.unwrap());
+  assert_eq!(idx2, Some(0));
+  assert!(matches!(model.value(v2.unwrap()).kind(), ValueKind::Int(_)));
+
+  // Deep leaf `i32(7)` produces the exact same nested Variant chain!
+  let (_, idx1, v1) = variant_of(model, field_default_val(model, "Query", "deep_leaf"));
+  assert_eq!(idx1, Some(0));
+  let (_, idx2, v2) = variant_of(model, v1.unwrap());
+  assert_eq!(idx2, Some(0));
+  assert!(matches!(model.value(v2.unwrap()).kind(), ValueKind::Int(_)));
+
+  // 2N2: both `ID("abc")` and `id("xyz")` choose `id` (index 0) against `id | string`.
+  for field in ["id_upper", "id_lower"] {
+    let (_, idx, v) = variant_of(model, field_default_val(model, "Query", field));
+    assert_eq!(idx, Some(0), "{field}");
+    assert!(matches!(
+      model.value(v.unwrap()).kind(),
+      ValueKind::String(_)
+    ));
+  }
+
+  // Interface member via typed object / typed value / bare path:
+  // Outer Variant(Shape, Some(0)) -> Inner Variant(Circle, None) -> Object / None.
+  for (field, expect_inner) in [
+    ("iface_obj", true),
+    ("iface_call", true),
+    ("iface_bare", false),
+  ] {
+    let (_, idx1, v1) = variant_of(model, field_default_val(model, "Query", field));
+    assert_eq!(idx1, Some(0), "{field}");
+    let (_, idx2, v2) = variant_of(model, v1.unwrap());
+    assert_eq!(
+      idx2, None,
+      "{field} inner interface variant has index() == None"
+    );
+    assert_eq!(v2.is_some(), expect_inner, "{field}");
+  }
+
+  // Bare member path `= Square` -> Variant(Square, Some(1), None) with path preserved.
+  let sq_val = field_default_val(model, "Query", "sq_bare");
+  let (_, idx, inner) = variant_of(model, sq_val);
+  assert_eq!(idx, Some(1));
+  assert_eq!(inner, None);
+  assert!(model.value(sq_val).path().is_some());
+}
+
+#[test]
+fn u3_step0_and_step1_refusals_and_ties() {
+  let src = r#"
+    interface I1 { a: i32! }
+    interface I2 { b: i32! }
+    type Both implements I1 & I2 { a: i32! = 1  b: i32! = 2 }
+    type RED { x: i32! = 1 }
+    enum Color { RED GREEN }
+    input InA { x: i32 = 1 }
+    input InB { y: i32 = 2 }
+    union U = i32 | string
+    type ReqU = U!
+    union AmbIface = I1 | I2
+    union TieMemberEnum = RED | Color = RED
+    union InU = InA | InB
+
+    type Query {
+      non_null_null: U! = null
+      member_null: U = i32(null)
+      non_null_ascr: U = ReqU(null)
+      not_a_member: U = bool(true)
+      amb_iface: AmbIface = Both { a: 1 b: 2 }
+      tie_in_field: TieMemberEnum = RED
+      non_lean_path(a: InU = InA): Int
+    }
+  "#;
+  let analysis = analyze_text(src);
+  let diags = reported(&analysis);
+  assert_eq!(
+    codes(&analysis),
+    [
+      AMBIGUOUS_UNION, // TieMemberEnum default = RED
+      INVALID_DEFAULT, // non_null_null
+      INVALID_DEFAULT, // member_null: i32(null)
+      INVALID_DEFAULT, // non_null_ascr: U!(null)
+      INVALID_DEFAULT, // not_a_member: bool(true)
+      AMBIGUOUS_UNION, // amb_iface: Both { ... }
+      AMBIGUOUS_UNION, // tie_in_field: RED
+      INVALID_DEFAULT, // non_lean_path: a: InU = InA
+    ],
+    "got: {diags:#?}"
+  );
+  // Tie hints distinguish definition-level (`const { RED {} }`) from field-level (`RED {}`).
+  assert!(
+    diags[0].to_string().contains("const { RED {} }"),
+    "{}",
+    diags[0]
+  );
+  assert!(diags[0].to_string().contains("Color::RED"), "{}", diags[0]);
+  assert!(diags[6].to_string().contains("RED {}"), "{}", diags[6]);
+  // Non-member refusal lists union members in help.
+  assert!(
+    diags[4].to_string().contains("`i32`, `string`"),
+    "{}",
+    diags[4]
+  );
+  // Non-leaning bare member path help (§4.5:797).
+  assert!(
+    diags[7].to_string().contains("InA { … }") || diags[7].to_string().contains("InA(…)"),
+    "{}",
+    diags[7]
+  );
+}
+
+// -----------------------------------------------------------------------------------------------
+// 3. Part 2: U3 Step 2 (exact table row by row) and Step 3 (coercion table row by row)
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn u3_step2_exact_matches_row_by_row() {
+  let src = r#"
+    enum Color { RED GREEN }
+    enum Traffic { RED YELLOW }
+    type Paint = Color
+    input InA { x: i32 = 1 }
+    input InB { y: i32 = 2 }
+    type ObjA { a: i32! = 1 }
+
+    union Ints = u8 | u16
+    union IntNz = u8 | NonZero<u8>
+    union Floats = f32 | f64
+    union Scalars = char | bool | string | bytes | id | i32
+    union Enums = Color | Traffic | i32
+    union Lists = [u8] | [u16]
+    union Sets = HashSet<u8> | HashSet<string>
+    union Maps = HashMap<string, u8> | HashMap<string, bool>
+    union SingleObj = ObjA | i32
+    union SingleIn = InA | i32
+
+    const C_U8: u8 = 7
+    const C_INTS: Ints = 9u16
+
+    type Query {
+      s_int: Ints = 1u8
+      s_int_nz: IntNz = 1u8
+      s_flt: Floats = 1.5f32
+      s_char: Scalars = 'a'
+      s_bytes: Scalars = const { b"ab" }
+      s_id: Scalars = const { i"7" }
+      s_bool: Scalars = true
+      s_str: Scalars = "hi"
+      s_const: Ints = C_U8
+      s_same_union_const: Ints = C_INTS
+      s_enum_bare: Enums = GREEN
+      s_enum_qual: Enums = Color::RED
+      s_enum_alias: Enums = Paint::RED
+      s_list: Lists = [1u8, 2u8]
+      s_set: Sets = set!{ 1u8 }
+      s_map: Maps = map!{ "k" => 1u8 }
+      s_obj: SingleObj = { a: 2 }
+      s_in(a: SingleIn = { x: 3 }): Int
+      # 2M2: block and parenthesis transparency
+      s_blk: Ints = const { 1u8 }
+      s_paren: Ints = const { (1u8) }
+      s_obj_blk: SingleObj = const { ({ a: 4 }) }
+    }
+  "#;
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_int")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_int_nz")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_flt")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_char")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_bytes")).1,
+    Some(3)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_id")).1,
+    Some(4)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_bool")).1,
+    Some(1)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_str")).1,
+    Some(2)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_const")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(
+      model,
+      field_default_val(model, "Query", "s_same_union_const")
+    )
+    .1,
+    Some(1)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_enum_bare")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_enum_qual")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_enum_alias")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_list")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_set")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_map")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_obj")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_blk")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_paren")).1,
+    Some(0)
+  );
+  assert_eq!(
+    variant_of(model, field_default_val(model, "Query", "s_obj_blk")).1,
+    Some(0)
+  );
+}
+
+#[test]
+fn u3_step2_ties_no_range_or_field_name_disambiguation_and_no_lone_list() {
+  let src = r#"
+    enum E1 { SHARED }
+    enum E2 { SHARED }
+    input InA { only_a: i32 = 1 }
+    input InB { only_b: i32 = 2 }
+    union Ints = u8 | u16
+    union Floats = f32 | f64
+    union Enums = E1 | E2
+    union Objs = InA | InB
+    union Lists = [i32] | [string]
+    union ListOrStr = [i32] | string
+
+    type Query {
+      # 300 overflows u8, yet still ties u8 | u16 (no numeric range disambiguation)
+      tie_int: Ints = 300
+      tie_expr: Ints = const { 200 + 100 }
+      tie_flt: Floats = 1.5
+      tie_enum: Enums = SHARED
+      # field name `only_a` does NOT disambiguate InA | InB
+      tie_obj(a: Objs = { only_a: 1 }): Int
+      tie_list: Lists = []
+      # U1: lone value never wraps into a list inside a union
+      no_lone: ListOrStr = 42
+    }
+  "#;
+  let analysis = analyze_text(src);
+  let diags = reported(&analysis);
+  assert_eq!(
+    codes(&analysis),
+    [
+      AMBIGUOUS_UNION, // tie_int
+      AMBIGUOUS_UNION, // tie_expr
+      AMBIGUOUS_UNION, // tie_flt
+      AMBIGUOUS_UNION, // tie_enum
+      AMBIGUOUS_UNION, // tie_obj
+      AMBIGUOUS_UNION, // tie_list
+      INVALID_DEFAULT, // no_lone
+    ],
+    "got: {diags:#?}"
+  );
+  assert!(diags[0].to_string().contains("suffix"), "{}", diags[0]);
+  assert!(diags[3].to_string().contains("E1::SHARED"), "{}", diags[3]);
+  assert!(diags[4].to_string().contains("InA"), "{}", diags[4]);
+  assert!(diags[5].to_string().contains("alias"), "{}", diags[5]);
+}
+
+#[test]
+fn u3_operators_rn7_dc18_dc31_and_constant_operand_category() {
+  let src = r#"
+    const K: u8 = 1
+    union Ints = u8 | u16
+    union IntOrStr = i32 | string
+    union BoolOrInt = bool | u8
+    union ShU = u8 | u32
+    union ShTie = i32 | u32
+    union ListInts = [u8] | [u16]
+
+    type Query {
+      ok_unsuff: IntOrStr = const { 1 + 2 }
+      ok_bool: BoolOrInt = const { !true }
+      ok_int_not: BoolOrInt = const { !0 }
+      ok_suff: Ints = const { 1u8 + 2 }
+      # DC18: shift RHS `3u32` does not type the outer expression or conflict with `1u8`
+      ok_shl: ShU = const { 1u8 << 3u32 }
+      tie_shl: ShTie = const { 1 << 3u32 }
+      # Constant operand contributes category only (no member selection)
+      tie_const_op: Ints = const { K + 2 }
+      # DC31: disagreeing suffixed operands -> invalid-operand at `2u16`, NOT a tie!
+      bad_dc31: Ints = const { 1u8 + 2u16 }
+      # RN7: operator expression inside an aggregate element
+      ok_list_expr: ListInts = const { [1u8 + 2] }
+    }
+  "#;
+  let analysis = analyze_text(src);
+  let schema = schema_file(&analysis);
+  let diags = reported(&analysis);
+  assert_eq!(
+    codes(&analysis),
+    [
+      AMBIGUOUS_UNION, // tie_shl
+      AMBIGUOUS_UNION, // tie_const_op
+      INVALID_OPERAND, // bad_dc31
+    ],
+    "got: {diags:#?}"
+  );
+  assert_eq!(
+    diags[2].primary(),
+    after(schema, src, "1u8 + ", "2u16"),
+    "DC31 primary span must point at second disagreeing operand"
+  );
+}
+
+#[test]
+fn u3_step3_coercions_2n11_rn2_dc36_and_2m4() {
+  let src = r#"
+    scalar Url
+    scalar Json
+    const HOME: Url = "https://example.com"
+    const META: Json = { a: 1 }
+    const BIG: u128 = 9007199254740993
+
+    type A { meta: Json }
+    type B { n: i32 }
+
+    union FltOrStr = f64 | string
+    union IdOrStr = id | string
+    union IdOrBool = id | bool
+    union BytesOrBool = bytes | bool
+    union IdOrBytes = id | bytes
+    union CharOrId = char | id
+    union UrlOrInt = Url | i32
+    union JsonOrInt = Json | i32
+    union NumBig = f32 | u64
+    union ListCoerce = [f64] | [string]
+    union Dc36 = A | B = const { A { meta: META } }
+
+    type Query {
+      c_int_flt: FltOrStr = 42
+      c_int_id: IdOrStr = 42
+      c_str_id: IdOrBool = "abc"
+      c_str_bytes: BytesOrBool = "abc"
+      c_char_id: CharOrId = "a"
+      c_url_out: UrlOrInt = "https://example.com"
+      c_url_const_blk: UrlOrInt = const { HOME }
+      c_url_typed_const_blk: UrlOrInt = const { Url(HOME) }
+      c_json_out: JsonOrInt = { x: 1 }
+      c_list: ListCoerce = [1, 2]
+      c_big: NumBig = BIG
+      c_dc36: Dc36!
+    }
+  "#;
+
+  // Test with BOTH `char_from_string` / `rounded_float_constants` off AND on (2N11, 2M4).
+  for flag in [false, true] {
+    let opts = Options::new()
+      .with_char_from_string(flag)
+      .with_rounded_float_constants(flag);
+    let analysis = analyze_with_opts(src, &Limits::new(), &opts);
+    assert!(
+      analysis.is_ok(),
+      "flag={flag}: {:?}",
+      analysis.diagnostics()
+    );
+    let model = analysis.model();
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_int_flt")).1,
+      Some(0)
+    );
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_int_id")).1,
+      Some(0)
+    );
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_str_id")).1,
+      Some(0)
+    );
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_str_bytes")).1,
+      Some(0)
+    );
+    // 2N11: `"a"` against `char | id` chooses `id` (index 1) both ways.
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_char_id")).1,
+      Some(1)
+    );
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_url_out")).1,
+      Some(0)
+    );
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_url_const_blk")).1,
+      Some(0)
+    );
+    assert_eq!(
+      variant_of(
+        model,
+        field_default_val(model, "Query", "c_url_typed_const_blk")
+      )
+      .1,
+      Some(0)
+    );
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_json_out")).1,
+      Some(0)
+    );
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_list")).1,
+      Some(0)
+    );
+    // 2M4: `2^53 + 1` against `f32 | u64` chooses `u64` (index 1) both ways.
+    assert_eq!(
+      variant_of(model, field_default_val(model, "Query", "c_big")).1,
+      Some(1)
+    );
+  }
+
+  // RN2: inside a block, a literal never fits a custom scalar member (site refusal, NOT
+  // choosing `Url` and then `invalid-operand`). Also `id | bytes` tie hints outside vs in block.
+  let rn2_and_ties = r#"
+    scalar Url
+    union UrlOrInt = Url | i32
+    union IdOrBytes = id | bytes
+    type Query {
+      rn2_lit_blk: UrlOrInt = const { "https://example.com" }
+      rn2_typed_lit_blk: UrlOrInt = const { Url("https://example.com") }
+      tie_id_bytes_out: IdOrBytes = "abc"
+      tie_id_bytes_blk: IdOrBytes = const { "abc" }
+    }
+  "#;
+  let analysis = analyze_text(rn2_and_ties);
+  let diags = reported(&analysis);
+  assert_eq!(
+    codes(&analysis),
+    [
+      INVALID_DEFAULT, // RN2: no member matched in block
+      INVALID_OPERAND, // explicit `Url("...")` in block chooses Url then refuses block literal
+      AMBIGUOUS_UNION, // tie_id_bytes_out
+      AMBIGUOUS_UNION, // tie_id_bytes_blk
+    ],
+    "got: {diags:#?}"
+  );
+  assert!(diags[2].to_string().contains("ID"), "{}", diags[2]);
+  assert!(diags[3].to_string().contains("i\"…\""), "{}", diags[3]);
+}
+
+#[test]
+fn constant_enum_collision_union_half() {
+  let src = r#"
+    const RED: i32 = 1
+    enum Color { RED GREEN }
+    union U = Color | i32
+    directive @d(x: U) on FIELD_DEFINITION
+
+    type Query {
+      f: U = RED
+      g(a: U = RED): Int @d(x: RED)
+    }
+  "#;
+  let analysis = analyze_text(src);
+  assert_eq!(
+    codes(&analysis),
+    [
+      CONSTANT_ENUM_COLLISION,
+      CONSTANT_ENUM_COLLISION,
+      CONSTANT_ENUM_COLLISION,
+    ]
+  );
+
+  // Constant of union type itself also triggers `constant-enum-collision` on bare colliding name.
+  let in_const = r#"
+    const RED: i32 = 1
+    enum Color { RED GREEN }
+    union U = Color | i32
+    const BAD: U = RED
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(in_const);
+  assert_eq!(codes(&analysis), [CONSTANT_ENUM_COLLISION]);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 4. Part 2: D8 rows through union defaults & Ty::has_default() (§7.2, §7.3, DC33)
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn d8_through_union_defaults_and_ty_has_default() {
+  // Row 1: `union Subject = User | Profile = User` where `User` has a field `subject: Subject!`.
+  let row1 = r#"
+    type User { subject: Subject! }
+    type Profile { bio: string! }
+    union Subject = User | Profile = User
+    type Query { s: Subject!  u: User!  p: Profile! }
+  "#;
+  let analysis = analyze_text(row1);
+  let diags = reported(&analysis);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT], "got: {diags:#?}");
+  assert!(
+    diags[0].to_string().contains("needs itself"),
+    "expected cycle chain help, got: {}",
+    diags[0]
+  );
+  let model = analysis.model();
+  assert!(!model.ty(field_ty(model, "Query", "s")).has_default());
+  assert!(!model.ty(field_ty(model, "Query", "u")).has_default());
+  assert!(model.ty(field_ty(model, "Query", "p")).has_default());
+
+  // Row 2: `union U = A | B = A` where `type A { next: U! }` (cyclic) vs `type A { x: i32! }` (ok).
+  let row2_cyc = r#"
+    type A { next: U! }
+    type B { x: i32! }
+    union U = A | B = A
+    type Query { u: U!  a: A!  b: B! }
+  "#;
+  let analysis = analyze_text(row2_cyc);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
+  assert!(reported(&analysis)[0].to_string().contains("needs itself"));
+  let model = analysis.model();
+  assert!(!model.ty(field_ty(model, "Query", "u")).has_default());
+  assert!(!model.ty(field_ty(model, "Query", "a")).has_default());
+  assert!(model.ty(field_ty(model, "Query", "b")).has_default());
+
+  let row2_ok = r#"
+    type A { x: i32! }
+    type B { id: id! }
+    union U = A | B = A
+    type Query { u: U!  a: A!  b: B! }
+  "#;
+  let analysis = analyze_text(row2_ok);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+  assert!(model.ty(field_ty(model, "Query", "u")).has_default());
+  assert!(model.ty(field_ty(model, "Query", "a")).has_default());
+  assert!(!model.ty(field_ty(model, "Query", "b")).has_default());
+
+  // Row 3: `union U = A | B = const { A {} }` where `type A { next: U! }` (cyclic through block).
+  let row3_cyc = r#"
+    type A { next: U! }
+    type B { x: i32! }
+    union U = A | B = const { A {} }
+    type Query { u: U!  a: A! }
+  "#;
+  let analysis = analyze_text(row3_cyc);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
+  assert!(reported(&analysis)[0].to_string().contains("needs itself"));
+  let model = analysis.model();
+  assert!(!model.ty(field_ty(model, "Query", "u")).has_default());
+  assert!(!model.ty(field_ty(model, "Query", "a")).has_default());
+
+  // Union with NO default has `has_default() == false` when non-null, `true` when nullable.
+  let no_def = r#"
+    type A { x: i32! }
+    union NoDef = A | i32
+    type Query { req: NoDef!  opt: NoDef }
+  "#;
+  let analysis = analyze_text(no_def);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+  assert!(!model.ty(field_ty(model, "Query", "req")).has_default());
+  assert!(model.ty(field_ty(model, "Query", "opt")).has_default());
+}
+
+// -----------------------------------------------------------------------------------------------
+// 5. Part 2: fill-by-position for input objects and OneOf in union defaults (gate M3)
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn fill_by_position_for_input_object_and_oneof_in_union() {
+  // 1. `union In = InA | InB = const { InA {} }` with `input InA { x: i32! }`:
+  //    accepted because a union's own default leans on types' defaults; its `Object` row holds 0 entries.
+  let ok_lean = r#"
+    input InA { x: i32! }
+    input InB { y: string! }
+    union In = InA | InB = const { InA {} }
+    type Query { f(a: In!): Int }
+  "#;
+  let analysis = analyze_text(ok_lean);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+  let def_val = def_default_val(model, "In");
+  let (_, idx, inner) = variant_of(model, def_val);
+  assert_eq!(idx, Some(0));
+  let ValueKind::Object(entries) = model.value(inner.unwrap()).kind() else {
+    panic!("expected Object");
+  };
+  assert_eq!(
+    entries.len(),
+    0,
+    "default-leaning fill leaves omitted fields uncopied"
+  );
+  assert!(model.ty(arg_ty(model, "Query", "f", "a")).has_default());
+
+  // 2. `f(a: In = InA {})` is in an argument default (does NOT lean): missing required field!
+  let bad_arg = r#"
+    input InA { x: i32! }
+    input InB { y: string! }
+    union In = InA | InB
+    type Query { f(a: In = InA {}): Int }
+  "#;
+  let analysis = analyze_text(bad_arg);
+  assert_eq!(codes(&analysis), [MISSING_REQUIRED_INPUT_FIELD]);
+
+  // 3. OneOf input object in a union's own default still requires writing exactly one field!
+  let oneof_bad = r#"
+    input Pick @oneOf { a: i32  b: string }
+    input Other { x: i32! }
+    union U = Pick | Other = const { Pick {} }
+    type Query { f(u: U): Int }
+  "#;
+  let analysis = analyze_text(oneof_bad);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+
+  let oneof_ok = r#"
+    input Pick @oneOf { a: i32  b: string }
+    input Other { x: i32! }
+    union U = Pick | Other = const { Pick { a: 1 } }
+    type Query { f(u: U!): Int }
+  "#;
+  let analysis = analyze_text(oneof_ok);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+}
+
+// -----------------------------------------------------------------------------------------------
+// 6. Part 2: all four union cells of §4.5's D10 table of exemptions
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn d10_four_union_exemption_cells() {
+  // Cell 1 (exempt): `union Maybe<T> = T | Nothing = const { Nothing {} }` — closed member named.
+  let cell1 = r#"
+    type Nothing { ok: bool! = true }
+    union Maybe<T> = T | Nothing = const { Nothing {} }
+    type Query { m: Maybe<id>! }
+  "#;
+  let analysis = analyze_text(cell1);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  assert!(
+    analysis
+      .model()
+      .ty(field_ty(analysis.model(), "Query", "m"))
+      .has_default()
+  );
+
+  // Cell 2 (NOT exempt): `union Maybe<T> = T | Nothing = 5` — open member, value names no member.
+  let cell2 = r#"
+    type Nothing { ok: bool! = true }
+    union Maybe<T> = T | Nothing = 5
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(cell2);
+  assert_eq!(codes(&analysis), [PARAMETER_TYPED_DEFAULT]);
+
+  // Cell 3 (exempt): `union Either<A, B> = A | B = A` — bare parameter member path writes nothing at A.
+  // Accepted at the definition; checked at each closed instantiation (ok for i32, missing-default for id).
+  let cell3 = r#"
+    union Either<A, B> = A | B = A
+    type Query {
+      ok_e: Either<i32, string>!
+      bad_e: Either<id, string>!
+    }
+  "#;
+  let analysis = analyze_text(cell3);
+  let diags = reported(&analysis);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT], "got: {diags:#?}");
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    diags[0].primary(),
+    after(schema, cell3, "bad_e: ", "Either<id, string>!"),
+  );
+  let model = analysis.model();
+  assert!(model.ty(field_ty(model, "Query", "ok_e")).has_default());
+  assert!(!model.ty(field_ty(model, "Query", "bad_e")).has_default());
+
+  // Cell 4 (NOT exempt): `union Either<A, B> = A | B = const { A { x: 1 } }` — open typed form.
+  let cell4 = r#"
+    union Either<A, B> = A | B = const { A { x: 1 } }
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(cell4);
+  assert_eq!(codes(&analysis), [PARAMETER_TYPED_DEFAULT]);
+
+  // Cell 2 with default type parameter `T = i32`: judged under default type args and accepted!
+  let cell2_defaulted = r#"
+    type Nothing { ok: bool! = true }
+    union Maybe<T = i32> = T | Nothing = 5
+    type Query {
+      ok_m: Maybe<i32>
+      bad_m: Maybe<string>
+    }
+  "#;
+  let analysis = analyze_text(cell2_defaulted);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 7. Part 2: wide union bounded by `Limits::max_value_steps` & constant / directive uses
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn wide_union_is_bounded_by_max_value_steps() {
+  let mut src = String::from("union Wide = ");
+  for i in 0..40 {
+    if i > 0 {
+      src.push_str(" | ");
+    }
+    src.push_str(&format!("M{i}"));
+  }
+  src.push('\n');
+  for i in 0..40 {
+    src.push_str(&format!("type M{i} {{ v: i32! = {i} }}\n"));
+  }
+  src.push_str("type Query { w: Wide = 1 }\n");
+
+  let limits = Limits::new().with_max_value_steps(10);
+  let analysis = analyze_with_opts(&src, &limits, &Options::new());
+  assert_eq!(codes(&analysis), [RESOURCE_LIMIT]);
+}
+
+#[test]
+fn union_in_constants_and_directives() {
+  let src = r#"
+    input InA { x: i32 = 1 }
+    input InB { y: string = "b" }
+    union Val = i32 | string | InA | InB
+    directive @meta(v: Val = InA { x: 2 }) on FIELD_DEFINITION
+
+    const C_OBJ: Val = const { InA { x: 10 } }
+    const C_BAD: Val = true
+
+    type Query {
+      ok_default: i32 @meta
+      ok_const: i32 @meta(v: C_OBJ)
+      ok_lit: i32 @meta(v: "hi")
+      bad_arg: i32 @meta(v: false)
+    }
+  "#;
+  let analysis = analyze_text(src);
+  assert_eq!(
+    codes(&analysis),
+    [INVALID_CONSTANT_VALUE, INVALID_DIRECTIVE_ARG]
+  );
+}
+
+// -----------------------------------------------------------------------------------------------
+// 8. Part 2: 2S4 zero-recursion 2^17 operator chain under a union on a 2 MiB thread
+// -----------------------------------------------------------------------------------------------
+
+#[cfg(feature = "std")]
+#[test]
+fn non_recursive_2_pow_17_operator_chain_under_union_all_modes() {
+  use smear::analysis::graphqlx::IntegerArithmetic;
+
+  const OPS: usize = 1 << 17;
+  let mut src = String::with_capacity(OPS * 2 + 128);
+  src.push_str("union NumOrStr = i64 | string\ntype Query {\n  v: NumOrStr = const { 1");
+  for _ in 0..OPS {
+    src.push_str("+1");
+  }
+  src.push_str(" }\n}\n");
+
+  for mode in [
+    IntegerArithmetic::FinalValue,
+    IntegerArithmetic::EveryStep,
+    IntegerArithmetic::Rust,
+  ] {
+    let text = src.clone();
+    let handle = std::thread::Builder::new()
+      .name(format!("z5-2s4-{mode:?}"))
+      .stack_size(2 * 1024 * 1024)
+      .spawn(move || {
+        let limits = Limits::new()
+          .with_max_expression_steps(4_000_000)
+          .with_max_value_steps(4_000_000);
+        let options = Options::new().with_integer_arithmetic(mode);
+        let analysis = analyze_with_opts(&text, &limits, &options);
+        assert!(analysis.is_ok(), "{mode:?}: {:?}", analysis.diagnostics());
+        let model = analysis.model();
+        let val = field_default_val(model, "Query", "v");
+        let (_, idx, inner) = variant_of(model, val);
+        assert_eq!(idx, Some(0));
+        assert!(model.value(inner.unwrap()).expr().is_some());
+      })
+      .expect("spawn 2 MiB thread");
+    handle
+      .join()
+      .expect("2 MiB thread panicked or overflowed stack");
+  }
+}
+
+// -----------------------------------------------------------------------------------------------
+// 9. Layer agreement (Syntactic vs Lossless)
+// -----------------------------------------------------------------------------------------------
+
+#[cfg(all(feature = "rowan_0_17", feature = "std"))]
+#[test]
+fn both_parser_layers_produce_identical_union_models_and_diagnostics() {
+  use smear::{analysis::graphqlx::analyze_with, parser::graphqlx::Lossless};
+
+  for text in [
+    "type A { x: i32! }\ntype B { y: string! }\nunion U = A | B = A\ntype Query { u: U! = const { A { x: 1 } } }\n",
+    "union Inner = i32 | string\nunion Outer = Inner | bool = Inner(42)\ntype Query { o: Outer! }\n",
+    "union Ints = u8 | u16\ntype Query { a: Ints = 300  b: Ints = const { 1u8 + 2u16 } }\n",
+    "union Bad = i32! | Bad\ntype Query { b: Bad }\n",
+    "union Either<A, B> = A | B = A\ntype Query { ok: Either<i32, string>!  bad: Either<id, string>! }\n",
+  ] {
+    let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+      .with_files([SourceFile::new("schema.graphqlx", text)]);
+    let syntactic = analyze(&root, &[], &Limits::new(), &Options::new());
+    let (lossless, _) = analyze_with(
+      &Lossless::new(),
+      &root,
+      &[],
+      &Limits::new(),
+      &Options::new(),
+    );
+    assert_eq!(lossless, syntactic, "{text:?}");
+  }
+}

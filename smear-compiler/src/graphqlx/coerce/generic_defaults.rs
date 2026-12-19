@@ -194,7 +194,7 @@ impl Coercion<'_, '_, '_> {
     if self.whole_null(tree, Some(ty)) {
       return;
     }
-    if self.is_d10_exempt(tree, ty) {
+    if self.is_d10_exempt(tree, ty, site.leans()) {
       return;
     }
 
@@ -255,7 +255,7 @@ impl Coercion<'_, '_, '_> {
       return;
     }
 
-    let env = if self.raw.has_typed_forms || matches!(site, Site::TypeDefault) {
+    let env = if self.raw.has_typed_forms || site.leans() {
       let param_count = self.builder.type_param_count(owner);
       let mut args: Vec<TyId> = Vec::with_capacity(param_count as usize);
       for i in 0..param_count {
@@ -313,9 +313,9 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Iterative D10 exemption predicate (§4.5:866–878): returns `true` iff no literal in `tree`
-  /// stands at a type parameter (including through lists, sets, maps, blocks, parentheses, and
-  /// custom non-collection scalars per DC25).
-  fn is_d10_exempt(&mut self, tree: u32, root_ty: TyId) -> bool {
+  /// stands at a type parameter (including through lists, sets, maps, unions, blocks, parentheses,
+  /// and custom non-collection scalars per DC25).
+  fn is_d10_exempt(&mut self, tree: u32, root_ty: TyId, leans: bool) -> bool {
     let Some(raw_tree) = self.raw.trees.get(tree as usize).copied() else {
       return true;
     };
@@ -427,7 +427,17 @@ impl Coercion<'_, '_, '_> {
             }
             continue;
           }
-          // Objects, input objects, interfaces, `NonZero`, enums, unions: only `null` at a
+          if self.builder.def_kind(def) == Some(DefKind::Union) {
+            match self.check_open_union_d10(node, raw, cur_ty, raw_tree, leans) {
+              Some(Some((next_node, next_ty))) => {
+                stack.push((next_node, next_ty));
+                continue;
+              }
+              Some(None) => continue,
+              None => return false,
+            }
+          }
+          // Objects, input objects, interfaces, `NonZero`, enums: only `null` at a
           // nullable type is independent of the type parameters; object literals and open typed
           // forms are not read into (§4.5:878).
           if matches!(raw.kind, RawKind::Null) && !self.builder.ty_non_null(cur_ty) {
@@ -442,7 +452,7 @@ impl Coercion<'_, '_, '_> {
 
   /// Whether any `RawKind::Typed` or `RawKind::TypedObject` in `start..end` resolves to an open
   /// type.
-  fn subtree_has_open_typed(&mut self, start: u32, end: u32, tree: RawTree) -> bool {
+  pub(super) fn subtree_has_open_typed(&mut self, start: u32, end: u32, tree: RawTree) -> bool {
     for node in start..end {
       let rt = match self.kind(node) {
         RawKind::Typed(rt) => Some(rt),
@@ -773,10 +783,6 @@ impl Coercion<'_, '_, '_> {
     key: CountKey,
     site: Site,
   ) {
-    if self.defaults.interim_counts.contains(&key) {
-      self.unknown_interim(at);
-      return;
-    }
     if let Some(hit) = self.defaults.missing_defaults.get(&key).copied() {
       let kind = DiagnosticKind::MissingDefault;
       let def_name = Excerpt(self.builder.def_name(hit.def));

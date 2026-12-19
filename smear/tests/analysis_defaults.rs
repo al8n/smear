@@ -6,7 +6,7 @@
 //! `const { … }` block and parenthesis transparency (2M2), `missing-default` with self-cycle
 //! chains and growing-definition help, DC33 part 1 & part 2 fixtures, parameter-typed defaults
 //! (D9, D10, gate S1, §4.5:880 empties-alone coercion, `parameter-typed-default`), generics and
-//! derived instantiations (D11), Z5 union interim refusal, layer agreement, deep non-recursive
+//! derived instantiations (D11), union field defaults, layer agreement, deep non-recursive
 //! traversal (incl. 2S4), and permutation determinism.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
@@ -30,7 +30,6 @@ const ARGUMENT_NOT_INPUT: &str = "smear::schema::argument-type-not-input-type";
 
 const MISSING_DEFAULT: &str = DiagnosticKind::MissingDefault.code().as_str();
 const PARAMETER_TYPED_DEFAULT: &str = DiagnosticKind::ParameterTypedDefault.code().as_str();
-const UNKNOWN_ITEM: &str = DiagnosticKind::UnknownItem.code().as_str();
 const WIDTH_OVERFLOW: &str = DiagnosticKind::WidthOverflow.code().as_str();
 const ARITHMETIC_OVERFLOW: &str = DiagnosticKind::ArithmeticOverflow.code().as_str();
 const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
@@ -970,11 +969,11 @@ fn growing_generic_derived_instantiation_has_no_default_and_explains_why() {
 }
 
 // -----------------------------------------------------------------------------------------------
-// 6. Z5 interim: union-typed output field defaults
+// 6. Union-typed output field defaults (coerced in Z5)
 // -----------------------------------------------------------------------------------------------
 
 #[test]
-fn union_field_defaults_are_interim_unknown_item() {
+fn union_field_defaults_are_coerced() {
   for text in [
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = A }\n",
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = null }\n",
@@ -982,8 +981,7 @@ fn union_field_defaults_are_interim_unknown_item() {
     "type A { x: i32! }\nunion U = A\ntype Box<T = A> { v: T = {} }\ntype Query { b: Box<U> }\n",
   ] {
     let analysis = analyze_text(text);
-    assert_eq!(codes(&analysis), [UNKNOWN_ITEM], "{text}");
-    assert!(!analysis.is_ok(), "{text}");
+    assert!(analysis.is_ok(), "{text}: {:?}", analysis.diagnostics());
   }
 
   // Empty list of unions and null list of unions are accepted.
