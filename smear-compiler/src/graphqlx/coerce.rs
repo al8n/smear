@@ -6049,9 +6049,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         Class::NoValue
       };
     }
-    if leans
-      && let Some(Shape::Named(def)) = builder.ty_shape(ty)
+    if let Some(Shape::Named(def)) = builder.ty_shape(ty)
       && builder.def_kind(def) == Some(DefKind::Union)
+      && (leans || self.union_fits_input(ty))
     {
       return Class::Interim;
     }
@@ -6182,6 +6182,55 @@ impl<'p> Coercion<'_, 'p, '_> {
       .get(def.get() as usize)
       .filter(|&&(_, at): &&(Primitive, DefId)| at == def)
       .map(|&(primitive, _): &(Primitive, DefId)| primitive)
+  }
+
+  /// Whether `ty` is a closed union whose flattened members are all input types (Z5 Part 1 RN3
+  /// interim check; removed in Part 2 when U3 coercion replaces `Class::Interim`).
+  fn union_fits_input(&self, root: TyId) -> bool {
+    let builder: &ModelBuilder = &*self.builder;
+    let mut stack: Vec<TyId> = vec![root];
+    let mut visited_unions: BTreeSet<DefId> = BTreeSet::new();
+    let mut saw_member = false;
+    while let Some(ty) = stack.pop() {
+      match builder.ty_shape(ty) {
+        Some(Shape::List(elem)) => stack.push(elem),
+        Some(Shape::Named(def)) => {
+          if builder.def_collection(def).is_some() {
+            stack.extend_from_slice(builder.ty_args(ty));
+          } else {
+            match builder.def_kind(def) {
+              Some(DefKind::Union) => {
+                if !visited_unions.insert(def) {
+                  continue;
+                }
+                let args = builder.ty_args(ty);
+                for &member in builder.def_union_members(def) {
+                  let Some(m_ty) = builder.occurrence(member).and_then(|occ| occ.ty) else {
+                    continue;
+                  };
+                  if builder.ty_closed(m_ty) {
+                    saw_member = true;
+                    stack.push(m_ty);
+                  } else if let Some(Shape::Param(TypeParamRef { def: pdef, index })) =
+                    builder.ty_shape(m_ty)
+                    && pdef == def
+                    && let Some(&arg) = args.get(index as usize)
+                  {
+                    saw_member = true;
+                    stack.push(arg);
+                  }
+                }
+              }
+              Some(DefKind::Object | DefKind::Interface) => return false,
+              Some(_) => saw_member = true,
+              None => return false,
+            }
+          }
+        }
+        Some(Shape::Param(_) | Shape::Unresolved) | None => return false,
+      }
+    }
+    saw_member
   }
 
   /// Whether `ty` is a custom scalar (not a collection, primitive, `string`, `id`, `bytes`,

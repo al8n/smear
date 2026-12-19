@@ -397,22 +397,9 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Reads a union member that is a path written with no `!`, as a path with type arguments. A
-  /// list member, or a member written with `!`, has no meaning yet: it is noted, and nothing of it
-  /// is read.
+  /// Reads a union member type (a named type, instantiation, type parameter, list, or alias).
   fn union_member<S: AsRef<[u8]>>(&mut self, member: &Type<S>) {
-    if let Type::Path(path) = member
-      && !path.required()
-    {
-      self.path(path.path());
-      if let Some(arguments) = path.type_generics() {
-        for argument in arguments.params() {
-          self.ty(argument);
-        }
-      }
-    } else {
-      self.form(*member.span());
-    }
+    self.ty(member);
   }
 
   /// Reads a type and every type it nests.

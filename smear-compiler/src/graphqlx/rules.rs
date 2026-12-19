@@ -103,7 +103,7 @@ mod specified_by_on_built_in_scalar;
 mod tier_violation;
 mod type_ref_misuse;
 mod unbounded_instantiation;
-mod union_member_not_object;
+mod union_members;
 mod unsupported_directive_location;
 
 use self::{
@@ -127,7 +127,7 @@ use self::{
   self_referential_directive::SelfReferentialDirective,
   shared_root_operation_type::SharedRootOperationType,
   specified_by_on_built_in_scalar::SpecifiedByOnBuiltInScalar, tier_violation::TierViolation,
-  type_ref_misuse::TypeRefMisuse, union_member_not_object::UnionMemberNotObject,
+  type_ref_misuse::TypeRefMisuse, union_members::UnionMembers,
   unsupported_directive_location::UnsupportedDirectiveLocation,
 };
 use super::{
@@ -494,8 +494,11 @@ rule_set! {
       => [super::code::schema::IMPLEMENTS_NON_INTERFACE],
     self_implementing_interface: SelfImplementingInterface
       => [super::code::schema::SELF_IMPLEMENTING_INTERFACE],
-    union_member_not_object: UnionMemberNotObject
-      => [super::code::schema::UNION_MEMBER_NOT_OBJECT],
+    union_members: UnionMembers => [
+      super::DiagnosticKind::UnionMemberNonNull.code(),
+      super::DiagnosticKind::UnionCycle.code(),
+      super::DiagnosticKind::MixedUnion.code(),
+    ],
     deprecated_required: DeprecatedRequired => [
       super::code::schema::DEPRECATED_REQUIRED_ARGUMENT,
       super::code::schema::DEPRECATED_REQUIRED_INPUT_FIELD,

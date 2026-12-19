@@ -178,10 +178,12 @@ pub(crate) enum Place {
   /// The whole type, written nullable, of a deprecated input field with no default, which takes a
   /// nullable type.
   DeprecatedInputField,
+  /// The whole type, written nullable, of a union member, which takes a nullable type.
+  UnionMember,
 }
 
 /// How many places there are: the witnesses a slot keeps.
-const PLACES: usize = 8;
+const PLACES: usize = 9;
 
 impl Place {
   /// Its index among the places.
@@ -195,6 +197,7 @@ impl Place {
       Self::OneOfField => 5,
       Self::DeprecatedArgument => 6,
       Self::DeprecatedInputField => 7,
+      Self::UnionMember => 8,
     }
   }
 
@@ -203,12 +206,12 @@ impl Place {
   const fn whole(self) -> bool {
     matches!(
       self,
-      Self::OneOfField | Self::DeprecatedArgument | Self::DeprecatedInputField
+      Self::OneOfField | Self::DeprecatedArgument | Self::DeprecatedInputField | Self::UnionMember
     )
   }
 
   /// Its bit in a set of places.
-  const fn bit(self) -> u8 {
+  const fn bit(self) -> u16 {
     1 << self.index()
   }
 }
@@ -228,8 +231,11 @@ pub(crate) struct Positions {
   /// For each slot, and each place in turn, the member whose type the place came from, when the
   /// root it came from is a member's type.
   origins: Vec<Option<MemberId>>,
-  /// For each slot, whether a value of its definition, an input object, holds a value of its
-  /// argument.
+  /// For each slot, and each place in turn, the union and member occurrence the place came from,
+  /// when the root it came from is a union member.
+  union_origins: Vec<Option<(DefId, TypeExprId)>>,
+  /// For each slot, whether a value of its definition (an input object or a union) holds a value
+  /// of its argument.
   held: Vec<bool>,
   /// Each place that takes a nullable type that reached a collection's key or element, nullable,
   /// which stands in none of them.
@@ -258,6 +264,8 @@ pub(crate) struct Mistake {
   pub(crate) at: Location,
   /// The member whose type the place came from.
   pub(crate) member: Option<MemberId>,
+  /// The union and member occurrence the place came from, for [`Place::UnionMember`].
+  pub(crate) union_member: Option<(DefId, TypeExprId)>,
   /// Where that member applies `@deprecated`, its first, when it is a deprecated member with no
   /// default: kept when the member is looked at, so that no report reads its applications.
   pub(crate) deprecated: Option<Location>,
@@ -269,11 +277,13 @@ impl Positions {
   pub(crate) fn of(model: &Model, sources: &SourceMap) -> Self {
     let base = bases(model);
     let slots = base.last().copied().unwrap_or(0);
-    let held = containment(model, &base);
+    let held = containment(model, &base, true);
+    let union_held = containment(model, &base, false);
     let keys = key_slots(model, &base);
     let mut graph = Graph {
       base: &base,
       keys: &keys,
+      union_held: &union_held,
       slots,
       types: BTreeMap::new(),
       edges: Vec::new(),
@@ -290,12 +300,14 @@ impl Positions {
     let Spreading {
       witnesses,
       members: origins,
+      union_origins,
       forced,
     } = graph.spread(&held);
     Self {
       base,
       witnesses,
       origins,
+      union_origins,
       held,
       forced,
     }
@@ -310,6 +322,21 @@ impl Positions {
       .checked_mul(PLACES)?
       .checked_add(place.index())?;
     self.origins.get(at).copied().flatten()
+  }
+
+  /// The union and member occurrence `place` of the type parameter `index` of `def` came from,
+  /// when the root it came from is a union member (`Place::UnionMember`).
+  pub(crate) fn union_origin(
+    &self,
+    def: DefId,
+    index: u32,
+    place: Place,
+  ) -> Option<(DefId, TypeExprId)> {
+    let slot = slot(&self.base, def, index)?;
+    let at = (slot as usize)
+      .checked_mul(PLACES)?
+      .checked_add(place.index())?;
+    self.union_origins.get(at).copied().flatten()
   }
 
   /// Where the type parameter `index` of `def` stands in `place`, in its own definition, or is
@@ -385,22 +412,11 @@ struct HeldIf {
   slot: u32,
 }
 
-/// For each slot under `base`, whether a value of its definition, an input object of `model`,
-/// holds a value of its argument: whether the complete type of one of the definition's input
-/// fields, every contribution's, holds its type parameter, under lists, collections' arguments and
-/// the arguments of input objects at the slots that hold theirs, found the same way.
-///
-/// A value holds what its input fields hold, and nothing else: a directive applied to the input
-/// object, and the arguments of that directive, are metadata, and give no value of the input object
-/// a value of anything. So it is no place, which says where a type parameter stands for the kind
-/// its arguments take: `input Empty<T> @tag<T> { n: Int }` holds no `T`, whatever `@tag`'s
-/// arguments do with its own.
-///
-/// A worklist: the open types the input fields' complete types reach, each `TyId` once, each with
-/// the steps it leads by; a type is reached once, a slot held once, and a step to an argument of
-/// an input object is read once when its type is reached and once when its slot is held. Linear in
-/// the input fields and the open types they reach, with a logarithm for each lookup.
-fn containment(model: &Model, base: &[u32]) -> Vec<bool> {
+/// For each slot under `base`, whether a value of its definition holds a value of its argument:
+/// when `include_inputs` is true, over both input objects' fields and unions' members (for
+/// [`Positions::holds`] and [`Reach`](crate::graphqlx::reach::Reach)); when false, over unions'
+/// members alone (for propagating places and class checks through unions).
+fn containment(model: &Model, base: &[u32], include_inputs: bool) -> Vec<bool> {
   let slots = base.last().copied().unwrap_or(0) as usize;
   let mut held = vec![false; slots];
   let mut types: BTreeMap<TyId, u32> = BTreeMap::new();
@@ -422,17 +438,29 @@ fn containment(model: &Model, base: &[u32]) -> Vec<bool> {
   };
   for def in model.defs() {
     let definition = model.def(def);
-    if definition.kind() != DefKind::InputObject {
-      continue;
-    }
-    for field in definition.input_fields() {
-      let Some(written) = model.member(field).ty() else {
-        continue;
-      };
-      if let Some(node) = node_of(&mut types, &mut stack, model.type_expr(written).ty()) {
-        roots.push(node);
+    match definition.kind() {
+      DefKind::InputObject if include_inputs => {
+        for field in definition.input_fields() {
+          let Some(written) = model.member(field).ty() else {
+            continue;
+          };
+          if let Some(node) = node_of(&mut types, &mut stack, model.type_expr(written).ty()) {
+            roots.push(node);
+          }
+        }
       }
+      DefKind::Union => {
+        for entry in definition.union_members() {
+          if let Some(node) = node_of(&mut types, &mut stack, model.type_expr(*entry).ty()) {
+            roots.push(node);
+          }
+        }
+      }
+      _ => {}
     }
+  }
+  if roots.is_empty() {
+    return held;
   }
   // Each open type's steps, once: the stack holds each type when it is first numbered.
   while let Some(ty) = stack.pop() {
@@ -452,13 +480,14 @@ fn containment(model: &Model, base: &[u32]) -> Vec<bool> {
       }
       TyKind::Named(NamedTy { def, args }) => {
         let definition = model.def(def);
-        let input = definition.kind() == DefKind::InputObject;
-        if definition.collection().is_some() || input {
+        let container = definition.kind() == DefKind::Union
+          || (include_inputs && definition.kind() == DefKind::InputObject);
+        if definition.collection().is_some() || container {
           for (index, arg) in args.iter().enumerate() {
             let Some(to) = node_of(&mut types, &mut stack, *arg) else {
               continue;
             };
-            if !input {
+            if !container {
               steps.push((from, Step::Always(to)));
             } else if let Some(slot) = slot(base, def, dense(index)) {
               steps.push((from, Step::If(HeldIf { slot, target: to })));
@@ -583,6 +612,8 @@ struct Seed {
   witness: Location,
   /// The member whose type the place came from, when one did.
   member: Option<MemberId>,
+  /// The union and member occurrence the place came from, when one did.
+  union_member: Option<(DefId, TypeExprId)>,
 }
 
 /// An open argument of a named type of an input object: from the type's node to the argument's,
@@ -614,6 +645,8 @@ struct Spreading {
   witnesses: Vec<Option<Location>>,
   /// The member each slot's places came from, a place at a time.
   members: Vec<Option<MemberId>>,
+  /// The union and member occurrence each slot's places came from, a place at a time.
+  union_origins: Vec<Option<(DefId, TypeExprId)>>,
   /// The places that reached a collection's key or element, nullable.
   forced: Forced,
 }
@@ -624,6 +657,9 @@ struct Graph<'b> {
   base: &'b [u32],
   /// For each slot, whether it is a collection's key or element.
   keys: &'b [bool],
+  /// For each slot, whether a union's members hold that slot's argument (through lists,
+  /// collections, and nested unions).
+  union_held: &'b [bool],
   /// How many slots there are: they are the first nodes.
   slots: u32,
   /// The node of each open type entered, numbered after the slots.
@@ -663,7 +699,22 @@ impl Graph<'_> {
     }
     for entry in definition.union_members() {
       let occurrence = model.type_expr(*entry);
-      self.enter(model, occurrence.ty(), occurrence.location());
+      let at = occurrence.location();
+      if let Some(node) = self.enter(model, occurrence.ty(), at) {
+        let complete = model.ty(occurrence.ty());
+        if let TyKind::Param(TypeParamRef { def: param_def, .. }) = complete.kind()
+          && param_def == def
+          && !complete.non_null()
+        {
+          self.seeds.push(Seed {
+            node,
+            place: Place::UnionMember,
+            witness: at,
+            member: None,
+            union_member: Some((def, *entry)),
+          });
+        }
+      }
     }
     let one_of = one_of_in(model, sources, def);
     let members = definition
@@ -717,6 +768,7 @@ impl Graph<'_> {
       place,
       witness: at,
       member: Some(member),
+      union_member: None,
     });
     // A field's argument is what an operation sets.
     if place == Place::Argument {
@@ -735,6 +787,7 @@ impl Graph<'_> {
         place: Place::OneOfField,
         witness: at,
         member: Some(member),
+        union_member: None,
       });
     }
     // A deprecated member a caller may leave out, which a non-null argument would make required.
@@ -765,6 +818,7 @@ impl Graph<'_> {
       place: required,
       witness: at,
       member: Some(member),
+      union_member: None,
     });
   }
 
@@ -863,14 +917,19 @@ impl Graph<'_> {
           // An enum hides its arguments: it takes no type parameter, as the generic-enum rule
           // says.
           if definition.kind() != DefKind::Enum {
-            let input = definition.kind() == DefKind::InputObject;
+            let union_def = definition.kind() == DefKind::Union;
+            let container = matches!(definition.kind(), DefKind::InputObject | DefKind::Union);
             for (index, arg) in args.iter().enumerate() {
               let Some(to) = self.open(model, *arg, at) else {
                 continue;
               };
-              // A value of a collection holds its arguments, which stand where it stands; a value
-              // of any other scalar holds nothing.
-              if collection {
+              let given = slot(self.base, def, dense(index));
+              let holds_in_union = union_def
+                && given
+                  .is_some_and(|s: u32| self.union_held.get(s as usize).copied().unwrap_or(false));
+              // A value of a collection holds its arguments, and a union passes its place to any
+              // type argument its members hold; a value of any other scalar holds nothing.
+              if collection || holds_in_union {
                 self.edges.push(Edge {
                   from,
                   to,
@@ -879,14 +938,14 @@ impl Graph<'_> {
                 });
               }
               // What an argument takes is the definition's slot's to say, a scalar's too.
-              if let Some(given) = slot(self.base, def, dense(index)) {
+              if let Some(given) = given {
                 self.edges.push(Edge {
                   from: given,
                   to,
                   at,
                   flagged: false,
                 });
-                if input {
+                if container {
                   self.holds.push(Hold {
                     from,
                     to,
@@ -938,6 +997,7 @@ impl Graph<'_> {
       gained: vec![0; nodes],
       witnesses: vec![None; size],
       origins: vec![None; size],
+      union_origins: vec![None; size],
       forced: BTreeMap::new(),
       queue: Vec::new(),
     };
@@ -953,12 +1013,14 @@ impl Graph<'_> {
         place: Place::Operation,
         witness: at,
         member: None,
+        union_member: None,
       });
       spread.drain();
     }
     Spreading {
       witnesses: spread.witnesses,
       members: spread.origins,
+      union_origins: spread.union_origins,
       forced: spread.forced,
     }
   }
@@ -972,20 +1034,23 @@ struct Spread<'e> {
   slots: u32,
   /// The edges, by their source.
   edges: &'e [Edge],
-  /// The arguments of named types of input objects, by the type's node, each with its slot.
+  /// The arguments of named types of input objects and unions, by the type's node, each with its
+  /// slot.
   holds: &'e [Hold],
-  /// For each slot, whether a value of its input object holds a value of its argument.
+  /// For each slot, whether a value of its input object or union holds a value of its argument.
   held: &'e [bool],
   /// For each slot, whether it is a collection's key or element.
   keys: &'e [bool],
   /// Where each member that gives a deprecated member's place applies `@deprecated`.
   deprecated: &'e BTreeMap<MemberId, Location>,
   /// For each node, the places it gained, a bit for each.
-  gained: Vec<u8>,
+  gained: Vec<u16>,
   /// For each slot, and each place in turn, the witness it gained the place with.
   witnesses: Vec<Option<Location>>,
   /// For each slot, and each place in turn, the member the place came from, when one did.
   origins: Vec<Option<MemberId>>,
+  /// For each slot, and each place in turn, the union member the place came from, when one did.
+  union_origins: Vec<Option<(DefId, TypeExprId)>>,
   /// Each place that takes a nullable type that reached a collection's key or element, nullable.
   forced: Forced,
   /// The nodes that gained a place and have not passed it on, with the witness they gained it
@@ -1006,6 +1071,7 @@ impl Spread<'_> {
       place,
       witness: at,
       member: origin,
+      union_member,
     }: Seed,
   ) {
     let Some(gained) = self.gained.get_mut(node as usize) else {
@@ -1025,6 +1091,7 @@ impl Spread<'_> {
         Mistake {
           at,
           member: origin,
+          union_member,
           deprecated,
         },
       );
@@ -1041,20 +1108,24 @@ impl Spread<'_> {
       if let Some(from) = self.origins.get_mut(index) {
         *from = origin;
       }
+      if let Some(from) = self.union_origins.get_mut(index) {
+        *from = union_member;
+      }
     }
     self.queue.push(Seed {
       node,
       place,
       witness: at,
       member: origin,
+      union_member,
     });
   }
 
   /// Passes every queued place along each edge out of its node, until none is left: but a place
   /// that stands only as a member's whole type not along a flagged edge, from a list to its
-  /// element, from a collection to an argument, or from a type parameter's type written non-null
-  /// to its slot; and what an operation's argument reaches, from a named type of an input object
-  /// to each of its arguments a value of it holds.
+  /// element, from a collection or union to an argument, or from a type parameter's type written
+  /// non-null to its slot; and what an operation's argument reaches, from a named type of an input
+  /// object or union to each of its arguments a value of it holds.
   fn drain(&mut self) {
     let edges = self.edges;
     let holds = self.holds;
@@ -1064,6 +1135,7 @@ impl Spread<'_> {
       place,
       witness: at,
       member: origin,
+      union_member,
     }) = self.queue.pop()
     {
       for &Edge {
@@ -1083,6 +1155,7 @@ impl Spread<'_> {
           place,
           witness,
           member: origin,
+          union_member,
         });
       }
       if place != Place::Operation {
@@ -1100,6 +1173,7 @@ impl Spread<'_> {
             place,
             witness: at,
             member: origin,
+            union_member,
           });
         }
       }
@@ -1114,6 +1188,17 @@ fn run<T>(sorted: &[T], node: u32, source: fn(&T) -> u32) -> &[T] {
   sorted.get(from..to).unwrap_or(&[])
 }
 
+/// What container a failing leaf lies under on the way down from a type that does not fit a class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Through {
+  /// Directly at the type itself (or under lists alone).
+  Direct,
+  /// Through an argument of a collection.
+  Collection,
+  /// Through a type argument of a generic union.
+  Union,
+}
+
 /// The first step of the way down from a type that does not fit a class to the type under it that
 /// does not: the type itself, or one of its children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1124,6 +1209,8 @@ enum Under {
   Element,
   /// A collection's argument at this index does not fit, the first of them that does not.
   Argument(u32),
+  /// A generic union's held type argument at this index does not fit, the first that does not.
+  UnionArg(u32),
 }
 
 /// Where a type does not fit a class, as [`Fits`] keeps it: the first step of the way down to the
@@ -1136,23 +1223,23 @@ struct Way {
   /// The definition of the type at the way's end, which does not fit: an object, an interface, a
   /// union or an input object.
   leaf: DefId,
-  /// Whether the way passes an argument of a collection.
-  nested: bool,
+  /// Whether the way passes an argument of a collection or a generic union.
+  through: Through,
 }
 
 /// A type that does not fit a class, as [`Fits::misfit`] reads it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Misfit {
-  /// The definition of the type that does not fit, under the lists and the collections' arguments
-  /// that hold it: an object, an interface, a union or an input object.
+  /// The definition of the type that does not fit, under the lists, collections' arguments and
+  /// unions' arguments that hold it: an object, an interface, a union or an input object.
   pub(crate) leaf: DefId,
-  /// Whether it lies under an argument of a collection.
-  pub(crate) nested: bool,
+  /// Whether it lies under an argument of a collection or a generic union.
+  pub(crate) through: Through,
   /// The deepest of the written occurrences handed in and nested in it that writes the way to it,
   /// when one is handed in.
   pub(crate) at: Option<TypeExprId>,
-  /// The collection, and the index of its type parameter, whose slot the way leaves the written
-  /// occurrences by: a slot the occurrence does not write, which its default fills.
+  /// The collection or union, and the index of its type parameter, whose slot the way leaves the
+  /// written occurrences by: a slot the occurrence does not write, which its default fills.
   pub(crate) filled: Option<TypeParamRef>,
 }
 
@@ -1161,8 +1248,8 @@ enum Check {
   /// Its answer, `None` when it fits: made from its own type's way where the tree stops writing
   /// the way there.
   Answer(Option<Misfit>),
-  /// The child it writes on the way, and whether the step down to it passes an argument of a
-  /// collection: its answer is made from the child's.
+  /// The child it writes on the way, and what container the step down passes through: its answer
+  /// is made from the child's.
   Child(ChildStep),
 }
 
@@ -1170,8 +1257,185 @@ enum Check {
 struct ChildStep {
   /// The child.
   child: TypeExprId,
-  /// Whether the step down to it passes an argument of a collection.
-  through_collection: bool,
+  /// What container the step down passes through.
+  through: Through,
+}
+
+/// Lazily computed facts about every union definition for [`Fits`]: which union type-parameter
+/// slots flow into members and which unions have fixed (non-parameter) members failing each class.
+struct UnionInfo {
+  base: Vec<u32>,
+  held: Vec<bool>,
+  fails_input: BTreeSet<DefId>,
+  fails_output: BTreeSet<DefId>,
+}
+
+impl UnionInfo {
+  fn of(model: &Model) -> Self {
+    let unions: Vec<DefId> = model
+      .defs()
+      .into_iter()
+      .filter(|def: &DefId| model.def(*def).kind() == DefKind::Union)
+      .collect();
+    if unions.is_empty() {
+      return Self {
+        base: Vec::new(),
+        held: Vec::new(),
+        fails_input: BTreeSet::new(),
+        fails_output: BTreeSet::new(),
+      };
+    }
+    let base = bases(model);
+    let held = containment(model, &base, false);
+    let cyclic = crate::kernel::scc::on_cycle(
+      unions.len(),
+      unions.len(),
+      |index: usize, reaches: &mut Vec<u32>| {
+        let def = unions[index];
+        for entry in model.def(def).union_members() {
+          if let TyKind::Named(NamedTy { def: target, .. }) =
+            model.ty(model.type_expr(*entry).ty()).kind()
+            && let Ok(target_idx) = unions.binary_search(&target)
+          {
+            reaches.push(dense(target_idx));
+          }
+        }
+      },
+    );
+    let fails_input = union_fixed_fails(model, &unions, &cyclic, &base, &held, Class::Input);
+    let fails_output = union_fixed_fails(model, &unions, &cyclic, &base, &held, Class::Output);
+    Self {
+      base,
+      held,
+      fails_input,
+      fails_output,
+    }
+  }
+
+  fn fails(&self, def: DefId, class: Class) -> bool {
+    match class {
+      Class::Input => self.fails_input.contains(&def),
+      Class::Output => self.fails_output.contains(&def),
+    }
+  }
+
+  fn holds(&self, def: DefId, index: u32) -> bool {
+    slot(&self.base, def, index)
+      .and_then(|s: u32| self.held.get(s as usize).copied())
+      .unwrap_or(false)
+  }
+}
+
+/// Computes which union definitions inherently fail `class` via fixed (non-parameter) flattened
+/// members, stopping before cyclic unions.
+fn union_fixed_fails(
+  model: &Model,
+  unions: &[DefId],
+  cyclic: &[bool],
+  base: &[u32],
+  held: &[bool],
+  class: Class,
+) -> BTreeSet<DefId> {
+  let first_ty = dense(unions.len());
+  let mut types: BTreeMap<TyId, u32> = BTreeMap::new();
+  let mut edges: Vec<(u32, u32)> = Vec::new();
+  let mut stack: Vec<TyId> = Vec::new();
+  let mut seeds: Vec<u32> = Vec::new();
+  let node_of = |types: &mut BTreeMap<TyId, u32>, stack: &mut Vec<TyId>, ty: TyId| -> u32 {
+    if let Some(&node) = types.get(&ty) {
+      return node;
+    }
+    let node = first_ty.saturating_add(dense(types.len()));
+    types.insert(ty, node);
+    stack.push(ty);
+    node
+  };
+  for (ui, &u_def) in unions.iter().enumerate() {
+    let u_node = dense(ui);
+    for entry in model.def(u_def).union_members() {
+      let m_ty = model.type_expr(*entry).ty();
+      if let TyKind::Named(NamedTy { def: target, .. }) = model.ty(m_ty).kind()
+        && let Ok(ti) = unions.binary_search(&target)
+        && cyclic.get(ti).copied().unwrap_or(false)
+      {
+        continue;
+      }
+      let m_node = node_of(&mut types, &mut stack, m_ty);
+      edges.push((m_node, u_node));
+    }
+  }
+  while let Some(ty) = stack.pop() {
+    let Some(&node) = types.get(&ty) else {
+      continue;
+    };
+    match model.ty(ty).kind() {
+      TyKind::List(element) => {
+        let child = node_of(&mut types, &mut stack, element);
+        edges.push((child, node));
+      }
+      TyKind::Named(NamedTy { def, args }) => {
+        let definition = model.def(def);
+        if definition.collection().is_some() {
+          for &arg in args {
+            let child = node_of(&mut types, &mut stack, arg);
+            edges.push((child, node));
+          }
+        } else if definition.kind() == DefKind::Union {
+          if let Ok(vi) = unions.binary_search(&def)
+            && !cyclic.get(vi).copied().unwrap_or(false)
+          {
+            edges.push((dense(vi), node));
+            for (index, &arg) in args.iter().enumerate() {
+              if slot(base, def, dense(index))
+                .and_then(|s: u32| held.get(s as usize).copied())
+                .unwrap_or(false)
+              {
+                let child = node_of(&mut types, &mut stack, arg);
+                edges.push((child, node));
+              }
+            }
+          }
+        } else if leaf(def, definition.kind(), class).is_some() {
+          seeds.push(node);
+        }
+      }
+      TyKind::Param(_) | TyKind::Unresolved => {}
+    }
+  }
+  if seeds.is_empty() {
+    return BTreeSet::new();
+  }
+  edges.sort_unstable();
+  let total = unions.len().saturating_add(types.len());
+  let mut bad = vec![false; total];
+  let mut queue: Vec<u32> = Vec::new();
+  for seed in seeds {
+    if let Some(flag) = bad.get_mut(seed as usize)
+      && !*flag
+    {
+      *flag = true;
+      queue.push(seed);
+    }
+  }
+  let mut at = 0usize;
+  while let Some(&from) = queue.get(at) {
+    at = at.saturating_add(1);
+    for &(_, to) in run(&edges, from, |edge: &(u32, u32)| edge.0) {
+      if let Some(flag) = bad.get_mut(to as usize)
+        && !*flag
+      {
+        *flag = true;
+        queue.push(to);
+      }
+    }
+  }
+  let mut failing = BTreeSet::new();
+  for (ui, &u_def) in unions.iter().enumerate() {
+    if bad.get(ui).copied().unwrap_or(false) {
+      failing.insert(u_def);
+    }
+  }
+  failing
 }
 
 /// Whether types fit classes, each type and class judged once, and where, under each written
@@ -1179,18 +1443,6 @@ struct ChildStep {
 ///
 /// A rule keeps one for its walk and resets it in `begin`: what it holds is keyed by the model's
 /// ids.
-///
-/// Its work is linear in the distinct types it judges and in the written occurrences it answers
-/// for. Each type and class is judged once, its children before it, and a type that does not fit
-/// keeps the way down to the type under it that does not: the way's first step, and what lies at
-/// its end, made in one step from the first step's child's. Each written occurrence and class is
-/// answered once for the walk, the child it writes on the way before it, and keeps where under it
-/// what does not fit lies, made in one step: from that child's answer while the way goes down what
-/// the occurrence writes, and from its own type's way where it stops writing the way, at a slot it
-/// leaves to its default, a list it does not write, or what itself does not fit. So a report reads
-/// one kept answer, however many reports nest above one another in one written tree, and a path
-/// that defaults fill, however long, is walked once, when its types are judged, and never for a
-/// report.
 #[derive(Default)]
 pub(crate) struct Fits {
   /// Each type and class judged, with the way down to what does not fit; `None` when it fits.
@@ -1198,10 +1450,12 @@ pub(crate) struct Fits {
   /// Each written occurrence and class answered, with where under it what does not fit lies;
   /// `None` when it fits.
   answered: BTreeMap<(TypeExprId, Class), Option<Misfit>>,
+  /// Lazily computed union membership/class facts.
+  unions: Option<UnionInfo>,
   /// The types still to judge, each with whether its children were pushed above it.
   stack: Vec<Visit>,
-  /// The occurrences whose answers wait for their child's, outermost first, each with whether the
-  /// step down from it passes an argument of a collection.
+  /// The occurrences whose answers wait for their child's, outermost first, each with what
+  /// container the step down from it passes through.
   waiting: Vec<Waiting>,
 }
 
@@ -1219,8 +1473,8 @@ struct Visit {
 struct Waiting {
   /// The occurrence.
   occurrence: TypeExprId,
-  /// Whether the step down from it passes an argument of a collection.
-  through_collection: bool,
+  /// What container the step down from it passes through.
+  through: Through,
 }
 
 impl Fits {
@@ -1248,7 +1502,7 @@ impl Fits {
       Some(occurrence) => self.answer(model, occurrence, class),
       None => Some(Misfit {
         leaf: way.leaf,
-        nested: way.nested,
+        through: way.through,
         at: None,
         filled: None,
       }),
@@ -1257,20 +1511,12 @@ impl Fits {
 
   /// Where, under `occurrence`, a written occurrence of `model`, what does not fit `class` lies,
   /// `None` when it fits: each occurrence's answer made once for the walk, and kept.
-  ///
-  /// Asked about an occurrence it has not answered, it answers the occurrences down the way from
-  /// it that it has not answered either, children before their parents: down the tree while the
-  /// tree writes the way, to an occurrence answered before or to one whose own check answers it,
-  /// then each above it from its child's answer, in one step. So each written occurrence and class
-  /// is answered once for the walk, however many reports nest above it.
   fn answer(&mut self, model: &Model, occurrence: TypeExprId, class: Class) -> Option<Misfit> {
     if let Some(kept) = self.answered.get(&(occurrence, class)) {
       return *kept;
     }
     self.waiting.clear();
     let mut at = occurrence;
-    // Down the tree while it writes the way and nothing down there is answered: each step goes
-    // one level down the tree, so the loop ends within it.
     let mut answer = loop {
       if let Some(kept) = self.answered.get(&(at, class)) {
         break *kept;
@@ -1280,26 +1526,26 @@ impl Fits {
           self.answered.insert((at, class), answer);
           break answer;
         }
-        Check::Child(ChildStep {
-          child,
-          through_collection: argument,
-        }) => {
+        Check::Child(ChildStep { child, through }) => {
           self.waiting.push(Waiting {
             occurrence: at,
-            through_collection: argument,
+            through,
           });
           at = child;
         }
       }
     };
-    // Up again, the deepest first, each answer from its child's.
     while let Some(Waiting {
       occurrence: parent,
-      through_collection: argument,
+      through,
     }) = self.waiting.pop()
     {
       answer = answer.map(|below: Misfit| Misfit {
-        nested: below.nested || argument,
+        through: if through != Through::Direct {
+          through
+        } else {
+          below.through
+        },
         ..below
       });
       self.answered.insert((parent, class), answer);
@@ -1322,14 +1568,17 @@ impl Fits {
         TypeExprKind::List(element) => {
           return Check::Child(ChildStep {
             child: element,
-            through_collection: false,
+            through: Through::Direct,
           });
         }
         // The tree writes no list where the way goes down one.
         _ => None,
       },
-      (Under::Argument(index), TyKind::Named(NamedTy { def, args })) => {
-        // The way down a collection goes to one of its arguments.
+      (Under::Argument(index) | Under::UnionArg(index), TyKind::Named(NamedTy { def, args })) => {
+        let step_through = match way.under {
+          Under::UnionArg(_) => Through::Union,
+          _ => Through::Collection,
+        };
         if args.get(index as usize).is_none() {
           return Check::Answer(None);
         }
@@ -1337,12 +1586,12 @@ impl Fits {
           TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => {
             given.get(index as usize).copied()
           }
-          // An alias writes arguments to the alias, not to the expanded collection: the way stops
-          // at the alias occurrence and is not filled from a default of the expanded collection.
+          // An alias writes arguments to the alias, not to the expanded container: the way stops
+          // at the alias occurrence and is not filled from a default of the expanded container.
           TypeExprKind::Alias(_) => {
             return Check::Answer(Some(Misfit {
               leaf: way.leaf,
-              nested: way.nested,
+              through: way.through,
               at: Some(occurrence),
               filled: None,
             }));
@@ -1352,7 +1601,7 @@ impl Fits {
         if let Some(child) = child {
           return Check::Child(ChildStep {
             child,
-            through_collection: true,
+            through: step_through,
           });
         }
         // A slot the occurrence leaves to its default: the way leaves the tree here.
@@ -1363,7 +1612,7 @@ impl Fits {
     };
     Check::Answer(Some(Misfit {
       leaf: way.leaf,
-      nested: way.nested,
+      through: way.through,
       at: Some(occurrence),
       filled,
     }))
@@ -1427,9 +1676,54 @@ impl Fits {
               self.kept(*arg, class).map(|below: Way| Way {
                 under: Under::Argument(dense(index)),
                 leaf: below.leaf,
-                nested: true,
+                through: Through::Collection,
               })
             })
+        }
+        TyKind::Named(NamedTy { def, args }) if model.def(def).kind() == DefKind::Union => {
+          let info = self.unions.get_or_insert_with(|| UnionInfo::of(model));
+          if info.fails(def, class) {
+            Some(Way {
+              under: Under::Itself,
+              leaf: def,
+              through: Through::Direct,
+            })
+          } else if !args.is_empty() {
+            if !pushed {
+              self.stack.push(Visit {
+                ty: next,
+                expanded: true,
+              });
+              for (index, arg) in args.iter().enumerate().rev() {
+                if info.holds(def, dense(index)) {
+                  self.stack.push(Visit {
+                    ty: *arg,
+                    expanded: false,
+                  });
+                }
+              }
+              continue;
+            }
+            let mut found: Option<Way> = None;
+            for (index, arg) in args.iter().enumerate() {
+              if self
+                .unions
+                .as_ref()
+                .is_some_and(|u: &UnionInfo| u.holds(def, dense(index)))
+                && let Some(below) = self.kept(*arg, class)
+              {
+                found = Some(Way {
+                  under: Under::UnionArg(dense(index)),
+                  leaf: below.leaf,
+                  through: Through::Union,
+                });
+                break;
+              }
+            }
+            found
+          } else {
+            None
+          }
         }
         TyKind::Named(NamedTy { def, .. }) => leaf(def, model.def(def).kind(), class),
         TyKind::Param(_) | TyKind::Unresolved => None,
@@ -1446,17 +1740,17 @@ impl Fits {
   }
 }
 
-/// The way down from a type of `def`, a definition of `kind` that is no collection, to what does
-/// not fit `class`: the type itself, or `None` when it fits.
+/// The way down from a type of `def`, a non-collection, non-union definition of `kind`, to what
+/// does not fit `class`: the type itself, or `None` when it fits.
 fn leaf(def: DefId, kind: DefKind, class: Class) -> Option<Way> {
   let refused = match class {
     Class::Output => kind == DefKind::InputObject,
-    Class::Input => matches!(kind, DefKind::Object | DefKind::Interface | DefKind::Union),
+    Class::Input => matches!(kind, DefKind::Object | DefKind::Interface),
   };
   refused.then_some(Way {
     under: Under::Itself,
     leaf: def,
-    nested: false,
+    through: Through::Direct,
   })
 }
 

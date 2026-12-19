@@ -440,8 +440,8 @@ fn aliases_in_unions_roots_enums_typeref_and_nonzero() {
     ValueKind::Type(user_alias)
   );
 
-  // Non-object alias as union member -> `union-member-not-object`.
-  let bad_union = analyze_one(
+  // Scalar and list aliases are valid union members in GraphQLx (Z5 U1).
+  let alias_union = analyze_one(
     "\
     scalar S\n\
     type SAlias = S\n\
@@ -449,13 +449,7 @@ fn aliases_in_unions_roots_enums_typeref_and_nonzero() {
     union U = SAlias | UList\n\
     type Query { u: U }\n",
   );
-  assert_eq!(
-    codes(&bad_union),
-    [
-      "smear::schema::union-member-not-object",
-      "smear::schema::union-member-not-object",
-    ]
-  );
+  assert_eq!(codes(&alias_union), Vec::<&str>::new());
 
   // Non-object alias as root operation -> `root-operation-type-not-object`.
   let bad_root = analyze_one(
@@ -1383,7 +1377,7 @@ fn discarded_args_budget_sharing_scaling_and_non_null_union() {
   );
   assert_eq!(
     codes(&non_null_union),
-    ["smear::schema::union-member-not-object"]
+    ["smear::graphqlx::union-member-non-null"]
   );
 
   // Linear scaling witnesses (R2 & R3):

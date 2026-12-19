@@ -34,12 +34,14 @@
 //! its reason. A row that excuses nothing over the whole corpus is a failure as well, so the list
 //! holds the divergences there are and no other.
 //!
-//! It holds 15 rows, its final ones, which `the_allow_list_holds_its_final_rows` holds it to:
+//! It holds 16 rows, its final ones, which `the_allow_list_holds_its_final_rows` holds it to:
 //!
 //! - three for every document, which stay for good: GraphQL's builder's capacity ceilings,
 //!   `type-reference-too-deep`, `too-many-field-arguments` and `too-many-directive-arguments`,
 //!   which GraphQLx has only as `Limits` a consumer tightens to them;
 //!   `the_parity_limits_refuse_what_the_ceilings_refuse` holds that (`[Z6]`);
+//! - one for one document GraphQL refuses with `union-member-not-object` alone, which GraphQLx
+//!   accepts because GraphQLx unions accept members of any type;
 //! - one for one document both dialects refuse, where the schema builder drops a second
 //!   definition of a name unread and the analyzer reads both (`[Z40]`);
 //! - eleven for one document each, both dialects refusing it, where the mistake lies in a
@@ -153,6 +155,10 @@ const CEILING: &str =
 const UNREAD: &str = "[Z40]: the document defines `Type1` twice, and the schema builder drops the \
                       second definition unread where the analyzer reads both";
 
+/// Why the row for generalized unions exists.
+const GENERALIZED_UNION: &str =
+  "GraphQLx unions accept members of any type, where GraphQL accepts only object types";
+
 /// A bound of the limits passed.
 const RESOURCE_LIMIT: &str = "smear::graphqlx::resource-limit";
 
@@ -168,6 +174,11 @@ const ALLOWED: &[Allowed] = &[
   every(CEILINGS[0], CEILING),
   every(CEILINGS[1], CEILING),
   every(CEILINGS[2], CEILING),
+  Allowed {
+    code: "smear::schema::union-member-not-object",
+    document: Some("UnionMemberNotObject"),
+    reason: GENERALIZED_UNION,
+  },
   Allowed {
     code: "smear::schema::undefined-implements-interface",
     document: Some("implements.graphql"),
@@ -778,7 +789,7 @@ fn the_allow_list_holds_its_final_rows() {
       Some(document) => {
         assert!(!document.is_empty(), "{}", row.code);
         assert!(
-          row.reason == UNREAD || row.reason == BESIDE_A_PHASE,
+          row.reason == UNREAD || row.reason == BESIDE_A_PHASE || row.reason == GENERALIZED_UNION,
           "{} in {document}: {}",
           row.code,
           row.reason

@@ -1,7 +1,7 @@
-//! A union's own default, a union-typed field default, a typed form against a union, and a union
-//! member that is a list or written with `!`, before Z5 gives unions their full meaning: lowering
-//! (or coercion for union-typed values) reports each as an item of a kind it does not know, once
-//! for a file and at the form.
+//! A union's own default and union-typed values before Z5 Part 2 gives union values their full
+//! meaning: lowering (for union definition defaults) and coercion (for union-typed values, incl.
+//! input-union defaults, directive arguments, and constants per RN3) report each as an item of a
+//! kind it does not know, once for a file and at the form.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -84,6 +84,26 @@ fn a_union_field_default_or_typed_form_is_an_unknown_item() {
       "u: U = ",
       "A({ a: 1 })",
     ),
+    (
+      "union In = Int | String\ntype T { f(a: In = 1): Int }\n",
+      "a: In = ",
+      "1",
+    ),
+    (
+      "union In = Int | String\ninput Box { x: In = 1 }\n",
+      "x: In = ",
+      "1",
+    ),
+    (
+      "union In = Int | String\ndirective @d(x: In) on OBJECT\ntype T @d(x: 1) { ok: Int }\n",
+      "@d(x: ",
+      "1",
+    ),
+    (
+      "union In = Int | String\nconst C: In = 1\n",
+      "const C: In = ",
+      "1",
+    ),
   ] {
     let analysis = analyze_text(text);
     let schema = schema_file(&analysis);
@@ -130,52 +150,6 @@ fn a_unions_default_is_an_unknown_item_and_nothing_more() {
   }
 }
 
-/// A union member that is a list, or that is written with `!`, is one `unknown-item` at the member,
-/// and the first of several is the file's one report. A path member beside it is lowered as one is
-/// today.
-#[test]
-fn a_list_or_non_null_union_member_is_an_unknown_item() {
-  const TYPES: &str = "type A { a: Int }\ntype B { b: Int }\n";
-  for (members, at) in [
-    ("union U = [A] | B\n", (10, 13)),
-    ("union U = A! | B\n", (10, 12)),
-    ("union U = [A] | B!\n", (10, 13)),
-  ] {
-    let text = format!("{members}{TYPES}");
-    let analysis = analyze_text(&text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
-      )],
-      "{text:?}"
-    );
-    assert!(!analysis.is_ok(), "{text:?}: a reported member is an error");
-  }
-}
-
-/// A union member with no meaning yet inside an extension whose target is not found is still
-/// reported once, where it is written, beside the extension's own refusal.
-#[test]
-fn a_form_lowering_never_reaches_is_still_reported() {
-  let text = "extend union Missing = [A]\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  let unknown: Vec<Location> = found(&analysis)
-    .into_iter()
-    .filter(|(code, _)| *code == UNKNOWN_ITEM)
-    .map(|(_, location)| location)
-    .collect();
-  assert_eq!(
-    unknown,
-    [Location::new(schema.get(), SimpleSpan::new(23, 26))],
-    "{text}"
-  );
-  assert!(!analysis.is_ok(), "{text}");
-}
-
 /// The two parser layers agree on every remaining union interim form: the same codes at the same
 /// places.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
@@ -189,10 +163,8 @@ fn both_layers_agree() {
     "type A { a: Int }\nunion U = A\ntype T { u: U = A({ a: 1 }) }\n",
     "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
     "union U = A | B = const { A {} }\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = [A] | B\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = A! | B\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = [A] | B!\ntype A { a: Int }\ntype B { b: Int }\n",
-    "extend union Missing = [A]\n",
+    "union In = Int | String\ntype T { f(a: In = 1): Int }\n",
+    "union In = Int | String\nconst C: In = 1\n",
   ] {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)

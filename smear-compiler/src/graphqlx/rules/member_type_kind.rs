@@ -60,7 +60,9 @@ use crate::graphqlx::{
   code::schema,
   diagnostic::Excerpt,
   id::dense,
-  positions::{Class, Derived, Fill, Fits, Place, Positions, default_of, named, parameter},
+  positions::{
+    Class, Derived, Fill, Fits, Place, Positions, Through, default_of, named, parameter,
+  },
 };
 
 use super::{Silence, own_contribution, supplied};
@@ -231,12 +233,50 @@ impl Visitor for MemberTypeKind {
       cx.report(report.help(position.help()).build());
       return;
     }
+    if definition.kind() == DefKind::Union {
+      let Some(misfit) = self
+        .fits
+        .misfit(model, base.ty(), position.class(), Some(base.id()))
+      else {
+        return;
+      };
+      let at = misfit.at.unwrap_or(base.id());
+      let message =
+        if misfit.through == Through::Direct && misfit.leaf == named_def && misfit.filled.is_none()
+        {
+          format!(
+            "{} is typed by {} `{}`, and {}",
+            what(model, written, position),
+            named(definition.kind()),
+            Excerpt(definition.name().as_bytes()),
+            position.takes()
+          )
+        } else {
+          let leaf = model.def(misfit.leaf);
+          format!(
+            "{} is typed by the union `{}`, whose argument is {} `{}`, and {}",
+            what(model, written, position),
+            Excerpt(definition.name().as_bytes()),
+            named(leaf.kind()),
+            Excerpt(leaf.name().as_bytes()),
+            position.takes()
+          )
+        };
+      let mut report = Diagnostic::builder(position.code(), model.type_expr(at).location())
+        .message(message)
+        .primary_label(position.label());
+      if let Some(default) = misfit
+        .filled
+        .and_then(|param: TypeParamRef| default_of(model, param.def(), param.index()))
+      {
+        report = report.label(default, "filled from this default");
+      }
+      cx.report(report.help(position.help()).build());
+      return;
+    }
     let refused = match position.class() {
       Class::Output => definition.kind() == DefKind::InputObject,
-      Class::Input => matches!(
-        definition.kind(),
-        DefKind::Object | DefKind::Interface | DefKind::Union
-      ),
+      Class::Input => matches!(definition.kind(), DefKind::Object | DefKind::Interface),
     };
     if !refused {
       return;
@@ -394,10 +434,47 @@ impl MemberTypeKind {
       cx.report(report.help(help).build());
       return;
     }
-    if !matches!(
-      definition.kind(),
-      DefKind::Object | DefKind::Interface | DefKind::Union
-    ) {
+    if definition.kind() == DefKind::Union {
+      let Some(misfit) = self
+        .fits
+        .misfit(model, base.ty(), Class::Input, Some(base.id()))
+      else {
+        return;
+      };
+      let at = misfit.at.unwrap_or(base.id());
+      let message =
+        if misfit.through == Through::Direct && misfit.leaf == named_def && misfit.filled.is_none()
+        {
+          format!(
+            "the constant `{constant_name}` is typed by {} `{}`, and a constant's type is an input \
+           type",
+            named(definition.kind()),
+            Excerpt(definition.name().as_bytes()),
+          )
+        } else {
+          let leaf = model.def(misfit.leaf);
+          format!(
+            "the constant `{constant_name}` is typed by the union `{}`, whose argument is {} `{}`, \
+           and a constant's type is an input type",
+            Excerpt(definition.name().as_bytes()),
+            named(leaf.kind()),
+            Excerpt(leaf.name().as_bytes()),
+          )
+        };
+      let mut report = Diagnostic::builder(kind.code(), model.type_expr(at).location())
+        .severity(kind.severity())
+        .message(message)
+        .primary_label(kind.title());
+      if let Some(default) = misfit
+        .filled
+        .and_then(|param: TypeParamRef| default_of(model, param.def(), param.index()))
+      {
+        report = report.label(default, "filled from this default");
+      }
+      cx.report(report.help(help).build());
+      return;
+    }
+    if !matches!(definition.kind(), DefKind::Object | DefKind::Interface) {
       return;
     }
     cx.report(
@@ -477,8 +554,8 @@ impl MemberTypeKind {
           model,
           &lead,
           misfit.leaf,
-          misfit.nested && given.is_some(),
-          misfit.nested,
+          misfit.through != Through::Direct && given.is_some(),
+          misfit.through,
           &name,
           position,
         );
@@ -531,7 +608,7 @@ impl MemberTypeKind {
           &lead,
           misfit.leaf,
           false,
-          misfit.nested,
+          misfit.through,
           &name,
           position,
         );
@@ -590,17 +667,17 @@ fn phrase(
   lead: &str,
   leaf: DefId,
   after: bool,
-  nested: bool,
+  through: Through,
   name: &Excerpt<'_>,
   position: Position,
 ) -> String {
   let leaf = model.def(leaf);
   let kind = named(leaf.kind());
   let leaf = Excerpt(leaf.name().as_bytes());
-  let thing = if nested {
-    format!("a collection whose argument is {kind} `{leaf}`")
-  } else {
-    format!("{kind} `{leaf}`")
+  let thing = match through {
+    Through::Collection => format!("a collection whose argument is {kind} `{leaf}`"),
+    Through::Union => format!("a union whose member is {kind} `{leaf}`"),
+    Through::Direct => format!("{kind} `{leaf}`"),
   };
   let stands = position.stands();
   let takes = position.takes();
