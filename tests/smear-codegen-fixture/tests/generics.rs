@@ -4,7 +4,7 @@ use packvec::Utf8Bytes;
 use smear_codegen_fixture::generic::{
   self,
   generic::{
-    Choice, ChoiceInput, Color, Doc, Index, Outer, Page, Q, Query, Range, Tree, User, Wrap,
+    Choice, ChoiceInput, Color, Doc, Index, Outer, Page, Q, Query, Range, Shelf, Tree, User, Wrap,
   },
 };
 
@@ -52,6 +52,7 @@ fn the_field_types_are_e16s() {
       vec![],
     ),
     Page::new(HashMap::new(), None, vec![]),
+    Shelf::new(Page::new(User::new(40), None, vec![])),
     Doc::new(HashMap::new(), BTreeSet::new(), HashMap::new()),
   );
   let (fa, ma, fb, mb) = field_types(&q);
@@ -89,6 +90,7 @@ fn every_item_is_debug_and_clone() {
   needs::<Page<User>>();
   needs::<Wrap<Option<User>>>();
   needs::<Outer<Option<User>>>();
+  needs::<Shelf<Option<User>>>();
   needs::<Tree<Option<String>>>();
   needs::<Choice<Option<i32>>>();
   needs::<ChoiceInput>();

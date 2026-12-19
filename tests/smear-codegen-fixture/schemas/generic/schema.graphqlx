@@ -28,6 +28,10 @@ type Outer<U> {
   ps: [Page<U>!]!
 }
 
+type Shelf<U> {
+  page: Page<U>!
+}
+
 type Tree<T> {
   v: T!
   children: [Tree<T!>!]!
@@ -72,5 +76,6 @@ type Query {
   l: Page<Page<User>!>!
   m: Page<HashMap<string, User>>!
   color: Page<Color>
+  shelf: Shelf<User>!
   doc: Doc!
 }
