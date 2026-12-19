@@ -467,6 +467,30 @@ pub const EXEMPTIONS: &[Exemption] = &[
              point at; it never reaches a draft §7 response, and its `count()` / `max()` accessors \
              carry the machine-readable fields.",
   },
+  // ── Session op-id reservation and open door ──────────────────────────────────────────────────
+  Exemption {
+    path: "smear::proto::session::ReserveRefusal",
+    kind: Kind::Verdict,
+    element: None,
+    issue: None,
+    reason: "Why `Session::reserve` refused to take a slot before anything of the request was \
+             parsed: a live operation already holds the key (`Duplicate`), or the session is at \
+             `max_ops` or its slab ceiling (`Full`). Like `Full`, it is an outcome about a \
+             session limit as a property of the call, with no GraphQL document read yet and no \
+             source span to point at.",
+  },
+  Exemption {
+    path: "smear::proto::session::OpenRefusal",
+    kind: Kind::Verdict,
+    element: None,
+    issue: None,
+    reason: "The four stages at which `Session::open` can refuse an operation: `Request` \
+             (GetOperation or `Executor::start`), `Variables` (draft §6.1 coercion), `Cost` \
+             (`cost::measure`), and `KindNotAllowed` (transport operation-kind admission). Like \
+             `validator::schema::IntrospectionError`, it is a door's return type rather than a \
+             diagnostic, and its error arms answer through their own `RequestErrorResult` \
+             payloads while `KindNotAllowed` names the disallowed `OperationKind`.",
+  },
   // ── Draft §2 syntax errors: the containers ──────────────────────────────────────────────────
   //
   // Phase E of al8n/smear#126 closed with each dialect's `LexerError` and parser `Error` answering
