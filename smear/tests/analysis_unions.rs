@@ -26,6 +26,7 @@ const DUPLICATE_UNION_MEMBER: &str = "smear::schema::duplicate-union-member";
 const ARGUMENT_NOT_INPUT: &str = "smear::schema::argument-type-not-input-type";
 const FIELD_NOT_OUTPUT: &str = "smear::schema::field-type-not-output-type";
 const MISSING_REQUIRED_INPUT_FIELD: &str = "smear::schema::missing-required-input-object-field";
+const INVALID_IFACE_FIELD_TYPE: &str = "smear::schema::invalid-interface-field-type";
 
 const UNION_MEMBER_NON_NULL: &str = DiagnosticKind::UnionMemberNonNull.code().as_str();
 const UNION_CYCLE: &str = DiagnosticKind::UnionCycle.code().as_str();
@@ -1243,6 +1244,7 @@ fn both_parser_layers_produce_identical_union_models_and_diagnostics() {
     "union Ints = u8 | u16\ntype Query { a: Ints = 300  b: Ints = const { 1u8 + 2u16 } }\n",
     "union Bad = i32! | Bad\ntype Query { b: Bad }\n",
     "union Either<A, B> = A | B = A\ntype Query { ok: Either<i32, string>!  bad: Either<id, string>! }\n",
+    "interface I { id: id! }\ntype Impl implements I { id: id! }\ntype X { n: i32 }\nunion U = I | X\ninterface Has { a: U  b: [U] }\ntype Good implements Has { a: Impl  b: [Impl] }\ntype Query { g: Good }\n",
   ] {
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
       .with_files([SourceFile::new("schema.graphqlx", text)]);
@@ -1256,4 +1258,173 @@ fn both_parser_layers_produce_identical_union_models_and_diagnostics() {
     );
     assert_eq!(lossless, syntactic, "{text:?}");
   }
+}
+
+// -----------------------------------------------------------------------------------------------
+// 10. Part 3: U5 subtyping (through interface members, gate S6, unions, lists, generics, cycles)
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn u5_subtyping_through_interface_member_gate_s6() {
+  let src = r#"
+    interface I { id: id! }
+    interface SubI implements I { id: id!  tag: string! }
+    type Impl implements I { id: id! }
+    type SubImpl implements SubI & I { id: id!  tag: string! }
+    type X { n: i32 }
+    union U = I | X
+    union ListU = [I] | X
+
+    interface Contract {
+      single: U
+      single_req: U!
+      list: [U]
+      list_req: [U!]!
+      from_sub_iface: U
+      list_member: ListU
+    }
+
+    type Good implements Contract {
+      single: Impl
+      single_req: Impl!
+      list: [Impl]
+      list_req: [Impl!]!
+      from_sub_iface: SubI
+      list_member: [SubImpl]
+    }
+
+    type Query { g: Good }
+  "#;
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+}
+
+#[test]
+fn u5_subtyping_union_to_union_nested_generic_and_json() {
+  let src = r#"
+    interface I { id: id! }
+    type Impl implements I { id: id! }
+    type A { a: i32 }
+    type B { b: string }
+    type C { c: bool }
+    enum Color { RED GREEN }
+
+    union Inner = I | A
+    union Sup = Inner | B | C
+    union Sub = Impl | B
+    union ScalarU = i32 | Color | string
+    union Either<L, R> = L | R
+    union Json = string | f64 | bool | [Json] | HashMap<string, Json>
+
+    interface Base {
+      u_opt: Sup
+      u_req: Sup!
+      u_list: [Sup]
+      s_int: ScalarU
+      s_enum: ScalarU
+      e_cov: Either<I, A>
+      e_swap: Either<string, i32>
+      j_list: Json
+      j_nested: Json
+      j_map: Json
+    }
+
+    type Derived implements Base {
+      u_opt: Sub
+      u_req: Sub!
+      u_list: [Sub!]
+      s_int: i32!
+      s_enum: Color
+      e_cov: Either<Impl, A>
+      e_swap: Either<i32, string>
+      j_list: [string]
+      j_nested: [[string]]
+      j_map: HashMap<string, [string]>
+    }
+
+    # Type parameter bounded by interface member `I` satisfies `U = I | A`
+    interface HasU { item: Inner }
+    type GenericBox<T> implements HasU where T: I { item: T }
+
+    type Query { d: Derived  b: GenericBox<Impl> }
+  "#;
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+}
+
+#[test]
+fn u5_subtyping_refusals_nullability_non_member_union_vs_interface_and_cyclic() {
+  let src = r#"
+    interface Node { id: id! }
+    type User implements Node { id: id! }
+    type Post implements Node { id: id! }
+    type Other { x: i32 }
+
+    union Subject = User | Post
+    union Small = User | Post
+    union Extra = User | Other
+    union Json = string | f64 | bool | [Json] | HashMap<string, Json>
+
+    interface Contract {
+      req_u: Small!
+      sub_u: Small
+      iface: Node
+      json: Json
+    }
+
+    type Bad implements Contract {
+      # Nullable union cannot implement non-null union
+      req_u: Small
+      # Extra holds Other, which is not a subtype of Small
+      sub_u: Extra
+      # Union is NOT a subtype of an interface even when all its members implement it
+      iface: Subject
+      # `[i32]` is not a subtype of `Json`
+      json: [i32]
+    }
+
+    type Query { b: Bad }
+  "#;
+  let analysis = analyze_text(src);
+  assert_eq!(
+    codes(&analysis),
+    [
+      INVALID_IFACE_FIELD_TYPE,
+      INVALID_IFACE_FIELD_TYPE,
+      INVALID_IFACE_FIELD_TYPE,
+      INVALID_IFACE_FIELD_TYPE,
+    ]
+  );
+
+  // Cyclic union is refused by `union-cycle` and does NOT hang or flatten during subtyping.
+  let cyc = r#"
+    type A { x: i32 }
+    union Cyc = Cyc | A
+    union Target = A
+    interface H { f: Target }
+    type T implements H { f: Cyc }
+    type Query { t: T }
+  "#;
+  let analysis = analyze_text(cyc);
+  let got = codes(&analysis);
+  assert!(got.contains(&UNION_CYCLE), "got: {got:?}");
+  assert!(got.contains(&INVALID_IFACE_FIELD_TYPE), "got: {got:?}");
+}
+
+#[test]
+fn u5_subtyping_bounded_by_max_implementation_steps() {
+  let mut src = String::from("type Leaf { x: i32 }\n");
+  src.push_str("union U0 = Leaf\n");
+  for i in 1..=30 {
+    src.push_str(&format!("union U{i} = U{}\n", i - 1));
+  }
+  src.push_str("interface H { f: U30 }\ntype T implements H { f: Leaf }\ntype Query { t: T }\n");
+
+  let limits = Limits::new().with_max_implementation_steps(10);
+  let analysis = analyze_with_opts(&src, &limits, &Options::new());
+  let got = codes(&analysis);
+  assert!(
+    !got.is_empty() && got.iter().all(|&c| c == RESOURCE_LIMIT),
+    "got: {got:?}"
+  );
 }

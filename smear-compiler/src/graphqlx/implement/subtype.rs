@@ -10,8 +10,8 @@
 //! - one type is a subtype of itself;
 //! - the unresolved type is a subtype of anything and has every subtype: the resolver reported it;
 //! - a nullable type is no subtype of a non-null one; past that, each is read without its `!`;
-//! - a list is a subtype of a list when its element is of the other's element, and no list is of
-//!   what is no list, nor the reverse;
+//! - a list is a subtype of a list when its element is of the other's element; and no list is a
+//!   subtype of a non-list unless that non-list is a union whose flattened members admit it;
 //! - a type parameter is a subtype of itself alone among the type parameters;
 //! - two named types of one definition, when each argument is a subtype of the other's in order:
 //!   covariant in every argument, through collections and generic scalars too, so `Page<User>` is
@@ -21,17 +21,18 @@
 //!   the interface whose arguments are each a subtype of the interface's; and a type parameter one
 //!   of whose definition's bounds, or one of whose bounds' interface's entries under the bound's
 //!   arguments, is such a type;
-//! - a named type of a union has as subtypes each type of the definition, or each type parameter,
-//!   that one of its members, under its arguments, is;
+//! - a named type of a union has as subtypes every type that is a subtype of one of the union's
+//!   flattened members under its arguments (transitively through interface members, lists,
+//!   covariant generics, and nested non-cyclic unions), and every non-cyclic non-empty union each
+//!   of whose own members under its arguments is a subtype of the union (U5, gate S6);
 //! - and nothing else holds.
 //!
 //! The interface step is one step, by declaration: what a definition's entries implement is not
 //! followed. The schema builder reads the declared list as the closure, and the transitive check
 //! makes the declared list the closure of every program it accepts, so on every such program this
 //! is the recursion through the `implements` chain. A type parameter goes through its bounds and
-//! one step of each bound's interface, as satisfaction reads it. A union admits a member of `sub`'s
-//! own definition alone, so no union recurses into another, and an interface or a union is a
-//! subtype of no union but itself, as in GraphQL.
+//! one step of each bound's interface, as satisfaction reads it. Union flattening skips any union
+//! that lies on a membership cycle (refused by `union-cycle`).
 //!
 //! # The machine, and why it ends
 //!
@@ -39,23 +40,22 @@
 //! `Limits::max_implementation_steps`, one asked before included, and so is each entry, bound,
 //! bound's entry and union member looked at to list its alternatives, whoever wrote it; a type read
 //! under arguments is rebuilt as the phase rebuilds, remembered. A pair opened lists its
-//! alternatives, each two types and a kind, read in place: the arguments of two named types, or
-//! one pair. Each alternative holds when each of its pairs does, and a pair holds when one of its
-//! alternatives does. A pair is marked open while its frame is on the stack, and one asked while
-//! it is open fails: it cannot hold through itself. Each frame keeps the least stack index of an
-//! open pair its subtree met; a frame that holds is remembered for the whole phase, and so is one
-//! that fails having met no open pair but its own, while one whose failure rested on an open pair
-//! below it is judged afresh the next time it is asked. A stop removes the open mark of every frame
-//! it clears.
+//! alternatives, each read in place: the arguments of two named types, one pair, or a slice of
+//! pairs (for a union on the left whose every member must hold). Each alternative holds when each
+//! of its pairs does, and a pair holds when one of its alternatives does. A pair is marked open
+//! while its frame is on the stack, and one asked while it is open fails: it cannot hold through
+//! itself. Each frame keeps the least stack index of an open pair its subtree met; a frame that
+//! holds is remembered for the whole phase, and so is one that fails having met no open pair but
+//! its own, while one whose failure rested on an open pair below it is judged afresh the next time
+//! it is asked. A stop removes the open mark of every frame it clears.
 //!
-//! Every step shrinks a pair but the interface and the union steps: the interface step replaces
-//! the interface type by its arguments, and the union step is always followed by the step of two
-//! named types of one definition, or by the step of two type parameters. Every pair and every
-//! item looked at is a charged step, and a type a rebuild derives is depth-checked and counted, so
-//! the budget ends any chain that grows, a cycle through a union member's type arguments included.
+//! Every step shrinks a pair, replaces an interface type by its arguments, or expands a non-cyclic
+//! union one level into its members. Every pair and every item looked at is a charged step,
+//! cyclic unions are never expanded, open pairs fail on re-entry, and a type a rebuild derives is
+//! depth-checked and counted, so the budget ends any chain that grows.
 
 use crate::graphqlx::{
-  id::{DefId, TyId, dense},
+  id::{DefId, PoolRange, TyId, dense},
   model::{DefKind, Occurrence, Shape, TypeBound, TypeParamRef},
   types::Stop,
 };
@@ -80,6 +80,8 @@ pub(super) enum Alternative {
   Arguments(TyPair),
   /// One pair.
   Pair(TyPair),
+  /// A slice of pairs in `Implementing::all_pairs`, all of which must hold.
+  All(PoolRange),
 }
 
 /// Two types, in the order the relation asks them: [`Alternative::Arguments`]'s and
@@ -101,6 +103,7 @@ pub(super) struct Frame {
   sup: TyId,
   start: u32,
   end: u32,
+  pairs_start: u32,
   alt: u32,
   next: u32,
   low: u32,
@@ -123,6 +126,7 @@ impl Implementing<'_> {
   pub(super) fn subtype(&mut self, sub: TyId, sup: TyId) -> Result<bool, Stop> {
     self.frames.clear();
     self.alternatives.clear();
+    self.all_pairs.clear();
     let answered = match self.ask(sub, sup) {
       Ok(Asked::Known(holds)) => Ok(holds),
       // No frame is open when a question begins: no pair it asks first is open.
@@ -193,6 +197,12 @@ impl Implementing<'_> {
         let right = self.builder.ty_args(sup).get(next as usize).copied()?;
         Some(TyPair { left, right })
       }
+      Alternative::All(range) => {
+        let at = range.start.checked_add(next)?;
+        (at < range.end)
+          .then(|| self.all_pairs.get(at as usize).copied())
+          .flatten()
+      }
     }
   }
 
@@ -211,6 +221,7 @@ impl Implementing<'_> {
     let index = dense(self.frames.len().saturating_sub(1));
     let frame = self.frames.pop()?;
     self.alternatives.truncate(frame.start as usize);
+    self.all_pairs.truncate(frame.pairs_start as usize);
     let key = TyPair {
       left: frame.sub,
       right: frame.sup,
@@ -244,6 +255,7 @@ impl Implementing<'_> {
       });
     }
     self.alternatives.clear();
+    self.all_pairs.clear();
   }
 
   /// Looks at the pair `(sub, sup)`, a step: itself, a pair remembered, or opened, which decides
@@ -266,10 +278,12 @@ impl Implementing<'_> {
       None => {}
     }
     let start = dense(self.alternatives.len());
+    let pairs_start = dense(self.all_pairs.len());
     let decided = match self.open(sub, sup) {
       Ok(decided) => decided,
       Err(stop) => {
         self.alternatives.truncate(start as usize);
+        self.all_pairs.truncate(pairs_start as usize);
         return Err(stop);
       }
     };
@@ -284,6 +298,7 @@ impl Implementing<'_> {
           sup,
           start,
           end,
+          pairs_start,
           alt: start,
           next: 0,
           low: index,
@@ -294,6 +309,7 @@ impl Implementing<'_> {
       None => false,
     };
     self.alternatives.truncate(start as usize);
+    self.all_pairs.truncate(pairs_start as usize);
     let answer = if holds { Answer::Holds } else { Answer::Fails };
     self.pairs.insert(key, answer);
     Ok(Asked::Known(holds))
@@ -320,6 +336,26 @@ impl Implementing<'_> {
         }));
         Ok(None)
       }
+      (_, Shape::Named(target)) if self.builder.def_kind(target) == Some(DefKind::Union) => {
+        if let Shape::Named(holder) = below {
+          if holder == target {
+            self.alternatives.push(Alternative::Arguments(TyPair {
+              left: sub,
+              right: sup,
+            }));
+          }
+          if self.builder.def_kind(holder) == Some(DefKind::Union) {
+            let sup_nullable = if self.builder.ty_non_null(sup) {
+              self.builder.intern_nullness(sup, false)
+            } else {
+              sup
+            };
+            self.union_sub_alternatives(sub, holder, sup_nullable)?;
+          }
+        }
+        self.member_alternatives(sub, below, sup, target)?;
+        Ok(None)
+      }
       (Shape::List(_), _) | (_, Shape::List(_)) => Ok(Some(false)),
       (Shape::Param(below), Shape::Param(above)) => Ok(Some(below == above)),
       (Shape::Named(holder), Shape::Named(target)) if holder == target => {
@@ -338,10 +374,6 @@ impl Implementing<'_> {
             }
             Shape::List(_) | Shape::Unresolved => {}
           }
-          Ok(None)
-        }
-        Some(DefKind::Union) => {
-          self.member_alternatives(sub, below, sup, target)?;
           Ok(None)
         }
         Some(_) | None => Ok(Some(false)),
@@ -445,9 +477,71 @@ impl Implementing<'_> {
       .then_some((bounding, ty))
   }
 
-  /// Pushes the one pair `(sub, member)` for each member of `union` its own package writes that
-  /// is, under the arguments of `sup`, a named type of `sub`'s definition, or `sub`'s type
-  /// parameter, `below` being `sub`'s shape. Each member looked at is a step, whoever wrote it.
+  /// Pushes one [`Alternative::All`] requiring every own member of non-cyclic union `sub_union`
+  /// (under `sub`'s type arguments) to be a subtype of `sup_nullable` (U5). Cyclic and empty
+  /// unions push nothing. Each member looked at is a charged step.
+  fn union_sub_alternatives(
+    &mut self,
+    sub: TyId,
+    sub_union: DefId,
+    sup_nullable: TyId,
+  ) -> Result<(), Stop> {
+    if self.is_cyclic_union(sub_union) {
+      return Ok(());
+    }
+    let own = self.owner(sub_union);
+    let count = self.builder.def_union_members(sub_union).len();
+    let start = dense(self.all_pairs.len());
+    for at in 0..count {
+      if !self.steps.charge(1) {
+        self.all_pairs.truncate(start as usize);
+        return Err(Stop::Steps);
+      }
+      let Some(&member) = self.builder.def_union_members(sub_union).get(at) else {
+        break;
+      };
+      let Some((location, written)) = self
+        .builder
+        .occurrence(member)
+        .map(|occurrence: Occurrence<'_>| (occurrence.location, occurrence.ty))
+      else {
+        continue;
+      };
+      if own.is_none() || self.sources.written_by(location) != own {
+        continue;
+      }
+      let Some(written) = written else {
+        continue;
+      };
+      let Some(member) = self.rebuilt(written, sub, sub_union)? else {
+        continue;
+      };
+      let left = if self.builder.ty_non_null(member) {
+        self.builder.intern_nullness(member, false)
+      } else {
+        member
+      };
+      self.all_pairs.push(TyPair {
+        left,
+        right: sup_nullable,
+      });
+    }
+    let end = dense(self.all_pairs.len());
+    if end > start {
+      self
+        .alternatives
+        .push(Alternative::All(PoolRange { start, end }));
+    }
+    Ok(())
+  }
+
+  /// Pushes the pair `(sub, member)` for each own member of `union` (under `sup`'s arguments) that
+  /// can plausibly be a supertype of `sub` (`below` being `sub`'s shape): same definition,
+  /// interface member (when `sub` is a named type or type parameter), non-cyclic nested union
+  /// member, list member (when `sub` is a list), matching type parameter, or unresolved member.
+  /// Final members of a different definition (such as GraphQL's sibling objects) are skipped
+  /// without pushing an alternative, and `is_cyclic_union` is consulted only when a member is
+  /// itself a union. Each member looked at is a charged step, whoever wrote it.
   fn member_alternatives(
     &mut self,
     sub: TyId,
@@ -481,15 +575,26 @@ impl Implementing<'_> {
         continue;
       };
       let fits = match (below, self.builder.ty_shape(member)) {
-        (Shape::Named(holder), Some(Shape::Named(named))) => holder == named,
+        (Shape::Named(holder), Some(Shape::Named(named))) if holder == named => true,
+        (_, Some(Shape::Named(named))) => match self.builder.def_kind(named) {
+          Some(DefKind::Interface) => matches!(below, Shape::Named(_) | Shape::Param(_)),
+          Some(DefKind::Union) => !self.is_cyclic_union(named),
+          _ => false,
+        },
+        (Shape::List(_), Some(Shape::List(_))) => true,
         (Shape::Param(param), Some(Shape::Param(owner))) => param == owner,
+        (_, Some(Shape::Unresolved)) => true,
         _ => false,
       };
       if fits {
-        self.alternatives.push(Alternative::Pair(TyPair {
-          left: sub,
-          right: member,
-        }));
+        let right = if self.builder.ty_non_null(member) {
+          self.builder.intern_nullness(member, false)
+        } else {
+          member
+        };
+        self
+          .alternatives
+          .push(Alternative::Pair(TyPair { left: sub, right }));
       }
     }
     Ok(())

@@ -209,6 +209,7 @@ pub(crate) fn implement(
     pairs: BTreeMap::new(),
     frames: Vec::new(),
     alternatives: Vec::new(),
+    all_pairs: Vec::new(),
     entries: Vec::new(),
     members: Vec::new(),
     twice: Vec::new(),
@@ -390,6 +391,9 @@ struct Implementing<'p> {
   frames: Vec<Frame>,
   /// The alternatives of the frames on the stack, each frame's a run.
   alternatives: Vec<Alternative>,
+  /// Pair slices held by [`Alternative::All`] frames on the stack (empty when no union-to-union
+  /// subtyping question is open).
+  all_pairs: Vec<TyPair>,
   /// The definition being checked's own entries whose types resolved, in order, each with its
   /// type.
   entries: Vec<(TypeExprId, TyId)>,
