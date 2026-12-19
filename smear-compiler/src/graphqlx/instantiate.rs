@@ -245,13 +245,6 @@ pub(crate) struct BareAliases {
   judging: bounds::Judging,
 }
 
-impl BareAliases {
-  /// The built-in definitions satisfaction (`Model::judge`) is keyed on.
-  pub(crate) const fn keys(&self) -> Keys {
-    self.judging.keys
-  }
-}
-
 /// Expands a type alias `alias` used with zero written arguments at `at` (as the prefix of a
 /// qualified enum value) through the normal default-filling, cycle-checking, bound-checking and
 /// resource-accounting machinery. Returns `None` when expansion failed or produced the unresolved

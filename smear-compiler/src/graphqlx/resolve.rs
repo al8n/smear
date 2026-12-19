@@ -610,6 +610,12 @@ struct ReportSite<'a> {
   extra_help: Option<&'a str>,
 }
 
+/// Reporting state passed to [`Scopes::resolve_reading_inner`].
+struct ReadingReport<'a> {
+  failed: &'a mut Option<Failed>,
+  extra_help: Option<&'a str>,
+}
+
 /// Where a reading of a written path failed, and why, whatever the reading wanted there: what
 /// [`Scopes::resolve_reading`] keeps of a path read two ways, so that a failure both readings meet
 /// is said once.
@@ -895,8 +901,17 @@ impl Scopes<'_> {
     segments: &[Segment<'_>],
     extra_help: Option<&str>,
   ) -> Resolved {
+    let mut none = None;
     self.resolve_reading_inner(
-      names, reporter, request, root, segments, &mut None, extra_help,
+      names,
+      reporter,
+      request,
+      root,
+      segments,
+      ReadingReport {
+        failed: &mut none,
+        extra_help,
+      },
     )
   }
 
@@ -913,7 +928,17 @@ impl Scopes<'_> {
     segments: &[Segment<'_>],
     failed: &mut Option<Failed>,
   ) -> Resolved {
-    self.resolve_reading_inner(names, reporter, request, root, segments, failed, None)
+    self.resolve_reading_inner(
+      names,
+      reporter,
+      request,
+      root,
+      segments,
+      ReadingReport {
+        failed,
+        extra_help: None,
+      },
+    )
   }
 
   /// [`Self::resolve_reading`] with an optional extra help sentence appended to any reported
@@ -925,8 +950,7 @@ impl Scopes<'_> {
     request: &Request<'_>,
     root: Root,
     segments: &[Segment<'_>],
-    failed: &mut Option<Failed>,
-    extra_help: Option<&str>,
+    report: ReadingReport<'_>,
   ) -> Resolved {
     match self.walk(names, request, root, segments) {
       Ok(resolved) => resolved,
@@ -943,16 +967,16 @@ impl Scopes<'_> {
           at,
           reason: failure.why.reason(),
         };
-        if *failed != Some(this) {
+        if *report.failed != Some(this) {
           let site = ReportSite {
             module: request.module,
             position: request.position,
             params: request.params,
-            extra_help,
+            extra_help: report.extra_help,
           };
           self.report_at(names, reporter, site, &failure);
-          if failed.is_none() {
-            *failed = Some(this);
+          if report.failed.is_none() {
+            *report.failed = Some(this);
           }
         }
         Resolved::Unresolved

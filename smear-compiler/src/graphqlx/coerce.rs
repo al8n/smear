@@ -3884,23 +3884,17 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
       }
       Class::Leaf(Base::Interface(iface_def)) => {
-        if let (RawKind::Path(row), Some(iface_ty)) = (raw.kind, ty)
-          && let Some(tree) = self
-            .frames
-            .last()
-            .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied())
-        {
-          self.count_interface_path(
-            row,
-            iface_def,
-            iface_ty,
-            tree,
-            charged,
-            judged,
-            root_default,
-          )?;
-        } else if judged {
-          self.misfit();
+        if judged {
+          if let (RawKind::Path(row), Some(iface_ty)) = (raw.kind, ty)
+            && let Some(tree) = self
+              .frames
+              .last()
+              .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied())
+          {
+            self.count_interface_path(row, iface_def, iface_ty, tree, charged, root_default)?;
+          } else {
+            self.misfit();
+          }
         }
       }
       Class::Leaf(base) => {

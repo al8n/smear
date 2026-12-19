@@ -891,7 +891,7 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Counts and judges `RawKind::Path(row)` against a closed interface `iface_def` (`iface_ty`)
-  /// inside `count_node()`. The caller has already added 1 row for `node`.
+  /// inside `count_node()`. The caller has already added 1 row for `node` and checked `judged`.
   pub(super) fn count_interface_path(
     &mut self,
     row: u32,
@@ -899,12 +899,8 @@ impl Coercion<'_, '_, '_> {
     iface_ty: TyId,
     tree: RawTree,
     charged: bool,
-    judged: bool,
     root_default: Option<DefaultNode>,
   ) -> Result<(), Count> {
-    if !judged {
-      return Ok(());
-    }
     let Some(path) = self.raw.paths.get(row as usize).copied() else {
       self.misfit();
       return Ok(());

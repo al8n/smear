@@ -438,16 +438,6 @@ impl ModelBuilder {
       .and_then(|row: &DefRow| row.constant_ty)
   }
 
-  /// A definition's own default value, once coercion made it: `None` when none is written, and for
-  /// an id the builder did not issue.
-  pub(crate) fn def_default(&self, def: DefId) -> Option<ValueId> {
-    self
-      .model
-      .defs
-      .get(def.get() as usize)
-      .and_then(|row: &DefRow| row.default)
-  }
-
   /// The integer row at `index`: whether it is negative, its little-endian magnitude bytes, and
   /// its kept text run.
   pub(crate) fn int_row(&self, index: u32) -> Option<(bool, &[u8], Text)> {
