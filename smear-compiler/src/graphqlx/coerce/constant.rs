@@ -633,7 +633,8 @@ impl Coercion<'_, '_, '_> {
                 let target_ty = if self.same_nullable(t_ty, closed_ty) {
                   closed_ty
                 } else {
-                  self.non_null_of_nullable(self.builder.intern_nullness(t_ty, false))
+                  let nullable = self.builder.intern_nullness(t_ty, false);
+                  self.non_null_of_nullable(nullable)
                 };
                 scan_stack.push((node.saturating_add(1), Some(target_ty), tree));
                 continue;
