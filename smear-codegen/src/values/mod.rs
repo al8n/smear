@@ -575,6 +575,7 @@ fn lower_iterative(
           max_depth = max_depth.max(k.depth).max(v.depth);
           pairs.push(expr_tuple(vec![k.expr, v.expr]));
         }
+        drop(drained);
         let expr = expr_call(
           parse_quote!(::core::iter::FromIterator::from_iter),
           vec![expr_array(pairs)],
@@ -710,6 +711,7 @@ fn lower_iterative(
             }
           }
         }
+        drop(drained);
 
         results.push(ValueResult {
           expr: cur_expr,
