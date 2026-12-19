@@ -21,7 +21,7 @@ pub(crate) fn has_heap(model: &Model, member: Member<'_>) -> bool {
 /// Wraps `(inner_ty, inner)` in `::core::option::Option<…>`.
 pub(crate) fn wrap_option(inner_ty: Type, inner: Lower) -> (Type, Lower) {
   let ty = parse_quote!(::core::option::Option<#inner_ty>);
-  (ty, Lower::Option(inner_ty, Box::new(inner)))
+  (ty, Lower::Option(Box::new(inner_ty), Box::new(inner)))
 }
 
 /// Wraps `(inner_ty, inner)` in `#box_path<…>`.
@@ -33,7 +33,7 @@ pub(crate) fn wrap_box(box_path: &Path, inner_ty: Type, inner: Lower) -> (Type, 
 /// Wraps `(elem_ty, elem)` in `#vec_path<…>`.
 pub(crate) fn wrap_vec(vec_path: &Path, elem_ty: Type, elem: Lower) -> (Type, Lower) {
   let ty = parse_quote!(#vec_path<#elem_ty>);
-  (ty, Lower::Vec(elem_ty, Box::new(elem)))
+  (ty, Lower::Vec(Box::new(elem_ty), Box::new(elem)))
 }
 
 /// Collects every recursion-graph node (`Object` or `InputObject`, `@oneOf` included) held by

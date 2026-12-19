@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{DefId, MemberId, Model, Tier};
+use smear_compiler::graphqlx::{DefId, MemberId, Model};
 use syn::{Ident, Item, Path, Type, ext::IdentExt, parse_quote};
 
 use crate::{
@@ -225,7 +225,7 @@ impl Collector<'_> {
 
     // Unwrap outer `Option<T>`: vitrina's blanket `Option<T>` impl delegates to `T`.
     let (inner_lower, inner_ty) = match lower {
-      Lower::Option(inner_ty, inner) => (inner.as_ref(), inner_ty),
+      Lower::Option(inner_ty, inner) => (inner.as_ref(), inner_ty.as_ref()),
       other => (other, ty),
     };
 
@@ -298,7 +298,7 @@ impl Collector<'_> {
     }
     let key = canonical(ty);
     if self.seen.insert(ImplKey::Concrete(key.clone())) {
-      let spelled = base_spelling(&key, self.tree.tier(), ty);
+      let spelled = base_spelling(&key, self.tree, ty);
       self.pending.push(PendingImpl::Concrete {
         outer_generic: outer,
         ty: spelled,
@@ -339,7 +339,7 @@ fn std_generic_for_key(key: &TypeKey) -> Option<(Heap, usize)> {
 
 /// Returns the base's canonical spelling of a concrete key (design §5.4: `::core::primitive::u64`,
 /// `::std::string::String`, `::packvec::Utf8Bytes`, …), falling back to `fallback`.
-fn base_spelling(key: &TypeKey, tier: Tier, fallback: &Type) -> Type {
+fn base_spelling(key: &TypeKey, tree: &Tree, fallback: &Type) -> Type {
   match key.as_str() {
     "core :: primitive :: bool" => parse_quote!(::core::primitive::bool),
     "core :: primitive :: char" => parse_quote!(::core::primitive::char),
@@ -388,8 +388,8 @@ fn base_spelling(key: &TypeKey, tier: Tier, fallback: &Type) -> Type {
       parse_quote!(::core::num::NonZero<::core::primitive::u128>)
     }
     "alloc :: string :: String" => {
-      if tier == Tier::Alloc {
-        parse_quote!(::alloc::string::String)
+      if let Some(path) = tree.heap(Heap::String) {
+        parse_quote!(#path)
       } else {
         parse_quote!(::std::string::String)
       }

@@ -28,7 +28,7 @@ pub(crate) fn parse_type_string(
   text: &str,
   at: Location,
   generic: bool,
-) -> Result<RustString, Diagnostic> {
+) -> Result<RustString, Box<Diagnostic>> {
   if generic {
     let path = fragment::parse::<Path>(text)
       .map_err(|refused| invalid(at, refused_message(refused, text, "a bare Rust path")))?;
@@ -69,13 +69,15 @@ pub(crate) fn parse_type_string(
   }
 }
 
-/// Builds an `invalid-rust-type` diagnostic at `at`.
-fn invalid(at: Location, message: String) -> Diagnostic {
+/// Builds a boxed `invalid-rust-type` diagnostic at `at`.
+fn invalid(at: Location, message: String) -> Box<Diagnostic> {
   let kind = DiagnosticKind::InvalidRustType;
-  Diagnostic::builder(kind.code(), at)
-    .severity(kind.severity())
-    .message(message)
-    .build()
+  Box::new(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(message)
+      .build(),
+  )
 }
 
 /// Formats a [`Refused`] error from [`fragment::parse`].

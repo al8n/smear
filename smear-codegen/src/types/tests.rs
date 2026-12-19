@@ -355,7 +355,10 @@ fn the_trees_tier_is_the_greatest_emitted_tier() {
       "type Query { xs: [Int!]! }\n",
     )]);
   let analysis = analyze_packages(&std_root, &[], &Limits::new(), &Options::new());
-  let (tables, reported) = begin(&analysis, &CodegenOptions::new().with_tier(Tier::Alloc));
+  let (tables, reported) = begin(
+    &analysis,
+    &CodegenOptions::new().with_tier(Some(Tier::Alloc)),
+  );
   assert!(reported.is_empty(), "{reported:#?}");
   assert_eq!(tables.tree().tier(), Tier::Alloc);
   assert_field_ty(
@@ -370,7 +373,10 @@ fn the_trees_tier_is_the_greatest_emitted_tier() {
 #[test]
 fn a_core_override_with_a_heap_type_is_unsupported() {
   let analysis = analyze(&[("schema.graphqlx", "type Query { xs: [Int!]! }\n")]);
-  let (_, reported) = begin(&analysis, &CodegenOptions::new().with_tier(Tier::Core));
+  let (_, reported) = begin(
+    &analysis,
+    &CodegenOptions::new().with_tier(Some(Tier::Core)),
+  );
   let unsupported: Vec<_> = reported
     .iter()
     .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
@@ -384,7 +390,10 @@ fn an_alloc_override_with_a_hash_collection_is_unsupported() {
     "schema.graphqlx",
     "type Query { m: HashMap<string, Int>!  s: HashSet<string>! }\n",
   )]);
-  let (_, reported) = begin(&analysis, &CodegenOptions::new().with_tier(Tier::Alloc));
+  let (_, reported) = begin(
+    &analysis,
+    &CodegenOptions::new().with_tier(Some(Tier::Alloc)),
+  );
   let unsupported: Vec<_> = reported
     .iter()
     .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
@@ -424,4 +433,41 @@ fn two_packages_with_one_type_name_are_two_paths() {
     "g",
     parse_quote!(super::geo::User),
   );
+}
+
+#[test]
+fn root_package_tier_floors_the_trees_tier_for_core_and_alloc() {
+  // Core root with a recursive cycle refuses `Box` as unsupported.
+  let core_root: Package<&str> =
+    Package::new("app", Layout::Flat, Tier::Core).with_files([SourceFile::new(
+      "schema.graphqlx",
+      "type Query { next: Query }\n",
+    )]);
+  let analysis = analyze_packages(&core_root, &[], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (_, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(
+    reported
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
+    "expected Unsupported for Core cycle box, got {reported:#?}"
+  );
+
+  // Alloc root with a Std dependency that emits only Core-tier fields stays Alloc.
+  let alloc_root: Package<&str> = Package::new("app", Layout::Flat, Tier::Alloc)
+    .with_files([SourceFile::new(
+      "schema.graphqlx",
+      "type Query { xs: [Int!]! }\n",
+    )])
+    .with_dependencies(["dep"]);
+  let std_dep: Package<&str> =
+    Package::new("dep", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+      "dep.graphqlx",
+      "type Counter { n: Int! }\n",
+    )]);
+  let analysis = analyze_packages(&alloc_root, &[std_dep], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  assert_eq!(tables.tree().tier(), Tier::Alloc);
 }

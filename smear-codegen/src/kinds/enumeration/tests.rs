@@ -290,8 +290,8 @@ fn a_downstreams_derives_replace_the_six_and_copy_decides_the_view() {
 
   assert_eq!(derive_names(color), ["Debug", "Clone"]);
   let text = file.to_token_stream().to_string();
-  assert!(text.contains("RefViewer < Color >"), "{text}");
-  assert!(!text.contains("CopyViewer < Color >"), "{text}");
+  assert!(text.contains("RefViewer < Self >"), "{text}");
+  assert!(!text.contains("CopyViewer"), "{text}");
 }
 
 #[test]

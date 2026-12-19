@@ -39,7 +39,7 @@ fn identity_self_types(file: &syn::File) -> Vec<String> {
         let trait_str = imp
           .trait_
           .as_ref()
-          .map(|(_, path, _)| path.to_token_stream().to_string().replace(' ', ""))
+          .map(|(path, _)| path.to_token_stream().to_string().replace(' ', ""))
           .unwrap_or_default();
         assert!(
           trait_str.contains("Nullness<Scope>"),

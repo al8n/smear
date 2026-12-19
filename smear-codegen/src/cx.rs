@@ -15,6 +15,9 @@ use crate::{
   tree,
 };
 
+/// Set of already-reported unresolved `(source_id, span)` keys shared across stages and hooks.
+pub(crate) type UnresolvedSet = BTreeSet<(u32, Option<(usize, usize)>)>;
+
 /// The context a hook is handed: smear's walk context, the tables the base built before the first
 /// definition was emitted, the generator's options, and the module being emitted.
 ///
@@ -31,7 +34,7 @@ pub struct GenCx<'w, 'a> {
   warnings: &'w Cell<usize>,
   /// Unresolved locations already reported, shared with the driver so a single unresolved node is
   /// never reported twice.
-  unresolved: &'w RefCell<BTreeSet<(u32, Option<(usize, usize)>)>>,
+  unresolved: &'w RefCell<UnresolvedSet>,
 }
 
 impl<'w, 'a> GenCx<'w, 'a> {
@@ -43,7 +46,7 @@ impl<'w, 'a> GenCx<'w, 'a> {
     options: &'w CodegenOptions,
     module: Option<ModuleId>,
     warnings: &'w Cell<usize>,
-    unresolved: &'w RefCell<BTreeSet<(u32, Option<(usize, usize)>)>>,
+    unresolved: &'w RefCell<UnresolvedSet>,
   ) -> Self {
     Self {
       cx,

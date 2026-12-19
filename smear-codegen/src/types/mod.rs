@@ -32,7 +32,7 @@ use rust_string::{RustString, parse_type_string};
 #[derive(Clone, Debug)]
 enum ParsedRoute {
   /// Parsed and validated.
-  Ok(RustString),
+  Ok(Box<RustString>),
   /// Failed validation (`smear::codegen::invalid-rust-type` already reported).
   Invalid,
 }
@@ -81,9 +81,9 @@ impl Reprs {
       if let (Some(def_id), Some((text, at))) = (target, ty_str) {
         let generic = model.def(def_id).type_params().next().is_some();
         let entry = match parse_type_string(text, at, generic) {
-          Ok(parsed) => ParsedRoute::Ok(parsed),
+          Ok(parsed) => ParsedRoute::Ok(Box::new(parsed)),
           Err(diagnostic) => {
-            cx.report(diagnostic);
+            cx.report(*diagnostic);
             ParsedRoute::Invalid
           }
         };
@@ -106,9 +106,9 @@ impl Reprs {
         .unwrap_or_else(|| def.location());
       let generic = def.type_params().next().is_some();
       let entry = match parse_type_string(ext.r#type(), at, generic) {
-        Ok(parsed) => ParsedRoute::Ok(parsed),
+        Ok(parsed) => ParsedRoute::Ok(Box::new(parsed)),
         Err(diagnostic) => {
-          cx.report(diagnostic);
+          cx.report(*diagnostic);
           ParsedRoute::Invalid
         }
       };
@@ -139,7 +139,7 @@ impl Reprs {
   pub(crate) fn is_concrete_routed(&self, def: DefId) -> bool {
     matches!(
       self.schema(def).or_else(|| self.extern_of(def)),
-      Some(ParsedRoute::Ok(RustString::Type(_)))
+      Some(ParsedRoute::Ok(route)) if matches!(route.as_ref(), RustString::Type(_))
     )
   }
 
@@ -151,7 +151,10 @@ impl Reprs {
   /// The bare Rust path for a generic `@repr(for:)` or `@extern(lang: "rust")` route on `def`.
   pub(crate) fn generic_path(&self, def: DefId) -> Option<&Path> {
     match self.schema(def).or_else(|| self.extern_of(def)) {
-      Some(ParsedRoute::Ok(RustString::Path(path))) => Some(path),
+      Some(ParsedRoute::Ok(route)) => match route.as_ref() {
+        RustString::Path(path) => Some(path),
+        RustString::Type(_) => None,
+      },
       _ => None,
     }
   }
@@ -246,7 +249,7 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
           Ok(RustString::Type(ty)) => ty,
           Ok(RustString::Path(_)) => unreachable!("non-generic parse returns Type"),
           Err(diagnostic) => {
-            cx.report(diagnostic);
+            cx.report(*diagnostic);
             return None;
           }
         };
@@ -553,27 +556,29 @@ fn apply_route(
 ) -> Option<(Type, Leaf)> {
   match route {
     ParsedRoute::Invalid => None,
-    ParsedRoute::Ok(RustString::Type(ty)) => {
-      let key = canonical(&ty);
-      Some((ty, Leaf::Routed(key)))
-    }
-    ParsedRoute::Ok(RustString::Path(path)) => {
-      let mapped = map_type_args(cx, named, at, expr_id)?;
-      let (arg_tys, args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
-      let ty = apply_path_args(path.clone(), &arg_tys);
-      let key = canonical_path(&path, arg_tys.len());
-      let collection = cx.model().def(def_id).collection();
-      Some((
-        ty,
-        Leaf::ExternGeneric {
-          def: def_id,
-          key,
-          collection,
-          args,
-          arg_tys,
-        },
-      ))
-    }
+    ParsedRoute::Ok(route) => match *route {
+      RustString::Type(ty) => {
+        let key = canonical(&ty);
+        Some((ty, Leaf::Routed(key)))
+      }
+      RustString::Path(path) => {
+        let mapped = map_type_args(cx, named, at, expr_id)?;
+        let (arg_tys, args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
+        let ty = apply_path_args(path.clone(), &arg_tys);
+        let key = canonical_path(&path, arg_tys.len());
+        let collection = cx.model().def(def_id).collection();
+        Some((
+          ty,
+          Leaf::ExternGeneric {
+            def: def_id,
+            key,
+            collection,
+            args,
+            arg_tys,
+          },
+        ))
+      }
+    },
   }
 }
 
@@ -754,8 +759,8 @@ fn map_builtin_map(
       kind,
       key: Box::new(key),
       value: Box::new(value),
-      key_ty,
-      value_ty,
+      key_ty: Box::new(key_ty),
+      value_ty: Box::new(value_ty),
     },
   ))
 }
@@ -788,7 +793,7 @@ fn map_builtin_set(
     Leaf::Set {
       kind,
       member: Box::new(member),
-      member_ty,
+      member_ty: Box::new(member_ty),
     },
   ))
 }

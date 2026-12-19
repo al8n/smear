@@ -53,8 +53,9 @@ impl Boxes {
     let model = cx.model();
     let def_count = model.defs().len() as usize;
 
+    type Adjacency = Vec<Option<Vec<(MemberId, Vec<DefId>)>>>;
     // Adjacency list indexed by `DefId::get()`: `Some` iff the definition is a recursion node.
-    let mut adj: Vec<Option<Vec<(MemberId, Vec<DefId>)>>> = vec![None; def_count];
+    let mut adj: Adjacency = vec![None; def_count];
     for id in model.defs() {
       let kind = match dispositions.get(id.get() as usize).copied() {
         Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject))) => kind,
@@ -155,7 +156,7 @@ impl Boxes {
       };
       let (new_ty, new_lower) = match lower {
         Lower::Option(inner_ty, inner_lower) => {
-          let (boxed_ty, boxed_lower) = wrap::wrap_box(&box_path, inner_ty, *inner_lower);
+          let (boxed_ty, boxed_lower) = wrap::wrap_box(&box_path, *inner_ty, *inner_lower);
           wrap::wrap_option(boxed_ty, boxed_lower)
         }
         other => wrap::wrap_box(&box_path, rt.ty().clone(), other),

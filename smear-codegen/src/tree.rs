@@ -37,10 +37,6 @@ pub(crate) enum Heap {
   /// `HashSet`.
   HashSet,
   /// `String`.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "later parts and tests query String path")
-  )]
   String,
 }
 
@@ -59,8 +55,8 @@ impl Tree {
   /// Stage 5: the tree of the model's definitions, as `dispositions` emit them and `names` name
   /// them, under `options`.
   ///
-  /// The tier is `options`' override, or else the greatest tier among the definitions emitted,
-  /// `Core` when there is none.
+  /// The tier is `options`' override, or else the greater of the root package's declared tier and
+  /// the greatest `Def::tier()` among the definitions emitted (design §5.6).
   pub(crate) fn build(
     model: &Model,
     dispositions: &[Disposition],
@@ -73,20 +69,20 @@ impl Tree {
       .map(|id| names.module(id).cloned())
       .collect();
 
-    let mut emitted: Option<Tier> = None;
+    let mut inferred = model.package(model.root_package()).tier();
     let mut items = BTreeMap::new();
     for id in model.defs() {
       let Some(Disposition::Emit(_)) = dispositions.get(id.get() as usize).copied() else {
         continue;
       };
-      emitted = emitted.max(Some(model.def(id).tier()));
+      inferred = inferred.max(model.def(id).tier());
       if let Some(name) = names.def(id) {
         items.insert(id, name.clone());
       }
     }
 
     Self {
-      tier: options.tier().or(emitted).unwrap_or(Tier::Core),
+      tier: options.tier().unwrap_or(inferred),
       modules,
       items,
     }

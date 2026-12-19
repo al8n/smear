@@ -57,7 +57,7 @@ pub(crate) fn classify(
       };
       (
         Shape::Option {
-          inner: inner_ty.clone(),
+          inner: (**inner_ty).clone(),
         },
         [get_view, mut_view, as_ref(), as_ref()],
         inner_copy,
@@ -78,6 +78,7 @@ pub(crate) fn classify(
     ),
 
     Lower::Vec(elem_ty, _) => {
+      let elem_ty: &Type = elem_ty;
       let vec_path = tree
         .heap(Heap::Vec)
         .unwrap_or_else(|| parse_quote!(::std::vec::Vec));
@@ -162,8 +163,8 @@ pub(crate) fn classify(
         key_ty, value_ty, ..
       } => (
         Shape::Map {
-          key: Some(key_ty.clone()),
-          value: Some(value_ty.clone()),
+          key: Some((**key_ty).clone()),
+          value: Some((**value_ty).clone()),
         },
         [by_ref(), by_ref(), by_ref(), by_ref()],
         false,
@@ -171,7 +172,7 @@ pub(crate) fn classify(
       ),
       Leaf::Set { member_ty, .. } => (
         Shape::Set {
-          member: Some(member_ty.clone()),
+          member: Some((**member_ty).clone()),
         },
         [by_ref(), by_ref(), by_ref(), by_ref()],
         false,

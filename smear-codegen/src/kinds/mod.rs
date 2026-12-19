@@ -3,7 +3,10 @@
 use smear_compiler::graphqlx::{Def, Diagnostic, Member, Model, Resolution, TyKind, ValueKind};
 use syn::{Attribute, Path, ext::IdentExt, parse_quote};
 
-use crate::{DiagnosticKind, GenCx};
+use crate::{
+  DiagnosticKind, GenCx,
+  rust_type::{Leaf, Lower},
+};
 
 pub(crate) mod ctor;
 pub(crate) mod enumeration;
@@ -127,4 +130,78 @@ pub(crate) fn merge_derives(mut base: Vec<Path>, extra: &[Path]) -> Vec<Path> {
 /// triggers rustc's lint (design §6.1, §10.2).
 pub(crate) fn camel_allow_attr() -> Attribute {
   parse_quote!(#[allow(non_camel_case_types)])
+}
+
+/// `#[allow(non_snake_case)]`, attached to structs whose fields or singulars produce method names
+/// with double underscores or uppercase letters (e.g. `self__mut`, `crate__ref`, `@rust(name:)`).
+pub(crate) fn snake_allow_attr() -> Attribute {
+  parse_quote!(#[allow(non_snake_case)])
+}
+
+/// Whether `name` (an unraw field or singular identifier) can trigger `non_snake_case` itself or
+/// when suffixed by a vitrina accessor such as `_mut` or `_ref`.
+pub(crate) fn needs_snake_allow(name: &str) -> bool {
+  name.ends_with('_') || name.contains("__") || name.chars().any(char::is_uppercase)
+}
+
+/// `#[allow(clippy::mutable_key_type)]`, attached to items holding a map or set keyed by packvec's
+/// immutable `Utf8Bytes` or `Bytes` (whose internal inline buffer uses `UnsafeCell<MaybeUninit>`).
+pub(crate) fn mutable_key_allow_attr() -> Attribute {
+  parse_quote!(#[allow(clippy::mutable_key_type)])
+}
+
+/// Whether `lower` contains a map or set keyed by a packvec byte/UTF-8 type.
+pub(crate) fn has_packvec_key(lower: &Lower) -> bool {
+  fn mentions_packvec(lower: &Lower) -> bool {
+    let mut stack = vec![lower];
+    while let Some(cur) = stack.pop() {
+      match cur {
+        Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => stack.push(inner),
+        Lower::Leaf(Leaf::String | Leaf::Id | Leaf::Bytes) => return true,
+        Lower::Leaf(Leaf::Map { key, value, .. }) => {
+          stack.push(key);
+          stack.push(value);
+        }
+        Lower::Leaf(Leaf::Set { member, .. }) => stack.push(member),
+        Lower::Leaf(Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. }) => {
+          stack.extend(args.iter());
+        }
+        Lower::Leaf(_) => {}
+      }
+    }
+    false
+  }
+
+  let mut stack = vec![lower];
+  while let Some(cur) = stack.pop() {
+    match cur {
+      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => stack.push(inner),
+      Lower::Leaf(Leaf::Map { key, value, .. }) => {
+        if mentions_packvec(key) {
+          return true;
+        }
+        stack.push(value);
+      }
+      Lower::Leaf(Leaf::Set { member, .. }) => {
+        if mentions_packvec(member) {
+          return true;
+        }
+      }
+      Lower::Leaf(Leaf::ExternGeneric {
+        collection: Some(_),
+        args,
+        ..
+      }) => {
+        if args.first().is_some_and(mentions_packvec) {
+          return true;
+        }
+        stack.extend(args.iter());
+      }
+      Lower::Leaf(Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. }) => {
+        stack.extend(args.iter());
+      }
+      Lower::Leaf(_) => {}
+    }
+  }
+  false
 }

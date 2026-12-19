@@ -206,3 +206,55 @@ fn new_states_the_order_hazard() {
     doc_text(new)
   );
 }
+
+#[test]
+fn new_with_over_seven_params_and_an_init_value_puts_allow_on_the_item() {
+  let file = generate_parsed(
+    "input EightPlusOpt {\n\
+       a: Int!  b: Int!  c: Int!  d: Int!\n\
+       e: Int!  f: Int!  g: Int!  h: Int!\n\
+       opt: Int\n\
+     }\n",
+  );
+  let items = app_items(&file);
+  let def = items
+    .iter()
+    .find_map(|item| match item {
+      Item::Struct(s) if s.ident == "EightPlusOpt" => Some(s),
+      _ => None,
+    })
+    .expect("`EightPlusOpt` struct");
+  assert!(def.attrs.iter().any(|a| {
+    a.to_token_stream()
+      .to_string()
+      .contains("too_many_arguments")
+  }));
+
+  // Vitrina's hidden helper must carry `too_many_arguments` at most once (no duplicated_attributes).
+  let helper = items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == "EightPlusOpt" =>
+      {
+        Some(imp.items.iter().filter_map(|m| match m {
+          ImplItem::Fn(f) if f.sig.ident == "__vitrina_ctor_0" => Some(f),
+          _ => None,
+        }))
+      }
+      _ => None,
+    })
+    .flatten()
+    .next()
+    .expect("`__vitrina_ctor_0` helper");
+  let allow_count = helper
+    .attrs
+    .iter()
+    .filter(|a| {
+      a.to_token_stream()
+        .to_string()
+        .contains("too_many_arguments")
+    })
+    .count();
+  assert_eq!(allow_count, 1, "attrs: {:#?}", helper.attrs);
+}

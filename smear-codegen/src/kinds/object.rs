@@ -1,7 +1,7 @@
 //! Objects and non-`@oneOf` input objects (design §7.1, §7.2, §7.10).
 
 use smear_compiler::graphqlx::{Def, IdRange, Member, MemberId};
-use syn::parse_quote;
+use syn::{ext::IdentExt, parse_quote};
 use vitrina_codegen::{
   ClearSpec, CommonOptions, CtorRole, DefaultSource, Families, Family, FieldDefault, FieldIdent,
   FieldModel, FieldShape, GetterSpec, Init, IntoSpec, ItemModel, MapShape, MaybeSetSpec,
@@ -13,7 +13,10 @@ use vitrina_codegen::{
 use crate::{
   GenCx, Generator, Item, Items, Role, Shape,
   docs::rustdoc,
-  kinds::{camel_allow_attr, check_implements, ctor, deprecated_attr},
+  kinds::{
+    camel_allow_attr, check_implements, ctor, deprecated_attr, has_packvec_key,
+    mutable_key_allow_attr, needs_snake_allow, snake_allow_attr,
+  },
   values,
 };
 
@@ -68,26 +71,66 @@ fn build_struct<G: Generator + ?Sized>(
   }
 
   let mut member_ids = Vec::new();
+  let mut need_snake_allow = false;
+  let mut need_mutable_key_allow = false;
   for member_id in members {
     let member = cx.model().member(member_id);
     if let Some(field) = g.field(cx, def, member) {
+      if let FieldIdent::Named(name) = field.ident()
+        && needs_snake_allow(&name.unraw().to_string())
+      {
+        need_snake_allow = true;
+      }
+      if cx
+        .tables()
+        .claims()
+        .plan(member_id)
+        .and_then(|p| p.singular())
+        .is_some_and(|s| needs_snake_allow(&s.unraw().to_string()))
+      {
+        need_snake_allow = true;
+      }
+      if cx
+        .field_type(member_id)
+        .and_then(|rt| rt.lower())
+        .is_some_and(has_packvec_key)
+      {
+        need_mutable_key_allow = true;
+      }
       model.push_field(field);
       member_ids.push(member_id);
     }
+  }
+  if need_snake_allow {
+    model.push_item_attr(snake_allow_attr());
+  }
+  if need_mutable_key_allow {
+    model.push_item_attr(mutable_key_allow_attr());
   }
 
   if let Some(phantom) = crate::types::generics::build_phantom_field(cx, def) {
     model.push_field(phantom);
   }
 
-  model.push_ctor(ctor::build_new(
+  let has_init_value = model.fields().iter().any(|field| {
+    field
+      .ctor_roles()
+      .iter()
+      .any(|role| matches!(role.init(), Some(Init::Value(_))))
+  });
+  let (ctor_model, item_too_many_args) = ctor::build_new(
     cx.model(),
     cx.tables().rust_attrs(),
     cx.tables().ctors(),
     def,
     &ident,
     &member_ids,
-  ));
+    has_init_value,
+  );
+  if item_too_many_args {
+    model.push_item_attr(parse_quote!(#[allow(clippy::too_many_arguments)]));
+  }
+  model.push_ctor(ctor_model);
 
   Items::new().with(Item::model(def.location(), ItemModel::Struct(model)))
 }

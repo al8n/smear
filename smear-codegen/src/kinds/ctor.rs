@@ -223,6 +223,12 @@ impl Ctors {
 }
 
 /// Builds the `CtorModel` named `new` for `def` (design §7.3).
+///
+/// Returns `(ctor, item_too_many_args)`: when the struct has `Init::Value` fields and `> 7`
+/// parameters, vitrina emits a `__vitrina_ctor_0` helper carrying its own
+/// `#[allow(clippy::too_many_arguments)]` alongside the ctor's attrs, which would trip
+/// `clippy::duplicated_attributes`; in that case the caller attaches the allow to the struct item
+/// instead (which vitrina forwards to the `impl` block without duplicating on the helper).
 pub(crate) fn build_new(
   model: &Model,
   rust_attrs: &RustAttrs,
@@ -230,7 +236,8 @@ pub(crate) fn build_new(
   def: Def<'_>,
   ident: &Ident,
   members: &[MemberId],
-) -> CtorModel {
+  has_init_value: bool,
+) -> (CtorModel, bool) {
   let param_count = members
     .iter()
     .filter(|&&id| is_new_param(model, rust_attrs, id))
@@ -241,10 +248,15 @@ pub(crate) fn build_new(
   if is_const {
     ctor.common_mut().set_constness(true);
   }
+  let mut item_too_many_args = false;
   if param_count > 7 {
-    ctor
-      .common_mut()
-      .push_attr(parse_quote!(#[allow(clippy::too_many_arguments)]));
+    if has_init_value {
+      item_too_many_args = true;
+    } else {
+      ctor
+        .common_mut()
+        .push_attr(parse_quote!(#[allow(clippy::too_many_arguments)]));
+    }
   }
   if param_count == 0 {
     ctor
@@ -271,7 +283,7 @@ pub(crate) fn build_new(
     ));
   }
   ctor.common_mut().set_doc(doc);
-  ctor
+  (ctor, item_too_many_args)
 }
 
 /// Renders the schema text of a bare-parameter default for `new`'s documentation (design §7.3,

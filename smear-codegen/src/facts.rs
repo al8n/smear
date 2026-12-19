@@ -237,7 +237,7 @@ fn normalize_type(ty: &Type) -> Type {
         input.ty = normalize_type(&input.ty);
       }
       if let ReturnType::Type(_, ret) = &mut out.output {
-        *ret = Box::new(normalize_type(ret));
+        **ret = normalize_type(ret);
       }
       Type::FnPtr(out)
     }
@@ -333,7 +333,7 @@ fn normalize_arguments(arguments: &PathArguments) -> PathArguments {
         input.ty = normalize_type(&input.ty);
       }
       if let ReturnType::Type(_, ret) = &mut out.output {
-        *ret = Box::new(normalize_type(ret));
+        **ret = normalize_type(ret);
       }
       PathArguments::Parenthesized(out)
     }

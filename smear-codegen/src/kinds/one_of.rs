@@ -9,7 +9,9 @@ use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantMo
 use crate::{
   DiagnosticKind, GenCx, Generator, Item, Items,
   docs::rustdoc,
-  kinds::{camel_allow_attr, check_implements, deprecated_attr},
+  kinds::{
+    camel_allow_attr, check_implements, deprecated_attr, has_packvec_key, mutable_key_allow_attr,
+  },
   rust_type::{Leaf, Lower},
 };
 
@@ -48,11 +50,22 @@ pub(crate) fn default_one_of<G: Generator + ?Sized>(
     model.push_item_attr(camel_allow_attr());
   }
 
+  let mut need_mutable_key_allow = false;
   for field_id in def.input_fields() {
     let field = cx.model().member(field_id);
     if let Some(variant) = g.one_of_field(cx, def, field) {
+      if cx
+        .field_type(field_id)
+        .and_then(|rt| rt.lower())
+        .is_some_and(has_packvec_key)
+      {
+        need_mutable_key_allow = true;
+      }
       model.push_variant(variant);
     }
+  }
+  if need_mutable_key_allow {
+    model.push_item_attr(mutable_key_allow_attr());
   }
 
   Items::new().with(Item::model(def.location(), ItemModel::Enum(model)))

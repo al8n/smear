@@ -1,7 +1,7 @@
 //! Family plans (design §7.2) and Stage 10 method-name claims (design §6.3).
 
 use core::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId};
 use syn::{Ident, ext::IdentExt};
@@ -10,6 +10,7 @@ use vitrina_codegen::{Family, MapRow, SetRow, VariantFamily, VecKey};
 
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Role, RustType, Shape, base,
+  cx::UnresolvedSet,
   driver::Tables,
   names::methods,
   walk::{Disposition, Kind},
@@ -227,7 +228,7 @@ impl Claims {
     tables: &Tables,
     options: &CodegenOptions,
     warnings: &Cell<usize>,
-    unresolved: &RefCell<BTreeSet<(u32, Option<(usize, usize)>)>>,
+    unresolved: &RefCell<UnresolvedSet>,
     generator: &G,
   ) -> Self {
     let model = cx.model();

@@ -301,14 +301,14 @@ pub(crate) enum Leaf {
     kind: MapKind,
     key: Box<Lower>,
     value: Box<Lower>,
-    key_ty: Type,
-    value_ty: Type,
+    key_ty: Box<Type>,
+    value_ty: Box<Type>,
   },
   /// Built-in set (`BTreeSet` or `HashSet`), with its mapped member type.
   Set {
     kind: SetKind,
     member: Box<Lower>,
-    member_ty: Type,
+    member_ty: Box<Type>,
   },
   /// A generated item (struct or enum), with its mapped type arguments when generic.
   Generated {
@@ -339,11 +339,11 @@ pub(crate) enum Leaf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lower {
   /// `::core::option::Option<T>`, holding the inner type and its lowering.
-  Option(Type, Box<Lower>),
+  Option(Box<Type>, Box<Lower>),
   /// `::std::boxed::Box<T>` or `::alloc::boxed::Box<T>`, holding its inner lowering.
   Box(Box<Lower>),
   /// `::std::vec::Vec<T>` or `::alloc::vec::Vec<T>`, holding the element type and its lowering.
-  Vec(Type, Box<Lower>),
+  Vec(Box<Type>, Box<Lower>),
   /// A leaf type from design §5.1 or §5.2.
   Leaf(Leaf),
 }

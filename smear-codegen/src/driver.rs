@@ -22,6 +22,7 @@ use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, Position, RustType,
   TypeInfo,
   base::{self, Lookups, RustAttrs},
+  cx::UnresolvedSet,
   facts::Facts,
   kinds::{ctor::Ctors, enumeration, families::Claims},
   names::Names,
@@ -389,7 +390,7 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   file: Option<String>,
   /// Each location an unresolved shape was reported at, so that the copies of one default report
   /// it once.
-  unresolved: RefCell<BTreeSet<(u32, Option<(usize, usize)>)>>,
+  unresolved: RefCell<UnresolvedSet>,
   /// The warnings the walk reported, which every hook's context counts.
   warnings: Cell<usize>,
 }

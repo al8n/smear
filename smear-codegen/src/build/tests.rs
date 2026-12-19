@@ -457,12 +457,15 @@ fn waived_errors_are_not_rendered_beside_a_walk_error() {
 fn a_truncated_walk_says_what_it_dropped() {
   let scratch = Scratch::new("truncated");
 
-  // The query root's object is unsupported in this release: one error, which a ceiling of 0 drops,
-  // so the failure holds the block alone, and is never blank.
+  // The interface is unsupported in Part 1: one error, which a ceiling of 0 drops, so the failure
+  // holds the block alone, and is never blank.
   let generator = Base::new(CodegenOptions::new());
   let root = package(
     "app",
-    &[("schema.graphqlx", "type Query { ok: Int }\n")],
+    &[(
+      "schema.graphqlx",
+      "interface Node { id: ID }\ntype Query { ok: Int }\n",
+    )],
     &[],
   );
   let schema = Schema::new(&generator, &root, &[]);
@@ -486,7 +489,7 @@ fn a_truncated_walk_says_what_it_dropped() {
     "app",
     &[(
       "schema.graphqlx",
-      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ntype Query { ok: Int }\n",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ninterface Node { id: ID }\ntype Query { ok: Int }\n",
     )],
     &[],
   );
@@ -751,7 +754,7 @@ fn a_write_to_stdout_that_fails_is_returned() {
     "app",
     &[(
       "schema.graphqlx",
-      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ntype Query { ok: Int }\n",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ninterface Node { id: ID }\ntype Query { ok: Int }\n",
     )],
     &[],
   );
@@ -1366,7 +1369,7 @@ fn a_failed_build_renders_each_diagnostic_once() {
     "app",
     &[(
       "schema.graphqlx",
-      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ntype Query { ok: Int }\n",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ninterface Node { id: ID }\ntype Query { ok: Int }\n",
     )],
     &[],
   );

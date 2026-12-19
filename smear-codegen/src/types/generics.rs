@@ -33,15 +33,6 @@ pub(crate) struct Generics {
 }
 
 impl Generics {
-  /// An empty table, before Stage 6 runs.
-  pub(crate) fn empty() -> Self {
-    Self {
-      bounded: BTreeMap::new(),
-      held_by_value: BTreeSet::new(),
-      btree_keyed: BTreeSet::new(),
-    }
-  }
-
   /// Stage 6: computes `bounded`, `held_by_value`, and `btree_keyed` as least fixed points over
   /// every emitted generic definition.
   pub(crate) fn build(
@@ -60,9 +51,7 @@ impl Generics {
           return None;
         };
         let def = model.def(def_id);
-        if def.type_params().next().is_none() {
-          return None;
-        }
+        def.type_params().next()?;
         let is_one_of = kind == Kind::InputObject && base::is_one_of(model, sources, def);
         Some((def_id, kind, is_one_of))
       })
@@ -191,19 +180,6 @@ impl Generics {
   #[inline]
   pub(crate) fn held_by_value(&self, def: DefId, index: u32) -> bool {
     self.held_by_value.contains(&(def, index))
-  }
-
-  /// Whether parameter `index` of `def` reaches a `BTreeMap` key or `BTreeSet` member (CG6).
-  #[cfg_attr(
-    not(test),
-    expect(
-      dead_code,
-      reason = "tests query individual parameter btree-keyed status"
-    )
-  )]
-  #[inline]
-  pub(crate) fn btree_keyed(&self, def: DefId, index: u32) -> bool {
-    self.btree_keyed.contains(&(def, index))
   }
 
   /// Every `(def, param_index)` pair reaching a `BTreeMap` key or `BTreeSet` member.
@@ -461,8 +437,7 @@ pub(crate) fn build_generics(cx: &GenCx<'_, '_>, def: Def<'_>) -> SynGenerics {
         Some(Default::default())
       },
       bounds,
-      eq_token: default.as_ref().map(|_| Default::default()),
-      default,
+      default: default.map(|ty| (Default::default(), ty)),
     };
     generics.params.push(GenericParam::Type(tp));
   }

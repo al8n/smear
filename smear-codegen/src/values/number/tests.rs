@@ -1,5 +1,6 @@
 use quote::ToTokens;
 use smear_compiler::graphqlx::{DefId, MemberId, Model, Namespace, ValueId, ValueKind, schema};
+use tokora::diagnostic::Diagnose;
 
 use super::{lower_float, lower_int, lower_non_zero};
 use crate::{rust_type::FloatWidth, test_support::analyze};

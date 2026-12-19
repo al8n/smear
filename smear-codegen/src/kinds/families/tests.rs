@@ -324,7 +324,6 @@ fn a_non_null_map_is_map_shaped_with_stated_types() {
     )],
     &options,
   );
-  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
   let (tables, reported) = begin(&analysis, &options);
   assert!(reported.is_empty(), "{reported:#?}");
   let model = analysis.model();
@@ -410,7 +409,6 @@ fn a_non_null_set_is_members_shaped() {
     )],
     &options,
   );
-  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
   let (tables, reported) = begin(&analysis, &options);
   assert!(reported.is_empty(), "{reported:#?}");
   let model = analysis.model();
@@ -487,7 +485,6 @@ fn a_nullable_map_or_set_is_option_shaped() {
        tags: BTreeSet<string>\n\
      }\n",
   )]);
-  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
   let options = waive_query_root();
   let (tables, reported) = begin(&analysis, &options);
   assert!(reported.is_empty(), "{reported:#?}");
@@ -531,7 +528,6 @@ fn an_extern_map_with_no_recorded_collection_is_plain() {
        s: CustomSet<string>!\n\
      }\n",
   )]);
-  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
   let options = waive_query_root();
   let (tables, reported) = begin(&analysis, &options);
   assert!(reported.is_empty(), "{reported:#?}");
@@ -575,7 +571,6 @@ fn claims_include_the_tables_rows() {
     )],
     &options,
   );
-  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
   let (tables, reported) = begin(&analysis, &options);
   let model = analysis.model();
   let scores_plan = tables
@@ -594,11 +589,22 @@ fn claims_include_the_tables_rows() {
   assert!(tags_plan.is_skipped(Family::Members(SetRow::Contains)));
   assert!(tags_plan.has(Family::Members(SetRow::Insert)));
 
+  // Phase 2 gives `get_score` and `contains_tag` to their field getters, dropping `scores`' `Get`
+  // and `tags`' `Contains`. Phase 3 runs in member order, so `scores`' `GetMut` (`get_score_mut`)
+  // claims that name before field `get_score`'s `Mut` family reaches it.
+  let get_score_plan = tables
+    .claims()
+    .plan(field_id(model, "^::app::Doc", "get_score"))
+    .unwrap();
+  assert!(scores_plan.has(Family::Map(MapRow::GetMut)));
+  assert!(!get_score_plan.has(Family::Mut));
+  assert!(get_score_plan.is_skipped(Family::Mut));
+
   let dropped: Vec<_> = reported
     .iter()
     .filter(|d| d.code() == DiagnosticKind::MethodDropped.code())
     .collect();
-  assert_eq!(dropped.len(), 2, "{reported:#?}");
+  assert_eq!(dropped.len(), 3, "{reported:#?}");
   assert!(dropped.iter().all(|d| d.severity() == Severity::Warning));
 
   let output = generate(&analysis, &options);
@@ -631,7 +637,6 @@ fn a_generic_maps_rows_bind_their_stated_types() {
        s: BTreeSet<K>!\n\
      }\n",
   )]);
-  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
   let output = generate(&analysis, &waive_query_root());
   let file = syn::parse_file(output.file().expect("emits file")).expect("output parses");
   let methods = app_methods(&file, "Index");

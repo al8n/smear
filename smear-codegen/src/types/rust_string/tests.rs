@@ -23,7 +23,7 @@ fn a_string_that_does_not_parse_is_invalid_rust_type() {
   assert_eq!(err.code(), DiagnosticKind::InvalidRustType.code());
 
   // At a schema `@extern`, the diagnostic stands at the `type` argument.
-  let text = "scalar Bad @extern(lang: \"rust\", type: \"u32 +\")\n";
+  let text = "scalar Bad @extern(lang: \"rust\", type: \"not a::type!\")\n";
   let analysis = analyze(&[("schema.graphqlx", text)]);
   let (_, reported) = begin(&analysis, &waive_query_root());
   let invalid: Vec<_> = reported

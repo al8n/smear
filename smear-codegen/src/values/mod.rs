@@ -32,10 +32,6 @@ pub(crate) mod number;
 #[derive(Clone, Debug)]
 pub(crate) struct Lowered {
   pub(crate) expr: Expr,
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "tests and later parts inspect lowered constness")
-  )]
   pub(crate) constant: bool,
 }
 
@@ -59,7 +55,7 @@ pub(crate) fn lower(cx: &mut GenCx<'_, '_>, value_id: ValueId, at: &RustType) ->
 pub(crate) fn opaque_recipe(at: &RustType) -> Lower {
   match at.shape() {
     Shape::Option { inner } => Lower::Option(
-      inner.clone(),
+      Box::new(inner.clone()),
       Box::new(Lower::Leaf(Leaf::Routed(canonical(inner)))),
     ),
     _ => Lower::Leaf(Leaf::Routed(canonical(at.ty()))),
@@ -89,7 +85,7 @@ pub(crate) fn substitute_lower(
   for (idx, (arg_lower, arg_ty)) in args.iter().zip(arg_tys.iter()).enumerate() {
     if let Some(ident) = names.type_param(owner, idx as u32) {
       let non_null_ty = match arg_lower {
-        Lower::Option(inner_ty, _) => inner_ty.clone(),
+        Lower::Option(inner_ty, _) => (**inner_ty).clone(),
         _ => arg_ty.clone(),
       };
       bindings.push((ident.unraw().to_string(), arg_ty.clone(), non_null_ty));
@@ -106,14 +102,14 @@ fn substitute_lower_inner(
 ) -> Lower {
   match recipe {
     Lower::Option(ty, inner) => Lower::Option(
-      substitute_type(ty, bindings),
+      Box::new(substitute_type(ty, bindings)),
       Box::new(substitute_lower_inner(inner, owner, args, bindings)),
     ),
     Lower::Box(inner) => Lower::Box(Box::new(substitute_lower_inner(
       inner, owner, args, bindings,
     ))),
     Lower::Vec(ty, elem) => Lower::Vec(
-      substitute_type(ty, bindings),
+      Box::new(substitute_type(ty, bindings)),
       Box::new(substitute_lower_inner(elem, owner, args, bindings)),
     ),
     Lower::Leaf(leaf) => match leaf {
@@ -144,8 +140,8 @@ fn substitute_lower_inner(
         kind: *kind,
         key: Box::new(substitute_lower_inner(key, owner, args, bindings)),
         value: Box::new(substitute_lower_inner(value, owner, args, bindings)),
-        key_ty: substitute_type(key_ty, bindings),
-        value_ty: substitute_type(value_ty, bindings),
+        key_ty: Box::new(substitute_type(key_ty, bindings)),
+        value_ty: Box::new(substitute_type(value_ty, bindings)),
       }),
       Leaf::Set {
         kind,
@@ -154,7 +150,7 @@ fn substitute_lower_inner(
       } => Lower::Leaf(Leaf::Set {
         kind: *kind,
         member: Box::new(substitute_lower_inner(member, owner, args, bindings)),
-        member_ty: substitute_type(member_ty, bindings),
+        member_ty: Box::new(substitute_type(member_ty, bindings)),
       }),
       Leaf::Generated {
         def,

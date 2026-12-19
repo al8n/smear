@@ -272,7 +272,10 @@ fn defaults_are_emitted_as_a_suffix() {
       .params
       .iter()
       .map(|p| match p {
-        GenericParam::Type(tp) => (tp.ident.to_string(), tp.default.as_ref().map(compact_ty)),
+        GenericParam::Type(tp) => (
+          tp.ident.to_string(),
+          tp.default.as_ref().map(|(_, ty)| compact_ty(ty)),
+        ),
         _ => panic!("expected type param"),
       })
       .collect()
@@ -391,7 +394,7 @@ fn a_generic_value_enum_that_cannot_use_a_parameter_is_unsupported() {
   // Also refuse when a bounded parameter's projection is named by no variant payload.
   let analysis = analyze(&[(
     "schema.graphqlx",
-    "type Page<T> { first: T! }\n\
+    "input Page<T> { first: T! }\n\
      input WrapChoice<U> @oneOf { page: Page<U> }\n",
   )]);
   let output = generate(&analysis, &waive_query_root());

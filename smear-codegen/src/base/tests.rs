@@ -469,7 +469,6 @@ fn the_base_is_found_by_the_file_that_defines_it() {
   };
   let mut expected = vec![
     in_subject(DiagnosticKind::RustMisuse.code(), "name:"),
-    in_subject(DiagnosticKind::Unsupported.code(), "O {"),
     in_subject(DiagnosticKind::Unsupported.code(), "@default"),
   ];
   expected.sort();

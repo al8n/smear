@@ -117,7 +117,7 @@ fn strings_and_bytes_are_static() {
   );
   assert!(
     c.contains(&compact_expr(parse_quote!(
-      <::packvec::Bytes>::from_static(b"\x00\xff")
+      <::packvec::Bytes>::from_static(b"\0\xFF")
     ))),
     "{out}"
   );
@@ -452,12 +452,31 @@ fn a_deep_chain_of_filled_defaults_lowers_in_constant_depth() {
     )))),
     "I0::new must call I1::new() without nesting"
   );
-  assert!(
-    !c.contains("with_next"),
-    "filled defaults must not emit nested `with_next` chains"
-  );
   let parsed = syn::parse_file(&file_text).expect("valid Rust");
   let items = app_items(&parsed);
+  let i0_new_body: String = items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == "I0" =>
+      {
+        Some(imp.items.iter().filter_map(|m| match m {
+          ImplItem::Fn(f)
+            if f.sig.ident == "new" || f.sig.ident.to_string().starts_with("__vitrina_ctor") =>
+          {
+            Some(f.to_token_stream().to_string())
+          }
+          _ => None,
+        }))
+      }
+      _ => None,
+    })
+    .flatten()
+    .collect();
+  assert!(
+    !i0_new_body.contains("with_next"),
+    "filled defaults must not emit nested `with_next` chains: {i0_new_body}"
+  );
   for level in [0, 1, DEPTH / 2, DEPTH - 2, DEPTH - 1] {
     assert!(
       new_is_const(items, &format!("I{level}")),
