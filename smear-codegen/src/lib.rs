@@ -20,8 +20,8 @@
 //! # The output
 //!
 //! The file needs Rust 1.95 and edition 2024: vitrina's floor is 1.87, and packvec 0.1, which the
-//! default type table names, needs 1.95. It needs the vitrina 0.1 and packvec 0.1 runtimes, which
-//! the including crate depends on. In a no_std tree, depend on both with `default-features =
+//! default type table names, needs 1.95. It needs the vitrina 0.1.1 and packvec 0.1 runtimes,
+//! which the including crate depends on. In a no_std tree, depend on both with `default-features =
 //! false` and the `alloc` feature, and write `extern crate alloc;` in the including crate for a
 //! tree whose tier is `Alloc`.
 //!

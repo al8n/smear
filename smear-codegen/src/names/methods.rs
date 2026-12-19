@@ -6,7 +6,7 @@
 
 use heck::ToSnakeCase;
 use syn::{Ident, ext::IdentExt};
-use vitrina_codegen::{Family, VecKey};
+use vitrina_codegen::{Family, MapRow, SetRow, VecKey};
 
 use crate::Shape;
 
@@ -73,8 +73,6 @@ pub(crate) fn field_method_name(
 
 /// Every `(Family, method_name)` a field with `stem`, `shape` and `singular` admits when every
 /// family for that shape is on, in design §6.3's order (`Family::WORDS`, then the shape's table).
-///
-/// In Phase 1A, `Shape::Map` and `Shape::Set` use the plain family set (plan §1 row 17).
 #[cfg_attr(
   not(test),
   expect(
@@ -97,13 +95,32 @@ pub(crate) fn names(stem: &str, shape: &Shape, singular: Option<&Ident>) -> Vec<
     }
   }
 
-  if matches!(shape, Shape::Vec { .. }) {
-    for key in VecKey::ALL {
-      let family = Family::Vec(key);
-      if let Some(name) = field_method_name(stem, family, singular_str.as_deref()) {
-        out.push((family, name));
+  match shape {
+    Shape::Vec { .. } => {
+      for key in VecKey::ALL {
+        let family = Family::Vec(key);
+        if let Some(name) = field_method_name(stem, family, singular_str.as_deref()) {
+          out.push((family, name));
+        }
       }
     }
+    Shape::Map { .. } => {
+      for &row in MapRow::ALL {
+        let family = Family::Map(row);
+        if let Some(name) = field_method_name(stem, family, singular_str.as_deref()) {
+          out.push((family, name));
+        }
+      }
+    }
+    Shape::Set { .. } => {
+      for &row in SetRow::ALL {
+        let family = Family::Members(row);
+        if let Some(name) = field_method_name(stem, family, singular_str.as_deref()) {
+          out.push((family, name));
+        }
+      }
+    }
+    Shape::Plain | Shape::Bool | Shape::Option { .. } => {}
   }
 
   out

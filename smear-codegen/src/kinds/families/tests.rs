@@ -1,11 +1,13 @@
+use quote::ToTokens;
 use smear_compiler::graphqlx::{DefId, MemberId, Model, Namespace, schema};
-use tokora::diagnostic::Diagnose;
-use vitrina_codegen::{Family, VecKey};
+use syn::{ImplItem, ImplItemFn, Item};
+use tokora::diagnostic::{Diagnose, Severity};
+use vitrina_codegen::{Family, MapRow, SetRow, VecKey};
 
 use crate::{
   CodegenOptions, DiagnosticKind, Shape,
   names::methods,
-  test_support::{analyze, analyze_with_base, begin},
+  test_support::{analyze, analyze_with_base, begin, generate},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -263,37 +265,429 @@ fn const_goes_where_vitrina_allows_it() {
   assert!(!xs.is_const(Family::Vec(VecKey::Push)));
 }
 
+fn app_methods(file: &syn::File, struct_name: &str) -> Vec<ImplItemFn> {
+  let items = file
+    .items
+    .iter()
+    .find_map(|item| match item {
+      Item::Mod(m) if m.ident == "app" => m.content.as_ref().map(|(_, items)| items.as_slice()),
+      _ => None,
+    })
+    .expect("`pub mod app`");
+  items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp) if imp.trait_.is_none() => {
+        let self_ty = imp.self_ty.to_token_stream().to_string().replace(' ', "");
+        let matches = self_ty == struct_name
+          || self_ty
+            .strip_prefix(struct_name)
+            .is_some_and(|rest| rest.starts_with('<'));
+        matches.then(|| {
+          imp.items.iter().filter_map(|m| match m {
+            ImplItem::Fn(f) => Some(f.clone()),
+            _ => None,
+          })
+        })
+      }
+      _ => None,
+    })
+    .flatten()
+    .collect()
+}
+
+fn compact_predicates(func: &ImplItemFn) -> Vec<String> {
+  func
+    .sig
+    .generics
+    .where_clause
+    .as_ref()
+    .map(|wc| {
+      wc.predicates
+        .iter()
+        .map(|p| p.to_token_stream().to_string().replace(' ', ""))
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
 #[test]
-fn a_map_field_is_plain_until_vitrina_0_1_1() {
-  let analysis = analyze(&[(
-    "schema.graphqlx",
-    "type Scores { scores: HashMap<string, Int>!  tags: BTreeSet<string>! }\n",
-  )]);
-  let (tables, reported) = begin(&analysis, &waive_query_root());
+fn a_non_null_map_is_map_shaped_with_stated_types() {
+  let options = waive_query_root();
+  let analysis = analyze_with_base(
+    &[(
+      "schema.graphqlx",
+      "use ^::codegen::rust\n\
+       type Doc {\n\
+         scores: HashMap<string, Int>! @rust(item: \"score\")\n\
+       }\n",
+    )],
+    &options,
+  );
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &options);
   assert!(reported.is_empty(), "{reported:#?}");
   let model = analysis.model();
-  let scores_id = field_id(model, "^::app::Scores", "scores");
-  let tags_id = field_id(model, "^::app::Scores", "tags");
+  let scores_id = field_id(model, "^::app::Doc", "scores");
 
-  assert!(matches!(
-    tables.field_type(scores_id).unwrap().shape(),
-    Shape::Map { .. }
-  ));
-  assert!(matches!(
-    tables.field_type(tags_id).unwrap().shape(),
-    Shape::Set { .. }
-  ));
+  let Shape::Map { key, value } = tables.field_type(scores_id).unwrap().shape() else {
+    panic!("expected Shape::Map");
+  };
+  assert_eq!(
+    key
+      .as_ref()
+      .unwrap()
+      .to_token_stream()
+      .to_string()
+      .replace(' ', ""),
+    "::packvec::Utf8Bytes"
+  );
+  assert_eq!(
+    value
+      .as_ref()
+      .unwrap()
+      .to_token_stream()
+      .to_string()
+      .replace(' ', ""),
+    "::core::option::Option<::core::primitive::i32>"
+  );
 
-  let scores_plan = tables.claims().plan(scores_id).unwrap();
-  assert!(scores_plan.plain_collection());
-  assert!(scores_plan.has(Family::Get));
-  assert!(scores_plan.has(Family::Clear));
-  assert!(scores_plan.has(Family::Take));
-  assert!(
-    scores_plan
-      .enabled()
+  let plan = tables.claims().plan(scores_id).unwrap();
+  for &row in MapRow::ALL {
+    assert!(plan.has(Family::Map(row)), "missing {row:?}");
+    assert!(
+      !plan.is_const(Family::Map(row)),
+      "{row:?} must not be const"
+    );
+  }
+  for family in [Family::Clear, Family::Without, Family::Take] {
+    assert!(plan.has(family), "missing {family:?}");
+    assert!(!plan.is_const(family), "{family:?} must not be const");
+  }
+
+  let output = generate(&analysis, &options);
+  let file = syn::parse_file(output.file().expect("emits file")).expect("output parses");
+  let methods = app_methods(&file, "Doc");
+  let find = |name: &str| {
+    methods
       .iter()
-      .all(|&(family, _)| Family::WORDS.contains(&family))
+      .find(|f| f.sig.ident == name)
+      .unwrap_or_else(|| panic!("missing method `{name}`"))
+  };
+  for name in [
+    "insert_score",
+    "get_score",
+    "get_score_mut",
+    "contains_score",
+    "remove_score",
+    "with_score",
+    "scores_extend",
+    "scores_retain",
+    "scores_len",
+    "scores_is_empty",
+    "take_scores",
+    "clear_scores",
+    "without_scores",
+  ] {
+    assert!(
+      find(name).sig.constness.is_none(),
+      "`{name}` must not be const"
+    );
+  }
+}
+
+#[test]
+fn a_non_null_set_is_members_shaped() {
+  let options = waive_query_root();
+  let analysis = analyze_with_base(
+    &[(
+      "schema.graphqlx",
+      "use ^::codegen::rust\n\
+       type Doc {\n\
+         tags: BTreeSet<string>! @rust(item: \"tag\")\n\
+         flags: HashSet<string>!\n\
+       }\n",
+    )],
+    &options,
+  );
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let tags_id = field_id(model, "^::app::Doc", "tags");
+  let flags_id = field_id(model, "^::app::Doc", "flags");
+
+  let Shape::Set { member } = tables.field_type(tags_id).unwrap().shape() else {
+    panic!("expected Shape::Set");
+  };
+  assert_eq!(
+    member
+      .as_ref()
+      .unwrap()
+      .to_token_stream()
+      .to_string()
+      .replace(' ', ""),
+    "::packvec::Utf8Bytes"
+  );
+
+  let tags_plan = tables.claims().plan(tags_id).unwrap();
+  for &row in SetRow::ALL {
+    assert!(tags_plan.has(Family::Members(row)), "tags missing {row:?}");
+    assert!(!tags_plan.is_const(Family::Members(row)));
+  }
+
+  let flags_plan = tables.claims().plan(flags_id).unwrap();
+  assert!(flags_plan.has(Family::With));
+  assert!(!flags_plan.has(Family::Members(SetRow::With)));
+  for &row in SetRow::ALL {
+    if row != SetRow::With {
+      assert!(
+        flags_plan.has(Family::Members(row)),
+        "flags missing {row:?}"
+      );
+    }
+  }
+
+  let output = generate(&analysis, &options);
+  let file = syn::parse_file(output.file().expect("emits file")).expect("output parses");
+  let methods = app_methods(&file, "Doc");
+  let names: Vec<String> = methods.iter().map(|f| f.sig.ident.to_string()).collect();
+  for expected in [
+    "insert_tag",
+    "contains_tag",
+    "remove_tag",
+    "with_tag",
+    "tags_extend",
+    "tags_retain",
+    "tags_len",
+    "tags_is_empty",
+    "take_tags",
+    "flags_insert",
+    "flags_contains",
+    "flags_remove",
+    "flags_extend",
+    "flags_retain",
+    "flags_len",
+    "flags_is_empty",
+    "with_flags",
+  ] {
+    assert!(
+      names.iter().any(|n| n == expected),
+      "missing `{expected}` in {names:?}"
+    );
+  }
+}
+
+#[test]
+fn a_nullable_map_or_set_is_option_shaped() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Doc {\n\
+       scores: HashMap<string, Int>\n\
+       tags: BTreeSet<string>\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let options = waive_query_root();
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  for name in ["scores", "tags"] {
+    let id = field_id(model, "^::app::Doc", name);
+    assert!(
+      matches!(tables.field_type(id).unwrap().shape(), Shape::Option { .. }),
+      "{name} should be Option-shaped"
+    );
+    let plan = tables.claims().plan(id).unwrap();
+    assert!(plan.has(Family::MaybeSet), "{name}");
+    assert!(plan.has(Family::MaybeWith), "{name}");
+    assert!(
+      plan
+        .enabled()
+        .iter()
+        .all(|&(f, _)| !matches!(f, Family::Map(_) | Family::Members(_))),
+      "{name} must not have map/members rows"
+    );
+  }
+  let output = generate(&analysis, &options);
+  let file = syn::parse_file(output.file().expect("emits file")).expect("output parses");
+  let names: Vec<String> = app_methods(&file, "Doc")
+    .into_iter()
+    .map(|f| f.sig.ident.to_string())
+    .collect();
+  for absent in ["scores_insert", "scores_len", "tags_insert", "tags_len"] {
+    assert!(!names.iter().any(|n| n == absent), "unexpected `{absent}`");
+  }
+}
+
+#[test]
+fn an_extern_map_with_no_recorded_collection_is_plain() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "scalar CustomMap<K, V> @map @extern(lang: \"rust\", type: \"custom::Map\")\n\
+     scalar CustomSet<T> @set @extern(lang: \"rust\", type: \"custom::Set\")\n\
+     type Doc {\n\
+       m: CustomMap<string, Int>!\n\
+       s: CustomSet<string>!\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let options = waive_query_root();
+  let (tables, reported) = begin(&analysis, &options);
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  for name in ["m", "s"] {
+    let id = field_id(model, "^::app::Doc", name);
+    assert_eq!(tables.field_type(id).unwrap().shape(), &Shape::Plain);
+    let plan = tables.claims().plan(id).unwrap();
+    assert!(
+      plan
+        .enabled()
+        .iter()
+        .all(|&(f, _)| !matches!(f, Family::Map(_) | Family::Members(_)))
+    );
+  }
+  let output = generate(&analysis, &options);
+  let file = syn::parse_file(output.file().expect("emits file")).expect("output parses");
+  let names: Vec<String> = app_methods(&file, "Doc")
+    .into_iter()
+    .map(|f| f.sig.ident.to_string())
+    .collect();
+  assert!(names.iter().any(|n| n == "m"));
+  assert!(names.iter().any(|n| n == "s"));
+  assert!(!names.iter().any(|n| n == "m_insert"));
+  assert!(!names.iter().any(|n| n == "s_insert"));
+}
+
+#[test]
+fn claims_include_the_tables_rows() {
+  let options = waive_query_root();
+  let analysis = analyze_with_base(
+    &[(
+      "schema.graphqlx",
+      "use ^::codegen::rust\n\
+       type Doc {\n\
+         scores: HashMap<string, Int>! @rust(item: \"score\")\n\
+         get_score: Int!\n\
+         tags: BTreeSet<string>! @rust(item: \"tag\")\n\
+         contains_tag: Boolean!\n\
+       }\n",
+    )],
+    &options,
+  );
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &options);
+  let model = analysis.model();
+  let scores_plan = tables
+    .claims()
+    .plan(field_id(model, "^::app::Doc", "scores"))
+    .unwrap();
+  assert!(!scores_plan.has(Family::Map(MapRow::Get)));
+  assert!(scores_plan.is_skipped(Family::Map(MapRow::Get)));
+  assert!(scores_plan.has(Family::Map(MapRow::Insert)));
+
+  let tags_plan = tables
+    .claims()
+    .plan(field_id(model, "^::app::Doc", "tags"))
+    .unwrap();
+  assert!(!tags_plan.has(Family::Members(SetRow::Contains)));
+  assert!(tags_plan.is_skipped(Family::Members(SetRow::Contains)));
+  assert!(tags_plan.has(Family::Members(SetRow::Insert)));
+
+  let dropped: Vec<_> = reported
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::MethodDropped.code())
+    .collect();
+  assert_eq!(dropped.len(), 2, "{reported:#?}");
+  assert!(dropped.iter().all(|d| d.severity() == Severity::Warning));
+
+  let output = generate(&analysis, &options);
+  let file = syn::parse_file(output.file().expect("emits file")).expect("output parses");
+  let names: Vec<String> = app_methods(&file, "Doc")
+    .into_iter()
+    .map(|f| f.sig.ident.to_string())
+    .collect();
+  assert_eq!(
+    names.iter().filter(|n| n.as_str() == "get_score").count(),
+    1
+  );
+  assert_eq!(
+    names
+      .iter()
+      .filter(|n| n.as_str() == "contains_tag")
+      .count(),
+    1
+  );
+  assert!(names.iter().any(|n| n == "insert_score"));
+  assert!(names.iter().any(|n| n == "insert_tag"));
+}
+
+#[test]
+fn a_generic_maps_rows_bind_their_stated_types() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Index<K, V> where K: MapKey {\n\
+       m: HashMap<K, V>!\n\
+       s: BTreeSet<K>!\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let output = generate(&analysis, &waive_query_root());
+  let file = syn::parse_file(output.file().expect("emits file")).expect("output parses");
+  let methods = app_methods(&file, "Index");
+  let find = |name: &str| {
+    methods
+      .iter()
+      .find(|f| f.sig.ident == name)
+      .unwrap_or_else(|| panic!("missing method `{name}`"))
+  };
+
+  let m_insert = compact_predicates(find("m_insert"));
+  assert!(
+    m_insert
+      .iter()
+      .any(|p| p == "::std::collections::HashMap<K::NonNull,V>:::vitrina::Mapping"),
+    "m_insert missing Mapping predicate: {m_insert:#?}"
+  );
+  assert!(
+    m_insert.iter().any(|p| {
+      p == "::vitrina::__private::KeyCtx<Self>:::vitrina::__private::Witness<K::NonNull,Out=::vitrina::Key<::std::collections::HashMap<K::NonNull,V>>>"
+    }),
+    "m_insert missing Key witness predicate: {m_insert:#?}"
+  );
+  assert!(
+    m_insert.iter().any(|p| {
+      p == "::vitrina::__private::ValueCtx<Self>:::vitrina::__private::Witness<V,Out=::vitrina::Value<::std::collections::HashMap<K::NonNull,V>>>"
+    }),
+    "m_insert missing Value witness predicate: {m_insert:#?}"
+  );
+
+  let m_get = compact_predicates(find("m_get"));
+  assert!(
+    m_get
+      .iter()
+      .any(|p| p == "::std::collections::HashMap<K::NonNull,V>:::vitrina::MapLookup<__VitrinaI>"),
+    "m_get missing MapLookup predicate: {m_get:#?}"
+  );
+  assert!(
+    m_get.iter().any(|p| {
+      p == "::vitrina::__private::ValueCtx<Self>:::vitrina::__private::Witness<V,Out=::vitrina::Value<::std::collections::HashMap<K::NonNull,V>>>"
+    }),
+    "m_get missing Value witness predicate: {m_get:#?}"
+  );
+
+  let s_insert = compact_predicates(find("s_insert"));
+  assert!(
+    s_insert
+      .iter()
+      .any(|p| p == "::std::collections::BTreeSet<K::NonNull>:::vitrina::Set"),
+    "s_insert missing Set predicate: {s_insert:#?}"
+  );
+  assert!(
+    s_insert.iter().any(|p| {
+      p == "Self:::vitrina::__private::Witness<K::NonNull,Out=::vitrina::Member<::std::collections::BTreeSet<K::NonNull>>>"
+    }),
+    "s_insert missing Member witness predicate: {s_insert:#?}"
   );
 }
 

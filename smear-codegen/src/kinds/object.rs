@@ -4,9 +4,10 @@ use smear_compiler::graphqlx::{Def, IdRange, Member, MemberId};
 use syn::parse_quote;
 use vitrina_codegen::{
   ClearSpec, CommonOptions, CtorRole, DefaultSource, Families, Family, FieldDefault, FieldIdent,
-  FieldModel, FieldShape, GetterSpec, Init, IntoSpec, ItemModel, MaybeSetSpec, MaybeWithSpec,
-  MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec, SetterSpec, StructModel, StructShape,
-  TakeSpec, ToggleSpec, UpdateSpec, VecShape, ViewImpl, WithIfSpec, WithSpec, WithoutSpec,
+  FieldModel, FieldShape, GetterSpec, Init, IntoSpec, ItemModel, MapShape, MaybeSetSpec,
+  MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec, SetShape, SetterSpec,
+  StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecShape, ViewImpl, WithIfSpec,
+  WithSpec, WithoutSpec,
 };
 
 use crate::{
@@ -112,8 +113,29 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
       }
       FieldShape::Vec(vs)
     }
-    Shape::Map { .. } | Shape::Set { .. } if plan.plain_collection() => FieldShape::Plain,
-    Shape::Map { .. } | Shape::Set { .. } => FieldShape::Plain,
+    Shape::Map { key, value } => {
+      let mut ms = MapShape::new();
+      if let Some(key) = key {
+        ms.set_key(key.clone());
+      }
+      if let Some(value) = value {
+        ms.set_value(value.clone());
+      }
+      if let Some(singular) = plan.singular() {
+        ms.set_singular(singular.clone());
+      }
+      FieldShape::Map(ms)
+    }
+    Shape::Set { member } => {
+      let mut ss = SetShape::new();
+      if let Some(member) = member {
+        ss.set_member(member.clone());
+      }
+      if let Some(singular) = plan.singular() {
+        ss.set_singular(singular.clone());
+      }
+      FieldShape::Members(ss)
+    }
   };
 
   let mut families = Families::new();
@@ -198,6 +220,12 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
       }
       Family::Vec(key) => {
         families.vec_mut().row_mut(key).set_enabled(true);
+      }
+      Family::Map(row) => {
+        families.map_mut().row_mut(row).set_enabled(true);
+      }
+      Family::Members(row) => {
+        families.members_mut().row_mut(row).set_enabled(true);
       }
       _ => {}
     }

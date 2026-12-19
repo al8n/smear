@@ -5,10 +5,10 @@ use smear_compiler::graphqlx::{DefId, MemberId, Model, Namespace, schema};
 use syn::{Ident, ImplItem, Item, Type, parse_quote};
 use tokora::diagnostic::{Diagnose, Severity};
 use vitrina_codegen::{
-  ClearSpec, Families, Family, FieldIdent, FieldModel, FieldShape, GetterSpec, IntoSpec,
-  MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec, SetterSpec,
-  StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecKey, VecShape, WithIfSpec,
-  WithSpec, WithoutSpec,
+  ClearSpec, Families, Family, FieldIdent, FieldModel, FieldShape, GetterSpec, IntoSpec, MapRow,
+  MapShape, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec,
+  SetRow, SetShape, SetterSpec, StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecKey,
+  VecShape, WithIfSpec, WithSpec, WithoutSpec,
 };
 
 use super::{field_method_name, field_stem, names};
@@ -87,7 +87,41 @@ fn vitrina_method_names(
       }
       FieldShape::Vec(vs)
     }
-    Shape::Map { .. } | Shape::Set { .. } => FieldShape::Plain,
+    Shape::Map { key, value } => {
+      for &row in MapRow::ALL {
+        if row.needs_singular() && singular.is_none() {
+          continue;
+        }
+        families.map_mut().row_mut(row).set_enabled(true);
+      }
+      let mut ms = MapShape::new();
+      if let Some(key) = key {
+        ms.set_key(key.clone());
+      }
+      if let Some(value) = value {
+        ms.set_value(value.clone());
+      }
+      if let Some(item) = singular {
+        ms.set_singular(item.clone());
+      }
+      FieldShape::Map(ms)
+    }
+    Shape::Set { member } => {
+      for &row in SetRow::ALL {
+        if row.needs_singular() && singular.is_none() {
+          continue;
+        }
+        families.members_mut().row_mut(row).set_enabled(true);
+      }
+      let mut ss = SetShape::new();
+      if let Some(member) = member {
+        ss.set_member(member.clone());
+      }
+      if let Some(item) = singular {
+        ss.set_singular(item.clone());
+      }
+      FieldShape::Members(ss)
+    }
   };
 
   let field = FieldModel::new(FieldIdent::Named(field_ident), field_ty)
@@ -117,6 +151,7 @@ fn vitrina_method_names(
 #[test]
 fn the_base_names_every_method_as_vitrina_does() {
   let tag = Ident::new("tag", Span::call_site());
+  let score = Ident::new("score", Span::call_site());
   let cases: Vec<(&str, Ident, Type, Shape, Option<&Ident>)> = vec![
     (
       "plain",
@@ -156,6 +191,44 @@ fn the_base_names_every_method_as_vitrina_does() {
       parse_quote!(::std::vec::Vec<::core::primitive::i32>),
       Shape::Vec {
         element: parse_quote!(::core::primitive::i32),
+      },
+      Some(&tag),
+    ),
+    (
+      "map without singular",
+      Ident::new("scores", Span::call_site()),
+      parse_quote!(::std::collections::HashMap<::std::string::String, ::core::primitive::i32>),
+      Shape::Map {
+        key: Some(parse_quote!(::std::string::String)),
+        value: Some(parse_quote!(::core::primitive::i32)),
+      },
+      None,
+    ),
+    (
+      "map with singular",
+      Ident::new("scores", Span::call_site()),
+      parse_quote!(::std::collections::HashMap<::std::string::String, ::core::primitive::i32>),
+      Shape::Map {
+        key: Some(parse_quote!(::std::string::String)),
+        value: Some(parse_quote!(::core::primitive::i32)),
+      },
+      Some(&score),
+    ),
+    (
+      "set without singular",
+      Ident::new("tags", Span::call_site()),
+      parse_quote!(::std::collections::BTreeSet<::std::string::String>),
+      Shape::Set {
+        member: Some(parse_quote!(::std::string::String)),
+      },
+      None,
+    ),
+    (
+      "set with singular",
+      Ident::new("tags", Span::call_site()),
+      parse_quote!(::std::collections::BTreeSet<::std::string::String>),
+      Shape::Set {
+        member: Some(parse_quote!(::std::string::String)),
       },
       Some(&tag),
     ),

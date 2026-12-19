@@ -1,0 +1,20 @@
+use ^::codegen::rust
+
+type Doc {
+  scores: HashMap<string, Int>! @rust(item: "score")
+  counts: BTreeMap<string, Int!>!
+  tags: BTreeSet<string>! @rust(item: "tag")
+  flags: HashSet<string>!
+  maybeScores: HashMap<string, Int>
+  maybeTags: BTreeSet<string>
+}
+
+type Index<K, V> where K: MapKey {
+  m: HashMap<K, V>!
+  s: BTreeSet<K>!
+}
+
+type Query {
+  doc: Doc!
+  idx: Index<string, Int>!
+}

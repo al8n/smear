@@ -306,3 +306,48 @@ fn identity() {
     );
   });
 }
+
+#[test]
+fn collections() {
+  case("collections", CodegenOptions::new(), |file| {
+    let items = app_module(file);
+    let doc_methods: Vec<String> = items
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Impl(imp)
+          if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == "Doc" =>
+        {
+          Some(imp.items.iter().filter_map(|m| match m {
+            syn::ImplItem::Fn(f) => Some(f.sig.ident.to_string()),
+            _ => None,
+          }))
+        }
+        _ => None,
+      })
+      .flatten()
+      .collect();
+    for expected in [
+      "insert_score",
+      "get_score",
+      "get_score_mut",
+      "contains_score",
+      "remove_score",
+      "with_score",
+      "scores_len",
+      "insert_tag",
+      "contains_tag",
+      "remove_tag",
+      "with_tag",
+      "tags_len",
+      "counts_insert",
+      "flags_insert",
+    ] {
+      assert!(
+        doc_methods.iter().any(|n| n == expected),
+        "missing `{expected}` in {doc_methods:?}"
+      );
+    }
+    assert!(!doc_methods.iter().any(|n| n == "maybe_scores_insert"));
+    assert!(!doc_methods.iter().any(|n| n == "maybe_tags_insert"));
+  });
+}

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId};
 use syn::{Ident, ext::IdentExt};
 use tokora::diagnostic::Location;
-use vitrina_codegen::{Family, VariantFamily, VecKey};
+use vitrina_codegen::{Family, MapRow, SetRow, VariantFamily, VecKey};
 
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Role, RustType, Shape, base,
@@ -24,8 +24,6 @@ pub(crate) struct FieldPlan {
   skipped: Vec<Family>,
   /// Singular element/entry/member identifier, when the shape admits one and a singular was given.
   singular: Option<Ident>,
-  /// Whether Phase 1A plans a `Map`/`Set` shape as plain (plan §1 row 17; removed in E1).
-  plain_collection: bool,
 }
 
 impl FieldPlan {
@@ -65,11 +63,6 @@ impl FieldPlan {
   /// Singular identifier for table rows (`Vec`, `Map`, `Set`), if any.
   pub(crate) fn singular(&self) -> Option<&Ident> {
     self.singular.as_ref()
-  }
-
-  /// Whether `Map`/`Set` is emitted as `FieldShape::Plain` (Phase 1A; removed in E1).
-  pub(crate) const fn plain_collection(&self) -> bool {
-    self.plain_collection
   }
 
   /// Drops `family` from `enabled` and records it in `skipped`.
@@ -119,8 +112,6 @@ impl VariantPlan {
 }
 
 /// Computes the initial [`FieldPlan`] for a field before Stage 10 claims (design §7.2).
-///
-/// In Phase 1A, `Shape::Map` and `Shape::Set` are planned as plain (plan §1 row 17).
 pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan {
   let shape = rust_type.shape();
   let is_copy = rust_type.is_copy();
@@ -128,7 +119,8 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
   let is_option = matches!(shape, Shape::Option { .. });
   let is_bool = matches!(shape, Shape::Bool);
   let is_vec = matches!(shape, Shape::Vec { .. });
-  let plain_collection = matches!(shape, Shape::Map { .. } | Shape::Set { .. });
+  let is_map = matches!(shape, Shape::Map { .. });
+  let is_set = matches!(shape, Shape::Set { .. });
 
   let mut enabled = Vec::new();
   for family in Family::WORDS {
@@ -142,7 +134,13 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
       | Family::With
       | Family::Update => true,
       Family::Clear | Family::Without | Family::Take => {
-        is_option || is_vec || is_bool || is_default || rust_type.mentions_param()
+        is_option
+          || is_vec
+          || is_map
+          || is_set
+          || is_bool
+          || is_default
+          || rust_type.mentions_param()
       }
       Family::MaybeSet | Family::MaybeWith => is_option,
       Family::Toggle | Family::SetIf | Family::WithIf => is_bool,
@@ -153,19 +151,35 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
     }
   }
 
-  if is_vec {
-    for key in VecKey::ALL {
-      if key.needs_singular() && singular.is_none() {
-        continue;
+  match shape {
+    Shape::Vec { .. } => {
+      for key in VecKey::ALL {
+        if key.needs_singular() && singular.is_none() {
+          continue;
+        }
+        enabled.push((Family::Vec(key), false));
       }
-      enabled.push((Family::Vec(key), false));
     }
+    Shape::Map { .. } => {
+      for &row in MapRow::ALL {
+        if row.needs_singular() && singular.is_none() {
+          continue;
+        }
+        enabled.push((Family::Map(row), false));
+      }
+    }
+    Shape::Set { .. } => {
+      for &row in SetRow::ALL {
+        if row.needs_singular() && singular.is_none() {
+          continue;
+        }
+        enabled.push((Family::Members(row), false));
+      }
+    }
+    Shape::Plain | Shape::Bool | Shape::Option { .. } => {}
   }
 
-  let kept_singular = if matches!(
-    shape,
-    Shape::Vec { .. } | Shape::Map { .. } | Shape::Set { .. }
-  ) {
+  let kept_singular = if is_vec || is_map || is_set {
     singular.cloned()
   } else {
     None
@@ -175,7 +189,6 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
     enabled,
     skipped: Vec::new(),
     singular: kept_singular,
-    plain_collection,
   }
 }
 
