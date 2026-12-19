@@ -1485,13 +1485,32 @@ enum Look {
   Default,
 }
 
-/// Written parameter indices and omitted defaults reachable from a type alias's expanded body.
-#[derive(Clone)]
-struct LiveAliasParams {
-  /// Sorted distinct parameter indices below `written_len` reachable from the body.
-  written: Box<[u32]>,
-  /// Sorted distinct complete types of omitted defaults reachable from the body.
-  omitted_defaults: Box<[TyId]>,
+/// One node in the pruned substitution template compiled for `(alias, written_len)`.
+///
+/// Closed subtrees, written parameter leaves, and closed or refused omitted defaults are pruned
+/// once during compilation so occurrences walk only open compound nodes that can synthesize new
+/// generic instantiations.
+struct AliasTemplateNode {
+  /// Whether this node represents an open generic `TyKind::Named` instantiation whose own
+  /// `judge(ty)` must be checked against the occurrence's expanded `TyId`.
+  own_check: bool,
+  /// Surviving child `(arg_or_element_index, child_template_node_id)` pairs in ascending index
+  /// order.
+  children: Box<[(u32, u32)]>,
+}
+
+/// One frame of the iterative post-order alias template compiler.
+#[derive(Clone, Copy)]
+enum TemplateFrame {
+  /// Transparently forwarding an omitted `Param(alias, _)` `ty` to its default `default_ty`.
+  Param { ty: TyId, default_ty: TyId },
+  /// Collecting surviving children for an open `Named` or `List` template node `ty`.
+  Compound {
+    ty: TyId,
+    own_check: bool,
+    next: usize,
+    children_start: usize,
+  },
 }
 
 /// A rule's verdicts on what the slots an occurrence leaves to their defaults derive, each type and
@@ -1533,14 +1552,17 @@ struct LiveAliasParams {
 pub(crate) struct Derived<V> {
   /// Each type and count of written arguments judged, with the first failure found.
   judged: BTreeMap<Filled, Option<Fill<V>>>,
-  /// Interned sorted failing live written argument sets, each assigned a dense id.
-  failing_sets: BTreeMap<Box<[TyId]>, u32>,
-  /// Suppression-aware verdict for every visited expanded subtree under a given failing written
-  /// argument set id, so shared failing subgraphs are walked once across occurrences.
-  alias_suppressed: BTreeMap<(TyId, u32), Option<Failure<V>>>,
-  /// Reachable parameter indices below `written_len` and referenced omitted defaults of an alias,
-  /// starting from its expanded body.
-  alias_live_params: BTreeMap<(DefId, u32), LiveAliasParams>,
+  /// Distinct open child `(index, child_ty)` pairs for each open compound `TyId`, cached once
+  /// across the walk so wide closed or duplicate children are scanned at most once.
+  open_children: BTreeMap<TyId, Box<[(u32, TyId)]>>,
+  /// Compiled root template node for `(alias, written_len)`, or `None` when the alias cannot
+  /// introduce any unsuppressed failure at that written argument count.
+  alias_templates: BTreeMap<(DefId, u32), Option<u32>>,
+  /// Arena of compiled alias template nodes indexed by node id.
+  alias_template_nodes: Vec<AliasTemplateNode>,
+  /// Memoized verdict for each `(template_node_id, expanded_ty)` pair, independent of unrelated
+  /// sibling arguments so shared subgraphs are evaluated once across occurrences.
+  alias_checked: BTreeMap<(u32, TyId), Option<Failure<V>>>,
   /// Each type looked under, and how, with the first failure under it.
   under: BTreeMap<(TyId, Look), Option<Failure<V>>>,
   /// Each definition a fill of which was judged, with the greatest index of its type parameters
@@ -1557,9 +1579,10 @@ impl<V> Default for Derived<V> {
   fn default() -> Self {
     Self {
       judged: BTreeMap::new(),
-      failing_sets: BTreeMap::new(),
-      alias_suppressed: BTreeMap::new(),
-      alias_live_params: BTreeMap::new(),
+      open_children: BTreeMap::new(),
+      alias_templates: BTreeMap::new(),
+      alias_template_nodes: Vec::new(),
+      alias_checked: BTreeMap::new(),
       under: BTreeMap::new(),
       refused: BTreeMap::new(),
       written: None,
@@ -1614,9 +1637,10 @@ impl<V: Copy> Derived<V> {
   /// occurrence of the type alias `alias` with `written` arguments to `ty`.
   ///
   /// Substituted types discarded entirely by an alias's expansion are not re-validated as phantom
-  /// instantiations (§4.6). Clean expanded subgraphs are memoized by `TyId`, and
-  /// suppression-aware verdicts are memoized per `(subtree_ty, failing_written_set)` so shared
-  /// failing subgraphs are walked once across occurrences.
+  /// instantiations (§4.6). Each `(alias, written.len())` compiles a pruned substitution template
+  /// once (excluding closed subtrees, written argument leaves, and closed or refused omitted
+  /// defaults), and verdicts are memoized per `(template_node_id, expanded_ty)` independently of
+  /// unrelated sibling arguments.
   pub(crate) fn alias_verdict(
     &mut self,
     model: &Model,
@@ -1625,215 +1649,359 @@ impl<V: Copy> Derived<V> {
     written: &[TypeExprId],
     mut judge: impl FnMut(TyId) -> Option<V>,
   ) -> Option<(TyId, V)> {
-    let aliased = model.def(alias).aliased()?;
-    let body = model.type_expr(aliased).ty();
-    if model.ty(body).is_closed() || self.under(model, body, Look::Default, &mut judge).is_some() {
-      return None;
-    }
-    self.expanded_alias_verdict(model, alias, body, ty, written, &mut judge)
+    let written_len = dense(written.len());
+    let root_node = match self.alias_templates.get(&(alias, written_len)).copied() {
+      Some(kept) => kept?,
+      None => {
+        let built = self.compile_alias_template(model, alias, written_len, &mut judge);
+        self.alias_templates.insert((alias, written_len), built);
+        built?
+      }
+    };
+    self.eval_alias_template(model, root_node, ty, &mut judge)
   }
 
-  /// Judges an open, clean-body alias's expanded type `ty` against `judge`, memoizing clean
-  /// expanded subgraphs purely by `TyId` and suppression-aware verdicts per
-  /// `(subtree_ty, failing_written_set)`.
-  fn expanded_alias_verdict<F: FnMut(TyId) -> Option<V>>(
+  /// Evaluates a compiled alias template rooted at `root_node` against the expanded type `ty`,
+  /// memoizing every `(template_node_id, expanded_ty)` pair in `self.alias_checked`.
+  fn eval_alias_template<F: FnMut(TyId) -> Option<V>>(
     &mut self,
     model: &Model,
-    alias: DefId,
-    body: TyId,
+    root_node: u32,
     ty: TyId,
-    written: &[TypeExprId],
     judge: &mut F,
   ) -> Option<(TyId, V)> {
-    let first = self.under(model, ty, Look::Default, &mut *judge)?;
-    let written_len = dense(written.len());
-    let live = self.live_alias_params(model, alias, body, written_len);
-    let mut failing: Vec<TyId> = Vec::new();
-    for &default_ty in &live.omitted_defaults {
-      if self
-        .under(model, default_ty, Look::Default, &mut *judge)
-        .is_some()
-      {
-        if model.ty(default_ty).is_closed() {
-          failing.push(default_ty);
-        } else {
-          return None;
-        }
-      }
-    }
-    for &index in &live.written {
-      if let Some(&arg) = written.get(index as usize) {
-        let arg_ty = model.type_expr(arg).ty();
-        if self
-          .under(model, arg_ty, Look::Default, &mut *judge)
-          .is_some()
-        {
-          failing.push(arg_ty);
-        }
-      }
-    }
-    if failing.is_empty() {
-      return Some(first);
-    }
-    if failing.len() > 1 {
-      failing.sort_unstable();
-      failing.dedup();
-    }
-    let set_id = match self.failing_sets.get(failing.as_slice()).copied() {
-      Some(id) => id,
-      None => {
-        let id = dense(self.failing_sets.len());
-        self
-          .failing_sets
-          .insert(failing.clone().into_boxed_slice(), id);
-        id
-      }
-    };
-    if let Some(&kept) = self.alias_suppressed.get(&(ty, set_id)) {
+    if let Some(&kept) = self.alias_checked.get(&(root_node, ty)) {
       return kept;
     }
-    let mut written_tys: BTreeSet<TyId> = BTreeSet::new();
-    let mut written_lists: BTreeSet<TyId> = BTreeSet::new();
-    let mut written_named: BTreeSet<(DefId, &[TyId])> = BTreeSet::new();
-    for &arg_ty in &failing {
-      written_tys.insert(arg_ty);
-      let view = model.ty(arg_ty);
-      if !view.non_null() {
-        match view.kind() {
-          TyKind::Named(NamedTy { def, args }) => {
-            written_named.insert((def, args));
-          }
-          TyKind::List(element) => {
-            written_lists.insert(element);
-          }
-          TyKind::Param(_) | TyKind::Unresolved => {}
-        }
-      }
-    }
-    let suppressed = |ty: TyId| -> bool {
-      if written_tys.contains(&ty) {
-        return true;
-      }
-      let view = model.ty(ty);
-      if view.non_null() {
-        return match view.kind() {
-          TyKind::Named(NamedTy { def, args }) => written_named.contains(&(def, args)),
-          TyKind::List(element) => written_lists.contains(&element),
-          TyKind::Param(_) | TyKind::Unresolved => false,
-        };
-      }
-      false
-    };
-    let settle_node = |this: &mut Self, next: TyId, judge: &mut F| -> Option<Option<Failure<V>>> {
-      if suppressed(next)
-        || this
-          .under(model, next, Look::Default, &mut *judge)
+    let settle_node =
+      |this: &mut Self, node: u32, cur_ty: TyId, judge: &mut F| -> Option<Option<Failure<V>>> {
+        if this
+          .under(model, cur_ty, Look::Default, &mut *judge)
           .is_none()
-      {
-        return Some(None);
-      }
-      match model.ty(next).kind() {
-        TyKind::Named(NamedTy { def, args }) => {
-          if !args.is_empty()
-            && model.def(def).type_params().next().is_some()
-            && let Some(verdict) = judge(next)
-          {
-            return Some(Some((next, verdict)));
-          }
-          if args.is_empty() { Some(None) } else { None }
+        {
+          return Some(None);
         }
-        TyKind::List(_) => None,
-        TyKind::Param(_) | TyKind::Unresolved => Some(None),
-      }
-    };
-    if let Some(answer) = settle_node(self, ty, &mut *judge) {
-      self.alias_suppressed.insert((ty, set_id), answer);
+        let Some(tmpl) = this.alias_template_nodes.get(node as usize) else {
+          return Some(None);
+        };
+        let own_check = tmpl.own_check;
+        let has_children = !tmpl.children.is_empty();
+        if own_check
+          && let TyKind::Named(NamedTy { def, args }) = model.ty(cur_ty).kind()
+          && !args.is_empty()
+          && model.def(def).type_params().next().is_some()
+          && let Some(verdict) = judge(cur_ty)
+        {
+          return Some(Some((cur_ty, verdict)));
+        }
+        if has_children { None } else { Some(None) }
+      };
+    if let Some(answer) = settle_node(self, root_node, ty, &mut *judge) {
+      self.alias_checked.insert((root_node, ty), answer);
       return answer;
     }
-    let mut work: Vec<TyCursor> = vec![TyCursor { ty, next: 0 }];
-    while let Some(&TyCursor { ty: cur, next }) = work.last() {
-      let Some(child) = held_at(model, cur, next) else {
-        self.alias_suppressed.insert((cur, set_id), None);
+    let mut work: Vec<(u32, TyId, usize)> = vec![(root_node, ty, 0)];
+    while let Some(&(node, cur_ty, pos)) = work.last() {
+      let next_child = self
+        .alias_template_nodes
+        .get(node as usize)
+        .and_then(|tmpl: &AliasTemplateNode| tmpl.children.get(pos).copied());
+      let Some((arg_idx, child_node)) = next_child else {
+        self.alias_checked.insert((node, cur_ty), None);
         work.pop();
         continue;
       };
-      match self.alias_suppressed.get(&(child, set_id)).copied() {
+      let Some(child_ty) = held_at(model, cur_ty, arg_idx) else {
+        if let Some(top) = work.last_mut() {
+          top.2 = pos.saturating_add(1);
+        }
+        continue;
+      };
+      match self.alias_checked.get(&(child_node, child_ty)).copied() {
         Some(Some(failure)) => {
-          self.alias_suppressed.insert((cur, set_id), Some(failure));
+          self.alias_checked.insert((node, cur_ty), Some(failure));
           work.pop();
         }
         Some(None) => {
           if let Some(top) = work.last_mut() {
-            top.next = next.saturating_add(1);
+            top.2 = pos.saturating_add(1);
           }
         }
-        None => match settle_node(self, child, &mut *judge) {
+        None => match settle_node(self, child_node, child_ty, &mut *judge) {
           Some(answer) => {
-            self.alias_suppressed.insert((child, set_id), answer);
+            self.alias_checked.insert((child_node, child_ty), answer);
           }
-          None => work.push(TyCursor { ty: child, next: 0 }),
+          None => work.push((child_node, child_ty, 0)),
         },
       }
     }
-    self.alias_suppressed.get(&(ty, set_id)).copied().flatten()
+    self.alias_checked.get(&(root_node, ty)).copied().flatten()
   }
 
-  /// Parameter indices of `alias` below `written_len` and omitted parameter defaults reachable from
-  /// `body`, following only omitted defaults actually referenced by `body` (or transitively by
-  /// referenced defaults), memoized per `(alias, written_len)`.
-  fn live_alias_params(
+  /// Compiles the pruned substitution template for `(alias, written_len)` in one iterative
+  /// post-order walk over `alias`'s expanded body and reachable clean open omitted defaults.
+  fn compile_alias_template<F: FnMut(TyId) -> Option<V>>(
     &mut self,
     model: &Model,
     alias: DefId,
-    body: TyId,
     written_len: u32,
-  ) -> LiveAliasParams {
-    if let Some(kept) = self.alias_live_params.get(&(alias, written_len)) {
-      return kept.clone();
+    judge: &mut F,
+  ) -> Option<u32> {
+    let aliased = model.def(alias).aliased()?;
+    let body = model.type_expr(aliased).ty();
+    if model.ty(body).is_closed()
+      || self
+        .under(model, body, Look::Default, &mut *judge)
+        .is_some()
+    {
+      return None;
     }
-    let mut seen: BTreeSet<TyId> = BTreeSet::new();
-    let mut seen_omitted: BTreeSet<u32> = BTreeSet::new();
-    let mut stack: Vec<TyId> = vec![body];
-    let mut written: Vec<u32> = Vec::new();
-    let mut omitted_defaults: Vec<TyId> = Vec::new();
-    while let Some(ty) = stack.pop() {
-      if !seen.insert(ty) {
-        continue;
-      }
-      match model.ty(ty).kind() {
-        TyKind::Param(param) if param.def() == alias => {
-          let index = param.index();
-          if index < written_len {
-            written.push(index);
-          } else if seen_omitted.insert(index)
-            && let Some(default) = model
-              .def(alias)
-              .type_params()
-              .nth(index as usize)
-              .and_then(|param| param.default())
-          {
-            let default_ty = model.type_expr(default).ty();
-            omitted_defaults.push(default_ty);
-            stack.push(default_ty);
+    let mut node_of: BTreeMap<TyId, Option<u32>> = BTreeMap::new();
+    let mut on_stack: BTreeSet<TyId> = BTreeSet::new();
+    let mut stack: Vec<TemplateFrame> = Vec::new();
+    let mut built_children: Vec<(u32, u32)> = Vec::new();
+    if let Some(answer) = self.enter_template_ty(
+      model,
+      alias,
+      written_len,
+      body,
+      &mut *judge,
+      &mut node_of,
+      &mut on_stack,
+      &mut stack,
+      &built_children,
+    ) {
+      return answer;
+    }
+    while let Some(frame) = stack.last().copied() {
+      match frame {
+        TemplateFrame::Param { ty, default_ty } => match node_of.get(&default_ty).copied() {
+          Some(answer) => {
+            node_of.insert(ty, answer);
+            on_stack.remove(&ty);
+            stack.pop();
+          }
+          None => {
+            if let Some(answer) = self.enter_template_ty(
+              model,
+              alias,
+              written_len,
+              default_ty,
+              &mut *judge,
+              &mut node_of,
+              &mut on_stack,
+              &mut stack,
+              &built_children,
+            ) {
+              node_of.insert(ty, answer);
+              on_stack.remove(&ty);
+              stack.pop();
+            }
+          }
+        },
+        TemplateFrame::Compound {
+          ty,
+          own_check,
+          next,
+          children_start,
+        } => {
+          let child = self
+            .open_children
+            .get(&ty)
+            .and_then(|children: &Box<[(u32, TyId)]>| children.get(next).copied());
+          let Some((arg_idx, child_ty)) = child else {
+            let children: Box<[(u32, u32)]> = built_children
+              .drain(children_start..)
+              .collect::<Vec<(u32, u32)>>()
+              .into_boxed_slice();
+            let answer = if own_check || !children.is_empty() {
+              let id = dense(self.alias_template_nodes.len());
+              self.alias_template_nodes.push(AliasTemplateNode {
+                own_check,
+                children,
+              });
+              Some(id)
+            } else {
+              None
+            };
+            node_of.insert(ty, answer);
+            on_stack.remove(&ty);
+            stack.pop();
+            continue;
+          };
+          match node_of.get(&child_ty).copied() {
+            Some(child_answer) => {
+              if let Some(child_node) = child_answer {
+                built_children.push((arg_idx, child_node));
+              }
+              if let Some(TemplateFrame::Compound { next: pos, .. }) = stack.last_mut() {
+                *pos = next.saturating_add(1);
+              }
+            }
+            None => {
+              if let Some(child_answer) = self.enter_template_ty(
+                model,
+                alias,
+                written_len,
+                child_ty,
+                &mut *judge,
+                &mut node_of,
+                &mut on_stack,
+                &mut stack,
+                &built_children,
+              ) {
+                if let Some(child_node) = child_answer {
+                  built_children.push((arg_idx, child_node));
+                }
+                if let Some(TemplateFrame::Compound { next: pos, .. }) = stack.last_mut() {
+                  *pos = next.saturating_add(1);
+                }
+              }
+            }
           }
         }
-        TyKind::Named(NamedTy { args, .. }) => stack.extend_from_slice(args),
-        TyKind::List(element) => stack.push(element),
-        TyKind::Param(_) | TyKind::Unresolved => {}
       }
     }
-    written.sort_unstable();
-    written.dedup();
-    omitted_defaults.sort_unstable();
-    omitted_defaults.dedup();
-    let live = LiveAliasParams {
-      written: written.into_boxed_slice(),
-      omitted_defaults: omitted_defaults.into_boxed_slice(),
-    };
+    node_of.get(&body).copied().flatten()
+  }
+
+  /// Settles `ty` immediately when it is already compiled, closed, a written parameter, a closed
+  /// or refused omitted default, or a leaf generic node; otherwise pushes its compilation frame.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "borrows the template compiler's local scratch tables without allocating a wrapper"
+  )]
+  fn enter_template_ty<F: FnMut(TyId) -> Option<V>>(
+    &mut self,
+    model: &Model,
+    alias: DefId,
+    written_len: u32,
+    ty: TyId,
+    judge: &mut F,
+    node_of: &mut BTreeMap<TyId, Option<u32>>,
+    on_stack: &mut BTreeSet<TyId>,
+    stack: &mut Vec<TemplateFrame>,
+    built_children: &[(u32, u32)],
+  ) -> Option<Option<u32>> {
+    if let Some(&kept) = node_of.get(&ty) {
+      return Some(kept);
+    }
+    if model.ty(ty).is_closed() {
+      node_of.insert(ty, None);
+      return Some(None);
+    }
+    if on_stack.contains(&ty) {
+      return Some(None);
+    }
+    match model.ty(ty).kind() {
+      TyKind::Param(param) if param.def() == alias => {
+        let index = param.index();
+        if index < written_len {
+          node_of.insert(ty, None);
+          return Some(None);
+        }
+        let Some(default_ty) = model
+          .def(alias)
+          .type_params()
+          .nth(index as usize)
+          .and_then(|param| param.default())
+          .map(|expr: TypeExprId| model.type_expr(expr).ty())
+        else {
+          node_of.insert(ty, None);
+          return Some(None);
+        };
+        if model.ty(default_ty).is_closed()
+          || self
+            .under(model, default_ty, Look::Default, &mut *judge)
+            .is_some()
+        {
+          node_of.insert(ty, None);
+          return Some(None);
+        }
+        on_stack.insert(ty);
+        stack.push(TemplateFrame::Param { ty, default_ty });
+        None
+      }
+      TyKind::Param(_) | TyKind::Unresolved => {
+        node_of.insert(ty, None);
+        Some(None)
+      }
+      TyKind::Named(NamedTy { def, args }) => {
+        let own_check = !args.is_empty() && model.def(def).type_params().next().is_some();
+        self.ensure_open_children(model, ty);
+        if self
+          .open_children
+          .get(&ty)
+          .is_none_or(|children: &Box<[(u32, TyId)]>| children.is_empty())
+        {
+          let answer = own_check.then(|| {
+            let id = dense(self.alias_template_nodes.len());
+            self.alias_template_nodes.push(AliasTemplateNode {
+              own_check: true,
+              children: Vec::new().into_boxed_slice(),
+            });
+            id
+          });
+          node_of.insert(ty, answer);
+          return Some(answer);
+        }
+        on_stack.insert(ty);
+        stack.push(TemplateFrame::Compound {
+          ty,
+          own_check,
+          next: 0,
+          children_start: built_children.len(),
+        });
+        None
+      }
+      TyKind::List(_) => {
+        self.ensure_open_children(model, ty);
+        if self
+          .open_children
+          .get(&ty)
+          .is_none_or(|children: &Box<[(u32, TyId)]>| children.is_empty())
+        {
+          node_of.insert(ty, None);
+          return Some(None);
+        }
+        on_stack.insert(ty);
+        stack.push(TemplateFrame::Compound {
+          ty,
+          own_check: false,
+          next: 0,
+          children_start: built_children.len(),
+        });
+        None
+      }
+    }
+  }
+
+  /// Caches the distinct open `(child_index, child_ty)` pairs of `ty` once across the walk so wide
+  /// closed or duplicate arguments are scanned at most once.
+  fn ensure_open_children(&mut self, model: &Model, ty: TyId) {
     self
-      .alias_live_params
-      .insert((alias, written_len), live.clone());
-    live
+      .open_children
+      .entry(ty)
+      .or_insert_with(|| match model.ty(ty).kind() {
+        TyKind::Named(NamedTy { args, .. }) => {
+          let mut out: Vec<(u32, TyId)> = Vec::new();
+          let mut seen: BTreeSet<TyId> = BTreeSet::new();
+          for (idx, &arg) in args.iter().enumerate() {
+            if !model.ty(arg).is_closed() && seen.insert(arg) {
+              out.push((dense(idx), arg));
+            }
+          }
+          out.into_boxed_slice()
+        }
+        TyKind::List(element) => {
+          if model.ty(element).is_closed() {
+            Vec::new().into_boxed_slice()
+          } else {
+            vec![(0, element)].into_boxed_slice()
+          }
+        }
+        TyKind::Param(_) | TyKind::Unresolved => Vec::new().into_boxed_slice(),
+      });
   }
 
   /// The greatest index of a type parameter of `def`, of `model`, whose default `judge` refuses,
