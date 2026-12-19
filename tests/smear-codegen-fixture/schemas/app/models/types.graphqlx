@@ -1,0 +1,13 @@
+"Lifecycle state of a record."
+enum Status {
+  IN_PROGRESS
+  DONE
+  ARCHIVED @deprecated(reason: "use DONE")
+}
+
+"Priority used as a BTreeMap key, so it derives PartialOrd and Ord."
+enum Priority {
+  LOW
+  MEDIUM
+  HIGH
+}

@@ -9,6 +9,7 @@ members = [
   "smear-parser",
   "smear-compiler",
   "smear-codegen",
+  "tests/smear-codegen-fixture",
   "tests/smear-smoke",
 ]
 
@@ -45,6 +46,8 @@ members = [
 # `smear/src/lib.rs` (`smear_compiler::__features::GRAPHQLX == cfg!(feature = "analysis")`) holds
 # there. A selection that holds `smear` and `smear-codegen` without `smear/analysis`, such as
 # `-p smear -p smear-codegen`, does not compile, and the fence refuses it by name.
+# `smear-codegen-fixture` depends on `smear-codegen` only as a build-dependency, which Cargo
+# resolves apart, so it adds no feature edge to `smear` or `smear-compiler`.
 #
 # TWO members this arithmetic does not reach, both deliberately and for different reasons.
 #

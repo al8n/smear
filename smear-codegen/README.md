@@ -21,3 +21,23 @@ The crate declares no Cargo feature: every generation switch is a runtime option
 
 A graph that holds `smear` without its `analysis` feature beside this crate does not compile: turn
 `smear/analysis` on. A `build.rs` user is not affected, since a build-dependency is resolved apart.
+
+## Including generated code
+
+Include the generated file inside a module of its own with the allows below:
+
+```rust,ignore
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+mod schema {
+  include!(concat!(env!("OUT_DIR"), "/schema.rs"));
+}
+```
