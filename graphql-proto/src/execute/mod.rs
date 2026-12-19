@@ -87,8 +87,8 @@ use super::{
   Argument, ArgumentSource, Error, Extensions, FieldRequest, Leaf, Node, ReqId, ResponseStream,
   SourceEventError, SourceField, Values,
   collect::{
-    Admission, Allowance, Compared, Grouped, InternerMark, Unstored, Visits, collect_fields,
-    metered_variable_key, scan_eq, variable_key,
+    Admission, Allowance, Compared, Fault, Grouped, InternerMark, Scratch, Unstored, Visits,
+    collect_fields, collect_merged, collect_set, metered_variable_key, scan_eq, variable_key,
   },
   error::{
     AbstractNotPossible, AbstractNotPossibleUnnamed, AbstractUnresolved, ArgumentRef,
@@ -2191,15 +2191,12 @@ where
         }
       },
     };
-    let set = H::store(
-      H::project(
-        op,
-        |op| match op {
-          OperationDefinition::Shorthand(set) => set,
-          OperationDefinition::Named(named) => named.selection_set(),
-        },
-        TOKEN,
-      ),
+    let set_out = H::project(
+      op,
+      |op| match op {
+        OperationDefinition::Shorthand(set) => set,
+        OperationDefinition::Named(named) => named.selection_set(),
+      },
       TOKEN,
     );
     let root_type = H::get(holder.schema(TOKEN), TOKEN)
@@ -2211,7 +2208,7 @@ where
     // what makes `poll_resolve` and `poll_response` answer `None` while the stream is being
     // created, without either of them learning about subscriptions.
     state.started = operation != RootOperation::Subscription;
-    let collected = state.root_selection_set(holder, ctx, root_type, set, root);
+    let collected = state.root_selection_set(holder, ctx, root_type, set_out, root);
     match operation {
       RootOperation::Query => state.phase = Phase::Query,
       RootOperation::Mutation => {
@@ -2222,6 +2219,7 @@ where
         state.phase = Phase::Mutation;
       }
       RootOperation::Subscription => {
+        let set = H::store(set_out, TOKEN);
         state.create_source_event_stream(holder, ctx, set, root_type, collected)?
       }
     }
@@ -3022,7 +3020,8 @@ where
     state.started = true;
     // `ExecuteSubscriptionEvent` is `ExecuteRootSelectionSet` over the same operation, so this is
     // the very call `start` makes — one execution, indistinguishable from a query's from here on.
-    let _ = state.root_selection_set(holder, ctx, root, set, event);
+    let set_out = holder.load(set, TOKEN);
+    let _ = state.root_selection_set(holder, ctx, root, set_out, event);
     Ok(())
   }
 
@@ -3472,7 +3471,7 @@ where
     holder: &'r H,
     ctx: &mut V,
     root_type: TypeId,
-    set: <H::Store as Store<'h>>::Stored<SelectionSet<S>>,
+    set: H::Out<'r, SelectionSet<S>>,
     value: V::Value,
   ) -> usize
   where
@@ -3505,9 +3504,7 @@ where
       field_sym: root_name,
     });
 
-    self.scratch_sets.clear();
-    self.scratch_sets.push(set);
-    let entries = self.expand(holder, ctx, 0);
+    let entries = self.expand_set(holder, ctx, 0, set);
     // Draft §4's `__schema` and `__type` are answered here, whole, when the root is the query root
     // type — so a root selection that is nothing else is complete before `start` returns, with
     // nothing on the ready chain, exactly as a `__typename`-only one is.
@@ -3739,20 +3736,136 @@ where
 
     // `MergeSelectionSets`: every field that shared this response key contributes its
     // sub-selections, and §6.3 collects over the concatenation.
-    let FlatRun { start, len } = self.meta[slot as usize].merged;
-    self.scratch_sets.clear();
-    for &field in &self.merged[start as usize..(start + len) as usize] {
-      let field = holder.load(field, TOKEN);
-      if let Some(set) = H::project_opt(field, |field| field.selection_set(), TOKEN) {
-        self.scratch_sets.push(H::store(set, TOKEN));
-      }
-    }
+    let run = self.meta[slot as usize].merged;
     // Draft §6.2.3.1 step 5's entry count is the only reader of this, and only for the *root*
     // expansion of a subscription. Below the root nothing counts entries.
-    let _ = self.expand(holder, ctx, slot);
+    let _ = if run.len == 1 {
+      let field = holder.load(self.merged[run.start as usize], TOKEN);
+      match H::project_opt(field, |field| field.selection_set(), TOKEN) {
+        Some(set) => self.expand_set(holder, ctx, slot, set),
+        None => {
+          self.settle_pending(slot, 0);
+          0
+        }
+      }
+    } else {
+      self.expand_merged(holder, ctx, slot, run)
+    };
     // An object of the query root type answers draft §4's `__schema` and `__type` wherever it
     // stands, which is draft §4.4's placement of them — and before this answer returns.
     self.introspect(holder, ctx, slot, object);
+  }
+
+  #[inline]
+  fn expand_target(&self, slot: u32) -> Option<(TypeId, Option<Entity>)> {
+    // A draft §4 meta object's type is its position's own — every meta type is an object, so there
+    // is no abstract type to resolve — and the entity it stands for is what its fields are answered
+    // from.
+    match &self.slots[slot as usize].state {
+      State::Object(PendingObject { ty, .. }) => Some((*ty, None)),
+      State::MetaObject(entity) => Some((self.slots[slot as usize].ty.base_id(), Some(*entity))),
+      // Enumerated for the reason the offer path is. `Expanded` cannot appear because a slot
+      // expands once; the rest are the not-an-object cases this always returned on.
+      State::Expanded
+      | State::Ready
+      | State::InFlight
+      | State::Null
+      | State::Leaf(_)
+      | State::TypeName(_)
+      | State::List
+      | State::MetaField(_)
+      | State::MetaLeaf(_) => None,
+    }
+  }
+
+  #[inline]
+  fn metadata_allowance(&self) -> Allowance {
+    // The committed half of the population, so collection charges what is left of the same
+    // ceiling `expand` and `fail_at` charge.
+    Allowance::new(
+      u64::from(self.limits.max_response_metadata.get())
+        .saturating_sub(self.merged.len() as u64 + self.locations.len() as u64),
+      self.limits.max_response_metadata.get(),
+    )
+  }
+
+  /// Draft §6.3 over one already-loaded selection set, without staging through `scratch_sets`.
+  pub(super) fn expand_set<'r>(
+    &mut self,
+    holder: &'r H,
+    ctx: &mut V,
+    slot: u32,
+    set: H::Out<'r, SelectionSet<S>>,
+  ) -> usize
+  where
+    'h: 'r,
+  {
+    let Some((object_type, meta_object)) = self.expand_target(slot) else {
+      return 0;
+    };
+    let mark = self.mark(slot);
+    let mut scratch = core::mem::take(&mut self.scratch);
+    let allowance = self.metadata_allowance();
+    let collected = collect_set(
+      holder,
+      &mut self.fragments,
+      object_type,
+      set,
+      ctx,
+      &mut self.interner,
+      &mut scratch,
+      &mut self.visits,
+      allowance,
+    );
+    if let Err(fault) = collected {
+      self.scratch = scratch;
+      self.fail_collection(slot, mark, fault);
+      return 0;
+    }
+    let (entries, enqueued, exhausted) =
+      self.commit_groups(holder, slot, object_type, meta_object, &scratch);
+    self.scratch = scratch;
+    self.finish_expand(slot, mark, enqueued, exhausted);
+    entries
+  }
+
+  /// Draft §6.3 directly over the sub-selection sets of a merged field group.
+  fn expand_merged<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32, run: FlatRun) -> usize
+  where
+    'h: 'r,
+  {
+    let Some((object_type, meta_object)) = self.expand_target(slot) else {
+      return 0;
+    };
+    if run.len == 0 {
+      self.settle_pending(slot, 0);
+      return 0;
+    }
+    let mark = self.mark(slot);
+    let mut scratch = core::mem::take(&mut self.scratch);
+    let allowance = self.metadata_allowance();
+    let merged = &self.merged[run.start as usize..(run.start + run.len) as usize];
+    let collected = collect_merged(
+      holder,
+      &mut self.fragments,
+      object_type,
+      merged,
+      ctx,
+      &mut self.interner,
+      &mut scratch,
+      &mut self.visits,
+      allowance,
+    );
+    if let Err(fault) = collected {
+      self.scratch = scratch;
+      self.fail_collection(slot, mark, fault);
+      return 0;
+    }
+    let (entries, enqueued, exhausted) =
+      self.commit_groups(holder, slot, object_type, meta_object, &scratch);
+    self.scratch = scratch;
+    self.finish_expand(slot, mark, enqueued, exhausted);
+    entries
   }
 
   /// Draft §6.3 over `self.scratch_sets`, creating one ready slot per response key, and returning
@@ -3781,23 +3894,8 @@ where
   where
     'h: 'r,
   {
-    // A draft §4 meta object's type is its position's own — every meta type is an object, so there
-    // is no abstract type to resolve — and the entity it stands for is what its fields are answered
-    // from.
-    let (object_type, meta_object) = match &self.slots[slot as usize].state {
-      State::Object(PendingObject { ty, .. }) => (*ty, None),
-      State::MetaObject(entity) => (self.slots[slot as usize].ty.base_id(), Some(*entity)),
-      // Enumerated for the reason the offer path is. `Expanded` cannot appear because a slot
-      // expands once; the rest are the not-an-object cases this always returned on.
-      State::Expanded
-      | State::Ready
-      | State::InFlight
-      | State::Null
-      | State::Leaf(_)
-      | State::TypeName(_)
-      | State::List
-      | State::MetaField(_)
-      | State::MetaLeaf(_) => return 0,
+    let Some((object_type, meta_object)) = self.expand_target(slot) else {
+      return 0;
     };
     if self.scratch_sets.is_empty() {
       // An exit that leaves the slot live, so it settles the count like every other. Nothing was
@@ -3813,6 +3911,7 @@ where
     // are disjoint, and put it back afterwards.
     let mut sets = core::mem::take(&mut self.scratch_sets);
     let mut scratch = core::mem::take(&mut self.scratch);
+    let allowance = self.metadata_allowance();
     let collected = collect_fields(
       holder,
       &mut self.fragments,
@@ -3822,13 +3921,7 @@ where
       &mut self.interner,
       &mut scratch,
       &mut self.visits,
-      // The committed half of the population, so collection charges what is left of the same
-      // ceiling `expand` and `fail_at` charge.
-      Allowance::new(
-        u64::from(self.limits.max_response_metadata.get())
-          .saturating_sub(self.merged.len() as u64 + self.locations.len() as u64),
-        self.limits.max_response_metadata.get(),
-      ),
+      allowance,
     );
     if let Err(fault) = collected {
       // The scratch goes back before the failure is recorded, because recording it borrows the
@@ -3836,48 +3929,71 @@ where
       sets.clear();
       self.scratch_sets = sets;
       self.scratch = scratch;
-      // No child slot exists yet, but the walk interned as it went, and those names belong to
-      // fields that will never be positions. Undoing them is what keeps the next sibling's arena
-      // the size it is owed.
-      self.restore(slot, mark);
-      // Only now is there room to spell the name the message wanted, and only now is an id one that
-      // will still be valid — which is why the fault carried bytes this far.
-      let raw = match (fault.raw, fault.name) {
-        // Collection refused for the metadata ceiling; it knows the ceiling but not the position,
-        // so the position is attached here, where `owner` is in reach. Rendering then goes through
-        // exactly the path a commit-side refusal does — including the root's, which must not say
-        // `Query.Query`.
-        (Raw::MetadataBudget(limit), _) => {
-          let (parent, field) = self.owner(slot);
-          Raw::SelectionBudget(FieldBudget {
-            parent,
-            field,
-            limit,
-          })
-        }
-        (Raw::DirectiveCondition(ConditionFault::VariableMissing(_)), Some(bytes)) => {
-          Raw::DirectiveCondition(ConditionFault::VariableMissing(
-            // `.ok()` on purpose, and the only kind of site where discarding the refusal is right:
-            // the spelling is decoration on a finding that does not depend on it, so both ceilings
-            // shorten the same sentence and the reader is not told about a resource at all. The
-            // sites that *name* a ceiling carry the refusal instead — see `Unstored`.
-            //
-            // A spelling that is not a name shortens the same sentence, through `variable_key`'s
-            // `None` rather than through a ceiling. It used to be interned raw and rendered as
-            // `""` on the way out, so the honest branch printed `$` with nothing after it — see
-            // al8n/smear#139.
-            variable_key(bytes).and_then(|name| self.interner.intern(name, &mut self.visits).ok()),
-          ))
-        }
-        (raw, _) => raw,
-      };
-      self.fail_at(slot, raw, fault.location);
+      self.fail_collection(slot, mark, fault);
       // Zero, because a refused collection produced no `collectedFieldsMap` at all. Draft §6.2.3.1
       // does not read this number on that path — the root's discard flag answers first, and with a
       // different refusal — so this is the truthful value rather than a load-bearing one.
       return 0;
     }
+    let (entries, enqueued, exhausted) =
+      self.commit_groups(holder, slot, object_type, meta_object, &scratch);
+    sets.clear();
+    self.scratch_sets = sets;
+    self.scratch = scratch;
+    self.finish_expand(slot, mark, enqueued, exhausted);
+    entries
+  }
 
+  fn fail_collection(&mut self, slot: u32, mark: Mark, fault: Fault<'_>) {
+    // No child slot exists yet, but the walk interned as it went, and those names belong to
+    // fields that will never be positions. Undoing them is what keeps the next sibling's arena
+    // the size it is owed.
+    self.restore(slot, mark);
+    // Only now is there room to spell the name the message wanted, and only now is an id one that
+    // will still be valid — which is why the fault carried bytes this far.
+    let raw = match (fault.raw, fault.name) {
+      // Collection refused for the metadata ceiling; it knows the ceiling but not the position,
+      // so the position is attached here, where `owner` is in reach. Rendering then goes through
+      // exactly the path a commit-side refusal does — including the root's, which must not say
+      // `Query.Query`.
+      (Raw::MetadataBudget(limit), _) => {
+        let (parent, field) = self.owner(slot);
+        Raw::SelectionBudget(FieldBudget {
+          parent,
+          field,
+          limit,
+        })
+      }
+      (Raw::DirectiveCondition(ConditionFault::VariableMissing(_)), Some(bytes)) => {
+        Raw::DirectiveCondition(ConditionFault::VariableMissing(
+          // `.ok()` on purpose, and the only kind of site where discarding the refusal is right:
+          // the spelling is decoration on a finding that does not depend on it, so both ceilings
+          // shorten the same sentence and the reader is not told about a resource at all. The
+          // sites that *name* a ceiling carry the refusal instead — see `Unstored`.
+          //
+          // A spelling that is not a name shortens the same sentence, through `variable_key`'s
+          // `None` rather than through a ceiling. It used to be interned raw and rendered as
+          // `""` on the way out, so the honest branch printed `$` with nothing after it — see
+          // al8n/smear#139.
+          variable_key(bytes).and_then(|name| self.interner.intern(name, &mut self.visits).ok()),
+        ))
+      }
+      (raw, _) => raw,
+    };
+    self.fail_at(slot, raw, fault.location);
+  }
+
+  fn commit_groups<'r>(
+    &mut self,
+    holder: &'r H,
+    slot: u32,
+    object_type: TypeId,
+    meta_object: Option<Entity>,
+    scratch: &Scratch<'h, S, H::Store>,
+  ) -> (usize, u32, Option<(Exhausted, SimpleSpan)>)
+  where
+    'h: 'r,
+  {
     // Draft §6.2.3.1 step 5's `collectedFieldsMap` size, read before the commit loop can refuse
     // any of it.
     let entries = scratch.groups().len();
@@ -3891,8 +4007,19 @@ where
     for group in scratch.groups() {
       let selections = &scratch.fields[group.start as usize..(group.start + group.len) as usize];
       let first = selections[0].field;
-      let first_ref = holder.load(first, TOKEN);
-      let first_name = name_bytes(&first_ref);
+      let first_name = if group.aliased {
+        name_bytes(H::get(holder.load(first, TOKEN), TOKEN))
+      } else {
+        self.interner.get(group.key).as_bytes()
+      };
+      debug_assert_eq!(
+        first_name,
+        name_bytes(H::get(holder.load(first, TOKEN), TOKEN))
+      );
+      debug_assert_eq!(
+        group.first,
+        *H::get(holder.load(first, TOKEN), TOKEN).span()
+      );
       // The probe hashes the field's *document* spelling, and this runs once per object position.
       // The response key collection interned is the **alias** when there is one, so `{ a: <a
       // megabyte of name> }` charges a byte or two at collection and hashes a megabyte here, per
@@ -3947,7 +4074,9 @@ where
         exhausted = Some((Exhausted::Selections, group.first));
         break;
       }
-      for &Grouped { field, .. } in selections {
+      self.merged.push(first);
+      self.locations.push(group.first);
+      for &Grouped { field, .. } in &selections[1..] {
         let field_ref = holder.load(field, TOKEN);
         self.merged.push(field);
         self.locations.push(*field_ref.span());
@@ -3982,7 +4111,7 @@ where
         (Some(_), _) => None,
         (None, Some(entity)) => Some(entity),
         (None, None) => self
-          .answers_at_root(schema, object_type, sym)
+          .answers_at_root(object_type, sym)
           .then_some(Entity::Schema),
       };
       let state = match (typename, answered) {
@@ -4014,11 +4143,16 @@ where
         enqueued += 1;
       }
     }
+    (entries, enqueued, exhausted)
+  }
 
-    sets.clear();
-    self.scratch_sets = sets;
-    self.scratch = scratch;
-
+  fn finish_expand(
+    &mut self,
+    slot: u32,
+    mark: Mark,
+    enqueued: u32,
+    exhausted: Option<(Exhausted, SimpleSpan)>,
+  ) {
     // The live exit. A refused expansion falls through to the block below instead, and needs no
     // count: it ends in `fail` on this very object, and the discard that follows overwrites the
     // state — value, count and all — so there is nothing left to account.
@@ -4063,7 +4197,6 @@ where
       // §6.4.1's argument errors already draw.
       self.fail_at(slot, raw, location);
     }
-    entries
   }
 
   // ---------------------------------------------------------------------------------------
@@ -4100,8 +4233,8 @@ where
       return Coercion::Coerced;
     };
     let args = definition.args();
-    let count = schema.inputs(args).len();
-    if count == 0 {
+    let inputs = schema.inputs(args);
+    if inputs.is_empty() {
       return Coercion::Coerced;
     }
 
@@ -4112,6 +4245,7 @@ where
       |node| node.arguments().map(|list| list.arguments()).unwrap_or(&[]),
       TOKEN,
     );
+    let written_slice = H::get(written_out, TOKEN);
 
     // **The written list, charged once, in front of the scan that reads it `count` times.**
     //
@@ -4204,13 +4338,12 @@ where
     // whatever about document size. al8n/smear#198.
     let mut paid = 0usize;
 
-    for index in 0..count {
-      let argument = schema.inputs(args)[index];
+    for (index, &argument) in inputs.iter().enumerate() {
       let arg_sym = argument.name();
       let name_bytes = schema.name_bytes(arg_sym);
       let mut supplied = None;
       let mut refused = false;
-      for (entry, written) in H::each(written_out, TOKEN).enumerate() {
+      for (entry, written) in written_slice.iter().enumerate() {
         if entry >= paid {
           // The entry's opening unit: the loop step, the length test, and the first run of bytes
           // any comparison here reads. Taken once per entry, which is what keeps the *count* of
@@ -4237,7 +4370,7 @@ where
         });
         match compared {
           Compared::Equal => {
-            supplied = Some(written);
+            supplied = Some(entry);
             break;
           }
           Compared::Differs => (),
@@ -4263,7 +4396,8 @@ where
         // the whole reason this returns a `Coercion` and not a `bool`.
         return Coercion::Refused(limit);
       }
-      let value_out = supplied.map(|argument| H::project(argument, |arg| arg.value(), TOKEN));
+      let value_out =
+        supplied.map(|entry| H::project(written_out, move |list| list[entry].value(), TOKEN));
       let ty = argument.ty();
       let non_null = ty.is_non_null();
       let default = argument.default_kind().is_present();

@@ -153,11 +153,11 @@ where
   /// Whether `sym` on `object_type` is one of the two meta-fields only the query root type has.
   ///
   /// The symbols first, because they are what an ordinary field fails on: two integer comparisons,
-  /// and the root is read only for a field that is spelled `__schema` or `__type`.
+  /// and the cached root type is tested only for a field that is spelled `__schema` or `__type`.
   #[inline]
-  pub(super) fn answers_at_root(&self, schema: &Schema, object_type: TypeId, sym: Sym) -> bool {
+  pub(super) fn answers_at_root(&self, object_type: TypeId, sym: Sym) -> bool {
     (Some(sym) == self.schema_field || Some(sym) == self.type_field)
-      && schema.root(RootOperation::Query) == Some(object_type)
+      && self.query_root == Some(object_type)
   }
 
   /// Answers every draft §4 placeholder `expand` committed under `object`, and every meta object
@@ -166,6 +166,7 @@ where
   /// `object_type` is the object's concrete type. Only the query root type can hold a placeholder
   /// that is not itself under a meta object, so any other type returns at once and an ordinary
   /// object pays one comparison.
+  #[inline]
   pub(super) fn introspect<'r>(
     &mut self,
     holder: &'r H,
@@ -175,11 +176,16 @@ where
   ) where
     'h: 'r,
   {
-    if H::get(holder.schema(TOKEN), TOKEN).root(RootOperation::Query) != Some(object_type)
-      || self.slots[object as usize].discarded
-    {
+    if self.query_root != Some(object_type) || self.slots[object as usize].discarded {
       return;
     }
+    self.introspect_query_root(holder, ctx, object);
+  }
+
+  fn introspect_query_root<'r>(&mut self, holder: &'r H, ctx: &mut V, object: u32)
+  where
+    'h: 'r,
+  {
     let mut pending = Pending::EMPTY;
     self.answer_fields(holder, ctx, object, &mut pending);
     while let Some(meta_object) = self.next_pending(&mut pending) {
@@ -188,8 +194,18 @@ where
       if self.slots[meta_object as usize].discarded {
         continue;
       }
-      self.merge_selection_sets(holder, meta_object);
-      let _ = self.expand(holder, ctx, meta_object);
+      let FlatRun { start, len } = self.meta[meta_object as usize].merged;
+      if len == 1 {
+        let field = holder.load(self.merged[start as usize], TOKEN);
+        if let Some(set) = H::project_opt(field, |field| field.selection_set(), TOKEN) {
+          let _ = self.expand_set(holder, ctx, meta_object, set);
+        } else {
+          self.settle_pending(meta_object, 0);
+        }
+      } else {
+        self.merge_selection_sets(holder, meta_object);
+        let _ = self.expand(holder, ctx, meta_object);
+      }
       // A refused collection has already failed the object, and restored what it committed.
       if self.slots[meta_object as usize].discarded {
         continue;
