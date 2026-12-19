@@ -104,6 +104,8 @@ pub(super) const VALUE_UNRESOLVED: u8 = 12;
 pub(super) const VALUE_BYTES: u8 = 13;
 /// `ValueKind::Char`: `payload` is the character's Unicode scalar value (`u32::from(ch)`).
 pub(super) const VALUE_CHAR: u8 = 14;
+/// `ValueKind::Variant`: `payload` indexes the model's variant table.
+pub(super) const VALUE_VARIANT: u8 = 15;
 
 // Every row type below derives `PartialEq` and none derives `Eq`: a `Model` is compared whole,
 // by its derive, and it holds floats.
@@ -189,6 +191,8 @@ pub(super) struct DefRow {
   pub(super) constant_ty: Option<TypeExprId>,
   /// A constant's value, coerced against its type: `None` for any other kind.
   pub(super) constant_value: Option<ValueId>,
+  /// A definition's own default value: an enum's, a scalar's, an interface's or a union's.
+  pub(super) default: Option<ValueId>,
   /// Its applications, every contribution's, in the model's listed-application pool.
   pub(super) applications: Run,
   /// Its direct members: fields, input fields, enum values, or a directive's arguments.
@@ -370,6 +374,8 @@ pub(super) struct ValueRow {
   pub(super) path: Option<PathRow>,
   /// Its expression in the model's expression table, or [`NO_EXPR`] for a literal.
   pub(super) expr: u32,
+  /// The type a typed form writes around the value: the `Url` of `Url("…")`.
+  pub(super) typed: Option<TypeExprId>,
 }
 
 /// Sentinel for a value row with no [`Expr`](super::Expr).

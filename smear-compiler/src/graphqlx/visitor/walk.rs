@@ -246,6 +246,13 @@ impl<'a> Walk<'a> {
         }
       }
     }
+    if let Some(default) = def.default()
+      && let Some(own) = def.contributions().next()
+      && self.writes(&own, home)
+    {
+      self.cx.contribution = Some(own);
+      self.walk_values(visitor, default, Site::TypeDefault);
+    }
     self.cx.contribution = None;
 
     visitor.exit_def(&mut self.cx, id);
@@ -328,6 +335,10 @@ impl<'a> Walk<'a> {
     while let Some(id) = self.values.pop() {
       visitor.value(&mut self.cx, id);
       let value = model.value(id);
+      if let Some(typed) = value.typed() {
+        self.walk_types(visitor, typed, Site::ValueType);
+        self.cx.site = Some(site);
+      }
       match value.kind() {
         ValueKind::List(items) | ValueKind::Set(items) => {
           self.values.extend(items.iter().rev().copied());
@@ -341,6 +352,11 @@ impl<'a> Walk<'a> {
         ValueKind::Object(entries) => {
           for entry in entries.iter().rev() {
             self.values.push(entry.value());
+          }
+        }
+        ValueKind::Variant(variant) => {
+          if let Some(inner) = variant.value() {
+            self.values.push(inner);
           }
         }
         _ => {}

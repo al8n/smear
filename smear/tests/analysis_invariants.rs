@@ -341,6 +341,12 @@ impl Visitor for Invariants<'_> {
     if matches!(reached.kind(), ValueKind::Unresolved) {
       self.fail(format!("value {} is unresolved", value.get()));
     }
+    if let ValueKind::Variant(variant) = reached.kind() {
+      self.walk(model, variant.member(), ("variant", value.get()));
+    }
+    if let Some(typed) = reached.typed() {
+      self.walk(model, model.type_expr(typed).ty(), ("typed", value.get()));
+    }
     if let Some(expr) = reached.expr() {
       match expr {
         Expr::Unary(unary) => {
@@ -652,6 +658,25 @@ fn programs() -> Vec<Program> {
        const IDENT: id = const { i\"7\" }\n\
        input Box<T> { v: T = const { 1 + 2 } }\n\
        type Query {\n  ok(b: Box<u8> = {}): Int\n}\n",
+    ),
+    one_file(
+      "analysis_defaults::definition_defaults_and_typed_forms",
+      Tier::Std,
+      "enum Color { RED GREEN } = RED\n\
+       scalar Duration = 0\n\
+       scalar Json = { a: 1 }\n\
+       const META: Json = { ok: true }\n\
+       interface Node { x: i32! } = Leaf\n\
+       interface Named { label: string!  meta: Json } = const { Leaf { label: \"a\", meta: META } }\n\
+       type Leaf implements Node & Named { x: i32! = i32(1)  label: string!  meta: Json }\n\
+       type Point { x: i32!  y: i32! }\n\
+       type Query {\n  \
+         c: Color! = Color(GREEN)\n  \
+         n: Node! = Leaf { x: 2 }\n  \
+         p: Point! = Point { x: 1 }\n  \
+         id_val: id! = ID(\"abc\")\n  \
+         sum: u8! = const { u8(1) + u8(2) }\n\
+       }\n",
     ),
   ]
 }

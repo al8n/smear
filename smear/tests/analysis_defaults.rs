@@ -1,16 +1,19 @@
-//! Defaults part 1 (§4.5, §6.8, §7.2): output field defaults on `type` / `interface` / `extend`,
-//! least-fixed-point `Ty::has_default()` (D6–D8), fill-by-position for object and input-object
-//! literals (gate M3), operator-free `const { … }` block and parenthesis transparency (2M2),
-//! `missing-default` with self-cycle chains and growing-definition help, DC33 part 1 fixtures,
-//! generics and derived instantiations (D11), Z4 part 1 union/interface interim refusal, layer
-//! agreement, deep non-recursive traversal, and permutation determinism.
+//! Defaults (§4.5, §4.3, §5.3, §6.8, §7.2): output field defaults on `type` / `interface` /
+//! `extend`, definition-level defaults on `enum` / `scalar` / `interface` (D3, D5), typed forms as
+//! ascriptions (`T { … }` and `T(…)`, gate S2, `Value::typed()`, `ValueKind::Variant`), DC26 and
+//! DC36, 2N2, typed operands in constant expressions, least-fixed-point `Ty::has_default()`
+//! (D6–D8), fill-by-position for object and input-object literals (gate M3), operator-free
+//! `const { … }` block and parenthesis transparency (2M2), `missing-default` with self-cycle
+//! chains and growing-definition help, DC33 part 1 & part 2 fixtures, generics and derived
+//! instantiations (D11), Z5 union interim refusal, layer agreement, deep non-recursive traversal,
+//! and permutation determinism.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
   analysis::graphqlx::{
     Analysis, Cx, Diagnostic, DiagnosticKind, Layout, Limits, MemberId, Model, Namespace, Options,
-    Package, PackageId, Packages, Site, SourceFile, SourceId, Tier, TyId, ValueId, ValueKind,
-    Visitor, analyze, visit,
+    Package, PackageId, Packages, Site, SourceFile, SourceId, Tier, TyId, TyKind, ValueId,
+    ValueKind, Visitor, analyze, visit,
   },
   diagnostic::{Diagnose, Location, Severity},
   lexer::tokora::SimpleSpan,
@@ -18,6 +21,7 @@ use smear::{
 
 const NO_QUERY_ROOT: &str = "smear::schema::missing-query-root-operation-type";
 const INVALID_DEFAULT: &str = "smear::schema::invalid-default-value";
+const UNDEFINED_TYPE: &str = "smear::schema::undefined-type";
 const MISSING_REQUIRED_INPUT_FIELD: &str = "smear::schema::missing-required-input-object-field";
 const UNDEFINED_INPUT_FIELD: &str = "smear::schema::undefined-input-object-field";
 const FIELD_TYPE_NOT_OUTPUT: &str = "smear::schema::field-type-not-output-type";
@@ -27,6 +31,8 @@ const MISSING_DEFAULT: &str = DiagnosticKind::MissingDefault.code().as_str();
 const UNKNOWN_ITEM: &str = DiagnosticKind::UnknownItem.code().as_str();
 const WIDTH_OVERFLOW: &str = DiagnosticKind::WidthOverflow.code().as_str();
 const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
+const CONSTANT_CYCLE: &str = DiagnosticKind::ConstantCycle.code().as_str();
+const SHADOWED_PRIMITIVE: &str = DiagnosticKind::ShadowedPrimitive.code().as_str();
 
 fn analyze_text(text: &str) -> Analysis {
   analyze_with_opts(text, &Limits::new(), &Options::new())
@@ -959,16 +965,15 @@ fn growing_generic_derived_instantiation_has_no_default_and_explains_why() {
 }
 
 // -----------------------------------------------------------------------------------------------
-// 6. Z4 part 1 interim: union- and interface-typed output field defaults
+// 6. Z5 interim: union-typed output field defaults
 // -----------------------------------------------------------------------------------------------
 
 #[test]
-fn union_and_interface_field_defaults_are_interim_unknown_item() {
+fn union_field_defaults_are_interim_unknown_item() {
   for text in [
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = A }\n",
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = null }\n",
     "type A { x: i32! }\nunion U = A\ntype Query { us: [U] = [A] }\n",
-    "interface I { x: i32! }\ntype A implements I { x: i32! }\ntype Query { i: I = A }\n",
     "type A { x: i32! }\nunion U = A\ntype Box<T> { v: T = {} }\ntype Query { b: Box<U> }\n",
   ] {
     let analysis = analyze_text(text);
@@ -999,7 +1004,532 @@ fn union_and_interface_field_defaults_are_interim_unknown_item() {
 }
 
 // -----------------------------------------------------------------------------------------------
-// 7. Non-recursive deep chain, both parser layers, and permutation determinism
+// 7. Part 2: definition-level defaults (enum, scalar, interface) & built-in scalar refusal
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn definition_defaults_enum_scalar_and_interface_update_has_default() {
+  let text = r#"
+    enum Color { RED GREEN BLUE } = GREEN
+    enum Plain { A B }
+    scalar Duration = 0
+    scalar Json = { a: 1 }
+    scalar Opaque
+    interface Node { x: i32! } = Leaf
+    interface Rich { x: i32!  label: string! } = const { Leaf { label: "ok" } }
+    interface Bare { x: i32! }
+    type Leaf implements Node & Rich & Bare { x: i32!  label: string! }
+    type Query {
+      c: Color!
+      p: Plain!
+      d: Duration!
+      j: Json!
+      o: Opaque!
+      n: Node!
+      r: Rich!
+      b: Bare!
+    }
+  "#;
+  let analysis = analyze_text(text);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+
+  for (field, want) in [
+    ("c", true),
+    ("p", false),
+    ("d", true),
+    ("j", true),
+    ("o", false),
+    ("n", true),
+    ("r", true),
+    ("b", false),
+  ] {
+    assert_eq!(
+      model.ty(field_ty(model, "Query", field)).has_default(),
+      want,
+      "Query.{field} has_default"
+    );
+  }
+
+  let color_def = model.lookup(Namespace::Type, "^::app::Color").unwrap();
+  let color_default = model.def(color_def).default().expect("Color default");
+  assert!(matches!(
+    model.value(color_default).kind(),
+    ValueKind::Enum(_)
+  ));
+
+  let dur_def = model.lookup(Namespace::Type, "^::app::Duration").unwrap();
+  let dur_default = model.def(dur_def).default().expect("Duration default");
+  assert!(matches!(
+    model.value(dur_default).kind(),
+    ValueKind::Literal(_)
+  ));
+
+  let node_def = model.lookup(Namespace::Type, "^::app::Node").unwrap();
+  let leaf_def = model.lookup(Namespace::Type, "^::app::Leaf").unwrap();
+  let node_default = model.def(node_def).default().expect("Node default");
+  let ValueKind::Variant(node_var) = model.value(node_default).kind() else {
+    panic!("expected Variant on Node default");
+  };
+  assert_eq!(node_var.index(), None);
+  assert_eq!(node_var.value(), None);
+  assert!(model.value(node_default).path().is_some());
+  assert!(matches!(
+    model.ty(node_var.member()).kind(),
+    TyKind::Named(named) if named.def() == leaf_def && !model.ty(node_var.member()).non_null()
+  ));
+
+  let rich_def = model.lookup(Namespace::Type, "^::app::Rich").unwrap();
+  let rich_default = model.def(rich_def).default().expect("Rich default");
+  let ValueKind::Variant(rich_var) = model.value(rich_default).kind() else {
+    panic!("expected Variant on Rich default");
+  };
+  assert!(model.value(rich_default).typed().is_some());
+  assert_eq!(rich_var.index(), None);
+  let inner = rich_var.value().expect("Rich variant inner object");
+  let ValueKind::Object(entries) = model.value(inner).kind() else {
+    panic!("expected Object inside Rich variant");
+  };
+  // Fill-by-position: holds only the written field `label` (`x: i32!` defaults to 0).
+  assert_eq!(entries.len(), 1);
+  assert_eq!(model.member(entries[0].field()).name(), "label");
+}
+
+#[test]
+fn definition_defaults_refuse_null_and_replaced_builtin_scalars() {
+  for text in [
+    "enum Color { RED } = null\ntype Query { x: i32 }\n",
+    "scalar Custom = null\ntype Query { x: i32 }\n",
+    "interface Node { x: i32! } = null\ntype Query { x: i32 }\n",
+  ] {
+    let analysis = analyze_text(text);
+    assert_eq!(codes(&analysis), [INVALID_DEFAULT], "{text}");
+  }
+
+  for text in [
+    "scalar Int = 1\ntype Query { x: i32 }\n",
+    "scalar ID = \"a\"\ntype Query { x: i32 }\n",
+    "scalar String = \"\"\ntype Query { x: i32 }\n",
+  ] {
+    let analysis = analyze_text(text);
+    assert_eq!(codes(&analysis), [INVALID_DEFAULT], "{text}");
+    let help = reported(&analysis)[0]
+      .help()
+      .expect("D7 help on replaced built-in scalar");
+    assert!(
+      help.contains("D7") || help.contains("built-in"),
+      "expected D7 built-in help, got: {help}"
+    );
+  }
+
+  // Shadowing `scalar Int = 1` in a sub-module defines a user scalar (not replacing GraphQL's
+  // built-in), so it is accepted with `shadowed-primitive` warning alone.
+  let shadowed = r#"
+    mod sub {
+      scalar Int = 1
+    }
+    type Query { x: sub::Int! }
+  "#;
+  let analysis = analyze_text(shadowed);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  assert_eq!(codes(&analysis), [SHADOWED_PRIMITIVE]);
+  assert!(
+    analysis
+      .model()
+      .ty(field_ty(analysis.model(), "Query", "x"))
+      .has_default()
+  );
+}
+
+// -----------------------------------------------------------------------------------------------
+// 8. Part 2: typed forms as ascriptions (gate S2), 2N2, constant expressions, S5 cycles
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn typed_forms_are_ascriptions_never_conversions_gate_s2() {
+  let ok = r#"
+    scalar Json
+    scalar Url
+    const HOME: Url = "https://example.com"
+    type Ints = [i32]
+    enum Color { RED GREEN }
+    type Point { x: i32!  y: i32! }
+    input In { x: i32!  y: i32! = 9 }
+    type Query {
+      u: u16! = u16(300)
+      nz: NonZero<u32>! = NonZeroU32(5)
+      id_cap: id! = ID("abc")
+      id_low: id! = id("def")
+      col: Color! = Color(RED)
+      pt: Point! = Point { x: 1 }
+      j: Json! = Json { a: 1 }
+      u1: Url! = Url("https://example.com")
+      u2: Url! = Url(HOME)
+      xs: [i32]! = Ints([1, 2])
+      lone_alias: [i32]! = Ints(7)
+      lone_elem: [u8]! = u8(4)
+      raw_bytes: bytes! = [u8(1), u8(2)]
+      expr_bytes: bytes! = const { [u8(1), u8(1 + 2)] }
+      f(inp: In! = In { x: 1 }): i32
+    }
+  "#;
+  let analysis = analyze_text(ok);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+
+  for field in [
+    "u",
+    "nz",
+    "id_cap",
+    "id_low",
+    "col",
+    "pt",
+    "j",
+    "u1",
+    "u2",
+    "xs",
+    "lone_alias",
+    "f",
+  ] {
+    if field == "f" {
+      let f = field_of(model, "Query", "f");
+      let arg = model.member(f).arguments().into_iter().next().unwrap();
+      let val = model.member(arg).default().unwrap();
+      assert!(model.value(val).typed().is_some(), "Query.f(inp:) typed");
+      let ValueKind::Object(entries) = model.value(val).kind() else {
+        panic!("expected Object for In {{ x: 1 }}");
+      };
+      // GraphQL input position copies omitted field default `y = 9`.
+      assert_eq!(entries.len(), 2);
+      continue;
+    }
+    let val = model
+      .member(field_of(model, "Query", field))
+      .default()
+      .unwrap();
+    assert!(
+      model.value(val).typed().is_some(),
+      "Query.{field} must record Value::typed()"
+    );
+  }
+
+  let pt_val = model
+    .member(field_of(model, "Query", "pt"))
+    .default()
+    .unwrap();
+  let ValueKind::Object(pt_entries) = model.value(pt_val).kind() else {
+    panic!("expected Object for Point {{ x: 1 }}");
+  };
+  assert_eq!(
+    pt_entries.len(),
+    1,
+    "Point {{ x: 1 }} holds written field alone"
+  );
+
+  // Type mismatch refuses conversion: `u16(300)` at `u32`, `i32(1)` at `f64`, `Point {}` at `Other`.
+  let bad = r#"
+    type Point { x: i32! }
+    type Other { x: i32! }
+    type Query {
+      a: u32! = u16(300)
+      b: f64! = i32(1)
+      c: Other! = Point { x: 1 }
+    }
+  "#;
+  let bad_analysis = analyze_text(bad);
+  assert_eq!(
+    codes(&bad_analysis),
+    [INVALID_DEFAULT, INVALID_DEFAULT, INVALID_DEFAULT]
+  );
+}
+
+#[test]
+fn typed_operands_in_constant_expressions_and_s5_cycle() {
+  let ok = r#"
+    type Query {
+      whole: u8! = const { u8(1 + 2) }
+      both: u8! = const { u8(1) + u8(2) }
+    }
+  "#;
+  let analysis = analyze_text(ok);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+  let both = model
+    .member(field_of(model, "Query", "both"))
+    .default()
+    .unwrap();
+  let ValueKind::Int(iv) = model.value(both).kind() else {
+    panic!("expected Int");
+  };
+  assert_eq!(iv.to_u128(), Some(3));
+
+  // §5.3:1106: `u8(200 + 100) - 100` overflows at `200 + 100` even under FinalValue because
+  // `u8(...)` fixes the inner sub-expression's position check.
+  let overflow = r#"
+    type Query {
+      bad: u8! = const { u8(200 + 100) - 100 }
+    }
+  "#;
+  let ov_analysis = analyze_text(overflow);
+  assert_eq!(codes(&ov_analysis), [WIDTH_OVERFLOW]);
+
+  // Mismatched typed operand in expression is `invalid-operand`.
+  let mismatch = r#"
+    type Query {
+      bad: u8! = const { u16(1) + 2 }
+    }
+  "#;
+  let mm_analysis = analyze_text(mismatch);
+  assert_eq!(codes(&mm_analysis), [INVALID_OPERAND]);
+
+  // Gate S5: constant cycle through a typed object literal in a block.
+  let cycle = r#"
+    input In { x: In = X }
+    const X: In = const { In {} }
+    type Query { ok: i32 }
+  "#;
+  let cy_analysis = analyze_text(cycle);
+  assert_eq!(codes(&cy_analysis), [CONSTANT_CYCLE]);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 9. Part 2: interface defaults (`= Impl`, `Impl { … }`, `Impl({ … })`), DC26, DC36, DC33 part 2
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn interface_field_defaults_variants_missing_default_and_generics() {
+  let text = r#"
+    interface I { x: i32! }
+    type Good implements I { x: i32! }
+    type NeedsId implements I { x: i32!  id: id! }
+    type Unrelated { x: i32! }
+    type Gen<T = i32> implements I { x: i32!  v: T! }
+    type Query {
+      by_path: I! = Good
+      by_obj: I! = Good { x: 5 }
+      by_paren: I! = Good({ x: 6 })
+      by_gen_path: I! = Gen
+      by_gen_obj: I! = Gen<i32> { v: 1 }
+      bad_missing: I! = NeedsId
+      bad_obj_missing: I! = NeedsId { x: 1 }
+      bad_unrelated: I! = Unrelated
+      bad_unrelated_obj: I! = Unrelated { x: 1 }
+    }
+  "#;
+  let analysis = analyze_text(text);
+  assert_eq!(
+    codes(&analysis),
+    [
+      MISSING_DEFAULT,
+      MISSING_DEFAULT,
+      INVALID_DEFAULT,
+      INVALID_DEFAULT,
+    ]
+  );
+  let model = analysis.model();
+  let by_path = model
+    .member(field_of(model, "Query", "by_path"))
+    .default()
+    .unwrap();
+  assert!(matches!(
+    model.value(by_path).kind(),
+    ValueKind::Variant(v) if v.value().is_none() && v.index().is_none()
+  ));
+  assert!(model.value(by_path).path().is_some());
+
+  for field in ["by_obj", "by_paren", "by_gen_obj"] {
+    let val = model
+      .member(field_of(model, "Query", field))
+      .default()
+      .unwrap();
+    assert!(
+      matches!(model.value(val).kind(), ValueKind::Variant(v) if v.value().is_some()),
+      "Query.{field} must hold Variant with inner object"
+    );
+    assert!(
+      model.value(val).typed().is_some(),
+      "Query.{field} must hold Value::typed()"
+    );
+  }
+}
+
+#[test]
+fn dc26_help_for_name_before_brace_in_list() {
+  let enum_list = r#"
+    enum Color { RED GREEN }
+    type Query { xs: [Color] = [RED { a: 1 }] }
+  "#;
+  let a1 = analyze_text(enum_list);
+  assert_eq!(codes(&a1), [UNDEFINED_TYPE]);
+  let help1 = reported(&a1)[0].help().expect("DC26 enum help");
+  assert!(help1.contains("RED"), "got: {help1}");
+  assert!(help1.contains("Color"), "got: {help1}");
+  assert!(help1.contains("const {"), "got: {help1}");
+
+  let const_list = r#"
+    const K: i32 = 1
+    type Query { xs: [i32] = [K { a: 1 }] }
+  "#;
+  let a2 = analyze_text(const_list);
+  assert_eq!(codes(&a2), [INVALID_DEFAULT]);
+  let help2 = reported(&a2)[0].help().expect("DC26 constant help");
+  assert!(help2.contains("constant"), "got: {help2}");
+  assert!(help2.contains("const {"), "got: {help2}");
+
+  let mod_list = r#"
+    mod sub {}
+    type Query { xs: [i32] = [sub { a: 1 }] }
+  "#;
+  let a3 = analyze_text(mod_list);
+  assert_eq!(codes(&a3), [INVALID_DEFAULT]);
+  let help3 = reported(&a3)[0].help().expect("DC26 module help");
+  assert!(help3.contains("module"), "got: {help3}");
+  assert!(help3.contains("const {"), "got: {help3}");
+
+  let custom_list = r#"
+    scalar Json
+    type Query { xs: [Json] = [RED { a: 1 }] }
+  "#;
+  let a4 = analyze_text(custom_list);
+  assert_eq!(codes(&a4), [UNDEFINED_TYPE]);
+  let help4 = reported(&a4)[0]
+    .help()
+    .expect("DC26 custom scalar list help");
+  assert!(help4.contains("const {"), "got: {help4}");
+}
+
+#[test]
+fn dc36_custom_scalars_inside_blocks_require_constants() {
+  let ok = r#"
+    scalar Json
+    scalar Url
+    const META: Json = { a: 1 }
+    const HOME: Url = "https://example.com"
+    interface I { meta: Json } = const { A { meta: META } }
+    type A implements I { meta: Json }
+    type Query {
+      i: I!
+      urls: [Url] = const { [Url(HOME)] }
+    }
+  "#;
+  let analysis = analyze_text(ok);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+
+  for bad in [
+    "scalar Json\ninterface I { meta: Json } = const { A { meta: { a: 1 } } }\ntype A implements I { meta: Json }\ntype Query { i: I! }\n",
+    "scalar Url\ntype Query { urls: [Url] = const { [Url(\"https://example.com\")] } }\n",
+    "scalar S = const { S { a: 1 } }\ntype Query { x: i32 }\n",
+  ] {
+    let a = analyze_text(bad);
+    assert_eq!(codes(&a), [INVALID_OPERAND], "{bad}");
+  }
+}
+
+#[test]
+fn dc33_part2_typed_object_and_interface_self_cycles() {
+  // Fixture 1: `type A { next: A! = A {} }`
+  let f1 = "type A { next: A! = A {} }\ntype Query { a: A! }\n";
+  let a1 = analyze_text(f1);
+  assert_eq!(codes(&a1), [MISSING_DEFAULT]);
+  let h1 = reported(&a1)[0].help().expect("f1 help");
+  assert!(h1.contains("`A.next` -> `A.next`"), "f1 help: {h1}");
+  assert!(
+    !a1
+      .model()
+      .ty(field_ty(a1.model(), "Query", "a"))
+      .has_default()
+  );
+
+  // Fixture 2: `interface I { x: i32! } = A` + `type A implements I { x: i32!, next: I! }`
+  let f2 = r#"
+    interface I { x: i32! } = A
+    type A implements I { x: i32!  next: I! }
+    type Query { i: I!  a: A! }
+  "#;
+  let a2 = analyze_text(f2);
+  assert_eq!(codes(&a2), [MISSING_DEFAULT]);
+  let h2 = reported(&a2)[0].help().expect("f2 help");
+  assert!(
+    h2.contains("`I` -> `A` -> `A.next` -> `I`"),
+    "f2 help: {h2}"
+  );
+  assert!(
+    !a2
+      .model()
+      .ty(field_ty(a2.model(), "Query", "i"))
+      .has_default()
+  );
+  assert!(
+    !a2
+      .model()
+      .ty(field_ty(a2.model(), "Query", "a"))
+      .has_default()
+  );
+
+  // Fixture 3: `interface I { x: i32! } = const { A {} }` + `type A implements I { x: i32!, next: A! }`
+  let f3 = r#"
+    interface I { x: i32! } = const { A {} }
+    type A implements I { x: i32!  next: A! }
+    type Query { i: I!  a: A! }
+  "#;
+  let a3 = analyze_text(f3);
+  assert_eq!(codes(&a3), [MISSING_DEFAULT]);
+  assert!(
+    !a3
+      .model()
+      .ty(field_ty(a3.model(), "Query", "i"))
+      .has_default()
+  );
+  assert!(
+    !a3
+      .model()
+      .ty(field_ty(a3.model(), "Query", "a"))
+      .has_default()
+  );
+
+  // Mutual interface cycle: I -> A.b -> J -> B.a -> I
+  let f4 = r#"
+    interface I { x: i32! } = A
+    interface J { y: i32! } = B
+    type A implements I { x: i32!  b: J! }
+    type B implements J { y: i32!  a: I! }
+    type Query { i: I!  j: J! }
+  "#;
+  let a4 = analyze_text(f4);
+  assert_eq!(codes(&a4), [MISSING_DEFAULT, MISSING_DEFAULT]);
+  let d4 = reported(&a4);
+  assert!(
+    d4[0]
+      .help()
+      .unwrap_or("")
+      .contains("`I` -> `A` -> `A.b` -> `J` -> `B` -> `B.a` -> `I`"),
+    "f4[0] help: {:?}",
+    d4[0].help()
+  );
+  assert!(
+    d4[1]
+      .help()
+      .unwrap_or("")
+      .contains("`J` -> `B` -> `B.a` -> `I` -> `A` -> `A.b` -> `J`"),
+    "f4[1] help: {:?}",
+    d4[1].help()
+  );
+  assert!(
+    !a4
+      .model()
+      .ty(field_ty(a4.model(), "Query", "i"))
+      .has_default()
+  );
+  assert!(
+    !a4
+      .model()
+      .ty(field_ty(a4.model(), "Query", "j"))
+      .has_default()
+  );
+}
+
+// -----------------------------------------------------------------------------------------------
+// 10. Non-recursive deep chain, both parser layers, and permutation determinism
 // -----------------------------------------------------------------------------------------------
 
 #[cfg(feature = "std")]
@@ -1051,6 +1581,8 @@ fn both_parser_layers_produce_identical_models_and_diagnostics() {
   for text in [
     "type Point { x: i32! = 1 y: i32! }\ntype Query { p: Point! = const { ({ x: 2 }) } }\n",
     "type A { next: A! = {} }\ntype Query { a: A! }\n",
+    "type A { next: A! = A {} }\ntype Query { a: A! }\n",
+    "enum Color { RED GREEN } = RED\nscalar Duration = 0\ninterface I { x: i32! } = const { A { x: i32(1) } }\ntype A implements I { x: i32! }\ntype Query { c: Color!  i: I! = A  u: u8! = const { u8(1) + u8(2) } }\n",
     "type User { id: id! name: string! }\ntype Box<T> { v: T! = {} }\ntype Query { b: Box<User> }\n",
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = A }\n",
   ] {

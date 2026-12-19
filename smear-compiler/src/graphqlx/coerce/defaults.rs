@@ -21,7 +21,8 @@ use crate::graphqlx::{
   diagnostic::{Diagnostic, Excerpt},
   id::{DefId, MemberId, Sym, TyId},
   model::{Collection, DefKind, MemberKind, Shape},
-  raw::{RawKind, RawNode},
+  raw::{RawKind, RawNode, RawTypedObject},
+  resolve::{ConstantLookup, Resolved, Wanted},
   types::Stop,
 };
 
@@ -34,18 +35,30 @@ const MAX_HELP_BFS_NODES: usize = 1024;
 /// Maximum number of links printed in a `missing-default` self-cycle chain before truncating.
 const MAX_CYCLE_LINKS: usize = 16;
 
+/// One link in a `missing-default` self-cycle chain.
+#[derive(Clone, Copy)]
+enum CycleLink {
+  Field(MemberId),
+  Def(DefId),
+}
+
 /// One node in D8's conjunction dependency graph.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum DefaultNode {
   /// Whether the closed type `TyId` has a default (D7 + D8).
   Ty(TyId),
   /// Whether the written output field default `tree` (belonging to `field`), read against closed
-  /// type `ty` in a default-leaning position, has all of its D8 needs satisfied.
+  /// type `ty` (under instantiation `env`, if generic) in a default-leaning position, has all of
+  /// its D8 needs satisfied.
   FieldDefault {
     field: MemberId,
     tree: u32,
     ty: TyId,
+    env: Option<TyId>,
   },
+  /// Whether the written definition-level default `tree` (belonging to `def`), read against closed
+  /// type `ty`, has all of its D8 needs satisfied.
+  TypeDefault { def: DefId, tree: u32, ty: TyId },
 }
 
 /// Memoization state of a [`DefaultNode`] in D8's least fixed point.
@@ -67,17 +80,18 @@ struct D8Frame {
   base: usize,
 }
 
-/// Details of the first omitted field with no default met during a judged count of a default-leaning
-/// field default, kept beside `Coercion::unfit` so instantiation reports emit `missing-default`.
+/// Details of the first omitted field or bare implementing type with no default met during a
+/// judged count of a default-leaning default, kept beside `Coercion::unfit` so instantiation
+/// reports emit `missing-default`.
 #[derive(Clone, Copy)]
 pub(super) struct MissingDefaultHit {
-  /// The object or input object whose omitted field has no default.
+  /// The object or input object whose omitted field (or own default) has no default.
   pub(super) def: DefId,
-  /// The first omitted field (in member order) that has no default.
-  pub(super) field: MemberId,
-  /// The D8 node that failed for `field`.
+  /// The first omitted field (in member order) that has no default, or `None` for a bare `= Impl`.
+  pub(super) field: Option<MemberId>,
+  /// The D8 node that failed for `field` (or `def`).
   pub(super) missing_node: DefaultNode,
-  /// The root `FieldDefault` being checked, for self-cycle chain formatting.
+  /// The root `FieldDefault` or `TypeDefault` being checked, for self-cycle chain formatting.
   pub(super) root_default: Option<DefaultNode>,
 }
 
@@ -93,22 +107,27 @@ pub(super) struct DefaultsState {
   /// Maps each output field default's tree index to its owning `MemberId` (empty when the program
   /// writes no output field defaults).
   pub(super) field_default_owners: BTreeMap<u32, MemberId>,
-  /// First `missing-default` hit recorded for each failing judged count of a field default.
+  /// Maps each definition-level default's tree index to its owning `DefId`.
+  pub(super) def_default_owners: BTreeMap<u32, DefId>,
+  /// First `missing-default` hit recorded for each failing judged count of a default.
   pub(super) missing_defaults: BTreeMap<CountKey, MissingDefaultHit>,
-  /// Judged counts of field defaults that hit an interim union- or interface-typed value.
+  /// Judged counts of defaults that hit an interim union-typed value.
   pub(super) interim_counts: BTreeSet<CountKey>,
 }
 
 impl Coercion<'_, '_, '_> {
-  /// Populates `defaults.field_default_owners` when the program declares any output field default.
+  /// Populates `defaults.field_default_owners` and `defaults.def_default_owners` when the program
+  /// declares any output field default or definition-level default.
   pub(super) fn list_field_default_owners(&mut self) {
-    if !self.raw.has_field_defaults {
-      return;
-    }
-    for (&member, &tree) in &self.raw.defaults {
-      if self.builder.member_kind(member) == Some(MemberKind::Field) {
-        self.defaults.field_default_owners.insert(tree, member);
+    if self.raw.has_field_defaults {
+      for (&member, &tree) in &self.raw.defaults {
+        if self.builder.member_kind(member) == Some(MemberKind::Field) {
+          self.defaults.field_default_owners.insert(tree, member);
+        }
       }
+    }
+    for (&def, &tree) in &self.raw.def_defaults {
+      self.defaults.def_default_owners.insert(tree, def);
     }
   }
 
@@ -185,10 +204,12 @@ impl Coercion<'_, '_, '_> {
         return true;
       };
       let child_node = if !is_input && let Some(&tree) = self.raw.defaults.get(&field) {
+        let child_env = self.count_env(tree, env);
         DefaultNode::FieldDefault {
           field,
           tree,
           ty: field_ty,
+          env: child_env,
         }
       } else {
         DefaultNode::Ty(field_ty)
@@ -249,16 +270,18 @@ impl Coercion<'_, '_, '_> {
       let Some(field_ty) = expected.ty else {
         return Ok(Some(MissingDefaultHit {
           def,
-          field,
+          field: Some(field),
           missing_node: DefaultNode::Ty(ty),
           root_default,
         }));
       };
       let child_node = if !is_input && let Some(&tree) = self.raw.defaults.get(&field) {
+        let child_env = self.count_env(tree, env);
         DefaultNode::FieldDefault {
           field,
           tree,
           ty: field_ty,
+          env: child_env,
         }
       } else {
         DefaultNode::Ty(field_ty)
@@ -269,7 +292,7 @@ impl Coercion<'_, '_, '_> {
       if !has {
         return Ok(Some(MissingDefaultHit {
           def,
-          field,
+          field: Some(field),
           missing_node: child_node,
           root_default,
         }));
@@ -298,7 +321,7 @@ impl Coercion<'_, '_, '_> {
       Excerpt(self.builder.def_name(def))
     );
     let help = match missing_node {
-      Some(node) => self.missing_default_help(self.current_default, field, node),
+      Some(node) => self.missing_default_help(self.current_default, Some(field), def, node),
       None => {
         String::from("write the field in this literal, or give the field or its type a default")
       }
@@ -315,36 +338,43 @@ impl Coercion<'_, '_, '_> {
     self.reporter.report(report.help(help).build());
   }
 
-  /// Formats the diagnostic help for a `missing-default` error at `missing_field` whose D8 node is
-  /// `first_missing`: names the cycle chain link-by-link if `first_missing` reaches
-  /// `root_default`, names a derived growing definition if one caused the failure, or gives the
-  /// standard guidance.
+  /// Formats the diagnostic help for a `missing-default` error at `missing_field` (or bare `= Impl`
+  /// when `missing_field` is `None`) whose D8 node is `first_missing`: names the cycle chain
+  /// link-by-link if `first_missing` reaches `root_default`, names a derived growing definition if
+  /// one caused the failure, or gives the standard guidance.
   pub(super) fn missing_default_help(
     &mut self,
     root_default: Option<DefaultNode>,
-    missing_field: MemberId,
+    missing_field: Option<MemberId>,
+    missing_def: DefId,
     first_missing: DefaultNode,
   ) -> String {
-    if let Some(
-      target @ DefaultNode::FieldDefault {
-        field: root_field, ..
-      },
-    ) = root_default
-    {
-      if first_missing == target {
-        let name = self.format_field(root_field);
-        return format!(
-          "this default needs itself: `{name}` -> `{name}`; write the field or give it a \
-           non-cyclic default"
-        );
-      }
-      if let Some(chain) =
-        self.find_self_cycle_chain(root_field, missing_field, first_missing, target)
-      {
-        return format!(
-          "this default needs itself: {chain}; write the field or give one of them a non-cyclic \
-           default"
-        );
+    let first_link = match missing_field {
+      Some(field) => CycleLink::Field(field),
+      None => CycleLink::Def(missing_def),
+    };
+    if let Some(target) = root_default {
+      let root_link = match target {
+        DefaultNode::FieldDefault { field, .. } => Some(CycleLink::Field(field)),
+        DefaultNode::TypeDefault { def, .. } => Some(CycleLink::Def(def)),
+        DefaultNode::Ty(_) => None,
+      };
+      if let Some(root_link) = root_link {
+        if first_missing == target {
+          let name = self.format_link(root_link);
+          return format!(
+            "this default needs itself: `{name}` -> `{name}`; write the field or give it a \
+             non-cyclic default"
+          );
+        }
+        if let Some(chain) =
+          self.find_self_cycle_chain(root_link, first_link, first_missing, target)
+        {
+          return format!(
+            "this default needs itself: {chain}; write the field or give one of them a non-cyclic \
+             default"
+          );
+        }
       }
     }
     if let Some(growing) = self.find_derived_growing(first_missing) {
@@ -354,7 +384,24 @@ impl Coercion<'_, '_, '_> {
         Excerpt(self.builder.def_name(growing))
       );
     }
-    String::from("write the field in this literal, or give the field or its type a default")
+    if missing_field.is_some() {
+      String::from("write the field in this literal, or give the field or its type a default")
+    } else {
+      String::from(
+        "give the missing fields defaults, or write a typed object literal with explicit field \
+         values",
+      )
+    }
+  }
+
+  /// Formats the diagnostic help for `missing-default` at a bare interface path `= Impl`.
+  pub(super) fn missing_default_help_for_path(
+    &mut self,
+    root_default: Option<DefaultNode>,
+    obj_def: DefId,
+    first_missing: DefaultNode,
+  ) -> String {
+    self.missing_default_help(root_default, None, obj_def, first_missing)
   }
 
   /// Iterative least-fixed-point evaluator for [`DefaultNode`]. Returns `Ok(true)` iff all needs of
@@ -508,7 +555,7 @@ impl Coercion<'_, '_, '_> {
     }
     match node {
       DefaultNode::Ty(ty) => self.quick_ty_has_default(ty),
-      DefaultNode::FieldDefault { .. } => None,
+      DefaultNode::FieldDefault { .. } | DefaultNode::TypeDefault { .. } => None,
     }
   }
 
@@ -556,7 +603,15 @@ impl Coercion<'_, '_, '_> {
           return Some(false);
         }
         match kind {
-          DefKind::Enum | DefKind::Scalar | DefKind::Union | DefKind::Interface => Some(false),
+          DefKind::Enum | DefKind::Scalar => Some(self.raw.def_defaults.contains_key(&def)),
+          DefKind::Interface => {
+            if !self.raw.def_defaults.contains_key(&def) || self.is_derived_growing(ty, def) {
+              Some(false)
+            } else {
+              None
+            }
+          }
+          DefKind::Union => Some(false),
           DefKind::InputObject if self.one_of.binary_search(&def).is_ok() => Some(false),
           DefKind::Object | DefKind::InputObject => {
             if self.is_derived_growing(ty, def) {
@@ -596,7 +651,15 @@ impl Coercion<'_, '_, '_> {
         let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
           return Ok(false);
         };
-        let is_input = self.builder.def_kind(def) == Some(DefKind::InputObject);
+        let kind = self.builder.def_kind(def);
+        if kind == Some(DefKind::Interface) {
+          let Some(&tree) = self.raw.def_defaults.get(&def) else {
+            return Ok(false);
+          };
+          out.push(DefaultNode::TypeDefault { def, tree, ty });
+          return Ok(true);
+        }
+        let is_input = kind == Some(DefKind::InputObject);
         let env = Some((ty, def));
         let mut distinct: Vec<MemberId> = Vec::new();
         self.distinct_fields_of(def, &mut distinct);
@@ -612,10 +675,12 @@ impl Coercion<'_, '_, '_> {
             return Ok(false);
           };
           let child = if !is_input && let Some(&tree) = self.raw.defaults.get(&field) {
+            let child_env = self.count_env(tree, env);
             DefaultNode::FieldDefault {
               field,
               tree,
               ty: field_ty,
+              env: child_env,
             }
           } else {
             DefaultNode::Ty(field_ty)
@@ -623,138 +688,296 @@ impl Coercion<'_, '_, '_> {
           out.push(child);
         }
       }
-      DefaultNode::FieldDefault { tree, ty, .. } => {
-        let Some(raw_tree) = self.raw.trees.get(tree as usize).copied() else {
-          return Ok(true);
-        };
-        let mut ast_stack: Vec<(u32, TyId)> = vec![(raw_tree.root, ty)];
-        let mut distinct: Vec<MemberId> = Vec::new();
-        while let Some((raw_idx, cur_ty)) = ast_stack.pop() {
-          if charged && !self.charge(1) {
-            return Err(Stop::Steps);
-          }
-          let Some(raw) = self.raw.nodes.get(raw_idx as usize).copied() else {
-            continue;
-          };
-          // Blocks and parentheses were already unwrapped during lowering into the inner node, so
-          // a block with no operator reaches its held value directly (2M2). Operators, literals,
-          // nulls, refused nodes, and Part 1 paths need nothing in D8.
-          if matches!(
-            raw.kind,
-            RawKind::Refused
-              | RawKind::Null
-              | RawKind::Boolean(_)
-              | RawKind::Char(_)
-              | RawKind::Int(_)
-              | RawKind::Float(_)
-              | RawKind::String
-              | RawKind::Bytes
-              | RawKind::Id
-              | RawKind::Unary(_)
-              | RawKind::Binary(_)
-              | RawKind::Path(_)
-          ) {
-            continue;
-          }
-          if !self.builder.ty_closed(cur_ty) {
-            continue;
-          }
-          match self.builder.ty_shape(cur_ty) {
-            Some(Shape::List(elem)) => {
-              if matches!(raw.kind, RawKind::List) {
-                self.push_d8_raw_children(raw_idx, raw, elem, &mut ast_stack);
-              } else {
-                let ListLevels { element: under, .. } = self.list_levels(elem);
-                if !self.is_list(under) {
-                  ast_stack.push((raw_idx, under));
-                }
-              }
-            }
-            Some(Shape::Named(named_def)) => {
-              if let Some(collection) = self.builder.def_collection(named_def) {
-                if self.both.binary_search(&named_def).is_ok() {
-                  continue;
-                }
-                match (collection, self.builder.ty_args(cur_ty), raw.kind) {
-                  (Collection::Set, &[elem], RawKind::Set) => {
-                    self.push_d8_raw_children(raw_idx, raw, elem, &mut ast_stack);
-                  }
-                  (Collection::Map, &[key_ty, val_ty], RawKind::Map) => {
-                    self.push_d8_raw_map_children(raw_idx, raw, key_ty, val_ty, &mut ast_stack);
-                  }
-                  _ => {}
-                }
-                continue;
-              }
-              let kind = self.builder.def_kind(named_def);
-              if matches!(kind, Some(DefKind::Object | DefKind::InputObject))
-                && let RawKind::Object(first) = raw.kind
-              {
-                let Some(fields) = self.fields_of(raw_idx, named_def, first, charged) else {
-                  return Err(Stop::Steps);
-                };
-                let is_input = kind == Some(DefKind::InputObject);
-                let one_of = is_input && self.one_of.binary_search(&named_def).is_ok();
-                let env = Some((cur_ty, named_def));
-                // Check what each written field needs.
-                let set_end = fields.start.saturating_add(fields.len);
-                for row in (fields.start..set_end).rev() {
-                  let Some(set) = self.set_fields.get(row as usize).copied() else {
-                    continue;
-                  };
-                  let expected = self.under(set.field, env, library)?;
-                  if let Some(ft) = expected.ty {
-                    ast_stack.push((set.node, ft));
-                  }
-                }
-                // Check what each omitted field needs (OneOf fills nothing).
-                if !one_of {
-                  distinct.clear();
-                  self.distinct_fields_of(named_def, &mut distinct);
-                  let mut set = fields.start;
-                  for &omitted in &distinct {
-                    while set < set_end
-                      && self
-                        .set_field_at(set)
-                        .is_some_and(|kept: MemberId| kept < omitted)
-                    {
-                      set = set.saturating_add(1);
-                    }
-                    if set < set_end && self.set_field_at(set) == Some(omitted) {
-                      continue;
-                    }
-                    if charged && !self.charge(1) {
-                      return Err(Stop::Steps);
-                    }
-                    if is_input && self.raw.defaults.contains_key(&omitted) {
-                      continue;
-                    }
-                    let expected = self.under(omitted, env, library)?;
-                    let Some(omitted_ty) = expected.ty else {
-                      return Ok(false);
-                    };
-                    let child = if !is_input && let Some(&otree) = self.raw.defaults.get(&omitted) {
-                      DefaultNode::FieldDefault {
-                        field: omitted,
-                        tree: otree,
-                        ty: omitted_ty,
-                      }
-                    } else {
-                      DefaultNode::Ty(omitted_ty)
-                    };
-                    out.push(child);
-                  }
-                }
-              }
-            }
-            Some(Shape::Param(_) | Shape::Unresolved) | None => {}
-          }
+      DefaultNode::FieldDefault { tree, ty, env, .. } => {
+        let tree_env = env.and_then(|env_ty| {
+          let owner = self.raw.trees.get(tree as usize).and_then(|t| t.owner)?;
+          Some((env_ty, owner))
+        });
+        if !self.collect_default_tree_children(tree, ty, tree_env, charged, library, out)? {
+          return Ok(false);
+        }
+      }
+      DefaultNode::TypeDefault { def, tree, ty } => {
+        let tree_env = Some((ty, def));
+        if !self.collect_default_tree_children(tree, ty, tree_env, charged, library, out)? {
+          return Ok(false);
         }
       }
     }
     // Reverse so stack popping processes children in declaration order.
     if let Some(added) = out.get_mut(start..) {
       added.reverse();
+    }
+    Ok(true)
+  }
+
+  /// Walks the AST of default `tree` against closed `ty` (under `tree_env` for open typed forms)
+  /// to collect all direct D8 child dependencies into `out`.
+  fn collect_default_tree_children(
+    &mut self,
+    tree: u32,
+    ty: TyId,
+    tree_env: Option<(TyId, DefId)>,
+    charged: bool,
+    library: bool,
+    out: &mut Vec<DefaultNode>,
+  ) -> Result<bool, Stop> {
+    let Some(raw_tree) = self.raw.trees.get(tree as usize).copied() else {
+      return Ok(true);
+    };
+    let mut ast_stack: Vec<(u32, TyId)> = vec![(raw_tree.root, ty)];
+    let mut distinct: Vec<MemberId> = Vec::new();
+    while let Some((raw_idx, cur_ty)) = ast_stack.pop() {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let Some(raw) = self.raw.nodes.get(raw_idx as usize).copied() else {
+        continue;
+      };
+      if matches!(
+        raw.kind,
+        RawKind::Refused
+          | RawKind::Null
+          | RawKind::Boolean(_)
+          | RawKind::Char(_)
+          | RawKind::Int(_)
+          | RawKind::Float(_)
+          | RawKind::String
+          | RawKind::Bytes
+          | RawKind::Id
+          | RawKind::Unary(_)
+          | RawKind::Binary(_)
+      ) {
+        continue;
+      }
+      if !self.builder.ty_closed(cur_ty) {
+        continue;
+      }
+      match raw.kind {
+        RawKind::Path(row) => {
+          if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
+            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
+            && matches!(
+              self.lookup_constant(row, raw_tree),
+              ConstantLookup::NotConstant
+            )
+            && let Resolved::Def(target_def) =
+              self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
+            && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
+            && let Some((_, _, non_null_impl)) =
+              self.check_interface_impl(impl_ty, cur_ty, iface_def)
+          {
+            out.push(DefaultNode::Ty(non_null_impl));
+          }
+          continue;
+        }
+        RawKind::Typed(raw_type) => {
+          let inner = raw_idx.saturating_add(1);
+          if let Some(Shape::List(elem)) = self.builder.ty_shape(cur_ty) {
+            let peeked = self.resolve_raw_type_silent(raw_type, raw_tree, tree_env, library)?;
+            if peeked.is_some_and(|t| self.same_nullable(t, cur_ty)) {
+              ast_stack.push((inner, cur_ty));
+            } else {
+              ast_stack.push((raw_idx, elem));
+            }
+            continue;
+          }
+          let Some(t_ty) = self.resolve_raw_type_silent(raw_type, raw_tree, tree_env, library)?
+          else {
+            continue;
+          };
+          if self.same_nullable(t_ty, cur_ty) {
+            ast_stack.push((inner, cur_ty));
+          } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
+            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
+            && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty, iface_def)
+          {
+            ast_stack.push((inner, non_null_impl));
+          }
+          continue;
+        }
+        RawKind::TypedObject(idx) => {
+          let Some(RawTypedObject {
+            ty: raw_type,
+            fields: first,
+          }) = self.raw.typed_objects.get(idx as usize).copied()
+          else {
+            continue;
+          };
+          if let Some(Shape::List(elem)) = self.builder.ty_shape(cur_ty) {
+            let peeked = self.resolve_raw_type_silent(raw_type, raw_tree, tree_env, library)?;
+            if !peeked.is_some_and(|t| self.same_nullable(t, cur_ty)) {
+              ast_stack.push((raw_idx, elem));
+              continue;
+            }
+          }
+          let Some(t_ty) = self.resolve_raw_type_silent(raw_type, raw_tree, tree_env, library)?
+          else {
+            continue;
+          };
+          let target = if self.same_nullable(t_ty, cur_ty) {
+            match self.builder.ty_shape(cur_ty) {
+              Some(Shape::Named(def))
+                if matches!(
+                  self.builder.def_kind(def),
+                  Some(DefKind::Object | DefKind::InputObject)
+                ) =>
+              {
+                Some((def, cur_ty))
+              }
+              _ => None,
+            }
+          } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
+            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
+          {
+            self
+              .check_interface_impl(t_ty, cur_ty, iface_def)
+              .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl))
+          } else {
+            None
+          };
+          if let Some((obj_def, obj_ty)) = target
+            && !self.collect_d8_object(
+              raw_idx,
+              obj_def,
+              obj_ty,
+              first,
+              charged,
+              library,
+              &mut ast_stack,
+              &mut distinct,
+              out,
+            )?
+          {
+            return Ok(false);
+          }
+          continue;
+        }
+        _ => {}
+      }
+      match self.builder.ty_shape(cur_ty) {
+        Some(Shape::List(elem)) => {
+          if matches!(raw.kind, RawKind::List) {
+            self.push_d8_raw_children(raw_idx, raw, elem, &mut ast_stack);
+          } else {
+            let ListLevels { element: under, .. } = self.list_levels(elem);
+            if !self.is_list(under) {
+              ast_stack.push((raw_idx, under));
+            }
+          }
+        }
+        Some(Shape::Named(named_def)) => {
+          if let Some(collection) = self.builder.def_collection(named_def) {
+            if self.both.binary_search(&named_def).is_ok() {
+              continue;
+            }
+            match (collection, self.builder.ty_args(cur_ty), raw.kind) {
+              (Collection::Set, &[elem], RawKind::Set) => {
+                self.push_d8_raw_children(raw_idx, raw, elem, &mut ast_stack);
+              }
+              (Collection::Map, &[key_ty, val_ty], RawKind::Map) => {
+                self.push_d8_raw_map_children(raw_idx, raw, key_ty, val_ty, &mut ast_stack);
+              }
+              _ => {}
+            }
+            continue;
+          }
+          let kind = self.builder.def_kind(named_def);
+          if matches!(kind, Some(DefKind::Object | DefKind::InputObject))
+            && let RawKind::Object(first) = raw.kind
+            && !self.collect_d8_object(
+              raw_idx,
+              named_def,
+              cur_ty,
+              first,
+              charged,
+              library,
+              &mut ast_stack,
+              &mut distinct,
+              out,
+            )?
+          {
+            return Ok(false);
+          }
+        }
+        Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+      }
+    }
+    Ok(true)
+  }
+
+  /// Pushes written-field AST nodes onto `ast_stack` and omitted-field D8 dependencies onto `out`
+  /// for an object or typed-object literal `raw_idx` of `named_def` (`obj_ty`).
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "D8 object helper carries node, def, type, fields start, budget flags, and reusable buffers"
+  )]
+  fn collect_d8_object(
+    &mut self,
+    raw_idx: u32,
+    named_def: DefId,
+    obj_ty: TyId,
+    first: u32,
+    charged: bool,
+    library: bool,
+    ast_stack: &mut Vec<(u32, TyId)>,
+    distinct: &mut Vec<MemberId>,
+    out: &mut Vec<DefaultNode>,
+  ) -> Result<bool, Stop> {
+    let Some(fields) = self.fields_of(raw_idx, named_def, first, charged) else {
+      return Err(Stop::Steps);
+    };
+    let is_input = self.builder.def_kind(named_def) == Some(DefKind::InputObject);
+    let one_of = is_input && self.one_of.binary_search(&named_def).is_ok();
+    let env = Some((obj_ty, named_def));
+    let set_end = fields.start.saturating_add(fields.len);
+    for row in (fields.start..set_end).rev() {
+      let Some(set) = self.set_fields.get(row as usize).copied() else {
+        continue;
+      };
+      let expected = self.under(set.field, env, library)?;
+      if let Some(ft) = expected.ty {
+        ast_stack.push((set.node, ft));
+      }
+    }
+    if !one_of {
+      distinct.clear();
+      self.distinct_fields_of(named_def, distinct);
+      let mut set = fields.start;
+      for &omitted in distinct.iter() {
+        while set < set_end
+          && self
+            .set_field_at(set)
+            .is_some_and(|kept: MemberId| kept < omitted)
+        {
+          set = set.saturating_add(1);
+        }
+        if set < set_end && self.set_field_at(set) == Some(omitted) {
+          continue;
+        }
+        if charged && !self.charge(1) {
+          return Err(Stop::Steps);
+        }
+        if is_input && self.raw.defaults.contains_key(&omitted) {
+          continue;
+        }
+        let expected = self.under(omitted, env, library)?;
+        let Some(omitted_ty) = expected.ty else {
+          return Ok(false);
+        };
+        let child = if !is_input && let Some(&otree) = self.raw.defaults.get(&omitted) {
+          let child_env = self.count_env(otree, env);
+          DefaultNode::FieldDefault {
+            field: omitted,
+            tree: otree,
+            ty: omitted_ty,
+            env: child_env,
+          }
+        } else {
+          DefaultNode::Ty(omitted_ty)
+        };
+        out.push(child);
+      }
     }
     Ok(true)
   }
@@ -782,19 +1005,29 @@ impl Coercion<'_, '_, '_> {
       .flatten()
   }
 
-  /// Collects the direct children of `node` together with the field that produced each edge, used
-  /// only when formatting a `missing-default` diagnostic's help message.
+  /// Collects the direct children of `node` together with the field or definition link that
+  /// produced each edge, used only when formatting a `missing-default` diagnostic's help message.
   fn collect_labeled_children(
     &mut self,
     node: DefaultNode,
-    out: &mut Vec<(MemberId, DefaultNode)>,
+    out: &mut Vec<(CycleLink, DefaultNode)>,
   ) {
     match node {
       DefaultNode::Ty(ty) => {
         let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
           return;
         };
-        let is_input = self.builder.def_kind(def) == Some(DefKind::InputObject);
+        let kind = self.builder.def_kind(def);
+        if kind == Some(DefKind::Interface) {
+          if let Some(&tree) = self.raw.def_defaults.get(&def) {
+            out.push((
+              CycleLink::Def(def),
+              DefaultNode::TypeDefault { def, tree, ty },
+            ));
+          }
+          return;
+        }
+        let is_input = kind == Some(DefKind::InputObject);
         let env = Some((ty, def));
         let mut distinct: Vec<MemberId> = Vec::new();
         self.distinct_fields_of(def, &mut distinct);
@@ -806,131 +1039,281 @@ impl Coercion<'_, '_, '_> {
             continue;
           };
           let child = if !is_input && let Some(&tree) = self.raw.defaults.get(&field) {
+            let child_env = self.count_env(tree, env);
             DefaultNode::FieldDefault {
               field,
               tree,
               ty: field_ty,
+              env: child_env,
             }
           } else {
             DefaultNode::Ty(field_ty)
           };
-          out.push((field, child));
+          out.push((CycleLink::Field(field), child));
         }
       }
-      DefaultNode::FieldDefault { tree, ty, .. } => {
-        let Some(raw_tree) = self.raw.trees.get(tree as usize).copied() else {
-          return;
-        };
-        let mut ast_stack: Vec<(u32, TyId)> = vec![(raw_tree.root, ty)];
-        let mut distinct: Vec<MemberId> = Vec::new();
-        while let Some((raw_idx, cur_ty)) = ast_stack.pop() {
-          let Some(raw) = self.raw.nodes.get(raw_idx as usize).copied() else {
+      DefaultNode::FieldDefault { tree, ty, env, .. } => {
+        let tree_env = env.and_then(|env_ty| {
+          let owner = self.raw.trees.get(tree as usize).and_then(|t| t.owner)?;
+          Some((env_ty, owner))
+        });
+        self.collect_labeled_tree_children(tree, ty, tree_env, out);
+      }
+      DefaultNode::TypeDefault { def, tree, ty } => {
+        self.collect_labeled_tree_children(tree, ty, Some((ty, def)), out);
+      }
+    }
+  }
+
+  /// Diagnostic-only AST walk collecting labeled edges for a `FieldDefault` or `TypeDefault`.
+  fn collect_labeled_tree_children(
+    &mut self,
+    tree: u32,
+    ty: TyId,
+    tree_env: Option<(TyId, DefId)>,
+    out: &mut Vec<(CycleLink, DefaultNode)>,
+  ) {
+    let Some(raw_tree) = self.raw.trees.get(tree as usize).copied() else {
+      return;
+    };
+    let mut ast_stack: Vec<(u32, TyId)> = vec![(raw_tree.root, ty)];
+    let mut distinct: Vec<MemberId> = Vec::new();
+    while let Some((raw_idx, cur_ty)) = ast_stack.pop() {
+      let Some(raw) = self.raw.nodes.get(raw_idx as usize).copied() else {
+        continue;
+      };
+      if matches!(
+        raw.kind,
+        RawKind::Refused
+          | RawKind::Null
+          | RawKind::Boolean(_)
+          | RawKind::Char(_)
+          | RawKind::Int(_)
+          | RawKind::Float(_)
+          | RawKind::String
+          | RawKind::Bytes
+          | RawKind::Id
+          | RawKind::Unary(_)
+          | RawKind::Binary(_)
+      ) {
+        continue;
+      }
+      if !self.builder.ty_closed(cur_ty) {
+        continue;
+      }
+      match raw.kind {
+        RawKind::Path(row) => {
+          if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
+            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
+            && matches!(
+              self.lookup_constant(row, raw_tree),
+              ConstantLookup::NotConstant
+            )
+            && let Resolved::Def(target_def) =
+              self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
+            && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
+            && let Some((obj_def, _, non_null_impl)) =
+              self.check_interface_impl(impl_ty, cur_ty, iface_def)
+          {
+            out.push((CycleLink::Def(obj_def), DefaultNode::Ty(non_null_impl)));
+          }
+          continue;
+        }
+        RawKind::Typed(raw_type) => {
+          let inner = raw_idx.saturating_add(1);
+          let resolved = self
+            .resolve_raw_type_silent(raw_type, raw_tree, tree_env, true)
+            .ok()
+            .flatten();
+          if let Some(Shape::List(elem)) = self.builder.ty_shape(cur_ty) {
+            if resolved.is_some_and(|t| self.same_nullable(t, cur_ty)) {
+              ast_stack.push((inner, cur_ty));
+            } else {
+              ast_stack.push((raw_idx, elem));
+            }
+            continue;
+          }
+          let Some(t_ty) = resolved else {
             continue;
           };
-          if matches!(
-            raw.kind,
-            RawKind::Refused
-              | RawKind::Null
-              | RawKind::Boolean(_)
-              | RawKind::Char(_)
-              | RawKind::Int(_)
-              | RawKind::Float(_)
-              | RawKind::String
-              | RawKind::Bytes
-              | RawKind::Id
-              | RawKind::Unary(_)
-              | RawKind::Binary(_)
-              | RawKind::Path(_)
-          ) {
+          if self.same_nullable(t_ty, cur_ty) {
+            ast_stack.push((inner, cur_ty));
+          } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
+            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
+            && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty, iface_def)
+          {
+            ast_stack.push((inner, non_null_impl));
+          }
+          continue;
+        }
+        RawKind::TypedObject(idx) => {
+          let Some(RawTypedObject {
+            ty: raw_type,
+            fields: first,
+          }) = self.raw.typed_objects.get(idx as usize).copied()
+          else {
+            continue;
+          };
+          let resolved = self
+            .resolve_raw_type_silent(raw_type, raw_tree, tree_env, true)
+            .ok()
+            .flatten();
+          if let Some(Shape::List(elem)) = self.builder.ty_shape(cur_ty)
+            && !resolved.is_some_and(|t| self.same_nullable(t, cur_ty))
+          {
+            ast_stack.push((raw_idx, elem));
             continue;
           }
-          if !self.builder.ty_closed(cur_ty) {
+          let Some(t_ty) = resolved else {
             continue;
-          }
-          match self.builder.ty_shape(cur_ty) {
-            Some(Shape::List(elem)) => {
-              if matches!(raw.kind, RawKind::List) {
-                self.push_d8_raw_children(raw_idx, raw, elem, &mut ast_stack);
-              } else {
-                let ListLevels { element: under, .. } = self.list_levels(elem);
-                if !self.is_list(under) {
-                  ast_stack.push((raw_idx, under));
-                }
-              }
-            }
-            Some(Shape::Named(named_def)) => {
-              if let Some(collection) = self.builder.def_collection(named_def) {
-                if self.both.binary_search(&named_def).is_ok() {
-                  continue;
-                }
-                match (collection, self.builder.ty_args(cur_ty), raw.kind) {
-                  (Collection::Set, &[elem], RawKind::Set) => {
-                    self.push_d8_raw_children(raw_idx, raw, elem, &mut ast_stack);
-                  }
-                  (Collection::Map, &[key_ty, val_ty], RawKind::Map) => {
-                    self.push_d8_raw_map_children(raw_idx, raw, key_ty, val_ty, &mut ast_stack);
-                  }
-                  _ => {}
-                }
-                continue;
-              }
-              let kind = self.builder.def_kind(named_def);
-              if matches!(kind, Some(DefKind::Object | DefKind::InputObject))
-                && let RawKind::Object(first) = raw.kind
+          };
+          let target = if self.same_nullable(t_ty, cur_ty) {
+            match self.builder.ty_shape(cur_ty) {
+              Some(Shape::Named(def))
+                if matches!(
+                  self.builder.def_kind(def),
+                  Some(DefKind::Object | DefKind::InputObject)
+                ) =>
               {
-                let Some(fields) = self.fields_of(raw_idx, named_def, first, false) else {
-                  continue;
-                };
-                let is_input = kind == Some(DefKind::InputObject);
-                let one_of = is_input && self.one_of.binary_search(&named_def).is_ok();
-                let env = Some((cur_ty, named_def));
-                let set_end = fields.start.saturating_add(fields.len);
-                for row in (fields.start..set_end).rev() {
-                  let Some(set) = self.set_fields.get(row as usize).copied() else {
-                    continue;
-                  };
-                  if let Some(ft) = self.under_cached(set.field, env) {
-                    ast_stack.push((set.node, ft));
-                  }
-                }
-                if !one_of {
-                  distinct.clear();
-                  self.distinct_fields_of(named_def, &mut distinct);
-                  let mut set = fields.start;
-                  for &omitted in &distinct {
-                    while set < set_end
-                      && self
-                        .set_field_at(set)
-                        .is_some_and(|kept: MemberId| kept < omitted)
-                    {
-                      set = set.saturating_add(1);
-                    }
-                    if set < set_end && self.set_field_at(set) == Some(omitted) {
-                      continue;
-                    }
-                    if is_input && self.raw.defaults.contains_key(&omitted) {
-                      continue;
-                    }
-                    let Some(omitted_ty) = self.under_cached(omitted, env) else {
-                      continue;
-                    };
-                    let child = if !is_input && let Some(&otree) = self.raw.defaults.get(&omitted) {
-                      DefaultNode::FieldDefault {
-                        field: omitted,
-                        tree: otree,
-                        ty: omitted_ty,
-                      }
-                    } else {
-                      DefaultNode::Ty(omitted_ty)
-                    };
-                    out.push((omitted, child));
-                  }
-                }
+                Some((def, cur_ty))
               }
+              _ => None,
             }
-            Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+          } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
+            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
+          {
+            self
+              .check_interface_impl(t_ty, cur_ty, iface_def)
+              .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl))
+          } else {
+            None
+          };
+          if let Some((obj_def, obj_ty)) = target {
+            self.collect_labeled_d8_object(
+              raw_idx,
+              obj_def,
+              obj_ty,
+              first,
+              &mut ast_stack,
+              &mut distinct,
+              out,
+            );
+          }
+          continue;
+        }
+        _ => {}
+      }
+      match self.builder.ty_shape(cur_ty) {
+        Some(Shape::List(elem)) => {
+          if matches!(raw.kind, RawKind::List) {
+            self.push_d8_raw_children(raw_idx, raw, elem, &mut ast_stack);
+          } else {
+            let ListLevels { element: under, .. } = self.list_levels(elem);
+            if !self.is_list(under) {
+              ast_stack.push((raw_idx, under));
+            }
           }
         }
+        Some(Shape::Named(named_def)) => {
+          if let Some(collection) = self.builder.def_collection(named_def) {
+            if self.both.binary_search(&named_def).is_ok() {
+              continue;
+            }
+            match (collection, self.builder.ty_args(cur_ty), raw.kind) {
+              (Collection::Set, &[elem], RawKind::Set) => {
+                self.push_d8_raw_children(raw_idx, raw, elem, &mut ast_stack);
+              }
+              (Collection::Map, &[key_ty, val_ty], RawKind::Map) => {
+                self.push_d8_raw_map_children(raw_idx, raw, key_ty, val_ty, &mut ast_stack);
+              }
+              _ => {}
+            }
+            continue;
+          }
+          let kind = self.builder.def_kind(named_def);
+          if matches!(kind, Some(DefKind::Object | DefKind::InputObject))
+            && let RawKind::Object(first) = raw.kind
+          {
+            self.collect_labeled_d8_object(
+              raw_idx,
+              named_def,
+              cur_ty,
+              first,
+              &mut ast_stack,
+              &mut distinct,
+              out,
+            );
+          }
+        }
+        Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+      }
+    }
+  }
+
+  /// Diagnostic-only helper pushing written-field nodes and omitted-field labeled edges for an
+  /// object or typed-object literal.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "labeled object helper carries node, def, type, fields start, and reusable buffers"
+  )]
+  fn collect_labeled_d8_object(
+    &mut self,
+    raw_idx: u32,
+    named_def: DefId,
+    obj_ty: TyId,
+    first: u32,
+    ast_stack: &mut Vec<(u32, TyId)>,
+    distinct: &mut Vec<MemberId>,
+    out: &mut Vec<(CycleLink, DefaultNode)>,
+  ) {
+    let Some(fields) = self.fields_of(raw_idx, named_def, first, false) else {
+      return;
+    };
+    let is_input = self.builder.def_kind(named_def) == Some(DefKind::InputObject);
+    let one_of = is_input && self.one_of.binary_search(&named_def).is_ok();
+    let env = Some((obj_ty, named_def));
+    let set_end = fields.start.saturating_add(fields.len);
+    for row in (fields.start..set_end).rev() {
+      let Some(set) = self.set_fields.get(row as usize).copied() else {
+        continue;
+      };
+      if let Some(ft) = self.under_cached(set.field, env) {
+        ast_stack.push((set.node, ft));
+      }
+    }
+    if !one_of {
+      distinct.clear();
+      self.distinct_fields_of(named_def, distinct);
+      let mut set = fields.start;
+      for &omitted in distinct.iter() {
+        while set < set_end
+          && self
+            .set_field_at(set)
+            .is_some_and(|kept: MemberId| kept < omitted)
+        {
+          set = set.saturating_add(1);
+        }
+        if set < set_end && self.set_field_at(set) == Some(omitted) {
+          continue;
+        }
+        if is_input && self.raw.defaults.contains_key(&omitted) {
+          continue;
+        }
+        let Some(omitted_ty) = self.under_cached(omitted, env) else {
+          continue;
+        };
+        let child = if !is_input && let Some(&otree) = self.raw.defaults.get(&omitted) {
+          let child_env = self.count_env(otree, env);
+          DefaultNode::FieldDefault {
+            field: omitted,
+            tree: otree,
+            ty: omitted_ty,
+            env: child_env,
+          }
+        } else {
+          DefaultNode::Ty(omitted_ty)
+        };
+        out.push((CycleLink::Field(omitted), child));
       }
     }
   }
@@ -939,17 +1322,17 @@ impl Coercion<'_, '_, '_> {
   /// returning a formatted chain such as `` `A.b` -> `B.a` -> `A.b` `` when one exists.
   fn find_self_cycle_chain(
     &mut self,
-    root_field: MemberId,
-    first_field: MemberId,
+    root_link: CycleLink,
+    first_link: CycleLink,
     start: DefaultNode,
     target: DefaultNode,
   ) -> Option<String> {
     let mut visited: BTreeSet<DefaultNode> = BTreeSet::new();
-    let mut parent: BTreeMap<DefaultNode, (DefaultNode, MemberId)> = BTreeMap::new();
+    let mut parent: BTreeMap<DefaultNode, (DefaultNode, CycleLink)> = BTreeMap::new();
     let mut queue: VecDeque<DefaultNode> = VecDeque::new();
     visited.insert(start);
     queue.push_back(start);
-    let mut edges: Vec<(MemberId, DefaultNode)> = Vec::new();
+    let mut edges: Vec<(CycleLink, DefaultNode)> = Vec::new();
     let mut found = false;
     while let Some(cur) = queue.pop_front() {
       if self.quick_ty_has_default_if_ty(cur).is_some() {
@@ -957,14 +1340,14 @@ impl Coercion<'_, '_, '_> {
       }
       edges.clear();
       self.collect_labeled_children(cur, &mut edges);
-      for &(via_field, next) in &edges {
+      for &(via_link, next) in &edges {
         if next == target {
-          parent.insert(target, (cur, via_field));
+          parent.insert(target, (cur, via_link));
           found = true;
           break;
         }
         if visited.len() < MAX_HELP_BFS_NODES && visited.insert(next) {
-          parent.insert(next, (cur, via_field));
+          parent.insert(next, (cur, via_link));
           queue.push_back(next);
         }
       }
@@ -975,17 +1358,17 @@ impl Coercion<'_, '_, '_> {
     if !found {
       return None;
     }
-    let mut reversed: Vec<MemberId> = Vec::new();
+    let mut reversed: Vec<CycleLink> = Vec::new();
     let mut cursor = target;
     while cursor != start {
-      let &(prev, via_field) = parent.get(&cursor)?;
-      reversed.push(via_field);
+      let &(prev, via_link) = parent.get(&cursor)?;
+      reversed.push(via_link);
       cursor = prev;
     }
-    reversed.push(first_field);
-    reversed.push(root_field);
+    reversed.push(first_link);
+    reversed.push(root_link);
     reversed.reverse();
-    Some(self.format_field_chain(&reversed))
+    Some(self.format_link_chain(&reversed))
   }
 
   /// Diagnostic-only bounded BFS checking whether `start`'s failing dependencies reach a derived
@@ -995,7 +1378,7 @@ impl Coercion<'_, '_, '_> {
     let mut queue: VecDeque<DefaultNode> = VecDeque::new();
     visited.insert(start);
     queue.push_back(start);
-    let mut edges: Vec<(MemberId, DefaultNode)> = Vec::new();
+    let mut edges: Vec<(CycleLink, DefaultNode)> = Vec::new();
     while let Some(cur) = queue.pop_front() {
       if let DefaultNode::Ty(ty) = cur
         && self.builder.ty_closed(ty)
@@ -1003,7 +1386,7 @@ impl Coercion<'_, '_, '_> {
         && let Some(Shape::Named(def)) = self.builder.ty_shape(ty)
         && matches!(
           self.builder.def_kind(def),
-          Some(DefKind::Object | DefKind::InputObject)
+          Some(DefKind::Object | DefKind::InputObject | DefKind::Interface)
         )
         && self.is_derived_growing(ty, def)
       {
@@ -1030,39 +1413,44 @@ impl Coercion<'_, '_, '_> {
   fn quick_ty_has_default_if_ty(&mut self, node: DefaultNode) -> Option<bool> {
     match node {
       DefaultNode::Ty(ty) => self.quick_ty_has_default(ty),
-      DefaultNode::FieldDefault { .. } => None,
+      DefaultNode::FieldDefault { .. } | DefaultNode::TypeDefault { .. } => None,
     }
   }
 
-  /// Formats `field` as `Owner.field`.
-  fn format_field(&self, field: MemberId) -> String {
-    let owner = self
-      .builder
-      .member_owner(field)
-      .map_or(&[][..], |def: DefId| self.builder.def_name(def));
-    let name = self
-      .builder
-      .member_name(field)
-      .map_or(&[][..], |sym: Sym| self.builder.spelling(sym));
-    format!("{}.{}", Excerpt(owner), Excerpt(name))
+  /// Formats `link` as `Owner.field` or `Def`.
+  fn format_link(&self, link: CycleLink) -> String {
+    match link {
+      CycleLink::Field(field) => {
+        let owner = self
+          .builder
+          .member_owner(field)
+          .map_or(&[][..], |def: DefId| self.builder.def_name(def));
+        let name = self
+          .builder
+          .member_name(field)
+          .map_or(&[][..], |sym: Sym| self.builder.spelling(sym));
+        format!("{}.{}", Excerpt(owner), Excerpt(name))
+      }
+      CycleLink::Def(def) => format!("{}", Excerpt(self.builder.def_name(def))),
+    }
   }
 
-  /// Formats a chain of fields as `` `A.b` -> `B.a` -> `A.b` ``, truncating long chains cleanly.
-  fn format_field_chain(&self, fields: &[MemberId]) -> String {
+  /// Formats a chain of links as `` `A.b` -> `B.a` -> `A.b` ``, truncating long chains cleanly.
+  fn format_link_chain(&self, links: &[CycleLink]) -> String {
     let mut out = String::new();
-    let capped = fields.len().min(MAX_CYCLE_LINKS);
-    for (idx, &field) in fields.iter().take(capped).enumerate() {
+    let capped = links.len().min(MAX_CYCLE_LINKS);
+    for (idx, &link) in links.iter().take(capped).enumerate() {
       if idx > 0 {
         out.push_str(" -> ");
       }
       out.push('`');
-      out.push_str(&self.format_field(field));
+      out.push_str(&self.format_link(link));
       out.push('`');
     }
-    if fields.len() > MAX_CYCLE_LINKS {
+    if links.len() > MAX_CYCLE_LINKS {
       out.push_str(" -> ... -> `");
-      if let Some(&last) = fields.last() {
-        out.push_str(&self.format_field(last));
+      if let Some(&last) = links.last() {
+        out.push_str(&self.format_link(last));
       }
       out.push('`');
     }
@@ -1139,7 +1527,8 @@ impl Coercion<'_, '_, '_> {
     let members = self.builder.def_members(def);
     let kind = self.builder.def_kind(def);
     let indexed = kind == Some(DefKind::InputObject)
-      || (kind == Some(DefKind::Object) && self.raw.has_field_defaults);
+      || (kind == Some(DefKind::Object)
+        && (self.raw.has_field_defaults || !self.raw.def_defaults.is_empty()));
     if indexed {
       for field in members {
         if let Some(name) = self.builder.member_name(field)

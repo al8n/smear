@@ -97,8 +97,8 @@ pub(super) struct ExprState {
   u32_ty: Option<TyId>,
   /// Cached nullable `u8` `TyId` for expressions inside `bytes` lists.
   u8_ty: Option<TyId>,
-  /// Evaluation results memoized by `(root_node, target)` for non-judge evaluations.
-  cache: BTreeMap<(u32, ExprTarget), CachedExpr>,
+  /// Evaluation results memoized by `(root_node, target, env)` for non-judge evaluations.
+  cache: BTreeMap<(u32, ExprTarget, Option<TyId>), CachedExpr>,
   /// Per-node results for successful cached expressions (`root..raw.after`).
   nodes: Vec<CachedNode>,
   /// Stored failure payloads referenced by `CachedExpr::Err` and `Why::ExprFailed`.
@@ -107,7 +107,7 @@ pub(super) struct ExprState {
   le_buf: Vec<u8>,
 }
 
-/// Memoized evaluation outcome for a `(root_node, target)` expression.
+/// Memoized evaluation outcome for a `(root_node, target, env)` expression.
 #[derive(Clone, Copy)]
 enum CachedExpr {
   Ok {
@@ -115,6 +115,10 @@ enum CachedExpr {
     nodes: PoolRange,
     /// Root value summary for constants and set/map identities.
     root: CachedRoot,
+    /// Exact number of `ValueRow`s emitted by this expression (excluding `RawKind::Typed` wrappers).
+    emitted_rows: u32,
+    /// Whether this expression contains any `RawKind::Typed` operand wrapper.
+    has_typed: bool,
   },
   Err(u32),
 }
@@ -189,6 +193,11 @@ enum InvalidOperandReason {
   /// Constant whose value kind does not match the expression's computed type.
   ConstWrongKind {
     const_def: DefId,
+    expected_ty: Option<TyId>,
+  },
+  /// Typed form operand whose type does not match the expression's operand type (gate S2).
+  TypedMismatch {
+    actual_ty: TyId,
     expected_ty: Option<TyId>,
   },
 }
@@ -288,6 +297,8 @@ enum ExprFail {
     width: u32,
     value_text: String,
   },
+  /// A typed operand `T(…)` whose type failed to resolve; reported via `report_raw_type_errors`.
+  UnresolvedTyped { raw_type: u32 },
   /// Final value of a `NonZero<P>` position is zero.
   NonZeroZero { root: SimpleSpan },
 }
@@ -329,7 +340,10 @@ enum EvalFrame {
 
 /// Result of judging an expression without keeping any rows or model entries.
 pub(super) enum JudgeExprOutcome {
-  Ok(Option<Ident>),
+  Ok {
+    ident: Option<Ident>,
+    emitted_rows: u32,
+  },
   Unfit,
   ExprLimit,
   ValueLimit,
@@ -437,7 +451,7 @@ impl Coercion<'_, '_, '_> {
       return (ConstValKind::Unresolved, None);
     };
     let operand_ty = self.operand_ty_of(ty, base);
-    match self.eval_expr_cached(node, tree, target, operand_ty) {
+    match self.eval_expr_cached(node, tree, target, operand_ty, None) {
       CachedExpr::Ok { root, .. } => match root {
         CachedRoot::Int {
           row,
@@ -473,8 +487,8 @@ impl Coercion<'_, '_, '_> {
       non_zero: false,
     };
     let operand_ty = self.u8_ty();
-    match self.eval_expr_uncached(node, tree, target, operand_ty, false) {
-      Ok((EvalVal::Int(val), _)) => Ok(val.to_u32().unwrap_or(0) as u8),
+    match self.eval_expr_uncached(node, tree, target, operand_ty, None, false) {
+      Ok((EvalVal::Int(val), _, _)) => Ok(val.to_u32().unwrap_or(0) as u8),
       Ok(_) => Err(self.push_expr_fail(ExprFail::Silent)),
       Err(fail) => Err(self.push_expr_fail(fail)),
     }
@@ -490,6 +504,8 @@ impl Coercion<'_, '_, '_> {
       ty,
       tree,
       mode,
+      env,
+      ..
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
@@ -511,9 +527,14 @@ impl Coercion<'_, '_, '_> {
       return;
     };
     let operand_ty = self.operand_ty_of(ty, base);
-    match self.eval_expr_cached(node, tree, target, operand_ty) {
-      CachedExpr::Ok { nodes, root } => {
-        self.write_expr_rows(id, node, raw.after, tree, ty, mode, nodes);
+    match self.eval_expr_cached(node, tree, target, operand_ty, env) {
+      CachedExpr::Ok {
+        nodes,
+        root,
+        has_typed,
+        ..
+      } => {
+        self.write_expr_rows(id, node, raw.after, tree, ty, mode, nodes, has_typed);
         let ident = root_ident(root);
         if let Some(last) = self.idents.last_mut() {
           last.ident = Some(ident);
@@ -548,11 +569,10 @@ impl Coercion<'_, '_, '_> {
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Ok(());
     };
-    let Some(tree) = self
-      .frames
-      .last()
-      .and_then(|frame| self.raw.trees.get(frame.tree as usize).copied())
-    else {
+    let Some(frame) = self.frames.last().copied() else {
+      return Ok(());
+    };
+    let Some(tree) = self.raw.trees.get(frame.tree as usize).copied() else {
       return Ok(());
     };
     let Some(target) = ExprTarget::from_base(base) else {
@@ -562,20 +582,24 @@ impl Coercion<'_, '_, '_> {
       return Ok(());
     };
     let operand_ty = self.operand_ty_of(ty, base);
+    let env = frame.env;
 
     // During post-walk instantiation checks (`checking_instantiations`), evaluate without keeping
     // anything in `model` or `ExprState::cache` (§5.4). During the walk (`ask` for omitted
     // defaults that are about to be copied), evaluate and cache so `count` and `make` share the
     // exact result and never double-charge `max_expression_steps`.
     if self.checking_instantiations {
-      match self.judge_expr_uncached(node, tree, target, operand_ty, slot.is_some()) {
-        JudgeExprOutcome::Ok(ident) => {
+      match self.judge_expr_uncached(node, tree, target, operand_ty, env, slot.is_some()) {
+        JudgeExprOutcome::Ok {
+          ident,
+          emitted_rows,
+        } => {
           if let Some(slot) = slot
             && let Some(held) = self.held.get_mut(slot as usize)
           {
             *held = ident;
           }
-          let extra = raw.after.saturating_sub(node).saturating_sub(1);
+          let extra = emitted_rows.saturating_sub(1);
           if extra > 0 {
             self.add_rows(extra, charged)?;
           }
@@ -591,14 +615,16 @@ impl Coercion<'_, '_, '_> {
         JudgeExprOutcome::ValueLimit => Err(Count::Past),
       }
     } else {
-      match self.eval_expr_cached(node, tree, target, operand_ty) {
-        CachedExpr::Ok { root, .. } => {
+      match self.eval_expr_cached(node, tree, target, operand_ty, env) {
+        CachedExpr::Ok {
+          root, emitted_rows, ..
+        } => {
           if let Some(slot) = slot
             && let Some(held) = self.held.get_mut(slot as usize)
           {
             *held = Some(root_ident(root));
           }
-          let extra = raw.after.saturating_sub(node).saturating_sub(1);
+          let extra = emitted_rows.saturating_sub(1);
           if extra > 0 {
             self.add_rows(extra, charged)?;
           }
@@ -620,26 +646,40 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Evaluates `(node, target)` once and caches the result in `self.exprs`.
+  /// Evaluates `(node, target, env)` once and caches the result in `self.exprs`.
   fn eval_expr_cached(
     &mut self,
     node: u32,
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
+    env: Option<(TyId, DefId)>,
   ) -> CachedExpr {
+    let env_key = if self.raw.has_typed_forms {
+      env.map(|(t, def)| self.nullable(t, def))
+    } else {
+      None
+    };
     if let Some(&cached) = self
       .exprs
       .as_ref()
-      .and_then(|e| e.cache.get(&(node, target)))
+      .and_then(|e| e.cache.get(&(node, target, env_key)))
     {
       return cached;
     }
-    let outcome = match self.eval_expr_materialize(node, tree, target, operand_ty) {
-      Ok((nodes, root)) => CachedExpr::Ok { nodes, root },
+    let outcome = match self.eval_expr_materialize(node, tree, target, operand_ty, env) {
+      Ok((nodes, root, emitted_rows, has_typed)) => CachedExpr::Ok {
+        nodes,
+        root,
+        emitted_rows,
+        has_typed,
+      },
       Err(fail) => CachedExpr::Err(self.push_expr_fail(fail)),
     };
-    self.exprs_mut().cache.insert((node, target), outcome);
+    self
+      .exprs_mut()
+      .cache
+      .insert((node, target, env_key), outcome);
     outcome
   }
 
@@ -651,13 +691,20 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
+    env: Option<(TyId, DefId)>,
     need_ident: bool,
   ) -> JudgeExprOutcome {
-    match self.eval_expr_uncached(node, tree, target, operand_ty, need_ident) {
-      Ok((_, ident)) => JudgeExprOutcome::Ok(ident),
+    match self.eval_expr_uncached(node, tree, target, operand_ty, env, need_ident) {
+      Ok((_, ident, emitted_rows)) => JudgeExprOutcome::Ok {
+        ident,
+        emitted_rows,
+      },
       Err(ExprFail::ExprLimit { .. }) => JudgeExprOutcome::ExprLimit,
       Err(ExprFail::ValueLimit { .. }) => JudgeExprOutcome::ValueLimit,
-      Err(ExprFail::Silent) => JudgeExprOutcome::Ok(None),
+      Err(ExprFail::Silent) => JudgeExprOutcome::Ok {
+        ident: None,
+        emitted_rows: 1,
+      },
       Err(_) => JudgeExprOutcome::Unfit,
     }
   }
@@ -670,7 +717,8 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
-  ) -> Result<(PoolRange, CachedRoot), ExprFail> {
+    env: Option<(TyId, DefId)>,
+  ) -> Result<(PoolRange, CachedRoot, u32, bool), ExprFail> {
     let raw = self
       .raw
       .nodes
@@ -679,8 +727,24 @@ impl Coercion<'_, '_, '_> {
       .ok_or(ExprFail::Silent)?;
     let count = raw.after.saturating_sub(root_node) as usize;
     let mut local_nodes: Vec<CachedNode> = vec![CachedNode::default(); count];
-    let root_val =
-      self.eval_expr_loop(root_node, tree, target, operand_ty, Some(&mut local_nodes))?;
+    let mut has_typed = false;
+    let root_val = self.eval_expr_loop(
+      root_node,
+      tree,
+      target,
+      operand_ty,
+      env,
+      Some(&mut local_nodes),
+      &mut has_typed,
+    )?;
+
+    let emitted_rows = if has_typed {
+      (root_node..raw.after)
+        .filter(|&n| !matches!(self.kind(n), RawKind::Typed(_)))
+        .count() as u32
+    } else {
+      dense(count)
+    };
 
     let root_cached = local_nodes[0];
     let root_summary = match (target, root_val, root_cached.val) {
@@ -701,7 +765,12 @@ impl Coercion<'_, '_, '_> {
     let start = dense(exprs.nodes.len());
     exprs.nodes.extend(local_nodes);
     let end = dense(exprs.nodes.len());
-    Ok((PoolRange { start, end }, root_summary))
+    Ok((
+      PoolRange { start, end },
+      root_summary,
+      emitted_rows,
+      has_typed,
+    ))
   }
 
   /// Evaluates `root_node..after` iteratively without storing anything in `model` or
@@ -713,9 +782,32 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
+    env: Option<(TyId, DefId)>,
     need_ident: bool,
-  ) -> Result<(EvalVal, Option<Ident>), ExprFail> {
-    let root_val = self.eval_expr_loop(root_node, tree, target, operand_ty, None)?;
+  ) -> Result<(EvalVal, Option<Ident>, u32), ExprFail> {
+    let mut has_typed = false;
+    let root_val = self.eval_expr_loop(
+      root_node,
+      tree,
+      target,
+      operand_ty,
+      env,
+      None,
+      &mut has_typed,
+    )?;
+    let emitted_rows = self
+      .raw
+      .nodes
+      .get(root_node as usize)
+      .map_or(1, |raw: &RawNode| {
+        if has_typed {
+          (root_node..raw.after)
+            .filter(|&n| !matches!(self.kind(n), RawKind::Typed(_)))
+            .count() as u32
+        } else {
+          raw.after.saturating_sub(root_node)
+        }
+      });
     let ident = if need_ident {
       Some(match (target, &root_val) {
         (ExprTarget::Int { .. }, EvalVal::Int(val)) => {
@@ -732,12 +824,12 @@ impl Coercion<'_, '_, '_> {
         }
         (ExprTarget::Float { single }, EvalVal::Float(v)) => float_ident(*v, single),
         (ExprTarget::Bool, EvalVal::Bool(flag)) => Ident::Bool(*flag),
-        _ => return Ok((root_val, None)),
+        _ => return Ok((root_val, None, emitted_rows)),
       })
     } else {
       None
     };
-    Ok((root_val, ident))
+    Ok((root_val, ident, emitted_rows))
   }
 
   /// Core iterative post-order expression evaluator (zero recursion, 2S4).
@@ -745,13 +837,19 @@ impl Coercion<'_, '_, '_> {
   /// When `out_nodes` is `Some`, populates one [`CachedNode`] per raw node in `root_node..after`
   /// and materializes `IntRow`/`FloatRow` records in `self.builder`. When `out_nodes` is `None`,
   /// performs pure evaluation in judge mode without modifying `self.builder`.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "iterative evaluator tracks root node, tree, target, expected operand type, generic env, optional node output, and typed flag"
+  )]
   fn eval_expr_loop(
     &mut self,
     root_node: u32,
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
+    env: Option<(TyId, DefId)>,
     mut out_nodes: Option<&mut [CachedNode]>,
+    has_typed: &mut bool,
   ) -> Result<EvalVal, ExprFail> {
     let library = tree.source < self.supplied;
     let arithmetic = self.types.options().integer_arithmetic();
@@ -852,6 +950,32 @@ impl Coercion<'_, '_, '_> {
                 target: target.inner(),
                 operand_ty,
                 is_pos_root: false,
+              });
+            }
+            RawKind::Typed(raw_type) => {
+              *has_typed = true;
+              let resolved = match self.resolve_raw_type_silent(raw_type, tree, env, library) {
+                Ok(r) => r,
+                Err(_) => return Err(ExprFail::Silent),
+              };
+              let Some(t_ty) = resolved else {
+                return Err(ExprFail::UnresolvedTyped { raw_type });
+              };
+              if !operand_ty.is_some_and(|exp| self.same_nullable(t_ty, exp)) {
+                return Err(ExprFail::InvalidOperand {
+                  operand: node,
+                  reason: InvalidOperandReason::TypedMismatch {
+                    actual_ty: t_ty,
+                    expected_ty: operand_ty,
+                  },
+                });
+              }
+              // A typed value's inside is a position of its own (§5.3:1106).
+              frames.push(EvalFrame::Enter {
+                node: node.saturating_add(1),
+                target,
+                operand_ty,
+                is_pos_root: true,
               });
             }
             _ => {
@@ -1837,7 +1961,7 @@ impl Coercion<'_, '_, '_> {
   /// expression subtree in strict pre-order with no gaps.
   #[allow(
     clippy::too_many_arguments,
-    reason = "row emission needs root id, raw range, tree, expected type, mode, and cached pool range"
+    reason = "row emission needs root id, raw range, tree, expected type, mode, cached pool range, and typed flag"
   )]
   fn write_expr_rows(
     &mut self,
@@ -1848,37 +1972,163 @@ impl Coercion<'_, '_, '_> {
     root_ty: Option<TyId>,
     mode: Mode,
     nodes_range: PoolRange,
+    has_typed: bool,
   ) {
     let count = after.saturating_sub(root_node);
     let source = tree.source;
     let written = mode.written();
     let base_id = root_id.get();
 
-    // Pass 1: push all operand `ValueRow`s in pre-order (root was pushed by `make()`).
+    if !has_typed {
+      // Fast path: 1-to-1 contiguous pre-order mapping with zero heap allocations.
+      for offset in 1..count {
+        let node = root_node.saturating_add(offset);
+        let span = self
+          .raw
+          .nodes
+          .get(node as usize)
+          .map_or(SimpleSpan::new(0, 0), |n| n.span);
+        let pushed = self
+          .builder
+          .push_value(Location::new(source, span), written);
+        debug_assert_eq!(
+          pushed.get(),
+          base_id.saturating_add(offset),
+          "expression operand rows are appended contiguously after the root row"
+        );
+        if !written {
+          self.copied = self.copied.saturating_add(1);
+        }
+      }
+
+      for offset in 0..count {
+        let node = root_node.saturating_add(offset);
+        let val_id = ValueId::new(base_id.saturating_add(offset));
+        let cached = self
+          .exprs
+          .as_ref()
+          .and_then(|e| {
+            e.nodes
+              .get((nodes_range.start.saturating_add(offset)) as usize)
+              .copied()
+          })
+          .unwrap_or_default();
+        let ty = if offset == 0 { root_ty } else { cached.ty };
+        if let Some(ty) = ty {
+          self.builder.set_value_ty(val_id, ty);
+        }
+        match cached.val {
+          CachedVal::IntRow(row) => self.builder.give_int(val_id, row),
+          CachedVal::FloatRow(row) => self.builder.give_float(val_id, row),
+          CachedVal::Bool(flag) => self.builder.set_bool(val_id, flag),
+        }
+        if cached.out_of_range {
+          self.builder.set_value_out_of_range(val_id);
+        }
+        let raw_kind = self.kind(node);
+        self.path(val_id, raw_kind);
+        if let Some(const_def) = cached.const_def {
+          self
+            .builder
+            .set_value_expr(val_id, Expr::Constant(ConstantUse::new(const_def)));
+        } else {
+          match raw_kind {
+            RawKind::Unary(u_idx) => {
+              if let Some(unary) = self.raw.unaries.get(u_idx as usize).copied() {
+                let operand = ValueId::new(base_id.saturating_add(offset).saturating_add(1));
+                self.builder.set_value_expr(
+                  val_id,
+                  Expr::Unary(UnaryExpr::new(
+                    unary.op,
+                    Location::new(source, unary.operator),
+                    operand,
+                  )),
+                );
+              }
+            }
+            RawKind::Binary(b_idx) => {
+              if let Some(binary) = self.raw.binaries.get(b_idx as usize).copied() {
+                let left_node = node.saturating_add(1);
+                let right_node = self
+                  .raw
+                  .nodes
+                  .get(left_node as usize)
+                  .map_or(after, |n| n.after);
+                let left =
+                  ValueId::new(base_id.saturating_add(left_node.saturating_sub(root_node)));
+                let right =
+                  ValueId::new(base_id.saturating_add(right_node.saturating_sub(root_node)));
+                self.builder.set_value_expr(
+                  val_id,
+                  Expr::Binary(BinaryExpr::new(
+                    binary.op,
+                    Location::new(source, binary.operator),
+                    left,
+                    right,
+                  )),
+                );
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      return;
+    }
+
+    // Typed-operand path: `RawKind::Typed` wrappers emit no `ValueRow` of their own and attach
+    // their outermost `TypeExprId` onto the wrapped operand's row in ascending pre-order.
+    let count_usize = count as usize;
+    let mut node_to_val: Vec<ValueId> = vec![root_id; count_usize];
+    let mut pending_rt: Vec<Option<u32>> = vec![None; count_usize];
+    let mut outer_typed: Option<(u32, SimpleSpan)> = None;
+
     for offset in 1..count {
       let node = root_node.saturating_add(offset);
-      let span = self
-        .raw
-        .nodes
-        .get(node as usize)
-        .map_or(SimpleSpan::new(0, 0), |n| n.span);
+      let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+        continue;
+      };
+      if let RawKind::Typed(rt) = raw.kind {
+        if outer_typed.is_none() {
+          outer_typed = Some((rt, raw.span));
+        }
+        continue;
+      }
+      let span = outer_typed.map_or(raw.span, |(_, outer_span)| outer_span);
       let pushed = self
         .builder
         .push_value(Location::new(source, span), written);
-      debug_assert_eq!(
-        pushed.get(),
-        base_id.saturating_add(offset),
-        "expression operand rows are appended contiguously after the root row"
-      );
+      node_to_val[offset as usize] = pushed;
+      if let Some((rt, _)) = outer_typed.take() {
+        pending_rt[offset as usize] = Some(rt);
+      }
       if !written {
         self.copied = self.copied.saturating_add(1);
       }
     }
 
-    // Pass 2: populate value, type, path, expression link, and `out_of_range` for every row.
+    // Backward pass: each `RawKind::Typed` wrapper points to its inner non-`Typed` row's `ValueId`.
+    for offset in (0..count_usize).rev() {
+      let node = root_node.saturating_add(dense(offset));
+      if matches!(self.kind(node), RawKind::Typed(_)) && offset + 1 < count_usize {
+        node_to_val[offset] = node_to_val[offset + 1];
+      }
+    }
+
+    // Pass 2: populate rows and materialize outermost `Value::typed()` in ascending `ValueId` order.
     for offset in 0..count {
       let node = root_node.saturating_add(offset);
-      let val_id = ValueId::new(base_id.saturating_add(offset));
+      let raw_kind = self.kind(node);
+      if matches!(raw_kind, RawKind::Typed(_)) {
+        continue;
+      }
+      let val_id = node_to_val[offset as usize];
+      if written
+        && let Some(rt) = pending_rt[offset as usize]
+        && let Some((te, _)) = self.materialize_raw_type(rt, tree, None)
+      {
+        self.builder.set_value_typed(val_id, te);
+      }
       let cached = self
         .exprs
         .as_ref()
@@ -1900,7 +2150,6 @@ impl Coercion<'_, '_, '_> {
       if cached.out_of_range {
         self.builder.set_value_out_of_range(val_id);
       }
-      let raw_kind = self.kind(node);
       self.path(val_id, raw_kind);
       if let Some(const_def) = cached.const_def {
         self
@@ -1910,7 +2159,7 @@ impl Coercion<'_, '_, '_> {
         match raw_kind {
           RawKind::Unary(u_idx) => {
             if let Some(unary) = self.raw.unaries.get(u_idx as usize).copied() {
-              let operand = ValueId::new(base_id.saturating_add(offset).saturating_add(1));
+              let operand = node_to_val[(offset.saturating_add(1)) as usize];
               self.builder.set_value_expr(
                 val_id,
                 Expr::Unary(UnaryExpr::new(
@@ -1929,9 +2178,8 @@ impl Coercion<'_, '_, '_> {
                 .nodes
                 .get(left_node as usize)
                 .map_or(after, |n| n.after);
-              let left = ValueId::new(base_id.saturating_add(left_node.saturating_sub(root_node)));
-              let right =
-                ValueId::new(base_id.saturating_add(right_node.saturating_sub(root_node)));
+              let left = node_to_val[left_node.saturating_sub(root_node) as usize];
+              let right = node_to_val[right_node.saturating_sub(root_node) as usize];
               self.builder.set_value_expr(
                 val_id,
                 Expr::Binary(BinaryExpr::new(
@@ -1976,6 +2224,9 @@ impl Coercion<'_, '_, '_> {
     let source = tree.source;
     match fail {
       ExprFail::Silent => {}
+      ExprFail::UnresolvedTyped { raw_type } => {
+        self.report_raw_type_errors(*raw_type, tree);
+      }
       ExprFail::ExprLimit { operator } => {
         let at = Location::new(source, *operator);
         let max = self.expr_steps.max();
@@ -2096,6 +2347,19 @@ impl Coercion<'_, '_, '_> {
             (
               format!("the constant `{literal}` is not a valid operand of type `{expected}`"),
               None,
+            )
+          }
+          InvalidOperandReason::TypedMismatch {
+            actual_ty,
+            expected_ty,
+          } => {
+            let actual = self.expected_name(Some(actual_ty));
+            let expected = self.expected_name(expected_ty.or(ty));
+            (
+              format!("operand typed `{actual}` does not match expected operand type `{expected}`"),
+              Some(String::from(
+                "a typed form is an ascription, never a conversion",
+              )),
             )
           }
           InvalidOperandReason::WrongKind { expected_ty } => {

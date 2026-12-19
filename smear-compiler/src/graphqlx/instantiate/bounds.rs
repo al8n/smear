@@ -101,7 +101,7 @@ enum Verdict {
 /// it spends.
 pub(super) struct Judging {
   /// The built-in definitions satisfaction is keyed on.
-  keys: Keys,
+  pub(super) keys: Keys,
   /// Each type an occurrence of a definition with a bound has, and the nullable form of each that
   /// is written non-null only, with what its bounds come to. Keyed by the type, which the loop
   /// looks up for each occurrence.
@@ -208,7 +208,7 @@ impl Typing<'_> {
 
   /// Judges the occurrence `id`, when it names a definition or a type alias that has a bound and
   /// its type resolved: one lookup of its verdict, which is made the first time it is asked.
-  fn judge_occurrence(&mut self, judging: &mut Judging, id: TypeExprId) {
+  pub(super) fn judge_occurrence(&mut self, judging: &mut Judging, id: TypeExprId) {
     let Some(occurrence) = self.builder.occurrence(id) else {
       return;
     };
@@ -253,6 +253,32 @@ impl Typing<'_> {
         self.judge_alias_range(judging, Some(id), def, range, location);
       }
       Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+    }
+  }
+
+  /// Judges a bare named instantiation `ty` of `def` written at `location` with zero written
+  /// arguments (such as `= Impl` where `Impl` has defaulted type parameters).
+  pub(super) fn judge_bare_named(
+    &mut self,
+    judging: &mut Judging,
+    ty: TyId,
+    def: DefId,
+    location: Location,
+  ) {
+    if self.builder.def_bounds(def).is_empty() {
+      return;
+    }
+    match self.builder.ty_shape(ty) {
+      Some(Shape::Named(named)) if named == def => {}
+      _ => return,
+    }
+    match self.verdict(judging, ty, def, location) {
+      Verdict::Holds => {}
+      Verdict::Fails(bound) => {
+        let arg_ty = self.bound_arg_ty(ty, def, bound);
+        self.report_unsatisfied(location, None, "", arg_ty, def, bound);
+      }
+      Verdict::Stopped(stop) => self.report_unjudged(location, stop),
     }
   }
 

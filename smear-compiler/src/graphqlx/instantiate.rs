@@ -173,6 +173,7 @@ pub(crate) fn instantiate(
   types: &mut Types,
   builder: &mut ModelBuilder,
   reporter: &mut Reporter,
+  keep_typing: bool,
 ) {
   meaning(declarations, sources, builder);
   let Defaults { least, roots } = defaults(builder, reporter);
@@ -217,9 +218,10 @@ pub(crate) fn instantiate(
   typing.bounds(&mut judging);
   typing.complete_applications();
   typing.application_bounds(&mut judging);
-  if typing.has_aliases {
+  if typing.has_aliases || keep_typing {
     typing.types.bare_aliases = Some(BareAliases {
       least: typing.least,
+      has_aliases: typing.has_aliases,
       cyclic: typing.cyclic,
       table: typing.table,
       alias_slots: typing.alias_slots,
@@ -230,16 +232,24 @@ pub(crate) fn instantiate(
 }
 
 /// Reusable instantiation and bound-checking caches transferred from instantiation to coercion
-/// when the program declares at least one type alias, so zero-argument enum-prefix aliases (both
-/// zero-parameter and fully defaulted generic aliases) share the same fill table, pooled slots,
-/// bound verdicts and resource budgets without double charging.
+/// when the program uses type aliases, typed forms, field/type defaults, or generic defaults, so
+/// on-demand typing shares the same fill table, pooled slots, bound verdicts and resource budgets
+/// without double charging.
 pub(crate) struct BareAliases {
   least: Vec<u32>,
+  has_aliases: bool,
   cyclic: BTreeSet<DefId>,
   table: BTreeMap<Box<[u32]>, Result<TyId, Failure>>,
   alias_slots: Vec<TyId>,
   alias_slot_cache: BTreeMap<Box<[u32]>, PoolRange>,
   judging: bounds::Judging,
+}
+
+impl BareAliases {
+  /// The built-in definitions satisfaction (`Model::judge`) is keyed on.
+  pub(crate) const fn keys(&self) -> Keys {
+    self.judging.keys
+  }
 }
 
 /// Expands a type alias `alias` used with zero written arguments at `at` (as the prefix of a
@@ -255,6 +265,25 @@ pub(crate) fn expand_bare_alias(
   alias: DefId,
   at: Location,
 ) -> Option<TyId> {
+  instantiate_bare_def(bare, sources, types, builder, reporter, alias, at)
+}
+
+/// Instantiates a definition `def` (a type alias or a named definition) written with zero type
+/// arguments at `at`, filling omitted defaulted parameters, checking bounds, and reporting any
+/// arity, default, bound, or resource error at `at`.
+pub(crate) fn instantiate_bare_def(
+  bare: &mut BareAliases,
+  sources: &SourceMap,
+  types: &mut Types,
+  builder: &mut ModelBuilder,
+  reporter: &mut Reporter,
+  def: DefId,
+  at: Location,
+) -> Option<TyId> {
+  let is_alias = builder.def_kind(def) == Some(DefKind::Alias);
+  if !is_alias && builder.type_param_count(def) == 0 {
+    return Some(builder.intern_named(def, &[], false));
+  }
   let supplied = sources.package_sources(ROOT).start();
   let mut typing = Typing {
     builder,
@@ -262,7 +291,7 @@ pub(crate) fn expand_bare_alias(
     types,
     least: core::mem::take(&mut bare.least),
     roots: Vec::new(),
-    has_aliases: true,
+    has_aliases: bare.has_aliases,
     cyclic: core::mem::take(&mut bare.cyclic),
     supplied,
     table: core::mem::take(&mut bare.table),
@@ -276,15 +305,26 @@ pub(crate) fn expand_bare_alias(
     library: at.source() < supplied,
     in_default: false,
   };
-  typing.push(Of::BareAlias(alias, at), None);
+  let of = if is_alias {
+    Of::BareAlias(def, at)
+  } else {
+    Of::BareNamed(def, at)
+  };
+  typing.push(of, None);
   typing.walk();
   let expanded = typing.values.pop().flatten();
   let unresolved = typing.types.derived.interned_unresolved();
   let resolved = expanded.filter(|ty: &TyId| Some(*ty) != unresolved);
-  if resolved.is_some() && !typing.builder.def_bounds(alias).is_empty() {
-    let key = [alias.get()];
-    if let Some(&range) = typing.alias_slot_cache.get(key.as_slice()) {
-      typing.judge_alias_range(&mut bare.judging, None, alias, range, at);
+  if let Some(ty) = resolved {
+    if is_alias {
+      if !typing.builder.def_bounds(def).is_empty() {
+        let key = [def.get()];
+        if let Some(&range) = typing.alias_slot_cache.get(key.as_slice()) {
+          typing.judge_alias_range(&mut bare.judging, None, def, range, at);
+        }
+      }
+    } else {
+      typing.judge_bare_named(&mut bare.judging, ty, def, at);
     }
   }
   bare.least = typing.least;
@@ -293,6 +333,133 @@ pub(crate) fn expand_bare_alias(
   bare.alias_slots = typing.alias_slots;
   bare.alias_slot_cache = typing.alias_slot_cache;
   resolved
+}
+
+/// Types and judges bounds for the freshly materialized `TypeExprId` range `start..end` (belonging
+/// to one `Value::typed()` occurrence), returning the root occurrence's resolved `TyId` (or `None`
+/// when unresolved).
+pub(crate) fn type_and_judge_range(
+  bare: &mut BareAliases,
+  sources: &SourceMap,
+  types: &mut Types,
+  builder: &mut ModelBuilder,
+  reporter: &mut Reporter,
+  start: u32,
+  end: u32,
+) -> Option<TyId> {
+  let supplied = sources.package_sources(ROOT).start();
+  let mut typing = Typing {
+    builder,
+    reporter,
+    types,
+    least: core::mem::take(&mut bare.least),
+    roots: Vec::new(),
+    has_aliases: bare.has_aliases,
+    cyclic: core::mem::take(&mut bare.cyclic),
+    supplied,
+    table: core::mem::take(&mut bare.table),
+    alias_slots: core::mem::take(&mut bare.alias_slots),
+    alias_slot_cache: core::mem::take(&mut bare.alias_slot_cache),
+    alias_occurrence_slots: BTreeMap::new(),
+    progress: BTreeSet::new(),
+    frames: Vec::new(),
+    values: Vec::new(),
+    key: Vec::new(),
+    library: false,
+    in_default: false,
+  };
+  for index in start..end {
+    let id = TypeExprId::new(index);
+    let Some(occurrence) = typing.builder.occurrence(id) else {
+      continue;
+    };
+    if occurrence.ty.is_some() {
+      continue;
+    }
+    typing.library = occurrence.location.source() < typing.supplied;
+    typing.in_default = false;
+    typing.tree(id);
+  }
+  for index in start..end {
+    typing.judge_occurrence(&mut bare.judging, TypeExprId::new(index));
+  }
+  let unresolved = typing.types.derived.interned_unresolved();
+  let root_ty = typing
+    .builder
+    .occurrence(TypeExprId::new(start))
+    .and_then(|occ| occ.ty)
+    .filter(|ty: &TyId| Some(*ty) != unresolved);
+  bare.least = typing.least;
+  bare.cyclic = typing.cyclic;
+  bare.table = typing.table;
+  bare.alias_slots = typing.alias_slots;
+  bare.alias_slot_cache = typing.alias_slot_cache;
+  root_ty
+}
+
+/// Silently resolves `def` (named definition or type alias) with written `args` and `non_null`,
+/// filling omitted defaults and expanding aliases without reporting diagnostics or recording
+/// written instantiations. Returns `None` if resolution fails or produces the unresolved type.
+pub(crate) fn resolve_def_silent(
+  bare: &mut BareAliases,
+  sources: &SourceMap,
+  types: &mut Types,
+  builder: &mut ModelBuilder,
+  def: DefId,
+  args: &[TyId],
+  non_null: bool,
+) -> Option<TyId> {
+  let is_alias = builder.def_kind(def) == Some(DefKind::Alias);
+  if !is_alias && args.is_empty() && builder.type_param_count(def) == 0 {
+    if non_null {
+      let _ = builder.intern_named(def, &[], false);
+    }
+    return Some(builder.intern_named(def, &[], non_null));
+  }
+  let supplied = sources.package_sources(ROOT).start();
+  let mut silent_reporter = Reporter::without_marks(0);
+  let mut typing = Typing {
+    builder,
+    reporter: &mut silent_reporter,
+    types,
+    least: core::mem::take(&mut bare.least),
+    roots: Vec::new(),
+    has_aliases: bare.has_aliases,
+    cyclic: core::mem::take(&mut bare.cyclic),
+    supplied,
+    table: core::mem::take(&mut bare.table),
+    alias_slots: core::mem::take(&mut bare.alias_slots),
+    alias_slot_cache: core::mem::take(&mut bare.alias_slot_cache),
+    alias_occurrence_slots: BTreeMap::new(),
+    progress: BTreeSet::new(),
+    frames: Vec::new(),
+    values: Vec::new(),
+    key: Vec::new(),
+    library: false,
+    in_default: false,
+  };
+  typing.push(
+    Of::Silent(SilentType {
+      def,
+      alias: is_alias,
+      written: dense(args.len()),
+      non_null,
+    }),
+    None,
+  );
+  for &arg in args {
+    typing.values.push(Some(arg));
+  }
+  typing.walk();
+  let resolved = typing.values.pop().flatten();
+  let unresolved = typing.types.derived.interned_unresolved();
+  let result = resolved.filter(|ty: &TyId| Some(*ty) != unresolved);
+  bare.least = typing.least;
+  bare.cyclic = typing.cyclic;
+  bare.table = typing.table;
+  bare.alias_slots = typing.alias_slots;
+  bare.alias_slot_cache = typing.alias_slot_cache;
+  result
 }
 
 /// Gives each definition its built-in meaning: an interface its own package applies `core`'s
@@ -876,9 +1043,21 @@ enum Of {
   /// A directive application, typed as an occurrence of its directive would be: its written type
   /// arguments, typed before it, are its first slots.
   Application(ApplicationId),
-  /// A zero-written-argument type alias occurrence expanded on demand for a qualified enum value
-  /// prefix at `Location`.
+  /// A zero-written-argument type alias occurrence expanded on demand at `Location`.
   BareAlias(DefId, Location),
+  /// A zero-written-argument named definition instantiated on demand at `Location`.
+  BareNamed(DefId, Location),
+  /// A silent on-demand type instantiation or alias expansion with pre-pushed argument types.
+  Silent(SilentType),
+}
+
+/// Payload for [`Of::Silent`].
+#[derive(Clone, Copy)]
+struct SilentType {
+  def: DefId,
+  alias: bool,
+  written: u32,
+  non_null: bool,
 }
 
 /// An occurrence being typed, or an application.
@@ -1134,6 +1313,33 @@ impl Typing<'_> {
           application: false,
         });
       }
+      Of::BareNamed(def, location) => {
+        return Some(Seen {
+          written: Written::Named(def),
+          args: 0,
+          non_null: false,
+          location,
+          application: false,
+        });
+      }
+      Of::Silent(SilentType {
+        def,
+        alias,
+        written,
+        non_null,
+      }) => {
+        return Some(Seen {
+          written: if alias {
+            Written::Alias(def)
+          } else {
+            Written::Named(def)
+          },
+          args: written,
+          non_null,
+          location: Location::entire(0),
+          application: false,
+        });
+      }
     };
     let Applied {
       directive: Resolution::Resolved(directive),
@@ -1221,7 +1427,9 @@ impl Typing<'_> {
           Some(primitive) => self.alias(visit, seen, def, primitive),
           None => self.named(visit, seen, def),
         },
-        Of::Application(_) | Of::BareAlias(..) => self.named(visit, seen, def),
+        Of::Application(_) | Of::BareAlias(..) | Of::BareNamed(..) | Of::Silent(_) => {
+          self.named(visit, seen, def)
+        }
       },
       Written::Alias(def) => self.type_alias(visit, seen, def),
     }
@@ -1846,7 +2054,7 @@ impl Typing<'_> {
       match visit.of {
         Of::Occurrence(id) => self.builder.set_type_expr_ty(id, ty),
         Of::Application(application) => self.builder.set_application_ty(application, ty),
-        Of::BareAlias(..) => {}
+        Of::BareAlias(..) | Of::BareNamed(..) | Of::Silent(_) => {}
       }
     }
     self.values.truncate(visit.start as usize);
@@ -2082,6 +2290,15 @@ impl Typing<'_> {
   /// occurrence's, or an application's, which names its directive. Once for each place and limit,
   /// as every phase says a `resource-limit`.
   fn report_limit(&mut self, seen: Seen, limit: Limit) {
+    if matches!(
+      self.frames.first(),
+      Some(Frame::Visit(Visit {
+        of: Of::Silent(_),
+        ..
+      }))
+    ) {
+      return;
+    }
     if !self.types.say_limit(seen.location, Spent::Built(limit)) {
       return;
     }

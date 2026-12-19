@@ -1834,6 +1834,98 @@ fn constant_and_expression_values_walk_preorder_left_to_right() {
   assert_eq!(log.events, expected);
 }
 
+/// The walk reaches a definition's default (`Site::TypeDefault`) after its members under the
+/// definition's own contribution, visits `Value::typed()` (`Site::ValueType`) right after the
+/// value itself, and visits `VariantValue::value()` inside a `ValueKind::Variant`.
+#[test]
+fn definition_defaults_typed_values_and_variants_walk_in_order() {
+  use smear::analysis::graphqlx::{Namespace, Options, Package, SourceFile, analyze};
+
+  let root = Package::new("app", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+    "schema.graphqlx",
+    "enum Color { RED GREEN } = RED\n\
+     interface Node { x: i32! } = const { Leaf { x: i32(1) } }\n\
+     type Leaf implements Node { x: i32! }\n\
+     type Query { ok: Node! = Leaf }\n",
+  )]);
+  let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+
+  #[derive(Default)]
+  struct Log {
+    events: Vec<String>,
+  }
+  impl Visitor for Log {
+    fn enter_def(&mut self, cx: &mut Cx<'_>, def: DefId) {
+      self
+        .events
+        .push(format!("enter_def:{}", cx.model().def(def).name()));
+    }
+    fn enter_member(&mut self, cx: &mut Cx<'_>, member: MemberId) {
+      self
+        .events
+        .push(format!("member:{}", cx.model().member(member).name()));
+    }
+    fn type_expr(&mut self, cx: &mut Cx<'_>, ty: TypeExprId) {
+      if cx.site() == Some(Site::ValueType) {
+        self.events.push(format!("value_type:{}", ty.get()));
+      }
+    }
+    fn value(&mut self, cx: &mut Cx<'_>, value: ValueId) {
+      self
+        .events
+        .push(format!("value:{:?}:{}", cx.site(), value.get()));
+    }
+  }
+
+  let mut log = Log::default();
+  let diags = visit(&analysis, Packages::Root, &mut log);
+  assert!(diags.is_empty());
+
+  let model = analysis.model();
+  let color = model.lookup(Namespace::Type, "^::app::Color").unwrap();
+  let node = model.lookup(Namespace::Type, "^::app::Node").unwrap();
+  let query = model.lookup(Namespace::Type, "^::app::Query").unwrap();
+
+  let color_def = model.def(color).default().expect("Color default");
+  let node_def = model.def(node).default().expect("Node default");
+  let ValueKind::Variant(node_var) = model.value(node_def).kind() else {
+    panic!("expected Variant on Node default");
+  };
+  let node_obj = node_var.value().expect("Node variant inner object");
+  let ValueKind::Object(entries) = model.value(node_obj).kind() else {
+    panic!("expected Object inside Node variant");
+  };
+  let node_x_val = entries[0].value();
+  let node_var_te = model.value(node_def).typed().expect("Node variant typed");
+  let node_x_te = model.value(node_x_val).typed().expect("i32(1) typed");
+
+  let ok_field = model.def(query).fields().into_iter().next().unwrap();
+  let ok_def = model.member(ok_field).default().expect("Query.ok default");
+
+  assert_eq!(
+    log.events,
+    vec![
+      "enter_def:Color".to_string(),
+      "member:RED".to_string(),
+      "member:GREEN".to_string(),
+      format!("value:Some(TypeDefault):{}", color_def.get()),
+      "enter_def:Node".to_string(),
+      "member:x".to_string(),
+      format!("value:Some(TypeDefault):{}", node_def.get()),
+      format!("value_type:{}", node_var_te.get()),
+      format!("value:Some(TypeDefault):{}", node_obj.get()),
+      format!("value:Some(TypeDefault):{}", node_x_val.get()),
+      format!("value_type:{}", node_x_te.get()),
+      "enter_def:Leaf".to_string(),
+      "member:x".to_string(),
+      "enter_def:Query".to_string(),
+      "member:ok".to_string(),
+      format!("value:Some(Default):{}", ok_def.get()),
+    ]
+  );
+}
+
 // Every type this file's walk adds may cross threads.
 const _: () = {
   const fn assert_send_sync<T: Send + Sync>() {}

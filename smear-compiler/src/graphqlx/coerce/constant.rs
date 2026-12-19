@@ -43,7 +43,9 @@ use crate::graphqlx::{
     Bytes, Collection, ConstantUse, DefKind, Expr, IntPrimitive, ModelBuilder, ObjectEntry, Shape,
     Text,
   },
-  raw::{FloatSpelling, FloatSuffixKind, IntSpelling, RawKind, RawNode, RawPath, RawTree},
+  raw::{
+    FloatSpelling, FloatSuffixKind, IntSpelling, RawKind, RawNode, RawPath, RawTree, RawTypedObject,
+  },
   resolve::{
     AmbiguousConstant, ConstantLookup, ParamName, Position, Request, Resolved, Root, Segment,
     Wanted,
@@ -575,6 +577,97 @@ impl Coercion<'_, '_, '_> {
         };
         match raw.kind {
           RawKind::Refused => continue,
+          RawKind::Typed(raw_type) => {
+            if let Some(closed_ty) = ty.filter(|&t| self.builder.ty_closed(t))
+              && let Some(Shape::List(elem)) = self.builder.ty_shape(closed_ty)
+            {
+              let library = tree.source < self.supplied;
+              let peeked = self
+                .resolve_raw_type_silent(raw_type, tree, None, library)
+                .ok()
+                .flatten();
+              if !peeked.is_some_and(|t| self.same_nullable(t, closed_ty)) {
+                scan_stack.push((node, Some(elem), tree));
+                continue;
+              }
+            }
+            scan_stack.push((node.saturating_add(1), ty, tree));
+            continue;
+          }
+          RawKind::TypedObject(idx) => {
+            let Some(RawTypedObject {
+              ty: raw_type,
+              fields: first,
+            }) = self.raw.typed_objects.get(idx as usize).copied()
+            else {
+              continue;
+            };
+            let closed_ty = ty.filter(|&t| self.builder.ty_closed(t));
+            let Some(closed_ty) = closed_ty else {
+              self.push_raw_children(node, raw, None, tree, &mut scan_stack);
+              continue;
+            };
+            let library = tree.source < self.supplied;
+            let peeked = self
+              .resolve_raw_type_silent(raw_type, tree, None, library)
+              .ok()
+              .flatten();
+            if let Some(Shape::List(elem)) = self.builder.ty_shape(closed_ty)
+              && !peeked.is_some_and(|t| self.same_nullable(t, closed_ty))
+            {
+              scan_stack.push((node, Some(elem), tree));
+              continue;
+            }
+            if peeked.is_some_and(|t| self.same_nullable(t, closed_ty))
+              && let Some(Shape::Named(def)) = self.builder.ty_shape(closed_ty)
+              && let Some(Base::Object(obj_def)) = self.base(def, closed_ty, false)
+              && let Some(fields) = self.fields_of(node, obj_def, first, false)
+            {
+              let env = Some((closed_ty, obj_def));
+              let mut merge = self.merge(obj_def, fields);
+              while let Some(next) = self.next(&mut merge) {
+                match next {
+                  Next::Set(set) => {
+                    if let Ok(expected) = self.under(set.field, env, library) {
+                      scan_stack.push((set.node, expected.ty, tree));
+                    }
+                  }
+                  Next::Default(DefaultedField {
+                    field,
+                    tree: default_tree,
+                  }) => {
+                    if self.refused_tree(default_tree) {
+                      continue;
+                    }
+                    let Ok(expected) = self.under(field, env, library) else {
+                      continue;
+                    };
+                    let key = CountKey {
+                      tree: default_tree,
+                      ty: expected.ty,
+                      env: self.count_env(default_tree, env),
+                    };
+                    let to = match default_ids.get(&key).copied() {
+                      Some(existing) => existing,
+                      None => {
+                        let id = dense(n.saturating_add(default_nodes.len()));
+                        default_ids.insert(key, id);
+                        default_nodes.push(DefaultNode { key });
+                        id
+                      }
+                    };
+                    edges.push(GraphEdge {
+                      from,
+                      to,
+                      at: Location::new(tree.source, raw.span),
+                      kind: EdgeKind::DefaultFill(field),
+                    });
+                  }
+                }
+              }
+            }
+            continue;
+          }
           RawKind::Unary(_) | RawKind::Binary(_) => {
             self.push_raw_children(node, raw, None, tree, &mut scan_stack);
             continue;
@@ -647,6 +740,7 @@ impl Coercion<'_, '_, '_> {
                     let key = CountKey {
                       tree: default_tree,
                       ty: expected.ty,
+                      env: self.count_env(default_tree, env),
                     };
                     let to = match default_ids.get(&key).copied() {
                       Some(existing) => existing,
@@ -1120,6 +1214,131 @@ impl Coercion<'_, '_, '_> {
             continue;
           }
 
+          // Handle typed forms `T(v)` and `T { … }` inside constant values.
+          if let RawKind::Typed(raw_type) = raw.kind {
+            let Some(closed_ty) = ty.filter(|&t| self.builder.ty_closed(t)) else {
+              let val = self
+                .constants
+                .as_mut()
+                .expect("constants")
+                .push_val(at, ConstValKind::Unresolved);
+              results.push((val, None));
+              continue;
+            };
+            let library = tree.source < self.supplied;
+            let resolved = self
+              .resolve_raw_type_silent(raw_type, tree, None, library)
+              .ok()
+              .flatten();
+            if let Some(Shape::List(elem)) = self.builder.ty_shape(closed_ty)
+              && !resolved.is_some_and(|t| self.same_nullable(t, closed_ty))
+            {
+              stack.push(EvalTask::WrapList { at });
+              stack.push(EvalTask::Node {
+                node,
+                ty: Some(elem),
+                tree,
+              });
+              continue;
+            }
+            let inner = node.saturating_add(1);
+            if let Some(t_ty) = resolved
+              && self.same_nullable(t_ty, closed_ty)
+              && !(self.builder.ty_non_null(t_ty) && matches!(self.kind(inner), RawKind::Null))
+            {
+              stack.push(EvalTask::Node {
+                node: inner,
+                ty: Some(closed_ty),
+                tree,
+              });
+            } else {
+              let val = self
+                .constants
+                .as_mut()
+                .expect("constants")
+                .push_val(at, ConstValKind::Unresolved);
+              results.push((val, None));
+            }
+            continue;
+          }
+
+          if let RawKind::TypedObject(idx) = raw.kind {
+            let Some(RawTypedObject {
+              ty: raw_type,
+              fields: first,
+            }) = self.raw.typed_objects.get(idx as usize).copied()
+            else {
+              let val = self
+                .constants
+                .as_mut()
+                .expect("constants")
+                .push_val(at, ConstValKind::Unresolved);
+              results.push((val, None));
+              continue;
+            };
+            let Some(closed_ty) = ty.filter(|&t| self.builder.ty_closed(t)) else {
+              let val = self
+                .constants
+                .as_mut()
+                .expect("constants")
+                .push_val(at, ConstValKind::Unresolved);
+              results.push((val, None));
+              continue;
+            };
+            let library = tree.source < self.supplied;
+            let resolved = self
+              .resolve_raw_type_silent(raw_type, tree, None, library)
+              .ok()
+              .flatten();
+            if let Some(Shape::List(elem)) = self.builder.ty_shape(closed_ty)
+              && !resolved.is_some_and(|t| self.same_nullable(t, closed_ty))
+            {
+              stack.push(EvalTask::WrapList { at });
+              stack.push(EvalTask::Node {
+                node,
+                ty: Some(elem),
+                tree,
+              });
+              continue;
+            }
+            if let Some(t_ty) = resolved
+              && self.same_nullable(t_ty, closed_ty)
+              && let Some(Shape::Named(def)) = self.builder.ty_shape(closed_ty)
+            {
+              match self.base(def, closed_ty, false) {
+                Some(Base::Object(obj_def)) => {
+                  self.eval_const_object(
+                    node,
+                    obj_def,
+                    first,
+                    closed_ty,
+                    tree,
+                    at,
+                    &mut stack,
+                    &mut results,
+                    &mut obj_entries,
+                    &mut active_fills,
+                  );
+                  continue;
+                }
+                Some(Base::Kept) => {
+                  let evaluated =
+                    self.eval_leaf_to_const_val(node, tree, Some(closed_ty), Base::Kept, at);
+                  results.push(evaluated);
+                  continue;
+                }
+                _ => {}
+              }
+            }
+            let val = self
+              .constants
+              .as_mut()
+              .expect("constants")
+              .push_val(at, ConstValKind::Unresolved);
+            results.push((val, None));
+            continue;
+          }
+
           // Check constant reference BEFORE `classify` (so list constants aren't lone-wrapped).
           if let RawKind::Path(row) = raw.kind
             && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t), false))
@@ -1216,7 +1435,7 @@ impl Coercion<'_, '_, '_> {
               self.push_eval_items(node, raw, Held::Map, types, tree, &mut stack);
             }
             Class::Object(ObjectClass { def, first }) => {
-              let Some(fields) = self.fields_of(node, def, first, false) else {
+              let Some(obj_ty) = ty else {
                 let val = self
                   .constants
                   .as_mut()
@@ -1225,116 +1444,18 @@ impl Coercion<'_, '_, '_> {
                 results.push((val, None));
                 continue;
               };
-              let env = ty.map(|t| (t, def));
-              let library = tree.source < self.supplied;
-              let one_of = self.one_of.binary_search(&def).is_ok();
-              // Validate unknown fields, OneOf count/null, and required fields silently.
-              let mut valid = fields.written == fields.len;
-              if one_of {
-                if fields.written != 1 {
-                  valid = false;
-                } else if let Some(first_set) = self.set_fields.get(fields.start as usize).copied()
-                  && matches!(self.kind(first_set.node), RawKind::Null)
-                {
-                  valid = false;
-                }
-              }
-              if valid {
-                match self.object_fits(def, fields, false, env) {
-                  Ok(fits) => valid = fits,
-                  Err(_) => valid = false,
-                }
-              }
-              if !valid {
-                let val = self
-                  .constants
-                  .as_mut()
-                  .expect("constants")
-                  .push_val(at, ConstValKind::Unresolved);
-                results.push((val, None));
-                continue;
-              }
-              let from = results.len();
-              let entries_base = obj_entries.len();
-              stack.push(EvalTask::CloseObject {
-                at,
+              self.eval_const_object(
+                node,
                 def,
-                from,
-                entries: entries_base,
-                valid: true,
-              });
-              let mut merge = self.merge(def, fields);
-              let mut pending: Vec<EvalTask> = Vec::new();
-              while let Some(next) = self.next(&mut merge) {
-                match next {
-                  Next::Set(set) => {
-                    let Ok(expected) = self.under(set.field, env, library) else {
-                      valid = false;
-                      break;
-                    };
-                    obj_entries.push((set.field, Some(Location::new(tree.source, set.name))));
-                    pending.push(EvalTask::Node {
-                      node: set.node,
-                      ty: expected.ty,
-                      tree,
-                    });
-                  }
-                  Next::Default(DefaultedField {
-                    field,
-                    tree: default_tree_id,
-                  }) => {
-                    if self.refused_tree(default_tree_id) {
-                      continue;
-                    }
-                    let Some(default_tree) = self.raw.trees.get(default_tree_id as usize).copied()
-                    else {
-                      continue;
-                    };
-                    let Ok(expected) = self.under(field, env, library) else {
-                      valid = false;
-                      break;
-                    };
-                    let key = CountKey {
-                      tree: default_tree_id,
-                      ty: expected.ty,
-                    };
-                    // Skip pure default cycles during constant evaluation; the main walk reports
-                    // `input-object-default-value-cycle`.
-                    if !active_fills.insert(key) {
-                      continue;
-                    }
-                    obj_entries.push((field, None));
-                    pending.push(EvalTask::LeaveFill(key));
-                    pending.push(EvalTask::Node {
-                      node: default_tree.root,
-                      ty: expected.ty,
-                      tree: default_tree,
-                    });
-                  }
-                }
-              }
-              if !valid {
-                // Pop any LeaveFill guards we added into `active_fills` for this aborted object.
-                for task in &pending {
-                  if let EvalTask::LeaveFill(key) = task {
-                    active_fills.remove(key);
-                  }
-                }
-                obj_entries.truncate(entries_base);
-                stack.pop(); // drop CloseObject
-                let val = self
-                  .constants
-                  .as_mut()
-                  .expect("constants")
-                  .push_val(at, ConstValKind::Unresolved);
-                results.push((val, None));
-              } else {
-                // Reverse so first entry runs first. Note: LeaveFill was pushed right before its
-                // Node, so reversing puts Node BEFORE LeaveFill!
-                for task in pending.into_iter().rev() {
-                  stack.push(task);
-                }
-              }
+                first,
+                obj_ty,
+                tree,
+                at,
+                &mut stack,
+                &mut results,
+                &mut obj_entries,
+                &mut active_fills,
+              );
             }
             Class::Leaf(base) => {
               let evaluated = self.eval_leaf_to_const_val(node, tree, ty, base, at);
@@ -1355,6 +1476,139 @@ impl Coercion<'_, '_, '_> {
       },
       |(val, _)| val,
     )
+  }
+
+  /// Evaluates an object or typed-object literal inside a constant definition into `EvalTask`s.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "shared object constant evaluator carries AST location, def, type, and explicit stack buffers"
+  )]
+  fn eval_const_object(
+    &mut self,
+    node: u32,
+    def: DefId,
+    first: u32,
+    ty: TyId,
+    tree: RawTree,
+    at: Location,
+    stack: &mut Vec<EvalTask>,
+    results: &mut Vec<(u32, Option<Ident>)>,
+    obj_entries: &mut Vec<(MemberId, Option<Location>)>,
+    active_fills: &mut BTreeSet<CountKey>,
+  ) {
+    let Some(fields) = self.fields_of(node, def, first, false) else {
+      let val = self
+        .constants
+        .as_mut()
+        .expect("constants")
+        .push_val(at, ConstValKind::Unresolved);
+      results.push((val, None));
+      return;
+    };
+    let env = Some((ty, def));
+    let library = tree.source < self.supplied;
+    let one_of = self.one_of.binary_search(&def).is_ok();
+    let mut valid = fields.written == fields.len;
+    if one_of {
+      if fields.written != 1 {
+        valid = false;
+      } else if let Some(first_set) = self.set_fields.get(fields.start as usize).copied()
+        && matches!(self.kind(first_set.node), RawKind::Null)
+      {
+        valid = false;
+      }
+    }
+    if valid {
+      match self.object_fits(def, fields, false, env) {
+        Ok(fits) => valid = fits,
+        Err(_) => valid = false,
+      }
+    }
+    if !valid {
+      let val = self
+        .constants
+        .as_mut()
+        .expect("constants")
+        .push_val(at, ConstValKind::Unresolved);
+      results.push((val, None));
+      return;
+    }
+    let from = results.len();
+    let entries_base = obj_entries.len();
+    stack.push(EvalTask::CloseObject {
+      at,
+      def,
+      from,
+      entries: entries_base,
+      valid: true,
+    });
+    let mut merge = self.merge(def, fields);
+    let mut pending: Vec<EvalTask> = Vec::new();
+    while let Some(next) = self.next(&mut merge) {
+      match next {
+        Next::Set(set) => {
+          let Ok(expected) = self.under(set.field, env, library) else {
+            valid = false;
+            break;
+          };
+          obj_entries.push((set.field, Some(Location::new(tree.source, set.name))));
+          pending.push(EvalTask::Node {
+            node: set.node,
+            ty: expected.ty,
+            tree,
+          });
+        }
+        Next::Default(DefaultedField {
+          field,
+          tree: default_tree_id,
+        }) => {
+          if self.refused_tree(default_tree_id) {
+            continue;
+          }
+          let Some(default_tree) = self.raw.trees.get(default_tree_id as usize).copied() else {
+            continue;
+          };
+          let Ok(expected) = self.under(field, env, library) else {
+            valid = false;
+            break;
+          };
+          let key = CountKey {
+            tree: default_tree_id,
+            ty: expected.ty,
+            env: self.count_env(default_tree_id, env),
+          };
+          if !active_fills.insert(key) {
+            continue;
+          }
+          obj_entries.push((field, None));
+          pending.push(EvalTask::LeaveFill(key));
+          pending.push(EvalTask::Node {
+            node: default_tree.root,
+            ty: expected.ty,
+            tree: default_tree,
+          });
+        }
+      }
+    }
+    if !valid {
+      for task in &pending {
+        if let EvalTask::LeaveFill(key) = task {
+          active_fills.remove(key);
+        }
+      }
+      obj_entries.truncate(entries_base);
+      stack.pop();
+      let val = self
+        .constants
+        .as_mut()
+        .expect("constants")
+        .push_val(at, ConstValKind::Unresolved);
+      results.push((val, None));
+    } else {
+      for task in pending.into_iter().rev() {
+        stack.push(task);
+      }
+    }
   }
 
   /// Pushes child evaluation tasks for a `List`, `Set`, or `Map` node in reverse order so the
@@ -2674,6 +2928,9 @@ impl Coercion<'_, '_, '_> {
       ty,
       tree,
       mode,
+      typed,
+      typed_span,
+      ..
     } = making;
     let Some(ty) = ty else {
       return;
@@ -2682,13 +2939,17 @@ impl Coercion<'_, '_, '_> {
       return;
     };
     let source = tree.source;
-    let use_at = Location::new(source, raw.span);
+    let use_at = Location::new(source, typed_span.unwrap_or(raw.span));
     let const_expr = Expr::Constant(ConstantUse::new(const_def));
+    let mut pending_typed = typed;
 
     // Step 1: check `constant-enum-collision` BEFORE cyclic/unresolved state (C2).
     if let Some((enum_def, enum_member, written_sym)) = self.constant_enum_collision(row, ty) {
       let id = self.push(use_at, mode, node);
       self.builder.set_value_ty(id, ty);
+      if let Some(te) = pending_typed.take() {
+        self.builder.set_value_typed(id, te);
+      }
       self.path(id, raw.kind);
       self.builder.set_value_expr(id, const_expr);
       if mode.written() {
@@ -2710,6 +2971,9 @@ impl Coercion<'_, '_, '_> {
           if matches!(constants.vals[v as usize].kind, ConstValKind::Unresolved) {
             let id = self.push(use_at, mode, node);
             self.builder.set_value_ty(id, ty);
+            if let Some(te) = pending_typed.take() {
+              self.builder.set_value_typed(id, te);
+            }
             self.path(id, raw.kind);
             self.builder.set_value_expr(id, const_expr);
             return;
@@ -2719,6 +2983,9 @@ impl Coercion<'_, '_, '_> {
         ConstState::Pending | ConstState::Cyclic => {
           let id = self.push(use_at, mode, node);
           self.builder.set_value_ty(id, ty);
+          if let Some(te) = pending_typed.take() {
+            self.builder.set_value_typed(id, te);
+          }
           self.path(id, raw.kind);
           self.builder.set_value_expr(id, const_expr);
           return;
@@ -2732,6 +2999,9 @@ impl Coercion<'_, '_, '_> {
       Err(stop) => {
         let id = self.push(use_at, mode, node);
         self.builder.set_value_ty(id, ty);
+        if let Some(te) = pending_typed.take() {
+          self.builder.set_value_typed(id, te);
+        }
         self.path(id, raw.kind);
         self.builder.set_value_expr(id, const_expr);
         if mode.written() {
@@ -2751,6 +3021,9 @@ impl Coercion<'_, '_, '_> {
       {
         let id = self.push(use_at, mode, node);
         self.builder.set_value_ty(id, ty);
+        if let Some(te) = pending_typed.take() {
+          self.builder.set_value_typed(id, te);
+        }
         self.path(id, raw.kind);
         self.builder.set_value_expr(id, const_expr);
         self.report_const_copy_limit(use_at, budget);
@@ -2767,6 +3040,9 @@ impl Coercion<'_, '_, '_> {
     for _ in 0..plan.list_wrappers {
       let wrapper_id = self.push(use_at, mode, node);
       self.builder.set_value_ty(wrapper_id, current_ty);
+      if let Some(te) = pending_typed.take() {
+        self.builder.set_value_typed(wrapper_id, te);
+      }
       let from = self.items.len();
       write_stack.push(WriteTask::CloseItems {
         value: wrapper_id,
@@ -2836,6 +3112,9 @@ impl Coercion<'_, '_, '_> {
           let id = self.push(row_at, row_mode, node);
           self.builder.set_value_ty(id, cur_ty);
           if root {
+            if let Some(te) = pending_typed.take() {
+              self.builder.set_value_typed(id, te);
+            }
             self.path(id, raw.kind);
             self.builder.set_value_expr(id, const_expr);
           }

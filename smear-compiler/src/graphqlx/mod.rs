@@ -570,7 +570,7 @@ pub use model::{
   Literal, LiteralKind, Member, MemberKind, Model, Module, ModuleKind, NamedTy, NamedTypeExpr,
   Namespace, ObjectEntry, Origin, PackageInfo, PackageKind, Path, PathRoot, Primitive, Resolution,
   Root, RootOperation, Schema, Ty, TyKind, TypeBound, TypeExpr, TypeExprKind, TypeParam,
-  TypeParamRef, TypeParams, UnaryExpr, UnaryOp, Value, ValueKind,
+  TypeParamRef, TypeParams, UnaryExpr, UnaryOp, Value, ValueKind, VariantValue,
 };
 pub use options::{IntegerArithmetic, Options};
 pub use package::{IntegerProvider, Layout, Package, SourceFile, Tier};

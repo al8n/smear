@@ -3,14 +3,14 @@
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::diagnostic::Location;
 
-use crate::graphqlx::id::{DefId, MemberId, TyId, ValueId};
+use crate::graphqlx::id::{DefId, MemberId, TyId, TypeExprId, ValueId};
 
 use super::{
   Model,
   table::{
     NO_EXPR, VALUE_BOOL, VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST,
     VALUE_LITERAL, VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE,
-    VALUE_UNRESOLVED, ValueRow,
+    VALUE_UNRESOLVED, VALUE_VARIANT, ValueRow,
   },
   ty::Path,
 };
@@ -150,6 +150,8 @@ pub enum ValueKind<'a> {
   /// [`Limits::max_values`](crate::graphqlx::Limits::max_values) could not pay for it. A OneOf
   /// input object's fields left out are never filled in any position.
   Object(&'a [ObjectEntry]),
+  /// A value of a union or of an interface.
+  Variant(VariantValue),
   /// A value kept as written: of a custom scalar that is no collection, but `null`, and, under the
   /// switch
   /// [`extern_collections_as_written`](crate::graphqlx::Options::extern_collections_as_written),
@@ -185,6 +187,46 @@ impl EnumValueRef {
   /// The value: one of the enum's members.
   #[inline]
   pub const fn value(&self) -> MemberId {
+    self.value
+  }
+}
+
+/// A value of a union or of an interface: [`ValueKind::Variant`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VariantValue {
+  pub(crate) member: TyId,
+  pub(crate) index: Option<u32>,
+  pub(crate) value: Option<ValueId>,
+}
+
+impl VariantValue {
+  /// Creates a variant value choosing `member`, at `index` among a union's members (`None` for an
+  /// interface), holding `value` (`None` when the default is the member's own: `= A`).
+  #[inline]
+  pub(crate) const fn new(member: TyId, index: Option<u32>, value: Option<ValueId>) -> Self {
+    Self {
+      member,
+      index,
+      value,
+    }
+  }
+
+  /// The type chosen: a member of the union as its type is at this use, or the object type that
+  /// stands for the interface.
+  #[inline]
+  pub const fn member(&self) -> TyId {
+    self.member
+  }
+
+  /// The member's place among the union's `Def::union_members()`. `None` for an interface.
+  #[inline]
+  pub const fn index(&self) -> Option<u32> {
+    self.index
+  }
+
+  /// The value under it. `None` when the default is the member's own: `= A`.
+  #[inline]
+  pub const fn value(&self) -> Option<ValueId> {
     self.value
   }
 }
@@ -532,6 +574,7 @@ impl<'a> Value<'a> {
       VALUE_SET => ValueKind::Set(row.run.of(&model.value_items)),
       VALUE_MAP => ValueKind::Map(row.run.of(&model.map_entries)),
       VALUE_OBJECT => ValueKind::Object(row.run.of(&model.object_entries)),
+      VALUE_VARIANT => ValueKind::Variant(model.variants[row.payload as usize]),
       VALUE_LITERAL => {
         let literal = &model.literals[row.payload as usize];
         ValueKind::Literal(Literal {
@@ -590,6 +633,12 @@ impl<'a> Value<'a> {
       return None;
     }
     self.model.exprs.get(index as usize).copied()
+  }
+
+  /// The type a typed form writes around the value: the `Url` of `Url("…")`.
+  #[inline]
+  pub fn typed(&self) -> Option<TypeExprId> {
+    self.row().typed
   }
 
   /// Whether the value is a value of its type. `false` only for an operand of an operator whose

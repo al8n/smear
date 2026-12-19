@@ -43,7 +43,7 @@ use super::{
   table::{
     ApplicationRow, ContributionRow, DefRow, KIND_LIST, KIND_NAMED, KIND_UNRESOLVED, MemberRow,
     ModuleRow, NO_EXPR, PackageRow, Run, UNSET_MODULE, UNSET_TY, VALUE_LIST, VALUE_MAP,
-    VALUE_OBJECT, VALUE_SET,
+    VALUE_OBJECT, VALUE_SET, VALUE_VARIANT,
   },
 };
 
@@ -465,7 +465,7 @@ fn lists(model: &Model) {
 /// The walk of this module's header, reaching every type occurrence, value, application and
 /// member application exactly once and in id order.
 fn walk(model: &Model) {
-  let mut cursor = Cursor::default();
+  let mut cursor = Cursor::new(model.type_exprs.len());
   for def in &model.defs {
     for param in def.type_params.of(&model.type_params) {
       if let Some(default) = param.default {
@@ -514,6 +514,16 @@ fn walk(model: &Model) {
       for argument in field.arguments {
         cursor.member(model, argument);
       }
+    }
+    if let Some(default) = def.default {
+      assert!(
+        matches!(
+          def.kind,
+          DefKind::Scalar | DefKind::Enum | DefKind::Interface | DefKind::Union
+        ),
+        "only a scalar, an enum, an interface or a union has a definition default"
+      );
+      cursor.value(model, default);
     }
   }
   for root in model.schema.roots.iter().flatten() {
@@ -609,9 +619,11 @@ fn types(model: &Model) {
 }
 
 /// Where the walk has got to: the next id of each kind it expects.
-#[derive(Default)]
 struct Cursor {
   type_exprs: u32,
+  seen_type_exprs: Vec<bool>,
+  structural_type_expr: Option<u32>,
+  value_type_expr: Option<u32>,
   values: u32,
   applications: u32,
   /// The next entry of the member-application pool.
@@ -619,17 +631,60 @@ struct Cursor {
 }
 
 impl Cursor {
-  /// Reaches the type occurrence `root`, then every occurrence it nests, in pre-order.
+  fn new(type_expr_count: usize) -> Self {
+    Self {
+      type_exprs: 0,
+      seen_type_exprs: vec![false; type_expr_count],
+      structural_type_expr: None,
+      value_type_expr: None,
+      values: 0,
+      applications: 0,
+      member_applications: 0,
+    }
+  }
+
+  /// Reaches the structural type occurrence `root`, then every occurrence it nests, in pre-order.
   fn type_expr(&mut self, model: &Model, root: TypeExprId) {
+    self.type_expr_in(model, root, false);
+  }
+
+  /// Reaches the value-typed occurrence `root`, then every occurrence it nests, in pre-order.
+  fn value_type_expr(&mut self, model: &Model, root: TypeExprId) {
+    self.type_expr_in(model, root, true);
+  }
+
+  /// Reaches the type occurrence `root` and its nested occurrences in pre-order within its stream.
+  fn type_expr_in(&mut self, model: &Model, root: TypeExprId, from_value: bool) {
     let mut stack: Vec<TypeExprId> = vec![root];
+    let mut prev_in_tree: Option<u32> = None;
     while let Some(id) = stack.pop() {
-      assert_eq!(
-        id.get(),
-        self.type_exprs,
-        "type occurrences are appended in the walk's order"
-      );
+      let raw = id.get();
+      let seen = self
+        .seen_type_exprs
+        .get_mut(raw as usize)
+        .expect("type occurrence id is in range");
+      assert!(!*seen, "the walk reaches each type occurrence once");
+      *seen = true;
+      let stream_last = if from_value {
+        &mut self.value_type_expr
+      } else {
+        &mut self.structural_type_expr
+      };
+      match prev_in_tree {
+        None => assert!(
+          stream_last.is_none_or(|before: u32| raw > before),
+          "type occurrences are appended in the walk's order"
+        ),
+        Some(before) => assert_eq!(
+          raw,
+          before + 1,
+          "nested type occurrences are appended in pre-order"
+        ),
+      }
+      *stream_last = Some(raw);
+      prev_in_tree = Some(raw);
       self.type_exprs += 1;
-      let row = &model.type_exprs[id.get() as usize];
+      let row = &model.type_exprs[raw as usize];
       if row.shape == KIND_LIST {
         stack.push(row.element);
       }
@@ -648,6 +703,9 @@ impl Cursor {
       );
       self.values += 1;
       let row = &model.values[id.get() as usize];
+      if let Some(typed) = row.typed {
+        self.value_type_expr(model, typed);
+      }
       match row.shape {
         VALUE_LIST | VALUE_SET => {
           stack.extend(row.run.of(&model.value_items).iter().rev().copied());
@@ -661,6 +719,17 @@ impl Cursor {
         VALUE_OBJECT => {
           for entry in row.run.of(&model.object_entries).iter().rev() {
             stack.push(entry.value);
+          }
+        }
+        VALUE_VARIANT => {
+          let variant = model.variants[row.payload as usize];
+          assert!(
+            (variant.member.get() as usize) < model.tys.len(),
+            "variant value {} chooses a type of the model",
+            id.get()
+          );
+          if let Some(inner) = variant.value {
+            stack.push(inner);
           }
         }
         _ => {}

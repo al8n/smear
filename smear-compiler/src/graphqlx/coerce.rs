@@ -454,7 +454,7 @@ use super::{
   },
   instantiate::{applies, binding, own_package},
   model::{
-    Applied, Bytes, Collection, DefKind, IntPrimitive, LiteralKind, MemberKind, ModelBuilder,
+    Applied, Bytes, Collection, DefKind, IntPrimitive, Keys, LiteralKind, MemberKind, ModelBuilder,
     ObjectEntry, Primitive, Resolution, Shape, Text, TypeParamRef, Written,
   },
   raw::{
@@ -477,6 +477,7 @@ mod derived;
 mod expr;
 mod number;
 mod spelling;
+mod typed;
 
 use constant::Constants;
 use defaults::{DefaultNode, DefaultsState, MissingDefaultHit};
@@ -517,6 +518,12 @@ pub(crate) fn coerce<'a>(
     id: binding(declarations, builder, ALLOC, TYPE, b"id"),
     bytes: binding(declarations, builder, ALLOC, TYPE, b"bytes"),
     type_ref: binding(declarations, builder, CORE, TYPE, b"TypeRef"),
+  };
+  let keys = Keys {
+    map_key: binding(declarations, builder, CORE, TYPE, b"MapKey"),
+    non_zero: builtins.non_zero,
+    string: builtins.string,
+    id: builtins.id,
   };
   let one_of_directive = binding(declarations, builder, CORE, DIRECTIVE, b"oneOf");
   let set_directive = binding(declarations, builder, CORE, DIRECTIVE, b"set");
@@ -564,7 +571,8 @@ pub(crate) fn coerce<'a>(
       as_written.push(def);
     }
     if !matches!(kind, Some(DefKind::Enum | DefKind::InputObject))
-      && !(raw.has_field_defaults && kind == Some(DefKind::Object))
+      && !((raw.has_field_defaults || !raw.def_defaults.is_empty())
+        && kind == Some(DefKind::Object))
     {
       continue;
     }
@@ -593,6 +601,7 @@ pub(crate) fn coerce<'a>(
     raw,
     primitives: &declarations.primitives,
     builtins,
+    keys,
     members,
     one_of,
     both,
@@ -659,6 +668,9 @@ pub(crate) fn coerce<'a>(
     checking_instantiations: false,
     current_default: None,
     defaults: DefaultsState::default(),
+    raw_type_tys: BTreeMap::new(),
+    bare_instantiations: Vec::new(),
+    tree_saw_open_typed: false,
   };
   coercion.list_arguments();
   coercion.list_fields();
@@ -673,7 +685,7 @@ pub(crate) fn coerce<'a>(
     let def = DefId::new(index);
     if let Some(tree) = coercion.constant_tree(def) {
       let ty = coercion.constant_type(def);
-      if let Some(value) = coercion.value(tree, ty, Mode::Written(Site::Constant)) {
+      if let Some(value) = coercion.value(tree, ty, Mode::Written(Site::Constant), None) {
         coercion.builder.set_constant_value(def, value);
       }
     }
@@ -697,6 +709,7 @@ pub(crate) fn coerce<'a>(
       }
     }
     coercion.refusing = false;
+    coercion.def_default(def);
   }
   coercion.owner = None;
   let count = coercion.builder.schema_applications().len();
@@ -712,9 +725,13 @@ pub(crate) fn coerce<'a>(
     coercion.paid, coercion.copied,
     "the copies make exactly the rows they were counted to"
   );
+  if let Some(bare) = coercion.bare_aliases.take() {
+    coercion.types.bare_aliases = Some(bare);
+  }
   DefaultsPass {
     raw: coercion.raw,
     builtins: coercion.builtins,
+    keys: coercion.keys,
     members: coercion.members,
     one_of: coercion.one_of,
     both: coercion.both,
@@ -725,6 +742,7 @@ pub(crate) fn coerce<'a>(
     written: coercion.written,
     levels: coercion.levels,
     defaults: coercion.defaults,
+    raw_type_tys: coercion.raw_type_tys,
   }
 }
 
@@ -734,6 +752,7 @@ pub(crate) fn coerce<'a>(
 pub(crate) struct DefaultsPass<'a> {
   raw: RawValues<'a>,
   builtins: Builtins,
+  keys: Keys,
   members: BTreeMap<(DefId, Sym), MemberId>,
   one_of: Vec<DefId>,
   both: Vec<DefId>,
@@ -744,6 +763,7 @@ pub(crate) struct DefaultsPass<'a> {
   written: BTreeSet<TyId>,
   levels: BTreeMap<TyId, ListLevels>,
   defaults: DefaultsState,
+  raw_type_tys: BTreeMap<u32, Option<TyId>>,
 }
 
 /// Populates [`Ty::has_default`](crate::graphqlx::Ty::has_default) for every type interned in
@@ -773,6 +793,7 @@ pub(crate) fn populate_has_default(
     raw: pass.raw,
     primitives: &declarations.primitives,
     builtins: pass.builtins,
+    keys: pass.keys,
     members: pass.members,
     one_of: pass.one_of,
     both: pass.both,
@@ -839,8 +860,14 @@ pub(crate) fn populate_has_default(
     checking_instantiations: false,
     current_default: None,
     defaults: pass.defaults,
+    raw_type_tys: pass.raw_type_tys,
+    bare_instantiations: Vec::new(),
+    tree_saw_open_typed: false,
   };
   coercion.populate_has_default();
+  if let Some(bare) = coercion.bare_aliases.take() {
+    coercion.types.bare_aliases = Some(bare);
+  }
 }
 
 /// The built-in definitions coercion keys on, each found by its name in its package's root module.
@@ -861,6 +888,9 @@ enum Site {
   /// An output field's default: leans on types' defaults (D2, D6-D8), GraphQL's code for an
   /// invalid default.
   FieldDefault,
+  /// A definition's own default (`enum`, `scalar`, `interface`, D3/D5): leans on types' defaults,
+  /// GraphQL's code for an invalid default.
+  TypeDefault,
   /// An application's argument: GraphQL's code for an invalid directive argument.
   Argument,
   /// A constant's value: `smear::graphqlx::invalid-constant-value`.
@@ -871,7 +901,7 @@ impl Site {
   /// The code of a value written here that does not fit, and its label.
   fn refusal(self) -> (Code, &'static str) {
     match self {
-      Self::Default | Self::FieldDefault => {
+      Self::Default | Self::FieldDefault | Self::TypeDefault => {
         (schema::INVALID_DEFAULT_VALUE, "invalid default value")
       }
       Self::Argument => (
@@ -885,10 +915,10 @@ impl Site {
     }
   }
 
-  /// Whether this position leans on types' defaults (§4.5): output field defaults (and, in Part 2,
-  /// definition defaults).
+  /// Whether this position leans on types' defaults (§4.5): output field defaults and definition
+  /// defaults.
   const fn leans(self) -> bool {
-    matches!(self, Self::FieldDefault)
+    matches!(self, Self::FieldDefault | Self::TypeDefault)
   }
 }
 
@@ -1062,6 +1092,8 @@ struct UnfitRow {
   row: u32,
   /// The row's type rebuilt under the instantiation's arguments.
   ty: TyId,
+  /// The nullable instantiation environment used when counting the row (for open typed forms).
+  env: Option<TyId>,
 }
 
 /// What kind of mismatch a suffixed literal met in a judged count.
@@ -1144,6 +1176,8 @@ struct FillCount {
   tree: u32,
   /// The type it is counted against.
   ty: Option<TyId>,
+  /// The instantiation environment for open typed forms inside `tree`.
+  env: Option<(TyId, DefId)>,
   /// Whether `ty` is not the type the default is written against.
   judged: bool,
   /// Whether the default's declaration refuses it, and so owns what its copy does not fit.
@@ -1172,6 +1206,8 @@ struct HeldCount {
 struct Frame {
   tree: u32,
   ty: Option<TyId>,
+  env_key: Option<TyId>,
+  env: Option<(TyId, DefId)>,
   base: usize,
   rows: u32,
   judged: bool,
@@ -1351,8 +1387,10 @@ enum Base {
   Bytes,
   /// This enum.
   Enum(DefId),
-  /// This input object.
+  /// This input object (or output object in a default-leaning position).
   Object(DefId),
+  /// This interface in a default-leaning position (`= Impl` or `Impl { … }`).
+  Interface(DefId),
   /// A set of this element.
   Set(TyId),
   /// A map from this key to this value.
@@ -1623,12 +1661,25 @@ struct Making {
   ty: Option<TyId>,
   tree: RawTree,
   mode: Mode,
+  /// Instantiation environment for open typed forms when making a copy under type arguments.
+  env: Option<(TyId, DefId)>,
+  /// Outer `TypeExprId` materialized by an enclosing `RawKind::Typed` ascription, attached onto
+  /// the single `ValueRow` emitted for the inner value and cleared on children.
+  typed: Option<TypeExprId>,
+  /// Outer span of an enclosing `RawKind::Typed` ascription for the emitted `ValueRow`'s location.
+  typed_span: Option<SimpleSpan>,
 }
 
 impl Making {
-  /// `node` against `ty`, of the same tree and made the same way.
+  /// `node` against `ty`, of the same tree and made the same way (clearing any outer ascription).
   fn child(self, node: u32, ty: Option<TyId>) -> Self {
-    Self { node, ty, ..self }
+    Self {
+      node,
+      ty,
+      typed: None,
+      typed_span: None,
+      ..self
+    }
   }
 }
 
@@ -1654,6 +1705,16 @@ enum Task {
   /// Give the input object `object` its entries: the open entries from `entries` on, each with
   /// its value, the rows made since `from` among the open values' rows, in the same order.
   CloseObject(CloseObjectTask),
+  /// Give the interface `variant` its single inner row made at `from`.
+  CloseVariant(CloseVariantTask),
+}
+
+/// An interface variant to give its inner value row: [`Task::CloseVariant`]'s payload.
+#[derive(Clone, Copy)]
+pub(super) struct CloseVariantTask {
+  pub(super) variant: ValueId,
+  pub(super) member: TyId,
+  pub(super) from: usize,
 }
 
 /// A node refused, and why: [`Task::Refuse`]'s payload.
@@ -1754,13 +1815,16 @@ struct DirectiveRun {
   run: PoolRange,
 }
 
-/// A default counted so far: its tree, and the type it is counted against.
+/// A default counted so far: its tree, the type it is counted against, and (when `has_typed_forms`
+/// and `tree` belongs to a generic definition) the nullable instantiation environment.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CountKey {
   /// The default's tree.
   tree: u32,
   /// The type it is counted against.
   ty: Option<TyId>,
+  /// Nullable instantiation environment for open typed forms inside `tree`.
+  env: Option<TyId>,
 }
 
 /// A set or a map literal a judged count searched: its node, and the type its identities were read
@@ -1813,6 +1877,8 @@ struct Coercion<'c, 'p, 'x> {
   /// definition `i`.
   primitives: &'c [(Primitive, DefId)],
   builtins: Builtins,
+  /// Built-in keys used by `ModelBuilder::judge` (interface satisfaction checks).
+  keys: Keys,
   /// Every enum's values and every input object's fields, by the definition and the name, the
   /// first of each name.
   members: BTreeMap<(DefId, Sym), MemberId>,
@@ -1999,6 +2065,13 @@ struct Coercion<'c, 'p, 'x> {
   current_default: Option<DefaultNode>,
   /// D6-D8 least-fixed-point default caches and diagnostic metadata.
   defaults: DefaultsState,
+  /// Cached un-substituted `TyId` per root index in `raw.raw_types`.
+  raw_type_tys: BTreeMap<u32, Option<TyId>>,
+  /// Closed generic instantiations created by bare `= Impl` interface defaults during the walk,
+  /// checked by `instantiations()` and rooted in `derived()`.
+  bare_instantiations: Vec<(Location, DefId, TyId)>,
+  /// Set while coercing a written value tree if a materialized typed form produced an open type.
+  tree_saw_open_typed: bool,
 }
 
 impl<'p> Coercion<'_, 'p, '_> {
@@ -2020,11 +2093,12 @@ impl<'p> Coercion<'_, 'p, '_> {
           field: member,
           tree,
           ty,
+          env: None,
         });
       }
       // A default that is a whole `null` no instantiation takes is refused as it is made, once,
       // and recorded nowhere: this declaration owns every copy of it.
-      if let Some(value) = self.value(tree, ty, Mode::Written(site)) {
+      if let Some(value) = self.value(tree, ty, Mode::Written(site), None) {
         self.builder.set_member_default(member, value);
       }
       self.current_default = prev_default;
@@ -2233,7 +2307,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let (Some(def), Some(ty), false) = (self.owner, ty, self.refusing) else {
       return;
     };
-    if !self.builder.ty_closed(ty) && !self.refused_tree(tree) {
+    if (!self.builder.ty_closed(ty) || self.tree_saw_open_typed) && !self.refused_tree(tree) {
       self.recorded.push(Recorded {
         def,
         ty,
@@ -2402,6 +2476,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       };
       self.instantiation(at, def, ty);
     }
+    for index in 0..self.bare_instantiations.len() {
+      let (at, def, ty) = self.bare_instantiations[index];
+      self.instantiation(at, def, ty);
+    }
   }
 
   /// Checks one closed instantiation `ty` of `def` against `self.recorded`, reusing `self.checked`
@@ -2528,6 +2606,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       let under = match self.rebuilt(recorded.ty, ty, def, false) {
         Ok(Some(under)) => under,
+        Ok(None) if matches!(recorded.owed, Owed::Value(_)) => recorded.ty,
         Ok(None) => continue,
         Err(stop) => return Checked::Stopped(CoerceStop::from_stop(stop)),
       };
@@ -2539,20 +2618,25 @@ impl<'p> Coercion<'_, 'p, '_> {
             return Checked::Unfit(UnfitRow {
               row: dense(row),
               ty: under,
+              env: None,
             });
           }
           continue;
         }
       };
-      match self.count(tree, Some(under), true, true, site.leans()) {
+      let env = Some((ty, def));
+      let env_key = self.count_env(tree, env);
+      match self.count(tree, Some(under), env, true, true, site.leans()) {
         Count::Rows(_) | Count::Poisoned | Count::Counting => {
           if self.unfit.contains(&CountKey {
             tree,
             ty: Some(under),
+            env: env_key,
           }) {
             return Checked::Unfit(UnfitRow {
               row: dense(row),
               ty: under,
+              env: env_key,
             });
           }
         }
@@ -2587,7 +2671,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     let used = self.used(def);
     match recorded.owed {
-      Owed::Value(OwedValue { tree, site }) => self.report_value(at, &used, tree, unfit.ty, site),
+      Owed::Value(OwedValue { tree, site }) => {
+        self.report_value(at, &used, tree, unfit.ty, unfit.env, site)
+      }
       Owed::Omitted(OmittedArgument {
         application,
         argument,
@@ -2599,8 +2685,20 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// `tree`, written at `site`, does not fit `ty`, the type the use's type arguments give it: with
   /// the site's code, labelled at the value (or `missing-default` / interim `unknown-item` when
   /// applicable).
-  fn report_value(&mut self, at: Location, used: &str, tree: u32, ty: TyId, site: Site) {
-    let key = CountKey { tree, ty: Some(ty) };
+  fn report_value(
+    &mut self,
+    at: Location,
+    used: &str,
+    tree: u32,
+    ty: TyId,
+    env: Option<TyId>,
+    site: Site,
+  ) {
+    let key = CountKey {
+      tree,
+      ty: Some(ty),
+      env,
+    };
     if self.defaults.interim_counts.contains(&key) {
       self.unknown_interim(at);
       return;
@@ -2612,25 +2710,36 @@ impl<'p> Coercion<'_, 'p, '_> {
       return;
     };
     if let Some(hit) = self.defaults.missing_defaults.get(&key).copied() {
-      let field_name: &[u8] = match self.builder.member_name(hit.field) {
-        Some(sym) => self.builder.spelling(sym),
-        None => b"",
-      };
       let kind = DiagnosticKind::MissingDefault;
-      let message = format!(
-        "{used} with type arguments under which `{}`, a value it holds, leaves out `{}` of `{}`, \
-         which has no default",
-        Excerpt(self.raw.text(source, node.span)),
-        Excerpt(field_name),
-        Excerpt(self.builder.def_name(hit.def))
-      );
-      let help = self.missing_default_help(hit.root_default, hit.field, hit.missing_node);
+      let message = match hit.field {
+        Some(field) => {
+          let field_name: &[u8] = match self.builder.member_name(field) {
+            Some(sym) => self.builder.spelling(sym),
+            None => b"",
+          };
+          format!(
+            "{used} with type arguments under which `{}`, a value it holds, leaves out `{}` of `{}`, \
+             which has no default",
+            Excerpt(self.raw.text(source, node.span)),
+            Excerpt(field_name),
+            Excerpt(self.builder.def_name(hit.def))
+          )
+        }
+        None => format!(
+          "{used} with type arguments under which `{}`, a value it holds, needs the default of `{}`, \
+           which has none",
+          Excerpt(self.raw.text(source, node.span)),
+          Excerpt(self.builder.def_name(hit.def))
+        ),
+      };
+      let help = self.missing_default_help(hit.root_default, hit.field, hit.def, hit.missing_node);
       let mut report = Diagnostic::builder(kind.code(), at)
         .severity(kind.severity())
         .message(message)
         .primary_label(kind.title())
         .label(Location::new(source, node.span), "this value");
-      if let Some(declared) = self.builder.member_location(hit.field)
+      if let Some(field) = hit.field
+        && let Some(declared) = self.builder.member_location(field)
         && !declared.is_entire()
       {
         report = report.label(declared, "this field has no default");
@@ -2931,7 +3040,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     // A default its declaration refuses, such a `null`, is that declaration's to report: its copy
     // is judged and charged as any other, and reports nothing.
     let owned = self.owned(left.argument, tree);
-    let (rows, fits) = match self.ask(tree, ty, library, expected.rebuilt) {
+    let env_key = self.count_env(tree, env);
+    let (rows, fits) = match self.ask(tree, ty, env, library, expected.rebuilt) {
       Asked::Copy(CopiedRows { rows, fits }) => (Some(rows), fits),
       // Absent, its copy holding a copy of itself: what its count reached is judged all the same.
       Asked::Absent(AbsentRows { fits }) => (None, fits),
@@ -2961,16 +3071,20 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     if !fits && !*reported && !owned {
       *reported = true;
-      self.unfit_default(at, left.argument, tree, ty);
+      self.unfit_default(at, left.argument, tree, ty, env_key);
       // The report owns each count beneath the default's that does not fit, whether or not a copy
       // is made (W:979); the default's own count is this application's omission alone.
-      self.claim_beneath(CountKey { tree, ty });
+      self.claim_beneath(CountKey {
+        tree,
+        ty,
+        env: env_key,
+      });
     }
     let Some(rows) = rows else {
       return true;
     };
     let before = self.builder.value_count();
-    if let Some(value) = self.value(tree, ty, Mode::Copied) {
+    if let Some(value) = self.value(tree, ty, Mode::Copied, env) {
       debug_assert_eq!(
         self.builder.value_count().saturating_sub(before),
         rows,
@@ -3133,14 +3247,41 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// what an absent one's count reached fits it. A default lowering refused is one row, which fits
   /// whatever the type: no count of it is read or made, and its copy's row is charged as every
   /// copy's rows are.
-  fn ask(&mut self, tree: u32, ty: Option<TyId>, library: bool, judged: bool) -> Asked {
+  /// Normalized nullable environment key for `tree` when `has_typed_forms` is true and `env`
+  /// belongs to `tree.owner`; `None` otherwise so plain GraphQL and untyped schemas share keys.
+  pub(super) fn count_env(&mut self, tree: u32, env: Option<(TyId, DefId)>) -> Option<TyId> {
+    if !self.raw.has_typed_forms {
+      return None;
+    }
+    let owner = self.raw.trees.get(tree as usize).and_then(|t| t.owner)?;
+    let (env_ty, env_def) = env?;
+    if env_def != owner {
+      return None;
+    }
+    Some(self.nullable(env_ty, env_def))
+  }
+
+  fn ask(
+    &mut self,
+    tree: u32,
+    ty: Option<TyId>,
+    env: Option<(TyId, DefId)>,
+    library: bool,
+    judged: bool,
+  ) -> Asked {
+    let env_key = self.count_env(tree, env);
+    let key = CountKey {
+      tree,
+      ty,
+      env: env_key,
+    };
     let counted = if self.refused_tree(tree) {
       Count::Rows(1)
     } else {
-      if !library && self.counts.contains_key(&CountKey { tree, ty }) && !self.charge(1) {
+      if !library && self.counts.contains_key(&key) && !self.charge(1) {
         return Asked::Starved;
       }
-      self.count(tree, ty, !library, judged, false)
+      self.count(tree, ty, env, !library, judged, false)
     };
     match counted {
       Count::Rows(rows) => {
@@ -3153,7 +3294,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         self.paid = self.paid.saturating_add(u64::from(rows));
         Asked::Copy(CopiedRows {
           rows,
-          fits: !self.unfit.contains(&CountKey { tree, ty }),
+          fits: !self.unfit.contains(&key),
         })
       }
       Count::Past => Asked::Starved,
@@ -3165,7 +3306,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           return Asked::Starved;
         }
         Asked::Absent(AbsentRows {
-          fits: !self.unfit.contains(&CountKey { tree, ty }),
+          fits: !self.unfit.contains(&key),
         })
       }
     }
@@ -3210,18 +3351,25 @@ impl<'p> Coercion<'_, 'p, '_> {
     &mut self,
     tree: u32,
     ty: Option<TyId>,
+    env: Option<(TyId, DefId)>,
     charged: bool,
     judged: bool,
     leans: bool,
   ) -> Count {
-    if let Some(&kept) = self.counts.get(&CountKey { tree, ty }) {
+    let env_key = self.count_env(tree, env);
+    let root_key = CountKey {
+      tree,
+      ty,
+      env: env_key,
+    };
+    if let Some(&kept) = self.counts.get(&root_key) {
       return kept;
     }
     self.counting.clear();
     self.frames.clear();
     self.held.clear();
     self.met = false;
-    self.open(tree, ty, judged, leans, false);
+    self.open(tree, ty, env, judged, leans, false);
     loop {
       let Some(frame) = self.frames.last().copied() else {
         return Count::Past;
@@ -3236,6 +3384,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         let key = CountKey {
           tree: frame.tree,
           ty: frame.ty,
+          env: frame.env_key,
         };
         self.counts.insert(key, done);
         if !frame.fits {
@@ -3284,13 +3433,20 @@ impl<'p> Coercion<'_, 'p, '_> {
         Counted::Fill(FillCount {
           tree,
           ty,
+          env,
           judged,
           owned,
         }) => {
-          match self.counts.get(&CountKey { tree, ty }).copied() {
+          let fill_env_key = self.count_env(tree, env);
+          let fill_key = CountKey {
+            tree,
+            ty,
+            env: fill_env_key,
+          };
+          match self.counts.get(&fill_key).copied() {
             Some(Count::Rows(rows)) => {
-              if !owned && self.unfit.contains(&CountKey { tree, ty }) {
-                self.misfit_by(CountKey { tree, ty });
+              if !owned && self.unfit.contains(&fill_key) {
+                self.misfit_by(fill_key);
               }
               self.add_rows(rows, charged)
             }
@@ -3299,21 +3455,21 @@ impl<'p> Coercion<'_, 'p, '_> {
             Some(Count::Counting) => {
               if !self.met {
                 self.met = true;
-                self.cycle(tree, ty);
+                self.cycle(tree, ty, fill_env_key);
               }
               self.poison();
               Ok(())
             }
             Some(Count::Poisoned) => {
-              if !owned && self.unfit.contains(&CountKey { tree, ty }) {
-                self.misfit_by(CountKey { tree, ty });
+              if !owned && self.unfit.contains(&fill_key) {
+                self.misfit_by(fill_key);
               }
               self.poison();
               Ok(())
             }
             Some(verdict @ (Count::Past | Count::PastExpr | Count::Unbuilt(_))) => Err(verdict),
             None => {
-              self.open(tree, ty, judged, false, owned);
+              self.open(tree, ty, env, judged, false, owned);
               Ok(())
             }
           }
@@ -3345,24 +3501,50 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// Opens a frame for the default whose tree is `tree`, against `ty`, judged when `judged`,
   /// default-leaning when `leans`, its declaration refusing it when `owned`: it is being counted
   /// from now on, and its tree's root is the next node counted.
-  fn open(&mut self, tree: u32, ty: Option<TyId>, judged: bool, leans: bool, owned: bool) {
-    self.counts.insert(CountKey { tree, ty }, Count::Counting);
+  fn open(
+    &mut self,
+    tree: u32,
+    ty: Option<TyId>,
+    env: Option<(TyId, DefId)>,
+    judged: bool,
+    leans: bool,
+    owned: bool,
+  ) {
+    let env_key = self.count_env(tree, env);
+    let frame_env = env_key.and_then(|e| {
+      let owner = self.raw.trees.get(tree as usize).and_then(|t| t.owner)?;
+      Some((e, owner))
+    });
+    self.counts.insert(
+      CountKey {
+        tree,
+        ty,
+        env: env_key,
+      },
+      Count::Counting,
+    );
     let base = self.counting.len();
     let root_default = if leans {
-      self
-        .defaults
-        .field_default_owners
-        .get(&tree)
-        .copied()
-        .and_then(|field: MemberId| {
-          ty.map(|ty: TyId| DefaultNode::FieldDefault { field, tree, ty })
+      if let Some(&field) = self.defaults.field_default_owners.get(&tree) {
+        ty.map(|ty: TyId| DefaultNode::FieldDefault {
+          field,
+          tree,
+          ty,
+          env: env_key,
         })
+      } else if let Some(&def) = self.defaults.def_default_owners.get(&tree) {
+        ty.map(|ty: TyId| DefaultNode::TypeDefault { def, tree, ty })
+      } else {
+        None
+      }
     } else {
       None
     };
     self.frames.push(Frame {
       tree,
       ty,
+      env_key,
+      env: frame_env,
       base,
       rows: 0,
       judged,
@@ -3397,6 +3579,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         CountKey {
           tree: frame.tree,
           ty: frame.ty,
+          env: frame.env_key,
         },
         verdict,
       );
@@ -3458,6 +3641,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let parent = CountKey {
       tree: frame.tree,
       ty: frame.ty,
+      env: frame.env_key,
     };
     self.beneath.entry(parent).or_default().push(child);
   }
@@ -3520,11 +3704,11 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// at the field of least id among them, once for each field, as needing a copy of itself under
   /// the type arguments a use gives it when one of those frames is judged. It reads the frames
   /// above the one met, each opened by a read the count paid for, and charges nothing.
-  fn cycle(&mut self, tree: u32, ty: Option<TyId>) {
+  fn cycle(&mut self, tree: u32, ty: Option<TyId>, env_key: Option<TyId>) {
     let Some(start) = self
       .frames
       .iter()
-      .rposition(|frame: &Frame| frame.tree == tree && frame.ty == ty)
+      .rposition(|frame: &Frame| frame.tree == tree && frame.ty == ty && frame.env_key == env_key)
     else {
       return;
     };
@@ -3636,6 +3820,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       return Ok(());
     }
+    match raw.kind {
+      RawKind::Typed(raw_type) => {
+        return self.count_typed(node, raw_type, ty, slot, charged, judged, leans);
+      }
+      RawKind::TypedObject(idx) => {
+        return self.count_typed_object(node, idx, ty, charged, judged, leans, root_default);
+      }
+      _ => {}
+    }
     if let RawKind::Path(row) = raw.kind
       && self.constants.is_some()
       && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t), leans))
@@ -3669,6 +3862,26 @@ impl<'p> Coercion<'_, 'p, '_> {
         {
           frame.interim = true;
           frame.fits = false;
+        }
+      }
+      Class::Leaf(Base::Interface(iface_def)) => {
+        if let (RawKind::Path(row), Some(iface_ty)) = (raw.kind, ty)
+          && let Some(tree) = self
+            .frames
+            .last()
+            .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied())
+        {
+          self.count_interface_path(
+            row,
+            iface_def,
+            iface_ty,
+            tree,
+            charged,
+            judged,
+            root_default,
+          )?;
+        } else if judged {
+          self.misfit();
         }
       }
       Class::Leaf(base) => {
@@ -3727,49 +3940,101 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
       }
       Class::Object(ObjectClass { def, first }) => {
-        // Each field the literal writes is a step the first time it is read against `def`.
-        let fields = self
-          .fields_of(node, def, first, charged)
-          .ok_or(Count::Past)?;
-        // Each field the literal sets is a node this count schedules below: in a judged count its
-        // step is paid here, all of them at once and before any is looked at, so that neither the
-        // search for the required fields nor a field whose type cannot be built leaves work done
-        // that no step paid for.
-        if pay && !self.charge(fields.len) {
-          return Err(Count::Past);
-        }
-        // Each field's type is read under the object's type arguments, as the copy reads it.
-        let env = ty.map(|ty: TyId| (ty, def));
-        if leans {
-          if judged {
-            let one_of = self.one_of.binary_search(&def).is_ok();
-            if fields.written > fields.len {
-              self.misfit();
-            } else if one_of {
-              let bad_one_of = fields.written != 1
-                || self
-                  .set_fields
-                  .get(fields.start as usize)
-                  .is_some_and(|set: &SetField| matches!(self.kind(set.node), RawKind::Null));
-              if bad_one_of {
-                self.misfit();
-              }
-            } else if let Some(hit) =
-              self.check_omitted_defaults_counted(def, ty, fields, charged, root_default)?
-            {
-              if let Some(frame) = self.frames.last_mut()
-                && frame.missing_default.is_none()
-              {
-                frame.missing_default = Some(hit);
-              }
-              self.misfit();
-            }
+        self.count_object_body(
+          node,
+          def,
+          first,
+          ty,
+          charged,
+          judged,
+          pay,
+          leans,
+          root_default,
+        )?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Counts and judges the fields (written and omitted) of an object or typed-object literal
+  /// `node` of `def` (`ty`) inside `count_node` / `count_typed_object`.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "shared object counting helper mirrors count_node's state plus def, fields start, and root default"
+  )]
+  fn count_object_body(
+    &mut self,
+    node: u32,
+    def: DefId,
+    first: u32,
+    ty: Option<TyId>,
+    charged: bool,
+    judged: bool,
+    pay: bool,
+    leans: bool,
+    root_default: Option<DefaultNode>,
+  ) -> Result<(), Count> {
+    // Each field the literal writes is a step the first time it is read against `def`.
+    let fields = self
+      .fields_of(node, def, first, charged)
+      .ok_or(Count::Past)?;
+    // Each field the literal sets is a node this count schedules below: in a judged count its
+    // step is paid here, all of them at once and before any is looked at, so that neither the
+    // search for the required fields nor a field whose type cannot be built leaves work done
+    // that no step paid for.
+    if pay && !self.charge(fields.len) {
+      return Err(Count::Past);
+    }
+    // Each field's type is read under the object's type arguments, as the copy reads it.
+    let env = ty.map(|ty: TyId| (ty, def));
+    if leans {
+      if judged {
+        let one_of = self.one_of.binary_search(&def).is_ok();
+        if fields.written > fields.len {
+          self.misfit();
+        } else if one_of {
+          let bad_one_of = fields.written != 1
+            || self
+              .set_fields
+              .get(fields.start as usize)
+              .is_some_and(|set: &SetField| matches!(self.kind(set.node), RawKind::Null));
+          if bad_one_of {
+            self.misfit();
           }
-          let set_end = fields.start.saturating_add(fields.len);
-          for row in fields.start..set_end {
-            let Some(set) = self.set_fields.get(row as usize).copied() else {
-              break;
-            };
+        } else if let Some(hit) =
+          self.check_omitted_defaults_counted(def, ty, fields, charged, root_default)?
+        {
+          if let Some(frame) = self.frames.last_mut()
+            && frame.missing_default.is_none()
+          {
+            frame.missing_default = Some(hit);
+          }
+          self.misfit();
+        }
+      }
+      let set_end = fields.start.saturating_add(fields.len);
+      for row in fields.start..set_end {
+        let Some(set) = self.set_fields.get(row as usize).copied() else {
+          break;
+        };
+        let expected = self
+          .under(set.field, env, !charged)
+          .map_err(unbuilt_count)?;
+        self.counting.push(Counted::Node(NodeCount {
+          node: set.node,
+          ty: expected.ty,
+          slot: None,
+          paid: true,
+        }));
+      }
+    } else {
+      if judged && !self.object_fits(def, fields, charged, env)? {
+        self.misfit();
+      }
+      let mut merge = self.merge(def, fields);
+      while let Some(next) = self.next(&mut merge) {
+        match next {
+          Next::Set(set) => {
             let expected = self
               .under(set.field, env, !charged)
               .map_err(unbuilt_count)?;
@@ -3780,46 +4045,27 @@ impl<'p> Coercion<'_, 'p, '_> {
               paid: true,
             }));
           }
-        } else {
-          if judged && !self.object_fits(def, fields, charged, env)? {
-            self.misfit();
-          }
-          let mut merge = self.merge(def, fields);
-          while let Some(next) = self.next(&mut merge) {
-            match next {
-              Next::Set(set) => {
-                let expected = self
-                  .under(set.field, env, !charged)
-                  .map_err(unbuilt_count)?;
-                self.counting.push(Counted::Node(NodeCount {
-                  node: set.node,
-                  ty: expected.ty,
-                  slot: None,
-                  paid: true,
-                }));
-              }
-              Next::Default(DefaultedField { field, tree }) => {
-                // Each default left out is a step, paid before anything is pushed or added for it:
-                // no charge covers work done before it, and a count's walk is bounded by its steps
-                // however many defaults it passes.
-                if charged && !self.charge(1) {
-                  return Err(Count::Past);
-                }
-                if self.refused_tree(tree) {
-                  // A default lowering refused is one row of the copy, which fits whatever the
-                  // type: counted here, with no read and no type rebuilt for it, as the copy makes
-                  // it under no type arguments.
-                  self.add_rows(1, charged)?;
-                } else {
-                  let expected = self.under(field, env, !charged).map_err(unbuilt_count)?;
-                  self.counting.push(Counted::Fill(FillCount {
-                    tree,
-                    ty: expected.ty,
-                    judged: expected.rebuilt,
-                    owned: self.owned(field, tree),
-                  }));
-                }
-              }
+          Next::Default(DefaultedField { field, tree }) => {
+            // Each default left out is a step, paid before anything is pushed or added for it:
+            // no charge covers work done before it, and a count's walk is bounded by its steps
+            // however many defaults it passes.
+            if charged && !self.charge(1) {
+              return Err(Count::Past);
+            }
+            if self.refused_tree(tree) {
+              // A default lowering refused is one row of the copy, which fits whatever the
+              // type: counted here, with no read and no type rebuilt for it, as the copy makes
+              // it under no type arguments.
+              self.add_rows(1, charged)?;
+            } else {
+              let expected = self.under(field, env, !charged).map_err(unbuilt_count)?;
+              self.counting.push(Counted::Fill(FillCount {
+                tree,
+                ty: expected.ty,
+                env,
+                judged: expected.rebuilt,
+                owned: self.owned(field, tree),
+              }));
             }
           }
         }
@@ -4471,7 +4717,14 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// Reports, at the object literal `at` that leaves `field` out, whose type a rebuild under type
   /// arguments made, that the copy of its default, whose tree is `tree`, does not fit the type
   /// those arguments give it, labelled at the default: the one diagnostic of that copy.
-  fn unfit_field(&mut self, at: Location, field: MemberId, tree: u32, ty: Option<TyId>) {
+  fn unfit_field(
+    &mut self,
+    at: Location,
+    field: MemberId,
+    tree: u32,
+    ty: Option<TyId>,
+    env: Option<TyId>,
+  ) {
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
     };
@@ -4493,7 +4746,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       .message(message)
       .primary_label(label)
       .label(Location::new(source, node.span), "this default");
-    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty }) {
+    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty, env }) {
       report = report.help(help);
     }
     self.reporter.report(report.build());
@@ -4502,7 +4755,14 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// Reports, at the path `at` of an application that leaves `argument` out, that the copy of its
   /// default, whose tree is `tree`, does not fit `ty`, the type the application's type arguments
   /// give it, labelled at the default: the one diagnostic of that copy.
-  fn unfit_default(&mut self, at: Location, argument: MemberId, tree: u32, ty: Option<TyId>) {
+  fn unfit_default(
+    &mut self,
+    at: Location,
+    argument: MemberId,
+    tree: u32,
+    ty: Option<TyId>,
+    env: Option<TyId>,
+  ) {
     let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
       return;
     };
@@ -4524,7 +4784,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       .message(message)
       .primary_label(label)
       .label(Location::new(source, node.span), "this default");
-    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty }) {
+    if let Some(help) = self.suffixed_mismatch_help(CountKey { tree, ty, env }) {
       report = report.help(help);
     }
     self.reporter.report(report.build());
@@ -4545,7 +4805,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let application = applying.application;
     if self.refused_tree(argument.tree) {
       let written = self.member_type(argument.argument);
-      if let Some(value) = self.value(argument.tree, written, Mode::Written(Site::Argument)) {
+      if let Some(value) = self.value(argument.tree, written, Mode::Written(Site::Argument), None) {
         self.builder.push_application_argument(
           application,
           argument.argument,
@@ -4589,10 +4849,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       // Any other whole `null` no instantiation takes is refused as it is made, as `null` for a
       // non-null type is, once, and recorded nowhere: a default stands in for the argument only
       // where it is left out.
+      let val = self.value(argument.tree, ty, Mode::Written(Site::Argument), None);
       if applying.env.is_some() && !self.whole_null(argument.tree, ty) {
         self.record(argument.tree, ty, Site::Argument);
       }
-      self.value(argument.tree, ty, Mode::Written(Site::Argument))
+      val
     };
     if let Some(value) = value {
       self.builder.push_application_argument(
@@ -4665,7 +4926,16 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Makes the rows of the tree `tree` against `ty`, as `mode` says: the value, then what it holds,
   /// in pre-order. Answers the value's id, `None` for a tree lowering did not make.
-  fn value(&mut self, tree: u32, ty: Option<TyId>, mode: Mode) -> Option<ValueId> {
+  fn value(
+    &mut self,
+    tree: u32,
+    ty: Option<TyId>,
+    mode: Mode,
+    env: Option<(TyId, DefId)>,
+  ) -> Option<ValueId> {
+    if mode.written() {
+      self.tree_saw_open_typed = false;
+    }
     let tree = self.raw.trees.get(tree as usize).copied()?;
     let base = self.items.len();
     self.stack.push(Task::Make(Making {
@@ -4673,6 +4943,9 @@ impl<'p> Coercion<'_, 'p, '_> {
       ty,
       tree,
       mode,
+      env,
+      typed: None,
+      typed_span: None,
     }));
     while let Some(task) = self.stack.pop() {
       match task {
@@ -4689,6 +4962,11 @@ impl<'p> Coercion<'_, 'p, '_> {
           from,
           entries,
         }) => self.close_object(object, from, entries),
+        Task::CloseVariant(CloseVariantTask {
+          variant,
+          member,
+          from,
+        }) => self.close_variant(variant, member, from),
       }
     }
     let value = self.items.get(base).copied();
@@ -4705,16 +4983,32 @@ impl<'p> Coercion<'_, 'p, '_> {
       ty,
       tree,
       mode,
+      typed,
+      typed_span,
       ..
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
     };
+    match raw.kind {
+      RawKind::Typed(raw_type) => {
+        self.make_typed(making, raw_type);
+        return;
+      }
+      RawKind::TypedObject(idx) => {
+        self.make_typed_object(making, idx);
+        return;
+      }
+      _ => {}
+    }
     if self.raw.is_block(node) && self.is_kept_scalar_ty(ty) {
-      let at = Location::new(tree.source, raw.span);
+      let at = Location::new(tree.source, typed_span.unwrap_or(raw.span));
       let id = self.push(at, mode, node);
       if let Some(ty) = ty {
         self.builder.set_value_ty(id, ty);
+      }
+      if let Some(te) = typed {
+        self.builder.set_value_typed(id, te);
       }
       self.path(id, raw.kind);
       self.refuse(
@@ -4738,10 +5032,13 @@ impl<'p> Coercion<'_, 'p, '_> {
           return;
         }
         ConstantLookup::Ambiguous(ambig) => {
-          let at = Location::new(tree.source, raw.span);
+          let at = Location::new(tree.source, typed_span.unwrap_or(raw.span));
           let id = self.push(at, mode, node);
           if let Some(ty) = ty {
             self.builder.set_value_ty(id, ty);
+          }
+          if let Some(te) = typed {
+            self.builder.set_value_typed(id, te);
           }
           self.path(id, raw.kind);
           self.report_ambiguous_constant_once(row, ambig);
@@ -4751,10 +5048,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     }
     let source = tree.source;
-    let at = Location::new(source, raw.span);
+    let at = Location::new(source, typed_span.unwrap_or(raw.span));
     let id = self.push(at, mode, node);
     if let Some(ty) = ty {
       self.builder.set_value_ty(id, ty);
+    }
+    if let Some(te) = typed {
+      self.builder.set_value_typed(id, te);
     }
     match self.classify(raw.kind, ty, mode.leans()) {
       Class::NoValue => {
@@ -4815,6 +5115,22 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
       }
       Class::Object(ObjectClass { def, first }) => self.object(id, making, def, first),
+      Class::Leaf(Base::Interface(iface_def)) => {
+        if let (RawKind::Path(row), Some(iface_ty)) = (raw.kind, ty) {
+          self.make_interface_path(id, making, iface_def, iface_ty, row);
+        } else {
+          self.path(id, raw.kind);
+          self.refuse(
+            Refused {
+              node,
+              why: Why::Kind,
+            },
+            tree,
+            ty,
+            mode,
+          );
+        }
+      }
       Class::Leaf(base) => {
         if matches!(raw.kind, RawKind::Unary(_) | RawKind::Binary(_)) {
           if matches!(base, Base::Kept) {
@@ -5240,7 +5556,8 @@ impl<'p> Coercion<'_, 'p, '_> {
       // this default's count, through this same reading of the literal, and it was exact, or no
       // copy would be made. So its rows are among those already paid for.
       if mode.written() {
-        let (fits, made) = match self.ask(default, ty, library, expected.rebuilt) {
+        let env_key = self.count_env(default, env);
+        let (fits, made) = match self.ask(default, ty, env, library, expected.rebuilt) {
           Asked::Copy(CopiedRows { fits, .. }) => (fits, true),
           // Absent, its copy holding a copy of itself: what its count reached is judged all the
           // same.
@@ -5276,10 +5593,14 @@ impl<'p> Coercion<'_, 'p, '_> {
             && *written.get_or_insert_with(|| self.checked_where_written(making.ty, def));
           if !left {
             met = true;
-            self.unfit_field(at, field, default, ty);
+            self.unfit_field(at, field, default, ty, env_key);
             // The literal owns the default's count, and each one beneath it that does not fit
             // (W:979).
-            self.claim(CountKey { tree: default, ty });
+            self.claim(CountKey {
+              tree: default,
+              ty,
+              env: env_key,
+            });
           }
         }
         if !made {
@@ -5296,6 +5617,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         ty,
         tree: default_tree,
         mode: Mode::Copied,
+        env,
+        typed: None,
+        typed_span: None,
       }));
     }
     if let Some(tail) = self.stack.get_mut(tasks..) {
@@ -5712,10 +6036,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     if leans
       && let Some(Shape::Named(def)) = builder.ty_shape(ty)
-      && matches!(
-        builder.def_kind(def),
-        Some(DefKind::Union | DefKind::Interface)
-      )
+      && builder.def_kind(def) == Some(DefKind::Union)
     {
       return Class::Interim;
     }
@@ -5804,6 +6125,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       DefKind::Enum => Some(Base::Enum(def)),
       DefKind::InputObject => Some(Base::Object(def)),
       DefKind::Object if leans => Some(Base::Object(def)),
+      DefKind::Interface if leans => Some(Base::Interface(def)),
       DefKind::Scalar => Some(Base::Kept),
       DefKind::Object
       | DefKind::Interface
@@ -6132,48 +6454,84 @@ impl<'p> Coercion<'_, 'p, '_> {
           let Some(element) = self.raw.nodes.get(child as usize).copied() else {
             break;
           };
-          match element.kind {
+          // Unwrap typed ascriptions `u8(…)` inside a `bytes` list silently (zero `TypeExprRow`s).
+          let mut inner_idx = child;
+          let mut inner = element;
+          let mut bad_typed = false;
+          while let RawKind::Typed(raw_type) = inner.kind {
+            let library = source < self.supplied;
+            let resolved = self
+              .resolve_raw_type_silent(raw_type, tree, None, library)
+              .ok()
+              .flatten();
+            let u8_ty = self.u8_ty();
+            let matches_u8 = match (resolved, u8_ty) {
+              (Some(t), Some(u8_t)) => self.same_nullable(t, u8_t),
+              _ => false,
+            };
+            if !matches_u8 {
+              bad_typed = true;
+              break;
+            }
+            inner_idx = inner_idx.saturating_add(1);
+            let Some(next_inner) = self.raw.nodes.get(inner_idx as usize).copied() else {
+              bad_typed = true;
+              break;
+            };
+            inner = next_inner;
+          }
+          if bad_typed {
+            return Err(Refused {
+              node: child,
+              why: Why::Byte,
+            });
+          }
+          match inner.kind {
             RawKind::Int(IntSpelling { radix, suffix_len }) => {
               if suffix_len > 0
-                && self.int_suffix(child, source, suffix_len) != Some(IntPrimitive::new(false, 8))
+                && self.int_suffix(inner_idx, source, suffix_len)
+                  != Some(IntPrimitive::new(false, 8))
               {
                 return Err(Refused {
-                  node: child,
+                  node: inner_idx,
                   why: Why::Byte,
                 });
               }
               let byte = self
-                .byte(child, source, radix)
-                .map_err(|why: Why| Refused { node: child, why })?;
+                .byte(inner_idx, source, radix)
+                .map_err(|why: Why| Refused {
+                  node: inner_idx,
+                  why,
+                })?;
               self.octets.push(byte);
             }
             RawKind::Path(row) if self.constants.is_some() => {
-              match self.const_byte(child, row, tree)? {
+              match self.const_byte(inner_idx, row, tree)? {
                 Some(byte) => self.octets.push(byte),
                 None => {
                   if reported.is_none() {
-                    reported = Some(child);
+                    reported = Some(inner_idx);
                   }
                 }
               }
             }
             RawKind::Unary(_) | RawKind::Binary(_) => {
               let byte = self
-                .eval_byte_list_expr(child, tree)
+                .eval_byte_list_expr(inner_idx, tree)
                 .map_err(|fail_idx| Refused {
-                  node: child,
+                  node: inner_idx,
                   why: Why::ExprFailed(fail_idx),
                 })?;
               self.octets.push(byte);
             }
             RawKind::Refused => {
               if reported.is_none() {
-                reported = Some(child);
+                reported = Some(inner_idx);
               }
             }
             _ => {
               return Err(Refused {
-                node: child,
+                node: inner_idx,
                 why: Why::Byte,
               });
             }
@@ -6563,7 +6921,13 @@ impl<'p> Coercion<'_, 'p, '_> {
     let kind = if self.raw.is_block(node) {
       LiteralKind::Block
     } else {
-      match kind {
+      let mut cur = node;
+      let mut cur_kind = kind;
+      while matches!(cur_kind, RawKind::Typed(_)) {
+        cur = cur.saturating_add(1);
+        cur_kind = self.kind(cur);
+      }
+      match cur_kind {
         RawKind::Null => LiteralKind::Null,
         RawKind::Boolean(_) => LiteralKind::Boolean,
         RawKind::Char(_) => LiteralKind::Char,
@@ -6574,9 +6938,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         RawKind::List => LiteralKind::List,
         RawKind::Set => LiteralKind::Set,
         RawKind::Map => LiteralKind::Map,
-        RawKind::Object(_) => LiteralKind::Object,
+        RawKind::Object(_) | RawKind::TypedObject(_) => LiteralKind::Object,
         RawKind::Unary(_) | RawKind::Binary(_) => LiteralKind::Block,
-        RawKind::Refused => return None,
+        RawKind::Typed(_) | RawKind::Refused => return None,
       }
     };
     let text = self.text(node, tree);

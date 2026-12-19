@@ -68,11 +68,16 @@ pub(crate) enum RawKind {
   /// A binary operator application: its row of the table's binaries. Its left operand is the node
   /// directly after it, and its right operand starts at the left operand's `after`.
   Binary(u32),
+  /// A typed value `T(v)`: its root type node in `raw_types`. Its one child value is the node
+  /// directly after it.
+  Typed(u32),
+  /// A typed object `T { … }`: its row in `typed_objects`. Its children are the field values in
+  /// written order.
+  TypedObject(u32),
   /// A value lowering did not read: one with its literals past `Limits::max_values`, as the one
   /// node of its tree, where the whole value is written; a suffixed integer whose width the
-  /// package may not have, reported as `undefined-type`; or a typed form, which lowering reports
-  /// as an item of a kind it does not know, as one node whatever it holds. Coercion makes it one
-  /// unresolved row, and says nothing, lowering having said why.
+  /// package may not have, reported as `undefined-type`; or an unknown value form. Coercion makes
+  /// it one unresolved row, and says nothing, lowering having said why.
   Refused,
 }
 
@@ -185,6 +190,38 @@ pub(crate) struct RawBinary {
   pub(crate) operator: SimpleSpan,
 }
 
+/// What a raw type node written inside a typed form (`T { … }` or `T(…)`) is.
+#[derive(Clone, Copy)]
+pub(crate) enum RawTypeKind {
+  /// A path with optional type arguments (its children in `raw_types`): its row in `paths`.
+  Path(u32),
+  /// A list `[T]`: its one child is the node directly after it in `raw_types`.
+  List,
+}
+
+/// One written type occurrence inside a typed form, kept flat in pre-order until coercion decides
+/// whether to materialize it into the model's `type_exprs` table.
+#[derive(Clone, Copy)]
+pub(crate) struct RawType {
+  pub(crate) kind: RawTypeKind,
+  pub(crate) non_null: bool,
+  /// Span of the entire type occurrence.
+  pub(crate) span: SimpleSpan,
+  /// Span of the path itself for [`RawTypeKind::Path`]; unused for [`RawTypeKind::List`].
+  pub(crate) path_span: SimpleSpan,
+  /// One past the last node of this type's subtree in `raw_types`.
+  pub(crate) after: u32,
+}
+
+/// A typed object's head type and its first field row: [`RawKind::TypedObject`]'s payload.
+#[derive(Clone, Copy)]
+pub(crate) struct RawTypedObject {
+  /// Its root type node in `raw_types`.
+  pub(crate) ty: u32,
+  /// Its first row in `fields`, each later field the next row.
+  pub(crate) fields: u32,
+}
+
 /// Metadata kept for a node written inside a `const { … }` block.
 #[derive(Clone, Copy)]
 pub(crate) struct BlockNodeMeta {
@@ -197,12 +234,14 @@ pub(crate) struct BlockNodeMeta {
   pub(crate) literal_span: Option<SimpleSpan>,
 }
 
-/// One written value: its first node, and the module and the source it is written in.
+/// One written value: its first node, the source and module it is written in, and the owning
+/// definition whose type parameters are in scope (if any).
 #[derive(Clone, Copy)]
 pub(crate) struct RawTree {
   pub(crate) root: u32,
   pub(crate) source: u32,
   pub(crate) module: ModuleId,
+  pub(crate) owner: Option<DefId>,
 }
 
 /// One argument an application writes that its directive declares.
@@ -231,6 +270,10 @@ pub(crate) struct RawValues<'p> {
   pub(crate) unaries: Vec<RawUnary>,
   /// Every binary operator application, indexed by [`RawKind::Binary`].
   pub(crate) binaries: Vec<RawBinary>,
+  /// Every written type node inside a typed form (`T { … }` or `T(…)`), flat in pre-order.
+  pub(crate) raw_types: Vec<RawType>,
+  /// Every typed object's head type and first field row, indexed by [`RawKind::TypedObject`].
+  pub(crate) typed_objects: Vec<RawTypedObject>,
   /// Block metadata for nodes inside a `const { … }` block, sorted by node index. Empty (zero
   /// allocations) for programs that write no block.
   pub(crate) block_meta: Vec<(u32, BlockNodeMeta)>,
@@ -238,8 +281,14 @@ pub(crate) struct RawValues<'p> {
   pub(crate) trees: Vec<RawTree>,
   /// Each member's default, by the member: what the walk of the members looks a default up by.
   pub(crate) defaults: BTreeMap<MemberId, u32>,
+  /// Each definition's own default (scalar, enum, interface), by the definition.
+  pub(crate) def_defaults: BTreeMap<DefId, u32>,
   /// Whether any output field (`MemberKind::Field`) wrote a default.
   pub(crate) has_field_defaults: bool,
+  /// Whether any typed form (`T { … }` or `T(…)`) was lowered.
+  pub(crate) has_typed_forms: bool,
+  /// Whether any default (member or definition) was lowered inside a generic definition.
+  pub(crate) has_generic_defaults: bool,
   /// Sources for which `unknown-item` has already been reported during collection or lowering.
   pub(crate) reported_unknown: BTreeSet<u32>,
   /// Each constant's value tree, in `DefId` order.
@@ -267,10 +316,15 @@ impl<'p> RawValues<'p> {
       fields: Vec::new(),
       unaries: Vec::new(),
       binaries: Vec::new(),
+      raw_types: Vec::new(),
+      typed_objects: Vec::new(),
       block_meta: Vec::new(),
       trees: Vec::new(),
       defaults: BTreeMap::new(),
+      def_defaults: BTreeMap::new(),
       has_field_defaults: false,
+      has_typed_forms: false,
+      has_generic_defaults: false,
       reported_unknown: BTreeSet::new(),
       constants: Vec::new(),
       arguments: Vec::new(),
@@ -327,23 +381,71 @@ impl<'p> RawValues<'p> {
     }
   }
 
-  /// Appends the tree whose first node is `root`, written in the source `source` and in the module
-  /// `module`: its index.
-  pub(crate) fn push_tree(&mut self, root: u32, source: u32, module: ModuleId) -> u32 {
+  /// Appends the tree whose first node is `root`, written in the source `source`, in `module`,
+  /// under the optional owning definition `owner`: its index.
+  pub(crate) fn push_tree(
+    &mut self,
+    root: u32,
+    source: u32,
+    module: ModuleId,
+    owner: Option<DefId>,
+  ) -> u32 {
     let tree = dense(self.trees.len());
     self.trees.push(RawTree {
       root,
       source,
       module,
+      owner,
     });
     tree
   }
 
-  /// Appends a value lowering did not read, written at `span` in the source `source` and in the
-  /// module `module`: one node of [`RawKind::Refused`], closed, and its tree. Its tree's index.
-  pub(crate) fn push_refused(&mut self, span: SimpleSpan, source: u32, module: ModuleId) -> u32 {
+  /// Appends a value lowering did not read, written at `span` in the source `source` and in
+  /// `module` under `owner`: one node of [`RawKind::Refused`], closed, and its tree. Its tree's
+  /// index.
+  pub(crate) fn push_refused(
+    &mut self,
+    span: SimpleSpan,
+    source: u32,
+    module: ModuleId,
+    owner: Option<DefId>,
+  ) -> u32 {
     let root = self.push_node(RawKind::Refused, span);
-    self.push_tree(root, source, module)
+    self.push_tree(root, source, module, owner)
+  }
+
+  /// Appends a raw type node written inside a typed form, with nothing under it yet: its index.
+  pub(crate) fn push_raw_type(
+    &mut self,
+    kind: RawTypeKind,
+    non_null: bool,
+    span: SimpleSpan,
+    path_span: SimpleSpan,
+  ) -> u32 {
+    let at = dense(self.raw_types.len());
+    self.raw_types.push(RawType {
+      kind,
+      non_null,
+      span,
+      path_span,
+      after: at.saturating_add(1),
+    });
+    at
+  }
+
+  /// Closes the raw type node at `at`: every raw type appended since it is under it.
+  pub(crate) fn close_raw_type(&mut self, at: u32) {
+    let after = dense(self.raw_types.len());
+    if let Some(node) = self.raw_types.get_mut(at as usize) {
+      node.after = after;
+    }
+  }
+
+  /// Appends a typed object's head type and first field row: its index.
+  pub(crate) fn push_typed_object(&mut self, ty: u32, fields: u32) -> u32 {
+    let index = dense(self.typed_objects.len());
+    self.typed_objects.push(RawTypedObject { ty, fields });
+    index
   }
 
   /// The text written at `span` in the source `source`: none for a span that does not fit its

@@ -493,6 +493,12 @@ impl<'a> Def<'a> {
     })
   }
 
+  /// The default an enum, a scalar, a union or an interface writes after its definition.
+  #[inline]
+  pub fn default(&self) -> Option<ValueId> {
+    self.row().default
+  }
+
   /// The locations a directive definition lists, as written; empty for every other kind.
   #[inline]
   pub fn locations(&self) -> &'a [DirectiveLocation] {

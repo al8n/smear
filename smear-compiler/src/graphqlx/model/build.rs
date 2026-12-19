@@ -103,10 +103,10 @@ use super::{
     PathRow, Run, TyRow, TypeExprRow, TypeParamRow, UNSET_MODULE, UNSET_TY, VALUE_BOOL,
     VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST, VALUE_LITERAL,
     VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE, VALUE_UNRESOLVED,
-    ValueRow,
+    VALUE_VARIANT, ValueRow,
   },
   ty::PathRoot,
-  value::{Expr, LiteralKind, ObjectEntry},
+  value::{Expr, LiteralKind, ObjectEntry, VariantValue},
 };
 
 impl Symbol for Sym {
@@ -396,6 +396,7 @@ impl ModelBuilder {
       aliased: None,
       constant_ty: None,
       constant_value: None,
+      default: None,
       applications: Run::default(),
       members: IdRange::new(0, 0),
       locations: Run::default(),
@@ -635,6 +636,19 @@ impl ModelBuilder {
       "only a constant has a constant value"
     );
     row.constant_value = Some(value);
+  }
+
+  /// Records `value` as the definition-level default of `def`.
+  pub fn set_def_default(&mut self, def: DefId, value: ValueId) {
+    let row = &mut self.model.defs[def.get() as usize];
+    debug_assert!(
+      matches!(
+        row.kind,
+        DefKind::Scalar | DefKind::Enum | DefKind::Interface | DefKind::Union
+      ),
+      "only a scalar, an enum, an interface or a union has a definition default"
+    );
+    row.default = Some(value);
   }
 
   /// Whether any type alias definition has been lowered into this builder.
@@ -1020,6 +1034,7 @@ impl ModelBuilder {
       out_of_range: false,
       path: None,
       expr: NO_EXPR,
+      typed: None,
     });
     id
   }
@@ -1211,6 +1226,41 @@ impl ModelBuilder {
       start,
       len: dense(entries.len()),
     };
+  }
+
+  /// Makes `value` a variant value choosing `member`, at `index` among a union's members (`None`
+  /// for an interface), holding `inner` (`None` when the default is the member's own: `= A`).
+  pub fn set_variant(
+    &mut self,
+    value: ValueId,
+    member: TyId,
+    index: Option<u32>,
+    inner: Option<ValueId>,
+  ) {
+    debug_assert!(
+      (member.get() as usize) < self.model.tys.len(),
+      "a type is interned before a variant value chooses it"
+    );
+    if let Some(inner) = inner {
+      debug_assert!(inner > value, "what a value holds is appended after it");
+    }
+    let payload = dense(self.model.variants.len());
+    self
+      .model
+      .variants
+      .push(VariantValue::new(member, index, inner));
+    let row = self.value_row(value);
+    row.shape = VALUE_VARIANT;
+    row.payload = payload;
+  }
+
+  /// Records `ty` as the type a typed form writes around `value`.
+  pub fn set_value_typed(&mut self, value: ValueId, ty: TypeExprId) {
+    debug_assert!(
+      (ty.get() as usize) < self.model.type_exprs.len(),
+      "a type occurrence is appended before a value references it"
+    );
+    self.value_row(value).typed = Some(ty);
   }
 
   /// Gives `value` the expression it was written as: a constant's name, or an operator.
