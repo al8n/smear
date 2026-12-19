@@ -602,6 +602,20 @@ struct Failure<'p> {
   single: bool,
 }
 
+/// Site context passed to [`Scopes::report_at`].
+struct ReportSite<'a> {
+  module: ModuleId,
+  position: Position,
+  params: &'a [ParamName<'a>],
+  extra_help: Option<&'a str>,
+}
+
+/// Reporting state passed to [`Scopes::resolve_reading_inner`].
+struct ReadingReport<'a> {
+  failed: &'a mut Option<Failed>,
+  extra_help: Option<&'a str>,
+}
+
 /// Where a reading of a written path failed, and why, whatever the reading wanted there: what
 /// [`Scopes::resolve_reading`] keeps of a path read two ways, so that a failure both readings meet
 /// is said once.
@@ -862,6 +876,45 @@ impl Scopes<'_> {
     self.resolve_reading(names, reporter, request, root, segments, &mut None)
   }
 
+  /// Resolves the path `root` and `segments` spell silently, reporting nothing and spending no
+  /// near-miss budget.
+  pub(crate) fn resolve_segments_silent(
+    &self,
+    names: &ModelBuilder,
+    request: &Request<'_>,
+    root: Root,
+    segments: &[Segment<'_>],
+  ) -> Resolved {
+    self
+      .walk(names, request, root, segments)
+      .unwrap_or(Resolved::Unresolved)
+  }
+
+  /// Resolves the path `root` and `segments` spell, as [`resolve`](Self::resolve) does, appending
+  /// `extra_help` to any reported diagnostic's help when present.
+  pub(crate) fn resolve_segments_with_help(
+    &self,
+    names: &ModelBuilder,
+    reporter: &mut Reporter,
+    request: &Request<'_>,
+    root: Root,
+    segments: &[Segment<'_>],
+    extra_help: Option<&str>,
+  ) -> Resolved {
+    let mut none = None;
+    self.resolve_reading_inner(
+      names,
+      reporter,
+      request,
+      root,
+      segments,
+      ReadingReport {
+        failed: &mut none,
+        extra_help,
+      },
+    )
+  }
+
   /// Resolves the path `root` and `segments` spell, as [`resolve`](Self::resolve) does, as one of
   /// two readings of one written path: `failed` is where and why the other reading failed, if it
   /// did. A failure at that place for that reason was the other reading's to report, and is not
@@ -874,6 +927,30 @@ impl Scopes<'_> {
     root: Root,
     segments: &[Segment<'_>],
     failed: &mut Option<Failed>,
+  ) -> Resolved {
+    self.resolve_reading_inner(
+      names,
+      reporter,
+      request,
+      root,
+      segments,
+      ReadingReport {
+        failed,
+        extra_help: None,
+      },
+    )
+  }
+
+  /// [`Self::resolve_reading`] with an optional extra help sentence appended to any reported
+  /// failure (used by DC26 on typed-object heads).
+  fn resolve_reading_inner(
+    &self,
+    names: &ModelBuilder,
+    reporter: &mut Reporter,
+    request: &Request<'_>,
+    root: Root,
+    segments: &[Segment<'_>],
+    report: ReadingReport<'_>,
   ) -> Resolved {
     match self.walk(names, request, root, segments) {
       Ok(resolved) => resolved,
@@ -890,17 +967,16 @@ impl Scopes<'_> {
           at,
           reason: failure.why.reason(),
         };
-        if *failed != Some(this) {
-          self.report(
-            names,
-            reporter,
-            request.module,
-            request.position,
-            request.params,
-            &failure,
-          );
-          if failed.is_none() {
-            *failed = Some(this);
+        if *report.failed != Some(this) {
+          let site = ReportSite {
+            module: request.module,
+            position: request.position,
+            params: request.params,
+            extra_help: report.extra_help,
+          };
+          self.report_at(names, reporter, site, &failure);
+          if report.failed.is_none() {
+            *report.failed = Some(this);
           }
         }
         Resolved::Unresolved
@@ -1408,6 +1484,23 @@ impl Scopes<'_> {
     params: &[ParamName<'_>],
     failure: &Failure<'_>,
   ) {
+    let site = ReportSite {
+      module,
+      position,
+      params,
+      extra_help: None,
+    };
+    self.report_at(names, reporter, site, failure);
+  }
+
+  /// [`Self::report`] with the site context bundled, including any optional extra help sentence.
+  fn report_at(
+    &self,
+    names: &ModelBuilder,
+    reporter: &mut Reporter,
+    site: ReportSite<'_>,
+    failure: &Failure<'_>,
+  ) {
     let (code, title): (Code, &'static str) = match failure.why {
       Why::TooLong(_) | Why::TooDeep(_) => titled(DiagnosticKind::ResourceLimit),
       Why::Unknown => titled(DiagnosticKind::UnknownItem),
@@ -1416,16 +1509,20 @@ impl Scopes<'_> {
       Why::Url => titled(DiagnosticKind::UrlUnsupported),
       Why::File(_) => titled(DiagnosticKind::FilePathUse),
       Why::NotInScope(_) | Why::WrongKind(_) | Why::Unavailable(_) if failure.single => {
-        graphql(position).unwrap_or_else(|| titled(DiagnosticKind::UnresolvedPath))
+        graphql(site.position).unwrap_or_else(|| titled(DiagnosticKind::UnresolvedPath))
       }
       _ => titled(DiagnosticKind::UnresolvedPath),
     };
     let Message {
       text: message,
       help,
-    } = self.explain(names, module, position, failure);
-    let help = match self.suggest(names, module, failure, params) {
+    } = self.explain(names, site.module, site.position, failure);
+    let help = match self.suggest(names, site.module, failure, site.params) {
       Some(suggestion) => Cow::Owned(format!("did you mean {suggestion}? {help}")),
+      None => help,
+    };
+    let help = match site.extra_help {
+      Some(extra) => Cow::Owned(format!("{help}. {extra}")),
       None => help,
     };
     let mut builder = Diagnostic::builder(code, failure.at)

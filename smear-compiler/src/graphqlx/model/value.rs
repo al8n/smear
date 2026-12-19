@@ -3,14 +3,14 @@
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::diagnostic::Location;
 
-use crate::graphqlx::id::{DefId, MemberId, TyId, ValueId};
+use crate::graphqlx::id::{DefId, MemberId, TyId, TypeExprId, ValueId};
 
 use super::{
   Model,
   table::{
     NO_EXPR, VALUE_BOOL, VALUE_BYTES, VALUE_CHAR, VALUE_ENUM, VALUE_FLOAT, VALUE_INT, VALUE_LIST,
     VALUE_LITERAL, VALUE_MAP, VALUE_NULL, VALUE_OBJECT, VALUE_SET, VALUE_STRING, VALUE_TYPE,
-    VALUE_UNRESOLVED, ValueRow,
+    VALUE_UNRESOLVED, VALUE_VARIANT, ValueRow,
   },
   ty::Path,
 };
@@ -45,7 +45,7 @@ pub enum LiteralKind {
   Block,
 }
 
-/// One field of an input object value: the input field it sets, where the field's name is
+/// One field of an object or input object value: the field it sets, where the field's name is
 /// written, and the field's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectEntry {
@@ -55,8 +55,8 @@ pub struct ObjectEntry {
 }
 
 impl ObjectEntry {
-  /// Creates the entry: the input field `field` set, where its name is written (`None` for a field
-  /// a default filled), and its value.
+  /// Creates the entry: the field `field` set, where its name is written (`None` for a field a
+  /// default filled), and its value.
   ///
   /// Public because the model builder's `set_object`, which the test-support door exposes, takes
   /// entries, and a test that builds a model by hand makes them.
@@ -65,7 +65,7 @@ impl ObjectEntry {
     Self { field, name, value }
   }
 
-  /// The input field it sets.
+  /// The field it sets.
   #[inline]
   pub const fn field(&self) -> MemberId {
     self.field
@@ -137,14 +137,21 @@ pub enum ValueKind<'a> {
   /// expected, each key coerced against the map's key type and each value against its value type.
   /// A key written twice is held twice, and reported where it is written.
   Map(&'a [(ValueId, ValueId)]),
-  /// An input object, of its fields, in the input object's order: each one its literal writes and
-  /// the input object declares, one written twice twice, in written order, and each one it leaves
-  /// out that has a default, a copy of the default; no absent one. A field left out is absent when
-  /// its default's copy would hold a copy of itself, or when
-  /// [`Limits::max_value_steps`](crate::graphqlx::Limits::max_value_steps) or
+  /// An object's or an input object's value, of its fields, in the definition's order.
+  ///
+  /// In an output field's default (or a definition's own default), at any depth: the fields its
+  /// literal writes, and no other; a field left out is its default, its own or else its type's,
+  /// and is not copied.
+  ///
+  /// Anywhere else, as in GraphQL: each field its literal writes and the input object declares,
+  /// one written twice twice in written order, and a copy of the default of each one it leaves
+  /// out; no absent one. A field left out is absent when its default's copy would hold a copy of
+  /// itself, or when [`Limits::max_value_steps`](crate::graphqlx::Limits::max_value_steps) or
   /// [`Limits::max_values`](crate::graphqlx::Limits::max_values) could not pay for it. A OneOf
-  /// input object's fields left out are never filled.
+  /// input object's fields left out are never filled in any position.
   Object(&'a [ObjectEntry]),
+  /// A value of a union or of an interface.
+  Variant(VariantValue),
   /// A value kept as written: of a custom scalar that is no collection, but `null`, and, under the
   /// switch
   /// [`extern_collections_as_written`](crate::graphqlx::Options::extern_collections_as_written),
@@ -180,6 +187,46 @@ impl EnumValueRef {
   /// The value: one of the enum's members.
   #[inline]
   pub const fn value(&self) -> MemberId {
+    self.value
+  }
+}
+
+/// A value of a union or of an interface: [`ValueKind::Variant`]'s payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VariantValue {
+  pub(crate) member: TyId,
+  pub(crate) index: Option<u32>,
+  pub(crate) value: Option<ValueId>,
+}
+
+impl VariantValue {
+  /// Creates a variant value choosing `member`, at `index` among a union's members (`None` for an
+  /// interface), holding `value` (`None` when the default is the member's own: `= A`).
+  #[inline]
+  pub(crate) const fn new(member: TyId, index: Option<u32>, value: Option<ValueId>) -> Self {
+    Self {
+      member,
+      index,
+      value,
+    }
+  }
+
+  /// The type chosen: a member of the union as its type is at this use, or the object type that
+  /// stands for the interface.
+  #[inline]
+  pub const fn member(&self) -> TyId {
+    self.member
+  }
+
+  /// The member's place among the union's `Def::union_members()`. `None` for an interface.
+  #[inline]
+  pub const fn index(&self) -> Option<u32> {
+    self.index
+  }
+
+  /// The value under it. `None` when the default is the member's own: `= A`.
+  #[inline]
+  pub const fn value(&self) -> Option<ValueId> {
     self.value
   }
 }
@@ -527,6 +574,7 @@ impl<'a> Value<'a> {
       VALUE_SET => ValueKind::Set(row.run.of(&model.value_items)),
       VALUE_MAP => ValueKind::Map(row.run.of(&model.map_entries)),
       VALUE_OBJECT => ValueKind::Object(row.run.of(&model.object_entries)),
+      VALUE_VARIANT => ValueKind::Variant(model.variants[row.payload as usize]),
       VALUE_LITERAL => {
         let literal = &model.literals[row.payload as usize];
         ValueKind::Literal(Literal {
@@ -585,6 +633,12 @@ impl<'a> Value<'a> {
       return None;
     }
     self.model.exprs.get(index as usize).copied()
+  }
+
+  /// The type a typed form writes around the value: the `Url` of `Url("…")`.
+  #[inline]
+  pub fn typed(&self) -> Option<TypeExprId> {
+    self.row().typed
   }
 
   /// Whether the value is a value of its type. `false` only for an operand of an operator whose

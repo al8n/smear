@@ -118,7 +118,8 @@ impl<'a> Member<'a> {
     self.row().ty
   }
 
-  /// Its default value, or `None` when it has none. Only an argument or an input field has one.
+  /// Its default value, or `None` when it has none. A field, an argument or an input field may
+  /// have one.
   #[inline]
   pub fn default(&self) -> Option<ValueId> {
     self.row().default

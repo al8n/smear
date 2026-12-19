@@ -177,7 +177,7 @@ impl Visitor for TierViolation {
     // A metadata scalar's externs are not judged: with none collected, the extern arm finds none.
     if definition.kind() != DefKind::Scalar
       || definition.origin() != Origin::User
-      || exempt(model, self.judge_metadata, Some(def), None)
+      || exempt(model, self.judge_metadata, Some(def), None, None)
     {
       return;
     }
@@ -193,7 +193,13 @@ impl Visitor for TierViolation {
 
   fn type_expr(&mut self, cx: &mut Cx<'_>, ty: TypeExprId) {
     let model = cx.model();
-    if exempt(model, self.judge_metadata, cx.def(), cx.site()) {
+    if exempt(
+      model,
+      self.judge_metadata,
+      cx.def(),
+      cx.site(),
+      cx.application(),
+    ) {
       return;
     }
     if self.silence.silenced(cx) {
@@ -305,7 +311,13 @@ impl Visitor for TierViolation {
       let position = cx
         .member()
         .is_some_and(|member: MemberId| model.member(member).kind() != MemberKind::EnumValue)
-        && !exempt(model, self.judge_metadata, cx.def(), cx.site());
+        && !exempt(
+          model,
+          self.judge_metadata,
+          cx.def(),
+          cx.site(),
+          cx.application(),
+        );
       if !position || declared >= Tier::Alloc {
         return;
       }
@@ -448,11 +460,18 @@ impl TierViolation {
 /// application's type argument, every type nested in it sharing its `site`; or anything within a
 /// directive definition, or within a definition only compile-time metadata reaches, `def`; unless
 /// `judge`, which judges everything.
-fn exempt(model: &Model, judge: bool, def: Option<DefId>, site: Option<Site>) -> bool {
+fn exempt(
+  model: &Model,
+  judge: bool,
+  def: Option<DefId>,
+  site: Option<Site>,
+  application: Option<ApplicationId>,
+) -> bool {
   if judge {
     return false;
   }
   site == Some(Site::ApplicationTypeArgument)
+    || (site == Some(Site::ValueType) && application.is_some())
     || def.is_some_and(|def: DefId| {
       let definition = model.def(def);
       definition.kind() == DefKind::Directive || definition.is_metadata()

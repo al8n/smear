@@ -57,12 +57,11 @@
 //! written, and no argument of the built-in library is counted.
 //!
 //! A kind of definition this lowering does not know, which only a parser newer than the analyzer
-//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is a
-//! field's default, and the default a scalar, an enum, an interface or a union writes at its end,
-//! which the analyzer gives no meaning yet: the report stands at the default, from its `=`, and is
-//! the file's one `unknown-item` with every other. The collect walk has reported every such form
-//! already, where it met the first of a file's, so lowering's report is made only where the walk
-//! made none.
+//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is the
+//! default a scalar, an enum, an interface or a union writes at its end, which the analyzer gives
+//! no meaning yet: the report stands at the default, from its `=`, and is the file's one
+//! `unknown-item` with every other. The collect walk has reported every such form already, where
+//! it met the first of a file's, so lowering's report is made only where the walk made none.
 //!
 //! # The occurrences
 //!
@@ -217,7 +216,7 @@ use super::{
   },
   raw::{
     BlockNodeMeta, FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawField,
-    RawKind, RawValues,
+    RawKind, RawTypeKind, RawValues,
   },
   resolve::{self, NonZeroAlias, ParamName, Position, Request, Resolved, Scopes, Wanted},
   set::{PackageView, ROOT},
@@ -293,6 +292,7 @@ pub(crate) fn lower<'p>(
     next = end;
   }
   lowering.schema(declarations, sources.package_sources(ROOT));
+  lowering.values.reported_unknown = lowering.reported_unknown;
   lowering.values
 }
 
@@ -454,6 +454,8 @@ enum Occurrences {
   Applications,
   /// What each member holds, each direct member's and then its arguments'.
   Members,
+  /// A definition's own default value: a scalar's, an enum's or an interface's.
+  Default,
 }
 
 /// One contribution as the second walk takes it.
@@ -508,6 +510,8 @@ struct Shape<'d, S> {
   input_values: &'d [InputValueDefinition<S>],
   /// An enum's values.
   enum_values: &'d [EnumValueDefinition<S>],
+  /// A scalar's, an enum's or an interface's own default value.
+  default: Option<&'d DefaultInputValue<S>>,
 }
 
 /// Context carried while lowering a value tree inside or outside a `const { … }` block.
@@ -590,6 +594,14 @@ struct PendingArgs {
   occurrence: TypeExprId,
   /// The first argument gathered for it.
   from: usize,
+}
+
+/// What the walk of a typed form's written type has still to do.
+enum PendingRawType<'t, S> {
+  /// Lower `ty` into `raw_types`; `root` is true when `ty` starts a wrapper chain of its own.
+  Enter(&'t Type<S>, bool),
+  /// Close the `RawType` at this index: everything under it is lowered.
+  Leave(u32),
 }
 
 /// A schema definition or extension, as the schema's contributions take it.
@@ -925,7 +937,6 @@ impl Lowering<'_, '_, '_> {
       TypeSystemDefinition::Type(definition) => match definition {
         TypeDefinition::Scalar(scalar) => {
           self.type_params(at, scalar.name());
-          self.definition_default(at, scalar.default_value());
         }
         TypeDefinition::Object(object) => {
           self.type_params(at, object.name());
@@ -944,7 +955,6 @@ impl Lowering<'_, '_, '_> {
           if let Some(fields) = interface.fields_definition() {
             self.fields(at, fields.target().field_definitions());
           }
-          self.definition_default(at, interface.default_value());
         }
         TypeDefinition::Union(union) => {
           self.type_params(at, union.name());
@@ -958,7 +968,6 @@ impl Lowering<'_, '_, '_> {
           if let Some(values) = enumeration.enum_values_definition() {
             self.enum_values(at, values.enum_value_definitions());
           }
-          self.definition_default(at, enumeration.default_value());
         }
         TypeDefinition::InputObject(input) => {
           self.type_params(at, input.name());
@@ -1159,8 +1168,6 @@ impl Lowering<'_, '_, '_> {
   }
 
   /// The fields `fields`, which `at` writes, as direct members, each id noted for its arguments.
-  /// A field's default has no meaning yet: it is reported where it is written, from its `=`, and
-  /// nothing of it is lowered.
   fn fields<S: AsRef<[u8]>>(&mut self, at: Writer, fields: &[FieldDefinition<S>]) {
     for field in fields {
       let Some(id) = self.member(
@@ -1173,9 +1180,6 @@ impl Lowering<'_, '_, '_> {
         return;
       };
       self.field_ids.push(id);
-      if let Some(default) = field.default_value() {
-        self.unknown(at.source, *default.span());
-      }
     }
   }
 
@@ -1329,6 +1333,7 @@ impl Lowering<'_, '_, '_> {
       Occurrences::Constant,
       Occurrences::Applications,
       Occurrences::Members,
+      Occurrences::Default,
     ] {
       for (&(item, module, contribution), table) in written.iter().zip(&tables) {
         let part = Part {
@@ -1501,6 +1506,17 @@ impl Lowering<'_, '_, '_> {
         }
       }
       Occurrences::Members => self.member_occurrences(part.site, &shape),
+      Occurrences::Default => {
+        if let Some(default) = shape.default {
+          let Some(tree) = self.value(part.site, default.value()) else {
+            return;
+          };
+          self.values.def_defaults.insert(part.def, tree);
+          if self.builder.type_param_count(part.def) > 0 {
+            self.values.has_generic_defaults = true;
+          }
+        }
+      }
     }
   }
 
@@ -1523,6 +1539,7 @@ impl Lowering<'_, '_, '_> {
               scalar.directives(),
             );
             shape.clause = scalar.where_clause();
+            shape.default = scalar.default_value();
             Some(shape)
           }
           TypeDefinition::Object(object) => {
@@ -1549,6 +1566,7 @@ impl Lowering<'_, '_, '_> {
               shape.clause = fields.where_clause();
               shape.fields = fields.target().field_definitions();
             }
+            shape.default = interface.default_value();
             Some(shape)
           }
           TypeDefinition::Union(union) => {
@@ -1574,6 +1592,7 @@ impl Lowering<'_, '_, '_> {
             if let Some(values) = enumeration.enum_values_definition() {
               shape.enum_values = values.enum_value_definitions();
             }
+            shape.default = enumeration.default_value();
             Some(shape)
           }
           TypeDefinition::InputObject(input) => {
@@ -1842,6 +1861,19 @@ impl Lowering<'_, '_, '_> {
       if self.builder.names_refused() {
         return;
       }
+      if let Some(default) = field.default_value() {
+        let Some(tree) = self.value(site, default.value()) else {
+          return;
+        };
+        self.values.defaults.insert(member, tree);
+        self.values.has_field_defaults = true;
+        if site
+          .owner
+          .is_some_and(|def| self.builder.type_param_count(def) > 0)
+        {
+          self.values.has_generic_defaults = true;
+        }
+      }
       self.member_applications(site, member, field.directives());
       if self.builder.names_refused() {
         return;
@@ -1892,6 +1924,12 @@ impl Lowering<'_, '_, '_> {
         return;
       };
       self.values.defaults.insert(member, tree);
+      if site
+        .owner
+        .is_some_and(|def| self.builder.type_param_count(def) > 0)
+      {
+        self.values.has_generic_defaults = true;
+      }
     }
     self.member_applications(site, member, value.directives());
   }
@@ -2289,39 +2327,31 @@ impl Lowering<'_, '_, '_> {
           }
         }
         ConstInputValue::Enum(path) => {
-          let path = path.source();
-          let written = self.written_path(path);
-          if self.builder.names_refused() {
-            return None;
-          }
-          // `PathRoot` is `#[non_exhaustive]`: a root of a kind lowering does not know is reported,
-          // and the path is kept without it.
-          if written.is_none() {
-            self.unknown(source, span);
-          }
-          let start = resolve::root(path, site.source);
-          let param = match (start, path.segments().first()) {
-            (resolve::Root::Relative, Some(first)) => {
-              resolve::param(site.params, first.source().as_ref())
-            }
-            _ => None,
-          };
-          let spans = path.segments().iter().map(|name: &Name<S>| *name.as_span());
-          RawKind::Path(self.values.push_path(
-            written,
-            start,
-            param,
-            self.segments.iter().copied().zip(spans),
-          ))
+          let path_idx = self.lower_raw_path(site, path.source(), span)?;
+          RawKind::Path(path_idx)
         }
         ConstInputValue::Null(_) => RawKind::Null,
         ConstInputValue::Char(ch) => RawKind::Char(ch.value().value()),
-        // A typed form is a value lowering does not read yet: reported once for the source,
-        // at the form, and lowered as one refused node whatever it holds. What it holds is not in
-        // the model, so `held` answers none for it and nothing of it is entered.
-        ConstInputValue::TypedObject(_) | ConstInputValue::Typed(_) => {
-          self.unknown(source, raw_span);
-          RawKind::Refused
+        ConstInputValue::Typed(typed) => {
+          let raw_type = self.lower_raw_type_path(site, typed.ty())?;
+          self.values.has_typed_forms = true;
+          RawKind::Typed(raw_type)
+        }
+        ConstInputValue::TypedObject(typed) => {
+          let raw_type = self.lower_raw_type_path(site, typed.ty())?;
+          self.values.has_typed_forms = true;
+          let first = dense(self.values.fields.len());
+          for field in typed.fields() {
+            let name = field.name();
+            let spelled = String::from_utf8_lossy(name.source().as_ref());
+            let found = self.builder.find(spelled.as_bytes());
+            self.values.fields.push(RawField {
+              name: found,
+              at: *name.as_span(),
+            });
+          }
+          let idx = self.values.push_typed_object(raw_type, first);
+          RawKind::TypedObject(idx)
         }
         // `Block`, `Paren`, and `Expression` were handled above.
         ConstInputValue::Block(_) | ConstInputValue::Paren(_) | ConstInputValue::Expression(_) => {
@@ -2399,6 +2429,16 @@ impl Lowering<'_, '_, '_> {
             pending.push(Read::Enter(field.value(), child_ctx));
           }
         }
+        ConstInputValue::Typed(typed) => {
+          pending.push(Read::Leave(at));
+          pending.push(Read::Enter(typed.value(), child_ctx));
+        }
+        ConstInputValue::TypedObject(typed) => {
+          pending.push(Read::Leave(at));
+          for field in typed.fields().iter().rev() {
+            pending.push(Read::Enter(field.value(), child_ctx));
+          }
+        }
         ConstInputValue::Boolean(_)
         | ConstInputValue::String(_)
         | ConstInputValue::Bytes(_)
@@ -2408,8 +2448,6 @@ impl Lowering<'_, '_, '_> {
         | ConstInputValue::Enum(_)
         | ConstInputValue::Null(_)
         | ConstInputValue::Char(_)
-        | ConstInputValue::TypedObject(_)
-        | ConstInputValue::Typed(_)
         | ConstInputValue::Block(_)
         | ConstInputValue::Paren(_)
         | ConstInputValue::Expression(_) => {}
@@ -2422,7 +2460,101 @@ impl Lowering<'_, '_, '_> {
         "a value reads exactly the literals it was charged for"
       );
     }
-    Some(self.values.push_tree(root, source, site.module))
+    Some(self.values.push_tree(root, source, site.module, site.owner))
+  }
+
+  /// Interns `path` into `self.values.paths`, checking for unknown roots and type parameters in
+  /// scope. Returns `None` if the name arena refused a segment.
+  fn lower_raw_path<S: AsRef<[u8]>>(
+    &mut self,
+    site: Site<'_>,
+    path: &Path<S>,
+    span: SimpleSpan,
+  ) -> Option<u32> {
+    let written = self.written_path(path);
+    if self.builder.names_refused() {
+      return None;
+    }
+    // `PathRoot` is `#[non_exhaustive]`: a root of a kind lowering does not know is reported,
+    // and the path is kept without it.
+    if written.is_none() {
+      self.unknown(site.source.get(), span);
+    }
+    let start = resolve::root(path, site.source);
+    let param = match (start, path.segments().first()) {
+      (resolve::Root::Relative, Some(first)) => {
+        resolve::param(site.params, first.source().as_ref())
+      }
+      _ => None,
+    };
+    let spans = path.segments().iter().map(|name: &Name<S>| *name.as_span());
+    Some(self.values.push_path(
+      written,
+      start,
+      param,
+      self.segments.iter().copied().zip(spans),
+    ))
+  }
+
+  /// Lowers a typed form's `TypePath` (and any nested type arguments) flat in pre-order into
+  /// `self.values.raw_types`, checking `Limits::max_type_wrappers` on each type argument.
+  fn lower_raw_type_path<S: AsRef<[u8]>>(
+    &mut self,
+    site: Site<'_>,
+    type_path: &TypePath<S>,
+  ) -> Option<u32> {
+    let path = type_path.path();
+    let path_idx = self.lower_raw_path(site, path, *type_path.span())?;
+    let root = self.values.push_raw_type(
+      RawTypeKind::Path(path_idx),
+      false,
+      *type_path.span(),
+      *path.span(),
+    );
+    let Some(generics) = type_path.type_generics() else {
+      return Some(root);
+    };
+    let mut pending: Vec<PendingRawType<'_, S>> = Vec::with_capacity(generics.params().len() + 1);
+    pending.push(PendingRawType::Leave(root));
+    for arg in generics.params().iter().rev() {
+      pending.push(PendingRawType::Enter(arg, true));
+    }
+    while let Some(step) = pending.pop() {
+      match step {
+        PendingRawType::Leave(at) => self.values.close_raw_type(at),
+        PendingRawType::Enter(ty, is_root) => {
+          if is_root {
+            self.past_wrappers(site, ty);
+          }
+          match ty {
+            Type::List(list) => {
+              let at =
+                self
+                  .values
+                  .push_raw_type(RawTypeKind::List, ty.required(), *ty.span(), *ty.span());
+              pending.push(PendingRawType::Leave(at));
+              pending.push(PendingRawType::Enter(list.ty(), false));
+            }
+            Type::Path(path) => {
+              let path_idx = self.lower_raw_path(site, path.path(), *ty.span())?;
+              let at = self.values.push_raw_type(
+                RawTypeKind::Path(path_idx),
+                ty.required(),
+                *ty.span(),
+                *path.path().span(),
+              );
+              if let Some(generics) = path.type_generics() {
+                pending.push(PendingRawType::Leave(at));
+                for arg in generics.params().iter().rev() {
+                  pending.push(PendingRawType::Enter(arg, true));
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    Some(root)
   }
 
   /// The tree of `value`, written where `site` says, whose literals are more than the `left` that
@@ -2445,7 +2577,9 @@ impl Lowering<'_, '_, '_> {
         .help("raise the limit with `Limits::with_max_values`, or write smaller values")
         .build(),
     );
-    self.values.push_refused(span, source, site.module)
+    self
+      .values
+      .push_refused(span, source, site.module, site.owner)
   }
 
   /// The id of the next direct member of the definition the second walk is in.
@@ -3289,6 +3423,7 @@ fn shape_of<'d, S>(
     fields: &[],
     input_values: &[],
     enum_values: &[],
+    default: None,
   }
 }
 
@@ -3646,6 +3781,11 @@ fn held<S>(value: &ConstInputValue<S>, index: usize) -> Option<&ConstInputValue<
       let field = object.fields().get(index)?;
       Some(field.value())
     }
+    ConstInputValue::Typed(typed) => (index == 0).then(|| typed.value()),
+    ConstInputValue::TypedObject(typed) => {
+      let field = typed.fields().get(index)?;
+      Some(field.value())
+    }
     ConstInputValue::Boolean(_)
     | ConstInputValue::String(_)
     | ConstInputValue::Float(_)
@@ -3653,8 +3793,6 @@ fn held<S>(value: &ConstInputValue<S>, index: usize) -> Option<&ConstInputValue<
     | ConstInputValue::Enum(_)
     | ConstInputValue::Null(_)
     | ConstInputValue::Char(_)
-    | ConstInputValue::TypedObject(_)
-    | ConstInputValue::Typed(_)
     | ConstInputValue::Block(_)
     | ConstInputValue::Paren(_)
     | ConstInputValue::Bytes(_)

@@ -136,7 +136,7 @@ use super::{
   Checked, CoerceStop, Coercion, CountKey, OmittedArgument, Owed, OwedValue, Recorded, UnfitRow,
 };
 use crate::graphqlx::{
-  code::schema,
+  code::{DiagnosticKind, schema},
   diagnostic::{DefName, Diagnostic, Excerpt, Message},
   id::{ApplicationId, DefId, MemberId, PoolRange, Sym, TyId, TypeExprId, dense},
   model::{Applied, DefKind, Occurrence, Resolution, Shape, Written, WrittenParam},
@@ -316,6 +316,10 @@ impl Coercion<'_, '_, '_> {
         continue;
       };
       self.root(&mut closure, &mut roots, at, def, ty, written);
+    }
+    for index in 0..self.bare_instantiations.len() {
+      let (at, def, ty) = self.bare_instantiations[index];
+      self.root(&mut closure, &mut roots, at, def, ty, 0);
     }
     if roots.list.is_empty() {
       return closure;
@@ -1193,6 +1197,10 @@ impl Coercion<'_, '_, '_> {
       };
       self.report_derived(closure, &blamed, confirmed, at, def, ty);
     }
+    for index in 0..self.bare_instantiations.len() {
+      let (at, def, ty) = self.bare_instantiations[index];
+      self.report_derived(closure, &blamed, confirmed, at, def, ty);
+    }
   }
 
   /// The verdict of `ty`, the nullable form of an instantiation of `def` the closure derives: made
@@ -1241,6 +1249,7 @@ impl Coercion<'_, '_, '_> {
     self.owned_counts.contains(&CountKey {
       tree,
       ty: Some(unfit.ty),
+      env: unfit.env,
     })
   }
 
@@ -1411,12 +1420,65 @@ impl Coercion<'_, '_, '_> {
     let derives = self.place_location(place);
     match recorded.owed {
       Owed::Value(OwedValue { tree, site }) => {
+        let key = CountKey {
+          tree,
+          ty: Some(unfit.ty),
+          env: unfit.env,
+        };
+        if self.defaults.interim_counts.contains(&key) {
+          self.unknown_interim(at);
+          return;
+        }
         let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
           return;
         };
         let Some(node) = self.raw.nodes.get(root as usize).copied() else {
           return;
         };
+        if let Some(hit) = self.defaults.missing_defaults.get(&key).copied() {
+          let kind = DiagnosticKind::MissingDefault;
+          let message = match hit.field {
+            Some(field) => {
+              let field_name: &[u8] = match self.builder.member_name(field) {
+                Some(sym) => self.builder.spelling(sym),
+                None => b"",
+              };
+              format!(
+                "{used} with type arguments that derive an instantiation of `{}` under which `{}`, a \
+                 value it holds, leaves out `{}` of `{}`, which has no default",
+                DefName::of(self.builder, def),
+                Excerpt(self.raw.text(source, node.span)),
+                Excerpt(field_name),
+                Excerpt(self.builder.def_name(hit.def))
+              )
+            }
+            None => format!(
+              "{used} with type arguments that derive an instantiation of `{}` under which `{}`, a \
+               value it holds, needs the default of `{}`, which has none",
+              DefName::of(self.builder, def),
+              Excerpt(self.raw.text(source, node.span)),
+              Excerpt(self.builder.def_name(hit.def))
+            ),
+          };
+          let help =
+            self.missing_default_help(hit.root_default, hit.field, hit.def, hit.missing_node);
+          let mut report = Diagnostic::builder(kind.code(), at)
+            .severity(kind.severity())
+            .message(message)
+            .primary_label(kind.title());
+          if let Some(derives) = derives {
+            report = report.label(derives, DERIVES);
+          }
+          report = report.label(Location::new(source, node.span), "this value");
+          if let Some(field) = hit.field
+            && let Some(declared) = self.builder.member_location(field)
+            && !declared.is_entire()
+          {
+            report = report.label(declared, "this field has no default");
+          }
+          self.reporter.report(report.help(help).build());
+          return;
+        }
         let message = format!(
           "{used} with type arguments that derive an instantiation of `{}` under which `{}`, a \
            value it holds, does not fit the type it takes",
@@ -1431,10 +1493,7 @@ impl Coercion<'_, '_, '_> {
           report = report.label(derives, DERIVES);
         }
         report = report.label(Location::new(source, node.span), "this value");
-        if let Some(help) = self.suffixed_mismatch_help(CountKey {
-          tree,
-          ty: Some(unfit.ty),
-        }) {
+        if let Some(help) = self.suffixed_mismatch_help(key) {
           report = report.help(help);
         }
         self.reporter.report(report.build());

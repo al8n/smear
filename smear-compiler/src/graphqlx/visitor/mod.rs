@@ -67,8 +67,12 @@ impl Packages {
 pub enum Site {
   /// A member's type: a field's, an argument's or an input field's.
   MemberType,
-  /// A member's default value: an argument's or an input field's.
+  /// A member's default value: a field's, an argument's or an input field's.
   Default,
+  /// A definition's own default value: an enum's, a scalar's, an interface's or a union's.
+  TypeDefault,
+  /// The type a typed form writes around a value: the `Url` of `Url("…")`.
+  ValueType,
   /// An entry of a definition's `implements`.
   Implements,
   /// A member of a union.

@@ -316,7 +316,7 @@ fn def_grows_agrees_with_the_opt_in_rule_on_every_definition_of_the_corpus() {
 #[test]
 fn a_failure_only_a_substitution_derives_is_reported_at_the_written_occurrence() {
   let text = "type Query {\n  f(o: Outer<String>): Int\n  g(o: Outer<String>!): Int\n}\n\
-              input Box<T> {\n  v: T = 1\n}\ninput Outer<U> {\n  b: Box<U>\n}\n";
+              input Box<T = Int> {\n  v: T = 1\n}\ninput Outer<U> {\n  b: Box<U>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let nullable = at(schema, text, "Outer<String>", 0);
@@ -341,7 +341,7 @@ fn a_failure_only_a_substitution_derives_is_reported_at_the_written_occurrence()
   let model = analysis.model();
   assert!(model.instantiations(type_def(model, "Box")).is_empty());
 
-  let fits = "type Query {\n  f(o: Outer<Int>): Int\n}\ninput Box<T> {\n  v: T = 1\n}\n\
+  let fits = "type Query {\n  f(o: Outer<Int>): Int\n}\ninput Box<T = Int> {\n  v: T = 1\n}\n\
               input Outer<U> {\n  b: Box<U>\n}\n";
   quiet(&analyze_text(fits, &Limits::new()));
 }
@@ -352,7 +352,7 @@ fn a_failure_only_a_substitution_derives_is_reported_at_the_written_occurrence()
 /// arguments are not read.
 #[test]
 fn a_failure_only_a_fill_derives_is_reported_at_the_written_occurrence() {
-  let text = "type Query {\n  f(c: Conn<String>): Int\n}\ninput Edge<N> {\n  v: N = 1\n}\n\
+  let text = "type Query {\n  f(c: Conn<String>): Int\n}\ninput Edge<N = Int> {\n  v: N = 1\n}\n\
               input Conn<N, E = Edge<N>> {\n  n: N\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -376,13 +376,13 @@ fn a_failure_only_a_fill_derives_is_reported_at_the_written_occurrence() {
 #[test]
 fn a_growing_definitions_derived_instantiation_is_not_judged() {
   let text = "type Query {\n  f(n: Nest<Int>): Int\n}\n\
-              input Nest<T> {\n  v: T = null\n  deeper: Nest<[T]!>\n}\n";
+              input Nest<T = Int> {\n  v: T = null\n  deeper: Nest<[T]!>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   quiet(&analysis);
   let model = analysis.model();
   assert!(model.def(type_def(model, "Nest")).grows());
 
-  let text = "type Query {\n  f(n: Nest<Int>): Int\n}\ninput Box<T> {\n  v: T = \"s\"\n}\n\
+  let text = "type Query {\n  f(n: Nest<Int>): Int\n}\ninput Box<T = String> {\n  v: T = \"s\"\n}\n\
               input Nest<T> {\n  b: Box<T>\n  deeper: Nest<[T]>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -411,7 +411,7 @@ fn a_growing_definitions_derived_instantiation_is_not_judged() {
 fn the_closure_stops_at_max_instantiations_with_one_resource_limit() {
   let text = "type Query {\n  f(a: A1<Int>): Int\n  g(a: A1<Int>): Int\n}\n\
               input A1<T> {\n  n: A2<[T]>\n}\ninput A2<T> {\n  n: A3<[T]>\n}\n\
-              input A3<T> {\n  n: A4<[T]>\n}\ninput A4<T> {\n  v: T = 1\n}\n";
+              input A3<T> {\n  n: A4<[T]>\n}\ninput A4<T = Int> {\n  v: T = 1\n}\n";
   quiet(&analyze_text(text, &Limits::new()));
   let least = (0..64_u32)
     .find(|&bound: &u32| analyze_text(text, &Limits::new().with_max_instantiations(bound)).is_ok())
@@ -505,7 +505,7 @@ fn an_argument_a_derived_instantiation_makes_required_is_refused_at_the_written_
 /// Refuses a closure that starts from type occurrences alone.
 #[test]
 fn an_application_reports_what_its_directives_instantiation_derives() {
-  let text = "type Query @w<String> {\n  x: Int\n}\ninput Box<T> {\n  v: T = 1\n}\n\
+  let text = "type Query @w<String> {\n  x: Int\n}\ninput Box<T = Int> {\n  v: T = 1\n}\n\
               directive @w<T>(a: Box<T>) on OBJECT\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -532,7 +532,7 @@ fn an_application_reports_what_its_directives_instantiation_derives() {
 #[test]
 fn a_derived_instantiation_a_supplied_package_writes_is_judged_where_it_is_written() {
   let text = "type Query {\n  f(o: Outer<String>, b: Box<String>): Int\n}\n\
-              input Box<T> {\n  v: T = 1\n}\ninput Outer<U> {\n  b: Box<U>\n}\n";
+              input Box<T = Int> {\n  v: T = 1\n}\ninput Outer<U> {\n  b: Box<U>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, text, "Box<String>", 0);
@@ -548,8 +548,8 @@ fn a_derived_instantiation_a_supplied_package_writes_is_judged_where_it_is_writt
 /// `Box<String>` it derives is not reported too. Refuses a report for each failing instantiation.
 #[test]
 fn a_written_instantiation_whose_own_values_fail_reports_them_alone() {
-  let text = "type Query {\n  f(o: Outer<String>): Int\n}\ninput Box<T> {\n  v: T = 1\n}\n\
-              input Outer<U> {\n  u: U = 2\n  b: Box<U>\n}\n";
+  let text = "type Query {\n  f(o: Outer<String>): Int\n}\ninput Box<T = Int> {\n  v: T = 1\n}\n\
+              input Outer<U = Int> {\n  u: U = 2\n  b: Box<U>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let occurrence = at(schema, text, "Outer<String>", 0);
@@ -568,7 +568,7 @@ fn a_written_instantiation_whose_own_values_fail_reports_them_alone() {
 /// Refuses a second report of one mistake, and a check that ends at a row it passes over.
 #[test]
 fn a_value_a_literal_reported_is_passed_over_where_it_is_derived() {
-  let text = "type Query {\n  x: Int\n}\ninput Box<U> {\n  v: U = 1\n  w: U = true\n}\n\
+  let text = "type Query {\n  x: Int\n}\nscalar Any\ninput Box<U = Any> {\n  v: U = 1\n  w: U = true\n}\n\
               input Wrap<W> {\n  b: Box<W>\n}\n\
               input H {\n  h: Wrap<String> = { b: { w: \"s\" } }\n}\n";
   let analysis = analyze_text(text, &Limits::new());
@@ -637,7 +637,7 @@ fn a_null_for_an_argument_a_collections_element_makes_required_derives_nothing()
 /// pruning that follows open types alone.
 #[test]
 fn a_closed_instantiation_a_default_fills_is_derived() {
-  let text = "type Query {\n  f(d: D<String>): Int\n}\ninput Edge<N> {\n  v: N = \"s\"\n}\n\
+  let text = "type Query {\n  f(d: D<String>): Int\n}\ninput Edge<N = String> {\n  v: N = \"s\"\n}\n\
               input Conn<A, B, E = Edge<A>> {\n  b: B\n  e: E\n}\n\
               input D<T> {\n  c: Conn<Int, T>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
@@ -668,7 +668,7 @@ fn a_closed_instantiation_a_default_fills_is_derived() {
 #[test]
 fn the_closure_stops_at_max_value_steps_and_judges_what_it_derived() {
   let text = "type Query {\n  f(a: A1<Int>): Int\n  g(a: A1<Int>): Int\n}\n\
-              input Bad<T> {\n  v: T = \"s\"\n}\ninput A1<T> {\n  b: Bad<T>\n  n: A2<[T]>\n}\n\
+              input Bad<T = String> {\n  v: T = \"s\"\n}\ninput A1<T> {\n  b: Bad<T>\n  n: A2<[T]>\n}\n\
               input A2<T> {\n  b: Bad<T>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -711,7 +711,7 @@ fn the_closure_stops_at_max_value_steps_and_judges_what_it_derived() {
 #[test]
 fn the_closure_stops_at_max_generic_depth_and_judges_what_it_derived() {
   let text = "type Query {\n  f(a: A1<Int>): Int\n  g(a: A1<Int>): Int\n}\n\
-              input Bad<T> {\n  v: T = \"s\"\n}\ninput A1<T> {\n  b: Bad<T>\n  n: A2<[T]>\n}\n\
+              input Bad<T = String> {\n  v: T = \"s\"\n}\ninput A1<T> {\n  b: Bad<T>\n  n: A2<[T]>\n}\n\
               input A2<T> {\n  n: A3<[T]>\n}\ninput A3<T> {\n  b: Bad<T>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -747,7 +747,7 @@ fn the_closure_stops_at_max_generic_depth_and_judges_what_it_derived() {
 #[test]
 fn a_stop_at_max_substitutions_is_the_fills_and_leaves_the_closure_judging() {
   let text = "type Query {\n  f(a: A1<Int>): Int\n  h(x: Fill<Int>): Int\n}\n\
-              input Bad<T> {\n  v: T = \"s\"\n}\ninput A1<T> {\n  b: Bad<T>\n}\n\
+              input Bad<T = String> {\n  v: T = \"s\"\n}\ninput A1<T> {\n  b: Bad<T>\n}\n\
               input Fill<T, U = [T]> {\n  u: U\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -772,8 +772,8 @@ fn a_stop_at_max_substitutions_is_the_fills_and_leaves_the_closure_judging() {
 /// report, at the path. Refuses a second report of one mistake.
 #[test]
 fn a_default_an_application_reported_owns_what_fails_inside_it() {
-  let text = "type Query @w<String> {\n  x: Int\n}\ninput Box<U> {\n  v: U = 1\n}\n\
-              directive @w<T>(a: Box<T> = {}) on OBJECT\n";
+  let text = "type Query @w<String> {\n  x: Int\n}\ninput Box<U = Int> {\n  v: U = 1\n}\n\
+              directive @w<T = Int>(a: Box<T> = {}) on OBJECT\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let path = named(schema, text, "@", "w", 0);
@@ -798,7 +798,7 @@ fn a_default_an_application_reported_owns_what_fails_inside_it() {
 #[test]
 fn a_stopped_expansion_keeps_what_it_derived_before_the_stop() {
   let text = "type Query {\n  f(a: A1<[Int]>): Int\n  g(a: A1<[Int]>): Int\n}\n\
-              input Bad<T> {\n  v: T = \"s\"\n}\ninput A1<T> {\n  b: Bad<T>\n  n: Deep<[[T]]>\n}\n\
+              input Bad<T = String> {\n  v: T = \"s\"\n}\ninput A1<T> {\n  b: Bad<T>\n  n: Deep<[[T]]>\n}\n\
               input Deep<T> {\n  b: Bad<T>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -840,7 +840,7 @@ fn a_stopped_expansion_keeps_what_it_derived_before_the_stop() {
 #[test]
 fn a_spent_budget_is_reported_at_the_root_whose_check_it_stopped() {
   let text = "type Query {\n  f(a: R1<Int>): Int\n  g(b: R2<Int>): Int\n}\n\
-              input Bad<T> {\n  v: T = \"s\"\n}\ninput R1<T> {\n  b: Bad<T>\n}\n\
+              input Bad<T = String> {\n  v: T = \"s\"\n}\ninput R1<T> {\n  b: Bad<T>\n}\n\
               input R2<T> {\n  b: Bad<[T]>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -878,7 +878,7 @@ fn a_spent_budget_is_reported_at_the_root_whose_check_it_stopped() {
 #[test]
 fn an_argument_written_where_a_default_could_fill_it_is_not_walked() {
   let text = "type Query {\n  f(w: Wrap<[i32]>): Int\n}\ninput Wrap<T = i32> {\n  t: T\n}\n\
-              input Unused<U> {\n  u: U = 1\n}\n";
+              input Unused<U> {\n  u: [U] = []\n}\n";
   quiet(&analyze_text(text, &Limits::new().with_max_value_steps(0)));
 }
 
@@ -888,8 +888,8 @@ fn an_argument_written_where_a_default_could_fill_it_is_not_walked() {
 /// that `@w<String>` derives pass over what it owns. Refuses a nested mistake reported twice.
 #[test]
 fn a_reported_copy_owns_the_copies_beneath_it() {
-  let text = "type Query @w<String>(a: {}) {\n  x: Int\n}\ninput Leaf<T> {\n  bad: T = 1\n}\n\
-              input Mid<T> {\n  leaf: Leaf<T> = {}\n}\ndirective @w<T>(a: Mid<T>) on OBJECT\n";
+  let text = "type Query @w<String>(a: {}) {\n  x: Int\n}\ninput Leaf<T = Int> {\n  bad: T = 1\n}\n\
+              input Mid<T = Int> {\n  leaf: Leaf<T> = {}\n}\ndirective @w<T>(a: Mid<T>) on OBJECT\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let literal = after(schema, text, "(a: ", "{}");
@@ -914,8 +914,8 @@ fn a_reported_copy_owns_the_copies_beneath_it() {
 #[test]
 fn a_reported_default_owns_what_its_count_found_though_no_copy_is_made() {
   let text = "type Query @d<Int> {\n  x: Int\n}\n\
-              directive @d<T>(a: Rec<T> = { value: \"bad\" }) on OBJECT\n\
-              input Rec<T> {\n  value: T\n  next: Rec<T> = { value: \"x\" }\n}\n";
+              directive @d<T = String>(a: Rec<T> = { value: \"bad\" }) on OBJECT\n\
+              input Rec<T = String> {\n  value: T\n  next: Rec<T> = { value: \"x\" }\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   let path = named(schema, text, "@", "d", 0);
@@ -1011,7 +1011,7 @@ fn many_occurrences_of_a_wide_type_beside_a_failure_are_read_once_each() {
 #[test]
 fn a_fill_of_a_definition_that_grows_is_not_walked() {
   let text = "type Query {\n  h: Holder<Int>\n}\n\
-              type Nest<T> {\n  next: Nest<[T]>\n  f(x: T = null): Int\n}\n\
+              type Nest<T> {\n  next: Nest<[T]>\n  f(x: [T] = null): Int\n}\n\
               type Holder<T, U = Nest<T>> {\n  v: T\n}\n";
   quiet(&analyze_text(text, &Limits::new().with_max_value_steps(0)));
   let analysis = analyze_text(text, &Limits::new());
@@ -1028,7 +1028,7 @@ fn a_fill_of_a_definition_that_grows_is_not_walked() {
 #[test]
 fn a_stopped_root_reports_its_confirmed_failure_beside_the_stop() {
   let text = "type Query {\n  p(a: Pre<[[Int]]>): Int\n  s(a: S<[[Int]]>): Int\n}\n\
-              input A<T> {\n  x: [[T]] = []\n}\ninput Bad<T> {\n  x: T = \"bad\"\n}\n\
+              input A<T> {\n  x: [[T]] = []\n}\ninput Bad<T = String> {\n  x: T = \"bad\"\n}\n\
               input Pre<T> {\n  a: A<T>\n}\n\
               input S<T> {\n  a: A<T>\n  b: Bad<T>\n  c: A<[[T]]>\n}\n";
   let analysis = analyze_text(text, &Limits::new().with_max_generic_depth(3));
@@ -1056,7 +1056,7 @@ fn a_stopped_root_reports_its_confirmed_failure_beside_the_stop() {
 fn an_application_does_not_own_another_applications_omission() {
   for (first, reported) in [("@d<Int>", true), ("@d<Int>(x: 1)", false)] {
     let text = format!(
-      "type Query {first} {{\n  o: Outer<Int>\n}}\ndirective @d<T>(x: T = \"bad\") on OBJECT\n\
+      "type Query {first} {{\n  o: Outer<Int>\n}}\ndirective @d<T = String>(x: T = \"bad\") on OBJECT\n\
        type Inner<T> @d<T> {{\n  v: T\n}}\ntype Outer<T> {{\n  i: Inner<T>\n}}\n"
     );
     let analysis = analyze_text(&text, &Limits::new());
@@ -1084,7 +1084,7 @@ fn an_application_does_not_own_another_applications_omission() {
 /// nothing more. Refuses one failed rebuild reported by two phases.
 #[test]
 fn a_rebuild_that_stops_the_closure_is_reported_once() {
-  let text = "type Query {\n  o: Outer<[[Int]]>\n}\ntype Box<T> {\n  f(x: T = null): Int\n}\n\
+  let text = "type Query {\n  o: Outer<[[Int]]>\n}\ntype Box<T = Int> {\n  f(x: T = null): Int\n}\n\
               union U<T> = Box<[[T]]> | Box<T>\ntype Outer<T> {\n  u: U<T>\n}\n";
   let analysis = analyze_text(text, &Limits::new().with_max_generic_depth(3));
   let schema = schema_file(&analysis);
@@ -1146,8 +1146,8 @@ fn many_applications_of_one_reported_default_claim_its_counts_once() {
     .map(|j: usize| format!("  x{j}: Int @d<String>\n"))
     .collect();
   let text = format!(
-    "type Query {{\n{uses}}}\ninput Rec<T> {{\n  again: Rec<T> = {{}}\n{fields}}}\n\
-     directive @d<T>(a: Rec<T> = {{}}) on FIELD_DEFINITION\n"
+    "type Query {{\n{uses}}}\ninput Rec<T = Int> {{\n  again: Rec<T> = {{}}\n{fields}}}\n\
+     directive @d<T = Int>(a: Rec<T> = {{}}) on FIELD_DEFINITION\n"
   );
   let budget = u32::try_from(16 * (M + N)).expect("a small budget");
   let analysis = analyze_text(&text, &Limits::new().with_max_value_steps(budget));
@@ -1168,7 +1168,7 @@ fn many_applications_of_one_reported_default_claim_its_counts_once() {
 /// for one stop.
 #[test]
 fn two_phases_out_of_their_own_budgets_at_one_rebuild_each_report_it() {
-  let text = "type Query {\n  u: U<Int>\n}\ntype Box<T> {\n  f(x: T = null): Int\n}\n\
+  let text = "type Query {\n  u: U<Int>\n}\ntype Box<T> {\n  f(x: [T] = null): Int\n}\n\
               union U<T> = Box<[T]>\n";
   let least = (0..256_u32)
     .find(|&steps: &u32| {
@@ -1211,8 +1211,8 @@ fn two_phases_out_of_their_own_budgets_at_one_rebuild_each_report_it() {
 /// Refuses one stopped rebuild reported twice at one occurrence.
 #[test]
 fn a_rebuild_the_written_check_reported_is_not_reported_again_by_the_closure() {
-  let text = "type Query {\n  o: Outer<i32>\n}\ntype Outer<T> {\n  f(arg: Box<T> = {}): Int\n}\n\
-              input Box<T> {\n  v: T = null\n}\n";
+  let text = "type Query {\n  o: Outer<i32>\n}\ntype Outer<T = String> {\n  f(arg: Box<T> = {}): Int\n}\n\
+              input Box<T = String> {\n  v: T = null\n}\n";
   let least = (0..64_u32)
     .find(|&bound: &u32| {
       let analysis = analyze_text(text, &Limits::new().with_max_instantiations(bound));
@@ -1281,7 +1281,7 @@ fn an_argument_of_a_field_that_implements_nothing_makes_nothing_relevant() {
 #[test]
 fn an_omitted_argument_and_the_closure_say_one_depth_stop_once() {
   let text = "type Query @d<[[Int]]> {\n  x: Int\n}\n\
-              directive @d<T>(x: Box<[T]> = {}) on OBJECT\ninput Box<V> {\n  v: V = null\n}\n";
+              directive @d<T = Int>(x: Box<[T]> = {}) on OBJECT\ninput Box<V = Int> {\n  v: V = null\n}\n";
   quiet(&analyze_text(text, &Limits::new()));
   let analysis = analyze_text(text, &Limits::new().with_max_generic_depth(3));
   let schema = schema_file(&analysis);
@@ -1303,7 +1303,7 @@ fn an_omitted_argument_and_the_closure_say_one_depth_stop_once() {
 /// `I`, says nothing more. Refuses one limit reported twice at one place.
 #[test]
 fn the_closure_and_the_implementation_check_say_one_depth_stop_once() {
-  let text = "type Query {\n  x: Int\n}\ninterface J<V> {\n  f(a: V = null): Int\n}\n\
+  let text = "type Query {\n  x: Int\n}\ninterface J<V = Int> {\n  f(a: V = null): Int\n}\n\
               interface I<T> implements J<[T]> {\n  f(a: [T] = null): Int\n}\n\
               type O implements I<[[Int]]> {\n  f(a: [[[Int]]] = null): Int\n}\n";
   let analysis = analyze_text(text, &Limits::new().with_max_generic_depth(3));
@@ -1454,7 +1454,7 @@ fn an_entry_says_each_kind_of_stop_its_checks_meet() {
 /// default limits it is, at `Outer<[i32]>`. Refuses a report that walks a stopped rebuild's parts.
 #[test]
 fn what_a_stopped_rebuild_built_in_part_is_not_judged() {
-  let text = "type Query {\n  f(a: Outer<[i32]>): Int\n}\ninput Bad<U> {\n  v: U = \"text\"\n}\n\
+  let text = "type Query {\n  f(a: Outer<[i32]>): Int\n}\ninput Bad<U = String> {\n  v: U = \"text\"\n}\n\
               input Envelope<E> {\n  e: E\n}\ninput Outer<T> {\n  x: Envelope<Bad<T>>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
@@ -1487,7 +1487,7 @@ fn what_a_stopped_rebuild_built_in_part_is_not_judged() {
 #[test]
 fn a_default_its_declaration_refuses_is_not_reported_through_a_derived_instantiation() {
   let text = "type Query {\n  f(w: Wrap<Int>): Int\n}\ninput In<T> {\n  a: T! = null\n}\n\
-              input Outer<T> {\n  i: In<T> = {}\n}\ninput Wrap<T> {\n  o: Outer<T>\n}\n";
+              input Outer<T = Int> {\n  i: In<T> = {}\n}\ninput Wrap<T> {\n  o: Outer<T>\n}\n";
   let analysis = analyze_text(text, &Limits::new());
   let schema = schema_file(&analysis);
   assert_eq!(
@@ -1654,7 +1654,7 @@ fn an_orphan_changes_nothing_in_the_dependency(theirs: &str, ours: &str, orphan:
 fn an_orphan_field_with_an_argument_derives_nothing_in_the_dependency() {
   an_orphan_changes_nothing_in_the_dependency(
     "type Box<T> {\n  v: T\n}\ntype Holder {\n  b: Box<Int>\n}\n",
-    "type Query {\n  x: Int\n}\ninput Bad<U> {\n  v: U = \"text\"\n}\n",
+    "type Query {\n  x: Int\n}\ninput Bad<U = String> {\n  v: U = \"text\"\n}\n",
     "extend type ^::dep::Box<T> {\n  extra(arg: Bad<T>): Int\n}\n",
   );
 }
@@ -1666,7 +1666,7 @@ fn an_orphan_field_with_an_argument_derives_nothing_in_the_dependency() {
 fn an_orphan_implements_entry_derives_nothing_in_the_dependency() {
   an_orphan_changes_nothing_in_the_dependency(
     "type Box<T> {\n  v: T\n}\ntype Holder {\n  b: Box<Boolean>\n}\n",
-    "type Query {\n  x: Int\n}\ninterface I<X> {\n  f(arg: X = 0): Int\n}\n",
+    "type Query {\n  x: Int\n}\ninterface I<X = Int> {\n  f(arg: X = 0): Int\n}\n",
     "extend type ^::dep::Box<T> implements I<T>\n",
   );
 }
@@ -1678,7 +1678,7 @@ fn an_orphan_implements_entry_derives_nothing_in_the_dependency() {
 fn an_orphan_application_on_a_type_derives_nothing_in_the_dependency() {
   an_orphan_changes_nothing_in_the_dependency(
     "type Box<T> {\n  v: T\n}\ntype Holder {\n  b: Box<Int>\n}\n",
-    "type Query {\n  x: Int\n}\ninput Bad<U> {\n  v: U = \"text\"\n}\n\
+    "type Query {\n  x: Int\n}\ninput Bad<U = String> {\n  v: U = \"text\"\n}\n\
      directive @d<X>(v: Bad<X>) on OBJECT\n",
     "extend type ^::dep::Box<T> @d<T>\n",
   );
@@ -1691,7 +1691,7 @@ fn an_orphan_application_on_a_type_derives_nothing_in_the_dependency() {
 fn an_orphan_application_on_a_field_derives_nothing_in_the_dependency() {
   an_orphan_changes_nothing_in_the_dependency(
     "type Box<T> {\n  v: T\n}\ntype Holder {\n  b: Box<Int>\n}\n",
-    "type Query {\n  x: Int\n}\ninput Bad<U> {\n  v: U = \"text\"\n}\n\
+    "type Query {\n  x: Int\n}\ninput Bad<U = String> {\n  v: U = \"text\"\n}\n\
      directive @d<X>(v: Bad<X>) on FIELD_DEFINITION\n",
     "extend type ^::dep::Box<T> {\n  extra: Int @d<T>\n}\n",
   );
@@ -1704,7 +1704,7 @@ fn an_orphan_application_on_a_field_derives_nothing_in_the_dependency() {
 /// value recorded under the definition the contribution extends.
 #[test]
 fn an_orphan_fields_argument_default_is_judged_at_no_instantiation() {
-  let theirs = "type Box<T> {\n  v: T\n}\ntype Holder {\n  b: Box<Int>\n}\n";
+  let theirs = "type Box<T = String> {\n  v: T\n}\ntype Holder {\n  b: Box<Int>\n}\n";
   let ours = "type Query {\n  x: Int\n}\n";
   an_orphan_changes_nothing_in_the_dependency(
     theirs,
@@ -1790,7 +1790,7 @@ fn a_refused_defaults_copy_is_reported_at_the_literal_whatever_is_written() {
 /// the growth graph.
 #[test]
 fn an_orphan_implements_entry_grows_nothing_in_the_dependency() {
-  let theirs = "interface I<T> {\n  f(x: T = 0): Int\n}\ntype Wrap<T> {\n  i: I<T>\n}\n\
+  let theirs = "interface I<T = Int> {\n  f(x: T = 0): Int\n}\ntype Wrap<T> {\n  i: I<T>\n}\n\
                 type Holder {\n  w: Wrap<Boolean>\n}\n";
   let ours = "type Query {\n  x: Int\n}\ninterface Loop<X> {\n  item: ^::dep::I<X>\n}\n";
   let orphan = "extend interface ^::dep::I<T> implements Loop<[T]>\n";
@@ -1819,7 +1819,7 @@ fn an_orphan_implements_entry_grows_nothing_in_the_dependency() {
 /// at `HashSet<Int>`. Refuses an accepted application on a built-in left out of the closure.
 #[test]
 fn the_root_packages_application_on_a_generic_built_in_is_still_expanded() {
-  let text = "type Query {\n  f(s: HashSet<Int>): Int\n}\ninput Wrap<W> {\n  w: W = \"s\"\n}\n\
+  let text = "type Query {\n  f(s: HashSet<Int>): Int\n}\ninput Wrap<W = String> {\n  w: W = \"s\"\n}\n\
               directive @tag<X>(value: X, extra: Wrap<X>) on SCALAR\n\
               extend scalar HashSet<U> @tag<U>(value: 1)\n";
   let analysis = analyze_text(text, &Limits::new());

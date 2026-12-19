@@ -25,11 +25,10 @@
 //! values and `use` groups are walked with explicit stacks.
 //!
 //! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
-//! also where a form with no meaning yet is found: a definition's or a field's default, a union
-//! member that is a list or written with `!`, and a typed form among the values. The
-//! first of an item's, by where it starts, is what
-//! [`Widths::interim`] answers, so that the walk reports it where it is written whether or not the
-//! item's extension finds its target, or its schema definition gives the schema anything.
+//! also where a form with no meaning yet is found: a union's default, and a union member that is a
+//! list or written with `!`. The first of an item's, by where it starts, is what [`Widths::interim`]
+//! answers, so that the walk reports it where it is written whether or not the item's extension
+//! finds its target, or its schema definition gives the schema anything.
 
 use std::{
   collections::{BTreeMap, btree_map::Entry},
@@ -167,7 +166,7 @@ impl<'p> Widths<'p> {
           self.directives(scalar.directives());
           self.clause(scalar.where_clause());
           if let Some(default) = scalar.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Object(object) => {
@@ -188,7 +187,7 @@ impl<'p> Widths<'p> {
             self.fields(fields.target().field_definitions());
           }
           if let Some(default) = interface.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Union(union) => {
@@ -215,7 +214,7 @@ impl<'p> Widths<'p> {
             }
           }
           if let Some(default) = enumeration.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::InputObject(input) => {
@@ -433,9 +432,8 @@ impl<'p> Widths<'p> {
   }
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
-  /// `TypeRef` argument's does, a suffixed number's suffix writes its primitive width, and a shift
-  /// operator writes `u32` for its right operand's position. A typed form has no meaning yet: it
-  /// is noted, and nothing it holds is read.
+  /// `TypeRef` argument's or a typed form's does, a suffixed number's suffix writes its primitive
+  /// width, and a shift operator writes `u32` for its right operand's position.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
     enum Step<'v, S> {
       Value(&'v ConstInputValue<S>),
@@ -471,7 +469,16 @@ impl<'p> Widths<'p> {
             }
           }
         }
-        ConstInputValue::TypedObject(_) | ConstInputValue::Typed(_) => self.form(*value.as_span()),
+        ConstInputValue::TypedObject(typed) => {
+          self.type_path(typed.ty());
+          for field in typed.fields().iter().rev() {
+            stack.push(Step::Value(field.value()));
+          }
+        }
+        ConstInputValue::Typed(typed) => {
+          self.type_path(typed.ty());
+          stack.push(Step::Value(typed.value()));
+        }
         ConstInputValue::Block(block) => stack.push(Step::Value(block.value())),
         ConstInputValue::Paren(paren) => stack.push(Step::Value(paren.value())),
         ConstInputValue::Expression(expr) => {
@@ -557,8 +564,7 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Reads fields: each one's arguments, type and directives. A field's default has no meaning
-  /// yet: it is noted, and nothing of it is read.
+  /// Reads fields: each one's arguments, type, default and directives.
   fn fields<S: AsRef<[u8]>>(&mut self, fields: &[FieldDefinition<S>]) {
     for field in fields {
       if let Some(arguments) = field.arguments_definition() {
@@ -566,7 +572,7 @@ impl<'p> Widths<'p> {
       }
       self.ty(field.ty());
       if let Some(default) = field.default_value() {
-        self.form(*default.span());
+        self.value(default.value());
       }
       self.directives(field.directives());
     }

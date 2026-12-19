@@ -1715,7 +1715,7 @@ fn zero_recursion_2_pow_17_chain_on_2mib_thread() {
 #[test]
 fn generic_instantiations_written_derived_and_dc24() {
   let ok = "\
-    input Box<T> { x: T = const { 1 + 2 } }\n\
+    input Box<T = u8> { x: T = const { 1 + 2 } }\n\
     type Query { f(b: Box<u8>): Int }\n";
   let r = analyze_text(ok);
   assert!(clean(&r), "{:#?}", r.diagnostics());
@@ -1735,29 +1735,29 @@ fn generic_instantiations_written_derived_and_dc24() {
   // written occurrence, labelled at the value inside the generic definition).
   assert_eq!(
     codes(&analyze_text(
-      "input Box<T> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<string>): Int }\n"
+      "input Box<T = u8> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<string>): Int }\n"
     )),
     [DEFAULT]
   );
   assert_eq!(
     codes(&analyze_text(
-      "scalar Json\ninput Box<T> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<Json>): Int }\n"
+      "scalar Json\ninput Box<T = u8> { x: T = const { 1 + 2 } }\ntype Query { f(b: Box<Json>): Int }\n"
     )),
     [DEFAULT]
   );
   assert_eq!(
     codes(&analyze_text(
-      "input Over<T> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u8>): Int }\n"
+      "input Over<T = u16> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u8>): Int }\n"
     )),
     [DEFAULT]
   );
   assert!(clean(&analyze_text(
-    "input Over<T> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u16>): Int }\n"
+    "input Over<T = u16> { x: T = const { 200 + 200 } }\ntype Query { f(b: Over<u16>): Int }\n"
   )));
 
   // D11 derived instantiation reports at written occurrence `Wrap<string>`.
   let derived = "\
-    input Box<T> { x: T = const { 1 + 2 } }\n\
+    input Box<T = u8> { x: T = const { 1 + 2 } }\n\
     input Wrap<T> { b: Box<T> }\n\
     type Query { f(w: Wrap<string>): Int }\n";
   let r = analyze_text(derived);
@@ -1767,17 +1767,17 @@ fn generic_instantiations_written_derived_and_dc24() {
     at(schema_file(&r), derived, "Wrap<string>", 0)
   );
 
-  // `max_expression_steps` exhaustion at instantiation reports `resource-limit`.
+  // `max_expression_steps` exhaustion at default check and instantiation reports `resource-limit`.
   let r = analyze_opts(
     ok,
     &Limits::new().with_max_expression_steps(0),
     &Options::new(),
   );
-  assert_eq!(codes(&r), [LIMIT]);
+  assert_eq!(codes(&r), [LIMIT, LIMIT]);
 
   // Filling an omitted generic default copies the computed expression value cleanly.
   let fill = "\
-    input Box<T> { x: T = const { 1 + 2 } }\n\
+    input Box<T = u8> { x: T = const { 1 + 2 } }\n\
     input Use { b: Box<u8> = {} }\n\
     type Query { ok: Int }\n";
   let r = analyze_text(fill);
