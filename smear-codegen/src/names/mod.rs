@@ -286,10 +286,6 @@ impl Names {
   }
 
   /// Whether `def`'s item needs `#[allow(non_camel_case_types)]`.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C1, C2b and C3 read the camel allow")
-  )]
   #[inline]
   pub(crate) fn camel_allow(&self, id: DefId) -> bool {
     self.camel_allows.contains(&id)

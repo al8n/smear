@@ -77,6 +77,7 @@ mod facts;
 mod generator;
 mod items;
 mod keyword;
+mod kinds;
 mod names;
 mod options;
 mod print;

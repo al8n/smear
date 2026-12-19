@@ -1,0 +1,336 @@
+use quote::ToTokens;
+use smear_compiler::graphqlx::{Def, DiagnosticKind as SmearKind, schema};
+use syn::{ImplItem, Item, ItemEnum, ItemImpl, Meta, parse_quote};
+use tokora::diagnostic::Diagnose;
+
+use crate::{
+  CodegenOptions, Derives, DiagnosticKind, GenCx, Generator, Items,
+  kinds::enumeration::ORDERED_DOC,
+  test_support::{analyze, generate, generate_with},
+};
+
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+/// Emits enums while leaving objects empty so B-tree keying tests run independently of object
+/// emission.
+struct EnumsOnly(CodegenOptions);
+
+impl Generator for EnumsOnly {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn object(&self, _cx: &mut GenCx<'_, '_>, _def: Def<'_>) -> Items {
+    Items::new()
+  }
+}
+
+fn generate_parsed<G: Generator>(generator: &G, text: &str) -> syn::File {
+  let analysis = analyze(&[("schema.graphqlx", text)]);
+  let output = generate_with(generator, &analysis);
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  syn::parse_file(file).expect("generated Rust parses")
+}
+
+fn app_items(file: &syn::File) -> &[Item] {
+  file
+    .items
+    .iter()
+    .find_map(|item| match item {
+      Item::Mod(m) if m.ident == "app" => m.content.as_ref().map(|(_, items)| items.as_slice()),
+      _ => None,
+    })
+    .expect("`pub mod app`")
+}
+
+fn find_enum<'a>(items: &'a [Item], name: &str) -> &'a ItemEnum {
+  items
+    .iter()
+    .find_map(|item| match item {
+      Item::Enum(e) if e.ident == name => Some(e),
+      _ => None,
+    })
+    .unwrap_or_else(|| panic!("enum `{name}` not found"))
+}
+
+fn inherent_impls<'a>(items: &'a [Item], name: &str) -> Vec<&'a ItemImpl> {
+  items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == name =>
+      {
+        Some(imp)
+      }
+      _ => None,
+    })
+    .collect()
+}
+
+fn derive_names(item: &ItemEnum) -> Vec<String> {
+  let mut out = Vec::new();
+  for attr in &item.attrs {
+    if !attr.path().is_ident("derive") {
+      continue;
+    }
+    let _ = attr.parse_nested_meta(|meta| {
+      if let Some(last) = meta.path.segments.last() {
+        out.push(last.ident.to_string());
+      }
+      Ok(())
+    });
+  }
+  out
+}
+
+fn doc_lines(attrs: &[syn::Attribute]) -> Vec<String> {
+  attrs
+    .iter()
+    .filter_map(|attr| {
+      if !attr.path().is_ident("doc") {
+        return None;
+      }
+      let Meta::NameValue(nv) = &attr.meta else {
+        return None;
+      };
+      if let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(lit),
+        ..
+      }) = &nv.value
+      {
+        Some(lit.value())
+      } else {
+        None
+      }
+    })
+    .collect()
+}
+
+#[test]
+fn an_enum_is_unit_variants_with_six_derives() {
+  let file = generate_parsed(
+    &crate::Base::new(waive_query_root()),
+    "enum Status { IN_PROGRESS  DONE }\n",
+  );
+  let items = app_items(&file);
+  let status = find_enum(items, "Status");
+
+  assert!(matches!(status.vis, syn::Visibility::Public(_)));
+  let names: Vec<_> = status
+    .variants
+    .iter()
+    .map(|v| v.ident.to_string())
+    .collect();
+  assert_eq!(names, ["InProgress", "Done"]);
+  assert!(
+    status
+      .variants
+      .iter()
+      .all(|v| matches!(v.fields, syn::Fields::Unit))
+  );
+  assert_eq!(
+    derive_names(status),
+    ["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"]
+  );
+}
+
+#[test]
+fn as_str_answers_the_graphql_value_name() {
+  let file = generate_parsed(
+    &crate::Base::new(waive_query_root()),
+    "enum Status { IN_PROGRESS  DONE }\n",
+  );
+  let items = app_items(&file);
+  let as_str = inherent_impls(items, "Status")
+    .into_iter()
+    .flat_map(|imp| imp.items.iter())
+    .find_map(|item| match item {
+      ImplItem::Fn(f) if f.sig.ident == "as_str" => Some(f),
+      _ => None,
+    })
+    .expect("`as_str` method");
+
+  assert!(as_str.sig.constness.is_some(), "as_str must be const");
+  let body = as_str.block.to_token_stream().to_string();
+  assert!(body.contains("\"IN_PROGRESS\""), "{body}");
+  assert!(body.contains("\"DONE\""), "{body}");
+}
+
+#[test]
+fn the_predicates_are_const() {
+  let file = generate_parsed(
+    &crate::Base::new(waive_query_root()),
+    "enum Status { IN_PROGRESS  DONE }\n",
+  );
+  let items = app_items(&file);
+  let fns: Vec<_> = inherent_impls(items, "Status")
+    .into_iter()
+    .flat_map(|imp| imp.items.iter())
+    .filter_map(|item| match item {
+      ImplItem::Fn(f) if f.sig.ident.to_string().starts_with("is_") => Some(f),
+      _ => None,
+    })
+    .collect();
+
+  let names: Vec<_> = fns.iter().map(|f| f.sig.ident.to_string()).collect();
+  assert_eq!(names, ["is_in_progress", "is_done"]);
+  assert!(fns.iter().all(|f| f.sig.constness.is_some()));
+}
+
+#[test]
+fn an_enum_a_btree_keys_on_orders_by_declaration() {
+  let file = generate_parsed(
+    &EnumsOnly(CodegenOptions::new()),
+    "\"Primary palette.\" enum Color { RED  BLUE }\n\
+     enum Shade { LIGHT  DARK }\n\
+     enum Hue { WARM  COOL }\n\
+     type Query {\n\
+       a: BTreeMap<Color, Int>!\n\
+       b: BTreeSet<Shade>!\n\
+       c: HashMap<Hue, Int>!\n\
+     }\n",
+  );
+  let items = app_items(&file);
+  let color = find_enum(items, "Color");
+  let shade = find_enum(items, "Shade");
+  let hue = find_enum(items, "Hue");
+
+  assert_eq!(
+    derive_names(color),
+    [
+      "Debug",
+      "Clone",
+      "Copy",
+      "PartialEq",
+      "Eq",
+      "Hash",
+      "PartialOrd",
+      "Ord"
+    ]
+  );
+  assert!(
+    doc_lines(&color.attrs)
+      .iter()
+      .any(|line| line.contains(ORDERED_DOC)),
+    "{:?}",
+    doc_lines(&color.attrs)
+  );
+  assert_eq!(
+    derive_names(shade),
+    [
+      "Debug",
+      "Clone",
+      "Copy",
+      "PartialEq",
+      "Eq",
+      "Hash",
+      "PartialOrd",
+      "Ord"
+    ]
+  );
+  assert!(
+    doc_lines(&shade.attrs)
+      .iter()
+      .any(|line| line.contains(ORDERED_DOC))
+  );
+  assert_eq!(
+    derive_names(hue),
+    ["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"]
+  );
+  assert!(
+    !doc_lines(&hue.attrs)
+      .iter()
+      .any(|line| line.contains(ORDERED_DOC))
+  );
+
+  // Already-configured PartialOrd/Ord derives are merged by last segment without duplication.
+  let with_ord = CodegenOptions::new().with_derives(Derives::new().with_unit_enums([
+    parse_quote!(Debug),
+    parse_quote!(Clone),
+    parse_quote!(Copy),
+    parse_quote!(PartialEq),
+    parse_quote!(Eq),
+    parse_quote!(core::cmp::PartialOrd),
+    parse_quote!(core::cmp::Ord),
+  ]));
+  let merged_file = generate_parsed(
+    &EnumsOnly(with_ord),
+    "enum Color { RED }\ntype Query { a: BTreeMap<Color, Int>! }\n",
+  );
+  let merged_color = find_enum(app_items(&merged_file), "Color");
+  assert_eq!(
+    derive_names(merged_color)
+      .iter()
+      .filter(|d| d.as_str() == "Ord")
+      .count(),
+    1
+  );
+  assert_eq!(
+    derive_names(merged_color)
+      .iter()
+      .filter(|d| d.as_str() == "PartialOrd")
+      .count(),
+    1
+  );
+}
+
+#[test]
+fn a_downstreams_derives_replace_the_six_and_copy_decides_the_view() {
+  let options = waive_query_root()
+    .with_derives(Derives::new().with_unit_enums([parse_quote!(Debug), parse_quote!(Clone)]));
+  let file = generate_parsed(&crate::Base::new(options), "enum Color { RED }\n");
+  let items = app_items(&file);
+  let color = find_enum(items, "Color");
+
+  assert_eq!(derive_names(color), ["Debug", "Clone"]);
+  let text = file.to_token_stream().to_string();
+  assert!(text.contains("RefViewer < Color >"), "{text}");
+  assert!(!text.contains("CopyViewer < Color >"), "{text}");
+}
+
+#[test]
+fn a_deprecated_value_is_a_deprecated_variant() {
+  let file = generate_parsed(
+    &crate::Base::new(waive_query_root()),
+    "enum Status {\n\
+       ACTIVE\n\
+       OLD @deprecated(reason: \"use ACTIVE\")\n\
+     }\n",
+  );
+  let items = app_items(&file);
+  let status = find_enum(items, "Status");
+  let old = status
+    .variants
+    .iter()
+    .find(|v| v.ident == "Old")
+    .expect("Old variant");
+  let dep = old
+    .attrs
+    .iter()
+    .find(|a| a.path().is_ident("deprecated"))
+    .expect("#[deprecated] attribute");
+  assert!(dep.to_token_stream().to_string().contains("use ACTIVE"));
+}
+
+#[test]
+fn a_waived_generic_enum_is_unsupported() {
+  let analysis = analyze(&[("schema.graphqlx", "enum E<T> { A }\n")]);
+  let options = CodegenOptions::new().with_waived([
+    schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
+    SmearKind::GenericEnum.code(),
+  ]);
+  let output = generate(&analysis, &options);
+  assert!(output.file().is_none());
+  let unsupported: Vec<_> = output
+    .diagnostics()
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
+    .collect();
+  assert_eq!(unsupported.len(), 1, "{:#?}", output.diagnostics());
+}

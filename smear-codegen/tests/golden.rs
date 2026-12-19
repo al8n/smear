@@ -70,3 +70,46 @@ fn empty() {
     assert!(scope.variants.is_empty(), "the marker is uninhabited");
   });
 }
+
+fn app_module(file: &syn::File) -> &[syn::Item] {
+  file
+    .items
+    .iter()
+    .find_map(|item| match item {
+      syn::Item::Mod(m) if m.ident == "app" => {
+        m.content.as_ref().map(|(_, items)| items.as_slice())
+      }
+      _ => None,
+    })
+    .expect("`pub mod app`")
+}
+
+#[test]
+fn enums() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("enums", options, |file| {
+    let items = app_module(file);
+    let status = items
+      .iter()
+      .find_map(|item| match item {
+        syn::Item::Enum(e) if e.ident == "Status" => Some(e),
+        _ => None,
+      })
+      .expect("`Status` enum");
+    let variants: Vec<_> = status
+      .variants
+      .iter()
+      .map(|v| v.ident.to_string())
+      .collect();
+    assert_eq!(variants, ["InProgress", "Done", "Old"]);
+
+    let legacy = items
+      .iter()
+      .find_map(|item| match item {
+        syn::Item::Enum(e) if e.ident == "legacy_kind" => Some(e),
+        _ => None,
+      })
+      .expect("`legacy_kind` enum");
+    assert!(legacy.attrs.iter().any(|a| a.path().is_ident("allow")));
+  });
+}
