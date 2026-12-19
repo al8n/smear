@@ -2522,6 +2522,7 @@ mod owned {
     let schema = Arc::new(schema);
     let document = Arc::new(document);
     let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+    let vars_root = vars.root();
     let mut session: Session<S, Space, ()> = Session::new(SessionLimits::new(1));
     let mut operation = || {
       let mut tally = Tally::default();
@@ -2531,7 +2532,7 @@ mod owned {
       let req = OpRequest::new(
         holder,
         None,
-        &vars.root(),
+        &vars_root,
         Space,
         Value::Root,
         (),

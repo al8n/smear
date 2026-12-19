@@ -16,7 +16,7 @@ mod space;
 mod tests;
 
 use core::{fmt, mem, num::NonZeroU32};
-use std::{collections::VecDeque, format, vec::Vec};
+use std::{boxed::Box, collections::VecDeque, format, vec::Vec};
 
 use smear_parser::graphql::ast::{OperationDefinition, OperationType};
 
@@ -98,7 +98,7 @@ fn apply_field_error<S, Sp>(
 /// A subscription source ending deferred behind an in-flight event's undelivered execution result.
 enum PendingSourceEnd<V> {
   Complete,
-  Failed(RequestErrorResult<V>),
+  Failed(Box<RequestErrorResult<V>>),
 }
 
 /// Lifecycle state of an open operation inside [`Session`].
@@ -120,7 +120,7 @@ enum OpState<V> {
   },
   /// A subscription whose source failed to open or ended with an error, waiting for
   /// [`Session::poll_output`] to offer [`Output::Failed`].
-  PendingFailed(RequestErrorResult<V>),
+  PendingFailed(Box<RequestErrorResult<V>>),
 }
 
 /// One open operation stored beside its slot in [`Session`].
@@ -142,7 +142,7 @@ where
 {
   Empty,
   Reserved(OpId),
-  Open(ActiveOp<S, Sp, C>),
+  Open(Box<ActiveOp<S, Sp, C>>),
 }
 
 /// A connection's multiplexed GraphQL operations over one lifetime-long [`OpId`] slab.
@@ -415,13 +415,13 @@ where
     } else {
       OpState::Executing
     };
-    self.ops[idx] = SlotState::Open(ActiveOp {
+    self.ops[idx] = SlotState::Open(Box::new(ActiveOp {
       executor,
       space,
       context: parts.context,
       kind,
       state,
-    });
+    }));
     Ok(kind)
   }
 
@@ -514,6 +514,7 @@ where
     let SlotState::Open(active) = &mut self.ops[idx] else {
       return;
     };
+    let active = active.as_mut();
     active
       .executor
       .handle_resolved(&mut active.space, token.req(), value);
@@ -558,6 +559,7 @@ where
     let SlotState::Open(active) = &mut self.ops[idx] else {
       return;
     };
+    let active = active.as_mut();
     if !matches!(active.state, OpState::AwaitingSourceOpen) {
       return;
     }
@@ -572,7 +574,7 @@ where
         let (msg, ext) = err.into_parts();
         let error_result = request_error_from_message(active.executor.limits(), &msg, ext);
         let _ = active.executor.unsubscribe();
-        active.state = OpState::PendingFailed(error_result);
+        active.state = OpState::PendingFailed(Box::new(error_result));
       }
     }
   }
@@ -594,6 +596,7 @@ where
     let SlotState::Open(active) = &mut self.ops[idx] else {
       return;
     };
+    let active = active.as_mut();
     let OpState::Streaming { pending_end } = &mut active.state else {
       return;
     };
@@ -622,6 +625,7 @@ where
     let SlotState::Open(active) = &mut self.ops[idx] else {
       return;
     };
+    let active = active.as_mut();
     let OpState::Streaming { pending_end } = &mut active.state else {
       return;
     };
@@ -646,9 +650,9 @@ where
           return;
         }
         if active.executor.response_stream() == Some(ResponseStream::Streaming) {
-          *pending_end = Some(PendingSourceEnd::Failed(error_result));
+          *pending_end = Some(PendingSourceEnd::Failed(Box::new(error_result)));
         } else {
-          active.state = OpState::PendingFailed(error_result);
+          active.state = OpState::PendingFailed(Box::new(error_result));
         }
       }
     }
@@ -670,10 +674,7 @@ where
     visit: &mut impl FnMut(OpId, Output<'_, S, Sp, C>) -> Flow,
   ) -> usize {
     let mut offered = 0usize;
-    loop {
-      let Some(first) = self.slots.next_from(self.output_cursor) else {
-        break;
-      };
+    while let Some(first) = self.slots.next_from(self.output_cursor) {
       let mut current = first;
       let mut progress = false;
       loop {
@@ -734,6 +735,7 @@ where
       let SlotState::Open(active) = &mut self.ops[idx] else {
         break;
       };
+      let active = active.as_mut();
       match &active.state {
         OpState::AwaitingSourceOffer => {
           let res = {
@@ -753,13 +755,10 @@ where
               self.actions.push_back(SessionAction::SourceDemand(op));
             }
             Resolution::Error(err) => {
-              let (msg, ext) = err.into_parts();
-              let empty_ext = ext
-                .filter(|m| m.is_empty())
-                .map(|_| Extensions::new(active.executor.limits()));
-              let result = request_error_from_message(active.executor.limits(), &msg, empty_ext);
+              let (msg, _ext) = err.into_parts();
+              let result = request_error_from_message(active.executor.limits(), &msg, None);
               let _ = active.executor.unsubscribe();
-              active.state = OpState::PendingFailed(result);
+              active.state = OpState::PendingFailed(Box::new(result));
             }
             Resolution::Pending => {
               active.state = OpState::AwaitingSourceOpen;
@@ -826,7 +825,7 @@ where
   ) -> Option<Flow> {
     enum Step<V> {
       ToCompleting(Flow),
-      ToFailed(Flow, RequestErrorResult<V>),
+      ToFailed(Flow, Box<RequestErrorResult<V>>),
       EmitDemand(Flow),
       Finish(Flow),
     }
@@ -836,6 +835,7 @@ where
       let SlotState::Open(active) = &mut self.ops[idx] else {
         return None;
       };
+      let active = active.as_mut();
       match &mut active.state {
         OpState::Executing => {
           let (response, source) = active.executor.poll_response_with_source()?;

@@ -29,13 +29,11 @@ pub trait Resolve<'h, S: 'h, Sp: Space, C, H: Hold<'h, S>> {
   /// A pending implementation keeps `cx.token()` and later delivers its outcome via
   /// [`Session::handle_resolved`](super::Session::handle_resolved) or
   /// [`Session::handle_field_error`](super::Session::handle_field_error).
-  fn field<'r>(
+  fn field(
     &mut self,
     cx: &mut FieldCx<'_, S, Sp, C>,
-    field: &FieldRequest<'r, 'h, S, Sp::Value, H>,
-  ) -> Resolution<Sp::Value>
-  where
-    H: 'r;
+    field: &FieldRequest<'_, 'h, S, Sp::Value, H>,
+  ) -> Resolution<Sp::Value>;
 
   /// Opens the draft §6.2.3.1 source event stream for a subscription's single root field.
   ///
@@ -46,13 +44,11 @@ pub trait Resolve<'h, S: 'h, Sp: Space, C, H: Hold<'h, S>> {
   /// [`Session::handle_source_opened`](super::Session::handle_source_opened)). Returning
   /// [`Resolution::Pending`] keeps `cx.op()` and later answers through
   /// [`Session::handle_source_opened`](super::Session::handle_source_opened).
-  fn source<'r>(
+  fn source(
     &mut self,
     cx: &mut FieldCx<'_, S, Sp, C>,
-    field: &SourceField<'r, 'h, S, Sp::Value, H>,
-  ) -> Resolution<()>
-  where
-    H: 'r;
+    field: &SourceField<'_, 'h, S, Sp::Value, H>,
+  ) -> Resolution<()>;
 }
 
 /// The immediate or deferred outcome returned by [`Resolve::field`] or [`Resolve::source`].

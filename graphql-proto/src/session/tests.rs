@@ -187,12 +187,13 @@ fn the_kind_check_comes_before_any_resolver() {
   let query_only = build_schema("type Query { a: String }");
   let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
   let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
 
   let op1 = session.reserve(None).expect("room");
   let req1 = OpRequest::new(
     build_holder(&query_only, "mutation { write }"),
     None,
-    &vars.root(),
+    &vars_root,
     TestSpace::default(),
     Val::Null,
     (),
@@ -210,11 +211,12 @@ fn the_kind_check_comes_before_any_resolver() {
   // check, a failing variable would return `OpenRefusal::Variables` instead of `KindNotAllowed`.
   let full = build_schema("type Query { a: String } type Mutation { write(x: Int!): String }");
   let bad_vars = read_json(r#"{"x":null}"#, DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let bad_vars_root = bad_vars.root();
   let op2 = session.reserve(None).expect("room");
   let req2 = OpRequest::new(
     build_holder(&full, "mutation ($x: Int!) { write(x: $x) }"),
     None,
-    &bad_vars.root(),
+    &bad_vars_root,
     TestSpace::default(),
     Val::Null,
     (),
@@ -272,6 +274,7 @@ fn the_cost_refusal_is_its_own_step() {
   let schema = build_schema(COST_SDL);
   let prepared = PreparedCost::new(&schema, CostPolicy::new());
   let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
   let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
 
   let op = session.reserve(None).expect("room");
@@ -281,7 +284,7 @@ fn the_cost_refusal_is_its_own_step() {
       "query ($n: Int = 100000) { users(first: $n) { friends(first: $n) { name } } }",
     ),
     None,
-    &vars.root(),
+    &vars_root,
     TestSpace::default(),
     Val::Null,
     (),
@@ -302,13 +305,14 @@ fn the_cost_refusal_is_its_own_step() {
 fn a_coercion_refusal_is_variables() {
   let schema = build_schema("type Query { a: String }");
   let vars = read_json(r#"{"n":null}"#, DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
   let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
 
   let op = session.reserve(None).expect("room");
   let req = OpRequest::new(
     build_holder(&schema, "query ($n: Int!) { a }"),
     None,
-    &vars.root(),
+    &vars_root,
     TestSpace::default(),
     Val::Null,
     (),
@@ -330,6 +334,7 @@ fn a_coercion_refusal_is_variables() {
 fn a_get_operation_refusal_is_request() {
   let schema = build_schema("type Query { a: String }");
   let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
   let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
 
   // Two anonymous operations with no operation name -> AmbiguousOperation.
@@ -337,7 +342,7 @@ fn a_get_operation_refusal_is_request() {
   let req = OpRequest::new(
     build_holder(&schema, "{ a } { a }"),
     None,
-    &vars.root(),
+    &vars_root,
     TestSpace::default(),
     Val::Null,
     (),
@@ -358,7 +363,7 @@ fn a_get_operation_refusal_is_request() {
   let req2 = OpRequest::new(
     build_holder(&schema, "query A { a }"),
     Some("Missing"),
-    &vars.root(),
+    &vars_root,
     TestSpace::default(),
     Val::Null,
     (),
@@ -384,6 +389,7 @@ fn open_returns_the_kind() {
      type Subscription { s: String }",
   );
   let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
   let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(8));
 
   for (doc, expected) in [
@@ -396,7 +402,7 @@ fn open_returns_the_kind() {
     let req = OpRequest::new(
       build_holder(&schema, doc),
       None,
-      &vars.root(),
+      &vars_root,
       TestSpace::default(),
       Val::Obj(Vec::new()),
       (),
@@ -437,7 +443,9 @@ fn a_reserved_op_cancelled_before_open_is_gone() {
 fn a_refused_open_releases_its_reservation_and_its_key() {
   let schema = build_schema("type Query { a: String } type Mutation { m: String }");
   let empty = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let empty_root = empty.root();
   let bad_vars = read_json(r#"{"n":null}"#, DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let bad_vars_root = bad_vars.root();
   let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(1));
 
   // Keep `max_ops = 1` so re-reserving also proves the live count returned to 0.
@@ -450,7 +458,7 @@ fn a_refused_open_releases_its_reservation_and_its_key() {
   let req1 = OpRequest::new(
     build_holder(&schema, "mutation { m }"),
     None,
-    &empty.root(),
+    &empty_root,
     TestSpace::default(),
     Val::Null,
     (),
@@ -473,7 +481,7 @@ fn a_refused_open_releases_its_reservation_and_its_key() {
   let req2 = OpRequest::new(
     build_holder(&schema, "query ($n: Int!) { a }"),
     None,
-    &bad_vars.root(),
+    &bad_vars_root,
     TestSpace::default(),
     Val::Null,
     (),
@@ -526,13 +534,14 @@ fn variables_reach_values_as_coerced() {
 fn open_on_already_open_op_leaves_live_op_untouched() {
   let schema = build_schema("type Query { a: String }");
   let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
   let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
 
   let op = session.reserve(Some(b"k")).expect("room");
   let req = OpRequest::new(
     build_holder(&schema, "{ a }"),
     None,
-    &vars.root(),
+    &vars_root,
     TestSpace::default(),
     Val::Obj(Vec::new()),
     (),
@@ -548,7 +557,7 @@ fn open_on_already_open_op_leaves_live_op_untouched() {
   let req2 = OpRequest::new(
     build_holder(&schema, "{ a }"),
     None,
-    &vars.root(),
+    &vars_root,
     TestSpace::default(),
     Val::Obj(Vec::new()),
     (),
@@ -568,6 +577,7 @@ fn open_on_already_open_op_leaves_live_op_untouched() {
 fn open_on_stale_op_returns_request_refusal() {
   let schema = build_schema("type Query { a: String } type Mutation { m: String }");
   let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
   let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
 
   let op = session.reserve(Some(b"k")).expect("room");
@@ -578,7 +588,7 @@ fn open_on_stale_op_returns_request_refusal() {
   let req = OpRequest::new(
     build_holder(&schema, "mutation { m }"),
     None,
-    &vars.root(),
+    &vars_root,
     TestSpace::default(),
     Val::Obj(Vec::new()),
     (),
@@ -600,7 +610,7 @@ fn open_on_stale_op_returns_request_refusal() {
   let req2 = OpRequest::new(
     build_holder(&schema, "{ a }"),
     None,
-    &vars.root(),
+    &vars_root,
     TestSpace::default(),
     Val::Obj(Vec::new()),
     (),
