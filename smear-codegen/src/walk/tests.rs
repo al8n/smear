@@ -201,12 +201,29 @@ fn what_can_hold_a_typeref_is_smears_reach() {
     }
   }
 
-  // `Filter` reaches its hook, which refuses it, and no warning stands in for that error.
+  // `Filter` reaches its hook (not left out with a warning), and its unmapped scalar field is
+  // reported as `unmapped-type`.
   let output = generate(&analysis, &waive_query_root());
-  let filter = type_def(model, "^::app::Filter").location();
+  let filter = type_def(model, "^::app::Filter");
+  let value_ty = model
+    .type_expr(
+      model
+        .member(filter.input_fields().into_iter().next().unwrap())
+        .ty()
+        .unwrap(),
+    )
+    .location();
   assert!(
     output.diagnostics().iter().any(|diagnostic| {
-      diagnostic.code() == DiagnosticKind::Unsupported.code() && diagnostic.primary() == filter
+      diagnostic.code() == DiagnosticKind::UnmappedType.code() && diagnostic.primary() == value_ty
+    }),
+    "{:#?}",
+    output.diagnostics()
+  );
+  assert!(
+    !output.diagnostics().iter().any(|diagnostic| {
+      diagnostic.code() == DiagnosticKind::LeftOut.code()
+        && diagnostic.primary() == filter.location()
     }),
     "{:#?}",
     output.diagnostics()

@@ -10,7 +10,7 @@ use vitrina_codegen::{AsStrSpec, CommonOptions, EnumModel, ItemModel, VariantMod
 use crate::{
   GenCx, Generator, Item, Items,
   docs::rustdoc,
-  kinds::{camel_allow_attr, deprecated_attr, merge_derives},
+  kinds::{camel_allow_attr, check_implements, deprecated_attr, merge_derives},
   types::views::unit_enums_derive_copy,
   walk::{Disposition, Kind},
 };
@@ -54,6 +54,7 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
   g: &G,
   def: Def<'_>,
 ) -> Items {
+  check_implements(cx, def, true);
   let Some(ident) = cx.rust_name(def.id()).cloned() else {
     return Items::new();
   };

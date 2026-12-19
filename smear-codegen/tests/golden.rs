@@ -15,6 +15,7 @@ use smear_codegen::{
   Base, CodegenOptions,
   build::Schema,
   graphqlx::{Layout, Limits, Options, Package, SourceFile, Tier, schema},
+  quote::ToTokens,
   syn,
 };
 
@@ -111,5 +112,97 @@ fn enums() {
       })
       .expect("`legacy_kind` enum");
     assert!(legacy.attrs.iter().any(|a| a.path().is_ident("allow")));
+  });
+}
+
+#[test]
+fn objects() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("objects", options, |file| {
+    let items = app_module(file);
+    let user = items
+      .iter()
+      .find_map(|item| match item {
+        syn::Item::Struct(s) if s.ident == "User" => Some(s),
+        _ => None,
+      })
+      .expect("`User` struct");
+    let syn::Fields::Named(fields) = &user.fields else {
+      panic!("expected named fields");
+    };
+    let names: Vec<_> = fields
+      .named
+      .iter()
+      .map(|f| f.ident.as_ref().unwrap().to_string())
+      .collect();
+    assert_eq!(names, ["id", "first_name", "old_name", "scores", "age"]);
+  });
+}
+
+#[test]
+fn families() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("families", options, |file| {
+    let items = app_module(file);
+    let methods: Vec<&syn::ImplItemFn> = items
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Impl(imp)
+          if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == "Families" =>
+        {
+          Some(imp.items.iter().filter_map(|m| match m {
+            syn::ImplItem::Fn(f) => Some(f),
+            _ => None,
+          }))
+        }
+        _ => None,
+      })
+      .flatten()
+      .collect();
+    let find = |name: &str| {
+      methods
+        .iter()
+        .find(|f| f.sig.ident == name)
+        .unwrap_or_else(|| panic!("missing method `{name}`"))
+    };
+    assert!(find("count").sig.constness.is_some());
+    assert!(find("set_count").sig.constness.is_some());
+    assert!(find("clear_count").sig.constness.is_none());
+    assert!(find("toggle_active").sig.constness.is_some());
+    assert!(find("clear_opt_count").sig.constness.is_some());
+    assert!(find("opt_text").sig.constness.is_none());
+    assert!(find("push_tag").sig.constness.is_none());
+    assert!(find("with_tag").sig.constness.is_none());
+    assert!(find("with_tags").sig.constness.is_none());
+    assert!(find("tags_len").sig.constness.is_none());
+  });
+}
+
+#[test]
+fn claims() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("claims", options, |file| {
+    let items = app_module(file);
+    let methods: Vec<String> = items
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Impl(imp) if imp.trait_.is_none() => {
+          Some(imp.items.iter().filter_map(|m| match m {
+            syn::ImplItem::Fn(f) => Some(f.sig.ident.to_string()),
+            _ => None,
+          }))
+        }
+        _ => None,
+      })
+      .flatten()
+      .collect();
+    assert_eq!(
+      methods.iter().filter(|m| m.as_str() == "set_name").count(),
+      1
+    );
+    assert_eq!(
+      methods.iter().filter(|m| m.as_str() == "items_len").count(),
+      1
+    );
   });
 }

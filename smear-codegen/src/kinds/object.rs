@@ -1,0 +1,199 @@
+//! Objects and non-`@oneOf` input objects (design §7.1, §7.2, §7.10).
+
+use smear_compiler::graphqlx::{Def, IdRange, Member, MemberId};
+use syn::parse_quote;
+use vitrina_codegen::{
+  ClearSpec, CommonOptions, Families, Family, FieldIdent, FieldModel, FieldShape, GetterSpec,
+  IntoSpec, ItemModel, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec,
+  SetIfSpec, SetterSpec, StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecShape,
+  ViewImpl, WithIfSpec, WithSpec, WithoutSpec,
+};
+
+use crate::{
+  GenCx, Generator, Item, Items, Role, Shape,
+  docs::rustdoc,
+  kinds::{camel_allow_attr, check_implements, deprecated_attr},
+};
+
+/// The base's `Generator::object` implementation (design §7.1).
+pub(crate) fn default_object<G: Generator + ?Sized>(
+  cx: &mut GenCx<'_, '_>,
+  g: &G,
+  def: Def<'_>,
+) -> Items {
+  build_struct(cx, g, def, def.fields())
+}
+
+/// The base's `Generator::input_object` implementation for non-`@oneOf` input objects (design
+/// §7.1).
+pub(crate) fn default_input_object<G: Generator + ?Sized>(
+  cx: &mut GenCx<'_, '_>,
+  g: &G,
+  def: Def<'_>,
+) -> Items {
+  build_struct(cx, g, def, def.input_fields())
+}
+
+/// Assembles a `StructModel` for `def` whose fields are `members`.
+fn build_struct<G: Generator + ?Sized>(
+  cx: &mut GenCx<'_, '_>,
+  g: &G,
+  def: Def<'_>,
+  members: IdRange<MemberId>,
+) -> Items {
+  check_implements(cx, def, false);
+  let Some(ident) = cx.rust_name(def.id()).cloned() else {
+    return Items::new();
+  };
+
+  let mut model = StructModel::new(ident, StructShape::Named)
+    .with_vis(parse_quote!(pub))
+    .with_crate_path(cx.options().vitrina())
+    .with_derives(cx.options().derives().structs())
+    .with_view_impl(ViewImpl::ByRef);
+
+  if let Some(desc) = def.description() {
+    model.set_docs(rustdoc(desc.text()));
+  }
+  if cx.tables().names().camel_allow(def.id()) {
+    model.push_item_attr(camel_allow_attr());
+  }
+
+  for member_id in members {
+    let member = cx.model().member(member_id);
+    if let Some(field) = g.field(cx, def, member) {
+      model.push_field(field);
+    }
+  }
+
+  Items::new().with(Item::model(def.location(), ItemModel::Struct(model)))
+}
+
+/// The base's `Generator::field` implementation (design §7.1, §7.2, §7.10; plan §1 row 18).
+pub(crate) fn default_field<G: Generator + ?Sized>(
+  cx: &mut GenCx<'_, '_>,
+  _g: &G,
+  _owner: Def<'_>,
+  field: Member<'_>,
+) -> Option<FieldModel> {
+  let ident = cx.tables().member_name(field.id()).cloned()?;
+  let rt = cx.field_type(field.id()).cloned()?;
+  let plan = cx.tables().claims().plan(field.id()).cloned()?;
+
+  let shape = match rt.shape() {
+    Shape::Plain | Shape::Bool => FieldShape::Plain,
+    Shape::Option { inner } => FieldShape::Option(OptionShape::new().with_inner(inner.clone())),
+    Shape::Vec { element } => {
+      let mut vs = VecShape::new().with_element(element.clone());
+      if let Some(singular) = plan.singular() {
+        vs.set_singular(singular.clone());
+      }
+      FieldShape::Vec(vs)
+    }
+    Shape::Map { .. } | Shape::Set { .. } if plan.plain_collection() => FieldShape::Plain,
+    Shape::Map { .. } | Shape::Set { .. } => FieldShape::Plain,
+  };
+
+  let mut families = Families::new();
+  for &skipped in plan.skipped() {
+    families.push_skip(skipped);
+  }
+
+  let role_common = |is_const: bool| CommonOptions::new().with_constness(is_const);
+  let mutator_common = |is_const: bool| {
+    let mut common = CommonOptions::new();
+    if is_const {
+      common.set_constness(true);
+    }
+    common
+  };
+
+  for &(family, is_const) in plan.enabled() {
+    match family {
+      Family::Get => {
+        families.push_getter(
+          GetterSpec::new()
+            .with_view(rt.view(Role::Get).spec().clone())
+            .with_common(role_common(is_const)),
+        );
+      }
+      Family::Mut => {
+        families.push_mut(
+          MutSpec::new()
+            .with_view(rt.view(Role::Mut).spec().clone())
+            .with_common(role_common(is_const)),
+        );
+      }
+      Family::Ref => {
+        families.push_ref(
+          RefSpec::new()
+            .with_view(rt.view(Role::Ref).spec().clone())
+            .with_common(role_common(is_const)),
+        );
+      }
+      Family::RefMut => {
+        families.push_ref_mut(
+          RefMutSpec::new()
+            .with_view(rt.view(Role::RefMut).spec().clone())
+            .with_common(role_common(is_const)),
+        );
+      }
+      Family::Into => {
+        families.push_into(IntoSpec::new());
+      }
+      Family::Set => {
+        families.push_setter(SetterSpec::new().with_common(mutator_common(is_const)));
+      }
+      Family::With => {
+        families.push_with(WithSpec::new().with_common(mutator_common(is_const)));
+      }
+      Family::Clear => {
+        families.push_clear(ClearSpec::new().with_common(mutator_common(is_const)));
+      }
+      Family::Update => {
+        families.push_update(UpdateSpec::new());
+      }
+      Family::MaybeSet => {
+        families.push_maybe_set(MaybeSetSpec::new().with_common(mutator_common(is_const)));
+      }
+      Family::MaybeWith => {
+        families.push_maybe_with(MaybeWithSpec::new().with_common(mutator_common(is_const)));
+      }
+      Family::Without => {
+        families.push_without(WithoutSpec::new().with_common(mutator_common(is_const)));
+      }
+      Family::Take => {
+        families.push_take(TakeSpec::new());
+      }
+      Family::Toggle => {
+        families.push_toggle(ToggleSpec::new().with_common(mutator_common(is_const)));
+      }
+      Family::SetIf => {
+        families.push_set_if(SetIfSpec::new().with_common(mutator_common(is_const)));
+      }
+      Family::WithIf => {
+        families.push_with_if(WithIfSpec::new().with_common(mutator_common(is_const)));
+      }
+      Family::Vec(key) => {
+        families.vec_mut().row_mut(key).set_enabled(true);
+      }
+      _ => {}
+    }
+  }
+
+  let mut model = FieldModel::new(FieldIdent::Named(ident), rt.ty().clone())
+    .with_shape(shape)
+    .with_families(families);
+
+  if let Some(desc) = field.description() {
+    model.set_docs(rustdoc(desc.text()));
+  }
+  if let Some(attr) = deprecated_attr(cx.model(), field) {
+    model.push_attr(attr);
+  }
+
+  Some(model)
+}
+
+#[cfg(test)]
+mod tests;

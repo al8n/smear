@@ -1,0 +1,19 @@
+use ^::codegen::rust
+
+type Inner {
+  id: ID!
+}
+
+type Families {
+  count: Int!
+  nz: NonZeroU32!
+  inner: Inner!
+  active: Boolean!
+  optCount: Int
+  optText: String
+  optBool: Boolean
+  tags: [String!]! @rust(item: "tag")
+  labels: [Int!]!
+  boxed: Inner! @heap
+  scores: HashMap<string, Int>!
+}

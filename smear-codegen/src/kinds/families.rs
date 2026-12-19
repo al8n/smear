@@ -57,34 +57,21 @@ impl FieldPlan {
   }
 
   /// Enabled `(family, is_const)` pairs in §6.3 order.
-  #[cfg_attr(not(test), expect(dead_code, reason = "C2b emits enabled families"))]
   pub(crate) fn enabled(&self) -> &[(Family, bool)] {
     &self.enabled
   }
 
   /// Families dropped by Stage 10 claims, in claim order.
-  #[cfg_attr(not(test), expect(dead_code, reason = "C2b emits skipped families"))]
   pub(crate) fn skipped(&self) -> &[Family] {
     &self.skipped
   }
 
   /// Singular identifier for table rows (`Vec`, `Map`, `Set`), if any.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C2b sets the shape singular from the plan")
-  )]
   pub(crate) fn singular(&self) -> Option<&Ident> {
     self.singular.as_ref()
   }
 
   /// Whether `Map`/`Set` is emitted as `FieldShape::Plain` (Phase 1A; removed in E1).
-  #[cfg_attr(
-    not(test),
-    expect(
-      dead_code,
-      reason = "C2b emits FieldShape::Plain for Phase 1A maps and sets"
-    )
-  )]
   pub(crate) const fn plain_collection(&self) -> bool {
     self.plain_collection
   }
@@ -300,10 +287,6 @@ impl Claims {
   }
 
   /// Finalized [`FieldPlan`] for struct field `member`, or `None` when not planned.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C2b and C4 read field plans from Claims")
-  )]
   pub(crate) fn plan(&self, member: MemberId) -> Option<&FieldPlan> {
     self.fields.get(&member)
   }

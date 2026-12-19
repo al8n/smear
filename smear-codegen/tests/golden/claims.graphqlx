@@ -1,0 +1,7 @@
+type Doc {
+  new: Int!
+  name: String!
+  set_name: String!
+  items: [Int!]!
+  items_len: Int!
+}
