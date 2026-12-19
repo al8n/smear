@@ -54,5 +54,21 @@ fn main() -> Result<(), build::Failed> {
   let names_schema = Schema::new(&names_gen, &names_pkg, &dep_pkgs);
   build::write(&names_schema, &Limits::new(), &Options::new(), "names.rs")?;
 
+  // 4. `generic`: E16's Part 1 generic items, CG2's default fixture, and map/set collections.
+  let generic_dir = Directory::read("generic", "schemas/generic", Layout::Flat, Tier::Std)
+    .expect("schemas/generic is readable");
+  generic_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let generic_gen = Base::new(CodegenOptions::new());
+  let generic_pkg = generic_dir.package();
+  let generic_schema = Schema::new(&generic_gen, &generic_pkg, &[]);
+  build::write(
+    &generic_schema,
+    &Limits::new(),
+    &Options::new(),
+    "generic.rs",
+  )?;
+
   Ok(())
 }

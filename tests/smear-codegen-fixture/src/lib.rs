@@ -41,3 +41,17 @@ pub mod legacy {
 pub mod names {
   include!(concat!(env!("OUT_DIR"), "/names.rs"));
 }
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod generic {
+  include!(concat!(env!("OUT_DIR"), "/generic.rs"));
+}

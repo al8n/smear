@@ -1,0 +1,76 @@
+use ^::codegen::rust
+
+extend schema @repr(for: string, lang: "rust", type: "String")
+
+type User {
+  id: u32!
+}
+
+enum Color {
+  RED
+  GREEN
+}
+
+type Page<T> {
+  first: T!
+  maybe: T
+  items: [T]!
+}
+
+type Wrap<T> {
+  v: T!
+}
+
+type Outer<U> {
+  w: Wrap<U!>!
+  p: Page<U>!
+  l: Page<[U]>!
+  ps: [Page<U>!]!
+}
+
+type Tree<T> {
+  v: T!
+  children: [Tree<T!>!]!
+}
+
+input Choice<T> @oneOf {
+  x: T
+}
+
+type Index<K, V> where K: MapKey {
+  m: HashMap<K, V>!
+  s: BTreeSet<K>!
+}
+
+input Range<T = Int> {
+  max: T = 10
+}
+
+input Q {
+  r: Range<Int> = {}
+}
+
+input ChoiceInput {
+  h: Choice<Int>!
+}
+
+type Doc {
+  scores: HashMap<string, Int>! @rust(item: "score")
+  tags: BTreeSet<string>! @rust(item: "tag")
+  idScores: HashMap<id, Int>! @rust(item: "id_score")
+}
+
+type Query {
+  a: Page<User>!
+  b: Page<User!>!
+  c: Page<Int>
+  d: Outer<User>!
+  e: Outer<User!>!
+  f: Tree<string>!
+  h(choice: Choice<Int>!): Boolean!
+  i: Index<string, Int>!
+  l: Page<Page<User>!>!
+  m: Page<HashMap<string, User>>!
+  color: Page<Color>
+  doc: Doc!
+}

@@ -4,12 +4,13 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
-- `smear-codegen`: initial Part 1 Phase 1A code generator (`publish = false`, compiled by
-  `smear-codegen-fixture`): `Generator` trait and `Base` driver, `@rust`/`@default` base directives
-  and `build.rs` helper, Rust identifier/collision and rustdoc sanitization rules, named/wrapper
-  type mapping with iterative recursion boxing and view/shape classification, unit enums, structs
-  and `@oneOf` value enums with vitrina families and method-name claiming, and `new` constructors
-  with lowered schema defaults.
+- `smear-codegen`: Part 1 code generator (`publish = false`, compiled by `smear-codegen-fixture`):
+  `Generator` trait and `Base` driver, `@rust`/`@default` base directives and `build.rs` helper,
+  Rust identifier/collision and rustdoc sanitization rules, named/wrapper type mapping with
+  iterative recursion boxing and view/shape classification, unit enums, structs and `@oneOf` value
+  enums with vitrina families (including `map` and `members` collection shapes) and method-name
+  claiming, `new` constructors with lowered schema defaults, and generic definitions with
+  `vitrina::Nullness<Scope>` identity impls.
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)
