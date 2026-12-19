@@ -429,11 +429,16 @@ fn a_deep_chain_of_filled_defaults_lowers_in_constant_depth() {
   }
   schema.push_str(&format!("input I{} {{ x: Int = 1 }}\n", DEPTH - 1));
 
-  // Analyzed on the test's own thread, generated on a 256 KiB stack (Review Focus 3, PG4).
+  // Analyzed on the test's own thread, generated on a 512 KiB stack (half of Windows' 1 MiB main
+  // thread stack; Review Focus 3, PG4). A 256 KiB thread overflows in x86_64 debug even at
+  // DEPTH = 2 because `syn` uses ~45 KiB per generic nesting level (`fragment::FRAME`) when
+  // parsing vitrina's emitted `impl` items, whereas O(DEPTH) recursion over 1,000 levels overflows
+  // 512 KiB by an order of magnitude.
   let analysis = analyze(&[("schema.graphqlx", &schema)]);
   let options = waive_query_root();
   let file_text = std::thread::Builder::new()
-    .stack_size(256 * 1024)
+    .name(String::from("deep-chain-lowering"))
+    .stack_size(512 * 1024)
     .spawn(move || {
       let output = generate(&analysis, &options);
       output
@@ -441,7 +446,7 @@ fn a_deep_chain_of_filled_defaults_lowers_in_constant_depth() {
         .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()))
         .to_owned()
     })
-    .expect("spawn 256 KiB stack thread")
+    .expect("spawn 512 KiB stack thread")
     .join()
     .expect("deep chain lowered without stack overflow");
 

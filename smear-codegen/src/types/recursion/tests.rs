@@ -237,6 +237,7 @@ fn the_walk_is_iterative() {
   let options = waive_query_root();
 
   let boxed_count = std::thread::Builder::new()
+    .name(String::from("recursion-walk"))
     .stack_size(256 * 1024)
     .spawn(move || {
       let (tables, reported) = begin(&analysis, &options);

@@ -440,155 +440,16 @@ pub(crate) struct Facts {
 impl Facts {
   /// Stage 2: design §5.2's built-in table and its std alternatives (`String`, `Vec<u8>`), with
   /// paths spelled for `tier`.
+  #[inline(never)]
   pub(crate) fn builtin(tier: Tier) -> Self {
     let mut entries = BTreeMap::new();
-
-    for prim in [
-      "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64",
-      "u128",
-    ] {
-      let ident = Ident::new(prim, Span::call_site());
-      let ty: Type = parse_quote!(::core::primitive::#ident);
-      entries.insert(canonical(&ty), TypeInfo::copy_type(true));
-    }
-
-    // `NonZero<T>` is `Copy` and never `Default`.
-    let non_zero_path: Path = parse_quote!(::core::num::NonZero);
-    entries.insert(
-      canonical_path(&non_zero_path, 1),
-      TypeInfo::copy_type(false),
-    );
-    for width in [
-      "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
-    ] {
-      let ident = Ident::new(width, Span::call_site());
-      let ty: Type = parse_quote!(::core::num::NonZero<::core::primitive::#ident>);
-      entries.insert(canonical(&ty), TypeInfo::copy_type(false));
-    }
-
-    // `packvec` types: `as_str` / `as_slice` are not `const` in packvec 0.1.
-    let utf8_ty: Type = parse_quote!(::packvec::Utf8Bytes);
-    entries.insert(
-      canonical(&utf8_ty),
-      TypeInfo {
-        view: Some(PinnedView::new(
-          parse_quote!(&::core::primitive::str),
-          parse_quote!(<::packvec::Utf8Bytes>::as_str),
-        )),
-        view_const: false,
-        copy: false,
-        default: true,
-        literal: None,
-        literal_const: false,
-        collection: None,
-        field_attrs: Vec::new(),
-      },
-    );
-
-    let bytes_ty: Type = parse_quote!(::packvec::Bytes);
-    entries.insert(
-      canonical(&bytes_ty),
-      TypeInfo {
-        view: Some(PinnedView::new(
-          parse_quote!(&[::core::primitive::u8]),
-          parse_quote!(<::packvec::Bytes>::as_slice),
-        )),
-        view_const: false,
-        copy: false,
-        default: true,
-        literal: None,
-        literal_const: false,
-        collection: None,
-        field_attrs: Vec::new(),
-      },
-    );
-
-    // Built-in collections.
-    for (path, args, collection) in [
-      (
-        parse_quote!(::std::collections::BTreeMap),
-        2usize,
-        Collection::Map,
-      ),
-      (
-        parse_quote!(::std::collections::HashMap),
-        2usize,
-        Collection::Map,
-      ),
-      (
-        parse_quote!(::std::collections::BTreeSet),
-        1usize,
-        Collection::Set,
-      ),
-      (
-        parse_quote!(::std::collections::HashSet),
-        1usize,
-        Collection::Set,
-      ),
-    ] {
-      entries.insert(
-        canonical_path(&path, args),
-        TypeInfo {
-          view: None,
-          view_const: false,
-          copy: false,
-          default: true,
-          literal: None,
-          literal_const: false,
-          collection: Some(collection),
-          field_attrs: Vec::new(),
-        },
-      );
-    }
-
-    // Std alternatives (design §5.2): `String` and `Vec<u8>`.
-    let (string_path, vec_path): (Path, Path) = if tier == Tier::Alloc {
-      (
-        parse_quote!(::alloc::string::String),
-        parse_quote!(::alloc::vec::Vec),
-      )
-    } else {
-      (
-        parse_quote!(::std::string::String),
-        parse_quote!(::std::vec::Vec),
-      )
-    };
-    let string_ty: Type = parse_quote!(#string_path);
-    entries.insert(
-      canonical(&string_ty),
-      TypeInfo {
-        view: Some(PinnedView::new(
-          parse_quote!(&::core::primitive::str),
-          parse_quote!(#string_path::as_str),
-        )),
-        view_const: true,
-        copy: false,
-        default: true,
-        literal: Some(parse_quote!(#string_path::from)),
-        literal_const: false,
-        collection: None,
-        field_attrs: Vec::new(),
-      },
-    );
-
-    let vec_u8_ty: Type = parse_quote!(#vec_path<::core::primitive::u8>);
-    entries.insert(
-      canonical(&vec_u8_ty),
-      TypeInfo {
-        view: Some(PinnedView::new(
-          parse_quote!(&[::core::primitive::u8]),
-          parse_quote!(#vec_path::as_slice),
-        )),
-        view_const: true,
-        copy: false,
-        default: true,
-        literal: None,
-        literal_const: false,
-        collection: None,
-        field_attrs: Vec::new(),
-      },
-    );
-
+    insert_primitives(&mut entries);
+    insert_non_zero(&mut entries);
+    insert_packvec_utf8(&mut entries);
+    insert_packvec_bytes(&mut entries);
+    insert_builtin_collections(&mut entries);
+    insert_std_string(&mut entries, tier);
+    insert_std_vec_u8(&mut entries, tier);
     Self { entries }
   }
 
@@ -605,6 +466,178 @@ impl Facts {
     }
     outer_canonical_path(ty).and_then(|key| self.entries.get(&key))
   }
+}
+
+#[inline(never)]
+fn insert_primitives(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
+  for prim in [
+    "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64",
+    "u128",
+  ] {
+    let ident = Ident::new(prim, Span::call_site());
+    let ty: Type = parse_quote!(::core::primitive::#ident);
+    entries.insert(canonical(&ty), TypeInfo::copy_type(true));
+  }
+}
+
+#[inline(never)]
+fn insert_non_zero(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
+  let non_zero_path: Path = parse_quote!(::core::num::NonZero);
+  entries.insert(
+    canonical_path(&non_zero_path, 1),
+    TypeInfo::copy_type(false),
+  );
+  for width in [
+    "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+  ] {
+    let ident = Ident::new(width, Span::call_site());
+    let ty: Type = parse_quote!(::core::num::NonZero<::core::primitive::#ident>);
+    entries.insert(canonical(&ty), TypeInfo::copy_type(false));
+  }
+}
+
+#[inline(never)]
+fn insert_packvec_utf8(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
+  let utf8_ty: Type = parse_quote!(::packvec::Utf8Bytes);
+  entries.insert(
+    canonical(&utf8_ty),
+    TypeInfo {
+      view: Some(PinnedView::new(
+        parse_quote!(&::core::primitive::str),
+        parse_quote!(<::packvec::Utf8Bytes>::as_str),
+      )),
+      view_const: false,
+      copy: false,
+      default: true,
+      literal: None,
+      literal_const: false,
+      collection: None,
+      field_attrs: Vec::new(),
+    },
+  );
+}
+
+#[inline(never)]
+fn insert_packvec_bytes(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
+  let bytes_ty: Type = parse_quote!(::packvec::Bytes);
+  entries.insert(
+    canonical(&bytes_ty),
+    TypeInfo {
+      view: Some(PinnedView::new(
+        parse_quote!(&[::core::primitive::u8]),
+        parse_quote!(<::packvec::Bytes>::as_slice),
+      )),
+      view_const: false,
+      copy: false,
+      default: true,
+      literal: None,
+      literal_const: false,
+      collection: None,
+      field_attrs: Vec::new(),
+    },
+  );
+}
+
+#[inline(never)]
+fn insert_collection_entry(
+  entries: &mut BTreeMap<TypeKey, TypeInfo>,
+  path: Path,
+  args: usize,
+  collection: Collection,
+) {
+  entries.insert(
+    canonical_path(&path, args),
+    TypeInfo {
+      view: None,
+      view_const: false,
+      copy: false,
+      default: true,
+      literal: None,
+      literal_const: false,
+      collection: Some(collection),
+      field_attrs: Vec::new(),
+    },
+  );
+}
+
+#[inline(never)]
+fn insert_builtin_collections(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
+  insert_collection_entry(
+    entries,
+    parse_quote!(::std::collections::BTreeMap),
+    2,
+    Collection::Map,
+  );
+  insert_collection_entry(
+    entries,
+    parse_quote!(::std::collections::HashMap),
+    2,
+    Collection::Map,
+  );
+  insert_collection_entry(
+    entries,
+    parse_quote!(::std::collections::BTreeSet),
+    1,
+    Collection::Set,
+  );
+  insert_collection_entry(
+    entries,
+    parse_quote!(::std::collections::HashSet),
+    1,
+    Collection::Set,
+  );
+}
+
+#[inline(never)]
+fn insert_std_string(entries: &mut BTreeMap<TypeKey, TypeInfo>, tier: Tier) {
+  let string_path: Path = if tier == Tier::Alloc {
+    parse_quote!(::alloc::string::String)
+  } else {
+    parse_quote!(::std::string::String)
+  };
+  let string_ty: Type = parse_quote!(#string_path);
+  entries.insert(
+    canonical(&string_ty),
+    TypeInfo {
+      view: Some(PinnedView::new(
+        parse_quote!(&::core::primitive::str),
+        parse_quote!(#string_path::as_str),
+      )),
+      view_const: true,
+      copy: false,
+      default: true,
+      literal: Some(parse_quote!(#string_path::from)),
+      literal_const: false,
+      collection: None,
+      field_attrs: Vec::new(),
+    },
+  );
+}
+
+#[inline(never)]
+fn insert_std_vec_u8(entries: &mut BTreeMap<TypeKey, TypeInfo>, tier: Tier) {
+  let vec_path: Path = if tier == Tier::Alloc {
+    parse_quote!(::alloc::vec::Vec)
+  } else {
+    parse_quote!(::std::vec::Vec)
+  };
+  let vec_u8_ty: Type = parse_quote!(#vec_path<::core::primitive::u8>);
+  entries.insert(
+    canonical(&vec_u8_ty),
+    TypeInfo {
+      view: Some(PinnedView::new(
+        parse_quote!(&[::core::primitive::u8]),
+        parse_quote!(#vec_path::as_slice),
+      )),
+      view_const: true,
+      copy: false,
+      default: true,
+      literal: None,
+      literal_const: false,
+      collection: None,
+      field_attrs: Vec::new(),
+    },
+  );
 }
 
 #[cfg(test)]

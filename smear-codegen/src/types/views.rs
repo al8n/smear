@@ -22,6 +22,7 @@ pub(crate) fn unit_enums_derive_copy(options: &CodegenOptions) -> bool {
 }
 
 /// Computes `(Shape, [Get, Mut, Ref, RefMut], copy, default)` for a base-built `(ty, lower)`.
+#[inline(never)]
 pub(crate) fn classify(
   model: &Model,
   facts: &Facts,
@@ -30,135 +31,153 @@ pub(crate) fn classify(
   ty: &Type,
   lower: &Lower,
 ) -> (Shape, [RoleView; 4], bool, bool) {
+  if let Lower::Option(inner_ty, inner) = lower {
+    let (_, inner_get, _, inner_copy, _) =
+      classify_non_option(model, facts, tree, options, inner_ty, inner);
+    let (get_view, mut_view) = option_views(inner, inner_get);
+    let as_ref = RoleView::new(ViewSpec::AsRef, true);
+    return (
+      Shape::Option {
+        inner: (**inner_ty).clone(),
+      },
+      [get_view, mut_view, as_ref.clone(), as_ref],
+      inner_copy,
+      true,
+    );
+  }
+
+  let (shape, get_view, mut_view, copy, default) =
+    classify_non_option(model, facts, tree, options, ty, lower);
+  let by_ref = RoleView::new(ViewSpec::ByRef, true);
+  (
+    shape,
+    [get_view, mut_view, by_ref.clone(), by_ref],
+    copy,
+    default,
+  )
+}
+
+#[inline(never)]
+fn option_views(inner: &Lower, inner_get: RoleView) -> (RoleView, RoleView) {
+  let as_ref = || RoleView::new(ViewSpec::AsRef, true);
+  if matches!(inner, Lower::Box(_)) {
+    return (
+      RoleView::new(ViewSpec::Trait, true),
+      RoleView::new(ViewSpec::Trait, true),
+    );
+  }
+  match inner_get.spec() {
+    ViewSpec::ByCopy => (RoleView::new(ViewSpec::ByCopy, true), as_ref()),
+    ViewSpec::Pinned(pinned) => (
+      RoleView::new(
+        ViewSpec::Pinned(pinned.clone().with_inside_option(true)),
+        inner_get.is_const(),
+      ),
+      as_ref(),
+    ),
+    _ => (as_ref(), as_ref()),
+  }
+}
+
+#[inline(never)]
+fn vec_views(tree: &Tree, elem_ty: &Type) -> (RoleView, RoleView) {
+  let vec_path = tree
+    .heap(Heap::Vec)
+    .unwrap_or_else(|| parse_quote!(::std::vec::Vec));
+  let get_view = RoleView::new(
+    ViewSpec::Pinned(PinnedView::new(
+      parse_quote!(&[#elem_ty]),
+      parse_quote!(#vec_path::as_slice),
+    )),
+    true,
+  );
+  let mut_view = RoleView::new(
+    ViewSpec::Pinned(PinnedView::new(
+      parse_quote!(&mut [#elem_ty]),
+      parse_quote!(#vec_path::as_mut_slice),
+    )),
+    true,
+  );
+  (get_view, mut_view)
+}
+
+#[inline(never)]
+fn packvec_utf8_view() -> RoleView {
+  RoleView::new(
+    ViewSpec::Pinned(PinnedView::new(
+      parse_quote!(&::core::primitive::str),
+      parse_quote!(<::packvec::Utf8Bytes>::as_str),
+    )),
+    false,
+  )
+}
+
+#[inline(never)]
+fn packvec_bytes_view() -> RoleView {
+  RoleView::new(
+    ViewSpec::Pinned(PinnedView::new(
+      parse_quote!(&[::core::primitive::u8]),
+      parse_quote!(<::packvec::Bytes>::as_slice),
+    )),
+    false,
+  )
+}
+
+/// Classifies any non-`Option` `(ty, lower)` into `(Shape, get_view, mut_view, copy, default)`.
+/// Kept out of `classify` without allocating `[RoleView; 4]` per match arm so debug stack frames
+/// stay small.
+#[inline(never)]
+fn classify_non_option(
+  model: &Model,
+  facts: &Facts,
+  tree: &Tree,
+  options: &CodegenOptions,
+  ty: &Type,
+  lower: &Lower,
+) -> (Shape, RoleView, RoleView, bool, bool) {
   let by_ref = || RoleView::new(ViewSpec::ByRef, true);
   let by_copy = || RoleView::new(ViewSpec::ByCopy, true);
-  let as_ref = || RoleView::new(ViewSpec::AsRef, true);
 
   match lower {
-    Lower::Option(inner_ty, inner) => {
-      let (_, inner_views, inner_copy, _) = classify(model, facts, tree, options, inner_ty, inner);
-      let (get_view, mut_view) = if matches!(inner.as_ref(), Lower::Box(_)) {
-        (
-          RoleView::new(ViewSpec::Trait, true),
-          RoleView::new(ViewSpec::Trait, true),
-        )
-      } else {
-        match inner_views[0].spec() {
-          ViewSpec::ByCopy => (by_copy(), as_ref()),
-          ViewSpec::Pinned(pinned) => (
-            RoleView::new(
-              ViewSpec::Pinned(pinned.clone().with_inside_option(true)),
-              inner_views[0].is_const(),
-            ),
-            as_ref(),
-          ),
-          _ => (as_ref(), as_ref()),
-        }
-      };
-      (
-        Shape::Option {
-          inner: (**inner_ty).clone(),
-        },
-        [get_view, mut_view, as_ref(), as_ref()],
-        inner_copy,
-        true,
-      )
-    }
+    Lower::Option(inner_ty, _) => (
+      Shape::Option {
+        inner: (**inner_ty).clone(),
+      },
+      RoleView::new(ViewSpec::AsRef, true),
+      RoleView::new(ViewSpec::AsRef, true),
+      false,
+      true,
+    ),
 
     Lower::Box(_) => (
       Shape::Plain,
-      [
-        RoleView::new(ViewSpec::Trait, true),
-        RoleView::new(ViewSpec::Trait, true),
-        by_ref(),
-        by_ref(),
-      ],
+      RoleView::new(ViewSpec::Trait, true),
+      RoleView::new(ViewSpec::Trait, true),
       false,
       false,
     ),
 
     Lower::Vec(elem_ty, _) => {
-      let elem_ty: &Type = elem_ty;
-      let vec_path = tree
-        .heap(Heap::Vec)
-        .unwrap_or_else(|| parse_quote!(::std::vec::Vec));
-      let get_view = RoleView::new(
-        ViewSpec::Pinned(PinnedView::new(
-          parse_quote!(&[#elem_ty]),
-          parse_quote!(#vec_path::as_slice),
-        )),
-        true,
-      );
-      let mut_view = RoleView::new(
-        ViewSpec::Pinned(PinnedView::new(
-          parse_quote!(&mut [#elem_ty]),
-          parse_quote!(#vec_path::as_mut_slice),
-        )),
-        true,
-      );
+      let (get_view, mut_view) = vec_views(tree, elem_ty);
       (
         Shape::Vec {
-          element: elem_ty.clone(),
+          element: (**elem_ty).clone(),
         },
-        [get_view, mut_view, by_ref(), by_ref()],
+        get_view,
+        mut_view,
         false,
         true,
       )
     }
 
     Lower::Leaf(leaf) => match leaf {
-      Leaf::Bool => (
-        Shape::Bool,
-        [by_copy(), by_ref(), by_ref(), by_ref()],
-        true,
-        true,
-      ),
-      Leaf::Char | Leaf::Float(_) | Leaf::Int { .. } => (
-        Shape::Plain,
-        [by_copy(), by_ref(), by_ref(), by_ref()],
-        true,
-        true,
-      ),
-      Leaf::NonZero { .. } => (
-        Shape::Plain,
-        [by_copy(), by_ref(), by_ref(), by_ref()],
-        true,
-        false,
-      ),
-      Leaf::String | Leaf::Id => (
-        Shape::Plain,
-        [
-          RoleView::new(
-            ViewSpec::Pinned(PinnedView::new(
-              parse_quote!(&::core::primitive::str),
-              parse_quote!(<::packvec::Utf8Bytes>::as_str),
-            )),
-            false,
-          ),
-          by_ref(),
-          by_ref(),
-          by_ref(),
-        ],
-        false,
-        true,
-      ),
-      Leaf::Bytes => (
-        Shape::Plain,
-        [
-          RoleView::new(
-            ViewSpec::Pinned(PinnedView::new(
-              parse_quote!(&[::core::primitive::u8]),
-              parse_quote!(<::packvec::Bytes>::as_slice),
-            )),
-            false,
-          ),
-          by_ref(),
-          by_ref(),
-          by_ref(),
-        ],
-        false,
-        true,
-      ),
+      Leaf::Bool => (Shape::Bool, by_copy(), by_ref(), true, true),
+      Leaf::Char | Leaf::Float(_) | Leaf::Int { .. } => {
+        (Shape::Plain, by_copy(), by_ref(), true, true)
+      }
+      Leaf::NonZero { .. } => (Shape::Plain, by_copy(), by_ref(), true, false),
+      Leaf::String | Leaf::Id => (Shape::Plain, packvec_utf8_view(), by_ref(), false, true),
+      Leaf::Bytes => (Shape::Plain, packvec_bytes_view(), by_ref(), false, true),
       Leaf::Map {
         key_ty, value_ty, ..
       } => (
@@ -166,7 +185,8 @@ pub(crate) fn classify(
           key: Some((**key_ty).clone()),
           value: Some((**value_ty).clone()),
         },
-        [by_ref(), by_ref(), by_ref(), by_ref()],
+        by_ref(),
+        by_ref(),
         false,
         true,
       ),
@@ -174,26 +194,17 @@ pub(crate) fn classify(
         Shape::Set {
           member: Some((**member_ty).clone()),
         },
-        [by_ref(), by_ref(), by_ref(), by_ref()],
+        by_ref(),
+        by_ref(),
         false,
         true,
       ),
       Leaf::Generated { def, .. } => {
         let is_copy = model.def(*def).kind() == DefKind::Enum && unit_enums_derive_copy(options);
         let get_view = if is_copy { by_copy() } else { by_ref() };
-        (
-          Shape::Plain,
-          [get_view, by_ref(), by_ref(), by_ref()],
-          is_copy,
-          false,
-        )
+        (Shape::Plain, get_view, by_ref(), is_copy, false)
       }
-      Leaf::Param { .. } => (
-        Shape::Plain,
-        [by_ref(), by_ref(), by_ref(), by_ref()],
-        false,
-        false,
-      ),
+      Leaf::Param { .. } => (Shape::Plain, by_ref(), by_ref(), false, false),
       Leaf::ExternGeneric { key, arg_tys, .. } => {
         let info = facts.get(key).or_else(|| facts.get_type(ty));
         let shape = match info.and_then(|i| i.collection()) {
@@ -207,12 +218,7 @@ pub(crate) fn classify(
           _ => Shape::Plain,
         };
         let (get_view, copy, default) = view_from_info(info);
-        (
-          shape,
-          [get_view, by_ref(), by_ref(), by_ref()],
-          copy,
-          default,
-        )
+        (shape, get_view, by_ref(), copy, default)
       }
       Leaf::Routed(key) => {
         let info = facts.get(key).or_else(|| facts.get_type(ty));
@@ -226,12 +232,7 @@ pub(crate) fn classify(
           _ => Shape::Plain,
         };
         let (get_view, copy, default) = view_from_info(info);
-        (
-          shape,
-          [get_view, by_ref(), by_ref(), by_ref()],
-          copy,
-          default,
-        )
+        (shape, get_view, by_ref(), copy, default)
       }
     },
   }

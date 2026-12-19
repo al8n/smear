@@ -383,7 +383,7 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   /// reads.
   holders: Vec<(DefId, MemberId)>,
   /// Built in `begin`.
-  tables: Option<Tables>,
+  tables: Option<Box<Tables>>,
   /// The items filed under each module, by module id, in the order they are printed.
   filed: Vec<Vec<Filed>>,
   /// The printed file, once `end` has run.
@@ -442,7 +442,7 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
   /// The tables `begin` built.
   #[cfg(test)]
   pub(crate) fn into_tables(self) -> Option<Tables> {
-    self.tables
+    self.tables.map(|tables| *tables)
   }
 }
 
@@ -468,7 +468,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let reprs = Reprs::read(cx);
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
     let generics = Generics::build(model, cx.sources(), &dispositions, &reprs);
-    let mut tables = Tables {
+    let mut tables = Box::new(Tables {
       rust_attrs,
       facts,
       reprs,
@@ -483,7 +483,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       ordered_enums: BTreeSet::new(),
       claims: Claims::empty(),
       ctors: Ctors::empty(),
-    };
+    });
     // 7. Each type parameter default and field's `RustType`, through `Generator::rust_type`.
     let mut param_defaults = BTreeMap::new();
     let mut field_types = BTreeMap::new();
@@ -591,7 +591,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
 
   fn enter_def(&mut self, cx: &mut Cx<'_>, id: DefId) {
     let (generator, options) = (self.generator, self.options);
-    let Some(tables) = self.tables.as_ref() else {
+    let Some(tables) = self.tables.as_deref() else {
       return;
     };
     let def = cx.model().def(id);
@@ -698,7 +698,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
 
   fn end(&mut self, cx: &mut Cx<'_>) {
     let (generator, options) = (self.generator, self.options);
-    let Some(tables) = self.tables.as_ref() else {
+    let Some(tables) = self.tables.as_deref() else {
       return;
     };
     let model = cx.model();
@@ -747,6 +747,49 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
 /// that do not parse as items at all are `smear::codegen::model-error`, and emit nothing.
 ///
 /// What parses is published through [`print::item`], the one boundary every item crosses.
+enum EmittedTokens {
+  Tokens {
+    at: Location,
+    tokens: TokenStream,
+    whose: &'static str,
+  },
+  Refused {
+    at: Location,
+    message: String,
+  },
+}
+
+#[inline(never)]
+fn emit_tokens(model: &Model, tables: &Tables, owner: Option<DefId>, item: Item) -> EmittedTokens {
+  let origin = item.origin();
+  let at = definition(model, owner, origin);
+  match item.into_body() {
+    ItemBody::Syn(item) => EmittedTokens::Tokens {
+      at,
+      tokens: item.to_token_stream(),
+      whose: "the tokens of this item",
+    },
+    ItemBody::Model(model_item) => {
+      let emitted = match &model_item {
+        ItemModel::Struct(model_item) => model_item.emit_item(),
+        ItemModel::Enum(model_item) => model_item.emit_item(),
+      };
+      match emitted {
+        Ok(tokens) => EmittedTokens::Tokens {
+          at,
+          tokens,
+          whose: "the tokens vitrina emitted for this item",
+        },
+        Err(error) => EmittedTokens::Refused {
+          at: site(model, tables, owner, origin, &error),
+          message: format!("vitrina refused the model of this item: {error}"),
+        },
+      }
+    }
+  }
+}
+
+#[inline(never)]
 fn emit(
   cx: &mut Cx<'_>,
   tables: &Tables,
@@ -754,46 +797,31 @@ fn emit(
   item: Item,
   out: &mut Vec<Emitted>,
 ) {
-  let model = cx.model();
-  let origin = item.origin();
-  let at = definition(model, owner, origin);
-  let (tokens, whose) = match item.into_body() {
-    ItemBody::Syn(item) => (Ok(item.to_token_stream()), "the tokens of this item"),
-    ItemBody::Model(model_item) => {
-      let emitted = match &model_item {
-        ItemModel::Struct(model_item) => model_item.emit_item(),
-        ItemModel::Enum(model_item) => model_item.emit_item(),
-      };
-      let tokens = emitted.map_err(|error| {
-        (
-          site(model, tables, owner, origin, &error),
-          format!("vitrina refused the model of this item: {error}"),
-        )
-      });
-      (tokens, "the tokens vitrina emitted for this item")
+  let (at, message) = match emit_tokens(cx.model(), tables, owner, item) {
+    EmittedTokens::Refused { at, message } => (at, message),
+    EmittedTokens::Tokens { at, tokens, whose }
+      if let Some(unspellable) = print::unspellable(&tokens) =>
+    {
+      (
+        at,
+        match unspellable {
+          print::Unspellable::InvisibleGroup => format!(
+            "{whose} hold a group with no delimiter, which a macro's `$e:expr` leaves and no \
+             source spells: build them without one"
+          ),
+          print::Unspellable::ErrorLiteral => format!(
+            "{whose} hold proc-macro2's error literal `(/*ERROR*/)`, which rustc reads as an \
+             empty group and no source spells as a literal: build them without it"
+          ),
+          print::Unspellable::NotNfc(identifier) => format!(
+            "{whose} hold the identifier `{}`, which is not in Unicode normalization form C: rustc \
+             hands a macro its NFC spelling, so no text publishes it as emitted: spell it in NFC",
+            identifier.escape_default()
+          ),
+        },
+      )
     }
-  };
-  let (at, message) = match tokens {
-    Err(refusal) => refusal,
-    Ok(tokens) if let Some(unspellable) = print::unspellable(&tokens) => (
-      at,
-      match unspellable {
-        print::Unspellable::InvisibleGroup => format!(
-          "{whose} hold a group with no delimiter, which a macro's `$e:expr` leaves and no \
-           source spells: build them without one"
-        ),
-        print::Unspellable::ErrorLiteral => format!(
-          "{whose} hold proc-macro2's error literal `(/*ERROR*/)`, which rustc reads as an empty \
-           group and no source spells as a literal: build them without it"
-        ),
-        print::Unspellable::NotNfc(identifier) => format!(
-          "{whose} hold the identifier `{}`, which is not in Unicode normalization form C: rustc \
-           hands a macro its NFC spelling, so no text publishes it as emitted: spell it in NFC",
-          identifier.escape_default()
-        ),
-      },
-    ),
-    Ok(tokens) => match parse_items(tokens) {
+    EmittedTokens::Tokens { at, tokens, whose } => match parse_items(tokens) {
       Ok(items) => {
         out.extend(
           items
@@ -830,6 +858,7 @@ fn written_in(occurrence: TypeExpr<'_>) -> impl Iterator<Item = TypeExprId> + '_
 /// `tokens` as the items they spell, in order, each with its own tokens: those between where its
 /// parse begins and where it ends, as they were emitted. The tokens hold no group with no
 /// delimiter, so each item is whole trees of them.
+#[inline(never)]
 fn parse_items(tokens: TokenStream) -> syn::Result<Vec<(syn::Item, TokenStream)>> {
   let items = |input: ParseStream<'_>| -> syn::Result<Vec<(syn::Item, TokenStream)>> {
     let mut items = Vec::new();

@@ -135,23 +135,14 @@ fn build_struct<G: Generator + ?Sized>(
   Items::new().with(Item::model(def.location(), ItemModel::Struct(model)))
 }
 
-/// The base's `Generator::field` implementation (design §7.1, §7.2, §7.10; plan §1 row 18).
-pub(crate) fn default_field<G: Generator + ?Sized>(
-  cx: &mut GenCx<'_, '_>,
-  _g: &G,
-  _owner: Def<'_>,
-  field: Member<'_>,
-) -> Option<FieldModel> {
-  let ident = cx.tables().member_name(field.id()).cloned()?;
-  let rt = cx.field_type(field.id()).cloned()?;
-  let plan = cx.tables().claims().plan(field.id()).cloned()?;
-
-  let shape = match rt.shape() {
+#[inline(never)]
+fn build_field_shape(shape: &Shape, singular: Option<&syn::Ident>) -> FieldShape {
+  match shape {
     Shape::Plain | Shape::Bool => FieldShape::Plain,
     Shape::Option { inner } => FieldShape::Option(OptionShape::new().with_inner(inner.clone())),
     Shape::Vec { element } => {
       let mut vs = VecShape::new().with_element(element.clone());
-      if let Some(singular) = plan.singular() {
+      if let Some(singular) = singular {
         vs.set_singular(singular.clone());
       }
       FieldShape::Vec(vs)
@@ -164,7 +155,7 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
       if let Some(value) = value {
         ms.set_value(value.clone());
       }
-      if let Some(singular) = plan.singular() {
+      if let Some(singular) = singular {
         ms.set_singular(singular.clone());
       }
       FieldShape::Map(ms)
@@ -174,13 +165,16 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
       if let Some(member) = member {
         ss.set_member(member.clone());
       }
-      if let Some(singular) = plan.singular() {
+      if let Some(singular) = singular {
         ss.set_singular(singular.clone());
       }
       FieldShape::Members(ss)
     }
-  };
+  }
+}
 
+#[inline(never)]
+fn build_families(rt: &crate::RustType, plan: &crate::kinds::families::FieldPlan) -> Families {
   let mut families = Families::new();
   for &skipped in plan.skipped() {
     families.push_skip(skipped);
@@ -273,6 +267,23 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
       _ => {}
     }
   }
+  families
+}
+
+/// The base's `Generator::field` implementation (design §7.1, §7.2, §7.10; plan §1 row 18).
+#[inline(never)]
+pub(crate) fn default_field<G: Generator + ?Sized>(
+  cx: &mut GenCx<'_, '_>,
+  _g: &G,
+  _owner: Def<'_>,
+  field: Member<'_>,
+) -> Option<FieldModel> {
+  let ident = cx.tables().member_name(field.id()).cloned()?;
+  let rt = cx.field_type(field.id()).cloned()?;
+  let plan = cx.tables().claims().plan(field.id()).cloned()?;
+
+  let shape = build_field_shape(rt.shape(), plan.singular());
+  let families = build_families(&rt, &plan);
 
   let mut model = FieldModel::new(FieldIdent::Named(ident), rt.ty().clone())
     .with_shape(shape)
