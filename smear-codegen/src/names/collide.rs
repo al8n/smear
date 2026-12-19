@@ -58,7 +58,7 @@ impl Scope {
     name: &SafeIdent,
     what: String,
     at: Location,
-    help: &str,
+    help: &'static str,
   ) -> bool {
     let key = name.ident().unraw().to_string();
     match self.entries.get(&key) {
@@ -112,7 +112,13 @@ impl Scope {
 }
 
 /// Reports a schema name that becomes no Rust identifier as `smear::codegen::name-collision`.
-pub(crate) fn no_identifier(cx: &mut Cx<'_>, original: &str, what: &str, at: Location, help: &str) {
+pub(crate) fn no_identifier(
+  cx: &mut Cx<'_>,
+  original: &str,
+  what: &str,
+  at: Location,
+  help: &'static str,
+) {
   let kind = DiagnosticKind::NameCollision;
   cx.report(
     Diagnostic::builder(kind.code(), at)

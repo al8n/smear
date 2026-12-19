@@ -651,11 +651,11 @@ fn map_builtin_map(
   expr_id: Option<TypeExprId>,
 ) -> Option<(Type, Leaf)> {
   let Some(path) = cx.tables().tree().heap(heap) else {
-    let what = match kind {
-      MapKind::BTree => "`BTreeMap`",
-      MapKind::Hash => "`HashMap`",
+    let message = match kind {
+      MapKind::BTree => "this tree's tier has no `BTreeMap` path",
+      MapKind::Hash => "this tree's tier has no `HashMap` path",
     };
-    report_unsupported(cx, at, &format!("this tree's tier has no {what} path"));
+    report_unsupported(cx, at, message);
     return None;
   };
   let mut args = map_type_args(cx, named, at, expr_id)?.into_iter();
@@ -688,11 +688,11 @@ fn map_builtin_set(
   expr_id: Option<TypeExprId>,
 ) -> Option<(Type, Leaf)> {
   let Some(path) = cx.tables().tree().heap(heap) else {
-    let what = match kind {
-      SetKind::BTree => "`BTreeSet`",
-      SetKind::Hash => "`HashSet`",
+    let message = match kind {
+      SetKind::BTree => "this tree's tier has no `BTreeSet` path",
+      SetKind::Hash => "this tree's tier has no `HashSet` path",
     };
-    report_unsupported(cx, at, &format!("this tree's tier has no {what} path"));
+    report_unsupported(cx, at, message);
     return None;
   };
   let mut args = map_type_args(cx, named, at, expr_id)?.into_iter();
@@ -768,7 +768,7 @@ fn report_unresolved(cx: &mut GenCx<'_, '_>, at: Location) {
 }
 
 /// Reports `smear::codegen::unsupported` at `at`.
-fn report_unsupported(cx: &mut GenCx<'_, '_>, at: Location, message: &str) {
+fn report_unsupported(cx: &mut GenCx<'_, '_>, at: Location, message: &'static str) {
   let kind = DiagnosticKind::Unsupported;
   cx.report(
     Diagnostic::builder(kind.code(), at)

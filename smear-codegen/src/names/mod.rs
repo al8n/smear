@@ -112,7 +112,7 @@ impl Names {
       let module = model.module(id);
       let pkg_id = module.package();
       let package = model.package(pkg_id);
-      if package.kind() != PackageKind::Supplied {
+      if package.kind() == PackageKind::BuiltIn {
         modules.push(None);
         continue;
       }

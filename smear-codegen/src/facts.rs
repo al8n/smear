@@ -334,7 +334,7 @@ fn normalize_arguments(arguments: &PathArguments) -> PathArguments {
     PathArguments::Parenthesized(paren) => {
       let mut out = paren.clone();
       for input in &mut out.inputs {
-        *input = normalize_type(input);
+        input.ty = normalize_type(&input.ty);
       }
       if let ReturnType::Type(_, ret) = &mut out.output {
         *ret = Box::new(normalize_type(ret));
