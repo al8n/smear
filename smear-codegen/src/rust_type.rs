@@ -322,16 +322,20 @@ pub(crate) enum Leaf {
     index: u32,
     non_null: bool,
   },
-  /// An extern generic scalar with its canonical path key, collection flag, and mapped arguments.
+  /// An extern or schema-routed generic type with its canonical path key, collection flag,
+  /// whether it holds its arguments by value in the recursion graph (true only for non-collection,
+  /// non-heap scalar `@extern` generics), and mapped arguments.
   ExternGeneric {
     def: DefId,
     key: TypeKey,
     collection: Option<Collection>,
+    holds_args: bool,
     args: Vec<Lower>,
     arg_tys: Vec<Type>,
   },
-  /// A type chosen by a route (`@repr` at position, `@repr(for:)`, or non-generic `@extern`).
-  Routed(TypeKey),
+  /// A type chosen by a route (`@repr` at position, `@repr(for:)`, or non-generic `@extern`),
+  /// keeping both its canonical key and its exact user-supplied Rust type.
+  Routed { key: TypeKey, ty: Box<Type> },
 }
 
 /// How a value lowers at a type the base built, which the lowering of defaults reads (design

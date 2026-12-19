@@ -334,3 +334,37 @@ fn a_waived_generic_enum_is_unsupported() {
     .collect();
   assert_eq!(unsupported.len(), 1, "{:#?}", output.diagnostics());
 }
+
+#[test]
+fn routed_btree_collections_order_enums_directly_and_through_generics() {
+  let file = generate_parsed(
+    &crate::Base::new(CodegenOptions::new()),
+    "scalar Ordered<K, V> @map @extern(lang: \"rust\", type: \"::std::collections::BTreeMap\")\n\
+     scalar OrderedSet<T> @set @extern(lang: \"rust\", type: \"alloc::collections::BTreeSet\")\n\
+     enum DirectColor { RED }\n\
+     enum SetColor { GREEN }\n\
+     enum ForwardedColor { BLUE }\n\
+     enum PlainColor { BLACK }\n\
+     type Holder<K> { m: Ordered<K, Int>! }\n\
+     type Query {\n\
+       a: Ordered<DirectColor, Int>!\n\
+       b: OrderedSet<SetColor>!\n\
+       c: Holder<ForwardedColor>!\n\
+       d: PlainColor!\n\
+     }\n",
+  );
+  let items = app_items(&file);
+  for ordered_name in ["DirectColor", "SetColor", "ForwardedColor"] {
+    let e = find_enum(items, ordered_name);
+    let derives = derive_names(e);
+    assert!(
+      derives.iter().any(|d| d == "Ord") && derives.iter().any(|d| d == "PartialOrd"),
+      "{ordered_name} must derive PartialOrd and Ord: {derives:?}"
+    );
+  }
+  let plain = find_enum(items, "PlainColor");
+  assert!(
+    !derive_names(plain).iter().any(|d| d == "Ord"),
+    "PlainColor should not derive Ord"
+  );
+}

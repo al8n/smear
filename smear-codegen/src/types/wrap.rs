@@ -62,7 +62,7 @@ pub(crate) fn holds_of(model: &Model, generics: &Generics, lower: &Lower) -> Vec
         }
       }
       Lower::Leaf(Leaf::ExternGeneric {
-        collection: None,
+        holds_args: true,
         args,
         ..
       }) => {

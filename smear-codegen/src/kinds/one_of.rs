@@ -1,18 +1,19 @@
 //! `@oneOf` input objects as value enums of newtype variants (design §7.5, §7.4).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, Member};
+use smear_compiler::graphqlx::{Def, DefId, Diagnostic, Member, MemberId, Model, SourceMap};
 use syn::parse_quote;
 use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantModel, ViewImpl};
 
 use crate::{
-  DiagnosticKind, GenCx, Generator, Item, Items,
+  DiagnosticKind, GenCx, Generator, Item, Items, RustType, base,
   docs::rustdoc,
   kinds::{
     camel_allow_attr, check_implements, deprecated_attr, has_packvec_key, mutable_key_allow_attr,
   },
   rust_type::{Leaf, Lower},
+  walk::{Disposition, Kind},
 };
 
 /// The base's `Generator::input_object` implementation for `@oneOf` input objects (design §7.5).
@@ -124,33 +125,116 @@ pub(crate) fn default_one_of_field<G: Generator + ?Sized>(
   Some(variant)
 }
 
+/// Computes the least fixed point of `(one_of_def, param_index)` pairs that have a well-founded
+/// (non-cyclic) use in Rust across all emitted generic `@oneOf` enums.
+///
+/// An occurrence of another generic `@oneOf` enum `F` at argument `j` counts as using a parameter
+/// only once `(F, j)` itself has a well-founded use, preventing mutually recursive `@oneOf` enums
+/// from passing with parameters that Rust rejects with E0392. Generic structs carry `__phantom`
+/// for every parameter, so passing a parameter through a struct counts directly.
+pub(crate) fn compute_used_params(
+  model: &Model,
+  sources: &SourceMap,
+  dispositions: &[Disposition],
+  field_types: &BTreeMap<MemberId, RustType>,
+) -> BTreeSet<(DefId, u32)> {
+  let generic_one_ofs: BTreeSet<DefId> = model
+    .defs()
+    .into_iter()
+    .filter(|&def_id| {
+      matches!(
+        dispositions.get(def_id.get() as usize),
+        Some(Disposition::Emit(Kind::InputObject))
+      ) && {
+        let def = model.def(def_id);
+        def.type_params().next().is_some() && base::is_one_of(model, sources, def)
+      }
+    })
+    .collect();
+
+  if generic_one_ofs.is_empty() {
+    return BTreeSet::new();
+  }
+
+  let mut used = BTreeSet::new();
+  loop {
+    let before = used.len();
+    for &def_id in &generic_one_ofs {
+      let def = model.def(def_id);
+      for field_id in def.input_fields() {
+        let Some(lower) = field_types.get(&field_id).and_then(RustType::lower) else {
+          continue;
+        };
+        collect_well_founded_uses(def_id, lower, &generic_one_ofs, &mut used);
+      }
+    }
+    if used.len() == before {
+      break;
+    }
+  }
+  used
+}
+
+fn collect_well_founded_uses(
+  owner: DefId,
+  root: &Lower,
+  generic_one_ofs: &BTreeSet<DefId>,
+  used: &mut BTreeSet<(DefId, u32)>,
+) {
+  let mut stack = vec![root];
+  while let Some(lower) = stack.pop() {
+    match lower {
+      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => stack.push(inner),
+      Lower::Leaf(leaf) => match leaf {
+        Leaf::Param { def, index, .. } if *def == owner => {
+          used.insert((owner, *index));
+        }
+        Leaf::Map { key, value, .. } => {
+          stack.push(key);
+          stack.push(value);
+        }
+        Leaf::Set { member, .. } => stack.push(member),
+        Leaf::Generated { def, args, .. } => {
+          if generic_one_ofs.contains(def) {
+            for (idx, arg) in args.iter().enumerate() {
+              if used.contains(&(*def, idx as u32)) {
+                stack.push(arg);
+              }
+            }
+          } else {
+            for arg in args {
+              stack.push(arg);
+            }
+          }
+        }
+        Leaf::ExternGeneric { args, .. } => {
+          for arg in args {
+            stack.push(arg);
+          }
+        }
+        _ => {}
+      },
+    }
+  }
+}
+
 /// Checks design §5.4 / §7.5's two value-enum requirements on a generic `@oneOf`:
-/// 1. every type parameter must be named by at least one variant payload outside `def`'s own
-///    occurrences (otherwise rustc reports E0392);
+/// 1. every type parameter must have a well-founded (non-recursive) use across generic `@oneOf`
+///    variants (otherwise rustc reports E0392);
 /// 2. every bounded parameter's projection (`T::NonNull`) must be named by at least one variant
 ///    payload (otherwise built-in derives miss the `T::NonNull` bound).
 fn check_generic_one_of(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> bool {
-  let mut used_params = BTreeSet::new();
   let mut used_projections = BTreeSet::new();
   for field_id in def.input_fields() {
-    let Some(rt) = cx.field_type(field_id) else {
+    let Some(lower) = cx.field_type(field_id).and_then(RustType::lower) else {
       continue;
     };
-    let Some(lower) = rt.lower() else {
-      continue;
-    };
-    collect_variant_param_uses(
-      def.id(),
-      lower,
-      false,
-      &mut used_params,
-      &mut used_projections,
-    );
+    collect_variant_projections(def.id(), lower, &mut used_projections);
   }
 
   let mut ok = true;
   for param in def.type_params() {
-    if !used_params.contains(&param.index()) {
+    if !cx.tables().one_of_param_used(def.id(), param.index()) {
       let kind = DiagnosticKind::Unsupported;
       cx.report(
         Diagnostic::builder(kind.code(), param.location())
@@ -188,50 +272,30 @@ fn check_generic_one_of(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> bool {
   ok
 }
 
-fn collect_variant_param_uses(
-  owner: DefId,
-  lower: &Lower,
-  inside_self: bool,
-  used_params: &mut BTreeSet<u32>,
-  used_projections: &mut BTreeSet<u32>,
-) {
-  match lower {
-    Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
-      collect_variant_param_uses(owner, inner, inside_self, used_params, used_projections);
-    }
-    Lower::Leaf(leaf) => match leaf {
-      Leaf::Param {
-        def,
-        index,
-        non_null,
-      } if *def == owner => {
-        if !inside_self {
-          used_params.insert(*index);
-        }
-        if *non_null {
+fn collect_variant_projections(owner: DefId, root: &Lower, used_projections: &mut BTreeSet<u32>) {
+  let mut stack = vec![root];
+  while let Some(lower) = stack.pop() {
+    match lower {
+      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => stack.push(inner),
+      Lower::Leaf(leaf) => match leaf {
+        Leaf::Param {
+          def,
+          index,
+          non_null: true,
+        } if *def == owner => {
           used_projections.insert(*index);
         }
-      }
-      Leaf::Map { key, value, .. } => {
-        collect_variant_param_uses(owner, key, inside_self, used_params, used_projections);
-        collect_variant_param_uses(owner, value, inside_self, used_params, used_projections);
-      }
-      Leaf::Set { member, .. } => {
-        collect_variant_param_uses(owner, member, inside_self, used_params, used_projections);
-      }
-      Leaf::Generated { def, args, .. } => {
-        let nested_self = inside_self || *def == owner;
-        for arg in args {
-          collect_variant_param_uses(owner, arg, nested_self, used_params, used_projections);
+        Leaf::Map { key, value, .. } => {
+          stack.push(key);
+          stack.push(value);
         }
-      }
-      Leaf::ExternGeneric { args, .. } => {
-        for arg in args {
-          collect_variant_param_uses(owner, arg, inside_self, used_params, used_projections);
+        Leaf::Set { member, .. } => stack.push(member),
+        Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. } => {
+          stack.extend(args.iter());
         }
-      }
-      _ => {}
-    },
+        _ => {}
+      },
+    }
   }
 }
 

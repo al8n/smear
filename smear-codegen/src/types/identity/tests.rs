@@ -42,7 +42,7 @@ fn identity_self_types(file: &syn::File) -> Vec<String> {
           .map(|(path, _)| path.to_token_stream().to_string().replace(' ', ""))
           .unwrap_or_default();
         assert!(
-          trait_str.contains("Nullness<Scope>"),
+          trait_str.contains("Nullness<self::Scope>"),
           "unexpected root impl: {trait_str}"
         );
         out.push(imp.self_ty.to_token_stream().to_string().replace(' ', ""));
@@ -335,4 +335,69 @@ fn the_second_population_lowers_null_and_refuses_the_rest() {
     assert!(help.contains("@rust(default:"), "{help}");
     assert!(!help.contains("@rust(literal:"), "{help}");
   }
+}
+
+#[test]
+fn scope_marker_is_qualified_against_shadowing_params() {
+  // Parameter named `Scope` must not shadow the root tree marker in identity impls.
+  let text = generate_text(
+    "type Wrap<Scope> { value: Scope }\n\
+     type Page<T> { first: T! }\n\
+     type Query { a: Page<Wrap<Int>>! }\n",
+    &CodegenOptions::new(),
+  );
+  let c = compact(&text);
+  assert!(
+    c.contains("impl<Scope>::vitrina::Nullness<self::Scope>forself::app::Wrap<Scope>"),
+    "{text}"
+  );
+
+  // Scope marker configured as `A0` must not be shadowed by synthetic `A0` on `Vec<A0>`.
+  let a0_options = CodegenOptions::new().with_scope(parse_quote!(A0));
+  let a0_text = generate_text(
+    "type Page<T> { first: T! }\n\
+     type Query { a: Page<[Int]!>! }\n",
+    &a0_options,
+  );
+  let a0_c = compact(&a0_text);
+  assert!(
+    a0_c.contains("impl<A0>::vitrina::Nullness<self::A0>for::std::vec::Vec<A0>"),
+    "{a0_text}"
+  );
+}
+
+#[test]
+fn opaque_nullable_default_records_its_inner_identity_impl() {
+  struct OpaqueOptionDefault(CodegenOptions);
+  impl crate::Generator for OpaqueOptionDefault {
+    type Options = CodegenOptions;
+    fn options(&self) -> &Self::Options {
+      &self.0
+    }
+    fn rust_type(
+      &self,
+      cx: &mut crate::GenCx<'_, '_>,
+      at: crate::Position<'_>,
+    ) -> Option<crate::RustType> {
+      if matches!(at, crate::Position::TypeParamDefault { .. }) {
+        return Some(crate::RustType::new(
+          parse_quote!(::core::option::Option<::core::primitive::i32>),
+          crate::Shape::Option {
+            inner: parse_quote!(::core::primitive::i32),
+          },
+        ));
+      }
+      crate::default_rust_type(cx, self, at)
+    }
+  }
+
+  let options = waive_query_root();
+  let analysis = analyze(&[("schema.graphqlx", "type Page<T = Int> { first: T! }\n")]);
+  let output = crate::test_support::generate_with(&OpaqueOptionDefault(options), &analysis);
+  let text = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  let parsed = syn::parse_file(text).expect("valid Rust");
+  assert_eq!(identity_self_types(&parsed), ["::core::primitive::i32"]);
+  assert!(!text.contains("for ::core::option::Option"), "{text}");
 }

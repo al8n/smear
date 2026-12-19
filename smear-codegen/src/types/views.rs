@@ -220,7 +220,7 @@ fn classify_non_option(
         let (get_view, copy, default) = view_from_info(info);
         (shape, get_view, by_ref(), copy, default)
       }
-      Leaf::Routed(key) => {
+      Leaf::Routed { key, .. } => {
         let info = facts.get(key).or_else(|| facts.get_type(ty));
         // A routed position states no collection type arguments (CG11).
         let shape = match info.and_then(|i| i.collection()) {

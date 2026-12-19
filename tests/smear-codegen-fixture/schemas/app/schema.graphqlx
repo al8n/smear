@@ -49,4 +49,5 @@ input Wrapper {
   defaults: HashMap<string, Int>! = map!{"alpha" => 10, "beta" => null}
   pick: Pick! = { id: "7" }
   filter: Filter! = { not: { eq: "x" } }
+  subContainer: models::SubContainer! = { child: {}, choice: { fallback: 2 } }
 }

@@ -24,7 +24,7 @@ use crate::{
   base::{self, Lookups, RustAttrs},
   cx::UnresolvedSet,
   facts::Facts,
-  kinds::{ctor::Ctors, enumeration, families::Claims},
+  kinds::{ctor::Ctors, enumeration, families::Claims, one_of},
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
@@ -265,6 +265,8 @@ pub(crate) struct Tables {
   identity: Identity,
   /// Stage 8: the fields and `@oneOf` variants marked for recursion boxing.
   boxes: Boxes,
+  /// Well-founded `(one_of_def, param_index)` parameter uses across emitted generic `@oneOf` enums.
+  one_of_used_params: BTreeSet<(DefId, u32)>,
   /// Stage 9: emitted enums that a B-tree collection keys on, which derive `PartialOrd` and `Ord`.
   ordered_enums: BTreeSet<DefId>,
   /// Stage 10: method plans after intra-item name claims.
@@ -307,6 +309,11 @@ impl Tables {
   /// Stage 4's Rust names.
   pub(crate) const fn names(&self) -> &Names {
     &self.names
+  }
+
+  /// Whether parameter `index` of generic `@oneOf` enum `def` has a well-founded non-recursive use.
+  pub(crate) fn one_of_param_used(&self, def: DefId, index: u32) -> bool {
+    self.one_of_used_params.contains(&(def, index))
   }
 
   /// Whether `def` is an emitted enum that a B-tree collection keys on (stage 9).
@@ -467,7 +474,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let facts = Facts::builtin(tree.tier());
     let reprs = Reprs::read(cx);
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
-    let generics = Generics::build(model, cx.sources(), &dispositions, &reprs);
+    let generics = Generics::build(model, cx.sources(), &dispositions, &reprs, &facts);
     let mut tables = Box::new(Tables {
       rust_attrs,
       facts,
@@ -480,6 +487,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       field_types: BTreeMap::new(),
       identity: Identity::empty(),
       boxes: Boxes::empty(),
+      one_of_used_params: BTreeSet::new(),
       ordered_enums: BTreeSet::new(),
       claims: Claims::empty(),
       ctors: Ctors::empty(),
@@ -556,6 +564,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       self.options,
       &mut field_types,
     );
+    // Well-founded parameter usage across mutually recursive generic `@oneOf` enums.
+    let one_of_used_params =
+      one_of::compute_used_params(model, cx.sources(), &tables.dispositions, &field_types);
     // 9. Enums ordered by declaration because a B-tree collection keys on them.
     let ordered_enums =
       enumeration::ordered_enums(model, &tables.dispositions, &tables.reprs, &tables.generics);
@@ -563,6 +574,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     tables.field_types = field_types;
     tables.identity = identity;
     tables.boxes = boxes;
+    tables.one_of_used_params = one_of_used_params;
     tables.ordered_enums = ordered_enums;
     // 10. Method plans, `@rust(item:)` applicability and intra-item method-name claims.
     let claims = Claims::build(

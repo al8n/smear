@@ -14,7 +14,7 @@ use tokora::diagnostic::Location;
 
 use crate::{
   DiagnosticKind, GenCx, Generator, Position, RustType, base,
-  facts::{canonical, canonical_path},
+  facts::{Facts, canonical, canonical_path, is_btree_collection_key, is_heap_or_collection_key},
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::Heap,
 };
@@ -169,10 +169,53 @@ impl Reprs {
       || target == self.hash_set
   }
 
-  /// Whether `def` is `^::alloc::BTreeMap` or `^::alloc::BTreeSet`.
-  pub(crate) fn is_btree(&self, def: DefId) -> bool {
+  /// Whether `def` is effectively backed by a `BTreeMap` or `BTreeSet`: either a generic route
+  /// (`@repr(for:)` or scalar `@extern`) whose canonical path and arity is `BTreeMap#2` or
+  /// `BTreeSet#1`, or (when unrouted) the built-in `^::alloc::BTreeMap` or `^::alloc::BTreeSet`.
+  pub(crate) fn is_btree(&self, model: &Model, def: DefId) -> bool {
+    if let Some(route) = self.schema(def).or_else(|| self.extern_of(def)) {
+      return match route {
+        ParsedRoute::Ok(parsed) => match parsed.as_ref() {
+          RustString::Path(path) => {
+            let arity = model.def(def).type_params().count();
+            is_btree_collection_key(&canonical_path(path, arity))
+          }
+          RustString::Type(_) => false,
+        },
+        ParsedRoute::Invalid => false,
+      };
+    }
     let target = Some(def);
     target == self.btree_map || target == self.btree_set
+  }
+
+  /// Whether a generic route on `def` conservatively holds its type arguments by value in the
+  /// recursion graph (design §5.3): true only for a scalar `@extern(lang: "rust")` generic (not
+  /// overridden by schema `@repr(for:)`) that is neither a schema collection (`@map`/`@set`) nor a
+  /// known heap-indirected or collection Rust type (`Vec`, `Box`, standard map/set, or recorded
+  /// `Facts` collection).
+  pub(crate) fn extern_holds_args_by_value(
+    &self,
+    model: &Model,
+    facts: &Facts,
+    def: DefId,
+  ) -> bool {
+    if self.schema(def).is_some() {
+      return false;
+    }
+    let Some(ParsedRoute::Ok(route)) = self.extern_of(def) else {
+      return false;
+    };
+    let RustString::Path(path) = route.as_ref() else {
+      return false;
+    };
+    let target_def = model.def(def);
+    if target_def.collection().is_some() {
+      return false;
+    }
+    let arity = target_def.type_params().count();
+    let key = canonical_path(path, arity);
+    !is_heap_or_collection_key(&key, facts)
   }
 }
 
@@ -254,7 +297,14 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
           }
         };
         let key = canonical(&parsed);
-        let (mut inner_ty, mut inner_lower) = (parsed, Lower::Leaf(Leaf::Routed(key)));
+        let routed_ty = parsed.clone();
+        let (mut inner_ty, mut inner_lower) = (
+          parsed,
+          Lower::Leaf(Leaf::Routed {
+            key,
+            ty: Box::new(routed_ty),
+          }),
+        );
         if heap {
           let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
             report_unsupported(
@@ -440,12 +490,12 @@ fn map_named(
 
   // Step 1: schema `@repr(for:)`.
   if let Some(route) = reprs.schema(def_id).cloned() {
-    return apply_route(cx, route, def_id, named, at, expr_id);
+    return apply_route(cx, route, def_id, named, at, expr_id, false);
   }
 
   // Step 2: scalar `@extern(lang: "rust")`.
   if let Some(route) = reprs.extern_of(def_id).cloned() {
-    return apply_route(cx, route, def_id, named, at, expr_id);
+    return apply_route(cx, route, def_id, named, at, expr_id, true);
   }
 
   // Step 3: design §5.2 built-in table.
@@ -553,13 +603,21 @@ fn apply_route(
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
+  from_extern: bool,
 ) -> Option<(Type, Leaf)> {
   match route {
     ParsedRoute::Invalid => None,
     ParsedRoute::Ok(route) => match *route {
       RustString::Type(ty) => {
         let key = canonical(&ty);
-        Some((ty, Leaf::Routed(key)))
+        let routed_ty = ty.clone();
+        Some((
+          ty,
+          Leaf::Routed {
+            key,
+            ty: Box::new(routed_ty),
+          },
+        ))
       }
       RustString::Path(path) => {
         let mapped = map_type_args(cx, named, at, expr_id)?;
@@ -567,12 +625,16 @@ fn apply_route(
         let ty = apply_path_args(path.clone(), &arg_tys);
         let key = canonical_path(&path, arg_tys.len());
         let collection = cx.model().def(def_id).collection();
+        let holds_args = from_extern
+          && collection.is_none()
+          && !is_heap_or_collection_key(&key, cx.tables().facts());
         Some((
           ty,
           Leaf::ExternGeneric {
             def: def_id,
             key,
             collection,
+            holds_args,
             args,
             arg_tys,
           },

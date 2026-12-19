@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use smear_compiler::graphqlx::{Def, DefId, Member, Model, Namespace, TyId, TyKind};
+use smear_compiler::graphqlx::{Def, DefId, Member, Model, TyId, TyKind};
 use syn::parse_quote;
 use vitrina_codegen::{AsStrSpec, CommonOptions, EnumModel, ItemModel, VariantModel, ViewImpl};
 
@@ -40,11 +40,12 @@ pub(crate) fn ordered_enums(
     }
   };
 
-  // Direct closed instantiations of `BTreeMap` and `BTreeSet`.
-  for canonical in ["^::alloc::BTreeMap", "^::alloc::BTreeSet"] {
-    let Some(collection_id) = model.lookup(Namespace::Type, canonical) else {
+  // Direct closed instantiations of every B-tree collection (built-in or routed via `@extern` /
+  // schema `@repr(for:)`).
+  for collection_id in model.defs() {
+    if !reprs.is_btree(model, collection_id) {
       continue;
-    };
+    }
     for &ty_id in model.instantiations(collection_id) {
       if let TyKind::Named(named) = model.ty(ty_id).kind()
         && let Some(&key_ty) = named.args().first()
@@ -102,7 +103,7 @@ pub(crate) fn ordered_enums(
           if reprs.is_concrete_routed(target) {
             continue;
           }
-          if reprs.is_btree(target)
+          if reprs.is_btree(model, target)
             && let Some(&key_ty) = named.args().first()
           {
             mark_if_enum(key_ty);

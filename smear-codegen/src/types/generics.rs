@@ -18,6 +18,7 @@ use syn::{
 
 use crate::{
   DiagnosticKind, GenCx, base,
+  facts::Facts,
   types::{Reprs, position_repr},
   walk::{Disposition, Kind},
 };
@@ -40,6 +41,7 @@ impl Generics {
     sources: &SourceMap,
     dispositions: &[Disposition],
     reprs: &Reprs,
+    facts: &Facts,
   ) -> Self {
     let emitted_generics: Vec<(DefId, Kind, bool)> = model
       .defs()
@@ -117,6 +119,7 @@ impl Generics {
             model,
             dispositions,
             reprs,
+            facts,
             def_id,
             ty_id,
             &mut held_by_value,
@@ -245,6 +248,7 @@ fn collect_held_by_value(
   model: &Model,
   dispositions: &[Disposition],
   reprs: &Reprs,
+  facts: &Facts,
   owner: DefId,
   root_ty: TyId,
   held: &mut BTreeSet<(DefId, u32)>,
@@ -260,10 +264,9 @@ fn collect_held_by_value(
         if reprs.is_concrete_routed(target) || reprs.is_builtin_collection(target) {
           continue;
         }
-        let target_def = model.def(target);
         if reprs.is_generic_routed(target) {
-          // An extern generic scalar that is no collection counts every argument as held by value.
-          if target_def.collection().is_none() {
+          // Only a non-collection, non-heap scalar `@extern` generic holds its arguments by value.
+          if reprs.extern_holds_args_by_value(model, facts, target) {
             for &arg in named.args() {
               stack.push(arg);
             }
@@ -304,7 +307,7 @@ fn collect_btree_keyed(
         if reprs.is_concrete_routed(target) {
           continue;
         }
-        if reprs.is_btree(target)
+        if reprs.is_btree(model, target)
           && let Some(&first_arg) = named.args().first()
           && let TyKind::Param(param) = model.ty(first_arg).kind()
           && param.def() == owner

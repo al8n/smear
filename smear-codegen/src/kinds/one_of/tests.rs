@@ -194,3 +194,39 @@ fn a_waived_non_null_one_of_field_is_unsupported() {
     .collect();
   assert_eq!(unsupported.len(), 1, "{:#?}", output.diagnostics());
 }
+
+#[test]
+fn mutually_recursive_generic_one_of_enums_are_rejected_and_well_founded_chain_passes() {
+  // Mutually recursive generic `@oneOf` enums where neither uses its parameter outside the cycle.
+  let bad = analyze(&[(
+    "schema.graphqlx",
+    "input A<T> @oneOf { b: B<T>  x: Int }\n\
+     input B<U> @oneOf { a: A<U>  y: Int }\n",
+  )]);
+  let bad_out = generate(&bad, &waive_query_root());
+  assert!(bad_out.file().is_none());
+  let unsupported: Vec<_> = bad_out
+    .diagnostics()
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
+    .collect();
+  assert_eq!(
+    unsupported.len(),
+    2,
+    "both A<T> and B<U> must be rejected: {:#?}",
+    bad_out.diagnostics()
+  );
+
+  // When B<U> has a direct non-recursive variant using U, both A<T> and B<U> are well-founded.
+  let good = analyze(&[(
+    "schema.graphqlx",
+    "input A<T> @oneOf { b: B<T>  x: Int }\n\
+     input B<U> @oneOf { a: A<U>  val: U }\n",
+  )]);
+  let good_out = generate(&good, &waive_query_root());
+  assert!(
+    good_out.file().is_some(),
+    "well-founded chain must succeed: {:#?}",
+    good_out.diagnostics()
+  );
+}

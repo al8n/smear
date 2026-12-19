@@ -216,16 +216,29 @@ impl Names {
             rust_attrs,
             def.input_fields().into_iter(),
             "input field",
+            def.type_params().next().is_some(),
             &mut members,
           );
         }
-        Kind::Object | Kind::Interface => {
+        Kind::Object => {
           name_fields(
             cx,
             model,
             rust_attrs,
             def.fields().into_iter(),
             "field",
+            def.type_params().next().is_some(),
+            &mut members,
+          );
+        }
+        Kind::Interface => {
+          name_fields(
+            cx,
+            model,
+            rust_attrs,
+            def.fields().into_iter(),
+            "field",
+            false,
             &mut members,
           );
         }
@@ -359,16 +372,20 @@ impl Names {
 }
 
 /// Names every field in `ids` in snake_case (or its `@rust(name:)` escape), checking collisions in
-/// member order.
+/// member order. Generic structs reserve the unraw `__phantom` marker field name.
 fn name_fields(
   cx: &mut Cx<'_>,
   model: &Model,
   rust_attrs: &RustAttrs,
   ids: impl Iterator<Item = MemberId>,
   what: &str,
+  reserve_phantom: bool,
   out: &mut BTreeMap<MemberId, SafeIdent>,
 ) {
   let mut scope = Scope::new();
+  if reserve_phantom {
+    scope.reserve_phantom_marker();
+  }
   for id in ids {
     let member = model.member(id);
     let safe = match rust_attrs.name(Place::Member(id)) {

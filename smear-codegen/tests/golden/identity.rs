@@ -4,28 +4,29 @@
 /// not implement, takes `impl vitrina::Nullness<Scope> for MyType { type NonNull = Self; }` in
 /// this crate, or in the crate that defines `MyType`.
 pub enum Scope {}
-impl ::vitrina::Nullness<Scope> for self::app::User {
+impl ::vitrina::Nullness<self::Scope> for self::app::User {
     type NonNull = Self;
 }
-impl ::vitrina::Nullness<Scope> for self::app::Color {
+impl ::vitrina::Nullness<self::Scope> for self::app::Color {
     type NonNull = Self;
 }
-impl ::vitrina::Nullness<Scope> for ::core::primitive::i32 {
+impl ::vitrina::Nullness<self::Scope> for ::core::primitive::i32 {
     type NonNull = Self;
 }
-impl ::vitrina::Nullness<Scope> for ::std::string::String {
+impl ::vitrina::Nullness<self::Scope> for ::std::string::String {
     type NonNull = Self;
 }
-impl<T: ::vitrina::Nullness<Scope> > ::vitrina::Nullness<Scope> for self::app::Page<T> {
+impl<T: ::vitrina::Nullness<self::Scope> > ::vitrina::Nullness<self::Scope>
+for self::app::Page<T> {
     type NonNull = Self;
 }
-impl<T> ::vitrina::Nullness<Scope> for self::app::Wrap<T> {
+impl<T> ::vitrina::Nullness<self::Scope> for self::app::Wrap<T> {
     type NonNull = Self;
 }
-impl<A0> ::vitrina::Nullness<Scope> for ::std::vec::Vec<A0> {
+impl<A0> ::vitrina::Nullness<self::Scope> for ::std::vec::Vec<A0> {
     type NonNull = Self;
 }
-impl<A0, A1> ::vitrina::Nullness<Scope> for ::std::collections::HashMap<A0, A1> {
+impl<A0, A1> ::vitrina::Nullness<self::Scope> for ::std::collections::HashMap<A0, A1> {
     type NonNull = Self;
 }
 pub mod app {

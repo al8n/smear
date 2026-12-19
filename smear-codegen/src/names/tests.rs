@@ -220,3 +220,34 @@ fn the_camel_allow_follows_rustcs_rule() {
     assert!(!names.camel_allow(id), "{name} should not set camel_allow");
   }
 }
+
+#[test]
+fn field_rename_colliding_with_phantom_marker_is_refused_on_generic_structs() {
+  let options = waive_query_root();
+  for escape in ["__phantom", "r#__phantom"] {
+    let schema = format!(
+      "use ^::codegen::rust\n\
+       type Boxed<T> {{ value: T @rust(name: \"{escape}\") }}\n"
+    );
+    let analysis = analyze_with_base(&[("schema.graphqlx", &schema)], &options);
+    let (_, reported) = begin(&analysis, &options);
+    assert!(
+      reported
+        .iter()
+        .any(|d| d.code() == DiagnosticKind::NameCollision.code()),
+      "escape `{escape}` on generic struct must report name-collision: {reported:#?}"
+    );
+  }
+
+  // A non-generic struct emits no `__phantom` field, so renaming a field to `__phantom` is valid.
+  let non_generic = analyze_with_base(
+    &[(
+      "schema.graphqlx",
+      "use ^::codegen::rust\n\
+       type Plain { value: Int @rust(name: \"__phantom\") }\n",
+    )],
+    &options,
+  );
+  let (_, reported_plain) = begin(&non_generic, &options);
+  assert!(reported_plain.is_empty(), "{reported_plain:#?}");
+}

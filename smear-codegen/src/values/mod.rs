@@ -9,9 +9,13 @@ use smear_compiler::graphqlx::{
   ValueKind,
 };
 use syn::{
-  Expr, Ident, LitByteStr, Type,
+  AngleBracketedGenericArguments, Attribute, Block, Expr, ExprArray, ExprBlock, ExprCall,
+  ExprMacro, ExprMethodCall, ExprPath, ExprTuple, GenericArgument, Ident, LitByteStr, Local,
+  LocalInit, Macro, MacroDelimiter, Pat, PatIdent, Path, PathArguments, PathSegment, Stmt, Token,
+  Type, TypePath,
   ext::IdentExt,
   parse_quote,
+  punctuated::Punctuated,
   visit_mut::{self, VisitMut},
 };
 use tokora::diagnostic::Location;
@@ -28,6 +32,14 @@ use crate::{
 
 pub(crate) mod number;
 
+/// Maximum inline expression nesting depth before sub-expressions are hoisted into ordered `let`
+/// bindings, keeping AST depth O(1) for `vitrina`, `syn`, `prettyplease`, and `Drop`.
+const MAX_INLINE_DEPTH: usize = 16;
+
+/// Maximum consecutive chained `.with_*` / `.maybe_with_*` calls on one receiver before hoisting
+/// the receiver into a local `let` binding, keeping wide literals shallow and linear to construct.
+const MAX_INLINE_CHAIN: usize = 16;
+
 /// A lowered Rust expression and whether it may stand inside a `const fn` (design §8.2).
 #[derive(Clone, Debug)]
 pub(crate) struct Lowered {
@@ -35,20 +47,20 @@ pub(crate) struct Lowered {
   pub(crate) constant: bool,
 }
 
-/// Lowers `value_id` at `at` (design §8.2, PG6).
+/// Lowers `value_id` at `at` iteratively with bounded expression depth (design §8.2, PG6).
 ///
 /// Reports `smear::codegen::unlowered-value`, `smear::codegen::unresolved`, or
 /// `smear::codegen::unsupported` and returns `None` when the value has no Rust expression.
 pub(crate) fn lower(cx: &mut GenCx<'_, '_>, value_id: ValueId, at: &RustType) -> Option<Lowered> {
-  match at.lower() {
-    Some(recipe) => lower_recipe(cx, value_id, recipe),
+  let root = match at.lower() {
+    Some(recipe) => recipe.clone(),
     None => {
       // PG6: an override type built with `RustType::new` or replaced via `set_ty` lowers as a
       // route's type, with `null` and `Some` following its `Shape`.
-      let recipe = opaque_recipe(at);
-      lower_recipe(cx, value_id, &recipe)
+      opaque_recipe(at)
     }
-  }
+  };
+  lower_iterative(cx, value_id, root)
 }
 
 /// Synthesizes the lowering recipe for an opaque `RustType` (`lower == None`, plan §1 row 15).
@@ -56,9 +68,15 @@ pub(crate) fn opaque_recipe(at: &RustType) -> Lower {
   match at.shape() {
     Shape::Option { inner } => Lower::Option(
       Box::new(inner.clone()),
-      Box::new(Lower::Leaf(Leaf::Routed(canonical(inner)))),
+      Box::new(Lower::Leaf(Leaf::Routed {
+        key: canonical(inner),
+        ty: Box::new(inner.clone()),
+      })),
     ),
-    _ => Lower::Leaf(Leaf::Routed(canonical(at.ty()))),
+    _ => Lower::Leaf(Leaf::Routed {
+      key: canonical(at.ty()),
+      ty: Box::new(at.ty().clone()),
+    }),
   }
 }
 
@@ -124,6 +142,15 @@ fn substitute_lower_inner(
         if *non_null {
           match arg {
             Lower::Option(_, inner) => (**inner).clone(),
+            Lower::Leaf(Leaf::Param {
+              def,
+              index,
+              non_null: _,
+            }) => Lower::Leaf(Leaf::Param {
+              def: *def,
+              index: *index,
+              non_null: true,
+            }),
             other => other.clone(),
           }
         } else {
@@ -171,12 +198,14 @@ fn substitute_lower_inner(
         def,
         key,
         collection,
+        holds_args,
         args: nested_args,
         arg_tys: nested_tys,
       } => Lower::Leaf(Leaf::ExternGeneric {
         def: *def,
         key: key.clone(),
         collection: *collection,
+        holds_args: *holds_args,
         args: nested_args
           .iter()
           .map(|a| substitute_lower_inner(a, owner, args, bindings))
@@ -230,8 +259,482 @@ fn substitute_type(ty: &Type, bindings: &[(String, Type, Type)]) -> Type {
   out
 }
 
-/// Lowers `value_id` against `recipe`.
-fn lower_recipe(cx: &mut GenCx<'_, '_>, value_id: ValueId, recipe: &Lower) -> Option<Lowered> {
+/// Rebuilds a `syn::Type` from a `Lower` recipe relative to the current `GenCx`'s emitting module,
+/// preserving user-supplied Rust paths (`@repr`, `@extern`) while computing every generated item's
+/// `super::…` path for `cx.module()`.
+fn render_lower_type(cx: &GenCx<'_, '_>, lower: &Lower) -> Option<Type> {
+  match lower {
+    Lower::Option(_, inner) => {
+      let inner_ty = render_lower_type(cx, inner)?;
+      Some(path_to_type(
+        parse_quote!(::core::option::Option),
+        vec![inner_ty],
+      ))
+    }
+    Lower::Box(inner) => {
+      let box_path = cx.tables().tree().heap(Heap::Box)?;
+      let inner_ty = render_lower_type(cx, inner)?;
+      Some(path_to_type(box_path, vec![inner_ty]))
+    }
+    Lower::Vec(_, elem) => {
+      let vec_path = cx.tables().tree().heap(Heap::Vec)?;
+      let elem_ty = render_lower_type(cx, elem)?;
+      Some(path_to_type(vec_path, vec![elem_ty]))
+    }
+    Lower::Leaf(leaf) => match leaf {
+      Leaf::Bool => Some(parse_quote!(::core::primitive::bool)),
+      Leaf::Char => Some(parse_quote!(::core::primitive::char)),
+      Leaf::Float(FloatWidth::F32) => Some(parse_quote!(::core::primitive::f32)),
+      Leaf::Float(FloatWidth::F64) => Some(parse_quote!(::core::primitive::f64)),
+      Leaf::Int { signed, width } => {
+        let name = format!("{}{}", if *signed { "i" } else { "u" }, width);
+        let ident = Ident::new(&name, Span::call_site());
+        Some(parse_quote!(::core::primitive::#ident))
+      }
+      Leaf::NonZero { signed, width } => {
+        let name = format!("{}{}", if *signed { "i" } else { "u" }, width);
+        let ident = Ident::new(&name, Span::call_site());
+        Some(parse_quote!(::core::num::NonZero<::core::primitive::#ident>))
+      }
+      Leaf::String | Leaf::Id => Some(parse_quote!(::packvec::Utf8Bytes)),
+      Leaf::Bytes => Some(parse_quote!(::packvec::Bytes)),
+      Leaf::Map {
+        kind, key, value, ..
+      } => {
+        let heap = match kind {
+          MapKind::BTree => Heap::BTreeMap,
+          MapKind::Hash => Heap::HashMap,
+        };
+        let path = cx.tables().tree().heap(heap)?;
+        let k = render_lower_type(cx, key)?;
+        let v = render_lower_type(cx, value)?;
+        Some(path_to_type(path, vec![k, v]))
+      }
+      Leaf::Set { kind, member, .. } => {
+        let heap = match kind {
+          SetKind::BTree => Heap::BTreeSet,
+          SetKind::Hash => Heap::HashSet,
+        };
+        let path = cx.tables().tree().heap(heap)?;
+        let m = render_lower_type(cx, member)?;
+        Some(path_to_type(path, vec![m]))
+      }
+      Leaf::Generated { def, args, .. } => {
+        let path = cx.path_to(*def)?;
+        let rendered: Option<Vec<Type>> =
+          args.iter().map(|arg| render_lower_type(cx, arg)).collect();
+        Some(path_to_type(path, rendered?))
+      }
+      Leaf::Param {
+        def,
+        index,
+        non_null,
+      } => {
+        let ident = cx.tables().names().type_param(*def, *index)?.clone();
+        if *non_null {
+          Some(parse_quote!(#ident::NonNull))
+        } else {
+          Some(parse_quote!(#ident))
+        }
+      }
+      Leaf::ExternGeneric { def, args, .. } => {
+        let path = cx.tables().reprs().generic_path(*def)?.clone();
+        let rendered: Option<Vec<Type>> =
+          args.iter().map(|arg| render_lower_type(cx, arg)).collect();
+        Some(path_to_type(path, rendered?))
+      }
+      Leaf::Routed { ty, .. } => Some((**ty).clone()),
+    },
+  }
+}
+
+/// Attaches `type_args` (if non-empty) to `path`'s last segment and wraps it in `Type::Path`.
+fn path_to_type(mut path: Path, type_args: Vec<Type>) -> Type {
+  if !type_args.is_empty()
+    && let Some(last) = path.segments.last_mut()
+  {
+    last.arguments = PathArguments::AngleBracketed(AngleBracketedGenericArguments {
+      colon2_token: None,
+      lt_token: Default::default(),
+      args: type_args.into_iter().map(GenericArgument::Type).collect(),
+      gt_token: Default::default(),
+    });
+  }
+  Type::Path(TypePath {
+    attrs: Vec::new(),
+    qself: None,
+    path,
+  })
+}
+
+/// Lowered intermediate expression with its `const`ness and AST nesting depth.
+struct ValueResult {
+  expr: Expr,
+  constant: bool,
+  depth: usize,
+}
+
+/// Accumulates shallow ordered `let __smear_vN = …;` bindings whenever a lowered expression would
+/// otherwise grow deep or chain many builder calls.
+struct HoistCtx {
+  stmts: Vec<Stmt>,
+  next_id: usize,
+}
+
+impl HoistCtx {
+  fn new() -> Self {
+    Self {
+      stmts: Vec::new(),
+      next_id: 0,
+    }
+  }
+
+  /// Hoists `expr` into `let __smear_v{N} = <expr>;` and returns the local identifier expression.
+  fn hoist(&mut self, expr: Expr) -> Expr {
+    let ident = Ident::new(&format!("__smear_v{}", self.next_id), Span::call_site());
+    self.next_id += 1;
+    self.stmts.push(Stmt::Local(Local {
+      attrs: Vec::new(),
+      modifiers: Default::default(),
+      let_token: Default::default(),
+      pat: Pat::Ident(PatIdent {
+        attrs: Vec::new(),
+        by_ref: None,
+        mutability: None,
+        ident: ident.clone(),
+        subpat: None,
+      }),
+      init: Some(LocalInit {
+        eq_token: Default::default(),
+        expr: Box::new(expr),
+        diverge: None,
+      }),
+      semi_token: Default::default(),
+    }));
+    ident_expr(ident)
+  }
+
+  /// Hoists `res.expr` when its AST nesting depth reaches `MAX_INLINE_DEPTH`.
+  fn bound_child(&mut self, mut res: ValueResult) -> ValueResult {
+    if res.depth >= MAX_INLINE_DEPTH {
+      res.expr = self.hoist(res.expr);
+      res.depth = 0;
+    }
+    res
+  }
+
+  /// Finishes the lowered expression, wrapping in `{ let …; final_expr }` iff any binding was
+  /// hoisted.
+  fn finish(mut self, final_expr: Expr) -> Expr {
+    if self.stmts.is_empty() {
+      return final_expr;
+    }
+    self.stmts.push(Stmt::Expr(final_expr, None));
+    Expr::Block(ExprBlock {
+      attrs: Vec::new(),
+      label: None,
+      block: Block {
+        brace_token: Default::default(),
+        stmts: self.stmts,
+      },
+    })
+  }
+}
+
+/// Slot for one parameter of an input object's `new(…)` call.
+enum NewParamSlot {
+  /// Omitted bare type parameter `T`, taking `::core::option::Option::None`.
+  NoneLiteral,
+  /// Value lowered by a child `Task::Lower`.
+  Eval,
+}
+
+/// One chained builder call on an input object constructor.
+enum BuilderStep {
+  /// `.maybe_with_<field>(::core::option::Option::None)`.
+  MaybeWithNone {
+    method: Ident,
+    is_const: bool,
+    deprecated: bool,
+  },
+  /// `.with_<field>(<child>)`.
+  WithVal {
+    method: Ident,
+    is_const: bool,
+    deprecated: bool,
+  },
+}
+
+/// Payload for `Task::BuildObject` (boxed to keep `Task` compact on the work stack).
+struct BuildObjectTask {
+  struct_path: Path,
+  rendered_args: Vec<Type>,
+  ctor_const: bool,
+  new_slots: Vec<NewParamSlot>,
+  builder_steps: Vec<BuilderStep>,
+}
+
+/// Explicit work-stack item for iterative, constant-call-depth value lowering.
+enum Task {
+  Lower {
+    value_id: ValueId,
+    recipe: Lower,
+  },
+  WrapSome,
+  WrapBox {
+    box_path: Path,
+  },
+  BuildVec {
+    vec_macro: Path,
+    count: usize,
+  },
+  BuildMap {
+    count: usize,
+  },
+  BuildSet {
+    count: usize,
+  },
+  BuildOneOf {
+    enum_path: Path,
+    rendered_args: Vec<Type>,
+    variant: Ident,
+    deprecated: bool,
+  },
+  BuildObject(Box<BuildObjectTask>),
+}
+
+/// Lowers `value_id` against `root_recipe` iteratively using an explicit work stack.
+fn lower_iterative(
+  cx: &mut GenCx<'_, '_>,
+  value_id: ValueId,
+  root_recipe: Lower,
+) -> Option<Lowered> {
+  let mut work: Vec<Task> = vec![Task::Lower {
+    value_id,
+    recipe: root_recipe,
+  }];
+  let mut results: Vec<ValueResult> = Vec::new();
+  let mut hoist = HoistCtx::new();
+
+  while let Some(task) = work.pop() {
+    match task {
+      Task::Lower { value_id, recipe } => {
+        dispatch_lower(cx, value_id, recipe, &mut work, &mut results)?;
+      }
+      Task::WrapSome => {
+        let child = hoist.bound_child(results.pop().expect("WrapSome child"));
+        let expr = expr_call(parse_quote!(::core::option::Option::Some), vec![child.expr]);
+        results.push(ValueResult {
+          expr,
+          constant: child.constant,
+          depth: child.depth + 1,
+        });
+      }
+      Task::WrapBox { box_path } => {
+        let child = hoist.bound_child(results.pop().expect("WrapBox child"));
+        let path = path_append_ident(box_path, Ident::new("new", Span::call_site()));
+        let expr = expr_call(path, vec![child.expr]);
+        results.push(ValueResult {
+          expr,
+          constant: false,
+          depth: child.depth + 1,
+        });
+      }
+      Task::BuildVec { vec_macro, count } => {
+        let start = results.len() - count;
+        let mut exprs = Vec::with_capacity(count);
+        let mut max_depth = 0usize;
+        for child in results.drain(start..) {
+          let bounded = hoist.bound_child(child);
+          max_depth = max_depth.max(bounded.depth);
+          exprs.push(bounded.expr);
+        }
+        let expr = Expr::Macro(ExprMacro {
+          attrs: Vec::new(),
+          mac: Macro {
+            path: vec_macro,
+            bang_token: Default::default(),
+            delimiter: MacroDelimiter::Bracket(Default::default()),
+            tokens: quote::quote!(#(#exprs),*),
+          },
+        });
+        results.push(ValueResult {
+          expr,
+          constant: false,
+          depth: max_depth + 1,
+        });
+      }
+      Task::BuildMap { count } => {
+        let start = results.len() - count * 2;
+        let mut drained = results.drain(start..);
+        let mut pairs = Vec::with_capacity(count);
+        let mut max_depth = 0usize;
+        for _ in 0..count {
+          let k = hoist.bound_child(drained.next().expect("map key"));
+          let v = hoist.bound_child(drained.next().expect("map value"));
+          max_depth = max_depth.max(k.depth).max(v.depth);
+          pairs.push(expr_tuple(vec![k.expr, v.expr]));
+        }
+        let expr = expr_call(
+          parse_quote!(::core::iter::FromIterator::from_iter),
+          vec![expr_array(pairs)],
+        );
+        results.push(ValueResult {
+          expr,
+          constant: false,
+          depth: max_depth + 2,
+        });
+      }
+      Task::BuildSet { count } => {
+        let start = results.len() - count;
+        let mut elems = Vec::with_capacity(count);
+        let mut max_depth = 0usize;
+        for child in results.drain(start..) {
+          let bounded = hoist.bound_child(child);
+          max_depth = max_depth.max(bounded.depth);
+          elems.push(bounded.expr);
+        }
+        let expr = expr_call(
+          parse_quote!(::core::iter::FromIterator::from_iter),
+          vec![expr_array(elems)],
+        );
+        results.push(ValueResult {
+          expr,
+          constant: false,
+          depth: max_depth + 2,
+        });
+      }
+      Task::BuildOneOf {
+        enum_path,
+        rendered_args,
+        variant,
+        deprecated,
+      } => {
+        let payload = hoist.bound_child(results.pop().expect("oneOf payload"));
+        let ctor_path = path_with_turbofish_member(enum_path, rendered_args, variant);
+        let mut expr = expr_call(ctor_path, vec![payload.expr]);
+        let mut depth = payload.depth + 1;
+        if deprecated {
+          expr = expr_allow_deprecated(expr);
+          depth += 1;
+        }
+        results.push(ValueResult {
+          expr,
+          constant: payload.constant,
+          depth,
+        });
+      }
+      Task::BuildObject(obj) => {
+        let BuildObjectTask {
+          struct_path,
+          rendered_args,
+          ctor_const,
+          new_slots,
+          builder_steps,
+        } = *obj;
+        let new_evals = new_slots
+          .iter()
+          .filter(|s| matches!(s, NewParamSlot::Eval))
+          .count();
+        let builder_evals = builder_steps
+          .iter()
+          .filter(|s| matches!(s, BuilderStep::WithVal { .. }))
+          .count();
+        let total = new_evals + builder_evals;
+        let start = results.len() - total;
+        let mut drained = results.drain(start..);
+
+        let mut is_const = ctor_const;
+        let mut new_args = Vec::with_capacity(new_slots.len());
+        let mut max_arg_depth = 0usize;
+        for slot in new_slots {
+          match slot {
+            NewParamSlot::NoneLiteral => {
+              new_args.push(option_none_expr());
+            }
+            NewParamSlot::Eval => {
+              let arg = hoist.bound_child(drained.next().expect("new arg"));
+              is_const &= arg.constant;
+              max_arg_depth = max_arg_depth.max(arg.depth);
+              new_args.push(arg.expr);
+            }
+          }
+        }
+
+        let new_path = path_with_turbofish_member(
+          struct_path,
+          rendered_args,
+          Ident::new("new", Span::call_site()),
+        );
+        let mut cur_expr = expr_call(new_path, new_args);
+        let mut cur_depth = max_arg_depth + 1;
+        let mut chain_len = 0usize;
+
+        for step in builder_steps {
+          if chain_len >= MAX_INLINE_CHAIN || cur_depth >= MAX_INLINE_DEPTH {
+            cur_expr = hoist.hoist(cur_expr);
+            cur_depth = 0;
+            chain_len = 0;
+          }
+          match step {
+            BuilderStep::MaybeWithNone {
+              method,
+              is_const: step_const,
+              deprecated,
+            } => {
+              is_const &= step_const;
+              let call = expr_method_call(cur_expr, method, vec![option_none_expr()]);
+              cur_expr = if deprecated {
+                expr_allow_deprecated(call)
+              } else {
+                call
+              };
+              cur_depth += 1 + usize::from(deprecated);
+              chain_len += 1;
+            }
+            BuilderStep::WithVal {
+              method,
+              is_const: step_const,
+              deprecated,
+            } => {
+              let val = hoist.bound_child(drained.next().expect("builder arg"));
+              is_const &= step_const && val.constant;
+              let call = expr_method_call(cur_expr, method, vec![val.expr]);
+              cur_expr = if deprecated {
+                expr_allow_deprecated(call)
+              } else {
+                call
+              };
+              cur_depth = cur_depth.max(val.depth) + 1 + usize::from(deprecated);
+              chain_len += 1;
+            }
+          }
+        }
+
+        results.push(ValueResult {
+          expr: cur_expr,
+          constant: is_const,
+          depth: cur_depth,
+        });
+      }
+    }
+  }
+
+  let final_res = results.pop().expect("final lowered value");
+  Some(Lowered {
+    expr: hoist.finish(final_res.expr),
+    constant: final_res.constant,
+  })
+}
+
+/// Dispatches one `Task::Lower` step onto `work` or pushes an immediate leaf result onto `results`.
+fn dispatch_lower(
+  cx: &mut GenCx<'_, '_>,
+  value_id: ValueId,
+  recipe: Lower,
+  work: &mut Vec<Task>,
+  results: &mut Vec<ValueResult>,
+) -> Option<()> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
@@ -244,69 +747,78 @@ fn lower_recipe(cx: &mut GenCx<'_, '_>, value_id: ValueId, recipe: &Lower) -> Op
   match recipe {
     Lower::Option(_, inner) => {
       if is_null_value(value.kind()) {
-        return Some(Lowered {
-          expr: parse_quote!(::core::option::Option::None),
+        results.push(ValueResult {
+          expr: option_none_expr(),
           constant: true,
+          depth: 0,
         });
+        return Some(());
       }
-      let lowered = lower_recipe(cx, value_id, inner)?;
-      let expr = lowered.expr;
-      Some(Lowered {
-        expr: parse_quote!(::core::option::Option::Some(#expr)),
-        constant: lowered.constant,
-      })
+      work.push(Task::WrapSome);
+      work.push(Task::Lower {
+        value_id,
+        recipe: *inner,
+      });
+      Some(())
     }
     Lower::Box(inner) => {
       let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
         report_unsupported(cx, at, "this tree's tier has no `Box` path");
         return None;
       };
-      let lowered = lower_recipe(cx, value_id, inner)?;
-      let expr = lowered.expr;
-      Some(Lowered {
-        expr: parse_quote!(#box_path::new(#expr)),
-        constant: false,
-      })
+      work.push(Task::WrapBox { box_path });
+      work.push(Task::Lower {
+        value_id,
+        recipe: *inner,
+      });
+      Some(())
     }
-    Lower::Vec(_, elem_lower) => lower_list(cx, value_id, elem_lower),
-    Lower::Leaf(leaf) => lower_leaf(cx, value_id, leaf),
+    Lower::Vec(_, elem_lower) => {
+      let ValueKind::List(items) = value.kind() else {
+        report_unlowered_value(cx, value_id);
+        return None;
+      };
+      if items.is_empty() {
+        let Some(vec_path) = cx.tables().tree().heap(Heap::Vec) else {
+          report_unsupported(cx, at, "this tree's tier has no `Vec` path");
+          return None;
+        };
+        let path = path_append_ident(vec_path, Ident::new("new", Span::call_site()));
+        results.push(ValueResult {
+          expr: expr_call(path, Vec::new()),
+          constant: true,
+          depth: 1,
+        });
+        return Some(());
+      }
+      let Some(vec_macro) = cx.tables().tree().heap(Heap::VecMacro) else {
+        report_unsupported(cx, at, "this tree's tier has no `vec!` path");
+        return None;
+      };
+      work.push(Task::BuildVec {
+        vec_macro,
+        count: items.len(),
+      });
+      for &item_id in items.iter().rev() {
+        work.push(Task::Lower {
+          value_id: item_id,
+          recipe: (*elem_lower).clone(),
+        });
+      }
+      Some(())
+    }
+    Lower::Leaf(leaf) => dispatch_leaf(cx, value_id, leaf, work, results),
   }
 }
 
-/// Lowers a list value against `elem_lower`.
-fn lower_list(cx: &mut GenCx<'_, '_>, value_id: ValueId, elem_lower: &Lower) -> Option<Lowered> {
-  let model = cx.model();
-  let value = model.value(value_id);
-  let at = value.location();
-  let ValueKind::List(items) = value.kind() else {
-    return report_unlowered_value(cx, value_id);
-  };
-  if items.is_empty() {
-    let Some(vec_path) = cx.tables().tree().heap(Heap::Vec) else {
-      report_unsupported(cx, at, "this tree's tier has no `Vec` path");
-      return None;
-    };
-    return Some(Lowered {
-      expr: parse_quote!(#vec_path::new()),
-      constant: true,
-    });
-  }
-  let Some(vec_macro) = cx.tables().tree().heap(Heap::VecMacro) else {
-    report_unsupported(cx, at, "this tree's tier has no `vec!` path");
-    return None;
-  };
-  let mut exprs = Vec::with_capacity(items.len());
-  for &item_id in items {
-    exprs.push(lower_recipe(cx, item_id, elem_lower)?.expr);
-  }
-  Some(Lowered {
-    expr: parse_quote!(#vec_macro![#(#exprs),*]),
-    constant: false,
-  })
-}
-
-/// Lowers `value_id` at a leaf recipe.
-fn lower_leaf(cx: &mut GenCx<'_, '_>, value_id: ValueId, leaf: &Leaf) -> Option<Lowered> {
+/// Dispatches one leaf lowering recipe onto `work` or pushes an immediate result onto `results`.
+fn dispatch_leaf(
+  cx: &mut GenCx<'_, '_>,
+  value_id: ValueId,
+  leaf: Leaf,
+  work: &mut Vec<Task>,
+  results: &mut Vec<ValueResult>,
+) -> Option<()> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
@@ -319,117 +831,235 @@ fn lower_leaf(cx: &mut GenCx<'_, '_>, value_id: ValueId, leaf: &Leaf) -> Option<
     return None;
   }
 
+  let push_leaf = |results: &mut Vec<ValueResult>, lowered: Lowered| {
+    results.push(ValueResult {
+      expr: lowered.expr,
+      constant: lowered.constant,
+      depth: 1,
+    });
+  };
+
   match leaf {
     Leaf::Bool => match value.kind() {
-      ValueKind::Bool(flag) => Some(Lowered {
-        expr: parse_quote!(#flag),
-        constant: true,
-      }),
-      _ => report_unlowered_value(cx, value_id),
+      ValueKind::Bool(flag) => {
+        push_leaf(
+          results,
+          Lowered {
+            expr: parse_quote!(#flag),
+            constant: true,
+          },
+        );
+        Some(())
+      }
+      _ => {
+        report_unlowered_value(cx, value_id);
+        None
+      }
     },
     Leaf::Char => match value.kind() {
-      ValueKind::Char(ch) => Some(Lowered {
-        expr: parse_quote!(#ch),
-        constant: true,
-      }),
-      _ => report_unlowered_value(cx, value_id),
+      ValueKind::Char(ch) => {
+        push_leaf(
+          results,
+          Lowered {
+            expr: parse_quote!(#ch),
+            constant: true,
+          },
+        );
+        Some(())
+      }
+      _ => {
+        report_unlowered_value(cx, value_id);
+        None
+      }
     },
     Leaf::Int { signed, width } => match value.kind() {
-      ValueKind::Int(int) => match number::lower_int(int, *signed, *width) {
-        Some(expr) => Some(Lowered {
-          expr,
-          constant: true,
-        }),
-        None => report_primitive_range(cx, at),
+      ValueKind::Int(int) => match number::lower_int(int, signed, width) {
+        Some(expr) => {
+          push_leaf(
+            results,
+            Lowered {
+              expr,
+              constant: true,
+            },
+          );
+          Some(())
+        }
+        None => {
+          report_primitive_range(cx, at);
+          None
+        }
       },
-      _ => report_unlowered_value(cx, value_id),
+      _ => {
+        report_unlowered_value(cx, value_id);
+        None
+      }
     },
     Leaf::Float(width) => match value.kind() {
-      ValueKind::Float(float) => match number::lower_float(float.to_f64(), *width) {
-        Some(expr) => Some(Lowered {
-          expr,
-          constant: true,
-        }),
-        None => report_primitive_range(cx, at),
+      ValueKind::Float(float) => match number::lower_float(float.to_f64(), width) {
+        Some(expr) => {
+          push_leaf(
+            results,
+            Lowered {
+              expr,
+              constant: true,
+            },
+          );
+          Some(())
+        }
+        None => {
+          report_primitive_range(cx, at);
+          None
+        }
       },
-      _ => report_unlowered_value(cx, value_id),
+      _ => {
+        report_unlowered_value(cx, value_id);
+        None
+      }
     },
     Leaf::NonZero { signed, width } => match value.kind() {
-      ValueKind::Int(int) => match number::lower_non_zero(int, *signed, *width) {
-        Some(expr) => Some(Lowered {
-          expr,
-          constant: true,
-        }),
-        None => report_primitive_range(cx, at),
+      ValueKind::Int(int) => match number::lower_non_zero(int, signed, width) {
+        Some(expr) => {
+          push_leaf(
+            results,
+            Lowered {
+              expr,
+              constant: true,
+            },
+          );
+          Some(())
+        }
+        None => {
+          report_primitive_range(cx, at);
+          None
+        }
       },
-      _ => report_unlowered_value(cx, value_id),
+      _ => {
+        report_unlowered_value(cx, value_id);
+        None
+      }
     },
     Leaf::String => match value.kind() {
-      ValueKind::String(text) => Some(Lowered {
-        expr: parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
-        constant: true,
-      }),
-      _ => report_unlowered_value(cx, value_id),
+      ValueKind::String(text) => {
+        push_leaf(
+          results,
+          Lowered {
+            expr: parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
+            constant: true,
+          },
+        );
+        Some(())
+      }
+      _ => {
+        report_unlowered_value(cx, value_id);
+        None
+      }
     },
     Leaf::Id => match value.kind() {
-      ValueKind::String(text) => Some(Lowered {
-        expr: parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
-        constant: true,
-      }),
+      ValueKind::String(text) => {
+        push_leaf(
+          results,
+          Lowered {
+            expr: parse_quote!(<::packvec::Utf8Bytes>::from_static(#text)),
+            constant: true,
+          },
+        );
+        Some(())
+      }
       ValueKind::Int(int) => {
         let digits = int
           .to_i128()
           .map_or_else(|| int.text().to_owned(), |n| n.to_string());
-        Some(Lowered {
-          expr: parse_quote!(<::packvec::Utf8Bytes>::from_static(#digits)),
-          constant: true,
-        })
+        push_leaf(
+          results,
+          Lowered {
+            expr: parse_quote!(<::packvec::Utf8Bytes>::from_static(#digits)),
+            constant: true,
+          },
+        );
+        Some(())
       }
-      _ => report_unlowered_value(cx, value_id),
+      _ => {
+        report_unlowered_value(cx, value_id);
+        None
+      }
     },
     Leaf::Bytes => match value.kind() {
       ValueKind::Bytes(bytes) => {
         let lit = LitByteStr::new(bytes, Span::call_site());
-        Some(Lowered {
-          expr: parse_quote!(<::packvec::Bytes>::from_static(#lit)),
-          constant: true,
-        })
+        push_leaf(
+          results,
+          Lowered {
+            expr: parse_quote!(<::packvec::Bytes>::from_static(#lit)),
+            constant: true,
+          },
+        );
+        Some(())
       }
-      _ => report_unlowered_value(cx, value_id),
+      _ => {
+        report_unlowered_value(cx, value_id);
+        None
+      }
     },
     Leaf::Map {
       kind,
       key,
       value: val_lower,
       ..
-    } => lower_map(cx, value_id, Some(*kind), key, val_lower),
-    Leaf::Set { kind, member, .. } => lower_set(cx, value_id, Some(*kind), member),
+    } => dispatch_map(cx, value_id, Some(kind), *key, *val_lower, work, results),
+    Leaf::Set { kind, member, .. } => {
+      dispatch_set(cx, value_id, Some(kind), *member, work, results)
+    }
     Leaf::ExternGeneric {
       collection, args, ..
     } => match (collection, args.as_slice()) {
-      (Some(Collection::Map), [key, val_lower]) => lower_map(cx, value_id, None, key, val_lower),
-      (Some(Collection::Set), [member]) => lower_set(cx, value_id, None, member),
-      _ => report_unlowered_value(cx, value_id),
+      (Some(Collection::Map), [key, val_lower]) => dispatch_map(
+        cx,
+        value_id,
+        None,
+        key.clone(),
+        val_lower.clone(),
+        work,
+        results,
+      ),
+      (Some(Collection::Set), [member]) => {
+        dispatch_set(cx, value_id, None, member.clone(), work, results)
+      }
+      _ => {
+        report_unlowered_value(cx, value_id);
+        None
+      }
     },
-    Leaf::Generated { def, args, arg_tys } => lower_generated(cx, value_id, *def, args, arg_tys),
-    Leaf::Param { .. } => report_unlowered_value(cx, value_id),
-    Leaf::Routed(key) => lower_routed(cx, value_id, key),
+    Leaf::Generated { def, args, arg_tys } => {
+      dispatch_generated(cx, value_id, def, &args, &arg_tys, work, results)
+    }
+    Leaf::Param { .. } => {
+      report_unlowered_value(cx, value_id);
+      None
+    }
+    Leaf::Routed { key, .. } => {
+      let lowered = lower_routed(cx, value_id, &key)?;
+      push_leaf(results, lowered);
+      Some(())
+    }
   }
 }
 
-/// Lowers a map literal (`BTreeMap`, `HashMap`, or extern `@map`).
-fn lower_map(
+/// Dispatches a map literal (`BTreeMap`, `HashMap`, or extern `@map`).
+fn dispatch_map(
   cx: &mut GenCx<'_, '_>,
   value_id: ValueId,
   kind: Option<MapKind>,
-  key_lower: &Lower,
-  val_lower: &Lower,
-) -> Option<Lowered> {
+  key_lower: Lower,
+  val_lower: Lower,
+  work: &mut Vec<Task>,
+  results: &mut Vec<ValueResult>,
+) -> Option<()> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
   let ValueKind::Map(entries) = value.kind() else {
-    return report_unlowered_value(cx, value_id);
+    report_unlowered_value(cx, value_id);
+    return None;
   };
   if entries.is_empty() {
     if kind == Some(MapKind::BTree) {
@@ -437,41 +1067,53 @@ fn lower_map(
         report_unsupported(cx, at, "this tree's tier has no `BTreeMap` path");
         return None;
       };
-      return Some(Lowered {
-        expr: parse_quote!(#path::new()),
+      let new_path = path_append_ident(path, Ident::new("new", Span::call_site()));
+      results.push(ValueResult {
+        expr: expr_call(new_path, Vec::new()),
         constant: true,
+        depth: 1,
       });
+      return Some(());
     }
-    return Some(Lowered {
+    results.push(ValueResult {
       expr: parse_quote!(::core::default::Default::default()),
       constant: false,
+      depth: 1,
+    });
+    return Some(());
+  }
+
+  work.push(Task::BuildMap {
+    count: entries.len(),
+  });
+  for &(k_id, v_id) in entries.iter().rev() {
+    work.push(Task::Lower {
+      value_id: v_id,
+      recipe: val_lower.clone(),
+    });
+    work.push(Task::Lower {
+      value_id: k_id,
+      recipe: key_lower.clone(),
     });
   }
-
-  let mut pairs: Vec<Expr> = Vec::with_capacity(entries.len());
-  for &(k_id, v_id) in entries {
-    let k = lower_recipe(cx, k_id, key_lower)?.expr;
-    let v = lower_recipe(cx, v_id, val_lower)?.expr;
-    pairs.push(parse_quote!((#k, #v)));
-  }
-  Some(Lowered {
-    expr: parse_quote!(::core::iter::FromIterator::from_iter([#(#pairs),*])),
-    constant: false,
-  })
+  Some(())
 }
 
-/// Lowers a set literal (`BTreeSet`, `HashSet`, or extern `@set`).
-fn lower_set(
+/// Dispatches a set literal (`BTreeSet`, `HashSet`, or extern `@set`).
+fn dispatch_set(
   cx: &mut GenCx<'_, '_>,
   value_id: ValueId,
   kind: Option<SetKind>,
-  member_lower: &Lower,
-) -> Option<Lowered> {
+  member_lower: Lower,
+  work: &mut Vec<Task>,
+  results: &mut Vec<ValueResult>,
+) -> Option<()> {
   let model = cx.model();
   let value = model.value(value_id);
   let at = value.location();
   let ValueKind::Set(items) = value.kind() else {
-    return report_unlowered_value(cx, value_id);
+    report_unlowered_value(cx, value_id);
+    return None;
   };
   if items.is_empty() {
     if kind == Some(SetKind::BTree) {
@@ -479,121 +1121,144 @@ fn lower_set(
         report_unsupported(cx, at, "this tree's tier has no `BTreeSet` path");
         return None;
       };
-      return Some(Lowered {
-        expr: parse_quote!(#path::new()),
+      let new_path = path_append_ident(path, Ident::new("new", Span::call_site()));
+      results.push(ValueResult {
+        expr: expr_call(new_path, Vec::new()),
         constant: true,
+        depth: 1,
       });
+      return Some(());
     }
-    return Some(Lowered {
+    results.push(ValueResult {
       expr: parse_quote!(::core::default::Default::default()),
       constant: false,
+      depth: 1,
+    });
+    return Some(());
+  }
+
+  work.push(Task::BuildSet { count: items.len() });
+  for &item_id in items.iter().rev() {
+    work.push(Task::Lower {
+      value_id: item_id,
+      recipe: member_lower.clone(),
     });
   }
-
-  let mut exprs = Vec::with_capacity(items.len());
-  for &item_id in items {
-    exprs.push(lower_recipe(cx, item_id, member_lower)?.expr);
-  }
-  Some(Lowered {
-    expr: parse_quote!(::core::iter::FromIterator::from_iter([#(#exprs),*])),
-    constant: false,
-  })
+  Some(())
 }
 
-/// Lowers a value of a generated item: unit enum, `@oneOf` value enum, or input object struct.
-fn lower_generated(
+/// Dispatches a value of a generated item: unit enum, `@oneOf` value enum, or input object struct.
+fn dispatch_generated(
   cx: &mut GenCx<'_, '_>,
   value_id: ValueId,
   def_id: DefId,
   args: &[Lower],
   arg_tys: &[Type],
-) -> Option<Lowered> {
+  work: &mut Vec<Task>,
+  results: &mut Vec<ValueResult>,
+) -> Option<()> {
   let model = cx.model();
   let value = model.value(value_id);
   match value.kind() {
     ValueKind::Enum(enum_ref) => {
       let enum_path = cx.path_to(enum_ref.def())?;
       let variant = cx.tables().variant_name(enum_ref.value()).cloned()?;
-      let mut expr: Expr = parse_quote!(#enum_path::#variant);
+      let mut expr = expr_path(path_append_ident(enum_path, variant));
+      let mut depth = 1usize;
       if is_deprecated(model, model.member(enum_ref.value())) {
-        expr = wrap_allow_deprecated(expr);
+        expr = expr_allow_deprecated(expr);
+        depth += 1;
       }
-      Some(Lowered {
+      results.push(ValueResult {
         expr,
         constant: true,
-      })
+        depth,
+      });
+      Some(())
     }
     ValueKind::Object(entries) => {
       let def = model.def(def_id);
       if base::is_one_of(model, cx.sources(), def) {
-        lower_one_of(cx, def_id, args, arg_tys, entries, value_id)
+        dispatch_one_of(cx, def_id, args, arg_tys, entries, value_id, work)
       } else {
-        lower_input_object(cx, def_id, args, arg_tys, entries, value_id)
+        dispatch_input_object(cx, def_id, args, arg_tys, entries, value_id, work)
       }
     }
-    _ => report_unlowered_value(cx, value_id),
+    _ => {
+      report_unlowered_value(cx, value_id);
+      None
+    }
   }
 }
 
-/// Lowers a `@oneOf` input object value to its single variant constructor.
-fn lower_one_of(
+/// Dispatches a `@oneOf` input object value to its single variant constructor, rebuilding any
+/// generic type arguments relative to the current emitting module.
+fn dispatch_one_of(
   cx: &mut GenCx<'_, '_>,
   def_id: DefId,
   args: &[Lower],
   arg_tys: &[Type],
   entries: &[ObjectEntry],
   value_id: ValueId,
-) -> Option<Lowered> {
+  work: &mut Vec<Task>,
+) -> Option<()> {
   let [entry] = entries else {
-    return report_unlowered_value(cx, value_id);
+    report_unlowered_value(cx, value_id);
+    return None;
   };
   let enum_path = cx.path_to(def_id)?;
+  let rendered_args: Vec<Type> = args
+    .iter()
+    .map(|arg| render_lower_type(cx, arg))
+    .collect::<Option<Vec<_>>>()?;
   let variant = cx.tables().variant_name(entry.field()).cloned()?;
   let field_rt = cx.field_type(entry.field()).cloned()?;
   let recipe = match field_rt.lower() {
     Some(base_recipe) => substitute_lower(cx.tables().names(), base_recipe, def_id, args, arg_tys),
     None => opaque_recipe(&field_rt),
   };
-  let payload = lower_recipe(cx, entry.value(), &recipe)?;
-  let payload_expr = payload.expr;
-  let mut expr: Expr = if arg_tys.is_empty() {
-    parse_quote!(#enum_path::#variant(#payload_expr))
-  } else {
-    parse_quote!(#enum_path::<#(#arg_tys),*>::#variant(#payload_expr))
-  };
-  if is_deprecated(cx.model(), cx.model().member(entry.field())) {
-    expr = wrap_allow_deprecated(expr);
-  }
-  Some(Lowered {
-    expr,
-    constant: payload.constant,
-  })
+  let deprecated = is_deprecated(cx.model(), cx.model().member(entry.field()));
+  work.push(Task::BuildOneOf {
+    enum_path,
+    rendered_args,
+    variant,
+    deprecated,
+  });
+  work.push(Task::Lower {
+    value_id: entry.value(),
+    recipe,
+  });
+  Some(())
 }
 
-/// Lowers a regular input object value to `Path::new(...)` followed by `.with_<field>(...)` /
-/// `.maybe_with_<field>(None)` calls (design §8.2; plan §1 row 21, Review Focus 3, PG4, CG2).
-///
-/// Never descends into a filled entry whose field `new` already initialises at the schema's own
-/// default.
-fn lower_input_object(
+/// Dispatches a regular input object value to `Path::new(…)` plus builder steps (design §8.2;
+/// plan §1 row 21, Review Focus 3, PG4, CG2), rebuilding generic type arguments relative to the
+/// current emitting module and never descending into filled entries `new` already initializes.
+fn dispatch_input_object(
   cx: &mut GenCx<'_, '_>,
   def_id: DefId,
   args: &[Lower],
   arg_tys: &[Type],
   entries: &[ObjectEntry],
   value_id: ValueId,
-) -> Option<Lowered> {
+  work: &mut Vec<Task>,
+) -> Option<()> {
   let model = cx.model();
   let def = model.def(def_id);
   let struct_path = cx.path_to(def_id)?;
+  let rendered_args: Vec<Type> = args
+    .iter()
+    .map(|arg| render_lower_type(cx, arg))
+    .collect::<Option<Vec<_>>>()?;
 
   let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();
   for &entry in entries {
     by_field.insert(entry.field(), entry);
   }
 
-  let mut is_const = cx.tables().ctors().is_const(def_id);
-  let mut new_args: Vec<Expr> = Vec::new();
+  let ctor_const = cx.tables().ctors().is_const(def_id);
+  let mut new_slots: Vec<NewParamSlot> = Vec::new();
+  let mut new_child_tasks: Vec<(ValueId, Lower)> = Vec::new();
   for field_id in def.input_fields() {
     if !ctor::is_new_param(model, cx.tables().rust_attrs(), field_id) {
       continue;
@@ -601,10 +1266,11 @@ fn lower_input_object(
     let Some(entry) = by_field.get(&field_id) else {
       // CG2: a parameter written bare `T` with no entry takes `::core::option::Option::None`.
       if ctor::is_bare_param(model, field_id) {
-        new_args.push(parse_quote!(::core::option::Option::None));
+        new_slots.push(NewParamSlot::NoneLiteral);
         continue;
       }
-      return report_unlowered_value(cx, value_id);
+      report_unlowered_value(cx, value_id);
+      return None;
     };
     let field_rt = cx.field_type(field_id).cloned()?;
     let recipe = match field_rt.lower() {
@@ -613,17 +1279,12 @@ fn lower_input_object(
       }
       None => opaque_recipe(&field_rt),
     };
-    let arg = lower_recipe(cx, entry.value(), &recipe)?;
-    is_const &= arg.constant;
-    new_args.push(arg.expr);
+    new_slots.push(NewParamSlot::Eval);
+    new_child_tasks.push((entry.value(), recipe));
   }
 
-  let mut expr: Expr = if arg_tys.is_empty() {
-    parse_quote!(#struct_path::new(#(#new_args),*))
-  } else {
-    parse_quote!(#struct_path::<#(#arg_tys),*>::new(#(#new_args),*))
-  };
-
+  let mut builder_steps: Vec<BuilderStep> = Vec::new();
+  let mut builder_child_tasks: Vec<(ValueId, Lower)> = Vec::new();
   for &entry in entries {
     let field_id = entry.field();
     if ctor::is_new_param(model, cx.tables().rust_attrs(), field_id) {
@@ -643,18 +1304,19 @@ fn lower_input_object(
     let stem = methods::field_stem(&field_ident);
     let val = model.value(entry.value());
     let val_at = val.location();
+    let deprecated = is_deprecated(model, model.member(field_id));
 
-    let (call, call_const) = if is_null_value(val.kind()) {
+    if is_null_value(val.kind()) {
       if !plan.has(Family::MaybeWith) {
         report_dropped_builder(cx, val_at, &format!("maybe_with_{stem}"));
         return None;
       }
       let name = methods::field_method_name(&stem, Family::MaybeWith, None)?;
-      let method = Ident::new(&name, Span::call_site());
-      (
-        parse_quote!(#expr.#method(::core::option::Option::None)),
-        plan.is_const(Family::MaybeWith),
-      )
+      builder_steps.push(BuilderStep::MaybeWithNone {
+        method: Ident::new(&name, Span::call_site()),
+        is_const: plan.is_const(Family::MaybeWith),
+        deprecated,
+      });
     } else {
       if !plan.has(Family::With) {
         report_dropped_builder(cx, val_at, &format!("with_{stem}"));
@@ -664,31 +1326,41 @@ fn lower_input_object(
         Some(r) => substitute_lower(cx.tables().names(), r, def_id, args, arg_tys),
         None => opaque_recipe(&field_rt),
       };
-      let lowered_val = match base_recipe {
-        Lower::Option(_, inner) => lower_recipe(cx, entry.value(), &inner)?,
-        other => lower_recipe(cx, entry.value(), &other)?,
+      let unwrapped = match base_recipe {
+        Lower::Option(_, inner) => *inner,
+        other => other,
       };
       let name = methods::field_method_name(&stem, Family::With, None)?;
-      let method = Ident::new(&name, Span::call_site());
-      let arg_expr = lowered_val.expr;
-      (
-        parse_quote!(#expr.#method(#arg_expr)),
-        plan.is_const(Family::With) && lowered_val.constant,
-      )
-    };
-
-    is_const &= call_const;
-    expr = if is_deprecated(model, model.member(field_id)) {
-      wrap_allow_deprecated(call)
-    } else {
-      call
-    };
+      builder_steps.push(BuilderStep::WithVal {
+        method: Ident::new(&name, Span::call_site()),
+        is_const: plan.is_const(Family::With),
+        deprecated,
+      });
+      builder_child_tasks.push((entry.value(), unwrapped));
+    }
   }
 
-  Some(Lowered {
-    expr,
-    constant: is_const,
-  })
+  work.push(Task::BuildObject(Box::new(BuildObjectTask {
+    struct_path,
+    rendered_args,
+    ctor_const,
+    new_slots,
+    builder_steps,
+  })));
+  // Push child tasks in reverse so `new` args evaluate first in order, then builder args in order.
+  for (child_val, child_recipe) in builder_child_tasks.into_iter().rev() {
+    work.push(Task::Lower {
+      value_id: child_val,
+      recipe: child_recipe,
+    });
+  }
+  for (child_val, child_recipe) in new_child_tasks.into_iter().rev() {
+    work.push(Task::Lower {
+      value_id: child_val,
+      recipe: child_recipe,
+    });
+  }
+  Some(())
 }
 
 /// Lowers a value at a routed type (`@repr` at position, `@repr(for:)`, non-generic `@extern`, or
@@ -825,13 +1497,130 @@ pub(crate) fn routed_literal_text(model: &Model, kind: ValueKind<'_>) -> Option<
   }
 }
 
-/// Wraps an expression touching a deprecated member so rustc does not warn on the generated
-/// default (design §8.2, T9).
-fn wrap_allow_deprecated(expr: Expr) -> Expr {
-  parse_quote!({
-    #[allow(deprecated)]
-    let value = #expr;
-    value
+/// Direct AST constructors avoiding `parse_quote!` reparsing of arbitrarily large child expressions.
+fn option_none_expr() -> Expr {
+  parse_quote!(::core::option::Option::None)
+}
+
+fn ident_expr(ident: Ident) -> Expr {
+  let mut segments = Punctuated::new();
+  segments.push(PathSegment::from(ident));
+  expr_path(Path {
+    leading_colon: None,
+    segments,
+  })
+}
+
+fn expr_path(path: Path) -> Expr {
+  Expr::Path(ExprPath {
+    attrs: Vec::new(),
+    qself: None,
+    path,
+  })
+}
+
+fn path_append_ident(mut path: Path, ident: Ident) -> Path {
+  path.segments.push(PathSegment::from(ident));
+  path
+}
+
+fn path_with_turbofish_member(mut path: Path, type_args: Vec<Type>, member: Ident) -> Path {
+  if !type_args.is_empty()
+    && let Some(last) = path.segments.last_mut()
+  {
+    last.arguments = PathArguments::AngleBracketed(AngleBracketedGenericArguments {
+      colon2_token: Some(Default::default()),
+      lt_token: Default::default(),
+      args: type_args.into_iter().map(GenericArgument::Type).collect(),
+      gt_token: Default::default(),
+    });
+  }
+  path.segments.push(PathSegment::from(member));
+  path
+}
+
+fn expr_call(func: Path, args: Vec<Expr>) -> Expr {
+  let mut punctuated: Punctuated<Expr, Token![,]> = Punctuated::new();
+  for arg in args {
+    punctuated.push(arg);
+  }
+  Expr::Call(ExprCall {
+    attrs: Vec::new(),
+    func: Box::new(expr_path(func)),
+    paren_token: Default::default(),
+    args: punctuated,
+  })
+}
+
+fn expr_method_call(receiver: Expr, method: Ident, args: Vec<Expr>) -> Expr {
+  let mut punctuated: Punctuated<Expr, Token![,]> = Punctuated::new();
+  for arg in args {
+    punctuated.push(arg);
+  }
+  Expr::MethodCall(ExprMethodCall {
+    attrs: Vec::new(),
+    receiver: Box::new(receiver),
+    dot_token: Default::default(),
+    method,
+    turbofish: None,
+    paren_token: Default::default(),
+    args: punctuated,
+  })
+}
+
+fn expr_array(elems: Vec<Expr>) -> Expr {
+  let mut punctuated: Punctuated<Expr, Token![,]> = Punctuated::new();
+  for elem in elems {
+    punctuated.push(elem);
+  }
+  Expr::Array(ExprArray {
+    attrs: Vec::new(),
+    bracket_token: Default::default(),
+    elems: punctuated,
+  })
+}
+
+fn expr_tuple(elems: Vec<Expr>) -> Expr {
+  let mut punctuated: Punctuated<Expr, Token![,]> = Punctuated::new();
+  for elem in elems {
+    punctuated.push(elem);
+  }
+  Expr::Tuple(ExprTuple {
+    attrs: Vec::new(),
+    paren_token: Default::default(),
+    elems: punctuated,
+  })
+}
+
+/// Wraps an expression touching a deprecated member without reparsing `expr` (design §8.2, T9).
+fn expr_allow_deprecated(expr: Expr) -> Expr {
+  let allow_attr: Attribute = parse_quote!(#[allow(deprecated)]);
+  let ident = Ident::new("value", Span::call_site());
+  let local = Stmt::Local(Local {
+    attrs: vec![allow_attr],
+    modifiers: Default::default(),
+    let_token: Default::default(),
+    pat: Pat::Ident(PatIdent {
+      attrs: Vec::new(),
+      by_ref: None,
+      mutability: None,
+      ident: ident.clone(),
+      subpat: None,
+    }),
+    init: Some(LocalInit {
+      eq_token: Default::default(),
+      expr: Box::new(expr),
+      diverge: None,
+    }),
+    semi_token: Default::default(),
+  });
+  Expr::Block(ExprBlock {
+    attrs: Vec::new(),
+    label: None,
+    block: Block {
+      brace_token: Default::default(),
+      stmts: vec![local, Stmt::Expr(ident_expr(ident), None)],
+    },
   })
 }
 

@@ -28,6 +28,8 @@ pub(crate) const HELP_PARAM: &str = "rename the type parameter in the schema";
 enum Owner {
   /// The tree's root scope marker (`CodegenOptions::with_scope`).
   ScopeMarker,
+  /// The synthetic `__phantom` marker field on a generic struct (design §5.4).
+  PhantomMarker,
   /// A schema package, module, definition, field, variant or type parameter.
   Schema { what: String, at: Location },
 }
@@ -51,6 +53,14 @@ impl Scope {
     self
       .entries
       .insert(scope.unraw().to_string(), Owner::ScopeMarker);
+  }
+
+  /// Reserves the generated `__phantom` field name on generic structs so a `@rust(name: "__phantom")`
+  /// or `@rust(name: "r#__phantom")` override is reported at its schema location.
+  pub(crate) fn reserve_phantom_marker(&mut self) {
+    self
+      .entries
+      .insert(String::from("__phantom"), Owner::PhantomMarker);
   }
 
   /// Reserves an already-accepted schema item or field name so a later type parameter with the
@@ -89,6 +99,22 @@ impl Scope {
               "rename the scope marker with `CodegenOptions::with_scope`, or rename the package in \
                the schema",
             )
+            .build(),
+        );
+        false
+      }
+      Some(Owner::PhantomMarker) => {
+        let kind = DiagnosticKind::NameCollision;
+        cx.report(
+          Diagnostic::builder(kind.code(), at)
+            .severity(kind.severity())
+            .message(format!(
+              "`{}` is spelled `{}` in Rust, which collides with the generated `__phantom` marker \
+               field on generic structs",
+              name.original(),
+              name.ident()
+            ))
+            .help(help)
             .build(),
         );
         false

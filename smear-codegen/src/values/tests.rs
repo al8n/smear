@@ -489,3 +489,122 @@ fn a_deep_chain_of_filled_defaults_lowers_in_constant_depth() {
     );
   }
 }
+
+#[test]
+fn cross_module_generic_defaults_rebuild_paths_for_the_emitting_module() {
+  use smear_compiler::graphqlx::{
+    Layout, Limits, Options, Package, SourceFile, Tier, analyze as analyze_packages,
+  };
+
+  let root: Package<&str> = Package::new("app", Layout::Directory, Tier::Std).with_files([
+    SourceFile::new(
+      "sub/types.graphqlx",
+      "enum Color { RED }\n\
+       input Inner<T> { val: T }\n\
+       input Choice<T> @oneOf { val: T  fallback: Int }\n\
+       input Container {\n\
+         child: Inner<Color> = {}\n\
+         choice: Choice<Color> = { fallback: 1 }\n\
+       }\n",
+    ),
+    SourceFile::new(
+      "schema.graphqlx",
+      "use ^::app::sub::{Container, Choice, Color}\n\
+       input Root {\n\
+         c: Container = { child: {}, choice: { fallback: 2 } }\n\
+         pick: Choice<Color> = { fallback: 3 }\n\
+       }\n",
+    ),
+  ]);
+  let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
+  let output = generate(&analysis, &waive_query_root());
+  let text = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  let parsed = syn::parse_file(text).expect("valid Rust");
+  let root_impl = app_items(&parsed)
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == "Root" =>
+      {
+        Some(imp.to_token_stream().to_string().replace(' ', ""))
+      }
+      _ => None,
+    })
+    .collect::<String>();
+  assert!(
+    root_impl.contains("super::app::sub::Inner<::core::option::Option<super::app::sub::Color>>")
+      || root_impl
+        .contains("super::app::sub::Inner::<::core::option::Option<super::app::sub::Color>>"),
+    "Root in `app` must spell `Color` as `super::app::sub::Color`: {root_impl}"
+  );
+  assert!(
+    root_impl.contains("super::app::sub::Choice::<::core::option::Option<super::app::sub::Color>>"),
+    "Root in `app` must spell generic @oneOf arg relative to `app`: {root_impl}"
+  );
+  assert!(
+    !root_impl.contains("super::super::app::sub::Color"),
+    "Root in `app` must not leak `sub`'s extra `super::` level: {root_impl}"
+  );
+}
+
+#[test]
+fn overridden_filled_defaults_and_wide_literals_lower_with_bounded_depth() {
+  const DEPTH: usize = 120;
+  let mut chain = String::from("use ^::codegen::rust\n");
+  chain.push_str("input I0 { next: I1 = {} }\n");
+  for level in 1..DEPTH - 1 {
+    chain.push_str(&format!(
+      "input I{level} {{ next: I{} = {{}} @rust(default: \"::core::option::Option::None\") }}\n",
+      level + 1
+    ));
+  }
+  chain.push_str(&format!("input I{} {{ x: Int = 1 }}\n", DEPTH - 1));
+
+  let options = waive_query_root();
+  let analysis = analyze_with_base(&[("schema.graphqlx", &chain)], &options);
+  let file_text = std::thread::Builder::new()
+    .name(String::from("overridden-deep-chain"))
+    .stack_size(512 * 1024)
+    .spawn(move || {
+      let output = generate(&analysis, &options);
+      output
+        .file()
+        .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()))
+        .to_owned()
+    })
+    .expect("spawn thread")
+    .join()
+    .expect("overridden deep chain lowered without stack overflow");
+  assert!(
+    file_text.contains("let __smear_v0 ="),
+    "deep overridden chain must hoist shallow ordered bindings"
+  );
+  syn::parse_file(&file_text).expect("valid Rust");
+
+  // Wide literal with 80 written fields hoists builder chunks into shallow ordered bindings.
+  const WIDTH: usize = 80;
+  let mut wide = String::from("input Wide {\n");
+  for i in 0..WIDTH {
+    wide.push_str(&format!("  f{i}: Int = 0\n"));
+  }
+  wide.push_str("}\ninput Holder { w: Wide = { ");
+  for i in 0..WIDTH {
+    if i > 0 {
+      wide.push_str(", ");
+    }
+    wide.push_str(&format!("f{i}: {}", i + 1));
+  }
+  wide.push_str(" } }\n");
+  let wide_analysis = analyze(&[("schema.graphqlx", &wide)]);
+  let wide_out = generate(&wide_analysis, &waive_query_root());
+  let wide_text = wide_out
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", wide_out.diagnostics()));
+  assert!(
+    wide_text.contains("let __smear_v0 ="),
+    "wide literal must hoist builder chunks"
+  );
+  syn::parse_file(wide_text).expect("valid Rust");
+}

@@ -4,7 +4,7 @@
 /// not implement, takes `impl vitrina::Nullness<Scope> for MyType { type NonNull = Self; }` in
 /// this crate, or in the crate that defines `MyType`.
 pub enum Scope {}
-impl ::vitrina::Nullness<Scope> for ::packvec::Utf8Bytes {
+impl ::vitrina::Nullness<self::Scope> for ::packvec::Utf8Bytes {
     type NonNull = Self;
 }
 pub mod app {

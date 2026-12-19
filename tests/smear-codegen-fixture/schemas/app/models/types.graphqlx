@@ -11,3 +11,17 @@ enum Priority {
   MEDIUM
   HIGH
 }
+
+input SubInner<T> {
+  val: T
+}
+
+input SubChoice<T> @oneOf {
+  val: T
+  fallback: Int
+}
+
+input SubContainer {
+  child: SubInner<Priority> = {}
+  choice: SubChoice<Priority> = { fallback: 1 }
+}

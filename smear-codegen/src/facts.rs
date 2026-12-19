@@ -167,6 +167,53 @@ pub(crate) fn is_option_path(path: &Path) -> bool {
   canonical_stem(&refs) == Some(&["core", "option", "Option"][..])
 }
 
+/// If `ty` is an outer `Option<Inner>` (in any canonical spelling), returns `Some(&Inner)`.
+pub(crate) fn unwrap_option_type(ty: &Type) -> Option<&Type> {
+  let Type::Path(tp) = unwrap_parens(ty) else {
+    return None;
+  };
+  if tp.qself.is_some() || !is_option_path(&tp.path) {
+    return None;
+  }
+  let last = tp.path.segments.last()?;
+  let PathArguments::AngleBracketed(bracketed) = &last.arguments else {
+    return None;
+  };
+  bracketed.args.iter().find_map(|arg| match arg {
+    GenericArgument::Type(inner) => Some(inner),
+    _ => None,
+  })
+}
+
+/// Whether `key` is the canonical generic key of `BTreeMap<K, V>` or `BTreeSet<T>`.
+pub(crate) fn is_btree_collection_key(key: &TypeKey) -> bool {
+  matches!(
+    key.as_str(),
+    "alloc :: collections :: BTreeMap#2" | "alloc :: collections :: BTreeSet#1"
+  )
+}
+
+/// Whether `key` is the canonical generic key of one of the four standard map/set collections.
+pub(crate) fn is_std_map_or_set_key(key: &TypeKey) -> bool {
+  matches!(
+    key.as_str(),
+    "alloc :: collections :: BTreeMap#2"
+      | "alloc :: collections :: BTreeSet#1"
+      | "std :: collections :: HashMap#2"
+      | "std :: collections :: HashSet#1"
+  )
+}
+
+/// Whether `key` is a known heap-indirected or collection generic (`Vec`, `Box`, standard map/set,
+/// or a collection recorded in `facts`) whose arguments are not held inline by value.
+pub(crate) fn is_heap_or_collection_key(key: &TypeKey, facts: &Facts) -> bool {
+  matches!(
+    key.as_str(),
+    "alloc :: vec :: Vec#1" | "alloc :: boxed :: Box#1"
+  ) || is_std_map_or_set_key(key)
+    || facts.get(key).and_then(TypeInfo::collection).is_some()
+}
+
 /// Unwraps `Type::Group` and `Type::Paren` around `ty`.
 fn unwrap_parens(mut ty: &Type) -> &Type {
   loop {
@@ -178,8 +225,16 @@ fn unwrap_parens(mut ty: &Type) -> &Type {
   }
 }
 
-/// Normalizes `ty` recursively into §3.4's canonical form.
+#[cfg(test)]
+std::thread_local! {
+  static NORMALIZE_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Normalizes `ty` recursively into §3.4's canonical form, visiting each AST node once.
 fn normalize_type(ty: &Type) -> Type {
+  #[cfg(test)]
+  NORMALIZE_VISITS.with(|count| count.set(count.get() + 1));
+
   match unwrap_parens(ty) {
     Type::Path(tp) => {
       let qself = tp.qself.as_ref().map(|qself| {
@@ -246,15 +301,10 @@ fn normalize_type(ty: &Type) -> Type {
 }
 
 /// Normalizes a path whose leading `::` is stripped and whose known prelude/std/alloc/core stems
-/// are canonicalized, keeping and recursively normalizing all generic arguments.
+/// are canonicalized, keeping and recursively normalizing all generic arguments once.
 fn normalize_path(path: &Path) -> Path {
   let names = unraw_segments(path);
   let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-  let last_args = path
-    .segments
-    .last()
-    .map(|seg| normalize_arguments(&seg.arguments))
-    .unwrap_or(PathArguments::None);
   let no_intermediate_args = path
     .segments
     .iter()
@@ -262,10 +312,19 @@ fn normalize_path(path: &Path) -> Path {
     .all(|seg| seg.arguments.is_none());
 
   if no_intermediate_args && let Some(stem) = canonical_stem(&refs) {
+    let last_args = path
+      .segments
+      .last()
+      .map(|seg| normalize_arguments(&seg.arguments))
+      .unwrap_or(PathArguments::None);
     return build_path(stem, last_args);
   }
+  let last_is_none = path
+    .segments
+    .last()
+    .is_none_or(|seg| seg.arguments.is_none());
   if no_intermediate_args
-    && last_args.is_none()
+    && last_is_none
     && let Some(prim) = canonical_primitive(&refs)
   {
     return build_path(&["core", "primitive", prim], PathArguments::None);

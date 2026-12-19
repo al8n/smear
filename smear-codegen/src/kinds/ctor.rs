@@ -305,100 +305,119 @@ fn schema_default_text(model: &Model, value_id: ValueId) -> String {
 /// Analyzes whether lowering `value_id` at `rt` is intrinsically `const` (assuming any called
 /// `other::new` is `const`), recording every `other::new` it directly calls without descending
 /// into filled entries `new` already starts at the schema default.
+///
+/// Uses an explicit work stack so arbitrarily deep overridden `@rust(default:)` chains stay in
+/// constant call-stack depth.
 fn analyze_value_const(
   env: &ConstEnv<'_>,
   value_id: ValueId,
   rt: &RustType,
   called_news: &mut Vec<DefId>,
 ) -> bool {
-  match rt.lower() {
-    Some(recipe) => analyze_recipe_const(env, value_id, recipe, called_news),
-    None => {
-      let recipe = opaque_recipe(rt);
-      analyze_recipe_const(env, value_id, &recipe, called_news)
-    }
-  }
-}
+  let root = match rt.lower() {
+    Some(recipe) => recipe.clone(),
+    None => opaque_recipe(rt),
+  };
+  let mut work: Vec<(ValueId, Lower)> = vec![(value_id, root)];
 
-fn analyze_recipe_const(
-  env: &ConstEnv<'_>,
-  value_id: ValueId,
-  recipe: &Lower,
-  called_news: &mut Vec<DefId>,
-) -> bool {
-  let value = env.model.value(value_id);
-  match recipe {
-    Lower::Option(_, inner) => {
-      if is_null_value(value.kind()) {
-        return true;
-      }
-      analyze_recipe_const(env, value_id, inner, called_news)
-    }
-    Lower::Box(_) => false,
-    Lower::Vec(_, _) => matches!(value.kind(), ValueKind::List(items) if items.is_empty()),
-    Lower::Leaf(leaf) => match leaf {
-      Leaf::Bool
-      | Leaf::Char
-      | Leaf::Int { .. }
-      | Leaf::Float(_)
-      | Leaf::NonZero { .. }
-      | Leaf::String
-      | Leaf::Id
-      | Leaf::Bytes => true,
-      Leaf::Map { kind, .. } => {
-        *kind == MapKind::BTree
-          && matches!(value.kind(), ValueKind::Map(entries) if entries.is_empty())
-      }
-      Leaf::Set { kind, .. } => {
-        *kind == SetKind::BTree && matches!(value.kind(), ValueKind::Set(items) if items.is_empty())
-      }
-      Leaf::Param { .. } => false,
-      Leaf::ExternGeneric { .. } => false,
-      Leaf::Routed(key) => {
-        if routed_primitive(key).is_some() {
-          true
-        } else if let Some(info) = env.facts.get(key)
-          && info.literal().is_some()
-          && routed_literal_text(env.model, value.kind()).is_some()
-        {
-          info.is_literal_const()
-        } else {
-          false
+  while let Some((val_id, recipe)) = work.pop() {
+    let value = env.model.value(val_id);
+    match recipe {
+      Lower::Option(_, inner) => {
+        if !is_null_value(value.kind()) {
+          work.push((val_id, *inner));
         }
       }
-      Leaf::Generated { def, args, arg_tys } => match value.kind() {
-        ValueKind::Enum(_) => true,
-        ValueKind::Object(entries) => {
-          let target = env.model.def(*def);
-          if base::is_one_of(env.model, env.sources, target) {
-            let [entry] = entries else {
-              return false;
-            };
-            let Some(field_rt) = env.field_types.get(&entry.field()) else {
-              return false;
-            };
-            let recipe = match field_rt.lower() {
-              Some(base_recipe) => substitute_lower(env.names, base_recipe, *def, args, arg_tys),
-              None => opaque_recipe(field_rt),
-            };
-            analyze_recipe_const(env, entry.value(), &recipe, called_news)
-          } else {
-            analyze_object_const(env, *def, args, arg_tys, entries, called_news)
+      Lower::Box(_) => return false,
+      Lower::Vec(_, _) => {
+        if !matches!(value.kind(), ValueKind::List(items) if items.is_empty()) {
+          return false;
+        }
+      }
+      Lower::Leaf(leaf) => match leaf {
+        Leaf::Bool
+        | Leaf::Char
+        | Leaf::Int { .. }
+        | Leaf::Float(_)
+        | Leaf::NonZero { .. }
+        | Leaf::String
+        | Leaf::Id
+        | Leaf::Bytes => {}
+        Leaf::Map { kind, .. } => {
+          if kind != MapKind::BTree
+            || !matches!(value.kind(), ValueKind::Map(entries) if entries.is_empty())
+          {
+            return false;
           }
         }
-        _ => false,
+        Leaf::Set { kind, .. } => {
+          if kind != SetKind::BTree
+            || !matches!(value.kind(), ValueKind::Set(items) if items.is_empty())
+          {
+            return false;
+          }
+        }
+        Leaf::Param { .. } | Leaf::ExternGeneric { .. } => return false,
+        Leaf::Routed { key, .. } => {
+          if routed_primitive(&key).is_some() {
+            continue;
+          }
+          if let Some(info) = env.facts.get(&key)
+            && info.literal().is_some()
+            && routed_literal_text(env.model, value.kind()).is_some()
+          {
+            if !info.is_literal_const() {
+              return false;
+            }
+          } else {
+            return false;
+          }
+        }
+        Leaf::Generated { def, args, arg_tys } => match value.kind() {
+          ValueKind::Enum(_) => {}
+          ValueKind::Object(entries) => {
+            let target = env.model.def(def);
+            if base::is_one_of(env.model, env.sources, target) {
+              let [entry] = entries else {
+                return false;
+              };
+              let Some(field_rt) = env.field_types.get(&entry.field()) else {
+                return false;
+              };
+              let sub = match field_rt.lower() {
+                Some(base_recipe) => substitute_lower(env.names, base_recipe, def, &args, &arg_tys),
+                None => opaque_recipe(field_rt),
+              };
+              work.push((entry.value(), sub));
+            } else if !enqueue_object_const(
+              env,
+              def,
+              &args,
+              &arg_tys,
+              entries,
+              called_news,
+              &mut work,
+            ) {
+              return false;
+            }
+          }
+          _ => return false,
+        },
       },
-    },
+    }
   }
+
+  true
 }
 
-fn analyze_object_const(
+fn enqueue_object_const(
   env: &ConstEnv<'_>,
   def_id: DefId,
   args: &[Lower],
   arg_tys: &[Type],
   entries: &[ObjectEntry],
   called_news: &mut Vec<DefId>,
+  work: &mut Vec<(ValueId, Lower)>,
 ) -> bool {
   called_news.push(def_id);
   let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();
@@ -406,7 +425,6 @@ fn analyze_object_const(
     by_field.insert(entry.field(), entry);
   }
 
-  let mut ok = true;
   for field_id in env.model.def(def_id).input_fields() {
     if !is_new_param(env.model, env.rust_attrs, field_id) {
       continue;
@@ -424,7 +442,7 @@ fn analyze_object_const(
       Some(base_recipe) => substitute_lower(env.names, base_recipe, def_id, args, arg_tys),
       None => opaque_recipe(field_rt),
     };
-    ok &= analyze_recipe_const(env, entry.value(), &recipe, called_news);
+    work.push((entry.value(), recipe));
   }
 
   for &entry in entries {
@@ -444,21 +462,26 @@ fn analyze_object_const(
       return false;
     };
     if is_null_value(env.model.value(entry.value()).kind()) {
-      ok &= plan.is_const(Family::MaybeWith);
+      if !plan.is_const(Family::MaybeWith) {
+        return false;
+      }
     } else {
-      ok &= plan.is_const(Family::With);
+      if !plan.is_const(Family::With) {
+        return false;
+      }
       let recipe = match field_rt.lower() {
         Some(base_recipe) => substitute_lower(env.names, base_recipe, def_id, args, arg_tys),
         None => opaque_recipe(field_rt),
       };
-      ok &= match recipe {
-        Lower::Option(_, inner) => analyze_recipe_const(env, entry.value(), &inner, called_news),
-        other => analyze_recipe_const(env, entry.value(), &other, called_news),
+      let unwrapped = match recipe {
+        Lower::Option(_, inner) => *inner,
+        other => other,
       };
+      work.push((entry.value(), unwrapped));
     }
   }
 
-  ok
+  true
 }
 
 /// Whether a field has a nullable (`Option`) shape (and is not a bare type parameter).

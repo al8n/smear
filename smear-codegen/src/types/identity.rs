@@ -90,7 +90,7 @@ impl Identity {
       for param in def.type_params() {
         if let Some(rt) = param_defaults.get(&(def_id, param.index())) {
           if generics.is_bounded(def_id, param.index()) {
-            collector.record_reached(rt.lower(), rt.ty());
+            collector.record_reached_rust_type(rt);
           }
           collector.walk_rust_type(rt.lower(), rt.ty());
         }
@@ -120,7 +120,9 @@ impl Identity {
       .collect();
 
     let vitrina = options.vitrina();
-    let scope = options.scope();
+    // Qualify with `self::` so a generic item parameter named `Scope` (or a scope marker configured
+    // as `A0`) can never shadow the root module's scope marker inside an identity `impl`.
+    let scope = crate::tree::scope_path(model, None, options.scope());
     let mut items = Vec::new();
     for entry in collector.pending {
       match entry {
@@ -213,13 +215,34 @@ impl Collector<'_> {
     }
   }
 
+  /// Records a mapped `RustType` (base or opaque override) reaching a bounded parameter.
+  fn record_reached_rust_type(&mut self, rt: &RustType) {
+    if let Some(lower) = rt.lower() {
+      self.record_reached(Some(lower), rt.ty());
+      return;
+    }
+    let target = match rt.shape() {
+      crate::Shape::Option { inner } => inner,
+      _ => rt.ty(),
+    };
+    self.record_opaque(target);
+  }
+
+  /// Unwraps any outer `Option<…>` on an opaque override type and records its inner concrete key
+  /// without emitting an identity impl for `Option` itself.
+  fn record_opaque(&mut self, mut ty: &Type) {
+    while let Some(inner) = facts::unwrap_option_type(ty) {
+      ty = inner;
+    }
+    if !facts::is_option_type(ty) {
+      self.record_concrete(ty);
+    }
+  }
+
   /// Records a type reaching a bounded parameter (unwrapping outer `Option` and skipping `P`/`P!`).
   fn record_reached(&mut self, lower: Option<&Lower>, ty: &Type) {
     let Some(lower) = lower else {
-      // Opaque override: fall back to concrete key (if not `Option`).
-      if !facts::is_option_type(ty) {
-        self.record_concrete(ty);
-      }
+      self.record_opaque(ty);
       return;
     };
 
@@ -401,7 +424,7 @@ fn base_spelling(key: &TypeKey, tree: &Tree, fallback: &Type) -> Type {
 }
 
 /// Emits `impl<A0, …> #vitrina::Nullness<#scope> for #path<A0, …> { type NonNull = Self; }`.
-fn emit_generic_path(path: &Path, arity: usize, vitrina: &Path, scope: &Ident) -> Item {
+fn emit_generic_path(path: &Path, arity: usize, vitrina: &Path, scope: &Path) -> Item {
   let params: Vec<Ident> = (0..arity)
     .map(|i| Ident::new(&format!("A{i}"), Span::call_site()))
     .collect();
@@ -420,7 +443,7 @@ fn emit_generated(
   generics: &Generics,
   def_id: DefId,
   vitrina: &Path,
-  scope: &Ident,
+  scope: &Path,
 ) -> Option<Item> {
   let path = tree.path_to(model, None, def_id)?;
   let def = model.def(def_id);

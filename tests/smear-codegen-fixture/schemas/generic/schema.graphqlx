@@ -64,6 +64,28 @@ type Doc {
   idScores: HashMap<id, Int>! @rust(item: "id_score")
 }
 
+scalar Ordered<K, V> @map @extern(lang: "rust", type: "::std::collections::BTreeMap")
+
+enum RoutedKey {
+  ALPHA
+  BETA
+}
+
+"""
+Container-quoted fences must never run as doctests:
+
+> ```rust
+> this is intentionally invalid rust inside a blockquote
+> ```
+
+- ```rust
+  this is intentionally invalid rust inside a list item
+  ```
+"""
+type ScopeWrap<Scope> {
+  value: Scope
+}
+
 type Query {
   a: Page<User>!
   b: Page<User!>!
@@ -78,4 +100,6 @@ type Query {
   color: Page<Color>
   shelf: Shelf<User>!
   doc: Doc!
+  routedOrdered: Ordered<RoutedKey, Int>!
+  scopeWrap: Page<ScopeWrap<Int>>!
 }

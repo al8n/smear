@@ -188,10 +188,11 @@ pub(crate) fn has_packvec_key(lower: &Lower) -> bool {
         }
       }
       Lower::Leaf(Leaf::ExternGeneric {
-        collection: Some(_),
+        key,
+        collection,
         args,
         ..
-      }) => {
+      }) if collection.is_some() || crate::facts::is_std_map_or_set_key(key) => {
         if args.first().is_some_and(mentions_packvec) {
           return true;
         }

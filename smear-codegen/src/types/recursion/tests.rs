@@ -264,3 +264,37 @@ fn the_walk_is_iterative() {
 
   assert_eq!(boxed_count, 1);
 }
+
+#[test]
+fn generic_schema_repr_and_heap_extern_do_not_add_unnecessary_boxes() {
+  // Routing a generated `Wrapper<T>` via schema `@repr(for:)` to `Vec` breaks the cycle.
+  let schema_repr = analyze(&[(
+    "schema.graphqlx",
+    "extend schema @repr(for: Wrapper, lang: \"rust\", type: \"::std::vec::Vec\")\n\
+     type Wrapper<T> { item: T! }\n\
+     type Node { children: Wrapper<Node!>! }\n",
+  )]);
+  let (tables, reported) = begin(&schema_repr, &waive_query_root());
+  assert!(reported.is_empty(), "{reported:#?}");
+  assert!(
+    !tables
+      .boxes()
+      .boxed(field_id(schema_repr.model(), "^::app::Node", "children")),
+    "Vec-routed Wrapper<Node!>! must not be wrapped in Box"
+  );
+
+  // An `@extern` generic targeting `std::vec::Vec` likewise breaks the cycle without boxing.
+  let extern_vec = analyze(&[(
+    "schema.graphqlx",
+    "scalar MyVec<T> @extern(lang: \"rust\", type: \"std::vec::Vec\")\n\
+     type Node { children: MyVec<Node!>! }\n",
+  )]);
+  let (tables_ext, reported_ext) = begin(&extern_vec, &waive_query_root());
+  assert!(reported_ext.is_empty(), "{reported_ext:#?}");
+  assert!(
+    !tables_ext
+      .boxes()
+      .boxed(field_id(extern_vec.model(), "^::app::Node", "children")),
+    "@extern std::vec::Vec must not be wrapped in Box"
+  );
+}

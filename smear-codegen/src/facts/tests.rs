@@ -218,3 +218,26 @@ fn the_std_alternatives_carry_their_facts() {
     Some(&parse_quote!(::alloc::string::String::from))
   );
 }
+
+#[test]
+fn nested_custom_generic_normalization_is_linear() {
+  const DEPTH: usize = 30;
+  let mut src = String::new();
+  for _ in 0..DEPTH {
+    src.push_str("W<");
+  }
+  src.push_str("u8");
+  for _ in 0..DEPTH {
+    src.push('>');
+  }
+  assert!(src.len() <= crate::fragment::LIMIT);
+  let ty: syn::Type = syn::parse_str(&src).expect("nested custom generic type");
+
+  NORMALIZE_VISITS.with(|count| count.set(0));
+  let key = canonical(&ty);
+  let visits = NORMALIZE_VISITS.with(core::cell::Cell::get);
+
+  assert_eq!(visits, DEPTH + 1, "each nested node must be visited once");
+  assert!(key.as_str().contains("core :: primitive :: u8"), "{key:?}");
+  assert!(key.as_str().starts_with("W < W <"), "{key:?}");
+}
