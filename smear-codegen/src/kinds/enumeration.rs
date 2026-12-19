@@ -119,6 +119,11 @@ pub(crate) fn default_enum_value<G: Generator + ?Sized>(
   if let Some(attr) = deprecated_attr(cx.model(), value) {
     variant.push_attr(attr);
   }
+  if let Some(plan) = cx.tables().claims().variant(value.id()) {
+    for &skipped in plan.skipped() {
+      variant.families_mut().push_skip(skipped);
+    }
+  }
 
   Some(variant)
 }

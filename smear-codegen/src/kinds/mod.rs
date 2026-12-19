@@ -4,6 +4,7 @@ use smear_compiler::graphqlx::{Member, Model, Resolution, ValueKind};
 use syn::{Attribute, Path, ext::IdentExt, parse_quote};
 
 pub(crate) mod enumeration;
+pub(crate) mod families;
 
 /// Builds `#[deprecated(note = …)]` or `#[deprecated]` for a member carrying `@deprecated`, or
 /// `None` when it does not (design §7.10).

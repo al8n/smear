@@ -23,7 +23,7 @@ use crate::{
   TypeInfo,
   base::{self, Lookups, RustAttrs},
   facts::Facts,
-  kinds::enumeration,
+  kinds::{enumeration, families::Claims},
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
@@ -260,6 +260,8 @@ pub(crate) struct Tables {
   boxes: Boxes,
   /// Stage 9: emitted enums that a B-tree collection keys on, which derive `PartialOrd` and `Ord`.
   ordered_enums: BTreeSet<DefId>,
+  /// Stage 10: method plans after intra-item name claims.
+  claims: Claims,
 }
 
 impl Tables {
@@ -301,6 +303,11 @@ impl Tables {
   /// Whether `def` is an emitted enum that a B-tree collection keys on (stage 9).
   pub(crate) fn ordered_enum(&self, def: DefId) -> bool {
     self.ordered_enums.contains(&def)
+  }
+
+  /// Stage 10's finalized field and variant plans after method-name claims.
+  pub(crate) const fn claims(&self) -> &Claims {
+    &self.claims
   }
 
   /// The tree.
@@ -445,6 +452,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       field_types: BTreeMap::new(),
       boxes: Boxes::empty(),
       ordered_enums: BTreeSet::new(),
+      claims: Claims::empty(),
     };
     // 7. Each field and input field's `RustType`, through `Generator::rust_type`.
     let mut field_types = BTreeMap::new();
@@ -491,6 +499,16 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     tables.field_types = field_types;
     tables.boxes = boxes;
     tables.ordered_enums = ordered_enums;
+    // 10. Method plans, `@rust(item:)` applicability and intra-item method-name claims.
+    let claims = Claims::build(
+      cx,
+      &tables,
+      self.options,
+      &self.warnings,
+      &self.unresolved,
+      self.generator,
+    );
+    tables.claims = claims;
     self.tables = Some(tables);
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
     self.file = None;

@@ -37,8 +37,8 @@ pub(crate) enum Place {
 /// It has no `Default` impl, so that `default(member)` hides nothing.
 pub(crate) struct RustAttrs {
   names: BTreeMap<Place, Ident>,
-  items: BTreeMap<MemberId, Ident>,
-  defaults: BTreeMap<MemberId, Expr>,
+  items: BTreeMap<MemberId, (Ident, Location)>,
+  defaults: BTreeMap<MemberId, (Expr, Location)>,
   /// Part 2 reads a scalar's view, literal constructor and collection fact.
   scalars: BTreeMap<DefId, ScalarFacts>,
   /// Each place an `@rust` was read at: a second one there is refused.
@@ -65,13 +65,30 @@ impl RustAttrs {
 
   /// The singular `@rust(item:)` gives the field or input field `member`.
   pub(crate) fn item(&self, member: MemberId) -> Option<&Ident> {
-    self.items.get(&member)
+    self.items.get(&member).map(|(ident, _)| ident)
+  }
+
+  /// Where `@rust(item:)` was written on `member`, for stage 10's shape check.
+  pub(crate) fn item_location(&self, member: MemberId) -> Option<Location> {
+    self.items.get(&member).map(|(_, at)| *at)
   }
 
   /// The expression `@rust(default:)` gives the field or input field `member`.
   #[cfg_attr(not(test), expect(dead_code, reason = "C4 reads the defaults"))]
   pub(crate) fn default(&self, member: MemberId) -> Option<&Expr> {
-    self.defaults.get(&member)
+    self.defaults.get(&member).map(|(expr, _)| expr)
+  }
+
+  /// Where `@rust(default:)` was written on `member`, for D2's bare-parameter misuse check.
+  #[cfg_attr(
+    not(test),
+    expect(
+      dead_code,
+      reason = "D2 checks `@rust(default:)` on bare type parameters"
+    )
+  )]
+  pub(crate) fn default_location(&self, member: MemberId) -> Option<Location> {
+    self.defaults.get(&member).map(|(_, at)| *at)
   }
 
   /// Stage 1: judges every `@rust` a supplied package writes, wherever it stands, reporting what
@@ -293,13 +310,13 @@ impl RustAttrs {
       ("item", Value::Text(text)) => {
         let item = parse::<Ident>(one, text, "a Rust identifier")?;
         if let Some(member) = member {
-          self.items.insert(member, item);
+          self.items.insert(member, (item, one.at));
         }
       }
       ("default", Value::Text(text)) => {
         let expr = parse::<Expr>(one, text, "an expression")?;
         if let Some(member) = member {
-          self.defaults.insert(member, expr);
+          self.defaults.insert(member, (expr, one.at));
         }
       }
       ("view", Value::Text(text)) => {

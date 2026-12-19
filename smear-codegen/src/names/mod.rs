@@ -17,6 +17,7 @@ use crate::{
 };
 
 pub(crate) mod collide;
+pub(crate) mod methods;
 
 use collide::{HELP_ESCAPE, HELP_MODULE, Scope};
 
