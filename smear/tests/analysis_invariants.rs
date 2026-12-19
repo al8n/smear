@@ -357,14 +357,12 @@ impl Visitor for Invariants<'_> {
               )),
             }
           }
-          DefKind::Interface => {
-            if variant.index().is_some() {
-              self.fail(format!(
-                "interface variant value {} carries a union index {:?}",
-                value.get(),
-                variant.index()
-              ));
-            }
+          DefKind::Interface if variant.index().is_some() => {
+            self.fail(format!(
+              "interface variant value {} carries a union index {:?}",
+              value.get(),
+              variant.index()
+            ));
           }
           _ => {}
         }
