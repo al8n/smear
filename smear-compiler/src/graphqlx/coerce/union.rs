@@ -121,7 +121,7 @@ pub(super) struct UnionState {
   /// Cyclic union definitions (never flattened), computed lazily on first nested union.
   cyclic: Option<BTreeSet<DefId>>,
   /// Cached flattened views of closed union types, indexed by `flattened_index`.
-  flattened: Vec<FlatUnion>,
+  pub(super) flattened: Vec<FlatUnion>,
   /// Map from nullable closed union `TyId` to index in `flattened`.
   flattened_index: BTreeMap<TyId, usize>,
   /// Cached operand scans for operator expressions, keyed by `(root_node, env_ty)`.
@@ -2114,11 +2114,14 @@ impl Coercion<'_, '_, '_> {
       self.path(id, raw.kind);
       return;
     }
-    let segments = self.raw.path_segments(path);
-    let is_bare = matches!(path.root, Root::Relative) && segments.len() == 1;
+    let (seg_len, bare_sym) = {
+      let segments = self.raw.path_segments(path);
+      let len = segments.len();
+      let bare = (matches!(path.root, Root::Relative) && len == 1).then(|| segments[0].0);
+      (len, bare)
+    };
 
-    if is_bare {
-      let name_sym = segments[0].0;
+    if let Some(name_sym) = bare_sym {
       let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
       let mut enum_matches: Vec<(FlatMember, DefId)> = Vec::new();
       for leaf in &leaves {
@@ -2359,7 +2362,7 @@ impl Coercion<'_, '_, '_> {
     }
     self.path(id, raw.kind);
     if mode.written()
-      && segments.len() >= 2
+      && seg_len >= 2
       && matches!(self.prefix(row, path, tree), Resolved::Unresolved)
     {
       return;

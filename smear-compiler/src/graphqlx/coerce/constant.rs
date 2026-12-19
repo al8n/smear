@@ -90,7 +90,7 @@ pub(super) struct Constants {
 pub(super) struct ConstEntry {
   def: DefId,
   tree: u32,
-  ty: Option<TyId>,
+  pub(super) ty: Option<TyId>,
   pub(super) state: ConstState,
 }
 

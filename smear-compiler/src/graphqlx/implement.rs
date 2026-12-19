@@ -500,7 +500,7 @@ impl Implementing<'_> {
             .located(origin)
             .unwrap_or_else(|| self.builder.def_location(def));
           let owner = Excerpt(self.builder.def_name(def));
-          self.report_limit(at, stop, &format!("the union `{owner}`'s members"));
+          self.report_limit(at, &format!("the union `{owner}`'s members"), stop);
           return;
         }
       }

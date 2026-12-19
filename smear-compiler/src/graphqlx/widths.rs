@@ -423,10 +423,7 @@ impl<'p> Widths<'p> {
             match suffix {
               FloatSuffix::F32 => self.record(Primitive::F32, *value.as_span()),
               FloatSuffix::F64 => self.record(Primitive::F64, *value.as_span()),
-              _ => {
-                self.unknown = self.unknown.saturating_add(1);
-                self.form(*value.as_span());
-              }
+              _ => self.unknown = self.unknown.saturating_add(1),
             }
           }
         }
