@@ -32,6 +32,7 @@ const MISSING_DEFAULT: &str = DiagnosticKind::MissingDefault.code().as_str();
 const PARAMETER_TYPED_DEFAULT: &str = DiagnosticKind::ParameterTypedDefault.code().as_str();
 const UNKNOWN_ITEM: &str = DiagnosticKind::UnknownItem.code().as_str();
 const WIDTH_OVERFLOW: &str = DiagnosticKind::WidthOverflow.code().as_str();
+const ARITHMETIC_OVERFLOW: &str = DiagnosticKind::ArithmeticOverflow.code().as_str();
 const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
 const CONSTANT_CYCLE: &str = DiagnosticKind::ConstantCycle.code().as_str();
 const SHADOWED_PRIMITIVE: &str = DiagnosticKind::ShadowedPrimitive.code().as_str();
@@ -1286,14 +1287,18 @@ fn typed_operands_in_constant_expressions_and_s5_cycle() {
   assert_eq!(iv.to_u128(), Some(3));
 
   // §5.3:1106: `u8(200 + 100) - 100` overflows at `200 + 100` even under FinalValue because
-  // `u8(...)` fixes the inner sub-expression's position check.
+  // `u8(...)` fixes the inner sub-expression's position check, whereas `200 + 100 - 100` succeeds.
+  let no_wrap = "type Query {\n  good: u8! = const { 200 + 100 - 100 }\n}\n";
+  let nw_analysis = analyze_text(no_wrap);
+  assert!(nw_analysis.is_ok(), "{:?}", nw_analysis.diagnostics());
+
   let overflow = r#"
     type Query {
       bad: u8! = const { u8(200 + 100) - 100 }
     }
   "#;
   let ov_analysis = analyze_text(overflow);
-  assert_eq!(codes(&ov_analysis), [WIDTH_OVERFLOW]);
+  assert_eq!(codes(&ov_analysis), [ARITHMETIC_OVERFLOW]);
 
   // Mismatched typed operand in expression is `invalid-operand`.
   let mismatch = r#"
@@ -2013,14 +2018,16 @@ fn d9_misfit_and_missing_default_under_default_type_arguments() {
   );
 
   // Gate S1: generic interface definition default whose impl lacks a default under default type
-  // arguments (bare `= A` and typed object `= const { A {} }`).
+  // arguments (bare `= A` and typed object `= const { A {} }` also check the written `I<id>`
+  // occurrence in `implements I<id>` per §4.5:864, while `= const { A<T> {} }` has no written
+  // closed instantiation so it reports once at the definition).
   let bad_iface_missing = r#"
     interface I<T = id> { x: T! } = A
     type A implements I<id> { x: id! }
     type Query { ok: i32 }
   "#;
   let analysis = analyze_text(bad_iface_missing);
-  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT, MISSING_DEFAULT]);
   let diag = reported(&analysis)[0];
   assert!(
     diag
@@ -2039,6 +2046,22 @@ fn d9_misfit_and_missing_default_under_default_type_arguments() {
     type Query { ok: i32 }
   "#;
   let analysis = analyze_text(bad_iface_obj_missing);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT, MISSING_DEFAULT]);
+  let diag = reported(&analysis)[0];
+  assert!(
+    diag
+      .to_string()
+      .contains("under the default type arguments"),
+    "got: {diag}"
+  );
+  assert!(has_label(diag, "this field has no default"));
+
+  let bad_generic_iface_obj_missing = r#"
+    interface I<T = id> { x: T! } = const { A<T> {} }
+    type A<U> implements I<U> { x: U! }
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(bad_generic_iface_obj_missing);
   assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
   let diag = reported(&analysis)[0];
   assert!(
