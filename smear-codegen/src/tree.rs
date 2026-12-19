@@ -161,6 +161,7 @@ impl Tree {
     &self,
     cx: &mut Cx<'_>,
     options: &CodegenOptions,
+    identity: Vec<Emitted>,
     mut modules: Vec<Vec<Emitted>>,
     program: Vec<Emitted>,
   ) -> String {
@@ -231,6 +232,9 @@ impl Tree {
       at: package_source(model, model.root_package()),
     };
     let mut out = published(cx, &scope, 0);
+    for item in &identity {
+      out.push_str(&published(cx, item, 0));
+    }
     for package in model.packages() {
       let root = model.package(package).root_module();
       if let Some(module) = built[root.get() as usize].take() {

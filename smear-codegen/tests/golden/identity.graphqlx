@@ -1,0 +1,38 @@
+extend schema @repr(for: string, lang: "rust", type: "String")
+
+type User {
+  id: ID!
+}
+
+enum Color {
+  RED
+}
+
+type Page<T> {
+  first: T!
+  maybe: T
+}
+
+type Wrap<T> {
+  value: T
+}
+
+input Range<T = Int> {
+  max: T = 10
+}
+
+input Q {
+  r: Range<Int> = {}
+}
+
+type Query {
+  a: Page<User>!
+  b: Page<User!>!
+  c: Page<Color>!
+  d: Page<Int>!
+  e: Page<String>!
+  f: Page<Page<User>>!
+  h: Page<Wrap<User>>!
+  i: Page<[User]!>!
+  l: Page<HashMap<string, Int>>!
+}

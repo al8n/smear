@@ -78,18 +78,6 @@ impl RustAttrs {
     self.defaults.get(&member).map(|(expr, _)| expr)
   }
 
-  /// Where `@rust(default:)` was written on `member`, for D2's bare-parameter misuse check.
-  #[cfg_attr(
-    not(test),
-    expect(
-      dead_code,
-      reason = "D2 checks `@rust(default:)` on bare type parameters"
-    )
-  )]
-  pub(crate) fn default_location(&self, member: MemberId) -> Option<Location> {
-    self.defaults.get(&member).map(|(_, at)| *at)
-  }
-
   /// Stage 1: judges every `@rust` a supplied package writes, wherever it stands, reporting what
   /// is refused, and reports every application of `@default`, which this release does not read.
   ///
@@ -162,6 +150,7 @@ impl RustAttrs {
     let subject = Subject::Member {
       kind: member.kind(),
       one_of_owner,
+      bare_param: crate::kinds::ctor::is_bare_param(model, id),
     };
     for &application in member.applications() {
       self.read_application(
@@ -356,10 +345,12 @@ enum Subject {
   Scalar { rust_extern: bool, collection: bool },
   /// An object, an interface, a union, an enum or an input object, of this kind.
   Type(DefKind),
-  /// A member: its kind, and whether its owner is a `@oneOf` input object.
+  /// A member: its kind, whether its owner is a `@oneOf` input object, and whether its type is a
+  /// bare nullable type parameter `T` (design §8.1, CG2).
   Member {
     kind: MemberKind,
     one_of_owner: bool,
+    bare_param: bool,
   },
   /// The schema.
   Schema,
@@ -544,10 +535,17 @@ fn misuse(subject: &Subject, one: &Given<'_>, all: &[Given<'_>]) -> Option<&'sta
       Subject::Member {
         kind: MemberKind::Field | MemberKind::InputField,
         one_of_owner,
+        bare_param,
       } => {
         if *one_of_owner {
           return Some(
             "a `@oneOf` input object has no `new`, so a field of it has no default to write",
+          );
+        }
+        if *bare_param {
+          return Some(
+            "a field written as a bare type parameter `T` is always a parameter of `new`, and no \
+             Rust expression has type `T` for every `T`",
           );
         }
         true

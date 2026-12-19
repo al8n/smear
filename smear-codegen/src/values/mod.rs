@@ -5,9 +5,15 @@ use std::collections::BTreeMap;
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
-  Collection, DefId, Diagnostic, MemberId, Model, ObjectEntry, TyKind, ValueId, ValueKind,
+  Collection, DefId, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId, TyKind, ValueId,
+  ValueKind,
 };
-use syn::{Expr, Ident, LitByteStr, parse_quote};
+use syn::{
+  Expr, Ident, LitByteStr, Type,
+  ext::IdentExt,
+  parse_quote,
+  visit_mut::{self, VisitMut},
+};
 use tokora::diagnostic::Location;
 use vitrina_codegen::Family;
 
@@ -15,7 +21,7 @@ use crate::{
   DiagnosticKind, GenCx, RustType, Shape, base,
   facts::{TypeKey, canonical},
   kinds::{ctor, is_deprecated},
-  names::methods,
+  names::{Names, methods},
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::Heap,
 };
@@ -60,6 +66,174 @@ pub(crate) fn opaque_recipe(at: &RustType) -> Lower {
   }
 }
 
+/// Whether `kind` is `null`, either coerced (`ValueKind::Null`) or kept as written inside a
+/// generic definition (`ValueKind::Literal(LiteralKind::Null)`, T4 population 2).
+pub(crate) fn is_null_value(kind: ValueKind<'_>) -> bool {
+  matches!(kind, ValueKind::Null)
+    || matches!(kind, ValueKind::Literal(lit) if lit.kind() == LiteralKind::Null)
+}
+
+/// Substitutes instantiated generic arguments `(args, arg_tys)` of `owner` into a field's `Lower`
+/// recipe (design §8.2, CG2).
+pub(crate) fn substitute_lower(
+  names: &Names,
+  recipe: &Lower,
+  owner: DefId,
+  args: &[Lower],
+  arg_tys: &[Type],
+) -> Lower {
+  if args.is_empty() {
+    return recipe.clone();
+  }
+  let mut bindings: Vec<(String, Type, Type)> = Vec::with_capacity(args.len());
+  for (idx, (arg_lower, arg_ty)) in args.iter().zip(arg_tys.iter()).enumerate() {
+    if let Some(ident) = names.type_param(owner, idx as u32) {
+      let non_null_ty = match arg_lower {
+        Lower::Option(inner_ty, _) => inner_ty.clone(),
+        _ => arg_ty.clone(),
+      };
+      bindings.push((ident.unraw().to_string(), arg_ty.clone(), non_null_ty));
+    }
+  }
+  substitute_lower_inner(recipe, owner, args, &bindings)
+}
+
+fn substitute_lower_inner(
+  recipe: &Lower,
+  owner: DefId,
+  args: &[Lower],
+  bindings: &[(String, Type, Type)],
+) -> Lower {
+  match recipe {
+    Lower::Option(ty, inner) => Lower::Option(
+      substitute_type(ty, bindings),
+      Box::new(substitute_lower_inner(inner, owner, args, bindings)),
+    ),
+    Lower::Box(inner) => Lower::Box(Box::new(substitute_lower_inner(
+      inner, owner, args, bindings,
+    ))),
+    Lower::Vec(ty, elem) => Lower::Vec(
+      substitute_type(ty, bindings),
+      Box::new(substitute_lower_inner(elem, owner, args, bindings)),
+    ),
+    Lower::Leaf(leaf) => match leaf {
+      Leaf::Param {
+        def,
+        index,
+        non_null,
+      } if *def == owner => {
+        let Some(arg) = args.get(*index as usize) else {
+          return recipe.clone();
+        };
+        if *non_null {
+          match arg {
+            Lower::Option(_, inner) => (**inner).clone(),
+            other => other.clone(),
+          }
+        } else {
+          arg.clone()
+        }
+      }
+      Leaf::Map {
+        kind,
+        key,
+        value,
+        key_ty,
+        value_ty,
+      } => Lower::Leaf(Leaf::Map {
+        kind: *kind,
+        key: Box::new(substitute_lower_inner(key, owner, args, bindings)),
+        value: Box::new(substitute_lower_inner(value, owner, args, bindings)),
+        key_ty: substitute_type(key_ty, bindings),
+        value_ty: substitute_type(value_ty, bindings),
+      }),
+      Leaf::Set {
+        kind,
+        member,
+        member_ty,
+      } => Lower::Leaf(Leaf::Set {
+        kind: *kind,
+        member: Box::new(substitute_lower_inner(member, owner, args, bindings)),
+        member_ty: substitute_type(member_ty, bindings),
+      }),
+      Leaf::Generated {
+        def,
+        args: nested_args,
+        arg_tys: nested_tys,
+      } => Lower::Leaf(Leaf::Generated {
+        def: *def,
+        args: nested_args
+          .iter()
+          .map(|a| substitute_lower_inner(a, owner, args, bindings))
+          .collect(),
+        arg_tys: nested_tys
+          .iter()
+          .map(|t| substitute_type(t, bindings))
+          .collect(),
+      }),
+      Leaf::ExternGeneric {
+        def,
+        key,
+        collection,
+        args: nested_args,
+        arg_tys: nested_tys,
+      } => Lower::Leaf(Leaf::ExternGeneric {
+        def: *def,
+        key: key.clone(),
+        collection: *collection,
+        args: nested_args
+          .iter()
+          .map(|a| substitute_lower_inner(a, owner, args, bindings))
+          .collect(),
+        arg_tys: nested_tys
+          .iter()
+          .map(|t| substitute_type(t, bindings))
+          .collect(),
+      }),
+      _ => recipe.clone(),
+    },
+  }
+}
+
+struct TypeSubst<'a> {
+  bindings: &'a [(String, Type, Type)],
+}
+
+impl VisitMut for TypeSubst<'_> {
+  fn visit_type_mut(&mut self, ty: &mut Type) {
+    if let Type::Path(tp) = ty
+      && tp.qself.is_none()
+      && tp.path.leading_colon.is_none()
+    {
+      let segs: Vec<_> = tp.path.segments.iter().collect();
+      if segs.len() == 1 && segs[0].arguments.is_none() {
+        let name = segs[0].ident.unraw().to_string();
+        if let Some((_, arg_ty, _)) = self.bindings.iter().find(|(n, _, _)| *n == name) {
+          *ty = arg_ty.clone();
+          return;
+        }
+      } else if segs.len() == 2
+        && segs[0].arguments.is_none()
+        && segs[1].ident == "NonNull"
+        && segs[1].arguments.is_none()
+      {
+        let name = segs[0].ident.unraw().to_string();
+        if let Some((_, _, non_null_ty)) = self.bindings.iter().find(|(n, _, _)| *n == name) {
+          *ty = non_null_ty.clone();
+          return;
+        }
+      }
+    }
+    visit_mut::visit_type_mut(self, ty);
+  }
+}
+
+fn substitute_type(ty: &Type, bindings: &[(String, Type, Type)]) -> Type {
+  let mut out = ty.clone();
+  TypeSubst { bindings }.visit_type_mut(&mut out);
+  out
+}
+
 /// Lowers `value_id` against `recipe`.
 fn lower_recipe(cx: &mut GenCx<'_, '_>, value_id: ValueId, recipe: &Lower) -> Option<Lowered> {
   let model = cx.model();
@@ -73,7 +247,7 @@ fn lower_recipe(cx: &mut GenCx<'_, '_>, value_id: ValueId, recipe: &Lower) -> Op
 
   match recipe {
     Lower::Option(_, inner) => {
-      if matches!(value.kind(), ValueKind::Null) {
+      if is_null_value(value.kind()) {
         return Some(Lowered {
           expr: parse_quote!(::core::option::Option::None),
           constant: true,
@@ -241,7 +415,7 @@ fn lower_leaf(cx: &mut GenCx<'_, '_>, value_id: ValueId, leaf: &Leaf) -> Option<
       (Some(Collection::Set), [member]) => lower_set(cx, value_id, None, member),
       _ => report_unlowered_value(cx, value_id),
     },
-    Leaf::Generated { def, .. } => lower_generated(cx, value_id, *def),
+    Leaf::Generated { def, args, arg_tys } => lower_generated(cx, value_id, *def, args, arg_tys),
     Leaf::Param { .. } => report_unlowered_value(cx, value_id),
     Leaf::Routed(key) => lower_routed(cx, value_id, key),
   }
@@ -331,7 +505,13 @@ fn lower_set(
 }
 
 /// Lowers a value of a generated item: unit enum, `@oneOf` value enum, or input object struct.
-fn lower_generated(cx: &mut GenCx<'_, '_>, value_id: ValueId, def_id: DefId) -> Option<Lowered> {
+fn lower_generated(
+  cx: &mut GenCx<'_, '_>,
+  value_id: ValueId,
+  def_id: DefId,
+  args: &[Lower],
+  arg_tys: &[Type],
+) -> Option<Lowered> {
   let model = cx.model();
   let value = model.value(value_id);
   match value.kind() {
@@ -350,9 +530,9 @@ fn lower_generated(cx: &mut GenCx<'_, '_>, value_id: ValueId, def_id: DefId) -> 
     ValueKind::Object(entries) => {
       let def = model.def(def_id);
       if base::is_one_of(model, cx.sources(), def) {
-        lower_one_of(cx, def_id, entries, value_id)
+        lower_one_of(cx, def_id, args, arg_tys, entries, value_id)
       } else {
-        lower_input_object(cx, def_id, entries, value_id)
+        lower_input_object(cx, def_id, args, arg_tys, entries, value_id)
       }
     }
     _ => report_unlowered_value(cx, value_id),
@@ -363,6 +543,8 @@ fn lower_generated(cx: &mut GenCx<'_, '_>, value_id: ValueId, def_id: DefId) -> 
 fn lower_one_of(
   cx: &mut GenCx<'_, '_>,
   def_id: DefId,
+  args: &[Lower],
+  arg_tys: &[Type],
   entries: &[ObjectEntry],
   value_id: ValueId,
 ) -> Option<Lowered> {
@@ -372,9 +554,17 @@ fn lower_one_of(
   let enum_path = cx.path_to(def_id)?;
   let variant = cx.tables().variant_name(entry.field()).cloned()?;
   let field_rt = cx.field_type(entry.field()).cloned()?;
-  let payload = lower(cx, entry.value(), &field_rt)?;
+  let recipe = match field_rt.lower() {
+    Some(base_recipe) => substitute_lower(cx.tables().names(), base_recipe, def_id, args, arg_tys),
+    None => opaque_recipe(&field_rt),
+  };
+  let payload = lower_recipe(cx, entry.value(), &recipe)?;
   let payload_expr = payload.expr;
-  let mut expr: Expr = parse_quote!(#enum_path::#variant(#payload_expr));
+  let mut expr: Expr = if arg_tys.is_empty() {
+    parse_quote!(#enum_path::#variant(#payload_expr))
+  } else {
+    parse_quote!(#enum_path::<#(#arg_tys),*>::#variant(#payload_expr))
+  };
   if is_deprecated(cx.model(), cx.model().member(entry.field())) {
     expr = wrap_allow_deprecated(expr);
   }
@@ -385,13 +575,15 @@ fn lower_one_of(
 }
 
 /// Lowers a regular input object value to `Path::new(...)` followed by `.with_<field>(...)` /
-/// `.maybe_with_<field>(None)` calls (design §8.2; plan §1 row 21, Review Focus 3, PG4).
+/// `.maybe_with_<field>(None)` calls (design §8.2; plan §1 row 21, Review Focus 3, PG4, CG2).
 ///
 /// Never descends into a filled entry whose field `new` already initialises at the schema's own
 /// default.
 fn lower_input_object(
   cx: &mut GenCx<'_, '_>,
   def_id: DefId,
+  args: &[Lower],
+  arg_tys: &[Type],
   entries: &[ObjectEntry],
   value_id: ValueId,
 ) -> Option<Lowered> {
@@ -411,15 +603,30 @@ fn lower_input_object(
       continue;
     }
     let Some(entry) = by_field.get(&field_id) else {
+      // CG2: a parameter written bare `T` with no entry takes `::core::option::Option::None`.
+      if ctor::is_bare_param(model, field_id) {
+        new_args.push(parse_quote!(::core::option::Option::None));
+        continue;
+      }
       return report_unlowered_value(cx, value_id);
     };
     let field_rt = cx.field_type(field_id).cloned()?;
-    let arg = lower(cx, entry.value(), &field_rt)?;
+    let recipe = match field_rt.lower() {
+      Some(base_recipe) => {
+        substitute_lower(cx.tables().names(), base_recipe, def_id, args, arg_tys)
+      }
+      None => opaque_recipe(&field_rt),
+    };
+    let arg = lower_recipe(cx, entry.value(), &recipe)?;
     is_const &= arg.constant;
     new_args.push(arg.expr);
   }
 
-  let mut expr: Expr = parse_quote!(#struct_path::new(#(#new_args),*));
+  let mut expr: Expr = if arg_tys.is_empty() {
+    parse_quote!(#struct_path::new(#(#new_args),*))
+  } else {
+    parse_quote!(#struct_path::<#(#arg_tys),*>::new(#(#new_args),*))
+  };
 
   for &entry in entries {
     let field_id = entry.field();
@@ -441,7 +648,7 @@ fn lower_input_object(
     let val = model.value(entry.value());
     let val_at = val.location();
 
-    let (call, call_const) = if matches!(val.kind(), ValueKind::Null) {
+    let (call, call_const) = if is_null_value(val.kind()) {
       if !plan.has(Family::MaybeWith) {
         report_dropped_builder(cx, val_at, &format!("maybe_with_{stem}"));
         return None;
@@ -457,7 +664,14 @@ fn lower_input_object(
         report_dropped_builder(cx, val_at, &format!("with_{stem}"));
         return None;
       }
-      let lowered_val = lower_for_with(cx, entry.value(), &field_rt)?;
+      let base_recipe = match field_rt.lower() {
+        Some(r) => substitute_lower(cx.tables().names(), r, def_id, args, arg_tys),
+        None => opaque_recipe(&field_rt),
+      };
+      let lowered_val = match base_recipe {
+        Lower::Option(_, inner) => lower_recipe(cx, entry.value(), &inner)?,
+        other => lower_recipe(cx, entry.value(), &other)?,
+      };
       let name = methods::field_method_name(&stem, Family::With, None)?;
       let method = Ident::new(&name, Span::call_site());
       let arg_expr = lowered_val.expr;
@@ -479,23 +693,6 @@ fn lower_input_object(
     expr,
     constant: is_const,
   })
-}
-
-/// Lowers `value_id` for a `with_<field>` call: at the inner type for an `Option`-shaped field,
-/// and at the whole type otherwise (design §8.2; plan C4).
-fn lower_for_with(
-  cx: &mut GenCx<'_, '_>,
-  value_id: ValueId,
-  field_rt: &RustType,
-) -> Option<Lowered> {
-  match field_rt.lower() {
-    Some(Lower::Option(_, inner)) => lower_recipe(cx, value_id, inner),
-    Some(other) => lower_recipe(cx, value_id, other),
-    None => match opaque_recipe(field_rt) {
-      Lower::Option(_, inner) => lower_recipe(cx, value_id, &inner),
-      other => lower_recipe(cx, value_id, &other),
-    },
-  }
 }
 
 /// Lowers a value at a routed type (`@repr` at position, `@repr(for:)`, non-generic `@extern`, or
@@ -674,11 +871,32 @@ fn report_dropped_builder(cx: &mut GenCx<'_, '_>, at: Location, method: &str) {
   );
 }
 
+/// Whether `root_ty` names any type parameter anywhere inside it (T4 population 2).
+fn ty_mentions_param(model: &Model, root_ty: TyId) -> bool {
+  let mut stack = vec![root_ty];
+  while let Some(ty_id) = stack.pop() {
+    match model.ty(ty_id).kind() {
+      TyKind::Param(_) => return true,
+      TyKind::List(elem) => stack.push(elem),
+      TyKind::Named(named) => stack.extend(named.args().iter().copied()),
+      _ => {}
+    }
+  }
+  false
+}
+
 /// Reports `smear::codegen::unlowered-value` with help matched to the value's population.
 fn report_unlowered_value(cx: &mut GenCx<'_, '_>, value_id: ValueId) -> Option<Lowered> {
-  let value = cx.model().value(value_id);
+  let model = cx.model();
+  let value = model.value(value_id);
   let kind = DiagnosticKind::UnloweredValue;
   let (message, help) = match value.kind() {
+    ValueKind::Literal(_) if ty_mentions_param(model, value.ty()) => (
+      "this default inside a generic definition has no single Rust expression for every type \
+       argument",
+      "supply the field's default with `@rust(default: \"…\")` using an expression valid for \
+       every type argument",
+    ),
     ValueKind::Literal(_) => (
       "this literal has no Rust expression in this release",
       "record a literal constructor with `@rust(literal: \"…\")` beside the scalar's `@extern` \

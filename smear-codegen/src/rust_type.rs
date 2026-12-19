@@ -314,10 +314,6 @@ pub(crate) enum Leaf {
   Generated {
     def: DefId,
     args: Vec<Lower>,
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "D2 reads instantiated generic arg types")
-    )]
     arg_tys: Vec<Type>,
   },
   /// A type parameter of the enclosing generic definition (`T` or `T::NonNull`).
@@ -328,7 +324,6 @@ pub(crate) enum Leaf {
   },
   /// An extern generic scalar with its canonical path key, collection flag, and mapped arguments.
   ExternGeneric {
-    #[cfg_attr(not(test), expect(dead_code, reason = "D2 reads the scalar's DefId"))]
     def: DefId,
     key: TypeKey,
     collection: Option<Collection>,

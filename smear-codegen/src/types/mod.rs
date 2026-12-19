@@ -20,6 +20,7 @@ use crate::{
 };
 
 pub(crate) mod generics;
+pub(crate) mod identity;
 pub(crate) mod recursion;
 pub(crate) mod rust_string;
 pub(crate) mod views;
@@ -144,10 +145,15 @@ impl Reprs {
 
   /// Whether `def` is mapped to a generic Rust path by `@repr(for:)` or `@extern`.
   pub(crate) fn is_generic_routed(&self, def: DefId) -> bool {
-    matches!(
-      self.schema(def).or_else(|| self.extern_of(def)),
-      Some(ParsedRoute::Ok(RustString::Path(_)))
-    )
+    self.generic_path(def).is_some()
+  }
+
+  /// The bare Rust path for a generic `@repr(for:)` or `@extern(lang: "rust")` route on `def`.
+  pub(crate) fn generic_path(&self, def: DefId) -> Option<&Path> {
+    match self.schema(def).or_else(|| self.extern_of(def)) {
+      Some(ParsedRoute::Ok(RustString::Path(path))) => Some(path),
+      _ => None,
+    }
   }
 
   /// Whether `def` is one of the four built-in collections (`BTreeMap`, `BTreeSet`, `HashMap`,

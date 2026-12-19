@@ -7,7 +7,7 @@ use proc_macro2::Span;
 use smear_compiler::graphqlx::{
   Def, DefId, MemberId, Model, ObjectEntry, SourceMap, TyKind, ValueId, ValueKind,
 };
-use syn::{Ident, parse_quote};
+use syn::{Ident, Type, parse_quote};
 use vitrina_codegen::{CtorModel, Family};
 
 use crate::{
@@ -15,8 +15,9 @@ use crate::{
   base::RustAttrs,
   facts::Facts,
   kinds::families::Claims,
+  names::Names,
   rust_type::{Leaf, Lower, MapKind, SetKind},
-  values::{opaque_recipe, routed_literal_text, routed_primitive},
+  values::{is_null_value, opaque_recipe, routed_literal_text, routed_primitive, substitute_lower},
   walk::{Disposition, Kind},
 };
 
@@ -59,6 +60,7 @@ pub(crate) fn is_new_param(model: &Model, rust_attrs: &RustAttrs, member_id: Mem
 struct ConstEnv<'a> {
   model: &'a Model,
   sources: &'a SourceMap,
+  names: &'a Names,
   rust_attrs: &'a RustAttrs,
   facts: &'a Facts,
   field_types: &'a BTreeMap<MemberId, RustType>,
@@ -84,10 +86,15 @@ impl Ctors {
   /// Computes `new`'s `const`ness across all emitted non-`@oneOf` structs via a greatest fixed
   /// point over "its initialiser calls that `new`", never descending into filled entries `new`
   /// already initialises (plan §1 row 21; Review Focus 3).
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "Stage 10.5 reads the immutable tables assembled before hooks run"
+  )]
   pub(crate) fn build(
     model: &Model,
     sources: &SourceMap,
     dispositions: &[Disposition],
+    names: &Names,
     rust_attrs: &RustAttrs,
     facts: &Facts,
     field_types: &BTreeMap<MemberId, RustType>,
@@ -96,6 +103,7 @@ impl Ctors {
     let env = ConstEnv {
       model,
       sources,
+      names,
       rust_attrs,
       facts,
       field_types,
@@ -245,6 +253,17 @@ pub(crate) fn build_new(
   }
 
   let mut doc = format!("Creates a new `{ident}`.\n\n{ORDER_HAZARD_DOC}");
+  for &member_id in members {
+    if is_bare_param(model, member_id)
+      && let Some(default_id) = model.member(member_id).default()
+    {
+      let text = schema_default_text(model, default_id);
+      doc.push_str(&format!(
+        "\n\n`{}`: the schema's default is `{text}`.",
+        model.member(member_id).name()
+      ));
+    }
+  }
   if !is_const && let Some(non_const) = ctors.first_non_const(def.id()) {
     doc.push_str(&format!(
       "\n\nNot `const` because `{}`'s default is not `const`.",
@@ -253,6 +272,22 @@ pub(crate) fn build_new(
   }
   ctor.common_mut().set_doc(doc);
   ctor
+}
+
+/// Renders the schema text of a bare-parameter default for `new`'s documentation (design §7.3,
+/// CG2).
+fn schema_default_text(model: &Model, value_id: ValueId) -> String {
+  match model.value(value_id).kind() {
+    ValueKind::Literal(lit) => lit.text().to_owned(),
+    ValueKind::Null => String::from("null"),
+    ValueKind::Bool(flag) => if flag { "true" } else { "false" }.to_owned(),
+    ValueKind::Int(int) => int.text().to_owned(),
+    ValueKind::Float(float) => float.text().to_owned(),
+    ValueKind::String(text) => format!("{text:?}"),
+    ValueKind::Char(ch) => format!("{ch:?}"),
+    ValueKind::Enum(enum_ref) => model.member(enum_ref.value()).name().to_owned(),
+    _ => String::from("…"),
+  }
 }
 
 /// Analyzes whether lowering `value_id` at `rt` is intrinsically `const` (assuming any called
@@ -282,7 +317,7 @@ fn analyze_recipe_const(
   let value = env.model.value(value_id);
   match recipe {
     Lower::Option(_, inner) => {
-      if matches!(value.kind(), ValueKind::Null) {
+      if is_null_value(value.kind()) {
         return true;
       }
       analyze_recipe_const(env, value_id, inner, called_news)
@@ -319,7 +354,7 @@ fn analyze_recipe_const(
           false
         }
       }
-      Leaf::Generated { def, .. } => match value.kind() {
+      Leaf::Generated { def, args, arg_tys } => match value.kind() {
         ValueKind::Enum(_) => true,
         ValueKind::Object(entries) => {
           let target = env.model.def(*def);
@@ -330,9 +365,13 @@ fn analyze_recipe_const(
             let Some(field_rt) = env.field_types.get(&entry.field()) else {
               return false;
             };
-            analyze_value_const(env, entry.value(), field_rt, called_news)
+            let recipe = match field_rt.lower() {
+              Some(base_recipe) => substitute_lower(env.names, base_recipe, *def, args, arg_tys),
+              None => opaque_recipe(field_rt),
+            };
+            analyze_recipe_const(env, entry.value(), &recipe, called_news)
           } else {
-            analyze_object_const(env, *def, entries, called_news)
+            analyze_object_const(env, *def, args, arg_tys, entries, called_news)
           }
         }
         _ => false,
@@ -344,6 +383,8 @@ fn analyze_recipe_const(
 fn analyze_object_const(
   env: &ConstEnv<'_>,
   def_id: DefId,
+  args: &[Lower],
+  arg_tys: &[Type],
   entries: &[ObjectEntry],
   called_news: &mut Vec<DefId>,
 ) -> bool {
@@ -359,12 +400,19 @@ fn analyze_object_const(
       continue;
     }
     let Some(entry) = by_field.get(&field_id) else {
+      if is_bare_param(env.model, field_id) {
+        continue;
+      }
       return false;
     };
     let Some(field_rt) = env.field_types.get(&field_id) else {
       return false;
     };
-    ok &= analyze_value_const(env, entry.value(), field_rt, called_news);
+    let recipe = match field_rt.lower() {
+      Some(base_recipe) => substitute_lower(env.names, base_recipe, def_id, args, arg_tys),
+      None => opaque_recipe(field_rt),
+    };
+    ok &= analyze_recipe_const(env, entry.value(), &recipe, called_news);
   }
 
   for &entry in entries {
@@ -383,19 +431,17 @@ fn analyze_object_const(
     let Some(field_rt) = env.field_types.get(&field_id) else {
       return false;
     };
-    if matches!(env.model.value(entry.value()).kind(), ValueKind::Null) {
+    if is_null_value(env.model.value(entry.value()).kind()) {
       ok &= plan.is_const(Family::MaybeWith);
     } else {
       ok &= plan.is_const(Family::With);
-      ok &= match field_rt.lower() {
-        Some(Lower::Option(_, inner)) => {
-          analyze_recipe_const(env, entry.value(), inner, called_news)
-        }
-        Some(other) => analyze_recipe_const(env, entry.value(), other, called_news),
-        None => match opaque_recipe(field_rt) {
-          Lower::Option(_, inner) => analyze_recipe_const(env, entry.value(), &inner, called_news),
-          other => analyze_recipe_const(env, entry.value(), &other, called_news),
-        },
+      let recipe = match field_rt.lower() {
+        Some(base_recipe) => substitute_lower(env.names, base_recipe, def_id, args, arg_tys),
+        None => opaque_recipe(field_rt),
+      };
+      ok &= match recipe {
+        Lower::Option(_, inner) => analyze_recipe_const(env, entry.value(), &inner, called_news),
+        other => analyze_recipe_const(env, entry.value(), &other, called_news),
       };
     }
   }

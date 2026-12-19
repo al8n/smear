@@ -30,6 +30,24 @@
 //! [`fragment`] module is the door a schema's Rust strings are parsed through, under a stated
 //! limit, which smear-codegen uses for its own and a hook uses for the schema strings it reads.
 //!
+//! # Generics and `Nullness`
+//!
+//! Generic schema items emit generic Rust items bounded by `vitrina::Nullness<Scope>` on every
+//! type parameter whose non-null form (`T::NonNull`) is read, with identity impls in the root
+//! module for every Rust type that reaches a bounded parameter. Three limits are recorded:
+//!
+//! - **Spellings:** identity impls are deduplicated by canonical Rust type key; two spellings of
+//!   one Rust type that the canonical form does not join (such as a type alias or re-export) are
+//!   two keys, so write one spelling across `@extern` and `@repr`.
+//! - **Constrained or `#[fundamental]` extern generics:** an extern generic scalar whose own Rust
+//!   definition bounds its parameters (for example `SmallVec<A: Array>`), or one targeting a
+//!   `#[fundamental]` type (`Box`, `Pin`), cannot take an unconstrained generic impl in the tree's
+//!   scope; map such scalars per concrete instantiation as non-generic scalars instead.
+//! - **Types passed only from Rust:** a Rust type that caller code passes to a bounded generic
+//!   parameter and that the schema itself never passes takes a one-line impl in the crate that
+//!   includes the tree (or in the crate that defines the type):
+//!   `impl vitrina::Nullness<schema::Scope> for MyType { type NonNull = Self; }`.
+//!
 //! # Features and the `analysis` fence
 //!
 //! The crate declares no Cargo feature: every generation switch is a runtime option. It turns

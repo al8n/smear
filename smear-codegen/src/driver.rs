@@ -27,7 +27,7 @@ use crate::{
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
-  types::{Reprs, generics::Generics, recursion::Boxes},
+  types::{Reprs, generics::Generics, identity::Identity, recursion::Boxes},
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
 };
@@ -260,6 +260,8 @@ pub(crate) struct Tables {
   param_defaults: BTreeMap<(DefId, u32), RustType>,
   /// Stage 7: each field and input field's Rust type (with Stage 8 recursion boxes applied).
   field_types: BTreeMap<MemberId, RustType>,
+  /// Root-module identity `vitrina::Nullness<Scope>` impls (design §5.4, §10.1).
+  identity: Identity,
   /// Stage 8: the fields and `@oneOf` variants marked for recursion boxing.
   boxes: Boxes,
   /// Stage 9: emitted enums that a B-tree collection keys on, which derive `PartialOrd` and `Ord`.
@@ -475,6 +477,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       generics,
       param_defaults: BTreeMap::new(),
       field_types: BTreeMap::new(),
+      identity: Identity::empty(),
       boxes: Boxes::empty(),
       ordered_enums: BTreeSet::new(),
       claims: Claims::empty(),
@@ -531,6 +534,18 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         }
       }
     }
+    // Identity `vitrina::Nullness<Scope>` impls collected in Stage-7 first-reached order.
+    let identity = Identity::build(
+      model,
+      &tables.dispositions,
+      &tables.names,
+      &tables.tree,
+      &tables.reprs,
+      &tables.generics,
+      &param_defaults,
+      &field_types,
+      self.options,
+    );
     // 8. Recursion boxes: iterative DFS over structs and `@oneOf` enums.
     let boxes = Boxes::build(
       cx,
@@ -545,6 +560,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       enumeration::ordered_enums(model, &tables.dispositions, &tables.reprs, &tables.generics);
     tables.param_defaults = param_defaults;
     tables.field_types = field_types;
+    tables.identity = identity;
     tables.boxes = boxes;
     tables.ordered_enums = ordered_enums;
     // 10. Method plans, `@rust(item:)` applicability and intra-item method-name claims.
@@ -561,6 +577,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       cx.model(),
       cx.sources(),
       &tables.dispositions,
+      &tables.names,
       &tables.rust_attrs,
       &tables.facts,
       &tables.field_types,
@@ -689,6 +706,17 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       model,
     );
 
+    let root_at = tree::package_source(model, model.root_package());
+    let mut identity_emitted = Vec::with_capacity(tables.identity.items().len());
+    for item in tables.identity.items() {
+      emit(
+        cx,
+        tables,
+        None,
+        Item::syn(root_at, item.clone()),
+        &mut identity_emitted,
+      );
+    }
     let mut modules: Vec<Vec<Emitted>> = Vec::with_capacity(self.filed.len());
     for items in core::mem::take(&mut self.filed) {
       let mut emitted = Vec::with_capacity(items.len());
@@ -702,7 +730,11 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       emit(cx, tables, None, item, &mut root);
     }
 
-    self.file = Some(tables.tree().assemble(cx, options, modules, root));
+    self.file = Some(
+      tables
+        .tree()
+        .assemble(cx, options, identity_emitted, modules, root),
+    );
   }
 }
 

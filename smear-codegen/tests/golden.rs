@@ -279,3 +279,30 @@ fn generics() {
     assert_eq!(choice.generics.params.len(), 1);
   });
 }
+
+#[test]
+fn identity() {
+  case("identity", CodegenOptions::new(), |file| {
+    let impls: Vec<String> = file
+      .items
+      .iter()
+      .filter_map(|item| match item {
+        syn::Item::Impl(imp) => Some(imp.self_ty.to_token_stream().to_string().replace(' ', "")),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      impls,
+      [
+        "self::app::User",
+        "self::app::Color",
+        "::core::primitive::i32",
+        "::std::string::String",
+        "self::app::Page<T>",
+        "self::app::Wrap<T>",
+        "::std::vec::Vec<A0>",
+        "::std::collections::HashMap<A0,A1>",
+      ]
+    );
+  });
+}
