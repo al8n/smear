@@ -85,5 +85,6 @@ mod safe_ident;
 #[cfg(test)]
 mod test_support;
 mod tree;
+mod types;
 mod waivers;
 mod walk;

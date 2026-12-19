@@ -1,0 +1,428 @@
+use quote::ToTokens;
+use smear_compiler::graphqlx::{
+  DefId, IntegerProvider, Layout, Limits, MemberId, Model, Namespace, Options, Package, SourceFile,
+  Tier, analyze as analyze_packages, schema,
+};
+use syn::{Type, parse_quote};
+use tokora::diagnostic::Diagnose;
+
+use crate::{
+  CodegenOptions, DiagnosticKind,
+  test_support::{analyze, begin},
+};
+
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+fn def_id(model: &Model, canonical: &str) -> DefId {
+  model
+    .lookup(Namespace::Type, canonical)
+    .unwrap_or_else(|| panic!("no type `{canonical}`"))
+}
+
+fn field_id(model: &Model, owner: &str, name: &str) -> MemberId {
+  let def = model.def(def_id(model, owner));
+  def
+    .fields()
+    .into_iter()
+    .chain(def.input_fields())
+    .find(|&id| model.member(id).name() == name)
+    .unwrap_or_else(|| panic!("no field `{owner}.{name}`"))
+}
+
+fn ty_str(ty: &Type) -> String {
+  ty.to_token_stream().to_string()
+}
+
+fn assert_field_ty(
+  tables: &crate::driver::Tables,
+  model: &Model,
+  owner: &str,
+  name: &str,
+  expected: Type,
+) {
+  let id = field_id(model, owner, name);
+  let actual = tables
+    .field_type(id)
+    .unwrap_or_else(|| panic!("no RustType for `{owner}.{name}`"))
+    .ty();
+  assert_eq!(ty_str(actual), ty_str(&expected), "{owner}.{name}");
+}
+
+#[test]
+fn the_precedence_is_position_schema_extern_table_item() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "scalar Money @extern(lang: \"rust\", type: \"crate::Money\")\n\
+     scalar Weight @extern(lang: \"rust\", type: \"crate::Weight\")\n\
+     schema @repr(for: Money, lang: \"rust\", type: \"crate::Cents\") { query: Query }\n\
+     type User { id: ID }\n\
+     type Query {\n\
+       pos: Money! @repr(lang: \"rust\", type: \"u64\")\n\
+       sch: Money!\n\
+       ext: Weight!\n\
+       tbl: Int!\n\
+       itm: User!\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+
+  assert_field_ty(&tables, model, "^::app::Query", "pos", parse_quote!(u64));
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "sch",
+    parse_quote!(crate::Cents),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "ext",
+    parse_quote!(crate::Weight),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "tbl",
+    parse_quote!(::core::primitive::i32),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "itm",
+    parse_quote!(super::app::User),
+  );
+}
+
+#[test]
+fn a_positions_string_replaces_the_whole_value_and_nullness_stays() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Query {\n\
+       opt: [Int] @repr(lang: \"rust\", type: \"Vec<i64>\")\n\
+       req: [Int]! @repr(lang: \"rust\", type: \"Vec<i64>\")\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "opt",
+    parse_quote!(::core::option::Option<Vec<i64>>),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "req",
+    parse_quote!(Vec<i64>),
+  );
+}
+
+#[test]
+fn an_extern_generic_appends_its_mapped_arguments() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "scalar IndexMap<K, V> @map @extern(lang: \"rust\", type: \"indexmap::IndexMap\")\n\
+     type Query { m: IndexMap<string, i32>! }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "m",
+    parse_quote!(indexmap::IndexMap<::packvec::Utf8Bytes, ::core::option::Option<::core::primitive::i32>>),
+  );
+}
+
+#[test]
+fn a_collections_key_is_non_null_and_its_value_keeps_its_nullness() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Query {\n\
+       nullableVal: HashMap<string, Int>!\n\
+       nonNullVal: HashMap<string, Int!>!\n\
+       tags: BTreeSet<string>!\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "nullableVal",
+    parse_quote!(::std::collections::HashMap<::packvec::Utf8Bytes, ::core::option::Option<::core::primitive::i32>>),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "nonNullVal",
+    parse_quote!(::std::collections::HashMap<::packvec::Utf8Bytes, ::core::primitive::i32>),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "tags",
+    parse_quote!(::std::collections::BTreeSet<::packvec::Utf8Bytes>),
+  );
+}
+
+#[test]
+fn primitives_and_nonzero_are_written_absolute() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Query {\n\
+       nz: NonZeroU32!\n\
+       flag: Boolean!\n\
+       ratio: Float!\n\
+       count: u128!\n\
+     }\n",
+  )]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "nz",
+    parse_quote!(::core::num::NonZero<::core::primitive::u32>),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "flag",
+    parse_quote!(::core::primitive::bool),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "ratio",
+    parse_quote!(::core::primitive::f64),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::app::Query",
+    "count",
+    parse_quote!(::core::primitive::u128),
+  );
+}
+
+#[test]
+fn a_custom_scalar_with_no_rust_type_is_unmapped() {
+  let analysis = analyze(&[("schema.graphqlx", "scalar Money\ntype Query { m: Money }\n")]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (_, reported) = begin(&analysis, &CodegenOptions::new());
+  let unmapped: Vec<_> = reported
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::UnmappedType.code())
+    .collect();
+  assert_eq!(unmapped.len(), 1, "{reported:#?}");
+  let help = unmapped[0].help().expect("help");
+  assert!(help.contains("@extern(lang: \"rust\", type:"), "{help}");
+  assert!(help.contains("@repr(for:"), "{help}");
+  assert!(help.contains("@repr(lang: \"rust\""), "{help}");
+  assert!(help.contains("Rust API"), "{help}");
+}
+
+#[test]
+fn a_width_core_lacks_is_unmapped_until_numo_is_released() {
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_integers(IntegerProvider::numo())
+    .with_files([SourceFile::new(
+      "schema.graphqlx",
+      "type Query { big: i256 }\n",
+    )]);
+  let analysis = analyze_packages(&root, &[], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (_, reported) = begin(&analysis, &CodegenOptions::new());
+  let unmapped: Vec<_> = reported
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::UnmappedType.code())
+    .collect();
+  assert_eq!(unmapped.len(), 1, "{reported:#?}");
+  assert!(unmapped[0].to_string().contains("i256"), "{}", unmapped[0]);
+}
+
+#[test]
+fn a_position_that_names_an_interface_union_marker_or_generic_is_unsupported() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "interface Node { id: ID }\n\
+     interface Mark @marker\n\
+     type A { id: ID }\n\
+     union U = A\n\
+     type Boxed<T> { x: T }\n\
+     type Query { i: Node  u: U  g: Boxed<Int>  m: Mark }\n",
+  )]);
+  let (_, reported) = begin(&analysis, &waive_query_root());
+  let unsupported: Vec<_> = reported
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
+    .collect();
+  assert_eq!(unsupported.len(), 4, "{reported:#?}");
+}
+
+#[test]
+fn a_waived_undefined_type_is_unresolved_not_a_panic() {
+  let analysis = analyze(&[("schema.graphqlx", "type Query { a: Missing }\n")]);
+  let (_, reported) = begin(&analysis, &CodegenOptions::new());
+  let unresolved: Vec<_> = reported
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::Unresolved.code())
+    .collect();
+  assert_eq!(unresolved.len(), 1, "{reported:#?}");
+}
+
+#[test]
+fn the_trees_tier_is_the_greatest_emitted_tier() {
+  // Root `Alloc` + dependency `Std` with a `HashMap` field -> `::std::` paths.
+  let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Alloc)
+    .with_files([SourceFile::new(
+      "schema.graphqlx",
+      "type Query { ok: Int }\n",
+    )])
+    .with_dependencies(["dep"]);
+  let dep: Package<&str> =
+    Package::new("dep", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+      "dep.graphqlx",
+      "type Cache { items: HashMap<string, Int>! }\n",
+    )]);
+  let analysis = analyze_packages(&root, &[dep], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  assert_eq!(tables.tree().tier(), Tier::Std);
+  assert_field_ty(
+    &tables,
+    analysis.model(),
+    "^::dep::Cache",
+    "items",
+    parse_quote!(::std::collections::HashMap<::packvec::Utf8Bytes, ::core::option::Option<::core::primitive::i32>>),
+  );
+
+  // Alloc-only tree -> `::alloc::vec::Vec`.
+  let alloc_root: Package<&str> =
+    Package::new("app", Layout::Flat, Tier::Alloc).with_files([SourceFile::new(
+      "schema.graphqlx",
+      "type Query { xs: [Int!]! }\n",
+    )]);
+  let analysis = analyze_packages(&alloc_root, &[], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  assert_eq!(tables.tree().tier(), Tier::Alloc);
+  assert_field_ty(
+    &tables,
+    analysis.model(),
+    "^::app::Query",
+    "xs",
+    parse_quote!(::alloc::vec::Vec<::core::primitive::i32>),
+  );
+
+  // Tier override to `Alloc` on a `Std` package without hash collections.
+  let std_root: Package<&str> =
+    Package::new("app", Layout::Flat, Tier::Std).with_files([SourceFile::new(
+      "schema.graphqlx",
+      "type Query { xs: [Int!]! }\n",
+    )]);
+  let analysis = analyze_packages(&std_root, &[], &Limits::new(), &Options::new());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new().with_tier(Tier::Alloc));
+  assert!(reported.is_empty(), "{reported:#?}");
+  assert_eq!(tables.tree().tier(), Tier::Alloc);
+  assert_field_ty(
+    &tables,
+    analysis.model(),
+    "^::app::Query",
+    "xs",
+    parse_quote!(::alloc::vec::Vec<::core::primitive::i32>),
+  );
+}
+
+#[test]
+fn a_core_override_with_a_heap_type_is_unsupported() {
+  let analysis = analyze(&[("schema.graphqlx", "type Query { xs: [Int!]! }\n")]);
+  let (_, reported) = begin(&analysis, &CodegenOptions::new().with_tier(Tier::Core));
+  let unsupported: Vec<_> = reported
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
+    .collect();
+  assert_eq!(unsupported.len(), 1, "{reported:#?}");
+}
+
+#[test]
+fn an_alloc_override_with_a_hash_collection_is_unsupported() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Query { m: HashMap<string, Int>!  s: HashSet<string>! }\n",
+  )]);
+  let (_, reported) = begin(&analysis, &CodegenOptions::new().with_tier(Tier::Alloc));
+  let unsupported: Vec<_> = reported
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
+    .collect();
+  assert_eq!(unsupported.len(), 2, "{reported:#?}");
+}
+
+#[test]
+fn two_packages_with_one_type_name_are_two_paths() {
+  let api: Package<&str> = Package::new("api", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new(
+      "schema.graphqlx",
+      "type Query { a: ^::app::User!  g: ^::geo::User! }\n",
+    )])
+    .with_dependencies(["app", "geo"]);
+  let app: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("app.graphqlx", "type User { id: ID }\n")]);
+  let geo: Package<&str> = Package::new("geo", Layout::Flat, Tier::Std)
+    .with_files([SourceFile::new("geo.graphqlx", "type User { id: ID }\n")]);
+  let analysis = analyze_packages(&api, &[app, geo], &Limits::new(), &Options::new());
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+
+  assert_field_ty(
+    &tables,
+    model,
+    "^::api::Query",
+    "a",
+    parse_quote!(super::app::User),
+  );
+  assert_field_ty(
+    &tables,
+    model,
+    "^::api::Query",
+    "g",
+    parse_quote!(super::geo::User),
+  );
+}

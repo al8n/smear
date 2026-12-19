@@ -1,8 +1,8 @@
 //! The driver (design §3.5): `generate`, the precondition it checks first, and the walk that builds
 //! the tables, calls the hooks, and prints the tree.
 
-use core::cell::Cell;
-use std::collections::BTreeSet;
+use core::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::TokenStream;
 use quote::ToTokens;
@@ -19,11 +19,14 @@ use tokora::diagnostic::{Diagnose, Location, Severity};
 use vitrina_codegen::{ItemModel, ModelError, Target};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, RustType, TypeInfo,
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, Position, RustType,
+  TypeInfo,
   base::{self, Lookups, RustAttrs},
+  facts::Facts,
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
+  types::Reprs,
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
 };
@@ -240,18 +243,38 @@ fn precondition(analysis: &Analysis, options: &CodegenOptions) -> Option<Diagnos
 pub(crate) struct Tables {
   /// Stage 1: what `@rust` says.
   rust_attrs: RustAttrs,
+  /// Stage 2: the facts recorded about Rust types.
+  facts: Facts,
+  /// Pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes.
+  reprs: Reprs,
   /// Stage 3: each definition's disposition, by id.
   dispositions: Vec<Disposition>,
   /// Stage 4: the Rust names.
   names: Names,
   /// Stage 5: the tree.
   tree: Tree,
+  /// Stage 7: each field and input field's Rust type.
+  field_types: BTreeMap<MemberId, RustType>,
 }
 
 impl Tables {
   /// What `@rust` says.
   pub(crate) const fn rust_attrs(&self) -> &RustAttrs {
     &self.rust_attrs
+  }
+
+  /// Stage 2's facts table.
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "B4 and C4 read recorded type facts")
+  )]
+  pub(crate) const fn facts(&self) -> &Facts {
+    &self.facts
+  }
+
+  /// Pre-parsed `@repr(for:)` and `@extern(lang: "rust")` routes.
+  pub(crate) const fn reprs(&self) -> &Reprs {
+    &self.reprs
   }
 
   /// `def`'s disposition.
@@ -290,14 +313,14 @@ impl Tables {
     self.names.variant(member)
   }
 
-  /// The Rust type recorded at `member`'s position: none is recorded yet.
-  pub(crate) fn field_type(&self, _member: MemberId) -> Option<&RustType> {
-    None
+  /// The Rust type recorded at `member`'s position, or `None` after a report.
+  pub(crate) fn field_type(&self, member: MemberId) -> Option<&RustType> {
+    self.field_types.get(&member)
   }
 
-  /// What is recorded about the Rust type `ty`: nothing is recorded yet.
-  pub(crate) fn type_info(&self, _ty: &Type) -> Option<&TypeInfo> {
-    None
+  /// What is recorded about the Rust type `ty`, or `None` when nothing is recorded for it.
+  pub(crate) fn type_info(&self, ty: &Type) -> Option<&TypeInfo> {
+    self.facts.get_type(ty)
   }
 }
 
@@ -325,7 +348,7 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   file: Option<String>,
   /// Each location an unresolved shape was reported at, so that the copies of one default report
   /// it once.
-  unresolved: BTreeSet<(u32, Option<(usize, usize)>)>,
+  unresolved: RefCell<BTreeSet<(u32, Option<(usize, usize)>)>>,
   /// The warnings the walk reported, which every hook's context counts.
   warnings: Cell<usize>,
 }
@@ -347,7 +370,7 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       tables: None,
       filed: Vec::new(),
       file: None,
-      unresolved: BTreeSet::new(),
+      unresolved: RefCell::new(BTreeSet::new()),
       warnings: Cell::new(0),
     }
   }
@@ -358,7 +381,7 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       at.source(),
       at.span().map(|span| (span.start(), span.end())),
     );
-    if !self.unresolved.insert(key) {
+    if !self.unresolved.borrow_mut().insert(key) {
       return;
     }
     let kind = DiagnosticKind::Unresolved;
@@ -384,6 +407,8 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
 impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
   fn begin(&mut self, cx: &mut Cx<'_>) {
     let model = cx.model();
+    self.unresolved.borrow_mut().clear();
+    self.warnings.set(0);
     // 1. `@rust` and `@default`: the base's definitions, by identity, checked to mean what the base
     // wrote, then every application of them.
     let lookups = Lookups::find(model, self.injected, self.options);
@@ -395,16 +420,54 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let names = Names::build(cx, &dispositions, &rust_attrs, self.options);
     // 5. The tree: its tier, and the paths between its items.
     let tree = Tree::build(model, &dispositions, &names, self.options);
-    self.tables = Some(Tables {
+    // 2. The facts recorded about Rust types (using the tree's tier for std alternatives) and the
+    // pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes.
+    let facts = Facts::builtin(tree.tier());
+    let reprs = Reprs::read(cx);
+    let mut tables = Tables {
       rust_attrs,
+      facts,
+      reprs,
       dispositions,
       names,
       tree,
-    });
+      field_types: BTreeMap::new(),
+    };
+    // 7. Each field and input field's `RustType`, through `Generator::rust_type`.
+    let mut field_types = BTreeMap::new();
+    for id in model.defs() {
+      let kind = match tables.disposition(id) {
+        Disposition::Emit(kind @ (Kind::Object | Kind::InputObject)) => kind,
+        _ => continue,
+      };
+      let def = model.def(id);
+      let members = if kind == Kind::InputObject {
+        def.input_fields()
+      } else {
+        def.fields()
+      };
+      for member_id in members {
+        let member = model.member(member_id);
+        let mut gen_cx = GenCx::new(
+          cx,
+          &tables,
+          self.options,
+          Some(def.module()),
+          &self.warnings,
+          &self.unresolved,
+        );
+        if let Some(rust_type) = self
+          .generator
+          .rust_type(&mut gen_cx, Position::Member(member))
+        {
+          field_types.insert(member_id, rust_type);
+        }
+      }
+    }
+    tables.field_types = field_types;
+    self.tables = Some(tables);
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
     self.file = None;
-    self.unresolved = BTreeSet::new();
-    self.warnings.set(0);
   }
 
   fn enter_def(&mut self, cx: &mut Cx<'_>, id: DefId) {
@@ -413,7 +476,14 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       return;
     };
     let def = cx.model().def(id);
-    let mut cx = GenCx::new(cx, tables, options, Some(def.module()), &self.warnings);
+    let mut cx = GenCx::new(
+      cx,
+      tables,
+      options,
+      Some(def.module()),
+      &self.warnings,
+      &self.unresolved,
+    );
     let mut items = match tables.disposition(id) {
       Disposition::Skip | Disposition::LeftOut(LeftOut::Metadata) => return,
       Disposition::LeftOut(LeftOut::TypeRef) => {
@@ -509,7 +579,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     };
     let model = cx.model();
     let program = generator.program(
-      &mut GenCx::new(cx, tables, options, None, &self.warnings),
+      &mut GenCx::new(cx, tables, options, None, &self.warnings, &self.unresolved),
       model,
     );
 

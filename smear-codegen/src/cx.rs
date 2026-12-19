@@ -1,6 +1,7 @@
 //! `GenCx`, the context every hook is handed (design §3.2), and the base's default hooks.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 
 use smear_compiler::graphqlx::{
   Cx, Def, DefId, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap, TypeExpr,
@@ -28,6 +29,9 @@ pub struct GenCx<'w, 'a> {
   module: Option<ModuleId>,
   /// The warnings the walk reported so far, every hook's.
   warnings: &'w Cell<usize>,
+  /// Unresolved locations already reported, shared with the driver so a single unresolved node is
+  /// never reported twice.
+  unresolved: &'w RefCell<BTreeSet<(u32, Option<(usize, usize)>)>>,
 }
 
 impl<'w, 'a> GenCx<'w, 'a> {
@@ -39,6 +43,7 @@ impl<'w, 'a> GenCx<'w, 'a> {
     options: &'w CodegenOptions,
     module: Option<ModuleId>,
     warnings: &'w Cell<usize>,
+    unresolved: &'w RefCell<BTreeSet<(u32, Option<(usize, usize)>)>>,
   ) -> Self {
     Self {
       cx,
@@ -46,7 +51,36 @@ impl<'w, 'a> GenCx<'w, 'a> {
       options,
       module,
       warnings,
+      unresolved,
     }
+  }
+
+  /// Crate-private access to the tables built by `Driver::begin`.
+  #[inline]
+  pub(crate) const fn tables(&self) -> &'w Tables {
+    self.tables
+  }
+
+  /// Reports `smear::codegen::unresolved` at `at` unless already reported there.
+  pub(crate) fn report_unresolved(&mut self, at: Location, message: &'static str) {
+    let key = (
+      at.source(),
+      at.span().map(|span| (span.start(), span.end())),
+    );
+    if !self.unresolved.borrow_mut().insert(key) {
+      return;
+    }
+    let kind = DiagnosticKind::Unresolved;
+    self.report(
+      Diagnostic::builder(kind.code(), at)
+        .severity(kind.severity())
+        .message(message)
+        .help(
+          "the analysis refused it under a code this run waives, and smear-codegen writes no Rust \
+           for what did not resolve: correct the schema and analyze again",
+        )
+        .build(),
+    );
   }
 
   /// The model the walk reads, borrowed for as long as the analysis is, so that a hook may hold a
@@ -272,18 +306,7 @@ impl<'w, 'a> GenCx<'w, 'a> {
     g: &G,
     at: Position<'_>,
   ) -> Option<RustType> {
-    let _ = g;
-    let location = match at {
-      Position::Member(member) => member.location(),
-      Position::UnionMember { member, .. } => member.location(),
-      Position::TypeParamDefault { param, .. } => param.location(),
-      Position::Aliased(def) | Position::Constant(def) => def.location(),
-    };
-    self.unsupported(
-      location,
-      "a Rust type is not mapped at this position by this release",
-    );
-    None
+    crate::types::default_rust_type(self, g, at)
   }
 
   /// The base's singular for `field`'s element, entry or member: `@rust(item:)`, never inferred.

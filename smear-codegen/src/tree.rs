@@ -8,6 +8,7 @@ use quote::ToTokens;
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Model, ModuleId, PackageId, Tier};
 use syn::{
   AttrStyle, Attribute, Expr, ExprLit, Ident, ItemEnum, Lit, Meta, MetaNameValue, Path, Visibility,
+  parse_quote,
 };
 use tokora::diagnostic::Location;
 
@@ -18,14 +19,43 @@ use crate::{
   walk::Disposition,
 };
 
+/// One standard heap type or macro whose path follows the tree's tier (design §5.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Heap {
+  /// `Vec`.
+  Vec,
+  /// `Box`.
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "B4 wraps @heap and recursion boxes")
+  )]
+  Box,
+  /// `vec!` macro path.
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C4 lowers non-empty list values")
+  )]
+  VecMacro,
+  /// `BTreeMap`.
+  BTreeMap,
+  /// `BTreeSet`.
+  BTreeSet,
+  /// `HashMap`.
+  HashMap,
+  /// `HashSet`.
+  HashSet,
+  /// `String`.
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "later parts and tests query String path")
+  )]
+  String,
+}
+
 /// The tree's tier, and the Rust names its paths are made of: each module's, and each emitted
 /// definition's item's.
 pub(crate) struct Tree {
   /// The tier the heap types are written for (design §5.6).
-  #[expect(
-    dead_code,
-    reason = "the heap types' paths follow the tier, and the type mapping writes none yet"
-  )]
   tier: Tier,
   /// Each module's Rust name, by id, taken from stage 4 (`Names`).
   modules: Vec<Option<Ident>>,
@@ -67,6 +97,36 @@ impl Tree {
       tier: options.tier().or(emitted).unwrap_or(Tier::Core),
       modules,
       items,
+    }
+  }
+
+  /// The tier the tree's heap paths follow (design §5.6).
+  #[inline]
+  pub(crate) const fn tier(&self) -> Tier {
+    self.tier
+  }
+
+  /// The absolute path to `heap` for the tree's tier, or `None` when the tier has none (plan §1
+  /// row 22, PG7): `Core` has no heap paths, and `Alloc` has none for `HashMap` or `HashSet`.
+  pub(crate) fn heap(&self, heap: Heap) -> Option<Path> {
+    match (self.tier, heap) {
+      (Tier::Core, _) => None,
+      (Tier::Alloc, Heap::Vec) => Some(parse_quote!(::alloc::vec::Vec)),
+      (Tier::Alloc, Heap::Box) => Some(parse_quote!(::alloc::boxed::Box)),
+      (Tier::Alloc, Heap::VecMacro) => Some(parse_quote!(::alloc::vec)),
+      (Tier::Alloc, Heap::BTreeMap) => Some(parse_quote!(::alloc::collections::BTreeMap)),
+      (Tier::Alloc, Heap::BTreeSet) => Some(parse_quote!(::alloc::collections::BTreeSet)),
+      (Tier::Alloc, Heap::HashMap | Heap::HashSet) => None,
+      (Tier::Alloc, Heap::String) => Some(parse_quote!(::alloc::string::String)),
+      (Tier::Std, Heap::Vec) => Some(parse_quote!(::std::vec::Vec)),
+      (Tier::Std, Heap::Box) => Some(parse_quote!(::std::boxed::Box)),
+      (Tier::Std, Heap::VecMacro) => Some(parse_quote!(::std::vec)),
+      (Tier::Std, Heap::BTreeMap) => Some(parse_quote!(::std::collections::BTreeMap)),
+      (Tier::Std, Heap::BTreeSet) => Some(parse_quote!(::std::collections::BTreeSet)),
+      (Tier::Std, Heap::HashMap) => Some(parse_quote!(::std::collections::HashMap)),
+      (Tier::Std, Heap::HashSet) => Some(parse_quote!(::std::collections::HashSet)),
+      (Tier::Std, Heap::String) => Some(parse_quote!(::std::string::String)),
+      _ => None,
     }
   }
 

@@ -1,7 +1,18 @@
 //! What the base knows about one Rust type, at whichever position it stands (design §3.4).
+//!
+//! Keys are compared in design §3.4's canonical form (CG3): leading `::` ignored, primitives under
+//! `core::primitive::…`, and each standard name the base writes unified across its prelude, `std`,
+//! `alloc` and `core` paths.
 
-use smear_compiler::graphqlx::Collection;
-use syn::{Attribute, ExprPath};
+use std::collections::BTreeMap;
+
+use proc_macro2::Span;
+use quote::ToTokens;
+use smear_compiler::graphqlx::{Collection, Tier};
+use syn::{
+  Attribute, ExprPath, GenericArgument, Ident, Path, PathArguments, PathSegment, ReturnType, Type,
+  TypePath, ext::IdentExt, parse_quote,
+};
 use vitrina_codegen::PinnedView;
 
 /// What the base knows about one Rust type, recorded for the type and never for a scalar
@@ -14,6 +25,7 @@ use vitrina_codegen::PinnedView;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeInfo {
   view: Option<PinnedView>,
+  view_const: bool,
   copy: bool,
   default: bool,
   literal: Option<ExprPath>,
@@ -28,6 +40,16 @@ impl TypeInfo {
   #[inline]
   pub const fn view(&self) -> Option<&PinnedView> {
     self.view.as_ref()
+  }
+
+  /// Whether the recorded view's function is a `const fn`.
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "B4 reads view constness for pinned views")
+  )]
+  #[inline]
+  pub(crate) const fn is_view_const(&self) -> bool {
+    self.view_const
   }
 
   /// Whether the type is recorded `Copy`.
@@ -67,4 +89,535 @@ impl TypeInfo {
   pub const fn field_attrs(&self) -> &[Attribute] {
     self.field_attrs.as_slice()
   }
+
+  /// A `Copy` type with the given `Default` fact and no pinned view.
+  fn copy_type(default: bool) -> Self {
+    Self {
+      view: None,
+      view_const: false,
+      copy: true,
+      default,
+      literal: None,
+      literal_const: false,
+      collection: None,
+      field_attrs: Vec::new(),
+    }
+  }
 }
+
+/// Design §3.4's canonical form of a Rust type or generic type path, printed by `quote`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct TypeKey(String);
+
+impl TypeKey {
+  /// The normalized spelling of the key.
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C4 and D2 inspect canonical key spellings")
+  )]
+  #[inline]
+  pub(crate) fn as_str(&self) -> &str {
+    &self.0
+  }
+}
+
+/// Returns the canonical key of `ty` (design §3.4, CG3).
+pub(crate) fn canonical(ty: &Type) -> TypeKey {
+  let normalized = normalize_type(ty);
+  TypeKey(normalized.into_token_stream().to_string())
+}
+
+/// Returns the canonical key of a generic path with `args` type arguments (design §3.4, CG3, CG11).
+pub(crate) fn canonical_path(path: &Path, args: usize) -> TypeKey {
+  let stem = normalize_bare_path(path);
+  let printed = stem.into_token_stream().to_string();
+  TypeKey(format!("{printed}#{args}"))
+}
+
+/// Returns the canonical generic-path key of `ty` when `ty` is a `Type::Path` with no `qself` and
+/// at least one angle-bracketed type argument on its last segment.
+pub(crate) fn outer_canonical_path(ty: &Type) -> Option<TypeKey> {
+  let inner = unwrap_parens(ty);
+  let Type::Path(tp) = inner else {
+    return None;
+  };
+  if tp.qself.is_some() {
+    return None;
+  }
+  let last = tp.path.segments.last()?;
+  let PathArguments::AngleBracketed(bracketed) = &last.arguments else {
+    return None;
+  };
+  let count = bracketed
+    .args
+    .iter()
+    .filter(|arg| matches!(arg, GenericArgument::Type(_)))
+    .count();
+  if count == 0 {
+    return None;
+  }
+  Some(canonical_path(&tp.path, count))
+}
+
+/// Whether `ty`'s outermost path canonicalizes to `core::option::Option` (CG7).
+pub(crate) fn is_option_type(ty: &Type) -> bool {
+  let inner = unwrap_parens(ty);
+  let Type::Path(tp) = inner else {
+    return false;
+  };
+  tp.qself.is_none() && is_option_path(&tp.path)
+}
+
+/// Whether `path` canonicalizes to `core::option::Option` (CG7).
+pub(crate) fn is_option_path(path: &Path) -> bool {
+  let names = unraw_segments(path);
+  let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+  canonical_stem(&refs) == Some(&["core", "option", "Option"][..])
+}
+
+/// Unwraps `Type::Group` and `Type::Paren` around `ty`.
+fn unwrap_parens(mut ty: &Type) -> &Type {
+  loop {
+    match ty {
+      Type::Group(group) => ty = &group.elem,
+      Type::Paren(paren) => ty = &paren.elem,
+      other => return other,
+    }
+  }
+}
+
+/// Normalizes `ty` recursively into §3.4's canonical form.
+fn normalize_type(ty: &Type) -> Type {
+  match unwrap_parens(ty) {
+    Type::Path(tp) => {
+      let qself = tp.qself.as_ref().map(|qself| {
+        let mut q = qself.clone();
+        q.ty = Box::new(normalize_type(&q.ty));
+        q
+      });
+      let path = if qself.is_none() {
+        normalize_path(&tp.path)
+      } else {
+        normalize_path_raw(&tp.path)
+      };
+      Type::Path(TypePath {
+        attrs: Vec::new(),
+        qself,
+        path,
+      })
+    }
+    Type::Reference(r) => {
+      let mut out = r.clone();
+      out.attrs.clear();
+      out.elem = Box::new(normalize_type(&r.elem));
+      Type::Reference(out)
+    }
+    Type::Slice(s) => {
+      let mut out = s.clone();
+      out.attrs.clear();
+      out.elem = Box::new(normalize_type(&s.elem));
+      Type::Slice(out)
+    }
+    Type::Array(a) => {
+      let mut out = a.clone();
+      out.attrs.clear();
+      out.elem = Box::new(normalize_type(&a.elem));
+      Type::Array(out)
+    }
+    Type::Tuple(t) => {
+      let mut out = t.clone();
+      out.attrs.clear();
+      for elem in &mut out.elems {
+        *elem = normalize_type(elem);
+      }
+      Type::Tuple(out)
+    }
+    Type::Ptr(p) => {
+      let mut out = p.clone();
+      out.attrs.clear();
+      out.elem = Box::new(normalize_type(&p.elem));
+      Type::Ptr(out)
+    }
+    Type::FnPtr(f) => {
+      let mut out = f.clone();
+      out.attrs.clear();
+      for input in &mut out.inputs {
+        input.ty = normalize_type(&input.ty);
+      }
+      if let ReturnType::Type(_, ret) = &mut out.output {
+        *ret = Box::new(normalize_type(ret));
+      }
+      Type::FnPtr(out)
+    }
+    other => other.clone(),
+  }
+}
+
+/// Normalizes a path whose leading `::` is stripped and whose known prelude/std/alloc/core stems
+/// are canonicalized, keeping and recursively normalizing all generic arguments.
+fn normalize_path(path: &Path) -> Path {
+  let names = unraw_segments(path);
+  let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+  let last_args = path
+    .segments
+    .last()
+    .map(|seg| normalize_arguments(&seg.arguments))
+    .unwrap_or(PathArguments::None);
+  let no_intermediate_args = path
+    .segments
+    .iter()
+    .take(path.segments.len().saturating_sub(1))
+    .all(|seg| seg.arguments.is_none());
+
+  if no_intermediate_args && let Some(stem) = canonical_stem(&refs) {
+    return build_path(stem, last_args);
+  }
+  if no_intermediate_args
+    && last_args.is_none()
+    && let Some(prim) = canonical_primitive(&refs)
+  {
+    return build_path(&["core", "primitive", prim], PathArguments::None);
+  }
+  normalize_path_raw(path)
+}
+
+/// Normalizes `path` as a bare path stem (stripping leading `::` and all generic arguments).
+fn normalize_bare_path(path: &Path) -> Path {
+  let names = unraw_segments(path);
+  let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+  if let Some(stem) = canonical_stem(&refs) {
+    return build_path(stem, PathArguments::None);
+  }
+  if let Some(prim) = canonical_primitive(&refs) {
+    return build_path(&["core", "primitive", prim], PathArguments::None);
+  }
+  Path {
+    leading_colon: None,
+    segments: path
+      .segments
+      .iter()
+      .map(|seg| PathSegment {
+        ident: seg.ident.clone(),
+        arguments: PathArguments::None,
+      })
+      .collect(),
+  }
+}
+
+/// Strips leading `::` and normalizes generic arguments on each segment without renaming the path.
+fn normalize_path_raw(path: &Path) -> Path {
+  Path {
+    leading_colon: None,
+    segments: path
+      .segments
+      .iter()
+      .map(|seg| PathSegment {
+        ident: seg.ident.clone(),
+        arguments: normalize_arguments(&seg.arguments),
+      })
+      .collect(),
+  }
+}
+
+/// Normalizes the generic arguments of one path segment.
+fn normalize_arguments(arguments: &PathArguments) -> PathArguments {
+  match arguments {
+    PathArguments::None => PathArguments::None,
+    PathArguments::AngleBracketed(bracketed) => {
+      let mut out = bracketed.clone();
+      out.colon2_token = None;
+      for arg in &mut out.args {
+        match arg {
+          GenericArgument::Type(ty) => *ty = normalize_type(ty),
+          GenericArgument::AssocType(assoc) => assoc.ty = normalize_type(&assoc.ty),
+          _ => {}
+        }
+      }
+      PathArguments::AngleBracketed(out)
+    }
+    PathArguments::Parenthesized(paren) => {
+      let mut out = paren.clone();
+      for input in &mut out.inputs {
+        *input = normalize_type(input);
+      }
+      if let ReturnType::Type(_, ret) = &mut out.output {
+        *ret = Box::new(normalize_type(ret));
+      }
+      PathArguments::Parenthesized(out)
+    }
+  }
+}
+
+/// Unraw segment spellings of `path`.
+fn unraw_segments(path: &Path) -> Vec<String> {
+  path
+    .segments
+    .iter()
+    .map(|seg| seg.ident.unraw().to_string())
+    .collect()
+}
+
+/// Builds a relative `Path` from `segments`, attaching `last_args` to the last segment.
+fn build_path(segments: &[&str], last_args: PathArguments) -> Path {
+  let count = segments.len();
+  Path {
+    leading_colon: None,
+    segments: segments
+      .iter()
+      .enumerate()
+      .map(|(index, &name)| PathSegment {
+        ident: Ident::new(name, Span::call_site()),
+        arguments: if index + 1 == count {
+          last_args.clone()
+        } else {
+          PathArguments::None
+        },
+      })
+      .collect(),
+  }
+}
+
+/// Canonicalizes a Rust primitive written bare, under `core::primitive`, or under `std::primitive`.
+fn canonical_primitive<'a>(segments: &[&'a str]) -> Option<&'a str> {
+  let name = match segments {
+    [prim] => *prim,
+    ["core" | "std", "primitive", prim] => *prim,
+    _ => return None,
+  };
+  if is_primitive(name) { Some(name) } else { None }
+}
+
+/// Whether `name` is a Rust primitive type name.
+fn is_primitive(name: &str) -> bool {
+  matches!(
+    name,
+    "bool"
+      | "char"
+      | "str"
+      | "i8"
+      | "i16"
+      | "i32"
+      | "i64"
+      | "i128"
+      | "isize"
+      | "u8"
+      | "u16"
+      | "u32"
+      | "u64"
+      | "u128"
+      | "usize"
+      | "f32"
+      | "f64"
+  )
+}
+
+/// Canonicalizes each standard library path design §3.4 joins across prelude, `std`, `alloc` and
+/// `core`.
+fn canonical_stem(segments: &[&str]) -> Option<&'static [&'static str]> {
+  Some(match segments {
+    ["Vec"] | ["std" | "alloc", "vec", "Vec"] => &["alloc", "vec", "Vec"],
+    ["String"] | ["std" | "alloc", "string", "String"] => &["alloc", "string", "String"],
+    ["Box"] | ["std" | "alloc", "boxed", "Box"] => &["alloc", "boxed", "Box"],
+    ["Option"] | ["core" | "std", "option", "Option"] => &["core", "option", "Option"],
+    ["HashMap"]
+    | ["std", "collections", "HashMap"]
+    | ["std", "collections", "hash_map", "HashMap"] => &["std", "collections", "HashMap"],
+    ["HashSet"]
+    | ["std", "collections", "HashSet"]
+    | ["std", "collections", "hash_set", "HashSet"] => &["std", "collections", "HashSet"],
+    ["BTreeMap"]
+    | ["std" | "alloc", "collections", "BTreeMap"]
+    | ["std" | "alloc", "collections", "btree_map", "BTreeMap"] => {
+      &["alloc", "collections", "BTreeMap"]
+    }
+    ["BTreeSet"]
+    | ["std" | "alloc", "collections", "BTreeSet"]
+    | ["std" | "alloc", "collections", "btree_set", "BTreeSet"] => {
+      &["alloc", "collections", "BTreeSet"]
+    }
+    ["NonZero"] | ["core" | "std", "num", "NonZero"] => &["core", "num", "NonZero"],
+    _ => return None,
+  })
+}
+
+/// The table of facts recorded about Rust types, keyed by canonical [`TypeKey`].
+pub(crate) struct Facts {
+  entries: BTreeMap<TypeKey, TypeInfo>,
+}
+
+impl Facts {
+  /// Stage 2: design §5.2's built-in table and its std alternatives (`String`, `Vec<u8>`), with
+  /// paths spelled for `tier`.
+  pub(crate) fn builtin(tier: Tier) -> Self {
+    let mut entries = BTreeMap::new();
+
+    for prim in [
+      "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64",
+      "u128",
+    ] {
+      let ident = Ident::new(prim, Span::call_site());
+      let ty: Type = parse_quote!(::core::primitive::#ident);
+      entries.insert(canonical(&ty), TypeInfo::copy_type(true));
+    }
+
+    // `NonZero<T>` is `Copy` and never `Default`.
+    let non_zero_path: Path = parse_quote!(::core::num::NonZero);
+    entries.insert(
+      canonical_path(&non_zero_path, 1),
+      TypeInfo::copy_type(false),
+    );
+    for width in [
+      "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+    ] {
+      let ident = Ident::new(width, Span::call_site());
+      let ty: Type = parse_quote!(::core::num::NonZero<::core::primitive::#ident>);
+      entries.insert(canonical(&ty), TypeInfo::copy_type(false));
+    }
+
+    // `packvec` types: `as_str` / `as_slice` are not `const` in packvec 0.1.
+    let utf8_ty: Type = parse_quote!(::packvec::Utf8Bytes);
+    entries.insert(
+      canonical(&utf8_ty),
+      TypeInfo {
+        view: Some(PinnedView::new(
+          parse_quote!(&::core::primitive::str),
+          parse_quote!(<::packvec::Utf8Bytes>::as_str),
+        )),
+        view_const: false,
+        copy: false,
+        default: true,
+        literal: None,
+        literal_const: false,
+        collection: None,
+        field_attrs: Vec::new(),
+      },
+    );
+
+    let bytes_ty: Type = parse_quote!(::packvec::Bytes);
+    entries.insert(
+      canonical(&bytes_ty),
+      TypeInfo {
+        view: Some(PinnedView::new(
+          parse_quote!(&[::core::primitive::u8]),
+          parse_quote!(<::packvec::Bytes>::as_slice),
+        )),
+        view_const: false,
+        copy: false,
+        default: true,
+        literal: None,
+        literal_const: false,
+        collection: None,
+        field_attrs: Vec::new(),
+      },
+    );
+
+    // Built-in collections.
+    for (path, args, collection) in [
+      (
+        parse_quote!(::std::collections::BTreeMap),
+        2usize,
+        Collection::Map,
+      ),
+      (
+        parse_quote!(::std::collections::HashMap),
+        2usize,
+        Collection::Map,
+      ),
+      (
+        parse_quote!(::std::collections::BTreeSet),
+        1usize,
+        Collection::Set,
+      ),
+      (
+        parse_quote!(::std::collections::HashSet),
+        1usize,
+        Collection::Set,
+      ),
+    ] {
+      entries.insert(
+        canonical_path(&path, args),
+        TypeInfo {
+          view: None,
+          view_const: false,
+          copy: false,
+          default: true,
+          literal: None,
+          literal_const: false,
+          collection: Some(collection),
+          field_attrs: Vec::new(),
+        },
+      );
+    }
+
+    // Std alternatives (design §5.2): `String` and `Vec<u8>`.
+    let (string_path, vec_path): (Path, Path) = if tier == Tier::Alloc {
+      (
+        parse_quote!(::alloc::string::String),
+        parse_quote!(::alloc::vec::Vec),
+      )
+    } else {
+      (
+        parse_quote!(::std::string::String),
+        parse_quote!(::std::vec::Vec),
+      )
+    };
+    let string_ty: Type = parse_quote!(#string_path);
+    entries.insert(
+      canonical(&string_ty),
+      TypeInfo {
+        view: Some(PinnedView::new(
+          parse_quote!(&::core::primitive::str),
+          parse_quote!(#string_path::as_str),
+        )),
+        view_const: true,
+        copy: false,
+        default: true,
+        literal: Some(parse_quote!(#string_path::from)),
+        literal_const: false,
+        collection: None,
+        field_attrs: Vec::new(),
+      },
+    );
+
+    let vec_u8_ty: Type = parse_quote!(#vec_path<::core::primitive::u8>);
+    entries.insert(
+      canonical(&vec_u8_ty),
+      TypeInfo {
+        view: Some(PinnedView::new(
+          parse_quote!(&[::core::primitive::u8]),
+          parse_quote!(#vec_path::as_slice),
+        )),
+        view_const: true,
+        copy: false,
+        default: true,
+        literal: None,
+        literal_const: false,
+        collection: None,
+        field_attrs: Vec::new(),
+      },
+    );
+
+    Self { entries }
+  }
+
+  /// Looks up a fact directly by canonical [`TypeKey`].
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "B4 and C4 look up facts by canonical key")
+  )]
+  pub(crate) fn get(&self, key: &TypeKey) -> Option<&TypeInfo> {
+    self.entries.get(key)
+  }
+
+  /// Looks up what is recorded about `ty`: first by its exact canonical key, then by its outer
+  /// generic path and type-argument count (design §3.4, CG11).
+  pub(crate) fn get_type(&self, ty: &Type) -> Option<&TypeInfo> {
+    if let Some(info) = self.entries.get(&canonical(ty)) {
+      return Some(info);
+    }
+    outer_canonical_path(ty).and_then(|key| self.entries.get(&key))
+  }
+}
+
+#[cfg(test)]
+mod tests;

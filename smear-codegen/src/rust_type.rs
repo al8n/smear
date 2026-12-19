@@ -1,9 +1,11 @@
 //! The Rust type at one position, with what the generator needs to emit it (design §3.4): its
 //! shape for vitrina, its four view roles, and what the base knows of it.
 
-use smear_compiler::graphqlx::DefId;
+use smear_compiler::graphqlx::{Collection, DefId};
 use syn::Type;
 use vitrina_codegen::ViewSpec;
+
+use crate::facts::TypeKey;
 
 /// The Rust type at one position: the type, wrappers included; its shape for vitrina; how each of
 /// the four view roles reads it; whether it is `Copy` and implements `Default`; and, for a type
@@ -45,6 +47,27 @@ impl RustType {
       default: false,
       holds: Vec::new(),
       lower: None,
+    }
+  }
+
+  /// Builds a `RustType` produced by the base, retaining its recursion edges and lowering recipe.
+  pub(crate) fn from_base(
+    ty: Type,
+    shape: Shape,
+    views: [RoleView; 4],
+    copy: bool,
+    default: bool,
+    holds: Vec<DefId>,
+    lower: Lower,
+  ) -> Self {
+    Self {
+      ty,
+      shape,
+      views,
+      copy,
+      default,
+      holds,
+      lower: Some(lower),
     }
   }
 
@@ -210,8 +233,84 @@ impl RoleView {
   }
 }
 
-/// How a value lowers at a type the base built, which the lowering of defaults reads (design
-/// §8.2). Each way joins as the type mapping builds it; until then no type has one, and every type
-/// lowers as a route's.
+/// The width of a Rust floating-point primitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloatWidth {
+  /// `::core::primitive::f32`.
+  F32,
+  /// `::core::primitive::f64`.
+  F64,
+}
+
+/// Which built-in map collection a field holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapKind {
+  /// `BTreeMap`.
+  BTree,
+  /// `HashMap`.
+  Hash,
+}
+
+/// Which built-in set collection a field holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetKind {
+  /// `BTreeSet`.
+  BTree,
+  /// `HashSet`.
+  Hash,
+}
+
+/// The leaf answer of design §5.1 and §5.2 before wrappers (`Option`, `Vec`, `Box`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Lower {}
+#[cfg_attr(
+  not(test),
+  expect(
+    dead_code,
+    reason = "B4 and C4 inspect every leaf variant for views, edges and lowering"
+  )
+)]
+pub(crate) enum Leaf {
+  /// `bool`.
+  Bool,
+  /// `char`.
+  Char,
+  /// `f32` or `f64`.
+  Float(FloatWidth),
+  /// Native integer `iN` or `uN` (`N` in `{8, 16, 32, 64, 128}`).
+  Int { signed: bool, width: u32 },
+  /// `::core::num::NonZero<iN | uN>` of a native width.
+  NonZero { signed: bool, width: u32 },
+  /// `string` (`::packvec::Utf8Bytes`).
+  String,
+  /// `id` (`::packvec::Utf8Bytes`).
+  Id,
+  /// `bytes` (`::packvec::Bytes`).
+  Bytes,
+  /// Built-in map (`BTreeMap` or `HashMap`), with its mapped key and value types.
+  Map {
+    kind: MapKind,
+    key_ty: Type,
+    value_ty: Type,
+  },
+  /// Built-in set (`BTreeSet` or `HashSet`), with its mapped member type.
+  Set { kind: SetKind, member_ty: Type },
+  /// A generated item (struct or enum).
+  Generated { def: DefId },
+  /// An extern generic scalar with its canonical path key, collection flag, and mapped arguments.
+  ExternGeneric {
+    def: DefId,
+    key: TypeKey,
+    collection: Option<Collection>,
+    arg_tys: Vec<Type>,
+  },
+  /// A type chosen by a route (`@repr` at position, `@repr(for:)`, or non-generic `@extern`).
+  Routed(TypeKey),
+}
+
+/// How a value lowers at a type the base built, which the lowering of defaults reads (design
+/// §8.2). B4 adds the wrapper variants around [`Lower::Leaf`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Lower {
+  /// A leaf type from design §5.1 or §5.2.
+  Leaf(Leaf),
+}
