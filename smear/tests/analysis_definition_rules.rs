@@ -3695,7 +3695,12 @@ fn long_names_in_these_rules_are_quoted_as_excerpts() {
       "type Query {{\n  ok: Int\n}}\ninterface {owner} implements {owner} {{\n  id: ID\n}}\n"
     ),
     format!(
-      "type Query {{\n  ok: Int\n}}\ninterface {plain} {{\n  f: Int\n}}\nunion {owner} = {plain}\n"
+      "type Query {{\n  ok: Int\n}}\ninterface {plain} {{\n  f: Int\n}}\nunion {owner} = {plain}!\n"
+    ),
+    format!("type Query {{\n  ok: Int\n}}\nunion {owner} = {owner}\n"),
+    format!(
+      "type Query {{\n  ok: Int\n}}\ntype {owner} {{\n  a: Int\n}}\n\
+       input {plain} {{\n  b: Int\n}}\nunion U = {owner} | {plain}\n"
     ),
     format!(
       "type Query {{\n  ok: Int\n}}\ntype {owner} {{\n  f({plain}: Int! @deprecated): Int\n}}\n"

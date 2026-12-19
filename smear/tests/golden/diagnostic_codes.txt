@@ -7,8 +7,8 @@
 # fails.
 DiagnosticKind::AliasCycle = smear::graphqlx::alias-cycle
 DiagnosticKind::AliasMisuse = smear::graphqlx::alias-misuse
-DiagnosticKind::AmbiguousUnionValue = smear::graphqlx::ambiguous-union-value
 DiagnosticKind::AmbiguousGlob = smear::graphqlx::ambiguous-glob
+DiagnosticKind::AmbiguousUnionValue = smear::graphqlx::ambiguous-union-value
 DiagnosticKind::ArithmeticOverflow = smear::graphqlx::arithmetic-overflow
 DiagnosticKind::CollectionArity = smear::graphqlx::collection-arity
 DiagnosticKind::CollectionLiteral = smear::graphqlx::collection-literal

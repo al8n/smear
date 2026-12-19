@@ -896,9 +896,9 @@ impl Coercion<'_, '_, '_> {
           }
           let kind = self.builder.def_kind(named_def);
           if kind == Some(DefKind::Union) {
-            if let Some(member_ty) = self.resolve_union_for_d8_bare(
-              raw_idx, raw.kind, cur_ty, raw_tree, tree_env, charged, library,
-            )? {
+            if let Some(member_ty) = self
+              .resolve_union_for_d8_bare(raw_idx, cur_ty, raw_tree, tree_env, charged, library)?
+            {
               ast_stack.push((raw_idx, member_ty));
             }
             continue;
@@ -1279,8 +1279,8 @@ impl Coercion<'_, '_, '_> {
           }
           let kind = self.builder.def_kind(named_def);
           if kind == Some(DefKind::Union) {
-            if let Ok(Some(member_ty)) = self
-              .resolve_union_for_d8_bare(raw_idx, raw.kind, cur_ty, raw_tree, tree_env, false, true)
+            if let Ok(Some(member_ty)) =
+              self.resolve_union_for_d8_bare(raw_idx, cur_ty, raw_tree, tree_env, false, true)
             {
               ast_stack.push((raw_idx, member_ty));
             }

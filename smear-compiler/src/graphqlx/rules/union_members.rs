@@ -16,7 +16,7 @@
 //!   side, labelled at one of the first.
 
 use std::{
-  collections::{BTreeMap, BTreeSet},
+  collections::{BTreeMap, BTreeSet, btree_map::Entry},
   format, vec,
   vec::Vec,
 };
@@ -472,8 +472,8 @@ impl UnionMembers {
             closed = Some((cur, member));
             break;
           }
-          if !parent.contains_key(&next) {
-            parent.insert(next, (cur, member));
+          if let Entry::Vacant(slot) = parent.entry(next) {
+            slot.insert((cur, member));
             queue.push(next);
           }
         }

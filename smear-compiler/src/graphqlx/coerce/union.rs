@@ -169,6 +169,10 @@ pub(super) enum ConstUnionMatch {
   NoMatch,
 }
 
+/// Result of [`Coercion::pick_union_member_for_const_eval`]:
+/// `(variant_steps, target_ty, typed_inner_node, typed_object_target)`.
+pub(super) type ConstEvalUnionPick = (Vec<VariantStep>, TyId, Option<u32>, Option<(DefId, u32)>);
+
 impl Coercion<'_, '_, '_> {
   /// Whether `def` is a union definition lying on a membership cycle (computed lazily once).
   pub(super) fn is_cyclic_union(&mut self, def: DefId) -> bool {
@@ -604,9 +608,7 @@ impl Coercion<'_, '_, '_> {
   /// Resolves the prefix `segments[..len-1]` of a qualified path silently, returning the target
   /// `DefId` if it names an enum (directly or through a bare type alias).
   fn resolve_prefix_enum_silent(&mut self, path: RawPath, tree: RawTree) -> Option<DefId> {
-    if path.written.is_none() {
-      return None;
-    }
+    path.written?;
     let all = self.raw.path_segments(path);
     if all.len() < 2 {
       return None;
@@ -1168,12 +1170,12 @@ impl Coercion<'_, '_, '_> {
         let Some(Shape::Named(def)) = self.builder.ty_shape(leaf_ty) else {
           return false;
         };
-        match (cat, self.base(def, leaf_ty, leans)) {
-          (ExprCat::Int, Some(Base::Int(_))) => true,
-          (ExprCat::Float, Some(Base::Float(_))) => true,
-          (ExprCat::Bool, Some(Base::Bool)) => true,
-          _ => false,
-        }
+        matches!(
+          (cat, self.base(def, leaf_ty, leans)),
+          (ExprCat::Int, Some(Base::Int(_)))
+            | (ExprCat::Float, Some(Base::Float(_)))
+            | (ExprCat::Bool, Some(Base::Bool))
+        )
       }
       ExprUnionScan::Disagree { .. } | ExprUnionScan::MixedOrNone => false,
     }
@@ -3992,7 +3994,7 @@ impl Coercion<'_, '_, '_> {
     node: u32,
     union_ty: TyId,
     tree: RawTree,
-  ) -> Option<(Vec<VariantStep>, TyId, Option<u32>, Option<(DefId, u32)>)> {
+  ) -> Option<ConstEvalUnionPick> {
     let raw = self.raw.nodes.get(node as usize).copied()?;
     let library = tree.source < self.supplied;
     let flat_idx = self.flat_union(union_ty, false, library).ok()??;
@@ -4091,9 +4093,7 @@ impl Coercion<'_, '_, '_> {
           return None;
         }
         let path = self.raw.paths.get(row as usize).copied()?;
-        if path.written.is_none() {
-          return None;
-        }
+        path.written?;
         let segments = self.raw.path_segments(path);
         if matches!(path.root, Root::Relative) && segments.len() == 1 {
           let sym = segments[0].0;
@@ -4308,13 +4308,13 @@ impl Coercion<'_, '_, '_> {
   pub(super) fn resolve_union_for_d8_bare(
     &mut self,
     raw_idx: u32,
-    raw_kind: RawKind,
     cur_ty: TyId,
     raw_tree: RawTree,
     tree_env: Option<(TyId, DefId)>,
     charged: bool,
     library: bool,
   ) -> Result<Option<TyId>, Stop> {
+    let raw_kind = self.kind(raw_idx);
     let Some(flat_idx) = self.flat_union(cur_ty, charged, library)? else {
       return Ok(None);
     };

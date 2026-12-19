@@ -39,7 +39,7 @@ const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
 const INVALID_CONSTANT_VALUE: &str = DiagnosticKind::InvalidConstantValue.code().as_str();
 const TYPEREF_MISUSE: &str = DiagnosticKind::TypeRefMisuse.code().as_str();
 const RESOURCE_LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
-const UNDEFINED_TYPE: &str = "smear::schema::undefined-type";
+const UNDEFINED_UNION_MEMBER: &str = "smear::schema::undefined-union-member";
 
 fn analyze_text(text: &str) -> Analysis {
   analyze_with_opts(text, &Limits::new(), &Options::new())
@@ -215,7 +215,7 @@ fn part1_union_member_non_null_direct_alias_generic_and_derived() {
   // Silent beside an unresolved member phase error.
   let beside = "union U = Missing!\ntype Query { u: U }\n";
   let analysis = analyze_text(beside);
-  assert_eq!(codes(&analysis), [UNDEFINED_TYPE]);
+  assert_eq!(codes(&analysis), [UNDEFINED_UNION_MEMBER]);
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn part1_union_cycle_direct_mutual_three_way_and_silent() {
   // unresolved member alone does not produce a spurious cycle.
   let no_cyc = "union U = Missing | i32\ntype Query { u: U }\n";
   let analysis = analyze_text(no_cyc);
-  assert_eq!(codes(&analysis), [UNDEFINED_TYPE]);
+  assert_eq!(codes(&analysis), [UNDEFINED_UNION_MEMBER]);
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn part1_mixed_union_direct_interface_and_nested() {
     union MixIface = Node | InA
     union MixNested = OutU | InU
 
-    type Query { a: MixObj  b: MixIface  c: MixNested }
+    type Query { ok: i32 }
   "#;
   let analysis = analyze_text(src);
   assert_eq!(codes(&analysis), [MIXED_UNION, MIXED_UNION, MIXED_UNION]);
@@ -260,10 +260,23 @@ fn part1_mixed_union_direct_interface_and_nested() {
     assert!(diag.labels() >= 1, "expected secondary label: {diag}");
   }
 
+  // Using a mixed union in output or input positions also triggers `MemberTypeKind` per U2.
+  let used = r#"
+    type User { id: id! }
+    input InA { x: i32 }
+    union MixObj = User | InA
+    type Query { a: MixObj  f(b: MixObj): i32 }
+  "#;
+  let analysis = analyze_text(used);
+  assert_eq!(
+    codes(&analysis),
+    [MIXED_UNION, FIELD_NOT_OUTPUT, ARGUMENT_NOT_INPUT]
+  );
+
   // Silent beside unresolved member.
   let beside = "type User { id: id! }\nunion U = User | Missing\ntype Query { u: U }\n";
   let analysis = analyze_text(beside);
-  assert_eq!(codes(&analysis), [UNDEFINED_TYPE]);
+  assert_eq!(codes(&analysis), [UNDEFINED_UNION_MEMBER]);
 }
 
 #[test]
@@ -275,27 +288,32 @@ fn part1_flattened_duplicates_and_z2_generic_pins() {
     union Outer = Inner | User
     union Either<A, B> = A | B
 
+    type Api {
+      z2_arg(x: Either<User, Int>): Int
+    }
+
     type Query {
       dup_flat: Outer
       z2_ok: Either<User, Int>
-      z2_arg(x: Either<User, Int>): Int
       z2_dup: Either<User, User>
     }
   "#;
   let analysis = analyze_text(src);
-  let got = codes(&analysis);
-  assert!(
-    got.contains(&DUPLICATE_UNION_MEMBER),
-    "expected duplicate-union-member: {got:?}"
+  let diags = reported(&analysis);
+  assert_eq!(
+    codes(&analysis),
+    [
+      DUPLICATE_UNION_MEMBER,
+      ARGUMENT_NOT_INPUT,
+      DUPLICATE_UNION_MEMBER,
+    ],
+    "got: {diags:#?}"
   );
-  assert!(
-    got.contains(&ARGUMENT_NOT_INPUT),
-    "expected argument-type-not-input-type: {got:?}"
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    diags[1].primary(),
+    after(schema, src, "z2_arg(x: Either<", "User"),
   );
-  // Expect exactly 2 duplicate-union-member (Outer and Either<User, User>) + 1 argument-not-input.
-  let dup_count = got.iter().filter(|&&c| c == DUPLICATE_UNION_MEMBER).count();
-  let arg_count = got.iter().filter(|&&c| c == ARGUMENT_NOT_INPUT).count();
-  assert_eq!((dup_count, arg_count), (2, 1), "got: {got:?}");
 }
 
 #[test]
@@ -495,25 +513,17 @@ fn u3_step0_and_step1_refusals_and_ties() {
     "got: {diags:#?}"
   );
   // Tie hints distinguish definition-level (`const { RED {} }`) from field-level (`RED {}`).
-  assert!(
-    diags[0].to_string().contains("const { RED {} }"),
-    "{}",
-    diags[0]
-  );
-  assert!(diags[0].to_string().contains("Color::RED"), "{}", diags[0]);
-  assert!(diags[6].to_string().contains("RED {}"), "{}", diags[6]);
+  let h0 = diags[0].help().unwrap_or("");
+  assert!(h0.contains("const { RED {} }"), "{h0}");
+  assert!(h0.contains("Color::RED"), "{h0}");
+  let h6 = diags[6].help().unwrap_or("");
+  assert!(h6.contains("RED {}"), "{h6}");
   // Non-member refusal lists union members in help.
-  assert!(
-    diags[4].to_string().contains("`i32`, `string`"),
-    "{}",
-    diags[4]
-  );
+  let h4 = diags[4].help().unwrap_or("");
+  assert!(h4.contains("`i32`, `string`"), "{h4}");
   // Non-leaning bare member path help (§4.5:797).
-  assert!(
-    diags[7].to_string().contains("InA { … }") || diags[7].to_string().contains("InA(…)"),
-    "{}",
-    diags[7]
-  );
+  let h7 = diags[7].help().unwrap_or("");
+  assert!(h7.contains("InA { … }") || h7.contains("InA(…)"), "{h7}");
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -701,10 +711,26 @@ fn u3_step2_ties_no_range_or_field_name_disambiguation_and_no_lone_list() {
     ],
     "got: {diags:#?}"
   );
-  assert!(diags[0].to_string().contains("suffix"), "{}", diags[0]);
-  assert!(diags[3].to_string().contains("E1::SHARED"), "{}", diags[3]);
-  assert!(diags[4].to_string().contains("InA"), "{}", diags[4]);
-  assert!(diags[5].to_string().contains("alias"), "{}", diags[5]);
+  assert!(
+    diags[0].help().unwrap_or("").contains("suffix"),
+    "{:?}",
+    diags[0].help()
+  );
+  assert!(
+    diags[3].help().unwrap_or("").contains("E1::SHARED"),
+    "{:?}",
+    diags[3].help()
+  );
+  assert!(
+    diags[4].help().unwrap_or("").contains("InA"),
+    "{:?}",
+    diags[4].help()
+  );
+  assert!(
+    diags[5].help().unwrap_or("").contains("alias"),
+    "{:?}",
+    diags[5].help()
+  );
 }
 
 #[test]
@@ -882,8 +908,16 @@ fn u3_step3_coercions_2n11_rn2_dc36_and_2m4() {
     ],
     "got: {diags:#?}"
   );
-  assert!(diags[2].to_string().contains("ID"), "{}", diags[2]);
-  assert!(diags[3].to_string().contains("i\"…\""), "{}", diags[3]);
+  assert!(
+    diags[2].help().unwrap_or("").contains("ID"),
+    "{:?}",
+    diags[2].help()
+  );
+  assert!(
+    diags[3].help().unwrap_or("").contains("i\"…\""),
+    "{:?}",
+    diags[3].help()
+  );
 }
 
 #[test]
@@ -938,9 +972,9 @@ fn d8_through_union_defaults_and_ty_has_default() {
   let diags = reported(&analysis);
   assert_eq!(codes(&analysis), [MISSING_DEFAULT], "got: {diags:#?}");
   assert!(
-    diags[0].to_string().contains("needs itself"),
-    "expected cycle chain help, got: {}",
-    diags[0]
+    diags[0].help().unwrap_or("").contains("needs itself"),
+    "expected cycle chain help, got: {:?}",
+    diags[0].help()
   );
   let model = analysis.model();
   assert!(!model.ty(field_ty(model, "Query", "s")).has_default());
@@ -956,7 +990,14 @@ fn d8_through_union_defaults_and_ty_has_default() {
   "#;
   let analysis = analyze_text(row2_cyc);
   assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
-  assert!(reported(&analysis)[0].to_string().contains("needs itself"));
+  assert!(
+    reported(&analysis)[0]
+      .help()
+      .unwrap_or("")
+      .contains("needs itself"),
+    "{:?}",
+    reported(&analysis)[0].help()
+  );
   let model = analysis.model();
   assert!(!model.ty(field_ty(model, "Query", "u")).has_default());
   assert!(!model.ty(field_ty(model, "Query", "a")).has_default());
@@ -984,7 +1025,14 @@ fn d8_through_union_defaults_and_ty_has_default() {
   "#;
   let analysis = analyze_text(row3_cyc);
   assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
-  assert!(reported(&analysis)[0].to_string().contains("needs itself"));
+  assert!(
+    reported(&analysis)[0]
+      .help()
+      .unwrap_or("")
+      .contains("needs itself"),
+    "{:?}",
+    reported(&analysis)[0].help()
+  );
   let model = analysis.model();
   assert!(!model.ty(field_ty(model, "Query", "u")).has_default());
   assert!(!model.ty(field_ty(model, "Query", "a")).has_default());
