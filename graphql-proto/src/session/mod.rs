@@ -657,7 +657,7 @@ where
     let accepted = active
       .executor
       .handle_source_event(&mut active.space, value);
-    if accepted && mem::replace(demand_queued, false) {
+    if accepted.is_ok() && mem::replace(demand_queued, false) {
       self.cancel_queued_demand(op);
     }
   }
