@@ -89,27 +89,18 @@ impl FieldPlan {
 /// claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VariantPlan {
-  is_predicate: bool,
   unwrap: bool,
   try_unwrap: bool,
   skipped: Vec<VariantFamily>,
 }
 
 impl VariantPlan {
-  /// Whether `is_<stem>` is enabled.
-  #[cfg_attr(not(test), expect(dead_code, reason = "C2b/C3 inspect variant plans"))]
-  pub(crate) const fn is_predicate(&self) -> bool {
-    self.is_predicate
-  }
-
   /// Whether `unwrap_<stem>` (+ `_ref`, `_mut`) is enabled.
-  #[cfg_attr(not(test), expect(dead_code, reason = "C3 emits unwrap families"))]
   pub(crate) const fn unwrap(&self) -> bool {
     self.unwrap
   }
 
   /// Whether `try_unwrap_<stem>` (+ `_ref`, `_mut`) is enabled.
-  #[cfg_attr(not(test), expect(dead_code, reason = "C3 emits try_unwrap families"))]
   pub(crate) const fn try_unwrap(&self) -> bool {
     self.try_unwrap
   }
@@ -121,7 +112,6 @@ impl VariantPlan {
 
   fn drop_family(&mut self, family: VariantFamily) {
     match family {
-      VariantFamily::Is => self.is_predicate = false,
       VariantFamily::Unwrap => self.unwrap = false,
       VariantFamily::TryUnwrap => self.try_unwrap = false,
       _ => {}
@@ -403,7 +393,6 @@ impl Claims {
       let name = methods::variant_is_name(&stem);
       let member = model.member(member_id);
       let mut plan = VariantPlan {
-        is_predicate: true,
         unwrap: false,
         try_unwrap: false,
         skipped: Vec::new(),
@@ -439,7 +428,6 @@ impl Claims {
         member_id,
         stem,
         VariantPlan {
-          is_predicate: true,
           unwrap: true,
           try_unwrap: true,
           skipped: Vec::new(),

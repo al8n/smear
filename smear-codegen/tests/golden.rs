@@ -206,3 +206,24 @@ fn claims() {
     );
   });
 }
+
+#[test]
+fn one_of() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("one_of", options, |file| {
+    let items = app_module(file);
+    let filter = items
+      .iter()
+      .find_map(|item| match item {
+        syn::Item::Enum(e) if e.ident == "Filter" => Some(e),
+        _ => None,
+      })
+      .expect("`Filter` enum");
+    let variants: Vec<_> = filter
+      .variants
+      .iter()
+      .map(|v| v.ident.to_string())
+      .collect();
+    assert_eq!(variants, ["Not", "Eq"]);
+  });
+}

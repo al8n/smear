@@ -1,0 +1,9 @@
+input Pick @oneOf {
+  id: ID
+  name: String
+}
+
+input Filter @oneOf {
+  not: Filter
+  eq: String
+}

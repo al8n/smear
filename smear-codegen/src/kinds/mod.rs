@@ -8,6 +8,7 @@ use crate::{DiagnosticKind, GenCx};
 pub(crate) mod enumeration;
 pub(crate) mod families;
 pub(crate) mod object;
+pub(crate) mod one_of;
 
 /// Checks every `implements` entry on `def` (design §7.4, §7.6, T5, CG12).
 ///
