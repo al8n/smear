@@ -2080,7 +2080,7 @@ fn d9_misfit_and_missing_default_under_default_type_arguments() {
     type Query {
       good(r: Range<i32>): i32
       bad_written(r: Range<string>): i32
-      bad_derived(w: Wrap<string>): i32
+      bad_derived(w: Wrap<bool>): i32
     }
   "#;
   let analysis = analyze_text(closed_checks);
@@ -2092,7 +2092,7 @@ fn d9_misfit_and_missing_default_under_default_type_arguments() {
   );
   assert_eq!(
     reported(&analysis)[1].primary(),
-    after(schema, closed_checks, "bad_derived(w: ", "Wrap<string>")
+    after(schema, closed_checks, "bad_derived(w: ", "Wrap<bool>")
   );
 
   // DC36 under generic custom scalar: `scalar Meters<T> = const { 0 }` is refused with
