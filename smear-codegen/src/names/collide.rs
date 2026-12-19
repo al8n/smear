@@ -21,6 +21,9 @@ pub(crate) const HELP_ESCAPE: &str =
 pub(crate) const HELP_MODULE: &str = "rename one of them in the schema, or set a distinct Rust \
                                       name with `@rust(name: \"…\")` on a conflicting definition";
 
+/// Help text for a type parameter collision, which renaming the parameter resolves (design §6.2).
+pub(crate) const HELP_PARAM: &str = "rename the type parameter in the schema";
+
 /// What already holds a spelling in one Rust scope.
 enum Owner {
   /// The tree's root scope marker (`CodegenOptions::with_scope`).
@@ -48,6 +51,15 @@ impl Scope {
     self
       .entries
       .insert(scope.unraw().to_string(), Owner::ScopeMarker);
+  }
+
+  /// Reserves an already-accepted schema item or field name so a later type parameter with the
+  /// same unraw spelling reports `smear::codegen::name-collision` at the parameter (design §6.2).
+  pub(crate) fn reserve_schema(&mut self, name: &SafeIdent, what: String, at: Location) {
+    self
+      .entries
+      .entry(name.ident().unraw().to_string())
+      .or_insert(Owner::Schema { what, at });
   }
 
   /// Claims `name` for `what` at `at`. Reports and returns `false` when the scope already holds

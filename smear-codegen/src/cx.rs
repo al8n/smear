@@ -165,6 +165,13 @@ impl<'w, 'a> GenCx<'w, 'a> {
     self.tables.type_info(ty)
   }
 
+  /// The indices of `def`'s type parameters that carry `vitrina::Nullness<Scope>`, in parameter
+  /// order (design §5.4). Empty when `def` is not generic or bounds no parameter.
+  #[inline]
+  pub fn bounded(&self, def: DefId) -> &[u32] {
+    self.tables.generics().bounded(def)
+  }
+
   /// The base's object type.
   pub fn default_object<G: Generator + ?Sized>(&mut self, g: &G, def: Def<'_>) -> Items {
     crate::kinds::object::default_object(self, g, def)

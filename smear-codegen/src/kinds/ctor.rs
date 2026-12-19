@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
-  Def, DefId, MemberId, Model, ObjectEntry, SourceMap, ValueId, ValueKind,
+  Def, DefId, MemberId, Model, ObjectEntry, SourceMap, TyKind, ValueId, ValueKind,
 };
 use syn::{Ident, parse_quote};
 use vitrina_codegen::{CtorModel, Family};
@@ -24,9 +24,27 @@ use crate::{
 pub(crate) const ORDER_HAZARD_DOC: &str = "Parameters follow the schema's field order; reordering \
   fields of the same Rust type changes the argument order without a compile error.";
 
+/// Whether `member_id` is written as a bare nullable type parameter `T` (design §7.3, CG2):
+/// always a parameter of `new`, never given `Option::None` or a lowered default.
+pub(crate) fn is_bare_param(model: &Model, member_id: MemberId) -> bool {
+  let member = model.member(member_id);
+  if crate::types::position_repr(model, member).is_some() {
+    return false;
+  }
+  let Some(expr_id) = member.ty() else {
+    return false;
+  };
+  let ty = model.ty(model.type_expr(expr_id).ty());
+  matches!(ty.kind(), TyKind::Param(_)) && !ty.non_null()
+}
+
 /// Whether `member_id` is a parameter of its owner struct's `new(...)` constructor (design §7.3):
-/// non-null with no default of its own (`@rust(default:)` or `Member::default()`).
+/// a bare type parameter `T`, or a non-null field with no default of its own (`@rust(default:)` or
+/// `Member::default()`).
 pub(crate) fn is_new_param(model: &Model, rust_attrs: &RustAttrs, member_id: MemberId) -> bool {
+  if is_bare_param(model, member_id) {
+    return true;
+  }
   let member = model.member(member_id);
   if rust_attrs.default(member_id).is_some() || member.default().is_some() {
     return false;
@@ -114,6 +132,9 @@ impl Ctors {
     for &(def_id, ref members) in &struct_fields {
       let mut list = Vec::new();
       for &member_id in members {
+        if is_bare_param(model, member_id) {
+          continue;
+        }
         if rust_attrs.default(member_id).is_some() {
           list.push(FieldConst {
             member: member_id,
@@ -284,6 +305,7 @@ fn analyze_recipe_const(
       Leaf::Set { kind, .. } => {
         *kind == SetKind::BTree && matches!(value.kind(), ValueKind::Set(items) if items.is_empty())
       }
+      Leaf::Param { .. } => false,
       Leaf::ExternGeneric { .. } => false,
       Leaf::Routed(key) => {
         if routed_primitive(key).is_some() {
@@ -297,7 +319,7 @@ fn analyze_recipe_const(
           false
         }
       }
-      Leaf::Generated { def } => match value.kind() {
+      Leaf::Generated { def, .. } => match value.kind() {
         ValueKind::Enum(_) => true,
         ValueKind::Object(entries) => {
           let target = env.model.def(*def);

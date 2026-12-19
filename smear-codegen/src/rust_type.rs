@@ -89,6 +89,11 @@ impl RustType {
     self.lower.as_ref()
   }
 
+  /// Whether this type mentions a type parameter of its enclosing generic definition (design §7.2).
+  pub(crate) fn mentions_param(&self) -> bool {
+    self.lower.as_ref().is_some_and(Lower::mentions_param)
+  }
+
   /// Replaces the type with `ty`, which makes it opaque as [`new`](Self::new) says: the recursion
   /// graph sees no definition in it, and a value lowers at it as at a type a route chose, through
   /// the literal constructor recorded for the Rust type or as `smear::codegen::unlowered-value`,
@@ -305,8 +310,22 @@ pub(crate) enum Leaf {
     member: Box<Lower>,
     member_ty: Type,
   },
-  /// A generated item (struct or enum).
-  Generated { def: DefId },
+  /// A generated item (struct or enum), with its mapped type arguments when generic.
+  Generated {
+    def: DefId,
+    args: Vec<Lower>,
+    #[cfg_attr(
+      not(test),
+      expect(dead_code, reason = "D2 reads instantiated generic arg types")
+    )]
+    arg_tys: Vec<Type>,
+  },
+  /// A type parameter of the enclosing generic definition (`T` or `T::NonNull`).
+  Param {
+    def: DefId,
+    index: u32,
+    non_null: bool,
+  },
   /// An extern generic scalar with its canonical path key, collection flag, and mapped arguments.
   ExternGeneric {
     #[cfg_attr(not(test), expect(dead_code, reason = "D2 reads the scalar's DefId"))]
@@ -332,4 +351,29 @@ pub(crate) enum Lower {
   Vec(Type, Box<Lower>),
   /// A leaf type from design §5.1 or §5.2.
   Leaf(Leaf),
+}
+
+impl Lower {
+  /// Whether any leaf inside this lowering recipe is a type parameter (design §7.2).
+  pub(crate) fn mentions_param(&self) -> bool {
+    let mut stack = vec![self];
+    while let Some(current) = stack.pop() {
+      match current {
+        Self::Option(_, inner) | Self::Box(inner) | Self::Vec(_, inner) => stack.push(inner),
+        Self::Leaf(leaf) => match leaf {
+          Leaf::Param { .. } => return true,
+          Leaf::Map { key, value, .. } => {
+            stack.push(key);
+            stack.push(value);
+          }
+          Leaf::Set { member, .. } => stack.push(member),
+          Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. } => {
+            stack.extend(args.iter());
+          }
+          _ => {}
+        },
+      }
+    }
+    false
+  }
 }

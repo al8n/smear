@@ -4,7 +4,10 @@
 use smear_compiler::graphqlx::{DefId, DefKind, Member, Model, Resolution};
 use syn::{Path, Type, parse_quote};
 
-use crate::rust_type::{Leaf, Lower};
+use crate::{
+  rust_type::{Leaf, Lower},
+  types::generics::Generics,
+};
 
 /// Whether `member` carries `@heap`.
 pub(crate) fn has_heap(model: &Model, member: Member<'_>) -> bool {
@@ -34,22 +37,28 @@ pub(crate) fn wrap_vec(vec_path: &Path, elem_ty: Type, elem: Lower) -> (Type, Lo
 }
 
 /// Collects every recursion-graph node (`Object` or `InputObject`, `@oneOf` included) held by
-/// value inside `lower`: through `Option` and through an extern generic scalar that is no
-/// collection, and never through `Box`, `Vec`, a collection, or a routed type.
-pub(crate) fn holds_of(model: &Model, lower: &Lower) -> Vec<DefId> {
+/// value inside `lower`: through `Option`, through a generic definition's arguments held by value
+/// (design §5.3), and through an extern generic scalar that is no collection, and never through
+/// `Box`, `Vec`, a collection, or a routed type.
+pub(crate) fn holds_of(model: &Model, generics: &Generics, lower: &Lower) -> Vec<DefId> {
   let mut out = Vec::new();
   let mut stack = vec![lower];
   while let Some(current) = stack.pop() {
     match current {
       Lower::Option(_, inner) => stack.push(inner),
       Lower::Box(_) | Lower::Vec(_, _) => {}
-      Lower::Leaf(Leaf::Generated { def }) => {
+      Lower::Leaf(Leaf::Generated { def, args, .. }) => {
         if matches!(
           model.def(*def).kind(),
           DefKind::Object | DefKind::InputObject
         ) && !out.contains(def)
         {
           out.push(*def);
+        }
+        for (idx, arg) in args.iter().enumerate().rev() {
+          if generics.held_by_value(*def, idx as u32) {
+            stack.push(arg);
+          }
         }
       }
       Lower::Leaf(Leaf::ExternGeneric {

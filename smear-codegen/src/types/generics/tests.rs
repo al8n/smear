@@ -1,0 +1,626 @@
+use core::cell::RefCell;
+
+use quote::ToTokens;
+use smear_compiler::graphqlx::{Def, DefId, Model, Namespace, schema};
+use syn::{FnArg, GenericParam, ImplItem, ImplItemFn, Item, ItemEnum, ItemStruct, parse_quote};
+use tokora::diagnostic::Diagnose;
+
+use crate::{
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Role, RoleView, Shape,
+  kinds::enumeration::ORDERED_DOC,
+  test_support::{analyze, begin, generate, generate_with},
+};
+use vitrina_codegen::ViewSpec;
+
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+fn generate_parsed(text: &str) -> syn::File {
+  let analysis = analyze(&[("schema.graphqlx", text)]);
+  let output = generate(&analysis, &waive_query_root());
+  let file = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  syn::parse_file(file).expect("generated Rust parses")
+}
+
+fn app_items(file: &syn::File) -> &[Item] {
+  file
+    .items
+    .iter()
+    .find_map(|item| match item {
+      Item::Mod(m) if m.ident == "app" => m.content.as_ref().map(|(_, items)| items.as_slice()),
+      _ => None,
+    })
+    .expect("`pub mod app`")
+}
+
+fn find_struct<'a>(items: &'a [Item], name: &str) -> &'a ItemStruct {
+  items
+    .iter()
+    .find_map(|item| match item {
+      Item::Struct(s) if s.ident == name => Some(s),
+      _ => None,
+    })
+    .unwrap_or_else(|| panic!("struct `{name}` not found"))
+}
+
+fn find_enum<'a>(items: &'a [Item], name: &str) -> &'a ItemEnum {
+  items
+    .iter()
+    .find_map(|item| match item {
+      Item::Enum(e) if e.ident == name => Some(e),
+      _ => None,
+    })
+    .unwrap_or_else(|| panic!("enum `{name}` not found"))
+}
+
+fn struct_fields(s: &ItemStruct) -> Vec<(String, String)> {
+  let syn::Fields::Named(named) = &s.fields else {
+    panic!("expected named fields on `{}`", s.ident);
+  };
+  named
+    .named
+    .iter()
+    .map(|f| {
+      (
+        f.ident.as_ref().unwrap().to_string(),
+        f.ty.to_token_stream().to_string().replace(' ', ""),
+      )
+    })
+    .collect()
+}
+
+fn inherent_fns<'a>(items: &'a [Item], name: &str) -> Vec<&'a ImplItemFn> {
+  items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string().starts_with(name) =>
+      {
+        Some(imp.items.iter().filter_map(|m| match m {
+          ImplItem::Fn(f) => Some(f),
+          _ => None,
+        }))
+      }
+      _ => None,
+    })
+    .flatten()
+    .collect()
+}
+
+fn def_id(model: &Model, canonical: &str) -> DefId {
+  model
+    .lookup(Namespace::Type, canonical)
+    .unwrap_or_else(|| panic!("no `{canonical}`"))
+}
+
+fn compact_ty(ty: &syn::Type) -> String {
+  ty.to_token_stream().to_string().replace(' ', "")
+}
+
+#[test]
+fn a_field_written_t_is_t_and_t_bang_is_the_projection() {
+  let file = generate_parsed("type Page<T> { first: T!  maybe: T  items: [T]! }\n");
+  let page = find_struct(app_items(&file), "Page");
+  let [GenericParam::Type(tp)] = page.generics.params.iter().collect::<Vec<_>>().as_slice() else {
+    panic!("expected one type param: {:#?}", page.generics);
+  };
+  assert_eq!(tp.ident, "T");
+  assert_eq!(
+    tp.bounds.to_token_stream().to_string().replace(' ', ""),
+    "::vitrina::Nullness<super::Scope>"
+  );
+  assert_eq!(
+    struct_fields(page),
+    [
+      (String::from("first"), String::from("T::NonNull")),
+      (String::from("maybe"), String::from("T")),
+      (String::from("items"), String::from("::std::vec::Vec<T>")),
+      (
+        String::from("__phantom"),
+        String::from("::core::marker::PhantomData<fn()->(T,T::NonNull)>")
+      ),
+    ]
+  );
+}
+
+#[test]
+fn the_projection_is_never_qualified() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Page<T> { first: T!  maybe: T  items: [T!]! }\n\
+     type Wrap<T> { value: T }\n\
+     type Outer<U> { p: Page<U>  w: Wrap<U!> }\n",
+  )]);
+  let output = generate(&analysis, &waive_query_root());
+  let text = output.file().expect("generated file");
+  assert!(
+    !text.contains("as ::vitrina::Nullness"),
+    "projection must never be qualified:\n{text}"
+  );
+}
+
+#[test]
+fn bounds_propagate_through_occurrences() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Page<T> { first: T! }\n\
+     type Wrap<T> { value: T }\n\
+     type OuterA<U> { p: Page<U> }\n\
+     type OuterB<U> { w: Wrap<U!> }\n\
+     type Unbounded<U> { w: Wrap<U> }\n",
+  )]);
+  let (tables, reported) = begin(&analysis, &waive_query_root());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+
+  assert_eq!(
+    tables.generics().bounded(def_id(model, "^::app::Page")),
+    &[0]
+  );
+  assert_eq!(
+    tables.generics().bounded(def_id(model, "^::app::Wrap")),
+    &[] as &[u32]
+  );
+  assert_eq!(
+    tables.generics().bounded(def_id(model, "^::app::OuterA")),
+    &[0]
+  );
+  assert_eq!(
+    tables.generics().bounded(def_id(model, "^::app::OuterB")),
+    &[0]
+  );
+  assert_eq!(
+    tables
+      .generics()
+      .bounded(def_id(model, "^::app::Unbounded")),
+    &[] as &[u32]
+  );
+}
+
+#[test]
+fn a_list_of_a_parameter_bounds_nothing() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Page<T> { first: T! }\n\
+     type Listed<P> { p: Page<[P]!>  xs: [P]! }\n",
+  )]);
+  let (tables, reported) = begin(&analysis, &waive_query_root());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  assert_eq!(
+    tables.generics().bounded(def_id(model, "^::app::Listed")),
+    &[] as &[u32]
+  );
+}
+
+#[test]
+fn a_collections_key_parameter_is_read_non_null_and_bounded() {
+  let file = generate_parsed("type Index<K, V> where K: MapKey { m: HashMap<K, V>! }\n");
+  let index = find_struct(app_items(&file), "Index");
+  let params: Vec<_> = index.generics.params.iter().collect();
+  assert_eq!(params.len(), 2);
+  let GenericParam::Type(k) = params[0] else {
+    panic!("expected K");
+  };
+  let GenericParam::Type(v) = params[1] else {
+    panic!("expected V");
+  };
+  assert!(!k.bounds.is_empty());
+  assert!(v.bounds.is_empty());
+  assert_eq!(
+    struct_fields(index),
+    [
+      (
+        String::from("m"),
+        String::from("::std::collections::HashMap<K::NonNull,V>")
+      ),
+      (
+        String::from("__phantom"),
+        String::from("::core::marker::PhantomData<fn()->(K,V,K::NonNull)>")
+      ),
+    ]
+  );
+}
+
+#[test]
+fn an_argument_keeps_its_nullness() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type User { id: ID }\n\
+     type Page<T> { first: T!  maybe: T }\n\
+     type Query { a: Page<User>!  b: Page<User!>! }\n",
+  )]);
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let query = model.def(def_id(model, "^::app::Query"));
+  let field = |name: &str| {
+    let id = query
+      .fields()
+      .into_iter()
+      .find(|&m| model.member(m).name() == name)
+      .unwrap();
+    compact_ty(tables.field_type(id).unwrap().ty())
+  };
+  assert_eq!(
+    field("a"),
+    compact_ty(&parse_quote!(
+      super::app::Page<::core::option::Option<super::app::User>>
+    ))
+  );
+  assert_eq!(
+    field("b"),
+    compact_ty(&parse_quote!(super::app::Page<super::app::User>))
+  );
+}
+
+#[test]
+fn defaults_are_emitted_as_a_suffix() {
+  let file = generate_parsed(
+    "type P<T = [U], U = Int> { x: T }\n\
+     type Q<A = Int, B = [C], C = Int> { a: A  b: B }\n\
+     type S<A = C, B = S<Int, Int>, C = B> { a: A  b: B  c: C }\n",
+  );
+  let items = app_items(&file);
+
+  let defaults_of = |name: &str| -> Vec<(String, Option<String>)> {
+    find_struct(items, name)
+      .generics
+      .params
+      .iter()
+      .map(|p| match p {
+        GenericParam::Type(tp) => (tp.ident.to_string(), tp.default.as_ref().map(compact_ty)),
+        _ => panic!("expected type param"),
+      })
+      .collect()
+  };
+
+  assert_eq!(
+    defaults_of("P"),
+    [
+      (String::from("T"), None),
+      (
+        String::from("U"),
+        Some(String::from(
+          "::core::option::Option<::core::primitive::i32>"
+        ))
+      ),
+    ]
+  );
+  assert_eq!(
+    defaults_of("Q"),
+    [
+      (String::from("A"), None),
+      (String::from("B"), None),
+      (
+        String::from("C"),
+        Some(String::from(
+          "::core::option::Option<::core::primitive::i32>"
+        ))
+      ),
+    ]
+  );
+  let s_defs = defaults_of("S");
+  assert_eq!(s_defs[0], (String::from("A"), None));
+  assert!(
+    s_defs[1]
+      .1
+      .as_deref()
+      .is_some_and(|d| d.contains("super::app::S<"))
+  );
+  assert_eq!(s_defs[2], (String::from("C"), Some(String::from("B"))));
+}
+
+#[test]
+fn a_parameter_no_field_holds_is_used_by_the_marker() {
+  let file = generate_parsed(
+    "input Empty<T> { n: Int }\n\
+     type Q<A> { f(a: A): Int }\n",
+  );
+  let items = app_items(&file);
+  assert_eq!(
+    struct_fields(find_struct(items, "Empty")),
+    [
+      (
+        String::from("n"),
+        String::from("::core::option::Option<::core::primitive::i32>")
+      ),
+      (
+        String::from("__phantom"),
+        String::from("::core::marker::PhantomData<fn()->(T,)>")
+      ),
+    ]
+  );
+  assert_eq!(
+    struct_fields(find_struct(items, "Q")),
+    [
+      (
+        String::from("f"),
+        String::from("::core::option::Option<::core::primitive::i32>")
+      ),
+      (
+        String::from("__phantom"),
+        String::from("::core::marker::PhantomData<fn()->(A,)>")
+      ),
+    ]
+  );
+}
+
+#[test]
+fn a_generic_one_of_holds_the_projection() {
+  let file = generate_parsed("input Choice<T> @oneOf { x: T }\n");
+  let choice = find_enum(app_items(&file), "Choice");
+  let [GenericParam::Type(tp)] = choice.generics.params.iter().collect::<Vec<_>>().as_slice()
+  else {
+    panic!("expected one type param");
+  };
+  assert_eq!(tp.ident, "T");
+  assert_eq!(
+    tp.bounds.to_token_stream().to_string().replace(' ', ""),
+    "::vitrina::Nullness<super::Scope>"
+  );
+  assert_eq!(choice.variants.len(), 1);
+  assert_eq!(choice.variants[0].ident, "X");
+  assert_eq!(
+    choice.variants[0]
+      .fields
+      .to_token_stream()
+      .to_string()
+      .replace(' ', ""),
+    "(T::NonNull)"
+  );
+}
+
+#[test]
+fn a_generic_value_enum_that_cannot_use_a_parameter_is_unsupported() {
+  let analysis = analyze(&[("schema.graphqlx", "input C<T, U> @oneOf { x: T }\n")]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(output.file().is_none());
+  assert!(
+    output
+      .diagnostics()
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
+    "{:#?}",
+    output.diagnostics()
+  );
+
+  // Also refuse when a bounded parameter's projection is named by no variant payload.
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Page<T> { first: T! }\n\
+     input WrapChoice<U> @oneOf { page: Page<U> }\n",
+  )]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(output.file().is_none());
+  assert!(
+    output
+      .diagnostics()
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
+    "{:#?}",
+    output.diagnostics()
+  );
+}
+
+#[test]
+fn held_by_value_is_a_least_fixed_point() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Tree<T> { v: T!  children: [Tree<T!>!]! }\n\
+     type Pair<T> { a: T }\n\
+     type R { p: Pair<R!>! }\n",
+  )]);
+  let (tables, reported) = begin(&analysis, &waive_query_root());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+
+  let tree = model.def(def_id(model, "^::app::Tree"));
+  let children = tree
+    .fields()
+    .into_iter()
+    .find(|&id| model.member(id).name() == "children")
+    .unwrap();
+  assert!(
+    !tables.boxes().boxed(children),
+    "Tree.children must not be boxed"
+  );
+
+  let r = model.def(def_id(model, "^::app::R"));
+  let p = r
+    .fields()
+    .into_iter()
+    .find(|&id| model.member(id).name() == "p")
+    .unwrap();
+  assert!(tables.boxes().boxed(p), "R.p must be boxed through Pair::a");
+  assert_eq!(
+    compact_ty(tables.field_type(p).unwrap().ty()),
+    compact_ty(&parse_quote!(
+      ::std::boxed::Box<super::app::Pair<super::app::R>>
+    ))
+  );
+}
+
+#[test]
+fn views_of_a_parameter_are_by_ref_and_plain() {
+  let analysis = analyze(&[("schema.graphqlx", "type Page<T> { first: T!  maybe: T }\n")]);
+  let (tables, reported) = begin(&analysis, &waive_query_root());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let page = model.def(def_id(model, "^::app::Page"));
+  for field_id in page.fields() {
+    let rt = tables.field_type(field_id).unwrap();
+    assert_eq!(rt.shape(), &Shape::Plain);
+    for role in [Role::Get, Role::Mut, Role::Ref, Role::RefMut] {
+      assert_eq!(rt.view(role), &RoleView::new(ViewSpec::ByRef, true));
+    }
+  }
+
+  let file = generate_parsed("type Page<T> { first: T!  maybe: T }\n");
+  let fns = inherent_fns(app_items(&file), "Page");
+  let find = |name: &str| {
+    fns
+      .iter()
+      .find(|f| f.sig.ident == name)
+      .unwrap_or_else(|| panic!("missing `{name}`"))
+  };
+  let maybe = find("maybe");
+  assert!(maybe.sig.constness.is_some());
+  assert_eq!(
+    maybe
+      .sig
+      .output
+      .to_token_stream()
+      .to_string()
+      .replace(' ', ""),
+    "->&T"
+  );
+  for name in ["clear_maybe", "without_maybe", "take_maybe"] {
+    let f = find(name);
+    let wc = f
+      .sig
+      .generics
+      .where_clause
+      .as_ref()
+      .map(|w| w.to_token_stream().to_string())
+      .unwrap_or_default();
+    assert!(wc.contains("Default"), "`{name}` must bound Default: {wc}");
+  }
+}
+
+#[test]
+fn a_bare_t_field_is_always_a_parameter_of_new() {
+  let file = generate_parsed("input Boxed<T> { value: T  opt: Int }\n");
+  let fns = inherent_fns(app_items(&file), "Boxed");
+  let new = fns.iter().find(|f| f.sig.ident == "new").expect("new");
+  let params: Vec<_> = new
+    .sig
+    .inputs
+    .iter()
+    .filter_map(|arg| match arg {
+      FnArg::Typed(pat) => Some(pat.pat.to_token_stream().to_string()),
+      FnArg::Receiver(_) => None,
+    })
+    .collect();
+  assert_eq!(params, ["value"]);
+}
+
+#[test]
+fn a_parameter_named_like_a_field_or_its_item_collides() {
+  let analysis_field = analyze(&[("schema.graphqlx", "type Page<value> { value: value }\n")]);
+  let (_, reported) = begin(&analysis_field, &waive_query_root());
+  assert!(
+    reported
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::NameCollision.code()),
+    "{reported:#?}"
+  );
+
+  let analysis_item = analyze(&[("schema.graphqlx", "type Page<Page> { value: Page }\n")]);
+  let (_, reported) = begin(&analysis_item, &waive_query_root());
+  assert!(
+    reported
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::NameCollision.code()),
+    "{reported:#?}"
+  );
+}
+
+#[test]
+fn a_lowercase_parameter_takes_the_camel_allow() {
+  let file = generate_parsed("type Page<t> { a: t }\n");
+  let page = find_struct(app_items(&file), "Page");
+  assert!(
+    page.attrs.iter().any(|a| a
+      .to_token_stream()
+      .to_string()
+      .contains("non_camel_case_types")),
+    "{:#?}",
+    page.attrs
+  );
+}
+
+#[test]
+fn a_btree_key_through_a_parameter_orders_the_enum() {
+  let file = generate_parsed(
+    "enum Color { RED  BLUE }\n\
+     type Ranked<K> where K: MapKey { m: BTreeMap<K, Int>! }\n\
+     type Query { r: Ranked<Color>! }\n",
+  );
+  let color = find_enum(app_items(&file), "Color");
+  let text = color.to_token_stream().to_string();
+  assert!(text.contains("PartialOrd"), "{text}");
+  assert!(text.contains("Ord"), "{text}");
+  assert!(text.contains(ORDERED_DOC), "{text}");
+}
+
+#[test]
+fn a_bound_waits_for_part_3_and_map_key_is_dropped() {
+  // `where K: MapKey` is dropped cleanly.
+  let file = generate_parsed("type MapBox<K, V> where K: MapKey { m: HashMap<K, V>! }\n");
+  let map_box = find_struct(app_items(&file), "MapBox");
+  assert!(map_box.generics.where_clause.is_none());
+
+  // Any other bound (`where T: Node`) is `unsupported` in Part 1.
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "interface Node { id: ID }\n\
+     type Held<T> where T: Node { item: T }\n",
+  )]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(output.file().is_none());
+  assert!(
+    output
+      .diagnostics()
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
+    "{:#?}",
+    output.diagnostics()
+  );
+}
+
+struct InspectBounded {
+  options: CodegenOptions,
+  seen: RefCell<Vec<(String, Vec<u32>)>>,
+}
+
+impl Generator for InspectBounded {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.options
+  }
+
+  fn extra_items(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    self
+      .seen
+      .borrow_mut()
+      .push((def.name().to_owned(), cx.bounded(def.id()).to_vec()));
+    Items::new()
+  }
+}
+
+#[test]
+fn gencx_answers_the_bounded_parameters() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Page<T> { first: T!  maybe: T }\n\
+     type Wrap<T> { value: T }\n",
+  )]);
+  let inspector = InspectBounded {
+    options: waive_query_root(),
+    seen: RefCell::new(Vec::new()),
+  };
+  let output = generate_with(&inspector, &analysis);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+  assert_eq!(
+    *inspector.seen.borrow(),
+    [
+      (String::from("Page"), vec![0]),
+      (String::from("Wrap"), vec![]),
+    ]
+  );
+}

@@ -43,6 +43,7 @@ fn build_struct<G: Generator + ?Sized>(
   members: IdRange<MemberId>,
 ) -> Items {
   check_implements(cx, def, false);
+  crate::types::generics::check_bounds(cx, def);
   let Some(ident) = cx.rust_name(def.id()).cloned() else {
     return Items::new();
   };
@@ -52,6 +53,11 @@ fn build_struct<G: Generator + ?Sized>(
     .with_crate_path(cx.options().vitrina())
     .with_derives(cx.options().derives().structs())
     .with_view_impl(ViewImpl::ByRef);
+
+  let generics = crate::types::generics::build_generics(cx, def);
+  if !generics.params.is_empty() {
+    model.set_generics(generics);
+  }
 
   if let Some(desc) = def.description() {
     model.set_docs(rustdoc(desc.text()));
@@ -67,6 +73,10 @@ fn build_struct<G: Generator + ?Sized>(
       model.push_field(field);
       member_ids.push(member_id);
     }
+  }
+
+  if let Some(phantom) = crate::types::generics::build_phantom_field(cx, def) {
+    model.push_field(phantom);
   }
 
   model.push_ctor(ctor::build_new(
@@ -204,17 +214,21 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     model.push_attr(attr);
   }
 
-  // Design §7.3, §8.1: `@rust(default:)` > `Member::default()` > nullable `None`.
-  if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
-    model.set_default(FieldDefault::new(DefaultSource::Value(expr.clone())));
-  } else if let Some(value_id) = field.default() {
-    if let Some(lowered) = values::lower(cx, value_id, &rt) {
-      model.set_default(FieldDefault::new(DefaultSource::Value(lowered.expr)));
+  // Design §7.3, §8.1: a bare type parameter `T` is always a parameter of `new`, never given a
+  // lowered default or `Option::None`. Otherwise: `@rust(default:)` > `Member::default()` >
+  // nullable `None`.
+  if !ctor::is_bare_param(cx.model(), field.id()) {
+    if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
+      model.set_default(FieldDefault::new(DefaultSource::Value(expr.clone())));
+    } else if let Some(value_id) = field.default() {
+      if let Some(lowered) = values::lower(cx, value_id, &rt) {
+        model.set_default(FieldDefault::new(DefaultSource::Value(lowered.expr)));
+      }
+    } else if ctor::is_option_field(&rt) {
+      model.push_ctor_role(
+        CtorRole::new().with_init(Init::Value(parse_quote!(::core::option::Option::None))),
+      );
     }
-  } else if ctor::is_option_field(&rt) {
-    model.push_ctor_role(
-      CtorRole::new().with_init(Init::Value(parse_quote!(::core::option::Option::None))),
-    );
   }
 
   Some(model)

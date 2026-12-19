@@ -142,7 +142,7 @@ pub(crate) fn plan(rust_type: &RustType, singular: Option<&Ident>) -> FieldPlan 
       | Family::With
       | Family::Update => true,
       Family::Clear | Family::Without | Family::Take => {
-        is_option || is_vec || is_bool || is_default
+        is_option || is_vec || is_bool || is_default || rust_type.mentions_param()
       }
       Family::MaybeSet | Family::MaybeWith => is_option,
       Family::Toggle | Family::SetIf | Family::WithIf => is_bool,

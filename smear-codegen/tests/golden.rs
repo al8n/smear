@@ -256,3 +256,26 @@ fn defaults() {
     assert!(find_new("P").sig.constness.is_none());
   });
 }
+
+#[test]
+fn generics() {
+  case("generics", CodegenOptions::new(), |file| {
+    let items = app_module(file);
+    let page = items
+      .iter()
+      .find_map(|item| match item {
+        syn::Item::Struct(s) if s.ident == "Page" => Some(s),
+        _ => None,
+      })
+      .expect("`Page` struct");
+    assert_eq!(page.generics.params.len(), 1);
+    let choice = items
+      .iter()
+      .find_map(|item| match item {
+        syn::Item::Enum(e) if e.ident == "Choice" => Some(e),
+        _ => None,
+      })
+      .expect("`Choice` enum");
+    assert_eq!(choice.generics.params.len(), 1);
+  });
+}

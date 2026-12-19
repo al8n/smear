@@ -177,7 +177,7 @@ pub(crate) fn classify(
         false,
         true,
       ),
-      Leaf::Generated { def } => {
+      Leaf::Generated { def, .. } => {
         let is_copy = model.def(*def).kind() == DefKind::Enum && unit_enums_derive_copy(options);
         let get_view = if is_copy { by_copy() } else { by_ref() };
         (
@@ -187,6 +187,12 @@ pub(crate) fn classify(
           false,
         )
       }
+      Leaf::Param { .. } => (
+        Shape::Plain,
+        [by_ref(), by_ref(), by_ref(), by_ref()],
+        false,
+        false,
+      ),
       Leaf::ExternGeneric { key, arg_tys, .. } => {
         let info = facts.get(key).or_else(|| facts.get_type(ty));
         let shape = match info.and_then(|i| i.collection()) {

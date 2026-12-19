@@ -241,7 +241,8 @@ fn lower_leaf(cx: &mut GenCx<'_, '_>, value_id: ValueId, leaf: &Leaf) -> Option<
       (Some(Collection::Set), [member]) => lower_set(cx, value_id, None, member),
       _ => report_unlowered_value(cx, value_id),
     },
-    Leaf::Generated { def } => lower_generated(cx, value_id, *def),
+    Leaf::Generated { def, .. } => lower_generated(cx, value_id, *def),
+    Leaf::Param { .. } => report_unlowered_value(cx, value_id),
     Leaf::Routed(key) => lower_routed(cx, value_id, key),
   }
 }

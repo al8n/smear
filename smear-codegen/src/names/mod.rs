@@ -19,7 +19,7 @@ use crate::{
 pub(crate) mod collide;
 pub(crate) mod methods;
 
-use collide::{HELP_ESCAPE, HELP_MODULE, Scope};
+use collide::{HELP_ESCAPE, HELP_MODULE, HELP_PARAM, Scope};
 
 /// `name` in snake_case, spelled as a Rust 2024 identifier, or `None` when it becomes none.
 #[cfg_attr(
@@ -87,6 +87,7 @@ pub(crate) struct Names {
   defs: BTreeMap<DefId, SafeIdent>,
   members: BTreeMap<MemberId, SafeIdent>,
   variants: BTreeMap<MemberId, SafeIdent>,
+  type_params: BTreeMap<(DefId, u32), SafeIdent>,
   camel_allows: BTreeSet<DefId>,
 }
 
@@ -153,6 +154,7 @@ impl Names {
     let mut defs = BTreeMap::new();
     let mut members = BTreeMap::new();
     let mut variants = BTreeMap::new();
+    let mut type_params = BTreeMap::new();
     let mut camel_allows = BTreeSet::new();
 
     for id in model.defs() {
@@ -229,6 +231,62 @@ impl Names {
         }
         Kind::Union | Kind::Other => {}
       }
+
+      // Name type parameters as written, checking collisions against the item, fields (for
+      // structs), and earlier type parameters, and adding `non_camel_case_types` allow when needed
+      // (design §6.1, §6.2, §10.2, PG9).
+      if def.type_params().next().is_some() {
+        let mut param_scope = Scope::new();
+        if let Some(item_name) = defs.get(&id) {
+          param_scope.reserve_schema(
+            item_name,
+            format!("the definition `{}`", item_name.original()),
+            def.location(),
+          );
+        }
+        let struct_fields: Option<Vec<MemberId>> = match kind {
+          Kind::Object => Some(def.fields().into_iter().collect()),
+          Kind::InputObject if !is_one_of(model, sources, def) => {
+            Some(def.input_fields().into_iter().collect())
+          }
+          _ => None,
+        };
+        if let Some(field_ids) = struct_fields {
+          for field_id in field_ids {
+            if let Some(field_name) = members.get(&field_id) {
+              param_scope.reserve_schema(
+                field_name,
+                format!("the field `{}`", field_name.original()),
+                model.member(field_id).location(),
+              );
+            }
+          }
+        }
+        for param in def.type_params() {
+          let Some(safe) = SafeIdent::as_written(param.name()) else {
+            collide::no_identifier(
+              cx,
+              param.name(),
+              "type parameter",
+              param.location(),
+              HELP_PARAM,
+            );
+            continue;
+          };
+          if param_scope.claim(
+            cx,
+            &safe,
+            format!("the type parameter `{}`", safe.original()),
+            param.location(),
+            HELP_PARAM,
+          ) {
+            if !is_camel_case(&safe.ident().unraw().to_string()) {
+              camel_allows.insert(id);
+            }
+            type_params.insert((id, param.index()), safe);
+          }
+        }
+      }
     }
 
     Self {
@@ -237,6 +295,7 @@ impl Names {
       defs,
       members,
       variants,
+      type_params,
       camel_allows,
     }
   }
@@ -257,6 +316,12 @@ impl Names {
   #[inline]
   pub(crate) fn variant(&self, id: MemberId) -> Option<&Ident> {
     self.variants.get(&id).map(SafeIdent::ident)
+  }
+
+  /// The Rust name of `def`'s type parameter at `index`, or `None` after a report.
+  #[inline]
+  pub(crate) fn type_param(&self, def: DefId, index: u32) -> Option<&Ident> {
+    self.type_params.get(&(def, index)).map(SafeIdent::ident)
   }
 
   /// The Rust name of `module`, or `None` after a report or for a built-in module.

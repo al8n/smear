@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use smear_compiler::graphqlx::{Def, DefId, Member, Model, Namespace, TyKind};
+use smear_compiler::graphqlx::{Def, DefId, Member, Model, Namespace, TyId, TyKind};
 use syn::parse_quote;
 use vitrina_codegen::{AsStrSpec, CommonOptions, EnumModel, ItemModel, VariantModel, ViewImpl};
 
@@ -11,7 +11,7 @@ use crate::{
   GenCx, Generator, Item, Items,
   docs::rustdoc,
   kinds::{camel_allow_attr, check_implements, deprecated_attr, merge_derives},
-  types::views::unit_enums_derive_copy,
+  types::{Reprs, generics::Generics, position_repr, views::unit_enums_derive_copy},
   walk::{Disposition, Kind},
 };
 
@@ -19,32 +19,109 @@ use crate::{
 pub(crate) const ORDERED_DOC: &str =
   "Ordered by declaration, because a B-tree map or set of this schema keys on it.";
 
-/// Stage 9 (Phase 1A): finds every emitted enum the program writes as the key of a `BTreeMap` or
-/// the member of a `BTreeSet` (design §7.4, T16).
-pub(crate) fn ordered_enums(model: &Model, dispositions: &[Disposition]) -> BTreeSet<DefId> {
+/// Stage 9: finds every emitted enum the program writes as the key of a `BTreeMap` or the member
+/// of a `BTreeSet`, directly or through a B-tree-keyed type parameter (design §7.4, T16, CG6).
+pub(crate) fn ordered_enums(
+  model: &Model,
+  dispositions: &[Disposition],
+  reprs: &Reprs,
+  generics: &Generics,
+) -> BTreeSet<DefId> {
   let mut ordered = BTreeSet::new();
+  let mut mark_if_enum = |ty_id: TyId| {
+    if let TyKind::Named(key_named) = model.ty(ty_id).kind() {
+      let key_def = key_named.def();
+      if matches!(
+        dispositions.get(key_def.get() as usize),
+        Some(Disposition::Emit(Kind::Enum))
+      ) {
+        ordered.insert(key_def);
+      }
+    }
+  };
+
+  // Direct closed instantiations of `BTreeMap` and `BTreeSet`.
   for canonical in ["^::alloc::BTreeMap", "^::alloc::BTreeSet"] {
     let Some(collection_id) = model.lookup(Namespace::Type, canonical) else {
       continue;
     };
     for &ty_id in model.instantiations(collection_id) {
-      let TyKind::Named(named) = model.ty(ty_id).kind() else {
-        continue;
-      };
-      let Some(&key_ty) = named.args().first() else {
-        continue;
-      };
-      if let TyKind::Named(key_named) = model.ty(key_ty).kind() {
-        let key_def = key_named.def();
-        if matches!(
-          dispositions.get(key_def.get() as usize),
-          Some(Disposition::Emit(Kind::Enum))
-        ) {
-          ordered.insert(key_def);
-        }
+      if let TyKind::Named(named) = model.ty(ty_id).kind()
+        && let Some(&key_ty) = named.args().first()
+      {
+        mark_if_enum(key_ty);
       }
     }
   }
+
+  // Closed instantiations of generic definitions whose parameters reach a B-tree key (CG6).
+  for &(def_id, param_idx) in generics.btree_keyed_entries() {
+    for &ty_id in model.instantiations(def_id) {
+      if let TyKind::Named(named) = model.ty(ty_id).kind()
+        && let Some(&arg_ty) = named.args().get(param_idx as usize)
+      {
+        mark_if_enum(arg_ty);
+      }
+    }
+  }
+
+  // Open occurrences inside generic definitions (e.g., `BTreeMap<Color, V>` or `Ranked<Color, V>`)
+  // are not in `Model::instantiations`, so walk emitted fields and type parameter defaults too.
+  for def_id in model.defs() {
+    let Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject))) =
+      dispositions.get(def_id.get() as usize).copied()
+    else {
+      continue;
+    };
+    let def = model.def(def_id);
+    let mut stack: Vec<TyId> = Vec::new();
+    let members = if kind == Kind::InputObject {
+      def.input_fields()
+    } else {
+      def.fields()
+    };
+    for member_id in members {
+      let member = model.member(member_id);
+      if position_repr(model, member).is_some() {
+        continue;
+      }
+      if let Some(expr_id) = member.ty() {
+        stack.push(model.type_expr(expr_id).ty());
+      }
+    }
+    for param in def.type_params() {
+      if let Some(expr_id) = param.default() {
+        stack.push(model.type_expr(expr_id).ty());
+      }
+    }
+    while let Some(ty_id) = stack.pop() {
+      match model.ty(ty_id).kind() {
+        TyKind::List(elem) => stack.push(elem),
+        TyKind::Named(named) => {
+          let target = named.def();
+          if reprs.is_concrete_routed(target) {
+            continue;
+          }
+          if reprs.is_btree(target)
+            && let Some(&key_ty) = named.args().first()
+          {
+            mark_if_enum(key_ty);
+          }
+          for (idx, &arg_ty) in named.args().iter().enumerate() {
+            if generics
+              .btree_keyed_entries()
+              .contains(&(target, idx as u32))
+            {
+              mark_if_enum(arg_ty);
+            }
+            stack.push(arg_ty);
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+
   ordered
 }
 

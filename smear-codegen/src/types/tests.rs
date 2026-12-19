@@ -274,22 +274,21 @@ fn a_width_core_lacks_is_unmapped_until_numo_is_released() {
 }
 
 #[test]
-fn a_position_that_names_an_interface_union_marker_or_generic_is_unsupported() {
+fn a_position_that_names_an_interface_union_or_marker_is_unsupported() {
   let analysis = analyze(&[(
     "schema.graphqlx",
     "interface Node { id: ID }\n\
      interface Mark @marker\n\
      type A { id: ID }\n\
      union U = A\n\
-     type Boxed<T> { x: T }\n\
-     type Query { i: Node  u: U  g: Boxed<Int>  m: Mark }\n",
+     type Query { i: Node  u: U  m: Mark }\n",
   )]);
   let (_, reported) = begin(&analysis, &waive_query_root());
   let unsupported: Vec<_> = reported
     .iter()
     .filter(|d| d.code() == DiagnosticKind::Unsupported.code())
     .collect();
-  assert_eq!(unsupported.len(), 4, "{reported:#?}");
+  assert_eq!(unsupported.len(), 3, "{reported:#?}");
 }
 
 #[test]

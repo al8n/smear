@@ -1,6 +1,8 @@
 //! `@oneOf` input objects as value enums of newtype variants (design §7.5, §7.4).
 
-use smear_compiler::graphqlx::{Def, Diagnostic, Member};
+use std::collections::BTreeSet;
+
+use smear_compiler::graphqlx::{Def, DefId, Diagnostic, Member};
 use syn::parse_quote;
 use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantModel, ViewImpl};
 
@@ -8,6 +10,7 @@ use crate::{
   DiagnosticKind, GenCx, Generator, Item, Items,
   docs::rustdoc,
   kinds::{camel_allow_attr, check_implements, deprecated_attr},
+  rust_type::{Leaf, Lower},
 };
 
 /// The base's `Generator::input_object` implementation for `@oneOf` input objects (design §7.5).
@@ -17,9 +20,14 @@ pub(crate) fn default_one_of<G: Generator + ?Sized>(
   def: Def<'_>,
 ) -> Items {
   check_implements(cx, def, false);
+  crate::types::generics::check_bounds(cx, def);
   let Some(ident) = cx.rust_name(def.id()).cloned() else {
     return Items::new();
   };
+
+  if def.type_params().next().is_some() && !check_generic_one_of(cx, def) {
+    return Items::new();
+  }
 
   let mut model = EnumModel::new(ident)
     .with_vis(parse_quote!(pub))
@@ -27,6 +35,11 @@ pub(crate) fn default_one_of<G: Generator + ?Sized>(
     .with_derives(cx.options().derives().value_enums())
     .with_view_impl(ViewImpl::ByRef)
     .with_item_attr(parse_quote!(#[allow(clippy::large_enum_variant)]));
+
+  let generics = crate::types::generics::build_generics(cx, def);
+  if !generics.params.is_empty() {
+    model.set_generics(generics);
+  }
 
   if let Some(desc) = def.description() {
     model.set_docs(rustdoc(desc.text()));
@@ -96,6 +109,117 @@ pub(crate) fn default_one_of_field<G: Generator + ?Sized>(
   }
 
   Some(variant)
+}
+
+/// Checks design §5.4 / §7.5's two value-enum requirements on a generic `@oneOf`:
+/// 1. every type parameter must be named by at least one variant payload outside `def`'s own
+///    occurrences (otherwise rustc reports E0392);
+/// 2. every bounded parameter's projection (`T::NonNull`) must be named by at least one variant
+///    payload (otherwise built-in derives miss the `T::NonNull` bound).
+fn check_generic_one_of(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> bool {
+  let mut used_params = BTreeSet::new();
+  let mut used_projections = BTreeSet::new();
+  for field_id in def.input_fields() {
+    let Some(rt) = cx.field_type(field_id) else {
+      continue;
+    };
+    let Some(lower) = rt.lower() else {
+      continue;
+    };
+    collect_variant_param_uses(
+      def.id(),
+      lower,
+      false,
+      &mut used_params,
+      &mut used_projections,
+    );
+  }
+
+  let mut ok = true;
+  for param in def.type_params() {
+    if !used_params.contains(&param.index()) {
+      let kind = DiagnosticKind::Unsupported;
+      cx.report(
+        Diagnostic::builder(kind.code(), param.location())
+          .severity(kind.severity())
+          .message(format!(
+            "generic `@oneOf` input object `{}` has type parameter `{}` used by no variant",
+            def.name(),
+            param.name()
+          ))
+          .build(),
+      );
+      ok = false;
+    }
+  }
+  for &bounded_idx in cx.bounded(def.id()).to_vec().iter() {
+    if !used_projections.contains(&bounded_idx) {
+      let at = def
+        .type_params()
+        .nth(bounded_idx as usize)
+        .map_or_else(|| def.location(), |p| p.location());
+      let kind = DiagnosticKind::Unsupported;
+      cx.report(
+        Diagnostic::builder(kind.code(), at)
+          .severity(kind.severity())
+          .message(format!(
+            "generic `@oneOf` input object `{}` bounds a type parameter whose projection is named \
+             by no variant",
+            def.name()
+          ))
+          .build(),
+      );
+      ok = false;
+    }
+  }
+  ok
+}
+
+fn collect_variant_param_uses(
+  owner: DefId,
+  lower: &Lower,
+  inside_self: bool,
+  used_params: &mut BTreeSet<u32>,
+  used_projections: &mut BTreeSet<u32>,
+) {
+  match lower {
+    Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
+      collect_variant_param_uses(owner, inner, inside_self, used_params, used_projections);
+    }
+    Lower::Leaf(leaf) => match leaf {
+      Leaf::Param {
+        def,
+        index,
+        non_null,
+      } if *def == owner => {
+        if !inside_self {
+          used_params.insert(*index);
+        }
+        if *non_null {
+          used_projections.insert(*index);
+        }
+      }
+      Leaf::Map { key, value, .. } => {
+        collect_variant_param_uses(owner, key, inside_self, used_params, used_projections);
+        collect_variant_param_uses(owner, value, inside_self, used_params, used_projections);
+      }
+      Leaf::Set { member, .. } => {
+        collect_variant_param_uses(owner, member, inside_self, used_params, used_projections);
+      }
+      Leaf::Generated { def, args, .. } => {
+        let nested_self = inside_self || *def == owner;
+        for arg in args {
+          collect_variant_param_uses(owner, arg, nested_self, used_params, used_projections);
+        }
+      }
+      Leaf::ExternGeneric { args, .. } => {
+        for arg in args {
+          collect_variant_param_uses(owner, arg, inside_self, used_params, used_projections);
+        }
+      }
+      _ => {}
+    },
+  }
 }
 
 #[cfg(test)]

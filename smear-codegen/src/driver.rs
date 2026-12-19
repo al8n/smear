@@ -27,7 +27,7 @@ use crate::{
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
-  types::{Reprs, recursion::Boxes},
+  types::{Reprs, generics::Generics, recursion::Boxes},
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
 };
@@ -254,6 +254,10 @@ pub(crate) struct Tables {
   names: Names,
   /// Stage 5: the tree.
   tree: Tree,
+  /// Stage 6: the three least fixed points over generic definitions.
+  generics: Generics,
+  /// Stage 7: each type parameter default's Rust type.
+  param_defaults: BTreeMap<(DefId, u32), RustType>,
   /// Stage 7: each field and input field's Rust type (with Stage 8 recursion boxes applied).
   field_types: BTreeMap<MemberId, RustType>,
   /// Stage 8: the fields and `@oneOf` variants marked for recursion boxing.
@@ -320,6 +324,16 @@ impl Tables {
   /// The tree.
   pub(crate) const fn tree(&self) -> &Tree {
     &self.tree
+  }
+
+  /// Stage 6's generic parameter fixed points.
+  pub(crate) const fn generics(&self) -> &Generics {
+    &self.generics
+  }
+
+  /// The Rust type recorded for `def`'s type parameter `index`'s default, if any.
+  pub(crate) fn param_default(&self, def: DefId, index: u32) -> Option<&RustType> {
+    self.param_defaults.get(&(def, index))
   }
 
   /// The Rust name recorded for `def`'s item, or `None` when none was recorded or it was refused.
@@ -449,6 +463,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes.
     let facts = Facts::builtin(tree.tier());
     let reprs = Reprs::read(cx);
+    // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
+    let generics = Generics::build(model, cx.sources(), &dispositions, &reprs);
     let mut tables = Tables {
       rust_attrs,
       facts,
@@ -456,13 +472,16 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       dispositions,
       names,
       tree,
+      generics,
+      param_defaults: BTreeMap::new(),
       field_types: BTreeMap::new(),
       boxes: Boxes::empty(),
       ordered_enums: BTreeSet::new(),
       claims: Claims::empty(),
       ctors: Ctors::empty(),
     };
-    // 7. Each field and input field's `RustType`, through `Generator::rust_type`.
+    // 7. Each type parameter default and field's `RustType`, through `Generator::rust_type`.
+    let mut param_defaults = BTreeMap::new();
     let mut field_types = BTreeMap::new();
     for id in model.defs() {
       let kind = match tables.disposition(id) {
@@ -470,6 +489,25 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         _ => continue,
       };
       let def = model.def(id);
+      for param in def.type_params() {
+        if param.default().is_none() {
+          continue;
+        }
+        let mut gen_cx = GenCx::new(
+          cx,
+          &tables,
+          self.options,
+          Some(def.module()),
+          &self.warnings,
+          &self.unresolved,
+        );
+        if let Some(rust_type) = self
+          .generator
+          .rust_type(&mut gen_cx, Position::TypeParamDefault { def, param })
+        {
+          param_defaults.insert((id, param.index()), rust_type);
+        }
+      }
       let members = if kind == Kind::InputObject {
         def.input_fields()
       } else {
@@ -503,7 +541,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &mut field_types,
     );
     // 9. Enums ordered by declaration because a B-tree collection keys on them.
-    let ordered_enums = enumeration::ordered_enums(model, &tables.dispositions);
+    let ordered_enums =
+      enumeration::ordered_enums(model, &tables.dispositions, &tables.reprs, &tables.generics);
+    tables.param_defaults = param_defaults;
     tables.field_types = field_types;
     tables.boxes = boxes;
     tables.ordered_enums = ordered_enums;

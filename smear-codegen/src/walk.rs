@@ -99,7 +99,7 @@ fn disposition(def: Def<'_>, holders: &[(DefId, MemberId)]) -> Disposition {
   {
     return Disposition::LeftOut(LeftOut::TypeRef);
   }
-  if def.type_params().next().is_some() {
+  if kind == Kind::Enum && def.type_params().next().is_some() {
     return Disposition::Unsupported(Refusal::Generic);
   }
   Disposition::Emit(kind)
