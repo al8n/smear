@@ -128,3 +128,138 @@ fn tilde_fences_and_longer_fences_close_as_commonmark_says() {
     ]
   );
 }
+
+#[test]
+fn quoted_and_list_contained_fences_are_retagged_text() {
+  let quoted = "> ```rust\n> this is not valid rust\n> ```\n> [after]";
+  assert_eq!(
+    rustdoc(quoted),
+    [
+      "> ```text",
+      "> this is not valid rust",
+      "> ```",
+      "> \\[after]",
+    ]
+  );
+
+  // When the blockquote prefix stops without a closing fence, CommonMark closes the fence too.
+  let unclosed_quote = "> ```rust\n> not valid rust\nOutside [link].";
+  assert_eq!(
+    rustdoc(unclosed_quote),
+    ["> ```text", "> not valid rust", "Outside \\[link]."]
+  );
+
+  // List-contained fences (on marker line and on indented continuation line).
+  let bullet = "- ```rust\n  not valid rust\n  ```\n- [item]";
+  assert_eq!(
+    rustdoc(bullet),
+    ["- ```text", "  not valid rust", "  ```", "- \\[item]"]
+  );
+
+  let ordered = "100. Intro\n\n     ```rust\n     not valid rust\n     ```\n\nAfter [x].";
+  assert_eq!(
+    rustdoc(ordered),
+    [
+      "100. Intro",
+      "",
+      "     ```text",
+      "     not valid rust",
+      "     ```",
+      "",
+      "After \\[x].",
+    ]
+  );
+
+  // Indented code block inside a blockquote becomes a quoted text fence.
+  let quoted_indented = ">     fn not_valid(\n>     let [x] = 1;";
+  assert_eq!(
+    rustdoc(quoted_indented),
+    ["> ```text", "> fn not_valid(", "> let [x] = 1;", "> ```"]
+  );
+
+  // Blockquote nested inside a list item.
+  let quote_in_list = "- > ```rust\n  > not valid rust\n  > ```\n- [after]";
+  assert_eq!(
+    rustdoc(quote_in_list),
+    [
+      "- > ```text",
+      "  > not valid rust",
+      "  > ```",
+      "- \\[after]",
+    ]
+  );
+
+  // Indented code block inside a list item (continuation and directly on the marker line).
+  let list_indented = "- Intro\n\n      fn not_valid(\n      let [x] = 1;\n\n  [after]";
+  assert_eq!(
+    rustdoc(list_indented),
+    [
+      "- Intro",
+      "",
+      "  ```text",
+      "  fn not_valid(",
+      "  let [x] = 1;",
+      "  ```",
+      "",
+      "  \\[after]",
+    ]
+  );
+
+  let list_marker_indented = "-     fn not_valid(\n      let [x] = 1;";
+  assert_eq!(
+    rustdoc(list_marker_indented),
+    ["- ```text", "  fn not_valid(", "  let [x] = 1;", "  ```"]
+  );
+}
+
+#[test]
+fn deeply_nested_and_unmatched_brackets_rewrite_iteratively_in_linear_time() {
+  const N: usize = 10_000;
+  let mut nested = String::with_capacity(N * 7 + 1);
+  for _ in 0..N {
+    nested.push('[');
+  }
+  nested.push('a');
+  for _ in 0..N {
+    nested.push_str("](x.y)");
+  }
+
+  let out = std::thread::Builder::new()
+    .name(String::from("docs-nested-labels"))
+    .stack_size(256 * 1024)
+    .spawn(move || rustdoc(&nested))
+    .expect("spawn 256 KiB thread")
+    .join()
+    .expect("rewrote 10,000 nested brackets iteratively without stack overflow");
+
+  assert_eq!(out.len(), 1);
+  let line = &out[0];
+  let mut expected_prefix = String::with_capacity((N - 1) * 2 + 8);
+  for _ in 0..(N - 1) {
+    expected_prefix.push_str("\\[");
+  }
+  expected_prefix.push_str("[a](x.y)");
+  assert!(line.starts_with(&expected_prefix));
+
+  // Unmatched openers, backticks, angle brackets, and unclosed link destinations stay linear.
+  let unmatched_brackets = "[".repeat(N);
+  assert_eq!(rustdoc(&unmatched_brackets)[0], "\\[".repeat(N));
+
+  let unmatched_angles = "<a".repeat(N);
+  assert_eq!(rustdoc(&unmatched_angles)[0], "\\<a".repeat(N));
+
+  let unmatched_dest = format!("{}a{}", "[".repeat(1_000), "](".repeat(1_000));
+  let dest_out = rustdoc(&unmatched_dest);
+  assert_eq!(dest_out.len(), 1);
+  assert!(dest_out[0].starts_with("\\["));
+
+  let repeated_bad_dest = format!("{})", "[a](x ".repeat(5_000));
+  let bad_dest_out = rustdoc(&repeated_bad_dest);
+  assert_eq!(bad_dest_out.len(), 1);
+  assert!(bad_dest_out[0].starts_with("\\[a](x "));
+
+  let trailing_parens_url = format!("https://example.com/{}", ")".repeat(10_000));
+  let url_out = rustdoc(&trailing_parens_url);
+  assert_eq!(url_out.len(), 1);
+  assert!(url_out[0].starts_with("<https://example.com/>"));
+}
