@@ -71,6 +71,7 @@ pub use vitrina_codegen;
 mod base;
 mod code;
 mod cx;
+mod docs;
 mod driver;
 mod facts;
 mod generator;

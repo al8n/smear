@@ -145,8 +145,8 @@ impl Tree {
       let indent = print::INDENT.repeat(depth);
       let mut text = String::new();
       if let Some(description) = view.description() {
-        for line in description.text().lines() {
-          text.push_str(&doc_line(&indent, line));
+        for line in crate::docs::rustdoc(description.text()) {
+          text.push_str(&doc_line(&indent, &line));
         }
       }
       let mut body = String::new();
