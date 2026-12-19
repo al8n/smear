@@ -1126,13 +1126,31 @@ fn definition_defaults_refuse_null_and_replaced_builtin_scalars() {
     );
   }
 
-  // Shadowing `scalar Int = 1` in a sub-module defines a user scalar (not replacing GraphQL's
-  // built-in), so it is accepted with `shadowed-primitive` warning alone.
-  let shadowed = r#"
+  // Declaring `scalar Int = 1` in a sub-module defines a user scalar (not replacing GraphQL's
+  // root built-in), so it is accepted cleanly with its own default.
+  let sub_int = r#"
     mod sub {
       scalar Int = 1
     }
     type Query { x: sub::Int! }
+  "#;
+  let analysis = analyze_text(sub_int);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  assert!(codes(&analysis).is_empty(), "{:?}", codes(&analysis));
+  assert!(
+    analysis
+      .model()
+      .ty(field_ty(analysis.model(), "Query", "x"))
+      .has_default()
+  );
+
+  // Shadowing a GraphQLx primitive in a sub-module defines a user scalar with a
+  // `shadowed-primitive` warning alone, and its own default is accepted.
+  let shadowed = r#"
+    mod sub {
+      scalar i32 = 1
+    }
+    type Query { x: sub::i32! }
   "#;
   let analysis = analyze_text(shadowed);
   assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
@@ -1819,10 +1837,15 @@ fn d9_non_exempt_cells_fire_parameter_typed_default_labelled_at_missing_params()
       "A",
       &["T"],
     ),
-    // Gate S1: generic interface definition default `= A<T> {}`
+    // Gate S1: generic interface definition default `= const { A<T> {} }` and `= A<T>({})`
     (
-      "interface I<T> { x: T! } = A<T> {}\ntype A<T = i32> implements I<T> { x: T! = 0 }\ntype Query { ok: i32 }\n",
-      "A<T> {}",
+      "interface I<T> { x: T! } = const { A<T> {} }\ntype A<T = i32> implements I<T> { x: T! = 0 }\ntype Query { ok: i32 }\n",
+      "const { A<T> {} }",
+      &["T"],
+    ),
+    (
+      "interface I<T> { x: T! } = A<T>({})\ntype A<T = i32> implements I<T> { x: T! = 0 }\ntype Query { ok: i32 }\n",
+      "A<T>({})",
       &["T"],
     ),
     // Gate S1: non-empty generic `@set` definition default
@@ -1893,7 +1916,7 @@ fn d9_valid_defaults_partial_params_and_gate_s1_definition_defaults() {
     }
     interface GI<T = i32> {
       x: T!
-    } = GImpl<T> {}
+    } = const { GImpl<T> {} }
     type GImpl<T = i32> implements GI<T> {
       x: T! = 0
     }
@@ -1990,13 +2013,32 @@ fn d9_misfit_and_missing_default_under_default_type_arguments() {
   );
 
   // Gate S1: generic interface definition default whose impl lacks a default under default type
-  // arguments.
+  // arguments (bare `= A` and typed object `= const { A {} }`).
   let bad_iface_missing = r#"
-    interface I<T = i32> { x: T! } = A
-    type A implements I<i32> { x: i32! }
+    interface I<T = id> { x: T! } = A
+    type A implements I<id> { x: id! }
     type Query { ok: i32 }
   "#;
   let analysis = analyze_text(bad_iface_missing);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
+  let diag = reported(&analysis)[0];
+  assert!(
+    diag
+      .to_string()
+      .contains("under the default type arguments"),
+    "got: {diag}"
+  );
+  assert!(
+    diag.to_string().contains("`A` has no default"),
+    "got: {diag}"
+  );
+
+  let bad_iface_obj_missing = r#"
+    interface I<T = id> { x: T! } = const { A {} }
+    type A implements I<id> { x: id! }
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(bad_iface_obj_missing);
   assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
   let diag = reported(&analysis)[0];
   assert!(

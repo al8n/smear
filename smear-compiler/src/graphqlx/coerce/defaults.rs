@@ -764,8 +764,7 @@ impl Coercion<'_, '_, '_> {
             && let Resolved::Def(target_def) =
               self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
             && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
-            && let Some((_, _, non_null_impl)) =
-              self.check_interface_impl(impl_ty, cur_ty, iface_def)
+            && let Some((_, _, non_null_impl)) = self.check_interface_impl(impl_ty, cur_ty)
           {
             out.push(DefaultNode::Ty(non_null_impl));
           }
@@ -790,7 +789,7 @@ impl Coercion<'_, '_, '_> {
             ast_stack.push((inner, cur_ty));
           } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
             && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-            && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty, iface_def)
+            && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty)
           {
             ast_stack.push((inner, non_null_impl));
           }
@@ -831,7 +830,7 @@ impl Coercion<'_, '_, '_> {
             && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
           {
             self
-              .check_interface_impl(t_ty, cur_ty, iface_def)
+              .check_interface_impl(t_ty, cur_ty)
               .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl))
           } else {
             None
@@ -1112,8 +1111,7 @@ impl Coercion<'_, '_, '_> {
             && let Resolved::Def(target_def) =
               self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
             && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
-            && let Some((obj_def, _, non_null_impl)) =
-              self.check_interface_impl(impl_ty, cur_ty, iface_def)
+            && let Some((obj_def, _, non_null_impl)) = self.check_interface_impl(impl_ty, cur_ty)
           {
             out.push((CycleLink::Def(obj_def), DefaultNode::Ty(non_null_impl)));
           }
@@ -1140,7 +1138,7 @@ impl Coercion<'_, '_, '_> {
             ast_stack.push((inner, cur_ty));
           } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
             && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-            && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty, iface_def)
+            && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty)
           {
             ast_stack.push((inner, non_null_impl));
           }
@@ -1183,7 +1181,7 @@ impl Coercion<'_, '_, '_> {
             && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
           {
             self
-              .check_interface_impl(t_ty, cur_ty, iface_def)
+              .check_interface_impl(t_ty, cur_ty)
               .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl))
           } else {
             None

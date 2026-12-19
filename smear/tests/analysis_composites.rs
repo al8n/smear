@@ -1640,7 +1640,7 @@ fn the_switch_is_judged_at_each_instantiation() {
   let occurrence = at(schema, text, "G<Int>", 0);
   assert_eq!(
     found_of(&off, &PHASE),
-    [(DEFAULT, at(schema, text, "[1]", 0)), (DEFAULT, occurrence)]
+    [(DEFAULT, occurrence), (DEFAULT, at(schema, text, "[1]", 0))]
   );
   assert_eq!(
     labelled(&off, DEFAULT, occurrence),

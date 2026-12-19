@@ -148,29 +148,22 @@ impl Coercion<'_, '_, '_> {
     Some(out)
   }
 
-  /// The nullable form of `ty` (for named types, lists, or params). Preserves the
-  /// nullable-before-non-null invariant.
-  pub(super) fn nullable_of(&mut self, ty: TyId) -> TyId {
-    if !self.builder.ty_non_null(ty) {
-      return ty;
-    }
-    match self.builder.ty_shape(ty) {
-      Some(Shape::Named(def)) => self.nullable(ty, def),
-      Some(Shape::List(element)) => self.builder.intern_list(element, false),
-      Some(Shape::Param(param)) => self.builder.intern_param(param.def(), param.index(), false),
-      Some(Shape::Unresolved) | None => ty,
-    }
-  }
-
   /// Whether `a` and `b` are the same type ignoring their outermost `!`.
-  pub(super) fn same_nullable(&mut self, a: TyId, b: TyId) -> bool {
+  pub(super) fn same_nullable(&self, a: TyId, b: TyId) -> bool {
     if a == b {
       return true;
     }
     if self.builder.ty_non_null(a) == self.builder.ty_non_null(b) {
       return false;
     }
-    self.nullable_of(a) == self.nullable_of(b)
+    match (self.builder.ty_shape(a), self.builder.ty_shape(b)) {
+      (Some(Shape::Named(da)), Some(Shape::Named(db))) => {
+        da == db && self.builder.ty_args(a) == self.builder.ty_args(b)
+      }
+      (Some(Shape::List(ea)), Some(Shape::List(eb))) => ea == eb,
+      (Some(Shape::Param(pa)), Some(Shape::Param(pb))) => pa == pb,
+      _ => false,
+    }
   }
 
   /// Interns the non-null form of `nullable_ty` (which must already be interned nullable).
@@ -780,7 +773,6 @@ impl Coercion<'_, '_, '_> {
     &mut self,
     impl_ty: TyId,
     iface_ty: TyId,
-    iface_def: DefId,
   ) -> Option<(DefId, TyId, TyId)> {
     let Some(Shape::Named(obj_def)) = self.builder.ty_shape(impl_ty) else {
       return None;
@@ -788,8 +780,8 @@ impl Coercion<'_, '_, '_> {
     if self.builder.def_kind(obj_def) != Some(DefKind::Object) {
       return None;
     }
-    let nullable_impl = self.nullable(impl_ty, obj_def);
-    let nullable_iface = self.nullable(iface_ty, iface_def);
+    let nullable_impl = self.builder.intern_nullness(impl_ty, false);
+    let nullable_iface = self.builder.intern_nullness(iface_ty, false);
     let satisfies = self.builder.judge(
       &self.keys,
       nullable_impl,
@@ -803,13 +795,12 @@ impl Coercion<'_, '_, '_> {
     Some((obj_def, nullable_impl, non_null_impl))
   }
 
-  /// Handles `RawKind::Path(row)` against a closed interface `iface_def` (`iface_ty`) in a
+  /// Handles `RawKind::Path(row)` against a closed interface `iface_ty` in a
   /// default-leaning position (`= Impl`, D4/D5) during `make()`.
   pub(super) fn make_interface_path(
     &mut self,
     id: ValueId,
     making: Making,
-    iface_def: DefId,
     iface_ty: TyId,
     row: u32,
   ) {
@@ -867,7 +858,7 @@ impl Coercion<'_, '_, '_> {
       return;
     };
     let Some((obj_def, nullable_impl, non_null_impl)) =
-      self.check_interface_impl(impl_ty, iface_ty, iface_def)
+      self.check_interface_impl(impl_ty, iface_ty)
     else {
       if mode.written() {
         self.report_interface_mismatch(at, impl_ty, iface_ty, mode);
@@ -890,12 +881,11 @@ impl Coercion<'_, '_, '_> {
     self.builder.set_variant(id, nullable_impl, None, None);
   }
 
-  /// Counts and judges `RawKind::Path(row)` against a closed interface `iface_def` (`iface_ty`)
+  /// Counts and judges `RawKind::Path(row)` against a closed interface `iface_ty`
   /// inside `count_node()`. The caller has already added 1 row for `node` and checked `judged`.
   pub(super) fn count_interface_path(
     &mut self,
     row: u32,
-    iface_def: DefId,
     iface_ty: TyId,
     tree: RawTree,
     charged: bool,
@@ -919,8 +909,7 @@ impl Coercion<'_, '_, '_> {
       self.misfit();
       return Ok(());
     };
-    let Some((obj_def, _, non_null_impl)) = self.check_interface_impl(impl_ty, iface_ty, iface_def)
-    else {
+    let Some((obj_def, _, non_null_impl)) = self.check_interface_impl(impl_ty, iface_ty) else {
       self.misfit();
       return Ok(());
     };
@@ -1148,8 +1137,7 @@ impl Coercion<'_, '_, '_> {
       && let Some(Shape::Named(iface_def)) = self.builder.ty_shape(expected_ty)
       && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
     {
-      if let Some((_, nullable_impl, non_null_impl)) =
-        self.check_interface_impl(t_ty, expected_ty, iface_def)
+      if let Some((_, nullable_impl, non_null_impl)) = self.check_interface_impl(t_ty, expected_ty)
       {
         let variant_id = self.push(at, mode, node);
         self.builder.set_value_ty(variant_id, expected_ty);
@@ -1491,7 +1479,7 @@ impl Coercion<'_, '_, '_> {
       && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
     {
       if let Some((obj_def, nullable_impl, non_null_impl)) =
-        self.check_interface_impl(t_ty, expected_ty, iface_def)
+        self.check_interface_impl(t_ty, expected_ty)
       {
         let variant_id = self.push(at, mode, node);
         self.builder.set_value_ty(variant_id, expected_ty);
@@ -1642,7 +1630,7 @@ impl Coercion<'_, '_, '_> {
     if leans
       && let Some(Shape::Named(iface_def)) = self.builder.ty_shape(expected_ty)
       && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-      && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, expected_ty, iface_def)
+      && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, expected_ty)
     {
       // Variant row + inner value row(s).
       self.add_rows(1, charged)?;
@@ -1771,8 +1759,7 @@ impl Coercion<'_, '_, '_> {
     if leans
       && let Some(Shape::Named(iface_def)) = self.builder.ty_shape(expected_ty)
       && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-      && let Some((obj_def, _, non_null_impl)) =
-        self.check_interface_impl(t_ty, expected_ty, iface_def)
+      && let Some((obj_def, _, non_null_impl)) = self.check_interface_impl(t_ty, expected_ty)
     {
       // Variant row + inner Object row.
       self.add_rows(2, charged)?;

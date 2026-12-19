@@ -637,7 +637,7 @@ fn a_null_for_an_argument_a_collections_element_makes_required_derives_nothing()
 /// pruning that follows open types alone.
 #[test]
 fn a_closed_instantiation_a_default_fills_is_derived() {
-  let text = "type Query {\n  f(d: D<String>): Int\n}\ninput Edge<N> {\n  v: N = \"s\"\n}\n\
+  let text = "type Query {\n  f(d: D<String>): Int\n}\ninput Edge<N = String> {\n  v: N = \"s\"\n}\n\
               input Conn<A, B, E = Edge<A>> {\n  b: B\n  e: E\n}\n\
               input D<T> {\n  c: Conn<Int, T>\n}\n";
   let analysis = analyze_text(text, &Limits::new());

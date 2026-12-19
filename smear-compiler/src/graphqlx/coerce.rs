@@ -1390,8 +1390,8 @@ enum Base {
   Enum(DefId),
   /// This input object (or output object in a default-leaning position).
   Object(DefId),
-  /// This interface in a default-leaning position (`= Impl` or `Impl { … }`).
-  Interface(DefId),
+  /// An interface in a default-leaning position (`= Impl` or `Impl { … }`).
+  Interface,
   /// A set of this element.
   Set(TyId),
   /// A map from this key to this value.
@@ -2245,8 +2245,7 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// The nullable form of `ty`, a named type of `def`: itself when it is nullable; otherwise
   /// found off its arguments the first time it is asked, once for each distinct non-null type,
-  /// and remembered by its id. A named type's nullable form is interned before its non-null one,
-  /// so it is found.
+  /// and remembered by its id when already interned.
   fn nullable(&mut self, ty: TyId, def: DefId) -> TyId {
     if !self.builder.ty_non_null(ty) {
       return ty;
@@ -2255,11 +2254,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       return found;
     }
     let builder: &ModelBuilder = &*self.builder;
-    let found = builder
-      .find_named(def, builder.ty_args(ty), false)
-      .unwrap_or(ty);
-    self.nullables.insert(ty, found);
-    found
+    if let Some(found) = builder.find_named(def, builder.ty_args(ty), false) {
+      self.nullables.insert(ty, found);
+      return found;
+    }
+    ty
   }
 
   /// Lists what the contributions of each generic definition that the orphan rule refuses write,
@@ -3273,6 +3272,9 @@ impl<'p> Coercion<'_, 'p, '_> {
       return None;
     }
     let owner = self.raw.trees.get(tree as usize).and_then(|t| t.owner)?;
+    if self.builder.type_param_count(owner) == 0 {
+      return None;
+    }
     let (env_ty, env_def) = env?;
     if env_def != owner {
       return None;
@@ -3883,7 +3885,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           frame.fits = false;
         }
       }
-      Class::Leaf(Base::Interface(iface_def)) => {
+      Class::Leaf(Base::Interface) => {
         if judged {
           if let (RawKind::Path(row), Some(iface_ty)) = (raw.kind, ty)
             && let Some(tree) = self
@@ -3891,7 +3893,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               .last()
               .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied())
           {
-            self.count_interface_path(row, iface_def, iface_ty, tree, charged, root_default)?;
+            self.count_interface_path(row, iface_ty, tree, charged, root_default)?;
           } else {
             self.misfit();
           }
@@ -5128,9 +5130,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
       }
       Class::Object(ObjectClass { def, first }) => self.object(id, making, def, first),
-      Class::Leaf(Base::Interface(iface_def)) => {
+      Class::Leaf(Base::Interface) => {
         if let (RawKind::Path(row), Some(iface_ty)) = (raw.kind, ty) {
-          self.make_interface_path(id, making, iface_def, iface_ty, row);
+          self.make_interface_path(id, making, iface_ty, row);
         } else {
           self.path(id, raw.kind);
           self.refuse(
@@ -6138,7 +6140,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       DefKind::Enum => Some(Base::Enum(def)),
       DefKind::InputObject => Some(Base::Object(def)),
       DefKind::Object if leans => Some(Base::Object(def)),
-      DefKind::Interface if leans => Some(Base::Interface(def)),
+      DefKind::Interface if leans => Some(Base::Interface),
       DefKind::Scalar => Some(Base::Kept),
       DefKind::Object
       | DefKind::Interface
