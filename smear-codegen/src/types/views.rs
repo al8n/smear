@@ -37,7 +37,7 @@ pub(crate) fn classify(
   match lower {
     Lower::Option(inner_ty, inner) => {
       let (_, inner_views, inner_copy, _) = classify(model, facts, tree, options, inner_ty, inner);
-      let (get_view, mut_view) = if matches!(inner.as_ref(), Lower::Box(_, _)) {
+      let (get_view, mut_view) = if matches!(inner.as_ref(), Lower::Box(_)) {
         (
           RoleView::new(ViewSpec::Trait, true),
           RoleView::new(ViewSpec::Trait, true),
@@ -65,7 +65,7 @@ pub(crate) fn classify(
       )
     }
 
-    Lower::Box(_, _) => (
+    Lower::Box(_) => (
       Shape::Plain,
       [
         RoleView::new(ViewSpec::Trait, true),

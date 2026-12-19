@@ -1,0 +1,467 @@
+use quote::ToTokens;
+use smear_compiler::graphqlx::{DefId, MemberId, Model, Namespace, schema};
+use syn::{Expr, ImplItem, Item, parse_quote};
+use tokora::diagnostic::Diagnose;
+
+use crate::{
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Position, RustType,
+  test_support::{analyze, analyze_with_base, generate, generate_with, walk},
+};
+
+fn waive_query_root() -> CodegenOptions {
+  CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+}
+
+fn generate_text(text: &str, options: &CodegenOptions) -> String {
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], options);
+  let output = generate(&analysis, options);
+  output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()))
+    .to_owned()
+}
+
+fn compact(text: &str) -> String {
+  let file: syn::File = syn::parse_file(text).expect("valid Rust");
+  file.to_token_stream().to_string().replace(' ', "")
+}
+
+fn compact_expr(expr: Expr) -> String {
+  expr.to_token_stream().to_string().replace(' ', "")
+}
+
+fn app_items(file: &syn::File) -> &[Item] {
+  file
+    .items
+    .iter()
+    .find_map(|item| match item {
+      Item::Mod(m) if m.ident == "app" => m.content.as_ref().map(|(_, items)| items.as_slice()),
+      _ => None,
+    })
+    .expect("`pub mod app`")
+}
+
+fn new_is_const(items: &[Item], name: &str) -> bool {
+  items
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == name =>
+      {
+        Some(imp.items.iter().filter_map(|m| match m {
+          ImplItem::Fn(f) if f.sig.ident == "new" => Some(f.sig.constness.is_some()),
+          _ => None,
+        }))
+      }
+      _ => None,
+    })
+    .flatten()
+    .next()
+    .unwrap_or_else(|| panic!("`{name}::new` not found"))
+}
+
+fn field_default_loc(model: &Model, owner: &str, name: &str) -> tokora::diagnostic::Location {
+  let def: DefId = model
+    .lookup(Namespace::Type, owner)
+    .unwrap_or_else(|| panic!("no `{owner}`"));
+  let member: MemberId = model
+    .def(def)
+    .input_fields()
+    .into_iter()
+    .find(|&id| model.member(id).name() == name)
+    .unwrap_or_else(|| panic!("no `{owner}.{name}`"));
+  model
+    .value(model.member(member).default().expect("default"))
+    .location()
+}
+
+#[test]
+fn null_is_none() {
+  let out = generate_text("input A { x: Int = null }\n", &waive_query_root());
+  assert!(
+    compact(&out).contains(&compact_expr(parse_quote!(::core::option::Option::None))),
+    "{out}"
+  );
+  let parsed = syn::parse_file(&out).unwrap();
+  assert!(new_is_const(app_items(&parsed), "A"));
+}
+
+#[test]
+fn an_id_integer_becomes_its_digits() {
+  let out = generate_text("input A { id: ID! = 7 }\n", &waive_query_root());
+  assert!(
+    compact(&out).contains(&compact_expr(parse_quote!(
+      <::packvec::Utf8Bytes>::from_static("7")
+    ))),
+    "{out}"
+  );
+  let parsed = syn::parse_file(&out).unwrap();
+  assert!(new_is_const(app_items(&parsed), "A"));
+}
+
+#[test]
+fn strings_and_bytes_are_static() {
+  let out = generate_text(
+    "input A {\n\
+       s: String! = \"a\\\"b\"\n\
+       b: bytes! = [0, 255]\n\
+     }\n",
+    &waive_query_root(),
+  );
+  let c = compact(&out);
+  assert!(
+    c.contains(&compact_expr(parse_quote!(
+      <::packvec::Utf8Bytes>::from_static("a\"b")
+    ))),
+    "{out}"
+  );
+  assert!(
+    c.contains(&compact_expr(parse_quote!(
+      <::packvec::Bytes>::from_static(b"\x00\xff")
+    ))),
+    "{out}"
+  );
+  let parsed = syn::parse_file(&out).unwrap();
+  assert!(new_is_const(app_items(&parsed), "A"));
+}
+
+#[test]
+fn an_enum_value_is_its_variant_path_and_a_deprecated_one_is_allowed() {
+  let out = generate_text(
+    "enum Color {\n\
+       RED\n\
+       OLD @deprecated(reason: \"use RED\")\n\
+     }\n\
+     input Paint {\n\
+       fresh: Color! = RED\n\
+       legacy: Color! = OLD\n\
+     }\n",
+    &waive_query_root(),
+  );
+  let c = compact(&out);
+  assert!(
+    c.contains(&compact_expr(parse_quote!(super::app::Color::Red))),
+    "{out}"
+  );
+  assert!(
+    c.contains(&compact_expr(parse_quote!({
+      #[allow(deprecated)]
+      let value = super::app::Color::Old;
+      value
+    }))),
+    "{out}"
+  );
+  let parsed = syn::parse_file(&out).unwrap();
+  assert!(new_is_const(app_items(&parsed), "Paint"));
+}
+
+#[test]
+fn lists_sets_and_maps() {
+  let out = generate_text(
+    "input EmptyConst {\n\
+       xs: [Int!]! = []\n\
+       s: BTreeSet<string>! = set!{}\n\
+       m: BTreeMap<string, Int>! = map!{}\n\
+     }\n\
+     input NonConst {\n\
+       xs: [Int!]! = [1]\n\
+       hs: HashSet<string>! = set!{}\n\
+       hm: HashMap<string, Int>! = map!{\"a\" => null}\n\
+     }\n",
+    &waive_query_root(),
+  );
+  let c = compact(&out);
+  assert!(c.contains(&compact_expr(parse_quote!(::std::vec::Vec::new()))));
+  assert!(c.contains(&compact_expr(parse_quote!(
+    ::std::collections::BTreeSet::new()
+  ))));
+  assert!(c.contains(&compact_expr(parse_quote!(
+    ::std::collections::BTreeMap::new()
+  ))));
+  assert!(c.contains(&compact_expr(parse_quote!(::std::vec![1i32]))));
+  assert!(c.contains(&compact_expr(parse_quote!(
+    ::core::default::Default::default()
+  ))));
+  assert!(
+    c.contains(&compact_expr(parse_quote!(
+      ::core::iter::FromIterator::from_iter([(
+        <::packvec::Utf8Bytes>::from_static("a"),
+        ::core::option::Option::None
+      )])
+    ))),
+    "{out}"
+  );
+
+  let parsed = syn::parse_file(&out).unwrap();
+  let items = app_items(&parsed);
+  assert!(new_is_const(items, "EmptyConst"));
+  assert!(!new_is_const(items, "NonConst"));
+}
+
+#[test]
+fn an_input_object_is_new_then_builders() {
+  let out = generate_text(
+    "use ^::codegen::rust\n\
+     input P {\n\
+       a: Int = 3\n\
+       b: Int!\n\
+       c: Int\n\
+       e: Int = 5 @rust(default: \"::core::option::Option::Some(7i32)\")\n\
+       old: Int @deprecated(reason: \"old\")\n\
+     }\n\
+     input Q {\n\
+       p: P! = { b: 1, c: null }\n\
+       q: P! = { b: 2, old: 9 }\n\
+     }\n",
+    &waive_query_root(),
+  );
+  let c = compact(&out);
+  assert!(
+    c.contains(&compact_expr(parse_quote!(
+      super::app::P::new(1i32)
+        .maybe_with_c(::core::option::Option::None)
+        .with_e(5i32)
+    ))),
+    "{out}"
+  );
+  // T9: setting a deprecated field via `with_old` wraps the call in `#[allow(deprecated)]`.
+  assert!(
+    c.contains(&compact_expr(parse_quote!({
+      #[allow(deprecated)]
+      let value = super::app::P::new(2i32).with_e(5i32).with_old(9i32);
+      value
+    }))),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_one_of_value_is_its_variant_and_a_boxed_one_is_not_const() {
+  let out = generate_text(
+    "input Pick @oneOf { id: ID  name: String }\n\
+     input Filter @oneOf { not: Filter  eq: String }\n\
+     input A { p: Pick! = { id: \"7\" } }\n\
+     input B { f: Filter! = { not: { eq: \"x\" } } }\n",
+    &waive_query_root(),
+  );
+  let c = compact(&out);
+  assert!(
+    c.contains(&compact_expr(parse_quote!(super::app::Pick::Id(
+      <::packvec::Utf8Bytes>::from_static("7")
+    )))),
+    "{out}"
+  );
+  assert!(
+    c.contains(&compact_expr(parse_quote!(super::app::Filter::Not(
+      ::std::boxed::Box::new(super::app::Filter::Eq(<::packvec::Utf8Bytes>::from_static(
+        "x"
+      )))
+    )))),
+    "{out}"
+  );
+  let parsed = syn::parse_file(&out).unwrap();
+  let items = app_items(&parsed);
+  assert!(new_is_const(items, "A"));
+  assert!(!new_is_const(items, "B"));
+}
+
+#[test]
+fn a_value_needing_a_dropped_builder_is_unlowered() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "input P {\n\
+       a: Int\n\
+       with_a: Int\n\
+     }\n\
+     input Q { p: P! = { a: 1 } }\n",
+  )]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(output.file().is_none());
+  assert!(
+    output
+      .diagnostics()
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::UnloweredValue.code()),
+    "{:#?}",
+    output.diagnostics()
+  );
+}
+
+#[test]
+fn a_custom_scalars_literal_is_unlowered_until_part_2() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "scalar Date @extern(lang: \"rust\", type: \"crate::Date\")\n\
+     input Q { d: Date! = \"2026-01-01\" }\n",
+  )]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(output.file().is_none());
+  let unlowered: Vec<_> = output
+    .diagnostics()
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::UnloweredValue.code())
+    .collect();
+  assert_eq!(unlowered.len(), 1, "{:#?}", output.diagnostics());
+  let help = unlowered[0].help().expect("help");
+  assert!(help.contains("@rust(literal:"), "{help}");
+  assert!(help.contains("@rust(default:"), "{help}");
+}
+
+#[test]
+fn a_route_types_literal_constructor_lowers_the_text() {
+  let out = generate_text(
+    "enum Color { RED }\n\
+     schema @repr(for: string, lang: \"rust\", type: \"String\")\n\
+            @repr(for: Color, lang: \"rust\", type: \"String\") {\n\
+       query: Query\n\
+     }\n\
+     type Query { ok: Int }\n\
+     input Opts {\n\
+       text: String! = \"x\"\n\
+       color: Color! = RED\n\
+     }\n",
+    &CodegenOptions::new(),
+  );
+  let c = compact(&out);
+  assert!(
+    c.contains(&compact_expr(parse_quote!(::std::string::String::from(
+      "x"
+    )))),
+    "{out}"
+  );
+  assert!(
+    c.contains(&compact_expr(parse_quote!(::std::string::String::from(
+      "RED"
+    )))),
+    "{out}"
+  );
+  let parsed = syn::parse_file(&out).unwrap();
+  assert!(!new_is_const(app_items(&parsed), "Opts"));
+}
+
+#[test]
+fn a_value_its_primitive_cannot_hold_is_unlowered() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "input Bad {\n\
+       a: Int! = 300 @repr(lang: \"rust\", type: \"u8\")\n\
+       b: Int! = -1 @repr(lang: \"rust\", type: \"u32\")\n\
+       c: Float! = 1e300 @repr(lang: \"rust\", type: \"f32\")\n\
+     }\n",
+  )]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(output.file().is_none());
+  let model = analysis.model();
+  for field in ["a", "b", "c"] {
+    let loc = field_default_loc(model, "^::app::Bad", field);
+    assert!(
+      output
+        .diagnostics()
+        .iter()
+        .any(|d| d.code() == DiagnosticKind::UnloweredValue.code() && d.primary() == loc),
+      "expected unlowered-value for {field}: {:#?}",
+      output.diagnostics()
+    );
+  }
+}
+
+struct ArcStrOverride {
+  options: CodegenOptions,
+}
+
+impl Generator for ArcStrOverride {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.options
+  }
+
+  fn rust_type(&self, cx: &mut GenCx<'_, '_>, at: Position<'_>) -> Option<RustType> {
+    let mut rt = cx.default_rust_type(self, at)?;
+    rt.set_ty(parse_quote!(::std::sync::Arc<str>));
+    Some(rt)
+  }
+}
+
+#[test]
+fn a_default_at_an_overrides_type_is_unlowered() {
+  let analysis = analyze(&[("schema.graphqlx", "input Q { s: String! = \"x\" }\n")]);
+  let output = generate_with(
+    &ArcStrOverride {
+      options: waive_query_root(),
+    },
+    &analysis,
+  );
+  assert!(output.file().is_none());
+  assert!(
+    output
+      .diagnostics()
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::UnloweredValue.code()),
+    "{:#?}",
+    output.diagnostics()
+  );
+}
+
+#[test]
+fn a_waived_invalid_default_value_is_unresolved() {
+  // `invalid-default-value` is denied in precondition since the 2026-12-18 delta; walk directly
+  // to verify the lowering reports `unresolved` without panicking on `ValueKind::Unresolved`.
+  let analysis = analyze(&[("schema.graphqlx", "input Q { n: Int = \"not_an_int\" }\n")]);
+  let reported = walk(&analysis, &waive_query_root());
+  assert!(
+    reported
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::Unresolved.code()),
+    "{reported:#?}"
+  );
+}
+
+#[test]
+fn a_deep_chain_of_filled_defaults_lowers_in_constant_depth() {
+  const DEPTH: usize = 1_000;
+  let mut schema = String::new();
+  for level in 0..DEPTH - 1 {
+    schema.push_str(&format!(
+      "input I{level} {{ next: I{} = {{}} }}\n",
+      level + 1
+    ));
+  }
+  schema.push_str(&format!("input I{} {{ x: Int = 1 }}\n", DEPTH - 1));
+
+  // Analyzed on the test's own thread, generated on a 256 KiB stack (Review Focus 3, PG4).
+  let analysis = analyze(&[("schema.graphqlx", &schema)]);
+  let options = waive_query_root();
+  let file_text = std::thread::Builder::new()
+    .stack_size(256 * 1024)
+    .spawn(move || {
+      let output = generate(&analysis, &options);
+      output
+        .file()
+        .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()))
+        .to_owned()
+    })
+    .expect("spawn 256 KiB stack thread")
+    .join()
+    .expect("deep chain lowered without stack overflow");
+
+  let c = compact(&file_text);
+  assert!(
+    c.contains(&compact_expr(parse_quote!(::core::option::Option::Some(
+      super::app::I1::new()
+    )))),
+    "I0::new must call I1::new() without nesting"
+  );
+  assert!(
+    !c.contains("with_next"),
+    "filled defaults must not emit nested `with_next` chains"
+  );
+  let parsed = syn::parse_file(&file_text).expect("valid Rust");
+  let items = app_items(&parsed);
+  for level in [0, 1, DEPTH / 2, DEPTH - 2, DEPTH - 1] {
+    assert!(
+      new_is_const(items, &format!("I{level}")),
+      "I{level}::new must be const"
+    );
+  }
+}

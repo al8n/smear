@@ -107,10 +107,6 @@ pub(crate) struct TypeKey(String);
 
 impl TypeKey {
   /// The normalized spelling of the key.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C4 and D2 inspect canonical key spellings")
-  )]
   #[inline]
   pub(crate) fn as_str(&self) -> &str {
     &self.0

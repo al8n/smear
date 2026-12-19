@@ -27,10 +27,6 @@ pub(crate) enum Heap {
   /// `Box`.
   Box,
   /// `vec!` macro path.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C4 lowers non-empty list values")
-  )]
   VecMacro,
   /// `BTreeMap`.
   BTreeMap,

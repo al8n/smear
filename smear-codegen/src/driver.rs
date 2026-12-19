@@ -23,7 +23,7 @@ use crate::{
   TypeInfo,
   base::{self, Lookups, RustAttrs},
   facts::Facts,
-  kinds::{enumeration, families::Claims},
+  kinds::{ctor::Ctors, enumeration, families::Claims},
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
@@ -262,6 +262,8 @@ pub(crate) struct Tables {
   ordered_enums: BTreeSet<DefId>,
   /// Stage 10: method plans after intra-item name claims.
   claims: Claims,
+  /// Precomputed `new` constness across all emitted non-`@oneOf` structs (plan §1 row 21).
+  ctors: Ctors,
 }
 
 impl Tables {
@@ -308,6 +310,11 @@ impl Tables {
   /// Stage 10's finalized field and variant plans after method-name claims.
   pub(crate) const fn claims(&self) -> &Claims {
     &self.claims
+  }
+
+  /// Precomputed `new` constructor constness across emitted structs.
+  pub(crate) const fn ctors(&self) -> &Ctors {
+    &self.ctors
   }
 
   /// The tree.
@@ -453,6 +460,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       boxes: Boxes::empty(),
       ordered_enums: BTreeSet::new(),
       claims: Claims::empty(),
+      ctors: Ctors::empty(),
     };
     // 7. Each field and input field's `RustType`, through `Generator::rust_type`.
     let mut field_types = BTreeMap::new();
@@ -509,6 +517,15 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       self.generator,
     );
     tables.claims = claims;
+    tables.ctors = Ctors::build(
+      cx.model(),
+      cx.sources(),
+      &tables.dispositions,
+      &tables.rust_attrs,
+      &tables.facts,
+      &tables.field_types,
+      &tables.claims,
+    );
     self.tables = Some(tables);
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
     self.file = None;

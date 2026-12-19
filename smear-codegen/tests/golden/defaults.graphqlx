@@ -1,0 +1,47 @@
+use ^::codegen::rust
+
+enum Color {
+  RED
+  OLD @deprecated(reason: "use RED")
+}
+
+input Pick @oneOf {
+  id: ID
+  name: String
+}
+
+input Filter @oneOf {
+  not: Filter
+  eq: String
+}
+
+input P {
+  a: Int = 3
+  b: Int!
+  c: Int
+  e: Int = 5 @rust(default: "::core::option::Option::Some(7i32)")
+}
+
+input ConstDefaults {
+  i: Int! = 10
+  nz: NonZeroU32! = 5
+  f: f32! = 0.1
+  id: ID! = 7
+  s: String! = "hi"
+  b: bytes! = [0, 255]
+  c: Color! = RED
+  old: Color! = OLD
+  emptyList: [Int!]! = []
+  emptySet: BTreeSet<string>! = set!{}
+  emptyMap: BTreeMap<string, Int>! = map!{}
+  pick: Pick! = { id: "7" }
+  opt: Int = null
+}
+
+input NonConstDefaults {
+  xs: [Int!]! = [1]
+  m: HashMap<string, Int>! = map!{"a" => null}
+  p: P! = { b: 1, c: null }
+  f: Filter! = { not: { eq: "x" } }
+  stdStr: String! = "x" @repr(lang: "rust", type: "String")
+}

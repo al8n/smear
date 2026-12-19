@@ -24,7 +24,7 @@ pub(crate) fn wrap_option(inner_ty: Type, inner: Lower) -> (Type, Lower) {
 /// Wraps `(inner_ty, inner)` in `#box_path<…>`.
 pub(crate) fn wrap_box(box_path: &Path, inner_ty: Type, inner: Lower) -> (Type, Lower) {
   let ty = parse_quote!(#box_path<#inner_ty>);
-  (ty, Lower::Box(inner_ty, Box::new(inner)))
+  (ty, Lower::Box(Box::new(inner)))
 }
 
 /// Wraps `(elem_ty, elem)` in `#vec_path<…>`.
@@ -42,7 +42,7 @@ pub(crate) fn holds_of(model: &Model, lower: &Lower) -> Vec<DefId> {
   while let Some(current) = stack.pop() {
     match current {
       Lower::Option(_, inner) => stack.push(inner),
-      Lower::Box(_, _) | Lower::Vec(_, _) => {}
+      Lower::Box(_) | Lower::Vec(_, _) => {}
       Lower::Leaf(Leaf::Generated { def }) => {
         if matches!(
           model.def(*def).kind(),

@@ -35,10 +35,6 @@ impl FieldPlan {
   }
 
   /// Whether `family` is enabled and `const` on this field.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "tests and C2b query per-family constness")
-  )]
   pub(crate) fn is_const(&self, family: Family) -> bool {
     self
       .enabled

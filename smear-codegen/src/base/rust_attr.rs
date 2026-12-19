@@ -74,7 +74,6 @@ impl RustAttrs {
   }
 
   /// The expression `@rust(default:)` gives the field or input field `member`.
-  #[cfg_attr(not(test), expect(dead_code, reason = "C4 reads the defaults"))]
   pub(crate) fn default(&self, member: MemberId) -> Option<&Expr> {
     self.defaults.get(&member).map(|(expr, _)| expr)
   }

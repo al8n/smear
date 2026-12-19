@@ -227,3 +227,32 @@ fn one_of() {
     assert_eq!(variants, ["Not", "Eq"]);
   });
 }
+
+#[test]
+fn defaults() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("defaults", options, |file| {
+    let items = app_module(file);
+    let find_new = |struct_name: &str| {
+      items
+        .iter()
+        .filter_map(|item| match item {
+          syn::Item::Impl(imp)
+            if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == struct_name =>
+          {
+            Some(imp.items.iter().filter_map(|m| match m {
+              syn::ImplItem::Fn(f) if f.sig.ident == "new" => Some(f),
+              _ => None,
+            }))
+          }
+          _ => None,
+        })
+        .flatten()
+        .next()
+        .unwrap_or_else(|| panic!("`{struct_name}::new`"))
+    };
+    assert!(find_new("ConstDefaults").sig.constness.is_some());
+    assert!(find_new("NonConstDefaults").sig.constness.is_none());
+    assert!(find_new("P").sig.constness.is_none());
+  });
+}

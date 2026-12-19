@@ -5,6 +5,7 @@ use syn::{Attribute, Path, ext::IdentExt, parse_quote};
 
 use crate::{DiagnosticKind, GenCx};
 
+pub(crate) mod ctor;
 pub(crate) mod enumeration;
 pub(crate) mod families;
 pub(crate) mod object;
@@ -93,10 +94,6 @@ pub(crate) fn deprecated_attr(model: &Model, member: Member<'_>) -> Option<Attri
 }
 
 /// Whether `member` carries GraphQL's `@deprecated` directive.
-#[cfg_attr(
-  not(test),
-  expect(dead_code, reason = "C4 checks deprecated members when lowering")
-)]
 pub(crate) fn is_deprecated(model: &Model, member: Member<'_>) -> bool {
   let deprecated = model.builtins().deprecated();
   member

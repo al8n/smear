@@ -87,5 +87,6 @@ mod safe_ident;
 mod test_support;
 mod tree;
 mod types;
+mod values;
 mod waivers;
 mod walk;

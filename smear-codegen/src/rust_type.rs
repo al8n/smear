@@ -280,39 +280,11 @@ pub(crate) enum Leaf {
   /// `char`.
   Char,
   /// `f32` or `f64`.
-  Float(
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "C4 reads the float width when lowering")
-    )]
-    FloatWidth,
-  ),
+  Float(FloatWidth),
   /// Native integer `iN` or `uN` (`N` in `{8, 16, 32, 64, 128}`).
-  Int {
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "C4 reads integer signedness when lowering")
-    )]
-    signed: bool,
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "C4 reads integer width when lowering")
-    )]
-    width: u32,
-  },
+  Int { signed: bool, width: u32 },
   /// `::core::num::NonZero<iN | uN>` of a native width.
-  NonZero {
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "C4 reads NonZero signedness when lowering")
-    )]
-    signed: bool,
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "C4 reads NonZero width when lowering")
-    )]
-    width: u32,
-  },
+  NonZero { signed: bool, width: u32 },
   /// `string` (`::packvec::Utf8Bytes`).
   String,
   /// `id` (`::packvec::Utf8Bytes`).
@@ -321,26 +293,15 @@ pub(crate) enum Leaf {
   Bytes,
   /// Built-in map (`BTreeMap` or `HashMap`), with its mapped key and value types.
   Map {
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "C4 reads map kind when lowering")
-    )]
     kind: MapKind,
-    #[cfg_attr(not(test), expect(dead_code, reason = "C4 reads map key lowering"))]
     key: Box<Lower>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "C4 reads map value lowering"))]
     value: Box<Lower>,
     key_ty: Type,
     value_ty: Type,
   },
   /// Built-in set (`BTreeSet` or `HashSet`), with its mapped member type.
   Set {
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "C4 reads set kind when lowering")
-    )]
     kind: SetKind,
-    #[cfg_attr(not(test), expect(dead_code, reason = "C4 reads set member lowering"))]
     member: Box<Lower>,
     member_ty: Type,
   },
@@ -365,24 +326,10 @@ pub(crate) enum Leaf {
 pub(crate) enum Lower {
   /// `::core::option::Option<T>`, holding the inner type and its lowering.
   Option(Type, Box<Lower>),
-  /// `::std::boxed::Box<T>` or `::alloc::boxed::Box<T>`, holding the inner type and its lowering.
-  Box(
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "C4 reads the boxed inner type when lowering")
-    )]
-    Type,
-    #[cfg_attr(
-      not(test),
-      expect(dead_code, reason = "C4 lowers the value inside the box")
-    )]
-    Box<Lower>,
-  ),
+  /// `::std::boxed::Box<T>` or `::alloc::boxed::Box<T>`, holding its inner lowering.
+  Box(Box<Lower>),
   /// `::std::vec::Vec<T>` or `::alloc::vec::Vec<T>`, holding the element type and its lowering.
-  Vec(
-    Type,
-    #[cfg_attr(not(test), expect(dead_code, reason = "C4 lowers each list element"))] Box<Lower>,
-  ),
+  Vec(Type, Box<Lower>),
   /// A leaf type from design §5.1 or §5.2.
   Leaf(Leaf),
 }

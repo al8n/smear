@@ -3,16 +3,17 @@
 use smear_compiler::graphqlx::{Def, IdRange, Member, MemberId};
 use syn::parse_quote;
 use vitrina_codegen::{
-  ClearSpec, CommonOptions, Families, Family, FieldIdent, FieldModel, FieldShape, GetterSpec,
-  IntoSpec, ItemModel, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec,
-  SetIfSpec, SetterSpec, StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecShape,
-  ViewImpl, WithIfSpec, WithSpec, WithoutSpec,
+  ClearSpec, CommonOptions, CtorRole, DefaultSource, Families, Family, FieldDefault, FieldIdent,
+  FieldModel, FieldShape, GetterSpec, Init, IntoSpec, ItemModel, MaybeSetSpec, MaybeWithSpec,
+  MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec, SetterSpec, StructModel, StructShape,
+  TakeSpec, ToggleSpec, UpdateSpec, VecShape, ViewImpl, WithIfSpec, WithSpec, WithoutSpec,
 };
 
 use crate::{
   GenCx, Generator, Item, Items, Role, Shape,
   docs::rustdoc,
-  kinds::{camel_allow_attr, check_implements, deprecated_attr},
+  kinds::{camel_allow_attr, check_implements, ctor, deprecated_attr},
+  values,
 };
 
 /// The base's `Generator::object` implementation (design §7.1).
@@ -46,7 +47,7 @@ fn build_struct<G: Generator + ?Sized>(
     return Items::new();
   };
 
-  let mut model = StructModel::new(ident, StructShape::Named)
+  let mut model = StructModel::new(ident.clone(), StructShape::Named)
     .with_vis(parse_quote!(pub))
     .with_crate_path(cx.options().vitrina())
     .with_derives(cx.options().derives().structs())
@@ -59,12 +60,23 @@ fn build_struct<G: Generator + ?Sized>(
     model.push_item_attr(camel_allow_attr());
   }
 
+  let mut member_ids = Vec::new();
   for member_id in members {
     let member = cx.model().member(member_id);
     if let Some(field) = g.field(cx, def, member) {
       model.push_field(field);
+      member_ids.push(member_id);
     }
   }
+
+  model.push_ctor(ctor::build_new(
+    cx.model(),
+    cx.tables().rust_attrs(),
+    cx.tables().ctors(),
+    def,
+    &ident,
+    &member_ids,
+  ));
 
   Items::new().with(Item::model(def.location(), ItemModel::Struct(model)))
 }
@@ -190,6 +202,19 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
   }
   if let Some(attr) = deprecated_attr(cx.model(), field) {
     model.push_attr(attr);
+  }
+
+  // Design §7.3, §8.1: `@rust(default:)` > `Member::default()` > nullable `None`.
+  if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
+    model.set_default(FieldDefault::new(DefaultSource::Value(expr.clone())));
+  } else if let Some(value_id) = field.default() {
+    if let Some(lowered) = values::lower(cx, value_id, &rt) {
+      model.set_default(FieldDefault::new(DefaultSource::Value(lowered.expr)));
+    }
+  } else if ctor::is_option_field(&rt) {
+    model.push_ctor_role(
+      CtorRole::new().with_init(Init::Value(parse_quote!(::core::option::Option::None))),
+    );
   }
 
   Some(model)
