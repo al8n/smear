@@ -1506,8 +1506,10 @@ fn finalize_groups<'h, S: 'h, St: Store<'h>>(scratch: &mut Scratch<'h, S, St>) {
       group.len = 1;
     }
   } else {
-    // Stable, so document order inside a group survives; by group, so every group is contiguous.
-    scratch.fields.sort_by_key(|grouped| grouped.group);
+    if !scratch.fields.is_sorted_by_key(|grouped| grouped.group) {
+      // Stable, so document order inside a group survives; by group, so every group is contiguous.
+      scratch.fields.sort_by_key(|grouped| grouped.group);
+    }
     let mut cursor = 0usize;
     for (index, group) in scratch.groups.iter_mut().enumerate() {
       let start = cursor;
@@ -1521,9 +1523,11 @@ fn finalize_groups<'h, S: 'h, St: Store<'h>>(scratch: &mut Scratch<'h, S, St>) {
 }
 
 /// Draft §6.3 `CollectFields`, over a single already-loaded selection set.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_set<'r, 'h, S, V, H>(
   holder: &'r H,
+  schema: &'r Schema,
   fragments: &mut Fragments<'h, S, H::Store>,
   object_type: TypeId,
   set: H::Out<'r, SelectionSet<S>>,
@@ -1542,6 +1546,7 @@ where
   reset_scratch(scratch);
   let walked = walk(
     holder,
+    schema,
     fragments,
     object_type,
     set,
@@ -1560,9 +1565,11 @@ where
 }
 
 /// Draft §6.3 `CollectFields`, directly over the sub-selection sets of a merged field group.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_merged<'r, 'h, S, V, H>(
   holder: &'r H,
+  schema: &'r Schema,
   fragments: &mut Fragments<'h, S, H::Store>,
   object_type: TypeId,
   merged: &[<H::Store as Store<'h>>::Stored<Field<S>>],
@@ -1586,6 +1593,7 @@ where
     };
     let walked = walk(
       holder,
+      schema,
       fragments,
       object_type,
       set_out,
@@ -1612,9 +1620,11 @@ where
 ///
 /// The [`Fault`] is a `@skip`/`@include` condition that could not be read. Nothing was collected
 /// when one is returned, so the caller raises it at the object whose selection set this was.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_fields<'r, 'h, S, V, H>(
   holder: &'r H,
+  schema: &'r Schema,
   fragments: &mut Fragments<'h, S, H::Store>,
   object_type: TypeId,
   sets: &[<H::Store as Store<'h>>::Stored<SelectionSet<S>>],
@@ -1635,6 +1645,7 @@ where
     let set_out = holder.load(set, TOKEN);
     let walked = walk(
       holder,
+      schema,
       fragments,
       object_type,
       set_out,
@@ -1702,6 +1713,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn walk<'r, 'h, S, V, H>(
   holder: &'r H,
+  schema: &'r Schema,
   fragments: &mut Fragments<'h, S, H::Store>,
   object_type: TypeId,
   mut set_out: H::Out<'r, SelectionSet<S>>,
@@ -1717,7 +1729,6 @@ where
   H: Hold<'h, S>,
   'h: 'r,
 {
-  let schema = H::get(holder.schema(TOKEN), TOKEN);
   let Walking {
     fields,
     mut groups,
@@ -1726,6 +1737,10 @@ where
     stack,
   } = scratch;
   stack.clear();
+  // One-slot top-of-stack cache kept at `'r`: single-level fragment spreads and inline fragments
+  // resume their enclosing selection set without round-tripping through `H::store` / `holder.load`
+  // or `stack`. Deeper chains spill the cached frame onto `stack` in exact LIFO pre-order.
+  let mut parent: Option<(H::Out<'r, SelectionSet<S>>, usize)> = None;
   let mut next = 0usize;
 
   'frame: loop {
@@ -1857,10 +1872,12 @@ where
             continue;
           }
         }
-        if next < len {
+        if next < len
+          && let Some((prev_set, prev_next)) = parent.replace((set_out, next))
+        {
           stack.push(Descent {
-            set: H::store(set_out, TOKEN),
-            next,
+            set: H::store(prev_set, TOKEN),
+            next: prev_next,
           });
         }
         set_out = H::project(inline_out, |inline| inline.selection_set(), TOKEN);
@@ -1901,10 +1918,12 @@ where
         if !applies(schema, condition, object_type) {
           continue;
         }
-        if next < len {
+        if next < len
+          && let Some((prev_set, prev_next)) = parent.replace((set_out, next))
+        {
           stack.push(Descent {
-            set: H::store(set_out, TOKEN),
-            next,
+            set: H::store(prev_set, TOKEN),
+            next: prev_next,
           });
         }
         set_out = H::project(fragment, |fragment| fragment.selection_set(), TOKEN);
@@ -1913,11 +1932,15 @@ where
       }
     }
 
-    let Some(Descent { set, next: saved }) = stack.pop() else {
+    if let Some((saved_set, saved_next)) = parent.take() {
+      set_out = saved_set;
+      next = saved_next;
+    } else if let Some(Descent { set, next: saved }) = stack.pop() {
+      set_out = holder.load(set, TOKEN);
+      next = saved;
+    } else {
       break;
-    };
-    set_out = holder.load(set, TOKEN);
-    next = saved;
+    }
   }
   Ok(())
 }

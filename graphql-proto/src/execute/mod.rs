@@ -87,8 +87,8 @@ use super::{
   Argument, ArgumentSource, Error, Extensions, FieldRequest, Leaf, Node, ReqId, ResponseStream,
   SourceEventError, SourceField, Values,
   collect::{
-    Admission, Allowance, Compared, Fault, Grouped, InternerMark, Scratch, Unstored, Visits,
-    collect_fields, collect_merged, collect_set, metered_variable_key, scan_eq, variable_key,
+    Admission, Allowance, Compared, Fault, InternerMark, Unstored, Visits, collect_fields,
+    collect_merged, collect_set, metered_variable_key, scan_eq, variable_key,
   },
   error::{
     AbstractNotPossible, AbstractNotPossibleUnnamed, AbstractUnresolved, ArgumentRef,
@@ -2241,6 +2241,7 @@ where
     if !state.started {
       return None;
     }
+    let schema_out = holder.schema(TOKEN);
     let found = loop {
       // Draft §6.2.2's next top-level field becomes available the moment the previous one's subtree
       // is complete or cancelled, and this is where that is noticed. A no-op for a query, and for a
@@ -2260,7 +2261,7 @@ where
         // parent was flagged with it — its state is already `Null`, holding no value and no count.
         continue;
       }
-      if state.coerce_arguments(holder, ctx, slot) == Coercion::Coerced {
+      if state.coerce_arguments_with(holder, schema_out, ctx, slot) == Coercion::Coerced {
         break Some(slot);
       }
       // Argument coercion raised a field error, which nulled the field and may have nulled an
@@ -2330,7 +2331,7 @@ where
     Some(FieldRequest::new(
       id,
       holder.lend(TOKEN),
-      H::get(holder.schema(TOKEN), TOKEN),
+      H::get(schema_out, TOKEN),
       &state.slots,
       state.interner.names(),
       state.interner.spans(),
@@ -3477,9 +3478,8 @@ where
   where
     'h: 'r,
   {
-    let root_name = H::get(holder.schema(TOKEN), TOKEN)
-      .type_def(root_type)
-      .name();
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
+    let root_name = schema.type_def(root_type).name();
     let root_ty = PackedType::named(root_name, root_type);
     self.slots.push(Slot::new(
       NONE,
@@ -3504,7 +3504,7 @@ where
       field_sym: root_name,
     });
 
-    let entries = self.expand_set(holder, ctx, 0, set);
+    let entries = self.expand_set(holder, schema, ctx, 0, set);
     // Draft §4's `__schema` and `__type` are answered here, whole, when the root is the query root
     // type — so a root selection that is nothing else is complete before `start` returns, with
     // nothing on the ready chain, exactly as a `__typename`-only one is.
@@ -3742,14 +3742,14 @@ where
     let _ = if run.len == 1 {
       let field = holder.load(self.merged[run.start as usize], TOKEN);
       match H::project_opt(field, |field| field.selection_set(), TOKEN) {
-        Some(set) => self.expand_set(holder, ctx, slot, set),
+        Some(set) => self.expand_set(holder, schema, ctx, slot, set),
         None => {
           self.settle_pending(slot, 0);
           0
         }
       }
     } else {
-      self.expand_merged(holder, ctx, slot, run)
+      self.expand_merged(holder, schema, ctx, slot, run)
     };
     // An object of the query root type answers draft §4's `__schema` and `__type` wherever it
     // stands, which is draft §4.4's placement of them — and before this answer returns.
@@ -3793,6 +3793,7 @@ where
   pub(super) fn expand_set<'r>(
     &mut self,
     holder: &'r H,
+    schema: &'r Schema,
     ctx: &mut V,
     slot: u32,
     set: H::Out<'r, SelectionSet<S>>,
@@ -3804,33 +3805,42 @@ where
       return 0;
     };
     let mark = self.mark(slot);
-    let mut scratch = core::mem::take(&mut self.scratch);
     let allowance = self.metadata_allowance();
     let collected = collect_set(
       holder,
+      schema,
       &mut self.fragments,
       object_type,
       set,
       ctx,
       &mut self.interner,
-      &mut scratch,
+      &mut self.scratch,
       &mut self.visits,
       allowance,
     );
     if let Err(fault) = collected {
-      self.scratch = scratch;
       self.fail_collection(slot, mark, fault);
       return 0;
     }
     let (entries, enqueued, exhausted) =
-      self.commit_groups(holder, slot, object_type, meta_object, &scratch);
-    self.scratch = scratch;
-    self.finish_expand(slot, mark, enqueued, exhausted);
+      self.commit_groups(holder, schema, slot, object_type, meta_object);
+    if let Some((which, location)) = exhausted {
+      self.fail_expand(slot, mark, which, location);
+    } else {
+      self.settle_pending(slot, enqueued);
+    }
     entries
   }
 
   /// Draft §6.3 directly over the sub-selection sets of a merged field group.
-  fn expand_merged<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32, run: FlatRun) -> usize
+  fn expand_merged<'r>(
+    &mut self,
+    holder: &'r H,
+    schema: &'r Schema,
+    ctx: &mut V,
+    slot: u32,
+    run: FlatRun,
+  ) -> usize
   where
     'h: 'r,
   {
@@ -3842,29 +3852,31 @@ where
       return 0;
     }
     let mark = self.mark(slot);
-    let mut scratch = core::mem::take(&mut self.scratch);
     let allowance = self.metadata_allowance();
     let merged = &self.merged[run.start as usize..(run.start + run.len) as usize];
     let collected = collect_merged(
       holder,
+      schema,
       &mut self.fragments,
       object_type,
       merged,
       ctx,
       &mut self.interner,
-      &mut scratch,
+      &mut self.scratch,
       &mut self.visits,
       allowance,
     );
     if let Err(fault) = collected {
-      self.scratch = scratch;
       self.fail_collection(slot, mark, fault);
       return 0;
     }
     let (entries, enqueued, exhausted) =
-      self.commit_groups(holder, slot, object_type, meta_object, &scratch);
-    self.scratch = scratch;
-    self.finish_expand(slot, mark, enqueued, exhausted);
+      self.commit_groups(holder, schema, slot, object_type, meta_object);
+    if let Some((which, location)) = exhausted {
+      self.fail_expand(slot, mark, which, location);
+    } else {
+      self.settle_pending(slot, enqueued);
+    }
     entries
   }
 
@@ -3890,7 +3902,7 @@ where
   /// `CollectFields` produced, not the part of it this expansion managed to commit. A refused
   /// expansion is answered by the root's discard flag instead, which is a different question with
   /// a different remedy.
-  fn expand<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32) -> usize
+  fn expand<'r>(&mut self, holder: &'r H, schema: &'r Schema, ctx: &mut V, slot: u32) -> usize
   where
     'h: 'r,
   {
@@ -3914,6 +3926,7 @@ where
     let allowance = self.metadata_allowance();
     let collected = collect_fields(
       holder,
+      schema,
       &mut self.fragments,
       object_type,
       &sets,
@@ -3923,12 +3936,12 @@ where
       &mut self.visits,
       allowance,
     );
+    sets.clear();
+    self.scratch_sets = sets;
+    self.scratch = scratch;
     if let Err(fault) = collected {
       // The scratch goes back before the failure is recorded, because recording it borrows the
       // whole executor.
-      sets.clear();
-      self.scratch_sets = sets;
-      self.scratch = scratch;
       self.fail_collection(slot, mark, fault);
       // Zero, because a refused collection produced no `collectedFieldsMap` at all. Draft §6.2.3.1
       // does not read this number on that path — the root's discard flag answers first, and with a
@@ -3936,14 +3949,17 @@ where
       return 0;
     }
     let (entries, enqueued, exhausted) =
-      self.commit_groups(holder, slot, object_type, meta_object, &scratch);
-    sets.clear();
-    self.scratch_sets = sets;
-    self.scratch = scratch;
-    self.finish_expand(slot, mark, enqueued, exhausted);
+      self.commit_groups(holder, schema, slot, object_type, meta_object);
+    if let Some((which, location)) = exhausted {
+      self.fail_expand(slot, mark, which, location);
+    } else {
+      self.settle_pending(slot, enqueued);
+    }
     entries
   }
 
+  #[cold]
+  #[inline(never)]
   fn fail_collection(&mut self, slot: u32, mark: Mark, fault: Fault<'_>) {
     // No child slot exists yet, but the walk interned as it went, and those names belong to
     // fields that will never be positions. Undoing them is what keeps the next sibling's arena
@@ -3983,30 +3999,30 @@ where
     self.fail_at(slot, raw, fault.location);
   }
 
+  #[inline(always)]
   fn commit_groups<'r>(
     &mut self,
     holder: &'r H,
+    schema: &'r Schema,
     slot: u32,
     object_type: TypeId,
     meta_object: Option<Entity>,
-    scratch: &Scratch<'h, S, H::Store>,
   ) -> (usize, u32, Option<(Exhausted, SimpleSpan)>)
   where
     'h: 'r,
   {
     // Draft §6.2.3.1 step 5's `collectedFieldsMap` size, read before the commit loop can refuse
     // any of it.
-    let entries = scratch.groups().len();
-    let schema = H::get(holder.schema(TOKEN), TOKEN);
+    let entries = self.scratch.groups().len();
 
     // Counted, not inferred from the group list: a `__typename` child is never enqueued and a
     // group whose field the schema does not define is skipped, so "groups collected" and "reads
     // that will happen" are different numbers.
     let mut enqueued = 0u32;
     let mut exhausted: Option<(Exhausted, SimpleSpan)> = None;
-    for group in scratch.groups() {
-      let selections = &scratch.fields[group.start as usize..(group.start + group.len) as usize];
-      let first = selections[0].field;
+    for group_index in 0..entries {
+      let group = self.scratch.groups()[group_index];
+      let first = self.scratch.fields[group.start as usize].field;
       let first_name = if group.aliased {
         name_bytes(H::get(holder.load(first, TOKEN), TOKEN))
       } else {
@@ -4076,10 +4092,14 @@ where
       }
       self.merged.push(first);
       self.locations.push(group.first);
-      for &Grouped { field, .. } in &selections[1..] {
-        let field_ref = holder.load(field, TOKEN);
-        self.merged.push(field);
-        self.locations.push(*field_ref.span());
+      if group.len > 1 {
+        let end = group.start + group.len;
+        for field_index in (group.start + 1)..end {
+          let field = self.scratch.fields[field_index as usize].field;
+          let field_ref = holder.load(field, TOKEN);
+          self.merged.push(field);
+          self.locations.push(*field_ref.span());
+        }
       }
       // Draft §4.4's `__typename` is answered here, complete, and never offered to the driver.
       // `object_type` is the executor's own conclusion — draft §6.3 has already used it to decide
@@ -4146,57 +4166,45 @@ where
     (entries, enqueued, exhausted)
   }
 
-  fn finish_expand(
-    &mut self,
-    slot: u32,
-    mark: Mark,
-    enqueued: u32,
-    exhausted: Option<(Exhausted, SimpleSpan)>,
-  ) {
-    // The live exit. A refused expansion falls through to the block below instead, and needs no
-    // count: it ends in `fail` on this very object, and the discard that follows overwrites the
-    // state — value, count and all — so there is nothing left to account.
-    if exhausted.is_none() {
-      self.settle_pending(slot, enqueued);
-    }
-
+  #[cold]
+  #[inline(never)]
+  fn fail_expand(&mut self, slot: u32, mark: Mark, which: Exhausted, location: SimpleSpan) {
     // Recorded after the scratch is home, and at the object rather than at the field that could
     // not be created: the field has no slot, so there is no position to hang a path on, and the
     // object is the position that could not be assembled. That is the same choice an unreadable
     // `@skip` condition makes two doc comments up, for the same reason.
-    if let Some((which, location)) = exhausted {
-      // Everything the groups before this one committed goes back. They were about to be nulled
-      // with the parent anyway, so the response is unchanged — what changes is that their charges
-      // stop being held against whatever the driver resolves next.
-      self.restore(slot, mark);
-      let (parent, field) = self.owner(slot);
-      let raw = match which {
-        Exhausted::Positions => Raw::ResponseBudget(FieldBudget {
-          parent,
-          field,
-          limit: self.limits.max_response_slots.get(),
-        }),
-        Exhausted::Selections => Raw::SelectionBudget(FieldBudget {
-          parent,
-          field,
-          limit: self.limits.max_response_metadata.get(),
-        }),
-        // The ceiling arrived with the refusal, so there is no second place for the number to come
-        // from and no way to take it from the wrong one.
-        Exhausted::Unstored(Unstored::Arena(limit)) => Raw::NameStorage(limit),
-        Exhausted::Unstored(Unstored::Budget(limit)) => Raw::CollectionBudget(limit),
-      };
-      // `fail_at` rather than `fail`, and the span is the refused selection's own.
-      //
-      // `fail` reads the slot's stored locations run, and the *root's* run is empty by
-      // construction — `start` builds it empty because the root has no field to have a span.
-      // So a budget tripped at the top level reached the driver with `locations()` empty, against
-      // this crate's own contract that every observable error has at least one. Pointing at the
-      // selection that was refused fixes the root and sharpens every other budget error with it:
-      // the narrower node rather than the parent's whole merged group, which is the line draft
-      // §6.4.1's argument errors already draw.
-      self.fail_at(slot, raw, location);
-    }
+    //
+    // Everything the groups before this one committed goes back. They were about to be nulled
+    // with the parent anyway, so the response is unchanged — what changes is that their charges
+    // stop being held against whatever the driver resolves next.
+    self.restore(slot, mark);
+    let (parent, field) = self.owner(slot);
+    let raw = match which {
+      Exhausted::Positions => Raw::ResponseBudget(FieldBudget {
+        parent,
+        field,
+        limit: self.limits.max_response_slots.get(),
+      }),
+      Exhausted::Selections => Raw::SelectionBudget(FieldBudget {
+        parent,
+        field,
+        limit: self.limits.max_response_metadata.get(),
+      }),
+      // The ceiling arrived with the refusal, so there is no second place for the number to come
+      // from and no way to take it from the wrong one.
+      Exhausted::Unstored(Unstored::Arena(limit)) => Raw::NameStorage(limit),
+      Exhausted::Unstored(Unstored::Budget(limit)) => Raw::CollectionBudget(limit),
+    };
+    // `fail_at` rather than `fail`, and the span is the refused selection's own.
+    //
+    // `fail` reads the slot's stored locations run, and the *root's* run is empty by
+    // construction — `start` builds it empty because the root has no field to have a span.
+    // So a budget tripped at the top level reached the driver with `locations()` empty, against
+    // this crate's own contract that every observable error has at least one. Pointing at the
+    // selection that was refused fixes the root and sharpens every other budget error with it:
+    // the narrower node rather than the parent's whole merged group, which is the line draft
+    // §6.4.1's argument errors already draw.
+    self.fail_at(slot, raw, location);
   }
 
   // ---------------------------------------------------------------------------------------
@@ -4214,7 +4222,21 @@ where
   /// Leaving "was this variable provided" to the driver would put a conformance decision on the
   /// far side of the boundary for every driver to re-derive; [`Values::variable`] already answers
   /// it, and the `Option` it returns is exactly §6.4.1's `hasValue`.
+  #[inline]
   fn coerce_arguments<'r>(&mut self, holder: &'r H, ctx: &mut V, slot: u32) -> Coercion
+  where
+    'h: 'r,
+  {
+    self.coerce_arguments_with(holder, holder.schema(TOKEN), ctx, slot)
+  }
+
+  fn coerce_arguments_with<'r>(
+    &mut self,
+    holder: &'r H,
+    schema_out: H::Out<'r, Schema>,
+    ctx: &mut V,
+    slot: u32,
+  ) -> Coercion
   where
     'h: 'r,
   {
@@ -4227,7 +4249,6 @@ where
     let Some(node_stored) = meta.field else {
       return Coercion::Coerced;
     };
-    let schema_out = holder.schema(TOKEN);
     let schema = H::get(schema_out, TOKEN);
     let Some(definition) = schema.field(parent_type, field_sym) else {
       return Coercion::Coerced;
@@ -4239,7 +4260,6 @@ where
     }
 
     let node_out = holder.load(node_stored, TOKEN);
-    let node_span = *node_out.span();
     let written_out = H::project_slice(
       node_out,
       |node| node.arguments().map(|list| list.arguments()).unwrap_or(&[]),
@@ -4508,8 +4528,6 @@ where
         },
       };
 
-      let value_span = value_out.map(|val| *val.as_span());
-
       if !has_value {
         // Step 5.h.i: a declared default applies whatever the type is, so it precedes the non-null
         // check rather than following it. The driver is handed the literal from the row `default`
@@ -4533,7 +4551,9 @@ where
         }
         match variable {
           Some((name_out, _)) => {
-            let location = value_span.unwrap_or(node_span);
+            let location = value_out
+              .map(|val| *val.as_span())
+              .unwrap_or_else(|| *node_out.span());
             // Not `let Some(..) else`: the argument is missing either way, and a table with no
             // room must shorten this message rather than replace it with one about storage.
             //
@@ -4568,7 +4588,7 @@ where
               argument: arg_sym,
               ty,
             }),
-            node_span,
+            *node_out.span(),
           ),
         }
         return Coercion::FieldError;
@@ -4576,6 +4596,9 @@ where
 
       // Step 5.i.i.
       if is_null && non_null {
+        let location = value_out
+          .map(|val| *val.as_span())
+          .unwrap_or_else(|| *node_out.span());
         self.fail_at(
           slot,
           Raw::ArgumentNull(ArgumentRef {
@@ -4583,7 +4606,7 @@ where
             argument: arg_sym,
             ty,
           }),
-          value_span.unwrap_or(node_span),
+          location,
         );
         return Coercion::FieldError;
       }
@@ -5144,6 +5167,7 @@ where
   }
 
   /// Where every budgeted table stood, so a refused expansion can be undone.
+  #[inline]
   fn mark(&self, slot: u32) -> Mark {
     Mark {
       slots: self.slots.len(),
@@ -5215,6 +5239,7 @@ where
   /// arrive to notice its reader set is empty. Settling on *every* live exit of `expand` — this
   /// one, and the empty-selection early return — is what catches it, and catches the root with it,
   /// because `start` expands the root through the same path.
+  #[inline]
   fn settle_pending(&mut self, slot: u32, enqueued: u32) {
     if let State::Object(PendingObject { pending, .. }) = &mut self.slots[slot as usize].state {
       *pending = enqueued;

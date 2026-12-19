@@ -186,6 +186,7 @@ where
   where
     'h: 'r,
   {
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
     let mut pending = Pending::EMPTY;
     self.answer_fields(holder, ctx, object, &mut pending);
     while let Some(meta_object) = self.next_pending(&mut pending) {
@@ -198,13 +199,13 @@ where
       if len == 1 {
         let field = holder.load(self.merged[start as usize], TOKEN);
         if let Some(set) = H::project_opt(field, |field| field.selection_set(), TOKEN) {
-          let _ = self.expand_set(holder, ctx, meta_object, set);
+          let _ = self.expand_set(holder, schema, ctx, meta_object, set);
         } else {
           self.settle_pending(meta_object, 0);
         }
       } else {
         self.merge_selection_sets(holder, meta_object);
-        let _ = self.expand(holder, ctx, meta_object);
+        let _ = self.expand(holder, schema, ctx, meta_object);
       }
       // A refused collection has already failed the object, and restored what it committed.
       if self.slots[meta_object as usize].discarded {
