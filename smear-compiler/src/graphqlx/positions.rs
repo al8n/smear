@@ -1808,7 +1808,7 @@ impl<V: Copy> Derived<V> {
           let child = self
             .open_children
             .get(&ty)
-            .and_then(|children: &Box<[(u32, TyId)]>| children.get(next).copied());
+            .and_then(|children| children.get(next).copied());
           let Some((arg_idx, child_ty)) = child else {
             let children: Box<[(u32, u32)]> = built_children
               .drain(children_start..)
@@ -1932,7 +1932,7 @@ impl<V: Copy> Derived<V> {
         if self
           .open_children
           .get(&ty)
-          .is_none_or(|children: &Box<[(u32, TyId)]>| children.is_empty())
+          .is_none_or(|children| children.is_empty())
         {
           let answer = own_check.then(|| {
             let id = dense(self.alias_template_nodes.len());
@@ -1959,7 +1959,7 @@ impl<V: Copy> Derived<V> {
         if self
           .open_children
           .get(&ty)
-          .is_none_or(|children: &Box<[(u32, TyId)]>| children.is_empty())
+          .is_none_or(|children| children.is_empty())
         {
           node_of.insert(ty, None);
           return Some(None);

@@ -1552,26 +1552,34 @@ fn round_4_scaling_independent_implement_and_list_suffixes() {
   // 4) Deep list alias chains across `TypeRefMisuse`, `MemberTypeKind`, and `UnboundedInstantiation`.
   let depth = 120usize;
   let mut deep_list = String::from(
-    "type Nest<T> { v: T next: Nest<[T]> }\n\
+    "input BadIn { x: i32 }\n\
+     type Nest<T> { v: T next: G120<T> }\n\
      type L0 = i32\n\
+     type B0 = BadIn\n\
      type R0 = TypeRef\n\
      type G0<T> = Nest<[T]>\n",
   );
   for i in 1..=depth {
     let _ = writeln!(deep_list, "type L{i} = [L{}]", i - 1);
+    let _ = writeln!(deep_list, "type B{i} = [B{}]", i - 1);
     let _ = writeln!(deep_list, "type R{i} = [R{}]", i - 1);
     let _ = writeln!(deep_list, "type G{i}<T> = [G{}<T>]", i - 1);
   }
   let _ = writeln!(
     deep_list,
     "directive @ok(r: R{depth}) on OBJECT\n\
-     type Query @ok(r: Query) {{ x: L{depth} bad: R{depth} g: G{depth}<i32> }}"
+     type Query @ok(r: Query) {{ x: L{depth} bad_out: B{depth} bad: R{depth} g: G{depth}<i32> }}"
   );
-  let list_limits = Limits::new()
-    .with_max_generic_depth(256)
-    .with_max_substitutions(10_000);
+  let list_limits = Limits::new().with_max_generic_depth(256);
   let list_res = analyze_limits(&deep_list, &list_limits);
-  assert_eq!(codes(&list_res), [TYPEREF_MISUSE]);
+  let mut list_codes = codes(&list_res);
+  list_codes.sort_unstable();
+  assert_eq!(
+    list_codes,
+    [TYPEREF_MISUSE, "smear::schema::field-type-not-output-type"],
+    "{:#?}",
+    list_res.diagnostics()
+  );
   let growth_diags = visit(
     &list_res,
     Packages::Supplied,
