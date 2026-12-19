@@ -1425,10 +1425,6 @@ impl Coercion<'_, '_, '_> {
           ty: Some(unfit.ty),
           env: unfit.env,
         };
-        if self.defaults.interim_counts.contains(&key) {
-          self.unknown_interim(at);
-          return;
-        }
         let Some(RawTree { root, source, .. }) = self.raw.trees.get(tree as usize).copied() else {
           return;
         };

@@ -326,6 +326,20 @@ pub enum DiagnosticKind {
   /// interface or a union, or a collection holding one. Reported at the type occurrence that names
   /// the non-input type.
   ConstantTypeNotInputType,
+  /// A union member is non-null: written with `!`, expanded from a non-null type alias, or
+  /// substituted with a non-null type argument. A chosen union member is never null; the union's
+  /// own nullability is written where the union is used.
+  UnionMemberNonNull,
+  /// A union is a member of itself, directly or through other unions. Reported once for each
+  /// cyclic group, at the member that closes the cycle.
+  UnionCycle,
+  /// After flattening nested unions, a union mixes closed members that no input position takes
+  /// beside closed members that no output position takes. Reported at the first member of the
+  /// second side, labelled at one of the first.
+  MixedUnion,
+  /// A value matches more than one member of a union at the same step of union value matching
+  /// (U3). Reported at the value, with a hint showing how to disambiguate the chosen member.
+  AmbiguousUnionValue,
 
   // -- The rule a backend composes ---------------------------------------------------------------
   /// A generic definition that reaches itself with a type argument that grows, so that a backend
@@ -411,6 +425,10 @@ impl DiagnosticKind {
     Self::Tier,
     Self::AliasMisuse,
     Self::ConstantTypeNotInputType,
+    Self::UnionMemberNonNull,
+    Self::UnionCycle,
+    Self::MixedUnion,
+    Self::AmbiguousUnionValue,
     Self::UnboundedInstantiation,
     Self::ResourceLimit,
   ];
@@ -468,6 +486,10 @@ impl DiagnosticKind {
       Self::Tier => Code::new("smear::graphqlx::tier"),
       Self::AliasMisuse => Code::new("smear::graphqlx::alias-misuse"),
       Self::ConstantTypeNotInputType => Code::new("smear::graphqlx::constant-type-not-input-type"),
+      Self::UnionMemberNonNull => Code::new("smear::graphqlx::union-member-non-null"),
+      Self::UnionCycle => Code::new("smear::graphqlx::union-cycle"),
+      Self::MixedUnion => Code::new("smear::graphqlx::mixed-union"),
+      Self::AmbiguousUnionValue => Code::new("smear::graphqlx::ambiguous-union-value"),
       Self::UnboundedInstantiation => Code::new("smear::graphqlx::unbounded-instantiation"),
       Self::ResourceLimit => Code::new("smear::graphqlx::resource-limit"),
     }
@@ -525,6 +547,10 @@ impl DiagnosticKind {
       Self::Tier => "above the package's tier",
       Self::AliasMisuse => "type alias misused",
       Self::ConstantTypeNotInputType => "constant type is not an input type",
+      Self::UnionMemberNonNull => "union member is non-null",
+      Self::UnionCycle => "union contains itself",
+      Self::MixedUnion => "union mixes input and output types",
+      Self::AmbiguousUnionValue => "ambiguous union value",
       Self::UnboundedInstantiation => "unbounded instantiation",
       Self::ResourceLimit => "resource limit exceeded",
     }
@@ -582,6 +608,10 @@ impl DiagnosticKind {
       | Self::Tier
       | Self::AliasMisuse
       | Self::ConstantTypeNotInputType
+      | Self::UnionMemberNonNull
+      | Self::UnionCycle
+      | Self::MixedUnion
+      | Self::AmbiguousUnionValue
       | Self::UnboundedInstantiation
       | Self::ResourceLimit => Severity::Error,
       Self::ShadowedPrimitive => Severity::Warning,
@@ -640,7 +670,6 @@ pub mod schema {
     DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE,
     IMPLEMENTS_NON_INTERFACE,
     SELF_IMPLEMENTING_INTERFACE,
-    UNION_MEMBER_NOT_OBJECT,
     DEPRECATED_REQUIRED_ARGUMENT,
     DEPRECATED_REQUIRED_INPUT_FIELD,
     ONE_OF_FIELD_NOT_NULLABLE,
@@ -823,9 +852,6 @@ pub mod schema {
   /// `SelfImplementingInterface`.
   pub const SELF_IMPLEMENTING_INTERFACE: Code =
     Code::new("smear::schema::self-implementing-interface");
-
-  /// A union's member names what is no object type: the schema builder's `UnionMemberNotObject`.
-  pub const UNION_MEMBER_NOT_OBJECT: Code = Code::new("smear::schema::union-member-not-object");
 
   /// A required argument, a field's or a directive's, applies `@deprecated`: the schema builder's
   /// `DeprecatedRequiredArgument`.

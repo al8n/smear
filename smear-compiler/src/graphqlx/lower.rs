@@ -292,7 +292,6 @@ pub(crate) fn lower<'p>(
     next = end;
   }
   lowering.schema(declarations, sources.package_sources(ROOT));
-  lowering.values.reported_unknown = lowering.reported_unknown;
   lowering.values
 }
 
@@ -958,7 +957,6 @@ impl Lowering<'_, '_, '_> {
         }
         TypeDefinition::Union(union) => {
           self.type_params(at, union.name());
-          self.definition_default(at, union.default_value());
         }
         TypeDefinition::Enum(enumeration) => {
           self.type_params(at, enumeration.name());
@@ -1155,15 +1153,6 @@ impl Lowering<'_, '_, '_> {
       self
         .builder
         .push_type_param(at.def, sym, Location::new(at.source, *written.as_span()));
-    }
-  }
-
-  /// The default at the end of the scalar, enum, interface or union definition `at` writes, if it
-  /// has one: it has no meaning yet, so it is reported where it is written, from its `=`, and
-  /// nothing of it is lowered.
-  fn definition_default<S>(&mut self, at: Writer, default: Option<&DefaultInputValue<S>>) {
-    if let Some(default) = default {
-      self.unknown(at.source, *default.span());
     }
   }
 
@@ -1443,27 +1432,24 @@ impl Lowering<'_, '_, '_> {
       }
       Occurrences::UnionMembers => {
         for member in shape.union_members {
-          match member {
-            Type::Path(path) if !path.required() => {
-              let Some(entry) = self.path_with_arguments(
-                part.site,
-                *path.span(),
-                path.path(),
-                path.type_generics().map(|generics| generics.params()),
-                Position::UnionMember,
-              ) else {
-                return;
-              };
-              self
-                .builder
-                .push_union_member(part.def, part.contribution, entry);
-              if self.builder.names_refused() {
-                return;
-              }
-            }
-            // A list member, or a member written with `!`, has no meaning yet: it is reported where
-            // it is written, and nothing of it is lowered.
-            _ => self.unknown(part.site.source.get(), *member.span()),
+          let entry = match member {
+            Type::Path(path) if !path.required() => self.path_with_arguments(
+              part.site,
+              *path.span(),
+              path.path(),
+              path.type_generics().map(|generics| generics.params()),
+              Position::UnionMember,
+            ),
+            _ => self.ty(part.site, member, Position::UnionMember),
+          };
+          let Some(entry) = entry else {
+            return;
+          };
+          self
+            .builder
+            .push_union_member(part.def, part.contribution, entry);
+          if self.builder.names_refused() {
+            return;
           }
         }
       }
@@ -1580,6 +1566,7 @@ impl Lowering<'_, '_, '_> {
               shape.clause = members.where_clause();
               shape.union_members = members.target().members();
             }
+            shape.default = union.default_value();
             Some(shape)
           }
           TypeDefinition::Enum(enumeration) => {

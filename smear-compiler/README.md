@@ -123,19 +123,20 @@ and checks a GraphQLx program against smear's own rules and the rules GraphQLx s
 | Name resolution | Builds every module's scope, resolves its `use` items, and resolves each path where it stands | `smear::schema`: 6; `smear::graphqlx`: 11 |
 | Lowering | Writes what each definition holds: its contributions, type parameters, members, type occurrences and applications, its values as written (checking suffixed integer widths), and the schema | `smear::schema`: 5; `smear::graphqlx`: 5 |
 | Instantiation | Gives every type occurrence its type (expanding type aliases transparently and rejecting alias cycles) and every application its complete type arguments, judges the bounds of every instantiation the program writes, and finds which generic definitions grow | `smear::graphqlx`: 6 |
-| Coercion | Coerces every value to the type expected where it stands (including output field defaults, enum/custom-scalar/interface definition defaults, typed forms as ascriptions and interface variants, least-fixed-point `Ty::has_default`, position-dependent object-literal fills, parameter-typed default checks with empties-alone coercion, exact-type suffixed numbers, `char` with `Options::char_from_string`, constants with `Options::rounded_float_constants`, constant expressions in `const { … }` blocks with `Options::integer_arithmetic` and `Options::integer_operands_in_floats`, and `b"…"`/`i"…"` strings), filling what is left out from its default in GraphQL input positions; a value of a custom scalar that is no collection but `null` (outside a block), or of a type that still names a type parameter (other than an empties-alone default outside a block), is kept as written, and judged at the definition under its default type arguments (when required) and at each instantiation the program writes or derives through the definitions that do not grow; an extern collection's other literal is kept as written too, under `Options::extern_collections_as_written` | `smear::schema`: 6; `smear::graphqlx`: 14 |
+| Coercion | Coerces every value to the type expected where it stands (including output field defaults, enum/custom-scalar/interface/union definition defaults, typed forms as ascriptions and union/interface variants, U3 two-step union coercion, least-fixed-point `Ty::has_default`, position-dependent object-literal fills, parameter-typed default checks with empties-alone coercion, exact-type suffixed numbers, `char` with `Options::char_from_string`, constants with `Options::rounded_float_constants`, constant expressions in `const { … }` blocks with `Options::integer_arithmetic` and `Options::integer_operands_in_floats`, and `b"…"`/`i"…"` strings), filling what is left out from its default in GraphQL input positions; a value of a custom scalar that is no collection but `null` (outside a block), or of a type that still names a type parameter (other than an empties-alone default outside a block), is kept as written, and judged at the definition under its default type arguments (when required) and at each instantiation the program writes or derives through the definitions that do not grow; an extern collection's other literal is kept as written too, under `Options::extern_collections_as_written` | `smear::schema`: 6; `smear::graphqlx`: 15 |
 | Binding | Binds each scalar to its host types | none |
-| Implementation | Checks what each definition says it implements, transitively and field by field, and a union's members, at each instantiation the program writes or derives through the definitions that do not grow | `smear::schema`: 9; `smear::graphqlx`: 1 |
+| Implementation | Checks what each definition says it implements, transitively and field by field (including U5 union subtyping through flattened members, interfaces, lists, and covariant generics), and a union's flattened members, at each instantiation the program writes or derives through the definitions that do not grow | `smear::schema`: 9; `smear::graphqlx`: 1 |
 | Tiers | Marks what only compile-time metadata reaches, and gives every definition and every type the tier it requires | none |
-| smear's rules | 34 rules, each a visitor over the model: smear's own on GraphQLx, and the type-system rules GraphQLx shares with GraphQL | `smear::graphqlx`: 13; `smear::schema`: 39 |
+| smear's rules | 34 rules, each a visitor over the model: smear's own on GraphQLx, and the type-system rules GraphQLx shares with GraphQL | `smear::graphqlx`: 16; `smear::schema`: 38 |
 
-`graphqlx::DiagnosticKind::ALL` lists the 51 codes of the analyzer's own family, and
-`graphqlx::schema::ALL` the 68 of GraphQL's it shares; the module's documentation names each
-phase's codes and each rule's.
+`graphqlx::DiagnosticKind::ALL` lists the 55 codes of the analyzer's own family, and
+`graphqlx::schema::ALL` the 67 of GraphQL's it shares; the module's documentation names each
+phase's codes and each rule's, together with the GraphQL lowering specification.
 
 On every GraphQL document of smear's corpora, given as the one file of a `Flat` package, the
-analyzer gives the schema builder's verdict, but for three capacity ceilings of GraphQL's builder,
-which GraphQLx has only as `Limits` a consumer tightens to them. A differential test holds it
+analyzer gives the schema builder's verdict, but for three capacity ceilings of GraphQL's builder
+(which GraphQLx has only as `Limits` a consumer tightens to them) and `union-member-not-object`
+(since GraphQLx unions accept members of any type). A differential test holds it
 there, code by code, lists each count it lets differ and why, and holds that under those limits the
 analyzer refuses each document the builder refuses for a ceiling. That is this release's rules:
 GraphQLx is not bound to GraphQL's.

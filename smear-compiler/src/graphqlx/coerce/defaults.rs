@@ -1,6 +1,5 @@
 //! Defaults (D6 to D8): the least-fixed-point `Ty::has_default()` query, default-leaning object
-//! literal checks, `missing-default` reporting with cycle-chain and growing-definition help, and
-//! Z4 Part 1's interim `unknown-item` refusal for union- and interface-typed field defaults.
+//! literal checks, and `missing-default` reporting with cycle-chain and growing-definition help.
 //!
 //! Every traversal here uses explicit heap stacks and queues so deeply nested or chained object
 //! definitions never recurse on the call stack.
@@ -17,7 +16,6 @@ use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
   code::DiagnosticKind,
-  collect::unknown_item,
   diagnostic::{Diagnostic, Excerpt},
   id::{DefId, MemberId, Sym, TyId},
   model::{Collection, DefKind, MemberKind, Shape},
@@ -111,8 +109,6 @@ pub(super) struct DefaultsState {
   pub(super) def_default_owners: BTreeMap<u32, DefId>,
   /// First `missing-default` hit recorded for each failing judged count of a default.
   pub(super) missing_defaults: BTreeMap<CountKey, MissingDefaultHit>,
-  /// Judged counts of defaults that hit an interim union-typed value.
-  pub(super) interim_counts: BTreeSet<CountKey>,
 }
 
 impl Coercion<'_, '_, '_> {
@@ -128,14 +124,6 @@ impl Coercion<'_, '_, '_> {
     }
     for (&def, &tree) in &self.raw.def_defaults {
       self.defaults.def_default_owners.insert(tree, def);
-    }
-  }
-
-  /// Reports `unknown-item` at `at` once per source (sharing the per-source deduplication set with
-  /// collection and lowering).
-  pub(super) fn unknown_interim(&mut self, at: Location) {
-    if self.raw.reported_unknown.insert(at.source()) {
-      unknown_item(self.reporter, at);
     }
   }
 
@@ -604,14 +592,13 @@ impl Coercion<'_, '_, '_> {
         }
         match kind {
           DefKind::Enum | DefKind::Scalar => Some(self.raw.def_defaults.contains_key(&def)),
-          DefKind::Interface => {
+          DefKind::Interface | DefKind::Union => {
             if !self.raw.def_defaults.contains_key(&def) || self.is_derived_growing(ty, def) {
               Some(false)
             } else {
               None
             }
           }
-          DefKind::Union => Some(false),
           DefKind::InputObject if self.one_of.binary_search(&def).is_ok() => Some(false),
           DefKind::Object | DefKind::InputObject => {
             if self.is_derived_growing(ty, def) {
@@ -652,7 +639,7 @@ impl Coercion<'_, '_, '_> {
           return Ok(false);
         };
         let kind = self.builder.def_kind(def);
-        if kind == Some(DefKind::Interface) {
+        if matches!(kind, Some(DefKind::Interface | DefKind::Union)) {
           let Some(&tree) = self.raw.def_defaults.get(&def) else {
             return Ok(false);
           };
@@ -755,18 +742,29 @@ impl Coercion<'_, '_, '_> {
       }
       match raw.kind {
         RawKind::Path(row) => {
-          if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
-            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-            && matches!(
-              self.lookup_constant(row, raw_tree),
-              ConstantLookup::NotConstant
-            )
-            && let Resolved::Def(target_def) =
-              self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
-            && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
-            && let Some((_, _, non_null_impl)) = self.check_interface_impl(impl_ty, cur_ty)
-          {
-            out.push(DefaultNode::Ty(non_null_impl));
+          if let Some(Shape::Named(def)) = self.builder.ty_shape(cur_ty) {
+            match self.builder.def_kind(def) {
+              Some(DefKind::Interface) => {
+                if matches!(
+                  self.lookup_constant(row, raw_tree),
+                  ConstantLookup::NotConstant
+                ) && let Resolved::Def(target_def) =
+                  self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
+                  && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
+                  && let Some((_, _, non_null_impl)) = self.check_interface_impl(impl_ty, cur_ty)
+                {
+                  out.push(DefaultNode::Ty(non_null_impl));
+                }
+              }
+              Some(DefKind::Union) => {
+                if let Some((_, target_nn)) = self
+                  .resolve_union_for_d8_path(row, cur_ty, raw_tree, tree_env, charged, library)?
+                {
+                  out.push(DefaultNode::Ty(target_nn));
+                }
+              }
+              _ => {}
+            }
           }
           continue;
         }
@@ -787,11 +785,22 @@ impl Coercion<'_, '_, '_> {
           };
           if self.same_nullable(t_ty, cur_ty) {
             ast_stack.push((inner, cur_ty));
-          } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
-            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-            && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty)
-          {
-            ast_stack.push((inner, non_null_impl));
+          } else if let Some(Shape::Named(def)) = self.builder.ty_shape(cur_ty) {
+            match self.builder.def_kind(def) {
+              Some(DefKind::Interface) => {
+                if let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty) {
+                  ast_stack.push((inner, non_null_impl));
+                }
+              }
+              Some(DefKind::Union) => {
+                if let Some(next_ty) =
+                  self.resolve_union_for_d8_typed(t_ty, cur_ty, charged, library)?
+                {
+                  ast_stack.push((inner, next_ty));
+                }
+              }
+              _ => {}
+            }
           }
           continue;
         }
@@ -826,12 +835,16 @@ impl Coercion<'_, '_, '_> {
               }
               _ => None,
             }
-          } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
-            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-          {
-            self
-              .check_interface_impl(t_ty, cur_ty)
-              .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl))
+          } else if let Some(Shape::Named(def)) = self.builder.ty_shape(cur_ty) {
+            match self.builder.def_kind(def) {
+              Some(DefKind::Interface) => self
+                .check_interface_impl(t_ty, cur_ty)
+                .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl)),
+              Some(DefKind::Union) => {
+                self.resolve_union_for_d8_typed_object(t_ty, cur_ty, charged, library)?
+              }
+              _ => None,
+            }
           } else {
             None
           };
@@ -882,6 +895,14 @@ impl Coercion<'_, '_, '_> {
             continue;
           }
           let kind = self.builder.def_kind(named_def);
+          if kind == Some(DefKind::Union) {
+            if let Some(member_ty) = self.resolve_union_for_d8_bare(
+              raw_idx, raw.kind, cur_ty, raw_tree, tree_env, charged, library,
+            )? {
+              ast_stack.push((raw_idx, member_ty));
+            }
+            continue;
+          }
           if matches!(kind, Some(DefKind::Object | DefKind::InputObject))
             && let RawKind::Object(first) = raw.kind
             && !self.collect_d8_object(
@@ -1017,7 +1038,7 @@ impl Coercion<'_, '_, '_> {
           return;
         };
         let kind = self.builder.def_kind(def);
-        if kind == Some(DefKind::Interface) {
+        if matches!(kind, Some(DefKind::Interface | DefKind::Union)) {
           if let Some(&tree) = self.raw.def_defaults.get(&def) {
             out.push((
               CycleLink::Def(def),
@@ -1102,18 +1123,30 @@ impl Coercion<'_, '_, '_> {
       }
       match raw.kind {
         RawKind::Path(row) => {
-          if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
-            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-            && matches!(
-              self.lookup_constant(row, raw_tree),
-              ConstantLookup::NotConstant
-            )
-            && let Resolved::Def(target_def) =
-              self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
-            && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
-            && let Some((obj_def, _, non_null_impl)) = self.check_interface_impl(impl_ty, cur_ty)
-          {
-            out.push((CycleLink::Def(obj_def), DefaultNode::Ty(non_null_impl)));
+          if let Some(Shape::Named(def)) = self.builder.ty_shape(cur_ty) {
+            match self.builder.def_kind(def) {
+              Some(DefKind::Interface) => {
+                if matches!(
+                  self.lookup_constant(row, raw_tree),
+                  ConstantLookup::NotConstant
+                ) && let Resolved::Def(target_def) =
+                  self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
+                  && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
+                  && let Some((obj_def, _, non_null_impl)) =
+                    self.check_interface_impl(impl_ty, cur_ty)
+                {
+                  out.push((CycleLink::Def(obj_def), DefaultNode::Ty(non_null_impl)));
+                }
+              }
+              Some(DefKind::Union) => {
+                if let Ok(Some((Some(target_def), target_nn))) =
+                  self.resolve_union_for_d8_path(row, cur_ty, raw_tree, tree_env, false, true)
+                {
+                  out.push((CycleLink::Def(target_def), DefaultNode::Ty(target_nn)));
+                }
+              }
+              _ => {}
+            }
           }
           continue;
         }
@@ -1136,11 +1169,22 @@ impl Coercion<'_, '_, '_> {
           };
           if self.same_nullable(t_ty, cur_ty) {
             ast_stack.push((inner, cur_ty));
-          } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
-            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-            && let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty)
-          {
-            ast_stack.push((inner, non_null_impl));
+          } else if let Some(Shape::Named(def)) = self.builder.ty_shape(cur_ty) {
+            match self.builder.def_kind(def) {
+              Some(DefKind::Interface) => {
+                if let Some((_, _, non_null_impl)) = self.check_interface_impl(t_ty, cur_ty) {
+                  ast_stack.push((inner, non_null_impl));
+                }
+              }
+              Some(DefKind::Union) => {
+                if let Ok(Some(next_ty)) =
+                  self.resolve_union_for_d8_typed(t_ty, cur_ty, false, true)
+                {
+                  ast_stack.push((inner, next_ty));
+                }
+              }
+              _ => {}
+            }
           }
           continue;
         }
@@ -1177,12 +1221,17 @@ impl Coercion<'_, '_, '_> {
               }
               _ => None,
             }
-          } else if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
-            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-          {
-            self
-              .check_interface_impl(t_ty, cur_ty)
-              .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl))
+          } else if let Some(Shape::Named(def)) = self.builder.ty_shape(cur_ty) {
+            match self.builder.def_kind(def) {
+              Some(DefKind::Interface) => self
+                .check_interface_impl(t_ty, cur_ty)
+                .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl)),
+              Some(DefKind::Union) => self
+                .resolve_union_for_d8_typed_object(t_ty, cur_ty, false, true)
+                .ok()
+                .flatten(),
+              _ => None,
+            }
           } else {
             None
           };
@@ -1229,6 +1278,14 @@ impl Coercion<'_, '_, '_> {
             continue;
           }
           let kind = self.builder.def_kind(named_def);
+          if kind == Some(DefKind::Union) {
+            if let Ok(Some(member_ty)) = self
+              .resolve_union_for_d8_bare(raw_idx, raw.kind, cur_ty, raw_tree, tree_env, false, true)
+            {
+              ast_stack.push((raw_idx, member_ty));
+            }
+            continue;
+          }
           if matches!(kind, Some(DefKind::Object | DefKind::InputObject))
             && let RawKind::Object(first) = raw.kind
           {
@@ -1384,7 +1441,7 @@ impl Coercion<'_, '_, '_> {
         && let Some(Shape::Named(def)) = self.builder.ty_shape(ty)
         && matches!(
           self.builder.def_kind(def),
-          Some(DefKind::Object | DefKind::InputObject | DefKind::Interface)
+          Some(DefKind::Object | DefKind::InputObject | DefKind::Interface | DefKind::Union)
         )
         && self.is_derived_growing(ty, def)
       {

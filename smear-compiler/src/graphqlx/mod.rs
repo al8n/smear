@@ -64,9 +64,9 @@
 //! | Name resolution | Every module's scope, its `use` items resolved to a fixpoint; and each path, resolved where it stands for the phases after it | `smear::schema`: `undefined-type`, `undefined-directive`, `undefined-extension-target`, `undefined-implements-interface`, `undefined-union-member`, `undefined-root-operation-type`; `smear::graphqlx`: `unknown-package`, `unresolved-path`, `ambiguous-glob`, `url-unsupported`, `file-path-use`, `use-resolution-changed`, `use-declaration-collision`, `use-name-collision`, `shadowed-primitive`, `unknown-item`, `resource-limit` |
 //! | Lowering | What each definition holds beyond its identity: its contributions, its type parameters and bounds, a directive's locations, and its members; every type occurrence and application, its path resolved where it is written; every value, as written (including suffixed integer widths); and the schema's contributions and roots | `smear::schema`: `extension-kind-mismatch`, `undefined-extension-target`, `undefined-directive-argument`, `undefined-type`, `duplicate-root-operation-type`; `smear::graphqlx`: `generic-arity`, `invalid-bound`, `unresolved-path`, `unknown-item`, `resource-limit` |
 //! | Instantiation | Each definition's built-in meaning, its defaults, and type alias cycles; every occurrence's type (expanding type aliases transparently), each type interned once; each application's complete type arguments; the bounds of every instantiation the program writes; and, last, which generic definitions grow | `smear::graphqlx`: `alias-cycle`, `generic-arity`, `generic-default`, `invalid-bound`, `unsatisfied-bound`, `resource-limit` |
-//! | Coercion | Every value, by the type expected where it stands, including output field defaults, enum/custom-scalar/interface definition defaults, typed forms as ascriptions and interface variants, least-fixed-point [`Ty::has_default`], position-dependent object-literal fills, parameter-typed default checks with empties-alone coercion, constants, constant expressions in `const { … }` blocks, prefixed `b"…"` and `i"…"` strings, and filling omitted arguments or input fields from their defaults; and a generic definition's values, at each closed instantiation of it a supplied package writes, and at each one such an instantiation derives through the definitions that do not grow | `smear::schema`: `invalid-default-value`, `invalid-directive-argument-value`, `missing-required-directive-argument`, `undefined-input-object-field`, `missing-required-input-object-field`, `input-object-default-value-cycle`; `smear::graphqlx`: `width-overflow`, `nonzero-zero`, `collection-literal`, `invalid-constant-value`, `constant-cycle`, `constant-enum-collision`, `arithmetic-overflow`, `division-by-zero`, `shift-out-of-range`, `invalid-operand`, `missing-default`, `parameter-typed-default`, `unknown-item`, `resource-limit` |
+//! | Coercion | Every value, by the type expected where it stands, including output field defaults, enum/custom-scalar/interface/union definition defaults, typed forms as ascriptions and union/interface variants, U3 two-step union coercion, least-fixed-point [`Ty::has_default`], position-dependent object-literal fills, parameter-typed default checks with empties-alone coercion, constants, constant expressions in `const { … }` blocks, prefixed `b"…"` and `i"…"` strings, and filling omitted arguments or input fields from their defaults; and a generic definition's values, at each closed instantiation of it a supplied package writes, and at each one such an instantiation derives through the definitions that do not grow | `smear::schema`: `invalid-default-value`, `invalid-directive-argument-value`, `missing-required-directive-argument`, `undefined-input-object-field`, `missing-required-input-object-field`, `input-object-default-value-cycle`; `smear::graphqlx`: `width-overflow`, `nonzero-zero`, `collection-literal`, `invalid-constant-value`, `constant-cycle`, `constant-enum-collision`, `arithmetic-overflow`, `division-by-zero`, `shift-out-of-range`, `invalid-operand`, `missing-default`, `parameter-typed-default`, `ambiguous-union-value`, `unknown-item`, `resource-limit` |
 //! | Binding | Each scalar's host types, from the `@extern`s its own package writes on it | none |
-//! | Implementation | What each definition says it is: its `implements` entries, transitively, with the fields and arguments each interface asks for, and a union's members; and each written instantiation's entries and members, and the arguments it makes required, and each derived one's, as coercion does | `smear::schema`: `duplicate-implements-interface`, `duplicate-union-member`, `missing-transitive-interface`, `missing-interface-field`, `invalid-interface-field-type`, `interface-field-not-deprecated`, `missing-interface-field-argument`, `invalid-interface-field-argument-type`, `unexpected-required-argument`; `smear::graphqlx`: `resource-limit` |
+//! | Implementation | What each definition says it is: its `implements` entries, transitively, with the fields and arguments each interface asks for (including U5 union subtyping through flattened members, interfaces, lists, and covariant generics), and a union's flattened members; and each written instantiation's entries and members, and the arguments it makes required, and each derived one's, as coercion does | `smear::schema`: `duplicate-implements-interface`, `duplicate-union-member`, `missing-transitive-interface`, `missing-interface-field`, `invalid-interface-field-type`, `interface-field-not-deprecated`, `missing-interface-field-argument`, `invalid-interface-field-argument-type`, `unexpected-required-argument`; `smear::graphqlx`: `resource-limit` |
 //! | Tiers | The definitions only compile-time metadata reaches, marked; and the tier every definition and every type requires | none |
 //!
 //! # The model
@@ -121,7 +121,10 @@
 //!
 //! [`Model::value`] answers each value, a [`Value`], coerced to the type expected where it stands,
 //! each nested value one of its own: a [`ValueKind`] (including [`ValueKind::Variant`] carrying a
-//! [`VariantValue`] for interface defaults), with its location, its type, its written type
+//! [`VariantValue`] for union values, with zero-based [`VariantValue::index`] into the enclosing
+//! union's [`Def::union_members`] and nested `Variant` rows for nested unions, and for interface
+//! defaults with `index() == None`; bare member defaults `= A` hold `value() == None`), with its
+//! location, its type, its written type
 //! ascription when written as a typed form ([`Value::typed`], walked under [`Site::ValueType`]),
 //! the path a value written as a path writes, its provenance or operator tree ([`Value::expr`]:
 //! [`Expr::Constant`], [`Expr::Unary`] or [`Expr::Binary`]), whether its value lies in its type's
@@ -410,10 +413,10 @@
 //! | `smear::schema`: `reserved-field-name`, `reserved-argument-name`, `reserved-enum-value-name`, `reserved-input-field-name`, `reserved-directive-argument-name` | A member whose name begins with `__` |
 //! | `smear::schema`: `duplicate-field-name`, `duplicate-argument-name`, `duplicate-enum-value`, `duplicate-input-field-name`, `duplicate-directive-argument-name` | A member with the name of an earlier one of its list, a definition's own members and its extensions' being one list and each field's arguments another |
 //! | `smear::schema`: `empty-fields-definition`, `empty-union-members`, `empty-enum-values`, `empty-input-fields` | An object, an interface that is no marker, a union, an enum or an input object with no member, its extensions' counted |
-//! | `smear::schema`: `field-type-not-output-type`, `argument-type-not-input-type`, `input-field-type-not-input-type`, `directive-argument-type-not-input-type`; `smear::graphqlx`: `constant-type-not-input-type` | A member or constant typed by a definition of a kind its position does not take, a collection's arguments there included; and an instantiation, or an application, that gives a type parameter such a type where the parameter stands |
+//! | `smear::schema`: `field-type-not-output-type`, `argument-type-not-input-type`, `input-field-type-not-input-type`, `directive-argument-type-not-input-type`; `smear::graphqlx`: `constant-type-not-input-type` | A member or constant typed by a definition of a kind its position does not take, a collection's arguments and a union's flattened members there included; and an instantiation, or an application, that gives a type parameter such a type where the parameter stands |
 //! | `smear::schema`: `implements-non-interface` | An `implements` entry of an object or an interface that names what is no interface |
 //! | `smear::schema`: `self-implementing-interface` | An interface on a cycle of `implements` entries |
-//! | `smear::schema`: `union-member-not-object` | A union member that names a definition that is no object type; a member that is a type parameter is not judged, nor is what an instantiation gives it |
+//! | `smear::graphqlx`: `union-member-non-null`, `union-cycle`, `mixed-union` | A union member written non-null (or instantiated non-null through a type parameter or alias), a union that reaches itself through union membership, or a union whose flattened closed members mix input-only and output-only types |
 //! | `smear::schema`: `deprecated-required-argument`, `deprecated-required-input-field` | A required argument or input field that applies `@deprecated`, and an instantiation that makes such a member required |
 //! | `smear::schema`: `one-of-field-not-nullable` | A field of a OneOf input object written non-null, and an instantiation that makes one non-null |
 //! | `smear::schema`: `one-of-field-has-default` | A field of a OneOf input object with a default |
@@ -499,6 +502,40 @@
 //! or a package's files, changes no id and no diagnostic. Ids are stable within one analysis, and
 //! not across versions of smear; across analyses a definition is known by its canonical name, which
 //! no id enters.
+//!
+//! # Lowering to GraphQL
+//!
+//! This crate analyzes GraphQLx into [`Model`] and does not emit GraphQL SDL itself. The table
+//! below specifies how a GraphQL lowerer translates each GraphQLx language addition, and which
+//! model queries supply the information it needs:
+//!
+//! | GraphQLx addition | In standard GraphQL | What [`Model`] keeps for it |
+//! |---|---|---|
+//! | A constant | Its definition is not emitted; each use is its literal | The use's copied value rows, and [`Expr::Constant`] for a backend that emits the name |
+//! | A `const { … }` expression | Its evaluated value's literal | The value, and [`Value::expr`] |
+//! | A suffixed number | The same number with no suffix | The value |
+//! | `i"…"` | The string | The value |
+//! | `char` | The type `String`; a string of one character | [`ValueKind::Char`] |
+//! | A type alias | Its expansion, wherever it is named | [`TypeExpr::ty`] |
+//! | An output field's default, or a definition's default | Nothing: standard GraphQL has neither | [`Member::default`], [`Def::default`] |
+//! | An input union | A `@oneOf` input object with one field for each flattened member; a value is `{ field: value }`, which is also the wire form | [`Def::union_members`], and each value's [`ValueKind::Variant`] |
+//! | An output union of object types | A GraphQL `union` | [`Def::union_members`] |
+//! | An output union with a scalar, enum, or list member | A wrapper object for each such member, e.g. `type UInt { value: Int! }` | [`Def::union_members`] |
+//! | An interface member of a union | The object types that implement it | [`Model::satisfies_ty`] |
+//! | A union standing on both input and output sides | Two types: the output type keeps the union's name, and the input type is the name followed by `Input` | The input and output positions the union stands in |
+//!
+//! ## Default lowered member names
+//!
+//! - A `@oneOf` field name for an input union member is its member's name in `lowerCamelCase`
+//!   (`int`, `byName`), and an output wrapper object name is the union's name followed by the
+//!   member's name (`UInt`).
+//! - A compound member is named from its parts: an instantiation by its definition's name followed
+//!   by its arguments' names (`pageUser`), a list by its element's name followed by `List`
+//!   (`pointList`), and a member written through a type alias by the alias's name.
+//! - Two lowered members sharing one name, or colliding with an existing definition name, is the
+//!   lowerer's error. Explicit member-naming syntax is left to the lowerer's own design.
+//! - Standard GraphQL has no built-in spelling for `bytes`, so `bytes` and `b"…"` follow whatever
+//!   representation the lowerer chooses for non-GraphQL scalar types.
 //!
 //! # What is not here
 //!

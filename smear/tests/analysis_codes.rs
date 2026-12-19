@@ -182,10 +182,6 @@ const SHARED: &[(Code, SchemaErrorKind)] = &[
     SchemaErrorKind::SelfImplementingInterface,
   ),
   (
-    schema::UNION_MEMBER_NOT_OBJECT,
-    SchemaErrorKind::UnionMemberNotObject,
-  ),
-  (
     schema::DEPRECATED_REQUIRED_ARGUMENT,
     SchemaErrorKind::DeprecatedRequiredArgument,
   ),

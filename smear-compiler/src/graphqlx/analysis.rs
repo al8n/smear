@@ -404,10 +404,11 @@ impl Analysis {
 /// - Checks what each definition says it is, in id order, reading of it, and of every interface
 ///   the check reads, what its own package writes, its own extensions included: an `implements`
 ///   entry of the type an earlier entry of the definition has is
-///   `smear::schema::duplicate-implements-interface`, and a union's member of the type an earlier
-///   member has `smear::schema::duplicate-union-member`, each at the later, with a label at the
-///   first, every later one reported. Two instantiations of one interface are two types, and an
-///   entry or a member that did not resolve is compared with nothing. Then each entry that names
+///   `smear::schema::duplicate-implements-interface`, and a union's flattened member of the type
+///   an earlier flattened member has is `smear::schema::duplicate-union-member`, each at the
+///   later, with a label at the first, every later one reported. Two instantiations of one
+///   interface are two types, and an entry or a member that did not resolve is compared with
+///   nothing. Then each entry that names
 ///   an interface other than the definition, a marker when the definition is no object and no
 ///   interface, the first of its type, is checked: every interface that interface implements, its
 ///   own entries read with the entry's type arguments in place of its type parameters, is one of
@@ -420,10 +421,13 @@ impl Analysis {
 ///   definition's own fields of its name, or else `smear::schema::missing-interface-field` at the
 ///   entry; of a type that is a subtype of the interface's field's under the entry's type
 ///   arguments, or else `smear::schema::invalid-interface-field-type` at its name, a subtype read
-///   as GraphQL's, a list of subtypes, a non-null form, a type that implements the interface or is
-///   a member of the union, and covariant in every type argument, a type parameter a subtype of
-///   itself and of its bounds alone; deprecated, by `core`'s `@deprecated` or the root package's
-///   own, only where the interface's is, or else `smear::schema::interface-field-not-deprecated`
+///   as a list of subtypes, a non-null form, a type that implements the interface, a subtype of
+///   one of a union's flattened members (transitively through interface members, lists, covariant
+///   generics, and nested non-cyclic unions), or a non-cyclic non-empty union each of whose
+///   flattened members is a subtype of the target union, and covariant in every type argument, a
+///   type parameter a subtype of itself and of its bounds alone; deprecated, by `core`'s
+///   `@deprecated` or the root package's own, only where the interface's is, or else
+///   `smear::schema::interface-field-not-deprecated`
 ///   at its name; taking each argument of the interface's field, the first of its name, or else
 ///   `smear::schema::missing-interface-field-argument` at the field's name, of exactly its type
 ///   under the entry's type arguments, or else
@@ -546,27 +550,32 @@ impl Analysis {
 ///   and an input object with no field, its extensions' members counted, is
 ///   `empty-fields-definition`, `empty-union-members`, `empty-enum-values` or
 ///   `empty-input-fields`, at its name. A field whose type's base, under its lists, is an input
-///   object is `field-type-not-output-type`, and an argument, an input field or a directive's
-///   argument whose base is an object, an interface or a union is `argument-type-not-input-type`,
-///   `input-field-type-not-input-type` or `directive-argument-type-not-input-type`, at the base.
-///   A base that is a collection is judged by its complete type's arguments, through the
-///   collections and lists they hold, and the same code is at the deepest occurrence that writes
-///   the way to the one of the wrong kind, with a label at the default that fills a slot the
-///   occurrence leaves out. The same codes judge each instantiation the walk reaches, every written
-///   type occurrence and every directive application by its complete type arguments: a type
-///   parameter stands where its definition's members, union members, `implements` entries and
-///   applications put it, through lists and collections and wherever a definition it is passed to
-///   puts that definition's parameter, and the first argument that is not of the class each place
-///   it stands in takes is refused at the argument, or at the occurrence for one a default fills,
-///   with a label where the parameter stands; else what the slots the occurrence leaves to their
-///   defaults derive, and no occurrence writes, is judged so at the occurrence, and nothing when a
-///   slot it leaves out is filled from a default the rule refuses, which is reported where it is
-///   written.
+///   object or a union with an input-only flattened member is `field-type-not-output-type`, and an
+///   argument, an input field, a directive's argument, or a constant whose base is an object, an
+///   interface, or a union with an output-only flattened member is `argument-type-not-input-type`,
+///   `input-field-type-not-input-type`, `directive-argument-type-not-input-type`, or
+///   `constant-type-not-input-type`, at the base.
+///   A base that is a collection or union is judged by its complete type's arguments and flattened
+///   members, through the collections, unions, and lists they hold, and the same code is at the
+///   deepest occurrence that writes the way to the one of the wrong kind, with a label at the
+///   default that fills a slot the occurrence leaves out. The same codes judge each instantiation
+///   the walk reaches, every written type occurrence and every directive application by its
+///   complete type arguments: a type parameter stands where its definition's members, union
+///   members, `implements` entries and applications put it, through lists, unions, and collections
+///   and wherever a definition it is passed to puts that definition's parameter, and the first
+///   argument that is not of the class each place it stands in takes is refused at the argument, or
+///   at the occurrence for one a default fills, with a label where the parameter stands; else what
+///   the slots the occurrence leaves to their defaults derive, and no occurrence writes, is judged
+///   so at the occurrence, and nothing when a slot it leaves out is filled from a default the rule
+///   refuses, which is reported where it is written.
 ///   An `implements` entry of an object or an interface that names what is no interface, a type
 ///   parameter among them, is `implements-non-interface`, at the entry. An interface on a cycle
 ///   of `implements` entries, of any length, is `self-implementing-interface`, at its name. A
-///   union member that names a definition that is no object type is `union-member-not-object`, at
-///   the member; one that is a type parameter is not judged, nor is what an instantiation gives it.
+///   union member written non-null (or made non-null through a type alias, type argument, or
+///   collection key/element) is `union-member-non-null`; a union that reaches itself through union
+///   membership is `union-cycle`, once per cyclic group at the member closing it; and a union
+///   whose flattened closed members mix an input-only type and an output-only type is
+///   `mixed-union`, at the first member of the second side, labelled at one of the first.
 ///   An argument or an input field written non-null, with no default, that applies `core`'s
 ///   `@deprecated` is `deprecated-required-argument` or `deprecated-required-input-field`, at its
 ///   name, with a label at the `@deprecated`; and so is an instantiation that gives a non-null type

@@ -145,6 +145,7 @@ use std::{
   collections::{BTreeMap, BTreeSet},
   format,
   string::String,
+  vec,
   vec::Vec,
 };
 
@@ -208,6 +209,7 @@ pub(crate) fn implement(
     pairs: BTreeMap::new(),
     frames: Vec::new(),
     alternatives: Vec::new(),
+    all_pairs: Vec::new(),
     entries: Vec::new(),
     members: Vec::new(),
     twice: Vec::new(),
@@ -227,6 +229,7 @@ pub(crate) fn implement(
     made: BTreeMap::new(),
     alias_occur: BTreeMap::new(),
     alias_stack: Vec::new(),
+    cyclic_unions: None,
   };
   implementing.definitions();
   implementing.occurrences();
@@ -388,6 +391,9 @@ struct Implementing<'p> {
   frames: Vec<Frame>,
   /// The alternatives of the frames on the stack, each frame's a run.
   alternatives: Vec<Alternative>,
+  /// Pair slices held by [`Alternative::All`] frames on the stack (empty when no union-to-union
+  /// subtyping question is open).
+  all_pairs: Vec<TyPair>,
   /// The definition being checked's own entries whose types resolved, in order, each with its
   /// type.
   entries: Vec<(TypeExprId, TyId)>,
@@ -434,6 +440,9 @@ struct Implementing<'p> {
   alias_occur: BTreeMap<TyId, AliasOccur>,
   /// Scratch cursor stack for iterative alias expansion traversal.
   alias_stack: Vec<crate::graphqlx::types::TyCursor>,
+  /// Unions lying on a membership cycle (computed lazily when a union holds a union member; never
+  /// flattened).
+  cyclic_unions: Option<BTreeSet<DefId>>,
 }
 
 impl Implementing<'_> {
@@ -478,9 +487,49 @@ impl Implementing<'_> {
   }
 
   /// Reports each item of `def`'s list `list`, as gathered, whose type an earlier item has: at
-  /// it, with a label at the first of that type.
+  /// it, with a label at the first of that type. For union members, non-cyclic union members are
+  /// flattened before checking duplicates.
   fn written_duplicates(&mut self, def: DefId, list: List) {
     self.twice.clear();
+    if matches!(list, List::Members) && self.has_union_member(&self.members) {
+      let written: Vec<(TypeExprId, TyId)> = self.members.clone();
+      let mut flattened = Vec::new();
+      for &(origin, ty) in &written {
+        if let Err(stop) = self.flatten_union_member(origin, ty, &mut flattened) {
+          let at = self
+            .located(origin)
+            .unwrap_or_else(|| self.builder.def_location(def));
+          let owner = Excerpt(self.builder.def_name(def));
+          self.report_limit(at, stop, &format!("the union `{owner}`'s members"));
+          return;
+        }
+      }
+      let mut seen: Duplicates<TyId> = Duplicates::over(flattened.len(), |at: usize| {
+        flattened
+          .get(at)
+          .map_or(TyId::new(0), |&(_, ty): &(TypeExprId, TyId)| ty)
+      });
+      let mut last_reported: Option<TypeExprId> = None;
+      for (position, &(later, ty)) in flattened.iter().enumerate() {
+        if last_reported == Some(later) {
+          continue;
+        }
+        if let Some(earlier) = seen.first(position, ty)
+          && let Some(&(first, _)) = flattened.get(earlier)
+          && first != later
+        {
+          last_reported = Some(later);
+          self.twice.push(Duplicate { later, first, ty });
+        }
+      }
+      for index in 0..self.twice.len() {
+        let Some(&Duplicate { later, first, ty }) = self.twice.get(index) else {
+          break;
+        };
+        self.report_written(def, list, later, first, ty);
+      }
+      return;
+    }
     let items: &[(TypeExprId, TyId)] = match list {
       List::Implements => &self.entries,
       List::Members => &self.members,
@@ -503,6 +552,126 @@ impl Implementing<'_> {
       };
       self.report_written(def, list, later, first, ty);
     }
+  }
+
+  /// Whether any item in `items` has a `DefKind::Union` named type.
+  fn has_union_member(&self, items: &[(TypeExprId, TyId)]) -> bool {
+    items.iter().any(|&(_, ty)| {
+      matches!(
+        self.builder.ty_shape(ty),
+        Some(Shape::Named(u)) if self.builder.def_kind(u) == Some(DefKind::Union)
+      )
+    })
+  }
+
+  /// Whether union `def` lies on a membership cycle (computed lazily once per analysis).
+  fn is_cyclic_union(&mut self, def: DefId) -> bool {
+    let cyclic = self.cyclic_unions.get_or_insert_with(|| {
+      let count = self.builder.def_count();
+      let mut unions: Vec<DefId> = Vec::new();
+      for index in 0..count {
+        let id = DefId::new(index);
+        if self.builder.def_kind(id) == Some(DefKind::Union) {
+          unions.push(id);
+        }
+      }
+      if unions.is_empty() {
+        return BTreeSet::new();
+      }
+      let on = crate::kernel::scc::on_cycle(
+        unions.len(),
+        unions.len(),
+        |index: usize, reaches: &mut Vec<u32>| {
+          let u = unions[index];
+          for &member in self.builder.def_union_members(u) {
+            let Some(ty) = self
+              .builder
+              .occurrence(member)
+              .and_then(|occ: Occurrence<'_>| occ.ty)
+            else {
+              continue;
+            };
+            if let Some(Shape::Named(target)) = self.builder.ty_shape(ty)
+              && let Ok(ti) = unions.binary_search(&target)
+            {
+              reaches.push(dense(ti));
+            }
+          }
+        },
+      );
+      let mut set = BTreeSet::new();
+      for (index, &u) in unions.iter().enumerate() {
+        if on.get(index).copied().unwrap_or(false) {
+          set.insert(u);
+        }
+      }
+      set
+    });
+    cyclic.contains(&def)
+  }
+
+  /// Iteratively flattens `ty` (attributed to written occurrence `origin`) into `out`, expanding
+  /// non-cyclic union members under their type arguments while charging `self.steps`. Cyclic and
+  /// empty unions are emitted unexpanded.
+  fn flatten_union_member(
+    &mut self,
+    origin: TypeExprId,
+    ty: TyId,
+    out: &mut Vec<(TypeExprId, TyId)>,
+  ) -> Result<(), Stop> {
+    let is_union = matches!(
+      self.builder.ty_shape(ty),
+      Some(Shape::Named(u)) if self.builder.def_kind(u) == Some(DefKind::Union)
+    );
+    if !is_union {
+      out.push((origin, ty));
+      return Ok(());
+    }
+    let mut stack: Vec<TyId> = vec![ty];
+    let mut member_tys: Vec<TyId> = Vec::new();
+    while let Some(cur) = stack.pop() {
+      if let Some(Shape::Named(u)) = self.builder.ty_shape(cur)
+        && self.builder.def_kind(u) == Some(DefKind::Union)
+        && !self.is_cyclic_union(u)
+      {
+        let Some(own) = self.owner(u) else {
+          out.push((origin, cur));
+          continue;
+        };
+        member_tys.clear();
+        for &entry in self.builder.def_union_members(u) {
+          let Some(occurrence) = self.builder.occurrence(entry) else {
+            continue;
+          };
+          if self.sources.written_by(occurrence.location) != Some(own) {
+            continue;
+          }
+          let Some(m_ty) = occurrence.ty else {
+            continue;
+          };
+          if matches!(self.builder.ty_shape(m_ty), Some(Shape::Unresolved) | None) {
+            continue;
+          }
+          member_tys.push(m_ty);
+        }
+        if member_tys.is_empty() {
+          out.push((origin, cur));
+          continue;
+        }
+        let raw_members: Vec<TyId> = member_tys.clone();
+        for m_ty in raw_members.into_iter().rev() {
+          if !self.steps.charge(1) {
+            return Err(Stop::Steps);
+          }
+          if let Some(rebuilt) = self.rebuilt(m_ty, cur, u)? {
+            stack.push(rebuilt);
+          }
+        }
+      } else {
+        out.push((origin, cur));
+      }
+    }
+    Ok(())
   }
 
   /// Checks `def`, of the kind `kind`, whose own entries are gathered, against each of its roots in
@@ -1302,9 +1471,9 @@ impl Implementing<'_> {
     let verdict = match self.verdicts.get(&nullable).copied() {
       Some(known) => known,
       None => {
-        let made = match self.meeting(nullable, def, listed.entries) {
+        let made = match self.meeting(nullable, def, listed.entries, List::Implements) {
           Err(stop) => Verdict::Stopped(stop),
-          Ok(entries) => match self.meeting(nullable, def, listed.members) {
+          Ok(entries) => match self.meeting(nullable, def, listed.members, List::Members) {
             Err(stop) => Verdict::Stopped(stop),
             Ok(members) => Verdict::Compared(Comparison { entries, members }),
           },
@@ -1319,8 +1488,15 @@ impl Implementing<'_> {
 
   /// The first two of the run `run` of `distinct`, each under the arguments of `ty`, a named type
   /// of `def`, that are one type, the earlier first: each item a step, and its rebuild the
-  /// phase's. One that cannot be rebuilt there is compared with nothing.
-  fn meeting(&mut self, ty: TyId, def: DefId, run: PoolRange) -> Result<Option<Twin>, Stop> {
+  /// phase's. For union members, non-cyclic union members are flattened before comparison. One
+  /// that cannot be rebuilt there is compared with nothing.
+  fn meeting(
+    &mut self,
+    ty: TyId,
+    def: DefId,
+    run: PoolRange,
+    list: List,
+  ) -> Result<Option<Twin>, Stop> {
     self.under.clear();
     for at in run.start..run.end {
       if !self.steps.charge(1) {
@@ -1332,6 +1508,30 @@ impl Implementing<'_> {
       if let Some(made) = self.rebuilt(written, ty, def)? {
         self.under.push((item, made));
       }
+    }
+    if matches!(list, List::Members) && self.has_union_member(&self.under) {
+      let rebuilt_items: Vec<(TypeExprId, TyId)> = self.under.clone();
+      let mut flattened = Vec::new();
+      for &(item, made) in &rebuilt_items {
+        self.flatten_union_member(item, made, &mut flattened)?;
+      }
+      let mut seen: Duplicates<TyId> = Duplicates::over(flattened.len(), |at: usize| {
+        flattened
+          .get(at)
+          .map_or(TyId::new(0), |&(_, made): &(TypeExprId, TyId)| made)
+      });
+      for (position, &(later, made)) in flattened.iter().enumerate() {
+        if let Some(earlier) = seen.first(position, made)
+          && let Some(&(first, _)) = flattened.get(earlier)
+          && first != later
+        {
+          return Ok(Some(Twin {
+            earlier: first,
+            later,
+          }));
+        }
+      }
+      return Ok(None);
     }
     let items: &[(TypeExprId, TyId)] = &self.under;
     let mut seen: Duplicates<TyId> = Duplicates::over(items.len(), |at: usize| {
@@ -1366,7 +1566,7 @@ impl Implementing<'_> {
       return;
     };
     let owner = Excerpt(self.builder.def_name(def));
-    let named = Excerpt(type_name(self.builder, ty));
+    let named = format_type_name(self.builder, ty);
     let (code, message, title, label) = match list {
       List::Implements => (
         schema::DUPLICATE_IMPLEMENTS_INTERFACE,
@@ -1748,6 +1948,39 @@ fn own_items(
     }
     into.push((item, ty));
   }
+}
+
+/// The name an entry or a member of the type `ty` is written with: its definition's, its type
+/// parameter's, or its list form bounded at 8 wrappers.
+fn format_type_name(builder: &ModelBuilder, ty: TyId) -> String {
+  if !matches!(builder.ty_shape(ty), Some(Shape::List(_))) {
+    return format!("{}", Excerpt(type_name(builder, ty)));
+  }
+  let mut out = String::new();
+  let mut non_nulls: Vec<bool> = Vec::new();
+  let mut cur = ty;
+  let mut depth = 0usize;
+  while let Some(Shape::List(elem)) = builder.ty_shape(cur) {
+    if depth >= 8 {
+      out.push('…');
+      break;
+    }
+    out.push('[');
+    non_nulls.push(builder.ty_non_null(elem));
+    cur = elem;
+    depth += 1;
+  }
+  if depth < 8 {
+    let inner = Excerpt(type_name(builder, cur));
+    let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{inner}"));
+  }
+  for nn in non_nulls.into_iter().rev() {
+    if nn {
+      out.push('!');
+    }
+    out.push(']');
+  }
+  out
 }
 
 /// The name an entry or a member of the type `ty` is written with: its definition's, or its type

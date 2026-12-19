@@ -87,20 +87,25 @@ impl Reach {
   /// saying which arguments of an input object a value of it holds.
   pub(crate) fn of(model: &Model, positions: &Positions) -> Self {
     let type_ref = model.builtins().type_ref();
-    let inputs: Vec<DefId> = model
+    let containers: Vec<DefId> = model
       .defs()
       .into_iter()
-      .filter(|def: &DefId| model.def(*def).kind() == DefKind::InputObject)
+      .filter(|def: &DefId| {
+        matches!(
+          model.def(*def).kind(),
+          DefKind::InputObject | DefKind::Union
+        )
+      })
       .collect();
-    if inputs.is_empty() {
+    if containers.is_empty() {
       return Self::default();
     }
-    // The nodes: the input objects first, then each type their fields reach.
+    // The nodes: the input objects and unions first, then each type their fields/members reach.
     let mut types: BTreeMap<TyId, u32> = BTreeMap::new();
     let mut edges: Vec<(u32, u32)> = Vec::new();
     let mut seeds: Vec<(u32, MemberId)> = Vec::new();
     let mut stack: Vec<TyId> = Vec::new();
-    let first = dense(inputs.len());
+    let first = dense(containers.len());
     let node_of = |types: &mut BTreeMap<TyId, u32>, stack: &mut Vec<TyId>, ty: TyId| -> u32 {
       if let Some(node) = types.get(&ty) {
         return *node;
@@ -110,20 +115,33 @@ impl Reach {
       stack.push(ty);
       node
     };
-    for (index, &input) in inputs.iter().enumerate() {
+    for (index, &container) in containers.iter().enumerate() {
       let node = dense(index);
-      let mut seeded = false;
-      for field in model.def(input).input_fields() {
-        let Some(occurrence) = model.member(field).ty() else {
-          continue;
-        };
-        let ty = model.type_expr(occurrence).ty();
-        if !seeded && holds_type_ref(model, ty, type_ref) {
-          seeds.push((node, field));
-          seeded = true;
+      let definition = model.def(container);
+      match definition.kind() {
+        DefKind::InputObject => {
+          let mut seeded = false;
+          for field in definition.input_fields() {
+            let Some(occurrence) = model.member(field).ty() else {
+              continue;
+            };
+            let ty = model.type_expr(occurrence).ty();
+            if !seeded && holds_type_ref(model, ty, type_ref) {
+              seeds.push((node, field));
+              seeded = true;
+            }
+            let to = node_of(&mut types, &mut stack, ty);
+            edges.push((node, to));
+          }
         }
-        let to = node_of(&mut types, &mut stack, ty);
-        edges.push((node, to));
+        DefKind::Union => {
+          for entry in definition.union_members() {
+            let ty = model.type_expr(*entry).ty();
+            let to = node_of(&mut types, &mut stack, ty);
+            edges.push((node, to));
+          }
+        }
+        _ => {}
       }
     }
     while let Some(ty) = stack.pop() {
@@ -142,8 +160,8 @@ impl Reach {
               let to = node_of(&mut types, &mut stack, *arg);
               edges.push((from, to));
             }
-          } else if definition.kind() == DefKind::InputObject {
-            if let Ok(index) = inputs.binary_search(&def) {
+          } else if matches!(definition.kind(), DefKind::InputObject | DefKind::Union) {
+            if let Ok(index) = containers.binary_search(&def) {
               edges.push((from, dense(index)));
             }
             for (index, arg) in args.iter().enumerate() {
@@ -191,9 +209,9 @@ impl Reach {
       }
     }
     let mut tainted: BTreeMap<DefId, MemberId> = BTreeMap::new();
-    for (index, &input) in inputs.iter().enumerate() {
+    for (index, &container) in containers.iter().enumerate() {
       if let Some(field) = witness.get(index).copied().flatten() {
-        tainted.insert(input, field);
+        tainted.insert(container, field);
       }
     }
     Self {
@@ -261,13 +279,13 @@ impl Reach {
         }
         TyKind::Named(NamedTy { def, args }) => {
           let definition = model.def(def);
-          let input = definition.kind() == DefKind::InputObject;
-          let field = if input && let Some(field) = self.tainted.get(&def) {
+          let container = matches!(definition.kind(), DefKind::InputObject | DefKind::Union);
+          let field = if container && let Some(field) = self.tainted.get(&def) {
             Some(*field)
-          } else if definition.collection().is_some() || input {
+          } else if definition.collection().is_some() || container {
             // What a value of it holds: each argument of a collection, and each argument of an
-            // input object that a value of it holds.
-            let held = |index: usize| -> bool { !input || positions.holds(def, dense(index)) };
+            // input object or union that a value of it holds.
+            let held = |index: usize| -> bool { !container || positions.holds(def, dense(index)) };
             if !pushed {
               self.stack.push(Visit {
                 ty: next,
