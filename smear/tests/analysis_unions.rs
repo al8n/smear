@@ -400,7 +400,7 @@ fn u3_step0_and_step1_typed_forms_nested_variants_interfaces_and_2n2() {
   assert_eq!(idx, Some(1));
   assert!(matches!(
     model.value(inner.unwrap()).kind(),
-    ValueKind::Boolean(true)
+    ValueKind::Bool(true)
   ));
 
   // Nested sub-union `Inner(42)` -> Outer Variant(Inner, Some(0)) -> Inner Variant(i32, Some(0)) -> 42.

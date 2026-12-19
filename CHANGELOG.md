@@ -4,6 +4,41 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: GraphQLx generalized unions, U3 value coercion, union defaults, U5 subtyping,
+  and GraphQL lowering specification.
+  - **Generalized union definitions (`UnionMembers`):** union members accept any nullable type
+    (named types of any kind, generic instantiations, type parameters, lists, and type aliases),
+    flattened across nested non-cyclic unions for duplicate detection (`duplicate-union-member`),
+    input/output position checking (`MemberTypeKind`, `Positions`, and `TypeRef` reachability: a
+    union of input types stands in every input position, including field arguments, input fields,
+    directive arguments, and constants), and subtyping. Replaces the GraphQLx `UnionMemberNotObject`
+    rule (`graphqlx::schema::ALL` 68 → 67; `SchemaErrorKind::UnionMemberNotObject` stays in
+    GraphQL's builder and workspace diagnostic golden).
+  - **Union value coercion (U3) and union defaults (D4):** two-step matching (Step 0 `null`,
+    Step 1 typed forms `T(…)` / `T { … }` and leaning bare member paths `= A` with `ID`/`id`
+    matching, Step 2 exact matches including suffixed numbers, `char`, `b"…"`, `i"…"`, constants,
+    enums, collections, objects, operator expressions with DC18/DC31/RN7, and transparent
+    operator-free blocks/parentheses, Step 3 coercions without `char_from_string`, lone-value list
+    wrapping, range/field-name disambiguation, or custom-scalar literals inside blocks), emitting
+    nested `ValueKind::Variant(VariantValue)` rows carrying zero-based `VariantValue::index()` into
+    `Def::union_members()` (and `value() == None` for bare member defaults `= A`). Integrates union
+    defaults into D8 least-fixed-point `Ty::has_default()`, position-dependent fills for input
+    objects and `@oneOf`, all four union cells of the D10 parameter-typed-default exemptions table,
+    the union half of `constant-enum-collision`, and removes all remaining interim `unknown-item`
+    placeholders. Every union flattening, trial, expression scan, and coercion pass is iterative
+    (zero recursion).
+  - **Union subtyping (U5):** generalizes `implement/subtype.rs` so any type that is a subtype of
+    one of a union's flattened members (transitively through interface members, lists, covariant
+    generics, and nested non-cyclic unions) — and any non-cyclic non-empty union each of whose
+    flattened members is a subtype of the target union — is a subtype of that union.
+  - **Diagnostics:** `DiagnosticKind::UnionMemberNonNull` (`smear::graphqlx::union-member-non-null`),
+    `DiagnosticKind::UnionCycle` (`smear::graphqlx::union-cycle`), `DiagnosticKind::MixedUnion`
+    (`smear::graphqlx::mixed-union`), and `DiagnosticKind::AmbiguousUnionValue`
+    (`smear::graphqlx::ambiguous-union-value`, with tailored disambiguation hints), bringing
+    `DiagnosticKind::ALL` from 51 to 55.
+  - **Records:** documents the GraphQL lowering specification and default lowered member naming
+    rules in `smear_compiler::graphqlx` module documentation, and updates the differential test's
+    final allow-list (16 rows, including `UnionMemberNotObject`).
 - `smear-compiler`: GraphQLx defaults, typed ascriptions, `Ty::has_default()`, and parameter-typed
   defaults.
   - **Field and definition defaults:** output fields on `type`, `interface`, `extend type`, and
@@ -12,9 +47,7 @@ All notable changes to Smear are documented in this file.
     values, supporting scalars, enums, lists, sets, maps, constants, `const { … }` expressions,
     position-dependent object literals, and bare/typed interface defaults (`= Impl`, `= Impl { … }`,
     `= Impl({ … })`). Replaced GraphQL built-in scalar defaults (`scalar Int = …`) are refused
-    with `invalid-default-value` and D7 guidance. Union defaults, union-typed field defaults, typed
-    forms against unions, and list/non-null union members remain interim
-    `smear::graphqlx::unknown-item` (`ValueKind::Unresolved`) until their union follow-up.
+    with `invalid-default-value` and D7 guidance.
   - **Typed forms as ascriptions (`T(…)` and `T { … }`):** typed forms ascribe their expected type
     (never converting) and construct interface variants (`ValueKind::Variant(VariantValue)`),
     recording their written type on `Value::typed()` (walked under `Site::ValueType`), supporting
@@ -22,11 +55,11 @@ All notable changes to Smear are documented in this file.
     head guidance, and DC36 custom-scalar block refusals.
   - **Least fixed point (`Ty::has_default()`):** computes whether each interned type has a default
     iteratively (zero recursion) across nullable types, lists/sets/maps, primitives, `string`,
-    `bytes`, non-`@oneOf` input objects, enums/custom scalars/interfaces with valid defaults, and
-    objects whose fields all have defaults or field defaults without self-cycles. Returns `false`
-    for open types, `TyKind::Unresolved`, `id`, `NonZero`, `TypeRef`, `@oneOf` input objects,
-    default-less enums/custom scalars/interfaces, unions, and non-null derived instantiations of
-    growing generic definitions.
+    `bytes`, non-`@oneOf` input objects, enums/custom scalars/interfaces/unions with valid defaults,
+    and objects whose fields all have defaults or field defaults without self-cycles. Returns
+    `false` for open types, `TyKind::Unresolved`, `id`, `NonZero`, `TypeRef`, `@oneOf` input
+    objects, default-less enums/custom scalars/interfaces/unions, and non-null derived
+    instantiations of growing generic definitions.
   - **Fill by position and block transparency:** in default-leaning positions (field and definition
     defaults), object literals for both object types and non-`@oneOf` input objects hold only the
     fields written in `ValueKind::Object` (no copies of omitted fields) and validate omitted fields

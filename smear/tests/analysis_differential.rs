@@ -68,8 +68,8 @@
 //!   is `input-object-default-value-cycle` alone, beside which the schema builder reports
 //!   `circular-non-null-input-field` too;
 //! - a name before an object, in a list of a schema position: `[RED {a: 1}]` is two elements in
-//!   GraphQL and one typed object in GraphQLx, which the analyzer reports as an item of a kind it
-//!   does not know yet;
+//!   GraphQL and one typed object in GraphQLx, which the analyzer reads as a typed object (refused
+//!   when the name does not resolve to a type, with guidance to write `const { [RED, { … }] }`);
 //! - `const` before an object, in a list of a schema position: `[const {a: 1}]` is two elements in
 //!   GraphQL and, in GraphQLx, a block that holds one value and then a `:`, which the parser
 //!   refuses.

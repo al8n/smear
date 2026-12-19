@@ -33,8 +33,8 @@ use std::{
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, ApplicationArgument, ApplicationId, Cx, DefId, Diagnostic, Diagnostics, Expr,
-    IdRange, IntegerArithmetic, Layout, Limits, MemberId, Model, Options, Origin, Package,
+    Analysis, ApplicationArgument, ApplicationId, Cx, DefId, DefKind, Diagnostic, Diagnostics,
+    Expr, IdRange, IntegerArithmetic, Layout, Limits, MemberId, Model, Options, Origin, Package,
     Packages, Resolution, SourceFile, Tier, TyId, TyKind, TypeExprId, TypeExprKind,
     UnboundedInstantiation, ValueId, ValueKind, Visitor, analyze, visit,
   },
@@ -343,6 +343,32 @@ impl Visitor for Invariants<'_> {
     }
     if let ValueKind::Variant(variant) = reached.kind() {
       self.walk(model, variant.member(), ("variant", value.get()));
+      if let TyKind::Named(named) = model.ty(reached.ty()).kind() {
+        let def = model.def(named.def());
+        match def.kind() {
+          DefKind::Union => {
+            let len = def.union_members().len();
+            match variant.index() {
+              Some(idx) if (idx as usize) < len => {}
+              other => self.fail(format!(
+                "union variant value {} has out-of-range index {other:?} for {} members",
+                value.get(),
+                len
+              )),
+            }
+          }
+          DefKind::Interface => {
+            if variant.index().is_some() {
+              self.fail(format!(
+                "interface variant value {} carries a union index {:?}",
+                value.get(),
+                variant.index()
+              ));
+            }
+          }
+          _ => {}
+        }
+      }
     }
     if let Some(typed) = reached.typed() {
       self.walk(model, model.type_expr(typed).ty(), ("typed", value.get()));
@@ -695,6 +721,32 @@ fn programs() -> Vec<Program> {
        }\n\
        type Range<T = i32> {\n  max: T = 100\n}\n\
        type Query {\n  b: Bag<string>\n  r: Range<i32>\n  m: Meters<string>\n  i: BoxI<i32>!\n}\n",
+    ),
+    one_file(
+      "analysis_unions::generalized_unions_u3_and_u5",
+      Tier::Std,
+      "interface Node { id: id! }\n\
+       type User implements Node { id: id! = ID(\"u1\")  name: string! }\n\
+       type Note { body: string! }\n\
+       input InA { x: i32! }\n\
+       input InB { y: string! }\n\
+       union Inner = i32 | string\n\
+       union Outer = Inner | bool = Inner(42)\n\
+       union Entity = Node | Note = User\n\
+       union InU = InA | InB = const { InA {} }\n\
+       union Either<A, B> = A | B = A\n\
+       union Json = string | f64 | bool | [Json] | HashMap<string, Json>\n\
+       const C_OUTER: Outer = i32(7)\n\
+       interface HasEntity { e: Entity  es: [Entity] }\n\
+       type Query implements HasEntity {\n  \
+         e: User\n  \
+         es: [User]\n  \
+         o: Outer! = C_OUTER\n  \
+         u: Entity! = User { name: \"a\" }\n  \
+         eb: Either<i32, string>!\n  \
+         j: Json = [\"ok\"]\n  \
+         f(a: InU = InA { x: 1 }): Int\n\
+       }\n",
     ),
   ]
 }
