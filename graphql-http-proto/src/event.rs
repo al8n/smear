@@ -1,0 +1,76 @@
+//! Observability notices emitted by the machine.
+
+use crate::ExchangeId;
+
+/// Which configured resource or protocol limit tripped [`Event::LimitHit`].
+///
+/// Variants are added as each subsystem enforces its limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LimitKind {}
+
+/// Which kind of stale identifier or contract violation raised [`Event::Stale`].
+///
+/// Variants are added as each subsystem handles its identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StaleKind {
+  /// A driver call violated the machine's state contract (panics under `assert-contracts`).
+  Contract,
+}
+
+/// Why a reserved or prepared operation was dropped before reaching `Handler::begin`.
+///
+/// Variants are added as each subsystem drops unopened operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DropReason {}
+
+/// One observability notice emitted by the machine and drained through `Connection::poll_event`.
+///
+/// Events are notices only; required driver side effects are emitted through `Action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Event {
+  /// An HTTP exchange finished with HTTP status code `status`.
+  ExchangeDone {
+    /// The completed HTTP exchange.
+    exchange: ExchangeId,
+    /// The HTTP status code written for the exchange.
+    status: u16,
+  },
+  /// A WebSocket phase closed with close code `code`.
+  WsClosed {
+    /// The WebSocket close code.
+    code: u16,
+  },
+  /// A configured resource or protocol limit was hit.
+  LimitHit {
+    /// Which limit tripped.
+    limit: LimitKind,
+  },
+  /// A stale identifier or driver-contract violation was observed and ignored.
+  Stale {
+    /// Which kind of stale identifier or contract violation occurred.
+    what: StaleKind,
+  },
+  /// The monotonic clock moved backwards relative to an earlier `Now::mono` and was clamped.
+  ClockWentBackwards,
+  /// The wall clock `Now::unix` fell outside the representable range for HTTP dates.
+  ClockUnreasonable,
+  /// A reserved or prepared operation was dropped before reaching `Handler::begin`.
+  OpDropped {
+    /// Why the unopened operation was dropped.
+    reason: DropReason,
+  },
+  /// A principal was revoked through `handle_revoke`.
+  ///
+  /// The `reason` is for local observability only and is never written on the wire.
+  Revoked {
+    /// The static reason string passed to `handle_revoke`.
+    reason: &'static str,
+  },
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests;

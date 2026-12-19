@@ -22,8 +22,8 @@
 )]
 
 // The alloc-as-std alias: heap code spells its types `std::boxed::Box` and so on, which is the
-// real `std` in a `std` build and `alloc` in a build with `alloc` alone. Nothing here names a heap
-// type through it yet, so the lint is allowed on the alias rather than on its users.
+// real `std` in a `std` build and `alloc` in a build with `alloc` alone. The alias stays allowed
+// because targets without pointer-width atomics compile no heap modules.
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 #[allow(unused_extern_crates)]
 extern crate alloc as std;
@@ -32,8 +32,14 @@ extern crate alloc as std;
 #[allow(unused_extern_crates)]
 extern crate std;
 
+mod action;
+mod app;
+mod binding;
+mod event;
 mod fulmar;
 mod ids;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod request;
 mod time;
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -42,7 +48,29 @@ mod time;
   doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
 )]
 pub use crate::fulmar::RequestHead;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use action::{Action, AuthInput, InitPayload, Representation, UploadContentType};
+pub use action::{Body, DownloadError, DownloadMethod, EndReason, SpoolError, UploadError};
+pub use app::Principal;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use app::{App, Challenge, Denial, InvalidChallenge, WriteLeaf};
+pub use binding::{SchemaClass, Ticket};
+pub use event::{DropReason, Event, LimitKind, StaleKind};
 pub use ids::{ExchangeId, PartId, UploadId};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use request::UploadTable;
 pub use time::{Instant, Now};
 
 /// The features this crate was compiled with, as constants the facade asserts against.
