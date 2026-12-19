@@ -108,10 +108,14 @@ impl<'w, 'a> GenCx<'w, 'a> {
     self.tables.rust_name(def)
   }
 
-  /// The Rust name recorded for `member`, a field or an input field, or `None` when none is.
+  /// The Rust name recorded for `member`, a field, an input field or an enum value, or `None` when
+  /// none is.
   #[inline]
   pub fn member_name(&self, member: MemberId) -> Option<&Ident> {
-    self.tables.member_name(member)
+    self
+      .tables
+      .member_name(member)
+      .or_else(|| self.tables.variant_name(member))
   }
 
   /// The Rust type recorded for `member`'s position, or `None` when none is.

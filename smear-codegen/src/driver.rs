@@ -21,6 +21,7 @@ use vitrina_codegen::{ItemModel, ModelError, Target};
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, RustType, TypeInfo,
   base::{self, Lookups, RustAttrs},
+  names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
   waivers,
@@ -241,6 +242,8 @@ pub(crate) struct Tables {
   rust_attrs: RustAttrs,
   /// Stage 3: each definition's disposition, by id.
   dispositions: Vec<Disposition>,
+  /// Stage 4: the Rust names.
+  names: Names,
   /// Stage 5: the tree.
   tree: Tree,
 }
@@ -257,25 +260,34 @@ impl Tables {
     self.dispositions[def.get() as usize]
   }
 
+  /// Stage 4's Rust names.
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C1, C2a and C2b read names directly")
+  )]
+  pub(crate) const fn names(&self) -> &Names {
+    &self.names
+  }
+
   /// The tree.
   pub(crate) const fn tree(&self) -> &Tree {
     &self.tree
   }
 
-  /// The Rust name recorded for `def`'s item: none is recorded yet.
-  pub(crate) fn rust_name(&self, _def: DefId) -> Option<&Ident> {
-    None
+  /// The Rust name recorded for `def`'s item, or `None` when none was recorded or it was refused.
+  pub(crate) fn rust_name(&self, def: DefId) -> Option<&Ident> {
+    self.names.def(def)
   }
 
-  /// The Rust name recorded for `member`, a field or an input field: none is recorded yet.
-  pub(crate) fn member_name(&self, _member: MemberId) -> Option<&Ident> {
-    None
+  /// The Rust name recorded for `member`, a field or an input field, or `None` after a report.
+  pub(crate) fn member_name(&self, member: MemberId) -> Option<&Ident> {
+    self.names.member(member)
   }
 
-  /// The Rust name recorded for `member` as a variant, an enum value or a `@oneOf` field: none is
-  /// recorded yet.
-  pub(crate) fn variant_name(&self, _member: MemberId) -> Option<&Ident> {
-    None
+  /// The Rust name recorded for `member` as a variant, an enum value or a `@oneOf` field, or
+  /// `None` after a report.
+  pub(crate) fn variant_name(&self, member: MemberId) -> Option<&Ident> {
+    self.names.variant(member)
   }
 
   /// The Rust type recorded at `member`'s position: none is recorded yet.
@@ -379,11 +391,14 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let rust_attrs = RustAttrs::read(cx, lookups);
     // 3. Each definition's disposition.
     let dispositions = walk::dispositions(model, &self.holders);
-    // 5. The tree: its tier, and the names of its modules and items.
-    let tree = Tree::build(cx, &dispositions, self.options);
+    // 4. The Rust names, and every namespace's collisions.
+    let names = Names::build(cx, &dispositions, &rust_attrs, self.options);
+    // 5. The tree: its tier, and the paths between its items.
+    let tree = Tree::build(model, &dispositions, &names, self.options);
     self.tables = Some(Tables {
       rust_attrs,
       dispositions,
+      names,
       tree,
     });
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();

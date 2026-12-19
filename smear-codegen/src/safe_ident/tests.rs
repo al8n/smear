@@ -10,12 +10,18 @@ fn snake(name: &str) -> Option<String> {
   SafeIdent::snake_case(name).map(|safe| safe.ident().to_string())
 }
 
+/// `name`'s spelling as a variant's, or `None`.
+fn upper_camel(name: &str) -> Option<String> {
+  SafeIdent::upper_camel_case(name).map(|safe| safe.ident().to_string())
+}
+
 #[test]
 fn a_name_rust_takes_is_spelled_as_it_is() {
   for name in ["Foo", "foo", "_foo", "Foo_1", "self_", "Self_"] {
     assert_eq!(written(name).as_deref(), Some(name));
   }
   assert_eq!(snake("FooBar").as_deref(), Some("foo_bar"));
+  assert_eq!(upper_camel("IN_PROGRESS").as_deref(), Some("InProgress"));
 }
 
 #[test]
@@ -44,6 +50,9 @@ fn a_name_no_raw_identifier_spells_takes_an_underscore() {
   assert_eq!(snake("Self").as_deref(), Some("self_"));
   assert_eq!(snake("_").as_deref(), Some("__"));
   assert_eq!(snake("Crate").as_deref(), Some("crate_"));
+  assert_eq!(upper_camel("Self").as_deref(), Some("Self_"));
+  assert_eq!(upper_camel("self").as_deref(), Some("Self_"));
+  assert_eq!(upper_camel("_").as_deref(), Some("__"));
 }
 
 #[test]

@@ -76,6 +76,7 @@ mod facts;
 mod generator;
 mod items;
 mod keyword;
+mod names;
 mod options;
 mod print;
 mod rust_type;

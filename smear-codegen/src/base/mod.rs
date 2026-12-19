@@ -27,9 +27,7 @@ use crate::{BaseForm, CodegenOptions, DiagnosticKind};
 
 mod rust_attr;
 
-#[cfg_attr(not(test), expect(unused_imports, reason = "B1 reads names by place"))]
-pub(crate) use rust_attr::Place;
-pub(crate) use rust_attr::RustAttrs;
+pub(crate) use rust_attr::{Place, RustAttrs, is_one_of};
 
 /// The base's definitions, found in the model by the identity of the file that defines them.
 ///

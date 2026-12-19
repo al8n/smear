@@ -12,7 +12,7 @@
 //! reach one spelling, a renamed `self` and a sibling `self_` among them, are a collision, which
 //! the tree refuses.
 
-use heck::ToSnakeCase;
+use heck::{ToSnakeCase, ToUpperCamelCase};
 use proc_macro2::{Ident, TokenStream};
 use quote::ToTokens;
 
@@ -37,10 +37,26 @@ impl SafeIdent {
     Self::spell(name, name)
   }
 
-  /// `name` in snake_case, but for the module's rules: what a module is named. Where snake_case
-  /// leaves no identifier, as it leaves nothing of `_`, the name as it is written.
+  /// `name` in snake_case, but for the module's rules: what a module, field or input field is
+  /// named. Where snake_case leaves no identifier, as it leaves nothing of `_`, the name as it is
+  /// written.
   pub(crate) fn snake_case(name: &str) -> Option<Self> {
     Self::spell(name, &name.to_snake_case()).or_else(|| Self::spell(name, name))
+  }
+
+  /// `name` in UpperCamelCase, but for the module's rules: what an enum value or a `@oneOf`
+  /// field's variant is named. Where UpperCamelCase leaves no identifier, as it leaves nothing of
+  /// `_`, the name as it is written.
+  pub(crate) fn upper_camel_case(name: &str) -> Option<Self> {
+    Self::spell(name, &name.to_upper_camel_case()).or_else(|| Self::spell(name, name))
+  }
+
+  /// `original`, spelled explicitly as `ident` (from an `@rust(name:)` escape).
+  pub(crate) fn from_override(original: &str, ident: Ident) -> Self {
+    Self {
+      original: original.to_owned(),
+      ident,
+    }
   }
 
   /// `original`, spelled from `text` by the module's rules; `None` when `text` is no identifier,
@@ -65,6 +81,12 @@ impl SafeIdent {
   #[inline]
   pub(crate) fn ident(&self) -> &Ident {
     &self.ident
+  }
+
+  /// The spelling, owned.
+  #[inline]
+  pub(crate) fn into_ident(self) -> Ident {
+    self.ident
   }
 
   /// The name as the schema writes it.

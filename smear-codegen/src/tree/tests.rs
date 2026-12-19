@@ -418,7 +418,7 @@ fn two_names_one_spelling_reaches_are_refused() {
     let refused: Vec<String> = output
       .diagnostics()
       .iter()
-      .filter(|diagnostic| diagnostic.code() == DiagnosticKind::ModelError.code())
+      .filter(|diagnostic| diagnostic.code() == DiagnosticKind::NameCollision.code())
       .map(ToString::to_string)
       .collect();
     assert_eq!(refused.len(), 1, "{:#?}", output.diagnostics());
@@ -440,7 +440,7 @@ fn two_names_one_spelling_reaches_are_refused() {
   let (_, reported) = begin(&analysis, &waive_query_root());
   let refused: Vec<String> = reported
     .iter()
-    .filter(|diagnostic| diagnostic.code() == DiagnosticKind::ModelError.code())
+    .filter(|diagnostic| diagnostic.code() == DiagnosticKind::NameCollision.code())
     .map(ToString::to_string)
     .collect();
   assert_eq!(refused.len(), 1, "{reported:#?}");

@@ -1,0 +1,372 @@
+//! Rust names of packages, modules, definitions, fields and variants (design §6.1, §6.2).
+//!
+//! Stage 4 computes every Rust identifier once, checks every namespace for collisions, and records
+//! which definitions need `#[allow(non_camel_case_types)]`. A name that was refused is `None`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use smear_compiler::graphqlx::{Cx, DefId, MemberId, Model, ModuleId, PackageId, PackageKind};
+use syn::{Ident, ext::IdentExt};
+
+use crate::{
+  CodegenOptions,
+  base::{Place, RustAttrs, is_one_of},
+  safe_ident::SafeIdent,
+  tree,
+  walk::{Disposition, Kind},
+};
+
+pub(crate) mod collide;
+
+use collide::{HELP_ESCAPE, HELP_MODULE, Scope};
+
+/// `name` in snake_case, spelled as a Rust 2024 identifier, or `None` when it becomes none.
+#[cfg_attr(
+  not(test),
+  expect(
+    dead_code,
+    reason = "tests and later parts use the standalone conversions"
+  )
+)]
+pub(crate) fn snake(name: &str) -> Option<Ident> {
+  SafeIdent::snake_case(name).map(SafeIdent::into_ident)
+}
+
+/// `name` in UpperCamelCase, spelled as a Rust 2024 identifier, or `None` when it becomes none.
+#[cfg_attr(
+  not(test),
+  expect(
+    dead_code,
+    reason = "tests and later parts use the standalone conversions"
+  )
+)]
+pub(crate) fn upper_camel(name: &str) -> Option<Ident> {
+  SafeIdent::upper_camel_case(name).map(SafeIdent::into_ident)
+}
+
+/// `name` as written, spelled as a Rust 2024 identifier, or `None` when it becomes none.
+#[cfg_attr(
+  not(test),
+  expect(
+    dead_code,
+    reason = "tests and later parts use the standalone conversions"
+  )
+)]
+pub(crate) fn as_written(name: &str) -> Option<Ident> {
+  SafeIdent::as_written(name).map(SafeIdent::into_ident)
+}
+
+/// Whether `name` (already stripped of any `r#` prefix) satisfies rustc's `non_camel_case_types`
+/// rule (`is_camel_case` in `rustc_lint/src/nonstandard_style.rs`): after stripping leading and
+/// trailing underscores, it does not start with a lowercase letter, contains no `__`, and has no
+/// `_` adjacent to a cased character.
+pub(crate) fn is_camel_case(name: &str) -> bool {
+  let trimmed = name.trim_matches('_');
+  let mut chars = trimmed.chars();
+  let Some(mut prev) = chars.next() else {
+    return true;
+  };
+  if prev.is_lowercase() || trimmed.contains("__") {
+    return false;
+  }
+  let cased = |ch: char| ch.is_lowercase() || ch.is_uppercase();
+  for next in chars {
+    if (prev == '_' && cased(next)) || (cased(prev) && next == '_') {
+      return false;
+    }
+    prev = next;
+  }
+  true
+}
+
+/// Every Rust identifier Stage 4 assigns to the model. Any refused name is absent (`None`).
+pub(crate) struct Names {
+  packages: Vec<Option<SafeIdent>>,
+  modules: Vec<Option<SafeIdent>>,
+  defs: BTreeMap<DefId, SafeIdent>,
+  members: BTreeMap<MemberId, SafeIdent>,
+  variants: BTreeMap<MemberId, SafeIdent>,
+  camel_allows: BTreeSet<DefId>,
+}
+
+impl Names {
+  /// Stage 4: names every supplied package, supplied module, emitted definition and its members,
+  /// checking each Rust namespace for collisions in id order.
+  pub(crate) fn build(
+    cx: &mut Cx<'_>,
+    dispositions: &[Disposition],
+    rust_attrs: &RustAttrs,
+    options: &CodegenOptions,
+  ) -> Self {
+    let model = cx.model();
+    let sources = cx.sources();
+
+    let mut root_scope = Scope::new();
+    root_scope.reserve_scope_marker(&options.scope());
+    let mut module_scopes: BTreeMap<ModuleId, Scope> = BTreeMap::new();
+
+    let mut packages: Vec<Option<SafeIdent>> = vec![None; model.packages().len() as usize];
+    let mut modules: Vec<Option<SafeIdent>> = Vec::with_capacity(model.modules().len() as usize);
+
+    for id in model.modules() {
+      let module = model.module(id);
+      let pkg_id = module.package();
+      let package = model.package(pkg_id);
+      if package.kind() != PackageKind::Supplied {
+        modules.push(None);
+        continue;
+      }
+      let (raw, what) = match module.path().last() {
+        Some(&segment) => (model.name(segment), "module"),
+        None => (package.name(), "package"),
+      };
+      let at = module
+        .location()
+        .unwrap_or_else(|| tree::package_source(model, pkg_id));
+      let Some(safe) = SafeIdent::snake_case(raw) else {
+        collide::no_identifier(cx, raw, what, at, HELP_MODULE);
+        modules.push(None);
+        continue;
+      };
+      let scope = match module.parent() {
+        Some(parent) => module_scopes.entry(parent).or_default(),
+        None => &mut root_scope,
+      };
+      let claimed = scope.claim(
+        cx,
+        &safe,
+        format!("the module `{}`", safe.original()),
+        at,
+        HELP_MODULE,
+      );
+      if claimed {
+        if module.parent().is_none() {
+          packages[pkg_id.get() as usize] = Some(safe.clone());
+        }
+        modules.push(Some(safe));
+      } else {
+        modules.push(None);
+      }
+    }
+
+    let mut defs = BTreeMap::new();
+    let mut members = BTreeMap::new();
+    let mut variants = BTreeMap::new();
+    let mut camel_allows = BTreeSet::new();
+
+    for id in model.defs() {
+      let Some(Disposition::Emit(kind)) = dispositions.get(id.get() as usize).copied() else {
+        continue;
+      };
+      if kind == Kind::Other {
+        continue;
+      }
+      let def = model.def(id);
+      let def_name = match rust_attrs.name(Place::Def(id)) {
+        Some(override_ident) => Some(SafeIdent::from_override(def.name(), override_ident.clone())),
+        None => SafeIdent::as_written(def.name()),
+      };
+      match def_name {
+        None => collide::no_identifier(cx, def.name(), "definition", def.location(), HELP_ESCAPE),
+        Some(safe) => {
+          let scope = module_scopes.entry(def.module()).or_default();
+          if scope.claim(
+            cx,
+            &safe,
+            format!("the definition `{}`", safe.original()),
+            def.location(),
+            HELP_ESCAPE,
+          ) {
+            if !is_camel_case(&safe.ident().unraw().to_string()) {
+              camel_allows.insert(id);
+            }
+            defs.insert(id, safe);
+          }
+        }
+      }
+
+      match kind {
+        Kind::Enum => {
+          name_variants(
+            cx,
+            model,
+            rust_attrs,
+            def.enum_values().into_iter(),
+            "enum value",
+            &mut variants,
+          );
+        }
+        Kind::InputObject if is_one_of(model, sources, def) => {
+          name_variants(
+            cx,
+            model,
+            rust_attrs,
+            def.input_fields().into_iter(),
+            "`@oneOf` field",
+            &mut variants,
+          );
+        }
+        Kind::InputObject => {
+          name_fields(
+            cx,
+            model,
+            rust_attrs,
+            def.input_fields().into_iter(),
+            "input field",
+            &mut members,
+          );
+        }
+        Kind::Object | Kind::Interface => {
+          name_fields(
+            cx,
+            model,
+            rust_attrs,
+            def.fields().into_iter(),
+            "field",
+            &mut members,
+          );
+        }
+        Kind::Union | Kind::Other => {}
+      }
+    }
+
+    Self {
+      packages,
+      modules,
+      defs,
+      members,
+      variants,
+      camel_allows,
+    }
+  }
+
+  /// The Rust name of `def`'s item, or `None` when none was recorded or it was refused.
+  #[inline]
+  pub(crate) fn def(&self, id: DefId) -> Option<&Ident> {
+    self.defs.get(&id).map(SafeIdent::ident)
+  }
+
+  /// The Rust name of field or non-`@oneOf` input field `member`, or `None` after a report.
+  #[inline]
+  pub(crate) fn member(&self, id: MemberId) -> Option<&Ident> {
+    self.members.get(&id).map(SafeIdent::ident)
+  }
+
+  /// The Rust name of enum value or `@oneOf` field `member` as a variant, or `None` after a report.
+  #[inline]
+  pub(crate) fn variant(&self, id: MemberId) -> Option<&Ident> {
+    self.variants.get(&id).map(SafeIdent::ident)
+  }
+
+  /// The Rust name of `module`, or `None` after a report or for a built-in module.
+  #[inline]
+  pub(crate) fn module(&self, id: ModuleId) -> Option<&Ident> {
+    self
+      .modules
+      .get(id.get() as usize)?
+      .as_ref()
+      .map(SafeIdent::ident)
+  }
+
+  /// The Rust name of `package`'s root module, or `None` after a report or for a built-in package.
+  #[cfg_attr(
+    not(test),
+    expect(
+      dead_code,
+      reason = "tests and later stages query package names directly"
+    )
+  )]
+  #[inline]
+  pub(crate) fn package(&self, id: PackageId) -> Option<&Ident> {
+    self
+      .packages
+      .get(id.get() as usize)?
+      .as_ref()
+      .map(SafeIdent::ident)
+  }
+
+  /// Whether `def`'s item needs `#[allow(non_camel_case_types)]`.
+  #[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C1, C2b and C3 read the camel allow")
+  )]
+  #[inline]
+  pub(crate) fn camel_allow(&self, id: DefId) -> bool {
+    self.camel_allows.contains(&id)
+  }
+}
+
+/// Names every field in `ids` in snake_case (or its `@rust(name:)` escape), checking collisions in
+/// member order.
+fn name_fields(
+  cx: &mut Cx<'_>,
+  model: &Model,
+  rust_attrs: &RustAttrs,
+  ids: impl Iterator<Item = MemberId>,
+  what: &str,
+  out: &mut BTreeMap<MemberId, SafeIdent>,
+) {
+  let mut scope = Scope::new();
+  for id in ids {
+    let member = model.member(id);
+    let safe = match rust_attrs.name(Place::Member(id)) {
+      Some(override_ident) => Some(SafeIdent::from_override(
+        member.name(),
+        override_ident.clone(),
+      )),
+      None => SafeIdent::snake_case(member.name()),
+    };
+    let Some(safe) = safe else {
+      collide::no_identifier(cx, member.name(), what, member.location(), HELP_ESCAPE);
+      continue;
+    };
+    if scope.claim(
+      cx,
+      &safe,
+      format!("the {what} `{}`", safe.original()),
+      member.location(),
+      HELP_ESCAPE,
+    ) {
+      out.insert(id, safe);
+    }
+  }
+}
+
+/// Names every variant in `ids` in UpperCamelCase (or its `@rust(name:)` escape), checking
+/// collisions in member order.
+fn name_variants(
+  cx: &mut Cx<'_>,
+  model: &Model,
+  rust_attrs: &RustAttrs,
+  ids: impl Iterator<Item = MemberId>,
+  what: &str,
+  out: &mut BTreeMap<MemberId, SafeIdent>,
+) {
+  let mut scope = Scope::new();
+  for id in ids {
+    let member = model.member(id);
+    let safe = match rust_attrs.name(Place::Member(id)) {
+      Some(override_ident) => Some(SafeIdent::from_override(
+        member.name(),
+        override_ident.clone(),
+      )),
+      None => SafeIdent::upper_camel_case(member.name()),
+    };
+    let Some(safe) = safe else {
+      collide::no_identifier(cx, member.name(), what, member.location(), HELP_ESCAPE);
+      continue;
+    };
+    if scope.claim(
+      cx,
+      &safe,
+      format!("the {what} `{}`", safe.original()),
+      member.location(),
+      HELP_ESCAPE,
+    ) {
+      out.insert(id, safe);
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests;

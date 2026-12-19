@@ -59,7 +59,6 @@ struct ScalarFacts {
 
 impl RustAttrs {
   /// The Rust name `@rust(name:)` gives `place`.
-  #[cfg_attr(not(test), expect(dead_code, reason = "B1 reads the names"))]
   pub(crate) fn name(&self, place: Place) -> Option<&Ident> {
     self.names.get(&place)
   }
@@ -688,7 +687,7 @@ fn supplied(model: &Model, sources: &SourceMap, application: &Application<'_>) -
 }
 
 /// Whether `def` is an input object that its own package marks `@oneOf`.
-fn is_one_of(model: &Model, sources: &SourceMap, def: Def<'_>) -> bool {
+pub(crate) fn is_one_of(model: &Model, sources: &SourceMap, def: Def<'_>) -> bool {
   if def.kind() != DefKind::InputObject {
     return false;
   }
