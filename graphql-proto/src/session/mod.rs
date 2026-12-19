@@ -117,6 +117,7 @@ enum OpState<V> {
   /// An open subscription (`ResponseStream::Streaming`).
   Streaming {
     pending_end: Option<PendingSourceEnd<V>>,
+    demand_queued: bool,
   },
   /// A subscription whose source failed to open or ended with an error, waiting for
   /// [`Session::poll_output`] to offer [`Output::Failed`].
@@ -239,9 +240,42 @@ where
   }
 
   /// Pops the next queued [`SessionAction`], if any.
-  #[inline]
+  ///
+  /// Any [`SessionAction::SourceDemand`] whose operation has since been cancelled, ended, or
+  /// already accepted a source event is skipped while preserving the FIFO order of
+  /// [`SessionAction::Abandon`] and [`SessionAction::Ended`].
   pub fn poll_action(&mut self) -> Option<SessionAction> {
-    self.actions.pop_front()
+    while let Some(action) = self.actions.pop_front() {
+      if let SessionAction::SourceDemand(op) = action {
+        if self.slots.get(op).is_none() {
+          continue;
+        }
+        let SlotState::Open(active) = &mut self.ops[op.index() as usize] else {
+          continue;
+        };
+        let OpState::Streaming {
+          pending_end: None,
+          demand_queued,
+        } = &mut active.state
+        else {
+          continue;
+        };
+        if !*demand_queued {
+          continue;
+        }
+        *demand_queued = false;
+      }
+      return Some(action);
+    }
+    None
+  }
+
+  /// Removes any undelivered [`SessionAction::SourceDemand`] for `op` from the action queue,
+  /// leaving all [`SessionAction::Abandon`] and [`SessionAction::Ended`] entries in FIFO order.
+  fn cancel_queued_demand(&mut self, op: OpId) {
+    self
+      .actions
+      .retain(|action| *action != SessionAction::SourceDemand(op));
   }
 
   /// Returns whether [`poll_resolve`](Self::poll_resolve) currently has work to lend (either a
@@ -446,9 +480,19 @@ where
       Some(Some(())) => {
         if let SlotState::Open(mut active) =
           mem::replace(&mut self.ops[op.index() as usize], SlotState::Empty)
-          && active.kind == OperationKind::Subscription
         {
-          let _ = active.executor.unsubscribe();
+          if matches!(
+            active.state,
+            OpState::Streaming {
+              demand_queued: true,
+              ..
+            }
+          ) {
+            self.cancel_queued_demand(op);
+          }
+          if active.kind == OperationKind::Subscription {
+            let _ = active.executor.unsubscribe();
+          }
         }
         self.actions.push_back(SessionAction::Ended(op));
       }
@@ -567,7 +611,10 @@ where
       Ok(()) => {
         let opened = active.executor.handle_source_stream();
         debug_assert!(opened, "Creating subscription must transition to Streaming");
-        active.state = OpState::Streaming { pending_end: None };
+        active.state = OpState::Streaming {
+          pending_end: None,
+          demand_queued: true,
+        };
         self.actions.push_back(SessionAction::SourceDemand(op));
       }
       Err(err) => {
@@ -597,15 +644,22 @@ where
       return;
     };
     let active = active.as_mut();
-    let OpState::Streaming { pending_end } = &mut active.state else {
+    let OpState::Streaming {
+      pending_end,
+      demand_queued,
+    } = &mut active.state
+    else {
       return;
     };
     if pending_end.is_some() {
       return;
     }
-    let _ = active
+    let accepted = active
       .executor
       .handle_source_event(&mut active.space, value);
+    if accepted && mem::replace(demand_queued, false) {
+      self.cancel_queued_demand(op);
+    }
   }
 
   /// Reports that an open subscription's source event stream ended normally or with an error.
@@ -626,17 +680,23 @@ where
       return;
     };
     let active = active.as_mut();
-    let OpState::Streaming { pending_end } = &mut active.state else {
+    let OpState::Streaming {
+      pending_end,
+      demand_queued,
+    } = &mut active.state
+    else {
       return;
     };
     if pending_end.is_some() {
       return;
     }
+    let had_queued_demand = *demand_queued;
     match end {
       SourceEnd::Complete => {
         if !active.executor.handle_source_complete() {
           return;
         }
+        *demand_queued = false;
         if active.executor.response_stream() == Some(ResponseStream::Streaming) {
           *pending_end = Some(PendingSourceEnd::Complete);
         } else {
@@ -649,12 +709,16 @@ where
         if !active.executor.handle_source_error() {
           return;
         }
+        *demand_queued = false;
         if active.executor.response_stream() == Some(ResponseStream::Streaming) {
           *pending_end = Some(PendingSourceEnd::Failed(Box::new(error_result)));
         } else {
           active.state = OpState::PendingFailed(Box::new(error_result));
         }
       }
+    }
+    if had_queued_demand {
+      self.cancel_queued_demand(op);
     }
   }
 
@@ -751,7 +815,10 @@ where
             Resolution::Value(()) => {
               let opened = active.executor.handle_source_stream();
               debug_assert!(opened, "Creating subscription must transition to Streaming");
-              active.state = OpState::Streaming { pending_end: None };
+              active.state = OpState::Streaming {
+                pending_end: None,
+                demand_queued: true,
+              };
               self.actions.push_back(SessionAction::SourceDemand(op));
             }
             Resolution::Error(err) => {
@@ -843,7 +910,7 @@ where
           let flow = visit(op, Output::Next(next));
           Step::ToCompleting(flow)
         }
-        OpState::Streaming { pending_end } => {
+        OpState::Streaming { pending_end, .. } => {
           let (response, source) = active.executor.poll_response_with_source()?;
           let next = Next::new(response, source, active.space.app(), &active.context);
           let flow = visit(op, Output::Next(next));
@@ -858,7 +925,7 @@ where
           Step::Finish(flow)
         }
         OpState::PendingFailed(err) => {
-          let flow = visit(op, Output::Failed(Failed::new(err)));
+          let flow = visit(op, Output::Failed(Failed::new(err, active.space.app())));
           Step::Finish(flow)
         }
         OpState::AwaitingSourceOffer | OpState::AwaitingSourceOpen => return None,
@@ -879,7 +946,16 @@ where
         Some(flow)
       }
       Step::EmitDemand(flow) => {
-        self.actions.push_back(SessionAction::SourceDemand(op));
+        if let SlotState::Open(active) = &mut self.ops[idx]
+          && let OpState::Streaming {
+            pending_end: None,
+            demand_queued,
+          } = &mut active.state
+          && !*demand_queued
+        {
+          *demand_queued = true;
+          self.actions.push_back(SessionAction::SourceDemand(op));
+        }
         Some(flow)
       }
       Step::Finish(flow) => {

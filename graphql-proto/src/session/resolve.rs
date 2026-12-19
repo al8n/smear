@@ -345,28 +345,36 @@ impl<S, Sp: Space, C> fmt::Debug for Next<'_, S, Sp, C> {
 
 /// The draft §7.1.3 error result carried by [`Output::Failed`] when a subscription source fails to
 /// open or terminates with an error.
-pub struct Failed<'o, V> {
-  errors: &'o RequestErrorResult<V>,
+pub struct Failed<'o, Sp: Space> {
+  errors: &'o RequestErrorResult<Sp::Value>,
+  space: &'o Sp,
 }
 
-impl<'o, V> Failed<'o, V> {
+impl<'o, Sp: Space> Failed<'o, Sp> {
   #[inline]
-  pub(crate) const fn new(errors: &'o RequestErrorResult<V>) -> Self {
-    Self { errors }
+  pub(crate) const fn new(errors: &'o RequestErrorResult<Sp::Value>, space: &'o Sp) -> Self {
+    Self { errors, space }
   }
 
   /// Returns the request-error result describing the source failure.
   #[inline]
-  pub const fn errors(&self) -> &'o RequestErrorResult<V> {
+  pub const fn errors(&self) -> &'o RequestErrorResult<Sp::Value> {
     self.errors
+  }
+
+  /// Returns a shared reference to the operation's application [`Space`] for serialising leaf
+  /// values inside per-error `extensions`.
+  #[inline]
+  pub const fn space(&self) -> &'o Sp {
+    self.space
   }
 }
 
-impl<V> fmt::Debug for Failed<'_, V> {
+impl<Sp: Space> fmt::Debug for Failed<'_, Sp> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Failed")
       .field("errors", &self.errors)
-      .finish()
+      .finish_non_exhaustive()
   }
 }
 
@@ -383,7 +391,7 @@ pub enum Output<'o, S, Sp: Space, C> {
   #[try_unwrap(ignore)]
   Complete,
   /// Failure of a subscription source (either at open or while streaming).
-  Failed(Failed<'o, Sp::Value>),
+  Failed(Failed<'o, Sp>),
 }
 
 impl<S, Sp: Space, C> fmt::Debug for Output<'_, S, Sp, C> {

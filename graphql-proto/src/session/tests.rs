@@ -689,7 +689,7 @@ fn encode_next<S, C>(next: &super::Next<'_, S, TestSpace, C>) -> String {
   out
 }
 
-fn encode_failed(failed: &super::Failed<'_, Val>) -> String {
+fn encode_failed(failed: &super::Failed<'_, TestSpace>) -> String {
   let mut out = String::new();
   write_request_error_result_with(&mut out, failed.errors(), "", write_val)
     .expect("encoding request error result succeeds");
@@ -1849,4 +1849,506 @@ fn calling_token_in_source_resolver_panics() {
     }
   }
   let _ = session.poll_resolve(&mut BadSource, 4);
+}
+
+#[test]
+fn queued_source_demand_is_invalidated_by_cancel_end_and_event() {
+  let schema = build_schema(
+    "type Query { holder: Holder } \
+     type Holder { fatal: String! sibling: String } \
+     type Subscription { ticks: Int }",
+  );
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
+
+  struct SubSync;
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for SubSync {
+    fn field(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      Resolution::Value(field.parent_value().clone())
+    }
+
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      Resolution::Value(())
+    }
+  }
+
+  // Case 1: Next returns Pause (queueing SourceDemand), then cancel runs before poll_action.
+  // Also interleave an Abandon action from a second op to verify FIFO preservation.
+  {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
+    let sub_op = session.reserve(Some(b"sub")).expect("room");
+    session
+      .open(
+        sub_op,
+        OpRequest::new(
+          build_holder(&schema, "subscription { ticks }"),
+          None,
+          &vars_root,
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::SUBSCRIPTION,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("subscription opens");
+    assert_eq!(session.poll_resolve(&mut SubSync, 4), 1);
+    assert_eq!(
+      drain_actions(&mut session),
+      [SessionAction::SourceDemand(sub_op)]
+    );
+
+    // Event 1 completes; poll_output returns Pause after Next, queueing SourceDemand(sub_op).
+    session.handle_source_event(sub_op, Val::Int(1));
+    assert_eq!(session.poll_resolve(&mut SubSync, 4), 1);
+    let mut saw_next = false;
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, sub_op);
+        assert!(out.is_next());
+        saw_next = true;
+        Flow::Pause
+      }),
+      1
+    );
+    assert!(saw_next);
+
+    // Trigger an Abandon on a second op while sub_op's SourceDemand is still queued.
+    let q_op = session.reserve(None).expect("room");
+    session
+      .open(
+        q_op,
+        OpRequest::new(
+          build_holder(&schema, "{ holder { fatal sibling } }"),
+          None,
+          &vars_root,
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::QUERY,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("query opens");
+    struct QResolver {
+      fatal: Option<ResolveToken>,
+      sibling: Option<ResolveToken>,
+    }
+    impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for QResolver {
+      fn field(
+        &mut self,
+        cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<Val> {
+        match field.name() {
+          "holder" => Resolution::Value(Val::Obj(Vec::new())),
+          "fatal" => {
+            self.fatal = Some(cx.token());
+            Resolution::Pending
+          }
+          "sibling" => {
+            self.sibling = Some(cx.token());
+            Resolution::Pending
+          }
+          other => panic!("unexpected field {other}"),
+        }
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Pending
+      }
+    }
+    let mut qr = QResolver {
+      fatal: None,
+      sibling: None,
+    };
+    assert_eq!(session.poll_resolve(&mut qr, 8), 3);
+    let sib_tok = qr.sibling.expect("sibling token");
+    session.handle_field_error(qr.fatal.expect("fatal token"), FieldError::new("boom"));
+
+    // Cancel sub_op before draining actions, and immediately reuse its slot index.
+    session.cancel(sub_op);
+    let reused = session.reserve(Some(b"sub")).expect("slot reused");
+    assert_eq!(reused.index(), sub_op.index());
+    assert_ne!(reused, sub_op);
+
+    // Action stream must omit SourceDemand(sub_op) while preserving Abandon then Ended order.
+    assert_eq!(
+      drain_actions(&mut session),
+      [
+        SessionAction::Abandon(sib_tok),
+        SessionAction::Ended(sub_op)
+      ]
+    );
+  }
+
+  // Case 2: Idle handle_source_ended(Complete) and (Error) before draining queued SourceDemand.
+  for end_with_error in [false, true] {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+    let op = session.reserve(None).expect("room");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, "subscription { ticks }"),
+          None,
+          &vars_root,
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::SUBSCRIPTION,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("subscription opens");
+    assert_eq!(session.poll_resolve(&mut SubSync, 4), 1);
+
+    // Do NOT drain the initial SourceDemand before source terminates idle.
+    let end = if end_with_error {
+      SourceEnd::Error(FieldError::new("idle failure"))
+    } else {
+      SourceEnd::Complete
+    };
+    session.handle_source_ended(op, end);
+    assert_eq!(
+      drain_actions(&mut session),
+      [],
+      "undelivered SourceDemand must be invalidated on idle SourceEnd"
+    );
+
+    let mut saw_terminal = false;
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        saw_terminal = if end_with_error {
+          out.is_failed()
+        } else {
+          out.is_complete()
+        };
+        Flow::Continue
+      }),
+      1
+    );
+    assert!(saw_terminal);
+    assert_eq!(drain_actions(&mut session), [SessionAction::Ended(op)]);
+  }
+
+  // Case 3: Accepting handle_source_event before draining queued SourceDemand scrubs the stale
+  // demand so no extra demand is emitted while the event is executing or waiting in poll_output.
+  {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+    let op = session.reserve(None).expect("room");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, "subscription { ticks }"),
+          None,
+          &vars_root,
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::SUBSCRIPTION,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("subscription opens");
+    assert_eq!(session.poll_resolve(&mut SubSync, 4), 1);
+
+    // Feed event without draining initial SourceDemand first.
+    session.handle_source_event(op, Val::Int(7));
+    assert_eq!(session.poll_resolve(&mut SubSync, 4), 1);
+    assert_eq!(
+      drain_actions(&mut session),
+      [],
+      "stale SourceDemand must not fire while event output waits untaken"
+    );
+
+    let mut body = None;
+    assert_eq!(
+      session.poll_output(&mut |_, out| {
+        if let Output::Next(next) = out {
+          body = Some(encode_next(&next));
+        }
+        Flow::Continue
+      }),
+      1
+    );
+    assert_eq!(body.as_deref(), Some(r#"{"data":{"ticks":7}}"#));
+    assert_eq!(
+      drain_actions(&mut session),
+      [SessionAction::SourceDemand(op)]
+    );
+  }
+}
+
+#[test]
+fn failed_output_lends_space_for_handle_backed_extensions() {
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  struct Handle(usize);
+
+  #[derive(Default)]
+  struct ArenaSpace {
+    strings: Vec<String>,
+  }
+
+  impl ArenaSpace {
+    fn intern(&mut self, s: &str) -> Handle {
+      let id = self.strings.len();
+      self.strings.push(s.to_string());
+      Handle(id)
+    }
+
+    fn write_leaf<W: core::fmt::Write>(
+      &self,
+      handle: &Handle,
+      json: &mut Json<W>,
+    ) -> Result<(), JsonError> {
+      json.string(&self.strings[handle.0])
+    }
+  }
+
+  impl Build for ArenaSpace {
+    type Value = Handle;
+
+    fn null(&mut self) -> Handle {
+      self.intern("null")
+    }
+    fn int(&mut self, v: i32) -> Handle {
+      self.intern(&v.to_string())
+    }
+    fn float(&mut self, v: f64) -> Handle {
+      self.intern(&v.to_string())
+    }
+    fn string(&mut self, v: &str) -> Handle {
+      self.intern(v)
+    }
+    fn boolean(&mut self, v: bool) -> Handle {
+      self.intern(if v { "true" } else { "false" })
+    }
+    fn enum_value(&mut self, name: &str) -> Handle {
+      self.intern(name)
+    }
+    fn list(&mut self, _: Vec<Handle>) -> Handle {
+      self.intern("list")
+    }
+    fn object(&mut self, _: Vec<(&str, Handle)>) -> Handle {
+      self.intern("obj")
+    }
+    fn custom_scalar(&mut self, _: &str, _: &impl Input) -> Result<Handle, Refusal> {
+      Ok(self.intern("scalar"))
+    }
+    fn custom_scalar_literal(&mut self, _: &str, _: &impl Literal) -> Result<Handle, Refusal> {
+      Ok(self.intern("scalar"))
+    }
+  }
+
+  impl Space for ArenaSpace {
+    fn is_null(&self, _: &Handle) -> bool {
+      false
+    }
+    fn as_bool(&self, _: &Handle) -> Option<bool> {
+      None
+    }
+    fn as_str<'a>(&'a self, value: &'a Handle) -> Option<&'a str> {
+      self.strings.get(value.0).map(String::as_str)
+    }
+    fn list_len(&self, _: &Handle) -> Option<usize> {
+      None
+    }
+    fn list_item(&mut self, value: &Handle, _: usize) -> Handle {
+      *value
+    }
+    fn type_name<'a>(&'a self, _: &'a Handle) -> Option<&'a str> {
+      None
+    }
+    fn coerce_leaf(&mut self, value: Handle, _: Leaf<'_>) -> Option<Handle> {
+      Some(value)
+    }
+  }
+
+  let schema = build_schema("type Query { ok: String } type Subscription { ticks: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
+
+  // Case 1: Async source open failure with handle-backed extension value interned in op's Space.
+  {
+    let mut session: Session<&'static str, ArenaSpace, ()> = Session::new(SessionLimits::new(2));
+    let op = session.reserve(None).expect("room");
+    let mut space = ArenaSpace::default();
+    let root = space.intern("root");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, "subscription { ticks }"),
+          None,
+          &vars_root,
+          space,
+          root,
+          (),
+          OperationKinds::SUBSCRIPTION,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("opens");
+
+    struct OpenCapture {
+      code_handle: Option<Handle>,
+    }
+    impl Resolve<'static, &'static str, ArenaSpace, (), Owned<&'static str>> for OpenCapture {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, ArenaSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, Handle, Owned<&'static str>>,
+      ) -> Resolution<Handle> {
+        Resolution::Value(*field.parent_value())
+      }
+      fn source(
+        &mut self,
+        cx: &mut FieldCx<'_, &'static str, ArenaSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Handle, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        self.code_handle = Some(cx.space().intern("CODE_OPEN_ERR"));
+        Resolution::Pending
+      }
+    }
+
+    let mut resolver = OpenCapture { code_handle: None };
+    assert_eq!(session.poll_resolve(&mut resolver, 4), 1);
+    let mut ext = Extensions::new(&Limits::default());
+    ext
+      .insert("code", resolver.code_handle.expect("handle interned"))
+      .expect("fits");
+    session.handle_source_opened(op, Err(FieldError::new("open failed").with_extensions(ext)));
+
+    let mut encoded = None;
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        let Output::Failed(failed) = out else {
+          panic!("expected Failed, got {out:?}");
+        };
+        let mut out_str = String::new();
+        write_request_error_result_with(&mut out_str, failed.errors(), "", |h, j| {
+          failed.space().write_leaf(h, j)
+        })
+        .expect("encoding succeeds using failed.space()");
+        encoded = Some(out_str);
+        Flow::Continue
+      }),
+      1
+    );
+    assert_eq!(
+      encoded.as_deref(),
+      Some(r#"{"errors":[{"message":"open failed","extensions":{"code":"CODE_OPEN_ERR"}}]}"#)
+    );
+    assert_eq!(session.live(), 0);
+  }
+
+  // Case 2: Streaming SourceEnd::Error with handle-backed extension value interned in op's Space.
+  {
+    let mut session: Session<&'static str, ArenaSpace, ()> = Session::new(SessionLimits::new(2));
+    let op = session.reserve(None).expect("room");
+    let mut space = ArenaSpace::default();
+    let root = space.intern("root");
+    let stream_code = space.intern("CODE_STREAM_ERR");
+    let ev_val = space.intern("hello");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, "subscription { ticks }"),
+          None,
+          &vars_root,
+          space,
+          root,
+          (),
+          OperationKinds::SUBSCRIPTION,
+          None,
+          Limits::default(),
+        ),
+      )
+      .expect("opens");
+
+    struct SyncArena;
+    impl Resolve<'static, &'static str, ArenaSpace, (), Owned<&'static str>> for SyncArena {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, ArenaSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, Handle, Owned<&'static str>>,
+      ) -> Resolution<Handle> {
+        Resolution::Value(*field.parent_value())
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, ArenaSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Handle, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Value(())
+      }
+    }
+
+    assert_eq!(session.poll_resolve(&mut SyncArena, 4), 1);
+    assert_eq!(session.poll_action(), Some(SessionAction::SourceDemand(op)));
+    session.handle_source_event(op, ev_val);
+    assert_eq!(session.poll_resolve(&mut SyncArena, 4), 1);
+
+    let mut ext = Extensions::new(&Limits::default());
+    ext.insert("code", stream_code).expect("fits");
+    session.handle_source_ended(
+      op,
+      SourceEnd::Error(FieldError::new("stream broken").with_extensions(ext)),
+    );
+
+    let mut encoded = Vec::new();
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        let mut out_str = String::new();
+        match out {
+          Output::Next(next) => {
+            write_response_with(&mut out_str, next.response(), next.source(), |h, j| {
+              next.space().write_leaf(h, j)
+            })
+            .expect("next encodes");
+          }
+          Output::Failed(failed) => {
+            write_request_error_result_with(&mut out_str, failed.errors(), "", |h, j| {
+              failed.space().write_leaf(h, j)
+            })
+            .expect("failed encodes using failed.space()");
+          }
+          Output::Complete => panic!("expected Failed, not Complete"),
+        }
+        encoded.push(out_str);
+        Flow::Continue
+      }),
+      2
+    );
+    assert_eq!(
+      encoded,
+      [
+        r#"{"data":{"ticks":"hello"}}"#,
+        r#"{"errors":[{"message":"stream broken","extensions":{"code":"CODE_STREAM_ERR"}}]}"#,
+      ]
+    );
+    assert_eq!(session.live(), 0);
+  }
 }
