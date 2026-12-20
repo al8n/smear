@@ -3852,7 +3852,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// via zero-copy [`KeySlice`]s while charging rendered byte lengths when `charged`.
   fn idents_have_duplicate_inner(
     &mut self,
-    idents: &mut Vec<Ident>,
+    idents: &mut [Ident],
     charged: bool,
   ) -> Result<bool, Stop> {
     if idents.len() < 2 {
@@ -4881,12 +4881,16 @@ impl<'p> Coercion<'_, 'p, '_> {
         Duplicates::over(keyed.len(), |position: usize| {
           key_slice_at(key_bytes, keyed, builder, magnitudes, transient, position)
         });
-      for d in 0..keyed.len() {
+      for (d, first) in distinct_first_entry
+        .iter_mut()
+        .enumerate()
+        .take(keyed.len())
+      {
         if let Some(earlier_d) = duplicates.first(
           d,
           key_slice_at(key_bytes, keyed, builder, magnitudes, transient, d),
         ) {
-          distinct_first_entry[d] = distinct_entry[earlier_d];
+          *first = distinct_entry[earlier_d];
         }
       }
     }
