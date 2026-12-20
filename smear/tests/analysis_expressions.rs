@@ -1938,20 +1938,21 @@ fn ambiguous_glob_in_nonmaterializing_and_generic_blocks_reports() {
 
 #[test]
 fn generic_instantiation_judgment_does_not_bloat_model_magnitudes() {
-  // Judging generic defaults carrying a 1 KiB `bytes` string, a `bytes` expression list, and a
-  // `String`-to-`bytes` constant copy across many distinct wrapper instantiations must not append
-  // duplicate bytes to `model.magnitudes`.
+  // Judging generic defaults carrying a 1 KiB `bytes` string, a `b"..."` prefixed byte string,
+  // an expression-bearing `bytes` list, and a `String`-to-`bytes` constant copy across many
+  // distinct wrapper instantiations must not append duplicate bytes to `model.magnitudes`.
   let payload = "a".repeat(1024);
   let mut src = format!(
     "const BIG_STR: String = \"{payload}\"\n\
-     input Inner<A, B, C> {{\n\
-       raw: A = b\"{payload}\"\n\
-       expr_bytes: B = [const {{ 1 + 2 }}, const {{ 3 + 4 }}]\n\
-       from_str: C = BIG_STR\n\
+     input Inner<A, B, C, D> {{\n\
+       plain: A = \"{payload}\"\n\
+       prefixed: B = const {{ b\"{payload}\" }}\n\
+       expr_bytes: C = [const {{ 1 + 2 }}, const {{ 3 + 4 }}]\n\
+       from_str: D = BIG_STR\n\
      }}\n\
      input Wrap<Tag, X> {{\n\
        tag: Tag\n\
-       inner: Inner<X, X, X>\n\
+       inner: Inner<X, X, X, X>\n\
      }}\n\
      type Query {{\n"
   );
@@ -1994,11 +1995,11 @@ fn custom_scalar_refuses_nested_const_block_in_all_contexts() {
 
 #[test]
 fn wide_rust_shift_chain_scales_with_actual_limbs() {
-  // 256 chained `(1 << 0)` operations at `u65536` under `IntegerArithmetic::Rust` have 1-limb
+  // 256 chained `1 << 0` operations at `u65536` under `IntegerArithmetic::Rust` have 1-limb
   // operands and 1-limb results, so 256 * 3 = 768 steps must suffice and run fast.
   let mut expr = String::from("1");
   for _ in 0..256 {
-    expr = format!("({expr} << 0)");
+    expr.push_str(" << 0");
   }
   let src = format!("const X: u65536 = const {{ {expr} }}\ntype Query {{ ok: Int }}\n");
   let opts = Options::new().with_integer_arithmetic(IntegerArithmetic::Rust);

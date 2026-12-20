@@ -1245,8 +1245,29 @@ fn near_miss_constant_search_respects_budget_amid_many_types() {
     let _ = writeln!(src, "type T{i} {{ a: Int }}");
   }
   src.push_str("const BAD: Int = ALPHB\ntype Query { ok: Int }\n");
-  let r = analyze_text(&src);
-  assert_eq!(codes(&r), [UNRESOLVED_PATH]);
+  let full = analyze_text(&src);
+  assert_eq!(codes(&full), [INVALID_CONST]);
+  assert!(
+    reported(&full)[0]
+      .help()
+      .is_some_and(|h| h.contains("ALPHA")),
+    "expected near-miss constant suggestion with full budget, got {:?}",
+    reported(&full)[0].help()
+  );
+
+  // With only 50 near-miss visits allowed, the 1,000 non-constant type bindings must exhaust the
+  // budget instead of being scanned for free.
+  let tight = analyze_with_opts(
+    &src,
+    &Limits::new().with_max_near_miss_comparisons(50),
+    &Options::new(),
+  );
+  assert_eq!(codes(&tight), [INVALID_CONST]);
+  assert_eq!(
+    reported(&tight)[0].help(),
+    None,
+    "tight near-miss budget must stop on non-constant bindings"
+  );
 }
 
 #[test]
