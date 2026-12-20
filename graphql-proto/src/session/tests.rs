@@ -3211,6 +3211,7 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
   #[derive(Debug, Clone)]
   enum VarLeaseVal {
     Null,
+    Int(i32),
     Obj(Option<Lease>),
     Blob(Lease),
     Str(String),
@@ -3226,8 +3227,8 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
     fn null(&mut self) -> VarLeaseVal {
       VarLeaseVal::Null
     }
-    fn int(&mut self, _: i32) -> VarLeaseVal {
-      VarLeaseVal::Null
+    fn int(&mut self, v: i32) -> VarLeaseVal {
+      VarLeaseVal::Int(v)
     }
     fn float(&mut self, _: f64) -> VarLeaseVal {
       VarLeaseVal::Null
@@ -3294,6 +3295,7 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
   ) -> Result<(), JsonError> {
     match value {
       VarLeaseVal::Null => json.null(),
+      VarLeaseVal::Int(n) => json.number(i64::from(*n)),
       VarLeaseVal::Obj(lease) => {
         if let Some(lease) = lease {
           assert!(lease.live.get() > 0);
@@ -3619,6 +3621,7 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
       }),
       1
     );
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op)));
 
     // 3b: SourceFieldArguments in Session::open clears variables and root immediately.
     let root_live = Rc::new(Cell::new(0usize));
@@ -3655,6 +3658,7 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
       }),
       1
     );
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op2)));
 
     // 3c: Synchronous Resolve::source -> Resolution::Error clears root and variables immediately.
     let op3 = session.reserve(None).expect("room");
@@ -3706,6 +3710,7 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
       }),
       1
     );
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op3)));
 
     // 3d: Idle SourceEnd::Error clears variables immediately before Output::Failed.
     let op4 = session.reserve(None).expect("room");
@@ -3759,6 +3764,7 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
       }),
       1
     );
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op4)));
 
     // 3e: Step::ToFailed under Flow::Pause clears variables immediately after Next before Failed.
     let op5 = session.reserve(None).expect("room");
@@ -3833,5 +3839,6 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
       }),
       1
     );
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op5)));
   }
 }
