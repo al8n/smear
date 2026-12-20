@@ -2770,6 +2770,7 @@ fn subscription_source_creation_failures_surface_as_failed_output() {
 fn delivered_outputs_release_values_and_extensions_immediately() {
   use core::cell::Cell;
 
+  #[derive(Debug)]
   struct BufferLease {
     busy: Rc<Cell<bool>>,
   }
@@ -2792,7 +2793,7 @@ fn delivered_outputs_release_values_and_extensions_immediately() {
     })
   }
 
-  #[derive(Clone)]
+  #[derive(Debug, Clone)]
   enum LeaseVal {
     Null,
     Obj,
