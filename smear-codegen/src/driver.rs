@@ -545,7 +545,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     }
     // Identity `vitrina::Nullness<Scope>` impls collected in Stage-7 first-reached order.
     let identity = Identity::build(
-      model,
+      cx,
       &tables.dispositions,
       &tables.names,
       &tables.tree,

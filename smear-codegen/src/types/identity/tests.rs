@@ -1,5 +1,5 @@
 use quote::ToTokens;
-use smear_compiler::graphqlx::schema;
+use smear_compiler::graphqlx::{Tier, schema};
 use syn::{ImplItem, Item, Meta, parse_quote};
 use tokora::diagnostic::Diagnose;
 
@@ -400,4 +400,139 @@ fn opaque_nullable_default_records_its_inner_identity_impl() {
   let parsed = syn::parse_file(text).expect("valid Rust");
   assert_eq!(identity_self_types(&parsed), ["::core::primitive::i32"]);
   assert!(!text.contains("for ::core::option::Option"), "{text}");
+}
+
+#[test]
+fn bare_t_multiline_fence_default_is_encoded_safely_in_new_doc() {
+  let text = generate_text(
+    "input Boxed<T> {\n\
+       x: T = \"\"\"\n\
+       ```rust\n\
+       compile_error!(\"boom\");\n\
+       ```\n\
+       \"\"\"\n\
+     }\n",
+    &waive_query_root(),
+  );
+  let parsed = syn::parse_file(&text).expect("valid Rust");
+  let new = app_items(&parsed)
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp) if imp.trait_.is_none() => Some(imp.items.iter().filter_map(|m| match m {
+        ImplItem::Fn(f) if f.sig.ident == "new" => Some(f),
+        _ => None,
+      })),
+      _ => None,
+    })
+    .flatten()
+    .next()
+    .expect("Boxed::new");
+  let docs: Vec<String> = new
+    .attrs
+    .iter()
+    .filter_map(|attr| {
+      if !attr.path().is_ident("doc") {
+        return None;
+      }
+      let Meta::NameValue(nv) = &attr.meta else {
+        return None;
+      };
+      if let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(lit),
+        ..
+      }) = &nv.value
+      {
+        Some(lit.value())
+      } else {
+        None
+      }
+    })
+    .collect();
+  let joined = docs.join("\n");
+  assert!(
+    joined.contains("`x`: the schema's default is ````"),
+    "multiline backtick fence default must use a safe multi-backtick single-line span: {joined}"
+  );
+  assert!(
+    !docs.iter().any(|line| line.trim_start().starts_with("```")),
+    "constructor doc must never emit a standalone fence line: {docs:#?}"
+  );
+}
+
+#[test]
+fn unavailable_tier_standard_identity_impls_are_unsupported() {
+  // Core tier cannot spell `Vec` for a routed `::std::vec::Vec<u8>` reaching a bounded parameter.
+  let core_vec = analyze(&[(
+    "schema.graphqlx",
+    "scalar Raw @extern(lang: \"rust\", type: \"::std::vec::Vec<u8>\")\n\
+     type Page<T> { first: T! }\n\
+     type Query { a: Page<Raw>! }\n",
+  )]);
+  let core_opts = CodegenOptions::new().with_tier(Tier::Core);
+  let out = generate(&core_vec, &core_opts);
+  assert!(out.file().is_none());
+  assert!(
+    out
+      .diagnostics()
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
+    "Core + routed Vec<u8> must report unsupported: {:#?}",
+    out.diagnostics()
+  );
+
+  // Core tier cannot spell `String` for a routed `::std::string::String` reaching a bounded param.
+  let core_str = analyze(&[(
+    "schema.graphqlx",
+    "scalar StdStr @extern(lang: \"rust\", type: \"::std::string::String\")\n\
+     type Page<T> { first: T! }\n\
+     type Query { a: Page<StdStr>! }\n",
+  )]);
+  let out_str = generate(&core_str, &core_opts);
+  assert!(out_str.file().is_none());
+  assert!(
+    out_str
+      .diagnostics()
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
+    "Core + routed String must report unsupported: {:#?}",
+    out_str.diagnostics()
+  );
+
+  // Alloc tier cannot spell `HashMap` for a routed `HashMap` reaching a bounded parameter.
+  let alloc_map = analyze(&[(
+    "schema.graphqlx",
+    "scalar RawMap @extern(lang: \"rust\", type: \"::std::collections::HashMap<i32, i32>\")\n\
+     type Page<T> { first: T! }\n\
+     type Query { a: Page<RawMap>! }\n",
+  )]);
+  let alloc_opts = CodegenOptions::new().with_tier(Tier::Alloc);
+  let out_map = generate(&alloc_map, &alloc_opts);
+  assert!(out_map.file().is_none());
+  assert!(
+    out_map
+      .diagnostics()
+      .iter()
+      .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
+    "Alloc + routed HashMap must report unsupported: {:#?}",
+    out_map.diagnostics()
+  );
+}
+
+#[test]
+fn chained_emitted_defaults_emit_required_identity_impl() {
+  let text = generate_text(
+    "enum Color { RED }\n\
+     type Duo<T = Color, U = T> { value: U! }\n",
+    &waive_query_root(),
+  );
+  let parsed = syn::parse_file(&text).expect("valid Rust");
+  assert_eq!(identity_self_types(&parsed), ["self::app::Color"]);
+
+  let trio = generate_text(
+    "enum Shade { LIGHT }\n\
+     type Trio<A = Shade, B = A, C = B> { value: C! }\n",
+    &waive_query_root(),
+  );
+  let parsed_trio = syn::parse_file(&trio).expect("valid Rust");
+  assert_eq!(identity_self_types(&parsed_trio), ["self::app::Shade"]);
 }

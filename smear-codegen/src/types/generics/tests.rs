@@ -627,3 +627,59 @@ fn gencx_answers_the_bounded_parameters() {
     ]
   );
 }
+
+#[test]
+fn schema_generic_route_does_not_leak_replaced_bounds_or_btree_keys() {
+  // `Wrapped<A>` bounds `A` in its schema definition, but `@repr(for: Wrapped, type: "::std::vec::Vec")`
+  // replaces `Wrapped<P>` with `Vec<P>`, so `Pick<P> @oneOf` must NOT inherit `Wrapped`'s bound.
+  let file = generate_parsed(
+    "input Wrapped<A> { x: A! }\n\
+     extend schema @repr(for: Wrapped, lang: \"rust\", type: \"::std::vec::Vec\")\n\
+     input Pick<P> @oneOf { w: Wrapped<P> }\n",
+  );
+  let pick = find_enum(app_items(&file), "Pick");
+  let [GenericParam::Type(tp)] = pick.generics.params.iter().collect::<Vec<_>>().as_slice() else {
+    panic!("expected one type param");
+  };
+  assert!(
+    tp.bounds.is_empty(),
+    "Pick<P> must not inherit Wrapped's bound: {:?}",
+    tp.bounds
+  );
+
+  // Sibling: a B-tree-keyed generic replaced with `Vec` must not mark enums passed to it as `Ord`.
+  let btree_file = generate_parsed(
+    "enum Color { RED }\n\
+     type BTreeWrapped<K> where K: MapKey { m: BTreeSet<K>! }\n\
+     extend schema @repr(for: BTreeWrapped, lang: \"rust\", type: \"::std::vec::Vec\")\n\
+     type Holder<P> where P: MapKey { w: BTreeWrapped<P>! }\n\
+     type Query { a: BTreeWrapped<Color>!  b: Holder<Color>! }\n",
+  );
+  let color = find_enum(app_items(&btree_file), "Color");
+  let color_text = color.to_token_stream().to_string();
+  assert!(
+    !color_text.contains("Ord"),
+    "routed-away BTreeWrapped must not order Color: {color_text}"
+  );
+}
+
+#[test]
+fn reverse_order_generic_chain_converges_in_linear_time() {
+  const N: usize = 500;
+  let mut schema = String::new();
+  for i in 0..N - 1 {
+    schema.push_str(&format!("type A{i}<T> {{ x: A{}<T> }}\n", i + 1));
+  }
+  schema.push_str(&format!("type A{}<T> {{ x: T! }}\n", N - 1));
+
+  let analysis = analyze(&[("schema.graphqlx", &schema)]);
+  let (tables, reported) = begin(&analysis, &waive_query_root());
+  assert!(reported.is_empty(), "{reported:#?}");
+  let model = analysis.model();
+  let first = def_id(model, "^::app::A0");
+  let last = def_id(model, &format!("^::app::A{}", N - 1));
+  assert_eq!(tables.generics().bounded(first), &[0]);
+  assert_eq!(tables.generics().bounded(last), &[0]);
+  assert!(tables.generics().held_by_value(first, 0));
+  assert!(tables.generics().held_by_value(last, 0));
+}

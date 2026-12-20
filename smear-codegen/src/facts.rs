@@ -15,6 +15,11 @@ use syn::{
 };
 use vitrina_codegen::PinnedView;
 
+use crate::{
+  rust_type::{MapKind, SetKind},
+  tree::Heap,
+};
+
 /// What the base knows about one Rust type, recorded for the type and never for a scalar
 /// (design §3.4): its view, whether it is `Copy` and implements `Default`, its literal
 /// constructor, its collection shape, and the extra attributes of a field of it.
@@ -185,23 +190,71 @@ pub(crate) fn unwrap_option_type(ty: &Type) -> Option<&Type> {
   })
 }
 
-/// Whether `key` is the canonical generic key of `BTreeMap<K, V>` or `BTreeSet<T>`.
-pub(crate) fn is_btree_collection_key(key: &TypeKey) -> bool {
-  matches!(
-    key.as_str(),
-    "alloc :: collections :: BTreeMap#2" | "alloc :: collections :: BTreeSet#1"
-  )
+/// Returns the standard map kind (`BTree` or `Hash`) when `key` is the canonical generic key of
+/// `BTreeMap<K, V>` or `HashMap<K, V>`.
+pub(crate) fn std_map_kind(key: &TypeKey) -> Option<MapKind> {
+  match key.as_str() {
+    "alloc :: collections :: BTreeMap#2" => Some(MapKind::BTree),
+    "std :: collections :: HashMap#2" => Some(MapKind::Hash),
+    _ => None,
+  }
+}
+
+/// Returns the standard set kind (`BTree` or `Hash`) when `key` is the canonical generic key of
+/// `BTreeSet<T>` or `HashSet<T>`.
+pub(crate) fn std_set_kind(key: &TypeKey) -> Option<SetKind> {
+  match key.as_str() {
+    "alloc :: collections :: BTreeSet#1" => Some(SetKind::BTree),
+    "std :: collections :: HashSet#1" => Some(SetKind::Hash),
+    _ => None,
+  }
+}
+
+/// Canonical `TypeKey` for one of the five base generic types (`Vec`, `BTreeMap`, `HashMap`,
+/// `BTreeSet`, `HashSet`).
+pub(crate) fn std_generic_key(heap: Heap, arity: usize) -> TypeKey {
+  let path: Path = match heap {
+    Heap::Vec => parse_quote!(::std::vec::Vec),
+    Heap::BTreeMap => parse_quote!(::std::collections::BTreeMap),
+    Heap::HashMap => parse_quote!(::std::collections::HashMap),
+    Heap::BTreeSet => parse_quote!(::std::collections::BTreeSet),
+    Heap::HashSet => parse_quote!(::std::collections::HashSet),
+    _ => unreachable!("only the five collection/list types have std generic keys"),
+  };
+  canonical_path(&path, arity)
+}
+
+/// Matches a canonical generic path key against the five base generic types (`Vec`, `BTreeMap`,
+/// `HashMap`, `BTreeSet`, `HashSet`).
+pub(crate) fn std_generic_for_key(key: &TypeKey) -> Option<(Heap, usize)> {
+  match key.as_str() {
+    "alloc :: vec :: Vec#1" => Some((Heap::Vec, 1)),
+    "alloc :: collections :: BTreeMap#2" => Some((Heap::BTreeMap, 2)),
+    "std :: collections :: HashMap#2" => Some((Heap::HashMap, 2)),
+    "alloc :: collections :: BTreeSet#1" => Some((Heap::BTreeSet, 1)),
+    "std :: collections :: HashSet#1" => Some((Heap::HashSet, 1)),
+    _ => None,
+  }
 }
 
 /// Whether `key` is the canonical generic key of one of the four standard map/set collections.
 pub(crate) fn is_std_map_or_set_key(key: &TypeKey) -> bool {
-  matches!(
-    key.as_str(),
-    "alloc :: collections :: BTreeMap#2"
-      | "alloc :: collections :: BTreeSet#1"
-      | "std :: collections :: HashMap#2"
-      | "std :: collections :: HashSet#1"
-  )
+  std_map_kind(key).is_some() || std_set_kind(key).is_some()
+}
+
+/// Whether `key` is a canonical generic path key whose stem is one of the four standard map/set
+/// collections at any type-argument arity (including custom-hasher `HashMap<K, V, S>` /
+/// `HashSet<T, S>`).
+pub(crate) fn is_std_map_or_set_stem(key: &TypeKey) -> bool {
+  key.as_str().split_once('#').is_some_and(|(stem, _)| {
+    matches!(
+      stem,
+      "alloc :: collections :: BTreeMap"
+        | "alloc :: collections :: BTreeSet"
+        | "std :: collections :: HashMap"
+        | "std :: collections :: HashSet"
+    )
+  })
 }
 
 /// Whether `key` is a known heap-indirected or collection generic (`Vec`, `Box`, standard map/set,
@@ -212,6 +265,145 @@ pub(crate) fn is_heap_or_collection_key(key: &TypeKey, facts: &Facts) -> bool {
     "alloc :: vec :: Vec#1" | "alloc :: boxed :: Box#1"
   ) || is_std_map_or_set_key(key)
     || facts.get(key).and_then(TypeInfo::collection).is_some()
+}
+
+/// Whether `path` names `packvec::Utf8Bytes` or `packvec::Bytes` with no generic arguments.
+fn path_is_packvec(path: &Path) -> bool {
+  if path.segments.len() != 2 {
+    return false;
+  }
+  let first = &path.segments[0];
+  let second = &path.segments[1];
+  first.arguments.is_none()
+    && second.arguments.is_none()
+    && first.ident.unraw() == "packvec"
+    && matches!(
+      second.ident.unraw().to_string().as_str(),
+      "Utf8Bytes" | "Bytes"
+    )
+}
+
+/// Iteratively checks whether `ty` mentions `packvec::Utf8Bytes` or `packvec::Bytes` anywhere
+/// inside it.
+pub(crate) fn type_mentions_packvec(ty: &Type) -> bool {
+  let mut stack = vec![ty];
+  while let Some(cur) = stack.pop() {
+    match unwrap_parens(cur) {
+      Type::Reference(r) => stack.push(&r.elem),
+      Type::Slice(s) => stack.push(&s.elem),
+      Type::Array(a) => stack.push(&a.elem),
+      Type::Ptr(p) => stack.push(&p.elem),
+      Type::Tuple(t) => stack.extend(t.elems.iter()),
+      Type::Path(tp) => {
+        if tp.qself.is_none() && path_is_packvec(&tp.path) {
+          return true;
+        }
+        if let Some(qself) = &tp.qself {
+          stack.push(&qself.ty);
+        }
+        for seg in &tp.path.segments {
+          push_segment_types(&seg.arguments, &mut stack);
+        }
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+/// If `ty` is a standard map or set (`BTreeMap`, `HashMap`, `BTreeSet`, `HashSet`) with angle-
+/// bracketed type arguments, returns its key/member type argument.
+pub(crate) fn std_collection_key_type(ty: &Type) -> Option<&Type> {
+  let Type::Path(tp) = unwrap_parens(ty) else {
+    return None;
+  };
+  if tp.qself.is_some() {
+    return None;
+  }
+  let no_intermediate_args = tp
+    .path
+    .segments
+    .iter()
+    .take(tp.path.segments.len().saturating_sub(1))
+    .all(|seg| seg.arguments.is_none());
+  if !no_intermediate_args {
+    return None;
+  }
+  let names = unraw_segments(&tp.path);
+  let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+  let min_args = match canonical_stem(&refs)? {
+    ["alloc", "collections", "BTreeMap"] | ["std", "collections", "HashMap"] => 2,
+    ["alloc", "collections", "BTreeSet"] | ["std", "collections", "HashSet"] => 1,
+    _ => return None,
+  };
+  let last = tp.path.segments.last()?;
+  let PathArguments::AngleBracketed(bracketed) = &last.arguments else {
+    return None;
+  };
+  let mut first_ty = None;
+  let mut count = 0usize;
+  for arg in &bracketed.args {
+    if let GenericArgument::Type(arg_ty) = arg {
+      if first_ty.is_none() {
+        first_ty = Some(arg_ty);
+      }
+      count += 1;
+    }
+  }
+  if count >= min_args { first_ty } else { None }
+}
+
+/// Iteratively checks whether `ty` contains any standard map or set keyed by a packvec byte/UTF-8
+/// type (for whole-position `@repr` and opaque `RustType` routes).
+pub(crate) fn type_has_packvec_key(ty: &Type) -> bool {
+  let mut stack = vec![ty];
+  while let Some(cur) = stack.pop() {
+    let cur = unwrap_parens(cur);
+    if std_collection_key_type(cur).is_some_and(type_mentions_packvec) {
+      return true;
+    }
+    match cur {
+      Type::Reference(r) => stack.push(&r.elem),
+      Type::Slice(s) => stack.push(&s.elem),
+      Type::Array(a) => stack.push(&a.elem),
+      Type::Ptr(p) => stack.push(&p.elem),
+      Type::Tuple(t) => stack.extend(t.elems.iter()),
+      Type::Path(tp) => {
+        if let Some(qself) = &tp.qself {
+          stack.push(&qself.ty);
+        }
+        for seg in &tp.path.segments {
+          push_segment_types(&seg.arguments, &mut stack);
+        }
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+/// Pushes every nested `syn::Type` inside `arguments` onto `stack`.
+fn push_segment_types<'a>(arguments: &'a PathArguments, stack: &mut Vec<&'a Type>) {
+  match arguments {
+    PathArguments::None => {}
+    PathArguments::AngleBracketed(bracketed) => {
+      for arg in &bracketed.args {
+        match arg {
+          GenericArgument::Type(t) => stack.push(t),
+          GenericArgument::AssocType(assoc) => stack.push(&assoc.ty),
+          _ => {}
+        }
+      }
+    }
+    PathArguments::Parenthesized(paren) => {
+      for input in &paren.inputs {
+        stack.push(&input.ty);
+      }
+      if let ReturnType::Type(_, ret) = &paren.output {
+        stack.push(ret);
+      }
+    }
+  }
 }
 
 /// Unwraps `Type::Group` and `Type::Paren` around `ty`.

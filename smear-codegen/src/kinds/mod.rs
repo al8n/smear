@@ -4,7 +4,8 @@ use smear_compiler::graphqlx::{Def, Diagnostic, Member, Model, Resolution, TyKin
 use syn::{Attribute, Path, ext::IdentExt, parse_quote};
 
 use crate::{
-  DiagnosticKind, GenCx,
+  DiagnosticKind, GenCx, RustType,
+  facts::{is_std_map_or_set_stem, type_has_packvec_key, type_mentions_packvec},
   rust_type::{Leaf, Lower},
 };
 
@@ -150,14 +151,28 @@ pub(crate) fn mutable_key_allow_attr() -> Attribute {
   parse_quote!(#[allow(clippy::mutable_key_type)])
 }
 
+/// Whether `rt` contains a map or set keyed by a packvec byte/UTF-8 type (including routed scalar
+/// keys, whole-position standard collection routes, and opaque override types).
+pub(crate) fn has_packvec_key(rt: &RustType) -> bool {
+  match rt.lower() {
+    Some(lower) => lower_has_packvec_key(lower),
+    None => type_has_packvec_key(rt.ty()),
+  }
+}
+
 /// Whether `lower` contains a map or set keyed by a packvec byte/UTF-8 type.
-pub(crate) fn has_packvec_key(lower: &Lower) -> bool {
+fn lower_has_packvec_key(lower: &Lower) -> bool {
   fn mentions_packvec(lower: &Lower) -> bool {
     let mut stack = vec![lower];
     while let Some(cur) = stack.pop() {
       match cur {
         Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => stack.push(inner),
         Lower::Leaf(Leaf::String | Leaf::Id | Leaf::Bytes) => return true,
+        Lower::Leaf(Leaf::Routed { ty, .. }) => {
+          if type_mentions_packvec(ty) {
+            return true;
+          }
+        }
         Lower::Leaf(Leaf::Map { key, value, .. }) => {
           stack.push(key);
           stack.push(value);
@@ -192,11 +207,16 @@ pub(crate) fn has_packvec_key(lower: &Lower) -> bool {
         collection,
         args,
         ..
-      }) if collection.is_some() || crate::facts::is_std_map_or_set_key(key) => {
+      }) if collection.is_some() || is_std_map_or_set_stem(key) => {
         if args.first().is_some_and(mentions_packvec) {
           return true;
         }
         stack.extend(args.iter());
+      }
+      Lower::Leaf(Leaf::Routed { ty, .. }) => {
+        if type_has_packvec_key(ty) {
+          return true;
+        }
       }
       Lower::Leaf(Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. }) => {
         stack.extend(args.iter());

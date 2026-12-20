@@ -90,11 +90,7 @@ fn build_struct<G: Generator + ?Sized>(
       {
         need_snake_allow = true;
       }
-      if cx
-        .field_type(member_id)
-        .and_then(|rt| rt.lower())
-        .is_some_and(has_packvec_key)
-      {
+      if cx.field_type(member_id).is_some_and(has_packvec_key) {
         need_mutable_key_allow = true;
       }
       model.push_field(field);

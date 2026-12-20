@@ -55,8 +55,13 @@ pub(crate) fn ordered_enums(
     }
   }
 
-  // Closed instantiations of generic definitions whose parameters reach a B-tree key (CG6).
+  // Closed instantiations of unrouted generic definitions whose parameters reach a B-tree key
+  // (CG6). A routed definition's instantiations belong to its routed Rust type, handled above if
+  // that route is itself a B-tree collection.
   for &(def_id, param_idx) in generics.btree_keyed_entries() {
+    if reprs.is_routed(def_id) {
+      continue;
+    }
     for &ty_id in model.instantiations(def_id) {
       if let TyKind::Named(named) = model.ty(ty_id).kind()
         && let Some(&arg_ty) = named.args().get(param_idx as usize)
@@ -67,7 +72,8 @@ pub(crate) fn ordered_enums(
   }
 
   // Open occurrences inside generic definitions (e.g., `BTreeMap<Color, V>` or `Ranked<Color, V>`)
-  // are not in `Model::instantiations`, so walk emitted fields and type parameter defaults too.
+  // and emitted type parameter defaults (including chained defaults such as `Duo<A = Color, K = A>`
+  // where `K` is B-tree-keyed) are not in `Model::instantiations`, so walk them directly.
   for def_id in model.defs() {
     let Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject))) =
       dispositions.get(def_id.get() as usize).copied()
@@ -90,9 +96,34 @@ pub(crate) fn ordered_enums(
         stack.push(model.type_expr(expr_id).ty());
       }
     }
-    for param in def.type_params() {
-      if let Some(expr_id) = param.default() {
-        stack.push(model.type_expr(expr_id).ty());
+    let params: Vec<_> = def.type_params().collect();
+    let emit_flags = crate::types::generics::emitted_default_flags(model, def);
+    for (param, &emitted) in params.iter().zip(emit_flags.iter()) {
+      if !emitted {
+        continue;
+      }
+      let Some(expr_id) = param.default() else {
+        continue;
+      };
+      let default_ty = model.type_expr(expr_id).ty();
+      stack.push(default_ty);
+      if generics.is_btree_keyed(def_id, param.index()) {
+        let mut seen = BTreeSet::new();
+        seen.insert(param.index());
+        let mut cur_ty = default_ty;
+        while let TyKind::Param(p) = model.ty(cur_ty).kind() {
+          if p.def() != def_id
+            || !emit_flags.get(p.index() as usize).copied().unwrap_or(false)
+            || !seen.insert(p.index())
+          {
+            break;
+          }
+          let Some(next_expr) = params.get(p.index() as usize).and_then(|tp| tp.default()) else {
+            break;
+          };
+          cur_ty = model.type_expr(next_expr).ty();
+        }
+        mark_if_enum(cur_ty);
       }
     }
     while let Some(ty_id) = stack.pop() {
@@ -100,7 +131,15 @@ pub(crate) fn ordered_enums(
         TyKind::List(elem) => stack.push(elem),
         TyKind::Named(named) => {
           let target = named.def();
-          if reprs.is_concrete_routed(target) {
+          if reprs.is_routed(target) {
+            if reprs.is_generic_routed(target) {
+              if reprs.is_btree(model, target)
+                && let Some(&key_ty) = named.args().first()
+              {
+                mark_if_enum(key_ty);
+              }
+              stack.extend(named.args().iter().copied());
+            }
             continue;
           }
           if reprs.is_btree(model, target)
@@ -109,10 +148,7 @@ pub(crate) fn ordered_enums(
             mark_if_enum(key_ty);
           }
           for (idx, &arg_ty) in named.args().iter().enumerate() {
-            if generics
-              .btree_keyed_entries()
-              .contains(&(target, idx as u32))
-            {
+            if generics.is_btree_keyed(target, idx as u32) {
               mark_if_enum(arg_ty);
             }
             stack.push(arg_ty);

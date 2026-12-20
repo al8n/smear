@@ -14,7 +14,9 @@ use tokora::diagnostic::Location;
 
 use crate::{
   DiagnosticKind, GenCx, Generator, Position, RustType, base,
-  facts::{Facts, canonical, canonical_path, is_btree_collection_key, is_heap_or_collection_key},
+  facts::{
+    Facts, canonical, canonical_path, is_heap_or_collection_key, std_map_kind, std_set_kind,
+  },
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::Heap,
 };
@@ -135,12 +137,10 @@ impl Reprs {
     self.externs.get(&def)
   }
 
-  /// Whether `def` is mapped to a non-generic concrete Rust type by `@repr(for:)` or `@extern`.
-  pub(crate) fn is_concrete_routed(&self, def: DefId) -> bool {
-    matches!(
-      self.schema(def).or_else(|| self.extern_of(def)),
-      Some(ParsedRoute::Ok(route)) if matches!(route.as_ref(), RustString::Type(_))
-    )
+  /// Whether `def` has any schema `@repr(for:)` or scalar `@extern(lang: "rust")` route (valid or
+  /// invalid), meaning references to `def` do not resolve to `def`'s generated item.
+  pub(crate) fn is_routed(&self, def: DefId) -> bool {
+    self.schema(def).is_some() || self.extern_of(def).is_some()
   }
 
   /// Whether `def` is mapped to a generic Rust path by `@repr(for:)` or `@extern`.
@@ -169,24 +169,60 @@ impl Reprs {
       || target == self.hash_set
   }
 
-  /// Whether `def` is effectively backed by a `BTreeMap` or `BTreeSet`: either a generic route
-  /// (`@repr(for:)` or scalar `@extern`) whose canonical path and arity is `BTreeMap#2` or
-  /// `BTreeSet#1`, or (when unrouted) the built-in `^::alloc::BTreeMap` or `^::alloc::BTreeSet`.
-  pub(crate) fn is_btree(&self, model: &Model, def: DefId) -> bool {
+  /// The effective standard map storage (`BTree` or `Hash`) backing `def`, taking any schema
+  /// `@repr(for:)` or scalar `@extern(lang: "rust")` route into account.
+  pub(crate) fn effective_map_kind(&self, model: &Model, def: DefId) -> Option<MapKind> {
     if let Some(route) = self.schema(def).or_else(|| self.extern_of(def)) {
       return match route {
         ParsedRoute::Ok(parsed) => match parsed.as_ref() {
           RustString::Path(path) => {
             let arity = model.def(def).type_params().count();
-            is_btree_collection_key(&canonical_path(path, arity))
+            std_map_kind(&canonical_path(path, arity))
           }
-          RustString::Type(_) => false,
+          RustString::Type(_) => None,
         },
-        ParsedRoute::Invalid => false,
+        ParsedRoute::Invalid => None,
       };
     }
-    let target = Some(def);
-    target == self.btree_map || target == self.btree_set
+    if Some(def) == self.btree_map {
+      Some(MapKind::BTree)
+    } else if Some(def) == self.hash_map {
+      Some(MapKind::Hash)
+    } else {
+      None
+    }
+  }
+
+  /// The effective standard set storage (`BTree` or `Hash`) backing `def`, taking any schema
+  /// `@repr(for:)` or scalar `@extern(lang: "rust")` route into account.
+  pub(crate) fn effective_set_kind(&self, model: &Model, def: DefId) -> Option<SetKind> {
+    if let Some(route) = self.schema(def).or_else(|| self.extern_of(def)) {
+      return match route {
+        ParsedRoute::Ok(parsed) => match parsed.as_ref() {
+          RustString::Path(path) => {
+            let arity = model.def(def).type_params().count();
+            std_set_kind(&canonical_path(path, arity))
+          }
+          RustString::Type(_) => None,
+        },
+        ParsedRoute::Invalid => None,
+      };
+    }
+    if Some(def) == self.btree_set {
+      Some(SetKind::BTree)
+    } else if Some(def) == self.hash_set {
+      Some(SetKind::Hash)
+    } else {
+      None
+    }
+  }
+
+  /// Whether `def` is effectively backed by a `BTreeMap` or `BTreeSet`: either a generic route
+  /// (`@repr(for:)` or scalar `@extern`) whose canonical path and arity is `BTreeMap#2` or
+  /// `BTreeSet#1`, or (when unrouted) the built-in `^::alloc::BTreeMap` or `^::alloc::BTreeSet`.
+  pub(crate) fn is_btree(&self, model: &Model, def: DefId) -> bool {
+    self.effective_map_kind(model, def) == Some(MapKind::BTree)
+      || self.effective_set_kind(model, def) == Some(SetKind::BTree)
   }
 
   /// Whether a generic route on `def` conservatively holds its type arguments by value in the
@@ -490,12 +526,12 @@ fn map_named(
 
   // Step 1: schema `@repr(for:)`.
   if let Some(route) = reprs.schema(def_id).cloned() {
-    return apply_route(cx, route, def_id, named, at, expr_id, false);
+    return apply_route(cx, route, def_id, named, at, expr_id);
   }
 
   // Step 2: scalar `@extern(lang: "rust")`.
   if let Some(route) = reprs.extern_of(def_id).cloned() {
-    return apply_route(cx, route, def_id, named, at, expr_id, true);
+    return apply_route(cx, route, def_id, named, at, expr_id);
   }
 
   // Step 3: design §5.2 built-in table.
@@ -603,7 +639,6 @@ fn apply_route(
   named: NamedTy<'_>,
   at: Location,
   expr_id: Option<TypeExprId>,
-  from_extern: bool,
 ) -> Option<(Type, Leaf)> {
   match route {
     ParsedRoute::Invalid => None,
@@ -625,9 +660,10 @@ fn apply_route(
         let ty = apply_path_args(path.clone(), &arg_tys);
         let key = canonical_path(&path, arg_tys.len());
         let collection = cx.model().def(def_id).collection();
-        let holds_args = from_extern
-          && collection.is_none()
-          && !is_heap_or_collection_key(&key, cx.tables().facts());
+        let holds_args =
+          cx.tables()
+            .reprs()
+            .extern_holds_args_by_value(cx.model(), cx.tables().facts(), def_id);
         Some((
           ty,
           Leaf::ExternGeneric {

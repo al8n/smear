@@ -231,3 +231,24 @@ fn mutually_recursive_generic_one_of_enums_are_rejected_and_well_founded_chain_p
     good_out.diagnostics()
   );
 }
+
+#[test]
+fn reverse_order_generic_one_of_chain_converges_linearly() {
+  const N: usize = 300;
+  let mut schema = String::new();
+  for i in 0..N - 1 {
+    schema.push_str(&format!(
+      "input A{i}<T> @oneOf {{ next: A{}<T>  stop: Int }}\n",
+      i + 1
+    ));
+  }
+  schema.push_str(&format!("input A{}<T> @oneOf {{ vals: [T] }}\n", N - 1));
+
+  let analysis = analyze(&[("schema.graphqlx", &schema)]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(
+    output.file().is_some(),
+    "300-deep reverse generic @oneOf chain must succeed linearly: {:#?}",
+    output.diagnostics()
+  );
+}

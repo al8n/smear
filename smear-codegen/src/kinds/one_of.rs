@@ -55,11 +55,7 @@ pub(crate) fn default_one_of<G: Generator + ?Sized>(
   for field_id in def.input_fields() {
     let field = cx.model().member(field_id);
     if let Some(variant) = g.one_of_field(cx, def, field) {
-      if cx
-        .field_type(field_id)
-        .and_then(|rt| rt.lower())
-        .is_some_and(has_packvec_key)
-      {
+      if cx.field_type(field_id).is_some_and(has_packvec_key) {
         need_mutable_key_allow = true;
       }
       model.push_variant(variant);
@@ -156,66 +152,64 @@ pub(crate) fn compute_used_params(
     return BTreeSet::new();
   }
 
-  let mut used = BTreeSet::new();
-  loop {
-    let before = used.len();
-    for &def_id in &generic_one_ofs {
-      let def = model.def(def_id);
-      for field_id in def.input_fields() {
-        let Some(lower) = field_types.get(&field_id).and_then(RustType::lower) else {
-          continue;
-        };
-        collect_well_founded_uses(def_id, lower, &generic_one_ofs, &mut used);
+  let mut used: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  let mut waiters: BTreeMap<(DefId, u32), Vec<(DefId, &Lower)>> = BTreeMap::new();
+  let mut walk: Vec<(DefId, &Lower)> = Vec::new();
+
+  for &def_id in &generic_one_ofs {
+    let def = model.def(def_id);
+    for field_id in def.input_fields() {
+      if let Some(lower) = field_types.get(&field_id).and_then(RustType::lower) {
+        walk.push((def_id, lower));
       }
     }
-    if used.len() == before {
-      break;
-    }
   }
-  used
-}
 
-fn collect_well_founded_uses(
-  owner: DefId,
-  root: &Lower,
-  generic_one_ofs: &BTreeSet<DefId>,
-  used: &mut BTreeSet<(DefId, u32)>,
-) {
-  let mut stack = vec![root];
-  while let Some(lower) = stack.pop() {
+  while let Some((owner, lower)) = walk.pop() {
     match lower {
-      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => stack.push(inner),
+      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
+        walk.push((owner, inner));
+      }
       Lower::Leaf(leaf) => match leaf {
         Leaf::Param { def, index, .. } if *def == owner => {
-          used.insert((owner, *index));
+          let fact = (owner, *index);
+          if used.insert(fact)
+            && let Some(waiting) = waiters.remove(&fact)
+          {
+            walk.extend(waiting);
+          }
         }
         Leaf::Map { key, value, .. } => {
-          stack.push(key);
-          stack.push(value);
+          walk.push((owner, key));
+          walk.push((owner, value));
         }
-        Leaf::Set { member, .. } => stack.push(member),
+        Leaf::Set { member, .. } => walk.push((owner, member)),
         Leaf::Generated { def, args, .. } => {
           if generic_one_ofs.contains(def) {
             for (idx, arg) in args.iter().enumerate() {
-              if used.contains(&(*def, idx as u32)) {
-                stack.push(arg);
+              let key = (*def, idx as u32);
+              if used.contains(&key) {
+                walk.push((owner, arg));
+              } else {
+                waiters.entry(key).or_default().push((owner, arg));
               }
             }
           } else {
             for arg in args {
-              stack.push(arg);
+              walk.push((owner, arg));
             }
           }
         }
         Leaf::ExternGeneric { args, .. } => {
           for arg in args {
-            stack.push(arg);
+            walk.push((owner, arg));
           }
         }
         _ => {}
       },
     }
   }
+  used
 }
 
 /// Checks design §5.4 / §7.5's two value-enum requirements on a generic `@oneOf`:

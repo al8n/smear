@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{DefId, MemberId, Model};
+use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId, Model};
 use syn::{Ident, Item, Path, Type, ext::IdentExt, parse_quote};
+use tokora::diagnostic::Location;
 
 use crate::{
-  CodegenOptions, RustType,
-  facts::{self, TypeKey, canonical, canonical_path, outer_canonical_path},
+  CodegenOptions, DiagnosticKind, RustType,
+  facts::{self, TypeKey, canonical, outer_canonical_path},
   names::{Names, is_camel_case},
   rust_type::{Leaf, Lower, MapKind, SetKind},
   tree::{Heap, Tree},
@@ -32,6 +33,11 @@ enum PendingImpl {
     key: TypeKey,
     heap: Heap,
     arity: usize,
+    at: Location,
+  },
+  StdConcrete {
+    heap: Heap,
+    at: Location,
   },
   ExternGeneric {
     key: TypeKey,
@@ -61,7 +67,7 @@ impl Identity {
     reason = "Stage 7.5 reads the immutable tables assembled before hooks run"
   )]
   pub(crate) fn build(
-    model: &Model,
+    cx: &mut Cx<'_>,
     dispositions: &[Disposition],
     names: &Names,
     tree: &Tree,
@@ -71,8 +77,8 @@ impl Identity {
     field_types: &BTreeMap<MemberId, RustType>,
     options: &CodegenOptions,
   ) -> Self {
+    let model = cx.model();
     let mut collector = Collector {
-      tree,
       reprs,
       generics,
       seen: BTreeSet::new(),
@@ -86,13 +92,28 @@ impl Identity {
         continue;
       };
       let def = model.def(def_id);
+      let emit_flags = crate::types::generics::emitted_default_flags(model, def);
 
-      for param in def.type_params() {
+      for (param, &emitted) in def.type_params().zip(emit_flags.iter()) {
+        if !emitted {
+          continue;
+        }
+        let Some(default_expr) = param.default() else {
+          continue;
+        };
+        let at = model.type_expr(default_expr).location();
         if let Some(rt) = param_defaults.get(&(def_id, param.index())) {
           if generics.is_bounded(def_id, param.index()) {
-            collector.record_reached_rust_type(rt);
+            collector.record_reached_default(
+              def_id,
+              param.index(),
+              rt,
+              &emit_flags,
+              param_defaults,
+              at,
+            );
           }
-          collector.walk_rust_type(rt.lower(), rt.ty());
+          collector.walk_rust_type(rt.lower(), rt.ty(), at);
         }
       }
 
@@ -103,7 +124,12 @@ impl Identity {
       };
       for member_id in members {
         if let Some(rt) = field_types.get(&member_id) {
-          collector.walk_rust_type(rt.lower(), rt.ty());
+          let member = model.member(member_id);
+          let at = member.ty().map_or_else(
+            || member.location(),
+            |expr_id| model.type_expr(expr_id).location(),
+          );
+          collector.walk_rust_type(rt.lower(), rt.ty(), at);
         }
       }
     }
@@ -127,14 +153,30 @@ impl Identity {
     for entry in collector.pending {
       match entry {
         PendingImpl::Generated(def_id) => {
-          if let Some(item) = emit_generated(model, names, tree, generics, def_id, &vitrina, &scope)
+          if let Some(item) =
+            emit_generated(cx.model(), names, tree, generics, def_id, &vitrina, &scope)
           {
             items.push(item);
           }
         }
-        PendingImpl::StdGeneric { heap, arity, .. } => {
+        PendingImpl::StdGeneric {
+          heap, arity, at, ..
+        } => {
           if let Some(path) = tree.heap(heap) {
             items.push(emit_generic_path(&path, arity, &vitrina, &scope));
+          } else {
+            report_missing_tier_heap(cx, heap, at);
+          }
+        }
+        PendingImpl::StdConcrete { heap, at } => {
+          if let Some(path) = tree.heap(heap) {
+            items.push(parse_quote! {
+              impl #vitrina::Nullness<#scope> for #path {
+                type NonNull = Self;
+              }
+            });
+          } else {
+            report_missing_tier_heap(cx, heap, at);
           }
         }
         PendingImpl::ExternGeneric { path, arity, .. } => {
@@ -167,7 +209,6 @@ impl Identity {
 }
 
 struct Collector<'a> {
-  tree: &'a Tree,
   reprs: &'a Reprs,
   generics: &'a Generics,
   seen: BTreeSet<ImplKey>,
@@ -177,37 +218,37 @@ struct Collector<'a> {
 impl Collector<'_> {
   /// Walks a mapped `RustType` looking for occurrences of generic definitions whose bounded
   /// parameters receive type arguments.
-  fn walk_rust_type(&mut self, lower: Option<&Lower>, _ty: &Type) {
+  fn walk_rust_type(&mut self, lower: Option<&Lower>, _ty: &Type, at: Location) {
     let Some(lower) = lower else {
       return;
     };
-    self.walk_lower(lower);
+    self.walk_lower(lower, at);
   }
 
-  fn walk_lower(&mut self, lower: &Lower) {
+  fn walk_lower(&mut self, lower: &Lower, at: Location) {
     match lower {
       Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
-        self.walk_lower(inner);
+        self.walk_lower(inner, at);
       }
       Lower::Leaf(leaf) => match leaf {
         Leaf::Map { key, value, .. } => {
-          self.walk_lower(key);
-          self.walk_lower(value);
+          self.walk_lower(key, at);
+          self.walk_lower(value, at);
         }
         Leaf::Set { member, .. } => {
-          self.walk_lower(member);
+          self.walk_lower(member, at);
         }
         Leaf::Generated { def, args, arg_tys } => {
           for (idx, (arg_lower, arg_ty)) in args.iter().zip(arg_tys.iter()).enumerate() {
             if self.generics.is_bounded(*def, idx as u32) {
-              self.record_reached(Some(arg_lower), arg_ty);
+              self.record_reached(Some(arg_lower), arg_ty, at);
             }
-            self.walk_lower(arg_lower);
+            self.walk_lower(arg_lower, at);
           }
         }
         Leaf::ExternGeneric { args, .. } => {
           for arg in args {
-            self.walk_lower(arg);
+            self.walk_lower(arg, at);
           }
         }
         _ => {}
@@ -215,34 +256,70 @@ impl Collector<'_> {
     }
   }
 
+  /// Follows chained emitted parameter defaults (e.g. `type Duo<T = Color, U = T> { value: U! }`)
+  /// transitively to record the concrete/generic type reaching a bounded parameter.
+  fn record_reached_default(
+    &mut self,
+    owner: DefId,
+    start_param: u32,
+    start_rt: &RustType,
+    emit_flags: &[bool],
+    param_defaults: &BTreeMap<(DefId, u32), RustType>,
+    at: Location,
+  ) {
+    let mut seen_params = BTreeSet::new();
+    seen_params.insert(start_param);
+    let mut cur = start_rt;
+    loop {
+      let inner_lower = cur.lower().map(|l| match l {
+        Lower::Option(_, inner) => inner.as_ref(),
+        other => other,
+      });
+      if let Some(Lower::Leaf(Leaf::Param { def, index, .. })) = inner_lower
+        && *def == owner
+      {
+        if emit_flags.get(*index as usize).copied().unwrap_or(false)
+          && seen_params.insert(*index)
+          && let Some(next_rt) = param_defaults.get(&(owner, *index))
+        {
+          cur = next_rt;
+          continue;
+        }
+        return;
+      }
+      self.record_reached_rust_type(cur, at);
+      return;
+    }
+  }
+
   /// Records a mapped `RustType` (base or opaque override) reaching a bounded parameter.
-  fn record_reached_rust_type(&mut self, rt: &RustType) {
+  fn record_reached_rust_type(&mut self, rt: &RustType, at: Location) {
     if let Some(lower) = rt.lower() {
-      self.record_reached(Some(lower), rt.ty());
+      self.record_reached(Some(lower), rt.ty(), at);
       return;
     }
     let target = match rt.shape() {
       crate::Shape::Option { inner } => inner,
       _ => rt.ty(),
     };
-    self.record_opaque(target);
+    self.record_opaque(target, at);
   }
 
   /// Unwraps any outer `Option<…>` on an opaque override type and records its inner concrete key
   /// without emitting an identity impl for `Option` itself.
-  fn record_opaque(&mut self, mut ty: &Type) {
+  fn record_opaque(&mut self, mut ty: &Type, at: Location) {
     while let Some(inner) = facts::unwrap_option_type(ty) {
       ty = inner;
     }
     if !facts::is_option_type(ty) {
-      self.record_concrete(ty);
+      self.record_concrete(ty, at);
     }
   }
 
   /// Records a type reaching a bounded parameter (unwrapping outer `Option` and skipping `P`/`P!`).
-  fn record_reached(&mut self, lower: Option<&Lower>, ty: &Type) {
+  fn record_reached(&mut self, lower: Option<&Lower>, ty: &Type, at: Location) {
     let Some(lower) = lower else {
-      self.record_opaque(ty);
+      self.record_opaque(ty, at);
       return;
     };
 
@@ -256,21 +333,21 @@ impl Collector<'_> {
       // CG5: `P` and `P!` reach no key (Rule 2 bounds `P` instead).
       Lower::Leaf(Leaf::Param { .. }) => {}
       Lower::Vec(_, _) => {
-        self.record_std_generic(Heap::Vec, 1);
+        self.record_std_generic(Heap::Vec, 1, at);
       }
       Lower::Leaf(Leaf::Map { kind, .. }) => {
         let heap = match kind {
           MapKind::BTree => Heap::BTreeMap,
           MapKind::Hash => Heap::HashMap,
         };
-        self.record_std_generic(heap, 2);
+        self.record_std_generic(heap, 2, at);
       }
       Lower::Leaf(Leaf::Set { kind, .. }) => {
         let heap = match kind {
           SetKind::BTree => Heap::BTreeSet,
           SetKind::Hash => Heap::HashSet,
         };
-        self.record_std_generic(heap, 1);
+        self.record_std_generic(heap, 1, at);
       }
       Lower::Leaf(Leaf::Generated { def, .. }) => {
         if self.seen.insert(ImplKey::Generated(*def)) {
@@ -280,8 +357,8 @@ impl Collector<'_> {
       Lower::Leaf(Leaf::ExternGeneric {
         def, key, arg_tys, ..
       }) => {
-        if let Some((heap, arity)) = std_generic_for_key(key) {
-          self.record_std_generic(heap, arity);
+        if let Some((heap, arity)) = facts::std_generic_for_key(key) {
+          self.record_std_generic(heap, arity, at);
         } else if let Some(path) = self.reprs.generic_path(*def)
           && self.seen.insert(ImplKey::Generic(key.clone()))
         {
@@ -294,75 +371,79 @@ impl Collector<'_> {
       }
       _ => {
         if !facts::is_option_type(inner_ty) {
-          self.record_concrete(inner_ty);
+          self.record_concrete(inner_ty, at);
         }
       }
     }
   }
 
-  fn record_std_generic(&mut self, heap: Heap, arity: usize) {
-    let key = std_generic_key(heap, arity);
+  fn record_std_generic(&mut self, heap: Heap, arity: usize, at: Location) {
+    let key = facts::std_generic_key(heap, arity);
     if self.seen.insert(ImplKey::Generic(key.clone())) {
-      self
-        .pending
-        .push(PendingImpl::StdGeneric { key, heap, arity });
+      self.pending.push(PendingImpl::StdGeneric {
+        key,
+        heap,
+        arity,
+        at,
+      });
     }
   }
 
-  fn record_concrete(&mut self, ty: &Type) {
+  fn record_concrete(&mut self, ty: &Type, at: Location) {
     let outer = outer_canonical_path(ty);
     // CG3: a concrete type whose outer path + arity is a std generic (e.g. `Vec<u8>`) belongs to
     // that generic key (`::std::vec::Vec<A0>`).
     if let Some(ref outer_key) = outer
-      && let Some((heap, arity)) = std_generic_for_key(outer_key)
+      && let Some((heap, arity)) = facts::std_generic_for_key(outer_key)
     {
-      self.record_std_generic(heap, arity);
+      self.record_std_generic(heap, arity, at);
       return;
     }
     let key = canonical(ty);
     if self.seen.insert(ImplKey::Concrete(key.clone())) {
-      let spelled = base_spelling(&key, self.tree, ty);
-      self.pending.push(PendingImpl::Concrete {
-        outer_generic: outer,
-        ty: spelled,
-      });
+      if key.as_str() == "alloc :: string :: String" {
+        self.pending.push(PendingImpl::StdConcrete {
+          heap: Heap::String,
+          at,
+        });
+      } else {
+        let spelled = base_spelling(&key, ty);
+        self.pending.push(PendingImpl::Concrete {
+          outer_generic: outer,
+          ty: spelled,
+        });
+      }
     }
   }
 }
 
-/// Canonical `TypeKey` for one of the five base generic types (`Vec`, `BTreeMap`, `HashMap`,
-/// `BTreeSet`, `HashSet`).
-fn std_generic_key(heap: Heap, arity: usize) -> TypeKey {
-  let path: Path = match heap {
-    Heap::Vec => parse_quote!(::std::vec::Vec),
-    Heap::BTreeMap => parse_quote!(::std::collections::BTreeMap),
-    Heap::HashMap => parse_quote!(::std::collections::HashMap),
-    Heap::BTreeSet => parse_quote!(::std::collections::BTreeSet),
-    Heap::HashSet => parse_quote!(::std::collections::HashSet),
-    _ => unreachable!("only the five collection/list types have std generic keys"),
+/// Reports `smear::codegen::unsupported` (PG7) when the selected tier cannot spell a required
+/// standard-library `Nullness` identity impl.
+fn report_missing_tier_heap(cx: &mut Cx<'_>, heap: Heap, at: Location) {
+  let name = match heap {
+    Heap::Vec => "Vec",
+    Heap::BTreeMap => "BTreeMap",
+    Heap::HashMap => "HashMap",
+    Heap::BTreeSet => "BTreeSet",
+    Heap::HashSet => "HashSet",
+    Heap::String => "String",
+    Heap::Box => "Box",
+    Heap::VecMacro => "vec!",
   };
-  canonical_path(&path, arity)
-}
-
-/// Matches a canonical generic path key against the five base generic types.
-fn std_generic_for_key(key: &TypeKey) -> Option<(Heap, usize)> {
-  for (heap, arity) in [
-    (Heap::Vec, 1),
-    (Heap::BTreeMap, 2),
-    (Heap::HashMap, 2),
-    (Heap::BTreeSet, 1),
-    (Heap::HashSet, 1),
-  ] {
-    if *key == std_generic_key(heap, arity) {
-      return Some((heap, arity));
-    }
-  }
-  None
+  let kind = DiagnosticKind::Unsupported;
+  cx.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(format!(
+        "this tree's tier has no `{name}` path for a required `Nullness` implementation"
+      ))
+      .build(),
+  );
 }
 
 /// Returns the base's canonical spelling of a concrete key (design §5.4: `::core::primitive::u64`,
-/// `::std::string::String`, `::packvec::Utf8Bytes`, …), falling back to `fallback`.
-fn base_spelling(key: &TypeKey, tree: &Tree, fallback: &Type) -> Type {
+/// `::packvec::Utf8Bytes`, …), falling back to `fallback`.
+fn base_spelling(key: &TypeKey, fallback: &Type) -> Type {
   match key.as_str() {
     "core :: primitive :: bool" => parse_quote!(::core::primitive::bool),
     "core :: primitive :: char" => parse_quote!(::core::primitive::char),
@@ -409,13 +490,6 @@ fn base_spelling(key: &TypeKey, tree: &Tree, fallback: &Type) -> Type {
     }
     "core :: num :: NonZero < core :: primitive :: u128 >" => {
       parse_quote!(::core::num::NonZero<::core::primitive::u128>)
-    }
-    "alloc :: string :: String" => {
-      if let Some(path) = tree.heap(Heap::String) {
-        parse_quote!(#path)
-      } else {
-        parse_quote!(::std::string::String)
-      }
     }
     "packvec :: Utf8Bytes" => parse_quote!(::packvec::Utf8Bytes),
     "packvec :: Bytes" => parse_quote!(::packvec::Bytes),

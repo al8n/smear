@@ -368,3 +368,29 @@ fn routed_btree_collections_order_enums_directly_and_through_generics() {
     "PlainColor should not derive Ord"
   );
 }
+
+#[test]
+fn btree_keyed_parameter_defaults_order_enums_directly_and_transitively() {
+  let file = generate_parsed(
+    &crate::Base::new(waive_query_root()),
+    "enum Direct { A }\n\
+     enum Chained { B }\n\
+     enum Unused { C }\n\
+     type Ranked<K = Direct> where K: MapKey { keys: BTreeSet<K>! }\n\
+     type DuoRank<A = Chained, K = A> where A: MapKey, K: MapKey { keys: BTreeSet<K>! }\n",
+  );
+  let items = app_items(&file);
+  for name in ["Direct", "Chained"] {
+    let e = find_enum(items, name);
+    let derives = derive_names(e);
+    assert!(
+      derives.iter().any(|d| d == "Ord") && derives.iter().any(|d| d == "PartialOrd"),
+      "{name} must derive PartialOrd and Ord: {derives:?}"
+    );
+  }
+  let unused = find_enum(items, "Unused");
+  assert!(
+    !derive_names(unused).iter().any(|d| d == "Ord"),
+    "Unused should not derive Ord"
+  );
+}

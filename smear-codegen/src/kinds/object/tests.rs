@@ -289,3 +289,42 @@ fn a_nullable_list_is_option_shaped() {
   // Nullable list has no `push` row.
   assert!(!methods.iter().any(|f| f.sig.ident == "tags_push"));
 }
+
+#[test]
+fn routed_packvec_keys_and_whole_position_collections_carry_mutable_key_allow() {
+  let file = generate_parsed(
+    "scalar IdKey implements MapKey @extern(lang: \"rust\", type: \"::packvec::Utf8Bytes\")\n\
+     type RoutedKey { s: HashSet<IdKey>! }\n\
+     type WholeRoute {\n\
+       s: HashSet<String>! @repr(lang: \"rust\", type: \"::std::collections::HashSet<::packvec::Utf8Bytes>\")\n\
+     }\n\
+     type PlainInt { s: HashSet<Int>! }\n",
+    &waive_query_root(),
+  );
+  let items = app_items(&file);
+  for name in ["RoutedKey", "WholeRoute"] {
+    let s = find_struct(items, name);
+    let has_allow = s.attrs.iter().any(|attr| {
+      attr
+        .to_token_stream()
+        .to_string()
+        .contains("mutable_key_type")
+    });
+    assert!(
+      has_allow,
+      "{name} must carry #[allow(clippy::mutable_key_type)]: {:?}",
+      s.attrs
+    );
+  }
+  let plain = find_struct(items, "PlainInt");
+  let plain_allow = plain.attrs.iter().any(|attr| {
+    attr
+      .to_token_stream()
+      .to_string()
+      .contains("mutable_key_type")
+  });
+  assert!(
+    !plain_allow,
+    "PlainInt must not carry #[allow(clippy::mutable_key_type)]"
+  );
+}
