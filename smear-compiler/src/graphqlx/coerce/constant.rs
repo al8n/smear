@@ -3222,7 +3222,9 @@ impl Coercion<'_, '_, '_> {
         ConstValKind::Enum { def, member },
         Some(Ident::Member(member)),
       )),
-      (Base::Kept, ConstValKind::Literal { ty, row }) => {
+      (base @ (Base::Kept | Base::Set(_) | Base::Map(_)), ConstValKind::Literal { ty, row })
+        if matches!(base, Base::Kept) || self.as_written.binary_search(&expected_def).is_ok() =>
+      {
         let expected_canonical = self.nullable(expected_ty, expected_def);
         if ty == expected_canonical {
           Ok((ConstValKind::Literal { ty, row }, None))

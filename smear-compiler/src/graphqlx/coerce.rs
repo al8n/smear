@@ -5189,8 +5189,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       .raw
       .trees
       .get(argument.tree as usize)
-      .and_then(|tree: &RawTree| self.raw.nodes.get(tree.root as usize))
-      .is_some_and(|node: &RawNode| matches!(node.kind, RawKind::Null));
+      .copied()
+      .is_some_and(|tree: RawTree| {
+        matches!(self.kind(tree.root), RawKind::Null)
+          || (self.constants.is_some()
+            && ty.is_none_or(|ty: TyId| self.builder.ty_closed(ty))
+            && self.is_null_value(tree.root, ty, tree))
+      });
     let value = if required && null {
       // Required under the application's own arguments, open or not, is required under every
       // instantiation of them, and so is a collection's key or element, which every
@@ -5234,21 +5239,36 @@ impl<'p> Coercion<'_, 'p, '_> {
     Some(id)
   }
 
-  /// The value of `argument`, a required argument of `application` given `null`, of type `ty`:
-  /// one unresolved row, and one diagnostic, at the argument's name.
+  /// The value of `argument`, a required argument of `application` given `null` (or a `null`
+  /// constant), of type `ty`: one unresolved row, and one diagnostic (at the argument's name for
+  /// literal `null`, or at the constant use labelled at the constant definition).
   fn null_for_required(
     &mut self,
     application: ApplicationId,
     argument: RawArgument,
     ty: Option<TyId>,
   ) -> Option<ValueId> {
-    let RawTree { root, source, .. } = self.raw.trees.get(argument.tree as usize).copied()?;
+    let tree = self.raw.trees.get(argument.tree as usize).copied()?;
+    let RawTree { root, source, .. } = tree;
     let node = self.raw.nodes.get(root as usize).copied()?;
-    let id = self
-      .builder
-      .push_value(Location::new(source, node.span), true);
+    let use_at = Location::new(source, node.span);
+    let id = self.builder.push_value(use_at, true);
     if let Some(ty) = ty {
       self.builder.set_value_ty(id, ty);
+    }
+    self.path(id, node.kind);
+    let const_def = if self.constants.is_some()
+      && let RawKind::Path(row) = node.kind
+      && let ConstantLookup::Found(def) = self.lookup_constant(row, tree)
+    {
+      Some(def)
+    } else {
+      None
+    };
+    if let Some(const_def) = const_def {
+      self
+        .builder
+        .set_value_expr(id, Expr::Constant(ConstantUse::new(const_def)));
     }
     let directive: &[u8] = match self.builder.applied(application) {
       Some(Applied {
@@ -5267,12 +5287,17 @@ impl<'p> Coercion<'_, 'p, '_> {
       Excerpt(written),
       Excerpt(directive)
     );
-    self.reporter.report(
-      Diagnostic::builder(schema::MISSING_REQUIRED_DIRECTIVE_ARGUMENT, name)
-        .message(message)
-        .primary_label("missing required directive argument")
-        .build(),
-    );
+    let primary = if const_def.is_some() { use_at } else { name };
+    let mut report = Diagnostic::builder(schema::MISSING_REQUIRED_DIRECTIVE_ARGUMENT, primary)
+      .message(message)
+      .primary_label("missing required directive argument");
+    if let Some(const_def) = const_def {
+      let const_loc = self.builder.def_location(const_def);
+      if !const_loc.is_entire() {
+        report = report.label(const_loc, "constant defined here");
+      }
+    }
+    self.reporter.report(report.build());
     Some(id)
   }
 
@@ -6141,7 +6166,9 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     };
     let mut value = making.child(set.node, expected.ty);
-    if matches!(self.kind(set.node), RawKind::Null) {
+    let is_null = matches!(self.kind(set.node), RawKind::Null)
+      || (self.constants.is_some() && self.is_null_value(set.node, expected.ty, making.tree));
+    if is_null {
       if !making.mode.leans() && expected.non_null && !self.raw.defaults.contains_key(&set.field) {
         return Task::Refuse(Refusal {
           making: value,
@@ -6157,13 +6184,6 @@ impl<'p> Coercion<'_, 'p, '_> {
           why: Why::OneOfNull(def),
         });
       }
-      return Task::Make(value);
-    }
-    if alone && self.is_null_value(set.node, expected.ty, making.tree) {
-      return Task::Refuse(Refusal {
-        making: value,
-        why: Why::OneOfNull(def),
-      });
     }
     if alone {
       value.null_forbid = NullForbid::OneOf(def);
@@ -6454,11 +6474,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     // A row of a written path keeps its path, whatever it becomes.
     self.path(id, raw.kind);
-    if matches!(why, Why::OneOfNull(_))
+    if matches!(why, Why::OneOfNull(_) | Why::Required(_))
       && let RawKind::Path(row) = raw.kind
       && self.constants.is_some()
-      && let crate::graphqlx::resolve::ConstantLookup::Found(const_def) =
-        self.lookup_constant(row, tree)
+      && let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree)
     {
       self
         .builder
@@ -8381,7 +8400,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     }
     .message(message);
-    if matches!(refused.why, Why::Byte | Why::ByteRange)
+    if matches!(
+      refused.why,
+      Why::Byte | Why::ByteRange | Why::Required(_) | Why::OneOfNull(_)
+    ) && self.constants.is_some()
       && let RawKind::Path(row) = raw.kind
       && let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree)
     {
