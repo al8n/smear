@@ -132,9 +132,10 @@ impl SessionLimits {
 #[try_unwrap(ref, ref_mut)]
 #[non_exhaustive]
 pub enum OpenRefusal<V> {
-  /// Draft §6.1 `GetOperation` or [`Executor::start`](crate::Executor::start) refused (no
-  /// operation, an unknown or ambiguous operation name, a missing root type, or a draft §6.2.3.1
-  /// subscription creation failure).
+  /// Draft §6.1 `GetOperation` or a structural [`Executor::start`](crate::Executor::start)
+  /// refusal (no operation, an unknown or ambiguous operation name, a missing root type, or
+  /// `StartError::NoSourceField`). Validated subscription source-creation failures surface as
+  /// [`Output::Failed`](super::Output::Failed) instead.
   Request(RequestErrorResult<V>),
   /// Draft §6.1 variable coercion refused one or more variable values.
   Variables(RequestErrorResult<V>),

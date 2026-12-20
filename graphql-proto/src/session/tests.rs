@@ -2765,3 +2765,396 @@ fn subscription_source_creation_failures_surface_as_failed_output() {
     assert_eq!(session.poll_action(), None);
   }
 }
+
+#[test]
+fn delivered_outputs_release_values_and_extensions_immediately() {
+  use core::cell::Cell;
+
+  struct BufferLease {
+    busy: Rc<Cell<bool>>,
+  }
+
+  impl Drop for BufferLease {
+    fn drop(&mut self) {
+      assert!(self.busy.get(), "buffer lease dropped while not busy");
+      self.busy.set(false);
+    }
+  }
+
+  fn acquire_buffer(busy: &Rc<Cell<bool>>) -> Rc<BufferLease> {
+    assert!(
+      !busy.get(),
+      "single reusable buffer is still leased by a prior delivered response"
+    );
+    busy.set(true);
+    Rc::new(BufferLease {
+      busy: Rc::clone(busy),
+    })
+  }
+
+  #[derive(Clone)]
+  enum LeaseVal {
+    Null,
+    Obj,
+    Str(String, Option<Rc<BufferLease>>),
+  }
+
+  #[derive(Default)]
+  struct LeaseSpace;
+
+  impl Build for LeaseSpace {
+    type Value = LeaseVal;
+
+    fn null(&mut self) -> LeaseVal {
+      LeaseVal::Null
+    }
+    fn int(&mut self, _: i32) -> LeaseVal {
+      LeaseVal::Null
+    }
+    fn float(&mut self, _: f64) -> LeaseVal {
+      LeaseVal::Null
+    }
+    fn string(&mut self, v: &str) -> LeaseVal {
+      LeaseVal::Str(v.to_owned(), None)
+    }
+    fn boolean(&mut self, _: bool) -> LeaseVal {
+      LeaseVal::Null
+    }
+    fn enum_value(&mut self, name: &str) -> LeaseVal {
+      LeaseVal::Str(name.to_owned(), None)
+    }
+    fn list(&mut self, _: Vec<LeaseVal>) -> LeaseVal {
+      LeaseVal::Null
+    }
+    fn object(&mut self, _: Vec<(&str, LeaseVal)>) -> LeaseVal {
+      LeaseVal::Obj
+    }
+    fn custom_scalar(&mut self, _: &str, _: &impl Input) -> Result<LeaseVal, Refusal> {
+      Ok(LeaseVal::Null)
+    }
+    fn custom_scalar_literal(&mut self, _: &str, _: &impl Literal) -> Result<LeaseVal, Refusal> {
+      Ok(LeaseVal::Null)
+    }
+  }
+
+  impl Space for LeaseSpace {
+    fn is_null(&self, value: &LeaseVal) -> bool {
+      matches!(value, LeaseVal::Null)
+    }
+    fn as_bool(&self, _: &LeaseVal) -> Option<bool> {
+      None
+    }
+    fn as_str<'a>(&'a self, value: &'a LeaseVal) -> Option<&'a str> {
+      match value {
+        LeaseVal::Str(s, _) => Some(s),
+        _ => None,
+      }
+    }
+    fn list_len(&self, _: &LeaseVal) -> Option<usize> {
+      None
+    }
+    fn list_item(&mut self, _: &LeaseVal, _: usize) -> LeaseVal {
+      LeaseVal::Null
+    }
+    fn type_name<'a>(&'a self, _: &'a LeaseVal) -> Option<&'a str> {
+      None
+    }
+    fn coerce_leaf(&mut self, value: LeaseVal, _: Leaf<'_>) -> Option<LeaseVal> {
+      Some(value)
+    }
+  }
+
+  fn write_lease_val<W: core::fmt::Write>(
+    value: &LeaseVal,
+    json: &mut Json<W>,
+  ) -> Result<(), JsonError> {
+    match value {
+      LeaseVal::Null | LeaseVal::Obj => json.null(),
+      LeaseVal::Str(s, _) => json.string(s),
+    }
+  }
+
+  let schema = build_schema(
+    "type Query { leaf: String bad: String } \
+     type Subscription { ticks: Tick } \
+     type Tick { leaf: String bad: String row: Row } \
+     type Row { slow: String fail: String! }",
+  );
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
+
+  // Case 1: streaming subscription with a single reusable buffer leased by both a response leaf
+  // and a per-error extension, verified under both `Flow::Continue` and `Flow::Pause`, while
+  // preserving stale-token protection and queued abandonment accounting across events.
+  {
+    let busy = Rc::new(Cell::new(false));
+    let mut session: Session<&'static str, LeaseSpace, ()> = Session::new(SessionLimits::new(4));
+    let op = session.reserve(Some(b"sub-lease")).expect("room");
+    let limits = Limits::default().with_max_in_flight(NonZeroU32::new(2).expect("non-zero"));
+    let req = OpRequest::new(
+      build_holder(
+        &schema,
+        "subscription { ticks { leaf bad row { slow fail } } }",
+      ),
+      None,
+      &vars_root,
+      LeaseSpace,
+      LeaseVal::Obj,
+      (),
+      OperationKinds::ALL,
+      None,
+      limits,
+    );
+    assert_eq!(
+      session.open(op, req).expect("opens"),
+      OperationKind::Subscription
+    );
+
+    struct SubLeaseResolver {
+      lease: Option<Rc<BufferLease>>,
+      label: &'static str,
+      slow_tokens: Vec<ResolveToken>,
+      limits: Limits,
+    }
+    impl Resolve<'static, &'static str, LeaseSpace, (), Owned<&'static str>> for SubLeaseResolver {
+      fn field(
+        &mut self,
+        cx: &mut FieldCx<'_, &'static str, LeaseSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, LeaseVal, Owned<&'static str>>,
+      ) -> Resolution<LeaseVal> {
+        match field.name() {
+          "ticks" | "row" => Resolution::Value(LeaseVal::Obj),
+          "leaf" => Resolution::Value(LeaseVal::Str(
+            self.label.to_owned(),
+            self.lease.as_ref().map(Rc::clone),
+          )),
+          "bad" => {
+            let mut ext = Extensions::new(&self.limits);
+            ext
+              .insert(
+                "detail",
+                LeaseVal::Str("err".to_owned(), self.lease.as_ref().map(Rc::clone)),
+              )
+              .expect("fits");
+            Resolution::Error(FieldError::new("field bad").with_extensions(ext))
+          }
+          "slow" => {
+            self.slow_tokens.push(cx.token());
+            Resolution::Pending
+          }
+          "fail" => Resolution::Error(FieldError::new("row boom")),
+          other => panic!("unexpected field {other}"),
+        }
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, LeaseSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, LeaseVal, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Value(())
+      }
+    }
+
+    let mut resolver = SubLeaseResolver {
+      lease: None,
+      label: "ev1",
+      slow_tokens: Vec::new(),
+      limits,
+    };
+
+    assert_eq!(session.poll_resolve(&mut resolver, 8), 1);
+    assert_eq!(session.poll_action(), Some(SessionAction::SourceDemand(op)));
+
+    // Event 1: visitor returns `Flow::Continue`; buffer must drop before SourceDemand is consumed.
+    resolver.lease = Some(acquire_buffer(&busy));
+    session.handle_source_event(op, LeaseVal::Obj);
+    assert_eq!(session.poll_resolve(&mut resolver, 16), 6);
+    // Drop the resolver's handle so only the executor holds leases (leaf + error extension).
+    resolver.lease = None;
+    assert!(
+      busy.get(),
+      "executor holds event 1 leaf and error extension"
+    );
+
+    let mut body1 = String::new();
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        assert!(busy.get(), "buffer remains alive while visitor encodes");
+        let Output::Next(next) = out else {
+          panic!("expected Next, got {out:?}");
+        };
+        write_response_with(&mut body1, next.response(), next.source(), write_lease_val)
+          .expect("encodes");
+        Flow::Continue
+      }),
+      1
+    );
+    assert!(
+      !busy.get(),
+      "delivered event 1 leaf and error extension must be released immediately after Flow::Continue"
+    );
+    assert!(body1.contains(r#""leaf":"ev1""#));
+    assert!(body1.contains(r#""detail":"err""#));
+
+    // Drain event 1's Abandon and SourceDemand; late answers for event 1's token remain stale.
+    let tok1 = resolver.slow_tokens[0];
+    assert_eq!(session.poll_action(), Some(SessionAction::Abandon(tok1)));
+    assert_eq!(session.poll_action(), Some(SessionAction::SourceDemand(op)));
+    assert_eq!(session.poll_action(), None);
+    session.handle_resolved(tok1, LeaseVal::Str("late".to_owned(), None));
+    assert!(!session.has_ready_work());
+    assert!(!session.has_ready_output());
+
+    // Event 2: acquires the same single buffer, visitor returns `Flow::Pause`, and we keep
+    // event 2's Abandon undrained to verify queued_abandoned carries into event 3.
+    resolver.label = "ev2";
+    resolver.lease = Some(acquire_buffer(&busy));
+    session.handle_source_event(op, LeaseVal::Obj);
+    assert_eq!(session.poll_resolve(&mut resolver, 16), 6);
+    resolver.lease = None;
+    assert!(busy.get());
+
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        assert!(matches!(out, Output::Next(_)));
+        Flow::Pause
+      }),
+      1
+    );
+    assert!(
+      !busy.get(),
+      "delivered event 2 leaf and error extension must be released immediately after Flow::Pause"
+    );
+
+    // Event 3 starts while event 2's Abandon is still queued (`qa = 1`, `max_in_flight = 2`):
+    // once `slow` is Pending (`live = 1`), `live + qa = 2` blocks `fail` until Abandon drains.
+    resolver.label = "ev3";
+    resolver.lease = Some(acquire_buffer(&busy));
+    session.handle_source_event(op, LeaseVal::Obj);
+    // ticks (1), leaf (2), bad (3), row (4), slow (5 -> Pending, live 1 + qa 1 = 2 -> stops).
+    assert_eq!(session.poll_resolve(&mut resolver, 16), 5);
+    assert!(!session.has_ready_work());
+    let tok2 = resolver.slow_tokens[1];
+    assert_eq!(session.poll_action(), Some(SessionAction::Abandon(tok2)));
+    assert!(session.has_ready_work());
+    assert_eq!(session.poll_resolve(&mut resolver, 16), 1);
+    resolver.lease = None;
+    assert!(busy.get());
+
+    // Sibling Step::ToFailed under Flow::Pause: queue SourceEnd::Error behind event 3's Next,
+    // pause on Next, and assert event 3's buffer lease is already released before Output::Failed.
+    session.handle_source_ended(op, SourceEnd::Error(FieldError::new("stream failed")));
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        assert!(matches!(out, Output::Next(_)));
+        Flow::Pause
+      }),
+      1
+    );
+    assert!(
+      !busy.get(),
+      "event 3 values must be released immediately on Step::ToFailed even after Flow::Pause"
+    );
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        assert!(matches!(out, Output::Failed(_)));
+        Flow::Continue
+      }),
+      1
+    );
+    assert_eq!(session.live(), 0);
+  }
+
+  // Case 2: sibling Step::ToCompleting under `Flow::Pause` on a query releases leaf and error
+  // extension values immediately before the subsequent `Output::Complete` offer.
+  {
+    let busy = Rc::new(Cell::new(false));
+    let mut session: Session<&'static str, LeaseSpace, ()> = Session::new(SessionLimits::new(4));
+    let op = session.reserve(None).expect("room");
+    let limits = Limits::default();
+    let req = OpRequest::new(
+      build_holder(&schema, "{ leaf bad }"),
+      None,
+      &vars_root,
+      LeaseSpace,
+      LeaseVal::Obj,
+      (),
+      OperationKinds::QUERY,
+      None,
+      limits,
+    );
+    assert_eq!(session.open(op, req).expect("opens"), OperationKind::Query);
+
+    struct QueryLeaseResolver {
+      lease: Option<Rc<BufferLease>>,
+      limits: Limits,
+    }
+    impl Resolve<'static, &'static str, LeaseSpace, (), Owned<&'static str>> for QueryLeaseResolver {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, LeaseSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, LeaseVal, Owned<&'static str>>,
+      ) -> Resolution<LeaseVal> {
+        match field.name() {
+          "leaf" => Resolution::Value(LeaseVal::Str(
+            "q".to_owned(),
+            self.lease.as_ref().map(Rc::clone),
+          )),
+          "bad" => {
+            let mut ext = Extensions::new(&self.limits);
+            ext
+              .insert(
+                "detail",
+                LeaseVal::Str("qerr".to_owned(), self.lease.as_ref().map(Rc::clone)),
+              )
+              .expect("fits");
+            Resolution::Error(FieldError::new("q bad").with_extensions(ext))
+          }
+          other => panic!("unexpected field {other}"),
+        }
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, LeaseSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, LeaseVal, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        unreachable!("query has no source")
+      }
+    }
+
+    let mut resolver = QueryLeaseResolver {
+      lease: Some(acquire_buffer(&busy)),
+      limits,
+    };
+    assert_eq!(session.poll_resolve(&mut resolver, 8), 2);
+    resolver.lease = None;
+    assert!(busy.get());
+
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        assert!(matches!(out, Output::Next(_)));
+        Flow::Pause
+      }),
+      1
+    );
+    assert!(
+      !busy.get(),
+      "query values must be released immediately on Step::ToCompleting even after Flow::Pause"
+    );
+    assert_eq!(session.live(), 1);
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        assert!(matches!(out, Output::Complete));
+        Flow::Continue
+      }),
+      1
+    );
+    assert_eq!(session.live(), 0);
+  }
+}

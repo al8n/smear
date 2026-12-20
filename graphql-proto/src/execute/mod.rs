@@ -3488,6 +3488,19 @@ where
     };
     Some((response, holder.source()))
   }
+
+  /// Releases every driver value and extension retained by a delivered response while preserving
+  /// `phase` (so an idle streaming subscription continues accepting source events) and advancing
+  /// `epoch` (so late answers for the retired execution remain stale).
+  pub(crate) fn retire_delivered_response(&mut self) {
+    let (_, state) = self.split();
+    if !state.delivered {
+      return;
+    }
+    let phase = state.phase;
+    state.reset();
+    state.phase = phase;
+  }
 }
 
 impl<'h, S, V, H> ExecState<'h, S, V, H>

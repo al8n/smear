@@ -978,27 +978,34 @@ where
 
     match step {
       Step::ToCompleting(flow) => {
+        self.drain_abandoned(op);
         if let SlotState::Open(active) = &mut self.ops[idx] {
+          active.executor.retire_delivered_response();
           active.state = OpState::Completing;
         }
         Some(flow)
       }
       Step::ToFailed(flow, err) => {
+        self.drain_abandoned(op);
         if let SlotState::Open(active) = &mut self.ops[idx] {
+          active.executor.retire_delivered_response();
           active.state = OpState::PendingFailed(err);
         }
         Some(flow)
       }
       Step::EmitDemand(flow) => {
-        if let SlotState::Open(active) = &mut self.ops[idx]
-          && let OpState::Streaming {
+        self.drain_abandoned(op);
+        if let SlotState::Open(active) = &mut self.ops[idx] {
+          active.executor.retire_delivered_response();
+          if let OpState::Streaming {
             pending_end: None,
             demand_queued,
           } = &mut active.state
-          && !*demand_queued
-        {
-          *demand_queued = true;
-          self.actions.push_back(SessionAction::SourceDemand(op));
+            && !*demand_queued
+          {
+            *demand_queued = true;
+            self.actions.push_back(SessionAction::SourceDemand(op));
+          }
         }
         Some(flow)
       }
