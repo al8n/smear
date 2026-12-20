@@ -1665,13 +1665,11 @@ struct Identity {
   node: u32,
 }
 
-/// An element or a key of the set or the map being searched that has an identity, and its node.
+/// An element or a key of the set or the map being searched that has an identity.
 #[derive(Clone, Copy)]
 struct Keyed {
   /// Zero-copy key reference.
   key: KeyRef,
-  /// Its node.
-  node: u32,
 }
 
 /// An element or a key held twice, and the first that holds it.
@@ -3877,7 +3875,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
       }
       let key = self.render_key_ref(ident);
-      self.keyed.push(Keyed { key, node: 0 });
+      self.keyed.push(Keyed { key });
     }
     let key_bytes: &[u8] = &self.key_bytes;
     let keyed: &[Keyed] = &self.keyed;
@@ -4862,13 +4860,13 @@ impl<'p> Coercion<'_, 'p, '_> {
 
     let mut distinct_entry: Vec<usize> = Vec::new();
     let mut entry_distinct: Vec<usize> = vec![0; count];
-    for (i, &(ident, node)) in entries.iter().enumerate() {
+    for (i, &(ident, _)) in entries.iter().enumerate() {
       if same_ident_first[i] == i {
         let d = distinct_entry.len();
         distinct_entry.push(i);
         entry_distinct[i] = d;
         let key = self.render_key_ref(ident);
-        self.keyed.push(Keyed { key, node });
+        self.keyed.push(Keyed { key });
       }
     }
 
@@ -7403,7 +7401,7 @@ fn key_slice_at<'k>(
   transient: &'k [u8],
   position: usize,
 ) -> KeySlice<'k> {
-  let Some(&Keyed { key, .. }) = keyed.get(position) else {
+  let Some(&Keyed { key }) = keyed.get(position) else {
     return KeySlice::Bytes(&[]);
   };
   match key {
