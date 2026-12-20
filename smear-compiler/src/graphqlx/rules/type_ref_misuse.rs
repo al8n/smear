@@ -56,8 +56,8 @@ use std::{collections::BTreeMap, format};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  AliasTypeExpr, ApplicationId, Contribution, Cx, Diagnostic, DiagnosticKind, MemberId, MemberKind,
-  Model, NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId, TypeExprKind, Visitor,
+  AliasTypeExpr, ApplicationId, Contribution, Cx, DefId, Diagnostic, DiagnosticKind, MemberId,
+  MemberKind, Model, NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId, TypeExprKind, Visitor,
   diagnostic::Excerpt,
   id::dense,
   positions::{Derived, DerivedFill, Fill, Place, Positions, Taking, parameter, taking},

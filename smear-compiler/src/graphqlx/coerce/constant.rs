@@ -1602,6 +1602,7 @@ impl Coercion<'_, '_, '_> {
                   Err(Count::Past) => return Err(ConstEvalStop::Steps),
                   Err(Count::Unbuilt(limit)) => return Err(ConstEvalStop::Built(limit)),
                   Err(Count::PastExpr) => return Err(ConstEvalStop::AlreadyReported),
+                  Err(Count::Counting | Count::Rows(_) | Count::Poisoned) => valid = false,
                 }
               }
               if !valid {

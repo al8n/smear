@@ -454,8 +454,8 @@ use super::{
   },
   instantiate::{applies, binding, own_package},
   model::{
-    Applied, Bytes, Collection, DefKind, IntPrimitive, LiteralKind, ModelBuilder, ObjectEntry,
-    Primitive, Resolution, Shape, Text, TypeParamRef, Written,
+    Applied, Bytes, Collection, ConstantUse, DefKind, Expr, IntPrimitive, LiteralKind,
+    ModelBuilder, ObjectEntry, Primitive, Resolution, Shape, Text, TypeParamRef, Written,
   },
   raw::{
     FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawKind, RawNode, RawPath,
