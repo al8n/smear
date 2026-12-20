@@ -1461,3 +1461,134 @@ fn discarded_args_budget_sharing_scaling_and_non_null_union() {
       .all(|code| code == "smear::schema::one-of-field-not-nullable")
   );
 }
+
+/// Regression tests for Codex R4 findings:
+/// 1) distinct failing argument sets sharing a wide clean subtree (`A<Out<Bad<Int>>, Out<Bad<Si>>>`)
+///    stay linear in time and cache size;
+/// 2) chained omitted defaults (`T0 = Box<Bad>, T1 = T0, ..., Tn = Tprev`) across M fields report
+///    once at `T0` in linear time;
+/// 3) alias expansion preserves independent implementation diagnostics (both required-argument and
+///    duplicate `implements` entry);
+/// 4) deep list alias chains share list suffix memoization across `TypeRefMisuse`,
+///    `MemberTypeKind`, and `UnboundedInstantiation`.
+#[test]
+fn round_4_scaling_independent_implement_and_list_suffixes() {
+  use std::fmt::Write as _;
+
+  // 1) Distinct failing argument sets sharing `Wide<X> = Bag<X, S1..Sn>`.
+  let n = 40;
+  let m = 40;
+  let mut r4_f1 = String::from(
+    "input Bad<T> { v: T }\n\
+     type Out<T> { v: T }\n\
+     type Pair<X, Y> { x: X y: Y }\n",
+  );
+  for i in 1..=n {
+    let _ = writeln!(r4_f1, "scalar S{i}");
+  }
+  let _ = write!(r4_f1, "type Bag<P0");
+  for i in 1..=n {
+    let _ = write!(r4_f1, ", P{i}");
+  }
+  r4_f1.push_str("> { v: P0 }\ntype Wide<X> = Bag<X");
+  for i in 1..=n {
+    let _ = write!(r4_f1, ", S{i}");
+  }
+  r4_f1.push_str(">\ntype A<X, Y> = Pair<Wide<X>, Y>\ntype Query {\n");
+  for i in 1..=m {
+    let _ = writeln!(
+      r4_f1,
+      "  f{i}: A<Out<Bad<i32>>, Out<Bad<S{}>>>",
+      ((i - 1) % n) + 1
+    );
+  }
+  r4_f1.push_str("}\n");
+  let f1_res = analyze_one(&r4_f1);
+  assert_eq!(f1_res.diagnostics().error_count(), 2 * m);
+  assert!(
+    codes(&f1_res)
+      .into_iter()
+      .all(|code| code == "smear::schema::field-type-not-output-type")
+  );
+
+  // 2) Chained omitted defaults `T0 = Box<Bad>, T1 = T0, ..., Tn = Tprev` across M fields.
+  let mut r4_f2 = String::from("input Bad { x: i32 }\ntype Box<T> { x: T }\ntype A<T0 = Box<Bad>");
+  for i in 1..=n {
+    let _ = write!(r4_f2, ", T{i} = T{}", i - 1);
+  }
+  let _ = writeln!(r4_f2, "> = T{n}");
+  r4_f2.push_str("type Query {\n");
+  for i in 0..m {
+    let _ = writeln!(r4_f2, "  a{i}: A");
+  }
+  r4_f2.push_str("}\n");
+  let f2_res = analyze_one(&r4_f2);
+  assert_eq!(
+    codes(&f2_res),
+    ["smear::schema::field-type-not-output-type"]
+  );
+
+  // 3) Independent implementation diagnostics through an alias match direct instantiation.
+  let direct_impl = analyze_one(
+    "\
+    interface I<T> { f: i32 }\n\
+    type C<T> implements I<T> & I<i32!> { f(arg: T): i32 }\n\
+    type Query { c: C<i32!> }\n",
+  );
+  let alias_impl = analyze_one(
+    "\
+    interface I<T> { f: i32 }\n\
+    type C<T> implements I<T> & I<i32!> { f(arg: T): i32 }\n\
+    type Via<T> = C<T>\n\
+    type Query { c: Via<i32!> }\n",
+  );
+  let mut direct_codes = codes(&direct_impl);
+  let mut alias_codes = codes(&alias_impl);
+  direct_codes.sort_unstable();
+  alias_codes.sort_unstable();
+  assert_eq!(alias_codes.len(), 2, "{:#?}", alias_impl.diagnostics());
+  assert_eq!(alias_codes, direct_codes);
+
+  // 4) Deep list alias chains across `TypeRefMisuse`, `MemberTypeKind`, and `UnboundedInstantiation`.
+  let depth = 120usize;
+  let mut deep_list = String::from(
+    "input BadIn { x: i32 }\n\
+     type Nest<T> { v: T next: G120<T> }\n\
+     type L0 = i32\n\
+     type B0 = BadIn\n\
+     type R0 = TypeRef\n\
+     type G0<T> = Nest<[T]>\n",
+  );
+  for i in 1..=depth {
+    let _ = writeln!(deep_list, "type L{i} = [L{}]", i - 1);
+    let _ = writeln!(deep_list, "type B{i} = [B{}]", i - 1);
+    let _ = writeln!(deep_list, "type R{i} = [R{}]", i - 1);
+    let _ = writeln!(deep_list, "type G{i}<T> = [G{}<T>]", i - 1);
+  }
+  let _ = writeln!(
+    deep_list,
+    "directive @ok(r: R{depth}) on OBJECT\n\
+     type Query @ok(r: Query) {{ x: L{depth} bad_out: B{depth} bad: R{depth} g: G{depth}<i32> }}"
+  );
+  let list_limits = Limits::new().with_max_generic_depth(256);
+  let list_res = analyze_limits(&deep_list, &list_limits);
+  let mut list_codes = codes(&list_res);
+  list_codes.sort_unstable();
+  assert_eq!(
+    list_codes,
+    [TYPEREF_MISUSE, "smear::schema::field-type-not-output-type"],
+    "{:#?}",
+    list_res.diagnostics()
+  );
+  let growth_diags = visit(
+    &list_res,
+    Packages::Supplied,
+    &mut UnboundedInstantiation::new(),
+  );
+  assert!(
+    growth_diags
+      .iter()
+      .any(|diag: &Diagnostic| diag.code().as_str() == UNBOUNDED),
+    "expected unbounded-instantiation through deep list alias: {growth_diags:#?}"
+  );
+}

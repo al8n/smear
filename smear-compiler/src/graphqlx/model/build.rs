@@ -61,7 +61,7 @@ pub(crate) struct TypeExprMark {
 }
 
 /// A run of the text arena: a text kept once, which any number of rows may share.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Text(Run);
 
 impl Text {
@@ -82,7 +82,7 @@ impl Text {
 pub(crate) struct Segments(Run);
 
 /// A run of the byte pool: a byte string kept once, which any number of values may share.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Bytes(Run);
 
 use std::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
