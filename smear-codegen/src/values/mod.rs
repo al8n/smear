@@ -23,7 +23,7 @@ use vitrina_codegen::Family;
 
 use crate::{
   DiagnosticKind, GenCx, RustType, Shape, base,
-  facts::{TypeKey, canonical},
+  facts::{self, TypeKey, canonical},
   kinds::{ctor, is_deprecated},
   names::{Names, methods},
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
@@ -367,11 +367,24 @@ fn path_to_type(mut path: Path, type_args: Vec<Type>) -> Type {
   })
 }
 
-/// Lowered intermediate expression with its `const`ness and AST nesting depth.
+/// Lowered intermediate expression with its `const`ness, AST nesting depth, and consecutive
+/// builder chain length.
 struct ValueResult {
   expr: Expr,
   constant: bool,
   depth: usize,
+  chain_len: usize,
+}
+
+impl ValueResult {
+  fn new(expr: Expr, constant: bool, depth: usize) -> Self {
+    Self {
+      expr,
+      constant,
+      depth,
+      chain_len: 0,
+    }
+  }
 }
 
 /// Accumulates shallow ordered `let __smear_vN = …;` bindings whenever a lowered expression would
@@ -414,15 +427,6 @@ impl HoistCtx {
     ident_expr(ident)
   }
 
-  /// Hoists `res.expr` when its AST nesting depth reaches `MAX_INLINE_DEPTH`.
-  fn bound_child(&mut self, mut res: ValueResult) -> ValueResult {
-    if res.depth >= MAX_INLINE_DEPTH {
-      res.expr = self.hoist(res.expr);
-      res.depth = 0;
-    }
-    res
-  }
-
   /// Finishes the lowered expression, wrapping in `{ let …; final_expr }` iff any binding was
   /// hoisted.
   fn finish(mut self, final_expr: Expr) -> Expr {
@@ -441,12 +445,65 @@ impl HoistCtx {
   }
 }
 
-/// Slot for one parameter of an input object's `new(…)` call.
-enum NewParamSlot {
-  /// Omitted bare type parameter `T`, taking `::core::option::Option::None`.
-  NoneLiteral,
-  /// Value lowered by a child `Task::Lower`.
-  Eval,
+/// Hoists every outstanding earlier result on `results[flushed_len..]` in strict left-to-right
+/// order before any later sub-expression is hoisted, in O(1) amortized time per result.
+fn flush_results(hoist: &mut HoistCtx, results: &mut [ValueResult], flushed_len: &mut usize) {
+  for res in &mut results[*flushed_len..] {
+    if res.depth > 0 {
+      let expr = core::mem::replace(&mut res.expr, option_none_expr());
+      res.expr = hoist.hoist(expr);
+      res.depth = 0;
+      res.chain_len = 0;
+    }
+  }
+  *flushed_len = results.len();
+}
+
+/// Bounds a single child expression to `< MAX_INLINE_DEPTH`, flushing any earlier outstanding
+/// results before hoisting it so Rust's left-to-right evaluation order is preserved.
+fn bound_single(
+  hoist: &mut HoistCtx,
+  results: &mut [ValueResult],
+  flushed_len: &mut usize,
+  mut child: ValueResult,
+) -> ValueResult {
+  if child.depth >= MAX_INLINE_DEPTH {
+    flush_results(hoist, results, flushed_len);
+    child.expr = hoist.hoist(child.expr);
+    child.depth = 0;
+    child.chain_len = 0;
+  }
+  child
+}
+
+/// Bounds every element of an ordered operand list (`new` args, `vec!`, map pairs, set elements)
+/// to `< MAX_INLINE_DEPTH`, flushing any earlier outer results and earlier siblings before
+/// hoisting a later operand, in O(n) time.
+fn bound_ordered_slice(
+  hoist: &mut HoistCtx,
+  results: &mut [ValueResult],
+  flushed_len: &mut usize,
+  children: &mut [ValueResult],
+) {
+  let mut local_flushed = 0usize;
+  for i in 0..children.len() {
+    if children[i].depth >= MAX_INLINE_DEPTH {
+      flush_results(hoist, results, flushed_len);
+      for prev in &mut children[local_flushed..i] {
+        if prev.depth > 0 {
+          let expr = core::mem::replace(&mut prev.expr, option_none_expr());
+          prev.expr = hoist.hoist(expr);
+          prev.depth = 0;
+          prev.chain_len = 0;
+        }
+      }
+      let expr = core::mem::replace(&mut children[i].expr, option_none_expr());
+      children[i].expr = hoist.hoist(expr);
+      children[i].depth = 0;
+      children[i].chain_len = 0;
+      local_flushed = i + 1;
+    }
+  }
 }
 
 /// One chained builder call on an input object constructor.
@@ -465,18 +522,23 @@ enum BuilderStep {
   },
 }
 
-/// Payload for `Task::BuildObject` (boxed to keep `Task` compact on the work stack).
-struct BuildObjectTask {
+/// Payload for `Task::CallNew` (boxed to keep `Task` compact on the work stack).
+struct CallNewTask {
   struct_path: Path,
   rendered_args: Vec<Type>,
   ctor_const: bool,
-  new_slots: Vec<NewParamSlot>,
-  builder_steps: Vec<BuilderStep>,
+  param_count: usize,
 }
 
 /// Explicit work-stack item for iterative, constant-call-depth value lowering.
 enum Task {
   Lower {
+    value_id: ValueId,
+    recipe: Lower,
+  },
+  /// Lowers an omitted bare-parameter field through its instantiated `Lower` recipe (preserving
+  /// outer `Box` wrappers from `@heap` around `Option::None`).
+  LowerOmittedNull {
     value_id: ValueId,
     recipe: Lower,
   },
@@ -500,7 +562,8 @@ enum Task {
     variant: Ident,
     deprecated: bool,
   },
-  BuildObject(Box<BuildObjectTask>),
+  CallNew(Box<CallNewTask>),
+  ApplyBuilder(BuilderStep),
 }
 
 /// Lowers `value_id` against `root_recipe` iteratively using an explicit work stack.
@@ -514,6 +577,7 @@ fn lower_iterative(
     recipe: root_recipe,
   }];
   let mut results: Vec<ValueResult> = Vec::new();
+  let mut flushed_len = 0usize;
   let mut hoist = HoistCtx::new();
 
   while let Some(task) = work.pop() {
@@ -521,33 +585,52 @@ fn lower_iterative(
       Task::Lower { value_id, recipe } => {
         dispatch_lower(cx, value_id, recipe, &mut work, &mut results)?;
       }
+      Task::LowerOmittedNull { value_id, recipe } => match recipe {
+        Lower::Option(_, _) => {
+          results.push(ValueResult::new(option_none_expr(), true, 0));
+        }
+        Lower::Box(inner) => {
+          let at = cx.model().value(value_id).location();
+          let Some(box_path) = cx.tables().tree().heap(Heap::Box) else {
+            report_unsupported(cx, at, "this tree's tier has no `Box` path");
+            return None;
+          };
+          work.push(Task::WrapBox { box_path });
+          work.push(Task::LowerOmittedNull {
+            value_id,
+            recipe: *inner,
+          });
+        }
+        _ => {
+          report_unlowered_value(cx, value_id);
+          return None;
+        }
+      },
       Task::WrapSome => {
-        let child = hoist.bound_child(results.pop().expect("WrapSome child"));
+        let raw = results.pop().expect("WrapSome child");
+        flushed_len = flushed_len.min(results.len());
+        let child = bound_single(&mut hoist, &mut results, &mut flushed_len, raw);
         let expr = expr_call(parse_quote!(::core::option::Option::Some), vec![child.expr]);
-        results.push(ValueResult {
-          expr,
-          constant: child.constant,
-          depth: child.depth + 1,
-        });
+        results.push(ValueResult::new(expr, child.constant, child.depth + 1));
       }
       Task::WrapBox { box_path } => {
-        let child = hoist.bound_child(results.pop().expect("WrapBox child"));
+        let raw = results.pop().expect("WrapBox child");
+        flushed_len = flushed_len.min(results.len());
+        let child = bound_single(&mut hoist, &mut results, &mut flushed_len, raw);
         let path = path_append_ident(box_path, Ident::new("new", Span::call_site()));
         let expr = expr_call(path, vec![child.expr]);
-        results.push(ValueResult {
-          expr,
-          constant: false,
-          depth: child.depth + 1,
-        });
+        results.push(ValueResult::new(expr, false, child.depth + 1));
       }
       Task::BuildVec { vec_macro, count } => {
         let start = results.len() - count;
+        let mut children: Vec<ValueResult> = results.drain(start..).collect();
+        flushed_len = flushed_len.min(results.len());
+        bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
         let mut exprs = Vec::with_capacity(count);
         let mut max_depth = 0usize;
-        for child in results.drain(start..) {
-          let bounded = hoist.bound_child(child);
-          max_depth = max_depth.max(bounded.depth);
-          exprs.push(bounded.expr);
+        for child in children {
+          max_depth = max_depth.max(child.depth);
+          exprs.push(child.expr);
         }
         let expr = Expr::Macro(ExprMacro {
           attrs: Vec::new(),
@@ -558,52 +641,44 @@ fn lower_iterative(
             tokens: quote::quote!(#(#exprs),*),
           },
         });
-        results.push(ValueResult {
-          expr,
-          constant: false,
-          depth: max_depth + 1,
-        });
+        results.push(ValueResult::new(expr, false, max_depth + 1));
       }
       Task::BuildMap { count } => {
         let start = results.len() - count * 2;
-        let mut drained = results.drain(start..);
+        let mut children: Vec<ValueResult> = results.drain(start..).collect();
+        flushed_len = flushed_len.min(results.len());
+        bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
+        let mut iter = children.into_iter();
         let mut pairs = Vec::with_capacity(count);
         let mut max_depth = 0usize;
         for _ in 0..count {
-          let k = hoist.bound_child(drained.next().expect("map key"));
-          let v = hoist.bound_child(drained.next().expect("map value"));
+          let k = iter.next().expect("map key");
+          let v = iter.next().expect("map value");
           max_depth = max_depth.max(k.depth).max(v.depth);
           pairs.push(expr_tuple(vec![k.expr, v.expr]));
         }
-        drop(drained);
         let expr = expr_call(
           parse_quote!(::core::iter::FromIterator::from_iter),
           vec![expr_array(pairs)],
         );
-        results.push(ValueResult {
-          expr,
-          constant: false,
-          depth: max_depth + 2,
-        });
+        results.push(ValueResult::new(expr, false, max_depth + 2));
       }
       Task::BuildSet { count } => {
         let start = results.len() - count;
+        let mut children: Vec<ValueResult> = results.drain(start..).collect();
+        flushed_len = flushed_len.min(results.len());
+        bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
         let mut elems = Vec::with_capacity(count);
         let mut max_depth = 0usize;
-        for child in results.drain(start..) {
-          let bounded = hoist.bound_child(child);
-          max_depth = max_depth.max(bounded.depth);
-          elems.push(bounded.expr);
+        for child in children {
+          max_depth = max_depth.max(child.depth);
+          elems.push(child.expr);
         }
         let expr = expr_call(
           parse_quote!(::core::iter::FromIterator::from_iter),
           vec![expr_array(elems)],
         );
-        results.push(ValueResult {
-          expr,
-          constant: false,
-          depth: max_depth + 2,
-        });
+        results.push(ValueResult::new(expr, false, max_depth + 2));
       }
       Task::BuildOneOf {
         enum_path,
@@ -611,7 +686,9 @@ fn lower_iterative(
         variant,
         deprecated,
       } => {
-        let payload = hoist.bound_child(results.pop().expect("oneOf payload"));
+        let raw = results.pop().expect("oneOf payload");
+        flushed_len = flushed_len.min(results.len());
+        let payload = bound_single(&mut hoist, &mut results, &mut flushed_len, raw);
         let ctor_path = path_with_turbofish_member(enum_path, rendered_args, variant);
         let mut expr = expr_call(ctor_path, vec![payload.expr]);
         let mut depth = payload.depth + 1;
@@ -619,106 +696,102 @@ fn lower_iterative(
           expr = expr_allow_deprecated(expr);
           depth += 1;
         }
-        results.push(ValueResult {
-          expr,
-          constant: payload.constant,
-          depth,
-        });
+        results.push(ValueResult::new(expr, payload.constant, depth));
       }
-      Task::BuildObject(obj) => {
-        let BuildObjectTask {
+      Task::CallNew(call) => {
+        let CallNewTask {
           struct_path,
           rendered_args,
           ctor_const,
-          new_slots,
-          builder_steps,
-        } = *obj;
-        let new_evals = new_slots
-          .iter()
-          .filter(|s| matches!(s, NewParamSlot::Eval))
-          .count();
-        let builder_evals = builder_steps
-          .iter()
-          .filter(|s| matches!(s, BuilderStep::WithVal { .. }))
-          .count();
-        let total = new_evals + builder_evals;
-        let start = results.len() - total;
-        let mut drained = results.drain(start..);
+          param_count,
+        } = *call;
+        let start = results.len() - param_count;
+        let mut children: Vec<ValueResult> = results.drain(start..).collect();
+        flushed_len = flushed_len.min(results.len());
+        bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
 
         let mut is_const = ctor_const;
-        let mut new_args = Vec::with_capacity(new_slots.len());
+        let mut new_args = Vec::with_capacity(param_count);
         let mut max_arg_depth = 0usize;
-        for slot in new_slots {
-          match slot {
-            NewParamSlot::NoneLiteral => {
-              new_args.push(option_none_expr());
-            }
-            NewParamSlot::Eval => {
-              let arg = hoist.bound_child(drained.next().expect("new arg"));
-              is_const &= arg.constant;
-              max_arg_depth = max_arg_depth.max(arg.depth);
-              new_args.push(arg.expr);
-            }
-          }
+        for arg in children {
+          is_const &= arg.constant;
+          max_arg_depth = max_arg_depth.max(arg.depth);
+          new_args.push(arg.expr);
         }
-
         let new_path = path_with_turbofish_member(
           struct_path,
           rendered_args,
           Ident::new("new", Span::call_site()),
         );
-        let mut cur_expr = expr_call(new_path, new_args);
-        let mut cur_depth = max_arg_depth + 1;
-        let mut chain_len = 0usize;
-
-        for step in builder_steps {
-          if chain_len >= MAX_INLINE_CHAIN || cur_depth >= MAX_INLINE_DEPTH {
-            cur_expr = hoist.hoist(cur_expr);
-            cur_depth = 0;
-            chain_len = 0;
-          }
-          match step {
-            BuilderStep::MaybeWithNone {
-              method,
-              is_const: step_const,
-              deprecated,
-            } => {
-              is_const &= step_const;
-              let call = expr_method_call(cur_expr, method, vec![option_none_expr()]);
-              cur_expr = if deprecated {
-                expr_allow_deprecated(call)
-              } else {
-                call
-              };
-              cur_depth += 1 + usize::from(deprecated);
-              chain_len += 1;
-            }
-            BuilderStep::WithVal {
-              method,
-              is_const: step_const,
-              deprecated,
-            } => {
-              let val = hoist.bound_child(drained.next().expect("builder arg"));
-              is_const &= step_const && val.constant;
-              let call = expr_method_call(cur_expr, method, vec![val.expr]);
-              cur_expr = if deprecated {
-                expr_allow_deprecated(call)
-              } else {
-                call
-              };
-              cur_depth = cur_depth.max(val.depth) + 1 + usize::from(deprecated);
-              chain_len += 1;
-            }
-          }
-        }
-        drop(drained);
-
-        results.push(ValueResult {
-          expr: cur_expr,
-          constant: is_const,
-          depth: cur_depth,
-        });
+        let expr = expr_call(new_path, new_args);
+        results.push(ValueResult::new(expr, is_const, max_arg_depth + 1));
       }
+      Task::ApplyBuilder(step) => match step {
+        BuilderStep::MaybeWithNone {
+          method,
+          is_const: step_const,
+          deprecated,
+        } => {
+          let mut recv = results.pop().expect("builder receiver");
+          flushed_len = flushed_len.min(results.len());
+          if recv.chain_len >= MAX_INLINE_CHAIN || recv.depth >= MAX_INLINE_DEPTH {
+            flush_results(&mut hoist, &mut results, &mut flushed_len);
+            recv.expr = hoist.hoist(recv.expr);
+            recv.depth = 0;
+            recv.chain_len = 0;
+          }
+          let call = expr_method_call(recv.expr, method, vec![option_none_expr()]);
+          let expr = if deprecated {
+            expr_allow_deprecated(call)
+          } else {
+            call
+          };
+          results.push(ValueResult {
+            expr,
+            constant: recv.constant && step_const,
+            depth: recv.depth + 1 + usize::from(deprecated),
+            chain_len: recv.chain_len + 1,
+          });
+        }
+        BuilderStep::WithVal {
+          method,
+          is_const: step_const,
+          deprecated,
+        } => {
+          let mut val = results.pop().expect("builder arg");
+          let mut recv = results.pop().expect("builder receiver");
+          flushed_len = flushed_len.min(results.len());
+          if recv.chain_len >= MAX_INLINE_CHAIN || recv.depth >= MAX_INLINE_DEPTH {
+            flush_results(&mut hoist, &mut results, &mut flushed_len);
+            recv.expr = hoist.hoist(recv.expr);
+            recv.depth = 0;
+            recv.chain_len = 0;
+          }
+          if val.depth >= MAX_INLINE_DEPTH {
+            flush_results(&mut hoist, &mut results, &mut flushed_len);
+            if recv.depth > 0 {
+              recv.expr = hoist.hoist(recv.expr);
+              recv.depth = 0;
+              recv.chain_len = 0;
+            }
+            val.expr = hoist.hoist(val.expr);
+            val.depth = 0;
+            val.chain_len = 0;
+          }
+          let call = expr_method_call(recv.expr, method, vec![val.expr]);
+          let expr = if deprecated {
+            expr_allow_deprecated(call)
+          } else {
+            call
+          };
+          results.push(ValueResult {
+            expr,
+            constant: recv.constant && step_const && val.constant,
+            depth: recv.depth.max(val.depth) + 1 + usize::from(deprecated),
+            chain_len: recv.chain_len + 1,
+          });
+        }
+      },
     }
   }
 
@@ -749,11 +822,7 @@ fn dispatch_lower(
   match recipe {
     Lower::Option(_, inner) => {
       if is_null_value(value.kind()) {
-        results.push(ValueResult {
-          expr: option_none_expr(),
-          constant: true,
-          depth: 0,
-        });
+        results.push(ValueResult::new(option_none_expr(), true, 0));
         return Some(());
       }
       work.push(Task::WrapSome);
@@ -786,11 +855,7 @@ fn dispatch_lower(
           return None;
         };
         let path = path_append_ident(vec_path, Ident::new("new", Span::call_site()));
-        results.push(ValueResult {
-          expr: expr_call(path, Vec::new()),
-          constant: true,
-          depth: 1,
-        });
+        results.push(ValueResult::new(expr_call(path, Vec::new()), true, 1));
         return Some(());
       }
       let Some(vec_macro) = cx.tables().tree().heap(Heap::VecMacro) else {
@@ -834,11 +899,7 @@ fn dispatch_leaf(
   }
 
   let push_leaf = |results: &mut Vec<ValueResult>, lowered: Lowered| {
-    results.push(ValueResult {
-      expr: lowered.expr,
-      constant: lowered.constant,
-      depth: 1,
-    });
+    results.push(ValueResult::new(lowered.expr, lowered.constant, 1));
   };
 
   match leaf {
@@ -1007,25 +1068,45 @@ fn dispatch_leaf(
       key,
       value: val_lower,
       ..
-    } => dispatch_map(cx, value_id, Some(kind), *key, *val_lower, work, results),
+    } => dispatch_map(
+      cx,
+      value_id,
+      Some(kind),
+      None,
+      *key,
+      *val_lower,
+      work,
+      results,
+    ),
     Leaf::Set { kind, member, .. } => {
-      dispatch_set(cx, value_id, Some(kind), *member, work, results)
+      dispatch_set(cx, value_id, Some(kind), None, *member, work, results)
     }
     Leaf::ExternGeneric {
-      collection, args, ..
+      def,
+      key,
+      collection,
+      args,
+      ..
     } => match (collection, args.as_slice()) {
-      (Some(Collection::Map), [key, val_lower]) => dispatch_map(
+      (Some(Collection::Map), [key_lower, val_lower]) => dispatch_map(
         cx,
         value_id,
-        None,
-        key.clone(),
+        facts::std_map_kind(&key),
+        cx.tables().reprs().generic_path(def).cloned(),
+        key_lower.clone(),
         val_lower.clone(),
         work,
         results,
       ),
-      (Some(Collection::Set), [member]) => {
-        dispatch_set(cx, value_id, None, member.clone(), work, results)
-      }
+      (Some(Collection::Set), [member]) => dispatch_set(
+        cx,
+        value_id,
+        facts::std_set_kind(&key),
+        cx.tables().reprs().generic_path(def).cloned(),
+        member.clone(),
+        work,
+        results,
+      ),
       _ => {
         report_unlowered_value(cx, value_id);
         None
@@ -1047,10 +1128,15 @@ fn dispatch_leaf(
 }
 
 /// Dispatches a map literal (`BTreeMap`, `HashMap`, or extern `@map`).
+#[allow(
+  clippy::too_many_arguments,
+  reason = "passes lowering context, effective map kind, optional routed path, and iterative stacks"
+)]
 fn dispatch_map(
   cx: &mut GenCx<'_, '_>,
   value_id: ValueId,
   kind: Option<MapKind>,
+  routed_path: Option<Path>,
   key_lower: Lower,
   val_lower: Lower,
   work: &mut Vec<Task>,
@@ -1065,23 +1151,19 @@ fn dispatch_map(
   };
   if entries.is_empty() {
     if kind == Some(MapKind::BTree) {
-      let Some(path) = cx.tables().tree().heap(Heap::BTreeMap) else {
+      let Some(path) = routed_path.or_else(|| cx.tables().tree().heap(Heap::BTreeMap)) else {
         report_unsupported(cx, at, "this tree's tier has no `BTreeMap` path");
         return None;
       };
       let new_path = path_append_ident(path, Ident::new("new", Span::call_site()));
-      results.push(ValueResult {
-        expr: expr_call(new_path, Vec::new()),
-        constant: true,
-        depth: 1,
-      });
+      results.push(ValueResult::new(expr_call(new_path, Vec::new()), true, 1));
       return Some(());
     }
-    results.push(ValueResult {
-      expr: parse_quote!(::core::default::Default::default()),
-      constant: false,
-      depth: 1,
-    });
+    results.push(ValueResult::new(
+      parse_quote!(::core::default::Default::default()),
+      false,
+      1,
+    ));
     return Some(());
   }
 
@@ -1102,10 +1184,15 @@ fn dispatch_map(
 }
 
 /// Dispatches a set literal (`BTreeSet`, `HashSet`, or extern `@set`).
+#[allow(
+  clippy::too_many_arguments,
+  reason = "passes lowering context, effective set kind, optional routed path, and iterative stacks"
+)]
 fn dispatch_set(
   cx: &mut GenCx<'_, '_>,
   value_id: ValueId,
   kind: Option<SetKind>,
+  routed_path: Option<Path>,
   member_lower: Lower,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
@@ -1119,23 +1206,19 @@ fn dispatch_set(
   };
   if items.is_empty() {
     if kind == Some(SetKind::BTree) {
-      let Some(path) = cx.tables().tree().heap(Heap::BTreeSet) else {
+      let Some(path) = routed_path.or_else(|| cx.tables().tree().heap(Heap::BTreeSet)) else {
         report_unsupported(cx, at, "this tree's tier has no `BTreeSet` path");
         return None;
       };
       let new_path = path_append_ident(path, Ident::new("new", Span::call_site()));
-      results.push(ValueResult {
-        expr: expr_call(new_path, Vec::new()),
-        constant: true,
-        depth: 1,
-      });
+      results.push(ValueResult::new(expr_call(new_path, Vec::new()), true, 1));
       return Some(());
     }
-    results.push(ValueResult {
-      expr: parse_quote!(::core::default::Default::default()),
-      constant: false,
-      depth: 1,
-    });
+    results.push(ValueResult::new(
+      parse_quote!(::core::default::Default::default()),
+      false,
+      1,
+    ));
     return Some(());
   }
 
@@ -1171,11 +1254,7 @@ fn dispatch_generated(
         expr = expr_allow_deprecated(expr);
         depth += 1;
       }
-      results.push(ValueResult {
-        expr,
-        constant: true,
-        depth,
-      });
+      results.push(ValueResult::new(expr, true, depth));
       Some(())
     }
     ValueKind::Object(entries) => {
@@ -1259,21 +1338,11 @@ fn dispatch_input_object(
   }
 
   let ctor_const = cx.tables().ctors().is_const(def_id);
-  let mut new_slots: Vec<NewParamSlot> = Vec::new();
-  let mut new_child_tasks: Vec<(ValueId, Lower)> = Vec::new();
+  let mut new_tasks: Vec<Task> = Vec::new();
   for field_id in def.input_fields() {
     if !ctor::is_new_param(model, cx.tables().rust_attrs(), field_id) {
       continue;
     }
-    let Some(entry) = by_field.get(&field_id) else {
-      // CG2: a parameter written bare `T` with no entry takes `::core::option::Option::None`.
-      if ctor::is_bare_param(model, field_id) {
-        new_slots.push(NewParamSlot::NoneLiteral);
-        continue;
-      }
-      report_unlowered_value(cx, value_id);
-      return None;
-    };
     let field_rt = cx.field_type(field_id).cloned()?;
     let recipe = match field_rt.lower() {
       Some(base_recipe) => {
@@ -1281,12 +1350,23 @@ fn dispatch_input_object(
       }
       None => opaque_recipe(&field_rt),
     };
-    new_slots.push(NewParamSlot::Eval);
-    new_child_tasks.push((entry.value(), recipe));
+    let Some(entry) = by_field.get(&field_id) else {
+      // CG2: a parameter written bare `T` with no entry lowers null through its instantiated
+      // recipe (yielding `Option::None`, or `Box::new(Option::None)` under `@heap`).
+      if ctor::is_bare_param(model, field_id) {
+        new_tasks.push(Task::LowerOmittedNull { value_id, recipe });
+        continue;
+      }
+      report_unlowered_value(cx, value_id);
+      return None;
+    };
+    new_tasks.push(Task::Lower {
+      value_id: entry.value(),
+      recipe,
+    });
   }
 
-  let mut builder_steps: Vec<BuilderStep> = Vec::new();
-  let mut builder_child_tasks: Vec<(ValueId, Lower)> = Vec::new();
+  let mut builder_ops: Vec<(BuilderStep, Option<(ValueId, Lower)>)> = Vec::new();
   for &entry in entries {
     let field_id = entry.field();
     if ctor::is_new_param(model, cx.tables().rust_attrs(), field_id) {
@@ -1314,11 +1394,14 @@ fn dispatch_input_object(
         return None;
       }
       let name = methods::field_method_name(&stem, Family::MaybeWith, None)?;
-      builder_steps.push(BuilderStep::MaybeWithNone {
-        method: Ident::new(&name, Span::call_site()),
-        is_const: plan.is_const(Family::MaybeWith),
-        deprecated,
-      });
+      builder_ops.push((
+        BuilderStep::MaybeWithNone {
+          method: Ident::new(&name, Span::call_site()),
+          is_const: plan.is_const(Family::MaybeWith),
+          deprecated,
+        },
+        None,
+      ));
     } else {
       if !plan.has(Family::With) {
         report_dropped_builder(cx, val_at, &format!("with_{stem}"));
@@ -1333,34 +1416,37 @@ fn dispatch_input_object(
         other => other,
       };
       let name = methods::field_method_name(&stem, Family::With, None)?;
-      builder_steps.push(BuilderStep::WithVal {
-        method: Ident::new(&name, Span::call_site()),
-        is_const: plan.is_const(Family::With),
-        deprecated,
-      });
-      builder_child_tasks.push((entry.value(), unwrapped));
+      builder_ops.push((
+        BuilderStep::WithVal {
+          method: Ident::new(&name, Span::call_site()),
+          is_const: plan.is_const(Family::With),
+          deprecated,
+        },
+        Some((entry.value(), unwrapped)),
+      ));
     }
   }
 
-  work.push(Task::BuildObject(Box::new(BuildObjectTask {
+  // Push tasks in reverse Rust evaluation order so `new` args evaluate first, then `new(...)`,
+  // then each builder argument followed immediately by its `.with_*`/`.maybe_with_*` call.
+  for (step, child) in builder_ops.into_iter().rev() {
+    work.push(Task::ApplyBuilder(step));
+    if let Some((child_val, child_recipe)) = child {
+      work.push(Task::Lower {
+        value_id: child_val,
+        recipe: child_recipe,
+      });
+    }
+  }
+  let param_count = new_tasks.len();
+  work.push(Task::CallNew(Box::new(CallNewTask {
     struct_path,
     rendered_args,
     ctor_const,
-    new_slots,
-    builder_steps,
+    param_count,
   })));
-  // Push child tasks in reverse so `new` args evaluate first in order, then builder args in order.
-  for (child_val, child_recipe) in builder_child_tasks.into_iter().rev() {
-    work.push(Task::Lower {
-      value_id: child_val,
-      recipe: child_recipe,
-    });
-  }
-  for (child_val, child_recipe) in new_child_tasks.into_iter().rev() {
-    work.push(Task::Lower {
-      value_id: child_val,
-      recipe: child_recipe,
-    });
+  for task in new_tasks.into_iter().rev() {
+    work.push(task);
   }
   Some(())
 }

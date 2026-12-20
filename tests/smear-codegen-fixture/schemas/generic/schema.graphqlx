@@ -1,6 +1,7 @@
 use ^::codegen::rust
 
 extend schema @repr(for: string, lang: "rust", type: "String")
+              @repr(for: RoutedWrap, lang: "rust", type: "::std::vec::Vec")
 
 type User {
   id: u32!
@@ -81,9 +82,146 @@ Container-quoted fences must never run as doctests:
 - ```rust
   this is intentionally invalid rust inside a list item
   ```
+
+# Heading before indented code
+    fn not_valid_after_heading() {
+
+```r&#117;st
+fn not_valid_entity_tag() {
+```
+
+External link with nested brackets: [see [high risk]](https://example.org).
 """
 type ScopeWrap<Scope> {
   value: Scope
+}
+
+input HeapGeneric<T> {
+  x: T @heap
+}
+
+input HeapHolder {
+  h: HeapGeneric<Int> = {}
+}
+
+input DocFenceDefault<T> {
+  body: T = """
+```rust
+compile_error!("must not execute as doctest");
+```
+"""
+}
+
+input RoutedWrap<A> {
+  x: A!
+}
+
+input PickRouted<P> @oneOf {
+  w: RoutedWrap<P>
+}
+
+input OrderRec {
+  seq: Int @rust(default: "Some(crate::next_counter())")
+  f0: Int = 0
+  f1: Int = 0
+  f2: Int = 0
+  f3: Int = 0
+  f4: Int = 0
+  f5: Int = 0
+  f6: Int = 0
+  f7: Int = 0
+  f8: Int = 0
+  f9: Int = 0
+  f10: Int = 0
+  f11: Int = 0
+  f12: Int = 0
+  f13: Int = 0
+  f14: Int = 0
+  f15: Int = 0
+  f16: Int = 0
+}
+
+input OrderPair {
+  first: OrderRec!
+  second: OrderRec!
+}
+
+input OrderOuter {
+  a: OrderRec
+  b: OrderRec
+}
+
+input OrderHolder {
+  pair: OrderPair = {
+    first: {}
+    second: {
+      f0: 1
+      f1: 2
+      f2: 3
+      f3: 4
+      f4: 5
+      f5: 6
+      f6: 7
+      f7: 8
+      f8: 9
+      f9: 10
+      f10: 11
+      f11: 12
+      f12: 13
+      f13: 14
+      f14: 15
+      f15: 16
+      f16: 17
+    }
+  }
+  outer: OrderOuter = {
+    a: {}
+    b: {
+      f0: 1
+      f1: 2
+      f2: 3
+      f3: 4
+      f4: 5
+      f5: 6
+      f6: 7
+      f7: 8
+      f8: 9
+      f9: 10
+      f10: 11
+      f11: 12
+      f12: 13
+      f13: 14
+      f14: 15
+      f15: 16
+      f16: 17
+    }
+  }
+}
+
+enum DefaultOnlyColor {
+  CYAN
+  MAGENTA
+}
+
+type DuoDefault<T = DefaultOnlyColor, U = T> {
+  value: U!
+}
+
+type RankedDefault<A = DefaultOnlyColor, K = A> where A: MapKey, K: MapKey {
+  keys: BTreeSet<K>!
+}
+
+scalar ConstBTreeSet<T> @set @extern(lang: "rust", type: "::std::collections::BTreeSet")
+
+input ConstSetHolder {
+  s: ConstBTreeSet<String>! = set!{}
+}
+
+scalar RoutedKeyId implements MapKey @extern(lang: "rust", type: "::packvec::Utf8Bytes")
+
+type RoutedKeyHolder {
+  s: HashSet<RoutedKeyId>!
+  w: HashSet<String>! @repr(lang: "rust", type: "::std::collections::HashSet<::packvec::Utf8Bytes>")
 }
 
 type Query {

@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use packvec::Utf8Bytes;
 use smear_codegen_fixture::generic::{
   self,
   generic::{
-    Choice, ChoiceInput, Color, Doc, Index, Outer, Page, Q, Query, Range, RoutedKey, ScopeWrap,
-    Shelf, Tree, User, Wrap,
+    Choice, ChoiceInput, Color, ConstSetHolder, DefaultOnlyColor, Doc, DuoDefault, HeapHolder,
+    Index, OrderHolder, Outer, Page, PickRouted, Q, Query, Range, RankedDefault, RoutedKey,
+    RoutedKeyHolder, ScopeWrap, Shelf, Tree, User, Wrap,
   },
 };
 
@@ -159,4 +160,44 @@ fn a_type_the_schema_never_passes_takes_one_line() {
   assert_eq!(page.first(), &MyType(9));
   assert_eq!(page.maybe(), &None);
   assert_eq!(page.items(), &[Some(MyType(1))]);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnboundedType(u8);
+
+#[test]
+fn omitted_heap_generic_routed_one_of_chained_defaults_const_btree_and_hoist_order() {
+  // An omitted `@heap` bare type parameter boxes `Option::None`.
+  let heap_holder = HeapHolder::new();
+  assert!(heap_holder.h().expect("HeapHolder::h").x().is_none());
+
+  // A schema-routed `RoutedWrap` -> `Vec` does not bound `PickRouted<P>` on `Nullness`.
+  let pick: PickRouted<UnboundedType> = PickRouted::W(vec![UnboundedType(7)]);
+  assert_eq!(pick.unwrap_w(), vec![UnboundedType(7)]);
+
+  // Hoisting preserves strict left-to-right Rust evaluation order for `new` args and receivers.
+  smear_codegen_fixture::reset_counter();
+  let order_holder = OrderHolder::new();
+  let pair = order_holder.pair().expect("OrderHolder::pair");
+  assert_eq!(pair.first().seq(), Some(1));
+  assert_eq!(pair.second().seq(), Some(2));
+  let outer = order_holder.outer().expect("OrderHolder::outer");
+  assert_eq!(outer.a().expect("OrderOuter::a").seq(), Some(3));
+  assert_eq!(outer.b().expect("OrderOuter::b").seq(), Some(4));
+
+  // Chained emitted defaults carry both `Nullness` and `Ord` for the defaulted enum.
+  let duo: DuoDefault = DuoDefault::new(DefaultOnlyColor::Cyan);
+  assert_eq!(duo.value(), &DefaultOnlyColor::Cyan);
+  let mut ranked: RankedDefault = RankedDefault::new(BTreeSet::new());
+  assert!(ranked.keys_insert(DefaultOnlyColor::Cyan));
+  assert!(DefaultOnlyColor::Cyan < DefaultOnlyColor::Magenta);
+
+  // A routed B-tree empty literal lowers to a `const` `::new()` call.
+  const CONST_SET_HOLDER: ConstSetHolder = ConstSetHolder::new();
+  assert!(CONST_SET_HOLDER.s().is_empty());
+
+  // Routed packvec keys and whole-position std collections carry `clippy::mutable_key_type` allow.
+  let keys = RoutedKeyHolder::new(HashSet::new(), HashSet::new());
+  assert!(keys.s().is_empty());
+  assert!(keys.w().is_empty());
 }

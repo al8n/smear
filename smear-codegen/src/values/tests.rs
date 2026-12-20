@@ -607,3 +607,124 @@ fn overridden_filled_defaults_and_wide_literals_lower_with_bounded_depth() {
   );
   syn::parse_file(wide_text).expect("valid Rust");
 }
+
+#[test]
+fn omitted_heap_generic_field_boxes_none_and_is_not_const() {
+  let text = generate_text(
+    "input I<T> { x: T @heap }\n\
+     input Q { i: I<Int> = {} }\n",
+    &waive_query_root(),
+  );
+  let parsed = syn::parse_file(&text).expect("valid Rust");
+  assert!(
+    compact(&text).contains(&compact_expr(parse_quote!(super::app::I::<
+      ::core::option::Option<::core::primitive::i32>,
+    >::new(
+      ::std::boxed::Box::new(::core::option::Option::None)
+    )))),
+    "omitted heap bare parameter must box Option::None: {text}"
+  );
+  let q_new = app_items(&parsed)
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == "Q" =>
+      {
+        Some(imp.items.iter().filter_map(|m| match m {
+          ImplItem::Fn(f) if f.sig.ident == "new" => Some(f),
+          _ => None,
+        }))
+      }
+      _ => None,
+    })
+    .flatten()
+    .next()
+    .expect("Q::new");
+  assert!(
+    q_new.sig.constness.is_none(),
+    "Q::new allocates a Box for omitted `x: T @heap` and must not be const"
+  );
+}
+
+#[test]
+fn routed_btree_collections_lower_empty_literals_with_const_new() {
+  let text = generate_text(
+    "extend schema @repr(for: HashSet, lang: \"rust\", type: \"::std::collections::BTreeSet\")\n\
+                   @repr(for: HashMap, lang: \"rust\", type: \"::std::collections::BTreeMap\")\n\
+     input Q {\n\
+       s: HashSet<String>! = set!{}\n\
+       m: HashMap<String, Int>! = map!{}\n\
+     }\n",
+    &waive_query_root(),
+  );
+  let parsed = syn::parse_file(&text).expect("valid Rust");
+  let c = compact(&text);
+  assert!(c.contains("::std::collections::BTreeSet::new()"), "{text}");
+  assert!(c.contains("::std::collections::BTreeMap::new()"), "{text}");
+  let q_new = app_items(&parsed)
+    .iter()
+    .filter_map(|item| match item {
+      Item::Impl(imp)
+        if imp.trait_.is_none() && imp.self_ty.to_token_stream().to_string() == "Q" =>
+      {
+        Some(imp.items.iter().filter_map(|m| match m {
+          ImplItem::Fn(f) if f.sig.ident == "new" => Some(f),
+          _ => None,
+        }))
+      }
+      _ => None,
+    })
+    .flatten()
+    .next()
+    .expect("Q::new");
+  assert!(
+    q_new.sig.constness.is_some(),
+    "routed BTreeSet/BTreeMap empty defaults must keep Q::new const"
+  );
+}
+
+#[test]
+fn hoisting_preserves_left_to_right_evaluation_order_for_args_and_receivers() {
+  let mut schema = String::from("use ^::codegen::rust\ninput Rec {\n");
+  schema.push_str("  tag: Int @rust(default: \"Some(crate::next())\")\n");
+  for i in 0..17 {
+    schema.push_str(&format!("  f{i}: Int = 0\n"));
+  }
+  schema.push_str("}\ninput Pair { first: Rec!  second: Rec! }\n");
+  schema.push_str("input Outer { a: Rec  b: Rec }\n");
+  let mut deep_fields = String::new();
+  for i in 0..17 {
+    if i > 0 {
+      deep_fields.push_str(", ");
+    }
+    deep_fields.push_str(&format!("f{i}: {}", i + 1));
+  }
+  schema.push_str(&format!(
+    "input Holder {{\n\
+       pair: Pair = {{ first: {{}}, second: {{ {deep_fields} }} }}\n\
+       outer: Outer = {{ a: {{}}, b: {{ {deep_fields} }} }}\n\
+     }}\n"
+  ));
+
+  let text = generate_text(&schema, &waive_query_root());
+  syn::parse_file(&text).expect("valid Rust");
+  let c = compact(&text);
+
+  // In `pair`: `first` (`Rec::new()`) MUST be bound to `__smear_v0` before `second`'s hoisted
+  // builder chain (`__smear_v1`), preserving strict left-to-right Rust argument order.
+  assert!(
+    c.contains(
+      "let__smear_v0=super::app::Rec::new();let__smear_v1=super::app::Rec::new().with_f0("
+    ),
+    "earlier `new` argument must be hoisted before later deep argument: {text}"
+  );
+  // In `outer`: receiver `Outer::new().with_a(Rec::new())` MUST be bound to `__smear_v0` before
+  // `b`'s hoisted builder chain (`__smear_v1`), preserving receiver-before-argument order.
+  assert!(
+    c.contains(
+      "let__smear_v0=super::app::Outer::new().with_a(super::app::Rec::new());\
+       let__smear_v1=super::app::Rec::new().with_f0("
+    ),
+    "builder receiver must be hoisted before later deep builder argument: {text}"
+  );
+}

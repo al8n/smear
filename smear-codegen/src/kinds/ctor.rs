@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
-  Def, DefId, MemberId, Model, ObjectEntry, SourceMap, TyKind, ValueId, ValueKind,
+  Collection, Def, DefId, MemberId, Model, ObjectEntry, SourceMap, TyKind, ValueId, ValueKind,
 };
 use syn::{Ident, Type, parse_quote};
 use vitrina_codegen::{CtorModel, Family};
@@ -13,7 +13,7 @@ use vitrina_codegen::{CtorModel, Family};
 use crate::{
   RustType, Shape, base,
   base::RustAttrs,
-  facts::Facts,
+  facts::{self, Facts},
   kinds::families::Claims,
   names::Names,
   rust_type::{Leaf, Lower, MapKind, SetKind},
@@ -269,9 +269,9 @@ pub(crate) fn build_new(
     if is_bare_param(model, member_id)
       && let Some(default_id) = model.member(member_id).default()
     {
-      let text = schema_default_text(model, default_id);
+      let span = crate::docs::inline_code_span(&schema_default_text(model, default_id));
       doc.push_str(&format!(
-        "\n\n`{}`: the schema's default is `{text}`.",
+        "\n\n`{}`: the schema's default is {span}.",
         model.member(member_id).name()
       ));
     }
@@ -357,7 +357,18 @@ fn analyze_value_const(
             return false;
           }
         }
-        Leaf::Param { .. } | Leaf::ExternGeneric { .. } => return false,
+        Leaf::Param { .. } => return false,
+        Leaf::ExternGeneric {
+          key, collection, ..
+        } => match collection {
+          Some(Collection::Map)
+            if facts::std_map_kind(&key) == Some(MapKind::BTree)
+              && matches!(value.kind(), ValueKind::Map(entries) if entries.is_empty()) => {}
+          Some(Collection::Set)
+            if facts::std_set_kind(&key) == Some(SetKind::BTree)
+              && matches!(value.kind(), ValueKind::Set(items) if items.is_empty()) => {}
+          _ => return false,
+        },
         Leaf::Routed { key, .. } => {
           if routed_primitive(&key).is_some() {
             continue;
@@ -429,18 +440,20 @@ fn enqueue_object_const(
     if !is_new_param(env.model, env.rust_attrs, field_id) {
       continue;
     }
-    let Some(entry) = by_field.get(&field_id) else {
-      if is_bare_param(env.model, field_id) {
-        continue;
-      }
-      return false;
-    };
     let Some(field_rt) = env.field_types.get(&field_id) else {
       return false;
     };
     let recipe = match field_rt.lower() {
       Some(base_recipe) => substitute_lower(env.names, base_recipe, def_id, args, arg_tys),
       None => opaque_recipe(field_rt),
+    };
+    let Some(entry) = by_field.get(&field_id) else {
+      // Omitted bare parameters lower through the instantiated recipe: only an unboxed `Option`
+      // (`Option::None`) is `const`; any outer `Box` (`@heap`) allocates and is non-`const`.
+      if is_bare_param(env.model, field_id) && matches!(recipe, Lower::Option(_, _)) {
+        continue;
+      }
+      return false;
     };
     work.push((entry.value(), recipe));
   }

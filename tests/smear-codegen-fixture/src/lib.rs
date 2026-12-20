@@ -1,5 +1,25 @@
 //! Fixture crate that includes and compiles generated trees from `smear-codegen`.
 
+use core::cell::Cell;
+
+std::thread_local! {
+  static EVAL_COUNTER: Cell<i32> = const { Cell::new(0) };
+}
+
+/// Resets the thread-local evaluation-order test counter to zero.
+pub fn reset_counter() {
+  EVAL_COUNTER.with(|counter| counter.set(0));
+}
+
+/// Increments and returns the thread-local evaluation-order test counter (starting from 1).
+pub fn next_counter() -> i32 {
+  EVAL_COUNTER.with(|counter| {
+    let next = counter.get() + 1;
+    counter.set(next);
+    next
+  })
+}
+
 #[allow(
   dead_code,
   missing_docs,
