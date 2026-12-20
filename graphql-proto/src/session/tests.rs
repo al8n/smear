@@ -3377,7 +3377,7 @@ fn pending_source_open_and_terminal_states_release_leases_immediately() {
             Resolution::Value(VarLeaseVal::Obj(None))
           }
           "out" => {
-            for arg in field.arguments() {
+            for arg in field.arguments().iter() {
               if arg.name() == "b"
                 && let ArgumentSourceRef::Variable(v) = arg.source()
                 && let VarLeaseVal::Blob(lease) = v.value()
