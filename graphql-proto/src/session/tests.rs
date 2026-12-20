@@ -3167,3 +3167,671 @@ fn delivered_outputs_release_values_and_extensions_immediately() {
     assert_eq!(session.live(), 0);
   }
 }
+
+#[test]
+fn pending_source_open_and_terminal_states_release_leases_immediately() {
+  use core::cell::Cell;
+
+  #[derive(Debug)]
+  struct Lease {
+    live: Rc<Cell<usize>>,
+  }
+
+  impl Lease {
+    fn acquire(live: &Rc<Cell<usize>>) -> Self {
+      live.set(live.get() + 1);
+      Self {
+        live: Rc::clone(live),
+      }
+    }
+
+    fn acquire_exclusive(live: &Rc<Cell<usize>>) -> Self {
+      assert_eq!(live.get(), 0, "exclusive buffer lease is still held");
+      Self::acquire(live)
+    }
+  }
+
+  impl Clone for Lease {
+    fn clone(&self) -> Self {
+      self.live.set(self.live.get() + 1);
+      Self {
+        live: Rc::clone(&self.live),
+      }
+    }
+  }
+
+  impl Drop for Lease {
+    fn drop(&mut self) {
+      let cur = self.live.get();
+      assert!(cur > 0, "lease count underflow");
+      self.live.set(cur - 1);
+    }
+  }
+
+  #[derive(Debug, Clone)]
+  enum VarLeaseVal {
+    Null,
+    Obj(Option<Lease>),
+    Blob(Lease),
+    Str(String),
+  }
+
+  struct VarLeaseSpace {
+    var_live: Rc<Cell<usize>>,
+  }
+
+  impl Build for VarLeaseSpace {
+    type Value = VarLeaseVal;
+
+    fn null(&mut self) -> VarLeaseVal {
+      VarLeaseVal::Null
+    }
+    fn int(&mut self, _: i32) -> VarLeaseVal {
+      VarLeaseVal::Null
+    }
+    fn float(&mut self, _: f64) -> VarLeaseVal {
+      VarLeaseVal::Null
+    }
+    fn string(&mut self, v: &str) -> VarLeaseVal {
+      VarLeaseVal::Str(v.to_owned())
+    }
+    fn boolean(&mut self, _: bool) -> VarLeaseVal {
+      VarLeaseVal::Null
+    }
+    fn enum_value(&mut self, name: &str) -> VarLeaseVal {
+      VarLeaseVal::Str(name.to_owned())
+    }
+    fn list(&mut self, _: Vec<VarLeaseVal>) -> VarLeaseVal {
+      VarLeaseVal::Null
+    }
+    fn object(&mut self, _: Vec<(&str, VarLeaseVal)>) -> VarLeaseVal {
+      VarLeaseVal::Obj(None)
+    }
+    fn custom_scalar(&mut self, name: &str, _: &impl Input) -> Result<VarLeaseVal, Refusal> {
+      assert_eq!(name, "Blob");
+      Ok(VarLeaseVal::Blob(Lease::acquire(&self.var_live)))
+    }
+    fn custom_scalar_literal(
+      &mut self,
+      name: &str,
+      _: &impl Literal,
+    ) -> Result<VarLeaseVal, Refusal> {
+      assert_eq!(name, "Blob");
+      Ok(VarLeaseVal::Blob(Lease::acquire(&self.var_live)))
+    }
+  }
+
+  impl Space for VarLeaseSpace {
+    fn is_null(&self, value: &VarLeaseVal) -> bool {
+      matches!(value, VarLeaseVal::Null)
+    }
+    fn as_bool(&self, _: &VarLeaseVal) -> Option<bool> {
+      None
+    }
+    fn as_str<'a>(&'a self, value: &'a VarLeaseVal) -> Option<&'a str> {
+      match value {
+        VarLeaseVal::Str(s) => Some(s),
+        _ => None,
+      }
+    }
+    fn list_len(&self, _: &VarLeaseVal) -> Option<usize> {
+      None
+    }
+    fn list_item(&mut self, _: &VarLeaseVal, _: usize) -> VarLeaseVal {
+      VarLeaseVal::Null
+    }
+    fn type_name<'a>(&'a self, _: &'a VarLeaseVal) -> Option<&'a str> {
+      None
+    }
+    fn coerce_leaf(&mut self, value: VarLeaseVal, _: Leaf<'_>) -> Option<VarLeaseVal> {
+      Some(value)
+    }
+  }
+
+  fn write_var_lease_val<W: core::fmt::Write>(
+    value: &VarLeaseVal,
+    json: &mut Json<W>,
+  ) -> Result<(), JsonError> {
+    match value {
+      VarLeaseVal::Null => json.null(),
+      VarLeaseVal::Obj(lease) => {
+        if let Some(lease) = lease {
+          assert!(lease.live.get() > 0);
+        }
+        json.null()
+      }
+      VarLeaseVal::Blob(lease) => {
+        assert!(lease.live.get() > 0);
+        json.string("blob")
+      }
+      VarLeaseVal::Str(s) => json.string(s),
+    }
+  }
+
+  let schema = build_schema(
+    "scalar Blob \
+     type Query { echo(b: Blob): String } \
+     type Subscription { ticks(b: Blob, n: Int!): Tick } \
+     type Tick { out(b: Blob): String }",
+  );
+  let vars_ok = read_json(r#"{"b":"x"}"#, DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_ok_root = vars_ok.root();
+
+  // Case 1: Resolve::source -> Pending releases the sole root lease and source scratch_args
+  // immediately, keeps OpSpace::variables alive for subsequent events, opens cleanly on
+  // handle_source_opened(Ok), and clears variables immediately on idle SourceEnd::Complete.
+  {
+    let root_live = Rc::new(Cell::new(0usize));
+    let var_live = Rc::new(Cell::new(0usize));
+    let mut session: Session<&'static str, VarLeaseSpace, ()> = Session::new(SessionLimits::new(4));
+    let op = session.reserve(Some(b"pending-ok")).expect("room");
+    let req = OpRequest::new(
+      build_holder(
+        &schema,
+        "subscription ($b: Blob, $n: Int = 1) { ticks(b: $b, n: $n) { out(b: $b) } }",
+      ),
+      None,
+      &vars_ok_root,
+      VarLeaseSpace {
+        var_live: Rc::clone(&var_live),
+      },
+      VarLeaseVal::Obj(Some(Lease::acquire_exclusive(&root_live))),
+      (),
+      OperationKinds::ALL,
+      None,
+      Limits::default(),
+    );
+    assert_eq!(
+      session.open(op, req).expect("opens"),
+      OperationKind::Subscription
+    );
+    assert_eq!(
+      root_live.get(),
+      1,
+      "Stage::Creating holds initialValue root"
+    );
+    assert_eq!(
+      var_live.get(),
+      2,
+      "OpSpace::variables and source scratch_args each hold a Blob lease"
+    );
+
+    struct PendingOpenResolver {
+      root_live: Rc<Cell<usize>>,
+      var_live: Rc<Cell<usize>>,
+      saw_out_blob: bool,
+    }
+    impl Resolve<'static, &'static str, VarLeaseSpace, (), Owned<&'static str>>
+      for PendingOpenResolver
+    {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<VarLeaseVal> {
+        match field.name() {
+          "ticks" => {
+            if let VarLeaseVal::Obj(Some(lease)) = field.parent_value() {
+              assert_eq!(lease.live.get(), 1);
+            }
+            Resolution::Value(VarLeaseVal::Obj(None))
+          }
+          "out" => {
+            for arg in field.arguments() {
+              if arg.name() == "b"
+                && let ArgumentSourceRef::Variable(v) = arg.source()
+                && let VarLeaseVal::Blob(lease) = v.value()
+              {
+                assert!(lease.live.get() >= 1);
+                self.saw_out_blob = true;
+              }
+            }
+            Resolution::Value(VarLeaseVal::Str("ok".to_owned()))
+          }
+          other => panic!("unexpected field {other}"),
+        }
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        source: &SourceField<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        assert_eq!(self.root_live.get(), 1);
+        assert_eq!(self.var_live.get(), 2);
+        if let VarLeaseVal::Obj(Some(lease)) = source.parent_value() {
+          assert_eq!(lease.live.get(), 1);
+        } else {
+          panic!("expected initialValue root lease");
+        }
+        Resolution::Pending
+      }
+    }
+
+    let mut resolver = PendingOpenResolver {
+      root_live: Rc::clone(&root_live),
+      var_live: Rc::clone(&var_live),
+      saw_out_blob: false,
+    };
+    assert_eq!(session.poll_resolve(&mut resolver, 4), 1);
+    assert_eq!(
+      root_live.get(),
+      0,
+      "initialValue root lease must be released immediately on Resolve::source -> Pending"
+    );
+    assert_eq!(
+      var_live.get(),
+      1,
+      "source scratch_args lease must drop immediately while OpSpace::variables remains live"
+    );
+
+    // Deferred source setup can acquire and release the same exclusive buffer before opening.
+    let setup_lease = Lease::acquire_exclusive(&root_live);
+    drop(setup_lease);
+
+    session.handle_source_opened(op, Ok(()));
+    assert_eq!(session.poll_action(), Some(SessionAction::SourceDemand(op)));
+
+    // Event 1 re-acquires the same exclusive buffer and still evaluates `$b` from variables.
+    session.handle_source_event(
+      op,
+      VarLeaseVal::Obj(Some(Lease::acquire_exclusive(&root_live))),
+    );
+    assert_eq!(session.poll_resolve(&mut resolver, 8), 2);
+    assert!(resolver.saw_out_blob);
+    assert_eq!(
+      root_live.get(),
+      0,
+      "event 1 parent root expired after offer"
+    );
+
+    let mut body = String::new();
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        let Output::Next(next) = out else {
+          panic!("expected Next, got {out:?}");
+        };
+        write_response_with(
+          &mut body,
+          next.response(),
+          next.source(),
+          write_var_lease_val,
+        )
+        .expect("encodes");
+        Flow::Continue
+      }),
+      1
+    );
+    assert_eq!(body, r#"{"data":{"ticks":{"out":"ok"}}}"#);
+    assert_eq!(session.poll_action(), Some(SessionAction::SourceDemand(op)));
+    assert_eq!(var_live.get(), 1, "variables stay live while streaming");
+
+    // Idle SourceEnd::Complete enters OpState::Completing and clears variables immediately.
+    session.handle_source_ended(op, SourceEnd::Complete);
+    assert_eq!(
+      var_live.get(),
+      0,
+      "OpSpace::variables must clear immediately on idle SourceEnd::Complete"
+    );
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        assert!(matches!(out, Output::Complete));
+        Flow::Continue
+      }),
+      1
+    );
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op)));
+  }
+
+  // Case 2: Resolve::source -> Pending followed by handle_source_opened(Err) and by cancel.
+  for cancel_instead_of_err in [false, true] {
+    let root_live = Rc::new(Cell::new(0usize));
+    let var_live = Rc::new(Cell::new(0usize));
+    let mut session: Session<&'static str, VarLeaseSpace, ()> = Session::new(SessionLimits::new(4));
+    let op = session.reserve(Some(b"pending-end")).expect("room");
+    let req = OpRequest::new(
+      build_holder(
+        &schema,
+        "subscription ($b: Blob, $n: Int = 1) { ticks(b: $b, n: $n) { out } }",
+      ),
+      None,
+      &vars_ok_root,
+      VarLeaseSpace {
+        var_live: Rc::clone(&var_live),
+      },
+      VarLeaseVal::Obj(Some(Lease::acquire_exclusive(&root_live))),
+      (),
+      OperationKinds::ALL,
+      None,
+      Limits::default(),
+    );
+    assert_eq!(
+      session.open(op, req).expect("opens"),
+      OperationKind::Subscription
+    );
+
+    struct OnlyPendingSource;
+    impl Resolve<'static, &'static str, VarLeaseSpace, (), Owned<&'static str>> for OnlyPendingSource {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        _: &FieldRequest<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<VarLeaseVal> {
+        unreachable!("no field runs")
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Pending
+      }
+    }
+
+    assert_eq!(session.poll_resolve(&mut OnlyPendingSource, 4), 1);
+    assert_eq!(root_live.get(), 0);
+    assert_eq!(var_live.get(), 1);
+
+    if cancel_instead_of_err {
+      session.cancel(op);
+      assert_eq!(var_live.get(), 0);
+      assert_eq!(session.live(), 0);
+      assert_eq!(session.poll_action(), Some(SessionAction::Ended(op)));
+    } else {
+      session.handle_source_opened(op, Err(FieldError::new("open denied")));
+      assert_eq!(
+        var_live.get(),
+        0,
+        "OpSpace::variables must clear immediately on handle_source_opened(Err)"
+      );
+      assert_eq!(
+        session.poll_output(&mut |got, out| {
+          assert_eq!(got, op);
+          assert!(matches!(out, Output::Failed(_)));
+          Flow::Continue
+        }),
+        1
+      );
+      assert_eq!(session.poll_action(), Some(SessionAction::Ended(op)));
+    }
+  }
+
+  // Case 3: terminal OpSpace::variables release across query Flow::Pause (Step::ToCompleting),
+  // SourceFieldArguments in Session::open, sync Resolve::source Error, and idle SourceEnd::Error.
+  {
+    // 3a: Query Step::ToCompleting under Flow::Pause.
+    let var_live = Rc::new(Cell::new(0usize));
+    let mut session: Session<&'static str, VarLeaseSpace, ()> = Session::new(SessionLimits::new(4));
+    let op = session.reserve(None).expect("room");
+    let req = OpRequest::new(
+      build_holder(&schema, "query ($b: Blob) { echo(b: $b) }"),
+      None,
+      &vars_ok_root,
+      VarLeaseSpace {
+        var_live: Rc::clone(&var_live),
+      },
+      VarLeaseVal::Obj(None),
+      (),
+      OperationKinds::QUERY,
+      None,
+      Limits::default(),
+    );
+    assert_eq!(session.open(op, req).expect("opens"), OperationKind::Query);
+    assert_eq!(var_live.get(), 1);
+
+    struct SyncQuery;
+    impl Resolve<'static, &'static str, VarLeaseSpace, (), Owned<&'static str>> for SyncQuery {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        _: &FieldRequest<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<VarLeaseVal> {
+        Resolution::Value(VarLeaseVal::Str("hi".to_owned()))
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        unreachable!()
+      }
+    }
+    assert_eq!(session.poll_resolve(&mut SyncQuery, 4), 1);
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        assert!(matches!(out, Output::Next(_)));
+        Flow::Pause
+      }),
+      1
+    );
+    assert_eq!(
+      var_live.get(),
+      0,
+      "query variables must clear immediately on Step::ToCompleting under Flow::Pause"
+    );
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        assert!(matches!(out, Output::Complete));
+        Flow::Continue
+      }),
+      1
+    );
+
+    // 3b: SourceFieldArguments in Session::open clears variables and root immediately.
+    let root_live = Rc::new(Cell::new(0usize));
+    let vars_null = read_json(r#"{"b":"x","n":null}"#, DEFAULT_MAX_DEPTH).expect("valid JSON");
+    let vars_null_root = vars_null.root();
+    let op2 = session.reserve(None).expect("room");
+    let req2 = OpRequest::new(
+      build_holder(
+        &schema,
+        "subscription ($b: Blob, $n: Int = 1) { ticks(b: $b, n: $n) { out } }",
+      ),
+      None,
+      &vars_null_root,
+      VarLeaseSpace {
+        var_live: Rc::clone(&var_live),
+      },
+      VarLeaseVal::Obj(Some(Lease::acquire_exclusive(&root_live))),
+      (),
+      OperationKinds::ALL,
+      None,
+      Limits::default(),
+    );
+    assert_eq!(
+      session.open(op2, req2).expect("opens into PendingFailed"),
+      OperationKind::Subscription
+    );
+    assert_eq!(root_live.get(), 0);
+    assert_eq!(var_live.get(), 0);
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op2);
+        assert!(matches!(out, Output::Failed(_)));
+        Flow::Continue
+      }),
+      1
+    );
+
+    // 3c: Synchronous Resolve::source -> Resolution::Error clears root and variables immediately.
+    let op3 = session.reserve(None).expect("room");
+    let req3 = OpRequest::new(
+      build_holder(
+        &schema,
+        "subscription ($b: Blob, $n: Int = 1) { ticks(b: $b, n: $n) { out } }",
+      ),
+      None,
+      &vars_ok_root,
+      VarLeaseSpace {
+        var_live: Rc::clone(&var_live),
+      },
+      VarLeaseVal::Obj(Some(Lease::acquire_exclusive(&root_live))),
+      (),
+      OperationKinds::ALL,
+      None,
+      Limits::default(),
+    );
+    assert_eq!(
+      session.open(op3, req3).expect("opens"),
+      OperationKind::Subscription
+    );
+    struct SyncErrSource;
+    impl Resolve<'static, &'static str, VarLeaseSpace, (), Owned<&'static str>> for SyncErrSource {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        _: &FieldRequest<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<VarLeaseVal> {
+        unreachable!()
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Error(FieldError::new("sync source error"))
+      }
+    }
+    assert_eq!(session.poll_resolve(&mut SyncErrSource, 4), 1);
+    assert_eq!(root_live.get(), 0);
+    assert_eq!(var_live.get(), 0);
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op3);
+        assert!(matches!(out, Output::Failed(_)));
+        Flow::Continue
+      }),
+      1
+    );
+
+    // 3d: Idle SourceEnd::Error clears variables immediately before Output::Failed.
+    let op4 = session.reserve(None).expect("room");
+    let req4 = OpRequest::new(
+      build_holder(
+        &schema,
+        "subscription ($b: Blob, $n: Int = 1) { ticks(b: $b, n: $n) { out } }",
+      ),
+      None,
+      &vars_ok_root,
+      VarLeaseSpace {
+        var_live: Rc::clone(&var_live),
+      },
+      VarLeaseVal::Obj(Some(Lease::acquire_exclusive(&root_live))),
+      (),
+      OperationKinds::ALL,
+      None,
+      Limits::default(),
+    );
+    assert_eq!(
+      session.open(op4, req4).expect("opens"),
+      OperationKind::Subscription
+    );
+    struct SyncOkSource;
+    impl Resolve<'static, &'static str, VarLeaseSpace, (), Owned<&'static str>> for SyncOkSource {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        _: &FieldRequest<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<VarLeaseVal> {
+        unreachable!()
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Value(())
+      }
+    }
+    assert_eq!(session.poll_resolve(&mut SyncOkSource, 4), 1);
+    assert_eq!(root_live.get(), 0);
+    assert_eq!(var_live.get(), 1);
+    session.handle_source_ended(op4, SourceEnd::Error(FieldError::new("idle err")));
+    assert_eq!(var_live.get(), 0);
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op4);
+        assert!(matches!(out, Output::Failed(_)));
+        Flow::Continue
+      }),
+      1
+    );
+
+    // 3e: Step::ToFailed under Flow::Pause clears variables immediately after Next before Failed.
+    let op5 = session.reserve(None).expect("room");
+    let req5 = OpRequest::new(
+      build_holder(
+        &schema,
+        "subscription ($b: Blob, $n: Int = 1) { ticks(b: $b, n: $n) { out(b: $b) } }",
+      ),
+      None,
+      &vars_ok_root,
+      VarLeaseSpace {
+        var_live: Rc::clone(&var_live),
+      },
+      VarLeaseVal::Obj(Some(Lease::acquire_exclusive(&root_live))),
+      (),
+      OperationKinds::ALL,
+      None,
+      Limits::default(),
+    );
+    assert_eq!(
+      session.open(op5, req5).expect("opens"),
+      OperationKind::Subscription
+    );
+    struct SyncSubEvent;
+    impl Resolve<'static, &'static str, VarLeaseSpace, (), Owned<&'static str>> for SyncSubEvent {
+      fn field(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<VarLeaseVal> {
+        match field.name() {
+          "ticks" => Resolution::Value(VarLeaseVal::Obj(None)),
+          "out" => Resolution::Value(VarLeaseVal::Str("ev".to_owned())),
+          other => panic!("unexpected field {other}"),
+        }
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, VarLeaseSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, VarLeaseVal, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        Resolution::Value(())
+      }
+    }
+    assert_eq!(session.poll_resolve(&mut SyncSubEvent, 4), 1);
+    assert_eq!(
+      session.poll_action(),
+      Some(SessionAction::SourceDemand(op5))
+    );
+    session.handle_source_event(op5, VarLeaseVal::Obj(None));
+    assert_eq!(session.poll_resolve(&mut SyncSubEvent, 4), 2);
+    session.handle_source_ended(op5, SourceEnd::Error(FieldError::new("after next")));
+    assert_eq!(var_live.get(), 1);
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op5);
+        assert!(matches!(out, Output::Next(_)));
+        Flow::Pause
+      }),
+      1
+    );
+    assert_eq!(
+      var_live.get(),
+      0,
+      "Step::ToFailed under Flow::Pause must clear variables immediately before Output::Failed"
+    );
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op5);
+        assert!(matches!(out, Output::Failed(_)));
+        Flow::Continue
+      }),
+      1
+    );
+  }
+}

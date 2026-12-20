@@ -2875,6 +2875,9 @@ where
     else {
       return None;
     };
+    if source == NONE {
+      return None;
+    }
     let meta = &state.meta[source as usize];
     let FlatRun { start, len } = meta.merged;
     let field = meta
@@ -3500,6 +3503,33 @@ where
     let phase = state.phase;
     state.reset();
     state.phase = phase;
+  }
+
+  /// Releases the `initialValue` root and coerced source-field arguments retained by draft
+  /// §6.2.3.1 `Stage::Creating` once `Session` has lent `SourceField` to `Resolve::source` and
+  /// received `Resolution::Pending`.
+  ///
+  /// Preserves `Stage::Creating` (with `source = NONE`, so `source_field` returns `None`) along
+  /// with `set` and `root`, keeping `handle_source_stream`, `unsubscribe`, and `response_stream`
+  /// unchanged without retaining application values across an asynchronous open.
+  pub(crate) fn retire_source_offer(&mut self) {
+    let (_, state) = self.split();
+    let Phase::Subscription(Subscribing {
+      stage: Stage::Creating,
+      set,
+      root,
+      ..
+    }) = state.phase
+    else {
+      return;
+    };
+    state.reset();
+    state.phase = Phase::Subscription(Subscribing {
+      stage: Stage::Creating,
+      set,
+      root,
+      source: NONE,
+    });
   }
 }
 

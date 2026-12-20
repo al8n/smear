@@ -99,6 +99,12 @@ impl<Sp: Space> OpSpace<Sp> {
     (&mut self.app, &self.variables)
   }
 
+  /// Drops all coerced variable values once the operation can no longer evaluate field arguments.
+  #[inline]
+  pub(crate) fn clear_variables(&mut self) {
+    self.variables = Coerced::new();
+  }
+
   /// Unwraps this adapter into the application's value space and coerced variable map.
   #[inline]
   pub fn into_parts(self) -> (Sp, Coerced<Sp::Value>) {

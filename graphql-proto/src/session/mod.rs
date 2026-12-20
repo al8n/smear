@@ -477,6 +477,7 @@ where
           OperationKind::Subscription,
           "source-creation StartError can only arise for subscriptions"
         );
+        space.clear_variables();
         OpState::PendingFailed(Box::new(RequestErrorResult::new(&parts.limits, err)))
       }
       Err(err) => {
@@ -664,6 +665,7 @@ where
         let (msg, ext) = err.into_parts();
         let error_result = request_error_from_message(active.executor.limits(), &msg, ext);
         let _ = active.executor.unsubscribe();
+        active.space.clear_variables();
         active.state = OpState::PendingFailed(Box::new(error_result));
       }
     }
@@ -743,6 +745,7 @@ where
         if active.executor.response_stream() == Some(ResponseStream::Streaming) {
           *pending_end = Some(PendingSourceEnd::Complete);
         } else {
+          active.space.clear_variables();
           active.state = OpState::Completing;
         }
       }
@@ -756,6 +759,7 @@ where
         if active.executor.response_stream() == Some(ResponseStream::Streaming) {
           *pending_end = Some(PendingSourceEnd::Failed(Box::new(error_result)));
         } else {
+          active.space.clear_variables();
           active.state = OpState::PendingFailed(Box::new(error_result));
         }
       }
@@ -869,9 +873,11 @@ where
               let (msg, _ext) = err.into_parts();
               let result = request_error_from_message(active.executor.limits(), &msg, None);
               let _ = active.executor.unsubscribe();
+              active.space.clear_variables();
               active.state = OpState::PendingFailed(Box::new(result));
             }
             Resolution::Pending => {
+              active.executor.retire_source_offer();
               active.state = OpState::AwaitingSourceOpen;
             }
           }
@@ -981,6 +987,7 @@ where
         self.drain_abandoned(op);
         if let SlotState::Open(active) = &mut self.ops[idx] {
           active.executor.retire_delivered_response();
+          active.space.clear_variables();
           active.state = OpState::Completing;
         }
         Some(flow)
@@ -989,6 +996,7 @@ where
         self.drain_abandoned(op);
         if let SlotState::Open(active) = &mut self.ops[idx] {
           active.executor.retire_delivered_response();
+          active.space.clear_variables();
           active.state = OpState::PendingFailed(err);
         }
         Some(flow)
