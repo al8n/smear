@@ -56,8 +56,8 @@ use std::{collections::BTreeMap, format};
 use tokora::diagnostic::Location;
 
 use crate::graphqlx::{
-  AliasTypeExpr, ApplicationId, Contribution, Cx, DefId, Diagnostic, DiagnosticKind, MemberId,
-  MemberKind, Model, NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId, TypeExprKind, Visitor,
+  AliasTypeExpr, ApplicationId, Contribution, Cx, Diagnostic, DiagnosticKind, MemberId, MemberKind,
+  Model, NamedTy, NamedTypeExpr, Site, TyId, TyKind, TypeExprId, TypeExprKind, Visitor,
   diagnostic::Excerpt,
   id::dense,
   positions::{Derived, DerivedFill, Fill, Place, Positions, Taking, parameter, taking},
@@ -252,7 +252,12 @@ impl Visitor for TypeRefMisuse {
         def: alias,
         args: written,
       }) => {
-        if alias_is_type_ref(model, alias, type_ref) {
+        let is_type_ref = model.def(alias).aliased().and_then(|aliased: TypeExprId| {
+          self
+            .reach
+            .named(model, &self.positions, model.type_expr(aliased).ty())
+        }) == Some(type_ref);
+        if is_type_ref {
           true
         } else {
           let Self {
@@ -433,21 +438,6 @@ impl TypeRefMisuse {
       report = report.label(default, "filled from this default");
     }
     Some(report.help(HELP).build())
-  }
-}
-
-/// Whether the type alias `alias`'s own aliased type is, under lists alone, `type_ref`.
-fn alias_is_type_ref(model: &Model, alias: DefId, type_ref: DefId) -> bool {
-  let Some(aliased) = model.def(alias).aliased() else {
-    return false;
-  };
-  let mut ty = model.type_expr(aliased).ty();
-  loop {
-    match model.ty(ty).kind() {
-      TyKind::List(element) => ty = element,
-      TyKind::Named(NamedTy { def, .. }) => return def == type_ref,
-      TyKind::Param(_) | TyKind::Unresolved => return false,
-    }
   }
 }
 
