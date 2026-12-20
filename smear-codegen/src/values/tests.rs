@@ -509,10 +509,9 @@ fn cross_module_generic_defaults_rebuild_paths_for_the_emitting_module() {
     ),
     SourceFile::new(
       "schema.graphqlx",
-      "use ^::app::sub::{Container, Choice, Color}\n\
-       input Root {\n\
-         c: Container = { child: {}, choice: { fallback: 2 } }\n\
-         pick: Choice<Color> = { fallback: 3 }\n\
+      "input Root {\n\
+         c: sub::Container = { child: {}, choice: { fallback: 2 } }\n\
+         pick: sub::Choice<sub::Color> = { fallback: 3 }\n\
        }\n",
     ),
   ]);

@@ -217,11 +217,12 @@ fn mutually_recursive_generic_one_of_enums_are_rejected_and_well_founded_chain_p
     bad_out.diagnostics()
   );
 
-  // When B<U> has a direct non-recursive variant using U, both A<T> and B<U> are well-founded.
+  // When B<U> has a direct non-recursive variant using U without bounding U on `Nullness`,
+  // both A<T> and B<U> are well-founded across the mutual recursion.
   let good = analyze(&[(
     "schema.graphqlx",
     "input A<T> @oneOf { b: B<T>  x: Int }\n\
-     input B<U> @oneOf { a: A<U>  val: U }\n",
+     input B<U> @oneOf { a: A<U>  vals: [U] }\n",
   )]);
   let good_out = generate(&good, &waive_query_root());
   assert!(
