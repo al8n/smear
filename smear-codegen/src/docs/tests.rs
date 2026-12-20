@@ -1,4 +1,4 @@
-use super::rustdoc;
+use super::{inline_code_span, rustdoc};
 
 #[test]
 fn an_untagged_fence_is_tagged_text() {
@@ -262,4 +262,85 @@ fn deeply_nested_and_unmatched_brackets_rewrite_iteratively_in_linear_time() {
   let url_out = rustdoc(&trailing_parens_url);
   assert_eq!(url_out.len(), 1);
   assert!(url_out[0].starts_with("<https://example.com/>"));
+}
+
+#[test]
+fn heading_followed_by_indented_code_and_entity_decoded_fence_tags_are_retagged() {
+  // Indented code immediately after a heading is a code block, not a paragraph continuation.
+  assert_eq!(
+    rustdoc("# Heading\n    fn not_valid() {"),
+    ["# Heading", "```text", "fn not_valid() {", "```"]
+  );
+  // Thematic breaks and setext headings also end paragraphs.
+  assert_eq!(
+    rustdoc("---\n    let x = ;"),
+    ["---", "```text", "let x = ;", "```"]
+  );
+  // Entity-encoded and backslash-escaped fence tags decode to `rust` under CommonMark/rustdoc.
+  for tag in ["r&#117;st", "&#x72;ust", "r\\ust", "{.rust}"] {
+    let input = format!("```{tag}\nfn not_valid() {{\n```");
+    assert_eq!(
+      rustdoc(&input),
+      ["```text", "fn not_valid() {", "```"],
+      "encoded tag `{tag}` must be retagged `text`"
+    );
+  }
+}
+
+#[test]
+fn nested_brackets_inside_external_link_labels_escape_both_sides() {
+  assert_eq!(
+    rustdoc("[see [high risk]](https://example.org)"),
+    ["[see \\[high risk\\]](https://example.org)"]
+  );
+  assert_eq!(
+    rustdoc("[see [a] and [b]](https://example.org)"),
+    ["[see \\[a\\] and \\[b\\]](https://example.org)"]
+  );
+  // Already-escaped brackets stay single-escaped.
+  assert_eq!(
+    rustdoc("[see \\[ok\\]](https://example.org)"),
+    ["[see \\[ok\\]](https://example.org)"]
+  );
+}
+
+#[test]
+fn nested_lists_with_blank_lines_do_not_amplify_whitespace() {
+  const N: usize = 500;
+  let mut input = String::new();
+  for _ in 0..N {
+    input.push_str("- ");
+  }
+  input.push_str("    fn first(\n");
+  for _ in 0..N {
+    input.push('\n');
+  }
+  for _ in 0..(2 * N + 4) {
+    input.push(' ');
+  }
+  input.push_str("fn second(");
+
+  let out = rustdoc(&input);
+  let total_bytes: usize = out.iter().map(|line| line.len() + 1).sum();
+  assert!(
+    total_bytes <= input.len() * 4,
+    "expected linear output size, got {total_bytes} bytes for {} byte input",
+    input.len()
+  );
+  assert!(out[0].ends_with("```text"), "{}", out[0]);
+  assert!(out.last().is_some_and(|line| line.ends_with("```")));
+}
+
+#[test]
+fn inline_code_span_neutralizes_newlines_and_backticks() {
+  assert_eq!(inline_code_span("10"), "`10`");
+  assert_eq!(inline_code_span("`a`"), "`` `a` ``");
+  let multiline = "\"\"\"\n```rust\ncompile_error!(\"boom\");\n```\n\"\"\"";
+  let encoded = inline_code_span(multiline);
+  assert!(!encoded.contains('\n'), "{encoded}");
+  assert!(!encoded.contains('\r'), "{encoded}");
+  assert!(
+    encoded.starts_with("````") && encoded.ends_with("````"),
+    "{encoded}"
+  );
 }
