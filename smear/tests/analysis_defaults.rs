@@ -2235,10 +2235,14 @@ fn interface_default_cycle_through_list_field_has_no_default() {
       !model.ty(field_ty(model, "Query", "a")).has_default(),
       "{text}"
     );
-    assert!(
-      !model.ty(field_ty(model, "A", "xs")).has_default(),
-      "{text}"
-    );
+    // List types always have a default (`[]`, D6), while their element `I!` does not.
+    let xs_ty = field_ty(model, "A", "xs");
+    assert!(model.ty(xs_ty).has_default(), "{text}");
+    let mut elem = xs_ty;
+    while let TyKind::List(inner) = model.ty(elem).kind() {
+      elem = inner;
+    }
+    assert!(!model.ty(elem).has_default(), "{text}");
   }
 }
 
@@ -2332,12 +2336,12 @@ fn derived_instantiation_through_open_typed_default() {
     "got: {diag}"
   );
 
-  // Growth through a typed default must be detected and bounded instead of looping.
+  // Growth through a typed default must be detected and bounded in D11 instead of looping.
   let growing = r#"
-    interface I { x: i32 }
+    interface I { x: id! }
     type Node<U = i32> implements I {
-      x: i32
-      next: I = Node<[U]> { x: 1, next: null }
+      x: id!
+      next: I = Node<[U]> { x: "a", next: null }
     }
     type Query {
       n: Node<i32>
@@ -2434,7 +2438,7 @@ fn nested_typed_ascription_and_expression_operand_validate_types_without_orphans
   assert_eq!(codes(&analysis), [GENERIC_ARITY, GENERIC_ARITY]);
 
   let bound_text = r#"
-    interface M {}
+    interface M @marker
     type Checked<T> = i32 where T: M
     type Query {
       a: i32 = i32(Checked<bool>(1))
@@ -2611,7 +2615,7 @@ fn bytes_list_resolves_open_typed_element_and_expression_under_env() {
   );
 
   let bad_bytes_typed = r#"
-    interface M {}
+    interface M @marker
     type ByteChecked<T> = u8 where T: M
     type Query {
       a: bytes = [u8<i32>(1)]
