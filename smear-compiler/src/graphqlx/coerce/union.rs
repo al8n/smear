@@ -235,12 +235,24 @@ pub(super) enum ConstUnionMatch {
   NoMatch,
 }
 
+/// How [`Coercion::eval_tree_to_const_val`] should evaluate the selected union member payload.
+pub(super) enum ConstEvalUnionTarget {
+  /// Evaluate the current node directly against `target_ty`.
+  Node,
+  /// Evaluate the current node directly as a custom-scalar (`Base::Kept`) literal after consuming
+  /// a `TypedObject` union, sub-union, or scalar head.
+  KeptLiteral,
+  /// Evaluate the inner node of a `RawKind::Typed` ascription with its non-null obligation.
+  TypedInner { node: u32, forbid_null: bool },
+  /// Evaluate the fields of a `RawKind::TypedObject` against input object `def`.
+  TypedObject { def: DefId, first: u32 },
+}
+
 /// Result of [`Coercion::pick_union_member_for_const_eval`].
 pub(super) struct ConstEvalUnionPick {
   pub(super) steps: Vec<VariantStep>,
   pub(super) target_ty: TyId,
-  pub(super) typed_inner: Option<(u32, bool)>,
-  pub(super) typed_obj: Option<(DefId, u32)>,
+  pub(super) target: ConstEvalUnionTarget,
 }
 
 impl Coercion<'_, '_, '_> {
@@ -704,7 +716,7 @@ impl Coercion<'_, '_, '_> {
                 let idx = c.index_of(const_def)?;
                 match c.entries[idx].state {
                   ConstState::Ready(v) => Some(c.vals[v as usize].kind),
-                  ConstState::Pending | ConstState::Cyclic => None,
+                  ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => None,
                 }
               });
               match kind {
@@ -5148,8 +5160,10 @@ impl Coercion<'_, '_, '_> {
           TypedTarget::ExactSelf => Some(ConstEvalUnionPick {
             steps: Vec::new(),
             target_ty: union_ty,
-            typed_inner: Some((node.saturating_add(1), self.builder.ty_non_null(t_ty))),
-            typed_obj: None,
+            target: ConstEvalUnionTarget::TypedInner {
+              node: node.saturating_add(1),
+              forbid_null: self.builder.ty_non_null(t_ty),
+            },
           }),
           TypedTarget::SubUnion(target) | TypedTarget::Leaf(target) => {
             let steps = self.unions.flattened[flat_idx].path(target);
@@ -5157,8 +5171,10 @@ impl Coercion<'_, '_, '_> {
             Some(ConstEvalUnionPick {
               steps,
               target_ty: nn,
-              typed_inner: Some((node.saturating_add(1), self.builder.ty_non_null(t_ty))),
-              typed_obj: None,
+              target: ConstEvalUnionTarget::TypedInner {
+                node: node.saturating_add(1),
+                forbid_null: self.builder.ty_non_null(t_ty),
+              },
             })
           }
           _ => None,
@@ -5192,15 +5208,16 @@ impl Coercion<'_, '_, '_> {
               Some(Base::Object(obj_def)) => Some(ConstEvalUnionPick {
                 steps,
                 target_ty: nn,
-                typed_inner: None,
-                typed_obj: Some((obj_def, first)),
+                target: ConstEvalUnionTarget::TypedObject {
+                  def: obj_def,
+                  first,
+                },
               }),
               Some(Base::Kept) if self.kept_block_node(node).is_none() => {
                 Some(ConstEvalUnionPick {
                   steps,
                   target_ty: nn,
-                  typed_inner: None,
-                  typed_obj: None,
+                  target: ConstEvalUnionTarget::KeptLiteral,
                 })
               }
               _ => None,
@@ -5223,14 +5240,15 @@ impl Coercion<'_, '_, '_> {
             } => Ok(Some(ConstEvalUnionPick {
               steps,
               target_ty: obj_ty,
-              typed_inner: None,
-              typed_obj: Some((obj_def, first)),
+              target: ConstEvalUnionTarget::TypedObject {
+                def: obj_def,
+                first,
+              },
             })),
             UnionObjectMatch::Kept { steps, leaf_ty } => Ok(Some(ConstEvalUnionPick {
               steps,
               target_ty: leaf_ty,
-              typed_inner: None,
-              typed_obj: None,
+              target: ConstEvalUnionTarget::KeptLiteral,
             })),
             UnionObjectMatch::Ambiguous { .. } | UnionObjectMatch::NoMatch { .. } => Ok(None),
           },
@@ -5255,8 +5273,10 @@ impl Coercion<'_, '_, '_> {
                 Ok(Some(ConstEvalUnionPick {
                   steps,
                   target_ty: obj_ty,
-                  typed_inner: None,
-                  typed_obj: Some((obj_def, first)),
+                  target: ConstEvalUnionTarget::TypedObject {
+                    def: obj_def,
+                    first,
+                  },
                 }))
               }
               UnionObjectMatch::Kept {
@@ -5267,8 +5287,7 @@ impl Coercion<'_, '_, '_> {
                 Ok(Some(ConstEvalUnionPick {
                   steps,
                   target_ty: leaf_ty,
-                  typed_inner: None,
-                  typed_obj: None,
+                  target: ConstEvalUnionTarget::KeptLiteral,
                 }))
               }
               UnionObjectMatch::Ambiguous { .. } | UnionObjectMatch::NoMatch { .. } => Ok(None),
@@ -5293,8 +5312,7 @@ impl Coercion<'_, '_, '_> {
             return Ok(Some(ConstEvalUnionPick {
               steps: Vec::new(),
               target_ty: union_ty,
-              typed_inner: None,
-              typed_obj: None,
+              target: ConstEvalUnionTarget::Node,
             }));
           }
           if let Some(m) = self
@@ -5305,8 +5323,7 @@ impl Coercion<'_, '_, '_> {
             return Ok(Some(ConstEvalUnionPick {
               steps,
               target_ty: self.non_null_of_nullable(m.ty),
-              typed_inner: None,
-              typed_obj: None,
+              target: ConstEvalUnionTarget::Node,
             }));
           }
           let Some(root_val) = self.constants.as_ref().and_then(|c| {
@@ -5350,8 +5367,7 @@ impl Coercion<'_, '_, '_> {
             return Ok(Some(ConstEvalUnionPick {
               steps,
               target_ty: self.non_null_of_nullable(fits[0].ty),
-              typed_inner: None,
-              typed_obj: None,
+              target: ConstEvalUnionTarget::Node,
             }));
           }
           return Ok(None);
@@ -5379,8 +5395,7 @@ impl Coercion<'_, '_, '_> {
             return Ok(Some(ConstEvalUnionPick {
               steps,
               target_ty: self.non_null_of_nullable(leaf.ty),
-              typed_inner: None,
-              typed_obj: None,
+              target: ConstEvalUnionTarget::Node,
             }));
           }
           if enums.is_empty() && self.kept_block_node(node).is_none() {
@@ -5392,8 +5407,7 @@ impl Coercion<'_, '_, '_> {
               return Ok(Some(ConstEvalUnionPick {
                 steps,
                 target_ty: self.non_null_of_nullable(kept[0].ty),
-                typed_inner: None,
-                typed_obj: None,
+                target: ConstEvalUnionTarget::Node,
               }));
             }
           }
@@ -5408,8 +5422,7 @@ impl Coercion<'_, '_, '_> {
           return Ok(Some(ConstEvalUnionPick {
             steps,
             target_ty: self.non_null_of_nullable(leaf.ty),
-            typed_inner: None,
-            typed_obj: None,
+            target: ConstEvalUnionTarget::Node,
           }));
         }
         Ok(None)
@@ -5426,8 +5439,7 @@ impl Coercion<'_, '_, '_> {
           Ok(Some(ConstEvalUnionPick {
             steps,
             target_ty: self.non_null_of_nullable(matches[0].ty),
-            typed_inner: None,
-            typed_obj: None,
+            target: ConstEvalUnionTarget::Node,
           }))
         } else {
           Ok(None)
@@ -5470,8 +5482,7 @@ impl Coercion<'_, '_, '_> {
           Ok(Some(ConstEvalUnionPick {
             steps,
             target_ty: self.non_null_of_nullable(matches[0].ty),
-            typed_inner: None,
-            typed_obj: None,
+            target: ConstEvalUnionTarget::Node,
           }))
         } else {
           Ok(None)
@@ -5491,8 +5502,7 @@ impl Coercion<'_, '_, '_> {
           Ok(Some(ConstEvalUnionPick {
             steps,
             target_ty: self.non_null_of_nullable(matches[0].ty),
-            typed_inner: None,
-            typed_obj: None,
+            target: ConstEvalUnionTarget::Node,
           }))
         } else {
           Ok(None)

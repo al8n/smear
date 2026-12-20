@@ -1808,3 +1808,91 @@ fn r1_f10_typed_object_naming_nested_union_and_self_union() {
   let analysis = analyze_text(ambig);
   assert_eq!(codes(&analysis), [AMBIGUOUS_UNION]);
 }
+
+#[test]
+fn r2_f4_typed_subunion_and_self_object_kept_scalar_constant_copy() {
+  let src = r#"
+    scalar Meta
+    union Inner = Meta | u8
+    union Outer = Inner | bool
+    const C_SUB: [Outer] = [Inner { x: 1 }]
+    const C_SELF: [Outer] = [Outer { x: 2 }]
+    type Query {
+      a: [Outer] = C_SUB
+      b: [Outer] = C_SELF
+    }
+  "#;
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+  for field in ["a", "b"] {
+    let list_val = field_default_val(model, "Query", field);
+    let ValueKind::List(items) = model.value(list_val).kind() else {
+      panic!("expected list payload for {field}");
+    };
+    assert_eq!(items.len(), 1);
+    let (_, outer_idx, inner_var) = variant_of(model, items[0]);
+    assert_eq!(outer_idx, Some(0));
+    let (_, inner_idx, kept_val) = variant_of(model, inner_var.expect("inner variant"));
+    assert_eq!(inner_idx, Some(0));
+    assert!(
+      matches!(
+        model.value(kept_val.expect("kept literal")).kind(),
+        ValueKind::Literal(_)
+      ),
+      "expected kept literal payload for {field}"
+    );
+  }
+}
+
+#[test]
+fn r2_f12_mixed_union_skips_open_non_union_leaves() {
+  // Open non-union leaves (`Box<T>`, `[Box<T>]`) name a type parameter and do not trigger
+  // definition-time `mixed-union` alongside closed input members.
+  for ok_src in [
+    r#"
+      type Box<T> { v: T }
+      input In { n: i32 }
+      union Choice<T> = Box<T> | In
+      type Query { ok: i32 }
+    "#,
+    r#"
+      type Box<T> { v: T }
+      input In { n: i32 }
+      union Choice<T> = [Box<T>] | In
+      type Query { ok: i32 }
+    "#,
+    r#"
+      type Box<T> { v: T }
+      input In { n: i32 }
+      union Inner<X> = X | i32
+      union Choice<T> = Inner<Box<T>> | In
+      type Query { ok: i32 }
+    "#,
+  ] {
+    let analysis = analyze_text(ok_src);
+    assert!(analysis.is_ok(), "{ok_src}: {:?}", analysis.diagnostics());
+  }
+
+  // Closed output leaves reachable through open nested unions or relay slots still trigger
+  // definition-time `mixed-union` alongside closed input members.
+  for bad_src in [
+    r#"
+      type Out { x: i32 }
+      input In { n: i32 }
+      union Inner<T> = Out | T
+      union Bad<T> = Inner<T> | In
+      type Query { ok: i32 }
+    "#,
+    r#"
+      type Out { x: i32 }
+      input In { n: i32 }
+      union Relay<A, B> = A | B
+      union Bad<T> = Relay<Out, T> | In
+      type Query { ok: i32 }
+    "#,
+  ] {
+    let analysis = analyze_text(bad_src);
+    assert_eq!(codes(&analysis), [MIXED_UNION], "{bad_src}");
+  }
+}

@@ -61,7 +61,8 @@ use super::{
   number::{self, ExactFloat},
   range_help, unbuilt_count,
   union::{
-    ConstPlanKey, ConstUnionMatch, ConstUnionPick, FlatMember, TypedTarget, UnionObjectMatch,
+    ConstEvalUnionTarget, ConstPlanKey, ConstUnionMatch, ConstUnionPick, FlatMember, TypedTarget,
+    UnionObjectMatch,
   },
 };
 
@@ -2042,71 +2043,97 @@ impl Coercion<'_, '_, '_> {
                 });
                 step_union_ty = step.member_ty;
               }
-              if let Some((obj_def, first)) = picked.typed_obj {
-                let obj_key = Some(self.nullable_ty(picked.target_ty));
-                self.eval_const_object(
-                  node,
-                  obj_def,
+              match picked.target {
+                ConstEvalUnionTarget::TypedObject {
+                  def: obj_def,
                   first,
-                  Some(picked.target_ty),
-                  obj_key,
-                  tree,
-                  env,
-                  at,
-                  charged,
-                  &mut stack,
-                  &mut results,
-                  &mut obj_entries,
-                )?;
-              } else if let Some((inner_node, inner_forbid_null)) = picked.typed_inner {
-                stack.push(EvalTask::Node {
-                  node: inner_node,
-                  ty: Some(picked.target_ty),
-                  tree,
-                  env,
-                  forbid_null: if exact_self {
-                    forbid_null || inner_forbid_null
-                  } else {
-                    inner_forbid_null
-                  },
-                });
-              } else if let RawKind::Path(row) = raw.kind
-                && let ConstantLookup::Found(target_def) = self.lookup_constant(row, tree)
-              {
-                let evaluated =
-                  self.eval_const_ref_to_val(at, row, target_def, picked.target_ty, charged)?;
-                if exact_self
-                  && forbid_null
-                  && matches!(
-                    self
-                      .constants
-                      .as_ref()
-                      .and_then(|c| c.vals.get(evaluated.0 as usize))
-                      .map(|v| v.kind),
-                    Some(ConstValKind::Null)
-                  )
-                {
-                  let val = self.try_push_const_val(
+                } => {
+                  let obj_key = Some(self.nullable_ty(picked.target_ty));
+                  self.eval_const_object(
+                    node,
+                    obj_def,
+                    first,
+                    Some(picked.target_ty),
+                    obj_key,
+                    tree,
+                    env,
                     at,
-                    ty_key,
-                    1,
-                    false,
-                    None,
-                    ConstValKind::Unresolved,
+                    charged,
+                    &mut stack,
+                    &mut results,
+                    &mut obj_entries,
+                  )?;
+                }
+                ConstEvalUnionTarget::KeptLiteral => {
+                  let leaf_key = Some(self.nullable_ty(picked.target_ty));
+                  let evaluated = self.eval_leaf_to_const_val(
+                    node,
+                    tree,
+                    Some(picked.target_ty),
+                    leaf_key,
+                    Base::Kept,
+                    at,
+                    env,
                     charged,
                   )?;
-                  results.push((val, None));
-                } else {
                   results.push(evaluated);
                 }
-              } else {
-                stack.push(EvalTask::Node {
-                  node,
-                  ty: Some(picked.target_ty),
-                  tree,
-                  env,
-                  forbid_null: exact_self && forbid_null,
-                });
+                ConstEvalUnionTarget::TypedInner {
+                  node: inner_node,
+                  forbid_null: inner_forbid_null,
+                } => {
+                  stack.push(EvalTask::Node {
+                    node: inner_node,
+                    ty: Some(picked.target_ty),
+                    tree,
+                    env,
+                    forbid_null: if exact_self {
+                      forbid_null || inner_forbid_null
+                    } else {
+                      inner_forbid_null
+                    },
+                  });
+                }
+                ConstEvalUnionTarget::Node => {
+                  if let RawKind::Path(row) = raw.kind
+                    && let ConstantLookup::Found(target_def) = self.lookup_constant(row, tree)
+                  {
+                    let evaluated =
+                      self.eval_const_ref_to_val(at, row, target_def, picked.target_ty, charged)?;
+                    if exact_self
+                      && forbid_null
+                      && matches!(
+                        self
+                          .constants
+                          .as_ref()
+                          .and_then(|c| c.vals.get(evaluated.0 as usize))
+                          .map(|v| v.kind),
+                        Some(ConstValKind::Null)
+                      )
+                    {
+                      let val = self.try_push_const_val(
+                        at,
+                        ty_key,
+                        1,
+                        false,
+                        None,
+                        ConstValKind::Unresolved,
+                        charged,
+                      )?;
+                      results.push((val, None));
+                    } else {
+                      results.push(evaluated);
+                    }
+                  } else {
+                    stack.push(EvalTask::Node {
+                      node,
+                      ty: Some(picked.target_ty),
+                      tree,
+                      env,
+                      forbid_null: exact_self && forbid_null,
+                    });
+                  }
+                }
               }
             } else {
               let val = self.try_push_const_val(

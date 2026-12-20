@@ -187,8 +187,14 @@ impl Visitor for UnionMembers {
         {
           continue;
         }
-        let not_input = !self.fits.fits(model, ty, Class::Input);
-        let not_output = !self.fits.fits(model, ty, Class::Output);
+        let (not_input, not_output) = if model.ty(ty).is_closed() {
+          (
+            !self.fits.fits(model, ty, Class::Input),
+            !self.fits.fits(model, ty, Class::Output),
+          )
+        } else {
+          self.open_member_closed_sides(model, ty)
+        };
         match (not_input, not_output) {
           (false, false) => {}
           (true, false) => match first {
@@ -381,6 +387,118 @@ impl Visitor for UnionMembers {
 }
 
 impl UnionMembers {
+  /// Returns `(has_output_only, has_input_only)` across all closed flattened members reachable
+  /// from an open member `root`, descending through open non-cyclic unions while skipping
+  /// parameter-dependent non-union leaves (such as `T` or `Box<T>`) per §4.7.
+  fn open_member_closed_sides(&mut self, model: &Model, root: TyId) -> (bool, bool) {
+    let Self { cyclic, fits, .. } = self;
+    let mut has_output_only = false;
+    let mut has_input_only = false;
+    let mut seen_closed: BTreeSet<TyId> = BTreeSet::new();
+    let mut seen_open_unions: BTreeSet<TyId> = BTreeSet::new();
+
+    enum Work {
+      Closed(TyId),
+      OpenUnion { def: DefId, args: Vec<Option<TyId>> },
+    }
+
+    let mut stack: Vec<Work> = Vec::new();
+    let enqueue = |ty: TyId,
+                   env_def: Option<DefId>,
+                   env_args: &[Option<TyId>],
+                   stack: &mut Vec<Work>,
+                   seen_closed: &mut BTreeSet<TyId>,
+                   seen_open_unions: &mut BTreeSet<TyId>| {
+      let resolved = match model.ty(ty).kind() {
+        TyKind::Param(param) if Some(param.def()) == env_def => {
+          match env_args.get(param.index() as usize).copied().flatten() {
+            Some(bound) => bound,
+            None => return,
+          }
+        }
+        _ => ty,
+      };
+      let info = model.ty(resolved);
+      if info.is_closed() {
+        if let TyKind::Named(NamedTy { def: target, .. }) = info.kind()
+          && cyclic.contains(&target)
+        {
+          return;
+        }
+        if seen_closed.insert(resolved) {
+          stack.push(Work::Closed(resolved));
+        }
+        return;
+      }
+      if let TyKind::Named(NamedTy { def: u_def, args }) = info.kind()
+        && model.def(u_def).kind() == DefKind::Union
+        && !cyclic.contains(&u_def)
+        && seen_open_unions.insert(resolved)
+      {
+        let mapped: Vec<Option<TyId>> = args
+          .iter()
+          .map(|&arg| match model.ty(arg).kind() {
+            TyKind::Param(param) if Some(param.def()) == env_def => {
+              env_args.get(param.index() as usize).copied().flatten()
+            }
+            _ if model.ty(arg).is_closed() => Some(arg),
+            TyKind::Named(NamedTy { def: arg_def, .. })
+              if model.def(arg_def).kind() == DefKind::Union && !cyclic.contains(&arg_def) =>
+            {
+              Some(arg)
+            }
+            _ => None,
+          })
+          .collect();
+        stack.push(Work::OpenUnion {
+          def: u_def,
+          args: mapped,
+        });
+      }
+    };
+
+    enqueue(
+      root,
+      None,
+      &[],
+      &mut stack,
+      &mut seen_closed,
+      &mut seen_open_unions,
+    );
+
+    while let Some(item) = stack.pop() {
+      match item {
+        Work::Closed(ty) => {
+          has_output_only |= !fits.fits(model, ty, Class::Input);
+          has_input_only |= !fits.fits(model, ty, Class::Output);
+          if has_output_only && has_input_only {
+            break;
+          }
+        }
+        Work::OpenUnion { def: u_def, args } => {
+          for part in model.def(u_def).contributions() {
+            if part.has_errors() {
+              continue;
+            }
+            for &m in part.union_members() {
+              let m_ty = model.type_expr(m).ty();
+              enqueue(
+                m_ty,
+                Some(u_def),
+                &args,
+                &mut stack,
+                &mut seen_closed,
+                &mut seen_open_unions,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    (has_output_only, has_input_only)
+  }
+
   /// Finds every cyclic union membership SCC and the member that closes its shortest cycle back
   /// to the SCC's least union.
   fn find_cycles(&mut self, model: &Model) {
