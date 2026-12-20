@@ -49,7 +49,7 @@
 //! crate-private accessor, `Model::type_exprs`: every type occurrence of the model, whose types
 //! are what the program writes.
 
-use std::{collections::BTreeMap, format, string::String};
+use std::{collections::BTreeMap, format, string::String, vec::Vec};
 
 use tokora::diagnostic::{Code, Location};
 
@@ -118,6 +118,10 @@ pub(super) struct MemberTypeKind {
   /// Each type's own verdict, judged once: the first of its arguments that does not fit a place
   /// its slot stands in.
   verdicts: BTreeMap<TyId, Option<Own>>,
+  /// Memoized base named definition under any number of list wrappers for expanded alias types.
+  base_named: BTreeMap<TyId, Option<DefId>>,
+  /// Scratch trail for memoizing shared list suffixes in `base_named`.
+  list_trail: Vec<TyId>,
   /// What each type's fills derive, judged once for each count of written arguments.
   derived: Derived<Own>,
 }
@@ -148,6 +152,8 @@ impl Visitor for MemberTypeKind {
     self.positions = Positions::of(cx.model(), cx.sources());
     self.fits = Fits::default();
     self.verdicts = BTreeMap::new();
+    self.base_named = BTreeMap::new();
+    self.list_trail = Vec::new();
     self.derived = Derived::default();
   }
 
@@ -192,14 +198,10 @@ impl Visitor for MemberTypeKind {
     let named_def = match base.kind() {
       TypeExprKind::Named(NamedTypeExpr { def, .. }) => def,
       TypeExprKind::Alias(_) => {
-        let mut expanded = base.ty();
-        while let TyKind::List(element) = model.ty(expanded).kind() {
-          expanded = element;
-        }
-        match model.ty(expanded).kind() {
-          TyKind::Named(NamedTy { def, .. }) => def,
-          TyKind::Param(_) | TyKind::Unresolved | TyKind::List(_) => return,
-        }
+        let Some(def) = self.peel_named(model, base.ty()) else {
+          return;
+        };
+        def
       }
       TypeExprKind::Param(_) | TypeExprKind::Unresolved | TypeExprKind::List(_) => return,
     };
@@ -379,6 +381,34 @@ impl Visitor for MemberTypeKind {
 }
 
 impl MemberTypeKind {
+  /// The named definition `root` names under any number of list wrappers, memoizing every visited
+  /// list suffix in `self.base_named` so shared list alias chains are walked once.
+  fn peel_named(&mut self, model: &Model, root: TyId) -> Option<DefId> {
+    if let Some(&known) = self.base_named.get(&root) {
+      return known;
+    }
+    self.list_trail.clear();
+    let mut cur = root;
+    let answer = loop {
+      if let Some(&known) = self.base_named.get(&cur) {
+        break known;
+      }
+      match model.ty(cur).kind() {
+        TyKind::List(element) => {
+          self.list_trail.push(cur);
+          cur = element;
+        }
+        TyKind::Named(NamedTy { def, .. }) => break Some(def),
+        TyKind::Param(_) | TyKind::Unresolved => break None,
+      }
+    };
+    for &visited in &self.list_trail {
+      self.base_named.insert(visited, answer);
+    }
+    self.base_named.insert(root, answer);
+    answer
+  }
+
   /// Judges a constant's type against [`Class::Input`], reporting
   /// [`DiagnosticKind::ConstantTypeNotInputType`] when its base or a collection argument is not an
   /// input type.
@@ -391,14 +421,10 @@ impl MemberTypeKind {
     let named_def = match base.kind() {
       TypeExprKind::Named(NamedTypeExpr { def, .. }) => def,
       TypeExprKind::Alias(_) => {
-        let mut expanded = base.ty();
-        while let TyKind::List(element) = model.ty(expanded).kind() {
-          expanded = element;
-        }
-        match model.ty(expanded).kind() {
-          TyKind::Named(NamedTy { def, .. }) => def,
-          TyKind::Param(_) | TyKind::Unresolved | TyKind::List(_) => return,
-        }
+        let Some(def) = self.peel_named(model, base.ty()) else {
+          return;
+        };
+        def
       }
       TypeExprKind::Param(_) | TypeExprKind::Unresolved | TypeExprKind::List(_) => return,
     };

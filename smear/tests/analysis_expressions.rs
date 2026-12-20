@@ -16,7 +16,7 @@ use smear::{
     Analysis, BinaryOp, Cx, DefId, Diagnostic, DiagnosticKind, Expr, IntegerArithmetic,
     IntegerProvider, Layout, Limits, LiteralKind, Model, Namespace, Options, Package, PackageId,
     Packages, PathRoot, SourceFile, SourceId, Tier, UnaryOp, ValueId, ValueKind, Visitor, analyze,
-    visit,
+    test_support, visit,
   },
   diagnostic::{Diagnose, Location},
   lexer::tokora::SimpleSpan,
@@ -33,6 +33,7 @@ const CONST_CYCLE: &str = DiagnosticKind::ConstantCycle.code().as_str();
 const WIDTH: &str = DiagnosticKind::WidthOverflow.code().as_str();
 const ZERO: &str = DiagnosticKind::NonZeroZero.code().as_str();
 const COLLECTION: &str = DiagnosticKind::CollectionLiteral.code().as_str();
+const AMBIGUOUS_GLOB: &str = DiagnosticKind::AmbiguousGlob.code().as_str();
 const LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
 
 fn analyze_text(text: &str) -> Analysis {
@@ -892,11 +893,59 @@ fn exact_operators_shift_amounts_nonzero_and_literal_codes() {
   let r = analyze_text("const X: u8 = const { 1 << 2u8 }\ntype Query { ok: Int }\n");
   assert_eq!(codes(&r), [INVALID_OP]);
 
-  let r = analyze_text("const X: u8 = const { 1 << -1 }\ntype Query { ok: Int }\n");
-  assert_eq!(codes(&r), [WIDTH]);
+  // Negative or oversized shift amounts report `shift-out-of-range` at the shift operator with
+  // both operand labels (§5.3, DC18).
+  for mode in [
+    IntegerArithmetic::FinalValue,
+    IntegerArithmetic::EveryStep,
+    IntegerArithmetic::Rust,
+  ] {
+    let opts = Options::new().with_integer_arithmetic(mode);
+    for (src, op) in [
+      (
+        "const X: u8 = const { 1 << -1 }\ntype Query { ok: Int }\n",
+        "<<",
+      ),
+      (
+        "const X: u8 = const { 1 >> -1 }\ntype Query { ok: Int }\n",
+        ">>",
+      ),
+      (
+        "const NEG: i8 = -1\nconst X: u8 = const { 1 << NEG }\ntype Query { ok: Int }\n",
+        "<<",
+      ),
+      (
+        "const X: u8 = const { 1 << 5000000000 }\ntype Query { ok: Int }\n",
+        "<<",
+      ),
+      (
+        "const X: u8 = const { 1 << 99999999999999999999999999999999 }\ntype Query { ok: Int }\n",
+        "<<",
+      ),
+    ] {
+      let r = analyze_opts(src, &Limits::new(), &opts);
+      assert_eq!(codes(&r), [SHIFT_RANGE], "{mode:?}: {src}");
+      let diag = reported(&r)[0];
+      assert_eq!(diag.primary(), at(schema_file(&r), src, op, 0));
+      assert!(
+        diag.labels() >= 2,
+        "{mode:?}: expected both operand labels: {diag:#?}"
+      );
+    }
+  }
 
   let r = analyze_text("const X: u8 = const { 1 << (1 - 2) }\ntype Query { ok: Int }\n");
-  assert_eq!(codes(&r), [ARITH_OVERFLOW]);
+  assert_eq!(codes(&r), [SHIFT_RANGE]);
+  assert_eq!(
+    reported(&r)[0].primary(),
+    at(
+      schema_file(&r),
+      "const X: u8 = const { 1 << (1 - 2) }\ntype Query { ok: Int }\n",
+      "<<",
+      0
+    )
+  );
+  assert!(reported(&r)[0].labels() >= 2);
 
   // Division and remainder by zero.
   for src in [
@@ -1859,4 +1908,105 @@ fn all_four_expression_codes_are_live_and_silent_beside_unresolved_type() {
   let beside = "const X: Missing = const { 1 / 0 }\ntype Query { ok: Int }\n";
   let found = codes(&analyze_text(beside));
   assert_eq!(found, ["smear::schema::undefined-type"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 17. Codex R1 regressions (ambiguity in nonmaterializing/generic blocks, generic bytes
+//     storage, nested blocks in custom scalars, wide Rust shift planning)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn ambiguous_glob_in_nonmaterializing_and_generic_blocks_reports() {
+  // Two glob-imported modules supplying `K` must report `ambiguous-glob` even inside a bytes
+  // list expression or a generic input default (never silently succeed).
+  let src = "\
+    mod a { const K: u8 = 1 }\n\
+    mod b { const K: u8 = 2 }\n\
+    use a::*\n\
+    use b::*\n\
+    const BAD_EXPR: bytes = [const { K + 1 }]\n\
+    const BAD_DIRECT: bytes = [K]\n\
+    input G<T> { x: T = const { K + 1 } }\n\
+    type Query { ok(g: G<u8>): Int }\n";
+  let r = analyze_text(src);
+  let found = codes(&r);
+  assert!(
+    found.iter().filter(|&&c| c == AMBIGUOUS_GLOB).count() >= 3,
+    "expected ambiguous-glob for all three sites, got {found:?}"
+  );
+}
+
+#[test]
+fn generic_instantiation_judgment_does_not_bloat_model_magnitudes() {
+  // Judging generic defaults carrying a 1 KiB `bytes` string, a `b"..."` prefixed byte string,
+  // an expression-bearing `bytes` list, and a `String`-to-`bytes` constant copy across many
+  // distinct wrapper instantiations must not append duplicate bytes to `model.magnitudes`.
+  let payload = "a".repeat(1024);
+  let mut src = format!(
+    "const BIG_STR: String = \"{payload}\"\n\
+     input Inner<A = bytes, B = bytes, C = bytes, D = bytes> {{\n\
+       plain: A = \"{payload}\"\n\
+       prefixed: B = const {{ b\"{payload}\" }}\n\
+       expr_bytes: C = [const {{ 1 + 2 }}, const {{ 3 + 4 }}]\n\
+       from_str: D = BIG_STR\n\
+     }}\n\
+     input Wrap<Tag, X> {{\n\
+       tag: Tag\n\
+       inner: Inner<X, X, X, X>\n\
+     }}\n\
+     type Query {{\n"
+  );
+  for i in 0..32 {
+    let _ = writeln!(src, "  g{i}(v: Wrap<S{i}, bytes>): Int");
+  }
+  src.push_str("}\n");
+  for i in 0..32 {
+    let _ = writeln!(src, "scalar S{i}");
+  }
+  let r = analyze_text(&src);
+  assert!(clean(&r), "{:#?}", r.diagnostics());
+  assert_eq!(
+    test_support::magnitudes_len(r.model()),
+    0,
+    "generic instantiation judgment must not retain byte payloads in model.magnitudes"
+  );
+}
+
+#[test]
+fn custom_scalar_refuses_nested_const_block_in_all_contexts() {
+  for src in [
+    "scalar Json\nconst META: Json = { n: const { 1 / 0 } }\ntype Query { ok: Int }\n",
+    "scalar Json\nconst META: Json = [const { 1 + 1 }]\ntype Query { ok: Int }\n",
+    "scalar Json\ninput I { j: Json = { n: const { 1 + 2 } } }\ntype Query { ok: Int }\n",
+    "scalar Json\ninput G<T> { j: T = { n: const { 1 + 2 } } }\ntype Query { ok(g: G<Json>): Int }\n",
+  ] {
+    let r = analyze_text(src);
+    let found = codes(&r);
+    assert!(
+      found.contains(&INVALID_OP) || found.contains(&DEFAULT),
+      "nested const block in custom scalar must be refused: {src} -> {found:?}"
+    );
+    assert!(
+      !clean(&r),
+      "nested const block in custom scalar must not pass cleanly: {src}"
+    );
+  }
+}
+
+#[test]
+fn wide_rust_shift_chain_scales_with_actual_limbs() {
+  // 256 chained `1 << 0` operations at `u65536` under `IntegerArithmetic::Rust` have 1-limb
+  // operands and 1-limb results, so 256 * 3 = 768 steps must suffice and run fast.
+  let mut expr = String::from("1");
+  for _ in 0..256 {
+    expr.push_str(" << 0");
+  }
+  let src = format!("const X: u65536 = const {{ {expr} }}\ntype Query {{ ok: Int }}\n");
+  let opts = Options::new().with_integer_arithmetic(IntegerArithmetic::Rust);
+  let r = analyze_wide(&src, &Limits::new().with_max_expression_steps(768), &opts);
+  assert!(clean(&r), "{:#?}", r.diagnostics());
+  assert_eq!(read_int_u128(r.model(), const_value(r.model(), "X")), 1);
+
+  let capped = analyze_wide(&src, &Limits::new().with_max_expression_steps(767), &opts);
+  assert_eq!(codes(&capped), [LIMIT]);
 }

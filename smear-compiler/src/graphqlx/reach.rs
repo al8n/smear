@@ -105,6 +105,8 @@ impl Reach {
     let mut edges: Vec<(u32, u32)> = Vec::new();
     let mut seeds: Vec<(u32, MemberId)> = Vec::new();
     let mut stack: Vec<TyId> = Vec::new();
+    let mut type_ref_lists: BTreeMap<TyId, bool> = BTreeMap::new();
+    let mut peel_trail: Vec<TyId> = Vec::new();
     let first = dense(containers.len());
     let node_of = |types: &mut BTreeMap<TyId, u32>, stack: &mut Vec<TyId>, ty: TyId| -> u32 {
       if let Some(node) = types.get(&ty) {
@@ -126,7 +128,8 @@ impl Reach {
               continue;
             };
             let ty = model.type_expr(occurrence).ty();
-            if !seeded && holds_type_ref(model, ty, type_ref) {
+            if !seeded && holds_type_ref(model, ty, type_ref, &mut type_ref_lists, &mut peel_trail)
+            {
               seeds.push((node, field));
               seeded = true;
             }
@@ -324,14 +327,32 @@ impl Reach {
   }
 }
 
-/// Whether `ty`, of `model`, is, under lists alone, `type_ref`.
-fn holds_type_ref(model: &Model, ty: TyId, type_ref: DefId) -> bool {
-  let mut ty = ty;
-  loop {
-    match model.ty(ty).kind() {
-      TyKind::List(element) => ty = element,
-      TyKind::Named(NamedTy { def, .. }) => return def == type_ref,
-      TyKind::Param(_) | TyKind::Unresolved => return false,
+/// Whether `ty`, of `model`, is, under lists alone, `type_ref`, memoizing every visited list
+/// suffix in `cache` so shared list chains are walked once.
+fn holds_type_ref(
+  model: &Model,
+  ty: TyId,
+  type_ref: DefId,
+  cache: &mut BTreeMap<TyId, bool>,
+  trail: &mut Vec<TyId>,
+) -> bool {
+  trail.clear();
+  let mut cur = ty;
+  let answer = loop {
+    if let Some(&known) = cache.get(&cur) {
+      break known;
     }
+    match model.ty(cur).kind() {
+      TyKind::List(element) => {
+        trail.push(cur);
+        cur = element;
+      }
+      TyKind::Named(NamedTy { def, .. }) => break def == type_ref,
+      TyKind::Param(_) | TyKind::Unresolved => break false,
+    }
+  };
+  for &visited in trail.iter() {
+    cache.insert(visited, answer);
   }
+  answer
 }

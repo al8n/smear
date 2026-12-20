@@ -31,8 +31,9 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Base, CloseVariantTask, Coercion, Count, FloatBase, Making, Mode, Refused, Site, Task, Why,
-  constant::{ConstState, ConstValKind},
+  Base, Budget, CloseVariantTask, Coercion, Count, FloatBase, Making, Mode, NullForbid, Refused,
+  Site, Task, Why,
+  constant::{ConstState, ConstValKind, NullableTy, PlanStop},
   defaults::{DefaultNode, MissingDefaultHit},
   typed::HeadProbe,
   unbuilt_count,
@@ -234,9 +235,13 @@ pub(super) enum ConstUnionMatch {
   NoMatch,
 }
 
-/// Result of [`Coercion::pick_union_member_for_const_eval`]:
-/// `(variant_steps, target_ty, typed_inner_node, typed_object_target)`.
-pub(super) type ConstEvalUnionPick = (Vec<VariantStep>, TyId, Option<u32>, Option<(DefId, u32)>);
+/// Result of [`Coercion::pick_union_member_for_const_eval`].
+pub(super) struct ConstEvalUnionPick {
+  pub(super) steps: Vec<VariantStep>,
+  pub(super) target_ty: TyId,
+  pub(super) typed_inner: Option<(u32, bool)>,
+  pub(super) typed_obj: Option<(DefId, u32)>,
+}
 
 impl Coercion<'_, '_, '_> {
   /// Whether `def` is a union definition lying on a membership cycle (directly or relayed through
@@ -1303,7 +1308,7 @@ impl Coercion<'_, '_, '_> {
                   if let Some(Shape::Named(d)) = self.builder.ty_shape(nn) {
                     match self.base(d, nn, leans) {
                       Some(Base::Object(_)) => true,
-                      Some(Base::Kept) => !self.raw.in_block(node),
+                      Some(Base::Kept) => self.kept_block_node(node).is_none(),
                       _ => false,
                     }
                   } else {
@@ -1314,7 +1319,7 @@ impl Coercion<'_, '_, '_> {
                 TypedTarget::ExactSelf => matches!(
                   self.match_object_against_union(
                     ty,
-                    self.raw.in_block(node),
+                    self.kept_block_node(node).is_some(),
                     leans,
                     charged,
                     library
@@ -1324,7 +1329,7 @@ impl Coercion<'_, '_, '_> {
                 TypedTarget::SubUnion(sub) => matches!(
                   self.match_object_against_union(
                     sub.ty,
-                    self.raw.in_block(node),
+                    self.kept_block_node(node).is_some(),
                     leans,
                     charged,
                     library
@@ -1426,7 +1431,7 @@ impl Coercion<'_, '_, '_> {
                 last_ok = false;
                 continue;
               }
-              if allow_coerce && !self.raw.in_block(node) {
+              if allow_coerce && self.kept_block_node(node).is_none() {
                 let kept = self.kept_scalar_leaves(sub_flat_idx, charged)?;
                 last_ok = kept.len() == 1;
               } else {
@@ -1512,7 +1517,7 @@ impl Coercion<'_, '_, '_> {
             last_ok = if let Some(Shape::Named(d)) = self.builder.ty_shape(ty) {
               match self.base(d, ty, leans) {
                 Some(Base::Object(_)) => true,
-                Some(Base::Kept) => !self.raw.in_block(node),
+                Some(Base::Kept) => self.kept_block_node(node).is_none(),
                 _ => false,
               }
             } else {
@@ -1564,8 +1569,22 @@ impl Coercion<'_, '_, '_> {
           last_ok = false;
           continue;
         };
-        let plan =
-          self.plan_const_copy_with_mode(root_val, ty, tree.source, charged, true, leans, true)?;
+        let row_limit = charged.then(|| (self.values.max(), u32::MAX));
+        let plan = self
+          .plan_const_copy_with_mode(
+            root_val,
+            ty,
+            tree.source,
+            row_limit,
+            charged,
+            true,
+            leans,
+            true,
+          )
+          .map_err(|stop| match stop {
+            PlanStop::Budget(_) => Stop::Steps,
+            PlanStop::Built(limit) => Stop::Built(limit),
+          })?;
         last_ok = plan.fits;
         continue;
       }
@@ -1773,7 +1792,7 @@ impl Coercion<'_, '_, '_> {
       }
       (Base::Bytes, RawKind::String) if allow_coerce => true,
       // RN2: custom scalar takes any literal outside a block, and none inside one.
-      (Base::Kept, _) if allow_coerce && !self.raw.in_block(node) => true,
+      (Base::Kept, _) if allow_coerce && self.kept_block_node(node).is_none() => true,
       _ => false,
     }
   }
@@ -1827,6 +1846,7 @@ impl Coercion<'_, '_, '_> {
       mode,
       typed: outer_typed,
       typed_span,
+      null_forbid,
       ..
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
@@ -1865,7 +1885,31 @@ impl Coercion<'_, '_, '_> {
           mode,
         );
       } else {
-        self.builder.set_null(id);
+        match null_forbid {
+          NullForbid::Allow => self.builder.set_null(id),
+          NullForbid::NonNull => {
+            self.refuse(
+              Refused {
+                node,
+                why: Why::Null,
+              },
+              tree,
+              Some(union_ty),
+              mode,
+            );
+          }
+          NullForbid::OneOf(def) => {
+            self.refuse(
+              Refused {
+                node,
+                why: Why::OneOfNull(def),
+              },
+              tree,
+              Some(union_ty),
+              mode,
+            );
+          }
+        }
       }
       return;
     }
@@ -2007,6 +2051,7 @@ impl Coercion<'_, '_, '_> {
       env,
       typed: outer_typed,
       typed_span,
+      null_forbid,
       ..
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
@@ -2057,6 +2102,9 @@ impl Coercion<'_, '_, '_> {
       return;
     };
     if !self.builder.ty_closed(t_ty) {
+      if mode.written() && outer_typed.is_some() {
+        let _ = self.judge_raw_type_unretained(raw_type, tree, None);
+      }
       self.tree_saw_open_typed = true;
       let id = self.push(at, mode, node);
       self.builder.set_value_ty(id, union_ty);
@@ -2086,23 +2134,15 @@ impl Coercion<'_, '_, '_> {
       };
     match target {
       TypedTarget::ExactSelf => {
-        if self.builder.ty_non_null(t_ty) && matches!(self.kind(inner), RawKind::Null) {
-          let id = self.push(at, mode, node);
-          self.builder.set_value_ty(id, union_ty);
-          if let Some(te) = row_te {
-            self.builder.set_value_typed(id, te);
-          }
-          self.refuse(
-            Refused {
-              node: inner,
-              why: Why::Null,
-            },
-            tree,
-            Some(union_ty),
-            mode,
-          );
-          return;
+        if mode.written() && outer_typed.is_some() {
+          let _ = self.judge_raw_type_unretained(raw_type, tree, None);
         }
+        let next_forbid =
+          if self.builder.ty_non_null(t_ty) && matches!(null_forbid, NullForbid::Allow) {
+            NullForbid::NonNull
+          } else {
+            null_forbid
+          };
         self.stack.push(Task::Make(Making {
           node: inner,
           ty: Some(union_ty),
@@ -2111,6 +2151,7 @@ impl Coercion<'_, '_, '_> {
           env,
           typed: row_te,
           typed_span: Some(span),
+          null_forbid: next_forbid,
         }));
       }
       TypedTarget::SubUnion(target) | TypedTarget::Leaf(target) => {
@@ -2148,6 +2189,7 @@ impl Coercion<'_, '_, '_> {
           env,
           typed: inner_te,
           typed_span: None,
+          null_forbid: NullForbid::Allow,
         }));
       }
       TypedTarget::Interface {
@@ -2198,6 +2240,7 @@ impl Coercion<'_, '_, '_> {
           env,
           typed: inner_te,
           typed_span: None,
+          null_forbid: NullForbid::Allow,
         }));
       }
       TypedTarget::AmbiguousInterfaces(ifaces) => {
@@ -2338,6 +2381,9 @@ impl Coercion<'_, '_, '_> {
       return;
     };
     if !self.builder.ty_closed(t_ty) {
+      if mode.written() && outer_typed.is_some() {
+        let _ = self.judge_raw_type_unretained(raw_type, tree, None);
+      }
       self.tree_saw_open_typed = true;
       let id = self.push(at, mode, node);
       self.builder.set_value_ty(id, union_ty);
@@ -2427,13 +2473,14 @@ impl Coercion<'_, '_, '_> {
                 env,
                 typed: None,
                 typed_span: None,
+                null_forbid: NullForbid::Allow,
               },
               obj_def,
               first,
             );
           }
           Some(Base::Kept) => {
-            if self.raw.in_block(node) {
+            if let Some(block_node) = self.kept_block_node(node) {
               let id = self.push(at, mode, node);
               self.builder.set_value_ty(id, union_ty);
               if let Some(te) = row_te {
@@ -2441,7 +2488,7 @@ impl Coercion<'_, '_, '_> {
               }
               self.refuse(
                 Refused {
-                  node,
+                  node: block_node,
                   why: Why::BlockForKept,
                 },
                 tree,
@@ -2553,6 +2600,7 @@ impl Coercion<'_, '_, '_> {
             env,
             typed: None,
             typed_span: None,
+            null_forbid: NullForbid::Allow,
           },
           obj_def,
           first,
@@ -2566,7 +2614,7 @@ impl Coercion<'_, '_, '_> {
         };
         let matched = match self.match_object_against_union(
           target_union,
-          self.raw.in_block(node),
+          self.kept_block_node(node).is_some(),
           mode.leans(),
           charged,
           library,
@@ -2631,6 +2679,7 @@ impl Coercion<'_, '_, '_> {
                 env,
                 typed: None,
                 typed_span: None,
+                null_forbid: NullForbid::Allow,
               },
               obj_def,
               first,
@@ -2951,7 +3000,7 @@ impl Coercion<'_, '_, '_> {
         let inner_id = self.push(Location::new(source, raw.span), mode, node);
         self.builder.set_value_ty(inner_id, leaf_nn);
         self.path(inner_id, raw.kind);
-        match self.leaf(Some(inner_id), node, tree, Base::Enum(enum_def)) {
+        match self.leaf(Some(inner_id), node, tree, Base::Enum(enum_def), env, false) {
           Ok(ident) => {
             if let Some(last) = self.idents.last_mut() {
               last.ident = ident;
@@ -2978,7 +3027,7 @@ impl Coercion<'_, '_, '_> {
 
       // Neither enum nor (in leaning position) member matched at Step 2: try Step 3 custom scalar
       // outside a block (RN2).
-      if !self.raw.in_block(node) {
+      if self.kept_block_node(node).is_none() {
         let kept = match self.kept_scalar_leaves(flat_idx, charged) {
           Ok(kept) => kept,
           Err(stop) => {
@@ -3080,7 +3129,7 @@ impl Coercion<'_, '_, '_> {
         let inner_id = self.push(Location::new(source, raw.span), mode, node);
         self.builder.set_value_ty(inner_id, leaf_nn);
         self.path(inner_id, raw.kind);
-        match self.leaf(Some(inner_id), node, tree, Base::Enum(enum_def)) {
+        match self.leaf(Some(inner_id), node, tree, Base::Enum(enum_def), env, false) {
           Ok(ident) => {
             if let Some(last) = self.idents.last_mut() {
               last.ident = ident;
@@ -3457,10 +3506,17 @@ impl Coercion<'_, '_, '_> {
         }
         let leaf = self.unions.flattened[flat_idx].leaves[i];
         let leaf_nn = self.non_null_of_nullable(leaf.ty);
+        let row_limit = charge_try.then(|| {
+          (
+            self.values.left().saturating_add(1),
+            self.raw.budget.left().saturating_add(1),
+          )
+        });
         match self.plan_const_copy_with_mode(
           root_val,
           leaf_nn,
           source,
+          row_limit,
           charge_try,
           true,
           mode.leans(),
@@ -3477,8 +3533,14 @@ impl Coercion<'_, '_, '_> {
             self.path(id, raw.kind);
             self.builder.set_value_expr(id, const_expr);
             if mode.written() {
-              let message = self.stopped(stop, "this constant's value takes");
-              self.limit(at, stop, message);
+              match stop {
+                PlanStop::Budget(budget) => self.report_const_copy_limit(at, budget),
+                PlanStop::Built(limit) => {
+                  let s = Stop::Built(limit);
+                  let message = self.stopped(s, "this constant's value takes");
+                  self.limit(at, s, message);
+                }
+              }
             }
             return;
           }
@@ -3519,11 +3581,19 @@ impl Coercion<'_, '_, '_> {
     let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(target);
     let target_nn = self.non_null_of_nullable(target.ty);
     // Plan constant copy before emitting any Variant row so combined budget failures stay atomic.
+    let enforce_written_budget = mode.written() && !library;
+    let row_limit = enforce_written_budget.then(|| {
+      (
+        self.values.left().saturating_add(1),
+        self.raw.budget.left().saturating_add(1),
+      )
+    });
     let plan = match self.plan_const_copy_with_mode(
       root_val,
       target_nn,
       source,
-      false,
+      row_limit,
+      enforce_written_budget,
       false,
       mode.leans(),
       true,
@@ -3538,8 +3608,14 @@ impl Coercion<'_, '_, '_> {
         self.path(id, raw.kind);
         self.builder.set_value_expr(id, const_expr);
         if mode.written() {
-          let message = self.stopped(stop, "this constant's value takes");
-          self.limit(at, stop, message);
+          match stop {
+            PlanStop::Budget(budget) => self.report_const_copy_limit(at, budget),
+            PlanStop::Built(limit) => {
+              let s = Stop::Built(limit);
+              let message = self.stopped(s, "this constant's value takes");
+              self.limit(at, s, message);
+            }
+          }
         }
         return;
       }
@@ -3604,6 +3680,7 @@ impl Coercion<'_, '_, '_> {
         ty: Some(target_nn),
         typed: None,
         typed_span: None,
+        null_forbid: NullForbid::Allow,
         ..making
       },
       row,
@@ -3731,6 +3808,7 @@ impl Coercion<'_, '_, '_> {
           ty: Some(leaf_nn),
           typed: None,
           typed_span: None,
+          null_forbid: NullForbid::Allow,
           ..making
         },
         base,
@@ -3836,7 +3914,7 @@ impl Coercion<'_, '_, '_> {
           }
         }
       }
-      if !self.raw.in_block(node) {
+      if self.kept_block_node(node).is_none() {
         match self.kept_scalar_leaves(flat_idx, charge_try) {
           Ok(kept) => matches.extend(kept),
           Err(stop) => {
@@ -3893,6 +3971,7 @@ impl Coercion<'_, '_, '_> {
           env,
           typed: None,
           typed_span: None,
+          null_forbid: NullForbid::Allow,
         }));
       }
       0 => {
@@ -4055,6 +4134,7 @@ impl Coercion<'_, '_, '_> {
       env,
       typed: None,
       typed_span: None,
+      null_forbid: NullForbid::Allow,
     }));
   }
 
@@ -4092,6 +4172,7 @@ impl Coercion<'_, '_, '_> {
     charged: bool,
     judged: bool,
     leans: bool,
+    forbid_null: bool,
     root_default: Option<DefaultNode>,
   ) -> Result<(), Count> {
     let Some(frame) = self.frames.last().copied() else {
@@ -4111,7 +4192,7 @@ impl Coercion<'_, '_, '_> {
     }
     if matches!(raw.kind, RawKind::Null) {
       self.add_rows(1, charged)?;
-      if judged && self.builder.ty_non_null(union_ty) {
+      if judged && (forbid_null || self.builder.ty_non_null(union_ty)) {
         self.misfit();
       }
       return Ok(());
@@ -4147,18 +4228,12 @@ impl Coercion<'_, '_, '_> {
           .map_err(unbuilt_count)?
         {
           TypedTarget::ExactSelf => {
-            if self.builder.ty_non_null(t_ty) && matches!(self.kind(inner), RawKind::Null) {
-              self.add_rows(1, charged)?;
-              if judged {
-                self.misfit();
-              }
-              return Ok(());
-            }
             self.counting.push(super::Counted::Node(super::NodeCount {
               node: inner,
               ty: Some(union_ty),
               slot: None,
               paid: false,
+              forbid_null: forbid_null || self.builder.ty_non_null(t_ty),
             }));
           }
           TypedTarget::SubUnion(target) | TypedTarget::Leaf(target) => {
@@ -4169,6 +4244,7 @@ impl Coercion<'_, '_, '_> {
               ty: Some(target_nn),
               slot: None,
               paid: false,
+              forbid_null: false,
             }));
           }
           TypedTarget::Interface {
@@ -4182,6 +4258,7 @@ impl Coercion<'_, '_, '_> {
               ty: Some(non_null_impl),
               slot: None,
               paid: false,
+              forbid_null: false,
             }));
           }
           TypedTarget::AmbiguousInterfaces(_) | TypedTarget::NoMatch => {
@@ -4239,7 +4316,7 @@ impl Coercion<'_, '_, '_> {
                   );
                 }
                 Some(Base::Kept) => {
-                  if self.raw.in_block(node) {
+                  if self.kept_block_node(node).is_some() {
                     self.add_rows(1, charged)?;
                     if judged {
                       self.misfit();
@@ -4285,7 +4362,7 @@ impl Coercion<'_, '_, '_> {
             match self
               .match_object_against_union(
                 target_union,
-                self.raw.in_block(node),
+                self.kept_block_node(node).is_some(),
                 leans,
                 charged,
                 library,
@@ -4337,7 +4414,15 @@ impl Coercion<'_, '_, '_> {
           match self.lookup_constant(row, tree) {
             ConstantLookup::Found(const_def) => {
               return self.count_union_constant(
-                row, union_ty, flat_idx, tree, const_def, charged, judged, leans,
+                row,
+                union_ty,
+                flat_idx,
+                tree,
+                const_def,
+                charged,
+                judged,
+                leans,
+                forbid_null,
               );
             }
             ConstantLookup::Ambiguous(ambig) => {
@@ -4418,7 +4503,7 @@ impl Coercion<'_, '_, '_> {
             }
             return Ok(());
           }
-          if !self.raw.in_block(node) {
+          if self.kept_block_node(node).is_none() {
             let kept = self
               .kept_scalar_leaves(flat_idx, charged)
               .map_err(unbuilt_count)?;
@@ -4536,7 +4621,7 @@ impl Coercion<'_, '_, '_> {
               matches.push(*leaf);
             }
           }
-          if !self.raw.in_block(node) {
+          if self.kept_block_node(node).is_none() {
             matches.extend(
               self
                 .kept_scalar_leaves(flat_idx, charged)
@@ -4553,6 +4638,7 @@ impl Coercion<'_, '_, '_> {
             ty: Some(leaf_nn),
             slot: None,
             paid: true,
+            forbid_null: false,
           }));
         } else {
           self.add_rows(1, charged)?;
@@ -4579,6 +4665,7 @@ impl Coercion<'_, '_, '_> {
             ty: Some(leaf_nn),
             slot: None,
             paid: true,
+            forbid_null: false,
           }));
         } else {
           self.add_rows(1, charged)?;
@@ -4675,6 +4762,7 @@ impl Coercion<'_, '_, '_> {
     charged: bool,
     judged: bool,
     leans: bool,
+    forbid_null: bool,
   ) -> Result<(), Count> {
     if self
       .constant_enum_collision(row, union_ty, charged, !charged)
@@ -4712,11 +4800,22 @@ impl Coercion<'_, '_, '_> {
       return Ok(());
     };
     if self.same_nullable(const_ty, union_ty) {
-      return self.count_constant_use(row, union_ty, tree, const_def, None, charged, judged, leans);
+      return self.count_constant_use(
+        row,
+        union_ty,
+        tree,
+        const_def,
+        None,
+        charged,
+        judged,
+        leans,
+        forbid_null,
+      );
     }
     let step2_match = self
       .find_const_ty_member(flat_idx, const_ty, charged)
       .map_err(unbuilt_count)?;
+    let row_limit = charged.then(|| (self.values.max(), u32::MAX));
     let chosen: Option<FlatMember> = if let Some(m) = step2_match {
       Some(m)
     } else {
@@ -4729,8 +4828,20 @@ impl Coercion<'_, '_, '_> {
         let leaf = self.unions.flattened[flat_idx].leaves[i];
         let leaf_nn = self.non_null_of_nullable(leaf.ty);
         let plan = self
-          .plan_const_copy_with_mode(root_val, leaf_nn, tree.source, charged, true, leans, true)
-          .map_err(unbuilt_count)?;
+          .plan_const_copy_with_mode(
+            root_val,
+            leaf_nn,
+            tree.source,
+            row_limit,
+            charged,
+            true,
+            leans,
+            true,
+          )
+          .map_err(|stop| match stop {
+            PlanStop::Budget(_) => Count::Past,
+            PlanStop::Built(limit) => unbuilt_count(Stop::Built(limit)),
+          })?;
         if plan.fits {
           fits.push(leaf);
         }
@@ -4750,12 +4861,16 @@ impl Coercion<'_, '_, '_> {
         root_val,
         target_nn,
         tree.source,
-        charged,
+        row_limit,
+        judged && charged,
         judged,
         leans,
         true,
       )
-      .map_err(unbuilt_count)?;
+      .map_err(|stop| match stop {
+        PlanStop::Budget(_) => Count::Past,
+        PlanStop::Built(limit) => unbuilt_count(Stop::Built(limit)),
+      })?;
     self.add_rows(target.path_len.saturating_add(plan.total_rows), charged)?;
     if judged && !plan.fits {
       self.misfit();
@@ -4832,8 +4947,9 @@ impl Coercion<'_, '_, '_> {
     source: u32,
     charged: bool,
     leans: bool,
-  ) -> Result<ConstUnionMatch, Stop> {
-    let kind = self.constants.as_ref().expect("constants").vals[val_idx as usize].kind;
+  ) -> Result<ConstUnionMatch, PlanStop> {
+    let cur_cval = self.constants.as_ref().expect("constants").vals[val_idx as usize];
+    let kind = cur_cval.kind;
     if matches!(kind, ConstValKind::Null | ConstValKind::Unresolved) {
       return Ok(ConstUnionMatch::NoMatch);
     }
@@ -4841,6 +4957,77 @@ impl Coercion<'_, '_, '_> {
       return Ok(ConstUnionMatch::NoMatch);
     };
     let union_nullable = self.nullable(union_ty, u_def);
+    if let ConstValKind::Variant {
+      member,
+      index,
+      inner,
+    } = kind
+    {
+      if cur_cval.ty == Some(NullableTy::Named(union_nullable)) {
+        return Ok(ConstUnionMatch::AlreadyVariant {
+          member,
+          index,
+          inner,
+        });
+      }
+      let pick = match self
+        .unions
+        .const_union_picks
+        .get(&(val_idx, union_nullable, leans))
+        .copied()
+      {
+        Some(pick) => pick,
+        None => {
+          let library = source < self.supplied;
+          let Some(flat_idx) =
+            self
+              .flat_union(union_nullable, charged, library)
+              .map_err(|stop| match stop {
+                Stop::Steps => PlanStop::Budget(Budget::Steps),
+                Stop::Built(limit) => PlanStop::Built(limit),
+              })?
+          else {
+            return Ok(ConstUnionMatch::NoMatch);
+          };
+          let pick = self
+            .match_const_variant_to_union(
+              union_nullable,
+              flat_idx,
+              member,
+              index,
+              inner,
+              charged,
+              library,
+            )
+            .map_err(|stop| match stop {
+              Stop::Steps => PlanStop::Budget(Budget::Steps),
+              Stop::Built(limit) => PlanStop::Built(limit),
+            })?;
+          self
+            .unions
+            .const_union_picks
+            .insert((val_idx, union_nullable, leans), pick);
+          pick
+        }
+      };
+      return Ok(match pick {
+        ConstUnionPick::AlreadyVariant {
+          member,
+          index,
+          inner,
+        } => ConstUnionMatch::AlreadyVariant {
+          member,
+          index,
+          inner,
+        },
+        ConstUnionPick::Wrapped { flat_idx, member } => ConstUnionMatch::Wrapped {
+          steps: self.unions.flattened[flat_idx].path(member),
+          member_ty: member.ty,
+        },
+        ConstUnionPick::Ambiguous => ConstUnionMatch::Ambiguous,
+        ConstUnionPick::NoMatch => ConstUnionMatch::NoMatch,
+      });
+    }
     let pick = match self
       .unions
       .const_union_picks
@@ -4853,6 +5040,7 @@ impl Coercion<'_, '_, '_> {
           val_idx,
           union_nullable,
           source,
+          None,
           charged,
           true,
           leans,
@@ -4912,7 +5100,9 @@ impl Coercion<'_, '_, '_> {
         matches!(self.base(def, leaf_ty, leans), Some(Base::Float(_)))
       }
       (Some(Shape::Named(def)), ConstValKind::Enum { def: edef, .. }) => def == edef,
-      (Some(Shape::Named(def)), ConstValKind::Literal { def: ldef, .. }) => def == ldef,
+      (Some(Shape::Named(_)), ConstValKind::Literal { ty: lty, .. }) => {
+        self.same_nullable(lty, leaf_ty)
+      }
       (Some(Shape::Named(def)), ConstValKind::Object { def: odef, .. }) => def == odef,
       _ => false,
     }
@@ -4920,78 +5110,141 @@ impl Coercion<'_, '_, '_> {
 
   /// Helper for `coerce/constant.rs` pre-pass `eval_tree_to_const_val`: resolves which flattened
   /// member `node` selects in closed input union `union_ty`, charging the shared step budget and
-  /// returning `(steps, target_ty, is_typed_inner, is_typed_object_first)`.
+  /// returning the selected variant chain and inner target.
   pub(super) fn pick_union_member_for_const_eval(
     &mut self,
     node: u32,
     union_ty: TyId,
     tree: RawTree,
-  ) -> Option<ConstEvalUnionPick> {
-    let raw = self.raw.nodes.get(node as usize).copied()?;
-    let library = tree.source < self.supplied;
-    let charged = !library;
-    let flat_idx = self.flat_union(union_ty, charged, library).ok()??;
+    env: Option<(TyId, DefId)>,
+    charged: bool,
+  ) -> Result<Option<ConstEvalUnionPick>, PlanStop> {
+    let map_stop = |stop: Stop| match stop {
+      Stop::Steps => PlanStop::Budget(Budget::Steps),
+      Stop::Built(limit) => PlanStop::Built(limit),
+    };
+    let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+      return Ok(None);
+    };
+    let library = !charged;
+    let Some(flat_idx) = self
+      .flat_union(union_ty, charged, library)
+      .map_err(map_stop)?
+    else {
+      return Ok(None);
+    };
     match raw.kind {
       RawKind::Typed(raw_type) => {
-        let t_ty = self
-          .resolve_raw_type_silent(raw_type, tree, None, library)
-          .ok()??;
-        match self
+        let Some(t_ty) = self
+          .resolve_raw_type_silent(raw_type, tree, env, library)
+          .map_err(map_stop)?
+        else {
+          return Ok(None);
+        };
+        let target = self
           .match_typed_against_union(t_ty, union_ty, flat_idx, false, charged)
-          .ok()?
-        {
-          TypedTarget::ExactSelf => {
-            Some((Vec::new(), union_ty, Some(node.saturating_add(1)), None))
-          }
+          .map_err(map_stop)?;
+        Ok(match target {
+          TypedTarget::ExactSelf => Some(ConstEvalUnionPick {
+            steps: Vec::new(),
+            target_ty: union_ty,
+            typed_inner: Some((node.saturating_add(1), self.builder.ty_non_null(t_ty))),
+            typed_obj: None,
+          }),
           TypedTarget::SubUnion(target) | TypedTarget::Leaf(target) => {
             let steps = self.unions.flattened[flat_idx].path(target);
             let nn = self.non_null_of_nullable(target.ty);
-            Some((steps, nn, Some(node.saturating_add(1)), None))
+            Some(ConstEvalUnionPick {
+              steps,
+              target_ty: nn,
+              typed_inner: Some((node.saturating_add(1), self.builder.ty_non_null(t_ty))),
+              typed_obj: None,
+            })
           }
           _ => None,
-        }
+        })
       }
       RawKind::TypedObject(idx) => {
-        let RawTypedObject {
+        let Some(RawTypedObject {
           ty: raw_type,
           fields: first,
-        } = self.raw.typed_objects.get(idx as usize).copied()?;
-        let t_ty = self
-          .resolve_raw_type_silent(raw_type, tree, None, library)
-          .ok()??;
-        match self
+        }) = self.raw.typed_objects.get(idx as usize).copied()
+        else {
+          return Ok(None);
+        };
+        let Some(t_ty) = self
+          .resolve_raw_type_silent(raw_type, tree, env, library)
+          .map_err(map_stop)?
+        else {
+          return Ok(None);
+        };
+        let target = self
           .match_typed_against_union(t_ty, union_ty, flat_idx, false, charged)
-          .ok()?
-        {
+          .map_err(map_stop)?;
+        match target {
           TypedTarget::Leaf(leaf) => {
             let nn = self.non_null_of_nullable(leaf.ty);
-            let Shape::Named(leaf_def) = self.builder.ty_shape(nn)? else {
-              return None;
+            let Some(Shape::Named(leaf_def)) = self.builder.ty_shape(nn) else {
+              return Ok(None);
             };
             let steps = self.unions.flattened[flat_idx].path(leaf);
-            match self.base(leaf_def, nn, false) {
-              Some(Base::Object(obj_def)) => Some((steps, nn, None, Some((obj_def, first)))),
-              Some(Base::Kept) if !self.raw.in_block(node) => Some((steps, nn, None, None)),
+            Ok(match self.base(leaf_def, nn, false) {
+              Some(Base::Object(obj_def)) => Some(ConstEvalUnionPick {
+                steps,
+                target_ty: nn,
+                typed_inner: None,
+                typed_obj: Some((obj_def, first)),
+              }),
+              Some(Base::Kept) if self.kept_block_node(node).is_none() => {
+                Some(ConstEvalUnionPick {
+                  steps,
+                  target_ty: nn,
+                  typed_inner: None,
+                  typed_obj: None,
+                })
+              }
               _ => None,
-            }
+            })
           }
           TypedTarget::ExactSelf => match self
-            .match_object_against_union(union_ty, self.raw.in_block(node), false, charged, library)
-            .ok()?
+            .match_object_against_union(
+              union_ty,
+              self.kept_block_node(node).is_some(),
+              false,
+              charged,
+              library,
+            )
+            .map_err(map_stop)?
           {
             UnionObjectMatch::Object {
               steps,
               obj_def,
               obj_ty,
-            } => Some((steps, obj_ty, None, Some((obj_def, first)))),
-            UnionObjectMatch::Kept { steps, leaf_ty } => Some((steps, leaf_ty, None, None)),
-            UnionObjectMatch::Ambiguous { .. } | UnionObjectMatch::NoMatch { .. } => None,
+            } => Ok(Some(ConstEvalUnionPick {
+              steps,
+              target_ty: obj_ty,
+              typed_inner: None,
+              typed_obj: Some((obj_def, first)),
+            })),
+            UnionObjectMatch::Kept { steps, leaf_ty } => Ok(Some(ConstEvalUnionPick {
+              steps,
+              target_ty: leaf_ty,
+              typed_inner: None,
+              typed_obj: None,
+            })),
+            UnionObjectMatch::Ambiguous { .. } | UnionObjectMatch::NoMatch { .. } => Ok(None),
           },
           TypedTarget::SubUnion(sub) => {
             let mut steps = self.unions.flattened[flat_idx].path(sub);
             match self
-              .match_object_against_union(sub.ty, self.raw.in_block(node), false, charged, library)
-              .ok()?
+              .match_object_against_union(
+                sub.ty,
+                self.kept_block_node(node).is_some(),
+                false,
+                charged,
+                library,
+              )
+              .map_err(map_stop)?
             {
               UnionObjectMatch::Object {
                 steps: inner_steps,
@@ -4999,42 +5252,64 @@ impl Coercion<'_, '_, '_> {
                 obj_ty,
               } => {
                 steps.extend(inner_steps);
-                Some((steps, obj_ty, None, Some((obj_def, first))))
+                Ok(Some(ConstEvalUnionPick {
+                  steps,
+                  target_ty: obj_ty,
+                  typed_inner: None,
+                  typed_obj: Some((obj_def, first)),
+                }))
               }
               UnionObjectMatch::Kept {
                 steps: inner_steps,
                 leaf_ty,
               } => {
                 steps.extend(inner_steps);
-                Some((steps, leaf_ty, None, None))
+                Ok(Some(ConstEvalUnionPick {
+                  steps,
+                  target_ty: leaf_ty,
+                  typed_inner: None,
+                  typed_obj: None,
+                }))
               }
-              UnionObjectMatch::Ambiguous { .. } | UnionObjectMatch::NoMatch { .. } => None,
+              UnionObjectMatch::Ambiguous { .. } | UnionObjectMatch::NoMatch { .. } => Ok(None),
             }
           }
-          _ => None,
+          _ => Ok(None),
         }
       }
       RawKind::Path(row) => {
         if let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree) {
           if self
             .constant_enum_collision(row, union_ty, charged, library)
-            .ok()?
+            .map_err(map_stop)?
             .is_some()
           {
-            return None;
+            return Ok(None);
           }
-          let const_ty = self.constant_type(const_def)?;
+          let Some(const_ty) = self.constant_type(const_def) else {
+            return Ok(None);
+          };
           if self.same_nullable(const_ty, union_ty) {
-            return Some((Vec::new(), union_ty, None, None));
+            return Ok(Some(ConstEvalUnionPick {
+              steps: Vec::new(),
+              target_ty: union_ty,
+              typed_inner: None,
+              typed_obj: None,
+            }));
           }
           if let Some(m) = self
             .find_const_ty_member(flat_idx, const_ty, charged)
-            .ok()?
+            .map_err(map_stop)?
           {
             let steps = self.unions.flattened[flat_idx].path(m);
-            return Some((steps, self.non_null_of_nullable(m.ty), None, None));
+            return Ok(Some(ConstEvalUnionPick {
+              steps,
+              target_ty: self.non_null_of_nullable(m.ty),
+              typed_inner: None,
+              typed_obj: None,
+            }));
           }
-          let root_val = self.constants.as_ref().and_then(|c| {
+          let Some(root_val) = self.constants.as_ref().and_then(|c| {
             let idx = c.index_of(const_def)?;
             match c.entries[idx].state {
               ConstState::Ready(v)
@@ -5044,30 +5319,49 @@ impl Coercion<'_, '_, '_> {
               }
               _ => None,
             }
-          })?;
+          }) else {
+            return Ok(None);
+          };
           let leaf_len = self.unions.flattened[flat_idx].leaves.len();
           let mut fits: Vec<FlatMember> = Vec::new();
+          let row_limit = charged.then(|| (self.values.max(), u32::MAX));
           for i in 0..leaf_len {
             if charged && !self.charge(1) {
-              return None;
+              return Err(PlanStop::Budget(Budget::Steps));
             }
             let leaf = self.unions.flattened[flat_idx].leaves[i];
             let nn = self.non_null_of_nullable(leaf.ty);
-            let plan = self
-              .plan_const_copy_with_mode(root_val, nn, tree.source, charged, true, false, true)
-              .ok()?;
+            let plan = self.plan_const_copy_with_mode(
+              root_val,
+              nn,
+              tree.source,
+              row_limit,
+              charged,
+              true,
+              false,
+              true,
+            )?;
             if plan.fits {
               fits.push(leaf);
             }
           }
           if fits.len() == 1 {
             let steps = self.unions.flattened[flat_idx].path(fits[0]);
-            return Some((steps, self.non_null_of_nullable(fits[0].ty), None, None));
+            return Ok(Some(ConstEvalUnionPick {
+              steps,
+              target_ty: self.non_null_of_nullable(fits[0].ty),
+              typed_inner: None,
+              typed_obj: None,
+            }));
           }
-          return None;
+          return Ok(None);
         }
-        let path = self.raw.paths.get(row as usize).copied()?;
-        path.written?;
+        let Some(path) = self.raw.paths.get(row as usize).copied() else {
+          return Ok(None);
+        };
+        if path.written.is_none() {
+          return Ok(None);
+        }
         let (is_bare, first_sym) = {
           let segments = self.raw.path_segments(path);
           (
@@ -5076,51 +5370,79 @@ impl Coercion<'_, '_, '_> {
           )
         };
         if is_bare && let Some(sym) = first_sym {
-          let enums = self.find_bare_enum_leaves(flat_idx, sym, charged).ok()?;
+          let enums = self
+            .find_bare_enum_leaves(flat_idx, sym, charged)
+            .map_err(map_stop)?;
           if enums.len() == 1 {
             let (leaf, _) = enums[0];
             let steps = self.unions.flattened[flat_idx].path(leaf);
-            return Some((steps, self.non_null_of_nullable(leaf.ty), None, None));
+            return Ok(Some(ConstEvalUnionPick {
+              steps,
+              target_ty: self.non_null_of_nullable(leaf.ty),
+              typed_inner: None,
+              typed_obj: None,
+            }));
           }
-          if enums.is_empty() && !self.raw.in_block(node) {
-            let kept = self.kept_scalar_leaves(flat_idx, charged).ok()?;
+          if enums.is_empty() && self.kept_block_node(node).is_none() {
+            let kept = self
+              .kept_scalar_leaves(flat_idx, charged)
+              .map_err(map_stop)?;
             if kept.len() == 1 {
               let steps = self.unions.flattened[flat_idx].path(kept[0]);
-              return Some((steps, self.non_null_of_nullable(kept[0].ty), None, None));
+              return Ok(Some(ConstEvalUnionPick {
+                steps,
+                target_ty: self.non_null_of_nullable(kept[0].ty),
+                typed_inner: None,
+                typed_obj: None,
+              }));
             }
           }
-          return None;
+          return Ok(None);
         }
         if let Some(enum_def) = self.resolve_prefix_enum_silent(path, tree)
-          && let Some(leaf) = self.find_enum_leaf(flat_idx, enum_def, charged).ok()?
+          && let Some(leaf) = self
+            .find_enum_leaf(flat_idx, enum_def, charged)
+            .map_err(map_stop)?
         {
           let steps = self.unions.flattened[flat_idx].path(leaf);
-          return Some((steps, self.non_null_of_nullable(leaf.ty), None, None));
+          return Ok(Some(ConstEvalUnionPick {
+            steps,
+            target_ty: self.non_null_of_nullable(leaf.ty),
+            typed_inner: None,
+            typed_obj: None,
+          }));
         }
-        None
+        Ok(None)
       }
       RawKind::Unary(_) | RawKind::Binary(_) => {
-        let scan = self.scan_expr_for_union(node, tree, None, charged).ok()?;
+        let scan = self
+          .scan_expr_for_union(node, tree, env, charged)
+          .map_err(map_stop)?;
         let matches = self
           .match_expr_leaves(flat_idx, scan, false, charged)
-          .ok()?;
+          .map_err(map_stop)?;
         if matches.len() == 1 {
           let steps = self.unions.flattened[flat_idx].path(matches[0]);
-          Some((steps, self.non_null_of_nullable(matches[0].ty), None, None))
+          Ok(Some(ConstEvalUnionPick {
+            steps,
+            target_ty: self.non_null_of_nullable(matches[0].ty),
+            typed_inner: None,
+            typed_obj: None,
+          }))
         } else {
-          None
+          Ok(None)
         }
       }
       RawKind::List | RawKind::Set | RawKind::Map => {
         let candidates = self
           .aggregate_candidate_leaves(flat_idx, raw.kind, false, charged)
-          .ok()?;
+          .map_err(map_stop)?;
         let mut matches: Vec<FlatMember> = Vec::new();
         for leaf in &candidates {
           let nn = self.non_null_of_nullable(leaf.ty);
           if self
-            .node_fits_member(node, nn, tree, None, false, false, charged)
-            .ok()?
+            .node_fits_member(node, nn, tree, env, false, false, charged)
+            .map_err(map_stop)?
           {
             matches.push(*leaf);
           }
@@ -5129,37 +5451,51 @@ impl Coercion<'_, '_, '_> {
           for leaf in &candidates {
             let nn = self.non_null_of_nullable(leaf.ty);
             if self
-              .node_fits_member(node, nn, tree, None, false, true, charged)
-              .ok()?
+              .node_fits_member(node, nn, tree, env, false, true, charged)
+              .map_err(map_stop)?
             {
               matches.push(*leaf);
             }
           }
-          if !self.raw.in_block(node) {
-            matches.extend(self.kept_scalar_leaves(flat_idx, charged).ok()?);
+          if self.kept_block_node(node).is_none() {
+            matches.extend(
+              self
+                .kept_scalar_leaves(flat_idx, charged)
+                .map_err(map_stop)?,
+            );
           }
         }
         if matches.len() == 1 {
           let steps = self.unions.flattened[flat_idx].path(matches[0]);
-          Some((steps, self.non_null_of_nullable(matches[0].ty), None, None))
+          Ok(Some(ConstEvalUnionPick {
+            steps,
+            target_ty: self.non_null_of_nullable(matches[0].ty),
+            typed_inner: None,
+            typed_obj: None,
+          }))
         } else {
-          None
+          Ok(None)
         }
       }
       _ => {
         let mut matches = self
           .leaf_matches_simple(node, raw.kind, flat_idx, tree, false, false, charged)
-          .ok()?;
+          .map_err(map_stop)?;
         if matches.is_empty() {
           matches = self
             .leaf_matches_simple(node, raw.kind, flat_idx, tree, false, true, charged)
-            .ok()?;
+            .map_err(map_stop)?;
         }
         if matches.len() == 1 {
           let steps = self.unions.flattened[flat_idx].path(matches[0]);
-          Some((steps, self.non_null_of_nullable(matches[0].ty), None, None))
+          Ok(Some(ConstEvalUnionPick {
+            steps,
+            target_ty: self.non_null_of_nullable(matches[0].ty),
+            typed_inner: None,
+            typed_obj: None,
+          }))
         } else {
-          None
+          Ok(None)
         }
       }
     }
@@ -5261,7 +5597,7 @@ impl Coercion<'_, '_, '_> {
       } => Ok(Some((obj_def, non_null_impl))),
       TypedTarget::ExactSelf => match self.match_object_against_union(
         cur_ty,
-        self.raw.in_block(raw_idx),
+        self.kept_block_node(raw_idx).is_some(),
         true,
         charged,
         library,
@@ -5273,7 +5609,7 @@ impl Coercion<'_, '_, '_> {
       },
       TypedTarget::SubUnion(sub) => match self.match_object_against_union(
         sub.ty,
-        self.raw.in_block(raw_idx),
+        self.kept_block_node(raw_idx).is_some(),
         true,
         charged,
         library,
@@ -5305,7 +5641,7 @@ impl Coercion<'_, '_, '_> {
     match raw_kind {
       RawKind::Object(_) => match self.match_object_against_union(
         cur_ty,
-        self.raw.in_block(raw_idx),
+        self.kept_block_node(raw_idx).is_some(),
         true,
         charged,
         library,

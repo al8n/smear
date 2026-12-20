@@ -50,13 +50,14 @@ use crate::graphqlx::{
     AmbiguousConstant, ConstantLookup, ParamName, Position, Request, Resolved, Root, Segment,
     Wanted,
   },
-  types::Stop,
+  types::{Limit, Stop},
 };
 
 use super::{
   Base, Budget, Class, Coded, Coercion, Count, CountKey, DefaultedField, EnumAlias, FloatBase,
-  Held, ID_RANGE, Ident, Identity, ListLevels, Making, MapTypes, Mode, Next, ObjectClass, Range,
-  Refused, SchemaCode, SignedConversion, Why,
+  Held, ID_RANGE, Ident, Identity, ListLevels, Making, MapTypes, Mode, Next, NullForbid,
+  ObjectClass, Range, Refused, SchemaCode, SignedConversion, Site, Why,
+  expr::ConstExprOutcome,
   number::{self, ExactFloat},
   range_help, unbuilt_count,
   union::{
@@ -64,8 +65,28 @@ use super::{
   },
 };
 
+/// Sentinel `ConstVal` index pushed when an `EvalTask::Fill` detects a pure default cycle and
+/// skips evaluating that omitted field's default.
+const SKIPPED_FILL: u32 = u32::MAX;
+
 /// Maximum number of cycle labels attached to a single `constant-cycle` diagnostic.
 const MAX_CYCLE_LABELS: usize = 16;
+
+/// Canonical source record key for [`Constants::float_rows`] so aliases and structural copies
+/// sharing an integer or float row reuse one materialized `FloatRow`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FloatRowSrc {
+  IntRow(u32),
+  FloatRow(u32),
+}
+
+/// Canonical nullable type key for O(1) same-type sharing and coerced subtree caching.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum NullableTy {
+  Named(TyId),
+  List(TyId),
+  Other(TyId),
+}
 
 /// Constant evaluation state and flat value arena, allocated only when the program declares at
 /// least one constant.
@@ -80,10 +101,13 @@ pub(super) struct Constants {
   pairs: Vec<(u32, u32)>,
   /// Object entries for `Object` constant values, in member order.
   fields: Vec<ConstField>,
-  /// Cached float rows made when an integer or rounded float constant is used at `f32` or `f64`.
-  float_rows: BTreeMap<(u32, bool), u32>,
-  /// Cached byte strings made when a string constant is used at `bytes`.
-  string_bytes: BTreeMap<u32, Bytes>,
+  /// Cached coerced constant subtrees keyed by `(src_val_idx, canonical_nullable_dst_ty)`.
+  coerced: BTreeMap<(u32, NullableTy), (u32, Option<Ident>)>,
+  /// Cached float rows made when an integer or rounded float constant is used at `f32` or `f64`,
+  /// keyed by the canonical source row and target precision.
+  float_rows: BTreeMap<(FloatRowSrc, bool), u32>,
+  /// Cached byte strings made when a string constant is used at `bytes`, keyed by canonical `Text`.
+  string_bytes: BTreeMap<Text, Bytes>,
   /// Path rows for which `ambiguous-glob` has already been reported.
   ambiguous_reported: BTreeSet<u32>,
 }
@@ -103,6 +127,8 @@ pub(super) enum ConstState {
   Pending,
   /// Member of a cyclic constant SCC (`constant-cycle` already reported).
   Cyclic,
+  /// Pre-evaluation hit a resource limit (`resource-limit` already reported).
+  LimitExceeded,
   /// Evaluated into `Constants::vals[val]`.
   Ready(u32),
 }
@@ -112,6 +138,14 @@ pub(super) enum ConstState {
 pub(super) struct ConstVal {
   /// Location inside the constant's definition (used as the location of non-root copied rows).
   at: Location,
+  /// Canonical nullable type this `ConstVal` was evaluated at.
+  pub(super) ty: Option<NullableTy>,
+  /// Exact total `ValueId` rows this subtree emits at its evaluated type (saturating at `u32::MAX`).
+  rows: u32,
+  /// True iff no `Unresolved` node or skipped default appears anywhere in this subtree.
+  complete: bool,
+  /// Root identity when this `ConstVal` is a leaf with an identity.
+  ident: Option<Ident>,
   pub(super) kind: ConstValKind,
 }
 
@@ -140,7 +174,8 @@ pub(super) enum ConstValKind {
     member: MemberId,
   },
   Literal {
-    def: DefId,
+    /// Canonical nullable closed `TyId` of the custom scalar (including generic arguments).
+    ty: TyId,
     row: u32,
   },
   List {
@@ -197,38 +232,79 @@ enum EdgeKind {
 #[derive(Clone, Copy)]
 struct DefaultNode {
   key: CountKey,
+  /// Location of the constant that first caused this default node to be queued.
+  owner_at: Location,
+  /// Whether scanning this default node charges user `max_value_steps`.
+  charged: bool,
+}
+
+/// Why pre-evaluation of a constant stopped early due to a resource limit.
+#[derive(Clone, Copy)]
+enum ConstEvalStop {
+  Steps,
+  Values,
+  Built(Limit),
+  /// A `resource-limit` diagnostic was already reported (e.g. expression or decimal limit, or a
+  /// referenced dependency already hit a limit).
+  AlreadyReported,
+}
+
+/// Why [`Coercion::plan_const_copy`] stopped early due to a resource limit.
+#[derive(Clone, Copy)]
+pub(super) enum PlanStop {
+  Budget(Budget),
+  Built(Limit),
 }
 
 /// One pending task while iteratively evaluating a constant into [`Constants::vals`].
 #[derive(Clone, Copy)]
 enum EvalTask {
-  /// Evaluate a raw AST node against `ty` inside `tree`.
+  /// Evaluate a raw AST node against `ty` inside `tree`, under `env` (for open typed forms) and
+  /// `forbid_null` (for enclosing `@oneOf` or non-null type-alias ascriptions).
   Node {
     node: u32,
     ty: Option<TyId>,
     tree: RawTree,
+    env: Option<(TyId, DefId)>,
+    forbid_null: bool,
+  },
+  /// Enter a default fill: checks `active_fills` at evaluation time (not when scheduled by an
+  /// enclosing object) and brackets the default subtree with [`EvalTask::LeaveFill`].
+  Fill {
+    key: CountKey,
+    node: u32,
+    ty: Option<TyId>,
+    tree: RawTree,
+    env: Option<(TyId, DefId)>,
   },
   /// Close a lone-value list wrapper around the top value on the result stack.
-  WrapList { at: Location },
+  WrapList {
+    at: Location,
+    ty: Option<NullableTy>,
+  },
   /// Close a union `Variant` wrapper around the top value on the result stack.
   WrapVariant {
     at: Location,
+    ty: Option<NullableTy>,
     member: TyId,
     index: u32,
   },
   /// Close a `List` / `Set` / `Map` built from results since `from`.
   CloseItems {
     at: Location,
+    ty: Option<NullableTy>,
     held: Held,
     from: usize,
   },
   /// Close an `Object` built from results since `from` and entries since `entries`.
   CloseObject {
     at: Location,
+    ty: Option<NullableTy>,
     def: DefId,
     from: usize,
     entries: usize,
     valid: bool,
+    one_of: bool,
   },
   /// Pop an active `(default_tree, ty)` fill guard after evaluating a default fill.
   LeaveFill(CountKey),
@@ -300,10 +376,44 @@ impl Constants {
   }
 
   /// Appends a [`ConstVal`] and returns its index.
-  fn push_val(&mut self, at: Location, kind: ConstValKind) -> u32 {
+  fn push_val(
+    &mut self,
+    at: Location,
+    ty: Option<NullableTy>,
+    rows: u32,
+    complete: bool,
+    ident: Option<Ident>,
+    kind: ConstValKind,
+  ) -> u32 {
     let idx = dense(self.vals.len());
-    self.vals.push(ConstVal { at, kind });
+    self.vals.push(ConstVal {
+      at,
+      ty,
+      rows,
+      complete,
+      ident,
+      kind,
+    });
     idx
+  }
+}
+
+/// Reusable generation-stamped BFS scratch for reporting all constant cycles in `O(V + E)` total.
+struct CycleBfs {
+  mark: Vec<u32>,
+  parent: Vec<(u32, usize)>,
+  queue: VecDeque<u32>,
+  epoch: u32,
+}
+
+impl CycleBfs {
+  fn new(total: usize) -> Self {
+    Self {
+      mark: vec![0; total],
+      parent: vec![(0, 0); total],
+      queue: VecDeque::new(),
+      epoch: 0,
+    }
   }
 }
 
@@ -570,6 +680,71 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
+  /// Canonical nullable type key for `ty` (strips only the outermost non-null marker).
+  fn nullable_ty(&mut self, ty: TyId) -> NullableTy {
+    match self.builder.ty_shape(ty) {
+      Some(Shape::Named(def)) => NullableTy::Named(self.nullable(ty, def)),
+      Some(Shape::List(elem)) => NullableTy::List(elem),
+      _ => NullableTy::Other(ty),
+    }
+  }
+
+  /// Appends one [`ConstVal`] into `Constants::vals`, enforcing the analysis-wide `max_values`
+  /// ceiling when `charged`.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "records the full metadata of one ConstVal alongside the budget flag"
+  )]
+  fn try_push_const_val(
+    &mut self,
+    at: Location,
+    ty: Option<NullableTy>,
+    rows: u32,
+    complete: bool,
+    ident: Option<Ident>,
+    kind: ConstValKind,
+    charged: bool,
+  ) -> Result<u32, ConstEvalStop> {
+    let max_vals = self.raw.budget.max().max(1) as usize;
+    let constants = self.constants.as_mut().expect("constants");
+    if charged && constants.vals.len() >= max_vals {
+      return Err(ConstEvalStop::Values);
+    }
+    Ok(constants.push_val(at, ty, rows, complete, ident, kind))
+  }
+
+  /// Whether `node` in `tree` evaluates to `null` (literal `null`, `const { null }`, or a direct
+  /// or chained constant whose value is `null`, excluding `constant-enum-collision` sites where C2
+  /// governs).
+  pub(super) fn is_null_value(&mut self, node: u32, ty: Option<TyId>, tree: RawTree) -> bool {
+    match self.kind(node) {
+      RawKind::Null => true,
+      RawKind::Path(row) if self.constants.is_some() => {
+        if let Some(expected_ty) = ty {
+          let library = tree.source < self.supplied;
+          match self.constant_enum_collision(row, expected_ty, !library, library) {
+            Ok(Some(_)) | Err(_) => return false,
+            Ok(None) => {}
+          }
+        }
+        let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree) else {
+          return false;
+        };
+        let Some(constants) = self.constants.as_ref() else {
+          return false;
+        };
+        let Some(idx) = constants.index_of(const_def) else {
+          return false;
+        };
+        matches!(
+          constants.entries[idx].state,
+          ConstState::Ready(v) if matches!(constants.vals[v as usize].kind, ConstValKind::Null)
+        )
+      }
+      _ => false,
+    }
+  }
+
   /// Pre-pass: builds the constant dependency graph (including omitted input-object field defaults),
   /// reports `constant-cycle` once per cyclic constant SCC, and evaluates non-cyclic constants in
   /// topological order into `self.constants`.
@@ -597,40 +772,69 @@ impl Coercion<'_, '_, '_> {
       items: Vec::new(),
       pairs: Vec::new(),
       fields: Vec::new(),
+      coerced: BTreeMap::new(),
       float_rows: BTreeMap::new(),
       string_bytes: BTreeMap::new(),
       ambiguous_reported: BTreeSet::new(),
     }));
 
     // Phase A: build dependency graph over constants `0..n` and discovered `DefaultFill` nodes `n..`.
+    // Every node read, object field lookup, and omitted default edge charges `max_value_steps`
+    // (§5.5); exhausting the budget stops cleanly without evaluating an incomplete graph.
     let mut edges: Vec<GraphEdge> = Vec::new();
     let mut default_nodes: Vec<DefaultNode> = Vec::new();
     let mut default_ids: BTreeMap<CountKey, u32> = BTreeMap::new();
     let mut scan_stack: Vec<(u32, Option<TyId>, RawTree)> = Vec::new();
+    let mut seen_targets: BTreeSet<u32> = BTreeSet::new();
+    let mut graph_stop: Option<(Location, Stop)> = None;
 
     let mut next_node: usize = 0;
-    loop {
+    'graph: loop {
       let total = n.saturating_add(default_nodes.len());
       if next_node >= total {
         break;
       }
       let from = dense(next_node);
-      let (tree_id, root_ty) = if next_node < n {
-        let constants = self.constants.as_ref().expect("constants initialized");
-        let entry = &constants.entries[next_node];
-        (entry.tree, entry.ty)
+      let (tree_id, root_ty, root_env, owner_at, node_charged) = if next_node < n {
+        let (def, tree_id, ty) = {
+          let constants = self.constants.as_ref().expect("constants initialized");
+          let entry = &constants.entries[next_node];
+          (entry.def, entry.tree, entry.ty)
+        };
+        let at = self.builder.def_location(def);
+        let src_charged = self
+          .raw
+          .trees
+          .get(tree_id as usize)
+          .is_some_and(|t| t.source >= self.supplied);
+        (tree_id, ty, None, at, src_charged)
       } else {
-        let key = default_nodes[next_node - n].key;
-        (key.tree, key.ty)
+        let d = default_nodes[next_node - n];
+        let env = d.key.env.and_then(|env_ty| {
+          let owner = self
+            .raw
+            .trees
+            .get(d.key.tree as usize)
+            .and_then(|t| t.owner)?;
+          Some((env_ty, owner))
+        });
+        (d.key.tree, d.key.ty, env, d.owner_at, d.charged)
       };
       next_node = next_node.saturating_add(1);
 
       let Some(tree) = self.raw.trees.get(tree_id as usize).copied() else {
         continue;
       };
+      let charged = node_charged || tree.source >= self.supplied;
+      let library = !charged;
+      seen_targets.clear();
       scan_stack.clear();
       scan_stack.push((tree.root, root_ty, tree));
       while let Some((node, ty, tree)) = scan_stack.pop() {
+        if charged && !self.charge(1) {
+          graph_stop = Some((owner_at, Stop::Steps));
+          break 'graph;
+        }
         let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
           continue;
         };
@@ -638,31 +842,38 @@ impl Coercion<'_, '_, '_> {
           RawKind::Refused => continue,
           RawKind::Typed(raw_type) => {
             if let Some(closed_ty) = ty.filter(|&t| self.builder.ty_closed(t)) {
-              let library = tree.source < self.supplied;
               if let Some(Shape::List(elem)) = self.builder.ty_shape(closed_ty) {
-                let peeked = self
-                  .resolve_raw_type_silent(raw_type, tree, None, library)
-                  .ok()
-                  .flatten();
+                let peeked = match self.resolve_raw_type_silent(raw_type, tree, root_env, library) {
+                  Ok(r) => r,
+                  Err(stop) => {
+                    graph_stop = Some((owner_at, stop));
+                    break 'graph;
+                  }
+                };
                 if !peeked.is_some_and(|t| self.same_nullable(t, closed_ty)) {
                   scan_stack.push((node, Some(elem), tree));
                   continue;
                 }
               } else if let Some(Shape::Named(u_def)) = self.builder.ty_shape(closed_ty)
                 && self.builder.def_kind(u_def) == Some(DefKind::Union)
-                && let Some(t_ty) = self
-                  .resolve_raw_type_silent(raw_type, tree, None, library)
-                  .ok()
-                  .flatten()
               {
-                let target_ty = if self.same_nullable(t_ty, closed_ty) {
-                  closed_ty
-                } else {
-                  let nullable = self.builder.intern_nullness(t_ty, false);
-                  self.non_null_of_nullable(nullable)
+                let peeked = match self.resolve_raw_type_silent(raw_type, tree, root_env, library) {
+                  Ok(r) => r,
+                  Err(stop) => {
+                    graph_stop = Some((owner_at, stop));
+                    break 'graph;
+                  }
                 };
-                scan_stack.push((node.saturating_add(1), Some(target_ty), tree));
-                continue;
+                if let Some(t_ty) = peeked {
+                  let target_ty = if self.same_nullable(t_ty, closed_ty) {
+                    closed_ty
+                  } else {
+                    let nullable = self.builder.intern_nullness(t_ty, false);
+                    self.non_null_of_nullable(nullable)
+                  };
+                  scan_stack.push((node.saturating_add(1), Some(target_ty), tree));
+                  continue;
+                }
               }
             }
             scan_stack.push((node.saturating_add(1), ty, tree));
@@ -681,11 +892,13 @@ impl Coercion<'_, '_, '_> {
               self.push_raw_children(node, raw, None, tree, &mut scan_stack);
               continue;
             };
-            let library = tree.source < self.supplied;
-            let peeked = self
-              .resolve_raw_type_silent(raw_type, tree, None, library)
-              .ok()
-              .flatten();
+            let peeked = match self.resolve_raw_type_silent(raw_type, tree, root_env, library) {
+              Ok(r) => r,
+              Err(stop) => {
+                graph_stop = Some((owner_at, stop));
+                break 'graph;
+              }
+            };
             if let Some(Shape::List(elem)) = self.builder.ty_shape(closed_ty)
               && !peeked.is_some_and(|t| self.same_nullable(t, closed_ty))
             {
@@ -701,58 +914,92 @@ impl Coercion<'_, '_, '_> {
             } else if let Some(t_ty) = peeked
               && let Some(Shape::Named(u_def)) = self.builder.ty_shape(closed_ty)
               && self.builder.def_kind(u_def) == Some(DefKind::Union)
-              && let Ok(Some(flat_idx)) = self.flat_union(closed_ty, !library, library)
             {
-              match self.match_typed_against_union(t_ty, closed_ty, flat_idx, false, !library) {
-                Ok(TypedTarget::Leaf(leaf)) => match self.builder.ty_shape(leaf.ty) {
-                  Some(Shape::Named(obj_def))
-                    if self.builder.def_kind(obj_def) == Some(DefKind::InputObject) =>
-                  {
-                    Some((obj_def, self.non_null_of_nullable(leaf.ty)))
-                  }
+              let flat_idx = match self.flat_union(closed_ty, charged, library) {
+                Ok(idx) => idx,
+                Err(stop) => {
+                  graph_stop = Some((owner_at, stop));
+                  break 'graph;
+                }
+              };
+              if let Some(flat_idx) = flat_idx {
+                let target =
+                  match self.match_typed_against_union(t_ty, closed_ty, flat_idx, false, charged) {
+                    Ok(t) => t,
+                    Err(stop) => {
+                      graph_stop = Some((owner_at, stop));
+                      break 'graph;
+                    }
+                  };
+                match target {
+                  TypedTarget::Leaf(leaf) => match self.builder.ty_shape(leaf.ty) {
+                    Some(Shape::Named(obj_def))
+                      if self.builder.def_kind(obj_def) == Some(DefKind::InputObject) =>
+                    {
+                      Some((obj_def, self.non_null_of_nullable(leaf.ty)))
+                    }
+                    _ => None,
+                  },
+                  TypedTarget::ExactSelf => match self.match_object_against_union(
+                    closed_ty,
+                    self.kept_block_node(node).is_some(),
+                    false,
+                    charged,
+                    library,
+                  ) {
+                    Ok(UnionObjectMatch::Object {
+                      obj_def, obj_ty, ..
+                    }) => Some((obj_def, obj_ty)),
+                    Ok(_) => None,
+                    Err(stop) => {
+                      graph_stop = Some((owner_at, stop));
+                      break 'graph;
+                    }
+                  },
+                  TypedTarget::SubUnion(sub) => match self.match_object_against_union(
+                    sub.ty,
+                    self.kept_block_node(node).is_some(),
+                    false,
+                    charged,
+                    library,
+                  ) {
+                    Ok(UnionObjectMatch::Object {
+                      obj_def, obj_ty, ..
+                    }) => Some((obj_def, obj_ty)),
+                    Ok(_) => None,
+                    Err(stop) => {
+                      graph_stop = Some((owner_at, stop));
+                      break 'graph;
+                    }
+                  },
                   _ => None,
-                },
-                Ok(TypedTarget::ExactSelf) => match self.match_object_against_union(
-                  closed_ty,
-                  self.raw.in_block(node),
-                  false,
-                  !library,
-                  library,
-                ) {
-                  Ok(UnionObjectMatch::Object {
-                    obj_def, obj_ty, ..
-                  }) => Some((obj_def, obj_ty)),
-                  _ => None,
-                },
-                Ok(TypedTarget::SubUnion(sub)) => match self.match_object_against_union(
-                  sub.ty,
-                  self.raw.in_block(node),
-                  false,
-                  !library,
-                  library,
-                ) {
-                  Ok(UnionObjectMatch::Object {
-                    obj_def, obj_ty, ..
-                  }) => Some((obj_def, obj_ty)),
-                  _ => None,
-                },
-                _ => None,
+                }
+              } else {
+                None
               }
             } else {
               None
             };
-            if let Some((obj_def, obj_ty)) = target_obj
-              && let Some(fields) = self.fields_of(node, obj_def, first, false)
-            {
+            if let Some((obj_def, obj_ty)) = target_obj {
+              let Some(fields) = self.fields_of(node, obj_def, first, charged) else {
+                graph_stop = Some((owner_at, Stop::Steps));
+                break 'graph;
+              };
               let env = Some((obj_ty, obj_def));
               let mut merge = self.merge(obj_def, fields);
               while let Some(next) = self.next(&mut merge) {
+                if charged && !self.charge(1) {
+                  graph_stop = Some((owner_at, Stop::Steps));
+                  break 'graph;
+                }
                 match next {
-                  Next::Set(set) => {
-                    if let Ok(expected) = self.under(set.field, env, library) {
-                      scan_stack.push((set.node, expected.ty, tree));
+                  Next::Set(set) => match self.under(set.field, env, library) {
+                    Ok(expected) => scan_stack.push((set.node, expected.ty, tree)),
+                    Err(stop) => {
+                      graph_stop = Some((owner_at, stop));
+                      break 'graph;
                     }
-                  }
+                  },
                   Next::Default(DefaultedField {
                     field,
                     tree: default_tree,
@@ -760,8 +1007,12 @@ impl Coercion<'_, '_, '_> {
                     if self.refused_tree(default_tree) {
                       continue;
                     }
-                    let Ok(expected) = self.under(field, env, library) else {
-                      continue;
+                    let expected = match self.under(field, env, library) {
+                      Ok(expected) => expected,
+                      Err(stop) => {
+                        graph_stop = Some((owner_at, stop));
+                        break 'graph;
+                      }
                     };
                     let key = CountKey {
                       tree: default_tree,
@@ -773,16 +1024,22 @@ impl Coercion<'_, '_, '_> {
                       None => {
                         let id = dense(n.saturating_add(default_nodes.len()));
                         default_ids.insert(key, id);
-                        default_nodes.push(DefaultNode { key });
+                        default_nodes.push(DefaultNode {
+                          key,
+                          owner_at,
+                          charged,
+                        });
                         id
                       }
                     };
-                    edges.push(GraphEdge {
-                      from,
-                      to,
-                      at: Location::new(tree.source, raw.span),
-                      kind: EdgeKind::DefaultFill(field),
-                    });
+                    if seen_targets.insert(to) {
+                      edges.push(GraphEdge {
+                        from,
+                        to,
+                        at: Location::new(tree.source, raw.span),
+                        kind: EdgeKind::DefaultFill(field),
+                      });
+                    }
                   }
                 }
               }
@@ -799,12 +1056,15 @@ impl Coercion<'_, '_, '_> {
             if let ConstantLookup::Found(target_def) = self.lookup_constant(row, tree)
               && let Some(target_idx) = self.constants.as_ref().and_then(|c| c.index_of(target_def))
             {
-              edges.push(GraphEdge {
-                from,
-                to: dense(target_idx),
-                at: Location::new(tree.source, raw.span),
-                kind: EdgeKind::ConstRef(target_def),
-              });
+              let to = dense(target_idx);
+              if seen_targets.insert(to) {
+                edges.push(GraphEdge {
+                  from,
+                  to,
+                  at: Location::new(tree.source, raw.span),
+                  kind: EdgeKind::ConstRef(target_def),
+                });
+              }
             }
             continue;
           }
@@ -825,121 +1085,162 @@ impl Coercion<'_, '_, '_> {
           }
           Some(ty) if matches!(self.builder.ty_shape(ty), Some(Shape::Named(u)) if self.builder.def_kind(u) == Some(DefKind::Union)) =>
           {
-            let library = tree.source < self.supplied;
-            let charged = !library;
-            if let RawKind::Object(first) = raw.kind
-              && let Ok(UnionObjectMatch::Object {
-                obj_def, obj_ty, ..
-              }) = self.match_object_against_union(
+            if let RawKind::Object(first) = raw.kind {
+              let matched = match self.match_object_against_union(
                 ty,
-                self.raw.in_block(node),
+                self.kept_block_node(node).is_some(),
                 false,
                 charged,
                 library,
-              )
-              && let Some(fields) = self.fields_of(node, obj_def, first, false)
-            {
-              let env = Some((obj_ty, obj_def));
-              let mut merge = self.merge(obj_def, fields);
-              while let Some(next) = self.next(&mut merge) {
-                match next {
-                  Next::Set(set) => {
-                    if let Ok(expected) = self.under(set.field, env, library) {
-                      scan_stack.push((set.node, expected.ty, tree));
-                    }
+              ) {
+                Ok(m) => m,
+                Err(stop) => {
+                  graph_stop = Some((owner_at, stop));
+                  break 'graph;
+                }
+              };
+              if let UnionObjectMatch::Object {
+                obj_def, obj_ty, ..
+              } = matched
+              {
+                let Some(fields) = self.fields_of(node, obj_def, first, charged) else {
+                  graph_stop = Some((owner_at, Stop::Steps));
+                  break 'graph;
+                };
+                let env = Some((obj_ty, obj_def));
+                let mut merge = self.merge(obj_def, fields);
+                while let Some(next) = self.next(&mut merge) {
+                  if charged && !self.charge(1) {
+                    graph_stop = Some((owner_at, Stop::Steps));
+                    break 'graph;
                   }
-                  Next::Default(DefaultedField {
-                    field,
-                    tree: default_tree,
-                  }) => {
-                    if self.refused_tree(default_tree) {
-                      continue;
-                    }
-                    let Ok(expected) = self.under(field, env, library) else {
-                      continue;
-                    };
-                    let key = CountKey {
-                      tree: default_tree,
-                      ty: expected.ty,
-                      env: self.count_env(default_tree, env),
-                    };
-                    let to = match default_ids.get(&key).copied() {
-                      Some(existing) => existing,
-                      None => {
-                        let id = dense(n.saturating_add(default_nodes.len()));
-                        default_ids.insert(key, id);
-                        default_nodes.push(DefaultNode { key });
-                        id
+                  match next {
+                    Next::Set(set) => match self.under(set.field, env, library) {
+                      Ok(expected) => scan_stack.push((set.node, expected.ty, tree)),
+                      Err(stop) => {
+                        graph_stop = Some((owner_at, stop));
+                        break 'graph;
                       }
-                    };
-                    edges.push(GraphEdge {
-                      from,
-                      to,
-                      at: Location::new(tree.source, raw.span),
-                      kind: EdgeKind::DefaultFill(field),
-                    });
-                  }
-                }
-              }
-              continue;
-            }
-            if matches!(raw.kind, RawKind::List | RawKind::Set | RawKind::Map)
-              && let Ok(Some(flat_idx)) = self.flat_union(ty, charged, library)
-              && let Ok(candidates) =
-                self.aggregate_candidate_leaves(flat_idx, raw.kind, false, charged)
-            {
-              let selected = if candidates.len() == 1 {
-                Some(candidates[0])
-              } else if candidates.len() > 1 {
-                let mut matched: Vec<FlatMember> = Vec::new();
-                let mut ok = true;
-                for &leaf in &candidates {
-                  let leaf_nn = self.non_null_of_nullable(leaf.ty);
-                  match self.node_fits_member(node, leaf_nn, tree, None, false, false, charged) {
-                    Ok(true) => matched.push(leaf),
-                    Ok(false) => {}
-                    Err(_) => {
-                      ok = false;
-                      break;
+                    },
+                    Next::Default(DefaultedField {
+                      field,
+                      tree: default_tree,
+                    }) => {
+                      if self.refused_tree(default_tree) {
+                        continue;
+                      }
+                      let expected = match self.under(field, env, library) {
+                        Ok(expected) => expected,
+                        Err(stop) => {
+                          graph_stop = Some((owner_at, stop));
+                          break 'graph;
+                        }
+                      };
+                      let key = CountKey {
+                        tree: default_tree,
+                        ty: expected.ty,
+                        env: self.count_env(default_tree, env),
+                      };
+                      let to = match default_ids.get(&key).copied() {
+                        Some(existing) => existing,
+                        None => {
+                          let id = dense(n.saturating_add(default_nodes.len()));
+                          default_ids.insert(key, id);
+                          default_nodes.push(DefaultNode {
+                            key,
+                            owner_at,
+                            charged,
+                          });
+                          id
+                        }
+                      };
+                      if seen_targets.insert(to) {
+                        edges.push(GraphEdge {
+                          from,
+                          to,
+                          at: Location::new(tree.source, raw.span),
+                          kind: EdgeKind::DefaultFill(field),
+                        });
+                      }
                     }
                   }
                 }
-                if ok && matched.is_empty() {
+                continue;
+              }
+            }
+            if matches!(raw.kind, RawKind::List | RawKind::Set | RawKind::Map) {
+              let flat_idx = match self.flat_union(ty, charged, library) {
+                Ok(idx) => idx,
+                Err(stop) => {
+                  graph_stop = Some((owner_at, stop));
+                  break 'graph;
+                }
+              };
+              if let Some(flat_idx) = flat_idx {
+                let candidates =
+                  match self.aggregate_candidate_leaves(flat_idx, raw.kind, false, charged) {
+                    Ok(c) => c,
+                    Err(stop) => {
+                      graph_stop = Some((owner_at, stop));
+                      break 'graph;
+                    }
+                  };
+                let selected = if candidates.len() == 1 {
+                  Some(candidates[0])
+                } else if candidates.len() > 1 {
+                  let mut matched: Vec<FlatMember> = Vec::new();
                   for &leaf in &candidates {
                     let leaf_nn = self.non_null_of_nullable(leaf.ty);
-                    match self.node_fits_member(node, leaf_nn, tree, None, false, true, charged) {
+                    match self
+                      .node_fits_member(node, leaf_nn, tree, root_env, false, false, charged)
+                    {
                       Ok(true) => matched.push(leaf),
                       Ok(false) => {}
-                      Err(_) => {
-                        ok = false;
-                        break;
+                      Err(stop) => {
+                        graph_stop = Some((owner_at, stop));
+                        break 'graph;
                       }
                     }
                   }
-                }
-                (ok && matched.len() == 1).then(|| matched[0])
-              } else {
-                None
-              };
-              if let Some(leaf) = selected {
-                let leaf_nn = self.non_null_of_nullable(leaf.ty);
-                match self.builder.ty_shape(leaf_nn) {
-                  Some(Shape::List(elem)) => {
-                    self.push_raw_children(node, raw, Some(elem), tree, &mut scan_stack);
-                    continue;
+                  if matched.is_empty() {
+                    for &leaf in &candidates {
+                      let leaf_nn = self.non_null_of_nullable(leaf.ty);
+                      match self
+                        .node_fits_member(node, leaf_nn, tree, root_env, false, true, charged)
+                      {
+                        Ok(true) => matched.push(leaf),
+                        Ok(false) => {}
+                        Err(stop) => {
+                          graph_stop = Some((owner_at, stop));
+                          break 'graph;
+                        }
+                      }
+                    }
                   }
-                  Some(Shape::Named(d)) => match self.base(d, leaf_nn, false) {
-                    Some(Base::Set(elem)) => {
+                  (matched.len() == 1).then(|| matched[0])
+                } else {
+                  None
+                };
+                if let Some(leaf) = selected {
+                  let leaf_nn = self.non_null_of_nullable(leaf.ty);
+                  match self.builder.ty_shape(leaf_nn) {
+                    Some(Shape::List(elem)) => {
                       self.push_raw_children(node, raw, Some(elem), tree, &mut scan_stack);
                       continue;
                     }
-                    Some(Base::Map(types)) => {
-                      self.push_raw_map_children(node, raw, types, tree, &mut scan_stack);
-                      continue;
-                    }
+                    Some(Shape::Named(d)) => match self.base(d, leaf_nn, false) {
+                      Some(Base::Set(elem)) => {
+                        self.push_raw_children(node, raw, Some(elem), tree, &mut scan_stack);
+                        continue;
+                      }
+                      Some(Base::Map(types)) => {
+                        self.push_raw_map_children(node, raw, types, tree, &mut scan_stack);
+                        continue;
+                      }
+                      _ => {}
+                    },
                     _ => {}
-                  },
-                  _ => {}
+                  }
                 }
               }
             }
@@ -964,19 +1265,25 @@ impl Coercion<'_, '_, '_> {
               self.push_raw_map_children(node, raw, types, tree, &mut scan_stack);
             }
             Class::Object(ObjectClass { def, first }) => {
-              let Some(fields) = self.fields_of(node, def, first, false) else {
-                continue;
+              let Some(fields) = self.fields_of(node, def, first, charged) else {
+                graph_stop = Some((owner_at, Stop::Steps));
+                break 'graph;
               };
               let env = Some((ty, def));
-              let library = tree.source < self.supplied;
               let mut merge = self.merge(def, fields);
               while let Some(next) = self.next(&mut merge) {
+                if charged && !self.charge(1) {
+                  graph_stop = Some((owner_at, Stop::Steps));
+                  break 'graph;
+                }
                 match next {
-                  Next::Set(set) => {
-                    if let Ok(expected) = self.under(set.field, env, library) {
-                      scan_stack.push((set.node, expected.ty, tree));
+                  Next::Set(set) => match self.under(set.field, env, library) {
+                    Ok(expected) => scan_stack.push((set.node, expected.ty, tree)),
+                    Err(stop) => {
+                      graph_stop = Some((owner_at, stop));
+                      break 'graph;
                     }
-                  }
+                  },
                   Next::Default(DefaultedField {
                     field,
                     tree: default_tree,
@@ -984,8 +1291,12 @@ impl Coercion<'_, '_, '_> {
                     if self.refused_tree(default_tree) {
                       continue;
                     }
-                    let Ok(expected) = self.under(field, env, library) else {
-                      continue;
+                    let expected = match self.under(field, env, library) {
+                      Ok(expected) => expected,
+                      Err(stop) => {
+                        graph_stop = Some((owner_at, stop));
+                        break 'graph;
+                      }
                     };
                     let key = CountKey {
                       tree: default_tree,
@@ -997,16 +1308,22 @@ impl Coercion<'_, '_, '_> {
                       None => {
                         let id = dense(n.saturating_add(default_nodes.len()));
                         default_ids.insert(key, id);
-                        default_nodes.push(DefaultNode { key });
+                        default_nodes.push(DefaultNode {
+                          key,
+                          owner_at,
+                          charged,
+                        });
                         id
                       }
                     };
-                    edges.push(GraphEdge {
-                      from,
-                      to,
-                      at: Location::new(tree.source, raw.span),
-                      kind: EdgeKind::DefaultFill(field),
-                    });
+                    if seen_targets.insert(to) {
+                      edges.push(GraphEdge {
+                        from,
+                        to,
+                        at: Location::new(tree.source, raw.span),
+                        kind: EdgeKind::DefaultFill(field),
+                      });
+                    }
                   }
                 }
               }
@@ -1022,6 +1339,16 @@ impl Coercion<'_, '_, '_> {
           },
         }
       }
+    }
+
+    if let Some((at, stop)) = graph_stop {
+      self.report_const_prepass_stop(at, stop);
+      if let Some(constants) = self.constants.as_mut() {
+        for entry in &mut constants.entries {
+          entry.state = ConstState::LimitExceeded;
+        }
+      }
+      return;
     }
 
     let total = n.saturating_add(default_nodes.len());
@@ -1052,26 +1379,44 @@ impl Coercion<'_, '_, '_> {
       }
     }
 
-    // Mark cyclic constant SCCs and report `constant-cycle` once per SCC at its least constant.
-    let mut cyclic_node: Vec<bool> = vec![false; total];
+    // Mark all cyclic constant SCCs in one O(V) pass.
+    let mut cyclic_leader: Vec<bool> = vec![false; n];
+    let mut has_multi_node_cycle = false;
     for leader in 0..n {
-      if least[leader] as usize != leader {
-        continue;
-      }
-      if scc_size[leader] <= 1 && !self_edge[leader] {
-        continue;
-      }
-      for node in 0..total {
-        if least[node] as usize == leader {
-          cyclic_node[node] = true;
-          if node < n
-            && let Some(constants) = self.constants.as_mut()
-          {
-            constants.entries[node].state = ConstState::Cyclic;
-          }
+      if least[leader] as usize == leader && (scc_size[leader] > 1 || self_edge[leader]) {
+        cyclic_leader[leader] = true;
+        if !self_edge[leader] {
+          has_multi_node_cycle = true;
         }
       }
-      self.report_constant_cycle(dense(leader), &least, &edges, &offsets);
+    }
+    let mut cyclic_node: Vec<bool> = vec![false; total];
+    for node in 0..total {
+      let leader = least[node] as usize;
+      if leader < n && cyclic_leader[leader] {
+        cyclic_node[node] = true;
+        if node < n
+          && let Some(constants) = self.constants.as_mut()
+        {
+          constants.entries[node].state = ConstState::Cyclic;
+        }
+      }
+    }
+
+    // Report `constant-cycle` once per cyclic SCC at its least constant in O(V + E) total.
+    let mut bfs = has_multi_node_cycle.then(|| CycleBfs::new(total));
+    for leader in 0..n {
+      if !cyclic_leader[leader] {
+        continue;
+      }
+      self.report_constant_cycle(
+        dense(leader),
+        self_edge[leader],
+        &least,
+        &edges,
+        &offsets,
+        bfs.as_mut(),
+      );
     }
 
     // Phase B: deterministic iterative post-order topological sort over all non-cyclic nodes.
@@ -1172,9 +1517,11 @@ impl Coercion<'_, '_, '_> {
   fn report_constant_cycle(
     &mut self,
     leader: u32,
+    has_self_edge: bool,
     least: &[u32],
     edges: &[GraphEdge],
     offsets: &[usize],
+    bfs: Option<&mut CycleBfs>,
   ) {
     let Some(def) = self
       .constants
@@ -1187,62 +1534,71 @@ impl Coercion<'_, '_, '_> {
     let at = self.builder.def_location(def);
     let name = Excerpt(self.builder.def_name(def));
 
-    // Iterative BFS within the SCC to find a shortest simple cycle `leader -> ... -> leader`.
-    let total = least.len();
-    let mut parent: Vec<Option<(u32, usize)>> = vec![None; total];
-    let mut queue: VecDeque<u32> = VecDeque::new();
-    let mut closing_edge: Option<(u32, usize)> = None;
+    let mut cycle_edges: Vec<usize> = Vec::new();
+    if has_self_edge {
+      let start = offsets[leader as usize];
+      let end = offsets[leader as usize + 1];
+      if let Some(offset) = edges[start..end].iter().position(|e| e.to == leader) {
+        cycle_edges.push(start + offset);
+      }
+    } else if let Some(bfs) = bfs {
+      // Generation-stamped iterative BFS within this SCC (disjoint across leaders => O(V + E)
+      // total across the whole graph).
+      bfs.epoch = bfs.epoch.saturating_add(1);
+      let epoch = bfs.epoch;
+      bfs.queue.clear();
+      let mut closing_edge: Option<(u32, usize)> = None;
 
-    let start = offsets[leader as usize];
-    let end = offsets[leader as usize + 1];
-    for (offset, &e) in edges[start..end].iter().enumerate() {
-      let edge_idx = start + offset;
-      if least[e.to as usize] != leader {
-        continue;
-      }
-      if e.to == leader {
-        closing_edge = Some((leader, edge_idx));
-        break;
-      }
-      if parent[e.to as usize].is_none() {
-        parent[e.to as usize] = Some((leader, edge_idx));
-        queue.push_back(e.to);
-      }
-    }
-
-    while closing_edge.is_none() {
-      let Some(cur) = queue.pop_front() else {
-        break;
-      };
-      let start = offsets[cur as usize];
-      let end = offsets[cur as usize + 1];
+      let start = offsets[leader as usize];
+      let end = offsets[leader as usize + 1];
       for (offset, &e) in edges[start..end].iter().enumerate() {
         let edge_idx = start + offset;
         if least[e.to as usize] != leader {
           continue;
         }
         if e.to == leader {
-          closing_edge = Some((cur, edge_idx));
+          closing_edge = Some((leader, edge_idx));
           break;
         }
-        if parent[e.to as usize].is_none() {
-          parent[e.to as usize] = Some((cur, edge_idx));
-          queue.push_back(e.to);
+        if bfs.mark[e.to as usize] != epoch {
+          bfs.mark[e.to as usize] = epoch;
+          bfs.parent[e.to as usize] = (leader, edge_idx);
+          bfs.queue.push_back(e.to);
         }
       }
-    }
 
-    let mut cycle_edges: Vec<usize> = Vec::new();
-    if let Some((mut cur, last_edge)) = closing_edge {
-      cycle_edges.push(last_edge);
-      while cur != leader {
-        let Some((prev, edge_idx)) = parent[cur as usize] else {
+      while closing_edge.is_none() {
+        let Some(cur) = bfs.queue.pop_front() else {
           break;
         };
-        cycle_edges.push(edge_idx);
-        cur = prev;
+        let start = offsets[cur as usize];
+        let end = offsets[cur as usize + 1];
+        for (offset, &e) in edges[start..end].iter().enumerate() {
+          let edge_idx = start + offset;
+          if least[e.to as usize] != leader {
+            continue;
+          }
+          if e.to == leader {
+            closing_edge = Some((cur, edge_idx));
+            break;
+          }
+          if bfs.mark[e.to as usize] != epoch {
+            bfs.mark[e.to as usize] = epoch;
+            bfs.parent[e.to as usize] = (cur, edge_idx);
+            bfs.queue.push_back(e.to);
+          }
+        }
       }
-      cycle_edges.reverse();
+
+      if let Some((mut cur, last_edge)) = closing_edge {
+        cycle_edges.push(last_edge);
+        while cur != leader {
+          let (prev, edge_idx) = bfs.parent[cur as usize];
+          cycle_edges.push(edge_idx);
+          cur = prev;
+        }
+        cycle_edges.reverse();
+      }
     }
 
     let kind = DiagnosticKind::ConstantCycle;
@@ -1282,8 +1638,10 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Silently evaluates constant entry `idx` into `self.constants.vals` using an explicit stack.
+  /// Budget exhaustion reports `resource-limit` and marks the entry [`ConstState::LimitExceeded`]
+  /// so no partially evaluated constant is ever treated as ready.
   fn eval_constant(&mut self, idx: usize) {
-    let (tree_id, ty) = {
+    let (def, tree_id, ty) = {
       let Some(constants) = self.constants.as_ref() else {
         return;
       };
@@ -1291,36 +1649,75 @@ impl Coercion<'_, '_, '_> {
       if !matches!(entry.state, ConstState::Pending) {
         return;
       }
-      (entry.tree, entry.ty)
+      (entry.def, entry.tree, entry.ty)
     };
+    let owner_at = self.builder.def_location(def);
     let Some(tree) = self.raw.trees.get(tree_id as usize).copied() else {
-      let val = self
-        .constants
-        .as_mut()
-        .expect("constants")
-        .push_val(Location::entire(0), ConstValKind::Unresolved);
+      let val = self.constants.as_mut().expect("constants").push_val(
+        Location::entire(0),
+        None,
+        1,
+        false,
+        None,
+        ConstValKind::Unresolved,
+      );
       self.constants.as_mut().expect("constants").entries[idx].state = ConstState::Ready(val);
       return;
     };
 
-    let val = self.eval_tree_to_const_val(tree, ty);
-    if let Some(constants) = self.constants.as_mut() {
-      constants.entries[idx].state = ConstState::Ready(val);
+    let charged = tree.source >= self.supplied;
+    match self.eval_tree_to_const_val(tree, ty, charged) {
+      Ok(val) => {
+        if let Some(constants) = self.constants.as_mut() {
+          constants.entries[idx].state = ConstState::Ready(val);
+        }
+      }
+      Err(stop) => {
+        match stop {
+          ConstEvalStop::Steps => self.report_const_prepass_stop(owner_at, Stop::Steps),
+          ConstEvalStop::Values => self.report_const_copy_limit(owner_at, Budget::Values),
+          ConstEvalStop::Built(limit) => {
+            self.report_const_prepass_stop(owner_at, Stop::Built(limit));
+          }
+          ConstEvalStop::AlreadyReported => {}
+        }
+        if let Some(constants) = self.constants.as_mut() {
+          constants.entries[idx].state = ConstState::LimitExceeded;
+        }
+      }
     }
   }
 
-  /// Evaluates `tree` against `ty` silently into `Constants::vals`, returning the root `ConstVal`
-  /// index. Never recurses; bounds expansion by `max_values` and `max_value_steps`.
-  fn eval_tree_to_const_val(&mut self, root_tree: RawTree, root_ty: Option<TyId>) -> u32 {
-    let max_vals = self.raw.budget.max().max(1);
-    let max_steps = self.values.max().max(1);
-    let mut vals_made: u32 = 0;
-    let mut steps_taken: u32 = 0;
+  /// Reports a `resource-limit` encountered while reading or pre-evaluating a constant.
+  fn report_const_prepass_stop(&mut self, at: Location, stop: Stop) {
+    let message = match stop {
+      Stop::Steps => Message {
+        text: format!(
+          "evaluating this constant passes `Limits::max_value_steps`, {}, the steps the analysis \
+           may take to complete values",
+          self.values.max()
+        ),
+        help: Cow::Borrowed("raise the limit with `Limits::with_max_value_steps`"),
+      },
+      Stop::Built(_) => self.stopped(stop, "this constant's value takes"),
+    };
+    self.limit(at, stop, message);
+  }
 
+  /// Evaluates `tree` against `ty` silently into `Constants::vals`, returning the root `ConstVal`
+  /// index. Never recurses; charges the analysis-wide `max_value_steps` and `max_values` budgets.
+  fn eval_tree_to_const_val(
+    &mut self,
+    root_tree: RawTree,
+    root_ty: Option<TyId>,
+    charged: bool,
+  ) -> Result<u32, ConstEvalStop> {
     let mut stack: Vec<EvalTask> = vec![EvalTask::Node {
       node: root_tree.root,
       ty: root_ty,
       tree: root_tree,
+      env: None,
+      forbid_null: false,
     }];
     let mut results: Vec<(u32, Option<Ident>)> = Vec::new();
     let mut obj_entries: Vec<(MemberId, Option<Location>)> = Vec::new();
@@ -1331,71 +1728,141 @@ impl Coercion<'_, '_, '_> {
         EvalTask::LeaveFill(key) => {
           active_fills.remove(&key);
         }
-        EvalTask::WrapList { at } => {
+        EvalTask::Fill {
+          key,
+          node,
+          ty,
+          tree,
+          env,
+        } => {
+          // Bracket exactly this one default subtree in `active_fills`: sibling fields and outer
+          // objects are not masked, and purely recursive defaults stop on their first cycle.
+          if !active_fills.insert(key) {
+            results.push((SKIPPED_FILL, None));
+            continue;
+          }
+          stack.push(EvalTask::LeaveFill(key));
+          stack.push(EvalTask::Node {
+            node,
+            ty,
+            tree,
+            env,
+            forbid_null: false,
+          });
+        }
+        EvalTask::WrapList { at, ty } => {
           let Some((inner, _)) = results.pop() else {
             continue;
           };
-          let Some(constants) = self.constants.as_mut() else {
-            return 0;
+          let (inner_rows, inner_complete) = {
+            let constants = self.constants.as_ref().expect("constants");
+            let c = constants.vals[inner as usize];
+            (c.rows, c.complete)
           };
-          let start = dense(constants.items.len());
-          constants.items.push(inner);
-          let val = constants.push_val(at, ConstValKind::List { start, len: 1 });
+          let start = {
+            let constants = self.constants.as_mut().expect("constants");
+            let start = dense(constants.items.len());
+            constants.items.push(inner);
+            start
+          };
+          let val = self.try_push_const_val(
+            at,
+            ty,
+            inner_rows.saturating_add(1),
+            inner_complete,
+            None,
+            ConstValKind::List { start, len: 1 },
+            charged,
+          )?;
           results.push((val, None));
         }
-        EvalTask::WrapVariant { at, member, index } => {
+        EvalTask::WrapVariant {
+          at,
+          ty,
+          member,
+          index,
+        } => {
           let Some((inner, _)) = results.pop() else {
             continue;
           };
-          let Some(constants) = self.constants.as_mut() else {
-            return 0;
+          let (inner_unresolved, inner_rows, inner_complete) = {
+            let constants = self.constants.as_ref().expect("constants");
+            let c = constants.vals[inner as usize];
+            (
+              matches!(c.kind, ConstValKind::Unresolved),
+              c.rows,
+              c.complete,
+            )
           };
-          let val = if matches!(
-            constants.vals.get(inner as usize).map(|v| v.kind),
-            Some(ConstValKind::Unresolved)
-          ) {
-            constants.push_val(at, ConstValKind::Unresolved)
+          let val = if inner_unresolved {
+            self.try_push_const_val(at, ty, 1, false, None, ConstValKind::Unresolved, charged)?
           } else {
-            constants.push_val(
+            self.try_push_const_val(
               at,
+              ty,
+              inner_rows.saturating_add(1),
+              inner_complete,
+              None,
               ConstValKind::Variant {
                 member,
                 index,
                 inner,
               },
-            )
+              charged,
+            )?
           };
           results.push((val, None));
         }
-        EvalTask::CloseItems { at, held, from } => {
-          let mut duplicate = false;
-          if matches!(held, Held::Set | Held::Map) {
-            duplicate = self.eval_has_duplicate(&results[from..], held);
-          }
-          let Some(constants) = self.constants.as_mut() else {
-            return 0;
+        EvalTask::CloseItems { at, ty, held, from } => {
+          let duplicate = if matches!(held, Held::Set | Held::Map) {
+            let step = match held {
+              Held::Map => 2,
+              Held::List | Held::Set => 1,
+            };
+            let idents: Vec<Option<Ident>> = results[from..].iter().map(|&(_, id)| id).collect();
+            self
+              .check_idents_duplicate(&idents, step, charged)
+              .map_err(|stop| match stop {
+                Stop::Steps => ConstEvalStop::Steps,
+                Stop::Built(limit) => ConstEvalStop::Built(limit),
+              })?
+          } else {
+            false
           };
           let val = if duplicate {
-            constants.push_val(at, ConstValKind::Unresolved)
+            self.try_push_const_val(at, ty, 1, false, None, ConstValKind::Unresolved, charged)?
           } else {
-            match held {
+            let mut total_rows: u32 = 1;
+            let mut complete = true;
+            {
+              let constants = self.constants.as_ref().expect("constants");
+              for &(item, _) in &results[from..] {
+                let c = constants.vals[item as usize];
+                total_rows = total_rows.saturating_add(c.rows);
+                complete &= c.complete;
+              }
+            }
+            let kind = match held {
               Held::List => {
+                let constants = self.constants.as_mut().expect("constants");
                 let start = dense(constants.items.len());
                 let len = dense(results.len().saturating_sub(from));
                 for &(item, _) in &results[from..] {
                   constants.items.push(item);
                 }
-                constants.push_val(at, ConstValKind::List { start, len })
+                ConstValKind::List { start, len }
               }
               Held::Set => {
+                let constants = self.constants.as_mut().expect("constants");
                 let start = dense(constants.items.len());
                 let len = dense(results.len().saturating_sub(from));
                 for &(item, _) in &results[from..] {
                   constants.items.push(item);
                 }
-                constants.push_val(at, ConstValKind::Set { start, len })
+                ConstValKind::Set { start, len }
               }
               Held::Map => {
+                let constants = self.constants.as_mut().expect("constants");
                 let start = dense(constants.pairs.len());
                 let mut slice = &results[from..];
                 let mut count: u32 = 0;
@@ -1404,81 +1871,118 @@ impl Coercion<'_, '_, '_> {
                   count = count.saturating_add(1);
                   slice = rest;
                 }
-                constants.push_val(at, ConstValKind::Map { start, len: count })
+                ConstValKind::Map { start, len: count }
               }
-            }
+            };
+            self.try_push_const_val(at, ty, total_rows, complete, None, kind, charged)?
           };
           results.truncate(from);
           results.push((val, None));
         }
         EvalTask::CloseObject {
           at,
+          ty,
           def,
           from,
           entries,
           valid,
+          one_of,
         } => {
-          let Some(constants) = self.constants.as_mut() else {
-            return 0;
-          };
-          let val = if !valid {
-            constants.push_val(at, ConstValKind::Unresolved)
+          let one_of_null = one_of
+            && results.get(from).is_some_and(|&(val_idx, _)| {
+              val_idx != SKIPPED_FILL
+                && self.constants.as_ref().is_some_and(|constants| {
+                  matches!(
+                    constants.vals.get(val_idx as usize).map(|v| v.kind),
+                    Some(ConstValKind::Null | ConstValKind::Unresolved)
+                  )
+                })
+            });
+          let val = if !valid || one_of_null {
+            self.try_push_const_val(at, ty, 1, false, None, ConstValKind::Unresolved, charged)?
           } else {
-            let start = dense(constants.fields.len());
-            let open = &obj_entries[entries..];
-            let made = &results[from..];
-            let count = open.len().min(made.len());
-            for (&(field, name), &(val_idx, _)) in open.iter().zip(made.iter()).take(count) {
-              constants.fields.push(ConstField {
-                field,
-                name,
-                val: val_idx,
-              });
-            }
-            constants.push_val(
+            let mut total_rows: u32 = 1;
+            let mut complete = true;
+            let mut kept_count: u32 = 0;
+            let start = {
+              let constants = self.constants.as_mut().expect("constants");
+              let start = dense(constants.fields.len());
+              let open = &obj_entries[entries..];
+              let made = &results[from..];
+              let count = open.len().min(made.len());
+              for (&(field, name), &(val_idx, _)) in open.iter().zip(made.iter()).take(count) {
+                if val_idx == SKIPPED_FILL {
+                  complete = false;
+                  continue;
+                }
+                let c = constants.vals[val_idx as usize];
+                total_rows = total_rows.saturating_add(c.rows);
+                complete &= c.complete;
+                constants.fields.push(ConstField {
+                  field,
+                  name,
+                  val: val_idx,
+                });
+                kept_count = kept_count.saturating_add(1);
+              }
+              start
+            };
+            self.try_push_const_val(
               at,
+              ty,
+              total_rows,
+              complete,
+              None,
               ConstValKind::Object {
                 def,
                 start,
-                len: dense(count),
+                len: kept_count,
               },
-            )
+              charged,
+            )?
           };
           results.truncate(from);
           obj_entries.truncate(entries);
           results.push((val, None));
         }
-        EvalTask::Node { node, ty, tree } => {
+        EvalTask::Node {
+          node,
+          ty,
+          tree,
+          env,
+          forbid_null,
+        } => {
           let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
-            let val = self
-              .constants
-              .as_mut()
-              .expect("constants")
-              .push_val(Location::entire(tree.source), ConstValKind::Unresolved);
+            let val = self.try_push_const_val(
+              Location::entire(tree.source),
+              None,
+              1,
+              false,
+              None,
+              ConstValKind::Unresolved,
+              charged,
+            )?;
             results.push((val, None));
             continue;
           };
           let at = Location::new(tree.source, raw.span);
-          steps_taken = steps_taken.saturating_add(1);
-          vals_made = vals_made.saturating_add(1);
-          if steps_taken > max_steps || vals_made > max_vals {
-            let val = self
-              .constants
-              .as_mut()
-              .expect("constants")
-              .push_val(at, ConstValKind::Unresolved);
-            results.push((val, None));
-            continue;
+          if charged && !self.charge(1) {
+            return Err(ConstEvalStop::Steps);
           }
+          let ty_key = ty.map(|t| self.nullable_ty(t));
 
           // A `const { … }` block directly where a custom scalar is expected is always refused
           // (S5), even if it wraps a constant reference.
           if self.raw.is_block(node) && self.is_kept_scalar_ty(ty) {
-            let val = self
-              .constants
-              .as_mut()
-              .expect("constants")
-              .push_val(at, ConstValKind::Unresolved);
+            let val = self.try_push_const_val(
+              at,
+              ty_key,
+              1,
+              false,
+              None,
+              ConstValKind::Unresolved,
+              charged,
+            )?;
             results.push((val, None));
             continue;
           }
@@ -1489,81 +1993,131 @@ impl Coercion<'_, '_, '_> {
             && let Some(Shape::Named(u_def)) = self.builder.ty_shape(union_ty)
             && self.builder.def_kind(u_def) == Some(DefKind::Union)
           {
-            let library = tree.source < self.supplied;
-            if matches!(raw.kind, RawKind::Refused)
-              || !self
-                .union_takes_value(union_ty, false, !library, library)
-                .unwrap_or(false)
-            {
-              let val = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(at, ConstValKind::Unresolved);
+            let takes = self
+              .union_takes_value(union_ty, false, charged, !charged)
+              .map_err(|stop| match stop {
+                Stop::Steps => ConstEvalStop::Steps,
+                Stop::Built(limit) => ConstEvalStop::Built(limit),
+              })?;
+            if matches!(raw.kind, RawKind::Refused) || !takes {
+              let val = self.try_push_const_val(
+                at,
+                ty_key,
+                1,
+                false,
+                None,
+                ConstValKind::Unresolved,
+                charged,
+              )?;
               results.push((val, None));
               continue;
             }
             if matches!(raw.kind, RawKind::Null) {
-              let kind = if self.builder.ty_non_null(union_ty) {
-                ConstValKind::Unresolved
+              let (kind, complete) = if forbid_null || self.builder.ty_non_null(union_ty) {
+                (ConstValKind::Unresolved, false)
               } else {
-                ConstValKind::Null
+                (ConstValKind::Null, true)
               };
-              let val = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(at, kind);
+              let val = self.try_push_const_val(at, ty_key, 1, complete, None, kind, charged)?;
               results.push((val, None));
               continue;
             }
-            if let Some((steps, target_ty, typed_inner, typed_obj)) =
-              self.pick_union_member_for_const_eval(node, union_ty, tree)
-            {
-              for step in steps {
+            let picked = self
+              .pick_union_member_for_const_eval(node, union_ty, tree, env, charged)
+              .map_err(|stop| match stop {
+                PlanStop::Budget(Budget::Steps) => ConstEvalStop::Steps,
+                PlanStop::Budget(Budget::Values) => ConstEvalStop::Values,
+                PlanStop::Built(limit) => ConstEvalStop::Built(limit),
+              })?;
+            if let Some(picked) = picked {
+              let exact_self = picked.steps.is_empty();
+              let mut step_union_ty = union_ty;
+              for step in picked.steps {
+                let step_key = Some(self.nullable_ty(step_union_ty));
                 stack.push(EvalTask::WrapVariant {
                   at,
+                  ty: step_key,
                   member: step.member_ty,
                   index: step.index,
                 });
+                step_union_ty = step.member_ty;
               }
-              if let Some((obj_def, first)) = typed_obj {
+              if let Some((obj_def, first)) = picked.typed_obj {
+                let obj_key = Some(self.nullable_ty(picked.target_ty));
                 self.eval_const_object(
                   node,
                   obj_def,
                   first,
-                  target_ty,
+                  Some(picked.target_ty),
+                  obj_key,
                   tree,
+                  env,
                   at,
+                  charged,
                   &mut stack,
                   &mut results,
                   &mut obj_entries,
-                  &mut active_fills,
-                );
-              } else if let Some(inner_node) = typed_inner {
+                )?;
+              } else if let Some((inner_node, inner_forbid_null)) = picked.typed_inner {
                 stack.push(EvalTask::Node {
                   node: inner_node,
-                  ty: Some(target_ty),
+                  ty: Some(picked.target_ty),
                   tree,
+                  env,
+                  forbid_null: if exact_self {
+                    forbid_null || inner_forbid_null
+                  } else {
+                    inner_forbid_null
+                  },
                 });
               } else if let RawKind::Path(row) = raw.kind
                 && let ConstantLookup::Found(target_def) = self.lookup_constant(row, tree)
               {
-                let evaluated = self.eval_const_ref_to_val(at, row, target_def, target_ty);
-                results.push(evaluated);
+                let evaluated =
+                  self.eval_const_ref_to_val(at, row, target_def, picked.target_ty, charged)?;
+                if exact_self
+                  && forbid_null
+                  && matches!(
+                    self
+                      .constants
+                      .as_ref()
+                      .and_then(|c| c.vals.get(evaluated.0 as usize))
+                      .map(|v| v.kind),
+                    Some(ConstValKind::Null)
+                  )
+                {
+                  let val = self.try_push_const_val(
+                    at,
+                    ty_key,
+                    1,
+                    false,
+                    None,
+                    ConstValKind::Unresolved,
+                    charged,
+                  )?;
+                  results.push((val, None));
+                } else {
+                  results.push(evaluated);
+                }
               } else {
                 stack.push(EvalTask::Node {
                   node,
-                  ty: Some(target_ty),
+                  ty: Some(picked.target_ty),
                   tree,
+                  env,
+                  forbid_null: exact_self && forbid_null,
                 });
               }
             } else {
-              let val = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(at, ConstValKind::Unresolved);
+              let val = self.try_push_const_val(
+                at,
+                ty_key,
+                1,
+                false,
+                None,
+                ConstValKind::Unresolved,
+                charged,
+              )?;
               results.push((val, None));
             }
             continue;
@@ -1572,46 +2126,57 @@ impl Coercion<'_, '_, '_> {
           // Handle typed forms `T(v)` and `T { … }` inside constant values.
           if let RawKind::Typed(raw_type) = raw.kind {
             let Some(closed_ty) = ty.filter(|&t| self.builder.ty_closed(t)) else {
-              let val = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(at, ConstValKind::Unresolved);
+              let val = self.try_push_const_val(
+                at,
+                ty_key,
+                1,
+                false,
+                None,
+                ConstValKind::Unresolved,
+                charged,
+              )?;
               results.push((val, None));
               continue;
             };
-            let library = tree.source < self.supplied;
-            let resolved = self
-              .resolve_raw_type_silent(raw_type, tree, None, library)
-              .ok()
-              .flatten();
+            let resolved = match self.resolve_raw_type_silent(raw_type, tree, env, !charged) {
+              Ok(r) => r,
+              Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
+              Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
+            };
             if let Some(Shape::List(elem)) = self.builder.ty_shape(closed_ty)
               && !resolved.is_some_and(|t| self.same_nullable(t, closed_ty))
             {
-              stack.push(EvalTask::WrapList { at });
+              stack.push(EvalTask::WrapList { at, ty: ty_key });
               stack.push(EvalTask::Node {
                 node,
                 ty: Some(elem),
                 tree,
+                env,
+                forbid_null: false,
               });
               continue;
             }
             let inner = node.saturating_add(1);
             if let Some(t_ty) = resolved
               && self.same_nullable(t_ty, closed_ty)
-              && !(self.builder.ty_non_null(t_ty) && matches!(self.kind(inner), RawKind::Null))
             {
               stack.push(EvalTask::Node {
                 node: inner,
                 ty: Some(closed_ty),
                 tree,
+                env,
+                forbid_null: forbid_null || self.builder.ty_non_null(t_ty),
               });
             } else {
-              let val = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(at, ConstValKind::Unresolved);
+              let val = self.try_push_const_val(
+                at,
+                ty_key,
+                1,
+                false,
+                None,
+                ConstValKind::Unresolved,
+                charged,
+              )?;
               results.push((val, None));
             }
             continue;
@@ -1623,36 +2188,46 @@ impl Coercion<'_, '_, '_> {
               fields: first,
             }) = self.raw.typed_objects.get(idx as usize).copied()
             else {
-              let val = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(at, ConstValKind::Unresolved);
+              let val = self.try_push_const_val(
+                at,
+                ty_key,
+                1,
+                false,
+                None,
+                ConstValKind::Unresolved,
+                charged,
+              )?;
               results.push((val, None));
               continue;
             };
             let Some(closed_ty) = ty.filter(|&t| self.builder.ty_closed(t)) else {
-              let val = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(at, ConstValKind::Unresolved);
+              let val = self.try_push_const_val(
+                at,
+                ty_key,
+                1,
+                false,
+                None,
+                ConstValKind::Unresolved,
+                charged,
+              )?;
               results.push((val, None));
               continue;
             };
-            let library = tree.source < self.supplied;
-            let resolved = self
-              .resolve_raw_type_silent(raw_type, tree, None, library)
-              .ok()
-              .flatten();
+            let resolved = match self.resolve_raw_type_silent(raw_type, tree, env, !charged) {
+              Ok(r) => r,
+              Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
+              Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
+            };
             if let Some(Shape::List(elem)) = self.builder.ty_shape(closed_ty)
               && !resolved.is_some_and(|t| self.same_nullable(t, closed_ty))
             {
-              stack.push(EvalTask::WrapList { at });
+              stack.push(EvalTask::WrapList { at, ty: ty_key });
               stack.push(EvalTask::Node {
                 node,
                 ty: Some(elem),
                 tree,
+                env,
+                forbid_null: false,
               });
               continue;
             }
@@ -1666,30 +2241,44 @@ impl Coercion<'_, '_, '_> {
                     node,
                     obj_def,
                     first,
-                    closed_ty,
+                    Some(closed_ty),
+                    ty_key,
                     tree,
+                    env,
                     at,
+                    charged,
                     &mut stack,
                     &mut results,
                     &mut obj_entries,
-                    &mut active_fills,
-                  );
+                  )?;
                   continue;
                 }
                 Some(Base::Kept) => {
-                  let evaluated =
-                    self.eval_leaf_to_const_val(node, tree, Some(closed_ty), Base::Kept, at);
+                  let evaluated = self.eval_leaf_to_const_val(
+                    node,
+                    tree,
+                    Some(closed_ty),
+                    ty_key,
+                    Base::Kept,
+                    at,
+                    env,
+                    charged,
+                  )?;
                   results.push(evaluated);
                   continue;
                 }
                 _ => {}
               }
             }
-            let val = self
-              .constants
-              .as_mut()
-              .expect("constants")
-              .push_val(at, ConstValKind::Unresolved);
+            let val = self.try_push_const_val(
+              at,
+              ty_key,
+              1,
+              false,
+              None,
+              ConstValKind::Unresolved,
+              charged,
+            )?;
             results.push((val, None));
             continue;
           }
@@ -1698,26 +2287,51 @@ impl Coercion<'_, '_, '_> {
           if let RawKind::Path(row) = raw.kind
             && let Some(closed_ty) = ty
             && self
-              .takes_value(
-                Some(closed_ty),
-                false,
-                tree.source >= self.supplied,
-                tree.source < self.supplied,
-              )
-              .unwrap_or(false)
+              .takes_value(Some(closed_ty), false, charged, !charged)
+              .map_err(|stop| match stop {
+                Stop::Steps => ConstEvalStop::Steps,
+                Stop::Built(limit) => ConstEvalStop::Built(limit),
+              })?
           {
             match self.lookup_constant(row, tree) {
               ConstantLookup::Found(target_def) => {
-                let evaluated = self.eval_const_ref_to_val(at, row, target_def, closed_ty);
-                results.push(evaluated);
+                let evaluated =
+                  self.eval_const_ref_to_val(at, row, target_def, closed_ty, charged)?;
+                if forbid_null
+                  && matches!(
+                    self
+                      .constants
+                      .as_ref()
+                      .and_then(|c| c.vals.get(evaluated.0 as usize))
+                      .map(|v| v.kind),
+                    Some(ConstValKind::Null)
+                  )
+                {
+                  let val = self.try_push_const_val(
+                    at,
+                    ty_key,
+                    1,
+                    false,
+                    None,
+                    ConstValKind::Unresolved,
+                    charged,
+                  )?;
+                  results.push((val, None));
+                } else {
+                  results.push(evaluated);
+                }
                 continue;
               }
               ConstantLookup::Ambiguous(_) => {
-                let val = self
-                  .constants
-                  .as_mut()
-                  .expect("constants")
-                  .push_val(at, ConstValKind::Unresolved);
+                let val = self.try_push_const_val(
+                  at,
+                  ty_key,
+                  1,
+                  false,
+                  None,
+                  ConstValKind::Unresolved,
+                  charged,
+                )?;
                 results.push((val, None));
                 continue;
               }
@@ -1727,33 +2341,41 @@ impl Coercion<'_, '_, '_> {
 
           match self.classify(raw.kind, ty, false) {
             Class::NoValue | Class::NotNull | Class::Refused => {
-              let val = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(at, ConstValKind::Unresolved);
+              let val = self.try_push_const_val(
+                at,
+                ty_key,
+                1,
+                false,
+                None,
+                ConstValKind::Unresolved,
+                charged,
+              )?;
               results.push((val, None));
             }
             Class::Null => {
-              let val = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(at, ConstValKind::Null);
+              let (kind, complete) = if forbid_null {
+                (ConstValKind::Unresolved, false)
+              } else {
+                (ConstValKind::Null, true)
+              };
+              let val = self.try_push_const_val(at, ty_key, 1, complete, None, kind, charged)?;
               results.push((val, None));
             }
             Class::Lone(element) => {
-              stack.push(EvalTask::WrapList { at });
+              stack.push(EvalTask::WrapList { at, ty: ty_key });
               stack.push(EvalTask::Node {
                 node,
                 ty: Some(element),
                 tree,
+                env,
+                forbid_null: false,
               });
             }
             Class::List(element) => {
               let from = results.len();
               stack.push(EvalTask::CloseItems {
                 at,
+                ty: ty_key,
                 held: Held::List,
                 from,
               });
@@ -1766,6 +2388,7 @@ impl Coercion<'_, '_, '_> {
                   value: element,
                 },
                 tree,
+                env,
                 &mut stack,
               );
             }
@@ -1773,6 +2396,7 @@ impl Coercion<'_, '_, '_> {
               let from = results.len();
               stack.push(EvalTask::CloseItems {
                 at,
+                ty: ty_key,
                 held: Held::Set,
                 from,
               });
@@ -1785,6 +2409,7 @@ impl Coercion<'_, '_, '_> {
                   value: element,
                 },
                 tree,
+                env,
                 &mut stack,
               );
             }
@@ -1792,36 +2417,31 @@ impl Coercion<'_, '_, '_> {
               let from = results.len();
               stack.push(EvalTask::CloseItems {
                 at,
+                ty: ty_key,
                 held: Held::Map,
                 from,
               });
-              self.push_eval_items(node, raw, Held::Map, types, tree, &mut stack);
+              self.push_eval_items(node, raw, Held::Map, types, tree, env, &mut stack);
             }
             Class::Object(ObjectClass { def, first }) => {
-              let Some(obj_ty) = ty else {
-                let val = self
-                  .constants
-                  .as_mut()
-                  .expect("constants")
-                  .push_val(at, ConstValKind::Unresolved);
-                results.push((val, None));
-                continue;
-              };
               self.eval_const_object(
                 node,
                 def,
                 first,
-                obj_ty,
+                ty,
+                ty_key,
                 tree,
+                env,
                 at,
+                charged,
                 &mut stack,
                 &mut results,
                 &mut obj_entries,
-                &mut active_fills,
-              );
+              )?;
             }
             Class::Leaf(base) => {
-              let evaluated = self.eval_leaf_to_const_val(node, tree, ty, base, at);
+              let evaluated =
+                self.eval_leaf_to_const_val(node, tree, ty, ty_key, base, at, env, charged)?;
               results.push(evaluated);
             }
           }
@@ -1829,48 +2449,48 @@ impl Coercion<'_, '_, '_> {
       }
     }
 
-    results.pop().map_or_else(
-      || {
-        self
-          .constants
-          .as_mut()
-          .expect("constants")
-          .push_val(Location::entire(root_tree.source), ConstValKind::Unresolved)
-      },
-      |(val, _)| val,
-    )
+    match results.pop() {
+      Some((val, _)) => Ok(val),
+      None => self.try_push_const_val(
+        Location::entire(root_tree.source),
+        None,
+        1,
+        false,
+        None,
+        ConstValKind::Unresolved,
+        charged,
+      ),
+    }
   }
 
   /// Evaluates an object or typed-object literal inside a constant definition into `EvalTask`s.
   #[allow(
     clippy::too_many_arguments,
-    reason = "shared object constant evaluator carries AST location, def, type, and explicit stack buffers"
+    reason = "shared object constant evaluator carries AST location, def, type, budget flag, and explicit stack buffers"
   )]
   fn eval_const_object(
     &mut self,
     node: u32,
     def: DefId,
     first: u32,
-    ty: TyId,
+    ty: Option<TyId>,
+    ty_key: Option<NullableTy>,
     tree: RawTree,
+    tree_env: Option<(TyId, DefId)>,
     at: Location,
+    charged: bool,
     stack: &mut Vec<EvalTask>,
     results: &mut Vec<(u32, Option<Ident>)>,
     obj_entries: &mut Vec<(MemberId, Option<Location>)>,
-    active_fills: &mut BTreeSet<CountKey>,
-  ) {
-    let Some(fields) = self.fields_of(node, def, first, false) else {
-      let val = self
-        .constants
-        .as_mut()
-        .expect("constants")
-        .push_val(at, ConstValKind::Unresolved);
-      results.push((val, None));
-      return;
+  ) -> Result<(), ConstEvalStop> {
+    let Some(fields) = self.fields_of(node, def, first, charged) else {
+      return Err(ConstEvalStop::Steps);
     };
-    let env = Some((ty, def));
-    let library = tree.source < self.supplied;
+    let env = ty.map(|t| (t, def));
+    let library = !charged;
     let one_of = self.one_of.binary_search(&def).is_ok();
+    // Validate unknown fields, OneOf count/null (including null constants), and required
+    // fields silently.
     let mut valid = fields.written == fields.len;
     if one_of {
       if fields.written != 1 {
@@ -1878,20 +2498,25 @@ impl Coercion<'_, '_, '_> {
       } else if let Some(first_set) = self.set_fields.get(fields.start as usize).copied() {
         let is_null = match self.kind(first_set.node) {
           RawKind::Null => true,
-          RawKind::Typed(_) => self
-            .under(first_set.field, env, library)
-            .ok()
-            .and_then(|expected| expected.ty)
-            .is_some_and(|field_ty| {
+          RawKind::Typed(_) => match self.under(first_set.field, env, library) {
+            Ok(expected) => expected.ty.is_some_and(|field_ty| {
               self.node_evaluates_to_null(first_set.node, field_ty, tree, env)
             }),
-          RawKind::Path(_) if self.constants.is_some() => self
-            .under(first_set.field, env, library)
-            .ok()
-            .and_then(|expected| expected.ty)
-            .is_some_and(|field_ty| {
-              self.node_evaluates_to_null(first_set.node, field_ty, tree, env)
-            }),
+            Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
+            Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
+          },
+          RawKind::Path(_) if self.constants.is_some() => {
+            match self.under(first_set.field, env, library) {
+              Ok(expected) => {
+                self.is_null_value(first_set.node, expected.ty, tree)
+                  || expected.ty.is_some_and(|field_ty| {
+                    self.node_evaluates_to_null(first_set.node, field_ty, tree, env)
+                  })
+              }
+              Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
+              Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
+            }
+          }
           _ => false,
         };
         if is_null {
@@ -1900,43 +2525,55 @@ impl Coercion<'_, '_, '_> {
       }
     }
     if valid {
-      match self.object_fits(def, fields, false, env, Some(tree)) {
+      match self.object_fits(def, fields, charged, env, Some(tree)) {
         Ok(fits) => valid = fits,
-        Err(_) => valid = false,
+        Err(Count::Past) => return Err(ConstEvalStop::Steps),
+        Err(Count::Unbuilt(limit)) => return Err(ConstEvalStop::Built(limit)),
+        Err(Count::PastExpr) => return Err(ConstEvalStop::AlreadyReported),
+        Err(Count::Counting | Count::Rows(_) | Count::Poisoned) => valid = false,
       }
     }
     if !valid {
-      let val = self
-        .constants
-        .as_mut()
-        .expect("constants")
-        .push_val(at, ConstValKind::Unresolved);
+      let val = self.try_push_const_val(
+        at,
+        ty_key,
+        1,
+        false,
+        None,
+        ConstValKind::Unresolved,
+        charged,
+      )?;
       results.push((val, None));
-      return;
+      return Ok(());
     }
     let from = results.len();
     let entries_base = obj_entries.len();
     stack.push(EvalTask::CloseObject {
       at,
+      ty: ty_key,
       def,
       from,
       entries: entries_base,
       valid: true,
+      one_of,
     });
     let mut merge = self.merge(def, fields);
     let mut pending: Vec<EvalTask> = Vec::new();
     while let Some(next) = self.next(&mut merge) {
       match next {
         Next::Set(set) => {
-          let Ok(expected) = self.under(set.field, env, library) else {
-            valid = false;
-            break;
+          let expected = match self.under(set.field, env, library) {
+            Ok(expected) => expected,
+            Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
+            Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
           };
           obj_entries.push((set.field, Some(Location::new(tree.source, set.name))));
           pending.push(EvalTask::Node {
             node: set.node,
             ty: expected.ty,
             tree,
+            env: tree_env,
+            forbid_null: one_of,
           });
         }
         Next::Default(DefaultedField {
@@ -1949,51 +2586,44 @@ impl Coercion<'_, '_, '_> {
           let Some(default_tree) = self.raw.trees.get(default_tree_id as usize).copied() else {
             continue;
           };
-          let Ok(expected) = self.under(field, env, library) else {
-            valid = false;
-            break;
+          let expected = match self.under(field, env, library) {
+            Ok(expected) => expected,
+            Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
+            Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
           };
+          let fill_env_key = self.count_env(default_tree_id, env);
+          let fill_env = fill_env_key.and_then(|env_ty| {
+            let owner = default_tree.owner?;
+            Some((env_ty, owner))
+          });
           let key = CountKey {
             tree: default_tree_id,
             ty: expected.ty,
-            env: self.count_env(default_tree_id, env),
+            env: fill_env_key,
           };
-          if !active_fills.insert(key) {
-            continue;
-          }
           obj_entries.push((field, None));
-          pending.push(EvalTask::LeaveFill(key));
-          pending.push(EvalTask::Node {
+          pending.push(EvalTask::Fill {
+            key,
             node: default_tree.root,
             ty: expected.ty,
             tree: default_tree,
+            env: fill_env,
           });
         }
       }
     }
-    if !valid {
-      for task in &pending {
-        if let EvalTask::LeaveFill(key) = task {
-          active_fills.remove(key);
-        }
-      }
-      obj_entries.truncate(entries_base);
-      stack.pop();
-      let val = self
-        .constants
-        .as_mut()
-        .expect("constants")
-        .push_val(at, ConstValKind::Unresolved);
-      results.push((val, None));
-    } else {
-      for task in pending.into_iter().rev() {
-        stack.push(task);
-      }
+    for task in pending.into_iter().rev() {
+      stack.push(task);
     }
+    Ok(())
   }
 
   /// Pushes child evaluation tasks for a `List`, `Set`, or `Map` node in reverse order so the
   /// first element evaluates first.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "collection eval helper carries node, raw, held kind, element types, tree, env, and stack"
+  )]
   fn push_eval_items(
     &mut self,
     node: u32,
@@ -2001,6 +2631,7 @@ impl Coercion<'_, '_, '_> {
     held: Held,
     types: MapTypes,
     tree: RawTree,
+    env: Option<(TyId, DefId)>,
     stack: &mut Vec<EvalTask>,
   ) {
     self.children.clear();
@@ -2031,66 +2662,78 @@ impl Coercion<'_, '_, '_> {
         node: child,
         ty: Some(ty),
         tree,
+        env,
+        forbid_null: false,
       });
     }
   }
 
-  /// Checks whether evaluated set elements or map keys contain a duplicate identity.
-  fn eval_has_duplicate(&mut self, slice: &[(u32, Option<Ident>)], held: Held) -> bool {
-    let step = match held {
-      Held::Map => 2,
-      Held::List | Held::Set => 1,
-    };
-    self.key_bytes.clear();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0usize;
-    while let Some(&(_, ident)) = slice.get(at) {
-      at = at.saturating_add(step);
-      let Some(ident) = ident else {
-        continue;
-      };
-      let start = self.key_bytes.len();
-      self.render(ident);
-      let end = self.key_bytes.len();
-      ranges.push((start, end));
-    }
-    if ranges.len() < 2 {
-      return false;
-    }
-    ranges.sort_by(|&(a0, a1), &(b0, b1)| self.key_bytes[a0..a1].cmp(&self.key_bytes[b0..b1]));
-    ranges
-      .windows(2)
-      .any(|w| self.key_bytes[w[0].0..w[0].1] == self.key_bytes[w[1].0..w[1].1])
-  }
-
   /// Evaluates a single leaf node silently into `Constants::vals`, reusing/caching model leaf rows.
+  /// Propagates resource-limit errors as [`ConstEvalStop`] rather than silently substituting
+  /// `Unresolved`.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "leaf evaluation needs raw node, tree, expected type, nullable key, base, location, and budget flag"
+  )]
   fn eval_leaf_to_const_val(
     &mut self,
     node: u32,
     tree: RawTree,
     ty: Option<TyId>,
+    ty_key: Option<NullableTy>,
     base: Base,
     at: Location,
-  ) -> (u32, Option<Ident>) {
+    env: Option<(TyId, DefId)>,
+    charged: bool,
+  ) -> Result<(u32, Option<Ident>), ConstEvalStop> {
     let source = tree.source;
     let kind = self.kind(node);
     let (val_kind, ident): (ConstValKind, Option<Ident>) = match (base, kind) {
-      (Base::Kept, _) if self.raw.in_block(node) => (ConstValKind::Unresolved, None),
-      (_, RawKind::Unary(_) | RawKind::Binary(_)) => self.eval_expr_for_const(node, tree, ty, base),
-      (Base::Kept, _) => {
-        let def = match ty.and_then(|t| self.builder.ty_shape(t)) {
-          Some(Shape::Named(def)) => def,
-          _ => {
-            let v = self
-              .constants
-              .as_mut()
-              .expect("constants")
-              .push_val(at, ConstValKind::Unresolved);
-            return (v, None);
+      (Base::Kept, _) if self.kept_block_node(node).is_some() => (ConstValKind::Unresolved, None),
+      (_, RawKind::Unary(_) | RawKind::Binary(_)) => {
+        match self.eval_expr_for_const(node, tree, ty, base, env) {
+          ConstExprOutcome::Value(k, id) => (k, id),
+          ConstExprOutcome::Failed => (ConstValKind::Unresolved, None),
+          ConstExprOutcome::LimitHit(fail_idx) => {
+            self.report_expr_fail(fail_idx, tree, ty, Mode::Written(Site::Constant));
+            return Err(ConstEvalStop::AlreadyReported);
           }
+        }
+      }
+      (Base::Kept, _) => {
+        let Some(closed_ty) = ty.filter(|&t| self.builder.ty_closed(t)) else {
+          let v = self.try_push_const_val(
+            at,
+            ty_key,
+            1,
+            false,
+            None,
+            ConstValKind::Unresolved,
+            charged,
+          )?;
+          return Ok((v, None));
         };
+        let Some(Shape::Named(def)) = self.builder.ty_shape(closed_ty) else {
+          let v = self.try_push_const_val(
+            at,
+            ty_key,
+            1,
+            false,
+            None,
+            ConstValKind::Unresolved,
+            charged,
+          )?;
+          return Ok((v, None));
+        };
+        let canonical_ty = self.nullable(closed_ty, def);
         match self.literal_row(node, tree) {
-          Some(row) => (ConstValKind::Literal { def, row }, None),
+          Some(row) => (
+            ConstValKind::Literal {
+              ty: canonical_ty,
+              row,
+            },
+            None,
+          ),
           None => (ConstValKind::Unresolved, None),
         }
       }
@@ -2141,6 +2784,15 @@ impl Coercion<'_, '_, '_> {
                 Some(Ident::IntRow(row)),
               )
             }
+            Err(
+              refused @ Refused {
+                why: Why::Costly(_),
+                ..
+              },
+            ) => {
+              self.refuse(refused, tree, ty, Mode::Written(Site::Constant));
+              return Err(ConstEvalStop::AlreadyReported);
+            }
             Err(_) => (ConstValKind::Unresolved, None),
           }
         }
@@ -2167,6 +2819,15 @@ impl Coercion<'_, '_, '_> {
             Some(Ident::DecimalRow(row)),
           )
         }
+        Err(
+          refused @ Refused {
+            why: Why::Costly(_),
+            ..
+          },
+        ) => {
+          self.refuse(refused, tree, ty, Mode::Written(Site::Constant));
+          return Err(ConstEvalStop::AlreadyReported);
+        }
         Err(_) => (ConstValKind::Unresolved, None),
       },
       (Base::Float(FloatBase { single }), RawKind::Float(FloatSpelling { suffix, .. })) => {
@@ -2191,19 +2852,43 @@ impl Coercion<'_, '_, '_> {
         self.eval_float_leaf(node, tree, single)
       }
       (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
-        match self.bytes(node, tree) {
+        match self.bytes(node, tree, env) {
           Ok(bytes) => (ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))),
+          Err(
+            refused @ Refused {
+              why: Why::Costly(_),
+              ..
+            },
+          ) => {
+            self.refuse(refused, tree, ty, Mode::Written(Site::Constant));
+            return Err(ConstEvalStop::AlreadyReported);
+          }
+          Err(Refused {
+            why: Why::Unbuilt(Stop::Steps),
+            ..
+          }) => return Err(ConstEvalStop::Steps),
+          Err(Refused {
+            why: Why::Unbuilt(Stop::Built(limit)),
+            ..
+          }) => return Err(ConstEvalStop::Built(limit)),
+          Err(Refused {
+            why: Why::ExprFailed(fail_idx),
+            ..
+          }) if self.is_expr_limit(fail_idx)
+            || self.is_expr_value_limit(fail_idx)
+            || self.expr_unbuilt_limit(fail_idx).is_some() =>
+          {
+            self.report_expr_fail(fail_idx, tree, ty, Mode::Written(Site::Constant));
+            return Err(ConstEvalStop::AlreadyReported);
+          }
           Err(_) => (ConstValKind::Unresolved, None),
         }
       }
       _ => (ConstValKind::Unresolved, None),
     };
-    let val = self
-      .constants
-      .as_mut()
-      .expect("constants")
-      .push_val(at, val_kind);
-    (val, ident)
+    let complete = !matches!(val_kind, ConstValKind::Unresolved);
+    let val = self.try_push_const_val(at, ty_key, 1, complete, ident, val_kind, charged)?;
+    Ok((val, ident))
   }
 
   /// Helper to evaluate a float/int leaf into a [`ConstValKind::Float`] reusing `float_row`.
@@ -2289,58 +2974,121 @@ impl Coercion<'_, '_, '_> {
     self.members.get(&(def, last)).copied()
   }
 
-  /// Evaluates a reference to an already-evaluated constant `target_def` against `ty`, producing a
-  /// new [`ConstVal`] in `Constants::vals` (reusing leaf rows!) when it fits or `Unresolved` when
-  /// it does not.
+  /// Evaluates a reference to an already-evaluated constant `target_def` against `ty`, sharing
+  /// immutable same-type subtrees in O(1) and caching cross-type coercions while charging the
+  /// analysis-wide `max_value_steps` and `max_values` budgets.
   fn eval_const_ref_to_val(
     &mut self,
     at: Location,
     row: u32,
     target_def: DefId,
     ty: TyId,
-  ) -> (u32, Option<Ident>) {
-    let library = at.source() < self.supplied;
-    match self.constant_enum_collision(row, ty, !library, library) {
-      Ok(Some(_)) | Err(_) => {
-        let v = self
-          .constants
-          .as_mut()
-          .expect("constants")
-          .push_val(at, ConstValKind::Unresolved);
-        return (v, None);
-      }
-      Ok(None) => {}
+    charged: bool,
+  ) -> Result<(u32, Option<Ident>), ConstEvalStop> {
+    let dst_key = self.nullable_ty(ty);
+    let collision = self
+      .constant_enum_collision(row, ty, charged, !charged)
+      .map_err(|stop| match stop {
+        Stop::Steps => ConstEvalStop::Steps,
+        Stop::Built(limit) => ConstEvalStop::Built(limit),
+      })?;
+    if collision.is_some() {
+      let v = self.try_push_const_val(
+        at,
+        Some(dst_key),
+        1,
+        false,
+        None,
+        ConstValKind::Unresolved,
+        charged,
+      )?;
+      return Ok((v, None));
     }
     let src_val = {
       let Some(constants) = self.constants.as_ref() else {
-        return (0, None);
+        return Ok((0, None));
       };
       let Some(idx) = constants.index_of(target_def) else {
-        return (0, None);
+        return Ok((0, None));
       };
       match constants.entries[idx].state {
         ConstState::Ready(v) => v,
+        ConstState::LimitExceeded => return Err(ConstEvalStop::AlreadyReported),
         ConstState::Pending | ConstState::Cyclic => {
-          let v = self
-            .constants
-            .as_mut()
-            .expect("constants")
-            .push_val(at, ConstValKind::Unresolved);
-          return (v, None);
+          let v = self.try_push_const_val(
+            at,
+            Some(dst_key),
+            1,
+            false,
+            None,
+            ConstValKind::Unresolved,
+            charged,
+          )?;
+          return Ok((v, None));
         }
       }
     };
-    let src_kind = self.constants.as_ref().expect("constants").vals[src_val as usize].kind;
-    if matches!(src_kind, ConstValKind::Unresolved) {
-      let v = self
-        .constants
-        .as_mut()
-        .expect("constants")
-        .push_val(at, ConstValKind::Unresolved);
-      return (v, None);
+    let src_cval = self.constants.as_ref().expect("constants").vals[src_val as usize];
+    if matches!(src_cval.kind, ConstValKind::Unresolved) {
+      let v = self.try_push_const_val(
+        at,
+        Some(dst_key),
+        1,
+        false,
+        None,
+        ConstValKind::Unresolved,
+        charged,
+      )?;
+      return Ok((v, None));
     }
 
-    // Coerce `src_val` against `ty` iteratively into `Constants::vals`.
+    // Handle `Null` before `constants.coerced` so a non-null rejection (`i32` null -> `i64!`)
+    // never poisons the nullable coercion cache entry `(src_val, i64)`.
+    if matches!(src_cval.kind, ConstValKind::Null) {
+      let (kind, complete) = if self.builder.ty_non_null(ty) {
+        (ConstValKind::Unresolved, false)
+      } else {
+        (ConstValKind::Null, true)
+      };
+      let v = self.try_push_const_val(at, Some(dst_key), 1, complete, None, kind, charged)?;
+      return Ok((v, None));
+    }
+
+    // O(1) immutable sharing when the constant's canonical nullable type already matches `ty`.
+    if src_cval.ty == Some(dst_key) {
+      let v = self.try_push_const_val(
+        at,
+        Some(dst_key),
+        src_cval.rows,
+        src_cval.complete,
+        src_cval.ident,
+        src_cval.kind,
+        charged,
+      )?;
+      return Ok((v, src_cval.ident));
+    }
+
+    // O(1) cache lookup for repeated cross-type coercions of the same constant subtree.
+    if let Some(&(cached_idx, cached_ident)) = self
+      .constants
+      .as_ref()
+      .and_then(|c| c.coerced.get(&(src_val, dst_key)))
+    {
+      let cached = self.constants.as_ref().expect("constants").vals[cached_idx as usize];
+      let v = self.try_push_const_val(
+        at,
+        Some(dst_key),
+        cached.rows,
+        cached.complete,
+        cached.ident,
+        cached.kind,
+        charged,
+      )?;
+      return Ok((v, cached_ident));
+    }
+
+    // Coerce `src_val` against `ty` iteratively into `Constants::vals`, sharing matching child
+    // subtrees in O(1) and charging the analysis-wide budgets on every coerced node.
     enum CoerceTask {
       Val {
         src: u32,
@@ -2349,19 +3097,23 @@ impl Coercion<'_, '_, '_> {
       },
       WrapList {
         at: Location,
+        ty: NullableTy,
       },
       WrapVariant {
         at: Location,
+        ty: NullableTy,
         member: TyId,
         index: u32,
       },
       CloseItems {
         at: Location,
+        ty: NullableTy,
         held: Held,
         from: usize,
       },
       CloseObject {
         at: Location,
+        ty: NullableTy,
         def: DefId,
         from: usize,
         entries: usize,
@@ -2375,68 +3127,138 @@ impl Coercion<'_, '_, '_> {
     }];
     let mut results: Vec<(u32, Option<Ident>)> = Vec::new();
     let mut obj_entries: Vec<(MemberId, Option<Location>)> = Vec::new();
-    let max_vals = self.raw.budget.max().max(1);
-    let mut made_count: u32 = 0;
 
     while let Some(task) = stack.pop() {
       match task {
-        CoerceTask::WrapList { at } => {
+        CoerceTask::WrapList { at, ty } => {
           let Some((inner, _)) = results.pop() else {
             continue;
           };
-          let constants = self.constants.as_mut().expect("constants");
-          let start = dense(constants.items.len());
-          constants.items.push(inner);
-          let v = constants.push_val(at, ConstValKind::List { start, len: 1 });
+          let (inner_rows, inner_complete) = {
+            let constants = self.constants.as_ref().expect("constants");
+            let c = constants.vals[inner as usize];
+            (c.rows, c.complete)
+          };
+          let start = {
+            let constants = self.constants.as_mut().expect("constants");
+            let start = dense(constants.items.len());
+            constants.items.push(inner);
+            start
+          };
+          let v = self.try_push_const_val(
+            at,
+            Some(ty),
+            inner_rows.saturating_add(1),
+            inner_complete,
+            None,
+            ConstValKind::List { start, len: 1 },
+            charged,
+          )?;
           results.push((v, None));
         }
-        CoerceTask::WrapVariant { at, member, index } => {
+        CoerceTask::WrapVariant {
+          at,
+          ty,
+          member,
+          index,
+        } => {
           let Some((inner, _)) = results.pop() else {
             continue;
           };
-          let constants = self.constants.as_mut().expect("constants");
-          let v = if matches!(
-            constants.vals.get(inner as usize).map(|val| val.kind),
-            Some(ConstValKind::Unresolved)
-          ) {
-            constants.push_val(at, ConstValKind::Unresolved)
-          } else {
-            constants.push_val(
+          let (inner_unresolved, inner_rows, inner_complete) = {
+            let constants = self.constants.as_ref().expect("constants");
+            let c = constants.vals[inner as usize];
+            (
+              matches!(c.kind, ConstValKind::Unresolved),
+              c.rows,
+              c.complete,
+            )
+          };
+          let v = if inner_unresolved {
+            self.try_push_const_val(
               at,
+              Some(ty),
+              1,
+              false,
+              None,
+              ConstValKind::Unresolved,
+              charged,
+            )?
+          } else {
+            self.try_push_const_val(
+              at,
+              Some(ty),
+              inner_rows.saturating_add(1),
+              inner_complete,
+              None,
               ConstValKind::Variant {
                 member,
                 index,
                 inner,
               },
-            )
+              charged,
+            )?
           };
           results.push((v, None));
         }
-        CoerceTask::CloseItems { at, held, from } => {
-          let duplicate = matches!(held, Held::Set | Held::Map)
-            && self.eval_has_duplicate(&results[from..], held);
-          let constants = self.constants.as_mut().expect("constants");
-          let v = if duplicate {
-            constants.push_val(at, ConstValKind::Unresolved)
+        CoerceTask::CloseItems { at, ty, held, from } => {
+          let duplicate = if matches!(held, Held::Set | Held::Map) {
+            let step = match held {
+              Held::Map => 2,
+              Held::List | Held::Set => 1,
+            };
+            let idents: Vec<Option<Ident>> = results[from..].iter().map(|&(_, id)| id).collect();
+            self
+              .check_idents_duplicate(&idents, step, charged)
+              .map_err(|stop| match stop {
+                Stop::Steps => ConstEvalStop::Steps,
+                Stop::Built(limit) => ConstEvalStop::Built(limit),
+              })?
           } else {
-            match held {
+            false
+          };
+          let v = if duplicate {
+            self.try_push_const_val(
+              at,
+              Some(ty),
+              1,
+              false,
+              None,
+              ConstValKind::Unresolved,
+              charged,
+            )?
+          } else {
+            let mut total_rows: u32 = 1;
+            let mut complete = true;
+            {
+              let constants = self.constants.as_ref().expect("constants");
+              for &(item, _) in &results[from..] {
+                let c = constants.vals[item as usize];
+                total_rows = total_rows.saturating_add(c.rows);
+                complete &= c.complete;
+              }
+            }
+            let kind = match held {
               Held::List => {
+                let constants = self.constants.as_mut().expect("constants");
                 let start = dense(constants.items.len());
                 let len = dense(results.len().saturating_sub(from));
                 for &(item, _) in &results[from..] {
                   constants.items.push(item);
                 }
-                constants.push_val(at, ConstValKind::List { start, len })
+                ConstValKind::List { start, len }
               }
               Held::Set => {
+                let constants = self.constants.as_mut().expect("constants");
                 let start = dense(constants.items.len());
                 let len = dense(results.len().saturating_sub(from));
                 for &(item, _) in &results[from..] {
                   constants.items.push(item);
                 }
-                constants.push_val(at, ConstValKind::Set { start, len })
+                ConstValKind::Set { start, len }
               }
               Held::Map => {
+                let constants = self.constants.as_mut().expect("constants");
                 let start = dense(constants.pairs.len());
                 let mut slice = &results[from..];
                 let mut count: u32 = 0;
@@ -2445,84 +3267,103 @@ impl Coercion<'_, '_, '_> {
                   count = count.saturating_add(1);
                   slice = rest;
                 }
-                constants.push_val(at, ConstValKind::Map { start, len: count })
+                ConstValKind::Map { start, len: count }
               }
-            }
+            };
+            self.try_push_const_val(at, Some(ty), total_rows, complete, None, kind, charged)?
           };
           results.truncate(from);
           results.push((v, None));
         }
         CoerceTask::CloseObject {
           at,
+          ty,
           def,
           from,
           entries,
         } => {
-          let constants = self.constants.as_mut().expect("constants");
-          let start = dense(constants.fields.len());
-          let open = &obj_entries[entries..];
-          let made = &results[from..];
-          let count = open.len().min(made.len());
-          for (&(field, name), &(val_idx, _)) in open.iter().zip(made.iter()).take(count) {
-            constants.fields.push(ConstField {
-              field,
-              name,
-              val: val_idx,
-            });
-          }
-          let v = constants.push_val(
+          let mut total_rows: u32 = 1;
+          let mut complete = true;
+          let (start, count) = {
+            let constants = self.constants.as_mut().expect("constants");
+            let start = dense(constants.fields.len());
+            let open = &obj_entries[entries..];
+            let made = &results[from..];
+            let count = open.len().min(made.len());
+            for (&(field, name), &(val_idx, _)) in open.iter().zip(made.iter()).take(count) {
+              let c = constants.vals[val_idx as usize];
+              total_rows = total_rows.saturating_add(c.rows);
+              complete &= c.complete;
+              constants.fields.push(ConstField {
+                field,
+                name,
+                val: val_idx,
+              });
+            }
+            (start, count)
+          };
+          let v = self.try_push_const_val(
             at,
+            Some(ty),
+            total_rows,
+            complete,
+            None,
             ConstValKind::Object {
               def,
               start,
               len: dense(count),
             },
-          );
+            charged,
+          )?;
           results.truncate(from);
           obj_entries.truncate(entries);
           results.push((v, None));
         }
         CoerceTask::Val { src, ty, use_at } => {
-          let src_val = self.constants.as_ref().expect("constants").vals[src as usize];
-          let out_at = use_at.unwrap_or(src_val.at);
-          made_count = made_count.saturating_add(1);
-          if made_count > max_vals {
-            let v = self
-              .constants
-              .as_mut()
-              .expect("constants")
-              .push_val(out_at, ConstValKind::Unresolved);
-            results.push((v, None));
+          let cur_cval = self.constants.as_ref().expect("constants").vals[src as usize];
+          let out_at = use_at.unwrap_or(cur_cval.at);
+          let cur_key = self.nullable_ty(ty);
+          if charged && !self.charge(1) {
+            return Err(ConstEvalStop::Steps);
+          }
+          // Share matching child subtrees in O(1) without duplicating their elements.
+          if use_at.is_none()
+            && cur_cval.ty == Some(cur_key)
+            && !(matches!(cur_cval.kind, ConstValKind::Null) && self.builder.ty_non_null(ty))
+          {
+            results.push((src, cur_cval.ident));
             continue;
           }
-          match src_val.kind {
+          match cur_cval.kind {
             ConstValKind::Unresolved => {
-              let v = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(out_at, ConstValKind::Unresolved);
+              let v = self.try_push_const_val(
+                out_at,
+                Some(cur_key),
+                1,
+                false,
+                None,
+                ConstValKind::Unresolved,
+                charged,
+              )?;
               results.push((v, None));
             }
             ConstValKind::Null => {
-              let kind = if self.builder.ty_non_null(ty) {
-                ConstValKind::Unresolved
+              let (kind, complete) = if self.builder.ty_non_null(ty) {
+                (ConstValKind::Unresolved, false)
               } else {
-                ConstValKind::Null
+                (ConstValKind::Null, true)
               };
-              let v = self
-                .constants
-                .as_mut()
-                .expect("constants")
-                .push_val(out_at, kind);
+              let v =
+                self.try_push_const_val(out_at, Some(cur_key), 1, complete, None, kind, charged)?;
               results.push((v, None));
             }
             _ => match self.builder.ty_shape(ty) {
-              Some(Shape::List(element)) => match src_val.kind {
+              Some(Shape::List(element)) => match cur_cval.kind {
                 ConstValKind::List { start, len } => {
                   let from = results.len();
                   stack.push(CoerceTask::CloseItems {
                     at: out_at,
+                    ty: cur_key,
                     held: Held::List,
                     from,
                   });
@@ -2539,7 +3380,10 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
                 _ => {
-                  stack.push(CoerceTask::WrapList { at: out_at });
+                  stack.push(CoerceTask::WrapList {
+                    at: out_at,
+                    ty: cur_key,
+                  });
                   stack.push(CoerceTask::Val {
                     src,
                     ty: element,
@@ -2547,11 +3391,12 @@ impl Coercion<'_, '_, '_> {
                   });
                 }
               },
-              Some(Shape::Named(def)) => match (self.base(def, ty, false), src_val.kind) {
+              Some(Shape::Named(def)) => match (self.base(def, ty, false), cur_cval.kind) {
                 (Some(Base::Set(element)), ConstValKind::Set { start, len }) => {
                   let from = results.len();
                   stack.push(CoerceTask::CloseItems {
                     at: out_at,
+                    ty: cur_key,
                     held: Held::Set,
                     from,
                   });
@@ -2571,6 +3416,7 @@ impl Coercion<'_, '_, '_> {
                   let from = results.len();
                   stack.push(CoerceTask::CloseItems {
                     at: out_at,
+                    ty: cur_key,
                     held: Held::Map,
                     from,
                   });
@@ -2604,26 +3450,34 @@ impl Coercion<'_, '_, '_> {
                     c.fields[start as usize..start as usize + len as usize].to_vec()
                   };
                   let env = Some((ty, expected_def));
-                  let library = out_at.source() < self.supplied;
-                  let missing =
-                    self.const_object_missing_required(expected_def, &fields, env, library);
-                  if matches!(missing, Ok(Some(_)) | Err(_)) {
-                    let v = self
-                      .constants
-                      .as_mut()
-                      .expect("constants")
-                      .push_val(out_at, ConstValKind::Unresolved);
-                    results.push((v, None));
-                    continue;
+                  let library = !charged;
+                  match self.const_object_missing_required(expected_def, &fields, env, library) {
+                    Ok(Some(_)) => {
+                      let v = self.try_push_const_val(
+                        out_at,
+                        Some(cur_key),
+                        1,
+                        false,
+                        None,
+                        ConstValKind::Unresolved,
+                        charged,
+                      )?;
+                      results.push((v, None));
+                      continue;
+                    }
+                    Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
+                    Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
+                    Ok(None) => {}
                   }
                   let from = results.len();
                   let entries_base = obj_entries.len();
                   let mut child_tasks: Vec<CoerceTask> = Vec::with_capacity(fields.len());
                   let mut ok = true;
                   for f in &fields {
-                    let Ok(expected) = self.under(f.field, env, library) else {
-                      ok = false;
-                      break;
+                    let expected = match self.under(f.field, env, library) {
+                      Ok(expected) => expected,
+                      Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
+                      Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
                     };
                     let Some(field_ty) = expected.ty else {
                       ok = false;
@@ -2638,16 +3492,21 @@ impl Coercion<'_, '_, '_> {
                   }
                   if !ok {
                     obj_entries.truncate(entries_base);
-                    let v = self
-                      .constants
-                      .as_mut()
-                      .expect("constants")
-                      .push_val(out_at, ConstValKind::Unresolved);
+                    let v = self.try_push_const_val(
+                      out_at,
+                      Some(cur_key),
+                      1,
+                      false,
+                      None,
+                      ConstValKind::Unresolved,
+                      charged,
+                    )?;
                     results.push((v, None));
                     continue;
                   }
                   stack.push(CoerceTask::CloseObject {
                     at: out_at,
+                    ty: cur_key,
                     def: expected_def,
                     from,
                     entries: entries_base,
@@ -2657,36 +3516,51 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
                 (Some(base), _) => {
-                  match self.coerce_const_scalar(src, src_val.kind, def, base, true) {
+                  match self.coerce_const_scalar(cur_cval.kind, ty, def, base, true, true) {
                     Ok((new_kind, ident)) => {
-                      let v = self
-                        .constants
-                        .as_mut()
-                        .expect("constants")
-                        .push_val(out_at, new_kind);
+                      let v = self.try_push_const_val(
+                        out_at,
+                        Some(cur_key),
+                        1,
+                        true,
+                        ident,
+                        new_kind,
+                        charged,
+                      )?;
                       results.push((v, ident));
                     }
                     Err(_) => {
-                      let v = self
-                        .constants
-                        .as_mut()
-                        .expect("constants")
-                        .push_val(out_at, ConstValKind::Unresolved);
+                      let v = self.try_push_const_val(
+                        out_at,
+                        Some(cur_key),
+                        1,
+                        false,
+                        None,
+                        ConstValKind::Unresolved,
+                        charged,
+                      )?;
                       results.push((v, None));
                     }
                   }
                 }
                 (None, _) if self.builder.def_kind(def) == Some(DefKind::Union) => {
-                  let charged = out_at.source() >= self.supplied;
-                  match self.match_const_val_to_union(src, ty, out_at.source(), charged, false) {
-                    Ok(ConstUnionMatch::AlreadyVariant {
+                  let matched = self
+                    .match_const_val_to_union(src, ty, out_at.source(), charged, false)
+                    .map_err(|stop| match stop {
+                      PlanStop::Budget(Budget::Steps) => ConstEvalStop::Steps,
+                      PlanStop::Budget(Budget::Values) => ConstEvalStop::Values,
+                      PlanStop::Built(limit) => ConstEvalStop::Built(limit),
+                    })?;
+                  match matched {
+                    ConstUnionMatch::AlreadyVariant {
                       member,
                       index,
                       inner,
-                    }) => {
+                    } => {
                       let nn = self.non_null_of_nullable(member);
                       stack.push(CoerceTask::WrapVariant {
                         at: out_at,
+                        ty: cur_key,
                         member,
                         index,
                       });
@@ -2696,14 +3570,18 @@ impl Coercion<'_, '_, '_> {
                         use_at: None,
                       });
                     }
-                    Ok(ConstUnionMatch::Wrapped { steps, member_ty }) => {
+                    ConstUnionMatch::Wrapped { steps, member_ty } => {
                       let nn = self.non_null_of_nullable(member_ty);
+                      let mut step_union_ty = ty;
                       for step in steps {
+                        let step_key = self.nullable_ty(step_union_ty);
                         stack.push(CoerceTask::WrapVariant {
                           at: out_at,
+                          ty: step_key,
                           member: step.member_ty,
                           index: step.index,
                         });
+                        step_union_ty = step.member_ty;
                       }
                       stack.push(CoerceTask::Val {
                         src,
@@ -2711,31 +3589,43 @@ impl Coercion<'_, '_, '_> {
                         use_at: None,
                       });
                     }
-                    Ok(ConstUnionMatch::Ambiguous | ConstUnionMatch::NoMatch) | Err(_) => {
-                      let v = self
-                        .constants
-                        .as_mut()
-                        .expect("constants")
-                        .push_val(out_at, ConstValKind::Unresolved);
+                    ConstUnionMatch::Ambiguous | ConstUnionMatch::NoMatch => {
+                      let v = self.try_push_const_val(
+                        out_at,
+                        Some(cur_key),
+                        1,
+                        false,
+                        None,
+                        ConstValKind::Unresolved,
+                        charged,
+                      )?;
                       results.push((v, None));
                     }
                   }
                 }
                 (None, _) => {
-                  let v = self
-                    .constants
-                    .as_mut()
-                    .expect("constants")
-                    .push_val(out_at, ConstValKind::Unresolved);
+                  let v = self.try_push_const_val(
+                    out_at,
+                    Some(cur_key),
+                    1,
+                    false,
+                    None,
+                    ConstValKind::Unresolved,
+                    charged,
+                  )?;
                   results.push((v, None));
                 }
               },
               _ => {
-                let v = self
-                  .constants
-                  .as_mut()
-                  .expect("constants")
-                  .push_val(out_at, ConstValKind::Unresolved);
+                let v = self.try_push_const_val(
+                  out_at,
+                  Some(cur_key),
+                  1,
+                  false,
+                  None,
+                  ConstValKind::Unresolved,
+                  charged,
+                )?;
                 results.push((v, None));
               }
             },
@@ -2744,26 +3634,39 @@ impl Coercion<'_, '_, '_> {
       }
     }
 
-    results.pop().unwrap_or_else(|| {
-      let v = self
-        .constants
-        .as_mut()
-        .expect("constants")
-        .push_val(at, ConstValKind::Unresolved);
-      (v, None)
-    })
+    let out = match results.pop() {
+      Some(pair) => pair,
+      None => {
+        let v = self.try_push_const_val(
+          at,
+          Some(dst_key),
+          1,
+          false,
+          None,
+          ConstValKind::Unresolved,
+          charged,
+        )?;
+        (v, None)
+      }
+    };
+    if let Some(constants) = self.constants.as_mut() {
+      constants.coerced.insert((src_val, dst_key), out);
+    }
+    Ok(out)
   }
 
-  /// Checks whether a scalar [`ConstValKind`] (at index `src_idx`) fits `base` (of `expected_def`),
-  /// returning the resulting [`ConstValKind`] (reusing `IntRow`/`FloatRow`/`LiteralRow`/`Text`/`Bytes`
-  /// wherever possible) and its [`Ident`], or a [`ConstMismatch`].
+  /// Checks whether a scalar [`ConstValKind`] fits `base` (at `expected_ty` of `expected_def`),
+  /// returning the resulting [`ConstValKind`] and its [`Ident`], or a [`ConstMismatch`].
+  /// When `materialize` is `false` (used during planning and generic judgment), allocates zero
+  /// entries in `model.magnitudes` and `model.floats`.
   fn coerce_const_scalar(
     &mut self,
-    src_idx: u32,
     kind: ConstValKind,
+    expected_ty: TyId,
     expected_def: DefId,
     base: Base,
     allow_char_from_string: bool,
+    materialize: bool,
   ) -> Result<(ConstValKind, Option<Ident>), ConstMismatch> {
     match (base, kind) {
       (Base::Bool, ConstValKind::Bool(flag)) => {
@@ -2786,8 +3689,14 @@ impl Coercion<'_, '_, '_> {
         Ok((ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))))
       }
       (Base::Bytes, ConstValKind::String(text)) => {
-        let bytes = self.cached_string_bytes(src_idx, text);
-        Ok((ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))))
+        if materialize {
+          let bytes = self.cached_string_bytes(text);
+          Ok((ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))))
+        } else {
+          // A string's UTF-8 bytes are canonically identical to `Ident::Text(text)`, so planning
+          // and generic judgment need not append anything to `model.magnitudes`.
+          Ok((ConstValKind::String(text), Some(Ident::Text(text))))
+        }
       }
       (
         Base::Int(range),
@@ -2854,7 +3763,11 @@ impl Coercion<'_, '_, '_> {
         };
         match exact {
           ExactFloat::Exact(value) => {
-            let float_row = self.cached_const_float_row(src_idx, single, value, text);
+            let float_row = if materialize {
+              self.cached_const_float_row(FloatRowSrc::IntRow(int_row), single, value, text)
+            } else {
+              0
+            };
             let ident_bits = if single {
               u64::from(((value as f32) + 0.0).to_bits())
             } else {
@@ -2916,11 +3829,15 @@ impl Coercion<'_, '_, '_> {
           ));
         }
         if self.types.options().rounded_float_constants() {
-          let Some((_, text)) = self.builder.float_row(row) else {
-            return Err(ConstMismatch::Kind);
-          };
           let rounded = f64::from(narrow);
-          let rounded_row = self.cached_const_float_row(src_idx, true, rounded, text);
+          let rounded_row = if materialize {
+            let Some((_, text)) = self.builder.float_row(row) else {
+              return Err(ConstMismatch::Kind);
+            };
+            self.cached_const_float_row(FloatRowSrc::FloatRow(row), true, rounded, text)
+          } else {
+            0
+          };
           return Ok((
             ConstValKind::Float {
               row: rounded_row,
@@ -2936,8 +3853,15 @@ impl Coercion<'_, '_, '_> {
         ConstValKind::Enum { def, member },
         Some(Ident::Member(member)),
       )),
-      (Base::Kept, ConstValKind::Literal { def, row }) if def == expected_def => {
-        Ok((ConstValKind::Literal { def, row }, None))
+      (base @ (Base::Kept | Base::Set(_) | Base::Map(_)), ConstValKind::Literal { ty, row })
+        if matches!(base, Base::Kept) || self.as_written.binary_search(&expected_def).is_ok() =>
+      {
+        let expected_canonical = self.nullable(expected_ty, expected_def);
+        if ty == expected_canonical {
+          Ok((ConstValKind::Literal { ty, row }, None))
+        } else {
+          Err(ConstMismatch::Kind)
+        }
       }
       (Base::Set(_), _) => Err(ConstMismatch::Collection(Some(Collection::Set))),
       (Base::Map(_), _) => Err(ConstMismatch::Collection(Some(Collection::Map))),
@@ -2948,27 +3872,29 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Cached `Bytes` encoding of a cooked `Text` used as a `bytes` constant copy.
-  fn cached_string_bytes(&mut self, src_idx: u32, text: Text) -> Bytes {
+  /// Cached `Bytes` encoding of a cooked `Text` used as a `bytes` constant copy, keyed by the
+  /// canonical `Text` run so aliases and structural copies share one payload in `model.magnitudes`.
+  fn cached_string_bytes(&mut self, text: Text) -> Bytes {
     if let Some(&bytes) = self
       .constants
       .as_ref()
-      .and_then(|c| c.string_bytes.get(&src_idx))
+      .and_then(|c| c.string_bytes.get(&text))
     {
       return bytes;
     }
     let copied: Vec<u8> = self.builder.kept_text(text).as_bytes().to_vec();
     let bytes = self.builder.keep_bytes(&copied);
     if let Some(constants) = self.constants.as_mut() {
-      constants.string_bytes.insert(src_idx, bytes);
+      constants.string_bytes.insert(text, bytes);
     }
     bytes
   }
 
-  /// Cached `FloatRow` made when an integer or rounded float constant is used at `f32`/`f64`.
+  /// Cached `FloatRow` made when an integer or rounded float constant is used at `f32`/`f64`,
+  /// keyed by the canonical source row so aliases and structural copies share one `FloatRow`.
   pub(super) fn cached_const_float_row(
     &mut self,
-    src_idx: u32,
+    src: FloatRowSrc,
     single: bool,
     value: f64,
     text: Text,
@@ -2976,13 +3902,13 @@ impl Coercion<'_, '_, '_> {
     if let Some(&row) = self
       .constants
       .as_ref()
-      .and_then(|c| c.float_rows.get(&(src_idx, single)))
+      .and_then(|c| c.float_rows.get(&(src, single)))
     {
       return row;
     }
     let row = self.builder.push_float(value, text);
     if let Some(constants) = self.constants.as_mut() {
-      constants.float_rows.insert((src_idx, single), row);
+      constants.float_rows.insert((src, single), row);
     }
     row
   }
@@ -3023,39 +3949,77 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Iteratively computes the exact row count, lone-value list wrapper depth, fit verdict, and
-  /// root identity for copying `root_val` against `ty`.
+  /// root identity for copying `root_val` against `ty`, enforcing `row_limit` and charging
+  /// `max_value_steps` during cross-type traversals when `pay_steps` is true.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "planner takes root value, target type, source, budget cap, step-charging flag, and judge flag"
+  )]
   fn plan_const_copy(
     &mut self,
     root_val: u32,
     ty: TyId,
     source: u32,
-    charged: bool,
+    row_limit: Option<(u32, u32)>,
+    pay_steps: bool,
     judged: bool,
     leans: bool,
-  ) -> Result<CopyPlan, Stop> {
-    self.plan_const_copy_with_mode(root_val, ty, source, charged, judged, leans, false)
+  ) -> Result<CopyPlan, PlanStop> {
+    self.plan_const_copy_with_mode(
+      root_val, ty, source, row_limit, pay_steps, judged, leans, false,
+    )
   }
 
   /// Plans copying evaluated constant `root_val` against `ty` iteratively (zero recursion),
-  /// running nested union trials on the explicit frame stack and memoizing union member picks and
-  /// subplans on [`UnionState`](super::union::UnionState). When `in_union` is true, disables
-  /// lone-value list wrapping (U1) and `char_from_string` (2N11).
+  /// running nested union trials on the explicit frame stack, enforcing `row_limit` and charging
+  /// `max_value_steps` when `pay_steps` is true, and memoizing union member picks and subplans on
+  /// [`UnionState`](super::union::UnionState). When `in_union` is true, disables lone-value list
+  /// wrapping (U1) and `char_from_string` (2N11).
   #[allow(
     clippy::too_many_arguments,
-    reason = "plan_const_copy_with_mode needs root_val, ty, source, charged, judged, leans, and in_union flags"
+    reason = "plan_const_copy_with_mode needs root_val, ty, source, budget cap, step flag, judged, leans, and in_union flags"
   )]
   pub(super) fn plan_const_copy_with_mode(
     &mut self,
     root_val: u32,
     ty: TyId,
     source: u32,
-    charged: bool,
+    row_limit: Option<(u32, u32)>,
+    pay_steps: bool,
     judged: bool,
     leans: bool,
     in_union: bool,
-  ) -> Result<CopyPlan, Stop> {
+  ) -> Result<CopyPlan, PlanStop> {
     let library = source < self.supplied;
-    let max_rows = if charged { self.values.max() } else { u32::MAX };
+    let check_limit = |total: u32| -> Result<(), PlanStop> {
+      if let Some((steps_lim, vals_lim)) = row_limit {
+        if total > steps_lim {
+          return Err(PlanStop::Budget(Budget::Steps));
+        }
+        if total > vals_lim {
+          return Err(PlanStop::Budget(Budget::Values));
+        }
+      }
+      Ok(())
+    };
+
+    // O(1) fast path: when `root_val` was already evaluated completely at the exact same canonical
+    // nullable type (and is not `Null`, whose outermost non-nullness may differ), its row count,
+    // fit verdict, and root identity are already known without traversing its subtree.
+    let dst_key = self.nullable_ty(ty);
+    let root_cval = self.constants.as_ref().expect("constants").vals[root_val as usize];
+    if root_cval.ty == Some(dst_key)
+      && root_cval.complete
+      && !matches!(root_cval.kind, ConstValKind::Null)
+    {
+      check_limit(root_cval.rows)?;
+      return Ok(CopyPlan {
+        total_rows: root_cval.rows,
+        list_wrappers: 0,
+        fits: true,
+        root_ident: root_cval.ident,
+      });
+    }
 
     let root_key = ConstPlanKey {
       val_idx: root_val,
@@ -3071,9 +4035,7 @@ impl Coercion<'_, '_, '_> {
         ..root_key
       })
     }) {
-      if charged && cached.total_rows > max_rows {
-        return Err(Stop::Steps);
-      }
+      check_limit(cached.total_rows)?;
       return Ok(cached);
     }
 
@@ -3129,7 +4091,21 @@ impl Coercion<'_, '_, '_> {
                          sub_in_union: bool,
                          sub_judged: bool,
                          cache_result: bool|
-     -> Result<StartSubtree, Stop> {
+     -> Result<StartSubtree, PlanStop> {
+      let cur_key = this.nullable_ty(target_ty);
+      let cur_cval = this.constants.as_ref().expect("constants").vals[val_idx as usize];
+      if cur_cval.ty == Some(cur_key)
+        && cur_cval.complete
+        && !matches!(cur_cval.kind, ConstValKind::Null)
+      {
+        check_limit(cur_cval.rows)?;
+        return Ok(StartSubtree::Done(CopyPlan {
+          total_rows: cur_cval.rows,
+          list_wrappers: 0,
+          fits: true,
+          root_ident: cur_cval.ident,
+        }));
+      }
       let key = ConstPlanKey {
         val_idx,
         ty: target_ty,
@@ -3144,12 +4120,10 @@ impl Coercion<'_, '_, '_> {
           ..key
         })
       }) {
-        if charged && cached.total_rows > max_rows {
-          return Err(Stop::Steps);
-        }
+        check_limit(cached.total_rows)?;
         return Ok(StartSubtree::Done(cached));
       }
-      let root_kind = this.constants.as_ref().expect("constants").vals[val_idx as usize].kind;
+      let root_kind = cur_cval.kind;
       let (list_wrappers, inner_ty) = if sub_in_union {
         (0u32, target_ty)
       } else {
@@ -3170,9 +4144,7 @@ impl Coercion<'_, '_, '_> {
                   fits: false,
                   root_ident: None,
                 };
-                if charged && plan.total_rows > max_rows {
-                  return Err(Stop::Steps);
-                }
+                check_limit(plan.total_rows)?;
                 if cache_result {
                   this.unions.const_copy_plans.insert(key, plan);
                 }
@@ -3184,9 +4156,7 @@ impl Coercion<'_, '_, '_> {
           },
         }
       };
-      if list_wrappers > max_rows {
-        return Err(Stop::Steps);
-      }
+      check_limit(list_wrappers)?;
       Ok(StartSubtree::Frame(SubtreeFrame {
         key,
         cache_result,
@@ -3232,8 +4202,8 @@ impl Coercion<'_, '_, '_> {
           _ => unreachable!(),
         };
         if next_leaf < leaf_len {
-          if charged && !self.charge(1) {
-            return Err(Stop::Steps);
+          if pay_steps && !self.charge(1) {
+            return Err(PlanStop::Budget(Budget::Steps));
           }
           let leaf = self.unions.flattened[flat_idx].leaves[next_leaf];
           if let Some(PlanFrame::UnionTrial(t)) = frames.last_mut() {
@@ -3274,7 +4244,7 @@ impl Coercion<'_, '_, '_> {
               .path_len
               .saturating_sub(1)
               .checked_add(leaf_rows)
-              .ok_or(Stop::Steps)?;
+              .ok_or(PlanStop::Budget(Budget::Steps))?;
             (
               ConstUnionPick::Wrapped {
                 flat_idx: trial.flat_idx,
@@ -3295,10 +4265,8 @@ impl Coercion<'_, '_, '_> {
           parent.total_rows = parent
             .total_rows
             .checked_add(extra_rows)
-            .ok_or(Stop::Steps)?;
-          if parent.total_rows > max_rows {
-            return Err(Stop::Steps);
-          }
+            .ok_or(PlanStop::Budget(Budget::Steps))?;
+          check_limit(parent.total_rows)?;
           if !ok {
             parent.fits = false;
           }
@@ -3345,7 +4313,6 @@ impl Coercion<'_, '_, '_> {
         Some(PlanFrame::Subtree(sub)) => (sub.in_union, sub.judged),
         _ => unreachable!(),
       };
-      let pay = sub_judged && charged;
 
       match task {
         PlanTask::CheckUnique { held, from } => {
@@ -3354,7 +4321,12 @@ impl Coercion<'_, '_, '_> {
             _ => unreachable!(),
           };
           if sub_judged
-            && self.idents_have_duplicate(&idents, held, pay)?
+            && self
+              .idents_have_duplicate(&idents, held, pay_steps)
+              .map_err(|stop| match stop {
+                Stop::Steps => PlanStop::Budget(Budget::Steps),
+                Stop::Built(limit) => PlanStop::Built(limit),
+              })?
             && let Some(PlanFrame::Subtree(sub)) = frames.last_mut()
           {
             sub.fits = false;
@@ -3366,19 +4338,46 @@ impl Coercion<'_, '_, '_> {
           slot,
           root,
         } => {
-          if pay && !self.charge(1) {
-            return Err(Stop::Steps);
+          if pay_steps && !self.charge(1) {
+            return Err(PlanStop::Budget(Budget::Steps));
           }
+          let cur_cval = self.constants.as_ref().expect("constants").vals[val_idx as usize];
+          let cur_key = self.nullable_ty(ty);
+          // O(1) child subtree shortcut when a nested child already matches its target type.
+          if cur_cval.ty == Some(cur_key)
+            && cur_cval.complete
+            && !matches!(cur_cval.kind, ConstValKind::Null)
           {
             let Some(PlanFrame::Subtree(sub)) = frames.last_mut() else {
               unreachable!();
             };
-            sub.total_rows = sub.total_rows.checked_add(1).ok_or(Stop::Steps)?;
-            if sub.total_rows > max_rows {
-              return Err(Stop::Steps);
+            sub.total_rows = sub
+              .total_rows
+              .checked_add(cur_cval.rows)
+              .ok_or(PlanStop::Budget(Budget::Steps))?;
+            check_limit(sub.total_rows)?;
+            if root && sub.list_wrappers == 0 {
+              sub.root_ident = cur_cval.ident;
             }
+            if let Some(slot) = slot
+              && let Some(entry) = sub.held_idents.get_mut(slot)
+            {
+              *entry = cur_cval.ident;
+            }
+            continue;
           }
-          let kind = self.constants.as_ref().expect("constants").vals[val_idx as usize].kind;
+          let cur_rows = {
+            let Some(PlanFrame::Subtree(sub)) = frames.last_mut() else {
+              unreachable!();
+            };
+            sub.total_rows = sub
+              .total_rows
+              .checked_add(1)
+              .ok_or(PlanStop::Budget(Budget::Steps))?;
+            check_limit(sub.total_rows)?;
+            sub.total_rows
+          };
+          let kind = cur_cval.kind;
           match kind {
             ConstValKind::Unresolved => {}
             ConstValKind::Null => {
@@ -3391,6 +4390,7 @@ impl Coercion<'_, '_, '_> {
             _ => match self.builder.ty_shape(ty) {
               Some(Shape::List(element)) => match kind {
                 ConstValKind::List { start, len } => {
+                  check_limit(cur_rows.saturating_add(len))?;
                   let items: Vec<u32> = {
                     let c = self.constants.as_ref().expect("constants");
                     c.items[start as usize..start as usize + len as usize].to_vec()
@@ -3420,15 +4420,17 @@ impl Coercion<'_, '_, '_> {
                   let Some(PlanFrame::Subtree(sub)) = frames.last_mut() else {
                     unreachable!();
                   };
-                  sub.total_rows = sub.total_rows.checked_add(depth).ok_or(Stop::Steps)?;
-                  if sub.total_rows > max_rows {
-                    return Err(Stop::Steps);
-                  }
+                  sub.total_rows = sub
+                    .total_rows
+                    .checked_add(depth)
+                    .ok_or(PlanStop::Budget(Budget::Steps))?;
+                  check_limit(sub.total_rows)?;
                   if is_list_under {
-                    sub.total_rows = sub.total_rows.checked_add(1).ok_or(Stop::Steps)?;
-                    if sub.total_rows > max_rows {
-                      return Err(Stop::Steps);
-                    }
+                    sub.total_rows = sub
+                      .total_rows
+                      .checked_add(1)
+                      .ok_or(PlanStop::Budget(Budget::Steps))?;
+                    check_limit(sub.total_rows)?;
                     sub.fits = false;
                   } else {
                     sub.tasks.push(PlanTask::Val {
@@ -3442,6 +4444,7 @@ impl Coercion<'_, '_, '_> {
               },
               Some(Shape::Named(def)) => match (self.base(def, ty, leans), kind) {
                 (Some(Base::Set(element)), ConstValKind::Set { start, len }) => {
+                  check_limit(cur_rows.saturating_add(len))?;
                   let items: Vec<u32> = {
                     let c = self.constants.as_ref().expect("constants");
                     c.items[start as usize..start as usize + len as usize].to_vec()
@@ -3468,6 +4471,7 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
                 (Some(Base::Map(types)), ConstValKind::Map { start, len }) => {
+                  check_limit(cur_rows.saturating_add(len.saturating_mul(2)))?;
                   let pairs: Vec<(u32, u32)> = {
                     let c = self.constants.as_ref().expect("constants");
                     c.pairs[start as usize..start as usize + len as usize].to_vec()
@@ -3507,6 +4511,7 @@ impl Coercion<'_, '_, '_> {
                     len,
                   },
                 ) if src_def == expected_def => {
+                  check_limit(cur_rows.saturating_add(len))?;
                   let fields: Vec<ConstField> = {
                     let c = self.constants.as_ref().expect("constants");
                     c.fields[start as usize..start as usize + len as usize].to_vec()
@@ -3514,7 +4519,11 @@ impl Coercion<'_, '_, '_> {
                   let env = Some((ty, expected_def));
                   if sub_judged
                     && self
-                      .const_object_missing_required(expected_def, &fields, env, library)?
+                      .const_object_missing_required(expected_def, &fields, env, library)
+                      .map_err(|stop| match stop {
+                        Stop::Steps => PlanStop::Budget(Budget::Steps),
+                        Stop::Built(limit) => PlanStop::Built(limit),
+                      })?
                       .is_some()
                     && let Some(PlanFrame::Subtree(sub)) = frames.last_mut()
                   {
@@ -3523,21 +4532,27 @@ impl Coercion<'_, '_, '_> {
                   let mut planned_fields: Vec<(u32, TyId)> = Vec::with_capacity(fields.len());
                   let mut extra_unresolved: u32 = 0;
                   for f in &fields {
-                    let expected = self.under(f.field, env, library)?;
+                    let expected =
+                      self
+                        .under(f.field, env, library)
+                        .map_err(|stop| match stop {
+                          Stop::Steps => PlanStop::Budget(Budget::Steps),
+                          Stop::Built(limit) => PlanStop::Built(limit),
+                        })?;
                     if let Some(field_ty) = expected.ty {
                       planned_fields.push((f.val, field_ty));
                     } else {
-                      extra_unresolved = extra_unresolved.checked_add(1).ok_or(Stop::Steps)?;
+                      extra_unresolved = extra_unresolved
+                        .checked_add(1)
+                        .ok_or(PlanStop::Budget(Budget::Steps))?;
                     }
                   }
                   if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
                     sub.total_rows = sub
                       .total_rows
                       .checked_add(extra_unresolved)
-                      .ok_or(Stop::Steps)?;
-                    if sub.total_rows > max_rows {
-                      return Err(Stop::Steps);
-                    }
+                      .ok_or(PlanStop::Budget(Budget::Steps))?;
+                    check_limit(sub.total_rows)?;
                     for (child_val, field_ty) in planned_fields.into_iter().rev() {
                       sub.tasks.push(PlanTask::Val {
                         val_idx: child_val,
@@ -3549,7 +4564,7 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
                 (Some(base), _) => {
-                  match self.coerce_const_scalar(val_idx, kind, def, base, !sub_in_union) {
+                  match self.coerce_const_scalar(kind, ty, def, base, !sub_in_union, false) {
                     Ok((_, ident)) => {
                       if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
                         if root && sub.list_wrappers == 0 {
@@ -3609,18 +4624,14 @@ impl Coercion<'_, '_, '_> {
                         sub.total_rows = sub
                           .total_rows
                           .checked_add(extra_variants)
-                          .ok_or(Stop::Steps)?;
-                        if sub.total_rows > max_rows {
-                          return Err(Stop::Steps);
-                        }
+                          .ok_or(PlanStop::Budget(Budget::Steps))?;
+                        check_limit(sub.total_rows)?;
                         if let Some(cached) = cached_leaf {
                           sub.total_rows = sub
                             .total_rows
                             .checked_add(cached.total_rows)
-                            .ok_or(Stop::Steps)?;
-                          if sub.total_rows > max_rows {
-                            return Err(Stop::Steps);
-                          }
+                            .ok_or(PlanStop::Budget(Budget::Steps))?;
+                          check_limit(sub.total_rows)?;
                           if sub_judged && !cached.fits {
                             sub.fits = false;
                           }
@@ -3642,7 +4653,14 @@ impl Coercion<'_, '_, '_> {
                     continue;
                   }
 
-                  let Some(flat_idx) = self.flat_union(ty, charged, library)? else {
+                  let Some(flat_idx) =
+                    self
+                      .flat_union(ty, pay_steps, library)
+                      .map_err(|stop| match stop {
+                        Stop::Steps => PlanStop::Budget(Budget::Steps),
+                        Stop::Built(limit) => PlanStop::Built(limit),
+                      })?
+                  else {
                     if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
                       sub.fits = false;
                     }
@@ -3655,9 +4673,14 @@ impl Coercion<'_, '_, '_> {
                     inner,
                   } = kind
                   {
-                    let pick = self.match_const_variant_to_union(
-                      ty, flat_idx, member, index, inner, charged, library,
-                    )?;
+                    let pick = self
+                      .match_const_variant_to_union(
+                        ty, flat_idx, member, index, inner, pay_steps, library,
+                      )
+                      .map_err(|stop| match stop {
+                        Stop::Steps => PlanStop::Budget(Budget::Steps),
+                        Stop::Built(limit) => PlanStop::Built(limit),
+                      })?;
                     self
                       .unions
                       .const_union_picks
@@ -3683,10 +4706,8 @@ impl Coercion<'_, '_, '_> {
                         sub.total_rows = sub
                           .total_rows
                           .checked_add(extra_variants)
-                          .ok_or(Stop::Steps)?;
-                        if sub.total_rows > max_rows {
-                          return Err(Stop::Steps);
-                        }
+                          .ok_or(PlanStop::Budget(Budget::Steps))?;
+                        check_limit(sub.total_rows)?;
                         sub.tasks.push(PlanTask::Val {
                           val_idx,
                           ty: nn,
@@ -3729,41 +4750,15 @@ impl Coercion<'_, '_, '_> {
     })
   }
 
-  /// Checks whether `idents` (set elements or map keys) has any duplicate, charging rendering
-  /// steps when `pay` is true.
+  /// Checks whether `idents` (set elements or map keys) has any duplicate without copying large
+  /// payloads into `key_bytes`, charging step budgets when `pay` is true.
   fn idents_have_duplicate(
     &mut self,
     idents: &[Option<Ident>],
     _held: Held,
     pay: bool,
   ) -> Result<bool, Stop> {
-    self.key_bytes.clear();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for &ident in idents {
-      let Some(ident) = ident else {
-        continue;
-      };
-      if pay {
-        let len = self.rendered_len(ident);
-        let steps = dense(len.saturating_add(super::RENDERED - 1) / super::RENDERED).max(1);
-        if !self.charge(steps) {
-          return Err(Stop::Steps);
-        }
-      }
-      let start = self.key_bytes.len();
-      self.render(ident);
-      let end = self.key_bytes.len();
-      ranges.push((start, end));
-    }
-    if ranges.len() < 2 {
-      return Ok(false);
-    }
-    ranges.sort_by(|&(a0, a1), &(b0, b1)| self.key_bytes[a0..a1].cmp(&self.key_bytes[b0..b1]));
-    Ok(
-      ranges
-        .windows(2)
-        .any(|w| self.key_bytes[w[0].0..w[0].1] == self.key_bytes[w[1].0..w[1].1]),
-    )
+    self.check_idents_duplicate(idents, 1, pay)
   }
 
   /// Handles a constant reference during `count_node`.
@@ -3781,6 +4776,7 @@ impl Coercion<'_, '_, '_> {
     charged: bool,
     judged: bool,
     leans: bool,
+    forbid_null: bool,
   ) -> Result<(), Count> {
     if self
       .constant_enum_collision(row, ty, charged, !charged)
@@ -3793,7 +4789,7 @@ impl Coercion<'_, '_, '_> {
       }
       return Ok(());
     }
-    let root_val = {
+    let (root_val, is_null) = {
       let Some(constants) = self.constants.as_ref() else {
         self.add_rows(1, charged)?;
         return Ok(());
@@ -3804,22 +4800,42 @@ impl Coercion<'_, '_, '_> {
       };
       match constants.entries[idx].state {
         ConstState::Ready(v) => {
-          if matches!(constants.vals[v as usize].kind, ConstValKind::Unresolved) {
+          let kind = constants.vals[v as usize].kind;
+          if matches!(kind, ConstValKind::Unresolved) {
             self.add_rows(1, charged)?;
             return Ok(());
           }
-          v
+          (v, matches!(kind, ConstValKind::Null))
         }
-        ConstState::Pending | ConstState::Cyclic => {
+        ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => {
           self.add_rows(1, charged)?;
           return Ok(());
         }
       }
     };
+    if forbid_null && is_null {
+      self.add_rows(1, charged)?;
+      if judged {
+        self.misfit();
+      }
+      return Ok(());
+    }
 
+    let row_limit = charged.then(|| (self.values.max(), u32::MAX));
     let plan = self
-      .plan_const_copy(root_val, ty, tree.source, charged, judged, leans)
-      .map_err(unbuilt_count)?;
+      .plan_const_copy(
+        root_val,
+        ty,
+        tree.source,
+        row_limit,
+        judged && charged,
+        judged,
+        leans,
+      )
+      .map_err(|stop| match stop {
+        PlanStop::Budget(_) => Count::Past,
+        PlanStop::Built(limit) => unbuilt_count(Stop::Built(limit)),
+      })?;
     self.add_rows(plan.total_rows, charged)?;
     if let Some(slot) = slot
       && let Some(held) = self.held.get_mut(slot as usize)
@@ -3859,6 +4875,7 @@ impl Coercion<'_, '_, '_> {
       mode,
       typed,
       typed_span,
+      null_forbid,
       ..
     } = making;
     let Some(ty) = ty else {
@@ -3914,7 +4931,7 @@ impl Coercion<'_, '_, '_> {
     }
 
     // Step 2: check constant state.
-    let root_val = {
+    let (root_val, root_is_null) = {
       let Some(constants) = self.constants.as_ref() else {
         return;
       };
@@ -3923,7 +4940,8 @@ impl Coercion<'_, '_, '_> {
       };
       match constants.entries[idx].state {
         ConstState::Ready(v) => {
-          if matches!(constants.vals[v as usize].kind, ConstValKind::Unresolved) {
+          let kind = constants.vals[v as usize].kind;
+          if matches!(kind, ConstValKind::Unresolved) {
             let id = self.push(use_at, mode, node);
             self.builder.set_value_ty(id, ty);
             if let Some(te) = pending_typed.take() {
@@ -3933,9 +4951,9 @@ impl Coercion<'_, '_, '_> {
             self.builder.set_value_expr(id, const_expr);
             return;
           }
-          v
+          (v, matches!(kind, ConstValKind::Null))
         }
-        ConstState::Pending | ConstState::Cyclic => {
+        ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => {
           let id = self.push(use_at, mode, node);
           self.builder.set_value_ty(id, ty);
           if let Some(te) = pending_typed.take() {
@@ -3947,13 +4965,64 @@ impl Coercion<'_, '_, '_> {
         }
       }
     };
+    if root_is_null {
+      match null_forbid {
+        NullForbid::Allow => {}
+        NullForbid::NonNull => {
+          let id = self.push(use_at, mode, node);
+          self.builder.set_value_ty(id, ty);
+          if let Some(te) = pending_typed.take() {
+            self.builder.set_value_typed(id, te);
+          }
+          self.path(id, raw.kind);
+          self.builder.set_value_expr(id, const_expr);
+          self.refuse(
+            Refused {
+              node,
+              why: Why::Null,
+            },
+            tree,
+            Some(ty),
+            mode,
+          );
+          return;
+        }
+        NullForbid::OneOf(def) => {
+          let id = self.push(use_at, mode, node);
+          self.builder.set_value_ty(id, ty);
+          if let Some(te) = pending_typed.take() {
+            self.builder.set_value_typed(id, te);
+          }
+          self.path(id, raw.kind);
+          self.builder.set_value_expr(id, const_expr);
+          self.refuse(
+            Refused {
+              node,
+              why: Why::OneOfNull(def),
+            },
+            tree,
+            Some(ty),
+            mode,
+          );
+          return;
+        }
+      }
+    }
 
-    // Step 3: plan the copy so we know exact `total_rows` and `list_wrappers` before charging.
+    // Step 3: plan the copy against remaining analysis-wide budgets before expanding children.
+    let enforce_written_budget = mode.written() && source >= self.supplied;
+    let row_limit = enforce_written_budget.then(|| {
+      (
+        self.values.left().saturating_add(1),
+        self.raw.budget.left().saturating_add(1),
+      )
+    });
     let plan = match self.plan_const_copy_with_mode(
       root_val,
       ty,
       source,
-      false,
+      row_limit,
+      enforce_written_budget,
       false,
       mode.leans(),
       in_union,
@@ -3968,8 +5037,14 @@ impl Coercion<'_, '_, '_> {
         self.path(id, raw.kind);
         self.builder.set_value_expr(id, const_expr);
         if mode.written() {
-          let msg = self.stopped(stop, "this constant's value takes");
-          self.limit(use_at, stop, msg);
+          match stop {
+            PlanStop::Budget(budget) => self.report_const_copy_limit(use_at, budget),
+            PlanStop::Built(limit) => {
+              let stop = Stop::Built(limit);
+              let msg = self.stopped(stop, "this constant's value takes");
+              self.limit(use_at, stop, msg);
+            }
+          }
         }
         return;
       }
@@ -4039,20 +5114,29 @@ impl Coercion<'_, '_, '_> {
               .step_by(if matches!(held, Held::Map) { 2 } else { 1 })
               .map(|id: &Identity| id.ident)
               .collect();
-            if self
-              .idents_have_duplicate(&slice_idents, held, false)
-              .unwrap_or(false)
-            {
-              reported_error = true;
-              self.report_const_mismatch(
-                use_at,
-                node,
-                source,
-                const_def,
-                Some(ty),
-                mode,
-                ConstMismatch::DuplicateHeld { held },
-              );
+            match self.idents_have_duplicate(&slice_idents, held, source >= self.supplied) {
+              Ok(true) => {
+                reported_error = true;
+                self.report_const_mismatch(
+                  use_at,
+                  node,
+                  source,
+                  const_def,
+                  Some(ty),
+                  mode,
+                  ConstMismatch::DuplicateHeld { held },
+                );
+              }
+              Ok(false) => {}
+              Err(Stop::Steps) => {
+                reported_error = true;
+                self.report_const_copy_limit(use_at, Budget::Steps);
+              }
+              Err(stop @ Stop::Built(_)) => {
+                reported_error = true;
+                let msg = self.stopped(stop, "this constant's value takes");
+                self.limit(use_at, stop, msg);
+              }
             }
           }
           self.close(value, from, held, None);
@@ -4147,7 +5231,11 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
                 _ => {
-                  // Non-root lone-value list wrapper (e.g. `[i32]` constant copied to `[[i32]]`).
+                  // Non-root lone-value list wrappers matching `plan_const_copy`'s `list_levels`.
+                  let ListLevels {
+                    depth,
+                    element: under,
+                  } = self.list_levels(element);
                   let from = self.items.len();
                   write_stack.push(WriteTask::CloseItems {
                     value: id,
@@ -4155,21 +5243,54 @@ impl Coercion<'_, '_, '_> {
                     held: Held::List,
                     check_unique: false,
                   });
-                  write_stack.push(WriteTask::Val {
-                    val_idx,
-                    ty: element,
-                    root: false,
-                  });
+                  let mut wrap_ty = element;
+                  for _ in 0..depth {
+                    let w_id = self.push(row_at, Mode::Copied, node);
+                    self.builder.set_value_ty(w_id, wrap_ty);
+                    let w_from = self.items.len();
+                    write_stack.push(WriteTask::CloseItems {
+                      value: w_id,
+                      from: w_from,
+                      held: Held::List,
+                      check_unique: false,
+                    });
+                    if let Some(Shape::List(next_elem)) = self.builder.ty_shape(wrap_ty) {
+                      wrap_ty = next_elem;
+                    }
+                  }
+                  if self.is_list(under) {
+                    let leaf_id = self.push(row_at, Mode::Copied, node);
+                    self.builder.set_value_ty(leaf_id, under);
+                    if mode.written() && !reported_error {
+                      reported_error = true;
+                      self.report_const_mismatch(
+                        use_at,
+                        node,
+                        source,
+                        const_def,
+                        Some(under),
+                        mode,
+                        ConstMismatch::Kind,
+                      );
+                    }
+                  } else {
+                    write_stack.push(WriteTask::Val {
+                      val_idx,
+                      ty: under,
+                      root: false,
+                    });
+                  }
                 }
               },
               Some(Shape::Named(def)) => match (self.base(def, cur_ty, mode.leans()), cval.kind) {
                 (Some(Base::Set(element)), ConstValKind::Set { start, len }) => {
                   let from = self.items.len();
+                  let check_unique = !(cval.complete && cval.ty == Some(self.nullable_ty(cur_ty)));
                   write_stack.push(WriteTask::CloseItems {
                     value: id,
                     from,
                     held: Held::Set,
-                    check_unique: true,
+                    check_unique,
                   });
                   let items: Vec<u32> = {
                     let c = self.constants.as_ref().expect("constants");
@@ -4185,11 +5306,12 @@ impl Coercion<'_, '_, '_> {
                 }
                 (Some(Base::Map(types)), ConstValKind::Map { start, len }) => {
                   let from = self.items.len();
+                  let check_unique = !(cval.complete && cval.ty == Some(self.nullable_ty(cur_ty)));
                   write_stack.push(WriteTask::CloseItems {
                     value: id,
                     from,
                     held: Held::Map,
-                    check_unique: true,
+                    check_unique,
                   });
                   let pairs: Vec<(u32, u32)> = {
                     let c = self.constants.as_ref().expect("constants");
@@ -4273,7 +5395,7 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
                 (Some(base), _) => {
-                  match self.coerce_const_scalar(val_idx, cval.kind, def, base, !in_union) {
+                  match self.coerce_const_scalar(cval.kind, cur_ty, def, base, !in_union, true) {
                     Ok((coerced, ident)) => {
                       self.give_const_scalar(id, coerced);
                       if let Some(last) = self.idents.last_mut() {
@@ -4671,7 +5793,7 @@ impl Coercion<'_, '_, '_> {
               why: Why::Byte,
             }),
           },
-          ConstState::Pending | ConstState::Cyclic => Ok(None),
+          ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => Ok(None),
         }
       }
       ConstantLookup::Ambiguous(ambig) => {

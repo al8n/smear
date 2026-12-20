@@ -48,8 +48,20 @@ mod read;
 
 pub(crate) use read::{Applied, Occurrence, Shape, Stored, Written, WrittenParam};
 
-/// A run of the text arena: a text kept once, which any number of rows may share.
+/// Snapshot of the `TypeExpr` builder pools so temporary type occurrences can be resolved, typed,
+/// and bound-checked through the full instantiation path and then rewound without leaving orphan
+/// `TypeExprRow`s in the finished model.
 #[derive(Clone, Copy)]
+pub(crate) struct TypeExprMark {
+  type_exprs: usize,
+  paths: usize,
+  type_expr_args: usize,
+  non_zero: usize,
+  has_aliases: bool,
+}
+
+/// A run of the text arena: a text kept once, which any number of rows may share.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Text(Run);
 
 impl Text {
@@ -70,7 +82,7 @@ impl Text {
 pub(crate) struct Segments(Run);
 
 /// A run of the byte pool: a byte string kept once, which any number of values may share.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Bytes(Run);
 
 use std::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
@@ -805,6 +817,28 @@ impl ModelBuilder {
       ty: UNSET_TY,
     });
     id
+  }
+
+  /// Snapshots the `TypeExpr` pools so temporary occurrences can be checked and then rewound via
+  /// [`rewind_type_exprs`](Self::rewind_type_exprs).
+  pub(crate) fn mark_type_exprs(&self) -> TypeExprMark {
+    TypeExprMark {
+      type_exprs: self.model.type_exprs.len(),
+      paths: self.model.paths.len(),
+      type_expr_args: self.model.type_expr_args.len(),
+      non_zero: self.non_zero.len(),
+      has_aliases: self.has_aliases,
+    }
+  }
+
+  /// Rewinds the `TypeExpr` pools back to `mark`, discarding temporary occurrences after their
+  /// resolution, arity, alias-cycle, bound, and resource diagnostics have been reported.
+  pub(crate) fn rewind_type_exprs(&mut self, mark: TypeExprMark) {
+    self.model.type_exprs.truncate(mark.type_exprs);
+    self.model.paths.truncate(mark.paths);
+    self.model.type_expr_args.truncate(mark.type_expr_args);
+    self.non_zero.truncate(mark.non_zero);
+    self.has_aliases = mark.has_aliases;
   }
 
   /// Records the path `type_expr` writes: from `root`, through `segments`, written at `location`.

@@ -20,6 +20,23 @@ pub(crate) struct BigInt {
   limbs: Vec<u64>,
 }
 
+/// Precomputed plan for [`BigInt::shl_rust_with_plan`]: whether the shift fits without truncation,
+/// how many result limbs will be written, and the sign of the truncated result.
+#[derive(Clone, Copy)]
+pub(crate) struct ShlRustPlan {
+  exact: bool,
+  result_limbs: usize,
+  result_neg: bool,
+}
+
+impl ShlRustPlan {
+  /// Number of 64-bit limbs the planned shift will write.
+  #[inline]
+  pub(crate) const fn result_limbs(self) -> u64 {
+    self.result_limbs as u64
+  }
+}
+
 impl BigInt {
   /// The integer `0`.
   #[inline]
@@ -237,10 +254,10 @@ impl BigInt {
     0
   }
 
-  /// Unsigned bitwise complement within `width` bits: `2^width - 1 - self`.
+  /// Unsigned bitwise complement within `width` bits: `2^width - 1 - self`, reusing a precomputed
+  /// `result_limbs` from [`not_unsigned_result_limbs`](Self::not_unsigned_result_limbs).
   /// Caller must verify `self.fits(false, width)` first.
-  pub(crate) fn not_unsigned(&self, width: u32) -> Self {
-    let result_limbs = self.not_unsigned_result_limbs(width) as usize;
+  pub(crate) fn not_unsigned_with_limbs(&self, width: u32, result_limbs: usize) -> Self {
     if result_limbs == 0 {
       return Self::zero();
     }
@@ -262,6 +279,14 @@ impl BigInt {
     };
     value.normalize();
     value
+  }
+
+  /// Unsigned bitwise complement within `width` bits: `2^width - 1 - self`.
+  /// Caller must verify `self.fits(false, width)` first.
+  #[cfg(test)]
+  pub(crate) fn not_unsigned(&self, width: u32) -> Self {
+    let result_limbs = self.not_unsigned_result_limbs(width) as usize;
+    self.not_unsigned_with_limbs(width, result_limbs)
   }
 
   /// Exact addition: `self + rhs`.
@@ -371,11 +396,30 @@ impl BigInt {
     value
   }
 
-  /// Computes how many limbs `shl_rust(self, shift, signed, width)` will write, without allocating.
+  /// Plans a truncating left shift under `IntegerArithmetic::Rust` without allocating, in work
+  /// bounded by `self.limbs.len()` rather than `width / 64`.
   /// Caller must verify `shift < width` (which implies `width >= 1`).
-  pub(crate) fn shl_rust_result_limbs(&self, shift: u32, signed: bool, width: u32) -> u64 {
+  pub(crate) fn plan_shl_rust(&self, shift: u32, signed: bool, width: u32) -> ShlRustPlan {
     if width == 0 || self.is_zero() {
-      return 0;
+      return ShlRustPlan {
+        exact: true,
+        result_limbs: 0,
+        result_neg: false,
+      };
+    }
+    let shifted_bits = self.bit_length().saturating_add(u64::from(shift));
+    if number::fits(
+      self.negative,
+      shifted_bits,
+      self.is_power_of_two(),
+      signed,
+      width,
+    ) {
+      return ShlRustPlan {
+        exact: true,
+        result_limbs: shifted_bits.div_ceil(64) as usize,
+        result_neg: self.negative,
+      };
     }
     let num_limbs = width.div_ceil(64) as usize;
     let rem_bits = width % 64;
@@ -387,6 +431,7 @@ impl BigInt {
     let tc = TwosComp::new(self);
     let ws = (shift / 64) as usize;
     let bs = shift % 64;
+    let sig = self.limbs.len();
 
     let shifted_limb = |k: usize| -> u64 {
       let raw = if k < ws {
@@ -411,26 +456,53 @@ impl BigInt {
     let top = shifted_limb(num_limbs - 1);
     let sign_bit = (width - 1) % 64;
     let result_neg = signed && ((top >> sign_bit) & 1) != 0;
+    let upper = ws.saturating_add(sig).saturating_add(1);
     if !result_neg {
-      for k in (0..num_limbs).rev() {
+      if self.negative && num_limbs > upper {
+        return ShlRustPlan {
+          exact: false,
+          result_limbs: num_limbs,
+          result_neg: false,
+        };
+      }
+      let hi = if self.negative {
+        num_limbs
+      } else {
+        upper.min(num_limbs)
+      };
+      for k in (ws..hi).rev() {
         if shifted_limb(k) != 0 {
-          return (k + 1) as u64;
+          return ShlRustPlan {
+            exact: false,
+            result_limbs: k + 1,
+            result_neg: false,
+          };
         }
       }
-      return 0;
+      return ShlRustPlan {
+        exact: false,
+        result_limbs: 0,
+        result_neg: false,
+      };
     }
     // Negative result: magnitude is `(~low_N & mask_N) + 1`.
-    // Find the first non-zero limb of `low_N` so we know where the `+ 1` carry stops.
-    let first_nz = (0..num_limbs).find(|&k| shifted_limb(k) != 0);
+    // Find the first non-zero limb of `low_N` starting at `ws`; for negative `self` every limb at
+    // or past `upper` is all-ones, so this terminates in at most `sig + 2` steps.
+    let first_nz = (ws..num_limbs).find(|&k| shifted_limb(k) != 0);
     let Some(first_nz) = first_nz else {
-      // Unreachable since the sign bit is set, so at least the top limb is non-zero.
-      return 0;
+      return ShlRustPlan {
+        exact: false,
+        result_limbs: 0,
+        result_neg: false,
+      };
     };
-    for k in (0..num_limbs).rev() {
+    // For negative `self`, every limb above `upper` (and above `first_nz`) is all-ones, so its
+    // complement is zero. For positive `self`, `num_limbs <= upper` already holds because `top`
+    // has its sign bit set.
+    let hi = upper.max(first_nz.saturating_add(1)).min(num_limbs);
+    for k in (first_nz..hi).rev() {
       let limb = shifted_limb(k);
-      let mag_limb = if k < first_nz {
-        0
-      } else if k == first_nz {
+      let mag_limb = if k == first_nz {
         let m = limb.wrapping_neg();
         if k + 1 == num_limbs { m & top_mask } else { m }
       } else {
@@ -438,18 +510,28 @@ impl BigInt {
         if k + 1 == num_limbs { m & top_mask } else { m }
       };
       if mag_limb != 0 {
-        return (k + 1) as u64;
+        return ShlRustPlan {
+          exact: false,
+          result_limbs: k + 1,
+          result_neg: true,
+        };
       }
     }
-    0
+    ShlRustPlan {
+      exact: false,
+      result_limbs: 0,
+      result_neg: false,
+    }
   }
 
-  /// Truncating left shift under `IntegerArithmetic::Rust`: the low `width` bits of `self * 2^shift`,
-  /// interpreted as two's complement when `signed` and unsigned otherwise.
-  /// Caller must verify `shift < width` (so `width >= 1`) and charge `shl_rust_result_limbs`.
-  pub(crate) fn shl_rust(&self, shift: u32, signed: bool, width: u32) -> Self {
-    if width == 0 || self.is_zero() {
+  /// Truncating left shift under `IntegerArithmetic::Rust` using a precomputed [`ShlRustPlan`].
+  /// Caller must verify `shift < width` (so `width >= 1`) and charge `plan.result_limbs()`.
+  pub(crate) fn shl_rust_with_plan(&self, shift: u32, width: u32, plan: ShlRustPlan) -> Self {
+    if plan.result_limbs == 0 || width == 0 || self.is_zero() {
       return Self::zero();
+    }
+    if plan.exact {
+      return self.shl_exact(shift);
     }
     let num_limbs = width.div_ceil(64) as usize;
     let rem_bits = width % 64;
@@ -482,16 +564,9 @@ impl BigInt {
       }
     };
 
-    let top = shifted_limb(num_limbs - 1);
-    let sign_bit = (width - 1) % 64;
-    let result_neg = signed && ((top >> sign_bit) & 1) != 0;
-
-    let result_limbs = self.shl_rust_result_limbs(shift, signed, width) as usize;
-    if result_limbs == 0 {
-      return Self::zero();
-    }
+    let result_limbs = plan.result_limbs;
     let mut out = Vec::with_capacity(result_limbs);
-    if !result_neg {
+    if !plan.result_neg {
       for k in 0..result_limbs {
         out.push(shifted_limb(k));
       }
@@ -521,6 +596,13 @@ impl BigInt {
     };
     value.normalize();
     value
+  }
+
+  /// Truncating left shift under `IntegerArithmetic::Rust` (convenience wrapper for unit tests).
+  #[cfg(test)]
+  pub(crate) fn shl_rust(&self, shift: u32, signed: bool, width: u32) -> Self {
+    let plan = self.plan_shl_rust(shift, signed, width);
+    self.shl_rust_with_plan(shift, width, plan)
   }
 
   /// Arithmetic (flooring) right shift: `floor(self / 2^shift)`.
@@ -1124,6 +1206,81 @@ mod tests {
     assert_eq!(
       BigInt::from_u64(1).shl_rust(127, true, 128).to_i128(),
       Some(i128::MIN)
+    );
+
+    // Wide u65536 / i65536 Rust shifts: exact fast path and truncating limb planning.
+    let p_exact = BigInt::from_u64(1).plan_shl_rust(0, false, 65536);
+    assert!(p_exact.exact);
+    assert_eq!(p_exact.result_limbs(), 1);
+    assert_eq!(
+      BigInt::from_u64(1).shl_rust_with_plan(0, 65536, p_exact),
+      BigInt::from_u64(1)
+    );
+
+    let p_neg_exact = BigInt::from_i128(-1).plan_shl_rust(1, true, 65536);
+    assert!(p_neg_exact.exact);
+    assert_eq!(p_neg_exact.result_limbs(), 1);
+    assert_eq!(
+      BigInt::from_i128(-1).shl_rust_with_plan(1, 65536, p_neg_exact),
+      BigInt::from_i128(-2)
+    );
+
+    let p_min_i65536 = BigInt::from_u64(1).plan_shl_rust(65535, true, 65536);
+    assert!(!p_min_i65536.exact);
+    assert_eq!(p_min_i65536.result_limbs(), 1024);
+    let min_i65536 = BigInt::from_u64(1).shl_rust_with_plan(65535, 65536, p_min_i65536);
+    assert!(min_i65536.is_negative());
+    assert_eq!(min_i65536.limb_count(), 1024);
+    assert_eq!(min_i65536.neg(), BigInt::from_u64(1).shl_exact(65535));
+
+    // (-3) << 65534 in i65536 wraps to +2^65534; (-3) << 65535 wraps to -2^65535; (-2) << 65535 is 0.
+    assert_eq!(
+      BigInt::from_i128(-3).shl_rust(65534, true, 65536),
+      BigInt::from_u64(1).shl_exact(65534)
+    );
+    assert_eq!(
+      BigInt::from_i128(-3).shl_rust(65535, true, 65536),
+      min_i65536
+    );
+    assert_eq!(
+      BigInt::from_i128(-2).shl_rust(65535, true, 65536),
+      BigInt::zero()
+    );
+
+    // Exhaustive spot-check of shl_rust against Rust wrapping_shl on i8/u8 and i128/u128.
+    for x in [-128i8, -127, -3, -2, -1, 0, 1, 2, 3, 126, 127] {
+      let bx = BigInt::from_i128(i128::from(x));
+      for s in 0..8u32 {
+        assert_eq!(
+          bx.shl_rust(s, true, 8).to_i128(),
+          Some(i128::from(x.wrapping_shl(s))),
+          "i8: {x} << {s}"
+        );
+      }
+    }
+    for x in [0u8, 1, 2, 3, 127, 128, 254, 255] {
+      let bx = BigInt::from_u64(u64::from(x));
+      for s in 0..8u32 {
+        assert_eq!(
+          bx.shl_rust(s, false, 8).to_u128(),
+          Some(u128::from(x.wrapping_shl(s))),
+          "u8: {x} << {s}"
+        );
+      }
+    }
+    // Non-64-aligned multi-limb width (100 bits).
+    let p_100 = BigInt::from_u64(1).plan_shl_rust(99, true, 100);
+    assert_eq!(p_100.result_limbs(), 2);
+    let r_100 = BigInt::from_u64(1).shl_rust_with_plan(99, 100, p_100);
+    assert_eq!(r_100.to_i128(), Some(-(1i128 << 99)));
+
+    // not_unsigned_with_limbs agrees with not_unsigned across boundary values.
+    let max_u8 = BigInt::from_u64(255);
+    assert_eq!(max_u8.not_unsigned_result_limbs(8), 0);
+    assert_eq!(max_u8.not_unsigned_with_limbs(8, 0), BigInt::zero());
+    assert_eq!(
+      BigInt::from_u64(0x0F).not_unsigned_with_limbs(8, 1),
+      BigInt::from_u64(0xF0)
     );
   }
 }

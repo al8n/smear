@@ -27,7 +27,7 @@ use super::{
 };
 
 /// A run of consecutive entries in one pool: a child list, as `repr`'s `Range32` is one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub(crate) struct Run {
   /// The index of the run's first entry.
   pub(crate) start: u32,

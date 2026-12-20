@@ -25,13 +25,13 @@ use crate::graphqlx::{
     FloatSpelling, FloatSuffixKind, IntSpelling, RawBinary, RawKind, RawNode, RawTree, RawUnary,
   },
   resolve::{ConstantLookup, Root},
-  types::Spent,
+  types::{Limit, Spent, Stop},
 };
 
 use super::{
   Base, Coded, Coercion, Count, FloatBase, Ident, Making, MismatchContext, Mode, Range,
   bigint::{self, BigInt},
-  constant::{ConstState, ConstValKind},
+  constant::{ConstState, ConstValKind, FloatRowSrc},
   number::{self, ExactFloat},
   range_help,
 };
@@ -275,12 +275,12 @@ enum ExprFail {
     left: SimpleSpan,
     right: SimpleSpan,
   },
-  /// Shift amount `amount >= width`.
+  /// Shift amount outside `0..width`.
   ShiftOutOfRange {
     operator: SimpleSpan,
     left: SimpleSpan,
     right: SimpleSpan,
-    amount: u32,
+    amount: String,
     width: u32,
   },
   /// Overflow at an operator (`-`, `!`, `+`, `-`, `*`, `/`, `<<`, or float arithmetic).
@@ -299,6 +299,10 @@ enum ExprFail {
   },
   /// A typed operand `T(…)` whose type failed to resolve; reported via `report_raw_type_errors`.
   UnresolvedTyped { raw_type: u32 },
+  /// A typed operand `T(…)` whose type is still open (names type parameters).
+  OpenTyped,
+  /// Rebuilding a typed operand `T(…)` under type arguments hit a resource limit.
+  TypedStop { node: u32, stop: Stop },
   /// Final value of a `NonZero<P>` position is zero.
   NonZeroZero { root: SimpleSpan },
 }
@@ -308,6 +312,21 @@ enum EvalVal {
   Int(BigInt),
   Float(f64),
   Bool(bool),
+  /// An unsuffixed shift-amount literal whose digit count exceeds `u32`, kept unconverted so the
+  /// enclosing shift reports `shift-out-of-range` without spending decimal conversion work.
+  OutOfRangeShift(u32),
+}
+
+/// Role of an expression node relative to its enclosing position.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PositionRole {
+  /// Whole expression root: final value must fit `P` (and be non-zero for `NonZero<P>`).
+  Root,
+  /// Right operand of `<<` or `>>`: final value must satisfy `0 <= s < width`, otherwise the
+  /// enclosing shift reports `shift-out-of-range` with both operand labels.
+  ShiftAmount,
+  /// Ordinary inner operand.
+  Inner,
 }
 
 /// Frame of the iterative post-order expression evaluator.
@@ -317,7 +336,7 @@ enum EvalFrame {
     node: u32,
     target: ExprTarget,
     operand_ty: Option<TyId>,
-    is_pos_root: bool,
+    role: PositionRole,
   },
   ApplyUnary {
     node: u32,
@@ -325,7 +344,7 @@ enum EvalFrame {
     operand_node: u32,
     target: ExprTarget,
     operand_ty: Option<TyId>,
-    is_pos_root: bool,
+    role: PositionRole,
   },
   ApplyBinary {
     node: u32,
@@ -334,8 +353,15 @@ enum EvalFrame {
     right_node: u32,
     target: ExprTarget,
     operand_ty: Option<TyId>,
-    is_pos_root: bool,
+    role: PositionRole,
   },
+}
+
+/// Outcome of pre-evaluating an expression inside a constant definition.
+pub(super) enum ConstExprOutcome {
+  Value(ConstValKind, Option<Ident>),
+  Failed,
+  LimitHit(u32),
 }
 
 /// Result of judging an expression without keeping any rows or model entries.
@@ -345,8 +371,10 @@ pub(super) enum JudgeExprOutcome {
     emitted_rows: u32,
   },
   Unfit,
+  OpenTyped,
   ExprLimit,
   ValueLimit,
+  Unbuilt(Limit),
 }
 
 impl Coercion<'_, '_, '_> {
@@ -372,13 +400,67 @@ impl Coercion<'_, '_, '_> {
       .is_some_and(|f| matches!(f, ExprFail::ExprLimit { .. }))
   }
 
-  /// Whether stored failure `fail_idx` is `ExprFail::ValueLimit`.
+  /// Whether stored failure `fail_idx` is `ExprFail::ValueLimit` or a `Stop::Steps` typed stop.
   pub(super) fn is_expr_value_limit(&self, fail_idx: u32) -> bool {
     self
       .exprs
       .as_ref()
       .and_then(|e| e.fails.get(fail_idx as usize))
-      .is_some_and(|f| matches!(f, ExprFail::ValueLimit { .. }))
+      .is_some_and(|f| {
+        matches!(
+          f,
+          ExprFail::ValueLimit { .. }
+            | ExprFail::TypedStop {
+              stop: Stop::Steps,
+              ..
+            }
+        )
+      })
+  }
+
+  /// If stored failure `fail_idx` is a type-building limit from a typed operand, returns that limit.
+  pub(super) fn expr_unbuilt_limit(&self, fail_idx: u32) -> Option<Limit> {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .and_then(|f| match f {
+        ExprFail::TypedStop {
+          stop: Stop::Built(limit),
+          ..
+        } => Some(*limit),
+        _ => None,
+      })
+  }
+
+  /// Whether stored failure `fail_idx` is `ExprFail::OpenTyped`.
+  pub(super) fn is_expr_open_typed(&self, fail_idx: u32) -> bool {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .is_some_and(|f| matches!(f, ExprFail::OpenTyped))
+  }
+
+  /// If stored failure `fail_idx` is `ExprFail::UnresolvedTyped`, returns its `RawType` index.
+  pub(super) fn expr_unresolved_typed(&self, fail_idx: u32) -> Option<u32> {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .and_then(|f| match f {
+        ExprFail::UnresolvedTyped { raw_type } => Some(*raw_type),
+        _ => None,
+      })
+  }
+
+  /// Whether stored failure `fail_idx` is `ExprFail::Silent` (already reported elsewhere).
+  pub(super) fn is_expr_silent(&self, fail_idx: u32) -> bool {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .is_some_and(|f| matches!(f, ExprFail::Silent))
   }
 
   /// Nullable `TyId` of `core`'s `u32` primitive, cached for shift right operands (DC18).
@@ -446,19 +528,20 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     ty: Option<TyId>,
     base: Base,
-  ) -> (ConstValKind, Option<Ident>) {
+    env: Option<(TyId, DefId)>,
+  ) -> ConstExprOutcome {
     let Some(target) = ExprTarget::from_base(base) else {
-      return (ConstValKind::Unresolved, None);
+      return ConstExprOutcome::Failed;
     };
     let operand_ty = self.operand_ty_of(ty, base);
-    match self.eval_expr_cached(node, tree, target, operand_ty, None) {
+    match self.eval_expr_cached(node, tree, target, operand_ty, env) {
       CachedExpr::Ok { root, .. } => match root {
         CachedRoot::Int {
           row,
           negative,
           bits,
           power,
-        } => (
+        } => ConstExprOutcome::Value(
           ConstValKind::Int {
             row,
             negative,
@@ -469,25 +552,48 @@ impl Coercion<'_, '_, '_> {
         ),
         CachedRoot::Float { row, value, single } => {
           let ident = float_ident(value, single);
-          (ConstValKind::Float { row, value, single }, Some(ident))
+          ConstExprOutcome::Value(ConstValKind::Float { row, value, single }, Some(ident))
         }
-        CachedRoot::Bool(flag) => (ConstValKind::Bool(flag), Some(Ident::Bool(flag))),
+        CachedRoot::Bool(flag) => {
+          ConstExprOutcome::Value(ConstValKind::Bool(flag), Some(Ident::Bool(flag)))
+        }
       },
-      CachedExpr::Err(_) => (ConstValKind::Unresolved, None),
+      CachedExpr::Err(fail_idx) => {
+        let is_limit = self
+          .exprs
+          .as_ref()
+          .and_then(|e| e.fails.get(fail_idx as usize))
+          .is_some_and(|f| {
+            matches!(
+              f,
+              ExprFail::ExprLimit { .. } | ExprFail::ValueLimit { .. } | ExprFail::TypedStop { .. }
+            )
+          });
+        if is_limit {
+          ConstExprOutcome::LimitHit(fail_idx)
+        } else {
+          ConstExprOutcome::Failed
+        }
+      }
     }
   }
 
   /// Evaluates an expression inside a `bytes` list element (`const { [1 + 2, 0xFF] }`) at `u8`.
   /// Returns `Ok(byte)` or `Err(fail_idx)`. Does not emit child `ValueRow`s or unused `IntRow`s;
   /// `self.byte_strings` caches the resulting `Bytes` for the enclosing list node.
-  pub(super) fn eval_byte_list_expr(&mut self, node: u32, tree: RawTree) -> Result<u8, u32> {
+  pub(super) fn eval_byte_list_expr(
+    &mut self,
+    node: u32,
+    tree: RawTree,
+    env: Option<(TyId, DefId)>,
+  ) -> Result<u8, u32> {
     let target = ExprTarget::Int {
       signed: false,
       width: 8,
       non_zero: false,
     };
     let operand_ty = self.u8_ty();
-    match self.eval_expr_uncached(node, tree, target, operand_ty, None, false) {
+    match self.eval_expr_uncached(node, tree, target, operand_ty, env, false) {
       Ok((EvalVal::Int(val), _, _)) => Ok(val.to_u32().unwrap_or(0) as u8),
       Ok(_) => Err(self.push_expr_fail(ExprFail::Silent)),
       Err(fail) => Err(self.push_expr_fail(fail)),
@@ -541,7 +647,10 @@ impl Coercion<'_, '_, '_> {
         }
       }
       CachedExpr::Err(fail_idx) => {
-        if mode.written() {
+        if self.is_expr_open_typed(fail_idx) {
+          self.tree_saw_open_typed = true;
+          self.literal(id, node, tree);
+        } else if mode.written() {
           self.report_expr_fail(fail_idx, tree, ty, mode);
         }
       }
@@ -589,6 +698,9 @@ impl Coercion<'_, '_, '_> {
     // defaults that are about to be copied), evaluate and cache so `count` and `make` share the
     // exact result and never double-charge `max_expression_steps`.
     if self.checking_instantiations {
+      if let Some(top) = self.frames.last_mut() {
+        top.has_uncached_expr = true;
+      }
       match self.judge_expr_uncached(node, tree, target, operand_ty, env, slot.is_some()) {
         JudgeExprOutcome::Ok {
           ident,
@@ -611,8 +723,10 @@ impl Coercion<'_, '_, '_> {
           }
           Ok(())
         }
+        JudgeExprOutcome::OpenTyped => Ok(()),
         JudgeExprOutcome::ExprLimit => Err(Count::PastExpr),
         JudgeExprOutcome::ValueLimit => Err(Count::Past),
+        JudgeExprOutcome::Unbuilt(limit) => Err(Count::Unbuilt(limit)),
       }
     } else {
       match self.eval_expr_cached(node, tree, target, operand_ty, env) {
@@ -631,13 +745,19 @@ impl Coercion<'_, '_, '_> {
           Ok(())
         }
         CachedExpr::Err(fail_idx) => {
+          if self.is_expr_open_typed(fail_idx) {
+            return Ok(());
+          }
           if self.is_expr_limit(fail_idx) {
             return Err(Count::PastExpr);
           }
           if self.is_expr_value_limit(fail_idx) {
             return Err(Count::Past);
           }
-          if judged {
+          if let Some(limit) = self.expr_unbuilt_limit(fail_idx) {
+            return Err(Count::Unbuilt(limit));
+          }
+          if judged && !self.is_expr_silent(fail_idx) {
             self.misfit();
           }
           Ok(())
@@ -655,8 +775,11 @@ impl Coercion<'_, '_, '_> {
     operand_ty: Option<TyId>,
     env: Option<(TyId, DefId)>,
   ) -> CachedExpr {
-    let env_key = if self.raw.has_typed_forms {
-      env.map(|(t, def)| self.nullable(t, def))
+    let env_key = if self.raw.has_typed_forms
+      && let (Some((t, def)), Some(owner)) = (env, tree.owner)
+      && def == owner
+    {
+      Some(self.nullable(t, def))
     } else {
       None
     };
@@ -700,7 +823,15 @@ impl Coercion<'_, '_, '_> {
         emitted_rows,
       },
       Err(ExprFail::ExprLimit { .. }) => JudgeExprOutcome::ExprLimit,
-      Err(ExprFail::ValueLimit { .. }) => JudgeExprOutcome::ValueLimit,
+      Err(ExprFail::ValueLimit { .. })
+      | Err(ExprFail::TypedStop {
+        stop: Stop::Steps, ..
+      }) => JudgeExprOutcome::ValueLimit,
+      Err(ExprFail::TypedStop {
+        stop: Stop::Built(limit),
+        ..
+      }) => JudgeExprOutcome::Unbuilt(limit),
+      Err(ExprFail::OpenTyped) => JudgeExprOutcome::OpenTyped,
       Err(ExprFail::Silent) => JudgeExprOutcome::Ok {
         ident: None,
         emitted_rows: 1,
@@ -859,7 +990,7 @@ impl Coercion<'_, '_, '_> {
       node: root_node,
       target,
       operand_ty,
-      is_pos_root: true,
+      role: PositionRole::Root,
     }];
     let mut vals: Vec<EvalVal> = Vec::new();
 
@@ -869,7 +1000,7 @@ impl Coercion<'_, '_, '_> {
           node,
           target,
           operand_ty,
-          is_pos_root,
+          role,
         } => {
           let raw = self
             .raw
@@ -893,13 +1024,13 @@ impl Coercion<'_, '_, '_> {
                 operand_node,
                 target,
                 operand_ty,
-                is_pos_root,
+                role,
               });
               frames.push(EvalFrame::Enter {
                 node: operand_node,
                 target: target.inner(),
                 operand_ty,
-                is_pos_root: false,
+                role: PositionRole::Inner,
               });
             }
             RawKind::Binary(b_idx) => {
@@ -916,7 +1047,7 @@ impl Coercion<'_, '_, '_> {
                 .nodes
                 .get(left_node as usize)
                 .map_or(raw.after, |n| n.after);
-              let (right_target, right_op_ty, right_pos_root) =
+              let (right_target, right_op_ty, right_role) =
                 if matches!(binary.op, BinaryOp::Shl | BinaryOp::Shr) {
                   (
                     ExprTarget::Int {
@@ -925,10 +1056,10 @@ impl Coercion<'_, '_, '_> {
                       non_zero: false,
                     },
                     self.u32_ty(),
-                    true,
+                    PositionRole::ShiftAmount,
                   )
                 } else {
-                  (target.inner(), operand_ty, false)
+                  (target.inner(), operand_ty, PositionRole::Inner)
                 };
               frames.push(EvalFrame::ApplyBinary {
                 node,
@@ -937,30 +1068,33 @@ impl Coercion<'_, '_, '_> {
                 right_node,
                 target,
                 operand_ty,
-                is_pos_root,
+                role,
               });
               frames.push(EvalFrame::Enter {
                 node: right_node,
                 target: right_target,
                 operand_ty: right_op_ty,
-                is_pos_root: right_pos_root,
+                role: right_role,
               });
               frames.push(EvalFrame::Enter {
                 node: left_node,
                 target: target.inner(),
                 operand_ty,
-                is_pos_root: false,
+                role: PositionRole::Inner,
               });
             }
             RawKind::Typed(raw_type) => {
               *has_typed = true;
               let resolved = match self.resolve_raw_type_silent(raw_type, tree, env, library) {
                 Ok(r) => r,
-                Err(_) => return Err(ExprFail::Silent),
+                Err(stop) => return Err(ExprFail::TypedStop { node, stop }),
               };
               let Some(t_ty) = resolved else {
                 return Err(ExprFail::UnresolvedTyped { raw_type });
               };
+              if !self.builder.ty_closed(t_ty) {
+                return Err(ExprFail::OpenTyped);
+              }
               if !operand_ty.is_some_and(|exp| self.same_nullable(t_ty, exp)) {
                 return Err(ExprFail::InvalidOperand {
                   operand: node,
@@ -975,20 +1109,12 @@ impl Coercion<'_, '_, '_> {
                 node: node.saturating_add(1),
                 target,
                 operand_ty,
-                is_pos_root: true,
+                role: PositionRole::Root,
               });
             }
             _ => {
-              let (val, cached) = self.eval_leaf_operand(
-                node,
-                raw,
-                tree,
-                target,
-                operand_ty,
-                is_pos_root,
-                arithmetic,
-                judge,
-              )?;
+              let (val, cached) = self
+                .eval_leaf_operand(node, raw, tree, target, operand_ty, role, arithmetic, judge)?;
               if let Some(slot) = out_nodes
                 .as_deref_mut()
                 .and_then(|slice| slice.get_mut((node - root_node) as usize))
@@ -1005,7 +1131,7 @@ impl Coercion<'_, '_, '_> {
           operand_node,
           target,
           operand_ty,
-          is_pos_root,
+          role,
         } => {
           let operand_val = vals.pop().ok_or(ExprFail::Silent)?;
           let operand_span = self
@@ -1111,33 +1237,30 @@ impl Coercion<'_, '_, '_> {
                         operator: unary.operator,
                       });
                     }
-                    a.not_unsigned(width)
+                    a.not_unsigned_with_limbs(width, res_limbs as usize)
                   }
                 }
               };
-              let oor = check_position_root(
-                &res,
-                node_span,
-                signed,
-                width,
-                non_zero,
-                is_pos_root,
-                arithmetic,
-              )?;
+              let oor =
+                check_position_root(&res, node_span, signed, width, non_zero, role, arithmetic)?;
               (EvalVal::Int(res), oor)
             }
             _ => return Err(ExprFail::Silent),
           };
           if let Some(nodes_slice) = out_nodes.as_deref_mut() {
-            let cached = self.materialize_computed(
-              node,
-              tree,
-              &res_val,
-              if node == root_node { None } else { operand_ty },
-              out_of_range,
-            );
-            if let Some(slot) = nodes_slice.get_mut((node - root_node) as usize) {
-              *slot = cached;
+            let skip_materialize = role == PositionRole::ShiftAmount
+              && matches!(&res_val, EvalVal::Int(v) if !v.fits(false, 32));
+            if !skip_materialize {
+              let cached = self.materialize_computed(
+                node,
+                tree,
+                &res_val,
+                if node == root_node { None } else { operand_ty },
+                out_of_range,
+              );
+              if let Some(slot) = nodes_slice.get_mut((node - root_node) as usize) {
+                *slot = cached;
+              }
             }
           }
           vals.push(res_val);
@@ -1149,7 +1272,7 @@ impl Coercion<'_, '_, '_> {
           right_node,
           target,
           operand_ty,
-          is_pos_root,
+          role,
         } => {
           let right_val = vals.pop().ok_or(ExprFail::Silent)?;
           let left_val = vals.pop().ok_or(ExprFail::Silent)?;
@@ -1222,6 +1345,32 @@ impl Coercion<'_, '_, '_> {
                 r
               };
               (EvalVal::Float(res), false)
+            }
+            (
+              ExprTarget::Int { width, .. },
+              EvalVal::Int(a),
+              EvalVal::OutOfRangeShift(shift_node),
+            ) if matches!(binary.op, BinaryOp::Shl | BinaryOp::Shr) => {
+              let op_cost = 1u64.saturating_add(a.limb_count());
+              if !self.charge_expr_steps(op_cost, library) {
+                return Err(ExprFail::ExprLimit {
+                  operator: binary.operator,
+                });
+              }
+              let amount = self
+                .raw
+                .nodes
+                .get(shift_node as usize)
+                .map_or_else(String::new, |n| {
+                  format!("{}", Excerpt(self.raw.text(tree.source, n.span)))
+                });
+              return Err(ExprFail::ShiftOutOfRange {
+                operator: binary.operator,
+                left: left_span,
+                right: right_span,
+                amount,
+                width,
+              });
             }
             (
               ExprTarget::Int {
@@ -1328,24 +1477,23 @@ impl Coercion<'_, '_, '_> {
                   r
                 }
                 BinaryOp::Shl => {
-                  let shift = b.to_u32().ok_or(ExprFail::Silent)?;
-                  if shift >= width {
+                  let Some(shift) = b.to_u32().filter(|&s| s < width) else {
                     return Err(ExprFail::ShiftOutOfRange {
                       operator: binary.operator,
                       left: left_span,
                       right: right_span,
-                      amount: shift,
+                      amount: b.format_bounded(),
                       width,
                     });
-                  }
+                  };
                   if arithmetic == IntegerArithmetic::Rust {
-                    let res_limbs = a.shl_rust_result_limbs(shift, signed, width);
-                    if !self.charge_expr_steps(res_limbs, library) {
+                    let plan = a.plan_shl_rust(shift, signed, width);
+                    if !self.charge_expr_steps(plan.result_limbs(), library) {
                       return Err(ExprFail::ExprLimit {
                         operator: binary.operator,
                       });
                     }
-                    a.shl_rust(shift, signed, width)
+                    a.shl_rust_with_plan(shift, width, plan)
                   } else {
                     let fits = a.is_zero()
                       || number::fits(
@@ -1377,16 +1525,15 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
                 BinaryOp::Shr => {
-                  let shift = b.to_u32().ok_or(ExprFail::Silent)?;
-                  if shift >= width {
+                  let Some(shift) = b.to_u32().filter(|&s| s < width) else {
                     return Err(ExprFail::ShiftOutOfRange {
                       operator: binary.operator,
                       left: left_span,
                       right: right_span,
-                      amount: shift,
+                      amount: b.format_bounded(),
                       width,
                     });
-                  }
+                  };
                   let r = a.shr_floor(shift);
                   if !self.charge_expr_steps(r.limb_count(), library) {
                     return Err(ExprFail::ExprLimit {
@@ -1396,29 +1543,26 @@ impl Coercion<'_, '_, '_> {
                   r
                 }
               };
-              let oor = check_position_root(
-                &res,
-                node_span,
-                signed,
-                width,
-                non_zero,
-                is_pos_root,
-                arithmetic,
-              )?;
+              let oor =
+                check_position_root(&res, node_span, signed, width, non_zero, role, arithmetic)?;
               (EvalVal::Int(res), oor)
             }
             _ => return Err(ExprFail::Silent),
           };
           if let Some(nodes_slice) = out_nodes.as_deref_mut() {
-            let cached = self.materialize_computed(
-              node,
-              tree,
-              &res_val,
-              if node == root_node { None } else { operand_ty },
-              out_of_range,
-            );
-            if let Some(slot) = nodes_slice.get_mut((node - root_node) as usize) {
-              *slot = cached;
+            let skip_materialize = role == PositionRole::ShiftAmount
+              && matches!(&res_val, EvalVal::Int(v) if !v.fits(false, 32));
+            if !skip_materialize {
+              let cached = self.materialize_computed(
+                node,
+                tree,
+                &res_val,
+                if node == root_node { None } else { operand_ty },
+                out_of_range,
+              );
+              if let Some(slot) = nodes_slice.get_mut((node - root_node) as usize) {
+                *slot = cached;
+              }
             }
           }
           vals.push(res_val);
@@ -1481,7 +1625,7 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
-    is_pos_root: bool,
+    role: PositionRole,
     arithmetic: IntegerArithmetic,
     judge: bool,
   ) -> Result<(EvalVal, CachedNode), ExprFail> {
@@ -1490,16 +1634,7 @@ impl Coercion<'_, '_, '_> {
       return Err(ExprFail::Silent);
     }
     if let RawKind::Path(row) = raw.kind {
-      return self.eval_path_operand(
-        node,
-        row,
-        tree,
-        target,
-        operand_ty,
-        is_pos_root,
-        arithmetic,
-        judge,
-      );
+      return self.eval_path_operand(node, row, tree, target, operand_ty, role, arithmetic, judge);
     }
     match (target, raw.kind) {
       (
@@ -1528,10 +1663,40 @@ impl Coercion<'_, '_, '_> {
               expected_ty: operand_ty,
             },
           })?;
-        // A literal must fit `P` when `EveryStep`/`Rust` is active, when it stands as a position
-        // root (a shift's right operand, DC18), or when it carries an explicit type suffix (§4.1).
-        let check_range =
-          is_pos_root || arithmetic != IntegerArithmetic::FinalValue || suffix_len > 0;
+        // Unsuffixed shift-amount literals defer range checking to the enclosing shift so negative
+        // or huge amounts report `shift-out-of-range` at the shift operator (§5.3, DC18).
+        if role == PositionRole::ShiftAmount && suffix_len == 0 {
+          if scanned.significant > number::max_digits(radix, 32) {
+            return Ok((EvalVal::OutOfRangeShift(node), CachedNode::default()));
+          }
+          let Some(converted) = self.converted(node, source, radix, scanned) else {
+            return Err(ExprFail::ValueLimit {
+              node,
+              digits: scanned.significant,
+            });
+          };
+          let fits = number::fits(scanned.negative, converted.bits, converted.power, false, 32);
+          let val = BigInt::from_le_bytes(scanned.negative, self.magnitude(converted));
+          let cached_val = if judge || !fits {
+            CachedVal::IntRow(0)
+          } else {
+            CachedVal::IntRow(self.int_row(node, tree, scanned.negative, converted))
+          };
+          return Ok((
+            EvalVal::Int(val),
+            CachedNode {
+              ty: operand_ty,
+              val: cached_val,
+              out_of_range: false,
+              const_def: None,
+            },
+          ));
+        }
+        // A literal must fit `P` when `EveryStep`/`Rust` is active, when it stands as the outer
+        // position root, or when it carries an explicit type suffix (§4.1).
+        let check_range = role == PositionRole::Root
+          || arithmetic != IntegerArithmetic::FinalValue
+          || suffix_len > 0;
         let range = Range {
           signed,
           width,
@@ -1573,7 +1738,7 @@ impl Coercion<'_, '_, '_> {
           CachedNode {
             ty: operand_ty,
             val: cached_val,
-            out_of_range: !is_pos_root && !fits,
+            out_of_range: role == PositionRole::Inner && !fits,
             const_def: None,
           },
         ))
@@ -1691,7 +1856,7 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
-    is_pos_root: bool,
+    role: PositionRole,
     arithmetic: IntegerArithmetic,
     judge: bool,
   ) -> Result<(EvalVal, CachedNode), ExprFail> {
@@ -1709,7 +1874,9 @@ impl Coercion<'_, '_, '_> {
           };
           match constants.entries[idx].state {
             ConstState::Ready(v) => v,
-            ConstState::Pending | ConstState::Cyclic => return Err(ExprFail::Silent),
+            ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => {
+              return Err(ExprFail::Silent);
+            }
           }
         };
         let cval_kind =
@@ -1728,7 +1895,11 @@ impl Coercion<'_, '_, '_> {
             },
           ) => {
             let fits = number::fits(negative, bits, power, signed, width);
-            let check_range = is_pos_root || arithmetic != IntegerArithmetic::FinalValue;
+            let check_range = match role {
+              PositionRole::Root => true,
+              PositionRole::ShiftAmount => false,
+              PositionRole::Inner => arithmetic != IntegerArithmetic::FinalValue,
+            };
             if check_range && !fits {
               return Err(ExprFail::ConstOperand {
                 node,
@@ -1749,7 +1920,7 @@ impl Coercion<'_, '_, '_> {
               CachedNode {
                 ty: operand_ty,
                 val: CachedVal::IntRow(int_row),
-                out_of_range: !is_pos_root && !fits,
+                out_of_range: role == PositionRole::Inner && !fits,
                 const_def: Some(const_def),
               },
             ))
@@ -1802,7 +1973,7 @@ impl Coercion<'_, '_, '_> {
                   .float_row(float_row)
                   .map(|(_, text)| text)
                   .ok_or(ExprFail::Silent)?;
-                self.cached_const_float_row(val_idx, true, rounded, text)
+                self.cached_const_float_row(FloatRowSrc::FloatRow(float_row), true, rounded, text)
               };
               return Ok((
                 EvalVal::Float(rounded),
@@ -1850,7 +2021,7 @@ impl Coercion<'_, '_, '_> {
                 let out_row = if judge {
                   0
                 } else {
-                  self.cached_const_float_row(val_idx, single, value, text)
+                  self.cached_const_float_row(FloatRowSrc::IntRow(int_row), single, value, text)
                 };
                 Ok((
                   EvalVal::Float(value),
@@ -1897,9 +2068,7 @@ impl Coercion<'_, '_, '_> {
         }
       }
       ConstantLookup::Ambiguous(ambig) => {
-        if !judge {
-          self.report_ambiguous_constant_once(row, ambig);
-        }
+        self.report_ambiguous_constant_once(row, ambig);
         Err(ExprFail::Silent)
       }
       ConstantLookup::NotConstant => {
@@ -1944,6 +2113,7 @@ impl Coercion<'_, '_, '_> {
         CachedVal::FloatRow(row)
       }
       EvalVal::Bool(flag) => CachedVal::Bool(*flag),
+      EvalVal::OutOfRangeShift(_) => CachedVal::Bool(false),
     };
     CachedNode {
       ty,
@@ -2081,6 +2251,7 @@ impl Coercion<'_, '_, '_> {
     let count_usize = count as usize;
     let mut node_to_val: Vec<ValueId> = vec![root_id; count_usize];
     let mut pending_rt: Vec<Option<u32>> = vec![None; count_usize];
+    let mut nested_rts: Vec<u32> = Vec::new();
     let mut outer_typed: Option<(u32, SimpleSpan)> = None;
 
     for offset in 1..count {
@@ -2091,6 +2262,8 @@ impl Coercion<'_, '_, '_> {
       if let RawKind::Typed(rt) = raw.kind {
         if outer_typed.is_none() {
           outer_typed = Some((rt, raw.span));
+        } else if written {
+          nested_rts.push(rt);
         }
         continue;
       }
@@ -2195,6 +2368,9 @@ impl Coercion<'_, '_, '_> {
         }
       }
     }
+    for rt in nested_rts {
+      let _ = self.judge_raw_type_unretained(rt, tree, None);
+    }
   }
 
   /// Reports the stored failure at `fail_idx` (when `mode` is `Mode::Written`).
@@ -2223,9 +2399,16 @@ impl Coercion<'_, '_, '_> {
     };
     let source = tree.source;
     match fail {
-      ExprFail::Silent => {}
+      ExprFail::Silent | ExprFail::OpenTyped => {}
       ExprFail::UnresolvedTyped { raw_type } => {
         self.report_raw_type_errors(*raw_type, tree);
+      }
+      ExprFail::TypedStop { node, stop } => {
+        if let Some(raw) = self.raw.nodes.get(*node as usize).copied() {
+          let at = Location::new(source, raw.span);
+          let message = self.stopped(*stop, "this typed operand takes");
+          self.limit(at, *stop, message);
+        }
       }
       ExprFail::ExprLimit { operator } => {
         let at = Location::new(source, *operator);
@@ -2588,7 +2771,7 @@ impl Coercion<'_, '_, '_> {
         let help = if *width == 0 {
           String::from("a 0-bit integer type has no valid shift amount")
         } else {
-          format!("the shift amount must be less than the bit width ({width})")
+          format!("the shift amount must be non-negative and less than the bit width ({width})")
         };
         self.reporter.report(
           Diagnostic::builder(kind.code(), Location::new(source, *operator))
@@ -2739,24 +2922,28 @@ fn check_position_root(
   signed: bool,
   width: u32,
   non_zero: bool,
-  is_pos_root: bool,
+  role: PositionRole,
   arithmetic: IntegerArithmetic,
 ) -> Result<bool, ExprFail> {
-  if is_pos_root {
-    if !res.fits(signed, width) {
-      return Err(ExprFail::FinalOverflow {
-        root: root_span,
-        signed,
-        width,
-        value_text: res.format_bounded(),
-      });
+  match role {
+    PositionRole::Root => {
+      if !res.fits(signed, width) {
+        return Err(ExprFail::FinalOverflow {
+          root: root_span,
+          signed,
+          width,
+          value_text: res.format_bounded(),
+        });
+      }
+      if non_zero && res.is_zero() {
+        return Err(ExprFail::NonZeroZero { root: root_span });
+      }
+      Ok(false)
     }
-    if non_zero && res.is_zero() {
-      return Err(ExprFail::NonZeroZero { root: root_span });
+    PositionRole::ShiftAmount => Ok(false),
+    PositionRole::Inner => {
+      Ok(arithmetic == IntegerArithmetic::FinalValue && !res.fits(signed, width))
     }
-    Ok(false)
-  } else {
-    Ok(arithmetic == IntegerArithmetic::FinalValue && !res.fits(signed, width))
   }
 }
 

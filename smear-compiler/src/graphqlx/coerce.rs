@@ -454,8 +454,9 @@ use super::{
   },
   instantiate::{applies, binding, own_package},
   model::{
-    Applied, Bytes, Collection, DefKind, IntPrimitive, Keys, LiteralKind, MemberKind, ModelBuilder,
-    ObjectEntry, Primitive, Resolution, Shape, Text, TypeParamRef, Written,
+    Applied, Bytes, Collection, ConstantUse, DefKind, Expr, IntPrimitive, Keys, LiteralKind,
+    MemberKind, ModelBuilder, ObjectEntry, Primitive, Resolution, Shape, Text, TypeParamRef,
+    Written,
   },
   raw::{
     FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawKind, RawNode, RawPath,
@@ -628,6 +629,8 @@ pub(crate) fn coerce<'a>(
     scratch: String::new(),
     octets: Vec::new(),
     byte_strings: BTreeMap::new(),
+    judge_byte_strings: BTreeMap::new(),
+    judge_expr_bytes: Vec::new(),
     char_strings: BTreeMap::new(),
     stack: Vec::new(),
     items: Vec::new(),
@@ -741,6 +744,8 @@ pub(crate) fn coerce<'a>(
     both: coercion.both,
     set_fields: coercion.set_fields,
     objects: coercion.objects,
+    values: coercion.values,
+    expr_steps: coercion.expr_steps,
     rebuilds: coercion.rebuilds,
     nullables: coercion.nullables,
     written: coercion.written,
@@ -762,6 +767,8 @@ pub(crate) struct DefaultsPass<'a> {
   both: Vec<DefId>,
   set_fields: Vec<SetField>,
   objects: BTreeMap<ObjectKey, Fields>,
+  values: Counter,
+  expr_steps: Counter,
   rebuilds: BTreeMap<RebuildKey, Result<Option<TyId>, Stop>>,
   nullables: BTreeMap<TyId, TyId>,
   written: BTreeSet<TyId>,
@@ -773,7 +780,7 @@ pub(crate) struct DefaultsPass<'a> {
 /// Populates [`Ty::has_default`](crate::graphqlx::Ty::has_default) for every type interned in
 /// `builder`, using the least fixed point of D6 to D8.
 pub(crate) fn populate_has_default(
-  mut pass: DefaultsPass<'_>,
+  pass: DefaultsPass<'_>,
   declarations: &Declarations<'_, '_>,
   scopes: &Scopes<'_>,
   sources: &SourceMap,
@@ -781,12 +788,7 @@ pub(crate) fn populate_has_default(
   builder: &mut ModelBuilder,
   reporter: &mut Reporter,
 ) {
-  pass
-    .rebuilds
-    .retain(|_, result| !matches!(result, Err(Stop::Steps)));
   let meanings = Meanings::declared(declarations, builder);
-  let max_steps = types.limits().max_value_steps();
-  let max_expr_steps = types.limits().max_expression_steps();
   let mut coercion = Coercion {
     builder,
     reporter,
@@ -809,8 +811,8 @@ pub(crate) fn populate_has_default(
     objects: pass.objects,
     entries: Vec::new(),
     supplied: sources.package_sources(ROOT).start(),
-    values: Counter::new(max_steps),
-    expr_steps: Counter::new(max_expr_steps),
+    values: pass.values,
+    expr_steps: pass.expr_steps,
     rebuilds: pass.rebuilds,
     nullables: pass.nullables,
     kept: Vec::new(),
@@ -821,6 +823,8 @@ pub(crate) fn populate_has_default(
     scratch: String::new(),
     octets: Vec::new(),
     byte_strings: BTreeMap::new(),
+    judge_byte_strings: BTreeMap::new(),
+    judge_expr_bytes: Vec::new(),
     char_strings: BTreeMap::new(),
     stack: Vec::new(),
     items: Vec::new(),
@@ -1144,6 +1148,25 @@ enum Count {
   Unbuilt(Limit),
 }
 
+/// Cached count entry tracking whether it was judged and whether its expressions/bytes are
+/// cached for subsequent row copying.
+#[derive(Clone, Copy)]
+struct KeptCount {
+  count: Count,
+  judged: bool,
+  copy_ready: bool,
+}
+
+impl KeptCount {
+  const fn satisfies(self, need_judged: bool, need_copy: bool) -> bool {
+    match self.count {
+      Count::Rows(_) => (!need_judged || self.judged) && (!need_copy || self.copy_ready),
+      Count::Poisoned => !need_judged || self.judged,
+      Count::Counting | Count::Past | Count::PastExpr | Count::Unbuilt(_) => true,
+    }
+  }
+}
+
 /// One entry of a count's stack.
 #[derive(Clone, Copy)]
 enum Counted {
@@ -1172,6 +1195,9 @@ struct NodeCount {
   slot: Option<u32>,
   /// Whether its step was charged where it was scheduled.
   paid: bool,
+  /// Whether an enclosing non-null ascription or `@oneOf` field forbids `null` even if `ty` is
+  /// nullable.
+  forbid_null: bool,
 }
 
 /// A read of a default to count: [`Counted::Fill`]'s payload.
@@ -1200,6 +1226,8 @@ struct HeldCount {
   node: u32,
   /// The type its elements or keys are read against.
   of: TyId,
+  /// Nullable instantiation environment for open typed forms inside the literal.
+  env: Option<TyId>,
 }
 
 /// A default being counted: its tree and the type it is counted against, where its own entries of
@@ -1223,6 +1251,9 @@ struct Frame {
   root_default: Option<DefaultNode>,
   poisoned: bool,
   owned: bool,
+  has_uncached_expr: bool,
+  prev_judged: bool,
+  prev_copy_ready: bool,
 }
 
 /// What asking for a default left out does, an application's argument or an object literal's
@@ -1500,6 +1531,14 @@ enum Why {
   BlockForKept,
   /// A constant expression inside a `bytes` list failed; payload indexes [`ExprState::fails`].
   ExprFailed(u32),
+  /// A typed wrapper `T(…)` inside a `bytes` list failed to resolve; reported via
+  /// `report_raw_type_errors`.
+  UnresolvedTyped(u32),
+  /// A typed wrapper `T(…)` inside a `bytes` list resolved to an open type naming parameters.
+  OpenTyped,
+  /// Failure already reported elsewhere (e.g., ambiguous glob or cyclic constant inside a `bytes`
+  /// list); leave the row unresolved without emitting a duplicate diagnostic.
+  Silent,
   /// A type it takes under type arguments that cannot be built, as this says.
   Unbuilt(Stop),
 }
@@ -1562,7 +1601,7 @@ struct Refused {
 /// What tells a value that fits from another of its type, for a set's elements and a map's keys:
 /// two values of one type are one when their identities render alike. A value that is no leaf,
 /// a custom scalar's, and one that did not fit have none.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Ident {
   Bool(bool),
   Char(char),
@@ -1581,12 +1620,25 @@ enum Ident {
   /// A string's cooked text, or an `id`'s.
   Text(Text),
   Bytes(Bytes),
+  /// A byte string decoded into coercion's scratch pool (`self.magnitudes`) during generic
+  /// instantiation judgment so `model.magnitudes` retains nothing for instantiation-only checks.
+  ScratchBytes(ByteSpan),
+  /// A byte string decoded into `self.judge_expr_bytes` for an expression-bearing `bytes` list
+  /// during generic instantiation judgment; cleared when `held_once` finishes.
+  TransientBytes(ByteSpan),
   /// An enum value.
   Member(MemberId),
 }
 
+/// Start and length of a slice inside a scratch byte buffer.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ByteSpan {
+  start: u32,
+  len: u32,
+}
+
 /// An integer's identity: [`Ident::Int`]'s and [`Ident::Decimal`]'s payload.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Digits {
   /// Whether it is negative, kept for a magnitude that is not zero alone.
   negative: bool,
@@ -1594,6 +1646,85 @@ struct Digits {
   start: u32,
   /// How long the run is.
   len: u32,
+}
+
+/// Zero-copy reference to a canonical key payload for duplicate detection in sets and maps.
+#[derive(Clone, Copy)]
+enum KeyRef {
+  /// Small rendered scalar (at most 11 bytes) stored in `Coercion::key_bytes`.
+  Small(PoolRange),
+  /// Borrowed UTF-8 bytes of a `Text` kept in `ModelBuilder`.
+  Text(Text),
+  /// Borrowed bytes of a `Bytes` kept in `ModelBuilder`.
+  Bytes(Bytes),
+  /// Borrowed bytes stored in `Coercion::magnitudes`.
+  ScratchBytes(ByteSpan),
+  /// Borrowed bytes stored in `Coercion::judge_expr_bytes`.
+  TransientBytes(ByteSpan),
+  /// Borrowed signed magnitude stored in `Coercion::magnitudes`.
+  Int(Digits),
+  /// Borrowed signed magnitude stored in `ModelBuilder::int_row`.
+  IntRow(u32),
+}
+
+/// Borrowed canonical byte representation of a key, compared without copying large payloads.
+#[derive(Clone, Copy)]
+enum KeySlice<'a> {
+  Bytes(&'a [u8]),
+  Signed(u8, &'a [u8]),
+}
+
+impl KeySlice<'_> {
+  fn cmp_bytes_vs_signed(bytes: &[u8], sign: u8, mag: &[u8]) -> core::cmp::Ordering {
+    match bytes.split_first() {
+      None => core::cmp::Ordering::Less,
+      Some((&first, rest)) => first.cmp(&sign).then_with(|| rest.cmp(mag)),
+    }
+  }
+}
+
+impl PartialEq for KeySlice<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.cmp(other).is_eq()
+  }
+}
+
+impl Eq for KeySlice<'_> {}
+
+impl PartialOrd for KeySlice<'_> {
+  fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for KeySlice<'_> {
+  fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+    match (*self, *other) {
+      (Self::Bytes(a), Self::Bytes(b)) => {
+        if core::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len() {
+          core::cmp::Ordering::Equal
+        } else {
+          a.cmp(b)
+        }
+      }
+      (Self::Signed(sa, a), Self::Signed(sb, b)) => {
+        if sa == sb && core::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len() {
+          core::cmp::Ordering::Equal
+        } else {
+          sa.cmp(&sb).then_with(|| a.cmp(b))
+        }
+      }
+      (Self::Bytes(a), Self::Signed(sb, b)) => Self::cmp_bytes_vs_signed(a, sb, b),
+      (Self::Signed(sa, a), Self::Bytes(b)) => Self::cmp_bytes_vs_signed(b, sa, a).reverse(),
+    }
+  }
+}
+
+/// Where [`Coercion::decode_bytes_into_scratch`] placed the decoded byte payload.
+#[derive(Clone, Copy)]
+enum DecodedBytes {
+  Scratch,
+  Octets,
 }
 
 /// An integer's magnitude once converted: its run of the phase's own magnitudes, its bit length,
@@ -1655,6 +1786,18 @@ struct Spelling {
   growths: PoolRange,
 }
 
+/// Extra null-prohibition carried through typed wrappers and constant references onto a node
+/// whose expected `Value::ty()` remains nullable.
+#[derive(Clone, Copy)]
+pub(super) enum NullForbid {
+  /// Nullness is governed solely by `ty`.
+  Allow,
+  /// An enclosing non-null ascription (`Strict(…)`) forbids `null` (`Why::Null`).
+  NonNull,
+  /// The sole written field of a `@oneOf` input object forbids `null` (`Why::OneOfNull`).
+  OneOf(DefId),
+}
+
 /// A node to make: the node, the type it is made against, the tree it is of, and how.
 #[derive(Clone, Copy)]
 struct Making {
@@ -1669,6 +1812,8 @@ struct Making {
   typed: Option<TypeExprId>,
   /// Outer span of an enclosing `RawKind::Typed` ascription for the emitted `ValueRow`'s location.
   typed_span: Option<SimpleSpan>,
+  /// Extra null-prohibition inherited from an enclosing non-null ascription or `@oneOf` field.
+  null_forbid: NullForbid,
 }
 
 impl Making {
@@ -1679,6 +1824,7 @@ impl Making {
       ty,
       typed: None,
       typed_span: None,
+      null_forbid: NullForbid::Allow,
       ..self
     }
   }
@@ -1790,13 +1936,11 @@ struct Identity {
   node: u32,
 }
 
-/// An element or a key of the set or the map being searched that has an identity, and its node.
+/// An element or a key of the set or the map being searched that has an identity.
 #[derive(Clone, Copy)]
 struct Keyed {
-  /// Its run of `key_bytes`.
-  key: PoolRange,
-  /// Its node.
-  node: u32,
+  /// Zero-copy key reference.
+  key: KeyRef,
 }
 
 /// An element or a key held twice, and the first that holds it.
@@ -1829,14 +1973,16 @@ struct CountKey {
   env: Option<TyId>,
 }
 
-/// A set or a map literal a judged count searched: its node, and the type its identities were read
-/// against.
+/// A set or a map literal a judged count searched: its node, the type its identities were read
+/// against, and the nullable instantiation environment for any open typed forms inside it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SearchKey {
   /// The literal's node.
   node: u32,
   /// The type its identities were read against.
   ty: TyId,
+  /// Nullable instantiation environment for open typed forms inside the literal.
+  env: Option<TyId>,
 }
 
 /// How many levels of list a list type is, and the type under them.
@@ -1943,9 +2089,15 @@ struct Coercion<'c, 'p, 'x> {
   scratch: String,
   /// The bytes of the list being read as a `bytes` value.
   octets: Vec<u8>,
-  /// Each node read as a `bytes` value, by its index: its bytes in the model's byte pool, or why
-  /// it is none.
-  byte_strings: BTreeMap<u32, Result<Bytes, Refused>>,
+  /// Each node read as a `bytes` value, by its index and optional instantiation environment: its
+  /// bytes in the model's byte pool, or why it is none.
+  byte_strings: BTreeMap<(u32, Option<TyId>), Result<Bytes, Refused>>,
+  /// Non-expression `bytes` nodes decoded once into `self.magnitudes` during generic instantiation
+  /// judgment so `model.magnitudes` retains nothing for instantiation-only checks.
+  judge_byte_strings: BTreeMap<(u32, Option<TyId>), Result<ByteSpan, Refused>>,
+  /// Transient buffer for expression-bearing `bytes` list keys during generic instantiation
+  /// judgment; cleared when `held_once` finishes.
+  judge_expr_bytes: Vec<u8>,
   /// Each string node read as a `char` under `Options::char_from_string`, by its index: the one
   /// character it decodes to, or `None` for any other length or a spelling the decoder refuses.
   char_strings: BTreeMap<u32, Option<char>>,
@@ -1975,8 +2127,9 @@ struct Coercion<'c, 'p, 'x> {
   /// Each directive that has such arguments, with its run of `listed`, by `DefId`: what an
   /// application looks its directive's run up by.
   runs: Vec<DirectiveRun>,
-  /// Each default counted so far, by its tree and the type it is counted against: its count.
-  counts: BTreeMap<CountKey, Count>,
+  /// Each default counted so far, by its tree, expected type, and instantiation environment: its
+  /// cached count along with whether it was judged and is ready for copying.
+  counts: BTreeMap<CountKey, KeptCount>,
   /// The counts, by the same key, made under a type their default is not written against whose
   /// copy does not fit it.
   unfit: BTreeSet<CountKey>,
@@ -3057,7 +3210,13 @@ impl<'p> Coercion<'_, 'p, '_> {
     // is judged and charged as any other, and reports nothing.
     let owned = self.owned(left.argument, tree);
     let env_key = self.count_env(tree, env);
-    let (rows, fits) = match self.ask(tree, ty, env, library, expected.rebuilt) {
+    let (rows, fits) = match self.ask(
+      tree,
+      ty,
+      env,
+      library,
+      expected.rebuilt || env_key.is_some(),
+    ) {
       Asked::Copy(CopiedRows { rows, fits }) => (Some(rows), fits),
       // Absent, its copy holding a copy of itself: what its count reached is judged all the same.
       Asked::Absent(AbsentRows { fits }) => (None, fits),
@@ -3298,7 +3457,14 @@ impl<'p> Coercion<'_, 'p, '_> {
     let counted = if self.refused_tree(tree) {
       Count::Rows(1)
     } else {
-      if !library && self.counts.contains_key(&key) && !self.charge(1) {
+      let need_copy = !self.checking_instantiations;
+      if !library
+        && self
+          .counts
+          .get(&key)
+          .is_some_and(|kept: &KeptCount| kept.satisfies(judged, need_copy))
+        && !self.charge(1)
+      {
         return Asked::Starved;
       }
       self.count(tree, ty, env, !library, judged, false)
@@ -3382,8 +3548,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       ty,
       env: env_key,
     };
-    if let Some(&kept) = self.counts.get(&root_key) {
-      return kept;
+    let need_copy = !self.checking_instantiations;
+    if let Some(&kept) = self.counts.get(&root_key)
+      && kept.satisfies(judged, need_copy)
+    {
+      return kept.count;
     }
     self.counting.clear();
     self.frames.clear();
@@ -3406,7 +3575,16 @@ impl<'p> Coercion<'_, 'p, '_> {
           ty: frame.ty,
           env: frame.env_key,
         };
-        self.counts.insert(key, done);
+        let copy_ready = !frame.has_uncached_expr || frame.prev_copy_ready;
+        let is_judged = frame.judged || frame.prev_judged;
+        self.counts.insert(
+          key,
+          KeptCount {
+            count: done,
+            judged: is_judged,
+            copy_ready,
+          },
+        );
         if !frame.fits {
           self.unfit.insert(key);
           if let Some(mismatch) = frame.mismatch {
@@ -3419,9 +3597,12 @@ impl<'p> Coercion<'_, 'p, '_> {
         if self.frames.is_empty() {
           return done;
         }
+        if !copy_ready && let Some(parent) = self.frames.last_mut() {
+          parent.has_uncached_expr = true;
+        }
         // A copy that holds one that does not fit does not fit, but for one whose declaration
         // refuses it, which owns that.
-        if !frame.fits && !frame.owned {
+        if (!frame.fits || self.unfit.contains(&key)) && !frame.owned {
           self.misfit_by(key);
         }
         // One that holds a copy of itself is poisoned.
@@ -3438,12 +3619,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         return self.verdict(Count::Past);
       };
       let counted = match entry {
-        Counted::Node(NodeCount {
-          node,
-          ty,
-          slot,
-          paid,
-        }) => self.count_node(node, ty, slot, charged, paid),
+        Counted::Node(nc) => self.count_node(nc, charged),
         // A poisoned frame makes no copy, and a default its type is written against holds nothing
         // it judges: the read is passed over.
         Counted::Fill(FillCount { judged: false, .. }) if self.poisoned() => Ok(()),
@@ -3461,31 +3637,38 @@ impl<'p> Coercion<'_, 'p, '_> {
             env: fill_env_key,
           };
           match self.counts.get(&fill_key).copied() {
-            Some(Count::Rows(rows)) => {
-              if !owned && self.unfit.contains(&fill_key) {
-                self.misfit_by(fill_key);
+            Some(kept) if kept.satisfies(judged, need_copy) => match kept.count {
+              Count::Rows(rows) => {
+                if !kept.copy_ready
+                  && let Some(top) = self.frames.last_mut()
+                {
+                  top.has_uncached_expr = true;
+                }
+                if !owned && self.unfit.contains(&fill_key) {
+                  self.misfit_by(fill_key);
+                }
+                self.add_rows(rows, charged)
               }
-              self.add_rows(rows, charged)
-            }
-            // The read is cut: the copy would hold a copy of itself. The count's first meeting
-            // reports the cycle.
-            Some(Count::Counting) => {
-              if !self.met {
-                self.met = true;
-                self.cycle(tree, ty, fill_env_key);
+              // The read is cut: the copy would hold a copy of itself. The count's first meeting
+              // reports the cycle.
+              Count::Counting => {
+                if !self.met {
+                  self.met = true;
+                  self.cycle(tree, ty, fill_env_key);
+                }
+                self.poison();
+                Ok(())
               }
-              self.poison();
-              Ok(())
-            }
-            Some(Count::Poisoned) => {
-              if !owned && self.unfit.contains(&fill_key) {
-                self.misfit_by(fill_key);
+              Count::Poisoned => {
+                if !owned && self.unfit.contains(&fill_key) {
+                  self.misfit_by(fill_key);
+                }
+                self.poison();
+                Ok(())
               }
-              self.poison();
-              Ok(())
-            }
-            Some(verdict @ (Count::Past | Count::PastExpr | Count::Unbuilt(_))) => Err(verdict),
-            None => {
+              verdict @ (Count::Past | Count::PastExpr | Count::Unbuilt(_)) => Err(verdict),
+            },
+            _ => {
               self.open(tree, ty, env, judged, false, owned);
               Ok(())
             }
@@ -3496,11 +3679,12 @@ impl<'p> Coercion<'_, 'p, '_> {
           held,
           node,
           of,
+          env,
         }) => match self.held_once(start, held, charged) {
           Ok(once) => {
-            // What a search finds depends on its literal and the type its identities are read
-            // against alone, and is kept by the two.
-            self.searched.insert(SearchKey { node, ty: of }, once);
+            // What a search finds depends on its literal, the type its identities are read
+            // against, and any open typed-form environment, and is kept by those three.
+            self.searched.insert(SearchKey { node, ty: of, env }, once);
             if !once {
               self.misfit();
             }
@@ -3532,13 +3716,24 @@ impl<'p> Coercion<'_, 'p, '_> {
       let owner = self.raw.trees.get(tree as usize).and_then(|t| t.owner)?;
       Some((e, owner))
     });
+    let key = CountKey {
+      tree,
+      ty,
+      env: env_key,
+    };
+    let prev = self.counts.get(&key).copied();
+    let prev_judged = prev.is_some_and(|kept: KeptCount| {
+      matches!(kept.count, Count::Rows(_) | Count::Poisoned) && kept.judged
+    });
+    let prev_copy_ready =
+      prev.is_some_and(|kept: KeptCount| matches!(kept.count, Count::Rows(_)) && kept.copy_ready);
     self.counts.insert(
-      CountKey {
-        tree,
-        ty,
-        env: env_key,
+      key,
+      KeptCount {
+        count: Count::Counting,
+        judged,
+        copy_ready: false,
       },
-      Count::Counting,
     );
     let base = self.counting.len();
     let root_default = if leans {
@@ -3572,6 +3767,9 @@ impl<'p> Coercion<'_, 'p, '_> {
       root_default,
       poisoned: false,
       owned,
+      has_uncached_expr: false,
+      prev_judged,
+      prev_copy_ready,
     });
     if let Some(root) = self
       .raw
@@ -3584,6 +3782,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         ty,
         slot: None,
         paid: false,
+        forbid_null: false,
       }));
     }
   }
@@ -3597,7 +3796,11 @@ impl<'p> Coercion<'_, 'p, '_> {
           ty: frame.ty,
           env: frame.env_key,
         },
-        verdict,
+        KeptCount {
+          count: verdict,
+          judged: frame.judged || frame.prev_judged,
+          copy_ready: false,
+        },
       );
     }
     self.counting.clear();
@@ -3803,14 +4006,14 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// says, or fails with the count's verdict; in a judged count, an element or a key of a set or a
   /// map being searched whose identity goes in `slot`. `paid` when its step was charged where it
   /// was scheduled.
-  fn count_node(
-    &mut self,
-    node: u32,
-    ty: Option<TyId>,
-    slot: Option<u32>,
-    charged: bool,
-    paid: bool,
-  ) -> Result<(), Count> {
+  fn count_node(&mut self, nc: NodeCount, charged: bool) -> Result<(), Count> {
+    let NodeCount {
+      node,
+      ty,
+      slot,
+      paid,
+      forbid_null,
+    } = nc;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Ok(());
     };
@@ -3845,14 +4048,22 @@ impl<'p> Coercion<'_, 'p, '_> {
         .union_takes_value(union_ty, leans, charged, !charged)
         .map_err(unbuilt_count)?
       {
-        return self.count_union(node, union_ty, charged, judged, leans, root_default);
+        return self.count_union(
+          node,
+          union_ty,
+          charged,
+          judged,
+          leans,
+          forbid_null,
+          root_default,
+        );
       }
       self.add_rows(1, charged)?;
       return Ok(());
     }
     match raw.kind {
       RawKind::Typed(raw_type) => {
-        return self.count_typed(node, raw_type, ty, slot, charged, judged, leans);
+        return self.count_typed(nc, raw_type, charged, judged, leans);
       }
       RawKind::TypedObject(idx) => {
         return self.count_typed_object(node, idx, ty, charged, judged, leans, root_default);
@@ -3873,7 +4084,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       match self.lookup_constant(row, tree) {
         ConstantLookup::Found(const_def) => {
           return self.count_constant_use(
-            row, closed_ty, tree, const_def, slot, charged, judged, leans,
+            row,
+            closed_ty,
+            tree,
+            const_def,
+            slot,
+            charged,
+            judged,
+            leans,
+            forbid_null,
           );
         }
         ConstantLookup::Ambiguous(ambig) => {
@@ -3887,7 +4106,12 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.add_rows(1, charged)?;
     match self.classify(raw.kind, ty, leans) {
       // A value lowering refused is one row of its copy, and fits whatever the type.
-      Class::NoValue | Class::Null | Class::Refused => {}
+      Class::NoValue | Class::Refused => {}
+      Class::Null => {
+        if forbid_null && judged {
+          self.misfit();
+        }
+      }
       Class::NotNull => self.misfit(),
       Class::Leaf(Base::Interface) => {
         if judged {
@@ -3955,6 +4179,7 @@ impl<'p> Coercion<'_, 'p, '_> {
             ty: Some(under),
             slot: None,
             paid: false,
+            forbid_null: false,
           }));
         }
       }
@@ -4006,9 +4231,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     // Each field's type is read under the object's type arguments, as the copy reads it.
     let env = ty.map(|ty: TyId| (ty, def));
+    let one_of = self.one_of.binary_search(&def).is_ok();
+    let alone = one_of && fields.written == 1;
     if leans {
       if judged {
-        let one_of = self.one_of.binary_search(&def).is_ok();
         if fields.written > fields.len {
           self.misfit();
         } else if one_of {
@@ -4079,6 +4305,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           ty: expected.ty,
           slot: None,
           paid: true,
+          forbid_null: alone,
         }));
       }
     } else {
@@ -4103,6 +4330,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               ty: expected.ty,
               slot: None,
               paid: true,
+              forbid_null: alone,
             }));
           }
           Next::Default(DefaultedField { field, tree }) => {
@@ -4119,11 +4347,12 @@ impl<'p> Coercion<'_, 'p, '_> {
               self.add_rows(1, charged)?;
             } else {
               let expected = self.under(field, env, !charged).map_err(unbuilt_count)?;
+              let fill_env_key = self.count_env(tree, env);
               self.counting.push(Counted::Fill(FillCount {
                 tree,
                 ty: expected.ty,
                 env,
-                judged: expected.rebuilt,
+                judged: expected.rebuilt || fill_env_key.is_some(),
                 owned: self.owned(field, tree),
               }));
             }
@@ -4145,14 +4374,24 @@ impl<'p> Coercion<'_, 'p, '_> {
     base: Base,
     slot: Option<u32>,
   ) -> Result<(), Count> {
-    let tree = self
-      .frames
-      .last()
-      .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
-    let Some(tree) = tree else {
+    let Some((tree, env)) = self.frames.last().and_then(|frame: &Frame| {
+      self
+        .raw
+        .trees
+        .get(frame.tree as usize)
+        .copied()
+        .map(|tree| (tree, frame.env))
+    }) else {
       return Ok(());
     };
-    match self.leaf(None, node, tree, base) {
+    if self.checking_instantiations
+      && matches!(base, Base::Bytes)
+      && self.bytes_list_has_expr(node)
+      && let Some(top) = self.frames.last_mut()
+    {
+      top.has_uncached_expr = true;
+    }
+    match self.leaf(None, node, tree, base, env, slot.is_some()) {
       Ok(ident) => {
         if let Some(slot) = slot
           && let Some(held) = self.held.get_mut(slot as usize)
@@ -4165,6 +4404,20 @@ impl<'p> Coercion<'_, 'p, '_> {
         ..
       }) => return Err(Count::Past),
       Err(Refused {
+        why: Why::Unbuilt(stop),
+        ..
+      }) => return Err(unbuilt_count(stop)),
+      Err(Refused {
+        why: Why::OpenTyped | Why::Silent,
+        ..
+      }) => {}
+      Err(Refused {
+        why: Why::UnresolvedTyped(_),
+        ..
+      }) => {
+        self.misfit();
+      }
+      Err(Refused {
         why: Why::ExprFailed(fail_idx),
         ..
       }) => {
@@ -4174,7 +4427,12 @@ impl<'p> Coercion<'_, 'p, '_> {
         if self.is_expr_value_limit(fail_idx) {
           return Err(Count::Past);
         }
-        self.misfit();
+        if let Some(limit) = self.expr_unbuilt_limit(fail_idx) {
+          return Err(Count::Unbuilt(limit));
+        }
+        if !self.is_expr_silent(fail_idx) {
+          self.misfit();
+        }
       }
       Err(refused) => {
         if !self.reported_by_lowering(refused.node) {
@@ -4237,13 +4495,14 @@ impl<'p> Coercion<'_, 'p, '_> {
             }
           }
           RawKind::Path(_) if self.constants.is_some() => {
-            if let Some(tree) = tree
-              && let Some(field_ty) = self
+            if let Some(tree) = tree {
+              let expected = self
                 .under(set.field, env, !charged)
-                .map_err(unbuilt_count)?
-                .ty
-            {
-              self.node_evaluates_to_null(set.node, field_ty, tree, env)
+                .map_err(unbuilt_count)?;
+              self.is_null_value(set.node, expected.ty, tree)
+                || expected.ty.is_some_and(|field_ty| {
+                  self.node_evaluates_to_null(set.node, field_ty, tree, env)
+                })
             } else {
               false
             }
@@ -4308,12 +4567,11 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// its identities are read against, its verdict kept by the two, so no comparison is made again
   /// without its renderings.
   fn held_once(&mut self, start: u32, held: Held, charged: bool) -> Result<bool, Count> {
-    self.key_bytes.clear();
-    self.keyed.clear();
     let step = match held {
       Held::Map => 2,
       Held::List | Held::Set => 1,
     };
+    let mut idents: Vec<Ident> = Vec::new();
     let mut at = start as usize;
     while let Some(&ident) = self.held.get(at) {
       at = at.saturating_add(step);
@@ -4321,29 +4579,94 @@ impl<'p> Coercion<'_, 'p, '_> {
         continue;
       };
       if charged && !self.charge(dense(self.rendered_len(ident).div_ceil(RENDERED))) {
+        self.held.truncate(start as usize);
+        if start == 0 {
+          self.judge_expr_bytes.clear();
+        }
         return Err(Count::Past);
       }
-      let from = dense(self.key_bytes.len());
-      self.render(ident);
-      self.keyed.push(Keyed {
-        key: PoolRange {
-          start: from,
-          end: dense(self.key_bytes.len()),
-        },
-        node: 0,
-      });
+      idents.push(ident);
     }
-    let keys: &[u8] = &self.key_bytes;
+    let result = self.idents_have_duplicate_inner(&mut idents, false);
+    self.held.truncate(start as usize);
+    if start == 0 {
+      self.judge_expr_bytes.clear();
+    }
+    match result {
+      Ok(twice) => Ok(!twice),
+      Err(Stop::Steps) => Err(Count::Past),
+      Err(Stop::Built(limit)) => Err(Count::Unbuilt(limit)),
+    }
+  }
+
+  /// Checks whether `idents` (sampled every `step` entries) contains a duplicate identity without
+  /// copying large `Text`/`Bytes`/`Int` payloads into `key_bytes`, charging step budgets when
+  /// `charged` is true.
+  pub(super) fn check_idents_duplicate(
+    &mut self,
+    idents: &[Option<Ident>],
+    step: usize,
+    charged: bool,
+  ) -> Result<bool, Stop> {
+    let mut present: Vec<Ident> = Vec::new();
+    let mut at = 0usize;
+    while let Some(&ident) = idents.get(at) {
+      at = at.saturating_add(step);
+      if let Some(ident) = ident {
+        present.push(ident);
+      }
+    }
+    self.idents_have_duplicate_inner(&mut present, charged)
+  }
+
+  /// Core duplicate-existence check over a list of `Ident`s: first deduplicates identical `Ident`
+  /// handles in `O(n log n)` integer operations (zero byte copies), then compares distinct payloads
+  /// via zero-copy [`KeySlice`]s while charging rendered byte lengths when `charged`.
+  fn idents_have_duplicate_inner(
+    &mut self,
+    idents: &mut [Ident],
+    charged: bool,
+  ) -> Result<bool, Stop> {
+    if idents.len() < 2 {
+      return Ok(false);
+    }
+    idents.sort_unstable();
+    if idents.windows(2).any(|w| w[0] == w[1]) {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      return Ok(true);
+    }
+    self.key_bytes.clear();
+    self.keyed.clear();
+    for &ident in idents.iter() {
+      if charged {
+        let steps = dense(self.rendered_len(ident).div_ceil(RENDERED)).max(1);
+        if !self.charge(steps) {
+          return Err(Stop::Steps);
+        }
+      }
+      let key = self.render_key_ref(ident);
+      self.keyed.push(Keyed { key });
+    }
+    let key_bytes: &[u8] = &self.key_bytes;
     let keyed: &[Keyed] = &self.keyed;
-    let mut duplicates: Duplicates<&[u8]> =
-      Duplicates::over(keyed.len(), |position: usize| key_at(keys, keyed, position));
+    let builder: &ModelBuilder = &*self.builder;
+    let magnitudes: &[u8] = &self.magnitudes;
+    let transient: &[u8] = &self.judge_expr_bytes;
+    let mut duplicates: Duplicates<KeySlice<'_>> =
+      Duplicates::over(keyed.len(), |position: usize| {
+        key_slice_at(key_bytes, keyed, builder, magnitudes, transient, position)
+      });
     let twice = (0..keyed.len()).any(|position: usize| {
       duplicates
-        .first(position, key_at(keys, keyed, position))
+        .first(
+          position,
+          key_slice_at(key_bytes, keyed, builder, magnitudes, transient, position),
+        )
         .is_some()
     });
-    self.held.truncate(start as usize);
-    Ok(!twice)
+    Ok(twice)
   }
 
   /// How many bytes [`render`](Self::render) appends for `ident`, read before it renders them.
@@ -4361,6 +4684,9 @@ impl<'p> Coercion<'_, 'p, '_> {
       Ident::Float(_) => 8,
       Ident::Text(text) => self.builder.kept_text(text).len(),
       Ident::Bytes(bytes) => self.builder.kept_bytes(bytes).len(),
+      Ident::ScratchBytes(ByteSpan { len, .. }) | Ident::TransientBytes(ByteSpan { len, .. }) => {
+        len as usize
+      }
       Ident::Member(_) => 4,
     }
   }
@@ -4403,8 +4729,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     pay: bool,
   ) -> Result<u32, Count> {
     let mut slots = false;
+    let env = self.frames.last().and_then(|frame: &Frame| frame.env_key);
     if let Some((held, of)) = searched {
-      match self.searched.get(&SearchKey { node, ty: of }).copied() {
+      match self.searched.get(&SearchKey { node, ty: of, env }).copied() {
         Some(true) => {}
         Some(false) => self.misfit(),
         None => {
@@ -4414,6 +4741,7 @@ impl<'p> Coercion<'_, 'p, '_> {
             held,
             node,
             of,
+            env,
           }));
           slots = true;
         }
@@ -4440,6 +4768,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         ty: Some(ty),
         slot,
         paid: true,
+        forbid_null: false,
       }));
       pushed = pushed.saturating_add(1);
       let next = self
@@ -4923,12 +5252,16 @@ impl<'p> Coercion<'_, 'p, '_> {
     let (ty, non_null) = (expected.ty, expected.non_null);
     let required = (non_null || self.forced(ty).is_some())
       && !self.raw.defaults.contains_key(&argument.argument);
-    let null = self
-      .raw
-      .trees
-      .get(argument.tree as usize)
-      .and_then(|tree: &RawTree| self.raw.nodes.get(tree.root as usize))
-      .is_some_and(|node: &RawNode| matches!(node.kind, RawKind::Null));
+    let arg_tree = self.raw.trees.get(argument.tree as usize).copied();
+    let null = match arg_tree {
+      Some(tree) => {
+        matches!(self.kind(tree.root), RawKind::Null)
+          || (self.constants.is_some()
+            && ty.is_none_or(|ty: TyId| self.builder.ty_closed(ty))
+            && self.is_null_value(tree.root, ty, tree))
+      }
+      None => false,
+    };
     let value = if required && null {
       // Required under the application's own arguments, open or not, is required under every
       // instantiation of them, and so is a collection's key or element, which every
@@ -4972,21 +5305,36 @@ impl<'p> Coercion<'_, 'p, '_> {
     Some(id)
   }
 
-  /// The value of `argument`, a required argument of `application` given `null`, of type `ty`:
-  /// one unresolved row, and one diagnostic, at the argument's name.
+  /// The value of `argument`, a required argument of `application` given `null` (or a `null`
+  /// constant), of type `ty`: one unresolved row, and one diagnostic (at the argument's name for
+  /// literal `null`, or at the constant use labelled at the constant definition).
   fn null_for_required(
     &mut self,
     application: ApplicationId,
     argument: RawArgument,
     ty: Option<TyId>,
   ) -> Option<ValueId> {
-    let RawTree { root, source, .. } = self.raw.trees.get(argument.tree as usize).copied()?;
+    let tree = self.raw.trees.get(argument.tree as usize).copied()?;
+    let RawTree { root, source, .. } = tree;
     let node = self.raw.nodes.get(root as usize).copied()?;
-    let id = self
-      .builder
-      .push_value(Location::new(source, node.span), true);
+    let use_at = Location::new(source, node.span);
+    let id = self.builder.push_value(use_at, true);
     if let Some(ty) = ty {
       self.builder.set_value_ty(id, ty);
+    }
+    self.path(id, node.kind);
+    let const_def = if self.constants.is_some()
+      && let RawKind::Path(row) = node.kind
+      && let ConstantLookup::Found(def) = self.lookup_constant(row, tree)
+    {
+      Some(def)
+    } else {
+      None
+    };
+    if let Some(const_def) = const_def {
+      self
+        .builder
+        .set_value_expr(id, Expr::Constant(ConstantUse::new(const_def)));
     }
     let directive: &[u8] = match self.builder.applied(application) {
       Some(Applied {
@@ -5005,12 +5353,17 @@ impl<'p> Coercion<'_, 'p, '_> {
       Excerpt(written),
       Excerpt(directive)
     );
-    self.reporter.report(
-      Diagnostic::builder(schema::MISSING_REQUIRED_DIRECTIVE_ARGUMENT, name)
-        .message(message)
-        .primary_label("missing required directive argument")
-        .build(),
-    );
+    let primary = if const_def.is_some() { use_at } else { name };
+    let mut report = Diagnostic::builder(schema::MISSING_REQUIRED_DIRECTIVE_ARGUMENT, primary)
+      .message(message)
+      .primary_label("missing required directive argument");
+    if let Some(const_def) = const_def {
+      let const_loc = self.builder.def_location(const_def);
+      if !const_loc.is_entire() {
+        report = report.label(const_loc, "constant defined here");
+      }
+    }
+    self.reporter.report(report.build());
     Some(id)
   }
 
@@ -5036,6 +5389,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       env,
       typed: None,
       typed_span: None,
+      null_forbid: NullForbid::Allow,
     }));
     while let Some(task) = self.stack.pop() {
       match task {
@@ -5209,7 +5563,27 @@ impl<'p> Coercion<'_, 'p, '_> {
         self.literal(id, node, tree);
         self.path(id, raw.kind);
       }
-      Class::Null => self.builder.set_null(id),
+      Class::Null => match making.null_forbid {
+        NullForbid::Allow => self.builder.set_null(id),
+        NullForbid::NonNull => self.refuse(
+          Refused {
+            node,
+            why: Why::Null,
+          },
+          tree,
+          ty,
+          mode,
+        ),
+        NullForbid::OneOf(def) => self.refuse(
+          Refused {
+            node,
+            why: Why::OneOfNull(def),
+          },
+          tree,
+          ty,
+          mode,
+        ),
+      },
       Class::NotNull => self.refuse(
         Refused {
           node,
@@ -5296,13 +5670,52 @@ impl<'p> Coercion<'_, 'p, '_> {
           }
         } else {
           self.path(id, raw.kind);
-          match self.leaf(Some(id), node, tree, base) {
+          match self.leaf(Some(id), node, tree, base, making.env, false) {
             Ok(ident) => {
               if let Some(last) = self.idents.last_mut() {
                 last.ident = ident;
               }
+              if mode.written()
+                && matches!(base, Base::Bytes)
+                && matches!(raw.kind, RawKind::List)
+                && self.raw.has_typed_forms
+              {
+                for sub in node.saturating_add(1)..raw.after {
+                  if let RawKind::Typed(rt) = self.kind(sub) {
+                    let _ = self.judge_raw_type_unretained(rt, tree, None);
+                  }
+                }
+              }
             }
-            Err(refused) => self.refuse(refused, tree, ty, mode),
+            Err(Refused {
+              why: Why::OpenTyped,
+              ..
+            }) => {
+              self.tree_saw_open_typed = true;
+              self.literal(id, node, tree);
+            }
+            Err(refused) => {
+              if mode.written()
+                && matches!(base, Base::Bytes)
+                && matches!(raw.kind, RawKind::List)
+                && self.raw.has_typed_forms
+              {
+                let already_reported_rt = match refused.why {
+                  Why::UnresolvedTyped(rt) => Some(rt),
+                  Why::ExprFailed(fail_idx) => self.expr_unresolved_typed(fail_idx),
+                  _ => None,
+                };
+                for sub in node.saturating_add(1)..raw.after {
+                  if let RawKind::Typed(rt) = self.kind(sub)
+                    && Some(rt) != already_reported_rt
+                    && self.raw_type_tys.get(&rt).copied().flatten().is_some()
+                  {
+                    let _ = self.judge_raw_type_unretained(rt, tree, None);
+                  }
+                }
+              }
+              self.refuse(refused, tree, ty, mode);
+            }
           }
         }
       }
@@ -5401,39 +5814,82 @@ impl<'p> Coercion<'_, 'p, '_> {
       Held::Map => 2,
       Held::List | Held::Set => 1,
     };
+    let mut entries: Vec<(Ident, u32)> = Vec::new();
     let mut at = from;
     while let Some(&Identity { ident, node }) = self.idents.get(at) {
       at = at.saturating_add(step);
-      let Some(ident) = ident else {
-        continue;
-      };
-      let start = dense(self.key_bytes.len());
-      self.render(ident);
-      self.keyed.push(Keyed {
-        key: PoolRange {
-          start,
-          end: dense(self.key_bytes.len()),
-        },
-        node,
-      });
+      if let Some(ident) = ident {
+        entries.push((ident, node));
+      }
     }
-    {
-      // The keys borrow the buffer: the pairs are gathered first, and reported after.
-      let keys: &[u8] = &self.key_bytes;
+    let count = entries.len();
+    if count < 2 {
+      return;
+    }
+
+    // Group identical `Ident` handles first so repeated references to one large constant are
+    // compared by handle alone and each distinct byte payload enters `Duplicates` at most once.
+    let mut by_ident: Vec<(Ident, usize)> = entries
+      .iter()
+      .enumerate()
+      .map(|(i, &(ident, _))| (ident, i))
+      .collect();
+    by_ident.sort_unstable();
+    let mut same_ident_first: Vec<usize> = vec![0; count];
+    let mut run_head = by_ident[0];
+    same_ident_first[run_head.1] = run_head.1;
+    for &entry in &by_ident[1..] {
+      if entry.0 != run_head.0 {
+        run_head = entry;
+      }
+      same_ident_first[entry.1] = run_head.1;
+    }
+
+    let mut distinct_entry: Vec<usize> = Vec::new();
+    let mut entry_distinct: Vec<usize> = vec![0; count];
+    for (i, &(ident, _)) in entries.iter().enumerate() {
+      if same_ident_first[i] == i {
+        let d = distinct_entry.len();
+        distinct_entry.push(i);
+        entry_distinct[i] = d;
+        let key = self.render_key_ref(ident);
+        self.keyed.push(Keyed { key });
+      }
+    }
+
+    let mut distinct_first_entry: Vec<usize> = distinct_entry.clone();
+    if distinct_entry.len() >= 2 {
+      let key_bytes: &[u8] = &self.key_bytes;
       let keyed: &[Keyed] = &self.keyed;
-      let mut duplicates: Duplicates<&[u8]> =
-        Duplicates::over(keyed.len(), |position: usize| key_at(keys, keyed, position));
-      for (position, &Keyed { node, .. }) in keyed.iter().enumerate() {
-        if let Some(first) = duplicates.first(position, key_at(keys, keyed, position))
-          && let Some(&Keyed {
-            node: held_first, ..
-          }) = keyed.get(first)
-        {
-          self.twice.push(Twice {
-            node,
-            first: held_first,
-          });
+      let builder: &ModelBuilder = &*self.builder;
+      let magnitudes: &[u8] = &self.magnitudes;
+      let transient: &[u8] = &self.judge_expr_bytes;
+      let mut duplicates: Duplicates<KeySlice<'_>> =
+        Duplicates::over(keyed.len(), |position: usize| {
+          key_slice_at(key_bytes, keyed, builder, magnitudes, transient, position)
+        });
+      for (d, first) in distinct_first_entry
+        .iter_mut()
+        .enumerate()
+        .take(keyed.len())
+      {
+        if let Some(earlier_d) = duplicates.first(
+          d,
+          key_slice_at(key_bytes, keyed, builder, magnitudes, transient, d),
+        ) {
+          *first = distinct_entry[earlier_d];
         }
+      }
+    }
+
+    for (i, &(_, node)) in entries.iter().enumerate() {
+      let d = entry_distinct[same_ident_first[i]];
+      let first_entry = distinct_first_entry[d];
+      if first_entry < i {
+        self.twice.push(Twice {
+          node,
+          first: entries[first_entry].1,
+        });
       }
     }
     for index in 0..self.twice.len() {
@@ -5443,41 +5899,44 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Appends `ident`'s canonical bytes to the buffer of keys: a boolean as one byte; a character
-  /// as its four-byte scalar value; an integer as its sign and its magnitude; an `id`'s integer as
-  /// its decimal digits, `-` first below zero; a float as its bits; a text or a byte string as its
-  /// bytes; an enum value as its member.
-  fn render(&mut self, ident: Ident) {
+  /// Produces a zero-copy [`KeyRef`] for `ident`, appending only small (<= 11 byte) scalars to
+  /// `self.key_bytes` and referencing `Text`, `Bytes`, `ScratchBytes`, `TransientBytes`, `Int`,
+  /// and `IntRow` payloads directly without copying.
+  fn render_key_ref(&mut self, ident: Ident) -> KeyRef {
     match ident {
-      Ident::Bool(flag) => self.key_bytes.push(u8::from(flag)),
-      Ident::Char(ch) => self
-        .key_bytes
-        .extend_from_slice(&u32::from(ch).to_le_bytes()),
-      Ident::Int(Digits {
-        negative,
-        start,
-        len,
-      }) => {
-        self.key_bytes.push(u8::from(negative));
-        let magnitude = run_of(&self.magnitudes, start, len);
-        self.key_bytes.extend_from_slice(magnitude);
+      Ident::Text(text) => KeyRef::Text(text),
+      Ident::Bytes(bytes) => KeyRef::Bytes(bytes),
+      Ident::ScratchBytes(span) => KeyRef::ScratchBytes(span),
+      Ident::TransientBytes(span) => KeyRef::TransientBytes(span),
+      Ident::Int(digits) => KeyRef::Int(digits),
+      Ident::IntRow(row) => KeyRef::IntRow(row),
+      Ident::Bool(flag) => {
+        let start = dense(self.key_bytes.len());
+        self.key_bytes.push(u8::from(flag));
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
       }
-      Ident::IntRow(row) => {
-        if let Some((negative, magnitude, _)) = self.builder.int_row(row) {
-          self
-            .key_bytes
-            .push(u8::from(negative && !magnitude.is_empty()));
-          self.key_bytes.extend_from_slice(magnitude);
-        }
+      Ident::Char(ch) => {
+        let start = dense(self.key_bytes.len());
+        self
+          .key_bytes
+          .extend_from_slice(&u32::from(ch).to_le_bytes());
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
       }
       Ident::Decimal(Digits {
         negative,
-        start,
+        start: mag_start,
         len,
       }) => {
         // An `id`'s integer is in `i32`'s range: at most four bytes, eleven characters.
+        let start = dense(self.key_bytes.len());
         let mut value: u64 = 0;
-        for (place, byte) in run_of(&self.magnitudes, start, len)
+        for (place, byte) in run_of(&self.magnitudes, mag_start, len)
           .iter()
           .enumerate()
           .take(8)
@@ -5500,8 +5959,13 @@ impl<'p> Coercion<'_, 'p, '_> {
         if let Some(written) = self.key_bytes.get_mut(digits..) {
           written.reverse();
         }
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
       }
       Ident::DecimalRow(row) => {
+        let start = dense(self.key_bytes.len());
         if let Some((negative, magnitude, _)) = self.builder.int_row(row) {
           let mut value: u64 = 0;
           for (place, byte) in magnitude.iter().enumerate().take(8) {
@@ -5524,17 +5988,29 @@ impl<'p> Coercion<'_, 'p, '_> {
             written.reverse();
           }
         }
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
       }
-      Ident::Float(bits) => self.key_bytes.extend_from_slice(&bits.to_le_bytes()),
-      Ident::Text(text) => self
-        .key_bytes
-        .extend_from_slice(self.builder.kept_text(text).as_bytes()),
-      Ident::Bytes(bytes) => self
-        .key_bytes
-        .extend_from_slice(self.builder.kept_bytes(bytes)),
-      Ident::Member(member) => self
-        .key_bytes
-        .extend_from_slice(&member.get().to_le_bytes()),
+      Ident::Float(bits) => {
+        let start = dense(self.key_bytes.len());
+        self.key_bytes.extend_from_slice(&bits.to_le_bytes());
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
+      }
+      Ident::Member(member) => {
+        let start = dense(self.key_bytes.len());
+        self
+          .key_bytes
+          .extend_from_slice(&member.get().to_le_bytes());
+        KeyRef::Small(PoolRange {
+          start,
+          end: dense(self.key_bytes.len()),
+        })
+      }
     }
   }
 
@@ -5698,7 +6174,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       // copy would be made. So its rows are among those already paid for.
       if mode.written() {
         let env_key = self.count_env(default, env);
-        let (fits, made) = match self.ask(default, ty, env, library, expected.rebuilt) {
+        let (fits, made) = match self.ask(
+          default,
+          ty,
+          env,
+          library,
+          expected.rebuilt || env_key.is_some(),
+        ) {
           Asked::Copy(CopiedRows { fits, .. }) => (fits, true),
           // Absent, its copy holding a copy of itself: what its count reached is judged all the
           // same.
@@ -5761,6 +6243,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         env,
         typed: None,
         typed_span: None,
+        null_forbid: NullForbid::Allow,
       }));
     }
     if let Some(tail) = self.stack.get_mut(tasks..) {
@@ -5799,8 +6282,10 @@ impl<'p> Coercion<'_, 'p, '_> {
         });
       }
     };
-    let value = making.child(set.node, expected.ty);
-    if matches!(self.kind(set.node), RawKind::Null) {
+    let mut value = making.child(set.node, expected.ty);
+    let is_null = matches!(self.kind(set.node), RawKind::Null)
+      || (self.constants.is_some() && self.is_null_value(set.node, expected.ty, making.tree));
+    if is_null {
       if !making.mode.leans() && expected.non_null && !self.raw.defaults.contains_key(&set.field) {
         return Task::Refuse(Refusal {
           making: value,
@@ -5816,18 +6301,9 @@ impl<'p> Coercion<'_, 'p, '_> {
           why: Why::OneOfNull(def),
         });
       }
-      return Task::Make(value);
     }
-    if alone
-      && let Some(field_ty) = expected.ty
-      && (matches!(self.kind(set.node), RawKind::Typed(_))
-        || (self.constants.is_some() && matches!(self.kind(set.node), RawKind::Path(_))))
-      && self.node_evaluates_to_null(set.node, field_ty, making.tree, env)
-    {
-      return Task::Refuse(Refusal {
-        making: value,
-        why: Why::OneOfNull(def),
-      });
+    if alone {
+      value.null_forbid = NullForbid::OneOf(def);
     }
     Task::Make(value)
   }
@@ -6115,6 +6591,15 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     // A row of a written path keeps its path, whatever it becomes.
     self.path(id, raw.kind);
+    if matches!(why, Why::OneOfNull(_) | Why::Required(_))
+      && let RawKind::Path(row) = raw.kind
+      && self.constants.is_some()
+      && let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree)
+    {
+      self
+        .builder
+        .set_value_expr(id, Expr::Constant(ConstantUse::new(const_def)));
+    }
     self.refuse(Refused { node, why }, tree, ty, mode);
   }
 
@@ -6335,6 +6820,18 @@ impl<'p> Coercion<'_, 'p, '_> {
     )
   }
 
+  /// If `node` (a literal kept verbatim for a custom scalar) sits inside a `const { … }` block or
+  /// contains a nested `const { … }` block, returns the node index at which `invalid-operand`
+  /// (`Why::BlockForKept`) is reported (S5, DC36).
+  #[inline]
+  pub(super) fn kept_block_node(&self, node: u32) -> Option<u32> {
+    if self.raw.in_block(node) {
+      return Some(node);
+    }
+    let after = self.raw.nodes.get(node as usize)?.after;
+    self.raw.first_block_in(node, after)
+  }
+
   /// Makes `id`, the row of `node`, of `tree`, what `base` takes of it. Answers its identity, when
   /// it has one. With no `id` it reads the node exactly so, through the same kept reads, and writes
   /// no row: what does not fit is told by what tells it where the node is written.
@@ -6344,13 +6841,20 @@ impl<'p> Coercion<'_, 'p, '_> {
     node: u32,
     tree: RawTree,
     base: Base,
+    env: Option<(TyId, DefId)>,
+    need_ident: bool,
   ) -> Result<Option<Ident>, Refused> {
     let source = tree.source;
     let kind = self.kind(node);
     let refused = move |why: Why| Refused { node, why };
     match (base, kind) {
-      (Base::Kept, _) if self.raw.in_block(node) => Err(refused(Why::BlockForKept)),
       (Base::Kept, _) => {
+        if let Some(block_node) = self.kept_block_node(node) {
+          return Err(Refused {
+            node: block_node,
+            why: Why::BlockForKept,
+          });
+        }
         if let Some(id) = id {
           self.literal(id, node, tree);
         }
@@ -6437,11 +6941,16 @@ impl<'p> Coercion<'_, 'p, '_> {
         Ok(Some(Ident::Float(bits)))
       }
       (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
-        let bytes = self.bytes(node, tree)?;
         if let Some(id) = id {
+          let bytes = self.bytes(node, tree, env)?;
           self.builder.give_bytes(id, bytes);
+          Ok(Some(Ident::Bytes(bytes)))
+        } else if self.checking_instantiations {
+          self.judge_bytes(node, tree, env, need_ident)
+        } else {
+          let bytes = self.bytes(node, tree, env)?;
+          Ok(Some(Ident::Bytes(bytes)))
         }
-        Ok(Some(Ident::Bytes(bytes)))
       }
       // Every literal a base does not take: a collection takes its own literal alone, and a
       // collection literal is a value of its collection alone.
@@ -6546,21 +7055,143 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// The bytes `node`, a string, a `b"…"` literal, or a list, is as a `bytes` value, kept: a
   /// string's cooked text's UTF-8 encoding, a `b"…"` literal's decoded bytes, or a list's elements,
   /// each an integer from 0 to 255.
-  fn bytes(&mut self, node: u32, tree: RawTree) -> Result<Bytes, Refused> {
-    if self.checking_instantiations {
-      return self.read_bytes(node, tree);
+  /// Canonical instantiation environment key for caching `bytes` list decodings when typed forms
+  /// are present in the program.
+  fn bytes_env_key(&mut self, tree: RawTree, env: Option<(TyId, DefId)>) -> Option<TyId> {
+    if self.raw.has_typed_forms
+      && let (Some((env_ty, env_def)), Some(owner)) = (env, tree.owner)
+      && env_def == owner
+    {
+      Some(self.nullable(env_ty, env_def))
+    } else {
+      None
     }
-    if let Some(&bytes) = self.byte_strings.get(&node) {
+  }
+
+  fn bytes(
+    &mut self,
+    node: u32,
+    tree: RawTree,
+    env: Option<(TyId, DefId)>,
+  ) -> Result<Bytes, Refused> {
+    let key = (node, self.bytes_env_key(tree, env));
+    if let Some(&bytes) = self.byte_strings.get(&key) {
       return bytes;
     }
-    let bytes = self.read_bytes(node, tree);
-    self.byte_strings.insert(node, bytes);
+    let bytes = match self.decode_bytes_into_scratch(node, tree, env) {
+      Ok(DecodedBytes::Scratch) => Ok(self.builder.keep_bytes(self.scratch.as_bytes())),
+      Ok(DecodedBytes::Octets) => Ok(self.builder.keep_bytes(&self.octets)),
+      Err(err) => Err(err),
+    };
+    self.byte_strings.insert(key, bytes);
     bytes
   }
 
-  /// Reads the bytes of `node`, a string, a `b"…"` literal, or a list, as [`bytes`](Self::bytes)
-  /// keeps them.
-  fn read_bytes(&mut self, node: u32, tree: RawTree) -> Result<Bytes, Refused> {
+  /// Validates a `bytes` literal or list during generic instantiation judgment without appending
+  /// anything to `model.magnitudes` (§5.4). Non-expression literals are cached once in coercion's
+  /// temporary scratch pool; expression-bearing `bytes` lists re-evaluate on every instantiation so
+  /// `max_expression_steps` is charged per instantiation while keeping zero model storage.
+  fn judge_bytes(
+    &mut self,
+    node: u32,
+    tree: RawTree,
+    env: Option<(TyId, DefId)>,
+    need_ident: bool,
+  ) -> Result<Option<Ident>, Refused> {
+    let has_expr = self.bytes_list_has_expr(node);
+    if !has_expr {
+      let key = (node, self.bytes_env_key(tree, env));
+      if let Some(&cached) = self.byte_strings.get(&key) {
+        return cached.map(|b| Some(Ident::Bytes(b)));
+      }
+      if let Some(&cached) = self.judge_byte_strings.get(&key) {
+        return cached.map(|span| Some(Ident::ScratchBytes(span)));
+      }
+      let decoded = match self.decode_bytes_into_scratch(node, tree, env) {
+        Ok(DecodedBytes::Scratch) => {
+          let start = dense(self.magnitudes.len());
+          let bytes = self.scratch.as_bytes();
+          let len = dense(bytes.len());
+          self.magnitudes.extend_from_slice(bytes);
+          Ok(ByteSpan { start, len })
+        }
+        Ok(DecodedBytes::Octets) => {
+          let start = dense(self.magnitudes.len());
+          let len = dense(self.octets.len());
+          self.magnitudes.extend_from_slice(&self.octets);
+          Ok(ByteSpan { start, len })
+        }
+        Err(err) => Err(err),
+      };
+      self.judge_byte_strings.insert(key, decoded);
+      return decoded.map(|span| Some(Ident::ScratchBytes(span)));
+    }
+    match self.decode_bytes_into_scratch(node, tree, env)? {
+      DecodedBytes::Scratch => {
+        if !need_ident {
+          return Ok(None);
+        }
+        let start = dense(self.judge_expr_bytes.len());
+        let bytes = self.scratch.as_bytes();
+        let len = dense(bytes.len());
+        self.judge_expr_bytes.extend_from_slice(bytes);
+        Ok(Some(Ident::TransientBytes(ByteSpan { start, len })))
+      }
+      DecodedBytes::Octets => {
+        if !need_ident {
+          return Ok(None);
+        }
+        let start = dense(self.judge_expr_bytes.len());
+        let len = dense(self.octets.len());
+        self.judge_expr_bytes.extend_from_slice(&self.octets);
+        Ok(Some(Ident::TransientBytes(ByteSpan { start, len })))
+      }
+    }
+  }
+
+  /// Whether `node` is a `RawKind::List` containing at least one `Unary` or `Binary` expression
+  /// element (directly or under `Typed` wrappers) that must re-charge `max_expression_steps` at
+  /// each generic instantiation.
+  fn bytes_list_has_expr(&self, node: u32) -> bool {
+    let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+      return false;
+    };
+    if !matches!(raw.kind, RawKind::List) {
+      return false;
+    }
+    let mut child = node.saturating_add(1);
+    while child < raw.after {
+      let Some(element) = self.raw.nodes.get(child as usize).copied() else {
+        break;
+      };
+      let mut inner_idx = child;
+      let mut inner = element;
+      while let RawKind::Typed(_) = inner.kind {
+        inner_idx = inner_idx.saturating_add(1);
+        let Some(next_inner) = self.raw.nodes.get(inner_idx as usize).copied() else {
+          break;
+        };
+        inner = next_inner;
+      }
+      if matches!(inner.kind, RawKind::Unary(_) | RawKind::Binary(_)) {
+        return true;
+      }
+      if element.after <= child {
+        break;
+      }
+      child = element.after;
+    }
+    false
+  }
+
+  /// Decodes `node` (a string, a `b"…"` literal, or a list of bytes) into `self.scratch` or
+  /// `self.octets` without writing to `ModelBuilder`.
+  fn decode_bytes_into_scratch(
+    &mut self,
+    node: u32,
+    tree: RawTree,
+    env: Option<(TyId, DefId)>,
+  ) -> Result<DecodedBytes, Refused> {
     let source = tree.source;
     let refused = move |why: Why| Refused { node, why };
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
@@ -6574,7 +7205,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         {
           return Err(refused(Why::Kind));
         }
-        Ok(self.builder.keep_bytes(self.scratch.as_bytes()))
+        Ok(DecodedBytes::Scratch)
       }
       RawKind::Bytes => {
         let raw_bytes = self.literal_written(node, source);
@@ -6584,21 +7215,20 @@ impl<'p> Coercion<'_, 'p, '_> {
           if decode_string_value_to_string(&raw_bytes[1..], &mut self.scratch).is_err() {
             return Err(refused(Why::Kind));
           }
-          Ok(self.builder.keep_bytes(self.scratch.as_bytes()))
+          Ok(DecodedBytes::Scratch)
         } else {
           self.octets.clear();
           if decode_byte_string(raw_bytes, &mut self.octets).is_err() {
             return Err(refused(Why::Kind));
           }
-          Ok(self.builder.keep_bytes(&self.octets))
+          Ok(DecodedBytes::Octets)
         }
       }
       RawKind::List => {
         self.octets.clear();
-        // The first element lowering refused, such as an unavailable width suffix or an interim
-        // form: it was reported there, so the reading goes on past it, and an element after it
-        // that is no byte is still refused aloud. With none, the refusal is at this one, which
-        // says nothing more, and the value is left unresolved.
+        // The first element already reported elsewhere (lowering refusal, cyclic/ambiguous
+        // constant): reading continues past it so any later invalid element is still refused
+        // aloud; with none, the list stays unresolved without a duplicate diagnostic.
         let mut reported: Option<u32> = None;
         let mut child = node.saturating_add(1);
         while child < raw.after {
@@ -6611,14 +7241,31 @@ impl<'p> Coercion<'_, 'p, '_> {
           let mut bad_typed = false;
           while let RawKind::Typed(raw_type) = inner.kind {
             let library = source < self.supplied;
-            let resolved = self
-              .resolve_raw_type_silent(raw_type, tree, None, library)
-              .ok()
-              .flatten();
+            let resolved = match self.resolve_raw_type_silent(raw_type, tree, env, library) {
+              Ok(r) => r,
+              Err(stop) => {
+                return Err(Refused {
+                  node: child,
+                  why: Why::Unbuilt(stop),
+                });
+              }
+            };
+            let Some(t) = resolved else {
+              return Err(Refused {
+                node: child,
+                why: Why::UnresolvedTyped(raw_type),
+              });
+            };
+            if !self.builder.ty_closed(t) {
+              return Err(Refused {
+                node: child,
+                why: Why::OpenTyped,
+              });
+            }
             let u8_ty = self.u8_ty();
-            let matches_u8 = match (resolved, u8_ty) {
-              (Some(t), Some(u8_t)) => self.same_nullable(t, u8_t),
-              _ => false,
+            let matches_u8 = match u8_ty {
+              Some(u8_t) => self.same_nullable(t, u8_t),
+              None => false,
             };
             if !matches_u8 {
               bad_typed = true;
@@ -6667,12 +7314,21 @@ impl<'p> Coercion<'_, 'p, '_> {
               }
             }
             RawKind::Unary(_) | RawKind::Binary(_) => {
-              let byte = self
-                .eval_byte_list_expr(inner_idx, tree)
-                .map_err(|fail_idx| Refused {
-                  node: inner_idx,
-                  why: Why::ExprFailed(fail_idx),
-                })?;
+              let byte = match self.eval_byte_list_expr(inner_idx, tree, env) {
+                Ok(byte) => byte,
+                Err(fail_idx) => {
+                  if self.is_expr_open_typed(fail_idx) {
+                    return Err(Refused {
+                      node: inner_idx,
+                      why: Why::OpenTyped,
+                    });
+                  }
+                  return Err(Refused {
+                    node: inner_idx,
+                    why: Why::ExprFailed(fail_idx),
+                  });
+                }
+              };
               self.octets.push(byte);
             }
             RawKind::Refused => {
@@ -6695,9 +7351,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         match reported {
           Some(child) => Err(Refused {
             node: child,
-            why: Why::Byte,
+            why: Why::Silent,
           }),
-          None => Ok(self.builder.keep_bytes(&self.octets)),
+          None => Ok(DecodedBytes::Octets),
         }
       }
       _ => Err(refused(Why::Kind)),
@@ -7571,6 +8227,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       self.report_expr_fail(fail_idx, tree, ty, mode);
       return;
     }
+    if let Why::UnresolvedTyped(raw_type) = refused.why {
+      self.report_raw_type_errors(raw_type, tree);
+      return;
+    }
+    if matches!(refused.why, Why::OpenTyped) {
+      return;
+    }
     let Some(raw) = self.raw.nodes.get(refused.node as usize).copied() else {
       return;
     };
@@ -7825,7 +8488,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           "write plain literals outside a block, or name a constant of the scalar's type",
         )),
       ),
-      Why::ExprFailed(_) => return,
+      Why::ExprFailed(_) | Why::UnresolvedTyped(_) | Why::OpenTyped | Why::Silent => return,
       Why::Unbuilt(stop) => {
         let Message { text, help } = self.stopped(stop, "this value takes");
         (
@@ -7848,7 +8511,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     }
     .message(message);
-    if matches!(refused.why, Why::Byte | Why::ByteRange)
+    if matches!(
+      refused.why,
+      Why::Byte | Why::ByteRange | Why::Required(_) | Why::OneOfNull(_)
+    ) && self.constants.is_some()
       && let RawKind::Path(row) = raw.kind
       && let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree)
     {
@@ -7888,6 +8554,29 @@ impl<'p> Coercion<'_, 'p, '_> {
     };
     self.report_limit(at, budget.spent(), message);
   }
+
+  /// Reports that an interface variant's synthetic inner object row at `at` is past `budget`.
+  pub(super) fn variant_limit(&mut self, at: Location, budget: Budget) {
+    let message = match budget {
+      Budget::Steps => Message {
+        text: format!(
+          "completing this interface variant passes `Limits::max_value_steps`, {}, the steps the \
+           analysis may take to complete values",
+          self.values.max()
+        ),
+        help: Cow::Borrowed("raise the limit with `Limits::with_max_value_steps`"),
+      },
+      Budget::Values => Message {
+        text: format!(
+          "completing this interface variant passes `Limits::max_values`, {}, the values the \
+           analysis may read and make",
+          self.raw.budget.max()
+        ),
+        help: Cow::Borrowed("raise the limit with `Limits::with_max_values`"),
+      },
+    };
+    self.report_limit(at, budget.spent(), message);
+  }
 }
 
 /// The verdict of a count that reads a type `stop` kept from being built under type arguments.
@@ -7898,12 +8587,44 @@ fn unbuilt_count(stop: Stop) -> Count {
   }
 }
 
-/// The key at `position` of `keyed`, its run of `keys`: none past either.
-fn key_at<'k>(keys: &'k [u8], keyed: &[Keyed], position: usize) -> &'k [u8] {
-  keyed
-    .get(position)
-    .and_then(|keyed: &Keyed| keys.get(keyed.key.start as usize..keyed.key.end as usize))
-    .unwrap_or_default()
+/// Resolves `keyed[position]` into a zero-copy [`KeySlice`] without copying large payloads.
+fn key_slice_at<'k>(
+  key_bytes: &'k [u8],
+  keyed: &[Keyed],
+  builder: &'k ModelBuilder,
+  magnitudes: &'k [u8],
+  transient: &'k [u8],
+  position: usize,
+) -> KeySlice<'k> {
+  let Some(&Keyed { key }) = keyed.get(position) else {
+    return KeySlice::Bytes(&[]);
+  };
+  match key {
+    KeyRef::Small(range) => KeySlice::Bytes(
+      key_bytes
+        .get(range.start as usize..range.end as usize)
+        .unwrap_or_default(),
+    ),
+    KeyRef::Text(text) => KeySlice::Bytes(builder.kept_text(text).as_bytes()),
+    KeyRef::Bytes(bytes) => KeySlice::Bytes(builder.kept_bytes(bytes)),
+    KeyRef::ScratchBytes(ByteSpan { start, len }) => {
+      KeySlice::Bytes(run_of(magnitudes, start, len))
+    }
+    KeyRef::TransientBytes(ByteSpan { start, len }) => {
+      KeySlice::Bytes(run_of(transient, start, len))
+    }
+    KeyRef::Int(Digits {
+      negative,
+      start,
+      len,
+    }) => KeySlice::Signed(u8::from(negative), run_of(magnitudes, start, len)),
+    KeyRef::IntRow(row) => match builder.int_row(row) {
+      Some((negative, magnitude, _)) => {
+        KeySlice::Signed(u8::from(negative && !magnitude.is_empty()), magnitude)
+      }
+      None => KeySlice::Bytes(&[]),
+    },
+  }
 }
 
 /// The run of `pool` from `start`, `len` bytes long: none past it.
