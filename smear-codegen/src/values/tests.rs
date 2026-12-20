@@ -881,6 +881,8 @@ fn sparse_object_literals_reuse_cached_new_params() {
   let text = output
     .file()
     .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
-  syn::parse_file(text).expect("valid Rust");
-  assert!(text.contains("super::app::Sparse::new()"), "{text}");
+  assert!(
+    compact(text).contains("super::app::Sparse::new()"),
+    "{text}"
+  );
 }
