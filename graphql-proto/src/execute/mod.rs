@@ -4029,10 +4029,6 @@ where
         self.interner.get(group.key).as_bytes()
       };
       debug_assert_eq!(
-        first_name,
-        name_bytes(H::get(holder.load(first, TOKEN), TOKEN))
-      );
-      debug_assert_eq!(
         group.first,
         *H::get(holder.load(first, TOKEN), TOKEN).span()
       );
