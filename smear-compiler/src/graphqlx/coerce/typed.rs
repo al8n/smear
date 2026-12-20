@@ -15,7 +15,7 @@ use crate::graphqlx::{
   id::{DefId, SourceId, Sym, TyId, TypeExprId, ValueId},
   instantiate::{self, BareAliases},
   model::{DefKind, ModelBuilder, Origin, PathRoot, Shape, Steps, Written},
-  raw::{RawKind, RawPath, RawTree, RawType, RawTypeKind, RawTypedObject},
+  raw::{RawPath, RawTree, RawType, RawTypeKind, RawTypedObject},
   resolve::{NonZeroAlias, ParamName, Position, Request, Resolved, Root, Segment, Wanted},
   types::Stop,
 };

@@ -833,16 +833,15 @@ impl Coercion<'_, '_, '_> {
     let mut growing: Vec<(u32, u32)> = Vec::new();
     let mut stack: Vec<TyId> = positions.iter().map(|p| p.ty).collect();
 
-    let mut get_type_node =
-      |ty: TyId, map: &mut BTreeMap<TyId, u32>, next: &mut u32| -> Option<u32> {
-        if let Some(&id) = map.get(&ty) {
-          return Some(id);
-        }
-        let id = *next;
-        *next = id.checked_add(1).filter(|&n| n < u32::MAX)?;
-        map.insert(ty, id);
-        Some(id)
-      };
+    let get_type_node = |ty: TyId, map: &mut BTreeMap<TyId, u32>, next: &mut u32| -> Option<u32> {
+      if let Some(&id) = map.get(&ty) {
+        return Some(id);
+      }
+      let id = *next;
+      *next = id.checked_add(1).filter(|&n| n < u32::MAX)?;
+      map.insert(ty, id);
+      Some(id)
+    };
 
     while let Some(ty) = stack.pop() {
       if !entered.insert(ty) || self.builder.ty_closed(ty) {
