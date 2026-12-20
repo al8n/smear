@@ -4243,33 +4243,41 @@ impl<'p> Coercion<'_, 'p, '_> {
               Some(set) => match self.kind(set.node) {
                 RawKind::Null => true,
                 RawKind::Typed(_) => {
-                  let tree = self
-                    .frames
-                    .last()
-                    .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
-                  if let Some(tree) = tree
+                  let frame_info = self.frames.last().and_then(|frame: &Frame| {
+                    self
+                      .raw
+                      .trees
+                      .get(frame.tree as usize)
+                      .copied()
+                      .map(|tree| (tree, frame.env))
+                  });
+                  if let Some((tree, tree_env)) = frame_info
                     && let Some(field_ty) = self
                       .under(set.field, env, !charged)
                       .map_err(unbuilt_count)?
                       .ty
                   {
-                    self.node_evaluates_to_null(set.node, field_ty, tree, env)
+                    self.node_evaluates_to_null(set.node, field_ty, tree, tree_env)
                   } else {
                     false
                   }
                 }
                 RawKind::Path(_) if self.constants.is_some() => {
-                  let tree = self
-                    .frames
-                    .last()
-                    .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
-                  if let Some(tree) = tree
+                  let frame_info = self.frames.last().and_then(|frame: &Frame| {
+                    self
+                      .raw
+                      .trees
+                      .get(frame.tree as usize)
+                      .copied()
+                      .map(|tree| (tree, frame.env))
+                  });
+                  if let Some((tree, tree_env)) = frame_info
                     && let Some(field_ty) = self
                       .under(set.field, env, !charged)
                       .map_err(unbuilt_count)?
                       .ty
                   {
-                    self.node_evaluates_to_null(set.node, field_ty, tree, env)
+                    self.node_evaluates_to_null(set.node, field_ty, tree, tree_env)
                   } else {
                     false
                   }
@@ -4310,11 +4318,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     } else {
       if judged {
-        let tree = self
-          .frames
-          .last()
-          .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
-        if !self.object_fits(def, fields, charged, env, tree)? {
+        let (tree, tree_env) = match self.frames.last() {
+          Some(frame) => (self.raw.trees.get(frame.tree as usize).copied(), frame.env),
+          None => (None, None),
+        };
+        if !self.object_fits(def, fields, charged, env, tree, tree_env)? {
           self.misfit();
         }
       }
@@ -4471,6 +4479,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     charged: bool,
     env: Option<(TyId, DefId)>,
     tree: Option<RawTree>,
+    tree_env: Option<(TyId, DefId)>,
   ) -> Result<bool, Count> {
     if fields.written > fields.len {
       return Ok(false);
@@ -4489,7 +4498,7 @@ impl<'p> Coercion<'_, 'p, '_> {
                 .map_err(unbuilt_count)?
                 .ty
             {
-              self.node_evaluates_to_null(set.node, field_ty, tree, env)
+              self.node_evaluates_to_null(set.node, field_ty, tree, tree_env)
             } else {
               false
             }
@@ -4501,7 +4510,7 @@ impl<'p> Coercion<'_, 'p, '_> {
                 .map_err(unbuilt_count)?;
               self.is_null_value(set.node, expected.ty, tree)
                 || expected.ty.is_some_and(|field_ty| {
-                  self.node_evaluates_to_null(set.node, field_ty, tree, env)
+                  self.node_evaluates_to_null(set.node, field_ty, tree, tree_env)
                 })
             } else {
               false

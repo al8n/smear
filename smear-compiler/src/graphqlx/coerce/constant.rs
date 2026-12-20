@@ -2527,7 +2527,7 @@ impl Coercion<'_, '_, '_> {
           RawKind::Null => true,
           RawKind::Typed(_) => match self.under(first_set.field, env, library) {
             Ok(expected) => expected.ty.is_some_and(|field_ty| {
-              self.node_evaluates_to_null(first_set.node, field_ty, tree, env)
+              self.node_evaluates_to_null(first_set.node, field_ty, tree, tree_env)
             }),
             Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
             Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
@@ -2537,7 +2537,7 @@ impl Coercion<'_, '_, '_> {
               Ok(expected) => {
                 self.is_null_value(first_set.node, expected.ty, tree)
                   || expected.ty.is_some_and(|field_ty| {
-                    self.node_evaluates_to_null(first_set.node, field_ty, tree, env)
+                    self.node_evaluates_to_null(first_set.node, field_ty, tree, tree_env)
                   })
               }
               Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
@@ -2552,7 +2552,7 @@ impl Coercion<'_, '_, '_> {
       }
     }
     if valid {
-      match self.object_fits(def, fields, charged, env, Some(tree)) {
+      match self.object_fits(def, fields, charged, env, Some(tree), tree_env) {
         Ok(fits) => valid = fits,
         Err(Count::Past) => return Err(ConstEvalStop::Steps),
         Err(Count::Unbuilt(limit)) => return Err(ConstEvalStop::Built(limit)),

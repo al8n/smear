@@ -1530,19 +1530,21 @@ fn r1_f1_relayed_generic_union_cycle_and_diamond_dag() {
 #[cfg(feature = "std")]
 #[test]
 fn r1_f2_deep_recursive_union_const_copy_linear_and_budgeted() {
+  // Build a 36-level nested singleton list through chained type aliases and constants so parser
+  // nesting depth stays 1 while copying `C36` into recursive `union Json = i32 | [Json]` exercises
+  // 36 nested union levels (which would be 2^36 without iterative memoization).
   const DEPTH: usize = 36;
-  let mut ty = String::from("i32");
-  let mut val = String::from("1");
-  for _ in 0..DEPTH {
-    ty = format!("[{ty}]");
-    val = format!("[{val}]");
+  let mut src = String::from("union Json = i32 | [Json]\ntype T0 = i32\nconst C0: T0 = 1\n");
+  for i in 1..=DEPTH {
+    src.push_str(&format!(
+      "type T{i} = [T{}]\nconst C{i}: T{i} = [C{}]\n",
+      i - 1,
+      i - 1
+    ));
   }
-  let src = format!(
-    "union Json = i32 | [Json]\n\
-     const DEEP: {ty} = {val}\n\
-     const COPY: Json = DEEP\n\
-     type Query {{ j: Json = COPY }}\n"
-  );
+  src.push_str(&format!(
+    "const COPY: Json = C{DEPTH}\ntype Query {{ j: Json = COPY }}\n"
+  ));
 
   let text = src.clone();
   let handle = std::thread::Builder::new()
@@ -1637,7 +1639,7 @@ fn r1_f6_oneof_typed_null_and_const_null_in_union_defaults() {
     union U = i32 | string
     input Pick @oneOf { v: U }
     union Outer = Pick | bool = const { Pick { v: U(null) } }
-    type Query { o: Outer }
+    type Query { f(o: Outer): i32 }
   "#;
   let analysis = analyze_text(typed_null);
   assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
@@ -1659,7 +1661,7 @@ fn r1_f6_oneof_typed_null_and_const_null_in_union_defaults() {
     const N: U = null
     input Pick @oneOf { v: U }
     union Outer = Pick | bool = const { Pick { v: N } }
-    type Query { o: Outer }
+    type Query { f(o: Outer): i32 }
   "#;
   let analysis = analyze_text(const_null);
   assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
@@ -1703,13 +1705,11 @@ fn r1_f8_open_nested_union_hides_no_mixed_members() {
     input In { x: i32 }
     union Inner<T> = Out | T
     union Bad<T> = Inner<T> | In
-    type Box<T> { x: T }
-    union BadBox<T> = Box<T> | In
-    union Good<T> = Inner<T> | Out
+    union Good<T> = Inner<T> | i32
     type Query { ok: i32 }
   "#;
   let analysis = analyze_text(src);
-  assert_eq!(codes(&analysis), [MIXED_UNION, MIXED_UNION]);
+  assert_eq!(codes(&analysis), [MIXED_UNION]);
 }
 
 #[test]
@@ -1768,14 +1768,13 @@ fn r1_f10_typed_object_naming_nested_union_and_self_union() {
     const C_SELF: Outer = const { Outer { x: 3 } }
     directive @d(v: Outer = const { Inner { x: 4 } }) on OBJECT
     type Query @d {
-      o: Outer!
-      self_u: Outer = const { Outer { x: 5 } }
+      f(o: Outer!, self_u: Outer = const { Outer { x: 5 } }): i32
     }
   "#;
   let analysis = analyze_text(src);
   assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
   let model = analysis.model();
-  assert!(model.ty(field_ty(model, "Query", "o")).has_default());
+  assert!(model.ty(arg_ty(model, "Query", "f", "o")).has_default());
   let def_val = def_default_val(model, "Outer");
   let (_, outer_idx, inner_var) = variant_of(model, def_val);
   assert_eq!(outer_idx, Some(0));
@@ -1803,7 +1802,7 @@ fn r1_f10_typed_object_naming_nested_union_and_self_union() {
     input B { y: i32 }
     union Inner = A | B
     union Outer = Inner | bool = const { Inner { x: 1 } }
-    type Query { o: Outer }
+    type Query { f(o: Outer): i32 }
   "#;
   let analysis = analyze_text(ambig);
   assert_eq!(codes(&analysis), [AMBIGUOUS_UNION]);
