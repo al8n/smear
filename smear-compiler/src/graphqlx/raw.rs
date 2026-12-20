@@ -396,6 +396,23 @@ impl<'p> RawValues<'p> {
     self.block_meta(node).is_some()
   }
 
+  /// First node index within `node..after` that was written inside a `const { … }` block, if any.
+  #[inline]
+  pub(crate) fn first_block_in(&self, node: u32, after: u32) -> Option<u32> {
+    if self.block_meta.is_empty() {
+      return None;
+    }
+    let idx = self
+      .block_meta
+      .partition_point(|&(n, _): &(u32, BlockNodeMeta)| n < node);
+    self
+      .block_meta
+      .get(idx)
+      .copied()
+      .filter(|&(n, _)| n < after)
+      .map(|(n, _)| n)
+  }
+
   /// Whether `node` is directly the top-level value of a `const { … }` block.
   #[inline]
   pub(crate) fn is_block(&self, node: u32) -> bool {

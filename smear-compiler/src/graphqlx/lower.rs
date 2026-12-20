@@ -1330,6 +1330,9 @@ impl Lowering<'_, '_, '_> {
       Occurrences::Applications,
       Occurrences::Members,
     ] {
+      if matches!(step, Occurrences::Constant) && declaration.kind != DefKind::Constant {
+        continue;
+      }
       for (&(item, module, contribution), table) in written.iter().zip(&tables) {
         let part = Part {
           def,

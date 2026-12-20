@@ -1943,11 +1943,12 @@ impl Scopes<'_> {
       order: u32::MAX,
     };
     for (key, bound) in self.explicit.range(from..=to) {
-      if skip_constants && is_constant_target(names, bound.target) {
-        continue;
-      }
       if !search.open() {
         return;
+      }
+      if skip_constants && is_constant_target(names, bound.target) {
+        search.visit(&self.near);
+        continue;
       }
       search.offer(&self.near, names.spelling(key.name));
     }
@@ -1968,6 +1969,9 @@ impl Scopes<'_> {
       self.offer_declared(search, names, target, namespace, skip_constants);
     }
     for &root in self.roots.iter().take(ROOT) {
+      if !search.open() {
+        return;
+      }
       self.offer_bindings(search, names, root, namespace, skip_constants);
     }
     if packages && namespace == TYPE {
@@ -2019,11 +2023,12 @@ impl Scopes<'_> {
       .iter()
       .take_while(|binding: &&Binding| binding.module == module && binding.namespace == namespace)
     {
-      if skip_constants && names.def_kind(binding.def) == Some(DefKind::Constant) {
-        continue;
-      }
       if !search.open() {
         return;
+      }
+      if skip_constants && names.def_kind(binding.def) == Some(DefKind::Constant) {
+        search.visit(&self.near);
+        continue;
       }
       search.offer(&self.near, names.spelling(binding.name));
     }
@@ -2324,11 +2329,12 @@ impl Scopes<'_> {
       order: u32::MAX,
     };
     for (key, bound) in self.explicit.range(from..=to) {
-      if !is_constant_target(names, bound.target) {
-        continue;
-      }
       if !search.open() {
         break;
+      }
+      if !is_constant_target(names, bound.target) {
+        search.visit(&self.near);
+        continue;
       }
       search.offer(&self.near, names.spelling(key.name));
     }
@@ -2348,6 +2354,9 @@ impl Scopes<'_> {
       self.offer_constants(&mut search, names, target);
     }
     for &root in self.roots.iter().take(ROOT) {
+      if !search.open() {
+        break;
+      }
       self.offer_constants(&mut search, names, root);
     }
     search.found()
@@ -2367,11 +2376,12 @@ impl Scopes<'_> {
       .iter()
       .take_while(|binding: &&Binding| binding.module == module && binding.namespace == TYPE)
     {
-      if names.def_kind(binding.def) != Some(DefKind::Constant) {
-        continue;
-      }
       if !search.open() {
         return;
+      }
+      if names.def_kind(binding.def) != Some(DefKind::Constant) {
+        search.visit(&self.near);
+        continue;
       }
       search.offer(&self.near, names.spelling(binding.name));
     }
