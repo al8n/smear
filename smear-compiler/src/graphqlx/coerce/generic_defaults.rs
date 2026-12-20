@@ -353,12 +353,51 @@ impl Coercion<'_, '_, '_> {
             }
           }
           RawKind::Null => {}
+          RawKind::Typed(rt)
+            if self
+              .resolve_raw_type_silent_base(rt, raw_tree)
+              .is_some_and(|head_ty| {
+                self.builder.ty_closed(head_ty)
+                  && matches!(self.builder.ty_shape(head_ty), Some(Shape::List(_)))
+              }) =>
+          {
+            if self.subtree_has_open_typed(node.saturating_add(1), raw.after, raw_tree) {
+              return false;
+            }
+          }
           _ => {
             // Any non-list, non-null value undergoes lone-value coercion and stands at `elem`.
             stack.push((node, elem));
           }
         },
         Some(Shape::Named(def)) => {
+          // A concrete typed form (`Typed` or `TypedObject`) whose head names no type parameter
+          // closes what is inside it (§4.5:866), provided no nested open typed form appears
+          // inside and the head matches `def` or is a concrete object implementor head for an
+          // open interface; compatibility is rechecked at every closed instantiation.
+          if let Some(rt) = match raw.kind {
+            RawKind::Typed(rt) => Some(rt),
+            RawKind::TypedObject(idx) => self
+              .raw
+              .typed_objects
+              .get(idx as usize)
+              .map(|obj: &RawTypedObject| obj.ty),
+            _ => None,
+          } && let Some(head_ty) = self.resolve_raw_type_silent_base(rt, raw_tree)
+            && self.builder.ty_closed(head_ty)
+            && matches!(
+              self.builder.ty_shape(head_ty),
+              Some(Shape::Named(head_def))
+                if head_def == def
+                  || (self.builder.def_kind(def) == Some(DefKind::Interface)
+                    && self.builder.def_kind(head_def) == Some(DefKind::Object))
+            )
+          {
+            if self.subtree_has_open_typed(node.saturating_add(1), raw.after, raw_tree) {
+              return false;
+            }
+            continue;
+          }
           if let Some(collection) = self.builder.def_collection(def) {
             if self.both.binary_search(&def).is_ok() {
               return false;

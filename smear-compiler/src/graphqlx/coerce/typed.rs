@@ -1546,10 +1546,10 @@ impl Coercion<'_, '_, '_> {
             return;
           }
           Some(Base::Kept) => {
-            if self.raw.in_block(node) {
+            if let Some(block_node) = self.kept_block_node(node) {
               self.refuse(
                 Refused {
-                  node,
+                  node: block_node,
                   why: Why::BlockForKept,
                 },
                 tree,
@@ -1863,7 +1863,7 @@ impl Coercion<'_, '_, '_> {
             );
           }
           Some(Base::Kept) => {
-            if self.raw.in_block(node) && judged {
+            if self.kept_block_node(node).is_some() && judged {
               self.misfit();
             }
             return Ok(());

@@ -2178,16 +2178,7 @@ impl Coercion<'_, '_, '_> {
     let source = tree.source;
     let kind = self.kind(node);
     let (val_kind, ident): (ConstValKind, Option<Ident>) = match (base, kind) {
-      (Base::Kept, _)
-        if self.raw.in_block(node)
-          || self
-            .raw
-            .nodes
-            .get(node as usize)
-            .is_some_and(|r| self.raw.first_block_in(node, r.after).is_some()) =>
-      {
-        (ConstValKind::Unresolved, None)
-      }
+      (Base::Kept, _) if self.kept_block_node(node).is_some() => (ConstValKind::Unresolved, None),
       (_, RawKind::Unary(_) | RawKind::Binary(_)) => {
         match self.eval_expr_for_const(node, tree, ty, base, env) {
           ConstExprOutcome::Value(k, id) => (k, id),

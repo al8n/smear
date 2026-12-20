@@ -2451,12 +2451,7 @@ fn nested_typed_ascription_and_expression_operand_validate_types_without_orphans
       }
     }
     let mut visitor = CountTypeExprs(0);
-    let _ = visit(
-      analysis.model(),
-      analysis.sources(),
-      Packages::All,
-      &mut visitor,
-    );
+    let _ = visit(&analysis, Packages::All, &mut visitor);
     let counts = test_support::counts(analysis.model());
     assert_eq!(
       visitor.0, counts.type_exprs,
@@ -2621,4 +2616,115 @@ fn bytes_list_resolves_open_typed_element_and_expression_under_env() {
   "#;
   let analysis = analyze_text(bad_bytes_typed);
   assert_eq!(codes(&analysis), [GENERIC_ARITY, UNSATISFIED_BOUND]);
+}
+
+#[test]
+fn typed_custom_scalar_object_rejects_nested_const_block() {
+  let text = r#"
+    scalar Json = Json { x: const { 1 + 2 } }
+    const J: Json = { a: 1 }
+    const BAD_CONST: Json = Json { x: const { 1 + 2 } }
+    input Holder<T = Json> {
+      v: T = Json { x: const { 1 + 2 } }
+    }
+    type Query {
+      field: Json = Json { x: const { 1 + 2 } }
+      ok_typed_obj: Json = Json { x: 1 }
+      ok_const_ascription: Json = Json(J)
+      bad_holder(h: Holder<Json> = {}): i32
+    }
+  "#;
+  let analysis = analyze_text(text);
+  assert_eq!(
+    codes(&analysis),
+    [
+      INVALID_OPERAND,
+      INVALID_OPERAND,
+      INVALID_DEFAULT,
+      INVALID_OPERAND,
+      INVALID_DEFAULT,
+    ],
+    "diagnostics: {:#?}",
+    analysis.diagnostics()
+  );
+  // Primary span for field default points at the nested `const { 1 + 2 }` block.
+  let schema = schema_file(&analysis);
+  let field_diag = reported(&analysis)[3];
+  assert_eq!(
+    field_diag.primary(),
+    after(schema, text, "field: Json = Json { x: ", "const { 1 + 2 }")
+  );
+}
+
+#[test]
+fn d10_exempts_concrete_interface_implementor_typed_heads_and_checks_instantiations() {
+  let ok_text = r#"
+    interface I<T> { n: T }
+    interface GI<T> { n: T } = A({ n: 1 })
+    type A implements I<i32> & GI<i32> { n: i32 }
+    type Box<T> { v: T }
+    type Ints = [i32]
+    type W<T> {
+      ascribed: I<T> = A({ n: 1 })
+      typed_obj: I<T> = A { n: 1 }
+      in_block: I<T> = const { A { n: 1 } }
+      in_list: [I<T>] = [A({ n: 1 }), A { n: 1 }]
+      lone_list: [I<T>] = A({ n: 1 })
+      closed_box: Box<T> = Box<i32> { v: 1 }
+      closed_list: [T] = Ints([1])
+    }
+    type Query {
+      w: W<i32>
+      gi: GI<i32>
+    }
+  "#;
+  let analysis = analyze_text(ok_text);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+
+  // Incompatible closed instantiation must still be rejected at the instantiation site.
+  let bad_inst = r#"
+    interface I<T> { n: T }
+    type A implements I<i32> { n: i32 }
+    type W<T> {
+      ascribed: I<T> = A({ n: 1 })
+      typed_obj: I<T> = A { n: 1 }
+    }
+    type Query {
+      w: W<bool>
+    }
+  "#;
+  let analysis = analyze_text(bad_inst);
+  assert_eq!(
+    codes(&analysis),
+    [INVALID_DEFAULT, INVALID_DEFAULT],
+    "diagnostics: {:#?}",
+    analysis.diagnostics()
+  );
+
+  // Bare type parameters, lone-value typed heads at a bare parameter, and nested open typed forms
+  // inside a closed head must still require a default type parameter (D9).
+  let still_d9 = r#"
+    interface I<T> { n: T }
+    type A implements I<i32> { n: i32 }
+    type B<U> { u: U }
+    type Bare<T> {
+      a: T = A({ n: 1 })
+      b: T = A { n: 1 }
+      c: [T] = i32(1)
+      d: I<T> = A({ n: B<T> { u: 1 } })
+    }
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(still_d9);
+  assert_eq!(
+    codes(&analysis),
+    [
+      PARAMETER_TYPED_DEFAULT,
+      PARAMETER_TYPED_DEFAULT,
+      PARAMETER_TYPED_DEFAULT,
+      PARAMETER_TYPED_DEFAULT,
+    ],
+    "diagnostics: {:#?}",
+    analysis.diagnostics()
+  );
 }

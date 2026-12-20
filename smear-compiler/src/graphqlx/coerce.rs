@@ -6690,6 +6690,18 @@ impl<'p> Coercion<'_, 'p, '_> {
     )
   }
 
+  /// If `node` (a literal kept verbatim for a custom scalar) sits inside a `const { … }` block or
+  /// contains a nested `const { … }` block, returns the node index at which `invalid-operand`
+  /// (`Why::BlockForKept`) is reported (S5, DC36).
+  #[inline]
+  pub(super) fn kept_block_node(&self, node: u32) -> Option<u32> {
+    if self.raw.in_block(node) {
+      return Some(node);
+    }
+    let after = self.raw.nodes.get(node as usize)?.after;
+    self.raw.first_block_in(node, after)
+  }
+
   /// Makes `id`, the row of `node`, of `tree`, what `base` takes of it. Answers its identity, when
   /// it has one. With no `id` it reads the node exactly so, through the same kept reads, and writes
   /// no row: what does not fit is told by what tells it where the node is written.
@@ -6707,14 +6719,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     let refused = move |why: Why| Refused { node, why };
     match (base, kind) {
       (Base::Kept, _) => {
-        if self.raw.in_block(node) {
-          return Err(refused(Why::BlockForKept));
-        }
-        if let Some(after) = self.raw.nodes.get(node as usize).map(|r| r.after)
-          && let Some(nested) = self.raw.first_block_in(node, after)
-        {
+        if let Some(block_node) = self.kept_block_node(node) {
           return Err(Refused {
-            node: nested,
+            node: block_node,
             why: Why::BlockForKept,
           });
         }
