@@ -1309,7 +1309,7 @@ fn extern_collection_kept_literal_constant_copies_at_own_type_only() {
      input Box<T> {{ x: T }}\n\
      const BOX1: Box<IndexSet<i32>> = {{ x: A }}\n\
      const BOX2: Box<IndexSet<i32>!> = BOX1\n\
-     input G<T> {{ x: T = A }}\n\
+     input G<T = IndexSet<i32>> {{ x: T = A }}\n\
      type Query {{ ok(g: G<IndexSet<i32>>): Int }}\n"
   );
   let r = analyze_with_opts(&ok, &Limits::new(), &opts);
@@ -1374,7 +1374,9 @@ fn extern_collection_kept_literal_constant_copies_at_own_type_only() {
       COLLECTION,
     ),
     (
-      format!("{decls}input G<T> {{ x: T = A }}\ntype Query {{ ok(g: G<IndexSet<i64>>): Int }}\n"),
+      format!(
+        "{decls}input G<T = IndexSet<i32>> {{ x: T = A }}\ntype Query {{ ok(g: G<IndexSet<i64>>): Int }}\n"
+      ),
       DEFAULT,
     ),
   ] {

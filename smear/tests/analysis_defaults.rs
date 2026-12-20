@@ -2051,14 +2051,10 @@ fn d9_misfit_and_missing_default_under_default_type_arguments() {
     type Query { ok: i32 }
   "#;
   let analysis = analyze_text(bad_iface_obj_missing);
-  assert_eq!(codes(&analysis), [MISSING_DEFAULT, MISSING_DEFAULT]);
+  // Concrete typed object `const { A {} }` is D10-exempt at `I<T>`, so it is judged once at the
+  // written `I<id>` occurrence in `implements I<id>` (§4.5:864, §4.5:866).
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
   let diag = reported(&analysis)[0];
-  assert!(
-    diag
-      .to_string()
-      .contains("under the default type arguments"),
-    "got: {diag}"
-  );
   assert!(has_label(diag, "this field has no default"));
 
   let bad_generic_iface_obj_missing = r#"
@@ -2178,11 +2174,14 @@ fn generic_default_uncached_expression_copy_respects_step_budget() {
     &Limits::new().with_max_expression_steps(1),
     &Options::new(),
   );
-  assert_eq!(codes(&tight), [RESOURCE_LIMIT]);
+  // With budget 1: D9 spends step 1 (uncached), then both the omitted-field fill and the written
+  // `A<bool>` instantiation check report `resource-limit` cleanly without a paid/copied mismatch.
+  assert_eq!(codes(&tight), [RESOURCE_LIMIT, RESOURCE_LIMIT]);
 
+  // 3 steps cover D9 (1) + fill/copy (1, cached) + written instantiation check (1).
   let enough = analyze_with_opts(
     text,
-    &Limits::new().with_max_expression_steps(2),
+    &Limits::new().with_max_expression_steps(3),
     &Options::new(),
   );
   assert!(enough.is_ok(), "{:?}", enough.diagnostics());
@@ -2225,7 +2224,12 @@ fn interface_default_cycle_through_list_field_has_no_default() {
     "#,
   ] {
     let analysis = analyze_text(text);
-    assert_eq!(codes(&analysis), [MISSING_DEFAULT], "{text}");
+    // Both `A.xs = A` and `Query.a = {}` are written defaults that need an unavailable default.
+    assert_eq!(
+      codes(&analysis),
+      [MISSING_DEFAULT, MISSING_DEFAULT],
+      "{text}"
+    );
     let model = analysis.model();
     assert!(
       !model.ty(field_ty(model, "Query", "a")).has_default(),
@@ -2333,7 +2337,7 @@ fn derived_instantiation_through_open_typed_default() {
     interface I { x: i32 }
     type Node<U = i32> implements I {
       x: i32
-      next: I = Node<[U]> { x: 1 }
+      next: I = Node<[U]> { x: 1, next: null }
     }
     type Query {
       n: Node<i32>
@@ -2431,7 +2435,7 @@ fn nested_typed_ascription_and_expression_operand_validate_types_without_orphans
 
   let bound_text = r#"
     interface M {}
-    type Checked<T> where T: M = i32
+    type Checked<T> = i32 where T: M
     type Query {
       a: i32 = i32(Checked<bool>(1))
       b: i32 = const { i32(Checked<bool>(1)) + 2 }
@@ -2608,7 +2612,7 @@ fn bytes_list_resolves_open_typed_element_and_expression_under_env() {
 
   let bad_bytes_typed = r#"
     interface M {}
-    type ByteChecked<T> where T: M = u8
+    type ByteChecked<T> = u8 where T: M
     type Query {
       a: bytes = [u8<i32>(1)]
       b: bytes = [ByteChecked<bool>(1)]
@@ -2621,9 +2625,9 @@ fn bytes_list_resolves_open_typed_element_and_expression_under_env() {
 #[test]
 fn typed_custom_scalar_object_rejects_nested_const_block() {
   let text = r#"
-    scalar Json = Json { x: const { 1 + 2 } }
+    scalar Json = Json({ x: const { 1 + 2 } })
     const J: Json = { a: 1 }
-    const BAD_CONST: Json = Json { x: const { 1 + 2 } }
+    const BAD_CONST: Json = Json({ x: const { 1 + 2 } })
     input Holder<T = Json> {
       v: T = Json { x: const { 1 + 2 } }
     }
@@ -2681,16 +2685,19 @@ fn d10_exempts_concrete_interface_implementor_typed_heads_and_checks_instantiati
   let analysis = analyze_text(ok_text);
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
 
-  // Incompatible closed instantiation must still be rejected at the instantiation site.
+  // Incompatible closed instantiation must still be rejected at each instantiation site.
   let bad_inst = r#"
     interface I<T> { n: T }
     type A implements I<i32> { n: i32 }
-    type W<T> {
+    type W1<T> {
       ascribed: I<T> = A({ n: 1 })
+    }
+    type W2<T> {
       typed_obj: I<T> = A { n: 1 }
     }
     type Query {
-      w: W<bool>
+      w1: W1<bool>
+      w2: W2<bool>
     }
   "#;
   let analysis = analyze_text(bad_inst);

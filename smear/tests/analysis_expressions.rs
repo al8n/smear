@@ -1944,7 +1944,7 @@ fn generic_instantiation_judgment_does_not_bloat_model_magnitudes() {
   let payload = "a".repeat(1024);
   let mut src = format!(
     "const BIG_STR: String = \"{payload}\"\n\
-     input Inner<A, B, C, D> {{\n\
+     input Inner<A = bytes, B = bytes, C = bytes, D = bytes> {{\n\
        plain: A = \"{payload}\"\n\
        prefixed: B = const {{ b\"{payload}\" }}\n\
        expr_bytes: C = [const {{ 1 + 2 }}, const {{ 3 + 4 }}]\n\
