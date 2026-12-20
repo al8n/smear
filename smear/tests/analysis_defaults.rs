@@ -34,8 +34,12 @@ const UNKNOWN_ITEM: &str = DiagnosticKind::UnknownItem.code().as_str();
 const WIDTH_OVERFLOW: &str = DiagnosticKind::WidthOverflow.code().as_str();
 const ARITHMETIC_OVERFLOW: &str = DiagnosticKind::ArithmeticOverflow.code().as_str();
 const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
+const INVALID_CONSTANT: &str = DiagnosticKind::InvalidConstantValue.code().as_str();
 const CONSTANT_CYCLE: &str = DiagnosticKind::ConstantCycle.code().as_str();
 const SHADOWED_PRIMITIVE: &str = DiagnosticKind::ShadowedPrimitive.code().as_str();
+const RESOURCE_LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
+const GENERIC_ARITY: &str = DiagnosticKind::GenericArity.code().as_str();
+const UNSATISFIED_BOUND: &str = DiagnosticKind::UnsatisfiedBound.code().as_str();
 
 fn analyze_text(text: &str) -> Analysis {
   analyze_with_opts(text, &Limits::new(), &Options::new())
@@ -1613,6 +1617,7 @@ fn both_parser_layers_produce_identical_models_and_diagnostics() {
     "type User { id: id! name: string! }\ntype Box<T> { v: T! = {} }\ntype Query { b: Box<User> }\n",
     "scalar Tags<T> @set = set!{}\nscalar Dict<K, V> @map = map!{}\nscalar Meters<T> = 0\ntype Bag<T> { xs: [T] = []  nested: [[T]] = [[]]  s: Tags<T> = set!{}  m: Dict<string, T> = map!{}  blk: [T] = const { [] } }\ntype Range<T = string> { max: T = 10 }\ninterface GI<T> { x: T! } = A\ntype A implements GI<i32> { x: i32! = 0 }\ntype Query { b: Bag<i32>  m: Meters<string>  r: Range<i32> }\n",
     "type A { x: i32! }\nunion U = A\ntype Query { u: U = A }\n",
+    "type Strict = i32!\ninput Pick @oneOf { n: i32 }\ninput Blob<T = u8> { tag: T  a: bytes = [T(1)]  b: bytes = const { [T(1) + 1] } }\ntype Query { ok: i32 = Strict(42)  bad: i32 = Strict(i32(null))  p(x: Pick = { n: i32(null) }): i32  g(b: Blob<u8> = {}): i32 }\n",
   ] {
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
       .with_files([SourceFile::new("schema.graphqlx", text)]);
@@ -2152,4 +2157,468 @@ fn non_recursive_2_pow_17_operator_chain_under_type_parameter_all_modes() {
       .join()
       .expect("2 MiB thread panicked or overflowed stack");
   }
+}
+
+// -----------------------------------------------------------------------------------------------
+// 13. Edge-case coverage: count caching, lists, open typed forms, @oneOf, nullness, and budgets
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn generic_default_uncached_expression_copy_respects_step_budget() {
+  let text = r#"
+    input A<T = bool> {
+      x: T = const { !false }
+    }
+    type Query {
+      f(a: A<bool> = {}): i32
+    }
+  "#;
+  let tight = analyze_with_opts(
+    text,
+    &Limits::new().with_max_expression_steps(1),
+    &Options::new(),
+  );
+  assert_eq!(codes(&tight), [RESOURCE_LIMIT]);
+
+  let enough = analyze_with_opts(
+    text,
+    &Limits::new().with_max_expression_steps(2),
+    &Options::new(),
+  );
+  assert!(enough.is_ok(), "{:?}", enough.diagnostics());
+  let model = enough.model();
+  let arg = model
+    .member(field_of(model, "Query", "f"))
+    .arguments()
+    .into_iter()
+    .next()
+    .expect("f.a");
+  let root = model.member(arg).default().expect("a default");
+  let ValueKind::Object(entries) = model.value(root).kind() else {
+    panic!("expected copied object");
+  };
+  assert_eq!(entries.len(), 1);
+  assert_eq!(
+    model.value(entries[0].value()).kind(),
+    ValueKind::Bool(true)
+  );
+}
+
+#[test]
+fn interface_default_cycle_through_list_field_has_no_default() {
+  for text in [
+    r#"
+      interface I { x: i32 }
+      type A implements I {
+        x: i32
+        xs: [I!]! = A
+      }
+      type Query { a: A! = {} }
+    "#,
+    r#"
+      interface I { x: i32 }
+      type A implements I {
+        x: i32
+        xs: [[I!]!]! = A
+      }
+      type Query { a: A! = {} }
+    "#,
+  ] {
+    let analysis = analyze_text(text);
+    assert_eq!(codes(&analysis), [MISSING_DEFAULT], "{text}");
+    let model = analysis.model();
+    assert!(
+      !model.ty(field_ty(model, "Query", "a")).has_default(),
+      "{text}"
+    );
+    assert!(
+      !model.ty(field_ty(model, "A", "xs")).has_default(),
+      "{text}"
+    );
+  }
+}
+
+#[test]
+fn closed_field_with_open_typed_default_is_judged_on_fill() {
+  let bad_input = r#"
+    input Box<T = i32> {
+      t: T
+      x: i32 = T(1)
+    }
+    type Query {
+      f(b: Box<bool> = {}): i32
+    }
+  "#;
+  let analysis = analyze_text(bad_input);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+
+  let bad_directive = r#"
+    directive @d<T = i32>(t: T, x: i32 = T(1)) on OBJECT
+    type Query @d<bool>(t: true) { ok: i32 }
+  "#;
+  let analysis = analyze_text(bad_directive);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+
+  let ok_input = r#"
+    input Box<T = i32> {
+      t: T
+      x: i32 = T(1)
+    }
+    type Query {
+      f(b: Box<i32> = {}): i32
+    }
+  "#;
+  let analysis = analyze_text(ok_input);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+}
+
+#[test]
+fn constant_cycle_through_generic_typed_object_default_env() {
+  let forward = r#"
+    input Wrap<T = i32> {
+      c: Child<T> = Child<T> { back: ROOT }
+    }
+    input Child<U> {
+      v: U
+      back: Wrap<i32>
+    }
+    const ROOT: Wrap<i32> = {}
+    type Query { ok: i32 }
+  "#;
+  let reversed = r#"
+    const ROOT: Wrap<i32> = {}
+    input Child<U> {
+      v: U
+      back: Wrap<i32>
+    }
+    input Wrap<T = i32> {
+      c: Child<T> = Child<T> { back: ROOT }
+    }
+    type Query { ok: i32 }
+  "#;
+  for text in [forward, reversed] {
+    let analysis = analyze_text(text);
+    assert_eq!(codes(&analysis), [CONSTANT_CYCLE], "{text}");
+  }
+}
+
+#[test]
+fn derived_instantiation_through_open_typed_default() {
+  let text = r#"
+    interface I { x: i32 }
+    type Impl<U = i32> implements I {
+      x: i32
+      value: U = 1
+    }
+    type Holder<T = i32> {
+      t: T
+      i: I = Impl<T> { x: 1 }
+    }
+    type Query {
+      h: Holder<bool>
+    }
+  "#;
+  let analysis = analyze_text(text);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+  let diag = reported(&analysis)[0];
+  let schema = schema_file(&analysis);
+  assert_eq!(diag.primary(), after(schema, text, "h: ", "Holder<bool>"));
+  assert!(
+    has_label(diag, "this derives that instantiation"),
+    "got: {diag}"
+  );
+
+  // Growth through a typed default must be detected and bounded instead of looping.
+  let growing = r#"
+    interface I { x: i32 }
+    type Node<U = i32> implements I {
+      x: i32
+      next: I = Node<[U]> { x: 1 }
+    }
+    type Query {
+      n: Node<i32>
+    }
+  "#;
+  let analysis = analyze_text(growing);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+}
+
+#[test]
+fn constant_graph_charges_omitted_input_object_defaults() {
+  let text = r#"
+    input Big {
+      a: i32 = 1
+      b: i32 = 2
+      c: i32 = 3
+      d: i32 = 4
+      e: i32 = 5
+    }
+    const K: [Big] = [Big {}, Big {}, Big {}, Big {}]
+    type Query { ok: i32 }
+  "#;
+  let tight = analyze_with_opts(
+    text,
+    &Limits::new().with_max_value_steps(3),
+    &Options::new(),
+  );
+  assert!(
+    codes(&tight).contains(&RESOURCE_LIMIT),
+    "got: {:?}",
+    codes(&tight)
+  );
+
+  let ok = analyze_text(text);
+  assert!(ok.is_ok(), "{:?}", ok.diagnostics());
+}
+
+#[test]
+fn one_of_rejects_null_through_typed_block_and_constant() {
+  let text = r#"
+    const NULL_I32: i32 = null
+    input Pick @oneOf { n: i32 }
+    const BAD_PICK: Pick = { n: i32(null) }
+    const COPY_PICK: Pick = BAD_PICK
+    type Query {
+      a(p: Pick = { n: i32(null) }): i32
+      b(p: Pick = { n: const { i32(null) } }): i32
+      c(p: Pick = { n: NULL_I32 }): i32
+    }
+  "#;
+  let analysis = analyze_text(text);
+  assert_eq!(
+    codes(&analysis),
+    [
+      INVALID_CONSTANT,
+      INVALID_DEFAULT,
+      INVALID_DEFAULT,
+      INVALID_DEFAULT,
+    ]
+  );
+
+  let generic_one_of = r#"
+    input GenPick<T = i32> @oneOf { n: T }
+    input Holder<T = i32> { p: GenPick<T> = { n: T(null) } }
+    type Query { h(x: Holder<i32>): i32 }
+  "#;
+  let analysis = analyze_text(generic_one_of);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT, INVALID_DEFAULT]);
+}
+
+#[test]
+fn has_default_propagates_value_steps_limit_instead_of_false() {
+  let text = r#"
+    type Box<T> { x: T! }
+    type Query { b: Box<i32>! }
+  "#;
+  let analysis = analyze_with_opts(
+    text,
+    &Limits::new().with_max_value_steps(0),
+    &Options::new(),
+  );
+  assert_eq!(codes(&analysis), [RESOURCE_LIMIT]);
+}
+
+#[test]
+fn nested_typed_ascription_and_expression_operand_validate_types_without_orphans() {
+  let arity_text = r#"
+    type Query {
+      a: i32 = i32(i32<u8>(1))
+      b: i32 = const { i32<u8>(1) + 2 }
+    }
+  "#;
+  let analysis = analyze_text(arity_text);
+  assert_eq!(codes(&analysis), [GENERIC_ARITY, GENERIC_ARITY]);
+
+  let bound_text = r#"
+    interface M {}
+    type Checked<T> where T: M = i32
+    type Query {
+      a: i32 = i32(Checked<bool>(1))
+      b: i32 = const { i32(Checked<bool>(1)) + 2 }
+    }
+  "#;
+  let analysis = analyze_text(bound_text);
+  assert_eq!(codes(&analysis), [UNSATISFIED_BOUND, UNSATISFIED_BOUND]);
+
+  #[cfg(feature = "test-support")]
+  {
+    use smear::analysis::graphqlx::{TypeExprId, test_support};
+
+    struct CountTypeExprs(u32);
+    impl Visitor for CountTypeExprs {
+      fn type_expr(&mut self, _cx: &mut Cx<'_>, _ty: TypeExprId) {
+        self.0 += 1;
+      }
+    }
+    let mut visitor = CountTypeExprs(0);
+    let _ = visit(
+      analysis.model(),
+      analysis.sources(),
+      Packages::All,
+      &mut visitor,
+    );
+    let counts = test_support::counts(analysis.model());
+    assert_eq!(
+      visitor.0, counts.type_exprs,
+      "unretained typed-form judging must leave zero orphan TypeExprRows"
+    );
+  }
+}
+
+#[test]
+fn non_null_alias_ascription_forbids_null_and_preserves_expected_ty() {
+  let text = r#"
+    type Strict = i32!
+    const NULL_I32: i32 = null
+    const BAD_CONST: i32 = Strict(i32(null))
+    type Query {
+      a: i32 = Strict(null)
+      b: i32 = Strict(i32(null))
+      c: i32 = Strict(NULL_I32)
+      ok: i32 = Strict(42)
+    }
+  "#;
+  let analysis = analyze_text(text);
+  assert_eq!(
+    codes(&analysis),
+    [
+      INVALID_CONSTANT,
+      INVALID_DEFAULT,
+      INVALID_DEFAULT,
+      INVALID_DEFAULT,
+    ]
+  );
+  let model = analysis.model();
+  let ok_val = model
+    .member(field_of(model, "Query", "ok"))
+    .default()
+    .expect("Query.ok default");
+  let value = model.value(ok_val);
+  assert!(
+    !model.ty(value.ty()).non_null(),
+    "expected Value::ty() to stay nullable i32"
+  );
+  let typed = value.typed().expect("Strict ascription recorded");
+  assert!(
+    model.ty(model.type_expr(typed).ty()).non_null(),
+    "Strict alias ascription itself is non-null"
+  );
+
+  let generic = r#"
+    type Strict = i32!
+    input Wrap<T = i32> { v: T = Strict(i32(null)) }
+    type Query { w(x: Wrap<i32>): i32 }
+  "#;
+  let analysis = analyze_text(generic);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT, INVALID_DEFAULT]);
+}
+
+#[test]
+fn interface_typed_object_variant_charges_synthetic_row_against_max_values() {
+  let text = r#"
+    interface I { x: i32 } = const { A {} }
+    type A implements I { x: i32 }
+    type Query { ok: i32 }
+  "#;
+  let tight = analyze_with_opts(text, &Limits::new().with_max_values(1), &Options::new());
+  assert_eq!(codes(&tight), [RESOURCE_LIMIT]);
+  #[cfg(feature = "test-support")]
+  {
+    use smear::analysis::graphqlx::test_support;
+    let empty: Package<&str> = Package::new("app", Layout::Flat, Tier::Std);
+    let library =
+      test_support::counts(analyze(&empty, &[], &Limits::new(), &Options::new()).model()).values;
+    let made = test_support::counts(tight.model())
+      .values
+      .saturating_sub(library);
+    assert!(
+      made <= 1,
+      "expected <= 1 user value row under max_values=1, got {made}"
+    );
+  }
+
+  let enough = analyze_with_opts(text, &Limits::new().with_max_values(2), &Options::new());
+  assert!(enough.is_ok(), "{:?}", enough.diagnostics());
+}
+
+#[test]
+fn bytes_list_resolves_open_typed_element_and_expression_under_env() {
+  let open_field = r#"
+    input Blob<B = bytes, T = u8> {
+      tag: T
+      a: B = [T(1)]
+      b: B = const { [T(1) + 1] }
+    }
+    type Query {
+      ok(x: Blob<bytes, u8> = {}): i32
+      bad(x: Blob<bytes, i32>): i32
+    }
+  "#;
+  let analysis = analyze_text(open_field);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+  let model = analysis.model();
+  let ok_arg = model
+    .member(field_of(model, "Query", "ok"))
+    .arguments()
+    .into_iter()
+    .next()
+    .expect("ok.x");
+  let ok_root = model.member(ok_arg).default().expect("ok.x default");
+  let ValueKind::Object(entries) = model.value(ok_root).kind() else {
+    panic!("expected copied Blob object");
+  };
+  assert_eq!(entries.len(), 2);
+  assert_eq!(
+    model.value(entries[0].value()).kind(),
+    ValueKind::Bytes(&[1])
+  );
+  assert_eq!(
+    model.value(entries[1].value()).kind(),
+    ValueKind::Bytes(&[2])
+  );
+
+  let closed_field = r#"
+    input ClosedBlob<T = u8> {
+      tag: T
+      a: bytes = [T(1)]
+      b: bytes = const { [T(1) + 1] }
+    }
+    type Query {
+      ok(x: ClosedBlob<u8> = {}): i32
+      bad(x: ClosedBlob<i32>): i32
+    }
+  "#;
+  let analysis = analyze_text(closed_field);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+  let model = analysis.model();
+  let ok_arg = model
+    .member(field_of(model, "Query", "ok"))
+    .arguments()
+    .into_iter()
+    .next()
+    .expect("ok.x");
+  let ok_root = model.member(ok_arg).default().expect("ok.x default");
+  let ValueKind::Object(entries) = model.value(ok_root).kind() else {
+    panic!("expected copied ClosedBlob object");
+  };
+  assert_eq!(entries.len(), 2);
+  assert_eq!(
+    model.value(entries[0].value()).kind(),
+    ValueKind::Bytes(&[1])
+  );
+  assert_eq!(
+    model.value(entries[1].value()).kind(),
+    ValueKind::Bytes(&[2])
+  );
+
+  let bad_bytes_typed = r#"
+    interface M {}
+    type ByteChecked<T> where T: M = u8
+    type Query {
+      a: bytes = [u8<i32>(1)]
+      b: bytes = [ByteChecked<bool>(1)]
+    }
+  "#;
+  let analysis = analyze_text(bad_bytes_typed);
+  assert_eq!(codes(&analysis), [GENERIC_ARITY, UNSATISFIED_BOUND]);
 }

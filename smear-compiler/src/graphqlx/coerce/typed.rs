@@ -21,7 +21,8 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Base, CloseVariantTask, Coercion, Count, Making, Mode, Refused, Site, Task, Why,
+  Base, CloseVariantTask, Coercion, Count, Making, Mode, NodeCount, NullForbid, Refused, Site,
+  Task, Why,
   defaults::{DefaultNode, MissingDefaultHit},
   unbuilt_count,
 };
@@ -355,8 +356,35 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     dc26_root_help: Option<&str>,
   ) -> Option<(TypeExprId, Option<TyId>)> {
+    let (te, ty) = self.materialize_raw_type_inner(root_rt, tree, dc26_root_help, true)?;
+    Some((te?, ty))
+  }
+
+  /// Resolves, types, and judges bounds on `root_rt` through the full instantiation path,
+  /// reporting any resolution, arity, alias-cycle, bound, or resource diagnostic and recording
+  /// closed generic instantiations, then rewinds the temporary `TypeExprRow`s so no orphan rows
+  /// remain in the finished model.
+  pub(super) fn judge_raw_type_unretained(
+    &mut self,
+    root_rt: u32,
+    tree: RawTree,
+    dc26_root_help: Option<&str>,
+  ) -> Option<TyId> {
+    self
+      .materialize_raw_type_inner(root_rt, tree, dc26_root_help, false)
+      .and_then(|(_, ty)| ty)
+  }
+
+  fn materialize_raw_type_inner(
+    &mut self,
+    root_rt: u32,
+    tree: RawTree,
+    dc26_root_help: Option<&str>,
+    keep: bool,
+  ) -> Option<(Option<TypeExprId>, Option<TyId>)> {
     let root_raw = self.raw.raw_types.get(root_rt as usize).copied()?;
     let root_after = root_raw.after;
+    let mark = (!keep).then(|| self.builder.mark_type_exprs());
     let start = self.builder.type_expr_count();
 
     // Pass 1: push every `TypeExprRow` in flat pre-order and resolve its path.
@@ -468,11 +496,79 @@ impl Coercion<'_, '_, '_> {
       })
       .flatten();
     self.record_written_range(start, end);
+    if !keep {
+      self.record_unretained_instantiations(start, end);
+    }
+    if let Some(mark) = mark {
+      self.builder.rewind_type_exprs(mark);
+    }
     self.raw_type_tys.insert(root_rt, root_ty);
     if root_ty.is_some_and(|t| !self.builder.ty_closed(t)) {
       self.tree_saw_open_typed = true;
     }
-    Some((TypeExprId::new(start), root_ty))
+    Some((keep.then(|| TypeExprId::new(start)), root_ty))
+  }
+
+  /// Records closed generic instantiations inside a temporary `start..end` `TypeExpr` range into
+  /// `self.bare_instantiations` before rewinding the temporary rows, so post-walk instantiation
+  /// and derived checks still judge them.
+  fn record_unretained_instantiations(&mut self, start: u32, end: u32) {
+    let mut stack: Vec<TyId> = Vec::new();
+    let mut seen: BTreeSet<TyId> = BTreeSet::new();
+    for index in start..end {
+      let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
+        continue;
+      };
+      let Some(ty) = occurrence.ty else {
+        continue;
+      };
+      let at = occurrence.location;
+      if at.source() < self.supplied {
+        continue;
+      }
+      match occurrence.written {
+        Written::Named(def) => {
+          if self.builder.ty_closed(ty)
+            && self.builder.type_param_count(def) > 0
+            && self.is_named(ty, def)
+          {
+            let nullable = self.nullable(ty, def);
+            self.bare_instantiations.push((at, def, nullable));
+          }
+        }
+        Written::Alias(_) => {
+          stack.clear();
+          seen.clear();
+          if seen.insert(ty) {
+            stack.push(ty);
+          }
+          while let Some(current) = stack.pop() {
+            match self.builder.ty_shape(current) {
+              Some(Shape::Named(def)) => {
+                if self.builder.type_param_count(def) > 0 {
+                  if self.builder.ty_closed(current) {
+                    let nullable = self.nullable(current, def);
+                    self.bare_instantiations.push((at, def, nullable));
+                  }
+                  for &arg in self.builder.ty_args(current) {
+                    if seen.insert(arg) {
+                      stack.push(arg);
+                    }
+                  }
+                }
+              }
+              Some(Shape::List(element)) => {
+                if seen.insert(element) {
+                  stack.push(element);
+                }
+              }
+              Some(Shape::Param(_) | Shape::Unresolved) | None => {}
+            }
+          }
+        }
+        Written::Param(_) | Written::List(_) | Written::Unresolved => {}
+      }
+    }
   }
 
   /// Resolves a `RawPath` in `Wanted::Type` / `Position::Type`, reporting any resolution failure
@@ -520,24 +616,10 @@ impl Coercion<'_, '_, '_> {
     )
   }
 
-  /// Reports any resolution errors in the `RawType` subtree `root_rt` without materializing any
-  /// `TypeExprRow` (used for nested typed forms on an already-typed `ValueRow`, or failing
-  /// expression typed operands).
+  /// Reports any resolution, arity, alias-cycle, bound, or resource errors in the `RawType`
+  /// subtree `root_rt` without retaining any `TypeExprRow` in the finished model.
   pub(super) fn report_raw_type_errors(&mut self, root_rt: u32, tree: RawTree) {
-    let Some(root_raw) = self.raw.raw_types.get(root_rt as usize).copied() else {
-      return;
-    };
-    for rt in root_rt..root_raw.after {
-      let Some(raw_ty) = self.raw.raw_types.get(rt as usize).copied() else {
-        break;
-      };
-      if let RawTypeKind::Path(path_row) = raw_ty.kind
-        && let Some(path) = self.raw.paths.get(path_row as usize).copied()
-        && path.written.is_some()
-      {
-        let _ = self.resolve_raw_type_path_report(path, tree, None);
-      }
-    }
+    let _ = self.judge_raw_type_unretained(root_rt, tree, None);
   }
 
   /// Silently computes and caches the un-substituted `TyId` of `root_rt` in `self.raw_type_tys`,
@@ -942,6 +1024,7 @@ impl Coercion<'_, '_, '_> {
       env,
       typed: outer_typed,
       typed_span,
+      null_forbid,
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
@@ -1043,6 +1126,7 @@ impl Coercion<'_, '_, '_> {
             env,
             typed: None,
             typed_span: None,
+            null_forbid: NullForbid::Allow,
           }));
         }
         return;
@@ -1090,6 +1174,9 @@ impl Coercion<'_, '_, '_> {
     };
 
     if !self.builder.ty_closed(t_ty) {
+      if mode.written() && outer_typed.is_some() {
+        let _ = self.judge_raw_type_unretained(raw_type, tree, None);
+      }
       self.tree_saw_open_typed = true;
       let id = self.push(at, mode, node);
       self.builder.set_value_ty(id, expected_ty);
@@ -1102,24 +1189,15 @@ impl Coercion<'_, '_, '_> {
 
     // Case 1: exact ascription (`T == E`, ignoring outermost `!`).
     if self.same_nullable(t_ty, expected_ty) {
-      // If `T` is non-null (from a non-null type alias) and inner is `null`, refuse it.
-      if self.builder.ty_non_null(t_ty) && matches!(self.kind(inner), RawKind::Null) {
-        let id = self.push(at, mode, node);
-        self.builder.set_value_ty(id, expected_ty);
-        if let Some(te) = row_te {
-          self.builder.set_value_typed(id, te);
-        }
-        self.refuse(
-          Refused {
-            node: inner,
-            why: Why::Null,
-          },
-          tree,
-          Some(expected_ty),
-          mode,
-        );
-        return;
+      if mode.written() && outer_typed.is_some() {
+        let _ = self.judge_raw_type_unretained(raw_type, tree, None);
       }
+      let next_forbid =
+        if self.builder.ty_non_null(t_ty) && matches!(null_forbid, NullForbid::Allow) {
+          NullForbid::NonNull
+        } else {
+          null_forbid
+        };
       self.stack.push(Task::Make(Making {
         node: inner,
         ty: Some(expected_ty),
@@ -1128,6 +1206,7 @@ impl Coercion<'_, '_, '_> {
         env,
         typed: row_te,
         typed_span: Some(span),
+        null_forbid: next_forbid,
       }));
       return;
     }
@@ -1166,8 +1245,12 @@ impl Coercion<'_, '_, '_> {
           env,
           typed: inner_te,
           typed_span: None,
+          null_forbid: NullForbid::Allow,
         }));
         return;
+      }
+      if mode.written() && outer_typed.is_some() {
+        let _ = self.judge_raw_type_unretained(raw_type, tree, None);
       }
       let id = self.push(at, mode, node);
       self.builder.set_value_ty(id, expected_ty);
@@ -1181,6 +1264,9 @@ impl Coercion<'_, '_, '_> {
     }
 
     // Case 3: type mismatch — typed forms are ascriptions, never conversions (gate S2).
+    if mode.written() && outer_typed.is_some() {
+      let _ = self.judge_raw_type_unretained(raw_type, tree, None);
+    }
     let id = self.push(at, mode, node);
     self.builder.set_value_ty(id, expected_ty);
     if let Some(te) = row_te {
@@ -1201,6 +1287,7 @@ impl Coercion<'_, '_, '_> {
       env,
       typed: outer_typed,
       typed_span,
+      null_forbid: _,
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
@@ -1309,6 +1396,7 @@ impl Coercion<'_, '_, '_> {
             env,
             typed: None,
             typed_span: None,
+            null_forbid: NullForbid::Allow,
           }));
         }
         return;
@@ -1317,12 +1405,15 @@ impl Coercion<'_, '_, '_> {
 
     // DC26 head probe when written: constants and modules report site's code with no `TypeExprRow`;
     // unresolved heads report via resolver with DC26 help (including enum-value hint).
-    if mode.written() && outer_typed.is_none() {
+    if mode.written() {
       let probe = self.probe_typed_object_head(raw_type, tree);
       match probe {
         HeadProbe::Constant | HeadProbe::Module => {
           let id = self.push(at, mode, node);
           self.builder.set_value_ty(id, expected_ty);
+          if let Some(te) = outer_typed {
+            self.builder.set_value_typed(id, te);
+          }
           let help = self.dc26_help(raw_type, tree, Some(expected_ty), &probe);
           let head_text = self
             .raw
@@ -1351,9 +1442,14 @@ impl Coercion<'_, '_, '_> {
         }
         HeadProbe::Unresolved => {
           let help = self.dc26_help(raw_type, tree, Some(expected_ty), &probe);
-          let te = self
-            .materialize_raw_type(raw_type, tree, Some(&help))
-            .map(|(te, _)| te);
+          let te = if outer_typed.is_none() {
+            self
+              .materialize_raw_type(raw_type, tree, Some(&help))
+              .map(|(te, _)| te)
+          } else {
+            let _ = self.judge_raw_type_unretained(raw_type, tree, Some(&help));
+            outer_typed
+          };
           let id = self.push(at, mode, node);
           self.builder.set_value_ty(id, expected_ty);
           if let Some(te) = te {
@@ -1406,6 +1502,9 @@ impl Coercion<'_, '_, '_> {
     };
 
     if !self.builder.ty_closed(t_ty) {
+      if mode.written() && outer_typed.is_some() {
+        let _ = self.judge_raw_type_unretained(raw_type, tree, None);
+      }
       self.tree_saw_open_typed = true;
       let id = self.push(at, mode, node);
       self.builder.set_value_ty(id, expected_ty);
@@ -1418,6 +1517,9 @@ impl Coercion<'_, '_, '_> {
 
     // Case 1: exact ascription (`T == E`, ignoring outermost `!`).
     if self.same_nullable(t_ty, expected_ty) {
+      if mode.written() && outer_typed.is_some() {
+        let _ = self.judge_raw_type_unretained(raw_type, tree, None);
+      }
       let id = self.push(at, mode, node);
       self.builder.set_value_ty(id, expected_ty);
       if let Some(te) = row_te {
@@ -1436,6 +1538,7 @@ impl Coercion<'_, '_, '_> {
                 env,
                 typed: None,
                 typed_span: None,
+                null_forbid: NullForbid::Allow,
               },
               obj_def,
               first,
@@ -1486,6 +1589,17 @@ impl Coercion<'_, '_, '_> {
         if let Some(te) = row_te {
           self.builder.set_value_typed(variant_id, te);
         }
+        // Lowering charged 1 node for `Impl { … }`; reserve the extra synthetic inner row in
+        // `Mode::Written` when no enclosing `Typed` wrapper already paid for a node (§3.14).
+        let paid = if mode.written() && outer_typed.is_none() && source >= self.supplied {
+          self.charge_rows(1)
+        } else {
+          Ok(())
+        };
+        if let Err(budget) = paid {
+          self.variant_limit(at, budget);
+          return;
+        }
         let inner_te = if outer_typed.is_some() && mode.written() {
           self
             .materialize_raw_type(raw_type, tree, None)
@@ -1514,11 +1628,15 @@ impl Coercion<'_, '_, '_> {
             env,
             typed: None,
             typed_span: None,
+            null_forbid: NullForbid::Allow,
           },
           obj_def,
           first,
         );
         return;
+      }
+      if mode.written() && outer_typed.is_some() {
+        let _ = self.judge_raw_type_unretained(raw_type, tree, None);
       }
       let id = self.push(at, mode, node);
       self.builder.set_value_ty(id, expected_ty);
@@ -1532,6 +1650,9 @@ impl Coercion<'_, '_, '_> {
     }
 
     // Case 3: type mismatch — typed forms are ascriptions, never conversions (gate S2).
+    if mode.written() && outer_typed.is_some() {
+      let _ = self.judge_raw_type_unretained(raw_type, tree, None);
+    }
     let id = self.push(at, mode, node);
     self.builder.set_value_ty(id, expected_ty);
     if let Some(te) = row_te {
@@ -1543,20 +1664,21 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Counts and judges `RawKind::Typed(raw_type)` inside `count_node()` (before adding any rows).
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "count_node helper needs node, raw_type, expected type, slot, charged, judged, and leans flags"
-  )]
   pub(super) fn count_typed(
     &mut self,
-    node: u32,
+    nc: NodeCount,
     raw_type: u32,
-    ty: Option<TyId>,
-    slot: Option<u32>,
     charged: bool,
     judged: bool,
     leans: bool,
   ) -> Result<(), Count> {
+    let NodeCount {
+      node,
+      ty,
+      slot,
+      forbid_null,
+      ..
+    } = nc;
     let Some(frame) = self.frames.last().copied() else {
       return Ok(());
     };
@@ -1591,11 +1713,12 @@ impl Coercion<'_, '_, '_> {
       let matches_list = peeked.is_some_and(|t| self.same_nullable(t, expected_ty));
       if !matches_list {
         self.add_rows(1, charged)?;
-        self.counting.push(super::Counted::Node(super::NodeCount {
+        self.counting.push(super::Counted::Node(NodeCount {
           node,
           ty: Some(elem),
           slot: None,
           paid: false,
+          forbid_null: false,
         }));
         return Ok(());
       }
@@ -1611,19 +1734,14 @@ impl Coercion<'_, '_, '_> {
       return Ok(());
     };
     if self.same_nullable(t_ty, expected_ty) {
-      if self.builder.ty_non_null(t_ty) && matches!(self.kind(inner), RawKind::Null) {
-        self.add_rows(1, charged)?;
-        if judged {
-          self.misfit();
-        }
-        return Ok(());
-      }
-      // Exact ascription adds zero wrapper rows; inner emits its own row(s).
-      self.counting.push(super::Counted::Node(super::NodeCount {
+      // Exact ascription adds zero wrapper rows; inner emits its own row(s) and inherits any
+      // non-null obligation from `t_ty` or an enclosing `@oneOf` / non-null alias.
+      self.counting.push(super::Counted::Node(NodeCount {
         node: inner,
         ty: Some(expected_ty),
         slot,
         paid: false,
+        forbid_null: forbid_null || self.builder.ty_non_null(t_ty),
       }));
       return Ok(());
     }
@@ -1634,11 +1752,12 @@ impl Coercion<'_, '_, '_> {
     {
       // Variant row + inner value row(s).
       self.add_rows(1, charged)?;
-      self.counting.push(super::Counted::Node(super::NodeCount {
+      self.counting.push(super::Counted::Node(NodeCount {
         node: inner,
         ty: Some(non_null_impl),
         slot: None,
         paid: false,
+        forbid_null: false,
       }));
       return Ok(());
     }
@@ -1705,11 +1824,12 @@ impl Coercion<'_, '_, '_> {
       let matches_list = peeked.is_some_and(|t| self.same_nullable(t, expected_ty));
       if !matches_list {
         self.add_rows(1, charged)?;
-        self.counting.push(super::Counted::Node(super::NodeCount {
+        self.counting.push(super::Counted::Node(NodeCount {
           node,
           ty: Some(elem),
           slot: None,
           paid: false,
+          forbid_null: false,
         }));
         return Ok(());
       }

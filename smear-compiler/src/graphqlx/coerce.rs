@@ -738,6 +738,8 @@ pub(crate) fn coerce<'a>(
     both: coercion.both,
     set_fields: coercion.set_fields,
     objects: coercion.objects,
+    values: coercion.values,
+    expr_steps: coercion.expr_steps,
     rebuilds: coercion.rebuilds,
     nullables: coercion.nullables,
     written: coercion.written,
@@ -759,6 +761,8 @@ pub(crate) struct DefaultsPass<'a> {
   both: Vec<DefId>,
   set_fields: Vec<SetField>,
   objects: BTreeMap<ObjectKey, Fields>,
+  values: Counter,
+  expr_steps: Counter,
   rebuilds: BTreeMap<RebuildKey, Result<Option<TyId>, Stop>>,
   nullables: BTreeMap<TyId, TyId>,
   written: BTreeSet<TyId>,
@@ -770,7 +774,7 @@ pub(crate) struct DefaultsPass<'a> {
 /// Populates [`Ty::has_default`](crate::graphqlx::Ty::has_default) for every type interned in
 /// `builder`, using the least fixed point of D6 to D8.
 pub(crate) fn populate_has_default(
-  mut pass: DefaultsPass<'_>,
+  pass: DefaultsPass<'_>,
   declarations: &Declarations<'_, '_>,
   scopes: &Scopes<'_>,
   sources: &SourceMap,
@@ -778,12 +782,7 @@ pub(crate) fn populate_has_default(
   builder: &mut ModelBuilder,
   reporter: &mut Reporter,
 ) {
-  pass
-    .rebuilds
-    .retain(|_, result| !matches!(result, Err(Stop::Steps)));
   let meanings = Meanings::declared(declarations, builder);
-  let max_steps = types.limits().max_value_steps();
-  let max_expr_steps = types.limits().max_expression_steps();
   let mut coercion = Coercion {
     builder,
     reporter,
@@ -806,8 +805,8 @@ pub(crate) fn populate_has_default(
     objects: pass.objects,
     entries: Vec::new(),
     supplied: sources.package_sources(ROOT).start(),
-    values: Counter::new(max_steps),
-    expr_steps: Counter::new(max_expr_steps),
+    values: pass.values,
+    expr_steps: pass.expr_steps,
     rebuilds: pass.rebuilds,
     nullables: pass.nullables,
     kept: Vec::new(),
@@ -1140,6 +1139,25 @@ enum Count {
   Unbuilt(Limit),
 }
 
+/// Cached count entry tracking whether it was judged and whether its expressions/bytes are
+/// cached for subsequent row copying.
+#[derive(Clone, Copy)]
+struct KeptCount {
+  count: Count,
+  judged: bool,
+  copy_ready: bool,
+}
+
+impl KeptCount {
+  const fn satisfies(self, need_judged: bool, need_copy: bool) -> bool {
+    match self.count {
+      Count::Rows(_) => (!need_judged || self.judged) && (!need_copy || self.copy_ready),
+      Count::Poisoned => !need_judged || self.judged,
+      Count::Counting | Count::Past | Count::PastExpr | Count::Unbuilt(_) => true,
+    }
+  }
+}
+
 /// One entry of a count's stack.
 #[derive(Clone, Copy)]
 enum Counted {
@@ -1168,6 +1186,9 @@ struct NodeCount {
   slot: Option<u32>,
   /// Whether its step was charged where it was scheduled.
   paid: bool,
+  /// Whether an enclosing non-null ascription or `@oneOf` field forbids `null` even if `ty` is
+  /// nullable.
+  forbid_null: bool,
 }
 
 /// A read of a default to count: [`Counted::Fill`]'s payload.
@@ -1196,6 +1217,8 @@ struct HeldCount {
   node: u32,
   /// The type its elements or keys are read against.
   of: TyId,
+  /// Nullable instantiation environment for open typed forms inside the literal.
+  env: Option<TyId>,
 }
 
 /// A default being counted: its tree and the type it is counted against, where its own entries of
@@ -1220,6 +1243,9 @@ struct Frame {
   root_default: Option<DefaultNode>,
   poisoned: bool,
   owned: bool,
+  has_uncached_expr: bool,
+  prev_judged: bool,
+  prev_copy_ready: bool,
 }
 
 /// What asking for a default left out does, an application's argument or an object literal's
@@ -1500,6 +1526,11 @@ enum Why {
   BlockForKept,
   /// A constant expression inside a `bytes` list failed; payload indexes [`ExprState::fails`].
   ExprFailed(u32),
+  /// A typed wrapper `T(…)` inside a `bytes` list failed to resolve; reported via
+  /// `report_raw_type_errors`.
+  UnresolvedTyped(u32),
+  /// A typed wrapper `T(…)` inside a `bytes` list resolved to an open type naming parameters.
+  OpenTyped,
   /// A type it takes under type arguments that cannot be built, as this says.
   Unbuilt(Stop),
 }
@@ -1655,6 +1686,18 @@ struct Spelling {
   growths: PoolRange,
 }
 
+/// Extra null-prohibition carried through typed wrappers and constant references onto a node
+/// whose expected `Value::ty()` remains nullable.
+#[derive(Clone, Copy)]
+pub(super) enum NullForbid {
+  /// Nullness is governed solely by `ty`.
+  Allow,
+  /// An enclosing non-null ascription (`Strict(…)`) forbids `null` (`Why::Null`).
+  NonNull,
+  /// The sole written field of a `@oneOf` input object forbids `null` (`Why::OneOfNull`).
+  OneOf(DefId),
+}
+
 /// A node to make: the node, the type it is made against, the tree it is of, and how.
 #[derive(Clone, Copy)]
 struct Making {
@@ -1669,6 +1712,8 @@ struct Making {
   typed: Option<TypeExprId>,
   /// Outer span of an enclosing `RawKind::Typed` ascription for the emitted `ValueRow`'s location.
   typed_span: Option<SimpleSpan>,
+  /// Extra null-prohibition inherited from an enclosing non-null ascription or `@oneOf` field.
+  null_forbid: NullForbid,
 }
 
 impl Making {
@@ -1679,6 +1724,7 @@ impl Making {
       ty,
       typed: None,
       typed_span: None,
+      null_forbid: NullForbid::Allow,
       ..self
     }
   }
@@ -1828,14 +1874,16 @@ struct CountKey {
   env: Option<TyId>,
 }
 
-/// A set or a map literal a judged count searched: its node, and the type its identities were read
-/// against.
+/// A set or a map literal a judged count searched: its node, the type its identities were read
+/// against, and the nullable instantiation environment for any open typed forms inside it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SearchKey {
   /// The literal's node.
   node: u32,
   /// The type its identities were read against.
   ty: TyId,
+  /// Nullable instantiation environment for open typed forms inside the literal.
+  env: Option<TyId>,
 }
 
 /// How many levels of list a list type is, and the type under them.
@@ -1942,9 +1990,9 @@ struct Coercion<'c, 'p, 'x> {
   scratch: String,
   /// The bytes of the list being read as a `bytes` value.
   octets: Vec<u8>,
-  /// Each node read as a `bytes` value, by its index: its bytes in the model's byte pool, or why
-  /// it is none.
-  byte_strings: BTreeMap<u32, Result<Bytes, Refused>>,
+  /// Each node read as a `bytes` value, by its index and optional instantiation environment: its
+  /// bytes in the model's byte pool, or why it is none.
+  byte_strings: BTreeMap<(u32, Option<TyId>), Result<Bytes, Refused>>,
   /// Each string node read as a `char` under `Options::char_from_string`, by its index: the one
   /// character it decodes to, or `None` for any other length or a spelling the decoder refuses.
   char_strings: BTreeMap<u32, Option<char>>,
@@ -1974,8 +2022,9 @@ struct Coercion<'c, 'p, 'x> {
   /// Each directive that has such arguments, with its run of `listed`, by `DefId`: what an
   /// application looks its directive's run up by.
   runs: Vec<DirectiveRun>,
-  /// Each default counted so far, by its tree and the type it is counted against: its count.
-  counts: BTreeMap<CountKey, Count>,
+  /// Each default counted so far, by its tree, expected type, and instantiation environment: its
+  /// cached count along with whether it was judged and is ready for copying.
+  counts: BTreeMap<CountKey, KeptCount>,
   /// The counts, by the same key, made under a type their default is not written against whose
   /// copy does not fit it.
   unfit: BTreeSet<CountKey>,
@@ -3059,7 +3108,13 @@ impl<'p> Coercion<'_, 'p, '_> {
     // is judged and charged as any other, and reports nothing.
     let owned = self.owned(left.argument, tree);
     let env_key = self.count_env(tree, env);
-    let (rows, fits) = match self.ask(tree, ty, env, library, expected.rebuilt) {
+    let (rows, fits) = match self.ask(
+      tree,
+      ty,
+      env,
+      library,
+      expected.rebuilt || env_key.is_some(),
+    ) {
       Asked::Copy(CopiedRows { rows, fits }) => (Some(rows), fits),
       // Absent, its copy holding a copy of itself: what its count reached is judged all the same.
       Asked::Absent(AbsentRows { fits }) => (None, fits),
@@ -3299,7 +3354,14 @@ impl<'p> Coercion<'_, 'p, '_> {
     let counted = if self.refused_tree(tree) {
       Count::Rows(1)
     } else {
-      if !library && self.counts.contains_key(&key) && !self.charge(1) {
+      let need_copy = !self.checking_instantiations;
+      if !library
+        && self
+          .counts
+          .get(&key)
+          .is_some_and(|kept: &KeptCount| kept.satisfies(judged, need_copy))
+        && !self.charge(1)
+      {
         return Asked::Starved;
       }
       self.count(tree, ty, env, !library, judged, false)
@@ -3383,8 +3445,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       ty,
       env: env_key,
     };
-    if let Some(&kept) = self.counts.get(&root_key) {
-      return kept;
+    let need_copy = !self.checking_instantiations;
+    if let Some(&kept) = self.counts.get(&root_key)
+      && kept.satisfies(judged, need_copy)
+    {
+      return kept.count;
     }
     self.counting.clear();
     self.frames.clear();
@@ -3407,7 +3472,16 @@ impl<'p> Coercion<'_, 'p, '_> {
           ty: frame.ty,
           env: frame.env_key,
         };
-        self.counts.insert(key, done);
+        let copy_ready = !frame.has_uncached_expr || frame.prev_copy_ready;
+        let is_judged = frame.judged || frame.prev_judged;
+        self.counts.insert(
+          key,
+          KeptCount {
+            count: done,
+            judged: is_judged,
+            copy_ready,
+          },
+        );
         if !frame.fits {
           self.unfit.insert(key);
           if let Some(mismatch) = frame.mismatch {
@@ -3423,9 +3497,12 @@ impl<'p> Coercion<'_, 'p, '_> {
         if self.frames.is_empty() {
           return done;
         }
+        if !copy_ready && let Some(parent) = self.frames.last_mut() {
+          parent.has_uncached_expr = true;
+        }
         // A copy that holds one that does not fit does not fit, but for one whose declaration
         // refuses it, which owns that.
-        if !frame.fits && !frame.owned {
+        if (!frame.fits || self.unfit.contains(&key)) && !frame.owned {
           self.misfit_by(key);
         }
         // One that holds a copy of itself is poisoned.
@@ -3442,12 +3519,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         return self.verdict(Count::Past);
       };
       let counted = match entry {
-        Counted::Node(NodeCount {
-          node,
-          ty,
-          slot,
-          paid,
-        }) => self.count_node(node, ty, slot, charged, paid),
+        Counted::Node(nc) => self.count_node(nc, charged),
         // A poisoned frame makes no copy, and a default its type is written against holds nothing
         // it judges: the read is passed over.
         Counted::Fill(FillCount { judged: false, .. }) if self.poisoned() => Ok(()),
@@ -3465,31 +3537,38 @@ impl<'p> Coercion<'_, 'p, '_> {
             env: fill_env_key,
           };
           match self.counts.get(&fill_key).copied() {
-            Some(Count::Rows(rows)) => {
-              if !owned && self.unfit.contains(&fill_key) {
-                self.misfit_by(fill_key);
+            Some(kept) if kept.satisfies(judged, need_copy) => match kept.count {
+              Count::Rows(rows) => {
+                if !kept.copy_ready
+                  && let Some(top) = self.frames.last_mut()
+                {
+                  top.has_uncached_expr = true;
+                }
+                if !owned && self.unfit.contains(&fill_key) {
+                  self.misfit_by(fill_key);
+                }
+                self.add_rows(rows, charged)
               }
-              self.add_rows(rows, charged)
-            }
-            // The read is cut: the copy would hold a copy of itself. The count's first meeting
-            // reports the cycle.
-            Some(Count::Counting) => {
-              if !self.met {
-                self.met = true;
-                self.cycle(tree, ty, fill_env_key);
+              // The read is cut: the copy would hold a copy of itself. The count's first meeting
+              // reports the cycle.
+              Count::Counting => {
+                if !self.met {
+                  self.met = true;
+                  self.cycle(tree, ty, fill_env_key);
+                }
+                self.poison();
+                Ok(())
               }
-              self.poison();
-              Ok(())
-            }
-            Some(Count::Poisoned) => {
-              if !owned && self.unfit.contains(&fill_key) {
-                self.misfit_by(fill_key);
+              Count::Poisoned => {
+                if !owned && self.unfit.contains(&fill_key) {
+                  self.misfit_by(fill_key);
+                }
+                self.poison();
+                Ok(())
               }
-              self.poison();
-              Ok(())
-            }
-            Some(verdict @ (Count::Past | Count::PastExpr | Count::Unbuilt(_))) => Err(verdict),
-            None => {
+              verdict @ (Count::Past | Count::PastExpr | Count::Unbuilt(_)) => Err(verdict),
+            },
+            _ => {
               self.open(tree, ty, env, judged, false, owned);
               Ok(())
             }
@@ -3500,11 +3579,12 @@ impl<'p> Coercion<'_, 'p, '_> {
           held,
           node,
           of,
+          env,
         }) => match self.held_once(start, held, charged) {
           Ok(once) => {
-            // What a search finds depends on its literal and the type its identities are read
-            // against alone, and is kept by the two.
-            self.searched.insert(SearchKey { node, ty: of }, once);
+            // What a search finds depends on its literal, the type its identities are read
+            // against, and any open typed-form environment, and is kept by those three.
+            self.searched.insert(SearchKey { node, ty: of, env }, once);
             if !once {
               self.misfit();
             }
@@ -3536,13 +3616,24 @@ impl<'p> Coercion<'_, 'p, '_> {
       let owner = self.raw.trees.get(tree as usize).and_then(|t| t.owner)?;
       Some((e, owner))
     });
+    let key = CountKey {
+      tree,
+      ty,
+      env: env_key,
+    };
+    let prev = self.counts.get(&key).copied();
+    let prev_judged = prev.is_some_and(|kept: KeptCount| {
+      matches!(kept.count, Count::Rows(_) | Count::Poisoned) && kept.judged
+    });
+    let prev_copy_ready =
+      prev.is_some_and(|kept: KeptCount| matches!(kept.count, Count::Rows(_)) && kept.copy_ready);
     self.counts.insert(
-      CountKey {
-        tree,
-        ty,
-        env: env_key,
+      key,
+      KeptCount {
+        count: Count::Counting,
+        judged,
+        copy_ready: false,
       },
-      Count::Counting,
     );
     let base = self.counting.len();
     let root_default = if leans {
@@ -3577,6 +3668,9 @@ impl<'p> Coercion<'_, 'p, '_> {
       root_default,
       poisoned: false,
       owned,
+      has_uncached_expr: false,
+      prev_judged,
+      prev_copy_ready,
     });
     if let Some(root) = self
       .raw
@@ -3589,6 +3683,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         ty,
         slot: None,
         paid: false,
+        forbid_null: false,
       }));
     }
   }
@@ -3602,7 +3697,11 @@ impl<'p> Coercion<'_, 'p, '_> {
           ty: frame.ty,
           env: frame.env_key,
         },
-        verdict,
+        KeptCount {
+          count: verdict,
+          judged: frame.judged || frame.prev_judged,
+          copy_ready: false,
+        },
       );
     }
     self.counting.clear();
@@ -3808,14 +3907,14 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// says, or fails with the count's verdict; in a judged count, an element or a key of a set or a
   /// map being searched whose identity goes in `slot`. `paid` when its step was charged where it
   /// was scheduled.
-  fn count_node(
-    &mut self,
-    node: u32,
-    ty: Option<TyId>,
-    slot: Option<u32>,
-    charged: bool,
-    paid: bool,
-  ) -> Result<(), Count> {
+  fn count_node(&mut self, nc: NodeCount, charged: bool) -> Result<(), Count> {
+    let NodeCount {
+      node,
+      ty,
+      slot,
+      paid,
+      forbid_null,
+    } = nc;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return Ok(());
     };
@@ -3843,7 +3942,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     match raw.kind {
       RawKind::Typed(raw_type) => {
-        return self.count_typed(node, raw_type, ty, slot, charged, judged, leans);
+        return self.count_typed(nc, raw_type, charged, judged, leans);
       }
       RawKind::TypedObject(idx) => {
         return self.count_typed_object(node, idx, ty, charged, judged, leans, root_default);
@@ -3861,7 +3960,15 @@ impl<'p> Coercion<'_, 'p, '_> {
       match self.lookup_constant(row, tree) {
         ConstantLookup::Found(const_def) => {
           return self.count_constant_use(
-            row, closed_ty, tree, const_def, slot, charged, judged, leans,
+            row,
+            closed_ty,
+            tree,
+            const_def,
+            slot,
+            charged,
+            judged,
+            leans,
+            forbid_null,
           );
         }
         ConstantLookup::Ambiguous(ambig) => {
@@ -3875,7 +3982,12 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.add_rows(1, charged)?;
     match self.classify(raw.kind, ty, leans) {
       // A value lowering refused is one row of its copy, and fits whatever the type.
-      Class::NoValue | Class::Null | Class::Refused => {}
+      Class::NoValue | Class::Refused => {}
+      Class::Null => {
+        if forbid_null && judged {
+          self.misfit();
+        }
+      }
       Class::NotNull => self.misfit(),
       Class::Interim => {
         if let Some(frame) = self.frames.last_mut()
@@ -3951,6 +4063,7 @@ impl<'p> Coercion<'_, 'p, '_> {
             ty: Some(under),
             slot: None,
             paid: false,
+            forbid_null: false,
           }));
         }
       }
@@ -4002,9 +4115,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     // Each field's type is read under the object's type arguments, as the copy reads it.
     let env = ty.map(|ty: TyId| (ty, def));
+    let one_of = self.one_of.binary_search(&def).is_ok();
+    let alone = one_of && fields.written == 1;
     if leans {
       if judged {
-        let one_of = self.one_of.binary_search(&def).is_ok();
         if fields.written > fields.len {
           self.misfit();
         } else if one_of {
@@ -4040,6 +4154,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           ty: expected.ty,
           slot: None,
           paid: true,
+          forbid_null: alone,
         }));
       }
     } else {
@@ -4058,6 +4173,7 @@ impl<'p> Coercion<'_, 'p, '_> {
               ty: expected.ty,
               slot: None,
               paid: true,
+              forbid_null: alone,
             }));
           }
           Next::Default(DefaultedField { field, tree }) => {
@@ -4074,11 +4190,12 @@ impl<'p> Coercion<'_, 'p, '_> {
               self.add_rows(1, charged)?;
             } else {
               let expected = self.under(field, env, !charged).map_err(unbuilt_count)?;
+              let fill_env_key = self.count_env(tree, env);
               self.counting.push(Counted::Fill(FillCount {
                 tree,
                 ty: expected.ty,
                 env,
-                judged: expected.rebuilt,
+                judged: expected.rebuilt || fill_env_key.is_some(),
                 owned: self.owned(field, tree),
               }));
             }
@@ -4100,14 +4217,24 @@ impl<'p> Coercion<'_, 'p, '_> {
     base: Base,
     slot: Option<u32>,
   ) -> Result<(), Count> {
-    let tree = self
-      .frames
-      .last()
-      .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
-    let Some(tree) = tree else {
+    let Some((tree, env)) = self.frames.last().and_then(|frame: &Frame| {
+      self
+        .raw
+        .trees
+        .get(frame.tree as usize)
+        .copied()
+        .map(|tree| (tree, frame.env))
+    }) else {
       return Ok(());
     };
-    match self.leaf(None, node, tree, base) {
+    if self.checking_instantiations
+      && matches!(base, Base::Bytes)
+      && matches!(self.kind(node), RawKind::List)
+      && let Some(top) = self.frames.last_mut()
+    {
+      top.has_uncached_expr = true;
+    }
+    match self.leaf(None, node, tree, base, env) {
       Ok(ident) => {
         if let Some(slot) = slot
           && let Some(held) = self.held.get_mut(slot as usize)
@@ -4120,6 +4247,20 @@ impl<'p> Coercion<'_, 'p, '_> {
         ..
       }) => return Err(Count::Past),
       Err(Refused {
+        why: Why::Unbuilt(stop),
+        ..
+      }) => return Err(unbuilt_count(stop)),
+      Err(Refused {
+        why: Why::OpenTyped,
+        ..
+      }) => {}
+      Err(Refused {
+        why: Why::UnresolvedTyped(_),
+        ..
+      }) => {
+        self.misfit();
+      }
+      Err(Refused {
         why: Why::ExprFailed(fail_idx),
         ..
       }) => {
@@ -4128,6 +4269,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
         if self.is_expr_value_limit(fail_idx) {
           return Err(Count::Past);
+        }
+        if let Some(limit) = self.expr_unbuilt_limit(fail_idx) {
+          return Err(Count::Unbuilt(limit));
         }
         self.misfit();
       }
@@ -4328,8 +4472,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     pay: bool,
   ) -> Result<u32, Count> {
     let mut slots = false;
+    let env = self.frames.last().and_then(|frame: &Frame| frame.env_key);
     if let Some((held, of)) = searched {
-      match self.searched.get(&SearchKey { node, ty: of }).copied() {
+      match self.searched.get(&SearchKey { node, ty: of, env }).copied() {
         Some(true) => {}
         Some(false) => self.misfit(),
         None => {
@@ -4339,6 +4484,7 @@ impl<'p> Coercion<'_, 'p, '_> {
             held,
             node,
             of,
+            env,
           }));
           slots = true;
         }
@@ -4365,6 +4511,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         ty: Some(ty),
         slot,
         paid: true,
+        forbid_null: false,
       }));
       pushed = pushed.saturating_add(1);
       let next = self
@@ -4961,6 +5108,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       env,
       typed: None,
       typed_span: None,
+      null_forbid: NullForbid::Allow,
     }));
     while let Some(task) = self.stack.pop() {
       match task {
@@ -5076,7 +5224,27 @@ impl<'p> Coercion<'_, 'p, '_> {
         self.literal(id, node, tree);
         self.path(id, raw.kind);
       }
-      Class::Null => self.builder.set_null(id),
+      Class::Null => match making.null_forbid {
+        NullForbid::Allow => self.builder.set_null(id),
+        NullForbid::NonNull => self.refuse(
+          Refused {
+            node,
+            why: Why::Null,
+          },
+          tree,
+          ty,
+          mode,
+        ),
+        NullForbid::OneOf(def) => self.refuse(
+          Refused {
+            node,
+            why: Why::OneOfNull(def),
+          },
+          tree,
+          ty,
+          mode,
+        ),
+      },
       Class::NotNull => self.refuse(
         Refused {
           node,
@@ -5163,13 +5331,52 @@ impl<'p> Coercion<'_, 'p, '_> {
           }
         } else {
           self.path(id, raw.kind);
-          match self.leaf(Some(id), node, tree, base) {
+          match self.leaf(Some(id), node, tree, base, making.env) {
             Ok(ident) => {
               if let Some(last) = self.idents.last_mut() {
                 last.ident = ident;
               }
+              if mode.written()
+                && matches!(base, Base::Bytes)
+                && matches!(raw.kind, RawKind::List)
+                && self.raw.has_typed_forms
+              {
+                for sub in node.saturating_add(1)..raw.after {
+                  if let RawKind::Typed(rt) = self.kind(sub) {
+                    let _ = self.judge_raw_type_unretained(rt, tree, None);
+                  }
+                }
+              }
             }
-            Err(refused) => self.refuse(refused, tree, ty, mode),
+            Err(Refused {
+              why: Why::OpenTyped,
+              ..
+            }) => {
+              self.tree_saw_open_typed = true;
+              self.literal(id, node, tree);
+            }
+            Err(refused) => {
+              if mode.written()
+                && matches!(base, Base::Bytes)
+                && matches!(raw.kind, RawKind::List)
+                && self.raw.has_typed_forms
+              {
+                let already_reported_rt = match refused.why {
+                  Why::UnresolvedTyped(rt) => Some(rt),
+                  Why::ExprFailed(fail_idx) => self.expr_unresolved_typed(fail_idx),
+                  _ => None,
+                };
+                for sub in node.saturating_add(1)..raw.after {
+                  if let RawKind::Typed(rt) = self.kind(sub)
+                    && Some(rt) != already_reported_rt
+                    && self.raw_type_tys.get(&rt).copied().flatten().is_some()
+                  {
+                    let _ = self.judge_raw_type_unretained(rt, tree, None);
+                  }
+                }
+              }
+              self.refuse(refused, tree, ty, mode);
+            }
           }
         }
       }
@@ -5572,7 +5779,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       // copy would be made. So its rows are among those already paid for.
       if mode.written() {
         let env_key = self.count_env(default, env);
-        let (fits, made) = match self.ask(default, ty, env, library, expected.rebuilt) {
+        let (fits, made) = match self.ask(
+          default,
+          ty,
+          env,
+          library,
+          expected.rebuilt || env_key.is_some(),
+        ) {
           Asked::Copy(CopiedRows { fits, .. }) => (fits, true),
           // Absent, its copy holding a copy of itself: what its count reached is judged all the
           // same.
@@ -5635,6 +5848,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         env,
         typed: None,
         typed_span: None,
+        null_forbid: NullForbid::Allow,
       }));
     }
     if let Some(tail) = self.stack.get_mut(tasks..) {
@@ -5673,8 +5887,11 @@ impl<'p> Coercion<'_, 'p, '_> {
         });
       }
     };
-    let value = making.child(set.node, expected.ty);
+    let mut value = making.child(set.node, expected.ty);
     if !matches!(self.kind(set.node), RawKind::Null) {
+      if alone {
+        value.null_forbid = NullForbid::OneOf(def);
+      }
       return Task::Make(value);
     }
     if !making.mode.leans() && expected.non_null && !self.raw.defaults.contains_key(&set.field) {
@@ -6213,6 +6430,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     node: u32,
     tree: RawTree,
     base: Base,
+    env: Option<(TyId, DefId)>,
   ) -> Result<Option<Ident>, Refused> {
     let source = tree.source;
     let kind = self.kind(node);
@@ -6306,7 +6524,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         Ok(Some(Ident::Float(bits)))
       }
       (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
-        let bytes = self.bytes(node, tree)?;
+        let bytes = self.bytes(node, tree, env)?;
         if let Some(id) = id {
           self.builder.give_bytes(id, bytes);
         }
@@ -6415,21 +6633,40 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// The bytes `node`, a string, a `b"…"` literal, or a list, is as a `bytes` value, kept: a
   /// string's cooked text's UTF-8 encoding, a `b"…"` literal's decoded bytes, or a list's elements,
   /// each an integer from 0 to 255.
-  fn bytes(&mut self, node: u32, tree: RawTree) -> Result<Bytes, Refused> {
+  fn bytes(
+    &mut self,
+    node: u32,
+    tree: RawTree,
+    env: Option<(TyId, DefId)>,
+  ) -> Result<Bytes, Refused> {
     if self.checking_instantiations {
-      return self.read_bytes(node, tree);
+      return self.read_bytes(node, tree, env);
     }
-    if let Some(&bytes) = self.byte_strings.get(&node) {
+    let env_key = if self.raw.has_typed_forms
+      && let (Some((env_ty, env_def)), Some(owner)) = (env, tree.owner)
+      && env_def == owner
+    {
+      Some(self.nullable(env_ty, env_def))
+    } else {
+      None
+    };
+    let key = (node, env_key);
+    if let Some(&bytes) = self.byte_strings.get(&key) {
       return bytes;
     }
-    let bytes = self.read_bytes(node, tree);
-    self.byte_strings.insert(node, bytes);
+    let bytes = self.read_bytes(node, tree, env);
+    self.byte_strings.insert(key, bytes);
     bytes
   }
 
   /// Reads the bytes of `node`, a string, a `b"…"` literal, or a list, as [`bytes`](Self::bytes)
   /// keeps them.
-  fn read_bytes(&mut self, node: u32, tree: RawTree) -> Result<Bytes, Refused> {
+  fn read_bytes(
+    &mut self,
+    node: u32,
+    tree: RawTree,
+    env: Option<(TyId, DefId)>,
+  ) -> Result<Bytes, Refused> {
     let source = tree.source;
     let refused = move |why: Why| Refused { node, why };
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
@@ -6480,14 +6717,31 @@ impl<'p> Coercion<'_, 'p, '_> {
           let mut bad_typed = false;
           while let RawKind::Typed(raw_type) = inner.kind {
             let library = source < self.supplied;
-            let resolved = self
-              .resolve_raw_type_silent(raw_type, tree, None, library)
-              .ok()
-              .flatten();
+            let resolved = match self.resolve_raw_type_silent(raw_type, tree, env, library) {
+              Ok(r) => r,
+              Err(stop) => {
+                return Err(Refused {
+                  node: child,
+                  why: Why::Unbuilt(stop),
+                });
+              }
+            };
+            let Some(t) = resolved else {
+              return Err(Refused {
+                node: child,
+                why: Why::UnresolvedTyped(raw_type),
+              });
+            };
+            if !self.builder.ty_closed(t) {
+              return Err(Refused {
+                node: child,
+                why: Why::OpenTyped,
+              });
+            }
             let u8_ty = self.u8_ty();
-            let matches_u8 = match (resolved, u8_ty) {
-              (Some(t), Some(u8_t)) => self.same_nullable(t, u8_t),
-              _ => false,
+            let matches_u8 = match u8_ty {
+              Some(u8_t) => self.same_nullable(t, u8_t),
+              None => false,
             };
             if !matches_u8 {
               bad_typed = true;
@@ -6536,12 +6790,21 @@ impl<'p> Coercion<'_, 'p, '_> {
               }
             }
             RawKind::Unary(_) | RawKind::Binary(_) => {
-              let byte = self
-                .eval_byte_list_expr(inner_idx, tree)
-                .map_err(|fail_idx| Refused {
-                  node: inner_idx,
-                  why: Why::ExprFailed(fail_idx),
-                })?;
+              let byte = match self.eval_byte_list_expr(inner_idx, tree, env) {
+                Ok(byte) => byte,
+                Err(fail_idx) => {
+                  if self.is_expr_open_typed(fail_idx) {
+                    return Err(Refused {
+                      node: inner_idx,
+                      why: Why::OpenTyped,
+                    });
+                  }
+                  return Err(Refused {
+                    node: inner_idx,
+                    why: Why::ExprFailed(fail_idx),
+                  });
+                }
+              };
               self.octets.push(byte);
             }
             RawKind::Refused => {
@@ -7440,6 +7703,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       self.report_expr_fail(fail_idx, tree, ty, mode);
       return;
     }
+    if let Why::UnresolvedTyped(raw_type) = refused.why {
+      self.report_raw_type_errors(raw_type, tree);
+      return;
+    }
+    if matches!(refused.why, Why::OpenTyped) {
+      return;
+    }
     let Some(raw) = self.raw.nodes.get(refused.node as usize).copied() else {
       return;
     };
@@ -7694,7 +7964,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           "write plain literals outside a block, or name a constant of the scalar's type",
         )),
       ),
-      Why::ExprFailed(_) => return,
+      Why::ExprFailed(_) | Why::UnresolvedTyped(_) | Why::OpenTyped => return,
       Why::Unbuilt(stop) => {
         let Message { text, help } = self.stopped(stop, "this value takes");
         (
@@ -7753,6 +8023,29 @@ impl<'p> Coercion<'_, 'p, '_> {
           self.raw.budget.max()
         ),
         help: Cow::Borrowed("raise the limit with `Limits::with_max_values`, or write the lists"),
+      },
+    };
+    self.report_limit(at, budget.spent(), message);
+  }
+
+  /// Reports that an interface variant's synthetic inner object row at `at` is past `budget`.
+  pub(super) fn variant_limit(&mut self, at: Location, budget: Budget) {
+    let message = match budget {
+      Budget::Steps => Message {
+        text: format!(
+          "completing this interface variant passes `Limits::max_value_steps`, {}, the steps the \
+           analysis may take to complete values",
+          self.values.max()
+        ),
+        help: Cow::Borrowed("raise the limit with `Limits::with_max_value_steps`"),
+      },
+      Budget::Values => Message {
+        text: format!(
+          "completing this interface variant passes `Limits::max_values`, {}, the values the \
+           analysis may read and make",
+          self.raw.budget.max()
+        ),
+        help: Cow::Borrowed("raise the limit with `Limits::with_max_values`"),
       },
     };
     self.report_limit(at, budget.spent(), message);

@@ -26,6 +26,8 @@
 
 use std::{collections::BTreeMap, vec, vec::Vec};
 
+use tokora::diagnostic::Location;
+
 use crate::graphqlx::id::{ApplicationId, DefId, PoolRange, TyId, TypeExprId, dense};
 
 /// The label at the type or the application that derives the instantiation a report names, in
@@ -41,6 +43,8 @@ pub(crate) enum Place {
   Type(TypeExprId),
   /// An application on the holder's definition or on one of its members, by its complete type.
   Application(ApplicationId),
+  /// A type written inside a default value or application argument (such as a typed form).
+  Location(Location),
 }
 
 /// One instantiation of the closure.

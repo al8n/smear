@@ -19,8 +19,8 @@ use crate::graphqlx::{
   code::DiagnosticKind,
   collect::unknown_item,
   diagnostic::{Diagnostic, Excerpt},
-  id::{DefId, MemberId, Sym, TyId},
-  model::{Collection, DefKind, MemberKind, Shape},
+  id::{DefId, MemberId, Sym, TyId, TypeExprId},
+  model::{Collection, DefKind, MemberKind, Origin, Shape},
   raw::{RawKind, RawNode, RawTypedObject},
   resolve::{ConstantLookup, Resolved, Wanted},
   types::Stop,
@@ -140,17 +140,63 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Populates `TyRow::has_default` for every type the model holds once coercion, instantiations,
-  /// derived checks, and implementation checks have completed.
+  /// derived checks, and implementation checks have completed. Carries the remaining coercion
+  /// budget and propagates any resource-limit stop as a diagnostic instead of swallowing it.
   pub(super) fn populate_has_default(&mut self) {
     let mut index: u32 = 0;
     while index < self.builder.ty_count() {
       let ty = TyId::new(index);
-      let has = self
-        .node_has_default(DefaultNode::Ty(ty), false, false)
-        .unwrap_or(false);
+      let library = matches!(
+        self.builder.ty_shape(ty),
+        Some(Shape::Named(def))
+          if self.builder.def_origin(def) == Some(Origin::BuiltIn)
+            && self.builder.ty_args(ty).is_empty()
+      );
+      let has = match self.node_has_default(DefaultNode::Ty(ty), false, library) {
+        Ok(has) => has,
+        Err(stop) => {
+          let at = self.location_for_ty(ty);
+          let message = self.stopped(stop, "determining whether this type has a default takes");
+          self.limit(at, stop, message);
+          false
+        }
+      };
       self.builder.set_ty_has_default(ty, has);
       index = index.saturating_add(1);
     }
+  }
+
+  /// Best diagnostic location for a `resource-limit` met while computing `Ty::has_default` for
+  /// `ty`.
+  fn location_for_ty(&self, ty: TyId) -> Location {
+    let mut fallback: Option<Location> = None;
+    for index in 0..self.builder.type_expr_count() {
+      let Some(occurrence) = self.builder.occurrence(TypeExprId::new(index)) else {
+        continue;
+      };
+      if occurrence.location.source() < self.supplied || occurrence.location.is_entire() {
+        continue;
+      }
+      let Some(occ_ty) = occurrence.ty else {
+        continue;
+      };
+      if occ_ty == ty {
+        return occurrence.location;
+      }
+      if fallback.is_none() && self.same_nullable(occ_ty, ty) {
+        fallback = Some(occurrence.location);
+      }
+    }
+    if let Some(at) = fallback {
+      return at;
+    }
+    if let Some(Shape::Named(def)) = self.builder.ty_shape(ty) {
+      let at = self.builder.def_location(def);
+      if at.source() >= self.supplied && !at.is_entire() {
+        return at;
+      }
+    }
+    Location::entire(self.supplied)
   }
 
   /// Checks every omitted field of `def` (under `ty`, with written fields `fields`) in a
@@ -755,18 +801,26 @@ impl Coercion<'_, '_, '_> {
       }
       match raw.kind {
         RawKind::Path(row) => {
-          if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
-            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-            && matches!(
-              self.lookup_constant(row, raw_tree),
-              ConstantLookup::NotConstant
-            )
-            && let Resolved::Def(target_def) =
-              self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
-            && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
-            && let Some((_, _, non_null_impl)) = self.check_interface_impl(impl_ty, cur_ty)
-          {
-            out.push(DefaultNode::Ty(non_null_impl));
+          if matches!(
+            self.lookup_constant(row, raw_tree),
+            ConstantLookup::NotConstant
+          ) {
+            if let Some(Shape::List(elem)) = self.builder.ty_shape(cur_ty) {
+              let ListLevels { element: under, .. } = self.list_levels(elem);
+              if !self.is_list(under) {
+                ast_stack.push((raw_idx, under));
+              }
+              continue;
+            }
+            if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
+              && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
+              && let Resolved::Def(target_def) =
+                self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
+              && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
+              && let Some((_, _, non_null_impl)) = self.check_interface_impl(impl_ty, cur_ty)
+            {
+              out.push(DefaultNode::Ty(non_null_impl));
+            }
           }
           continue;
         }
@@ -1102,18 +1156,26 @@ impl Coercion<'_, '_, '_> {
       }
       match raw.kind {
         RawKind::Path(row) => {
-          if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
-            && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
-            && matches!(
-              self.lookup_constant(row, raw_tree),
-              ConstantLookup::NotConstant
-            )
-            && let Resolved::Def(target_def) =
-              self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
-            && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
-            && let Some((obj_def, _, non_null_impl)) = self.check_interface_impl(impl_ty, cur_ty)
-          {
-            out.push((CycleLink::Def(obj_def), DefaultNode::Ty(non_null_impl)));
+          if matches!(
+            self.lookup_constant(row, raw_tree),
+            ConstantLookup::NotConstant
+          ) {
+            if let Some(Shape::List(elem)) = self.builder.ty_shape(cur_ty) {
+              let ListLevels { element: under, .. } = self.list_levels(elem);
+              if !self.is_list(under) {
+                ast_stack.push((raw_idx, under));
+              }
+              continue;
+            }
+            if let Some(Shape::Named(iface_def)) = self.builder.ty_shape(cur_ty)
+              && self.builder.def_kind(iface_def) == Some(DefKind::Interface)
+              && let Resolved::Def(target_def) =
+                self.resolve_raw_path_silent(row, raw_tree, Wanted::Type)
+              && let Some(impl_ty) = self.resolve_def_silent_in_coerce(target_def, &[], false)
+              && let Some((obj_def, _, non_null_impl)) = self.check_interface_impl(impl_ty, cur_ty)
+            {
+              out.push((CycleLink::Def(obj_def), DefaultNode::Ty(non_null_impl)));
+            }
           }
           continue;
         }

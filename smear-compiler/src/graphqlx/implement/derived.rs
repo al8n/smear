@@ -413,6 +413,7 @@ impl Implementing<'_> {
     let at = match place? {
       Place::Type(written) => self.located(written)?,
       Place::Application(application) => self.builder.applied(application)?.at,
+      Place::Location(at) => at,
     };
     (!at.is_entire()).then_some(at)
   }

@@ -135,17 +135,20 @@ use tokora::diagnostic::Location;
 use super::{
   Checked, CoerceStop, Coercion, CountKey, OmittedArgument, Owed, OwedValue, Recorded, UnfitRow,
 };
-use crate::graphqlx::{
-  code::{DiagnosticKind, schema},
-  diagnostic::{DefName, Diagnostic, Excerpt, Message},
-  id::{ApplicationId, DefId, MemberId, PoolRange, Sym, TyId, TypeExprId, dense},
-  model::{Applied, DefKind, Occurrence, Resolution, Shape, Written, WrittenParam},
-  raw::RawTree,
-  rules::{Accepted, accepted, accepts_application},
-  types::{
-    Limit, Stop,
-    closure::{Blame, Closure, DERIVES, Node, Place},
+use crate::{
+  graphqlx::{
+    code::{DiagnosticKind, schema},
+    diagnostic::{DefName, Diagnostic, Excerpt, Message},
+    id::{ApplicationId, DefId, MemberId, PoolRange, Sym, TyId, TypeExprId, dense},
+    model::{Applied, DefKind, Occurrence, Resolution, Shape, TypeParamRef, Written, WrittenParam},
+    raw::{RawKind, RawTree, RawTypedObject},
+    rules::{Accepted, accepted, accepts_application},
+    types::{
+      Limit, Stop,
+      closure::{Blame, Closure, DERIVES, Node, Place},
+    },
   },
+  kernel::scc,
 };
 
 /// An open position of a generic definition: a type a copy of an instantiation of it reads under
@@ -175,6 +178,9 @@ struct Building {
   runs: Vec<PoolRange>,
   /// Whether each definition is relevant, by `DefId`.
   relevant: Vec<bool>,
+  /// Whether each definition grows in this closure (structural growth plus any growth through
+  /// open typed defaults), by `DefId`.
+  grows: Vec<bool>,
   /// The arguments the roots' defaults fill that can derive something judged, each with the
   /// default that fills it, a run for each root.
   fills: Vec<(TyId, TypeExprId)>,
@@ -329,6 +335,7 @@ impl Coercion<'_, '_, '_> {
       positions: Vec::new(),
       runs: Vec::new(),
       relevant: Vec::new(),
+      grows: Vec::new(),
       fills: Vec::new(),
       filled: BTreeMap::new(),
       kept: BTreeMap::new(),
@@ -410,6 +417,9 @@ impl Coercion<'_, '_, '_> {
     let count = self.builder.def_count();
     building.runs = vec![PoolRange { start: 0, end: 0 }; count as usize];
     building.relevant = vec![false; count as usize];
+    building.grows = (0..count)
+      .map(|i| self.builder.def_grows(DefId::new(i)))
+      .collect();
     // What is judged: a value recorded under a definition, or what the implementation check
     // judges at an instantiation. With nothing judged, nothing is relevant, and nothing is read.
     let mut defs: Vec<DefId> = Vec::new();
@@ -461,6 +471,9 @@ impl Coercion<'_, '_, '_> {
           end: dense(building.positions.len()),
         };
       }
+    }
+    if self.raw.has_typed_forms {
+      self.mark_typed_default_growth(&building.positions, &mut building.grows);
     }
     // Each argument a root's default fills, which no occurrence of the root writes, with the
     // default, each root's a run.
@@ -571,7 +584,12 @@ impl Coercion<'_, '_, '_> {
     while let Some(def) = defs.pop() {
       // A derived instantiation of a definition that grows is neither judged nor expanded: its
       // definition makes it reach nothing, and it reaches through what its arguments hold alone.
-      let from = if self.builder.def_grows(def) {
+      let from = if building
+        .grows
+        .get(def.get() as usize)
+        .copied()
+        .unwrap_or(false)
+      {
         instances.len()
       } else {
         instances.partition_point(|&(of, _): &(DefId, u32)| of < def)
@@ -667,32 +685,271 @@ impl Coercion<'_, '_, '_> {
   /// Appends to `into` each open position of `def` that a contribution the orphan rule accepts
   /// writes, as `rules::accepted` answers: its `implements` entries and, for a union, its members,
   /// those whose types resolved, as the implementation check reads them; the complete types of its
-  /// applications the rule accepts; and each of its members' types and their applications' complete
-  /// types, a field's arguments' too. What a contribution the rule refuses writes derives nothing.
-  fn push_positions(&self, def: DefId, into: &mut Vec<Position>) {
-    let model = self.builder.so_far();
-    let union = self.builder.def_kind(def) == Some(DefKind::Union);
-    for part in model.def(def).contributions() {
-      let judged = accepted(model, self.sources, def, &part);
-      if judged == Accepted::Refused {
+  /// applications the rule accepts; each of its members' types and their applications' complete
+  /// types, a field's arguments' too; and open types named inside typed forms of its defaults and
+  /// accepted application arguments. What a contribution the rule refuses writes derives nothing.
+  fn push_positions(&mut self, def: DefId, into: &mut Vec<Position>) {
+    let mut default_trees: Vec<u32> = Vec::new();
+    let collect_typed = self.raw.has_typed_forms;
+    {
+      let model = self.builder.so_far();
+      let union = self.builder.def_kind(def) == Some(DefKind::Union);
+      let mut any_accepted = false;
+      for part in model.def(def).contributions() {
+        let judged = accepted(model, self.sources, def, &part);
+        if judged == Accepted::Refused {
+          continue;
+        }
+        any_accepted = true;
+        let members: &[TypeExprId] = if union { part.union_members() } else { &[] };
+        for &item in part.implements().iter().chain(members) {
+          if self.resolved(item).is_some() {
+            self.push_type(def, item, into);
+          }
+        }
+        for &application in part.applications() {
+          if accepts_application(model, self.meanings, judged, application) {
+            self.push_application(def, application, into);
+            if collect_typed {
+              self.collect_application_arg_trees(application, &mut default_trees);
+            }
+          }
+        }
+        for member in part.members() {
+          self.push_member(def, member, into);
+          if collect_typed {
+            self.collect_member_default_trees(member, &mut default_trees);
+          }
+          for argument in self.builder.member_arguments(member) {
+            self.push_member(def, argument, into);
+            if collect_typed {
+              self.collect_member_default_trees(argument, &mut default_trees);
+            }
+          }
+        }
+      }
+      if collect_typed
+        && any_accepted
+        && let Some(&tree) = self.raw.def_defaults.get(&def)
+      {
+        default_trees.push(tree);
+      }
+    }
+    for tree_id in default_trees {
+      self.push_default_typed_positions(def, tree_id, into);
+    }
+  }
+
+  /// Collects raw value tree ids for `member`'s default and its applications' arguments.
+  fn collect_member_default_trees(&self, member: MemberId, trees: &mut Vec<u32>) {
+    if let Some(&tree) = self.raw.defaults.get(&member) {
+      trees.push(tree);
+    }
+    for &application in self.builder.member_applications(member) {
+      self.collect_application_arg_trees(application, trees);
+    }
+  }
+
+  /// Collects raw value tree ids for all written arguments of `application`.
+  fn collect_application_arg_trees(&self, application: ApplicationId, trees: &mut Vec<u32>) {
+    let mut index = self
+      .raw
+      .arguments
+      .partition_point(|arg| arg.application < application);
+    while let Some(arg) = self.raw.arguments.get(index) {
+      if arg.application != application {
+        break;
+      }
+      trees.push(arg.tree);
+      index += 1;
+    }
+  }
+
+  /// Appends open types named by typed forms (`T(…)` and `T { … }`) inside raw tree `tree_id` of
+  /// generic definition `def` as derived-closure positions.
+  fn push_default_typed_positions(&mut self, def: DefId, tree_id: u32, into: &mut Vec<Position>) {
+    let Some(raw_tree) = self.raw.trees.get(tree_id as usize).copied() else {
+      return;
+    };
+    if raw_tree.owner != Some(def) {
+      return;
+    }
+    let Some(root_node) = self.raw.nodes.get(raw_tree.root as usize).copied() else {
+      return;
+    };
+    for node_idx in raw_tree.root..root_node.after {
+      let Some(raw) = self.raw.nodes.get(node_idx as usize).copied() else {
+        break;
+      };
+      let raw_type = match raw.kind {
+        RawKind::Typed(rt) => rt,
+        RawKind::TypedObject(idx) => {
+          let Some(RawTypedObject { ty: rt, .. }) = self.raw.typed_objects.get(idx as usize) else {
+            continue;
+          };
+          *rt
+        }
+        _ => continue,
+      };
+      if let Some(ty) = self.resolve_raw_type_silent_base(raw_type, raw_tree)
+        && !self.builder.ty_closed(ty)
+        && let Some(rt_row) = self.raw.raw_types.get(raw_type as usize)
+      {
+        into.push(Position {
+          def,
+          place: Place::Location(Location::new(raw_tree.source, rt_row.span)),
+          ty,
+          useful: false,
+        });
+      }
+    }
+  }
+
+  /// Marks any definition that grows through open positions in `positions` (including typed
+  /// defaults), using the same parameter-growth SCC criterion as `types::growth`.
+  fn mark_typed_default_growth(&self, positions: &[Position], grows: &mut [bool]) {
+    let def_count = self.builder.def_count() as usize;
+    let mut prefix: Vec<u32> = Vec::with_capacity(def_count.saturating_add(1));
+    let mut next_node: u32 = 0;
+    prefix.push(0);
+    for i in 0..def_count {
+      let count = self.builder.type_param_count(DefId::new(dense(i)));
+      let Some(after) = next_node.checked_add(count) else {
+        return;
+      };
+      next_node = after;
+      prefix.push(next_node);
+    }
+    let param_node = |def: DefId, index: u32| -> Option<u32> {
+      let at = def.get() as usize;
+      let start = *prefix.get(at)?;
+      let end = *prefix.get(at.checked_add(1)?)?;
+      start.checked_add(index).filter(|n| *n < end)
+    };
+
+    let mut type_nodes: BTreeMap<TyId, u32> = BTreeMap::new();
+    let mut entered: BTreeSet<TyId> = BTreeSet::new();
+    let mut plain: Vec<(u32, u32)> = Vec::new();
+    let mut growing: Vec<(u32, u32)> = Vec::new();
+    let mut stack: Vec<TyId> = positions.iter().map(|p| p.ty).collect();
+
+    let mut get_type_node =
+      |ty: TyId, map: &mut BTreeMap<TyId, u32>, next: &mut u32| -> Option<u32> {
+        if let Some(&id) = map.get(&ty) {
+          return Some(id);
+        }
+        let id = *next;
+        *next = id.checked_add(1).filter(|&n| n < u32::MAX)?;
+        map.insert(ty, id);
+        Some(id)
+      };
+
+    while let Some(ty) = stack.pop() {
+      if !entered.insert(ty) || self.builder.ty_closed(ty) {
         continue;
       }
-      let members: &[TypeExprId] = if union { part.union_members() } else { &[] };
-      for &item in part.implements().iter().chain(members) {
-        if self.resolved(item).is_some() {
-          self.push_type(def, item, into);
+      match self.builder.ty_shape(ty) {
+        Some(Shape::List(elem)) => {
+          let Some(holder) = get_type_node(ty, &mut type_nodes, &mut next_node) else {
+            return;
+          };
+          if !self.builder.ty_closed(elem) {
+            match self.builder.ty_shape(elem) {
+              Some(Shape::Param(TypeParamRef { def, index })) => {
+                if let Some(from) = param_node(def, index) {
+                  plain.push((from, holder));
+                }
+              }
+              Some(Shape::Named(_) | Shape::List(_)) => {
+                let Some(from) = get_type_node(elem, &mut type_nodes, &mut next_node) else {
+                  return;
+                };
+                plain.push((from, holder));
+              }
+              Some(Shape::Unresolved) | None => {}
+            }
+          }
+          stack.push(elem);
         }
+        Some(Shape::Named(def)) => {
+          let Some(holder) = get_type_node(ty, &mut type_nodes, &mut next_node) else {
+            return;
+          };
+          for (pos, &arg) in self.builder.ty_args(ty).iter().enumerate() {
+            if self.builder.ty_closed(arg) {
+              continue;
+            }
+            let Ok(index) = u32::try_from(pos) else {
+              return;
+            };
+            match self.builder.ty_shape(arg) {
+              Some(Shape::Param(TypeParamRef {
+                def: pdef,
+                index: pidx,
+              })) => {
+                if let Some(from) = param_node(pdef, pidx) {
+                  plain.push((from, holder));
+                  if let Some(to) = param_node(def, index) {
+                    plain.push((from, to));
+                  }
+                }
+              }
+              Some(Shape::Named(_) | Shape::List(_)) => {
+                let Some(from) = get_type_node(arg, &mut type_nodes, &mut next_node) else {
+                  return;
+                };
+                plain.push((from, holder));
+                if let Some(to) = param_node(def, index) {
+                  growing.push((from, to));
+                }
+              }
+              Some(Shape::Unresolved) | None => {}
+            }
+            stack.push(arg);
+          }
+        }
+        Some(Shape::Param(_) | Shape::Unresolved) | None => {}
       }
-      for &application in part.applications() {
-        if accepts_application(model, self.meanings, judged, application) {
-          self.push_application(def, application, into);
-        }
+    }
+
+    if growing.is_empty() {
+      return;
+    }
+    let nodes = next_node as usize;
+    let mut starts: Vec<usize> = vec![0; nodes.saturating_add(1)];
+    for &(from, _) in plain.iter().chain(growing.iter()) {
+      starts[(from as usize).saturating_add(1)] += 1;
+    }
+    let mut total: usize = 0;
+    for start in &mut starts {
+      total = total.saturating_add(*start);
+      *start = total;
+    }
+    let mut targets: Vec<u32> = vec![0; total];
+    let mut cursors: Vec<usize> = starts.clone();
+    for &(from, to) in plain.iter().chain(growing.iter()) {
+      let at = cursors[from as usize];
+      targets[at] = to;
+      cursors[from as usize] = at.saturating_add(1);
+    }
+    let component = scc::components(nodes, |node: usize, out: &mut Vec<u32>| {
+      out.extend_from_slice(&targets[starts[node]..starts[node + 1]]);
+    });
+    let mut growing_scc: Vec<bool> = vec![false; nodes];
+    for &(from, to) in &growing {
+      let c = component[from as usize];
+      if c == component[to as usize] {
+        growing_scc[c as usize] = true;
       }
-      for member in part.members() {
-        self.push_member(def, member, into);
-        for argument in self.builder.member_arguments(member) {
-          self.push_member(def, argument, into);
-        }
+    }
+    for (i, slot) in grows.iter_mut().enumerate() {
+      if *slot {
+        continue;
+      }
+      let start = prefix[i];
+      let end = prefix[i + 1];
+      if (start..end).any(|p| growing_scc[component[p as usize] as usize]) {
+        *slot = true;
       }
     }
   }
@@ -1042,7 +1299,11 @@ impl Coercion<'_, '_, '_> {
       .copied()
       .unwrap_or(false)
     {
-      let grows = self.builder.def_grows(def);
+      let grows = building
+        .grows
+        .get(def.get() as usize)
+        .copied()
+        .unwrap_or(false);
       let (child, new) = building.closure.join(nullable, def, false, grows);
       if building.derived.insert(child) {
         building.closure.derive(child, place);
@@ -1396,6 +1657,7 @@ impl Coercion<'_, '_, '_> {
     let at = match place? {
       Place::Type(written) => self.builder.occurrence(written)?.location,
       Place::Application(application) => self.builder.applied(application)?.at,
+      Place::Location(at) => at,
     };
     (!at.is_entire()).then_some(at)
   }

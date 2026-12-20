@@ -25,7 +25,7 @@ use crate::graphqlx::{
     FloatSpelling, FloatSuffixKind, IntSpelling, RawBinary, RawKind, RawNode, RawTree, RawUnary,
   },
   resolve::{ConstantLookup, Root},
-  types::Spent,
+  types::{Limit, Spent, Stop},
 };
 
 use super::{
@@ -299,6 +299,10 @@ enum ExprFail {
   },
   /// A typed operand `T(…)` whose type failed to resolve; reported via `report_raw_type_errors`.
   UnresolvedTyped { raw_type: u32 },
+  /// A typed operand `T(…)` whose type is still open (names type parameters).
+  OpenTyped,
+  /// Rebuilding a typed operand `T(…)` under type arguments hit a resource limit.
+  TypedStop { node: u32, stop: Stop },
   /// Final value of a `NonZero<P>` position is zero.
   NonZeroZero { root: SimpleSpan },
 }
@@ -345,8 +349,10 @@ pub(super) enum JudgeExprOutcome {
     emitted_rows: u32,
   },
   Unfit,
+  OpenTyped,
   ExprLimit,
   ValueLimit,
+  Unbuilt(Limit),
 }
 
 impl Coercion<'_, '_, '_> {
@@ -372,13 +378,58 @@ impl Coercion<'_, '_, '_> {
       .is_some_and(|f| matches!(f, ExprFail::ExprLimit { .. }))
   }
 
-  /// Whether stored failure `fail_idx` is `ExprFail::ValueLimit`.
+  /// Whether stored failure `fail_idx` is `ExprFail::ValueLimit` or a `Stop::Steps` typed stop.
   pub(super) fn is_expr_value_limit(&self, fail_idx: u32) -> bool {
     self
       .exprs
       .as_ref()
       .and_then(|e| e.fails.get(fail_idx as usize))
-      .is_some_and(|f| matches!(f, ExprFail::ValueLimit { .. }))
+      .is_some_and(|f| {
+        matches!(
+          f,
+          ExprFail::ValueLimit { .. }
+            | ExprFail::TypedStop {
+              stop: Stop::Steps,
+              ..
+            }
+        )
+      })
+  }
+
+  /// If stored failure `fail_idx` is a type-building limit from a typed operand, returns that limit.
+  pub(super) fn expr_unbuilt_limit(&self, fail_idx: u32) -> Option<Limit> {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .and_then(|f| match f {
+        ExprFail::TypedStop {
+          stop: Stop::Built(limit),
+          ..
+        } => Some(*limit),
+        _ => None,
+      })
+  }
+
+  /// Whether stored failure `fail_idx` is `ExprFail::OpenTyped`.
+  pub(super) fn is_expr_open_typed(&self, fail_idx: u32) -> bool {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .is_some_and(|f| matches!(f, ExprFail::OpenTyped))
+  }
+
+  /// If stored failure `fail_idx` is `ExprFail::UnresolvedTyped`, returns its `RawType` index.
+  pub(super) fn expr_unresolved_typed(&self, fail_idx: u32) -> Option<u32> {
+    self
+      .exprs
+      .as_ref()
+      .and_then(|e| e.fails.get(fail_idx as usize))
+      .and_then(|f| match f {
+        ExprFail::UnresolvedTyped { raw_type } => Some(*raw_type),
+        _ => None,
+      })
   }
 
   /// Nullable `TyId` of `core`'s `u32` primitive, cached for shift right operands (DC18).
@@ -446,12 +497,13 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     ty: Option<TyId>,
     base: Base,
+    env: Option<(TyId, DefId)>,
   ) -> (ConstValKind, Option<Ident>) {
     let Some(target) = ExprTarget::from_base(base) else {
       return (ConstValKind::Unresolved, None);
     };
     let operand_ty = self.operand_ty_of(ty, base);
-    match self.eval_expr_cached(node, tree, target, operand_ty, None) {
+    match self.eval_expr_cached(node, tree, target, operand_ty, env) {
       CachedExpr::Ok { root, .. } => match root {
         CachedRoot::Int {
           row,
@@ -480,14 +532,19 @@ impl Coercion<'_, '_, '_> {
   /// Evaluates an expression inside a `bytes` list element (`const { [1 + 2, 0xFF] }`) at `u8`.
   /// Returns `Ok(byte)` or `Err(fail_idx)`. Does not emit child `ValueRow`s or unused `IntRow`s;
   /// `self.byte_strings` caches the resulting `Bytes` for the enclosing list node.
-  pub(super) fn eval_byte_list_expr(&mut self, node: u32, tree: RawTree) -> Result<u8, u32> {
+  pub(super) fn eval_byte_list_expr(
+    &mut self,
+    node: u32,
+    tree: RawTree,
+    env: Option<(TyId, DefId)>,
+  ) -> Result<u8, u32> {
     let target = ExprTarget::Int {
       signed: false,
       width: 8,
       non_zero: false,
     };
     let operand_ty = self.u8_ty();
-    match self.eval_expr_uncached(node, tree, target, operand_ty, None, false) {
+    match self.eval_expr_uncached(node, tree, target, operand_ty, env, false) {
       Ok((EvalVal::Int(val), _, _)) => Ok(val.to_u32().unwrap_or(0) as u8),
       Ok(_) => Err(self.push_expr_fail(ExprFail::Silent)),
       Err(fail) => Err(self.push_expr_fail(fail)),
@@ -541,7 +598,10 @@ impl Coercion<'_, '_, '_> {
         }
       }
       CachedExpr::Err(fail_idx) => {
-        if mode.written() {
+        if self.is_expr_open_typed(fail_idx) {
+          self.tree_saw_open_typed = true;
+          self.literal(id, node, tree);
+        } else if mode.written() {
           self.report_expr_fail(fail_idx, tree, ty, mode);
         }
       }
@@ -589,6 +649,9 @@ impl Coercion<'_, '_, '_> {
     // defaults that are about to be copied), evaluate and cache so `count` and `make` share the
     // exact result and never double-charge `max_expression_steps`.
     if self.checking_instantiations {
+      if let Some(top) = self.frames.last_mut() {
+        top.has_uncached_expr = true;
+      }
       match self.judge_expr_uncached(node, tree, target, operand_ty, env, slot.is_some()) {
         JudgeExprOutcome::Ok {
           ident,
@@ -611,8 +674,10 @@ impl Coercion<'_, '_, '_> {
           }
           Ok(())
         }
+        JudgeExprOutcome::OpenTyped => Ok(()),
         JudgeExprOutcome::ExprLimit => Err(Count::PastExpr),
         JudgeExprOutcome::ValueLimit => Err(Count::Past),
+        JudgeExprOutcome::Unbuilt(limit) => Err(Count::Unbuilt(limit)),
       }
     } else {
       match self.eval_expr_cached(node, tree, target, operand_ty, env) {
@@ -631,11 +696,17 @@ impl Coercion<'_, '_, '_> {
           Ok(())
         }
         CachedExpr::Err(fail_idx) => {
+          if self.is_expr_open_typed(fail_idx) {
+            return Ok(());
+          }
           if self.is_expr_limit(fail_idx) {
             return Err(Count::PastExpr);
           }
           if self.is_expr_value_limit(fail_idx) {
             return Err(Count::Past);
+          }
+          if let Some(limit) = self.expr_unbuilt_limit(fail_idx) {
+            return Err(Count::Unbuilt(limit));
           }
           if judged {
             self.misfit();
@@ -655,8 +726,11 @@ impl Coercion<'_, '_, '_> {
     operand_ty: Option<TyId>,
     env: Option<(TyId, DefId)>,
   ) -> CachedExpr {
-    let env_key = if self.raw.has_typed_forms {
-      env.map(|(t, def)| self.nullable(t, def))
+    let env_key = if self.raw.has_typed_forms
+      && let (Some((t, def)), Some(owner)) = (env, tree.owner)
+      && def == owner
+    {
+      Some(self.nullable(t, def))
     } else {
       None
     };
@@ -700,7 +774,15 @@ impl Coercion<'_, '_, '_> {
         emitted_rows,
       },
       Err(ExprFail::ExprLimit { .. }) => JudgeExprOutcome::ExprLimit,
-      Err(ExprFail::ValueLimit { .. }) => JudgeExprOutcome::ValueLimit,
+      Err(ExprFail::ValueLimit { .. })
+      | Err(ExprFail::TypedStop {
+        stop: Stop::Steps, ..
+      }) => JudgeExprOutcome::ValueLimit,
+      Err(ExprFail::TypedStop {
+        stop: Stop::Built(limit),
+        ..
+      }) => JudgeExprOutcome::Unbuilt(limit),
+      Err(ExprFail::OpenTyped) => JudgeExprOutcome::OpenTyped,
       Err(ExprFail::Silent) => JudgeExprOutcome::Ok {
         ident: None,
         emitted_rows: 1,
@@ -956,11 +1038,14 @@ impl Coercion<'_, '_, '_> {
               *has_typed = true;
               let resolved = match self.resolve_raw_type_silent(raw_type, tree, env, library) {
                 Ok(r) => r,
-                Err(_) => return Err(ExprFail::Silent),
+                Err(stop) => return Err(ExprFail::TypedStop { node, stop }),
               };
               let Some(t_ty) = resolved else {
                 return Err(ExprFail::UnresolvedTyped { raw_type });
               };
+              if !self.builder.ty_closed(t_ty) {
+                return Err(ExprFail::OpenTyped);
+              }
               if !operand_ty.is_some_and(|exp| self.same_nullable(t_ty, exp)) {
                 return Err(ExprFail::InvalidOperand {
                   operand: node,
@@ -2081,6 +2166,7 @@ impl Coercion<'_, '_, '_> {
     let count_usize = count as usize;
     let mut node_to_val: Vec<ValueId> = vec![root_id; count_usize];
     let mut pending_rt: Vec<Option<u32>> = vec![None; count_usize];
+    let mut nested_rts: Vec<u32> = Vec::new();
     let mut outer_typed: Option<(u32, SimpleSpan)> = None;
 
     for offset in 1..count {
@@ -2091,6 +2177,8 @@ impl Coercion<'_, '_, '_> {
       if let RawKind::Typed(rt) = raw.kind {
         if outer_typed.is_none() {
           outer_typed = Some((rt, raw.span));
+        } else if written {
+          nested_rts.push(rt);
         }
         continue;
       }
@@ -2195,6 +2283,9 @@ impl Coercion<'_, '_, '_> {
         }
       }
     }
+    for rt in nested_rts {
+      let _ = self.judge_raw_type_unretained(rt, tree, None);
+    }
   }
 
   /// Reports the stored failure at `fail_idx` (when `mode` is `Mode::Written`).
@@ -2223,9 +2314,16 @@ impl Coercion<'_, '_, '_> {
     };
     let source = tree.source;
     match fail {
-      ExprFail::Silent => {}
+      ExprFail::Silent | ExprFail::OpenTyped => {}
       ExprFail::UnresolvedTyped { raw_type } => {
         self.report_raw_type_errors(*raw_type, tree);
+      }
+      ExprFail::TypedStop { node, stop } => {
+        if let Some(raw) = self.raw.nodes.get(*node as usize).copied() {
+          let at = Location::new(source, raw.span);
+          let message = self.stopped(*stop, "this typed operand takes");
+          self.limit(at, *stop, message);
+        }
       }
       ExprFail::ExprLimit { operator } => {
         let at = Location::new(source, *operator);
