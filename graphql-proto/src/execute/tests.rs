@@ -6872,6 +6872,8 @@ impl AlternatingSource {
   }
 }
 
+impl smear_parser::graphql::ast::Leaf for AlternatingSource {}
+
 impl AsRef<[u8]> for AlternatingSource {
   fn as_ref(&self) -> &[u8] {
     let seen = self.reads.get();
@@ -6966,7 +6968,7 @@ macro_rules! drive_aliased_exec {
     let mut resolved = std::vec::Vec::new();
     while let Some(request) = executor.poll_resolve(&mut space) {
       let id = request.id();
-      resolved.push(request.field_name().to_string());
+      resolved.push(request.name().to_string());
       let list_len: Option<usize> = $list_len;
       let value = list_len.map_or(Value::Text, Value::List);
       executor.handle_resolved(&mut space, id, value);
