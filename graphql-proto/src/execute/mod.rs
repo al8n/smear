@@ -3354,14 +3354,27 @@ where
   V: Values,
   H: Hold<'h, S>,
 {
+  /// Returns how many requests currently occupy `max_in_flight` slots inside this executor
+  /// (`live + abandoned`).
+  pub(crate) fn in_flight(&self) -> u32 {
+    let (_, state) = self.split_ref();
+    state.live.saturating_add(state.abandoned)
+  }
+
   /// Returns whether `poll_resolve` can currently make progress without waiting on an in-flight
-  /// answer or hitting `max_in_flight`.
-  pub(crate) fn has_ready_resolve(&self) -> bool {
+  /// answer or hitting `max_in_flight`, counting `extra_in_flight` undelivered abandonments still
+  /// queued in `Session`.
+  pub(crate) fn has_ready_resolve(&self, extra_in_flight: u32) -> bool {
     let (_, state) = self.split_ref();
     if !state.started || state.delivered {
       return false;
     }
-    if state.live + state.abandoned >= state.limits.max_in_flight.get() {
+    if state
+      .live
+      .saturating_add(state.abandoned)
+      .saturating_add(extra_in_flight)
+      >= state.limits.max_in_flight.get()
+    {
       return false;
     }
     state.has_ready_slot()

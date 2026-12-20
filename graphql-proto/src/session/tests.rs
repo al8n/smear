@@ -2352,3 +2352,416 @@ fn failed_output_lends_space_for_handle_backed_extensions() {
     assert_eq!(session.live(), 0);
   }
 }
+
+#[test]
+fn undelivered_abandonments_count_against_max_in_flight() {
+  let schema = build_schema(
+    "type Query { rows: [Row] } \
+     type Row { slow: String fail: String! }",
+  );
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
+
+  // Case 1: synchronous abandonment inside one `poll_resolve` call with `max_in_flight = 2` and
+  // budget 7 over three nullable rows `{ rows { slow fail } }`.
+  {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
+    let op = session.reserve(None).expect("room");
+    let limits = Limits::default().with_max_in_flight(NonZeroU32::new(2).expect("non-zero"));
+    let req = OpRequest::new(
+      build_holder(&schema, "{ rows { slow fail } }"),
+      None,
+      &vars_root,
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::QUERY,
+      None,
+      limits,
+    );
+    assert_eq!(session.open(op, req).expect("opens"), OperationKind::Query);
+
+    struct SyncAbandonResolver {
+      slow_tokens: Vec<ResolveToken>,
+      live_slow: usize,
+      peak_slow: usize,
+    }
+    impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for SyncAbandonResolver {
+      fn field(
+        &mut self,
+        cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<Val> {
+        match field.name() {
+          "rows" => Resolution::Value(Val::List(std::vec![
+            Val::Obj(Vec::new()),
+            Val::Obj(Vec::new()),
+            Val::Obj(Vec::new()),
+          ])),
+          "slow" => {
+            self.slow_tokens.push(cx.token());
+            self.live_slow += 1;
+            self.peak_slow = self.peak_slow.max(self.live_slow);
+            Resolution::Pending
+          }
+          "fail" => Resolution::Error(FieldError::new("boom")),
+          other => panic!("unexpected field {other}"),
+        }
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        unreachable!("query has no source")
+      }
+    }
+
+    let mut resolver = SyncAbandonResolver {
+      slow_tokens: Vec::new(),
+      live_slow: 0,
+      peak_slow: 0,
+    };
+
+    // One poll with budget 7: `rows` (1), row-0 `slow` (2, Pending), row-0 `fail` (3, Error ->
+    // abandons row-0 `slow`, queued_abandoned = 1), row-1 `slow` (4, Pending -> live 1 + qa 1 = 2,
+    // hits max_in_flight = 2 and stops before row-1 `fail` or row-2 `slow`).
+    assert_eq!(session.poll_resolve(&mut resolver, 7), 4);
+    assert_eq!(resolver.slow_tokens.len(), 2);
+    assert_eq!(resolver.peak_slow, 2);
+    assert!(!session.has_ready_work());
+    assert_eq!(session.poll_resolve(&mut resolver, 7), 0);
+
+    // Draining row-0's Abandon frees its slot so row-1 `fail` and row-2 `slow` can run.
+    assert_eq!(
+      session.poll_action(),
+      Some(SessionAction::Abandon(resolver.slow_tokens[0]))
+    );
+    resolver.live_slow -= 1;
+    assert!(session.has_ready_work());
+
+    assert_eq!(session.poll_resolve(&mut resolver, 7), 2);
+    assert_eq!(resolver.slow_tokens.len(), 3);
+    assert_eq!(resolver.peak_slow, 2);
+    assert!(!session.has_ready_work());
+
+    // Drain row-1's Abandon, finish row-2 `fail`, then drain row-2's Abandon.
+    assert_eq!(
+      session.poll_action(),
+      Some(SessionAction::Abandon(resolver.slow_tokens[1]))
+    );
+    resolver.live_slow -= 1;
+    assert_eq!(session.poll_resolve(&mut resolver, 7), 1);
+    assert_eq!(
+      session.poll_action(),
+      Some(SessionAction::Abandon(resolver.slow_tokens[2]))
+    );
+    resolver.live_slow -= 1;
+    assert_eq!(resolver.live_slow, 0);
+    assert_eq!(resolver.peak_slow, 2);
+
+    let mut outputs = Vec::new();
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        match out {
+          Output::Next(next) => {
+            let mut s = String::new();
+            write_response_with(&mut s, next.response(), next.source(), write_val)
+              .expect("encodes");
+            outputs.push(s);
+          }
+          Output::Complete => outputs.push("COMPLETE".to_owned()),
+          Output::Failed(_) => panic!("unexpected Failed"),
+        }
+        Flow::Continue
+      }),
+      2
+    );
+    assert_eq!(outputs.len(), 2);
+    assert!(outputs[0].contains(r#""data":{"rows":[null,null,null]}"#));
+    assert_eq!(outputs[1], "COMPLETE");
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op)));
+    assert_eq!(session.poll_action(), None);
+  }
+
+  // Case 2: asynchronous abandonment via `handle_field_error` also counts until `poll_action`.
+  {
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
+    let op = session.reserve(None).expect("room");
+    let limits = Limits::default().with_max_in_flight(NonZeroU32::new(2).expect("non-zero"));
+    let req = OpRequest::new(
+      build_holder(&schema, "{ rows { slow fail } }"),
+      None,
+      &vars_root,
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::QUERY,
+      None,
+      limits,
+    );
+    assert_eq!(session.open(op, req).expect("opens"), OperationKind::Query);
+
+    struct AsyncResolver {
+      slow: Vec<ResolveToken>,
+      fail: Vec<ResolveToken>,
+    }
+    impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for AsyncResolver {
+      fn field(
+        &mut self,
+        cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<Val> {
+        match field.name() {
+          "rows" => Resolution::Value(Val::List(std::vec![
+            Val::Obj(Vec::new()),
+            Val::Obj(Vec::new()),
+          ])),
+          "slow" => {
+            self.slow.push(cx.token());
+            Resolution::Pending
+          }
+          "fail" => {
+            self.fail.push(cx.token());
+            Resolution::Pending
+          }
+          other => panic!("unexpected field {other}"),
+        }
+      }
+      fn source(
+        &mut self,
+        _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+        _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+      ) -> Resolution<()> {
+        unreachable!("query has no source")
+      }
+    }
+
+    let mut resolver = AsyncResolver {
+      slow: Vec::new(),
+      fail: Vec::new(),
+    };
+    assert_eq!(session.poll_resolve(&mut resolver, 10), 3);
+    assert_eq!(resolver.slow.len(), 1);
+    assert_eq!(resolver.fail.len(), 1);
+    assert!(!session.has_ready_work());
+
+    // Failing row-0's `fail` abandons row-0's `slow` (`qa = 1`, `live = 0`). Only one new field
+    // (`slow` for row-1) fits until `poll_action` delivers the queued `Abandon`.
+    session.handle_field_error(resolver.fail[0], FieldError::new("async boom"));
+    assert!(session.has_ready_work());
+    assert_eq!(session.poll_resolve(&mut resolver, 10), 1);
+    assert_eq!(resolver.slow.len(), 2);
+    assert_eq!(resolver.fail.len(), 1);
+    assert!(!session.has_ready_work());
+
+    // Cancel `op` while row-0's `Abandon` is still queued, reuse the slot index for a fresh op,
+    // and confirm draining stale actions never disturbs the new op.
+    session.cancel(op);
+    let fresh = session.reserve(None).expect("reuses slot");
+    assert_eq!(fresh.index(), op.index());
+    assert_ne!(fresh, op);
+    let req2 = OpRequest::new(
+      build_holder(&schema, "{ rows { slow fail } }"),
+      None,
+      &vars_root,
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::QUERY,
+      None,
+      limits,
+    );
+    assert_eq!(
+      session.open(fresh, req2).expect("fresh opens"),
+      OperationKind::Query
+    );
+    assert_eq!(
+      session.poll_action(),
+      Some(SessionAction::Abandon(resolver.slow[0]))
+    );
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op)));
+    assert_eq!(session.poll_action(), None);
+    assert!(session.has_ready_work());
+    session.cancel(fresh);
+  }
+}
+
+#[test]
+fn subscription_source_creation_failures_surface_as_failed_output() {
+  let schema = build_schema(
+    "type Query { ok: String } \
+     type Subscription { ticks(n: Int!): Int }",
+  );
+
+  struct PanicResolver;
+  impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for PanicResolver {
+    fn field(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<Val> {
+      panic!("field resolver must not be called")
+    }
+    fn source(
+      &mut self,
+      _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+      _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+    ) -> Resolution<()> {
+      panic!("source resolver must not be called when source creation failed")
+    }
+  }
+
+  // Case 1: validated `subscription ($n: Int = 1) { ticks(n: $n) }` with explicit `{"n": null}`
+  // passes §6.1 variable coercion and fails §6.2.3.1 step 8 with `SourceFieldArguments`.
+  {
+    let vars = read_json(r#"{"n":null}"#, DEFAULT_MAX_DEPTH).expect("valid JSON");
+    let vars_root = vars.root();
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
+
+    let op = session.reserve(Some(b"sub-null")).expect("room");
+    let req = OpRequest::new(
+      build_holder(&schema, "subscription ($n: Int = 1) { ticks(n: $n) }"),
+      None,
+      &vars_root,
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::ALL,
+      None,
+      Limits::default(),
+    );
+    assert_eq!(
+      session.open(op, req).expect("opens into failed output"),
+      OperationKind::Subscription
+    );
+    assert_eq!(session.live(), 1);
+    assert_eq!(session.op_by_key(b"sub-null"), Some(op));
+    assert!(!session.has_ready_work());
+    assert_eq!(session.poll_resolve(&mut PanicResolver, 8), 0);
+    assert!(session.has_ready_output());
+
+    let mut failed_json = String::new();
+    let mut saw_error = None;
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        let Output::Failed(failed) = out else {
+          panic!("expected Output::Failed, got {out:?}");
+        };
+        saw_error = failed.errors().error();
+        write_request_error_result_with(&mut failed_json, failed.errors(), "", write_val)
+          .expect("encodes request error result");
+        Flow::Continue
+      }),
+      1
+    );
+    assert_eq!(saw_error, Some(crate::StartError::SourceFieldArguments));
+    assert!(failed_json.contains(r#""errors":[{"message":"#));
+    assert!(!failed_json.contains(r#""data""#));
+    assert_eq!(session.live(), 0);
+    assert_eq!(session.op_by_key(b"sub-null"), None);
+    assert!(!session.has_ready_output());
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op)));
+    assert_eq!(session.poll_action(), None);
+  }
+
+  // Case 2: cancelling a subscription that opened into `PendingFailed` before `poll_output`
+  // releases its slot/key and emits `Ended` without invoking `Resolve::source`.
+  {
+    let vars = read_json(r#"{"n":null}"#, DEFAULT_MAX_DEPTH).expect("valid JSON");
+    let vars_root = vars.root();
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
+
+    let op = session.reserve(Some(b"sub-cancel")).expect("room");
+    let req = OpRequest::new(
+      build_holder(&schema, "subscription ($n: Int = 1) { ticks(n: $n) }"),
+      None,
+      &vars_root,
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::ALL,
+      None,
+      Limits::default(),
+    );
+    assert_eq!(
+      session.open(op, req).expect("opens into failed output"),
+      OperationKind::Subscription
+    );
+    session.cancel(op);
+    assert_eq!(session.live(), 0);
+    assert_eq!(session.op_by_key(b"sub-cancel"), None);
+    assert!(!session.has_ready_output());
+    assert_eq!(session.poll_output(&mut |_, _| Flow::Continue), 0);
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op)));
+    assert_eq!(session.poll_action(), None);
+  }
+
+  // Case 3: sibling `SourceSelectionRefused` (response slot ceiling during subscription root
+  // collection) also surfaces as `Output::Failed` rather than `OpenRefusal::Request`, while a
+  // genuine `GetOperation` refusal stays `OpenRefusal::Request`.
+  {
+    let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+    let vars_root = vars.root();
+    let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(4));
+
+    let op = session.reserve(Some(b"sub-budget")).expect("room");
+    let tight = Limits::default().with_max_response_slots(NonZeroU32::new(1).expect("non-zero"));
+    let req = OpRequest::new(
+      build_holder(&schema, "subscription { ticks(n: 1) }"),
+      None,
+      &vars_root,
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::ALL,
+      None,
+      tight,
+    );
+    assert_eq!(
+      session.open(op, req).expect("opens into failed output"),
+      OperationKind::Subscription
+    );
+    assert_eq!(session.poll_resolve(&mut PanicResolver, 8), 0);
+    let mut saw_error = None;
+    assert_eq!(
+      session.poll_output(&mut |got, out| {
+        assert_eq!(got, op);
+        let Output::Failed(failed) = out else {
+          panic!("expected Output::Failed, got {out:?}");
+        };
+        saw_error = failed.errors().error();
+        Flow::Continue
+      }),
+      1
+    );
+    assert_eq!(saw_error, Some(crate::StartError::SourceSelectionRefused));
+    assert_eq!(session.poll_action(), Some(SessionAction::Ended(op)));
+    assert_eq!(session.poll_action(), None);
+
+    // Genuine GetOperation refusal still returns `OpenRefusal::Request`.
+    let op2 = session.reserve(Some(b"bad-name")).expect("room");
+    let req2 = OpRequest::new(
+      build_holder(&schema, "subscription S { ticks(n: 1) }"),
+      Some("Wrong"),
+      &vars_root,
+      TestSpace::default(),
+      Val::Obj(Vec::new()),
+      (),
+      OperationKinds::ALL,
+      None,
+      Limits::default(),
+    );
+    let err = session
+      .open(op2, req2)
+      .expect_err("unknown operation name must refuse");
+    let OpenRefusal::Request(result) = err else {
+      panic!("expected OpenRefusal::Request, got {err:?}");
+    };
+    assert_eq!(result.error(), Some(crate::StartError::UnknownOperation));
+    assert_eq!(session.live(), 0);
+    assert_eq!(session.poll_action(), None);
+  }
+}
