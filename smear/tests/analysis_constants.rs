@@ -8,8 +8,9 @@
 use smear::{
   analysis::graphqlx::{
     Analysis, Cx, DefId, DefKind, Diagnostic, DiagnosticKind, Expr, IntegerProvider, Layout,
-    Limits, Model, Namespace, Options, Package, PackageId, Packages, PathRoot, Site, SourceFile,
-    SourceId, Tier, TypeExprId, ValueId, ValueKind, Visitor, analyze, test_support, visit,
+    Limits, LiteralKind, Model, Namespace, Options, Package, PackageId, Packages, PathRoot, Site,
+    SourceFile, SourceId, Tier, TypeExprId, ValueId, ValueKind, Visitor, analyze, test_support,
+    visit,
   },
   diagnostic::{Diagnose, Location, Severity},
   lexer::tokora::SimpleSpan,
@@ -18,6 +19,7 @@ use smear::{
 const NO_QUERY_ROOT: &str = "smear::schema::missing-query-root-operation-type";
 const DEFAULT: &str = "smear::schema::invalid-default-value";
 const ARGUMENT: &str = "smear::schema::invalid-directive-argument-value";
+const MISSING_ARG: &str = "smear::schema::missing-required-directive-argument";
 const MISSING_FIELD: &str = "smear::schema::missing-required-input-object-field";
 const DEFAULT_CYCLE: &str = "smear::schema::input-object-default-value-cycle";
 const DUPLICATE_TYPE: &str = "smear::schema::duplicate-type-name";
@@ -1283,4 +1285,216 @@ fn null_constant_coerced_to_non_null_does_not_poison_nullable_sibling() {
     r.model().value(const_value(r.model(), "C")).kind(),
     ValueKind::Null
   ));
+}
+
+#[test]
+fn extern_collection_kept_literal_constant_copies_at_own_type_only() {
+  let opts = Options::new().with_extern_collections_as_written(true);
+  let decls = "\
+    scalar IndexSet<T> @set @extern(lang: \"rust\", type: \"indexmap::IndexSet\")\n\
+    scalar IndexMap<K, V> @map @extern(lang: \"rust\", type: \"indexmap::IndexMap\")\n\
+    const A: IndexSet<i32> = \"a,b\"\n\
+    const L: IndexSet<i32> = [1, 2]\n\
+    const M1: IndexMap<String, i32> = \"k=1\"\n";
+
+  // Same canonical closed type works across direct aliases, non-null, lists, objects, and generics.
+  let ok = format!(
+    "{decls}\
+     const B: IndexSet<i32> = A\n\
+     const C: IndexSet<i32>! = A\n\
+     const L2: IndexSet<i32>! = L\n\
+     const D: [IndexSet<i32>] = A\n\
+     const E: [IndexSet<i32>] = [A]\n\
+     const M2: IndexMap<String, i32>! = M1\n\
+     input Box<T> {{ x: T }}\n\
+     const BOX1: Box<IndexSet<i32>> = {{ x: A }}\n\
+     const BOX2: Box<IndexSet<i32>!> = BOX1\n\
+     input G<T> {{ x: T = A }}\n\
+     type Query {{ ok(g: G<IndexSet<i32>>): Int }}\n"
+  );
+  let r = analyze_with_opts(&ok, &Limits::new(), &opts);
+  assert!(clean(&r), "{:#?}", r.diagnostics());
+  let m = r.model();
+  let a_def = lookup_def(m, "^::app::A");
+  let l_def = lookup_def(m, "^::app::L");
+  let m1_def = lookup_def(m, "^::app::M1");
+  for (name, expected_def, expected_kind, expected_text) in [
+    ("B", a_def, LiteralKind::String, "\"a,b\""),
+    ("C", a_def, LiteralKind::String, "\"a,b\""),
+    ("L2", l_def, LiteralKind::List, "[1, 2]"),
+    ("M2", m1_def, LiteralKind::String, "\"k=1\""),
+  ] {
+    let val = m.value(const_value(m, name));
+    match val.kind() {
+      ValueKind::Literal(lit) => {
+        assert_eq!(lit.kind(), expected_kind, "{name}");
+        assert_eq!(lit.text(), expected_text, "{name}");
+      }
+      other => panic!("{name}: expected Literal, got {other:?}"),
+    }
+    assert!(
+      matches!(val.expr(), Some(Expr::Constant(c)) if c.def() == expected_def),
+      "{name}: expected Expr::Constant"
+    );
+  }
+  let ValueKind::List(d_items) = m.value(const_value(m, "D")).kind() else {
+    panic!("D must be a lone-value wrapped list");
+  };
+  assert_eq!(d_items.len(), 1);
+  assert!(matches!(
+    m.value(d_items[0]).kind(),
+    ValueKind::Literal(lit) if lit.text() == "\"a,b\""
+  ));
+  let ValueKind::Object(box2_fields) = m.value(const_value(m, "BOX2")).kind() else {
+    panic!("BOX2 must be an object");
+  };
+  assert_eq!(box2_fields.len(), 1);
+  assert!(matches!(
+    m.value(box2_fields[0].value()).kind(),
+    ValueKind::Literal(lit) if lit.text() == "\"a,b\""
+  ));
+
+  // Mismatched type arguments, distinct extern collections, non-extern collections, and mismatched
+  // generic instantiations must all be refused.
+  for (bad, want) in [
+    (
+      format!("{decls}const BAD: IndexSet<i64> = A\ntype Query {{ ok: Int }}\n"),
+      INVALID_CONST,
+    ),
+    (
+      format!("{decls}const BAD: IndexMap<String, i64> = M1\ntype Query {{ ok: Int }}\n"),
+      INVALID_CONST,
+    ),
+    (
+      format!("{decls}const BAD: IndexMap<String, i32> = A\ntype Query {{ ok: Int }}\n"),
+      INVALID_CONST,
+    ),
+    (
+      format!("{decls}const BAD: HashSet<i32> = A\ntype Query {{ ok: Int }}\n"),
+      COLLECTION,
+    ),
+    (
+      format!("{decls}input G<T> {{ x: T = A }}\ntype Query {{ ok(g: G<IndexSet<i64>>): Int }}\n"),
+      DEFAULT,
+    ),
+  ] {
+    let res = analyze_with_opts(&bad, &Limits::new(), &opts);
+    assert_eq!(codes(&res), [want], "{bad}");
+  }
+}
+
+#[test]
+fn null_constant_at_required_directive_argument_and_input_field() {
+  let has_const_label = |diag: &Diagnostic| {
+    (0..diag.labels())
+      .filter_map(|i: usize| diag.label(i))
+      .any(|l| l.text() == "constant defined here")
+  };
+
+  // Direct and chained null constants at required directive arguments report
+  // `missing-required-directive-argument` at the constant use, labelled at the constant definition,
+  // and retain `Expr::Constant`.
+  for (use_name, def_name) in [("NIL", "^::app::NIL"), ("NIL2", "^::app::NIL2")] {
+    let dir_src = format!(
+      "const NIL: Int = null\n\
+       const NIL2: Int = NIL\n\
+       directive @req(x: Int!) on OBJECT\n\
+       type Query @req(x: {use_name}) {{ ok: Int }}\n"
+    );
+    let r = analyze_text(&dir_src);
+    assert_eq!(codes(&r), [MISSING_ARG], "{dir_src}");
+    let schema = schema_file(&r);
+    let diag = reported(&r)[0];
+    let want_use = at(schema, &dir_src, &format!("x: {use_name}"), 0);
+    let want_span = want_use.span().expect("span");
+    let want_use = Location::new(
+      schema.get(),
+      SimpleSpan::new(want_span.start() + 3, want_span.end()),
+    );
+    assert_eq!(diag.primary(), want_use, "{dir_src}");
+    assert!(
+      has_const_label(diag),
+      "expected constant definition label on {diag:#?}"
+    );
+    let m = r.model();
+    let app = m.def(lookup_def(m, "^::app::Query")).applications()[0];
+    let arg_val = m.value(m.application(app).arguments()[0].value());
+    let expected_def = lookup_def(m, def_name);
+    assert!(
+      matches!(arg_val.expr(), Some(Expr::Constant(c)) if c.def() == expected_def),
+      "expected Expr::Constant({def_name}) on required directive argument"
+    );
+
+    // Required input object field reports `missing-required-input-object-field` at the use,
+    // labelled at the constant definition, and retains `Expr::Constant`.
+    let field_src = format!(
+      "const NIL: Int = null\n\
+       const NIL2: Int = NIL\n\
+       input Req {{ x: Int! }}\n\
+       const BAD: Req = {{ x: {use_name} }}\n\
+       type Query {{ ok: Int }}\n"
+    );
+    let rf = analyze_text(&field_src);
+    assert_eq!(codes(&rf), [MISSING_FIELD], "{field_src}");
+    let schema_f = schema_file(&rf);
+    let diag_f = reported(&rf)[0];
+    let want_f = at(schema_f, &field_src, &format!("x: {use_name}"), 0);
+    let want_f_span = want_f.span().expect("span");
+    let want_f = Location::new(
+      schema_f.get(),
+      SimpleSpan::new(want_f_span.start() + 3, want_f_span.end()),
+    );
+    assert_eq!(diag_f.primary(), want_f, "{field_src}");
+    assert!(
+      has_const_label(diag_f),
+      "expected constant definition label on {diag_f:#?}"
+    );
+    let mf = rf.model();
+    let ValueKind::Object(entries) = mf.value(const_value(mf, "BAD")).kind() else {
+      panic!("BAD must be an object");
+    };
+    let expected_def_f = lookup_def(mf, def_name);
+    assert!(
+      matches!(mf.value(entries[0].value()).expr(), Some(Expr::Constant(c)) if c.def() == expected_def_f),
+      "expected Expr::Constant({def_name}) on required input field"
+    );
+  }
+
+  // Non-null argument/field with a default is not required and keeps the site invalid-value code.
+  let defaulted = "\
+    const NIL: Int = null\n\
+    directive @opt(x: Int! = 1) on OBJECT\n\
+    input Opt { x: Int! = 1 }\n\
+    const BAD: Opt = { x: NIL }\n\
+    type Query @opt(x: NIL) { ok: Int }\n";
+  let rd = analyze_text(defaulted);
+  let found_d = codes(&rd);
+  assert!(
+    found_d.len() == 2 && found_d.contains(&ARGUMENT) && found_d.contains(&INVALID_CONST),
+    "defaulted non-null sites must emit site codes, got {found_d:?}"
+  );
+
+  // OneOf null constant refusal includes the constant definition label.
+  let oneof = "\
+    const NIL: Int = null\n\
+    input Pick @oneOf { n: Int }\n\
+    const BAD: Pick = { n: NIL }\n\
+    type Query { ok: Int }\n";
+  let ro = analyze_text(oneof);
+  assert_eq!(codes(&ro), [INVALID_CONST]);
+  assert!(
+    has_const_label(reported(&ro)[0]),
+    "expected constant definition label on OneOf null constant refusal"
+  );
+
+  // Enum-collision precedence still governs at required directive arguments and required fields.
+  let collide = "\
+    enum Color { NIL }\n\
+    const NIL: Int = null\n\
+    directive @ec(c: Color!) on OBJECT\n\
+    input Ec { c: Color! }\n\
+    const BAD: Ec = { c: NIL }\n\
+    type Query @ec(c: NIL) { ok: Int }\n";
+  let rc = analyze_text(collide);
+  assert_eq!(codes(&rc), [CONST_ENUM_COLLISION, CONST_ENUM_COLLISION]);
 }
