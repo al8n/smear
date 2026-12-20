@@ -15,24 +15,19 @@ use std::{
 
 use tokora::diagnostic::Location;
 
-use crate::{
-  graphqlx::{
-    code::DiagnosticKind,
-    diagnostic::{Diagnostic, Excerpt},
-    id::{DefId, Sym, TyId, TypeExprId, dense},
-    model::{
-      BinaryOp, DefKind, IntPrimitive, ModelBuilder, Primitive, Shape, TypeParamRef, UnaryOp,
-    },
-    raw::{
-      FloatSpelling, FloatSuffixKind, IntSpelling, RawBinary, RawKind, RawNode, RawPath, RawTree,
-      RawType, RawTypeKind, RawTypedObject, RawUnary,
-    },
-    resolve::{
-      ConstantLookup, NonZeroAlias, ParamName, Position, Request, Resolved, Root, Segment, Wanted,
-    },
-    types::Stop,
+use crate::graphqlx::{
+  code::DiagnosticKind,
+  diagnostic::{Diagnostic, Excerpt},
+  id::{DefId, Sym, TyId, TypeExprId, dense},
+  model::{BinaryOp, DefKind, IntPrimitive, ModelBuilder, Primitive, Shape, TypeParamRef, UnaryOp},
+  raw::{
+    FloatSpelling, FloatSuffixKind, IntSpelling, RawBinary, RawKind, RawNode, RawPath, RawTree,
+    RawType, RawTypeKind, RawTypedObject, RawUnary,
   },
-  kernel::scc,
+  resolve::{
+    ConstantLookup, NonZeroAlias, ParamName, Position, Request, Resolved, Root, Segment, Wanted,
+  },
+  types::Stop,
 };
 
 use super::{
@@ -55,15 +50,24 @@ pub(super) struct VariantStep {
   pub(super) index: u32,
 }
 
-/// One flattened member (leaf or intermediate union) of a closed union, together with the slice of
-/// [`VariantStep`]s in [`FlatUnion::steps`] that reaches it.
+/// One node in the parent-link path arena of [`FlatUnion`].
+#[derive(Clone, Copy)]
+pub(super) struct PathNode {
+  /// Parent node index in [`FlatUnion::nodes`], or `u32::MAX` for a direct member of the root.
+  parent: u32,
+  /// Chosen member type and index at this nesting level.
+  step: VariantStep,
+}
+
+/// One flattened member (leaf or intermediate union) of a closed union, pointing at the tip of its
+/// parent-linked path in [`FlatUnion::nodes`].
 #[derive(Clone, Copy)]
 pub(super) struct FlatMember {
   /// The member's type (nullable).
   pub(super) ty: TyId,
-  /// Start offset in [`FlatUnion::steps`].
-  pub(super) path_start: u32,
-  /// Number of [`VariantStep`]s in [`FlatUnion::steps`].
+  /// Index of the deepest [`PathNode`] in [`FlatUnion::nodes`] reaching this member.
+  pub(super) path_tip: u32,
+  /// Number of [`VariantStep`]s from the root union to this member.
   pub(super) path_len: u32,
 }
 
@@ -73,18 +77,26 @@ pub(super) struct FlatUnion {
   pub(super) leaves: Vec<FlatMember>,
   /// Deduplicated intermediate non-cyclic union members in flattened declaration order.
   pub(super) sub_unions: Vec<FlatMember>,
-  /// Flat arena of [`VariantStep`] paths referenced by `leaves` and `sub_unions`.
-  pub(super) steps: Vec<VariantStep>,
+  /// Shared parent-link arena of [`PathNode`]s (one node per traversed member edge).
+  pub(super) nodes: Vec<PathNode>,
   /// Whether `leaves` is non-empty and every flattened leaf fits an input position.
   pub(super) all_input: bool,
 }
 
 impl FlatUnion {
-  /// Returns the [`VariantStep`] path for `member`.
-  pub(super) fn path(&self, member: FlatMember) -> &[VariantStep] {
-    let start = member.path_start as usize;
-    let end = start.saturating_add(member.path_len as usize);
-    self.steps.get(start..end).unwrap_or(&[])
+  /// Reconstructs the [`VariantStep`] path (outermost to innermost) for `member`.
+  pub(super) fn path(&self, member: FlatMember) -> Vec<VariantStep> {
+    let mut out = Vec::with_capacity(member.path_len as usize);
+    let mut cursor = member.path_tip;
+    while cursor != u32::MAX {
+      let Some(&node) = self.nodes.get(cursor as usize) else {
+        break;
+      };
+      out.push(node.step);
+      cursor = node.parent;
+    }
+    out.reverse();
+    out
   }
 }
 
@@ -115,6 +127,32 @@ pub(super) enum ExprUnionScan {
   MixedOrNone,
 }
 
+/// Memoized union member choice for copying an evaluated constant `ConstVal` into a closed union.
+#[derive(Clone, Copy)]
+pub(super) enum ConstUnionPick {
+  AlreadyVariant {
+    member: TyId,
+    index: u32,
+    inner: u32,
+  },
+  Wrapped {
+    flat_idx: usize,
+    member: FlatMember,
+  },
+  Ambiguous,
+  NoMatch,
+}
+
+/// Key for memoized constant copy plans in [`UnionState::const_copy_plans`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ConstPlanKey {
+  pub(super) val_idx: u32,
+  pub(super) ty: TyId,
+  pub(super) leans: bool,
+  pub(super) in_union: bool,
+  pub(super) judged: bool,
+}
+
 /// Lazily populated union caches held on [`Coercion`]. Zero allocations for plain GraphQL.
 #[derive(Default)]
 pub(super) struct UnionState {
@@ -126,10 +164,15 @@ pub(super) struct UnionState {
   flattened_index: BTreeMap<TyId, usize>,
   /// Cached operand scans for operator expressions, keyed by `(root_node, env_ty)`.
   expr_scans: BTreeMap<(u32, Option<TyId>), ExprUnionScan>,
+  /// Memoized union member picks for copying evaluated constants into closed unions, keyed by
+  /// `(val_idx, nullable_union_ty, leans)`.
+  pub(super) const_union_picks: BTreeMap<(u32, TyId, bool), ConstUnionPick>,
+  /// Memoized constant copy plans for union trials & nested union copying.
+  pub(super) const_copy_plans: BTreeMap<ConstPlanKey, super::constant::CopyPlan>,
 }
 
 /// What a typed form or bare path matched inside a flattened union (U3 Step 1).
-enum TypedTarget {
+pub(super) enum TypedTarget {
   /// Exact ascription `T == U`.
   ExactSelf,
   /// Intermediate union member `Inner` (path in `flat`).
@@ -147,6 +190,28 @@ enum TypedTarget {
   AmbiguousInterfaces(Vec<TyId>),
   /// Matched nothing in the union.
   NoMatch,
+}
+
+/// Outcome of matching a bare object body `{ … }` against a closed union (for `TypedObject` naming
+/// `ExactSelf` or a `SubUnion`, U3 Step 1 -> Steps 2–3).
+pub(super) enum UnionObjectMatch {
+  Object {
+    steps: Vec<VariantStep>,
+    obj_def: DefId,
+    obj_ty: TyId,
+  },
+  Kept {
+    steps: Vec<VariantStep>,
+    leaf_ty: TyId,
+  },
+  Ambiguous {
+    union_ty: TyId,
+    tied: Vec<TyId>,
+  },
+  NoMatch {
+    flat_idx: usize,
+    union_ty: TyId,
+  },
 }
 
 /// Outcome of matching a constant value against a closed union (`plan_const_copy` /
@@ -174,45 +239,13 @@ pub(super) enum ConstUnionMatch {
 pub(super) type ConstEvalUnionPick = (Vec<VariantStep>, TyId, Option<u32>, Option<(DefId, u32)>);
 
 impl Coercion<'_, '_, '_> {
-  /// Whether `def` is a union definition lying on a membership cycle (computed lazily once).
+  /// Whether `def` is a union definition lying on a membership cycle (directly or relayed through
+  /// generic union type parameters), computed lazily once.
   pub(super) fn is_cyclic_union(&mut self, def: DefId) -> bool {
-    let cyclic = self.unions.cyclic.get_or_insert_with(|| {
-      let count = self.builder.def_count();
-      let mut unions: Vec<DefId> = Vec::new();
-      for index in 0..count {
-        let id = DefId::new(index);
-        if self.builder.def_kind(id) == Some(DefKind::Union) {
-          unions.push(id);
-        }
-      }
-      if unions.is_empty() {
-        return BTreeSet::new();
-      }
-      let on = scc::on_cycle(
-        unions.len(),
-        unions.len(),
-        |index: usize, reaches: &mut Vec<u32>| {
-          let u = unions[index];
-          for &member in self.builder.def_union_members(u) {
-            let Some(ty) = self.builder.occurrence(member).and_then(|occ| occ.ty) else {
-              continue;
-            };
-            if let Some(Shape::Named(target)) = self.builder.ty_shape(ty)
-              && let Ok(ti) = unions.binary_search(&target)
-            {
-              reaches.push(dense(ti));
-            }
-          }
-        },
-      );
-      let mut set = BTreeSet::new();
-      for (index, &u) in unions.iter().enumerate() {
-        if on.get(index).copied().unwrap_or(false) {
-          set.insert(u);
-        }
-      }
-      set
-    });
+    let cyclic = self
+      .unions
+      .cyclic
+      .get_or_insert_with(|| crate::graphqlx::implement::cyclic_unions_of(&*self.builder));
     cyclic.contains(&def)
   }
 
@@ -242,7 +275,8 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Returns the cached index into `self.unions.flattened` for closed union type `union_ty`,
-  /// flattening nested non-cyclic unions iteratively on first demand.
+  /// flattening nested non-cyclic unions iteratively on first demand using a parent-link arena
+  /// (O(edges) memory) and expanding each instantiated union at most once.
   pub(super) fn flat_union(
     &mut self,
     union_ty: TyId,
@@ -260,44 +294,73 @@ impl Coercion<'_, '_, '_> {
     if let Some(&idx) = self.unions.flattened_index.get(&root_nullable) {
       return Ok(Some(idx));
     }
+    if self.is_cyclic_union(root_def) {
+      let idx = self.unions.flattened.len();
+      self.unions.flattened.push(FlatUnion {
+        leaves: Vec::new(),
+        sub_unions: Vec::new(),
+        nodes: Vec::new(),
+        all_input: false,
+      });
+      self.unions.flattened_index.insert(root_nullable, idx);
+      return Ok(Some(idx));
+    }
 
     enum FlattenItem {
-      Union(TyId, DefId, Vec<VariantStep>),
-      Leaf(TyId, Vec<VariantStep>),
+      Union {
+        ty: TyId,
+        def: DefId,
+        parent: u32,
+        depth: u32,
+      },
+      Leaf {
+        ty: TyId,
+        tip: u32,
+        len: u32,
+      },
     }
     let mut leaves: Vec<FlatMember> = Vec::new();
     let mut sub_unions: Vec<FlatMember> = Vec::new();
-    let mut steps: Vec<VariantStep> = Vec::new();
+    let mut nodes: Vec<PathNode> = Vec::new();
     let mut seen_leaves: BTreeSet<TyId> = BTreeSet::new();
     let mut seen_subs: BTreeSet<TyId> = BTreeSet::new();
-    let mut stack: Vec<FlattenItem> = vec![FlattenItem::Union(root_nullable, root_def, Vec::new())];
+    let mut expanded: BTreeSet<TyId> = BTreeSet::new();
+    let mut stack: Vec<FlattenItem> = vec![FlattenItem::Union {
+      ty: root_nullable,
+      def: root_def,
+      parent: u32::MAX,
+      depth: 0,
+    }];
     while let Some(item) = stack.pop() {
       match item {
-        FlattenItem::Leaf(leaf_ty, path) => {
-          if seen_leaves.insert(leaf_ty) {
-            let start = dense(steps.len());
-            let len = dense(path.len());
-            steps.extend_from_slice(&path);
+        FlattenItem::Leaf { ty, tip, len } => {
+          if seen_leaves.insert(ty) {
             leaves.push(FlatMember {
-              ty: leaf_ty,
-              path_start: start,
+              ty,
+              path_tip: tip,
               path_len: len,
             });
           }
         }
-        FlattenItem::Union(cur_ty, cur_def, prefix) => {
-          if !prefix.is_empty() && seen_subs.insert(cur_ty) {
-            let start = dense(steps.len());
-            let len = dense(prefix.len());
-            steps.extend_from_slice(&prefix);
+        FlattenItem::Union {
+          ty: cur_ty,
+          def: cur_def,
+          parent,
+          depth,
+        } => {
+          if depth > 0 && seen_subs.insert(cur_ty) {
             sub_unions.push(FlatMember {
               ty: cur_ty,
-              path_start: start,
-              path_len: len,
+              path_tip: parent,
+              path_len: depth,
             });
+          }
+          if !expanded.insert(cur_ty) {
+            continue;
           }
           let raw_members: Vec<TypeExprId> = self.builder.def_union_members(cur_def).to_vec();
           let mut children: Vec<FlattenItem> = Vec::with_capacity(raw_members.len());
+          let next_depth = depth.saturating_add(1);
           for (index, member_te) in raw_members.into_iter().enumerate() {
             if charged && !self.charge(1) {
               return Err(Stop::Steps);
@@ -325,19 +388,39 @@ impl Coercion<'_, '_, '_> {
               continue;
             }
             let m_nullable = self.builder.intern_nullness(rebuilt, false);
-            let mut next_path = prefix.clone();
-            next_path.push(VariantStep {
-              member_ty: m_nullable,
-              index: dense(index),
-            });
             if let Some(Shape::Named(sub_def)) = self.builder.ty_shape(m_nullable)
               && self.builder.def_kind(sub_def) == Some(DefKind::Union)
             {
-              if !self.is_cyclic_union(sub_def) {
-                children.push(FlattenItem::Union(m_nullable, sub_def, next_path));
+              if !self.is_cyclic_union(sub_def) && !expanded.contains(&m_nullable) {
+                let node_idx = dense(nodes.len());
+                nodes.push(PathNode {
+                  parent,
+                  step: VariantStep {
+                    member_ty: m_nullable,
+                    index: dense(index),
+                  },
+                });
+                children.push(FlattenItem::Union {
+                  ty: m_nullable,
+                  def: sub_def,
+                  parent: node_idx,
+                  depth: next_depth,
+                });
               }
-            } else {
-              children.push(FlattenItem::Leaf(m_nullable, next_path));
+            } else if !seen_leaves.contains(&m_nullable) {
+              let node_idx = dense(nodes.len());
+              nodes.push(PathNode {
+                parent,
+                step: VariantStep {
+                  member_ty: m_nullable,
+                  index: dense(index),
+                },
+              });
+              children.push(FlattenItem::Leaf {
+                ty: m_nullable,
+                tip: node_idx,
+                len: next_depth,
+              });
             }
           }
           for child in children.into_iter().rev() {
@@ -355,7 +438,7 @@ impl Coercion<'_, '_, '_> {
     self.unions.flattened.push(FlatUnion {
       leaves,
       sub_unions,
-      steps,
+      nodes,
       all_input,
     });
     self.unions.flattened_index.insert(root_nullable, idx);
@@ -365,22 +448,101 @@ impl Coercion<'_, '_, '_> {
   /// Whether closed type `ty` is a `DefKind::Union` that takes values in a position with `leans`.
   /// Non-empty closed unions always take values when `leans` is true; in `!leans` positions, only
   /// unions whose flattened members are all input types take values (leaving output unions as
-  /// `Class::NoValue` for `MemberTypeKind`, matching GraphQL).
-  pub(super) fn union_takes_value(&mut self, ty: TyId, leans: bool) -> bool {
+  /// `Class::NoValue` for `MemberTypeKind`, matching GraphQL). Enforces the step budget whenever
+  /// `charged` is true.
+  pub(super) fn union_takes_value(
+    &mut self,
+    ty: TyId,
+    leans: bool,
+    charged: bool,
+    library: bool,
+  ) -> Result<bool, Stop> {
     let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
-      return false;
+      return Ok(false);
     };
     if self.builder.def_kind(def) != Some(DefKind::Union) || !self.builder.ty_closed(ty) {
-      return false;
+      return Ok(false);
     }
-    match self.flat_union(ty, false, true) {
-      Ok(Some(idx)) => {
+    match self.flat_union(ty, charged, library)? {
+      Some(idx) => {
         let flat = &self.unions.flattened[idx];
-        !flat.leaves.is_empty() && (leans || flat.all_input)
+        Ok(!flat.leaves.is_empty() && (leans || flat.all_input))
       }
-      Ok(None) => false,
-      // Let `make_union` / `count_union` run and report the resource limit cleanly.
-      Err(_) => true,
+      None => Ok(false),
+    }
+  }
+
+  /// Whether `root_node` effectively evaluates to `null` at nullable field type `field_ty`
+  /// (direct `null`, transparent nullable typed form `T(null)` matching `field_ty`, or a
+  /// non-colliding constant reference evaluating to `ConstValKind::Null`). Used by OneOf checks
+  /// across counting, constant evaluation, and writing so every path agrees on the 1-row refusal.
+  pub(super) fn node_evaluates_to_null(
+    &mut self,
+    root_node: u32,
+    field_ty: TyId,
+    tree: RawTree,
+    env: Option<(TyId, DefId)>,
+  ) -> bool {
+    let library = tree.source < self.supplied;
+    let mut cur = root_node;
+    loop {
+      let Some(raw) = self.raw.nodes.get(cur as usize).copied() else {
+        return false;
+      };
+      match raw.kind {
+        RawKind::Null => return true,
+        RawKind::Typed(raw_type) => {
+          let Ok(Some(t_ty)) = self.resolve_raw_type_silent(raw_type, tree, env, library) else {
+            return false;
+          };
+          if self.builder.ty_non_null(t_ty) || !self.same_nullable(t_ty, field_ty) {
+            return false;
+          }
+          let inner = cur.saturating_add(1);
+          if inner <= cur {
+            return false;
+          }
+          cur = inner;
+        }
+        RawKind::Path(row) => {
+          if self.constants.is_none() {
+            return false;
+          }
+          let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree) else {
+            return false;
+          };
+          let (const_ty, is_null) = {
+            let Some(constants) = self.constants.as_ref() else {
+              return false;
+            };
+            let Some(idx) = constants.index_of(const_def) else {
+              return false;
+            };
+            let cty = constants.entries[idx].ty;
+            let null = matches!(
+              constants.entries[idx].state,
+              ConstState::Ready(v)
+                if matches!(constants.vals.get(v as usize).map(|val| val.kind), Some(ConstValKind::Null))
+            );
+            (cty, null)
+          };
+          if !is_null {
+            return false;
+          }
+          if matches!(
+            self.builder.ty_shape(field_ty),
+            Some(Shape::Named(d)) if self.builder.def_kind(d) == Some(DefKind::Union)
+          ) && !const_ty.is_some_and(|ct| self.same_nullable(ct, field_ty))
+          {
+            return false;
+          }
+          return matches!(
+            self.constant_enum_collision(row, field_ty, !library, library),
+            Ok(None)
+          );
+        }
+        _ => return false,
+      }
     }
   }
 
@@ -556,19 +718,30 @@ impl Coercion<'_, '_, '_> {
         RawKind::Typed(raw_type) => {
           if let Some(t_ty) = self.resolve_raw_type_silent(raw_type, tree, env, library)? {
             let t_nullable = self.builder.intern_nullness(t_ty, false);
-            match first_suffixed {
-              None => first_suffixed = Some((t_nullable, node)),
-              Some((first_ty, first_node)) if first_ty != t_nullable => {
-                let ans = ExprUnionScan::Disagree {
-                  first_ty,
-                  first_node,
-                  second_ty: t_nullable,
-                  second_node: node,
-                };
-                self.unions.expr_scans.insert((root_node, env_key), ans);
-                return Ok(ans);
+            let op_compatible = match self.builder.ty_shape(t_nullable) {
+              Some(Shape::Named(def)) => self
+                .base(def, t_nullable, false)
+                .and_then(super::expr::ExprTarget::from_base)
+                .is_some(),
+              _ => false,
+            };
+            if op_compatible {
+              match first_suffixed {
+                None => first_suffixed = Some((t_nullable, node)),
+                Some((first_ty, first_node)) if first_ty != t_nullable => {
+                  let ans = ExprUnionScan::Disagree {
+                    first_ty,
+                    first_node,
+                    second_ty: t_nullable,
+                    second_node: node,
+                  };
+                  self.unions.expr_scans.insert((root_node, env_key), ans);
+                  return Ok(ans);
+                }
+                Some(_) => {}
               }
-              Some(_) => {}
+            } else {
+              saw_bad = true;
             }
           } else {
             saw_bad = true;
@@ -694,48 +867,49 @@ impl Coercion<'_, '_, '_> {
 
   /// Matches a resolved type `t_ty` against flattened union `flat_idx` (`union_ty`) for U3 Step 1
   /// (exact ascription, intermediate union, leaf member, or object implementing an interface
-  /// member when `leans`).
-  fn match_typed_against_union(
+  /// member when `leans`), charging one step per candidate scanned when `charged` is true.
+  pub(super) fn match_typed_against_union(
     &mut self,
     t_ty: TyId,
     union_ty: TyId,
     flat_idx: usize,
     leans: bool,
-  ) -> TypedTarget {
+    charged: bool,
+  ) -> Result<TypedTarget, Stop> {
     if self.same_nullable(t_ty, union_ty) {
-      return TypedTarget::ExactSelf;
+      return Ok(TypedTarget::ExactSelf);
     }
-    let sub_match = self.unions.flattened[flat_idx]
-      .sub_unions
-      .iter()
-      .copied()
-      .find(|sub: &FlatMember| self.same_nullable(t_ty, sub.ty));
-    if let Some(sub) = sub_match {
-      return TypedTarget::SubUnion(sub);
+    let sub_len = self.unions.flattened[flat_idx].sub_unions.len();
+    for i in 0..sub_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let sub = self.unions.flattened[flat_idx].sub_unions[i];
+      if self.same_nullable(t_ty, sub.ty) {
+        return Ok(TypedTarget::SubUnion(sub));
+      }
     }
-    let leaf_match = self.unions.flattened[flat_idx]
-      .leaves
-      .iter()
-      .copied()
-      .find(|leaf: &FlatMember| self.same_nullable(t_ty, leaf.ty));
-    if let Some(leaf) = leaf_match {
-      return TypedTarget::Leaf(leaf);
+    let leaf_len = self.unions.flattened[flat_idx].leaves.len();
+    for i in 0..leaf_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let leaf = self.unions.flattened[flat_idx].leaves[i];
+      if self.same_nullable(t_ty, leaf.ty) {
+        return Ok(TypedTarget::Leaf(leaf));
+      }
     }
     if leans {
-      let iface_leaves: Vec<FlatMember> = self.unions.flattened[flat_idx]
-        .leaves
-        .iter()
-        .copied()
-        .filter(|leaf: &FlatMember| {
-          matches!(
-            self.builder.ty_shape(leaf.ty),
-            Some(Shape::Named(d)) if self.builder.def_kind(d) == Some(DefKind::Interface)
-          )
-        })
-        .collect();
       let mut matched: Vec<(FlatMember, DefId, TyId, TyId)> = Vec::new();
-      for leaf in iface_leaves {
-        if let Some((obj_def, nullable_impl, non_null_impl)) =
+      for i in 0..leaf_len {
+        if charged && !self.charge(1) {
+          return Err(Stop::Steps);
+        }
+        let leaf = self.unions.flattened[flat_idx].leaves[i];
+        if matches!(
+          self.builder.ty_shape(leaf.ty),
+          Some(Shape::Named(d)) if self.builder.def_kind(d) == Some(DefKind::Interface)
+        ) && let Some((obj_def, nullable_impl, non_null_impl)) =
           self.check_interface_impl(t_ty, leaf.ty)
         {
           matched.push((leaf, obj_def, nullable_impl, non_null_impl));
@@ -745,21 +919,228 @@ impl Coercion<'_, '_, '_> {
         0 => {}
         1 => {
           let (leaf, obj_def, nullable_impl, non_null_impl) = matched[0];
-          return TypedTarget::Interface {
+          return Ok(TypedTarget::Interface {
             leaf,
             obj_def,
             nullable_impl,
             non_null_impl,
-          };
+          });
         }
         _ => {
-          return TypedTarget::AmbiguousInterfaces(
+          return Ok(TypedTarget::AmbiguousInterfaces(
             matched.into_iter().map(|(leaf, ..)| leaf.ty).collect(),
-          );
+          ));
         }
       }
     }
-    TypedTarget::NoMatch
+    Ok(TypedTarget::NoMatch)
+  }
+
+  /// Matches a bare object body `{ … }` against closed union `target_union` (U3 Step 2 exact
+  /// objects, then Step 3 custom scalars outside a block), charging per leaf examined.
+  pub(super) fn match_object_against_union(
+    &mut self,
+    target_union: TyId,
+    in_block: bool,
+    leans: bool,
+    charged: bool,
+    library: bool,
+  ) -> Result<UnionObjectMatch, Stop> {
+    let Some(flat_idx) = self.flat_union(target_union, charged, library)? else {
+      return Ok(UnionObjectMatch::NoMatch {
+        flat_idx: usize::MAX,
+        union_ty: target_union,
+      });
+    };
+    let leaf_len = self.unions.flattened[flat_idx].leaves.len();
+    let mut objs: Vec<(FlatMember, DefId)> = Vec::new();
+    for i in 0..leaf_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let leaf = self.unions.flattened[flat_idx].leaves[i];
+      if let Some(Shape::Named(d)) = self.builder.ty_shape(leaf.ty)
+        && let Some(Base::Object(obj_def)) = self.base(d, leaf.ty, leans)
+      {
+        objs.push((leaf, obj_def));
+      }
+    }
+    match objs.len() {
+      1 => {
+        let (leaf, obj_def) = objs[0];
+        let steps = self.unions.flattened[flat_idx].path(leaf);
+        return Ok(UnionObjectMatch::Object {
+          steps,
+          obj_def,
+          obj_ty: self.non_null_of_nullable(leaf.ty),
+        });
+      }
+      n if n > 1 => {
+        let tied = objs.into_iter().map(|(leaf, _)| leaf.ty).collect();
+        return Ok(UnionObjectMatch::Ambiguous {
+          union_ty: target_union,
+          tied,
+        });
+      }
+      _ => {}
+    }
+    if !in_block {
+      let kept = self.kept_scalar_leaves(flat_idx, charged)?;
+      match kept.len() {
+        1 => {
+          let leaf = kept[0];
+          let steps = self.unions.flattened[flat_idx].path(leaf);
+          return Ok(UnionObjectMatch::Kept {
+            steps,
+            leaf_ty: self.non_null_of_nullable(leaf.ty),
+          });
+        }
+        n if n > 1 => {
+          let tied = kept.into_iter().map(|leaf| leaf.ty).collect();
+          return Ok(UnionObjectMatch::Ambiguous {
+            union_ty: target_union,
+            tied,
+          });
+        }
+        _ => {}
+      }
+    }
+    Ok(UnionObjectMatch::NoMatch {
+      flat_idx,
+      union_ty: target_union,
+    })
+  }
+
+  /// Finds every enum leaf of `flat_idx` declaring value `name_sym`, charging per leaf scanned.
+  fn find_bare_enum_leaves(
+    &mut self,
+    flat_idx: usize,
+    name_sym: Sym,
+    charged: bool,
+  ) -> Result<Vec<(FlatMember, DefId)>, Stop> {
+    let leaf_len = self.unions.flattened[flat_idx].leaves.len();
+    let mut out: Vec<(FlatMember, DefId)> = Vec::new();
+    for i in 0..leaf_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let leaf = self.unions.flattened[flat_idx].leaves[i];
+      if let Some(Shape::Named(enum_def)) = self.builder.ty_shape(leaf.ty)
+        && self.builder.def_kind(enum_def) == Some(DefKind::Enum)
+        && self.members.contains_key(&(enum_def, name_sym))
+      {
+        out.push((leaf, enum_def));
+      }
+    }
+    Ok(out)
+  }
+
+  /// Finds the leaf of `flat_idx` naming enum `enum_def`, charging per leaf scanned.
+  fn find_enum_leaf(
+    &mut self,
+    flat_idx: usize,
+    enum_def: DefId,
+    charged: bool,
+  ) -> Result<Option<FlatMember>, Stop> {
+    let leaf_len = self.unions.flattened[flat_idx].leaves.len();
+    for i in 0..leaf_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let leaf = self.unions.flattened[flat_idx].leaves[i];
+      if matches!(self.builder.ty_shape(leaf.ty), Some(Shape::Named(d)) if d == enum_def) {
+        return Ok(Some(leaf));
+      }
+    }
+    Ok(None)
+  }
+
+  /// Finds the Step-2 exact sub-union or leaf match for a constant of type `const_ty`, charging
+  /// per candidate examined.
+  fn find_const_ty_member(
+    &mut self,
+    flat_idx: usize,
+    const_ty: TyId,
+    charged: bool,
+  ) -> Result<Option<FlatMember>, Stop> {
+    let sub_len = self.unions.flattened[flat_idx].sub_unions.len();
+    for i in 0..sub_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let sub = self.unions.flattened[flat_idx].sub_unions[i];
+      if self.same_nullable(const_ty, sub.ty) {
+        return Ok(Some(sub));
+      }
+    }
+    let leaf_len = self.unions.flattened[flat_idx].leaves.len();
+    for i in 0..leaf_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let leaf = self.unions.flattened[flat_idx].leaves[i];
+      if self.same_nullable(const_ty, leaf.ty) {
+        return Ok(Some(leaf));
+      }
+    }
+    Ok(None)
+  }
+
+  /// Finds all leaves of `flat_idx` fitting operator expression scan `scan`, charging per leaf.
+  fn match_expr_leaves(
+    &mut self,
+    flat_idx: usize,
+    scan: ExprUnionScan,
+    leans: bool,
+    charged: bool,
+  ) -> Result<Vec<FlatMember>, Stop> {
+    let leaf_len = self.unions.flattened[flat_idx].leaves.len();
+    let mut out: Vec<FlatMember> = Vec::new();
+    for i in 0..leaf_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let leaf = self.unions.flattened[flat_idx].leaves[i];
+      if self.expr_scan_fits_leaf(scan, leaf.ty, leans) {
+        out.push(leaf);
+      }
+    }
+    Ok(out)
+  }
+
+  /// Finds all aggregate (`List`, `Set`, or `Map`) leaves of `flat_idx` matching `raw_kind`,
+  /// charging per leaf scanned.
+  pub(super) fn aggregate_candidate_leaves(
+    &mut self,
+    flat_idx: usize,
+    raw_kind: RawKind,
+    leans: bool,
+    charged: bool,
+  ) -> Result<Vec<FlatMember>, Stop> {
+    let leaf_len = self.unions.flattened[flat_idx].leaves.len();
+    let mut out: Vec<FlatMember> = Vec::new();
+    for i in 0..leaf_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let leaf = self.unions.flattened[flat_idx].leaves[i];
+      let matches = match raw_kind {
+        RawKind::List => matches!(self.builder.ty_shape(leaf.ty), Some(Shape::List(_))),
+        RawKind::Set => matches!(
+          self.builder.ty_shape(leaf.ty),
+          Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, leans), Some(Base::Set(_)))
+        ),
+        RawKind::Map => matches!(
+          self.builder.ty_shape(leaf.ty),
+          Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, leans), Some(Base::Map(_)))
+        ),
+        _ => false,
+      };
+      if matches {
+        out.push(leaf);
+      }
+    }
+    Ok(out)
   }
 
   /// Iterative AND/OR trial checking whether `root_node` fits `root_member_ty` during U3 aggregate
@@ -771,7 +1152,7 @@ impl Coercion<'_, '_, '_> {
     clippy::too_many_arguments,
     reason = "trial helper needs node, target type, tree, env, leans, allow_coerce, and charged flags"
   )]
-  fn node_fits_member(
+  pub(super) fn node_fits_member(
     &mut self,
     root_node: u32,
     root_member_ty: TyId,
@@ -784,8 +1165,12 @@ impl Coercion<'_, '_, '_> {
     enum TrialFrame {
       /// All pairs in `pending` must succeed (conjunction).
       All(Vec<(u32, TyId)>),
-      /// At least one pair in `alts` must succeed (disjunction, for nested union elements).
-      Any(Vec<(u32, TyId)>),
+      /// At least one leaf in `flat_idx` must succeed for `node` (disjunction, O(1) allocation).
+      AnyLeaf {
+        node: u32,
+        flat_idx: usize,
+        next: usize,
+      },
     }
 
     let library = tree.source < self.supplied;
@@ -811,15 +1196,23 @@ impl Coercion<'_, '_, '_> {
             }
           }
         }
-        TrialFrame::Any(alts) => {
+        TrialFrame::AnyLeaf {
+          node,
+          flat_idx,
+          next,
+        } => {
           if last_ok {
             frames.pop();
             continue;
           }
-          match alts.pop() {
-            Some(pair) => {
+          let leaf = self.unions.flattened[*flat_idx].leaves.get(*next).copied();
+          match leaf {
+            Some(leaf) => {
+              *next = next.saturating_add(1);
               last_ok = true;
-              pair
+              let leaf_node = *node;
+              let nn = self.non_null_of_nullable(leaf.ty);
+              (leaf_node, nn)
             }
             None => {
               frames.pop();
@@ -858,15 +1251,13 @@ impl Coercion<'_, '_, '_> {
           last_ok = false;
           continue;
         };
-        let leaves: Vec<FlatMember> = self.unions.flattened[sub_flat_idx].leaves.clone();
-        let sub_unions: Vec<FlatMember> = self.unions.flattened[sub_flat_idx].sub_unions.clone();
         match raw.kind {
           RawKind::Typed(raw_type) => {
             let Some(t_ty) = self.resolve_raw_type_silent(raw_type, tree, env, library)? else {
               last_ok = false;
               continue;
             };
-            match self.match_typed_against_union(t_ty, ty, sub_flat_idx, leans) {
+            match self.match_typed_against_union(t_ty, ty, sub_flat_idx, leans, charged)? {
               TypedTarget::ExactSelf => {
                 frames.push(TrialFrame::All(vec![(node.saturating_add(1), ty)]));
                 continue;
@@ -905,42 +1296,173 @@ impl Coercion<'_, '_, '_> {
               last_ok = false;
               continue;
             };
-            last_ok = match self.match_typed_against_union(t_ty, ty, sub_flat_idx, leans) {
-              TypedTarget::Leaf(leaf) => {
-                let nn = self.non_null_of_nullable(leaf.ty);
-                if let Some(Shape::Named(d)) = self.builder.ty_shape(nn) {
-                  matches!(
-                    self.base(d, nn, leans),
-                    Some(Base::Object(_)) | Some(Base::Kept) if !matches!(self.base(d, nn, leans), Some(Base::Kept)) || !self.raw.in_block(node)
-                  )
-                } else {
-                  false
+            last_ok =
+              match self.match_typed_against_union(t_ty, ty, sub_flat_idx, leans, charged)? {
+                TypedTarget::Leaf(leaf) => {
+                  let nn = self.non_null_of_nullable(leaf.ty);
+                  if let Some(Shape::Named(d)) = self.builder.ty_shape(nn) {
+                    match self.base(d, nn, leans) {
+                      Some(Base::Object(_)) => true,
+                      Some(Base::Kept) => !self.raw.in_block(node),
+                      _ => false,
+                    }
+                  } else {
+                    false
+                  }
+                }
+                TypedTarget::Interface { .. } => true,
+                TypedTarget::ExactSelf => matches!(
+                  self.match_object_against_union(
+                    ty,
+                    self.raw.in_block(node),
+                    leans,
+                    charged,
+                    library
+                  )?,
+                  UnionObjectMatch::Object { .. } | UnionObjectMatch::Kept { .. }
+                ),
+                TypedTarget::SubUnion(sub) => matches!(
+                  self.match_object_against_union(
+                    sub.ty,
+                    self.raw.in_block(node),
+                    leans,
+                    charged,
+                    library
+                  )?,
+                  UnionObjectMatch::Object { .. } | UnionObjectMatch::Kept { .. }
+                ),
+                TypedTarget::AmbiguousInterfaces(_) | TypedTarget::NoMatch => false,
+              };
+            continue;
+          }
+          RawKind::Path(row) => {
+            if self.constants.is_some() {
+              match self.lookup_constant(row, tree) {
+                ConstantLookup::Found(const_def) => {
+                  if self
+                    .constant_enum_collision(row, ty, charged, library)?
+                    .is_some()
+                  {
+                    last_ok = false;
+                    continue;
+                  }
+                  if let Some(const_ty) = self.constant_type(const_def)
+                    && (self.same_nullable(const_ty, ty)
+                      || self
+                        .find_const_ty_member(sub_flat_idx, const_ty, charged)?
+                        .is_some())
+                  {
+                    last_ok = true;
+                    continue;
+                  }
+                  frames.push(TrialFrame::AnyLeaf {
+                    node,
+                    flat_idx: sub_flat_idx,
+                    next: 0,
+                  });
+                  last_ok = false;
+                  continue;
+                }
+                ConstantLookup::Ambiguous(_) => {
+                  last_ok = false;
+                  continue;
+                }
+                ConstantLookup::NotConstant => {}
+              }
+            }
+            let Some(path) = self.raw.paths.get(row as usize).copied() else {
+              last_ok = false;
+              continue;
+            };
+            if path.written.is_none() {
+              last_ok = false;
+              continue;
+            }
+            let (is_bare, first_sym, last_sym) = {
+              let segs = self.raw.path_segments(path);
+              let Some(&(first, _)) = segs.first() else {
+                last_ok = false;
+                continue;
+              };
+              let Some(&(last, _)) = segs.last() else {
+                last_ok = false;
+                continue;
+              };
+              (
+                matches!(path.root, Root::Relative) && segs.len() == 1,
+                first,
+                last,
+              )
+            };
+            if is_bare {
+              let enum_matches = self.find_bare_enum_leaves(sub_flat_idx, first_sym, charged)?;
+              if leans
+                && let Some((_, target_ty)) = self.resolve_union_member_path_silent(row, tree, env)
+              {
+                let target =
+                  self.match_typed_against_union(target_ty, ty, sub_flat_idx, true, charged)?;
+                match target {
+                  TypedTarget::SubUnion(_)
+                  | TypedTarget::Leaf(_)
+                  | TypedTarget::Interface { .. } => {
+                    // Reject bare member vs enum tie (§4.7:938); otherwise accept member-default
+                    // path (D8 and emission enforce `missing-default` when the chosen member lacks
+                    // a default).
+                    last_ok = enum_matches.is_empty();
+                    continue;
+                  }
+                  TypedTarget::AmbiguousInterfaces(_) => {
+                    last_ok = false;
+                    continue;
+                  }
+                  TypedTarget::ExactSelf | TypedTarget::NoMatch => {}
                 }
               }
-              TypedTarget::Interface { .. } => true,
-              _ => false,
-            };
+              if enum_matches.len() == 1 {
+                last_ok = true;
+                continue;
+              }
+              if enum_matches.len() > 1 {
+                last_ok = false;
+                continue;
+              }
+              if allow_coerce && !self.raw.in_block(node) {
+                let kept = self.kept_scalar_leaves(sub_flat_idx, charged)?;
+                last_ok = kept.len() == 1;
+              } else {
+                last_ok = false;
+              }
+              continue;
+            }
+            // Qualified path against nested union: qualified enum value or leaning member path.
+            if let Some(enum_def) = self.resolve_prefix_enum_silent(path, tree)
+              && self
+                .find_enum_leaf(sub_flat_idx, enum_def, charged)?
+                .is_some()
+              && self.members.contains_key(&(enum_def, last_sym))
+            {
+              last_ok = true;
+              continue;
+            }
+            if leans
+              && let Some((_, target_ty)) = self.resolve_union_member_path_silent(row, tree, env)
+            {
+              last_ok = matches!(
+                self.match_typed_against_union(target_ty, ty, sub_flat_idx, true, charged)?,
+                TypedTarget::SubUnion(_) | TypedTarget::Leaf(_) | TypedTarget::Interface { .. }
+              );
+            } else {
+              last_ok = false;
+            }
             continue;
           }
           _ => {}
         }
-        if let RawKind::Path(row) = raw.kind
-          && let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree)
-          && let Some(const_ty) = self.constant_type(const_def)
-          && (self.same_nullable(const_ty, ty)
-            || sub_unions
-              .iter()
-              .any(|s: &FlatMember| self.same_nullable(const_ty, s.ty)))
-        {
-          last_ok = true;
-          continue;
-        }
-        let mut alts: Vec<(u32, TyId)> = Vec::with_capacity(leaves.len());
-        for leaf in leaves.into_iter().rev() {
-          let nn = self.non_null_of_nullable(leaf.ty);
-          alts.push((node, nn));
-        }
-        frames.push(TrialFrame::Any(alts));
+        frames.push(TrialFrame::AnyLeaf {
+          node,
+          flat_idx: sub_flat_idx,
+          next: 0,
+        });
         last_ok = false;
         continue;
       }
@@ -1162,21 +1684,26 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Whether an operator scan result `scan` fits a leaf type `leaf_ty` at Step 2.
+  /// Whether an operator scan result `scan` fits a leaf type `leaf_ty` at Step 2 (restricting
+  /// candidates to operator-compatible scalar types).
   fn expr_scan_fits_leaf(&self, scan: ExprUnionScan, leaf_ty: TyId, leans: bool) -> bool {
+    let Some(Shape::Named(def)) = self.builder.ty_shape(leaf_ty) else {
+      return false;
+    };
+    let Some(base) = self.base(def, leaf_ty, leans) else {
+      return false;
+    };
+    if super::expr::ExprTarget::from_base(base).is_none() {
+      return false;
+    }
     match scan {
       ExprUnionScan::Suffixed(suff_ty) => self.same_nullable(suff_ty, leaf_ty),
-      ExprUnionScan::Category(cat) => {
-        let Some(Shape::Named(def)) = self.builder.ty_shape(leaf_ty) else {
-          return false;
-        };
-        matches!(
-          (cat, self.base(def, leaf_ty, leans)),
-          (ExprCat::Int, Some(Base::Int(_)))
-            | (ExprCat::Float, Some(Base::Float(_)))
-            | (ExprCat::Bool, Some(Base::Bool))
-        )
-      }
+      ExprUnionScan::Category(cat) => matches!(
+        (cat, base),
+        (ExprCat::Int, Base::Int(_))
+          | (ExprCat::Float, Base::Float(_))
+          | (ExprCat::Bool, Base::Bool)
+      ),
       ExprUnionScan::Disagree { .. } | ExprUnionScan::MixedOrNone => false,
     }
   }
@@ -1252,7 +1779,11 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Checks whether `base` fits `node` at Step 2 (exact) or Step 3 (coerced), for non-aggregate,
-  /// non-path, non-expr, non-typed leaf nodes.
+  /// non-path, non-expr, non-typed leaf nodes, charging one step per leaf scanned.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "simple leaf matcher needs node, kind, flat_idx, tree, leans, allow_coerce, and charged flags"
+  )]
   fn leaf_matches_simple(
     &mut self,
     node: u32,
@@ -1261,10 +1792,15 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     leans: bool,
     allow_coerce: bool,
-  ) -> Vec<FlatMember> {
-    let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
+    charged: bool,
+  ) -> Result<Vec<FlatMember>, Stop> {
+    let leaf_len = self.unions.flattened[flat_idx].leaves.len();
     let mut out: Vec<FlatMember> = Vec::new();
-    for leaf in leaves {
+    for i in 0..leaf_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let leaf = self.unions.flattened[flat_idx].leaves[i];
       let Some(Shape::Named(def)) = self.builder.ty_shape(leaf.ty) else {
         continue;
       };
@@ -1279,7 +1815,7 @@ impl Coercion<'_, '_, '_> {
         out.push(leaf);
       }
     }
-    out
+    Ok(out)
   }
 
   /// Coerces `making` against closed union type `union_ty` during `make()`, BEFORE pushing any
@@ -1531,7 +2067,24 @@ impl Coercion<'_, '_, '_> {
       return;
     }
 
-    match self.match_typed_against_union(t_ty, union_ty, flat_idx, mode.leans()) {
+    let charged = mode.written() && !library;
+    let target =
+      match self.match_typed_against_union(t_ty, union_ty, flat_idx, mode.leans(), charged) {
+        Ok(target) => target,
+        Err(stop) => {
+          let id = self.push(at, mode, node);
+          self.builder.set_value_ty(id, union_ty);
+          if let Some(te) = row_te {
+            self.builder.set_value_typed(id, te);
+          }
+          if mode.written() {
+            let message = self.stopped(stop, "checking this union value takes");
+            self.limit(at, stop, message);
+          }
+          return;
+        }
+      };
+    match target {
       TypedTarget::ExactSelf => {
         if self.builder.ty_non_null(t_ty) && matches!(self.kind(inner), RawKind::Null) {
           let id = self.push(at, mode, node);
@@ -1561,7 +2114,7 @@ impl Coercion<'_, '_, '_> {
         }));
       }
       TypedTarget::SubUnion(target) | TypedTarget::Leaf(target) => {
-        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(target).to_vec();
+        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(target);
         let extra = dense(steps.len().saturating_sub(1));
         if extra > 0
           && mode.written()
@@ -1603,7 +2156,7 @@ impl Coercion<'_, '_, '_> {
         non_null_impl,
         ..
       } => {
-        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
+        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
         // `steps.len() + 1` variant rows; lowering paid 1 for `Typed` and 1 for `inner`.
         let extra = dense(steps.len());
         if extra > 0
@@ -1795,7 +2348,24 @@ impl Coercion<'_, '_, '_> {
       return;
     }
 
-    match self.match_typed_against_union(t_ty, union_ty, flat_idx, mode.leans()) {
+    let charged = mode.written() && !library;
+    let target =
+      match self.match_typed_against_union(t_ty, union_ty, flat_idx, mode.leans(), charged) {
+        Ok(target) => target,
+        Err(stop) => {
+          let id = self.push(at, mode, node);
+          self.builder.set_value_ty(id, union_ty);
+          if let Some(te) = row_te {
+            self.builder.set_value_typed(id, te);
+          }
+          if mode.written() {
+            let message = self.stopped(stop, "checking this union value takes");
+            self.limit(at, stop, message);
+          }
+          return;
+        }
+      };
+    match target {
       TypedTarget::Leaf(leaf) => {
         let leaf_nn = self.non_null_of_nullable(leaf.ty);
         let Some(Shape::Named(leaf_def)) = self.builder.ty_shape(leaf_nn) else {
@@ -1817,7 +2387,7 @@ impl Coercion<'_, '_, '_> {
         };
         match self.base(leaf_def, leaf_nn, mode.leans()) {
           Some(Base::Object(obj_def)) => {
-            let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
+            let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
             let extra = dense(steps.len());
             if extra > 0
               && mode.written()
@@ -1880,7 +2450,7 @@ impl Coercion<'_, '_, '_> {
               );
               return;
             }
-            let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
+            let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
             let extra = dense(steps.len());
             if extra > 0
               && mode.written()
@@ -1936,7 +2506,7 @@ impl Coercion<'_, '_, '_> {
         nullable_impl,
         non_null_impl,
       } => {
-        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
+        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
         let extra = dense(steps.len().saturating_add(1));
         if mode.written()
           && !library
@@ -1989,20 +2559,156 @@ impl Coercion<'_, '_, '_> {
         );
       }
       TypedTarget::ExactSelf | TypedTarget::SubUnion(_) => {
-        let id = self.push(at, mode, node);
-        self.builder.set_value_ty(id, union_ty);
-        if let Some(te) = row_te {
-          self.builder.set_value_typed(id, te);
+        let (mut steps, target_union) = match target {
+          TypedTarget::ExactSelf => (Vec::new(), union_ty),
+          TypedTarget::SubUnion(sub) => (self.unions.flattened[flat_idx].path(sub), sub.ty),
+          _ => unreachable!(),
+        };
+        let matched = match self.match_object_against_union(
+          target_union,
+          self.raw.in_block(node),
+          mode.leans(),
+          charged,
+          library,
+        ) {
+          Ok(matched) => matched,
+          Err(stop) => {
+            let id = self.push(at, mode, node);
+            self.builder.set_value_ty(id, union_ty);
+            if let Some(te) = row_te {
+              self.builder.set_value_typed(id, te);
+            }
+            if mode.written() {
+              let message = self.stopped(stop, "checking this union value takes");
+              self.limit(at, stop, message);
+            }
+            return;
+          }
+        };
+        match matched {
+          UnionObjectMatch::Object {
+            steps: inner_steps,
+            obj_def,
+            obj_ty,
+          } => {
+            steps.extend(inner_steps);
+            let extra = dense(steps.len());
+            if extra > 0
+              && mode.written()
+              && !library
+              && let Err(budget) = self.charge_rows(extra)
+            {
+              let id = self.push(at, mode, node);
+              self.builder.set_value_ty(id, union_ty);
+              if let Some(te) = row_te {
+                self.builder.set_value_typed(id, te);
+              }
+              self.lone_limit(at, budget);
+              return;
+            }
+            let second_te = if outer_typed.is_some() && mode.written() {
+              self
+                .materialize_raw_type(raw_type, tree, None)
+                .map(|(te, _)| te)
+            } else {
+              None
+            };
+            let inner_te = self.push_variant_chain(
+              at, mode, node, union_ty, &steps, None, row_te, second_te, true,
+            );
+            let inner_id = self.push(Location::new(source, raw.span), mode, node);
+            self.builder.set_value_ty(inner_id, obj_ty);
+            if let Some(te) = inner_te {
+              self.builder.set_value_typed(inner_id, te);
+            }
+            self.object(
+              inner_id,
+              Making {
+                node,
+                ty: Some(obj_ty),
+                tree,
+                mode,
+                env,
+                typed: None,
+                typed_span: None,
+              },
+              obj_def,
+              first,
+            );
+          }
+          UnionObjectMatch::Kept {
+            steps: inner_steps,
+            leaf_ty,
+          } => {
+            steps.extend(inner_steps);
+            let extra = dense(steps.len());
+            if extra > 0
+              && mode.written()
+              && !library
+              && let Err(budget) = self.charge_rows(extra)
+            {
+              let id = self.push(at, mode, node);
+              self.builder.set_value_ty(id, union_ty);
+              if let Some(te) = row_te {
+                self.builder.set_value_typed(id, te);
+              }
+              self.lone_limit(at, budget);
+              return;
+            }
+            let second_te = if outer_typed.is_some() && mode.written() {
+              self
+                .materialize_raw_type(raw_type, tree, None)
+                .map(|(te, _)| te)
+            } else {
+              None
+            };
+            let inner_te = self.push_variant_chain(
+              at, mode, node, union_ty, &steps, None, row_te, second_te, true,
+            );
+            let inner_id = self.push(Location::new(source, raw.span), mode, node);
+            self.builder.set_value_ty(inner_id, leaf_ty);
+            if let Some(te) = inner_te {
+              self.builder.set_value_typed(inner_id, te);
+            }
+            self.literal(inner_id, node, tree);
+          }
+          UnionObjectMatch::Ambiguous {
+            union_ty: target_u,
+            tied,
+          } => {
+            let id = self.push(at, mode, node);
+            self.builder.set_value_ty(id, union_ty);
+            if let Some(te) = row_te {
+              self.builder.set_value_typed(id, te);
+            }
+            if mode.written() {
+              self.report_ambiguous_union(at, node, target_u, &tied, mode, None);
+            }
+          }
+          UnionObjectMatch::NoMatch {
+            flat_idx: target_flat,
+            union_ty: target_u,
+          } => {
+            let id = self.push(at, mode, node);
+            self.builder.set_value_ty(id, union_ty);
+            if let Some(te) = row_te {
+              self.builder.set_value_typed(id, te);
+            }
+            if target_flat != usize::MAX {
+              self.report_union_no_match(at, node, target_u, target_flat, mode, None);
+            } else {
+              self.refuse(
+                Refused {
+                  node,
+                  why: Why::Kind,
+                },
+                tree,
+                Some(target_u),
+                mode,
+              );
+            }
+          }
         }
-        self.refuse(
-          Refused {
-            node,
-            why: Why::Kind,
-          },
-          tree,
-          Some(union_ty),
-          mode,
-        );
       }
       TypedTarget::AmbiguousInterfaces(ifaces) => {
         let id = self.push(at, mode, node);
@@ -2123,27 +2829,48 @@ impl Coercion<'_, '_, '_> {
       (len, bare)
     };
 
+    let charged = mode.written() && !library;
     if let Some(name_sym) = bare_sym {
-      let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
-      let mut enum_matches: Vec<(FlatMember, DefId)> = Vec::new();
-      for leaf in &leaves {
-        if let Some(Shape::Named(enum_def)) = self.builder.ty_shape(leaf.ty)
-          && self.builder.def_kind(enum_def) == Some(DefKind::Enum)
-          && self.members.contains_key(&(enum_def, name_sym))
-        {
-          enum_matches.push((*leaf, enum_def));
+      let enum_matches = match self.find_bare_enum_leaves(flat_idx, name_sym, charged) {
+        Ok(matches) => matches,
+        Err(stop) => {
+          let id = self.push(at, mode, node);
+          self.builder.set_value_ty(id, union_ty);
+          if let Some(te) = outer_typed {
+            self.builder.set_value_typed(id, te);
+          }
+          self.path(id, raw.kind);
+          if mode.written() {
+            let message = self.stopped(stop, "checking this union value takes");
+            self.limit(at, stop, message);
+          }
+          return;
         }
-      }
+      };
 
       // Check member path (for leaning positions, and for `!leans` helpful refusal message).
       let member_resolved = self.resolve_union_member_path_silent(row, tree, env);
-      let member_target = member_resolved.map(|(bare_def, target_ty)| {
-        (
-          bare_def,
-          target_ty,
-          self.match_typed_against_union(target_ty, union_ty, flat_idx, leans),
-        )
-      });
+      let member_target = match member_resolved {
+        Some((bare_def, target_ty)) => {
+          match self.match_typed_against_union(target_ty, union_ty, flat_idx, leans, charged) {
+            Ok(target) => Some((bare_def, target_ty, target)),
+            Err(stop) => {
+              let id = self.push(at, mode, node);
+              self.builder.set_value_ty(id, union_ty);
+              if let Some(te) = outer_typed {
+                self.builder.set_value_typed(id, te);
+              }
+              self.path(id, raw.kind);
+              if mode.written() {
+                let message = self.stopped(stop, "checking this union value takes");
+                self.limit(at, stop, message);
+              }
+              return;
+            }
+          }
+        }
+        None => None,
+      };
       let is_valid_member = member_target.as_ref().is_some_and(|(_, _, t)| {
         matches!(
           t,
@@ -2193,7 +2920,7 @@ impl Coercion<'_, '_, '_> {
 
       if enum_matches.len() == 1 {
         let (leaf, enum_def) = enum_matches[0];
-        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
+        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
         let extra = dense(steps.len());
         if extra > 0
           && mode.written()
@@ -2252,7 +2979,22 @@ impl Coercion<'_, '_, '_> {
       // Neither enum nor (in leaning position) member matched at Step 2: try Step 3 custom scalar
       // outside a block (RN2).
       if !self.raw.in_block(node) {
-        let kept = self.kept_scalar_leaves(flat_idx);
+        let kept = match self.kept_scalar_leaves(flat_idx, charged) {
+          Ok(kept) => kept,
+          Err(stop) => {
+            let id = self.push(at, mode, node);
+            self.builder.set_value_ty(id, union_ty);
+            if let Some(te) = outer_typed {
+              self.builder.set_value_typed(id, te);
+            }
+            self.path(id, raw.kind);
+            if mode.written() {
+              let message = self.stopped(stop, "checking this union value takes");
+              self.limit(at, stop, message);
+            }
+            return;
+          }
+        };
         if kept.len() == 1 {
           self.emit_simple_leaf(making, union_ty, flat_idx, kept[0]);
           return;
@@ -2289,56 +3031,90 @@ impl Coercion<'_, '_, '_> {
     }
 
     // Qualified or rooted path (`Enum::VAL` or `pkg::A`).
-    if let Some(enum_def) = self.resolve_prefix_enum_silent(path, tree)
-      && let Some(leaf) = self.unions.flattened[flat_idx]
-        .leaves
-        .iter()
-        .copied()
-        .find(|leaf: &FlatMember| {
-          matches!(self.builder.ty_shape(leaf.ty), Some(Shape::Named(d)) if d == enum_def)
-        })
-    {
-      let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
-      let extra = dense(steps.len());
-      if extra > 0
-        && mode.written()
-        && !library
-        && let Err(budget) = self.charge_rows(extra)
-      {
-        let id = self.push(at, mode, node);
-        self.builder.set_value_ty(id, union_ty);
-        if let Some(te) = outer_typed {
-          self.builder.set_value_typed(id, te);
+    if let Some(enum_def) = self.resolve_prefix_enum_silent(path, tree) {
+      let leaf = match self.find_enum_leaf(flat_idx, enum_def, charged) {
+        Ok(leaf) => leaf,
+        Err(stop) => {
+          let id = self.push(at, mode, node);
+          self.builder.set_value_ty(id, union_ty);
+          if let Some(te) = outer_typed {
+            self.builder.set_value_typed(id, te);
+          }
+          self.path(id, raw.kind);
+          if mode.written() {
+            let message = self.stopped(stop, "checking this union value takes");
+            self.limit(at, stop, message);
+          }
+          return;
         }
-        self.path(id, raw.kind);
-        self.lone_limit(at, budget);
+      };
+      if let Some(leaf) = leaf {
+        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
+        let extra = dense(steps.len());
+        if extra > 0
+          && mode.written()
+          && !library
+          && let Err(budget) = self.charge_rows(extra)
+        {
+          let id = self.push(at, mode, node);
+          self.builder.set_value_ty(id, union_ty);
+          if let Some(te) = outer_typed {
+            self.builder.set_value_typed(id, te);
+          }
+          self.path(id, raw.kind);
+          self.lone_limit(at, budget);
+          return;
+        }
+        let _ = self.push_variant_chain(
+          at,
+          mode,
+          node,
+          union_ty,
+          &steps,
+          None,
+          outer_typed,
+          None,
+          true,
+        );
+        let leaf_nn = self.non_null_of_nullable(leaf.ty);
+        let inner_id = self.push(Location::new(source, raw.span), mode, node);
+        self.builder.set_value_ty(inner_id, leaf_nn);
+        self.path(inner_id, raw.kind);
+        match self.leaf(Some(inner_id), node, tree, Base::Enum(enum_def)) {
+          Ok(ident) => {
+            if let Some(last) = self.idents.last_mut() {
+              last.ident = ident;
+            }
+          }
+          Err(refused) => self.refuse(refused, tree, Some(leaf_nn), mode),
+        }
         return;
       }
-      let _ = self.push_variant_chain(at, mode, node, union_ty, &steps, None, outer_typed, None, true);
-      let leaf_nn = self.non_null_of_nullable(leaf.ty);
-      let inner_id = self.push(Location::new(source, raw.span), mode, node);
-      self.builder.set_value_ty(inner_id, leaf_nn);
-      self.path(inner_id, raw.kind);
-      match self.leaf(Some(inner_id), node, tree, Base::Enum(enum_def)) {
-        Ok(ident) => {
-          if let Some(last) = self.idents.last_mut() {
-            last.ident = ident;
-          }
-        }
-        Err(refused) => self.refuse(refused, tree, Some(leaf_nn), mode),
-      }
-      return;
     }
 
     // Qualified member path in a leaning position (e.g. `~::pkg::A`).
     let member_resolved = self.resolve_union_member_path_silent(row, tree, env);
-    let member_target = member_resolved.map(|(bare_def, target_ty)| {
-      (
-        bare_def,
-        target_ty,
-        self.match_typed_against_union(target_ty, union_ty, flat_idx, leans),
-      )
-    });
+    let member_target = match member_resolved {
+      Some((bare_def, target_ty)) => {
+        match self.match_typed_against_union(target_ty, union_ty, flat_idx, leans, charged) {
+          Ok(target) => Some((bare_def, target_ty, target)),
+          Err(stop) => {
+            let id = self.push(at, mode, node);
+            self.builder.set_value_ty(id, union_ty);
+            if let Some(te) = outer_typed {
+              self.builder.set_value_typed(id, te);
+            }
+            self.path(id, raw.kind);
+            if mode.written() {
+              let message = self.stopped(stop, "checking this union value takes");
+              self.limit(at, stop, message);
+            }
+            return;
+          }
+        }
+      }
+      None => None,
+    };
     let is_valid_member = member_target.as_ref().is_some_and(|(_, _, t)| {
       matches!(
         t,
@@ -2419,7 +3195,7 @@ impl Coercion<'_, '_, '_> {
 
     match target {
       TypedTarget::SubUnion(member) | TypedTarget::Leaf(member) => {
-        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(member).to_vec();
+        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(member);
         let extra = dense(steps.len().saturating_sub(1));
         if extra > 0
           && mode.written()
@@ -2475,7 +3251,7 @@ impl Coercion<'_, '_, '_> {
         nullable_impl,
         non_null_impl,
       } => {
-        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
+        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
         // `steps.len() + 1` variant rows, 1 paid by lowering.
         let extra = dense(steps.len());
         if extra > 0
@@ -2565,20 +3341,38 @@ impl Coercion<'_, '_, '_> {
     let const_expr =
       crate::graphqlx::model::Expr::Constant(crate::graphqlx::model::ConstantUse::new(const_def));
 
+    let charge_try = mode.written() && !library;
+
     // 1. Check union half of `constant-enum-collision` BEFORE state/matching.
-    if let Some((enum_def, enum_member, written_sym)) = self.constant_enum_collision(row, union_ty)
-    {
-      let id = self.push(at, mode, node);
-      self.builder.set_value_ty(id, union_ty);
-      if let Some(te) = outer_typed {
-        self.builder.set_value_typed(id, te);
+    match self.constant_enum_collision(row, union_ty, charge_try, library) {
+      Ok(Some((enum_def, enum_member, written_sym))) => {
+        let id = self.push(at, mode, node);
+        self.builder.set_value_ty(id, union_ty);
+        if let Some(te) = outer_typed {
+          self.builder.set_value_typed(id, te);
+        }
+        self.path(id, raw.kind);
+        self.builder.set_value_expr(id, const_expr);
+        if mode.written() {
+          self.report_constant_enum_collision(at, const_def, enum_def, enum_member, written_sym);
+        }
+        return;
       }
-      self.path(id, raw.kind);
-      self.builder.set_value_expr(id, const_expr);
-      if mode.written() {
-        self.report_constant_enum_collision(at, const_def, enum_def, enum_member, written_sym);
+      Ok(None) => {}
+      Err(stop) => {
+        let id = self.push(at, mode, node);
+        self.builder.set_value_ty(id, union_ty);
+        if let Some(te) = outer_typed {
+          self.builder.set_value_typed(id, te);
+        }
+        self.path(id, raw.kind);
+        self.builder.set_value_expr(id, const_expr);
+        if mode.written() {
+          let message = self.stopped(stop, "checking this union value takes");
+          self.limit(at, stop, message);
+        }
+        return;
       }
-      return;
     }
 
     // 2. Check constant state.
@@ -2625,26 +3419,30 @@ impl Coercion<'_, '_, '_> {
     }
 
     // 4. Step 2: exact type match against sub-union or leaf.
-    let step2_match = self.unions.flattened[flat_idx]
-      .sub_unions
-      .iter()
-      .copied()
-      .find(|sub: &FlatMember| self.same_nullable(const_ty, sub.ty))
-      .or_else(|| {
-        self.unions.flattened[flat_idx]
-          .leaves
-          .iter()
-          .copied()
-          .find(|leaf: &FlatMember| self.same_nullable(const_ty, leaf.ty))
-      });
+    let step2_match = match self.find_const_ty_member(flat_idx, const_ty, charge_try) {
+      Ok(m) => m,
+      Err(stop) => {
+        let id = self.push(at, mode, node);
+        self.builder.set_value_ty(id, union_ty);
+        if let Some(te) = outer_typed {
+          self.builder.set_value_typed(id, te);
+        }
+        self.path(id, raw.kind);
+        self.builder.set_value_expr(id, const_expr);
+        if mode.written() {
+          let message = self.stopped(stop, "checking this union value takes");
+          self.limit(at, stop, message);
+        }
+        return;
+      }
+    };
     let chosen: Option<FlatMember> = if let Some(m) = step2_match {
       Some(m)
     } else {
       // 5. Step 3: coerce constant by value against each leaf (§4.4, §4.7:957, 2M4, 2N11).
-      let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
+      let leaf_len = self.unions.flattened[flat_idx].leaves.len();
       let mut fits: Vec<FlatMember> = Vec::new();
-      let charge_try = mode.written() && !library;
-      for leaf in leaves {
+      for i in 0..leaf_len {
         if charge_try && !self.charge(1) {
           let id = self.push(at, mode, node);
           self.builder.set_value_ty(id, union_ty);
@@ -2657,6 +3455,7 @@ impl Coercion<'_, '_, '_> {
           self.limit(at, Stop::Steps, message);
           return;
         }
+        let leaf = self.unions.flattened[flat_idx].leaves[i];
         let leaf_nn = self.non_null_of_nullable(leaf.ty);
         match self.plan_const_copy_with_mode(
           root_val,
@@ -2717,7 +3516,7 @@ impl Coercion<'_, '_, '_> {
       return;
     };
 
-    let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(target).to_vec();
+    let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(target);
     let target_nn = self.non_null_of_nullable(target.ty);
     // Plan constant copy before emitting any Variant row so combined budget failures stay atomic.
     let plan = match self.plan_const_copy_with_mode(
@@ -2865,80 +3664,94 @@ impl Coercion<'_, '_, '_> {
       return;
     }
 
-    let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
-    let matches: Vec<FlatMember> = leaves
-      .into_iter()
-      .filter(|leaf: &FlatMember| self.expr_scan_fits_leaf(scan, leaf.ty, mode.leans()))
-      .collect();
-
-    match matches.len() {
-      1 => {
-        let leaf = matches[0];
-        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
-        let extra = dense(steps.len());
-        if extra > 0
-          && mode.written()
-          && !library
-          && let Err(budget) = self.charge_rows(extra)
-        {
-          let id = self.push(at, mode, node);
-          self.builder.set_value_ty(id, union_ty);
-          if let Some(te) = outer_typed {
-            self.builder.set_value_typed(id, te);
-          }
-          self.lone_limit(at, budget);
-          return;
-        }
-        let _ = self.push_variant_chain(
-          at,
-          mode,
-          node,
-          union_ty,
-          &steps,
-          None,
-          outer_typed,
-          None,
-          true,
-        );
-        let leaf_nn = self.non_null_of_nullable(leaf.ty);
-        let Some(Shape::Named(leaf_def)) = self.builder.ty_shape(leaf_nn) else {
-          return;
-        };
-        let Some(base) = self.base(leaf_def, leaf_nn, mode.leans()) else {
-          return;
-        };
-        let inner_id = self.push(Location::new(source, raw.span), mode, node);
-        self.builder.set_value_ty(inner_id, leaf_nn);
-        self.make_expr(
-          inner_id,
-          Making {
-            ty: Some(leaf_nn),
-            typed: None,
-            typed_span: None,
-            ..making
-          },
-          base,
-        );
-      }
-      0 => {
-        let id = self.push(at, mode, node);
-        self.builder.set_value_ty(id, union_ty);
-        if let Some(te) = outer_typed {
-          self.builder.set_value_typed(id, te);
-        }
-        self.report_union_no_match(at, node, union_ty, flat_idx, mode, None);
-      }
-      _ => {
+    let charged = mode.written() && !library;
+    let matches = match self.match_expr_leaves(flat_idx, scan, mode.leans(), charged) {
+      Ok(matches) => matches,
+      Err(stop) => {
         let id = self.push(at, mode, node);
         self.builder.set_value_ty(id, union_ty);
         if let Some(te) = outer_typed {
           self.builder.set_value_typed(id, te);
         }
         if mode.written() {
-          let tied: Vec<TyId> = matches.iter().map(|leaf| leaf.ty).collect();
-          self.report_ambiguous_union(at, node, union_ty, &tied, mode, None);
+          let message = self.stopped(stop, "checking this union value takes");
+          self.limit(at, stop, message);
         }
+        return;
       }
+    };
+
+    let selected = if matches.len() == 1 {
+      let leaf = matches[0];
+      let leaf_nn = self.non_null_of_nullable(leaf.ty);
+      if let Some(Shape::Named(leaf_def)) = self.builder.ty_shape(leaf_nn)
+        && let Some(base) = self.base(leaf_def, leaf_nn, mode.leans())
+        && super::expr::ExprTarget::from_base(base).is_some()
+      {
+        Some((leaf, leaf_nn, base))
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+
+    if let Some((leaf, leaf_nn, base)) = selected {
+      let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
+      let extra = dense(steps.len());
+      if extra > 0
+        && mode.written()
+        && !library
+        && let Err(budget) = self.charge_rows(extra)
+      {
+        let id = self.push(at, mode, node);
+        self.builder.set_value_ty(id, union_ty);
+        if let Some(te) = outer_typed {
+          self.builder.set_value_typed(id, te);
+        }
+        self.lone_limit(at, budget);
+        return;
+      }
+      let _ = self.push_variant_chain(
+        at,
+        mode,
+        node,
+        union_ty,
+        &steps,
+        None,
+        outer_typed,
+        None,
+        true,
+      );
+      let inner_id = self.push(Location::new(source, raw.span), mode, node);
+      self.builder.set_value_ty(inner_id, leaf_nn);
+      self.make_expr(
+        inner_id,
+        Making {
+          ty: Some(leaf_nn),
+          typed: None,
+          typed_span: None,
+          ..making
+        },
+        base,
+      );
+    } else if matches.len() > 1 {
+      let id = self.push(at, mode, node);
+      self.builder.set_value_ty(id, union_ty);
+      if let Some(te) = outer_typed {
+        self.builder.set_value_typed(id, te);
+      }
+      if mode.written() {
+        let tied: Vec<TyId> = matches.iter().map(|leaf| leaf.ty).collect();
+        self.report_ambiguous_union(at, node, union_ty, &tied, mode, None);
+      }
+    } else {
+      let id = self.push(at, mode, node);
+      self.builder.set_value_ty(id, union_ty);
+      if let Some(te) = outer_typed {
+        self.builder.set_value_typed(id, te);
+      }
+      self.report_union_no_match(at, node, union_ty, flat_idx, mode, None);
     }
   }
 
@@ -2964,23 +3777,21 @@ impl Coercion<'_, '_, '_> {
     let leans = mode.leans();
     let charge_try = mode.written() && !library;
 
-    let candidates: Vec<FlatMember> = self.unions.flattened[flat_idx]
-      .leaves
-      .iter()
-      .copied()
-      .filter(|leaf: &FlatMember| match raw.kind {
-        RawKind::List => matches!(self.builder.ty_shape(leaf.ty), Some(Shape::List(_))),
-        RawKind::Set => matches!(
-          self.builder.ty_shape(leaf.ty),
-          Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, leans), Some(Base::Set(_)))
-        ),
-        RawKind::Map => matches!(
-          self.builder.ty_shape(leaf.ty),
-          Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, leans), Some(Base::Map(_)))
-        ),
-        _ => false,
-      })
-      .collect();
+    let candidates = match self.aggregate_candidate_leaves(flat_idx, raw.kind, leans, charge_try) {
+      Ok(candidates) => candidates,
+      Err(stop) => {
+        let id = self.push(at, mode, node);
+        self.builder.set_value_ty(id, union_ty);
+        if let Some(te) = outer_typed {
+          self.builder.set_value_typed(id, te);
+        }
+        if mode.written() {
+          let message = self.stopped(stop, "checking this union value takes");
+          self.limit(at, stop, message);
+        }
+        return;
+      }
+    };
 
     // Step 2: exact element-by-element match.
     let mut matches: Vec<FlatMember> = Vec::new();
@@ -3026,14 +3837,28 @@ impl Coercion<'_, '_, '_> {
         }
       }
       if !self.raw.in_block(node) {
-        matches.extend(self.kept_scalar_leaves(flat_idx));
+        match self.kept_scalar_leaves(flat_idx, charge_try) {
+          Ok(kept) => matches.extend(kept),
+          Err(stop) => {
+            let id = self.push(at, mode, node);
+            self.builder.set_value_ty(id, union_ty);
+            if let Some(te) = outer_typed {
+              self.builder.set_value_typed(id, te);
+            }
+            if mode.written() {
+              let message = self.stopped(stop, "checking this union value takes");
+              self.limit(at, stop, message);
+            }
+            return;
+          }
+        }
       }
     }
 
     match matches.len() {
       1 => {
         let leaf = matches[0];
-        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
+        let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
         let extra = dense(steps.len());
         if extra > 0
           && mode.written()
@@ -3111,22 +3936,40 @@ impl Coercion<'_, '_, '_> {
     let library = source < self.supplied;
     let leans = mode.leans();
 
-    // Charge one step per flattened member tried (bounding unions of many members, §4.7:962).
-    let member_count = dense(self.unions.flattened[flat_idx].leaves.len());
-    if mode.written() && !library && member_count > 0 && !self.charge(member_count) {
-      let id = self.push(at, mode, node);
-      self.builder.set_value_ty(id, union_ty);
-      if let Some(te) = outer_typed {
-        self.builder.set_value_typed(id, te);
-      }
-      let message = self.stopped(Stop::Steps, "checking this union value takes");
-      self.limit(at, Stop::Steps, message);
-      return;
-    }
-
-    let mut matches = self.leaf_matches_simple(node, raw.kind, flat_idx, tree, leans, false);
+    let charged = mode.written() && !library;
+    let mut matches =
+      match self.leaf_matches_simple(node, raw.kind, flat_idx, tree, leans, false, charged) {
+        Ok(matches) => matches,
+        Err(stop) => {
+          let id = self.push(at, mode, node);
+          self.builder.set_value_ty(id, union_ty);
+          if let Some(te) = outer_typed {
+            self.builder.set_value_typed(id, te);
+          }
+          if mode.written() {
+            let message = self.stopped(stop, "checking this union value takes");
+            self.limit(at, stop, message);
+          }
+          return;
+        }
+      };
     if matches.is_empty() {
-      matches = self.leaf_matches_simple(node, raw.kind, flat_idx, tree, leans, true);
+      matches = match self.leaf_matches_simple(node, raw.kind, flat_idx, tree, leans, true, charged)
+      {
+        Ok(matches) => matches,
+        Err(stop) => {
+          let id = self.push(at, mode, node);
+          self.builder.set_value_ty(id, union_ty);
+          if let Some(te) = outer_typed {
+            self.builder.set_value_typed(id, te);
+          }
+          if mode.written() {
+            let message = self.stopped(stop, "checking this union value takes");
+            self.limit(at, stop, message);
+          }
+          return;
+        }
+      };
     }
 
     match matches.len() {
@@ -3177,7 +4020,7 @@ impl Coercion<'_, '_, '_> {
     let span = typed_span.unwrap_or(raw.span);
     let at = Location::new(source, span);
     let library = source < self.supplied;
-    let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf).to_vec();
+    let steps: Vec<VariantStep> = self.unions.flattened[flat_idx].path(leaf);
     let extra = dense(steps.len());
     if extra > 0
       && mode.written()
@@ -3215,14 +4058,25 @@ impl Coercion<'_, '_, '_> {
     }));
   }
 
-  /// Returns all custom-scalar (`Base::Kept`) leaf members of flattened union `flat_idx`.
-  fn kept_scalar_leaves(&self, flat_idx: usize) -> Vec<FlatMember> {
-    self.unions.flattened[flat_idx]
-      .leaves
-      .iter()
-      .copied()
-      .filter(|leaf: &FlatMember| self.is_kept_scalar_ty(Some(leaf.ty)))
-      .collect()
+  /// Returns all custom-scalar (`Base::Kept`) leaf members of flattened union `flat_idx`,
+  /// charging one step per leaf scanned.
+  fn kept_scalar_leaves(
+    &mut self,
+    flat_idx: usize,
+    charged: bool,
+  ) -> Result<Vec<FlatMember>, Stop> {
+    let leaf_len = self.unions.flattened[flat_idx].leaves.len();
+    let mut out: Vec<FlatMember> = Vec::new();
+    for i in 0..leaf_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let leaf = self.unions.flattened[flat_idx].leaves[i];
+      if self.is_kept_scalar_ty(Some(leaf.ty)) {
+        out.push(leaf);
+      }
+    }
+    Ok(out)
   }
 
   /// Counts and judges `node` against closed union `union_ty` inside `count_node()` (before
@@ -3288,7 +4142,10 @@ impl Coercion<'_, '_, '_> {
           self.add_rows(1, charged)?;
           return Ok(());
         }
-        match self.match_typed_against_union(t_ty, union_ty, flat_idx, leans) {
+        match self
+          .match_typed_against_union(t_ty, union_ty, flat_idx, leans, charged)
+          .map_err(unbuilt_count)?
+        {
           TypedTarget::ExactSelf => {
             if self.builder.ty_non_null(t_ty) && matches!(self.kind(inner), RawKind::Null) {
               self.add_rows(1, charged)?;
@@ -3359,7 +4216,10 @@ impl Coercion<'_, '_, '_> {
           return Ok(());
         }
         let pay = judged && charged;
-        match self.match_typed_against_union(t_ty, union_ty, flat_idx, leans) {
+        let target = self
+          .match_typed_against_union(t_ty, union_ty, flat_idx, leans, charged)
+          .map_err(unbuilt_count)?;
+        match target {
           TypedTarget::Leaf(leaf) => {
             let leaf_nn = self.non_null_of_nullable(leaf.ty);
             if let Some(Shape::Named(leaf_def)) = self.builder.ty_shape(leaf_nn) {
@@ -3416,10 +4276,55 @@ impl Coercion<'_, '_, '_> {
               root_default,
             );
           }
-          TypedTarget::ExactSelf
-          | TypedTarget::SubUnion(_)
-          | TypedTarget::AmbiguousInterfaces(_)
-          | TypedTarget::NoMatch => {
+          TypedTarget::ExactSelf | TypedTarget::SubUnion(_) => {
+            let (outer_len, target_union) = match target {
+              TypedTarget::ExactSelf => (0u32, union_ty),
+              TypedTarget::SubUnion(sub) => (sub.path_len, sub.ty),
+              _ => unreachable!(),
+            };
+            match self
+              .match_object_against_union(
+                target_union,
+                self.raw.in_block(node),
+                leans,
+                charged,
+                library,
+              )
+              .map_err(unbuilt_count)?
+            {
+              UnionObjectMatch::Object {
+                steps,
+                obj_def,
+                obj_ty,
+              } => {
+                let variants = outer_len.saturating_add(dense(steps.len()));
+                self.add_rows(variants.saturating_add(1), charged)?;
+                return self.count_object_body(
+                  node,
+                  obj_def,
+                  first,
+                  Some(obj_ty),
+                  charged,
+                  judged,
+                  pay,
+                  leans,
+                  root_default,
+                );
+              }
+              UnionObjectMatch::Kept { steps, .. } => {
+                let variants = outer_len.saturating_add(dense(steps.len()));
+                self.add_rows(variants.saturating_add(1), charged)?;
+                return Ok(());
+              }
+              UnionObjectMatch::Ambiguous { .. } | UnionObjectMatch::NoMatch { .. } => {
+                self.add_rows(1, charged)?;
+                if judged {
+                  self.misfit();
+                }
+              }
+            }
+          }
+          TypedTarget::AmbiguousInterfaces(_) | TypedTarget::NoMatch => {
             self.add_rows(1, charged)?;
             if judged {
               self.misfit();
@@ -3454,27 +4359,26 @@ impl Coercion<'_, '_, '_> {
           self.add_rows(1, charged)?;
           return Ok(());
         }
-        let segments = self.raw.path_segments(path);
-        let is_bare = matches!(path.root, Root::Relative) && segments.len() == 1;
-        if is_bare {
-          let name_sym = segments[0].0;
-          let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
-          let mut enum_matches: Vec<(FlatMember, DefId)> = Vec::new();
-          for leaf in &leaves {
-            if let Some(Shape::Named(enum_def)) = self.builder.ty_shape(leaf.ty)
-              && self.builder.def_kind(enum_def) == Some(DefKind::Enum)
-              && self.members.contains_key(&(enum_def, name_sym))
-            {
-              enum_matches.push((*leaf, enum_def));
-            }
-          }
+        let (is_bare, first_sym) = {
+          let segments = self.raw.path_segments(path);
+          let bare = matches!(path.root, Root::Relative) && segments.len() == 1;
+          let sym = segments.first().map(|&(s, _)| s);
+          (bare, sym)
+        };
+        if is_bare && let Some(name_sym) = first_sym {
+          let enum_matches = self
+            .find_bare_enum_leaves(flat_idx, name_sym, charged)
+            .map_err(unbuilt_count)?;
           let member_resolved = self.resolve_union_member_path_silent(row, tree, frame.env);
-          let member_target = member_resolved.map(|(_, target_ty)| {
-            (
+          let member_target = match member_resolved {
+            Some((_, target_ty)) => Some((
               target_ty,
-              self.match_typed_against_union(target_ty, union_ty, flat_idx, leans),
-            )
-          });
+              self
+                .match_typed_against_union(target_ty, union_ty, flat_idx, leans, charged)
+                .map_err(unbuilt_count)?,
+            )),
+            None => None,
+          };
           let is_valid_member = member_target.as_ref().is_some_and(|(_, t)| {
             matches!(
               t,
@@ -3515,7 +4419,9 @@ impl Coercion<'_, '_, '_> {
             return Ok(());
           }
           if !self.raw.in_block(node) {
-            let kept = self.kept_scalar_leaves(flat_idx);
+            let kept = self
+              .kept_scalar_leaves(flat_idx, charged)
+              .map_err(unbuilt_count)?;
             if kept.len() == 1 {
               self.add_rows(kept[0].path_len.saturating_add(1), charged)?;
               return Ok(());
@@ -3530,13 +4436,9 @@ impl Coercion<'_, '_, '_> {
 
         // Qualified path
         if let Some(enum_def) = self.resolve_prefix_enum_silent(path, tree)
-          && let Some(leaf) = self.unions.flattened[flat_idx]
-            .leaves
-            .iter()
-            .copied()
-            .find(|leaf: &FlatMember| {
-              matches!(self.builder.ty_shape(leaf.ty), Some(Shape::Named(d)) if d == enum_def)
-            })
+          && let Some(leaf) = self
+            .find_enum_leaf(flat_idx, enum_def, charged)
+            .map_err(unbuilt_count)?
         {
           self.add_rows(leaf.path_len.saturating_add(1), charged)?;
           if judged {
@@ -3548,7 +4450,9 @@ impl Coercion<'_, '_, '_> {
         if leans
           && let Some((_, target_ty)) = self.resolve_union_member_path_silent(row, tree, frame.env)
         {
-          let target = self.match_typed_against_union(target_ty, union_ty, flat_idx, true);
+          let target = self
+            .match_typed_against_union(target_ty, union_ty, flat_idx, true, charged)
+            .map_err(unbuilt_count)?;
           if matches!(
             target,
             TypedTarget::SubUnion(_)
@@ -3581,20 +4485,26 @@ impl Coercion<'_, '_, '_> {
           }
           return Ok(());
         }
-        let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
-        let matches: Vec<FlatMember> = leaves
-          .into_iter()
-          .filter(|leaf: &FlatMember| self.expr_scan_fits_leaf(scan, leaf.ty, leans))
-          .collect();
-        if matches.len() == 1 {
+        let matches = self
+          .match_expr_leaves(flat_idx, scan, leans, charged)
+          .map_err(unbuilt_count)?;
+        let selected = if matches.len() == 1 {
           let leaf = matches[0];
           let leaf_nn = self.non_null_of_nullable(leaf.ty);
-          self.add_rows(leaf.path_len.saturating_add(1), charged)?;
           if let Some(Shape::Named(leaf_def)) = self.builder.ty_shape(leaf_nn)
             && let Some(base) = self.base(leaf_def, leaf_nn, leans)
+            && super::expr::ExprTarget::from_base(base).is_some()
           {
-            self.count_expr(node, Some(leaf_nn), base, None, charged, judged)?;
+            Some((leaf, leaf_nn, base))
+          } else {
+            None
           }
+        } else {
+          None
+        };
+        if let Some((leaf, leaf_nn, base)) = selected {
+          self.add_rows(leaf.path_len.saturating_add(1), charged)?;
+          self.count_expr(node, Some(leaf_nn), base, None, charged, judged)?;
         } else {
           self.add_rows(1, charged)?;
           if judged {
@@ -3603,23 +4513,9 @@ impl Coercion<'_, '_, '_> {
         }
       }
       RawKind::List | RawKind::Set | RawKind::Map => {
-        let candidates: Vec<FlatMember> = self.unions.flattened[flat_idx]
-          .leaves
-          .iter()
-          .copied()
-          .filter(|leaf: &FlatMember| match raw.kind {
-            RawKind::List => matches!(self.builder.ty_shape(leaf.ty), Some(Shape::List(_))),
-            RawKind::Set => matches!(
-              self.builder.ty_shape(leaf.ty),
-              Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, leans), Some(Base::Set(_)))
-            ),
-            RawKind::Map => matches!(
-              self.builder.ty_shape(leaf.ty),
-              Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, leans), Some(Base::Map(_)))
-            ),
-            _ => false,
-          })
-          .collect();
+        let candidates = self
+          .aggregate_candidate_leaves(flat_idx, raw.kind, leans, charged)
+          .map_err(unbuilt_count)?;
         let mut matches: Vec<FlatMember> = Vec::new();
         for leaf in &candidates {
           let leaf_nn = self.non_null_of_nullable(leaf.ty);
@@ -3641,7 +4537,11 @@ impl Coercion<'_, '_, '_> {
             }
           }
           if !self.raw.in_block(node) {
-            matches.extend(self.kept_scalar_leaves(flat_idx));
+            matches.extend(
+              self
+                .kept_scalar_leaves(flat_idx, charged)
+                .map_err(unbuilt_count)?,
+            );
           }
         }
         if matches.len() == 1 {
@@ -3662,13 +4562,13 @@ impl Coercion<'_, '_, '_> {
         }
       }
       _ => {
-        let member_count = dense(self.unions.flattened[flat_idx].leaves.len());
-        if charged && member_count > 0 && !self.charge(member_count) {
-          return Err(Count::Past);
-        }
-        let mut matches = self.leaf_matches_simple(node, raw.kind, flat_idx, tree, leans, false);
+        let mut matches = self
+          .leaf_matches_simple(node, raw.kind, flat_idx, tree, leans, false, charged)
+          .map_err(unbuilt_count)?;
         if matches.is_empty() {
-          matches = self.leaf_matches_simple(node, raw.kind, flat_idx, tree, leans, true);
+          matches = self
+            .leaf_matches_simple(node, raw.kind, flat_idx, tree, leans, true, charged)
+            .map_err(unbuilt_count)?;
         }
         if matches.len() == 1 {
           let leaf = matches[0];
@@ -3776,7 +4676,11 @@ impl Coercion<'_, '_, '_> {
     judged: bool,
     leans: bool,
   ) -> Result<(), Count> {
-    if self.constant_enum_collision(row, union_ty).is_some() {
+    if self
+      .constant_enum_collision(row, union_ty, charged, !charged)
+      .map_err(unbuilt_count)?
+      .is_some()
+    {
       self.add_rows(1, charged)?;
       if judged {
         self.misfit();
@@ -3810,27 +4714,19 @@ impl Coercion<'_, '_, '_> {
     if self.same_nullable(const_ty, union_ty) {
       return self.count_constant_use(row, union_ty, tree, const_def, None, charged, judged, leans);
     }
-    let step2_match = self.unions.flattened[flat_idx]
-      .sub_unions
-      .iter()
-      .copied()
-      .find(|sub: &FlatMember| self.same_nullable(const_ty, sub.ty))
-      .or_else(|| {
-        self.unions.flattened[flat_idx]
-          .leaves
-          .iter()
-          .copied()
-          .find(|leaf: &FlatMember| self.same_nullable(const_ty, leaf.ty))
-      });
+    let step2_match = self
+      .find_const_ty_member(flat_idx, const_ty, charged)
+      .map_err(unbuilt_count)?;
     let chosen: Option<FlatMember> = if let Some(m) = step2_match {
       Some(m)
     } else {
-      let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
+      let leaf_len = self.unions.flattened[flat_idx].leaves.len();
       let mut fits: Vec<FlatMember> = Vec::new();
-      for leaf in leaves {
+      for i in 0..leaf_len {
         if charged && !self.charge(1) {
           return Err(Count::Past);
         }
+        let leaf = self.unions.flattened[flat_idx].leaves[i];
         let leaf_nn = self.non_null_of_nullable(leaf.ty);
         let plan = self
           .plan_const_copy_with_mode(root_val, leaf_nn, tree.source, charged, true, leans, true)
@@ -3867,9 +4763,68 @@ impl Coercion<'_, '_, '_> {
     Ok(())
   }
 
+  /// Checks whether an already-evaluated `ConstValKind::Variant` belongs directly to `union_ty`
+  /// or to one of its flattened intermediate sub-unions, charging per sub-union examined.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "variant matcher needs union_ty, flat_idx, variant fields, charged, and library flags"
+  )]
+  pub(super) fn match_const_variant_to_union(
+    &mut self,
+    union_ty: TyId,
+    flat_idx: usize,
+    member: TyId,
+    index: u32,
+    inner: u32,
+    charged: bool,
+    library: bool,
+  ) -> Result<ConstUnionPick, Stop> {
+    if let Some(Shape::Named(u_def)) = self.builder.ty_shape(union_ty)
+      && let Some(&m_te) = self.builder.def_union_members(u_def).get(index as usize)
+      && let Some(m_raw_ty) = self.builder.occurrence(m_te).and_then(|occ| occ.ty)
+    {
+      let rebuilt = if self.builder.ty_closed(m_raw_ty) {
+        Some(m_raw_ty)
+      } else {
+        self.rebuilt(m_raw_ty, union_ty, u_def, library)?
+      };
+      if rebuilt.is_some_and(|r| self.same_nullable(r, member)) {
+        return Ok(ConstUnionPick::AlreadyVariant {
+          member,
+          index,
+          inner,
+        });
+      }
+    }
+    let sub_len = self.unions.flattened[flat_idx].sub_unions.len();
+    for i in 0..sub_len {
+      if charged && !self.charge(1) {
+        return Err(Stop::Steps);
+      }
+      let sub = self.unions.flattened[flat_idx].sub_unions[i];
+      if let Some(Shape::Named(sub_def)) = self.builder.ty_shape(sub.ty)
+        && let Some(&m_te) = self.builder.def_union_members(sub_def).get(index as usize)
+        && let Some(m_raw_ty) = self.builder.occurrence(m_te).and_then(|occ| occ.ty)
+      {
+        let rebuilt = if self.builder.ty_closed(m_raw_ty) {
+          Some(m_raw_ty)
+        } else {
+          self.rebuilt(m_raw_ty, sub.ty, sub_def, library)?
+        };
+        if rebuilt.is_some_and(|r| self.same_nullable(r, member)) {
+          return Ok(ConstUnionPick::Wrapped {
+            flat_idx,
+            member: sub,
+          });
+        }
+      }
+    }
+    Ok(ConstUnionPick::NoMatch)
+  }
+
   /// Matches an evaluated [`ConstVal`](super::constant::ConstVal) `val_idx` against closed union
-  /// `union_ty` for constant copying (used by `plan_const_copy`, `make_constant_use`, and
-  /// `eval_const_ref_to_val`).
+  /// `union_ty` for constant copying (`make_constant_use` and `eval_const_ref_to_val`), reading
+  /// memoized picks populated iteratively by `plan_const_copy_with_mode` (zero recursion).
   pub(super) fn match_const_val_to_union(
     &mut self,
     val_idx: u32,
@@ -3878,94 +4833,65 @@ impl Coercion<'_, '_, '_> {
     charged: bool,
     leans: bool,
   ) -> Result<ConstUnionMatch, Stop> {
-    let library = source < self.supplied;
     let kind = self.constants.as_ref().expect("constants").vals[val_idx as usize].kind;
-    let Some(flat_idx) = self.flat_union(union_ty, charged, library)? else {
+    if matches!(kind, ConstValKind::Null | ConstValKind::Unresolved) {
+      return Ok(ConstUnionMatch::NoMatch);
+    }
+    let Some(Shape::Named(u_def)) = self.builder.ty_shape(union_ty) else {
       return Ok(ConstUnionMatch::NoMatch);
     };
-
-    // If `val_idx` is already a `ConstValKind::Variant`, check whether it belongs to `union_ty`
-    // directly or to one of `union_ty`'s intermediate `sub_unions`.
-    if let ConstValKind::Variant {
-      member,
-      index,
-      inner,
-    } = kind
+    let union_nullable = self.nullable(union_ty, u_def);
+    let pick = match self
+      .unions
+      .const_union_picks
+      .get(&(val_idx, union_nullable, leans))
+      .copied()
     {
-      if let Some(Shape::Named(u_def)) = self.builder.ty_shape(union_ty)
-        && let Some(&m_te) = self.builder.def_union_members(u_def).get(index as usize)
-        && let Some(m_raw_ty) = self.builder.occurrence(m_te).and_then(|occ| occ.ty)
-      {
-        let rebuilt = if self.builder.ty_closed(m_raw_ty) {
-          Some(m_raw_ty)
-        } else {
-          self.rebuilt(m_raw_ty, union_ty, u_def, library)?
-        };
-        if rebuilt.is_some_and(|r| self.same_nullable(r, member)) {
-          return Ok(ConstUnionMatch::AlreadyVariant {
-            member,
-            index,
-            inner,
-          });
-        }
+      Some(pick) => pick,
+      None => {
+        let _ = self.plan_const_copy_with_mode(
+          val_idx,
+          union_nullable,
+          source,
+          charged,
+          true,
+          leans,
+          true,
+        )?;
+        self
+          .unions
+          .const_union_picks
+          .get(&(val_idx, union_nullable, leans))
+          .copied()
+          .unwrap_or(ConstUnionPick::NoMatch)
       }
-      // Check intermediate sub-unions.
-      let sub_unions: Vec<FlatMember> = self.unions.flattened[flat_idx].sub_unions.clone();
-      for sub in sub_unions {
-        if let Some(Shape::Named(sub_def)) = self.builder.ty_shape(sub.ty)
-          && let Some(&m_te) = self.builder.def_union_members(sub_def).get(index as usize)
-          && let Some(m_raw_ty) = self.builder.occurrence(m_te).and_then(|occ| occ.ty)
-        {
-          let rebuilt = if self.builder.ty_closed(m_raw_ty) {
-            Some(m_raw_ty)
-          } else {
-            self.rebuilt(m_raw_ty, sub.ty, sub_def, library)?
-          };
-          if rebuilt.is_some_and(|r| self.same_nullable(r, member)) {
-            let steps = self.unions.flattened[flat_idx].path(sub).to_vec();
-            return Ok(ConstUnionMatch::Wrapped {
-              steps,
-              member_ty: sub.ty,
-            });
-          }
-        }
-      }
-      return Ok(ConstUnionMatch::NoMatch);
-    }
-
-    // Try each leaf via `plan_const_copy_with_mode` with `in_union = true`.
-    let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
-    let mut exact: Vec<FlatMember> = Vec::new();
-    let mut coerced: Vec<FlatMember> = Vec::new();
-    for leaf in leaves {
-      let leaf_nn = self.non_null_of_nullable(leaf.ty);
-      if self.const_val_exact_fits_leaf(kind, leaf_nn, leans) {
-        exact.push(leaf);
-        continue;
-      }
-      let plan =
-        self.plan_const_copy_with_mode(val_idx, leaf_nn, source, charged, true, leans, true)?;
-      if plan.fits {
-        coerced.push(leaf);
-      }
-    }
-    let chosen = if !exact.is_empty() { exact } else { coerced };
-    match chosen.len() {
-      1 => {
-        let leaf = chosen[0];
-        let steps = self.unions.flattened[flat_idx].path(leaf).to_vec();
-        Ok(ConstUnionMatch::Wrapped {
-          steps,
-          member_ty: leaf.ty,
-        })
-      }
-      0 => Ok(ConstUnionMatch::NoMatch),
-      _ => Ok(ConstUnionMatch::Ambiguous),
-    }
+    };
+    Ok(match pick {
+      ConstUnionPick::AlreadyVariant {
+        member,
+        index,
+        inner,
+      } => ConstUnionMatch::AlreadyVariant {
+        member,
+        index,
+        inner,
+      },
+      ConstUnionPick::Wrapped { flat_idx, member } => ConstUnionMatch::Wrapped {
+        steps: self.unions.flattened[flat_idx].path(member),
+        member_ty: member.ty,
+      },
+      ConstUnionPick::Ambiguous => ConstUnionMatch::Ambiguous,
+      ConstUnionPick::NoMatch => ConstUnionMatch::NoMatch,
+    })
   }
 
   /// Exact-type fast check for an evaluated [`ConstValKind`] against a union leaf.
-  fn const_val_exact_fits_leaf(&self, kind: ConstValKind, leaf_ty: TyId, leans: bool) -> bool {
+  pub(super) fn const_val_exact_fits_leaf(
+    &self,
+    kind: ConstValKind,
+    leaf_ty: TyId,
+    leans: bool,
+  ) -> bool {
     match (self.builder.ty_shape(leaf_ty), kind) {
       (Some(Shape::Named(def)), ConstValKind::Bool(_)) => {
         matches!(self.base(def, leaf_ty, leans), Some(Base::Bool))
@@ -3979,6 +4905,12 @@ impl Coercion<'_, '_, '_> {
       (Some(Shape::Named(def)), ConstValKind::Bytes(_)) => {
         matches!(self.base(def, leaf_ty, leans), Some(Base::Bytes))
       }
+      (Some(Shape::Named(def)), ConstValKind::Int { .. }) => {
+        matches!(self.base(def, leaf_ty, leans), Some(Base::Int(_)))
+      }
+      (Some(Shape::Named(def)), ConstValKind::Float { .. }) => {
+        matches!(self.base(def, leaf_ty, leans), Some(Base::Float(_)))
+      }
       (Some(Shape::Named(def)), ConstValKind::Enum { def: edef, .. }) => def == edef,
       (Some(Shape::Named(def)), ConstValKind::Literal { def: ldef, .. }) => def == ldef,
       (Some(Shape::Named(def)), ConstValKind::Object { def: odef, .. }) => def == odef,
@@ -3987,8 +4919,8 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Helper for `coerce/constant.rs` pre-pass `eval_tree_to_const_val`: resolves which flattened
-  /// member `node` selects in closed input union `union_ty`, returning `(steps, target_ty,
-  /// is_typed_inner, is_typed_object_first)`.
+  /// member `node` selects in closed input union `union_ty`, charging the shared step budget and
+  /// returning `(steps, target_ty, is_typed_inner, is_typed_object_first)`.
   pub(super) fn pick_union_member_for_const_eval(
     &mut self,
     node: u32,
@@ -3997,18 +4929,22 @@ impl Coercion<'_, '_, '_> {
   ) -> Option<ConstEvalUnionPick> {
     let raw = self.raw.nodes.get(node as usize).copied()?;
     let library = tree.source < self.supplied;
-    let flat_idx = self.flat_union(union_ty, false, library).ok()??;
+    let charged = !library;
+    let flat_idx = self.flat_union(union_ty, charged, library).ok()??;
     match raw.kind {
       RawKind::Typed(raw_type) => {
         let t_ty = self
           .resolve_raw_type_silent(raw_type, tree, None, library)
           .ok()??;
-        match self.match_typed_against_union(t_ty, union_ty, flat_idx, false) {
+        match self
+          .match_typed_against_union(t_ty, union_ty, flat_idx, false, charged)
+          .ok()?
+        {
           TypedTarget::ExactSelf => {
             Some((Vec::new(), union_ty, Some(node.saturating_add(1)), None))
           }
           TypedTarget::SubUnion(target) | TypedTarget::Leaf(target) => {
-            let steps = self.unions.flattened[flat_idx].path(target).to_vec();
+            let steps = self.unions.flattened[flat_idx].path(target);
             let nn = self.non_null_of_nullable(target.ty);
             Some((steps, nn, Some(node.saturating_add(1)), None))
           }
@@ -4023,17 +4959,56 @@ impl Coercion<'_, '_, '_> {
         let t_ty = self
           .resolve_raw_type_silent(raw_type, tree, None, library)
           .ok()??;
-        match self.match_typed_against_union(t_ty, union_ty, flat_idx, false) {
+        match self
+          .match_typed_against_union(t_ty, union_ty, flat_idx, false, charged)
+          .ok()?
+        {
           TypedTarget::Leaf(leaf) => {
             let nn = self.non_null_of_nullable(leaf.ty);
             let Shape::Named(leaf_def) = self.builder.ty_shape(nn)? else {
               return None;
             };
-            let steps = self.unions.flattened[flat_idx].path(leaf).to_vec();
+            let steps = self.unions.flattened[flat_idx].path(leaf);
             match self.base(leaf_def, nn, false) {
               Some(Base::Object(obj_def)) => Some((steps, nn, None, Some((obj_def, first)))),
               Some(Base::Kept) if !self.raw.in_block(node) => Some((steps, nn, None, None)),
               _ => None,
+            }
+          }
+          TypedTarget::ExactSelf => match self
+            .match_object_against_union(union_ty, self.raw.in_block(node), false, charged, library)
+            .ok()?
+          {
+            UnionObjectMatch::Object {
+              steps,
+              obj_def,
+              obj_ty,
+            } => Some((steps, obj_ty, None, Some((obj_def, first)))),
+            UnionObjectMatch::Kept { steps, leaf_ty } => Some((steps, leaf_ty, None, None)),
+            UnionObjectMatch::Ambiguous { .. } | UnionObjectMatch::NoMatch { .. } => None,
+          },
+          TypedTarget::SubUnion(sub) => {
+            let mut steps = self.unions.flattened[flat_idx].path(sub);
+            match self
+              .match_object_against_union(sub.ty, self.raw.in_block(node), false, charged, library)
+              .ok()?
+            {
+              UnionObjectMatch::Object {
+                steps: inner_steps,
+                obj_def,
+                obj_ty,
+              } => {
+                steps.extend(inner_steps);
+                Some((steps, obj_ty, None, Some((obj_def, first))))
+              }
+              UnionObjectMatch::Kept {
+                steps: inner_steps,
+                leaf_ty,
+              } => {
+                steps.extend(inner_steps);
+                Some((steps, leaf_ty, None, None))
+              }
+              UnionObjectMatch::Ambiguous { .. } | UnionObjectMatch::NoMatch { .. } => None,
             }
           }
           _ => None,
@@ -4041,27 +5016,22 @@ impl Coercion<'_, '_, '_> {
       }
       RawKind::Path(row) => {
         if let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree) {
-          if self.constant_enum_collision(row, union_ty).is_some() {
+          if self
+            .constant_enum_collision(row, union_ty, charged, library)
+            .ok()?
+            .is_some()
+          {
             return None;
           }
           let const_ty = self.constant_type(const_def)?;
           if self.same_nullable(const_ty, union_ty) {
             return Some((Vec::new(), union_ty, None, None));
           }
-          let step2 = self.unions.flattened[flat_idx]
-            .sub_unions
-            .iter()
-            .copied()
-            .find(|s| self.same_nullable(const_ty, s.ty))
-            .or_else(|| {
-              self.unions.flattened[flat_idx]
-                .leaves
-                .iter()
-                .copied()
-                .find(|l| self.same_nullable(const_ty, l.ty))
-            });
-          if let Some(m) = step2 {
-            let steps = self.unions.flattened[flat_idx].path(m).to_vec();
+          if let Some(m) = self
+            .find_const_ty_member(flat_idx, const_ty, charged)
+            .ok()?
+          {
+            let steps = self.unions.flattened[flat_idx].path(m);
             return Some((steps, self.non_null_of_nullable(m.ty), None, None));
           }
           let root_val = self.constants.as_ref().and_then(|c| {
@@ -4075,96 +5045,81 @@ impl Coercion<'_, '_, '_> {
               _ => None,
             }
           })?;
-          let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
+          let leaf_len = self.unions.flattened[flat_idx].leaves.len();
           let mut fits: Vec<FlatMember> = Vec::new();
-          for leaf in leaves {
+          for i in 0..leaf_len {
+            if charged && !self.charge(1) {
+              return None;
+            }
+            let leaf = self.unions.flattened[flat_idx].leaves[i];
             let nn = self.non_null_of_nullable(leaf.ty);
-            if let Ok(plan) =
-              self.plan_const_copy_with_mode(root_val, nn, tree.source, false, true, false, true)
-              && plan.fits
-            {
+            let plan = self
+              .plan_const_copy_with_mode(root_val, nn, tree.source, charged, true, false, true)
+              .ok()?;
+            if plan.fits {
               fits.push(leaf);
             }
           }
           if fits.len() == 1 {
-            let steps = self.unions.flattened[flat_idx].path(fits[0]).to_vec();
+            let steps = self.unions.flattened[flat_idx].path(fits[0]);
             return Some((steps, self.non_null_of_nullable(fits[0].ty), None, None));
           }
           return None;
         }
         let path = self.raw.paths.get(row as usize).copied()?;
         path.written?;
-        let segments = self.raw.path_segments(path);
-        if matches!(path.root, Root::Relative) && segments.len() == 1 {
-          let sym = segments[0].0;
-          let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
-          let enums: Vec<FlatMember> = leaves
-            .into_iter()
-            .filter(|leaf| {
-              matches!(self.builder.ty_shape(leaf.ty), Some(Shape::Named(d)) if self.builder.def_kind(d) == Some(DefKind::Enum) && self.members.contains_key(&(d, sym)))
-            })
-            .collect();
+        let (is_bare, first_sym) = {
+          let segments = self.raw.path_segments(path);
+          (
+            matches!(path.root, Root::Relative) && segments.len() == 1,
+            segments.first().map(|&(s, _)| s),
+          )
+        };
+        if is_bare && let Some(sym) = first_sym {
+          let enums = self.find_bare_enum_leaves(flat_idx, sym, charged).ok()?;
           if enums.len() == 1 {
-            let steps = self.unions.flattened[flat_idx].path(enums[0]).to_vec();
-            return Some((steps, self.non_null_of_nullable(enums[0].ty), None, None));
+            let (leaf, _) = enums[0];
+            let steps = self.unions.flattened[flat_idx].path(leaf);
+            return Some((steps, self.non_null_of_nullable(leaf.ty), None, None));
           }
           if enums.is_empty() && !self.raw.in_block(node) {
-            let kept = self.kept_scalar_leaves(flat_idx);
+            let kept = self.kept_scalar_leaves(flat_idx, charged).ok()?;
             if kept.len() == 1 {
-              let steps = self.unions.flattened[flat_idx].path(kept[0]).to_vec();
+              let steps = self.unions.flattened[flat_idx].path(kept[0]);
               return Some((steps, self.non_null_of_nullable(kept[0].ty), None, None));
             }
           }
           return None;
         }
         if let Some(enum_def) = self.resolve_prefix_enum_silent(path, tree)
-          && let Some(leaf) =
-            self.unions.flattened[flat_idx].leaves.iter().copied().find(
-              |l| matches!(self.builder.ty_shape(l.ty), Some(Shape::Named(d)) if d == enum_def),
-            )
+          && let Some(leaf) = self.find_enum_leaf(flat_idx, enum_def, charged).ok()?
         {
-          let steps = self.unions.flattened[flat_idx].path(leaf).to_vec();
+          let steps = self.unions.flattened[flat_idx].path(leaf);
           return Some((steps, self.non_null_of_nullable(leaf.ty), None, None));
         }
         None
       }
       RawKind::Unary(_) | RawKind::Binary(_) => {
-        let scan = self.scan_expr_for_union(node, tree, None, false).ok()?;
-        let leaves: Vec<FlatMember> = self.unions.flattened[flat_idx].leaves.clone();
-        let matches: Vec<FlatMember> = leaves
-          .into_iter()
-          .filter(|leaf| self.expr_scan_fits_leaf(scan, leaf.ty, false))
-          .collect();
+        let scan = self.scan_expr_for_union(node, tree, None, charged).ok()?;
+        let matches = self
+          .match_expr_leaves(flat_idx, scan, false, charged)
+          .ok()?;
         if matches.len() == 1 {
-          let steps = self.unions.flattened[flat_idx].path(matches[0]).to_vec();
+          let steps = self.unions.flattened[flat_idx].path(matches[0]);
           Some((steps, self.non_null_of_nullable(matches[0].ty), None, None))
         } else {
           None
         }
       }
       RawKind::List | RawKind::Set | RawKind::Map => {
-        let candidates: Vec<FlatMember> = self.unions.flattened[flat_idx]
-          .leaves
-          .iter()
-          .copied()
-          .filter(|leaf| match raw.kind {
-            RawKind::List => matches!(self.builder.ty_shape(leaf.ty), Some(Shape::List(_))),
-            RawKind::Set => matches!(
-              self.builder.ty_shape(leaf.ty),
-              Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, false), Some(Base::Set(_)))
-            ),
-            RawKind::Map => matches!(
-              self.builder.ty_shape(leaf.ty),
-              Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, false), Some(Base::Map(_)))
-            ),
-            _ => false,
-          })
-          .collect();
+        let candidates = self
+          .aggregate_candidate_leaves(flat_idx, raw.kind, false, charged)
+          .ok()?;
         let mut matches: Vec<FlatMember> = Vec::new();
         for leaf in &candidates {
           let nn = self.non_null_of_nullable(leaf.ty);
           if self
-            .node_fits_member(node, nn, tree, None, false, false, false)
+            .node_fits_member(node, nn, tree, None, false, false, charged)
             .ok()?
           {
             matches.push(*leaf);
@@ -4174,30 +5129,34 @@ impl Coercion<'_, '_, '_> {
           for leaf in &candidates {
             let nn = self.non_null_of_nullable(leaf.ty);
             if self
-              .node_fits_member(node, nn, tree, None, false, true, false)
+              .node_fits_member(node, nn, tree, None, false, true, charged)
               .ok()?
             {
               matches.push(*leaf);
             }
           }
           if !self.raw.in_block(node) {
-            matches.extend(self.kept_scalar_leaves(flat_idx));
+            matches.extend(self.kept_scalar_leaves(flat_idx, charged).ok()?);
           }
         }
         if matches.len() == 1 {
-          let steps = self.unions.flattened[flat_idx].path(matches[0]).to_vec();
+          let steps = self.unions.flattened[flat_idx].path(matches[0]);
           Some((steps, self.non_null_of_nullable(matches[0].ty), None, None))
         } else {
           None
         }
       }
       _ => {
-        let mut matches = self.leaf_matches_simple(node, raw.kind, flat_idx, tree, false, false);
+        let mut matches = self
+          .leaf_matches_simple(node, raw.kind, flat_idx, tree, false, false, charged)
+          .ok()?;
         if matches.is_empty() {
-          matches = self.leaf_matches_simple(node, raw.kind, flat_idx, tree, false, true);
+          matches = self
+            .leaf_matches_simple(node, raw.kind, flat_idx, tree, false, true, charged)
+            .ok()?;
         }
         if matches.len() == 1 {
-          let steps = self.unions.flattened[flat_idx].path(matches[0]).to_vec();
+          let steps = self.unions.flattened[flat_idx].path(matches[0]);
           Some((steps, self.non_null_of_nullable(matches[0].ty), None, None))
         } else {
           None
@@ -4231,7 +5190,7 @@ impl Coercion<'_, '_, '_> {
     else {
       return Ok(None);
     };
-    match self.match_typed_against_union(target_ty, cur_ty, flat_idx, true) {
+    match self.match_typed_against_union(target_ty, cur_ty, flat_idx, true, charged)? {
       TypedTarget::SubUnion(_) | TypedTarget::Leaf(_) => {
         let nn = self.non_null_of_nullable(target_ty);
         let def = match self.builder.ty_shape(nn) {
@@ -4260,7 +5219,7 @@ impl Coercion<'_, '_, '_> {
     let Some(flat_idx) = self.flat_union(cur_ty, charged, library)? else {
       return Ok(None);
     };
-    match self.match_typed_against_union(t_ty, cur_ty, flat_idx, true) {
+    match self.match_typed_against_union(t_ty, cur_ty, flat_idx, true, charged)? {
       TypedTarget::ExactSelf => Ok(Some(cur_ty)),
       TypedTarget::SubUnion(m) | TypedTarget::Leaf(m) => Ok(Some(self.non_null_of_nullable(m.ty))),
       TypedTarget::Interface { non_null_impl, .. } => Ok(Some(non_null_impl)),
@@ -4271,6 +5230,7 @@ impl Coercion<'_, '_, '_> {
   /// Helper for `coerce/defaults.rs` D8 walking on `TypedObject` against a closed union.
   pub(super) fn resolve_union_for_d8_typed_object(
     &mut self,
+    raw_idx: u32,
     t_ty: TyId,
     cur_ty: TyId,
     charged: bool,
@@ -4279,7 +5239,7 @@ impl Coercion<'_, '_, '_> {
     let Some(flat_idx) = self.flat_union(cur_ty, charged, library)? else {
       return Ok(None);
     };
-    match self.match_typed_against_union(t_ty, cur_ty, flat_idx, true) {
+    match self.match_typed_against_union(t_ty, cur_ty, flat_idx, true, charged)? {
       TypedTarget::Leaf(leaf) => {
         let nn = self.non_null_of_nullable(leaf.ty);
         match self.builder.ty_shape(nn) {
@@ -4299,6 +5259,30 @@ impl Coercion<'_, '_, '_> {
         non_null_impl,
         ..
       } => Ok(Some((obj_def, non_null_impl))),
+      TypedTarget::ExactSelf => match self.match_object_against_union(
+        cur_ty,
+        self.raw.in_block(raw_idx),
+        true,
+        charged,
+        library,
+      )? {
+        UnionObjectMatch::Object {
+          obj_def, obj_ty, ..
+        } => Ok(Some((obj_def, obj_ty))),
+        _ => Ok(None),
+      },
+      TypedTarget::SubUnion(sub) => match self.match_object_against_union(
+        sub.ty,
+        self.raw.in_block(raw_idx),
+        true,
+        charged,
+        library,
+      )? {
+        UnionObjectMatch::Object {
+          obj_def, obj_ty, ..
+        } => Ok(Some((obj_def, obj_ty))),
+        _ => Ok(None),
+      },
       _ => Ok(None),
     }
   }
@@ -4319,41 +5303,18 @@ impl Coercion<'_, '_, '_> {
       return Ok(None);
     };
     match raw_kind {
-      RawKind::Object(_) => {
-        let objs: Vec<FlatMember> = self.unions.flattened[flat_idx]
-          .leaves
-          .iter()
-          .copied()
-          .filter(|leaf| {
-            matches!(
-              self.builder.ty_shape(leaf.ty),
-              Some(Shape::Named(d)) if matches!(self.builder.def_kind(d), Some(DefKind::Object | DefKind::InputObject))
-            )
-          })
-          .collect();
-        if objs.len() == 1 {
-          return Ok(Some(self.non_null_of_nullable(objs[0].ty)));
-        }
-        Ok(None)
-      }
+      RawKind::Object(_) => match self.match_object_against_union(
+        cur_ty,
+        self.raw.in_block(raw_idx),
+        true,
+        charged,
+        library,
+      )? {
+        UnionObjectMatch::Object { obj_ty, .. } => Ok(Some(obj_ty)),
+        _ => Ok(None),
+      },
       RawKind::List | RawKind::Set | RawKind::Map => {
-        let candidates: Vec<FlatMember> = self.unions.flattened[flat_idx]
-          .leaves
-          .iter()
-          .copied()
-          .filter(|leaf| match raw_kind {
-            RawKind::List => matches!(self.builder.ty_shape(leaf.ty), Some(Shape::List(_))),
-            RawKind::Set => matches!(
-              self.builder.ty_shape(leaf.ty),
-              Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, true), Some(Base::Set(_)))
-            ),
-            RawKind::Map => matches!(
-              self.builder.ty_shape(leaf.ty),
-              Some(Shape::Named(d)) if matches!(self.base(d, leaf.ty, true), Some(Base::Map(_)))
-            ),
-            _ => false,
-          })
-          .collect();
+        let candidates = self.aggregate_candidate_leaves(flat_idx, raw_kind, true, charged)?;
         let mut matches: Vec<FlatMember> = Vec::new();
         for leaf in &candidates {
           let nn = self.non_null_of_nullable(leaf.ty);
@@ -4471,7 +5432,10 @@ impl Coercion<'_, '_, '_> {
         if !self.builder.ty_closed(t_ty) {
           return None;
         }
-        let matches_member = open_leaves.iter().any(|&m| self.same_nullable(m, t_ty))
+        let matches_member = open_leaves
+          .iter()
+          .chain(open_subs.iter())
+          .any(|&m| self.same_nullable(m, t_ty))
           || (leans
             && open_leaves.iter().any(|&m| {
               self.builder.ty_closed(m)
@@ -4507,6 +5471,9 @@ impl Coercion<'_, '_, '_> {
     let Some(Shape::Named(root_def)) = self.builder.ty_shape(root_ty) else {
       return (leaves, subs, false);
     };
+    if self.is_cyclic_union(root_def) {
+      return (leaves, subs, false);
+    }
     let root_null = self.builder.intern_nullness(root_ty, false);
     let mut stack: Vec<(TyId, DefId, bool)> = vec![(root_null, root_def, false)];
     seen_unions.insert(root_null);

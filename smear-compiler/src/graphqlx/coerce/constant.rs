@@ -59,7 +59,9 @@ use super::{
   Refused, SchemaCode, SignedConversion, Why,
   number::{self, ExactFloat},
   range_help, unbuilt_count,
-  union::ConstUnionMatch,
+  union::{
+    ConstPlanKey, ConstUnionMatch, ConstUnionPick, FlatMember, TypedTarget, UnionObjectMatch,
+  },
 };
 
 /// Maximum number of cycle labels attached to a single `constant-cycle` diagnostic.
@@ -233,6 +235,7 @@ enum EvalTask {
 }
 
 /// Planned copy of a constant value against a target type.
+#[derive(Clone, Copy)]
 pub(super) struct CopyPlan {
   /// Exact total number of `ValueId` rows this copy will emit (including lone-value list wrappers).
   pub(super) total_rows: u32,
@@ -321,25 +324,34 @@ impl Coercion<'_, '_, '_> {
 
   /// Whether `ty` is a closed type whose innermost non-list type can take a value (including
   /// output objects when `leans` is true, and input unions / leaning unions).
-  pub(super) fn takes_value(&mut self, ty: Option<TyId>, leans: bool) -> bool {
+  pub(super) fn takes_value(
+    &mut self,
+    ty: Option<TyId>,
+    leans: bool,
+    charged: bool,
+    library: bool,
+  ) -> Result<bool, Stop> {
     let Some(mut ty) = ty else {
-      return false;
+      return Ok(false);
     };
     if !self.builder.ty_closed(ty) {
-      return false;
+      return Ok(false);
     }
     loop {
       match self.builder.ty_shape(ty) {
         Some(Shape::List(element)) => {
           if element == ty {
-            return false;
+            return Ok(false);
           }
           ty = element;
         }
         Some(Shape::Named(def)) => {
-          return self.base(def, ty, leans).is_some() || self.union_takes_value(ty, leans);
+          if self.base(def, ty, leans).is_some() {
+            return Ok(true);
+          }
+          return self.union_takes_value(ty, leans, charged, library);
         }
-        Some(Shape::Param(_) | Shape::Unresolved) | None => return false,
+        Some(Shape::Param(_) | Shape::Unresolved) | None => return Ok(false),
       }
     }
   }
@@ -500,14 +512,18 @@ impl Coercion<'_, '_, '_> {
     &mut self,
     row: u32,
     ty: TyId,
-  ) -> Option<(DefId, MemberId, Sym)> {
-    let path = self.raw.paths.get(row as usize).copied()?;
+    charged: bool,
+    library: bool,
+  ) -> Result<Option<(DefId, MemberId, Sym)>, Stop> {
+    let Some(path) = self.raw.paths.get(row as usize).copied() else {
+      return Ok(None);
+    };
     if !matches!(path.root, Root::Relative) {
-      return None;
+      return Ok(None);
     }
     let segments = self.raw.path_segments(path);
     if segments.len() != 1 {
-      return None;
+      return Ok(None);
     }
     let written_sym = segments[0].0;
     let mut inner = ty;
@@ -515,32 +531,41 @@ impl Coercion<'_, '_, '_> {
       match self.builder.ty_shape(inner) {
         Some(Shape::List(element)) => {
           if element == inner {
-            return None;
+            return Ok(None);
           }
           inner = element;
         }
         Some(Shape::Named(def)) => {
           if self.builder.def_kind(def) == Some(DefKind::Enum) {
-            let &member = self.members.get(&(def, written_sym))?;
-            return Some((def, member, written_sym));
+            return Ok(
+              self
+                .members
+                .get(&(def, written_sym))
+                .copied()
+                .map(|member| (def, member, written_sym)),
+            );
           }
           if self.builder.def_kind(def) == Some(DefKind::Union)
             && self.builder.ty_closed(inner)
-            && let Ok(Some(flat_idx)) = self.flat_union(inner, false, true)
+            && let Some(flat_idx) = self.flat_union(inner, charged, library)?
           {
-            let leaves = self.unions.flattened[flat_idx].leaves.clone();
-            for leaf in leaves {
-              if let Some(Shape::Named(enum_def)) = self.builder.ty_shape(leaf.ty)
+            let leaf_len = self.unions.flattened[flat_idx].leaves.len();
+            for i in 0..leaf_len {
+              if charged && !self.charge(1) {
+                return Err(Stop::Steps);
+              }
+              let leaf_ty = self.unions.flattened[flat_idx].leaves[i].ty;
+              if let Some(Shape::Named(enum_def)) = self.builder.ty_shape(leaf_ty)
                 && self.builder.def_kind(enum_def) == Some(DefKind::Enum)
                 && let Some(&member) = self.members.get(&(enum_def, written_sym))
               {
-                return Some((enum_def, member, written_sym));
+                return Ok(Some((enum_def, member, written_sym)));
               }
             }
           }
-          return None;
+          return Ok(None);
         }
-        _ => return None,
+        _ => return Ok(None),
       }
     }
   }
@@ -676,16 +701,43 @@ impl Coercion<'_, '_, '_> {
             } else if let Some(t_ty) = peeked
               && let Some(Shape::Named(u_def)) = self.builder.ty_shape(closed_ty)
               && self.builder.def_kind(u_def) == Some(DefKind::Union)
-              && let Ok(Some(flat_idx)) = self.flat_union(closed_ty, false, library)
-              && let Some(leaf) = self.unions.flattened[flat_idx]
-                .leaves
-                .iter()
-                .copied()
-                .find(|l| self.same_nullable(t_ty, l.ty))
-              && let Some(Shape::Named(obj_def)) = self.builder.ty_shape(leaf.ty)
-              && self.builder.def_kind(obj_def) == Some(DefKind::InputObject)
+              && let Ok(Some(flat_idx)) = self.flat_union(closed_ty, !library, library)
             {
-              Some((obj_def, self.non_null_of_nullable(leaf.ty)))
+              match self.match_typed_against_union(t_ty, closed_ty, flat_idx, false, !library) {
+                Ok(TypedTarget::Leaf(leaf)) => match self.builder.ty_shape(leaf.ty) {
+                  Some(Shape::Named(obj_def))
+                    if self.builder.def_kind(obj_def) == Some(DefKind::InputObject) =>
+                  {
+                    Some((obj_def, self.non_null_of_nullable(leaf.ty)))
+                  }
+                  _ => None,
+                },
+                Ok(TypedTarget::ExactSelf) => match self.match_object_against_union(
+                  closed_ty,
+                  self.raw.in_block(node),
+                  false,
+                  !library,
+                  library,
+                ) {
+                  Ok(UnionObjectMatch::Object {
+                    obj_def, obj_ty, ..
+                  }) => Some((obj_def, obj_ty)),
+                  _ => None,
+                },
+                Ok(TypedTarget::SubUnion(sub)) => match self.match_object_against_union(
+                  sub.ty,
+                  self.raw.in_block(node),
+                  false,
+                  !library,
+                  library,
+                ) {
+                  Ok(UnionObjectMatch::Object {
+                    obj_def, obj_ty, ..
+                  }) => Some((obj_def, obj_ty)),
+                  _ => None,
+                },
+                _ => None,
+              }
             } else {
               None
             };
@@ -734,6 +786,8 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
               }
+            } else {
+              self.push_raw_children(node, raw, None, tree, &mut scan_stack);
             }
             continue;
           }
@@ -772,69 +826,121 @@ impl Coercion<'_, '_, '_> {
           Some(ty) if matches!(self.builder.ty_shape(ty), Some(Shape::Named(u)) if self.builder.def_kind(u) == Some(DefKind::Union)) =>
           {
             let library = tree.source < self.supplied;
+            let charged = !library;
             if let RawKind::Object(first) = raw.kind
-              && let Ok(Some(flat_idx)) = self.flat_union(ty, false, library)
+              && let Ok(UnionObjectMatch::Object {
+                obj_def, obj_ty, ..
+              }) = self.match_object_against_union(
+                ty,
+                self.raw.in_block(node),
+                false,
+                charged,
+                library,
+              )
+              && let Some(fields) = self.fields_of(node, obj_def, first, false)
             {
-              let objs: Vec<(DefId, TyId)> = self.unions.flattened[flat_idx]
-                .leaves
-                .iter()
-                .filter_map(|l| match self.builder.ty_shape(l.ty) {
-                  Some(Shape::Named(d))
-                    if self.builder.def_kind(d) == Some(DefKind::InputObject) =>
-                  {
-                    Some((d, l.ty))
-                  }
-                  _ => None,
-                })
-                .collect();
-              if objs.len() == 1
-                && let Some(fields) = self.fields_of(node, objs[0].0, first, false)
-              {
-                let obj_def = objs[0].0;
-                let obj_ty = self.non_null_of_nullable(objs[0].1);
-                let env = Some((obj_ty, obj_def));
-                let mut merge = self.merge(obj_def, fields);
-                while let Some(next) = self.next(&mut merge) {
-                  match next {
-                    Next::Set(set) => {
-                      if let Ok(expected) = self.under(set.field, env, library) {
-                        scan_stack.push((set.node, expected.ty, tree));
-                      }
+              let env = Some((obj_ty, obj_def));
+              let mut merge = self.merge(obj_def, fields);
+              while let Some(next) = self.next(&mut merge) {
+                match next {
+                  Next::Set(set) => {
+                    if let Ok(expected) = self.under(set.field, env, library) {
+                      scan_stack.push((set.node, expected.ty, tree));
                     }
-                    Next::Default(DefaultedField {
-                      field,
+                  }
+                  Next::Default(DefaultedField {
+                    field,
+                    tree: default_tree,
+                  }) => {
+                    if self.refused_tree(default_tree) {
+                      continue;
+                    }
+                    let Ok(expected) = self.under(field, env, library) else {
+                      continue;
+                    };
+                    let key = CountKey {
                       tree: default_tree,
-                    }) => {
-                      if self.refused_tree(default_tree) {
-                        continue;
+                      ty: expected.ty,
+                      env: self.count_env(default_tree, env),
+                    };
+                    let to = match default_ids.get(&key).copied() {
+                      Some(existing) => existing,
+                      None => {
+                        let id = dense(n.saturating_add(default_nodes.len()));
+                        default_ids.insert(key, id);
+                        default_nodes.push(DefaultNode { key });
+                        id
                       }
-                      let Ok(expected) = self.under(field, env, library) else {
-                        continue;
-                      };
-                      let key = CountKey {
-                        tree: default_tree,
-                        ty: expected.ty,
-                        env: self.count_env(default_tree, env),
-                      };
-                      let to = match default_ids.get(&key).copied() {
-                        Some(existing) => existing,
-                        None => {
-                          let id = dense(n.saturating_add(default_nodes.len()));
-                          default_ids.insert(key, id);
-                          default_nodes.push(DefaultNode { key });
-                          id
-                        }
-                      };
-                      edges.push(GraphEdge {
-                        from,
-                        to,
-                        at: Location::new(tree.source, raw.span),
-                        kind: EdgeKind::DefaultFill(field),
-                      });
+                    };
+                    edges.push(GraphEdge {
+                      from,
+                      to,
+                      at: Location::new(tree.source, raw.span),
+                      kind: EdgeKind::DefaultFill(field),
+                    });
+                  }
+                }
+              }
+              continue;
+            }
+            if matches!(raw.kind, RawKind::List | RawKind::Set | RawKind::Map)
+              && let Ok(Some(flat_idx)) = self.flat_union(ty, charged, library)
+              && let Ok(candidates) =
+                self.aggregate_candidate_leaves(flat_idx, raw.kind, false, charged)
+            {
+              let selected = if candidates.len() == 1 {
+                Some(candidates[0])
+              } else if candidates.len() > 1 {
+                let mut matched: Vec<FlatMember> = Vec::new();
+                let mut ok = true;
+                for &leaf in &candidates {
+                  let leaf_nn = self.non_null_of_nullable(leaf.ty);
+                  match self.node_fits_member(node, leaf_nn, tree, None, false, false, charged) {
+                    Ok(true) => matched.push(leaf),
+                    Ok(false) => {}
+                    Err(_) => {
+                      ok = false;
+                      break;
                     }
                   }
                 }
-                continue;
+                if ok && matched.is_empty() {
+                  for &leaf in &candidates {
+                    let leaf_nn = self.non_null_of_nullable(leaf.ty);
+                    match self.node_fits_member(node, leaf_nn, tree, None, false, true, charged) {
+                      Ok(true) => matched.push(leaf),
+                      Ok(false) => {}
+                      Err(_) => {
+                        ok = false;
+                        break;
+                      }
+                    }
+                  }
+                }
+                (ok && matched.len() == 1).then(|| matched[0])
+              } else {
+                None
+              };
+              if let Some(leaf) = selected {
+                let leaf_nn = self.non_null_of_nullable(leaf.ty);
+                match self.builder.ty_shape(leaf_nn) {
+                  Some(Shape::List(elem)) => {
+                    self.push_raw_children(node, raw, Some(elem), tree, &mut scan_stack);
+                    continue;
+                  }
+                  Some(Shape::Named(d)) => match self.base(d, leaf_nn, false) {
+                    Some(Base::Set(elem)) => {
+                      self.push_raw_children(node, raw, Some(elem), tree, &mut scan_stack);
+                      continue;
+                    }
+                    Some(Base::Map(types)) => {
+                      self.push_raw_map_children(node, raw, types, tree, &mut scan_stack);
+                      continue;
+                    }
+                    _ => {}
+                  },
+                  _ => {}
+                }
               }
             }
             if matches!(
@@ -1383,7 +1489,12 @@ impl Coercion<'_, '_, '_> {
             && let Some(Shape::Named(u_def)) = self.builder.ty_shape(union_ty)
             && self.builder.def_kind(u_def) == Some(DefKind::Union)
           {
-            if matches!(raw.kind, RawKind::Refused) || !self.union_takes_value(union_ty, false) {
+            let library = tree.source < self.supplied;
+            if matches!(raw.kind, RawKind::Refused)
+              || !self
+                .union_takes_value(union_ty, false, !library, library)
+                .unwrap_or(false)
+            {
               let val = self
                 .constants
                 .as_mut()
@@ -1585,7 +1696,15 @@ impl Coercion<'_, '_, '_> {
 
           // Check constant reference BEFORE `classify` (so list constants aren't lone-wrapped).
           if let RawKind::Path(row) = raw.kind
-            && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t), false))
+            && let Some(closed_ty) = ty
+            && self
+              .takes_value(
+                Some(closed_ty),
+                false,
+                tree.source >= self.supplied,
+                tree.source < self.supplied,
+              )
+              .unwrap_or(false)
           {
             match self.lookup_constant(row, tree) {
               ConstantLookup::Found(target_def) => {
@@ -1756,14 +1875,32 @@ impl Coercion<'_, '_, '_> {
     if one_of {
       if fields.written != 1 {
         valid = false;
-      } else if let Some(first_set) = self.set_fields.get(fields.start as usize).copied()
-        && matches!(self.kind(first_set.node), RawKind::Null)
-      {
-        valid = false;
+      } else if let Some(first_set) = self.set_fields.get(fields.start as usize).copied() {
+        let is_null = match self.kind(first_set.node) {
+          RawKind::Null => true,
+          RawKind::Typed(_) => self
+            .under(first_set.field, env, library)
+            .ok()
+            .and_then(|expected| expected.ty)
+            .is_some_and(|field_ty| {
+              self.node_evaluates_to_null(first_set.node, field_ty, tree, env)
+            }),
+          RawKind::Path(_) if self.constants.is_some() => self
+            .under(first_set.field, env, library)
+            .ok()
+            .and_then(|expected| expected.ty)
+            .is_some_and(|field_ty| {
+              self.node_evaluates_to_null(first_set.node, field_ty, tree, env)
+            }),
+          _ => false,
+        };
+        if is_null {
+          valid = false;
+        }
       }
     }
     if valid {
-      match self.object_fits(def, fields, false, env) {
+      match self.object_fits(def, fields, false, env, Some(tree)) {
         Ok(fits) => valid = fits,
         Err(_) => valid = false,
       }
@@ -2162,13 +2299,17 @@ impl Coercion<'_, '_, '_> {
     target_def: DefId,
     ty: TyId,
   ) -> (u32, Option<Ident>) {
-    if self.constant_enum_collision(row, ty).is_some() {
-      let v = self
-        .constants
-        .as_mut()
-        .expect("constants")
-        .push_val(at, ConstValKind::Unresolved);
-      return (v, None);
+    let library = at.source() < self.supplied;
+    match self.constant_enum_collision(row, ty, !library, library) {
+      Ok(Some(_)) | Err(_) => {
+        let v = self
+          .constants
+          .as_mut()
+          .expect("constants")
+          .push_val(at, ConstValKind::Unresolved);
+        return (v, None);
+      }
+      Ok(None) => {}
     }
     let src_val = {
       let Some(constants) = self.constants.as_ref() else {
@@ -2536,7 +2677,8 @@ impl Coercion<'_, '_, '_> {
                   }
                 }
                 (None, _) if self.builder.def_kind(def) == Some(DefKind::Union) => {
-                  match self.match_const_val_to_union(src, ty, out_at.source(), false, false) {
+                  let charged = out_at.source() >= self.supplied;
+                  match self.match_const_val_to_union(src, ty, out_at.source(), charged, false) {
                     Ok(ConstUnionMatch::AlreadyVariant {
                       member,
                       index,
@@ -2894,7 +3036,9 @@ impl Coercion<'_, '_, '_> {
     self.plan_const_copy_with_mode(root_val, ty, source, charged, judged, leans, false)
   }
 
-  /// Plans copying evaluated constant `root_val` against `ty`. When `in_union` is true, disables
+  /// Plans copying evaluated constant `root_val` against `ty` iteratively (zero recursion),
+  /// running nested union trials on the explicit frame stack and memoizing union member picks and
+  /// subplans on [`UnionState`](super::union::UnionState). When `in_union` is true, disables
   /// lone-value list wrapping (U1) and `char_from_string` (2N11).
   #[allow(
     clippy::too_many_arguments,
@@ -2912,35 +3056,26 @@ impl Coercion<'_, '_, '_> {
   ) -> Result<CopyPlan, Stop> {
     let library = source < self.supplied;
     let max_rows = if charged { self.values.max() } else { u32::MAX };
-    let pay = judged && charged;
 
-    // Determine lone-value list wrapper depth around the constant's root row.
-    let root_kind = self.constants.as_ref().expect("constants").vals[root_val as usize].kind;
-    let (list_wrappers, inner_ty) = if in_union {
-      (0u32, ty)
-    } else {
-      match root_kind {
-        ConstValKind::Null | ConstValKind::Unresolved | ConstValKind::List { .. } => (0u32, ty),
-        _ => match self.builder.ty_shape(ty) {
-          Some(Shape::List(element)) => {
-            let ListLevels {
-              depth,
-              element: under,
-            } = self.list_levels(element);
-            if self.is_list(under) {
-              return Ok(CopyPlan {
-                total_rows: depth.saturating_add(2),
-                list_wrappers: depth.saturating_add(1),
-                fits: false,
-                root_ident: None,
-              });
-            }
-            (depth.saturating_add(1), under)
-          }
-          _ => (0u32, ty),
-        },
-      }
+    let root_key = ConstPlanKey {
+      val_idx: root_val,
+      ty,
+      leans,
+      in_union,
+      judged,
     };
+    if let Some(&cached) = self.unions.const_copy_plans.get(&root_key).or_else(|| {
+      (!judged).then_some(())?;
+      self.unions.const_copy_plans.get(&ConstPlanKey {
+        judged: true,
+        ..root_key
+      })
+    }) {
+      if charged && cached.total_rows > max_rows {
+        return Err(Stop::Steps);
+      }
+      return Ok(cached);
+    }
 
     enum PlanTask {
       Val {
@@ -2955,28 +3090,275 @@ impl Coercion<'_, '_, '_> {
       },
     }
 
-    let mut total_rows: u32 = list_wrappers;
-    if total_rows > max_rows {
-      return Err(Stop::Steps);
+    struct SubtreeFrame {
+      key: ConstPlanKey,
+      cache_result: bool,
+      in_union: bool,
+      judged: bool,
+      list_wrappers: u32,
+      total_rows: u32,
+      fits: bool,
+      root_ident: Option<Ident>,
+      held_idents: Vec<Option<Ident>>,
+      tasks: Vec<PlanTask>,
     }
-    let mut fits = true;
-    let mut root_ident: Option<Ident> = None;
-    let mut held_idents: Vec<Option<Ident>> = Vec::new();
-    let mut stack: Vec<PlanTask> = vec![PlanTask::Val {
-      val_idx: root_val,
-      ty: inner_ty,
-      slot: None,
-      root: true,
-    }];
 
-    while let Some(task) = stack.pop() {
+    struct UnionTrialFrame {
+      val_idx: u32,
+      kind: ConstValKind,
+      union_nullable: TyId,
+      flat_idx: usize,
+      next_leaf: usize,
+      exact: Vec<(FlatMember, u32)>,
+      coerced: Vec<(FlatMember, u32)>,
+    }
+
+    enum PlanFrame {
+      Subtree(SubtreeFrame),
+      UnionTrial(UnionTrialFrame),
+    }
+
+    enum StartSubtree {
+      Frame(SubtreeFrame),
+      Done(CopyPlan),
+    }
+
+    let start_subtree = |this: &mut Self,
+                         val_idx: u32,
+                         target_ty: TyId,
+                         sub_in_union: bool,
+                         sub_judged: bool,
+                         cache_result: bool|
+     -> Result<StartSubtree, Stop> {
+      let key = ConstPlanKey {
+        val_idx,
+        ty: target_ty,
+        leans,
+        in_union: sub_in_union,
+        judged: sub_judged,
+      };
+      if let Some(&cached) = this.unions.const_copy_plans.get(&key).or_else(|| {
+        (!sub_judged).then_some(())?;
+        this.unions.const_copy_plans.get(&ConstPlanKey {
+          judged: true,
+          ..key
+        })
+      }) {
+        if charged && cached.total_rows > max_rows {
+          return Err(Stop::Steps);
+        }
+        return Ok(StartSubtree::Done(cached));
+      }
+      let root_kind = this.constants.as_ref().expect("constants").vals[val_idx as usize].kind;
+      let (list_wrappers, inner_ty) = if sub_in_union {
+        (0u32, target_ty)
+      } else {
+        match root_kind {
+          ConstValKind::Null | ConstValKind::Unresolved | ConstValKind::List { .. } => {
+            (0u32, target_ty)
+          }
+          _ => match this.builder.ty_shape(target_ty) {
+            Some(Shape::List(element)) => {
+              let ListLevels {
+                depth,
+                element: under,
+              } = this.list_levels(element);
+              if this.is_list(under) {
+                let plan = CopyPlan {
+                  total_rows: depth.saturating_add(2),
+                  list_wrappers: depth.saturating_add(1),
+                  fits: false,
+                  root_ident: None,
+                };
+                if charged && plan.total_rows > max_rows {
+                  return Err(Stop::Steps);
+                }
+                if cache_result {
+                  this.unions.const_copy_plans.insert(key, plan);
+                }
+                return Ok(StartSubtree::Done(plan));
+              }
+              (depth.saturating_add(1), under)
+            }
+            _ => (0u32, target_ty),
+          },
+        }
+      };
+      if list_wrappers > max_rows {
+        return Err(Stop::Steps);
+      }
+      Ok(StartSubtree::Frame(SubtreeFrame {
+        key,
+        cache_result,
+        in_union: sub_in_union,
+        judged: sub_judged,
+        list_wrappers,
+        total_rows: list_wrappers,
+        fits: true,
+        root_ident: None,
+        held_idents: Vec::new(),
+        tasks: vec![PlanTask::Val {
+          val_idx,
+          ty: inner_ty,
+          slot: None,
+          root: true,
+        }],
+      }))
+    };
+
+    let root_cache = in_union
+      || matches!(
+        self.builder.ty_shape(ty),
+        Some(Shape::Named(d)) if self.builder.def_kind(d) == Some(DefKind::Union)
+      );
+    let first_frame = match start_subtree(self, root_val, ty, in_union, judged, root_cache)? {
+      StartSubtree::Done(plan) => return Ok(plan),
+      StartSubtree::Frame(frame) => frame,
+    };
+
+    let mut frames: Vec<PlanFrame> = vec![PlanFrame::Subtree(first_frame)];
+
+    loop {
+      let is_trial = matches!(frames.last(), Some(PlanFrame::UnionTrial(_)));
+      if is_trial {
+        let (val_idx, kind, flat_idx, next_leaf, leaf_len) = match frames.last() {
+          Some(PlanFrame::UnionTrial(t)) => (
+            t.val_idx,
+            t.kind,
+            t.flat_idx,
+            t.next_leaf,
+            self.unions.flattened[t.flat_idx].leaves.len(),
+          ),
+          _ => unreachable!(),
+        };
+        if next_leaf < leaf_len {
+          if charged && !self.charge(1) {
+            return Err(Stop::Steps);
+          }
+          let leaf = self.unions.flattened[flat_idx].leaves[next_leaf];
+          if let Some(PlanFrame::UnionTrial(t)) = frames.last_mut() {
+            t.next_leaf = next_leaf.saturating_add(1);
+          }
+          let leaf_nn = self.non_null_of_nullable(leaf.ty);
+          match start_subtree(self, val_idx, leaf_nn, true, true, true)? {
+            StartSubtree::Done(plan) => {
+              if plan.fits {
+                let exact_match = self.const_val_exact_fits_leaf(kind, leaf_nn, leans);
+                if let Some(PlanFrame::UnionTrial(t)) = frames.last_mut() {
+                  if exact_match {
+                    t.exact.push((leaf, plan.total_rows));
+                  } else {
+                    t.coerced.push((leaf, plan.total_rows));
+                  }
+                }
+              }
+            }
+            StartSubtree::Frame(sub) => {
+              frames.push(PlanFrame::Subtree(sub));
+            }
+          }
+          continue;
+        }
+        let Some(PlanFrame::UnionTrial(trial)) = frames.pop() else {
+          unreachable!();
+        };
+        let chosen = if !trial.exact.is_empty() {
+          trial.exact
+        } else {
+          trial.coerced
+        };
+        let (pick, extra_rows, ok) = match chosen.len() {
+          1 => {
+            let (leaf, leaf_rows) = chosen[0];
+            let extra = leaf
+              .path_len
+              .saturating_sub(1)
+              .checked_add(leaf_rows)
+              .ok_or(Stop::Steps)?;
+            (
+              ConstUnionPick::Wrapped {
+                flat_idx: trial.flat_idx,
+                member: leaf,
+              },
+              extra,
+              true,
+            )
+          }
+          0 => (ConstUnionPick::NoMatch, 0, false),
+          _ => (ConstUnionPick::Ambiguous, 0, false),
+        };
+        self
+          .unions
+          .const_union_picks
+          .insert((trial.val_idx, trial.union_nullable, leans), pick);
+        if let Some(PlanFrame::Subtree(parent)) = frames.last_mut() {
+          parent.total_rows = parent
+            .total_rows
+            .checked_add(extra_rows)
+            .ok_or(Stop::Steps)?;
+          if parent.total_rows > max_rows {
+            return Err(Stop::Steps);
+          }
+          if !ok {
+            parent.fits = false;
+          }
+        }
+        continue;
+      }
+
+      let next_task = match frames.last_mut() {
+        Some(PlanFrame::Subtree(sub)) => sub.tasks.pop(),
+        _ => break,
+      };
+      let Some(task) = next_task else {
+        let Some(PlanFrame::Subtree(sub)) = frames.pop() else {
+          unreachable!();
+        };
+        let plan = CopyPlan {
+          total_rows: sub.total_rows,
+          list_wrappers: sub.list_wrappers,
+          fits: sub.fits,
+          root_ident: sub.root_ident,
+        };
+        if sub.cache_result {
+          self.unions.const_copy_plans.insert(sub.key, plan);
+        }
+        match frames.last_mut() {
+          None => return Ok(plan),
+          Some(PlanFrame::UnionTrial(trial)) => {
+            let leaf = self.unions.flattened[trial.flat_idx].leaves[trial.next_leaf - 1];
+            let leaf_nn = self.non_null_of_nullable(leaf.ty);
+            if plan.fits {
+              if self.const_val_exact_fits_leaf(trial.kind, leaf_nn, leans) {
+                trial.exact.push((leaf, plan.total_rows));
+              } else {
+                trial.coerced.push((leaf, plan.total_rows));
+              }
+            }
+          }
+          Some(PlanFrame::Subtree(_)) => {}
+        }
+        continue;
+      };
+
+      let (sub_in_union, sub_judged) = match frames.last() {
+        Some(PlanFrame::Subtree(sub)) => (sub.in_union, sub.judged),
+        _ => unreachable!(),
+      };
+      let pay = sub_judged && charged;
+
       match task {
         PlanTask::CheckUnique { held, from } => {
-          let slice = &held_idents[from..];
-          if judged && self.idents_have_duplicate(slice, held, pay)? {
-            fits = false;
+          let idents: Vec<Option<Ident>> = match frames.last_mut() {
+            Some(PlanFrame::Subtree(sub)) => sub.held_idents.split_off(from),
+            _ => unreachable!(),
+          };
+          if sub_judged
+            && self.idents_have_duplicate(&idents, held, pay)?
+            && let Some(PlanFrame::Subtree(sub)) = frames.last_mut()
+          {
+            sub.fits = false;
           }
-          held_idents.truncate(from);
         }
         PlanTask::Val {
           val_idx,
@@ -2987,16 +3369,23 @@ impl Coercion<'_, '_, '_> {
           if pay && !self.charge(1) {
             return Err(Stop::Steps);
           }
-          total_rows = total_rows.checked_add(1).ok_or(Stop::Steps)?;
-          if total_rows > max_rows {
-            return Err(Stop::Steps);
+          {
+            let Some(PlanFrame::Subtree(sub)) = frames.last_mut() else {
+              unreachable!();
+            };
+            sub.total_rows = sub.total_rows.checked_add(1).ok_or(Stop::Steps)?;
+            if sub.total_rows > max_rows {
+              return Err(Stop::Steps);
+            }
           }
           let kind = self.constants.as_ref().expect("constants").vals[val_idx as usize].kind;
           match kind {
             ConstValKind::Unresolved => {}
             ConstValKind::Null => {
-              if self.builder.ty_non_null(ty) {
-                fits = false;
+              if self.builder.ty_non_null(ty)
+                && let Some(PlanFrame::Subtree(sub)) = frames.last_mut()
+              {
+                sub.fits = false;
               }
             }
             _ => match self.builder.ty_shape(ty) {
@@ -3006,36 +3395,43 @@ impl Coercion<'_, '_, '_> {
                     let c = self.constants.as_ref().expect("constants");
                     c.items[start as usize..start as usize + len as usize].to_vec()
                   };
-                  for item in items.into_iter().rev() {
-                    stack.push(PlanTask::Val {
-                      val_idx: item,
-                      ty: element,
-                      slot: None,
-                      root: false,
-                    });
+                  if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                    for item in items.into_iter().rev() {
+                      sub.tasks.push(PlanTask::Val {
+                        val_idx: item,
+                        ty: element,
+                        slot: None,
+                        root: false,
+                      });
+                    }
                   }
                 }
-                _ if in_union => {
-                  fits = false;
+                _ if sub_in_union => {
+                  if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                    sub.fits = false;
+                  }
                 }
                 _ => {
-                  // Non-root element lone-value list coercion (e.g. `const XS: [i32]` at `[[i32]]`).
                   let ListLevels {
                     depth,
                     element: under,
                   } = self.list_levels(element);
-                  total_rows = total_rows.checked_add(depth).ok_or(Stop::Steps)?;
-                  if total_rows > max_rows {
+                  let is_list_under = self.is_list(under);
+                  let Some(PlanFrame::Subtree(sub)) = frames.last_mut() else {
+                    unreachable!();
+                  };
+                  sub.total_rows = sub.total_rows.checked_add(depth).ok_or(Stop::Steps)?;
+                  if sub.total_rows > max_rows {
                     return Err(Stop::Steps);
                   }
-                  if self.is_list(under) {
-                    total_rows = total_rows.checked_add(1).ok_or(Stop::Steps)?;
-                    if total_rows > max_rows {
+                  if is_list_under {
+                    sub.total_rows = sub.total_rows.checked_add(1).ok_or(Stop::Steps)?;
+                    if sub.total_rows > max_rows {
                       return Err(Stop::Steps);
                     }
-                    fits = false;
+                    sub.fits = false;
                   } else {
-                    stack.push(PlanTask::Val {
+                    sub.tasks.push(PlanTask::Val {
                       val_idx,
                       ty: under,
                       slot: None,
@@ -3050,21 +3446,25 @@ impl Coercion<'_, '_, '_> {
                     let c = self.constants.as_ref().expect("constants");
                     c.items[start as usize..start as usize + len as usize].to_vec()
                   };
-                  let from = held_idents.len();
-                  if judged {
-                    held_idents.resize(from.saturating_add(items.len()), None);
-                    stack.push(PlanTask::CheckUnique {
-                      held: Held::Set,
-                      from,
-                    });
-                  }
-                  for (i, item) in items.into_iter().enumerate().rev() {
-                    stack.push(PlanTask::Val {
-                      val_idx: item,
-                      ty: element,
-                      slot: judged.then_some(from.saturating_add(i)),
-                      root: false,
-                    });
+                  if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                    let from = sub.held_idents.len();
+                    if sub_judged {
+                      sub
+                        .held_idents
+                        .resize(from.saturating_add(items.len()), None);
+                      sub.tasks.push(PlanTask::CheckUnique {
+                        held: Held::Set,
+                        from,
+                      });
+                    }
+                    for (i, item) in items.into_iter().enumerate().rev() {
+                      sub.tasks.push(PlanTask::Val {
+                        val_idx: item,
+                        ty: element,
+                        slot: sub_judged.then_some(from.saturating_add(i)),
+                        root: false,
+                      });
+                    }
                   }
                 }
                 (Some(Base::Map(types)), ConstValKind::Map { start, len }) => {
@@ -3072,27 +3472,31 @@ impl Coercion<'_, '_, '_> {
                     let c = self.constants.as_ref().expect("constants");
                     c.pairs[start as usize..start as usize + len as usize].to_vec()
                   };
-                  let from = held_idents.len();
-                  if judged {
-                    held_idents.resize(from.saturating_add(pairs.len()), None);
-                    stack.push(PlanTask::CheckUnique {
-                      held: Held::Map,
-                      from,
-                    });
-                  }
-                  for (i, (k, v)) in pairs.into_iter().enumerate().rev() {
-                    stack.push(PlanTask::Val {
-                      val_idx: v,
-                      ty: types.value,
-                      slot: None,
-                      root: false,
-                    });
-                    stack.push(PlanTask::Val {
-                      val_idx: k,
-                      ty: types.key,
-                      slot: judged.then_some(from.saturating_add(i)),
-                      root: false,
-                    });
+                  if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                    let from = sub.held_idents.len();
+                    if sub_judged {
+                      sub
+                        .held_idents
+                        .resize(from.saturating_add(pairs.len()), None);
+                      sub.tasks.push(PlanTask::CheckUnique {
+                        held: Held::Map,
+                        from,
+                      });
+                    }
+                    for (i, (k, v)) in pairs.into_iter().enumerate().rev() {
+                      sub.tasks.push(PlanTask::Val {
+                        val_idx: v,
+                        ty: types.value,
+                        slot: None,
+                        root: false,
+                      });
+                      sub.tasks.push(PlanTask::Val {
+                        val_idx: k,
+                        ty: types.key,
+                        slot: sub_judged.then_some(from.saturating_add(i)),
+                        root: false,
+                      });
+                    }
                   }
                 }
                 (
@@ -3108,75 +3512,204 @@ impl Coercion<'_, '_, '_> {
                     c.fields[start as usize..start as usize + len as usize].to_vec()
                   };
                   let env = Some((ty, expected_def));
-                  if judged
+                  if sub_judged
                     && self
                       .const_object_missing_required(expected_def, &fields, env, library)?
                       .is_some()
+                    && let Some(PlanFrame::Subtree(sub)) = frames.last_mut()
                   {
-                    fits = false;
+                    sub.fits = false;
                   }
                   let mut planned_fields: Vec<(u32, TyId)> = Vec::with_capacity(fields.len());
+                  let mut extra_unresolved: u32 = 0;
                   for f in &fields {
                     let expected = self.under(f.field, env, library)?;
                     if let Some(field_ty) = expected.ty {
                       planned_fields.push((f.val, field_ty));
                     } else {
-                      total_rows = total_rows.checked_add(1).ok_or(Stop::Steps)?;
-                      if total_rows > max_rows {
-                        return Err(Stop::Steps);
-                      }
+                      extra_unresolved = extra_unresolved.checked_add(1).ok_or(Stop::Steps)?;
                     }
                   }
-                  for (val_idx, field_ty) in planned_fields.into_iter().rev() {
-                    stack.push(PlanTask::Val {
-                      val_idx,
-                      ty: field_ty,
-                      slot: None,
-                      root: false,
-                    });
+                  if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                    sub.total_rows = sub
+                      .total_rows
+                      .checked_add(extra_unresolved)
+                      .ok_or(Stop::Steps)?;
+                    if sub.total_rows > max_rows {
+                      return Err(Stop::Steps);
+                    }
+                    for (child_val, field_ty) in planned_fields.into_iter().rev() {
+                      sub.tasks.push(PlanTask::Val {
+                        val_idx: child_val,
+                        ty: field_ty,
+                        slot: None,
+                        root: false,
+                      });
+                    }
                   }
                 }
                 (Some(base), _) => {
-                  match self.coerce_const_scalar(val_idx, kind, def, base, !in_union) {
+                  match self.coerce_const_scalar(val_idx, kind, def, base, !sub_in_union) {
                     Ok((_, ident)) => {
-                      if root && list_wrappers == 0 {
-                        root_ident = ident;
-                      }
-                      if let Some(slot) = slot
-                        && let Some(entry) = held_idents.get_mut(slot)
-                      {
-                        *entry = ident;
+                      if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                        if root && sub.list_wrappers == 0 {
+                          sub.root_ident = ident;
+                        }
+                        if let Some(slot) = slot
+                          && let Some(entry) = sub.held_idents.get_mut(slot)
+                        {
+                          *entry = ident;
+                        }
                       }
                     }
-                    Err(_) => fits = false,
+                    Err(_) => {
+                      if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                        sub.fits = false;
+                      }
+                    }
                   }
                 }
                 (None, _) if self.builder.def_kind(def) == Some(DefKind::Union) => {
-                  match self.match_const_val_to_union(val_idx, ty, source, charged, leans)? {
-                    ConstUnionMatch::AlreadyVariant { member, inner, .. } => {
-                      let nn = self.non_null_of_nullable(member);
-                      stack.push(PlanTask::Val {
-                        val_idx: inner,
-                        ty: nn,
-                        slot: None,
-                        root: false,
-                      });
-                    }
-                    ConstUnionMatch::Wrapped { steps, member_ty } => {
-                      let extra_variants = dense(steps.len().saturating_sub(1));
-                      total_rows = total_rows.checked_add(extra_variants).ok_or(Stop::Steps)?;
-                      if total_rows > max_rows {
-                        return Err(Stop::Steps);
+                  let union_nullable = self.nullable(ty, def);
+                  if let Some(pick) = self
+                    .unions
+                    .const_union_picks
+                    .get(&(val_idx, union_nullable, leans))
+                    .copied()
+                  {
+                    match pick {
+                      ConstUnionPick::AlreadyVariant { member, inner, .. } => {
+                        let nn = self.non_null_of_nullable(member);
+                        if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                          sub.tasks.push(PlanTask::Val {
+                            val_idx: inner,
+                            ty: nn,
+                            slot: None,
+                            root: false,
+                          });
+                        }
                       }
-                      let nn = self.non_null_of_nullable(member_ty);
-                      stack.push(PlanTask::Val {
-                        val_idx,
-                        ty: nn,
-                        slot: None,
-                        root: false,
-                      });
+                      ConstUnionPick::Wrapped { member, .. } => {
+                        let extra_variants = member.path_len.saturating_sub(1);
+                        let nn = self.non_null_of_nullable(member.ty);
+                        let cached_leaf = self
+                          .unions
+                          .const_copy_plans
+                          .get(&ConstPlanKey {
+                            val_idx,
+                            ty: nn,
+                            leans,
+                            in_union: true,
+                            judged: true,
+                          })
+                          .copied();
+                        let Some(PlanFrame::Subtree(sub)) = frames.last_mut() else {
+                          unreachable!();
+                        };
+                        sub.total_rows = sub
+                          .total_rows
+                          .checked_add(extra_variants)
+                          .ok_or(Stop::Steps)?;
+                        if sub.total_rows > max_rows {
+                          return Err(Stop::Steps);
+                        }
+                        if let Some(cached) = cached_leaf {
+                          sub.total_rows = sub
+                            .total_rows
+                            .checked_add(cached.total_rows)
+                            .ok_or(Stop::Steps)?;
+                          if sub.total_rows > max_rows {
+                            return Err(Stop::Steps);
+                          }
+                          if sub_judged && !cached.fits {
+                            sub.fits = false;
+                          }
+                        } else {
+                          sub.tasks.push(PlanTask::Val {
+                            val_idx,
+                            ty: nn,
+                            slot: None,
+                            root: false,
+                          });
+                        }
+                      }
+                      ConstUnionPick::Ambiguous | ConstUnionPick::NoMatch => {
+                        if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                          sub.fits = false;
+                        }
+                      }
                     }
-                    ConstUnionMatch::Ambiguous | ConstUnionMatch::NoMatch => fits = false,
+                    continue;
+                  }
+
+                  let Some(flat_idx) = self.flat_union(ty, charged, library)? else {
+                    if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                      sub.fits = false;
+                    }
+                    continue;
+                  };
+
+                  if let ConstValKind::Variant {
+                    member,
+                    index,
+                    inner,
+                  } = kind
+                  {
+                    let pick = self.match_const_variant_to_union(
+                      ty, flat_idx, member, index, inner, charged, library,
+                    )?;
+                    self
+                      .unions
+                      .const_union_picks
+                      .insert((val_idx, union_nullable, leans), pick);
+                    match pick {
+                      ConstUnionPick::AlreadyVariant { member, inner, .. } => {
+                        let nn = self.non_null_of_nullable(member);
+                        if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                          sub.tasks.push(PlanTask::Val {
+                            val_idx: inner,
+                            ty: nn,
+                            slot: None,
+                            root: false,
+                          });
+                        }
+                      }
+                      ConstUnionPick::Wrapped { member, .. } => {
+                        let extra_variants = member.path_len.saturating_sub(1);
+                        let nn = self.non_null_of_nullable(member.ty);
+                        let Some(PlanFrame::Subtree(sub)) = frames.last_mut() else {
+                          unreachable!();
+                        };
+                        sub.total_rows = sub
+                          .total_rows
+                          .checked_add(extra_variants)
+                          .ok_or(Stop::Steps)?;
+                        if sub.total_rows > max_rows {
+                          return Err(Stop::Steps);
+                        }
+                        sub.tasks.push(PlanTask::Val {
+                          val_idx,
+                          ty: nn,
+                          slot: None,
+                          root: false,
+                        });
+                      }
+                      ConstUnionPick::Ambiguous | ConstUnionPick::NoMatch => {
+                        if let Some(PlanFrame::Subtree(sub)) = frames.last_mut() {
+                          sub.fits = false;
+                        }
+                      }
+                    }
+                  } else {
+                    frames.push(PlanFrame::UnionTrial(UnionTrialFrame {
+                      val_idx,
+                      kind,
+                      union_nullable,
+                      flat_idx,
+                      next_leaf: 0,
+                      exact: Vec::new(),
+                      coerced: Vec::new(),
+                    }));
                   }
                 }
                 (None, _) => {}
@@ -3189,10 +3722,10 @@ impl Coercion<'_, '_, '_> {
     }
 
     Ok(CopyPlan {
-      total_rows,
-      list_wrappers,
-      fits,
-      root_ident,
+      total_rows: 0,
+      list_wrappers: 0,
+      fits: false,
+      root_ident: None,
     })
   }
 
@@ -3249,7 +3782,11 @@ impl Coercion<'_, '_, '_> {
     judged: bool,
     leans: bool,
   ) -> Result<(), Count> {
-    if self.constant_enum_collision(row, ty).is_some() {
+    if self
+      .constant_enum_collision(row, ty, charged, !charged)
+      .map_err(unbuilt_count)?
+      .is_some()
+    {
       self.add_rows(1, charged)?;
       if judged {
         self.misfit();
@@ -3336,20 +3873,44 @@ impl Coercion<'_, '_, '_> {
     let mut pending_typed = typed;
 
     // Step 1: check `constant-enum-collision` BEFORE cyclic/unresolved state (C2).
-    if !in_union
-      && let Some((enum_def, enum_member, written_sym)) = self.constant_enum_collision(row, ty)
-    {
-      let id = self.push(use_at, mode, node);
-      self.builder.set_value_ty(id, ty);
-      if let Some(te) = pending_typed.take() {
-        self.builder.set_value_typed(id, te);
+    if !in_union {
+      let library = source < self.supplied;
+      match self.constant_enum_collision(row, ty, mode.written() && !library, library) {
+        Ok(Some((enum_def, enum_member, written_sym))) => {
+          let id = self.push(use_at, mode, node);
+          self.builder.set_value_ty(id, ty);
+          if let Some(te) = pending_typed.take() {
+            self.builder.set_value_typed(id, te);
+          }
+          self.path(id, raw.kind);
+          self.builder.set_value_expr(id, const_expr);
+          if mode.written() {
+            self.report_constant_enum_collision(
+              use_at,
+              const_def,
+              enum_def,
+              enum_member,
+              written_sym,
+            );
+          }
+          return;
+        }
+        Ok(None) => {}
+        Err(stop) => {
+          let id = self.push(use_at, mode, node);
+          self.builder.set_value_ty(id, ty);
+          if let Some(te) = pending_typed.take() {
+            self.builder.set_value_typed(id, te);
+          }
+          self.path(id, raw.kind);
+          self.builder.set_value_expr(id, const_expr);
+          if mode.written() {
+            let msg = self.stopped(stop, "checking this union value takes");
+            self.limit(use_at, stop, msg);
+          }
+          return;
+        }
       }
-      self.path(id, raw.kind);
-      self.builder.set_value_expr(id, const_expr);
-      if mode.written() {
-        self.report_constant_enum_collision(use_at, const_def, enum_def, enum_member, written_sym);
-      }
-      return;
     }
 
     // Step 2: check constant state.

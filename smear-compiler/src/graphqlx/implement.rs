@@ -564,55 +564,18 @@ impl Implementing<'_> {
     })
   }
 
-  /// Whether union `def` lies on a membership cycle (computed lazily once per analysis).
+  /// Whether union `def` lies on a membership cycle (including cycles relayed through generic
+  /// union type parameters), computed lazily once per analysis.
   fn is_cyclic_union(&mut self, def: DefId) -> bool {
-    let cyclic = self.cyclic_unions.get_or_insert_with(|| {
-      let count = self.builder.def_count();
-      let mut unions: Vec<DefId> = Vec::new();
-      for index in 0..count {
-        let id = DefId::new(index);
-        if self.builder.def_kind(id) == Some(DefKind::Union) {
-          unions.push(id);
-        }
-      }
-      if unions.is_empty() {
-        return BTreeSet::new();
-      }
-      let on = crate::kernel::scc::on_cycle(
-        unions.len(),
-        unions.len(),
-        |index: usize, reaches: &mut Vec<u32>| {
-          let u = unions[index];
-          for &member in self.builder.def_union_members(u) {
-            let Some(ty) = self
-              .builder
-              .occurrence(member)
-              .and_then(|occ: Occurrence<'_>| occ.ty)
-            else {
-              continue;
-            };
-            if let Some(Shape::Named(target)) = self.builder.ty_shape(ty)
-              && let Ok(ti) = unions.binary_search(&target)
-            {
-              reaches.push(dense(ti));
-            }
-          }
-        },
-      );
-      let mut set = BTreeSet::new();
-      for (index, &u) in unions.iter().enumerate() {
-        if on.get(index).copied().unwrap_or(false) {
-          set.insert(u);
-        }
-      }
-      set
-    });
+    let cyclic = self
+      .cyclic_unions
+      .get_or_insert_with(|| cyclic_unions_of(self.builder));
     cyclic.contains(&def)
   }
 
   /// Iteratively flattens `ty` (attributed to written occurrence `origin`) into `out`, expanding
-  /// non-cyclic union members under their type arguments while charging `self.steps`. Cyclic and
-  /// empty unions are emitted unexpanded.
+  /// non-cyclic union members under their type arguments while charging `self.steps`. Cyclic,
+  /// already-expanded, and empty unions are stopped cleanly without exponential DAG blowup.
   fn flatten_union_member(
     &mut self,
     origin: TypeExprId,
@@ -628,12 +591,16 @@ impl Implementing<'_> {
       return Ok(());
     }
     let mut stack: Vec<TyId> = vec![ty];
+    let mut seen_unions: BTreeSet<TyId> = BTreeSet::new();
     let mut member_tys: Vec<TyId> = Vec::new();
     while let Some(cur) = stack.pop() {
       if let Some(Shape::Named(u)) = self.builder.ty_shape(cur)
         && self.builder.def_kind(u) == Some(DefKind::Union)
         && !self.is_cyclic_union(u)
       {
+        if !seen_unions.insert(cur) {
+          continue;
+        }
         let Some(own) = self.owner(u) else {
           out.push((origin, cur));
           continue;
@@ -2004,4 +1971,118 @@ fn labelled(report: DiagnosticBuilder, at: Location, text: &'static str) -> Diag
   } else {
     report.label(at, text)
   }
+}
+
+/// Computes the set of union definitions lying on a membership cycle (directly or relayed through
+/// generic union type parameters), shared by `implement` and `coerce`.
+pub(super) fn cyclic_unions_of(builder: &ModelBuilder) -> BTreeSet<DefId> {
+  let count = builder.def_count();
+  let mut unions: Vec<DefId> = Vec::new();
+  for index in 0..count {
+    let id = DefId::new(index);
+    if builder.def_kind(id) == Some(DefKind::Union) {
+      unions.push(id);
+    }
+  }
+  if unions.is_empty() {
+    return BTreeSet::new();
+  }
+  let mut relay_slots: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  if unions
+    .iter()
+    .any(|&u: &DefId| builder.type_param_count(u) > 0)
+  {
+    let mut stack: Vec<TyId> = Vec::new();
+    let mut seen: BTreeSet<TyId> = BTreeSet::new();
+    loop {
+      let mut changed = false;
+      for &u_def in &unions {
+        if builder.type_param_count(u_def) == 0 {
+          continue;
+        }
+        for &member in builder.def_union_members(u_def) {
+          let Some(ty) = builder
+            .occurrence(member)
+            .and_then(|occ: Occurrence<'_>| occ.ty)
+          else {
+            continue;
+          };
+          stack.clear();
+          seen.clear();
+          stack.push(ty);
+          while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+              continue;
+            }
+            match builder.ty_shape(cur) {
+              Some(Shape::Param(TypeParamRef { def: owner, index })) if owner == u_def => {
+                if relay_slots.insert((u_def, index)) {
+                  changed = true;
+                }
+              }
+              Some(Shape::Named(target)) if unions.binary_search(&target).is_ok() => {
+                for (k, &arg) in builder.ty_args(cur).iter().enumerate() {
+                  if relay_slots.contains(&(target, dense(k))) {
+                    stack.push(arg);
+                  }
+                }
+              }
+              _ => {}
+            }
+          }
+        }
+      }
+      if !changed {
+        break;
+      }
+    }
+  }
+
+  let on = crate::kernel::scc::on_cycle(
+    unions.len(),
+    unions.len(),
+    |index: usize, reaches: &mut Vec<u32>| {
+      let u = unions[index];
+      for &member in builder.def_union_members(u) {
+        let Some(ty) = builder
+          .occurrence(member)
+          .and_then(|occ: Occurrence<'_>| occ.ty)
+        else {
+          continue;
+        };
+        if relay_slots.is_empty() {
+          if let Some(Shape::Named(target)) = builder.ty_shape(ty)
+            && let Ok(ti) = unions.binary_search(&target)
+          {
+            reaches.push(dense(ti));
+          }
+          continue;
+        }
+        let mut stack: Vec<TyId> = vec![ty];
+        let mut seen: BTreeSet<TyId> = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+          if !seen.insert(cur) {
+            continue;
+          }
+          if let Some(Shape::Named(target)) = builder.ty_shape(cur)
+            && let Ok(ti) = unions.binary_search(&target)
+          {
+            reaches.push(dense(ti));
+            for (k, &arg) in builder.ty_args(cur).iter().enumerate() {
+              if relay_slots.contains(&(target, dense(k))) {
+                stack.push(arg);
+              }
+            }
+          }
+        }
+      }
+    },
+  );
+  let mut set = BTreeSet::new();
+  for (index, &u) in unions.iter().enumerate() {
+    if on.get(index).copied().unwrap_or(false) {
+      set.insert(u);
+    }
+  }
+  set
 }

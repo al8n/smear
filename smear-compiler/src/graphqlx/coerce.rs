@@ -3841,7 +3841,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       && let Some(Shape::Named(u_def)) = self.builder.ty_shape(union_ty)
       && self.builder.def_kind(u_def) == Some(DefKind::Union)
     {
-      if self.union_takes_value(union_ty, leans) {
+      if self
+        .union_takes_value(union_ty, leans, charged, !charged)
+        .map_err(unbuilt_count)?
+      {
         return self.count_union(node, union_ty, charged, judged, leans, root_default);
       }
       self.add_rows(1, charged)?;
@@ -3858,7 +3861,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     if let RawKind::Path(row) = raw.kind
       && self.constants.is_some()
-      && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t), leans))
+      && let Some(closed_ty) = ty
+      && self
+        .takes_value(Some(closed_ty), leans, charged, !charged)
+        .map_err(unbuilt_count)?
       && let Some(tree) = self
         .frames
         .last()
@@ -4007,10 +4013,45 @@ impl<'p> Coercion<'_, 'p, '_> {
           self.misfit();
         } else if one_of {
           let bad_one_of = fields.written != 1
-            || self
-              .set_fields
-              .get(fields.start as usize)
-              .is_some_and(|set: &SetField| matches!(self.kind(set.node), RawKind::Null));
+            || match self.set_fields.get(fields.start as usize).copied() {
+              Some(set) => match self.kind(set.node) {
+                RawKind::Null => true,
+                RawKind::Typed(_) => {
+                  let tree = self
+                    .frames
+                    .last()
+                    .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
+                  if let Some(tree) = tree
+                    && let Some(field_ty) = self
+                      .under(set.field, env, !charged)
+                      .map_err(unbuilt_count)?
+                      .ty
+                  {
+                    self.node_evaluates_to_null(set.node, field_ty, tree, env)
+                  } else {
+                    false
+                  }
+                }
+                RawKind::Path(_) if self.constants.is_some() => {
+                  let tree = self
+                    .frames
+                    .last()
+                    .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
+                  if let Some(tree) = tree
+                    && let Some(field_ty) = self
+                      .under(set.field, env, !charged)
+                      .map_err(unbuilt_count)?
+                      .ty
+                  {
+                    self.node_evaluates_to_null(set.node, field_ty, tree, env)
+                  } else {
+                    false
+                  }
+                }
+                _ => false,
+              },
+              None => false,
+            };
           if bad_one_of {
             self.misfit();
           }
@@ -4041,8 +4082,14 @@ impl<'p> Coercion<'_, 'p, '_> {
         }));
       }
     } else {
-      if judged && !self.object_fits(def, fields, charged, env)? {
-        self.misfit();
+      if judged {
+        let tree = self
+          .frames
+          .last()
+          .and_then(|frame: &Frame| self.raw.trees.get(frame.tree as usize).copied());
+        if !self.object_fits(def, fields, charged, env, tree)? {
+          self.misfit();
+        }
       }
       let mut merge = self.merge(def, fields);
       while let Some(next) = self.next(&mut merge) {
@@ -4165,18 +4212,48 @@ impl<'p> Coercion<'_, 'p, '_> {
     fields: Fields,
     charged: bool,
     env: Option<(TyId, DefId)>,
+    tree: Option<RawTree>,
   ) -> Result<bool, Count> {
     if fields.written > fields.len {
       return Ok(false);
     }
-    if self.one_of.binary_search(&def).is_ok()
-      && (fields.written != 1
-        || self
-          .set_fields
-          .get(fields.start as usize)
-          .is_some_and(|set: &SetField| matches!(self.kind(set.node), RawKind::Null)))
-    {
-      return Ok(false);
+    if self.one_of.binary_search(&def).is_ok() {
+      if fields.written != 1 {
+        return Ok(false);
+      }
+      if let Some(set) = self.set_fields.get(fields.start as usize).copied() {
+        let is_null = match self.kind(set.node) {
+          RawKind::Null => true,
+          RawKind::Typed(_) => {
+            if let Some(tree) = tree
+              && let Some(field_ty) = self
+                .under(set.field, env, !charged)
+                .map_err(unbuilt_count)?
+                .ty
+            {
+              self.node_evaluates_to_null(set.node, field_ty, tree, env)
+            } else {
+              false
+            }
+          }
+          RawKind::Path(_) if self.constants.is_some() => {
+            if let Some(tree) = tree
+              && let Some(field_ty) = self
+                .under(set.field, env, !charged)
+                .map_err(unbuilt_count)?
+                .ty
+            {
+              self.node_evaluates_to_null(set.node, field_ty, tree, env)
+            } else {
+              false
+            }
+          }
+          _ => false,
+        };
+        if is_null {
+          return Ok(false);
+        }
+      }
     }
     let Some(input) = self.input(def) else {
       return Ok(true);
@@ -5009,21 +5086,39 @@ impl<'p> Coercion<'_, 'p, '_> {
       && let Some(Shape::Named(u_def)) = self.builder.ty_shape(union_ty)
       && self.builder.def_kind(u_def) == Some(DefKind::Union)
     {
-      if self.union_takes_value(union_ty, mode.leans()) {
-        self.make_union(making, union_ty);
-        return;
+      let library = tree.source < self.supplied;
+      match self.union_takes_value(union_ty, mode.leans(), mode.written() && !library, library) {
+        Ok(true) => {
+          self.make_union(making, union_ty);
+          return;
+        }
+        Ok(false) => {
+          let at = Location::new(tree.source, typed_span.unwrap_or(raw.span));
+          let id = self.push(at, mode, node);
+          self.builder.set_value_ty(id, union_ty);
+          if let Some(te) = typed {
+            self.builder.set_value_typed(id, te);
+          }
+          if !matches!(raw.kind, RawKind::Refused) {
+            self.literal(id, node, tree);
+            self.path(id, raw.kind);
+          }
+          return;
+        }
+        Err(stop) => {
+          let at = Location::new(tree.source, typed_span.unwrap_or(raw.span));
+          let id = self.push(at, mode, node);
+          self.builder.set_value_ty(id, union_ty);
+          if let Some(te) = typed {
+            self.builder.set_value_typed(id, te);
+          }
+          if mode.written() {
+            let message = self.stopped(stop, "checking this union value takes");
+            self.limit(at, stop, message);
+          }
+          return;
+        }
       }
-      let at = Location::new(tree.source, typed_span.unwrap_or(raw.span));
-      let id = self.push(at, mode, node);
-      self.builder.set_value_ty(id, union_ty);
-      if let Some(te) = typed {
-        self.builder.set_value_typed(id, te);
-      }
-      if !matches!(raw.kind, RawKind::Refused) {
-        self.literal(id, node, tree);
-        self.path(id, raw.kind);
-      }
-      return;
     }
     match raw.kind {
       RawKind::Typed(raw_type) => {
@@ -5059,14 +5154,31 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     if let RawKind::Path(row) = raw.kind
       && self.constants.is_some()
-      && self.takes_value(ty, mode.leans())
     {
-      match self.lookup_constant(row, tree) {
-        ConstantLookup::Found(const_def) => {
-          self.make_constant_use(making, row, const_def);
-          return;
-        }
-        ConstantLookup::Ambiguous(ambig) => {
+      let library = tree.source < self.supplied;
+      match self.takes_value(ty, mode.leans(), mode.written() && !library, library) {
+        Ok(true) => match self.lookup_constant(row, tree) {
+          ConstantLookup::Found(const_def) => {
+            self.make_constant_use(making, row, const_def);
+            return;
+          }
+          ConstantLookup::Ambiguous(ambig) => {
+            let at = Location::new(tree.source, typed_span.unwrap_or(raw.span));
+            let id = self.push(at, mode, node);
+            if let Some(ty) = ty {
+              self.builder.set_value_ty(id, ty);
+            }
+            if let Some(te) = typed {
+              self.builder.set_value_typed(id, te);
+            }
+            self.path(id, raw.kind);
+            self.report_ambiguous_constant_once(row, ambig);
+            return;
+          }
+          ConstantLookup::NotConstant => {}
+        },
+        Ok(false) => {}
+        Err(stop) => {
           let at = Location::new(tree.source, typed_span.unwrap_or(raw.span));
           let id = self.push(at, mode, node);
           if let Some(ty) = ty {
@@ -5075,11 +5187,12 @@ impl<'p> Coercion<'_, 'p, '_> {
           if let Some(te) = typed {
             self.builder.set_value_typed(id, te);
           }
-          self.path(id, raw.kind);
-          self.report_ambiguous_constant_once(row, ambig);
+          if mode.written() {
+            let message = self.stopped(stop, "checking this union value takes");
+            self.limit(at, stop, message);
+          }
           return;
         }
-        ConstantLookup::NotConstant => {}
       }
     }
     let source = tree.source;
@@ -5687,19 +5800,30 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
     };
     let value = making.child(set.node, expected.ty);
-    if !matches!(self.kind(set.node), RawKind::Null) {
+    if matches!(self.kind(set.node), RawKind::Null) {
+      if !making.mode.leans() && expected.non_null && !self.raw.defaults.contains_key(&set.field) {
+        return Task::Refuse(Refusal {
+          making: value,
+          why: Why::Required(RequiredField {
+            def,
+            field: set.field,
+          }),
+        });
+      }
+      if alone {
+        return Task::Refuse(Refusal {
+          making: value,
+          why: Why::OneOfNull(def),
+        });
+      }
       return Task::Make(value);
     }
-    if !making.mode.leans() && expected.non_null && !self.raw.defaults.contains_key(&set.field) {
-      return Task::Refuse(Refusal {
-        making: value,
-        why: Why::Required(RequiredField {
-          def,
-          field: set.field,
-        }),
-      });
-    }
-    if alone {
+    if alone
+      && let Some(field_ty) = expected.ty
+      && (matches!(self.kind(set.node), RawKind::Typed(_))
+        || (self.constants.is_some() && matches!(self.kind(set.node), RawKind::Path(_))))
+      && self.node_evaluates_to_null(set.node, field_ty, making.tree, env)
+    {
       return Task::Refuse(Refusal {
         making: value,
         why: Why::OneOfNull(def),

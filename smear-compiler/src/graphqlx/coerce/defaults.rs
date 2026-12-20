@@ -825,14 +825,13 @@ impl Coercion<'_, '_, '_> {
           };
           let target = if self.same_nullable(t_ty, cur_ty) {
             match self.builder.ty_shape(cur_ty) {
-              Some(Shape::Named(def))
-                if matches!(
-                  self.builder.def_kind(def),
-                  Some(DefKind::Object | DefKind::InputObject)
-                ) =>
-              {
-                Some((def, cur_ty))
-              }
+              Some(Shape::Named(def)) => match self.builder.def_kind(def) {
+                Some(DefKind::Object | DefKind::InputObject) => Some((def, cur_ty)),
+                Some(DefKind::Union) => {
+                  self.resolve_union_for_d8_typed_object(raw_idx, t_ty, cur_ty, charged, library)?
+                }
+                _ => None,
+              },
               _ => None,
             }
           } else if let Some(Shape::Named(def)) = self.builder.ty_shape(cur_ty) {
@@ -841,7 +840,7 @@ impl Coercion<'_, '_, '_> {
                 .check_interface_impl(t_ty, cur_ty)
                 .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl)),
               Some(DefKind::Union) => {
-                self.resolve_union_for_d8_typed_object(t_ty, cur_ty, charged, library)?
+                self.resolve_union_for_d8_typed_object(raw_idx, t_ty, cur_ty, charged, library)?
               }
               _ => None,
             }
@@ -1211,14 +1210,14 @@ impl Coercion<'_, '_, '_> {
           };
           let target = if self.same_nullable(t_ty, cur_ty) {
             match self.builder.ty_shape(cur_ty) {
-              Some(Shape::Named(def))
-                if matches!(
-                  self.builder.def_kind(def),
-                  Some(DefKind::Object | DefKind::InputObject)
-                ) =>
-              {
-                Some((def, cur_ty))
-              }
+              Some(Shape::Named(def)) => match self.builder.def_kind(def) {
+                Some(DefKind::Object | DefKind::InputObject) => Some((def, cur_ty)),
+                Some(DefKind::Union) => self
+                  .resolve_union_for_d8_typed_object(raw_idx, t_ty, cur_ty, false, true)
+                  .ok()
+                  .flatten(),
+                _ => None,
+              },
               _ => None,
             }
           } else if let Some(Shape::Named(def)) = self.builder.ty_shape(cur_ty) {
@@ -1227,7 +1226,7 @@ impl Coercion<'_, '_, '_> {
                 .check_interface_impl(t_ty, cur_ty)
                 .map(|(obj_def, _, non_null_impl)| (obj_def, non_null_impl)),
               Some(DefKind::Union) => self
-                .resolve_union_for_d8_typed_object(t_ty, cur_ty, false, true)
+                .resolve_union_for_d8_typed_object(raw_idx, t_ty, cur_ty, false, true)
                 .ok()
                 .flatten(),
               _ => None,

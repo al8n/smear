@@ -1261,11 +1261,103 @@ struct ChildStep {
   through: Through,
 }
 
+/// Computes every `(union_def, param_index)` slot that a union directly relays as a member,
+/// transitively through other unions' relaying slots (never crossing lists, collections, or
+/// non-union types). Plain GraphQL and non-generic unions return an empty set immediately.
+pub(crate) fn union_relay_slots(model: &Model, unions: &[DefId]) -> BTreeSet<(DefId, u32)> {
+  let mut relay_slots: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  if !unions
+    .iter()
+    .any(|&u: &DefId| model.def(u).type_params().next().is_some())
+  {
+    return relay_slots;
+  }
+  let mut stack: Vec<TyId> = Vec::new();
+  let mut seen: BTreeSet<TyId> = BTreeSet::new();
+  loop {
+    let mut changed = false;
+    for &u_def in unions {
+      if model.def(u_def).type_params().next().is_none() {
+        continue;
+      }
+      for &member in model.def(u_def).union_members() {
+        stack.clear();
+        seen.clear();
+        stack.push(model.type_expr(member).ty());
+        while let Some(cur) = stack.pop() {
+          if !seen.insert(cur) {
+            continue;
+          }
+          match model.ty(cur).kind() {
+            TyKind::Param(TypeParamRef { def: owner, index }) if owner == u_def => {
+              if relay_slots.insert((u_def, index)) {
+                changed = true;
+              }
+            }
+            TyKind::Named(NamedTy { def: target, args })
+              if unions.binary_search(&target).is_ok() =>
+            {
+              for (k, &arg) in args.iter().enumerate() {
+                if relay_slots.contains(&(target, dense(k))) {
+                  stack.push(arg);
+                }
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+    if !changed {
+      break;
+    }
+  }
+  relay_slots
+}
+
+/// Pushes onto `out` every index in `unions` reachable directly from union member type `member_ty`
+/// through union heads and relaying union type-parameter slots.
+pub(crate) fn union_member_targets(
+  model: &Model,
+  member_ty: TyId,
+  unions: &[DefId],
+  relay_slots: &BTreeSet<(DefId, u32)>,
+  out: &mut Vec<u32>,
+) {
+  if relay_slots.is_empty() {
+    if let TyKind::Named(NamedTy { def: target, .. }) = model.ty(member_ty).kind()
+      && let Ok(target_idx) = unions.binary_search(&target)
+    {
+      out.push(dense(target_idx));
+    }
+    return;
+  }
+  let mut stack: Vec<TyId> = vec![member_ty];
+  let mut seen: BTreeSet<TyId> = BTreeSet::new();
+  while let Some(cur) = stack.pop() {
+    if !seen.insert(cur) {
+      continue;
+    }
+    if let TyKind::Named(NamedTy { def: target, args }) = model.ty(cur).kind()
+      && let Ok(target_idx) = unions.binary_search(&target)
+    {
+      out.push(dense(target_idx));
+      for (k, &arg) in args.iter().enumerate() {
+        if relay_slots.contains(&(target, dense(k))) {
+          stack.push(arg);
+        }
+      }
+    }
+  }
+}
+
 /// Lazily computed facts about every union definition for [`Fits`]: which union type-parameter
-/// slots flow into members and which unions have fixed (non-parameter) members failing each class.
+/// slots flow into members, which unions are cyclic, and which unions have fixed (non-parameter)
+/// members failing each class.
 struct UnionInfo {
   base: Vec<u32>,
   held: Vec<bool>,
+  cyclic: BTreeSet<DefId>,
   fails_input: BTreeSet<DefId>,
   fails_output: BTreeSet<DefId>,
 }
@@ -1281,35 +1373,50 @@ impl UnionInfo {
       return Self {
         base: Vec::new(),
         held: Vec::new(),
+        cyclic: BTreeSet::new(),
         fails_input: BTreeSet::new(),
         fails_output: BTreeSet::new(),
       };
     }
     let base = bases(model);
     let held = containment(model, &base, false);
-    let cyclic = crate::kernel::scc::on_cycle(
+    let relay_slots = union_relay_slots(model, &unions);
+    let cyclic_flags = crate::kernel::scc::on_cycle(
       unions.len(),
       unions.len(),
       |index: usize, reaches: &mut Vec<u32>| {
         let def = unions[index];
         for entry in model.def(def).union_members() {
-          if let TyKind::Named(NamedTy { def: target, .. }) =
-            model.ty(model.type_expr(*entry).ty()).kind()
-            && let Ok(target_idx) = unions.binary_search(&target)
-          {
-            reaches.push(dense(target_idx));
-          }
+          union_member_targets(
+            model,
+            model.type_expr(*entry).ty(),
+            &unions,
+            &relay_slots,
+            reaches,
+          );
         }
       },
     );
-    let fails_input = union_fixed_fails(model, &unions, &cyclic, &base, &held, Class::Input);
-    let fails_output = union_fixed_fails(model, &unions, &cyclic, &base, &held, Class::Output);
+    let mut cyclic = BTreeSet::new();
+    for (ui, &u_def) in unions.iter().enumerate() {
+      if cyclic_flags.get(ui).copied().unwrap_or(false) {
+        cyclic.insert(u_def);
+      }
+    }
+    let fails_input = union_fixed_fails(model, &unions, &cyclic_flags, &base, &held, Class::Input);
+    let fails_output =
+      union_fixed_fails(model, &unions, &cyclic_flags, &base, &held, Class::Output);
     Self {
       base,
       held,
+      cyclic,
       fails_input,
       fails_output,
     }
+  }
+
+  fn is_cyclic(&self, def: DefId) -> bool {
+    self.cyclic.contains(&def)
   }
 
   fn fails(&self, def: DefId, class: Class) -> bool {
@@ -1351,6 +1458,9 @@ fn union_fixed_fails(
     node
   };
   for (ui, &u_def) in unions.iter().enumerate() {
+    if cyclic.get(ui).copied().unwrap_or(false) {
+      continue;
+    }
     let u_node = dense(ui);
     for entry in model.def(u_def).union_members() {
       let m_ty = model.type_expr(*entry).ty();
@@ -1682,7 +1792,9 @@ impl Fits {
         }
         TyKind::Named(NamedTy { def, args }) if model.def(def).kind() == DefKind::Union => {
           let info = self.unions.get_or_insert_with(|| UnionInfo::of(model));
-          if info.fails(def, class) {
+          if info.is_cyclic(def) {
+            None
+          } else if info.fails(def, class) {
             Some(Way {
               under: Under::Itself,
               leaf: def,

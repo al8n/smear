@@ -37,6 +37,7 @@ const PARAMETER_TYPED_DEFAULT: &str = DiagnosticKind::ParameterTypedDefault.code
 const CONSTANT_ENUM_COLLISION: &str = DiagnosticKind::ConstantEnumCollision.code().as_str();
 const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
 const INVALID_CONSTANT_VALUE: &str = DiagnosticKind::InvalidConstantValue.code().as_str();
+const CONSTANT_CYCLE: &str = DiagnosticKind::ConstantCycle.code().as_str();
 const TYPEREF_MISUSE: &str = DiagnosticKind::TypeRefMisuse.code().as_str();
 const RESOURCE_LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
 const UNDEFINED_UNION_MEMBER: &str = "smear::schema::undefined-union-member";
@@ -1475,4 +1476,335 @@ fn u5_subtyping_bounded_by_max_implementation_steps() {
     !got.is_empty() && got.iter().all(|&c| c == RESOURCE_LIMIT),
     "got: {got:?}"
   );
+}
+
+// -----------------------------------------------------------------------------------------------
+// 11. Codex Round 1 adversarial regression tests (F1–F10)
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn r1_f1_relayed_generic_union_cycle_and_diamond_dag() {
+  // Relayed direct self-cycle through generic union parameter must report `union-cycle` and never
+  // hang coercion.
+  let relayed_self = r#"
+    union Relay<T> = T
+    union Loop = Relay<Loop> = 1
+    type Query { l: Loop }
+  "#;
+  let analysis = analyze_text(relayed_self);
+  assert_eq!(codes(&analysis), [UNION_CYCLE]);
+
+  // Relayed mutual cycle through a generic union parameter.
+  let relayed_mutual = r#"
+    union Relay<T> = T
+    union A = Relay<B>
+    union B = A
+    type Query { a: A }
+  "#;
+  let analysis = analyze_text(relayed_mutual);
+  assert_eq!(codes(&analysis), [UNION_CYCLE]);
+
+  // Generic list wrapper does NOT create a cycle.
+  let boxed_ok = r#"
+    union Boxed<T> = [T]
+    union Json = Boxed<Json> | i32
+    type Query { j: Json = [] }
+  "#;
+  let analysis = analyze_text(boxed_ok);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+
+  // Diamond union DAG does not blow up exponentially during flattening or duplicate checks.
+  let mut dag = String::from("union U0 = i32\n");
+  for i in 1..=20 {
+    dag.push_str(&format!("union U{i} = U{} | U{}\n", i - 1, i - 1));
+  }
+  dag.push_str("type Query { u: U20 = 1 }\n");
+  let analysis = analyze_text(&dag);
+  let got = codes(&analysis);
+  assert!(
+    got.iter().all(|&c| c == DUPLICATE_UNION_MEMBER),
+    "unexpected diagnostics: {got:?}"
+  );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn r1_f2_deep_recursive_union_const_copy_linear_and_budgeted() {
+  const DEPTH: usize = 36;
+  let mut ty = String::from("i32");
+  let mut val = String::from("1");
+  for _ in 0..DEPTH {
+    ty = format!("[{ty}]");
+    val = format!("[{val}]");
+  }
+  let src = format!(
+    "union Json = i32 | [Json]\n\
+     const DEEP: {ty} = {val}\n\
+     const COPY: Json = DEEP\n\
+     type Query {{ j: Json = COPY }}\n"
+  );
+
+  let text = src.clone();
+  let handle = std::thread::Builder::new()
+    .name("z5-r1-f2".into())
+    .stack_size(2 * 1024 * 1024)
+    .spawn(move || {
+      let analysis = analyze_text(&text);
+      assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+    })
+    .expect("spawn 2 MiB thread");
+  handle
+    .join()
+    .expect("2 MiB thread panicked or overflowed stack");
+
+  // Constrained budget stops constant evaluation and coercion cleanly.
+  let limits = Limits::new().with_max_value_steps(20);
+  let analysis = analyze_with_opts(&src, &limits, &Options::new());
+  let got = codes(&analysis);
+  assert!(got.contains(&RESOURCE_LIMIT), "got: {got:?}");
+}
+
+#[test]
+fn r1_f3_invalid_typed_list_operand_in_union_expr_and_copied_directive_default() {
+  let src = r#"
+    type Ns = [i32]
+    union U = Ns | bool
+    directive @d(x: U = const { !Ns([1]) }) on OBJECT
+    type Query @d { ok: i32 }
+  "#;
+  let analysis = analyze_text(src);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+
+  let typed_str = r#"
+    union U = string | bool
+    directive @d(x: U = const { !string("a") }) on OBJECT
+    type Query @d { ok: i32 }
+  "#;
+  let analysis = analyze_text(typed_str);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+}
+
+#[test]
+fn r1_f4_union_aggregate_constant_cycle_through_omitted_field() {
+  let single = r#"
+    input Node { next: Roots = ROOTS }
+    union Roots = [Node]
+    const ROOTS: Roots = [{}]
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(single);
+  assert_eq!(codes(&analysis), [CONSTANT_CYCLE]);
+
+  let multi = r#"
+    input Node { next: Roots = ROOTS }
+    union Roots = [Node] | [string]
+    const ROOTS: Roots = [{}]
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(multi);
+  assert_eq!(codes(&analysis), [CONSTANT_CYCLE]);
+
+  let typed_sub = r#"
+    input Node { next: Outer = R }
+    union Inner = Node | i32
+    union Outer = Inner | bool
+    const R: Outer = const { Inner {} }
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(typed_sub);
+  assert_eq!(codes(&analysis), [CONSTANT_CYCLE]);
+}
+
+#[test]
+fn r1_f5_deep_acyclic_union_chain_budgeted() {
+  let mut src = String::from("union U0 = i32\n");
+  for i in 1..=200 {
+    src.push_str(&format!("union U{i} = U{}\n", i - 1));
+  }
+  src.push_str("type Query { u: U200 = 1 }\n");
+
+  let tight = Limits::new().with_max_value_steps(50);
+  let analysis = analyze_with_opts(&src, &tight, &Options::new());
+  assert_eq!(codes(&analysis), [RESOURCE_LIMIT]);
+
+  let ok = analyze_text(&src);
+  assert!(ok.is_ok(), "{:?}", ok.diagnostics());
+}
+
+#[test]
+fn r1_f6_oneof_typed_null_and_const_null_in_union_defaults() {
+  let typed_null = r#"
+    union U = i32 | string
+    input Pick @oneOf { v: U }
+    union Outer = Pick | bool = const { Pick { v: U(null) } }
+    type Query { o: Outer }
+  "#;
+  let analysis = analyze_text(typed_null);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+
+  // Same inside a copied directive default (exercises counting + copy parity).
+  let copied_dir = r#"
+    union U = i32 | string
+    input Pick @oneOf { v: U }
+    union Outer = Pick | bool
+    directive @d(x: Outer = const { Pick { v: U(null) } }) on OBJECT
+    type Query @d { ok: i32 }
+  "#;
+  let analysis = analyze_text(copied_dir);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+
+  // Constant evaluating to null at a OneOf field.
+  let const_null = r#"
+    union U = i32 | string
+    const N: U = null
+    input Pick @oneOf { v: U }
+    union Outer = Pick | bool = const { Pick { v: N } }
+    type Query { o: Outer }
+  "#;
+  let analysis = analyze_text(const_null);
+  assert_eq!(codes(&analysis), [INVALID_DEFAULT]);
+}
+
+#[test]
+fn r1_f7_bare_enum_matching_bounded_by_max_value_steps() {
+  let mut src = String::new();
+  for i in 0..30 {
+    src.push_str(&format!("enum E{i} {{ V{i} }}\n"));
+  }
+  src.push_str("union AllEnums = ");
+  for i in 0..30 {
+    if i > 0 {
+      src.push_str(" | ");
+    }
+    src.push_str(&format!("E{i}"));
+  }
+  src.push_str("\ntype Query { xs: [AllEnums] = [");
+  for i in 0..30 {
+    if i > 0 {
+      src.push_str(", ");
+    }
+    src.push_str(&format!("V{i}"));
+  }
+  src.push_str("] }\n");
+
+  let limits = Limits::new().with_max_value_steps(40);
+  let analysis = analyze_with_opts(&src, &limits, &Options::new());
+  let got = codes(&analysis);
+  assert!(
+    !got.is_empty() && got.iter().all(|&c| c == RESOURCE_LIMIT),
+    "got: {got:?}"
+  );
+}
+
+#[test]
+fn r1_f8_open_nested_union_hides_no_mixed_members() {
+  let src = r#"
+    type Out { x: i32 }
+    input In { x: i32 }
+    union Inner<T> = Out | T
+    union Bad<T> = Inner<T> | In
+    type Box<T> { x: T }
+    union BadBox<T> = Box<T> | In
+    union Good<T> = Inner<T> | Out
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(src);
+  assert_eq!(codes(&analysis), [MIXED_UNION, MIXED_UNION]);
+}
+
+#[test]
+fn r1_f9_nested_member_default_path_in_aggregate_trials() {
+  let ok_src = r#"
+    type A { x: i32! }
+    union Inner = A
+    union Outer = [Inner] = [A]
+    type Query { o: Outer! }
+  "#;
+  let analysis = analyze_text(ok_src);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+  assert!(model.ty(field_ty(model, "Query", "o")).has_default());
+  let outer_def = def_default_val(model, "Outer");
+  let (_, idx, list_val) = variant_of(model, outer_def);
+  assert_eq!(idx, Some(0));
+  let ValueKind::List(items) = model.value(list_val.expect("list")).kind() else {
+    panic!("expected list payload");
+  };
+  assert_eq!(items.len(), 1);
+  let (_, inner_idx, inner_payload) = variant_of(model, items[0]);
+  assert_eq!(inner_idx, Some(0));
+  assert_eq!(inner_payload, None);
+
+  // Missing default through nested union member path in aggregate default.
+  let missing_src = r#"
+    scalar S
+    type NoDef { s: S! }
+    union Inner = NoDef
+    union Outer = [Inner] = [NoDef]
+    type Query { o: Outer }
+  "#;
+  let analysis = analyze_text(missing_src);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
+
+  // Non-leaning position rejects member-default path inside aggregate.
+  let non_leaning = r#"
+    input A { x: i32! }
+    union Inner = A
+    union Outer = [Inner]
+    const C: Outer = [A]
+    type Query { ok: i32 }
+  "#;
+  let analysis = analyze_text(non_leaning);
+  assert_eq!(codes(&analysis), [INVALID_CONSTANT_VALUE]);
+}
+
+#[test]
+fn r1_f10_typed_object_naming_nested_union_and_self_union() {
+  let src = r#"
+    input A { x: i32! }
+    union Inner = A | string
+    union Outer = Inner | bool = const { Inner { x: 1 } }
+    const C_SUB: Outer = const { Inner { x: 2 } }
+    const C_SELF: Outer = const { Outer { x: 3 } }
+    directive @d(v: Outer = const { Inner { x: 4 } }) on OBJECT
+    type Query @d {
+      o: Outer!
+      self_u: Outer = const { Outer { x: 5 } }
+    }
+  "#;
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:?}", analysis.diagnostics());
+  let model = analysis.model();
+  assert!(model.ty(field_ty(model, "Query", "o")).has_default());
+  let def_val = def_default_val(model, "Outer");
+  let (_, outer_idx, inner_var) = variant_of(model, def_val);
+  assert_eq!(outer_idx, Some(0));
+  let (_, inner_idx, obj_val) = variant_of(model, inner_var.expect("inner variant"));
+  assert_eq!(inner_idx, Some(0));
+  assert!(matches!(
+    model.value(obj_val.expect("object")).kind(),
+    ValueKind::Object(_)
+  ));
+
+  // Missing default propagates through `Inner {}` in D8.
+  let missing = r#"
+    scalar S
+    type NoDef { s: S! }
+    union Inner = NoDef | string
+    union Outer = Inner | bool = const { Inner {} }
+    type Query { o: Outer }
+  "#;
+  let analysis = analyze_text(missing);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
+
+  // Two object members inside the named sub-union produce `ambiguous-union-value`.
+  let ambig = r#"
+    input A { x: i32 }
+    input B { y: i32 }
+    union Inner = A | B
+    union Outer = Inner | bool = const { Inner { x: 1 } }
+    type Query { o: Outer }
+  "#;
+  let analysis = analyze_text(ambig);
+  assert_eq!(codes(&analysis), [AMBIGUOUS_UNION]);
 }

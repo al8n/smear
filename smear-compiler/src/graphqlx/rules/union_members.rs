@@ -30,7 +30,8 @@ use crate::{
     diagnostic::Excerpt,
     id::dense,
     positions::{
-      Class, Derived, DerivedFill, Fill, Fits, Mistake, Place, Positions, Taking, parameter, taking,
+      Class, Derived, DerivedFill, Fill, Fits, Mistake, Place, Positions, Taking, parameter,
+      taking, union_member_targets, union_relay_slots,
     },
   },
   kernel::scc,
@@ -181,9 +182,6 @@ impl Visitor for UnionMembers {
       for &member in part.union_members() {
         let occurrence = model.type_expr(member);
         let ty = occurrence.ty();
-        if !model.ty(ty).is_closed() {
-          continue;
-        }
         if let TyKind::Named(NamedTy { def: target, .. }) = model.ty(ty).kind()
           && self.cyclic.contains(&target)
         {
@@ -394,15 +392,17 @@ impl UnionMembers {
     if unions.is_empty() {
       return;
     }
+    let relay_slots = union_relay_slots(model, &unions);
     let least = scc::components(unions.len(), |index: usize, reaches: &mut Vec<u32>| {
       let def = unions[index];
       for &member in model.def(def).union_members() {
-        if let TyKind::Named(NamedTy { def: target, .. }) =
-          model.ty(model.type_expr(member).ty()).kind()
-          && let Ok(target_idx) = unions.binary_search(&target)
-        {
-          reaches.push(dense(target_idx));
-        }
+        union_member_targets(
+          model,
+          model.type_expr(member).ty(),
+          &unions,
+          &relay_slots,
+          reaches,
+        );
       }
     });
     let mut sizes: Vec<u32> = vec![0; unions.len()];
@@ -411,6 +411,7 @@ impl UnionMembers {
         *count = count.saturating_add(1);
       }
     }
+    let mut targets: Vec<u32> = Vec::new();
     let mut cyclic_roots: Vec<usize> = Vec::new();
     for (index, &def) in unions.iter().enumerate() {
       let root = least[index] as usize;
@@ -418,10 +419,15 @@ impl UnionMembers {
       let self_edge = !multi
         && root == index
         && model.def(def).union_members().iter().any(|&member| {
-          matches!(
-            model.ty(model.type_expr(member).ty()).kind(),
-            TyKind::Named(NamedTy { def: target, .. }) if target == def
-          )
+          targets.clear();
+          union_member_targets(
+            model,
+            model.type_expr(member).ty(),
+            &unions,
+            &relay_slots,
+            &mut targets,
+          );
+          targets.contains(&dense(index))
         });
       if multi || self_edge {
         self.cyclic.insert(def);
@@ -432,12 +438,17 @@ impl UnionMembers {
     }
     for root in cyclic_roots {
       let root_def = unions[root];
-      // Direct self-cycle takes precedence.
+      // Direct self-cycle (including through relaying union parameters) takes precedence.
       if let Some(&self_member) = model.def(root_def).union_members().iter().find(|&&member| {
-        matches!(
-          model.ty(model.type_expr(member).ty()).kind(),
-          TyKind::Named(NamedTy { def: target, .. }) if target == root_def
-        )
+        targets.clear();
+        union_member_targets(
+          model,
+          model.type_expr(member).ty(),
+          &unions,
+          &relay_slots,
+          &mut targets,
+        );
+        targets.contains(&dense(root))
       }) {
         self.cycle_closes.insert(
           root_def,
@@ -457,24 +468,30 @@ impl UnionMembers {
       while let Some(&cur) = queue.get(head) {
         head = head.saturating_add(1);
         for &member in model.def(unions[cur]).union_members() {
-          let TyKind::Named(NamedTy { def: target, .. }) =
-            model.ty(model.type_expr(member).ty()).kind()
-          else {
-            continue;
-          };
-          let Ok(next) = unions.binary_search(&target) else {
-            continue;
-          };
-          if least[next] as usize != root {
-            continue;
+          targets.clear();
+          union_member_targets(
+            model,
+            model.type_expr(member).ty(),
+            &unions,
+            &relay_slots,
+            &mut targets,
+          );
+          for &target_u32 in &targets {
+            let next = target_u32 as usize;
+            if least[next] as usize != root {
+              continue;
+            }
+            if next == root {
+              closed = Some((cur, member));
+              break;
+            }
+            if let Entry::Vacant(slot) = parent.entry(next) {
+              slot.insert((cur, member));
+              queue.push(next);
+            }
           }
-          if next == root {
-            closed = Some((cur, member));
+          if closed.is_some() {
             break;
-          }
-          if let Entry::Vacant(slot) = parent.entry(next) {
-            slot.insert((cur, member));
-            queue.push(next);
           }
         }
         if closed.is_some() {
