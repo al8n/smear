@@ -1,6 +1,9 @@
 //! `@oneOf` input objects as value enums of newtype variants (design §7.5, §7.4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+};
 
 use smear_compiler::graphqlx::{Def, DefId, Diagnostic, Member, MemberId, Model, SourceMap};
 use syn::parse_quote;
@@ -168,7 +171,7 @@ pub(crate) fn compute_used_params(
   while let Some((owner, lower)) = walk.pop() {
     match lower {
       Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
-        walk.push((owner, inner));
+        walk.push((owner, inner.as_ref()));
       }
       Lower::Leaf(leaf) => match leaf {
         Leaf::Param { def, index, .. } if *def == owner => {
@@ -180,29 +183,29 @@ pub(crate) fn compute_used_params(
           }
         }
         Leaf::Map { key, value, .. } => {
-          walk.push((owner, key));
-          walk.push((owner, value));
+          walk.push((owner, key.as_ref()));
+          walk.push((owner, value.as_ref()));
         }
-        Leaf::Set { member, .. } => walk.push((owner, member)),
+        Leaf::Set { member, .. } => walk.push((owner, member.as_ref())),
         Leaf::Generated { def, args, .. } => {
           if generic_one_ofs.contains(def) {
             for (idx, arg) in args.iter().enumerate() {
               let key = (*def, idx as u32);
               if used.contains(&key) {
-                walk.push((owner, arg));
+                walk.push((owner, arg.as_ref()));
               } else {
-                waiters.entry(key).or_default().push((owner, arg));
+                waiters.entry(key).or_default().push((owner, arg.as_ref()));
               }
             }
           } else {
             for arg in args {
-              walk.push((owner, arg));
+              walk.push((owner, arg.as_ref()));
             }
           }
         }
         Leaf::ExternGeneric { args, .. } => {
           for arg in args {
-            walk.push((owner, arg));
+            walk.push((owner, arg.as_ref()));
           }
         }
         _ => {}
@@ -270,7 +273,9 @@ fn collect_variant_projections(owner: DefId, root: &Lower, used_projections: &mu
   let mut stack = vec![root];
   while let Some(lower) = stack.pop() {
     match lower {
-      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => stack.push(inner),
+      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
+        stack.push(inner.as_ref());
+      }
       Lower::Leaf(leaf) => match leaf {
         Leaf::Param {
           def,
@@ -280,12 +285,12 @@ fn collect_variant_projections(owner: DefId, root: &Lower, used_projections: &mu
           used_projections.insert(*index);
         }
         Leaf::Map { key, value, .. } => {
-          stack.push(key);
-          stack.push(value);
+          stack.push(key.as_ref());
+          stack.push(value.as_ref());
         }
-        Leaf::Set { member, .. } => stack.push(member),
+        Leaf::Set { member, .. } => stack.push(member.as_ref()),
         Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. } => {
-          stack.extend(args.iter());
+          stack.extend(args.iter().map(Arc::as_ref));
         }
         _ => {}
       },

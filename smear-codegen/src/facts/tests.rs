@@ -217,6 +217,21 @@ fn the_std_alternatives_carry_their_facts() {
     alloc_str.literal(),
     Some(&parse_quote!(::alloc::string::String::from))
   );
+
+  // Core tier must not record std/alloc `String` or `Vec<u8>` paths.
+  let core_facts = Facts::builtin(Tier::Core);
+  assert!(core_facts.get_type(&parse_quote!(String)).is_none());
+  assert!(
+    core_facts
+      .get_type(&parse_quote!(::alloc::string::String))
+      .is_none()
+  );
+  assert!(core_facts.get_type(&parse_quote!(Vec<u8>)).is_none());
+  assert!(
+    core_facts
+      .get_type(&parse_quote!(::alloc::vec::Vec<u8>))
+      .is_none()
+  );
 }
 
 #[test]

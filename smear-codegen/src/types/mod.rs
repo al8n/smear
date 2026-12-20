@@ -1,6 +1,6 @@
 //! Mapping a schema position to its Rust type (design §5.1, §5.2, §5.6).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
@@ -15,7 +15,8 @@ use tokora::diagnostic::Location;
 use crate::{
   DiagnosticKind, GenCx, Generator, Position, RustType, base,
   facts::{
-    Facts, canonical, canonical_path, is_heap_or_collection_key, std_map_kind, std_set_kind,
+    Facts, TypeKey, canonical, canonical_path, is_heap_or_collection_key, std_map_kind,
+    std_set_kind,
   },
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::Heap,
@@ -333,6 +334,9 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
           }
         };
         let key = canonical(&parsed);
+        if !check_routed_std_alternative(cx, &key, arg_at) {
+          return None;
+        }
         let routed_ty = parsed.clone();
         let (mut inner_ty, mut inner_lower) = (
           parsed,
@@ -608,7 +612,8 @@ fn map_named(
         ))
       } else {
         let mapped = map_type_args(cx, named, at, expr_id)?;
-        let (arg_tys, args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
+        let (arg_tys, raw_args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
+        let args = raw_args.into_iter().map(Arc::new).collect();
         let ty = apply_path_args(path, &arg_tys);
         Some((
           ty,
@@ -645,6 +650,9 @@ fn apply_route(
     ParsedRoute::Ok(route) => match *route {
       RustString::Type(ty) => {
         let key = canonical(&ty);
+        if !check_routed_std_alternative(cx, &key, at) {
+          return None;
+        }
         let routed_ty = ty.clone();
         Some((
           ty,
@@ -656,8 +664,15 @@ fn apply_route(
       }
       RustString::Path(path) => {
         let mapped = map_type_args(cx, named, at, expr_id)?;
-        let (arg_tys, args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
+        let (arg_tys, raw_args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
+        let args: Vec<Arc<Lower>> = raw_args.into_iter().map(Arc::new).collect();
         let ty = apply_path_args(path.clone(), &arg_tys);
+        if !args.iter().any(|arg| arg.mentions_param()) {
+          let concrete_key = canonical(&ty);
+          if !check_routed_std_alternative(cx, &concrete_key, at) {
+            return None;
+          }
+        }
         let key = canonical_path(&path, arg_tys.len());
         let collection = cx.model().def(def_id).collection();
         let holds_args =
@@ -855,8 +870,8 @@ fn map_builtin_map(
     ty,
     Leaf::Map {
       kind,
-      key: Box::new(key),
-      value: Box::new(value),
+      key: Arc::new(key),
+      value: Arc::new(value),
       key_ty: Box::new(key_ty),
       value_ty: Box::new(value_ty),
     },
@@ -890,7 +905,7 @@ fn map_builtin_set(
     ty,
     Leaf::Set {
       kind,
-      member: Box::new(member),
+      member: Arc::new(member),
       member_ty: Box::new(member_ty),
     },
   ))
@@ -950,6 +965,25 @@ fn unresolved_location(model: &Model, expr_id: TypeExprId) -> Location {
 /// Reports `smear::codegen::unresolved` at `at`, deduplicated across stages and the walk.
 fn report_unresolved(cx: &mut GenCx<'_, '_>, at: Location) {
   cx.report_unresolved(at, "this type did not resolve");
+}
+
+/// Rejects a routed `String` or concrete `Vec<u8>` whose built-in view or literal constructor
+/// requires a heap path unavailable in the tree's tier (PG7).
+fn check_routed_std_alternative(cx: &mut GenCx<'_, '_>, key: &TypeKey, at: Location) -> bool {
+  let required = match key.as_str() {
+    "alloc :: string :: String" => Some((Heap::String, "this tree's tier has no `String` path")),
+    "alloc :: vec :: Vec < core :: primitive :: u8 >" => {
+      Some((Heap::Vec, "this tree's tier has no `Vec` path"))
+    }
+    _ => None,
+  };
+  if let Some((heap, message)) = required
+    && cx.tables().tree().heap(heap).is_none()
+  {
+    report_unsupported(cx, at, message);
+    return false;
+  }
+  true
 }
 
 /// Reports `smear::codegen::unsupported` at `at`.

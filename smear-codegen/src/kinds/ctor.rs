@@ -1,7 +1,10 @@
 //! `new` constructors (design §7.3) and the greatest fixed point for `new`'s `const`ness
 //! (plan §1 row 21).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
@@ -56,7 +59,8 @@ pub(crate) fn is_new_param(model: &Model, rust_attrs: &RustAttrs, member_id: Mem
   model.ty(model.type_expr(expr_id).ty()).non_null()
 }
 
-/// Shared read-only tables consulted while analysing default-value `const`ness.
+/// Shared read-only tables consulted while analysing default-value `const`ness and eager
+/// constructor calls.
 struct ConstEnv<'a> {
   model: &'a Model,
   sources: &'a SourceMap,
@@ -65,13 +69,18 @@ struct ConstEnv<'a> {
   facts: &'a Facts,
   field_types: &'a BTreeMap<MemberId, RustType>,
   claims: &'a Claims,
+  new_params: &'a [Vec<MemberId>],
 }
 
-/// Precomputed `new` constness and first non-const default field for every emitted struct,
-/// computed as a greatest fixed point without recursion (plan §1 row 21).
+/// Precomputed `new` constness, first non-const default field, ordered `new` parameter lists, and
+/// eager constructor call cycles across emitted non-`@oneOf` structs (plan §1 row 21).
 pub(crate) struct Ctors {
   const_structs: BTreeSet<DefId>,
   first_non_const: BTreeMap<DefId, MemberId>,
+  /// Ordered `new(...)` parameter `MemberId`s per definition, indexed by `DefId::get()`.
+  new_params: Vec<Vec<MemberId>>,
+  /// Tarjan SCC id per emitted struct in the eager `new` call graph (`u32::MAX` if absent).
+  scc_id: Vec<u32>,
 }
 
 impl Ctors {
@@ -80,12 +89,13 @@ impl Ctors {
     Self {
       const_structs: BTreeSet::new(),
       first_non_const: BTreeMap::new(),
+      new_params: Vec::new(),
+      scc_id: Vec::new(),
     }
   }
 
-  /// Computes `new`'s `const`ness across all emitted non-`@oneOf` structs via a greatest fixed
-  /// point over "its initialiser calls that `new`", never descending into filled entries `new`
-  /// already initialises (plan §1 row 21; Review Focus 3).
+  /// Computes `new`'s `const`ness, cached `new` parameter lists, and eager constructor call SCCs
+  /// across all emitted non-`@oneOf` structs without recursion (plan §1 row 21; Review Focus 3).
   #[allow(
     clippy::too_many_arguments,
     reason = "Stage 10.5 reads the immutable tables assembled before hooks run"
@@ -100,18 +110,12 @@ impl Ctors {
     field_types: &BTreeMap<MemberId, RustType>,
     claims: &Claims,
   ) -> Self {
-    let env = ConstEnv {
-      model,
-      sources,
-      names,
-      rust_attrs,
-      facts,
-      field_types,
-      claims,
-    };
+    let def_count = model.defs().len() as usize;
+    let mut new_params: Vec<Vec<MemberId>> = vec![Vec::new(); def_count];
 
     // Start at top: every emitted non-`@oneOf` struct is optimistically `const`.
     let mut is_const = BTreeSet::new();
+    let mut emitted_structs: Vec<DefId> = Vec::new();
     let mut struct_fields: Vec<(DefId, Vec<MemberId>)> = Vec::new();
 
     for def_id in model.defs() {
@@ -123,9 +127,26 @@ impl Ctors {
         }
         _ => continue,
       };
+      new_params[def_id.get() as usize] = members
+        .iter()
+        .copied()
+        .filter(|&id| is_new_param(model, rust_attrs, id))
+        .collect();
       is_const.insert(def_id);
+      emitted_structs.push(def_id);
       struct_fields.push((def_id, members));
     }
+
+    let env = ConstEnv {
+      model,
+      sources,
+      names,
+      rust_attrs,
+      facts,
+      field_types,
+      claims,
+      new_params: &new_params,
+    };
 
     struct FieldConst {
       member: MemberId,
@@ -135,10 +156,12 @@ impl Ctors {
 
     let mut summaries: BTreeMap<DefId, Vec<FieldConst>> = BTreeMap::new();
     let mut callers: BTreeMap<DefId, Vec<DefId>> = BTreeMap::new();
+    let mut eager_adj: Vec<Vec<DefId>> = vec![Vec::new(); def_count];
     let mut queue: Vec<DefId> = Vec::new();
 
     for &(def_id, ref members) in &struct_fields {
       let mut list = Vec::new();
+      let mut seen_eager = BTreeSet::new();
       for &member_id in members {
         if is_bare_param(model, member_id) {
           continue;
@@ -161,9 +184,14 @@ impl Ctors {
           continue;
         };
         let mut called_news = Vec::new();
-        let ok = analyze_value_const(&env, value_id, rt, &mut called_news);
+        let ok = analyze_field_default(&env, value_id, rt, &mut called_news);
         for &callee in &called_news {
-          callers.entry(callee).or_default().push(def_id);
+          if seen_eager.insert(callee) {
+            eager_adj[def_id.get() as usize].push(callee);
+          }
+          if ok {
+            callers.entry(callee).or_default().push(def_id);
+          }
         }
         if !ok && is_const.remove(&def_id) {
           queue.push(def_id);
@@ -205,9 +233,13 @@ impl Ctors {
       }
     }
 
+    let scc_id = compute_sccs(def_count, &emitted_structs, &eager_adj);
+
     Self {
       const_structs: is_const,
       first_non_const,
+      new_params,
+      scc_id,
     }
   }
 
@@ -219,6 +251,33 @@ impl Ctors {
   /// The first field whose default made `def`'s `new` non-`const`, if any.
   pub(crate) fn first_non_const(&self, def: DefId) -> Option<MemberId> {
     self.first_non_const.get(&def).copied()
+  }
+
+  /// The precomputed ordered `new(...)` parameter `MemberId`s of `def`.
+  pub(crate) fn new_params(&self, def: DefId) -> &[MemberId] {
+    self
+      .new_params
+      .get(def.get() as usize)
+      .map_or(&[], Vec::as_slice)
+  }
+
+  /// Whether calling `callee::new` while initializing `caller::new` participates in a recursive
+  /// constructor cycle (self-call or mutual SCC in the eager `new` call graph).
+  pub(crate) fn is_cyclic_call(&self, caller: DefId, callee: DefId) -> bool {
+    if caller == callee {
+      return true;
+    }
+    let c = self
+      .scc_id
+      .get(caller.get() as usize)
+      .copied()
+      .unwrap_or(u32::MAX);
+    let t = self
+      .scc_id
+      .get(callee.get() as usize)
+      .copied()
+      .unwrap_or(u32::MAX);
+    c != u32::MAX && c == t
   }
 }
 
@@ -302,160 +361,328 @@ fn schema_default_text(model: &Model, value_id: ValueId) -> String {
   }
 }
 
-/// Analyzes whether lowering `value_id` at `rt` is intrinsically `const` (assuming any called
-/// `other::new` is `const`), recording every `other::new` it directly calls without descending
-/// into filled entries `new` already starts at the schema default.
-///
-/// Uses an explicit work stack so arbitrarily deep overridden `@rust(default:)` chains stay in
-/// constant call-stack depth.
-fn analyze_value_const(
+/// Explicit work-stack item for iterative field-default analysis using cursor frames for
+/// collections so wide nullable literals stay O(depth) in stack space and O(1) in recipe clones.
+enum ScanTask {
+  Value(ValueId, Arc<Lower>),
+  List {
+    list_id: ValueId,
+    elem: Arc<Lower>,
+    next_idx: usize,
+    len: usize,
+  },
+  Map {
+    map_id: ValueId,
+    key: Arc<Lower>,
+    val: Arc<Lower>,
+    next_idx: usize,
+    len: usize,
+  },
+  Set {
+    set_id: ValueId,
+    member: Arc<Lower>,
+    next_idx: usize,
+    len: usize,
+  },
+}
+
+/// Analyzes a field default's intrinsic `const`ness while collecting every eager `other::new` call
+/// emitted during lowering (including through `Box`, non-empty collections, `@oneOf`, and non-const
+/// builders), never descending into filled entries `new` already starts at the schema default.
+fn analyze_field_default(
   env: &ConstEnv<'_>,
   value_id: ValueId,
   rt: &RustType,
   called_news: &mut Vec<DefId>,
 ) -> bool {
-  let root = match rt.lower() {
-    Some(recipe) => recipe.clone(),
+  let root = match rt.lower_arc() {
+    Some(recipe) => recipe,
     None => opaque_recipe(rt),
   };
-  let mut work: Vec<(ValueId, Lower)> = vec![(value_id, root)];
+  let mut const_ok = true;
+  let mut work: Vec<ScanTask> = vec![ScanTask::Value(value_id, root)];
 
-  while let Some((val_id, recipe)) = work.pop() {
-    let value = env.model.value(val_id);
-    match recipe {
-      Lower::Option(_, inner) => {
-        if !is_null_value(value.kind()) {
-          work.push((val_id, *inner));
+  while let Some(task) = work.pop() {
+    match task {
+      ScanTask::List {
+        list_id,
+        elem,
+        next_idx,
+        len,
+      } => {
+        if next_idx < len
+          && let ValueKind::List(items) = env.model.value(list_id).kind()
+        {
+          let item_id = items[next_idx];
+          let item_recipe = Arc::clone(&elem);
+          work.push(ScanTask::List {
+            list_id,
+            elem,
+            next_idx: next_idx + 1,
+            len,
+          });
+          work.push(ScanTask::Value(item_id, item_recipe));
         }
       }
-      Lower::Box(_) => return false,
-      Lower::Vec(_, _) => {
-        if !matches!(value.kind(), ValueKind::List(items) if items.is_empty()) {
-          return false;
+      ScanTask::Map {
+        map_id,
+        key,
+        val,
+        next_idx,
+        len,
+      } => {
+        if next_idx < len
+          && let ValueKind::Map(entries) = env.model.value(map_id).kind()
+        {
+          let (k_id, v_id) = entries[next_idx];
+          let k_recipe = Arc::clone(&key);
+          let v_recipe = Arc::clone(&val);
+          work.push(ScanTask::Map {
+            map_id,
+            key,
+            val,
+            next_idx: next_idx + 1,
+            len,
+          });
+          work.push(ScanTask::Value(v_id, v_recipe));
+          work.push(ScanTask::Value(k_id, k_recipe));
         }
       }
-      Lower::Leaf(leaf) => match leaf {
-        Leaf::Bool
-        | Leaf::Char
-        | Leaf::Int { .. }
-        | Leaf::Float(_)
-        | Leaf::NonZero { .. }
-        | Leaf::String
-        | Leaf::Id
-        | Leaf::Bytes => {}
-        Leaf::Map { kind, .. } => {
-          if kind != MapKind::BTree
-            || !matches!(value.kind(), ValueKind::Map(entries) if entries.is_empty())
-          {
-            return false;
-          }
+      ScanTask::Set {
+        set_id,
+        member,
+        next_idx,
+        len,
+      } => {
+        if next_idx < len
+          && let ValueKind::Set(items) = env.model.value(set_id).kind()
+        {
+          let item_id = items[next_idx];
+          let item_recipe = Arc::clone(&member);
+          work.push(ScanTask::Set {
+            set_id,
+            member,
+            next_idx: next_idx + 1,
+            len,
+          });
+          work.push(ScanTask::Value(item_id, item_recipe));
         }
-        Leaf::Set { kind, .. } => {
-          if kind != SetKind::BTree
-            || !matches!(value.kind(), ValueKind::Set(items) if items.is_empty())
-          {
-            return false;
-          }
-        }
-        Leaf::Param { .. } => return false,
-        Leaf::ExternGeneric {
-          key, collection, ..
-        } => match collection {
-          Some(Collection::Map)
-            if facts::std_map_kind(&key) == Some(MapKind::BTree)
-              && matches!(value.kind(), ValueKind::Map(entries) if entries.is_empty()) => {}
-          Some(Collection::Set)
-            if facts::std_set_kind(&key) == Some(SetKind::BTree)
-              && matches!(value.kind(), ValueKind::Set(items) if items.is_empty()) => {}
-          _ => return false,
-        },
-        Leaf::Routed { key, .. } => {
-          if routed_primitive(&key).is_some() {
-            continue;
-          }
-          if let Some(info) = env.facts.get(&key)
-            && info.literal().is_some()
-            && routed_literal_text(env.model, value.kind()).is_some()
-          {
-            if !info.is_literal_const() {
-              return false;
-            }
-          } else {
-            return false;
-          }
-        }
-        Leaf::Generated { def, args, arg_tys } => match value.kind() {
-          ValueKind::Enum(_) => {}
-          ValueKind::Object(entries) => {
-            let target = env.model.def(def);
-            if base::is_one_of(env.model, env.sources, target) {
-              let [entry] = entries else {
-                return false;
-              };
-              let Some(field_rt) = env.field_types.get(&entry.field()) else {
-                return false;
-              };
-              let sub = match field_rt.lower() {
-                Some(base_recipe) => substitute_lower(env.names, base_recipe, def, &args, &arg_tys),
-                None => opaque_recipe(field_rt),
-              };
-              work.push((entry.value(), sub));
-            } else if !enqueue_object_const(
-              env,
-              def,
-              &args,
-              &arg_tys,
-              entries,
-              called_news,
-              &mut work,
-            ) {
-              return false;
+      }
+      ScanTask::Value(val_id, recipe) => {
+        let value = env.model.value(val_id);
+        match recipe.as_ref() {
+          Lower::Option(_, inner) => {
+            if !is_null_value(value.kind()) {
+              work.push(ScanTask::Value(val_id, Arc::clone(inner)));
             }
           }
-          _ => return false,
-        },
-      },
+          Lower::Box(inner) => {
+            const_ok = false;
+            work.push(ScanTask::Value(val_id, Arc::clone(inner)));
+          }
+          Lower::Vec(_, elem) => match value.kind() {
+            ValueKind::List(items) if items.is_empty() => {}
+            ValueKind::List(items) => {
+              const_ok = false;
+              work.push(ScanTask::List {
+                list_id: val_id,
+                elem: Arc::clone(elem),
+                next_idx: 0,
+                len: items.len(),
+              });
+            }
+            _ => const_ok = false,
+          },
+          Lower::Leaf(leaf) => match leaf {
+            Leaf::Bool
+            | Leaf::Char
+            | Leaf::Int { .. }
+            | Leaf::Float(_)
+            | Leaf::NonZero { .. }
+            | Leaf::String
+            | Leaf::Id
+            | Leaf::Bytes => {}
+            Leaf::Map {
+              kind,
+              key,
+              value: val_lower,
+              ..
+            } => match value.kind() {
+              ValueKind::Map(entries) if entries.is_empty() => {
+                if *kind != MapKind::BTree {
+                  const_ok = false;
+                }
+              }
+              ValueKind::Map(entries) => {
+                const_ok = false;
+                work.push(ScanTask::Map {
+                  map_id: val_id,
+                  key: Arc::clone(key),
+                  val: Arc::clone(val_lower),
+                  next_idx: 0,
+                  len: entries.len(),
+                });
+              }
+              _ => const_ok = false,
+            },
+            Leaf::Set { kind, member, .. } => match value.kind() {
+              ValueKind::Set(items) if items.is_empty() => {
+                if *kind != SetKind::BTree {
+                  const_ok = false;
+                }
+              }
+              ValueKind::Set(items) => {
+                const_ok = false;
+                work.push(ScanTask::Set {
+                  set_id: val_id,
+                  member: Arc::clone(member),
+                  next_idx: 0,
+                  len: items.len(),
+                });
+              }
+              _ => const_ok = false,
+            },
+            Leaf::Param { .. } => const_ok = false,
+            Leaf::ExternGeneric {
+              key,
+              collection,
+              args,
+              ..
+            } => match (collection, args.as_slice(), value.kind()) {
+              (Some(Collection::Map), [key_lower, val_lower], ValueKind::Map(entries)) => {
+                if entries.is_empty() {
+                  if facts::std_map_kind(key) != Some(MapKind::BTree) {
+                    const_ok = false;
+                  }
+                } else {
+                  const_ok = false;
+                  work.push(ScanTask::Map {
+                    map_id: val_id,
+                    key: Arc::clone(key_lower),
+                    val: Arc::clone(val_lower),
+                    next_idx: 0,
+                    len: entries.len(),
+                  });
+                }
+              }
+              (Some(Collection::Set), [member], ValueKind::Set(items)) => {
+                if items.is_empty() {
+                  if facts::std_set_kind(key) != Some(SetKind::BTree) {
+                    const_ok = false;
+                  }
+                } else {
+                  const_ok = false;
+                  work.push(ScanTask::Set {
+                    set_id: val_id,
+                    member: Arc::clone(member),
+                    next_idx: 0,
+                    len: items.len(),
+                  });
+                }
+              }
+              _ => const_ok = false,
+            },
+            Leaf::Routed { key, .. } => {
+              if routed_primitive(key).is_none() {
+                let literal_const = env
+                  .facts
+                  .get(key)
+                  .filter(|info| {
+                    info.literal().is_some()
+                      && routed_literal_text(env.model, value.kind()).is_some()
+                  })
+                  .is_some_and(crate::TypeInfo::is_literal_const);
+                if !literal_const {
+                  const_ok = false;
+                }
+              }
+            }
+            Leaf::Generated { def, args, arg_tys } => match value.kind() {
+              ValueKind::Enum(_) => {}
+              ValueKind::Object(entries) => {
+                let target = env.model.def(*def);
+                if base::is_one_of(env.model, env.sources, target) {
+                  if let [entry] = entries
+                    && let Some(field_rt) = env.field_types.get(&entry.field())
+                  {
+                    let sub = match field_rt.lower_arc() {
+                      Some(base_recipe) => {
+                        substitute_lower(env.names, &base_recipe, *def, args, arg_tys)
+                      }
+                      None => opaque_recipe(field_rt),
+                    };
+                    work.push(ScanTask::Value(entry.value(), sub));
+                  } else {
+                    const_ok = false;
+                  }
+                } else {
+                  enqueue_object(
+                    env,
+                    *def,
+                    args,
+                    arg_tys,
+                    entries,
+                    called_news,
+                    &mut work,
+                    &mut const_ok,
+                  );
+                }
+              }
+              _ => const_ok = false,
+            },
+          },
+        }
+      }
     }
   }
 
-  true
+  const_ok
 }
 
-fn enqueue_object_const(
+#[allow(
+  clippy::too_many_arguments,
+  reason = "passes analysis environment, instantiated generic arguments, object entries, and outputs"
+)]
+fn enqueue_object(
   env: &ConstEnv<'_>,
   def_id: DefId,
-  args: &[Lower],
+  args: &[Arc<Lower>],
   arg_tys: &[Type],
   entries: &[ObjectEntry],
   called_news: &mut Vec<DefId>,
-  work: &mut Vec<(ValueId, Lower)>,
-) -> bool {
+  work: &mut Vec<ScanTask>,
+  const_ok: &mut bool,
+) {
   called_news.push(def_id);
-  let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();
-  for &entry in entries {
-    by_field.insert(entry.field(), entry);
-  }
+  let params = env
+    .new_params
+    .get(def_id.get() as usize)
+    .map_or(&[][..], Vec::as_slice);
 
-  for field_id in env.model.def(def_id).input_fields() {
-    if !is_new_param(env.model, env.rust_attrs, field_id) {
-      continue;
+  if !params.is_empty() {
+    let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();
+    for &entry in entries {
+      by_field.insert(entry.field(), entry);
     }
-    let Some(field_rt) = env.field_types.get(&field_id) else {
-      return false;
-    };
-    let recipe = match field_rt.lower() {
-      Some(base_recipe) => substitute_lower(env.names, base_recipe, def_id, args, arg_tys),
-      None => opaque_recipe(field_rt),
-    };
-    let Some(entry) = by_field.get(&field_id) else {
-      // Omitted bare parameters lower through the instantiated recipe: only an unboxed `Option`
-      // (`Option::None`) is `const`; any outer `Box` (`@heap`) allocates and is non-`const`.
-      if is_bare_param(env.model, field_id) && matches!(recipe, Lower::Option(_, _)) {
+    for &field_id in params {
+      let Some(field_rt) = env.field_types.get(&field_id) else {
+        *const_ok = false;
         continue;
-      }
-      return false;
-    };
-    work.push((entry.value(), recipe));
+      };
+      let recipe = match field_rt.lower_arc() {
+        Some(base_recipe) => substitute_lower(env.names, &base_recipe, def_id, args, arg_tys),
+        None => opaque_recipe(field_rt),
+      };
+      let Some(entry) = by_field.get(&field_id) else {
+        // Omitted bare parameters lower through the instantiated recipe: only an unboxed `Option`
+        // (`Option::None`) is `const`; any outer `Box` (`@heap`) allocates and is non-`const`.
+        if !(is_bare_param(env.model, field_id) && matches!(recipe.as_ref(), Lower::Option(_, _))) {
+          *const_ok = false;
+        }
+        continue;
+      };
+      work.push(ScanTask::Value(entry.value(), recipe));
+    }
   }
 
   for &entry in entries {
@@ -469,32 +696,98 @@ fn enqueue_object_const(
       continue;
     }
     let Some(plan) = env.claims.plan(field_id) else {
-      return false;
+      *const_ok = false;
+      continue;
     };
     let Some(field_rt) = env.field_types.get(&field_id) else {
-      return false;
+      *const_ok = false;
+      continue;
     };
     if is_null_value(env.model.value(entry.value()).kind()) {
       if !plan.is_const(Family::MaybeWith) {
-        return false;
+        *const_ok = false;
       }
     } else {
       if !plan.is_const(Family::With) {
-        return false;
+        *const_ok = false;
       }
-      let recipe = match field_rt.lower() {
-        Some(base_recipe) => substitute_lower(env.names, base_recipe, def_id, args, arg_tys),
+      let recipe = match field_rt.lower_arc() {
+        Some(base_recipe) => substitute_lower(env.names, &base_recipe, def_id, args, arg_tys),
         None => opaque_recipe(field_rt),
       };
-      let unwrapped = match recipe {
-        Lower::Option(_, inner) => *inner,
-        other => other,
+      let unwrapped = match recipe.as_ref() {
+        Lower::Option(_, inner) => Arc::clone(inner),
+        _ => Arc::clone(&recipe),
       };
-      work.push((entry.value(), unwrapped));
+      work.push(ScanTask::Value(entry.value(), unwrapped));
+    }
+  }
+}
+
+/// Computes Tarjan strongly connected components iteratively in O(V + E) and constant call-stack
+/// depth over the eager constructor call graph.
+fn compute_sccs(def_count: usize, nodes: &[DefId], adj: &[Vec<DefId>]) -> Vec<u32> {
+  const UNVISITED: u32 = u32::MAX;
+  let mut index_of = vec![UNVISITED; def_count];
+  let mut lowlink = vec![0u32; def_count];
+  let mut on_stack = vec![false; def_count];
+  let mut tarjan_stack: Vec<usize> = Vec::new();
+  let mut scc_id = vec![UNVISITED; def_count];
+  let mut next_index = 0u32;
+  let mut next_scc = 0u32;
+  let mut dfs: Vec<(usize, usize)> = Vec::new();
+
+  for &start_def in nodes {
+    let start = start_def.get() as usize;
+    if index_of[start] != UNVISITED {
+      continue;
+    }
+    index_of[start] = next_index;
+    lowlink[start] = next_index;
+    next_index += 1;
+    tarjan_stack.push(start);
+    on_stack[start] = true;
+    dfs.push((start, 0));
+
+    while let Some((v, edge_idx)) = dfs.last().copied() {
+      let edges = &adj[v];
+      if edge_idx < edges.len() {
+        dfs.last_mut().expect("non-empty DFS stack").1 = edge_idx + 1;
+        let w = edges[edge_idx].get() as usize;
+        if w >= def_count {
+          continue;
+        }
+        if index_of[w] == UNVISITED {
+          index_of[w] = next_index;
+          lowlink[w] = next_index;
+          next_index += 1;
+          tarjan_stack.push(w);
+          on_stack[w] = true;
+          dfs.push((w, 0));
+        } else if on_stack[w] {
+          lowlink[v] = lowlink[v].min(index_of[w]);
+        }
+      } else {
+        if lowlink[v] == index_of[v] {
+          let id = next_scc;
+          next_scc += 1;
+          while let Some(member) = tarjan_stack.pop() {
+            on_stack[member] = false;
+            scc_id[member] = id;
+            if member == v {
+              break;
+            }
+          }
+        }
+        dfs.pop();
+        if let Some(&(parent, _)) = dfs.last() {
+          lowlink[parent] = lowlink[parent].min(lowlink[v]);
+        }
+      }
     }
   }
 
-  true
+  scc_id
 }
 
 /// Whether a field has a nullable (`Option`) shape (and is not a bare type parameter).

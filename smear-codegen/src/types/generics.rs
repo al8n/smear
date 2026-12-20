@@ -13,7 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, SourceMap, TyId, TyKind};
 use syn::{
-  GenericParam, Generics as SynGenerics, Ident, Type, TypeParam, TypeParamBound, parse_quote,
+  GenericParam, Generics as SynGenerics, Ident, Path, Type, TypeParam, TypeParamBound,
+  ext::IdentExt,
+  parse_quote,
+  visit_mut::{self, VisitMut},
 };
 
 use crate::{
@@ -525,6 +528,7 @@ pub(crate) fn build_generics(cx: &GenCx<'_, '_>, def: Def<'_>) -> SynGenerics {
     where_clause: None,
   };
 
+  let mut earlier_params: BTreeSet<String> = BTreeSet::new();
   for (param, &emit_default) in params_list.iter().zip(emit_flags.iter()) {
     let Some(ident) = cx.tables().names().type_param(def.id(), param.index()) else {
       continue;
@@ -537,10 +541,20 @@ pub(crate) fn build_generics(cx: &GenCx<'_, '_>, def: Def<'_>) -> SynGenerics {
     let default = if emit_default {
       cx.tables()
         .param_default(def.id(), param.index())
-        .map(|rt| rt.ty().clone())
+        .map(|rt| {
+          let mut ty = rt.ty().clone();
+          QualifyDefaultProjections {
+            param_names: &earlier_params,
+            vitrina_path: &vitrina_path,
+            scope_path: &scope_path,
+          }
+          .visit_type_mut(&mut ty);
+          ty
+        })
     } else {
       None
     };
+    earlier_params.insert(ident.unraw().to_string());
     let tp = TypeParam {
       attrs: Vec::new(),
       ident: ident.clone(),
@@ -556,6 +570,41 @@ pub(crate) fn build_generics(cx: &GenCx<'_, '_>, def: Def<'_>) -> SynGenerics {
   }
 
   generics
+}
+
+/// Rewrites shorthand `T::NonNull` projections recursively inside emitted generic parameter
+/// defaults to `<T as #vitrina_path::Nullness<#scope_path>>::NonNull`, which rustc requires in
+/// generic default positions (E0220).
+struct QualifyDefaultProjections<'a> {
+  param_names: &'a BTreeSet<String>,
+  vitrina_path: &'a Path,
+  scope_path: &'a Path,
+}
+
+impl VisitMut for QualifyDefaultProjections<'_> {
+  fn visit_type_mut(&mut self, ty: &mut Type) {
+    if let Type::Path(tp) = ty
+      && tp.qself.is_none()
+      && tp.path.leading_colon.is_none()
+      && tp.path.segments.len() == 2
+    {
+      let first = &tp.path.segments[0];
+      let second = &tp.path.segments[1];
+      if first.arguments.is_none()
+        && second.ident == "NonNull"
+        && second.arguments.is_none()
+        && self.param_names.contains(&first.ident.unraw().to_string())
+      {
+        let param_ident = &first.ident;
+        let vitrina = self.vitrina_path;
+        let scope = self.scope_path;
+        let replacement: Type = parse_quote!(<#param_ident as #vitrina::Nullness<#scope>>::NonNull);
+        *ty = replacement;
+        return;
+      }
+    }
+    visit_mut::visit_type_mut(self, ty);
+  }
 }
 
 /// Builds the `__phantom` marker field for a generic struct (design §5.4, T2):

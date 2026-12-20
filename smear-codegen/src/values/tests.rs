@@ -1,10 +1,10 @@
 use quote::ToTokens;
-use smear_compiler::graphqlx::{DefId, MemberId, Model, Namespace, schema};
+use smear_compiler::graphqlx::{Def, DefId, MemberId, Model, Namespace, schema};
 use syn::{Expr, ImplItem, Item, parse_quote};
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Position, RustType,
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Position, RustType,
   test_support::{analyze, analyze_with_base, generate, generate_with, walk},
 };
 
@@ -727,4 +727,150 @@ fn hoisting_preserves_left_to_right_evaluation_order_for_args_and_receivers() {
     ),
     "builder receiver must be hoisted before later deep builder argument: {text}"
   );
+}
+
+#[test]
+fn cyclic_constructor_defaults_are_rejected_while_acyclic_and_broken_cycles_succeed() {
+  let options = waive_query_root();
+
+  for (label, schema_text) in [
+    (
+      "direct boxed self-cycle",
+      "input Node { child: Node = { child: null } }\n",
+    ),
+    (
+      "direct list self-cycle",
+      "input Node { children: [Node!]! = [{ children: [] }] }\n",
+    ),
+    (
+      "direct map self-cycle",
+      "input Node { m: BTreeMap<String, Node!>! = map!{ \"k\" => { m: map!{} } } }\n",
+    ),
+    (
+      "self-cycle through @oneOf",
+      "input Choice @oneOf { node: Node }\n\
+       input Node { c: Choice = { node: { c: null } } }\n",
+    ),
+    (
+      "mutual two-struct cycle",
+      "input A { b: B = { a: null } }\n\
+       input B { a: A = { b: null } }\n",
+    ),
+    (
+      "nested indirect cycle",
+      "input A { x: B = { c: { a: null } } }\n\
+       input B { c: C = null }\n\
+       input C { a: A = { x: null } }\n",
+    ),
+  ] {
+    let analysis = analyze(&[("schema.graphqlx", schema_text)]);
+    assert!(analysis.is_ok(), "{label}: {:#?}", analysis.diagnostics());
+    let output = generate(&analysis, &options);
+    assert!(output.file().is_none(), "{label} must fail generation");
+    assert!(
+      output
+        .diagnostics()
+        .iter()
+        .any(|d| d.code() == DiagnosticKind::UnloweredValue.code()),
+      "{label} must report unlowered-value, got {:#?}",
+      output.diagnostics()
+    );
+  }
+
+  // Acyclic defaults on recursive types and cycles broken by `@rust(default:)` succeed.
+  let acyclic = generate_text(
+    "use ^::codegen::rust\n\
+     input Node { child: Node = null  children: [Node!]! = [] }\n\
+     input A { b: B = { c: { a: null } } }\n\
+     input B { c: C = null }\n\
+     input C { a: A = null }\n\
+     input BrokenA { b: BrokenB = { a: null } @rust(default: \"::core::option::Option::None\") }\n\
+     input BrokenB { a: BrokenA = { b: null } }\n",
+    &options,
+  );
+  syn::parse_file(&acyclic).expect("valid Rust");
+}
+
+#[test]
+fn wide_deeply_typed_nullable_collections_lower_without_recipe_amplification() {
+  const DEPTH: usize = 15;
+  const LIST_WIDTH: usize = 2_000;
+  const MAP_WIDTH: usize = 500;
+
+  let mut nested_ty = String::from("Int");
+  for _ in 0..DEPTH {
+    nested_ty = format!("[{nested_ty}]");
+  }
+  let mut list_lit = String::from("[");
+  for i in 0..LIST_WIDTH {
+    if i > 0 {
+      list_lit.push_str(", ");
+    }
+    list_lit.push_str("null");
+  }
+  list_lit.push(']');
+
+  let mut map_lit = String::from("map!{");
+  for i in 0..MAP_WIDTH {
+    if i > 0 {
+      map_lit.push_str(", ");
+    }
+    map_lit.push_str(&format!("\"k{i}\" => null"));
+  }
+  map_lit.push('}');
+
+  let schema = format!(
+    "input Wide {{\n\
+       xs: {nested_ty}! = {list_lit}\n\
+       m: BTreeMap<String, {nested_ty}>! = {map_lit}\n\
+     }}\n"
+  );
+  let text = generate_text(&schema, &waive_query_root());
+  syn::parse_file(&text).expect("valid Rust");
+}
+
+struct OnlyHolder(CodegenOptions);
+
+impl Generator for OnlyHolder {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn input_object(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    if def.name() == "Holder" {
+      cx.default_input_object(self, def)
+    } else {
+      Items::new()
+    }
+  }
+}
+
+#[test]
+fn sparse_object_literals_reuse_cached_new_params() {
+  const FIELDS: usize = 500;
+  const OBJECTS: usize = 1_000;
+
+  let mut schema = String::from("input Sparse {\n");
+  for i in 0..FIELDS {
+    schema.push_str(&format!("  f{i}: Int\n"));
+  }
+  schema.push_str("}\ninput Holder {\n  items: [Sparse!]! = [");
+  for i in 0..OBJECTS {
+    if i > 0 {
+      schema.push_str(", ");
+    }
+    schema.push_str("{}");
+  }
+  schema.push_str("]\n}\n");
+
+  let analysis = analyze(&[("schema.graphqlx", &schema)]);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let output = generate_with(&OnlyHolder(waive_query_root()), &analysis);
+  let text = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  syn::parse_file(text).expect("valid Rust");
+  assert!(text.contains("super::app::Sparse::new()"), "{text}");
 }

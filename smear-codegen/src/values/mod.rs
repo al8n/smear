@@ -1,7 +1,7 @@
 //! Lowering schema values and defaults to Rust expressions (design §8.2, §8.3; plan §1 rows 15,
 //! 20, 21; PG4, PG6, PG8).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
@@ -51,24 +51,29 @@ pub(crate) struct Lowered {
 ///
 /// Reports `smear::codegen::unlowered-value`, `smear::codegen::unresolved`, or
 /// `smear::codegen::unsupported` and returns `None` when the value has no Rust expression.
-pub(crate) fn lower(cx: &mut GenCx<'_, '_>, value_id: ValueId, at: &RustType) -> Option<Lowered> {
-  let root = match at.lower() {
-    Some(recipe) => recipe.clone(),
+pub(crate) fn lower(
+  cx: &mut GenCx<'_, '_>,
+  owner_def: DefId,
+  value_id: ValueId,
+  at: &RustType,
+) -> Option<Lowered> {
+  let root = match at.lower_arc() {
+    Some(recipe) => recipe,
     None => {
       // PG6: an override type built with `RustType::new` or replaced via `set_ty` lowers as a
       // route's type, with `null` and `Some` following its `Shape`.
       opaque_recipe(at)
     }
   };
-  lower_iterative(cx, value_id, root)
+  lower_iterative(cx, owner_def, value_id, root)
 }
 
 /// Synthesizes the lowering recipe for an opaque `RustType` (`lower == None`, plan §1 row 15).
-pub(crate) fn opaque_recipe(at: &RustType) -> Lower {
-  match at.shape() {
+pub(crate) fn opaque_recipe(at: &RustType) -> Arc<Lower> {
+  Arc::new(match at.shape() {
     Shape::Option { inner } => Lower::Option(
       Box::new(inner.clone()),
-      Box::new(Lower::Leaf(Leaf::Routed {
+      Arc::new(Lower::Leaf(Leaf::Routed {
         key: canonical(inner),
         ty: Box::new(inner.clone()),
       })),
@@ -77,7 +82,7 @@ pub(crate) fn opaque_recipe(at: &RustType) -> Lower {
       key: canonical(at.ty()),
       ty: Box::new(at.ty().clone()),
     }),
-  }
+  })
 }
 
 /// Whether `kind` is `null`, either coerced (`ValueKind::Null`) or kept as written inside a
@@ -88,21 +93,21 @@ pub(crate) fn is_null_value(kind: ValueKind<'_>) -> bool {
 }
 
 /// Substitutes instantiated generic arguments `(args, arg_tys)` of `owner` into a field's `Lower`
-/// recipe (design §8.2, CG2).
+/// recipe (design §8.2, CG2), sharing the recipe in O(1) when no parameter substitution applies.
 pub(crate) fn substitute_lower(
   names: &Names,
-  recipe: &Lower,
+  recipe: &Arc<Lower>,
   owner: DefId,
-  args: &[Lower],
+  args: &[Arc<Lower>],
   arg_tys: &[Type],
-) -> Lower {
-  if args.is_empty() {
-    return recipe.clone();
+) -> Arc<Lower> {
+  if args.is_empty() || !recipe.mentions_param() {
+    return Arc::clone(recipe);
   }
   let mut bindings: Vec<(String, Type, Type)> = Vec::with_capacity(args.len());
   for (idx, (arg_lower, arg_ty)) in args.iter().zip(arg_tys.iter()).enumerate() {
     if let Some(ident) = names.type_param(owner, idx as u32) {
-      let non_null_ty = match arg_lower {
+      let non_null_ty = match arg_lower.as_ref() {
         Lower::Option(inner_ty, _) => (**inner_ty).clone(),
         _ => arg_ty.clone(),
       };
@@ -113,23 +118,23 @@ pub(crate) fn substitute_lower(
 }
 
 fn substitute_lower_inner(
-  recipe: &Lower,
+  recipe: &Arc<Lower>,
   owner: DefId,
-  args: &[Lower],
+  args: &[Arc<Lower>],
   bindings: &[(String, Type, Type)],
-) -> Lower {
-  match recipe {
-    Lower::Option(ty, inner) => Lower::Option(
+) -> Arc<Lower> {
+  match recipe.as_ref() {
+    Lower::Option(ty, inner) => Arc::new(Lower::Option(
       Box::new(substitute_type(ty, bindings)),
-      Box::new(substitute_lower_inner(inner, owner, args, bindings)),
-    ),
-    Lower::Box(inner) => Lower::Box(Box::new(substitute_lower_inner(
+      substitute_lower_inner(inner, owner, args, bindings),
+    )),
+    Lower::Box(inner) => Arc::new(Lower::Box(substitute_lower_inner(
       inner, owner, args, bindings,
     ))),
-    Lower::Vec(ty, elem) => Lower::Vec(
+    Lower::Vec(ty, elem) => Arc::new(Lower::Vec(
       Box::new(substitute_type(ty, bindings)),
-      Box::new(substitute_lower_inner(elem, owner, args, bindings)),
-    ),
+      substitute_lower_inner(elem, owner, args, bindings),
+    )),
     Lower::Leaf(leaf) => match leaf {
       Leaf::Param {
         def,
@@ -137,24 +142,20 @@ fn substitute_lower_inner(
         non_null,
       } if *def == owner => {
         let Some(arg) = args.get(*index as usize) else {
-          return recipe.clone();
+          return Arc::clone(recipe);
         };
         if *non_null {
-          match arg {
-            Lower::Option(_, inner) => (**inner).clone(),
-            Lower::Leaf(Leaf::Param {
-              def,
-              index,
-              non_null: _,
-            }) => Lower::Leaf(Leaf::Param {
+          match arg.as_ref() {
+            Lower::Option(_, inner) => Arc::clone(inner),
+            Lower::Leaf(Leaf::Param { def, index, .. }) => Arc::new(Lower::Leaf(Leaf::Param {
               def: *def,
               index: *index,
               non_null: true,
-            }),
-            other => other.clone(),
+            })),
+            _ => Arc::clone(arg),
           }
         } else {
-          arg.clone()
+          Arc::clone(arg)
         }
       }
       Leaf::Map {
@@ -163,27 +164,27 @@ fn substitute_lower_inner(
         value,
         key_ty,
         value_ty,
-      } => Lower::Leaf(Leaf::Map {
+      } => Arc::new(Lower::Leaf(Leaf::Map {
         kind: *kind,
-        key: Box::new(substitute_lower_inner(key, owner, args, bindings)),
-        value: Box::new(substitute_lower_inner(value, owner, args, bindings)),
+        key: substitute_lower_inner(key, owner, args, bindings),
+        value: substitute_lower_inner(value, owner, args, bindings),
         key_ty: Box::new(substitute_type(key_ty, bindings)),
         value_ty: Box::new(substitute_type(value_ty, bindings)),
-      }),
+      })),
       Leaf::Set {
         kind,
         member,
         member_ty,
-      } => Lower::Leaf(Leaf::Set {
+      } => Arc::new(Lower::Leaf(Leaf::Set {
         kind: *kind,
-        member: Box::new(substitute_lower_inner(member, owner, args, bindings)),
+        member: substitute_lower_inner(member, owner, args, bindings),
         member_ty: Box::new(substitute_type(member_ty, bindings)),
-      }),
+      })),
       Leaf::Generated {
         def,
         args: nested_args,
         arg_tys: nested_tys,
-      } => Lower::Leaf(Leaf::Generated {
+      } => Arc::new(Lower::Leaf(Leaf::Generated {
         def: *def,
         args: nested_args
           .iter()
@@ -193,7 +194,7 @@ fn substitute_lower_inner(
           .iter()
           .map(|t| substitute_type(t, bindings))
           .collect(),
-      }),
+      })),
       Leaf::ExternGeneric {
         def,
         key,
@@ -201,7 +202,7 @@ fn substitute_lower_inner(
         holds_args,
         args: nested_args,
         arg_tys: nested_tys,
-      } => Lower::Leaf(Leaf::ExternGeneric {
+      } => Arc::new(Lower::Leaf(Leaf::ExternGeneric {
         def: *def,
         key: key.clone(),
         collection: *collection,
@@ -214,8 +215,8 @@ fn substitute_lower_inner(
           .iter()
           .map(|t| substitute_type(t, bindings))
           .collect(),
-      }),
-      _ => recipe.clone(),
+      })),
+      _ => Arc::clone(recipe),
     },
   }
 }
@@ -534,27 +535,43 @@ struct CallNewTask {
 enum Task {
   Lower {
     value_id: ValueId,
-    recipe: Lower,
+    recipe: Arc<Lower>,
   },
   /// Lowers an omitted bare-parameter field through its instantiated `Lower` recipe (preserving
   /// outer `Box` wrappers from `@heap` around `Option::None`).
   LowerOmittedNull {
     value_id: ValueId,
-    recipe: Lower,
+    recipe: Arc<Lower>,
   },
   WrapSome,
   WrapBox {
     box_path: Path,
   },
-  BuildVec {
+  /// Cursor over a non-empty list literal: lowers one element at a time using the shared
+  /// `elem_recipe`, then assembles `vec![…]` once `next_idx == len`.
+  VecNext {
+    list_id: ValueId,
     vec_macro: Path,
-    count: usize,
+    elem_recipe: Arc<Lower>,
+    next_idx: usize,
+    len: usize,
   },
-  BuildMap {
-    count: usize,
+  /// Cursor over a non-empty map literal: lowers one `(key, value)` pair at a time using shared
+  /// recipes, then assembles `FromIterator::from_iter([…])` once `next_idx == len`.
+  MapNext {
+    map_id: ValueId,
+    key_recipe: Arc<Lower>,
+    val_recipe: Arc<Lower>,
+    next_idx: usize,
+    len: usize,
   },
-  BuildSet {
-    count: usize,
+  /// Cursor over a non-empty set literal: lowers one member at a time using the shared
+  /// `member_recipe`, then assembles `FromIterator::from_iter([…])` once `next_idx == len`.
+  SetNext {
+    set_id: ValueId,
+    member_recipe: Arc<Lower>,
+    next_idx: usize,
+    len: usize,
   },
   BuildOneOf {
     enum_path: Path,
@@ -569,8 +586,9 @@ enum Task {
 /// Lowers `value_id` against `root_recipe` iteratively using an explicit work stack.
 fn lower_iterative(
   cx: &mut GenCx<'_, '_>,
+  owner_def: DefId,
   value_id: ValueId,
-  root_recipe: Lower,
+  root_recipe: Arc<Lower>,
 ) -> Option<Lowered> {
   let mut work: Vec<Task> = vec![Task::Lower {
     value_id,
@@ -583,9 +601,9 @@ fn lower_iterative(
   while let Some(task) = work.pop() {
     match task {
       Task::Lower { value_id, recipe } => {
-        dispatch_lower(cx, value_id, recipe, &mut work, &mut results)?;
+        dispatch_lower(cx, owner_def, value_id, recipe, &mut work, &mut results)?;
       }
-      Task::LowerOmittedNull { value_id, recipe } => match recipe {
+      Task::LowerOmittedNull { value_id, recipe } => match recipe.as_ref() {
         Lower::Option(_, _) => {
           results.push(ValueResult::new(option_none_expr(), true, 0));
         }
@@ -595,10 +613,11 @@ fn lower_iterative(
             report_unsupported(cx, at, "this tree's tier has no `Box` path");
             return None;
           };
+          let inner = Arc::clone(inner);
           work.push(Task::WrapBox { box_path });
           work.push(Task::LowerOmittedNull {
             value_id,
-            recipe: *inner,
+            recipe: inner,
           });
         }
         _ => {
@@ -621,64 +640,143 @@ fn lower_iterative(
         let expr = expr_call(path, vec![child.expr]);
         results.push(ValueResult::new(expr, false, child.depth + 1));
       }
-      Task::BuildVec { vec_macro, count } => {
-        let start = results.len() - count;
-        let mut children: Vec<ValueResult> = results.drain(start..).collect();
-        flushed_len = flushed_len.min(results.len());
-        bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
-        let mut exprs = Vec::with_capacity(count);
-        let mut max_depth = 0usize;
-        for child in children {
-          max_depth = max_depth.max(child.depth);
-          exprs.push(child.expr);
+      Task::VecNext {
+        list_id,
+        vec_macro,
+        elem_recipe,
+        next_idx,
+        len,
+      } => {
+        if next_idx < len {
+          let ValueKind::List(items) = cx.model().value(list_id).kind() else {
+            unreachable!("VecNext always points to a List value");
+          };
+          let item_id = items[next_idx];
+          let item_recipe = Arc::clone(&elem_recipe);
+          work.push(Task::VecNext {
+            list_id,
+            vec_macro,
+            elem_recipe,
+            next_idx: next_idx + 1,
+            len,
+          });
+          work.push(Task::Lower {
+            value_id: item_id,
+            recipe: item_recipe,
+          });
+        } else {
+          let start = results.len() - len;
+          let mut children: Vec<ValueResult> = results.drain(start..).collect();
+          flushed_len = flushed_len.min(results.len());
+          bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
+          let mut exprs = Vec::with_capacity(len);
+          let mut max_depth = 0usize;
+          for child in children {
+            max_depth = max_depth.max(child.depth);
+            exprs.push(child.expr);
+          }
+          let expr = Expr::Macro(ExprMacro {
+            attrs: Vec::new(),
+            mac: Macro {
+              path: vec_macro,
+              bang_token: Default::default(),
+              delimiter: MacroDelimiter::Bracket(Default::default()),
+              tokens: quote::quote!(#(#exprs),*),
+            },
+          });
+          results.push(ValueResult::new(expr, false, max_depth + 1));
         }
-        let expr = Expr::Macro(ExprMacro {
-          attrs: Vec::new(),
-          mac: Macro {
-            path: vec_macro,
-            bang_token: Default::default(),
-            delimiter: MacroDelimiter::Bracket(Default::default()),
-            tokens: quote::quote!(#(#exprs),*),
-          },
-        });
-        results.push(ValueResult::new(expr, false, max_depth + 1));
       }
-      Task::BuildMap { count } => {
-        let start = results.len() - count * 2;
-        let mut children: Vec<ValueResult> = results.drain(start..).collect();
-        flushed_len = flushed_len.min(results.len());
-        bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
-        let mut iter = children.into_iter();
-        let mut pairs = Vec::with_capacity(count);
-        let mut max_depth = 0usize;
-        for _ in 0..count {
-          let k = iter.next().expect("map key");
-          let v = iter.next().expect("map value");
-          max_depth = max_depth.max(k.depth).max(v.depth);
-          pairs.push(expr_tuple(vec![k.expr, v.expr]));
+      Task::MapNext {
+        map_id,
+        key_recipe,
+        val_recipe,
+        next_idx,
+        len,
+      } => {
+        if next_idx < len {
+          let ValueKind::Map(entries) = cx.model().value(map_id).kind() else {
+            unreachable!("MapNext always points to a Map value");
+          };
+          let (k_id, v_id) = entries[next_idx];
+          let k_recipe = Arc::clone(&key_recipe);
+          let v_recipe = Arc::clone(&val_recipe);
+          work.push(Task::MapNext {
+            map_id,
+            key_recipe,
+            val_recipe,
+            next_idx: next_idx + 1,
+            len,
+          });
+          // Push value before key so key lowers first in strict left-to-right order.
+          work.push(Task::Lower {
+            value_id: v_id,
+            recipe: v_recipe,
+          });
+          work.push(Task::Lower {
+            value_id: k_id,
+            recipe: k_recipe,
+          });
+        } else {
+          let start = results.len() - len * 2;
+          let mut children: Vec<ValueResult> = results.drain(start..).collect();
+          flushed_len = flushed_len.min(results.len());
+          bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
+          let mut iter = children.into_iter();
+          let mut pairs = Vec::with_capacity(len);
+          let mut max_depth = 0usize;
+          for _ in 0..len {
+            let k = iter.next().expect("map key");
+            let v = iter.next().expect("map value");
+            max_depth = max_depth.max(k.depth).max(v.depth);
+            pairs.push(expr_tuple(vec![k.expr, v.expr]));
+          }
+          let expr = expr_call(
+            parse_quote!(::core::iter::FromIterator::from_iter),
+            vec![expr_array(pairs)],
+          );
+          results.push(ValueResult::new(expr, false, max_depth + 2));
         }
-        let expr = expr_call(
-          parse_quote!(::core::iter::FromIterator::from_iter),
-          vec![expr_array(pairs)],
-        );
-        results.push(ValueResult::new(expr, false, max_depth + 2));
       }
-      Task::BuildSet { count } => {
-        let start = results.len() - count;
-        let mut children: Vec<ValueResult> = results.drain(start..).collect();
-        flushed_len = flushed_len.min(results.len());
-        bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
-        let mut elems = Vec::with_capacity(count);
-        let mut max_depth = 0usize;
-        for child in children {
-          max_depth = max_depth.max(child.depth);
-          elems.push(child.expr);
+      Task::SetNext {
+        set_id,
+        member_recipe,
+        next_idx,
+        len,
+      } => {
+        if next_idx < len {
+          let ValueKind::Set(items) = cx.model().value(set_id).kind() else {
+            unreachable!("SetNext always points to a Set value");
+          };
+          let item_id = items[next_idx];
+          let item_recipe = Arc::clone(&member_recipe);
+          work.push(Task::SetNext {
+            set_id,
+            member_recipe,
+            next_idx: next_idx + 1,
+            len,
+          });
+          work.push(Task::Lower {
+            value_id: item_id,
+            recipe: item_recipe,
+          });
+        } else {
+          let start = results.len() - len;
+          let mut children: Vec<ValueResult> = results.drain(start..).collect();
+          flushed_len = flushed_len.min(results.len());
+          bound_ordered_slice(&mut hoist, &mut results, &mut flushed_len, &mut children);
+          let mut elems = Vec::with_capacity(len);
+          let mut max_depth = 0usize;
+          for child in children {
+            max_depth = max_depth.max(child.depth);
+            elems.push(child.expr);
+          }
+          let expr = expr_call(
+            parse_quote!(::core::iter::FromIterator::from_iter),
+            vec![expr_array(elems)],
+          );
+          results.push(ValueResult::new(expr, false, max_depth + 2));
         }
-        let expr = expr_call(
-          parse_quote!(::core::iter::FromIterator::from_iter),
-          vec![expr_array(elems)],
-        );
-        results.push(ValueResult::new(expr, false, max_depth + 2));
       }
       Task::BuildOneOf {
         enum_path,
@@ -805,8 +903,9 @@ fn lower_iterative(
 /// Dispatches one `Task::Lower` step onto `work` or pushes an immediate leaf result onto `results`.
 fn dispatch_lower(
   cx: &mut GenCx<'_, '_>,
+  owner_def: DefId,
   value_id: ValueId,
-  recipe: Lower,
+  recipe: Arc<Lower>,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
 ) -> Option<()> {
@@ -819,7 +918,7 @@ fn dispatch_lower(
     return None;
   }
 
-  match recipe {
+  match recipe.as_ref() {
     Lower::Option(_, inner) => {
       if is_null_value(value.kind()) {
         results.push(ValueResult::new(option_none_expr(), true, 0));
@@ -828,7 +927,7 @@ fn dispatch_lower(
       work.push(Task::WrapSome);
       work.push(Task::Lower {
         value_id,
-        recipe: *inner,
+        recipe: Arc::clone(inner),
       });
       Some(())
     }
@@ -840,7 +939,7 @@ fn dispatch_lower(
       work.push(Task::WrapBox { box_path });
       work.push(Task::Lower {
         value_id,
-        recipe: *inner,
+        recipe: Arc::clone(inner),
       });
       Some(())
     }
@@ -862,27 +961,25 @@ fn dispatch_lower(
         report_unsupported(cx, at, "this tree's tier has no `vec!` path");
         return None;
       };
-      work.push(Task::BuildVec {
+      work.push(Task::VecNext {
+        list_id: value_id,
         vec_macro,
-        count: items.len(),
+        elem_recipe: Arc::clone(elem_lower),
+        next_idx: 0,
+        len: items.len(),
       });
-      for &item_id in items.iter().rev() {
-        work.push(Task::Lower {
-          value_id: item_id,
-          recipe: (*elem_lower).clone(),
-        });
-      }
       Some(())
     }
-    Lower::Leaf(leaf) => dispatch_leaf(cx, value_id, leaf, work, results),
+    Lower::Leaf(leaf) => dispatch_leaf(cx, owner_def, value_id, leaf, work, results),
   }
 }
 
 /// Dispatches one leaf lowering recipe onto `work` or pushes an immediate result onto `results`.
 fn dispatch_leaf(
   cx: &mut GenCx<'_, '_>,
+  owner_def: DefId,
   value_id: ValueId,
-  leaf: Leaf,
+  leaf: &Leaf,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
 ) -> Option<()> {
@@ -936,7 +1033,7 @@ fn dispatch_leaf(
       }
     },
     Leaf::Int { signed, width } => match value.kind() {
-      ValueKind::Int(int) => match number::lower_int(int, signed, width) {
+      ValueKind::Int(int) => match number::lower_int(int, *signed, *width) {
         Some(expr) => {
           push_leaf(
             results,
@@ -958,7 +1055,7 @@ fn dispatch_leaf(
       }
     },
     Leaf::Float(width) => match value.kind() {
-      ValueKind::Float(float) => match number::lower_float(float.to_f64(), width) {
+      ValueKind::Float(float) => match number::lower_float(float.to_f64(), *width) {
         Some(expr) => {
           push_leaf(
             results,
@@ -980,7 +1077,7 @@ fn dispatch_leaf(
       }
     },
     Leaf::NonZero { signed, width } => match value.kind() {
-      ValueKind::Int(int) => match number::lower_non_zero(int, signed, width) {
+      ValueKind::Int(int) => match number::lower_non_zero(int, *signed, *width) {
         Some(expr) => {
           push_leaf(
             results,
@@ -1071,16 +1168,22 @@ fn dispatch_leaf(
     } => dispatch_map(
       cx,
       value_id,
-      Some(kind),
+      Some(*kind),
       None,
-      *key,
-      *val_lower,
+      Arc::clone(key),
+      Arc::clone(val_lower),
       work,
       results,
     ),
-    Leaf::Set { kind, member, .. } => {
-      dispatch_set(cx, value_id, Some(kind), None, *member, work, results)
-    }
+    Leaf::Set { kind, member, .. } => dispatch_set(
+      cx,
+      value_id,
+      Some(*kind),
+      None,
+      Arc::clone(member),
+      work,
+      results,
+    ),
     Leaf::ExternGeneric {
       def,
       key,
@@ -1091,19 +1194,19 @@ fn dispatch_leaf(
       (Some(Collection::Map), [key_lower, val_lower]) => dispatch_map(
         cx,
         value_id,
-        facts::std_map_kind(&key),
-        cx.tables().reprs().generic_path(def).cloned(),
-        key_lower.clone(),
-        val_lower.clone(),
+        facts::std_map_kind(key),
+        cx.tables().reprs().generic_path(*def).cloned(),
+        Arc::clone(key_lower),
+        Arc::clone(val_lower),
         work,
         results,
       ),
       (Some(Collection::Set), [member]) => dispatch_set(
         cx,
         value_id,
-        facts::std_set_kind(&key),
-        cx.tables().reprs().generic_path(def).cloned(),
-        member.clone(),
+        facts::std_set_kind(key),
+        cx.tables().reprs().generic_path(*def).cloned(),
+        Arc::clone(member),
         work,
         results,
       ),
@@ -1113,14 +1216,14 @@ fn dispatch_leaf(
       }
     },
     Leaf::Generated { def, args, arg_tys } => {
-      dispatch_generated(cx, value_id, def, &args, &arg_tys, work, results)
+      dispatch_generated(cx, owner_def, value_id, *def, args, arg_tys, work, results)
     }
     Leaf::Param { .. } => {
       report_unlowered_value(cx, value_id);
       None
     }
     Leaf::Routed { key, .. } => {
-      let lowered = lower_routed(cx, value_id, &key)?;
+      let lowered = lower_routed(cx, value_id, key)?;
       push_leaf(results, lowered);
       Some(())
     }
@@ -1137,8 +1240,8 @@ fn dispatch_map(
   value_id: ValueId,
   kind: Option<MapKind>,
   routed_path: Option<Path>,
-  key_lower: Lower,
-  val_lower: Lower,
+  key_lower: Arc<Lower>,
+  val_lower: Arc<Lower>,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
 ) -> Option<()> {
@@ -1167,19 +1270,13 @@ fn dispatch_map(
     return Some(());
   }
 
-  work.push(Task::BuildMap {
-    count: entries.len(),
+  work.push(Task::MapNext {
+    map_id: value_id,
+    key_recipe: key_lower,
+    val_recipe: val_lower,
+    next_idx: 0,
+    len: entries.len(),
   });
-  for &(k_id, v_id) in entries.iter().rev() {
-    work.push(Task::Lower {
-      value_id: v_id,
-      recipe: val_lower.clone(),
-    });
-    work.push(Task::Lower {
-      value_id: k_id,
-      recipe: key_lower.clone(),
-    });
-  }
   Some(())
 }
 
@@ -1193,7 +1290,7 @@ fn dispatch_set(
   value_id: ValueId,
   kind: Option<SetKind>,
   routed_path: Option<Path>,
-  member_lower: Lower,
+  member_lower: Arc<Lower>,
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
 ) -> Option<()> {
@@ -1222,22 +1319,26 @@ fn dispatch_set(
     return Some(());
   }
 
-  work.push(Task::BuildSet { count: items.len() });
-  for &item_id in items.iter().rev() {
-    work.push(Task::Lower {
-      value_id: item_id,
-      recipe: member_lower.clone(),
-    });
-  }
+  work.push(Task::SetNext {
+    set_id: value_id,
+    member_recipe: member_lower,
+    next_idx: 0,
+    len: items.len(),
+  });
   Some(())
 }
 
 /// Dispatches a value of a generated item: unit enum, `@oneOf` value enum, or input object struct.
+#[allow(
+  clippy::too_many_arguments,
+  reason = "passes lowering context, enclosing owner def, value id, target def, generic args, and stacks"
+)]
 fn dispatch_generated(
   cx: &mut GenCx<'_, '_>,
+  owner_def: DefId,
   value_id: ValueId,
   def_id: DefId,
-  args: &[Lower],
+  args: &[Arc<Lower>],
   arg_tys: &[Type],
   work: &mut Vec<Task>,
   results: &mut Vec<ValueResult>,
@@ -1262,7 +1363,9 @@ fn dispatch_generated(
       if base::is_one_of(model, cx.sources(), def) {
         dispatch_one_of(cx, def_id, args, arg_tys, entries, value_id, work)
       } else {
-        dispatch_input_object(cx, def_id, args, arg_tys, entries, value_id, work)
+        dispatch_input_object(
+          cx, owner_def, def_id, args, arg_tys, entries, value_id, work,
+        )
       }
     }
     _ => {
@@ -1277,7 +1380,7 @@ fn dispatch_generated(
 fn dispatch_one_of(
   cx: &mut GenCx<'_, '_>,
   def_id: DefId,
-  args: &[Lower],
+  args: &[Arc<Lower>],
   arg_tys: &[Type],
   entries: &[ObjectEntry],
   value_id: ValueId,
@@ -1294,8 +1397,8 @@ fn dispatch_one_of(
     .collect::<Option<Vec<_>>>()?;
   let variant = cx.tables().variant_name(entry.field()).cloned()?;
   let field_rt = cx.field_type(entry.field()).cloned()?;
-  let recipe = match field_rt.lower() {
-    Some(base_recipe) => substitute_lower(cx.tables().names(), base_recipe, def_id, args, arg_tys),
+  let recipe = match field_rt.lower_arc() {
+    Some(base_recipe) => substitute_lower(cx.tables().names(), &base_recipe, def_id, args, arg_tys),
     None => opaque_recipe(&field_rt),
   };
   let deprecated = is_deprecated(cx.model(), cx.model().member(entry.field()));
@@ -1315,58 +1418,66 @@ fn dispatch_one_of(
 /// Dispatches a regular input object value to `Path::new(…)` plus builder steps (design §8.2;
 /// plan §1 row 21, Review Focus 3, PG4, CG2), rebuilding generic type arguments relative to the
 /// current emitting module and never descending into filled entries `new` already initializes.
+#[allow(
+  clippy::too_many_arguments,
+  reason = "passes lowering context, owner def, target def, generic args, object entries, and work stack"
+)]
 fn dispatch_input_object(
   cx: &mut GenCx<'_, '_>,
+  owner_def: DefId,
   def_id: DefId,
-  args: &[Lower],
+  args: &[Arc<Lower>],
   arg_tys: &[Type],
   entries: &[ObjectEntry],
   value_id: ValueId,
   work: &mut Vec<Task>,
 ) -> Option<()> {
+  if cx.tables().ctors().is_cyclic_call(owner_def, def_id) {
+    report_cyclic_default(cx, value_id, def_id);
+    return None;
+  }
+
   let model = cx.model();
-  let def = model.def(def_id);
   let struct_path = cx.path_to(def_id)?;
   let rendered_args: Vec<Type> = args
     .iter()
     .map(|arg| render_lower_type(cx, arg))
     .collect::<Option<Vec<_>>>()?;
 
-  let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();
-  for &entry in entries {
-    by_field.insert(entry.field(), entry);
-  }
-
+  let new_params = cx.tables().ctors().new_params(def_id);
   let ctor_const = cx.tables().ctors().is_const(def_id);
-  let mut new_tasks: Vec<Task> = Vec::new();
-  for field_id in def.input_fields() {
-    if !ctor::is_new_param(model, cx.tables().rust_attrs(), field_id) {
-      continue;
+  let mut new_tasks: Vec<Task> = Vec::with_capacity(new_params.len());
+  if !new_params.is_empty() {
+    let mut by_field: BTreeMap<MemberId, ObjectEntry> = BTreeMap::new();
+    for &entry in entries {
+      by_field.insert(entry.field(), entry);
     }
-    let field_rt = cx.field_type(field_id).cloned()?;
-    let recipe = match field_rt.lower() {
-      Some(base_recipe) => {
-        substitute_lower(cx.tables().names(), base_recipe, def_id, args, arg_tys)
-      }
-      None => opaque_recipe(&field_rt),
-    };
-    let Some(entry) = by_field.get(&field_id) else {
-      // CG2: a parameter written bare `T` with no entry lowers null through its instantiated
-      // recipe (yielding `Option::None`, or `Box::new(Option::None)` under `@heap`).
-      if ctor::is_bare_param(model, field_id) {
-        new_tasks.push(Task::LowerOmittedNull { value_id, recipe });
-        continue;
-      }
-      report_unlowered_value(cx, value_id);
-      return None;
-    };
-    new_tasks.push(Task::Lower {
-      value_id: entry.value(),
-      recipe,
-    });
+    for &field_id in new_params {
+      let field_rt = cx.field_type(field_id).cloned()?;
+      let recipe = match field_rt.lower_arc() {
+        Some(base_recipe) => {
+          substitute_lower(cx.tables().names(), &base_recipe, def_id, args, arg_tys)
+        }
+        None => opaque_recipe(&field_rt),
+      };
+      let Some(entry) = by_field.get(&field_id) else {
+        // CG2: a parameter written bare `T` with no entry lowers null through its instantiated
+        // recipe (yielding `Option::None`, or `Box::new(Option::None)` under `@heap`).
+        if ctor::is_bare_param(model, field_id) {
+          new_tasks.push(Task::LowerOmittedNull { value_id, recipe });
+          continue;
+        }
+        report_unlowered_value(cx, value_id);
+        return None;
+      };
+      new_tasks.push(Task::Lower {
+        value_id: entry.value(),
+        recipe,
+      });
+    }
   }
 
-  let mut builder_ops: Vec<(BuilderStep, Option<(ValueId, Lower)>)> = Vec::new();
+  let mut builder_ops: Vec<(BuilderStep, Option<(ValueId, Arc<Lower>)>)> = Vec::new();
   for &entry in entries {
     let field_id = entry.field();
     if ctor::is_new_param(model, cx.tables().rust_attrs(), field_id) {
@@ -1407,13 +1518,13 @@ fn dispatch_input_object(
         report_dropped_builder(cx, val_at, &format!("with_{stem}"));
         return None;
       }
-      let base_recipe = match field_rt.lower() {
-        Some(r) => substitute_lower(cx.tables().names(), r, def_id, args, arg_tys),
+      let base_recipe = match field_rt.lower_arc() {
+        Some(r) => substitute_lower(cx.tables().names(), &r, def_id, args, arg_tys),
         None => opaque_recipe(&field_rt),
       };
-      let unwrapped = match base_recipe {
-        Lower::Option(_, inner) => *inner,
-        other => other,
+      let unwrapped = match base_recipe.as_ref() {
+        Lower::Option(_, inner) => Arc::clone(inner),
+        _ => Arc::clone(&base_recipe),
       };
       let name = methods::field_method_name(&stem, Family::With, None)?;
       builder_ops.push((
@@ -1505,6 +1616,16 @@ fn lower_routed(cx: &mut GenCx<'_, '_>, value_id: ValueId, key: &TypeKey) -> Opt
       expr,
       constant: info.is_literal_const(),
     });
+  }
+
+  // Opaque overrides targeting `String` on a tier without `String` report PG7 unsupported rather
+  // than falling back to a higher tier's `String::from`.
+  if key.as_str() == "alloc :: string :: String"
+    && cx.tables().tree().heap(Heap::String).is_none()
+    && routed_literal_text(model, value.kind()).is_some()
+  {
+    report_unsupported(cx, at, "this tree's tier has no `String` path");
+    return None;
   }
 
   report_unlowered_value(cx, value_id)
@@ -1723,6 +1844,29 @@ fn report_primitive_range(cx: &mut GenCx<'_, '_>, at: Location) -> Option<Lowere
       .build(),
   );
   None
+}
+
+/// Reports `smear::codegen::unlowered-value` when lowering a field default would recursively call
+/// `callee::new` from inside its own constructor cycle.
+fn report_cyclic_default(cx: &mut GenCx<'_, '_>, value_id: ValueId, callee: DefId) {
+  let model = cx.model();
+  let at = model.value(value_id).location();
+  let name = cx
+    .rust_name(callee)
+    .map_or_else(|| model.def(callee).name().to_owned(), ToString::to_string);
+  let kind = DiagnosticKind::UnloweredValue;
+  cx.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(format!(
+        "this default would recursively call `{name}::new` from inside its own constructor"
+      ))
+      .help(
+        "break the constructor cycle by supplying `@rust(default: \"…\")` on a field in the cycle, \
+         or change the default so it does not invoke the cycle",
+      )
+      .build(),
+  );
 }
 
 /// Reports `smear::codegen::unlowered-value` when an input object literal needs a builder that

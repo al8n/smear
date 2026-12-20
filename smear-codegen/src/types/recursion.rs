@@ -5,7 +5,10 @@
 //! member order. A back edge reaching a node currently on the explicit stack marks its field or
 //! variant, which is then wrapped in `Box<…>` (inside `Option<…>` for a nullable struct field).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+};
 
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId};
 
@@ -151,15 +154,16 @@ impl Boxes {
       let Some(rt) = field_types.get_mut(&member_id) else {
         continue;
       };
-      let Some(lower) = rt.lower().cloned() else {
+      let Some(lower) = rt.lower_arc() else {
         continue;
       };
-      let (new_ty, new_lower) = match lower {
+      let (new_ty, new_lower) = match lower.as_ref() {
         Lower::Option(inner_ty, inner_lower) => {
-          let (boxed_ty, boxed_lower) = wrap::wrap_box(&box_path, *inner_ty, *inner_lower);
+          let (boxed_ty, boxed_lower) =
+            wrap::wrap_box_arc(&box_path, (**inner_ty).clone(), Arc::clone(inner_lower));
           wrap::wrap_option(boxed_ty, boxed_lower)
         }
-        other => wrap::wrap_box(&box_path, rt.ty().clone(), other),
+        _ => wrap::wrap_box_arc(&box_path, rt.ty().clone(), Arc::clone(&lower)),
       };
       let (shape, role_views, copy, default) =
         views::classify(model, facts, tree, options, &new_ty, &new_lower);

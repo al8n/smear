@@ -699,8 +699,12 @@ impl Facts {
     insert_packvec_utf8(&mut entries);
     insert_packvec_bytes(&mut entries);
     insert_builtin_collections(&mut entries);
-    insert_std_string(&mut entries, tier);
-    insert_std_vec_u8(&mut entries, tier);
+    if let Some(string_path) = crate::tree::heap_path(tier, Heap::String) {
+      insert_std_string(&mut entries, string_path);
+    }
+    if let Some(vec_path) = crate::tree::heap_path(tier, Heap::Vec) {
+      insert_std_vec_u8(&mut entries, vec_path);
+    }
     Self { entries }
   }
 
@@ -840,12 +844,7 @@ fn insert_builtin_collections(entries: &mut BTreeMap<TypeKey, TypeInfo>) {
 }
 
 #[inline(never)]
-fn insert_std_string(entries: &mut BTreeMap<TypeKey, TypeInfo>, tier: Tier) {
-  let string_path: Path = if tier == Tier::Alloc {
-    parse_quote!(::alloc::string::String)
-  } else {
-    parse_quote!(::std::string::String)
-  };
+fn insert_std_string(entries: &mut BTreeMap<TypeKey, TypeInfo>, string_path: Path) {
   let string_ty: Type = parse_quote!(#string_path);
   entries.insert(
     canonical(&string_ty),
@@ -866,12 +865,7 @@ fn insert_std_string(entries: &mut BTreeMap<TypeKey, TypeInfo>, tier: Tier) {
 }
 
 #[inline(never)]
-fn insert_std_vec_u8(entries: &mut BTreeMap<TypeKey, TypeInfo>, tier: Tier) {
-  let vec_path: Path = if tier == Tier::Alloc {
-    parse_quote!(::alloc::vec::Vec)
-  } else {
-    parse_quote!(::std::vec::Vec)
-  };
+fn insert_std_vec_u8(entries: &mut BTreeMap<TypeKey, TypeInfo>, vec_path: Path) {
   let vec_u8_ty: Type = parse_quote!(#vec_path<::core::primitive::u8>);
   entries.insert(
     canonical(&vec_u8_ty),

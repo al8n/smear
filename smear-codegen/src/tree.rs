@@ -97,25 +97,7 @@ impl Tree {
   /// The absolute path to `heap` for the tree's tier, or `None` when the tier has none (plan §1
   /// row 22, PG7): `Core` has no heap paths, and `Alloc` has none for `HashMap` or `HashSet`.
   pub(crate) fn heap(&self, heap: Heap) -> Option<Path> {
-    match (self.tier, heap) {
-      (Tier::Core, _) => None,
-      (Tier::Alloc, Heap::Vec) => Some(parse_quote!(::alloc::vec::Vec)),
-      (Tier::Alloc, Heap::Box) => Some(parse_quote!(::alloc::boxed::Box)),
-      (Tier::Alloc, Heap::VecMacro) => Some(parse_quote!(::alloc::vec)),
-      (Tier::Alloc, Heap::BTreeMap) => Some(parse_quote!(::alloc::collections::BTreeMap)),
-      (Tier::Alloc, Heap::BTreeSet) => Some(parse_quote!(::alloc::collections::BTreeSet)),
-      (Tier::Alloc, Heap::HashMap | Heap::HashSet) => None,
-      (Tier::Alloc, Heap::String) => Some(parse_quote!(::alloc::string::String)),
-      (Tier::Std, Heap::Vec) => Some(parse_quote!(::std::vec::Vec)),
-      (Tier::Std, Heap::Box) => Some(parse_quote!(::std::boxed::Box)),
-      (Tier::Std, Heap::VecMacro) => Some(parse_quote!(::std::vec)),
-      (Tier::Std, Heap::BTreeMap) => Some(parse_quote!(::std::collections::BTreeMap)),
-      (Tier::Std, Heap::BTreeSet) => Some(parse_quote!(::std::collections::BTreeSet)),
-      (Tier::Std, Heap::HashMap) => Some(parse_quote!(::std::collections::HashMap)),
-      (Tier::Std, Heap::HashSet) => Some(parse_quote!(::std::collections::HashSet)),
-      (Tier::Std, Heap::String) => Some(parse_quote!(::std::string::String)),
-      _ => None,
-    }
+    heap_path(self.tier, heap)
   }
 
   /// `module`'s Rust name, or `None` when it has none.
@@ -241,6 +223,30 @@ impl Tree {
       out.push_str(&published(cx, item, 0));
     }
     out
+  }
+}
+
+/// The absolute path to `heap` for `tier`, or `None` when `tier` has none (plan §1 row 22, PG7):
+/// `Core` has no heap paths, and `Alloc` has none for `HashMap` or `HashSet`.
+pub(crate) fn heap_path(tier: Tier, heap: Heap) -> Option<Path> {
+  match (tier, heap) {
+    (Tier::Core, _) => None,
+    (Tier::Alloc, Heap::Vec) => Some(parse_quote!(::alloc::vec::Vec)),
+    (Tier::Alloc, Heap::Box) => Some(parse_quote!(::alloc::boxed::Box)),
+    (Tier::Alloc, Heap::VecMacro) => Some(parse_quote!(::alloc::vec)),
+    (Tier::Alloc, Heap::BTreeMap) => Some(parse_quote!(::alloc::collections::BTreeMap)),
+    (Tier::Alloc, Heap::BTreeSet) => Some(parse_quote!(::alloc::collections::BTreeSet)),
+    (Tier::Alloc, Heap::HashMap | Heap::HashSet) => None,
+    (Tier::Alloc, Heap::String) => Some(parse_quote!(::alloc::string::String)),
+    (Tier::Std, Heap::Vec) => Some(parse_quote!(::std::vec::Vec)),
+    (Tier::Std, Heap::Box) => Some(parse_quote!(::std::boxed::Box)),
+    (Tier::Std, Heap::VecMacro) => Some(parse_quote!(::std::vec)),
+    (Tier::Std, Heap::BTreeMap) => Some(parse_quote!(::std::collections::BTreeMap)),
+    (Tier::Std, Heap::BTreeSet) => Some(parse_quote!(::std::collections::BTreeSet)),
+    (Tier::Std, Heap::HashMap) => Some(parse_quote!(::std::collections::HashMap)),
+    (Tier::Std, Heap::HashSet) => Some(parse_quote!(::std::collections::HashSet)),
+    (Tier::Std, Heap::String) => Some(parse_quote!(::std::string::String)),
+    _ => None,
   }
 }
 

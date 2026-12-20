@@ -205,8 +205,16 @@ fn classify_non_option(
         (Shape::Plain, get_view, by_ref(), is_copy, false)
       }
       Leaf::Param { .. } => (Shape::Plain, by_ref(), by_ref(), false, false),
-      Leaf::ExternGeneric { key, arg_tys, .. } => {
-        let info = facts.get(key).or_else(|| facts.get_type(ty));
+      Leaf::ExternGeneric {
+        key, args, arg_tys, ..
+      } => {
+        // An open generic carrying a type parameter (e.g. `Holder<u8>` passing param `u8` to
+        // `Vec`) must never match a concrete fact entry such as `Vec<primitive::u8>`.
+        let info = if args.iter().any(|arg| arg.mentions_param()) {
+          facts.get(key)
+        } else {
+          facts.get(key).or_else(|| facts.get_type(ty))
+        };
         let shape = match info.and_then(|i| i.collection()) {
           Some(Collection::Map) => Shape::Map {
             key: arg_tys.first().cloned(),

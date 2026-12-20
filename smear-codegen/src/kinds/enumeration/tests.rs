@@ -394,3 +394,32 @@ fn btree_keyed_parameter_defaults_order_enums_directly_and_transitively() {
     "Unused should not derive Ord"
   );
 }
+
+#[test]
+fn long_chained_default_resolves_linearly_for_btree_ordering() {
+  const N: usize = 500;
+  let mut schema = String::from("enum Color { RED }\ntype Chain<T0 = Color");
+  for i in 1..N {
+    schema.push_str(&format!(", T{i} = T{}", i - 1));
+  }
+  schema.push_str("> where ");
+  for i in 0..N {
+    if i > 0 {
+      schema.push_str(", ");
+    }
+    schema.push_str(&format!("T{i}: MapKey"));
+  }
+  schema.push_str(" {\n");
+  for i in 0..N {
+    schema.push_str(&format!("  s{i}: BTreeSet<T{i}>!\n"));
+  }
+  schema.push_str("}\n");
+
+  let file = generate_parsed(&EnumsOnly(waive_query_root()), &schema);
+  let color = find_enum(app_items(&file), "Color");
+  let derives = derive_names(color);
+  assert!(
+    derives.iter().any(|d| d == "Ord") && derives.iter().any(|d| d == "PartialOrd"),
+    "Color must derive PartialOrd and Ord: {derives:?}"
+  );
+}

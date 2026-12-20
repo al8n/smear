@@ -224,6 +224,26 @@ type RoutedKeyHolder {
   w: HashSet<String>! @repr(lang: "rust", type: "::std::collections::HashSet<::packvec::Utf8Bytes>")
 }
 
+type ProjectedDefault<T, U = T!, V = [T!]!> {
+  a: T!
+  b: U
+  c: V
+}
+
+scalar ExternVec<T> @extern(lang: "rust", type: "::std::vec::Vec")
+
+type ParamShadow<u8> {
+  data: ExternVec<u8>!
+}
+
+input CycleBrokenA {
+  b: CycleBrokenB = { a: null } @rust(default: "::core::option::Option::None")
+}
+
+input CycleBrokenB {
+  a: CycleBrokenA = { b: null }
+}
+
 type Query {
   a: Page<User>!
   b: Page<User!>!

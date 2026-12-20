@@ -1,6 +1,8 @@
 //! The Rust type at one position, with what the generator needs to emit it (design §3.4): its
 //! shape for vitrina, its four view roles, and what the base knows of it.
 
+use std::sync::Arc;
+
 use smear_compiler::graphqlx::{Collection, DefId};
 use syn::Type;
 use vitrina_codegen::ViewSpec;
@@ -26,7 +28,7 @@ pub struct RustType {
   /// Empty for an opaque type.
   holds: Vec<DefId>,
   /// How a value lowers at the type. `None` for an opaque type, which lowers as a route's does.
-  lower: Option<Lower>,
+  lower: Option<Arc<Lower>>,
 }
 
 impl RustType {
@@ -67,7 +69,7 @@ impl RustType {
       copy,
       default,
       holds,
-      lower: Some(lower),
+      lower: Some(Arc::new(lower)),
     }
   }
 
@@ -85,13 +87,19 @@ impl RustType {
 
   /// How a value lowers at this type, or `None` for an opaque override type (PG6).
   #[inline]
-  pub(crate) const fn lower(&self) -> Option<&Lower> {
-    self.lower.as_ref()
+  pub(crate) fn lower(&self) -> Option<&Lower> {
+    self.lower.as_deref()
+  }
+
+  /// Shared handle to this type's lowering recipe, or `None` for an opaque override type (PG6).
+  #[inline]
+  pub(crate) fn lower_arc(&self) -> Option<Arc<Lower>> {
+    self.lower.clone()
   }
 
   /// Whether this type mentions a type parameter of its enclosing generic definition (design §7.2).
   pub(crate) fn mentions_param(&self) -> bool {
-    self.lower.as_ref().is_some_and(Lower::mentions_param)
+    self.lower.as_deref().is_some_and(Lower::mentions_param)
   }
 
   /// Replaces the type with `ty`, which makes it opaque as [`new`](Self::new) says: the recursion
@@ -299,21 +307,21 @@ pub(crate) enum Leaf {
   /// Built-in map (`BTreeMap` or `HashMap`), with its mapped key and value types.
   Map {
     kind: MapKind,
-    key: Box<Lower>,
-    value: Box<Lower>,
+    key: Arc<Lower>,
+    value: Arc<Lower>,
     key_ty: Box<Type>,
     value_ty: Box<Type>,
   },
   /// Built-in set (`BTreeSet` or `HashSet`), with its mapped member type.
   Set {
     kind: SetKind,
-    member: Box<Lower>,
+    member: Arc<Lower>,
     member_ty: Box<Type>,
   },
   /// A generated item (struct or enum), with its mapped type arguments when generic.
   Generated {
     def: DefId,
-    args: Vec<Lower>,
+    args: Vec<Arc<Lower>>,
     arg_tys: Vec<Type>,
   },
   /// A type parameter of the enclosing generic definition (`T` or `T::NonNull`).
@@ -330,7 +338,7 @@ pub(crate) enum Leaf {
     key: TypeKey,
     collection: Option<Collection>,
     holds_args: bool,
-    args: Vec<Lower>,
+    args: Vec<Arc<Lower>>,
     arg_tys: Vec<Type>,
   },
   /// A type chosen by a route (`@repr` at position, `@repr(for:)`, or non-generic `@extern`),
@@ -343,11 +351,11 @@ pub(crate) enum Leaf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lower {
   /// `::core::option::Option<T>`, holding the inner type and its lowering.
-  Option(Box<Type>, Box<Lower>),
+  Option(Box<Type>, Arc<Lower>),
   /// `::std::boxed::Box<T>` or `::alloc::boxed::Box<T>`, holding its inner lowering.
-  Box(Box<Lower>),
+  Box(Arc<Lower>),
   /// `::std::vec::Vec<T>` or `::alloc::vec::Vec<T>`, holding the element type and its lowering.
-  Vec(Box<Type>, Box<Lower>),
+  Vec(Box<Type>, Arc<Lower>),
   /// A leaf type from design §5.1 or §5.2.
   Leaf(Leaf),
 }
@@ -358,16 +366,18 @@ impl Lower {
     let mut stack = vec![self];
     while let Some(current) = stack.pop() {
       match current {
-        Self::Option(_, inner) | Self::Box(inner) | Self::Vec(_, inner) => stack.push(inner),
+        Self::Option(_, inner) | Self::Box(inner) | Self::Vec(_, inner) => {
+          stack.push(inner.as_ref());
+        }
         Self::Leaf(leaf) => match leaf {
           Leaf::Param { .. } => return true,
           Leaf::Map { key, value, .. } => {
-            stack.push(key);
-            stack.push(value);
+            stack.push(key.as_ref());
+            stack.push(value.as_ref());
           }
-          Leaf::Set { member, .. } => stack.push(member),
+          Leaf::Set { member, .. } => stack.push(member.as_ref()),
           Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. } => {
-            stack.extend(args.iter());
+            stack.extend(args.iter().map(Arc::as_ref));
           }
           _ => {}
         },

@@ -8,7 +8,7 @@ use tokora::diagnostic::Diagnose;
 
 use crate::{
   CodegenOptions, DiagnosticKind,
-  test_support::{analyze, begin},
+  test_support::{analyze, begin, generate},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -470,4 +470,46 @@ fn root_package_tier_floors_the_trees_tier_for_core_and_alloc() {
   let (tables, reported) = begin(&analysis, &CodegenOptions::new());
   assert!(reported.is_empty(), "{reported:#?}");
   assert_eq!(tables.tree().tier(), Tier::Alloc);
+}
+
+#[test]
+fn core_tier_rejects_routed_string_and_vec_u8_without_std_paths() {
+  let core_opts = waive_query_root().with_tier(Some(Tier::Core));
+
+  for (label, schema_text) in [
+    (
+      "position @repr String",
+      "type Q { s: String! @repr(lang: \"rust\", type: \"::alloc::string::String\") }\n",
+    ),
+    (
+      "position @repr String with default",
+      "input Q { s: String! = \"hi\" @repr(lang: \"rust\", type: \"::alloc::string::String\") }\n",
+    ),
+    (
+      "schema @repr(for: string) String",
+      "extend schema @repr(for: string, lang: \"rust\", type: \"::alloc::string::String\")\n\
+       type Q { s: String! }\n",
+    ),
+    (
+      "position @repr Vec<u8>",
+      "type Q { b: bytes! @repr(lang: \"rust\", type: \"::alloc::vec::Vec<u8>\") }\n",
+    ),
+    (
+      "extern generic Vec<u8>",
+      "scalar Bag<T> @extern(lang: \"rust\", type: \"::alloc::vec::Vec\")\n\
+       type Q { b: Bag<u8>! }\n",
+    ),
+  ] {
+    let analysis = analyze(&[("schema.graphqlx", schema_text)]);
+    let output = generate(&analysis, &core_opts);
+    assert!(output.file().is_none(), "{label} must fail on Core tier");
+    assert!(
+      output
+        .diagnostics()
+        .iter()
+        .any(|d| d.code() == DiagnosticKind::Unsupported.code()),
+      "{label} must report PG7 unsupported, got {:#?}",
+      output.diagnostics()
+    );
+  }
 }

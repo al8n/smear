@@ -4,9 +4,10 @@ use packvec::Utf8Bytes;
 use smear_codegen_fixture::generic::{
   self,
   generic::{
-    Choice, ChoiceInput, Color, ConstSetHolder, DefaultOnlyColor, Doc, DuoDefault, HeapHolder,
-    Index, OrderHolder, Outer, Page, PickRouted, Q, Query, Range, RankedDefault, RoutedKey,
-    RoutedKeyHolder, ScopeWrap, Shelf, Tree, User, Wrap,
+    Choice, ChoiceInput, Color, ConstSetHolder, CycleBrokenA, CycleBrokenB, DefaultOnlyColor, Doc,
+    DuoDefault, HeapHolder, Index, OrderHolder, Outer, Page, ParamShadow, PickRouted,
+    ProjectedDefault, Q, Query, Range, RankedDefault, RoutedKey, RoutedKeyHolder, ScopeWrap, Shelf,
+    Tree, User, Wrap,
   },
 };
 
@@ -200,4 +201,21 @@ fn omitted_heap_generic_routed_one_of_chained_defaults_const_btree_and_hoist_ord
   let keys = RoutedKeyHolder::new(HashSet::new(), HashSet::new());
   assert!(keys.s().is_empty());
   assert!(keys.w().is_empty());
+
+  // Projected generic defaults qualify `Nullness` while keeping shorthand in fields.
+  let proj: ProjectedDefault<Option<i32>> = ProjectedDefault::new(7, 8, vec![9]);
+  assert_eq!(proj.a(), &7);
+  assert_eq!(proj.b(), &8);
+  assert_eq!(proj.c().as_slice(), &[9]);
+
+  // Primitive-shadowing type parameters do not select concrete `Vec<u8>` byte-slice getters.
+  let shadow: ParamShadow<String> = ParamShadow::new(vec![String::from("ok")]);
+  let shadow_vec: &Vec<String> = shadow.data();
+  assert_eq!(shadow_vec.as_slice(), &[String::from("ok")]);
+
+  // A constructor cycle broken with `@rust(default:)` constructs and terminates cleanly.
+  let broken_a = CycleBrokenA::new();
+  assert!(broken_a.b().is_none());
+  let broken_b = CycleBrokenB::new();
+  assert!(broken_b.a().expect("CycleBrokenB::a").b().is_none());
 }

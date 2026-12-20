@@ -1,11 +1,11 @@
 use quote::ToTokens;
-use smear_compiler::graphqlx::{Tier, schema};
+use smear_compiler::graphqlx::{Def, Tier, schema};
 use syn::{ImplItem, Item, Meta, parse_quote};
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  CodegenOptions, DiagnosticKind,
-  test_support::{analyze, analyze_with_base, generate},
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Items,
+  test_support::{analyze, analyze_with_base, generate, generate_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -468,7 +468,7 @@ fn unavailable_tier_standard_identity_impls_are_unsupported() {
      type Page<T> { first: T! }\n\
      type Query { a: Page<Raw>! }\n",
   )]);
-  let core_opts = CodegenOptions::new().with_tier(Tier::Core);
+  let core_opts = CodegenOptions::new().with_tier(Some(Tier::Core));
   let out = generate(&core_vec, &core_opts);
   assert!(out.file().is_none());
   assert!(
@@ -505,7 +505,7 @@ fn unavailable_tier_standard_identity_impls_are_unsupported() {
      type Page<T> { first: T! }\n\
      type Query { a: Page<RawMap>! }\n",
   )]);
-  let alloc_opts = CodegenOptions::new().with_tier(Tier::Alloc);
+  let alloc_opts = CodegenOptions::new().with_tier(Some(Tier::Alloc));
   let out_map = generate(&alloc_map, &alloc_opts);
   assert!(out_map.file().is_none());
   assert!(
@@ -535,4 +535,40 @@ fn chained_emitted_defaults_emit_required_identity_impl() {
   );
   let parsed_trio = syn::parse_file(&trio).expect("valid Rust");
   assert_eq!(identity_self_types(&parsed_trio), ["self::app::Shade"]);
+}
+
+struct IdentityOnly(CodegenOptions);
+
+impl Generator for IdentityOnly {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn object(&self, _cx: &mut GenCx<'_, '_>, _def: Def<'_>) -> Items {
+    Items::new()
+  }
+}
+
+#[test]
+fn long_chained_default_resolves_linearly_for_nullness() {
+  const N: usize = 500;
+  let mut schema = String::from("enum Color { RED }\ntype Chain<T0 = Color");
+  for i in 1..N {
+    schema.push_str(&format!(", T{i} = T{}", i - 1));
+  }
+  schema.push_str("> {\n");
+  for i in 0..N {
+    schema.push_str(&format!("  f{i}: T{i}!\n"));
+  }
+  schema.push_str("}\n");
+
+  let analysis = analyze(&[("schema.graphqlx", &schema)]);
+  let output = generate_with(&IdentityOnly(waive_query_root()), &analysis);
+  let text = output
+    .file()
+    .unwrap_or_else(|| panic!("expected file, got {:#?}", output.diagnostics()));
+  let parsed = syn::parse_file(text).expect("valid Rust");
+  assert_eq!(identity_self_types(&parsed), ["self::app::Color"]);
 }

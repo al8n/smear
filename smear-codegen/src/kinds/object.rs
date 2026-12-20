@@ -271,7 +271,7 @@ fn build_families(rt: &crate::RustType, plan: &crate::kinds::families::FieldPlan
 pub(crate) fn default_field<G: Generator + ?Sized>(
   cx: &mut GenCx<'_, '_>,
   _g: &G,
-  _owner: Def<'_>,
+  owner: Def<'_>,
   field: Member<'_>,
 ) -> Option<FieldModel> {
   let ident = cx.tables().member_name(field.id()).cloned()?;
@@ -299,7 +299,7 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
       model.set_default(FieldDefault::new(DefaultSource::Value(expr.clone())));
     } else if let Some(value_id) = field.default() {
-      if let Some(lowered) = values::lower(cx, value_id, &rt) {
+      if let Some(lowered) = values::lower(cx, owner.id(), value_id, &rt) {
         model.set_default(FieldDefault::new(DefaultSource::Value(lowered.expr)));
       }
     } else if ctor::is_option_field(&rt) {

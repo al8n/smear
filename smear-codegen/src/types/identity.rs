@@ -93,8 +93,11 @@ impl Identity {
       };
       let def = model.def(def_id);
       let emit_flags = crate::types::generics::emitted_default_flags(model, def);
+      // CG4 guarantees emitted parameter defaults only reference strictly earlier parameters, so
+      // one forward pass resolves every chained default target in O(n).
+      let mut resolved_defaults: Vec<Option<&RustType>> = vec![None; emit_flags.len()];
 
-      for (param, &emitted) in def.type_params().zip(emit_flags.iter()) {
+      for (idx, (param, &emitted)) in def.type_params().zip(emit_flags.iter()).enumerate() {
         if !emitted {
           continue;
         }
@@ -103,15 +106,26 @@ impl Identity {
         };
         let at = model.type_expr(default_expr).location();
         if let Some(rt) = param_defaults.get(&(def_id, param.index())) {
-          if generics.is_bounded(def_id, param.index()) {
-            collector.record_reached_default(
-              def_id,
-              param.index(),
-              rt,
-              &emit_flags,
-              param_defaults,
-              at,
-            );
+          let inner_lower = rt.lower().map(|l| match l {
+            Lower::Option(_, inner) => inner.as_ref(),
+            other => other,
+          });
+          let terminal = match inner_lower {
+            Some(Lower::Leaf(Leaf::Param { def, index, .. })) if *def == def_id => {
+              let target = *index as usize;
+              if target < idx {
+                resolved_defaults[target]
+              } else {
+                None
+              }
+            }
+            _ => Some(rt),
+          };
+          resolved_defaults[idx] = terminal;
+          if generics.is_bounded(def_id, param.index())
+            && let Some(target_rt) = terminal
+          {
+            collector.record_reached_rust_type(target_rt, at);
           }
           collector.walk_rust_type(rt.lower(), rt.ty(), at);
         }
@@ -241,7 +255,7 @@ impl Collector<'_> {
         Leaf::Generated { def, args, arg_tys } => {
           for (idx, (arg_lower, arg_ty)) in args.iter().zip(arg_tys.iter()).enumerate() {
             if self.generics.is_bounded(*def, idx as u32) {
-              self.record_reached(Some(arg_lower), arg_ty, at);
+              self.record_reached(Some(arg_lower.as_ref()), arg_ty, at);
             }
             self.walk_lower(arg_lower, at);
           }
@@ -253,42 +267,6 @@ impl Collector<'_> {
         }
         _ => {}
       },
-    }
-  }
-
-  /// Follows chained emitted parameter defaults (e.g. `type Duo<T = Color, U = T> { value: U! }`)
-  /// transitively to record the concrete/generic type reaching a bounded parameter.
-  fn record_reached_default(
-    &mut self,
-    owner: DefId,
-    start_param: u32,
-    start_rt: &RustType,
-    emit_flags: &[bool],
-    param_defaults: &BTreeMap<(DefId, u32), RustType>,
-    at: Location,
-  ) {
-    let mut seen_params = BTreeSet::new();
-    seen_params.insert(start_param);
-    let mut cur = start_rt;
-    loop {
-      let inner_lower = cur.lower().map(|l| match l {
-        Lower::Option(_, inner) => inner.as_ref(),
-        other => other,
-      });
-      if let Some(Lower::Leaf(Leaf::Param { def, index, .. })) = inner_lower
-        && *def == owner
-      {
-        if emit_flags.get(*index as usize).copied().unwrap_or(false)
-          && seen_params.insert(*index)
-          && let Some(next_rt) = param_defaults.get(&(owner, *index))
-        {
-          cur = next_rt;
-          continue;
-        }
-        return;
-      }
-      self.record_reached_rust_type(cur, at);
-      return;
     }
   }
 

@@ -98,7 +98,10 @@ pub(crate) fn ordered_enums(
     }
     let params: Vec<_> = def.type_params().collect();
     let emit_flags = crate::types::generics::emitted_default_flags(model, def);
-    for (param, &emitted) in params.iter().zip(emit_flags.iter()) {
+    // CG4 guarantees emitted parameter defaults only reference strictly earlier parameters, so one
+    // forward pass resolves every chained default target in O(n).
+    let mut resolved_defaults: Vec<Option<TyId>> = vec![None; params.len()];
+    for (idx, (param, &emitted)) in params.iter().zip(emit_flags.iter()).enumerate() {
       if !emitted {
         continue;
       }
@@ -107,23 +110,22 @@ pub(crate) fn ordered_enums(
       };
       let default_ty = model.type_expr(expr_id).ty();
       stack.push(default_ty);
-      if generics.is_btree_keyed(def_id, param.index()) {
-        let mut seen = BTreeSet::new();
-        seen.insert(param.index());
-        let mut cur_ty = default_ty;
-        while let TyKind::Param(p) = model.ty(cur_ty).kind() {
-          if p.def() != def_id
-            || !emit_flags.get(p.index() as usize).copied().unwrap_or(false)
-            || !seen.insert(p.index())
-          {
-            break;
+      let terminal = match model.ty(default_ty).kind() {
+        TyKind::Param(p) if p.def() == def_id => {
+          let target = p.index() as usize;
+          if target < idx {
+            resolved_defaults[target]
+          } else {
+            None
           }
-          let Some(next_expr) = params.get(p.index() as usize).and_then(|tp| tp.default()) else {
-            break;
-          };
-          cur_ty = model.type_expr(next_expr).ty();
         }
-        mark_if_enum(cur_ty);
+        _ => Some(default_ty),
+      };
+      resolved_defaults[idx] = terminal;
+      if generics.is_btree_keyed(def_id, param.index())
+        && let Some(terminal_ty) = terminal
+      {
+        mark_if_enum(terminal_ty);
       }
     }
     while let Some(ty_id) = stack.pop() {

@@ -683,3 +683,68 @@ fn reverse_order_generic_chain_converges_in_linear_time() {
   assert!(tables.generics().held_by_value(first, 0));
   assert!(tables.generics().held_by_value(last, 0));
 }
+
+#[test]
+fn projected_generic_defaults_qualify_nullness_and_keep_field_shorthand() {
+  let file = generate_parsed(
+    "type Duo<T, U = T!, V = [T!]!> {\n\
+       a: T!\n\
+       b: U\n\
+       c: V\n\
+     }\n",
+  );
+  let duo = find_struct(app_items(&file), "Duo");
+  let params: Vec<_> = duo
+    .generics
+    .params
+    .iter()
+    .map(|p| match p {
+      GenericParam::Type(tp) => (
+        tp.ident.to_string(),
+        tp.bounds.to_token_stream().to_string().replace(' ', ""),
+        tp.default
+          .as_ref()
+          .map(|(_, ty)| ty.to_token_stream().to_string().replace(' ', "")),
+      ),
+      _ => panic!("expected type param"),
+    })
+    .collect();
+  assert_eq!(
+    params,
+    [
+      (
+        String::from("T"),
+        String::from("::vitrina::Nullness<super::Scope>"),
+        None,
+      ),
+      (
+        String::from("U"),
+        String::new(),
+        Some(String::from(
+          "<Tas::vitrina::Nullness<super::Scope>>::NonNull"
+        )),
+      ),
+      (
+        String::from("V"),
+        String::new(),
+        Some(String::from(
+          "::std::vec::Vec<<Tas::vitrina::Nullness<super::Scope>>::NonNull>"
+        )),
+      ),
+    ]
+  );
+
+  // Fields and `__phantom` keep unqualified `T::NonNull` shorthand for derives.
+  assert_eq!(
+    struct_fields(duo),
+    [
+      (String::from("a"), String::from("T::NonNull")),
+      (String::from("b"), String::from("U")),
+      (String::from("c"), String::from("V")),
+      (
+        String::from("__phantom"),
+        String::from("::core::marker::PhantomData<fn()->(T,U,V,T::NonNull)>"),
+      ),
+    ]
+  );
+}

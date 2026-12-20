@@ -1,5 +1,7 @@
 //! What each GraphQL/GraphQLx definition kind emits (design §7).
 
+use std::sync::Arc;
+
 use smear_compiler::graphqlx::{Def, Diagnostic, Member, Model, Resolution, TyKind, ValueKind};
 use syn::{Attribute, Path, ext::IdentExt, parse_quote};
 
@@ -166,7 +168,9 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
     let mut stack = vec![lower];
     while let Some(cur) = stack.pop() {
       match cur {
-        Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => stack.push(inner),
+        Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
+          stack.push(inner.as_ref());
+        }
         Lower::Leaf(Leaf::String | Leaf::Id | Leaf::Bytes) => return true,
         Lower::Leaf(Leaf::Routed { ty, .. }) => {
           if type_mentions_packvec(ty) {
@@ -174,12 +178,12 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
           }
         }
         Lower::Leaf(Leaf::Map { key, value, .. }) => {
-          stack.push(key);
-          stack.push(value);
+          stack.push(key.as_ref());
+          stack.push(value.as_ref());
         }
-        Lower::Leaf(Leaf::Set { member, .. }) => stack.push(member),
+        Lower::Leaf(Leaf::Set { member, .. }) => stack.push(member.as_ref()),
         Lower::Leaf(Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. }) => {
-          stack.extend(args.iter());
+          stack.extend(args.iter().map(Arc::as_ref));
         }
         Lower::Leaf(_) => {}
       }
@@ -190,12 +194,14 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
   let mut stack = vec![lower];
   while let Some(cur) = stack.pop() {
     match cur {
-      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => stack.push(inner),
+      Lower::Option(_, inner) | Lower::Box(inner) | Lower::Vec(_, inner) => {
+        stack.push(inner.as_ref());
+      }
       Lower::Leaf(Leaf::Map { key, value, .. }) => {
         if mentions_packvec(key) {
           return true;
         }
-        stack.push(value);
+        stack.push(value.as_ref());
       }
       Lower::Leaf(Leaf::Set { member, .. }) => {
         if mentions_packvec(member) {
@@ -208,10 +214,10 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
         args,
         ..
       }) if collection.is_some() || is_std_map_or_set_stem(key) => {
-        if args.first().is_some_and(mentions_packvec) {
+        if args.first().is_some_and(|arg| mentions_packvec(arg)) {
           return true;
         }
-        stack.extend(args.iter());
+        stack.extend(args.iter().map(Arc::as_ref));
       }
       Lower::Leaf(Leaf::Routed { ty, .. }) => {
         if type_has_packvec_key(ty) {
@@ -219,7 +225,7 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
         }
       }
       Lower::Leaf(Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. }) => {
-        stack.extend(args.iter());
+        stack.extend(args.iter().map(Arc::as_ref));
       }
       Lower::Leaf(_) => {}
     }
