@@ -152,6 +152,8 @@ pub struct Model {
   /// Every other spelling the model keeps: package names, descriptions, strings, literals and
   /// extern texts. The text arena.
   text: String,
+  /// Whether the model holds any type alias definition or alias occurrence.
+  has_aliases: bool,
 }
 
 /// Which kind of package a package is.
@@ -212,6 +214,7 @@ impl Model {
       spans: Vec::new(),
       paths: Vec::new(),
       text: String::new(),
+      has_aliases: false,
     }
   }
 
@@ -243,6 +246,12 @@ impl Model {
   #[inline]
   pub fn root_package(&self) -> PackageId {
     PackageId::new(dense(ROOT))
+  }
+
+  /// Whether the model holds any type alias definition or alias occurrence.
+  #[inline]
+  pub(crate) const fn has_aliases(&self) -> bool {
+    self.has_aliases
   }
 
   /// How many members, type occurrences, values and applications it holds: the tables its public

@@ -5,7 +5,7 @@
 //! alias expands to when it expands to one. Extending through an alias would hide whose definition
 //! the orphan rule judges.
 //!
-//! The rule reads the public model and nothing else.
+//! The rule reads the public model and `Model::has_aliases`.
 
 use std::{format, string::String};
 
@@ -27,6 +27,9 @@ pub(super) struct AliasMisuse;
 impl Visitor for AliasMisuse {
   fn enter_def(&mut self, cx: &mut Cx<'_>, def: DefId) {
     let model = cx.model();
+    if !model.has_aliases() {
+      return;
+    }
     let definition = model.def(def);
     if definition.kind() != DefKind::Alias {
       return;

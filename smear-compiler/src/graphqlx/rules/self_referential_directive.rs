@@ -25,7 +25,7 @@
 //! directive of `core` on it is reported all the same, at its own name, in `core`'s source, as
 //! GraphQL reports it in its built-in document.
 //!
-//! The rule reads the public model and nothing else.
+//! The rule reads the public model, `Model::has_aliases`, and `Model::type_exprs`.
 
 use std::{
   collections::{BTreeMap, btree_map::Entry},
@@ -62,13 +62,9 @@ impl Visitor for SelfReferentialDirective {
   fn begin(&mut self, cx: &mut Cx<'_>) {
     let model = cx.model();
     let def_count = usize::try_from(model.defs().len()).unwrap_or(0);
-    let has_alias = model
-      .defs()
-      .into_iter()
-      .any(|id: DefId| model.def(id).kind() == DefKind::Alias);
     let mut ty_nodes: Vec<TyId> = Vec::new();
     let mut ty_index: BTreeMap<TyId, u32> = BTreeMap::new();
-    if has_alias {
+    if model.has_aliases() {
       let mut work: Vec<TyId> = Vec::new();
       for id in model.type_exprs() {
         let occurrence = model.type_expr(id);
