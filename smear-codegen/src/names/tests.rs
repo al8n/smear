@@ -3,9 +3,11 @@ use smear_compiler::graphqlx::{
   analyze as analyze_packages, schema,
 };
 
+use tokora::diagnostic::Diagnose;
+
 use super::{as_written, is_camel_case, snake, upper_camel};
 use crate::{
-  CodegenOptions,
+  CodegenOptions, DiagnosticKind,
   test_support::{analyze, analyze_with_base, begin},
 };
 

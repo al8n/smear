@@ -387,7 +387,7 @@ fn opaque_nullable_default_records_its_inner_identity_impl() {
           },
         ));
       }
-      crate::default_rust_type(cx, self, at)
+      crate::types::default_rust_type(cx, self, at)
     }
   }
 

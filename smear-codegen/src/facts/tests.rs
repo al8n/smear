@@ -1,7 +1,7 @@
 use smear_compiler::graphqlx::{Collection, Tier};
 use syn::{Path, Type, parse_quote};
 
-use super::{Facts, canonical, canonical_path, is_option_path, is_option_type};
+use super::{Facts, NORMALIZE_VISITS, canonical, canonical_path, is_option_path, is_option_type};
 
 #[test]
 fn canonical_keys_join_what_section_3_4_lists() {

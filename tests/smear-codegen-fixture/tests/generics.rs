@@ -1,10 +1,11 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use packvec::Utf8Bytes;
 use smear_codegen_fixture::generic::{
   self,
   generic::{
-    Choice, ChoiceInput, Color, Doc, Index, Outer, Page, Q, Query, Range, Shelf, Tree, User, Wrap,
+    Choice, ChoiceInput, Color, Doc, Index, Outer, Page, Q, Query, Range, RoutedKey, ScopeWrap,
+    Shelf, Tree, User, Wrap,
   },
 };
 
@@ -54,12 +55,17 @@ fn the_field_types_are_e16s() {
     Page::new(HashMap::new(), None, vec![]),
     Shelf::new(Page::new(User::new(40), None, vec![])),
     Doc::new(HashMap::new(), BTreeSet::new(), HashMap::new()),
+    BTreeMap::from([(RoutedKey::Alpha, Some(1))]),
+    Page::new(ScopeWrap::new(Some(7)), None, vec![]),
   );
   let (fa, ma, fb, mb) = field_types(&q);
   assert_eq!(fa.id(), 1);
   assert!(ma.is_none());
   assert_eq!(fb.id(), 3);
   assert_eq!(mb.id(), 4);
+  assert!(RoutedKey::Alpha < RoutedKey::Beta);
+  assert_eq!(q.routed_ordered().get(&RoutedKey::Alpha), Some(&Some(1)));
+  assert_eq!(q.scope_wrap().first().value(), &Some(7));
 }
 
 #[test]
