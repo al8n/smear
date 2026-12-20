@@ -2871,7 +2871,15 @@ fn delivered_outputs_release_values_and_extensions_immediately() {
   ) -> Result<(), JsonError> {
     match value {
       LeaseVal::Null | LeaseVal::Obj => json.null(),
-      LeaseVal::Str(s, _) => json.string(s),
+      LeaseVal::Str(s, lease) => {
+        if let Some(lease) = lease {
+          assert!(
+            lease.busy.get(),
+            "buffer lease must stay live while encoding"
+          );
+        }
+        json.string(s)
+      }
     }
   }
 
