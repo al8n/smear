@@ -706,7 +706,6 @@ where
   names: &'r str,
   name_spans: &'r [FlatRun],
   slot: u32,
-  field: <H::Store as Store<'h>>::Stored<Field<S>>,
   merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
   field_sym: Sym,
   parent_type: TypeId,
@@ -731,7 +730,6 @@ where
     names: &'r str,
     name_spans: &'r [FlatRun],
     slot: u32,
-    field: <H::Store as Store<'h>>::Stored<Field<S>>,
     merged: &'r [<H::Store as Store<'h>>::Stored<Field<S>>],
     field_sym: Sym,
     parent_type: TypeId,
@@ -748,7 +746,6 @@ where
       names,
       name_spans,
       slot,
-      field,
       merged,
       field_sym,
       parent_type,
@@ -822,7 +819,11 @@ where
   /// [`Error::locations`](super::Error::locations).
   #[inline]
   pub fn location(&self) -> SimpleSpan {
-    *self.field.span()
+    *self
+      .merged
+      .first()
+      .expect("a field request carries at least one merged field")
+      .span()
   }
 
   /// Returns the arguments that survived draft §6.4.1.
@@ -850,7 +851,7 @@ where
   /// name and arguments from.
   #[inline]
   pub fn selection_set(&self) -> Option<&'a SelectionSet<S>> {
-    self.field.selection_set()
+    self.merged.first().and_then(|field| field.selection_set())
   }
 
   /// Returns every field that merged into this response key, in document order.
@@ -869,7 +870,11 @@ impl<'r, S: 'static, V> FieldRequest<'r, 'static, S, V, Owned<S>> {
   /// Returns the span of the field draft §6.4 takes the name and arguments from.
   #[inline]
   pub fn location(&self) -> SimpleSpan {
-    *self.holder.load(self.field, TOKEN).span()
+    let &field = self
+      .merged
+      .first()
+      .expect("a field request carries at least one merged field");
+    *self.holder.load(field, TOKEN).span()
   }
 
   /// Returns the arguments that survived draft §6.4.1.
@@ -881,8 +886,9 @@ impl<'r, S: 'static, V> FieldRequest<'r, 'static, S, V, Owned<S>> {
   /// Returns the field's own selection set, if it has one.
   #[inline]
   pub fn selection_set(&self) -> Option<OwnedRef<'r, SelectionSet<S>>> {
+    let &field = self.merged.first()?;
     Owned::<S>::project_opt(
-      self.holder.load(self.field, TOKEN),
+      self.holder.load(field, TOKEN),
       |field| field.selection_set(),
       TOKEN,
     )

@@ -73,7 +73,7 @@ use core::{fmt, num::NonZeroU32};
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 use tokora::{SimpleSpan, span::AsSpan};
 
-use smear_compiler::schema::{PackedType, RootOperation, Schema, Sym, TypeId, TypeKind};
+use smear_compiler::schema::{PackedType, Range32, RootOperation, Schema, Sym, TypeId, TypeKind};
 use smear_parser::graphql::ast::{
   ExecutableDocument, Field, InputValue, OperationDefinition, OperationType, SelectionSet,
 };
@@ -2241,7 +2241,6 @@ where
     if !state.started {
       return None;
     }
-    let schema_out = holder.schema(TOKEN);
     let found = loop {
       // Draft §6.2.2's next top-level field becomes available the moment the previous one's subtree
       // is complete or cancelled, and this is where that is noticed. A no-op for a query, and for a
@@ -2261,7 +2260,7 @@ where
         // parent was flagged with it — its state is already `Null`, holding no value and no count.
         continue;
       }
-      if state.coerce_arguments_with(holder, schema_out, ctx, slot) == Coercion::Coerced {
+      if state.coerce_arguments(holder, ctx, slot) == Coercion::Coerced {
         break Some(slot);
       }
       // Argument coercion raised a field error, which nulled the field and may have nulled an
@@ -2295,9 +2294,7 @@ where
 
     let meta = &state.meta[slot as usize];
     let FlatRun { start, len } = meta.merged;
-    let field = meta
-      .field
-      .expect("only the root has no field, and it is never ready");
+    debug_assert!(len > 0, "only the root has no field, and it is never ready");
     let parent_value = match &state.slots[parent as usize].state {
       State::Object(PendingObject { value, .. }) => value,
       // Enumerated rather than a `_`, and that is a decision. A wildcard here would have absorbed
@@ -2331,12 +2328,11 @@ where
     Some(FieldRequest::new(
       id,
       holder.lend(TOKEN),
-      H::get(schema_out, TOKEN),
+      H::get(holder.schema(TOKEN), TOKEN),
       &state.slots,
       state.interner.names(),
       state.interner.spans(),
       slot,
-      field,
       &state.merged[start as usize..(start + len) as usize],
       meta.field_sym,
       meta.parent_type,
@@ -3736,11 +3732,14 @@ where
 
     // `MergeSelectionSets`: every field that shared this response key contributes its
     // sub-selections, and §6.3 collects over the concatenation.
-    let run = self.meta[slot as usize].merged;
+    let meta = &self.meta[slot as usize];
+    let run = meta.merged;
     // Draft §6.2.3.1 step 5's entry count is the only reader of this, and only for the *root*
     // expansion of a subscription. Below the root nothing counts entries.
-    let _ = if run.len == 1 {
-      let field = holder.load(self.merged[run.start as usize], TOKEN);
+    let _ = if run.len == 1
+      && let Some(first) = meta.field
+    {
+      let field = holder.load(first, TOKEN);
       match H::project_opt(field, |field| field.selection_set(), TOKEN) {
         Some(set) => self.expand_set(holder, schema, ctx, slot, set),
         None => {
@@ -3902,6 +3901,7 @@ where
   /// `CollectFields` produced, not the part of it this expansion managed to commit. A refused
   /// expansion is answered by the root's discard flag instead, which is a different question with
   /// a different remedy.
+  #[inline(never)]
   fn expand<'r>(&mut self, holder: &'r H, schema: &'r Schema, ctx: &mut V, slot: u32) -> usize
   where
     'h: 'r,
@@ -4139,13 +4139,7 @@ where
         (None, Some(entity)) => State::MetaField(entity),
         (None, None) => State::Ready,
       };
-      let Some(child) = self.push_child(slot, Key::Field(group.key), definition.ty(), state) else {
-        // The scratch vectors have to go home before the failure is recorded, because recording it
-        // borrows the whole executor — the same reason the collection failure above restores first.
-        exhausted = Some((Exhausted::Positions, group.first));
-        break;
-      };
-      self.meta[child as usize] = Meta {
+      let child_meta = Meta {
         field: Some(first),
         merged: FlatRun {
           start,
@@ -4157,6 +4151,18 @@ where
         },
         parent_type: object_type,
         field_sym: sym,
+      };
+      let Some(child) = self.push_child_with_meta(
+        slot,
+        Key::Field(group.key),
+        definition.ty(),
+        state,
+        child_meta,
+      ) else {
+        // The scratch vectors have to go home before the failure is recorded, because recording it
+        // borrows the whole executor — the same reason the collection failure above restores first.
+        exhausted = Some((Exhausted::Positions, group.first));
+        break;
       };
       if typename.is_none() && answered.is_none() {
         self.enqueue(child);
@@ -4227,37 +4233,44 @@ where
   where
     'h: 'r,
   {
-    self.coerce_arguments_with(holder, holder.schema(TOKEN), ctx, slot)
+    // Also the release point for a candidate that raised at step 5 with earlier arguments already
+    // pushed: `poll_resolve` loops on to the next ready slot, and that slot's coercion starts here.
+    self.retire_arguments();
+    let meta = &self.meta[slot as usize];
+    if meta.field.is_none() {
+      return Coercion::Coerced;
+    }
+    let schema = H::get(holder.schema(TOKEN), TOKEN);
+    let Some(definition) = schema.field(meta.parent_type, meta.field_sym) else {
+      return Coercion::Coerced;
+    };
+    let args = definition.args();
+    if schema.inputs(args).is_empty() {
+      return Coercion::Coerced;
+    }
+    self.coerce_arguments_slow(holder, ctx, slot, args)
   }
 
-  fn coerce_arguments_with<'r>(
+  #[inline(never)]
+  fn coerce_arguments_slow<'r>(
     &mut self,
     holder: &'r H,
-    schema_out: H::Out<'r, Schema>,
     ctx: &mut V,
     slot: u32,
+    args: Range32,
   ) -> Coercion
   where
     'h: 'r,
   {
-    // Also the release point for a candidate that raised at step 5 with earlier arguments already
-    // pushed: `poll_resolve` loops on to the next ready slot, and that slot's coercion starts here.
-    self.retire_arguments();
     let meta = &self.meta[slot as usize];
     let field_sym = meta.field_sym;
     let parent_type = meta.parent_type;
     let Some(node_stored) = meta.field else {
       return Coercion::Coerced;
     };
+    let schema_out = holder.schema(TOKEN);
     let schema = H::get(schema_out, TOKEN);
-    let Some(definition) = schema.field(parent_type, field_sym) else {
-      return Coercion::Coerced;
-    };
-    let args = definition.args();
     let inputs = schema.inputs(args);
-    if inputs.is_empty() {
-      return Coercion::Coerced;
-    }
 
     let node_out = holder.load(node_stored, TOKEN);
     let written_out = H::project_slice(
@@ -5129,12 +5142,37 @@ where
   /// are then sized before they are filled, from two numbers this line writes — one comparison
   /// against a walk of the finished tree. See [`max_depth`](Self::max_depth) for why it is an upper
   /// bound rather than an equality.
+  #[inline]
   fn push_child(
     &mut self,
     parent: u32,
     key: Key,
     ty: PackedType,
     state: State<V::Value>,
+  ) -> Option<u32> {
+    // A list element inherits the field's metadata wholesale, which is what makes an error at
+    // `items.1` report `Query.items` and the field group's locations while its path stays the
+    // element's. Draft §6.4.3's list clause reuses the field's node for exactly that reason, and
+    // sharing the range rather than copying it keeps a thousand-element list at one entry.
+    let parent_meta = &self.meta[parent as usize];
+    let inherited = Meta {
+      field: parent_meta.field,
+      merged: parent_meta.merged,
+      locations: parent_meta.locations,
+      parent_type: parent_meta.parent_type,
+      field_sym: parent_meta.field_sym,
+    };
+    self.push_child_with_meta(parent, key, ty, state, inherited)
+  }
+
+  #[inline]
+  fn push_child_with_meta(
+    &mut self,
+    parent: u32,
+    key: Key,
+    ty: PackedType,
+    state: State<V::Value>,
+    meta: Meta<'h, S, H::Store>,
   ) -> Option<u32> {
     if self.slots.len() as u64 >= u64::from(self.limits.max_response_slots.get()) {
       return None;
@@ -5145,17 +5183,7 @@ where
       self.max_depth = depth;
     }
     self.slots.push(Slot::new(parent, depth, key, ty, state));
-    // A list element inherits the field's metadata wholesale, which is what makes an error at
-    // `items.1` report `Query.items` and the field group's locations while its path stays the
-    // element's. Draft §6.4.3's list clause reuses the field's node for exactly that reason, and
-    // sharing the range rather than copying it keeps a thousand-element list at one entry.
-    self.meta.push(Meta {
-      field: self.meta[parent as usize].field,
-      merged: self.meta[parent as usize].merged,
-      locations: self.meta[parent as usize].locations,
-      parent_type: self.meta[parent as usize].parent_type,
-      field_sym: self.meta[parent as usize].field_sym,
-    });
+    self.meta.push(meta);
     let last = self.slots[parent as usize].last_child;
     if last == NONE {
       self.slots[parent as usize].first_child = index;

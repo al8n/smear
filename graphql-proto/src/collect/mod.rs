@@ -1710,6 +1710,7 @@ where
 /// document order within a key — so this has to be pre-order depth-first, entering a fragment
 /// where its spread sits and resuming at the *next sibling* afterwards. That is why a [`Descent`]
 /// frame holds an index beside the set: the index is where the recursion would have resumed.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn walk<'r, 'h, S, V, H>(
   holder: &'r H,
