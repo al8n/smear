@@ -6843,11 +6843,51 @@ fn an_executor_over_a_non_sync_document_is_not_send() {
   > as NotSend<_>>::check();
 }
 
+#[cfg(target_has_atomic = "ptr")]
+#[derive(Clone)]
+struct ReadCounter(std::sync::Arc<core::sync::atomic::AtomicUsize>);
+
+#[cfg(target_has_atomic = "ptr")]
+impl ReadCounter {
+  fn new() -> Self {
+    Self(std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0)))
+  }
+
+  fn next(&self) -> usize {
+    self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+  }
+
+  fn get(&self) -> usize {
+    self.0.load(core::sync::atomic::Ordering::Relaxed)
+  }
+}
+
+#[cfg(not(target_has_atomic = "ptr"))]
+#[derive(Clone)]
+struct ReadCounter(std::rc::Rc<core::cell::Cell<usize>>);
+
+#[cfg(not(target_has_atomic = "ptr"))]
+impl ReadCounter {
+  fn new() -> Self {
+    Self(std::rc::Rc::new(core::cell::Cell::new(0)))
+  }
+
+  fn next(&self) -> usize {
+    let seen = self.0.get();
+    self.0.set(seen + 1);
+    seen
+  }
+
+  fn get(&self) -> usize {
+    self.0.get()
+  }
+}
+
 /// Safe `AsRef<[u8]>` backing whose slice alternates on every read while counting calls.
 struct AlternatingSource {
   first: std::vec::Vec<u8>,
   second: std::vec::Vec<u8>,
-  reads: std::rc::Rc<core::cell::Cell<usize>>,
+  reads: ReadCounter,
 }
 
 impl AlternatingSource {
@@ -6855,15 +6895,11 @@ impl AlternatingSource {
     Self {
       first: std::vec::Vec::from(bytes),
       second: std::vec::Vec::from(bytes),
-      reads: std::rc::Rc::new(core::cell::Cell::new(0)),
+      reads: ReadCounter::new(),
     }
   }
 
-  fn alternating(
-    first: std::vec::Vec<u8>,
-    second: std::vec::Vec<u8>,
-    reads: std::rc::Rc<core::cell::Cell<usize>>,
-  ) -> Self {
+  fn alternating(first: std::vec::Vec<u8>, second: std::vec::Vec<u8>, reads: ReadCounter) -> Self {
     Self {
       first,
       second,
@@ -6876,8 +6912,7 @@ impl smear_parser::graphql::ast::Leaf for AlternatingSource {}
 
 impl AsRef<[u8]> for AlternatingSource {
   fn as_ref(&self) -> &[u8] {
-    let seen = self.reads.get();
-    self.reads.set(seen + 1);
+    let seen = self.reads.next();
     if (seen & 1) == 0 {
       &self.first
     } else {
@@ -7019,13 +7054,13 @@ fn aliased_field_name_is_read_once_and_refused_under_budget() {
 
   // 1. Tight budget (1 unit remaining) + alternating backing: refuses on `byte_units(9) == 2`
   //    after reading `field_one` once, with no debug-build reread panic.
-  let tight_reads = std::rc::Rc::new(core::cell::Cell::new(0));
+  let tight_reads = ReadCounter::new();
   let tight_doc = aliased_root_document(
     AlternatingSource::constant(b"a"),
     AlternatingSource::alternating(
       std::vec::Vec::from(&b"field_one"[..]),
       std::vec::Vec::from(&b"field_two"[..]),
-      std::rc::Rc::clone(&tight_reads),
+      tight_reads.clone(),
     ),
   );
   let tight_limits = Limits::default()
@@ -7042,13 +7077,13 @@ fn aliased_field_name_is_read_once_and_refused_under_budget() {
   assert_eq!(tight_reads.get(), 1);
 
   // 2. Ample budget + alternating backing: resolves the first-read field once without rereading.
-  let ok_reads = std::rc::Rc::new(core::cell::Cell::new(0));
+  let ok_reads = ReadCounter::new();
   let ok_doc = aliased_root_document(
     AlternatingSource::constant(b"a"),
     AlternatingSource::alternating(
       std::vec::Vec::from(&b"field_one"[..]),
       std::vec::Vec::from(&b"field_two"[..]),
-      std::rc::Rc::clone(&ok_reads),
+      ok_reads.clone(),
     ),
   );
   let (_, resolved, errors) = drive_aliased_exec!(Executor::new(&schema, &ok_doc), None);
@@ -7058,13 +7093,13 @@ fn aliased_field_name_is_read_once_and_refused_under_budget() {
 
   // 3. Long alternating aliased field across nullable list elements: each element reads the name
   //    once and refuses cleanly under `LIST_BUDGET` (`byte_units(1024) == 129 > 64`).
-  let list_reads = std::rc::Rc::new(core::cell::Cell::new(0));
+  let list_reads = ReadCounter::new();
   let list_doc = aliased_list_document(
     AlternatingSource::constant(b"a"),
     AlternatingSource::alternating(
       std::vec![b'a'; LONG_NAME],
       std::vec![b'b'; LONG_NAME],
-      std::rc::Rc::clone(&list_reads),
+      list_reads.clone(),
     ),
   );
   let list_limits =
@@ -7113,13 +7148,13 @@ fn owned_aliased_field_name_is_read_once_and_refused_under_budget() {
   assert_eq!(resolved, std::vec!["x"]);
   assert!(errors.is_empty());
 
-  let tight_reads = std::rc::Rc::new(core::cell::Cell::new(0));
+  let tight_reads = ReadCounter::new();
   let tight_doc = aliased_root_document(
     AlternatingSource::constant(b"a"),
     AlternatingSource::alternating(
       std::vec::Vec::from(&b"field_one"[..]),
       std::vec::Vec::from(&b"field_two"[..]),
-      std::rc::Rc::clone(&tight_reads),
+      tight_reads.clone(),
     ),
   );
   let tight_holder = Owned::new(
@@ -7139,13 +7174,13 @@ fn owned_aliased_field_name_is_read_once_and_refused_under_budget() {
   );
   assert_eq!(tight_reads.get(), 1);
 
-  let ok_reads = std::rc::Rc::new(core::cell::Cell::new(0));
+  let ok_reads = ReadCounter::new();
   let ok_doc = aliased_root_document(
     AlternatingSource::constant(b"a"),
     AlternatingSource::alternating(
       std::vec::Vec::from(&b"field_one"[..]),
       std::vec::Vec::from(&b"field_two"[..]),
-      std::rc::Rc::clone(&ok_reads),
+      ok_reads.clone(),
     ),
   );
   let ok_holder = Owned::new(
@@ -7160,13 +7195,13 @@ fn owned_aliased_field_name_is_read_once_and_refused_under_budget() {
   assert!(errors.is_empty());
   assert_eq!(ok_reads.get(), 1);
 
-  let list_reads = std::rc::Rc::new(core::cell::Cell::new(0));
+  let list_reads = ReadCounter::new();
   let list_doc = aliased_list_document(
     AlternatingSource::constant(b"a"),
     AlternatingSource::alternating(
       std::vec![b'a'; LONG_NAME],
       std::vec![b'b'; LONG_NAME],
-      std::rc::Rc::clone(&list_reads),
+      list_reads.clone(),
     ),
   );
   let list_holder = Owned::new(
