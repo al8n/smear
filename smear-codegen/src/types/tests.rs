@@ -488,7 +488,7 @@ fn core_tier_rejects_routed_string_and_vec_u8_without_std_paths() {
     (
       "schema @repr(for: string) String",
       "extend schema @repr(for: string, lang: \"rust\", type: \"::alloc::string::String\")\n\
-       type Q { s: String! }\n",
+       type Query { s: String! }\n",
     ),
     (
       "position @repr Vec<u8>",
@@ -497,7 +497,7 @@ fn core_tier_rejects_routed_string_and_vec_u8_without_std_paths() {
     (
       "extern generic Vec<u8>",
       "scalar Bag<T> @extern(lang: \"rust\", type: \"::alloc::vec::Vec\")\n\
-       type Q { b: Bag<u8>! }\n",
+       type Q { b: Bag<u8!>! }\n",
     ),
   ] {
     let analysis = analyze(&[("schema.graphqlx", schema_text)]);

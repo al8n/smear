@@ -1,6 +1,6 @@
 //! Mapping a schema position to its Rust type (design §5.1, §5.2, §5.6).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, rc::Rc};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
@@ -613,7 +613,7 @@ fn map_named(
       } else {
         let mapped = map_type_args(cx, named, at, expr_id)?;
         let (arg_tys, raw_args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
-        let args = raw_args.into_iter().map(Arc::new).collect();
+        let args = raw_args.into_iter().map(Rc::new).collect();
         let ty = apply_path_args(path, &arg_tys);
         Some((
           ty,
@@ -665,7 +665,7 @@ fn apply_route(
       RustString::Path(path) => {
         let mapped = map_type_args(cx, named, at, expr_id)?;
         let (arg_tys, raw_args): (Vec<Type>, Vec<Lower>) = mapped.into_iter().unzip();
-        let args: Vec<Arc<Lower>> = raw_args.into_iter().map(Arc::new).collect();
+        let args: Vec<Rc<Lower>> = raw_args.into_iter().map(Rc::new).collect();
         let ty = apply_path_args(path.clone(), &arg_tys);
         if !args.iter().any(|arg| arg.mentions_param()) {
           let concrete_key = canonical(&ty);
@@ -870,8 +870,8 @@ fn map_builtin_map(
     ty,
     Leaf::Map {
       kind,
-      key: Arc::new(key),
-      value: Arc::new(value),
+      key: Rc::new(key),
+      value: Rc::new(value),
       key_ty: Box::new(key_ty),
       value_ty: Box::new(value_ty),
     },
@@ -905,7 +905,7 @@ fn map_builtin_set(
     ty,
     Leaf::Set {
       kind,
-      member: Arc::new(member),
+      member: Rc::new(member),
       member_ty: Box::new(member_ty),
     },
   ))

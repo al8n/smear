@@ -328,16 +328,17 @@ fn primitive_shadowing_type_param_does_not_select_concrete_vec_u8_view() {
   let analysis = analyze(&[(
     "schema.graphqlx",
     "scalar Bag<T> @extern(lang: \"rust\", type: \"::std::vec::Vec\")\n\
-     type Concrete { data: Bag<u8>! }\n\
+     type Concrete { data: Bag<u8!>! }\n\
      type Holder<u8> { data: Bag<u8>! }\n\
-     type Projected<u8> { data: Bag<u8!>! }\n",
+     type Projected<u8> { data: Bag<u8!>! }\n\
+     type Query { ok: Int }\n",
   )]);
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
-  let (tables, reported) = begin(&analysis, &waive_query_root());
+  let (tables, reported) = begin(&analysis, &CodegenOptions::new());
   assert!(reported.is_empty(), "{reported:#?}");
   let model = analysis.model();
 
-  // Concrete `Bag<u8>` matches the built-in `Vec<u8>` byte-slice view.
+  // Concrete `Bag<u8!>` matches the built-in `Vec<u8>` byte-slice view.
   assert_eq!(
     field_rt(&tables, model, "^::app::Concrete", "data").view(Role::Get),
     &RoleView::new(

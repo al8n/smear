@@ -1,7 +1,7 @@
 //! The Rust type at one position, with what the generator needs to emit it (design §3.4): its
 //! shape for vitrina, its four view roles, and what the base knows of it.
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use smear_compiler::graphqlx::{Collection, DefId};
 use syn::Type;
@@ -28,7 +28,7 @@ pub struct RustType {
   /// Empty for an opaque type.
   holds: Vec<DefId>,
   /// How a value lowers at the type. `None` for an opaque type, which lowers as a route's does.
-  lower: Option<Arc<Lower>>,
+  lower: Option<Rc<Lower>>,
 }
 
 impl RustType {
@@ -69,7 +69,7 @@ impl RustType {
       copy,
       default,
       holds,
-      lower: Some(Arc::new(lower)),
+      lower: Some(Rc::new(lower)),
     }
   }
 
@@ -93,7 +93,7 @@ impl RustType {
 
   /// Shared handle to this type's lowering recipe, or `None` for an opaque override type (PG6).
   #[inline]
-  pub(crate) fn lower_arc(&self) -> Option<Arc<Lower>> {
+  pub(crate) fn lower_rc(&self) -> Option<Rc<Lower>> {
     self.lower.clone()
   }
 
@@ -307,21 +307,21 @@ pub(crate) enum Leaf {
   /// Built-in map (`BTreeMap` or `HashMap`), with its mapped key and value types.
   Map {
     kind: MapKind,
-    key: Arc<Lower>,
-    value: Arc<Lower>,
+    key: Rc<Lower>,
+    value: Rc<Lower>,
     key_ty: Box<Type>,
     value_ty: Box<Type>,
   },
   /// Built-in set (`BTreeSet` or `HashSet`), with its mapped member type.
   Set {
     kind: SetKind,
-    member: Arc<Lower>,
+    member: Rc<Lower>,
     member_ty: Box<Type>,
   },
   /// A generated item (struct or enum), with its mapped type arguments when generic.
   Generated {
     def: DefId,
-    args: Vec<Arc<Lower>>,
+    args: Vec<Rc<Lower>>,
     arg_tys: Vec<Type>,
   },
   /// A type parameter of the enclosing generic definition (`T` or `T::NonNull`).
@@ -338,7 +338,7 @@ pub(crate) enum Leaf {
     key: TypeKey,
     collection: Option<Collection>,
     holds_args: bool,
-    args: Vec<Arc<Lower>>,
+    args: Vec<Rc<Lower>>,
     arg_tys: Vec<Type>,
   },
   /// A type chosen by a route (`@repr` at position, `@repr(for:)`, or non-generic `@extern`),
@@ -351,11 +351,11 @@ pub(crate) enum Leaf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lower {
   /// `::core::option::Option<T>`, holding the inner type and its lowering.
-  Option(Box<Type>, Arc<Lower>),
+  Option(Box<Type>, Rc<Lower>),
   /// `::std::boxed::Box<T>` or `::alloc::boxed::Box<T>`, holding its inner lowering.
-  Box(Arc<Lower>),
+  Box(Rc<Lower>),
   /// `::std::vec::Vec<T>` or `::alloc::vec::Vec<T>`, holding the element type and its lowering.
-  Vec(Box<Type>, Arc<Lower>),
+  Vec(Box<Type>, Rc<Lower>),
   /// A leaf type from design §5.1 or §5.2.
   Leaf(Leaf),
 }
@@ -377,7 +377,7 @@ impl Lower {
           }
           Leaf::Set { member, .. } => stack.push(member.as_ref()),
           Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. } => {
-            stack.extend(args.iter().map(Arc::as_ref));
+            stack.extend(args.iter().map(Rc::as_ref));
           }
           _ => {}
         },

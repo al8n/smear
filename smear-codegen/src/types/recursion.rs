@@ -7,7 +7,7 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
-  sync::Arc,
+  rc::Rc,
 };
 
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId};
@@ -154,16 +154,16 @@ impl Boxes {
       let Some(rt) = field_types.get_mut(&member_id) else {
         continue;
       };
-      let Some(lower) = rt.lower_arc() else {
+      let Some(lower) = rt.lower_rc() else {
         continue;
       };
       let (new_ty, new_lower) = match lower.as_ref() {
         Lower::Option(inner_ty, inner_lower) => {
           let (boxed_ty, boxed_lower) =
-            wrap::wrap_box_arc(&box_path, (**inner_ty).clone(), Arc::clone(inner_lower));
+            wrap::wrap_box_rc(&box_path, (**inner_ty).clone(), Rc::clone(inner_lower));
           wrap::wrap_option(boxed_ty, boxed_lower)
         }
-        _ => wrap::wrap_box_arc(&box_path, rt.ty().clone(), Arc::clone(&lower)),
+        _ => wrap::wrap_box_rc(&box_path, rt.ty().clone(), Rc::clone(&lower)),
       };
       let (shape, role_views, copy, default) =
         views::classify(model, facts, tree, options, &new_ty, &new_lower);

@@ -1,7 +1,7 @@
 //! Outside-in wrappers (`Option`, `Vec`, `@heap`'s `Box`) and recursion-edge extraction
 //! (design §5.3).
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use smear_compiler::graphqlx::{DefId, DefKind, Member, Model, Resolution};
 use syn::{Path, Type, parse_quote};
@@ -23,16 +23,16 @@ pub(crate) fn has_heap(model: &Model, member: Member<'_>) -> bool {
 /// Wraps `(inner_ty, inner)` in `::core::option::Option<…>`.
 pub(crate) fn wrap_option(inner_ty: Type, inner: Lower) -> (Type, Lower) {
   let ty = parse_quote!(::core::option::Option<#inner_ty>);
-  (ty, Lower::Option(Box::new(inner_ty), Arc::new(inner)))
+  (ty, Lower::Option(Box::new(inner_ty), Rc::new(inner)))
 }
 
 /// Wraps `(inner_ty, inner)` in `#box_path<…>`.
 pub(crate) fn wrap_box(box_path: &Path, inner_ty: Type, inner: Lower) -> (Type, Lower) {
-  wrap_box_arc(box_path, inner_ty, Arc::new(inner))
+  wrap_box_rc(box_path, inner_ty, Rc::new(inner))
 }
 
-/// Wraps `(inner_ty, inner)` in `#box_path<…>`, sharing an existing `Arc<Lower>`.
-pub(crate) fn wrap_box_arc(box_path: &Path, inner_ty: Type, inner: Arc<Lower>) -> (Type, Lower) {
+/// Wraps `(inner_ty, inner)` in `#box_path<…>`, sharing an existing `Rc<Lower>`.
+pub(crate) fn wrap_box_rc(box_path: &Path, inner_ty: Type, inner: Rc<Lower>) -> (Type, Lower) {
   let ty = parse_quote!(#box_path<#inner_ty>);
   (ty, Lower::Box(inner))
 }
@@ -40,7 +40,7 @@ pub(crate) fn wrap_box_arc(box_path: &Path, inner_ty: Type, inner: Arc<Lower>) -
 /// Wraps `(elem_ty, elem)` in `#vec_path<…>`.
 pub(crate) fn wrap_vec(vec_path: &Path, elem_ty: Type, elem: Lower) -> (Type, Lower) {
   let ty = parse_quote!(#vec_path<#elem_ty>);
-  (ty, Lower::Vec(Box::new(elem_ty), Arc::new(elem)))
+  (ty, Lower::Vec(Box::new(elem_ty), Rc::new(elem)))
 }
 
 /// Collects every recursion-graph node (`Object` or `InputObject`, `@oneOf` included) held by

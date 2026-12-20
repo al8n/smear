@@ -2,7 +2,7 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
-  sync::Arc,
+  rc::Rc,
 };
 
 use smear_compiler::graphqlx::{Def, DefId, Diagnostic, Member, MemberId, Model, SourceMap};
@@ -290,7 +290,7 @@ fn collect_variant_projections(owner: DefId, root: &Lower, used_projections: &mu
         }
         Leaf::Set { member, .. } => stack.push(member.as_ref()),
         Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. } => {
-          stack.extend(args.iter().map(Arc::as_ref));
+          stack.extend(args.iter().map(Rc::as_ref));
         }
         _ => {}
       },

@@ -635,7 +635,8 @@ fn schema_generic_route_does_not_leak_replaced_bounds_or_btree_keys() {
   let file = generate_parsed(
     "input Wrapped<A> { x: A! }\n\
      extend schema @repr(for: Wrapped, lang: \"rust\", type: \"::std::vec::Vec\")\n\
-     input Pick<P> @oneOf { w: Wrapped<P> }\n",
+     input Pick<P> @oneOf { w: Wrapped<P> }\n\
+     type Query { ok: Int }\n",
   );
   let pick = find_enum(app_items(&file), "Pick");
   let [GenericParam::Type(tp)] = pick.generics.params.iter().collect::<Vec<_>>().as_slice() else {

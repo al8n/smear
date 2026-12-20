@@ -1,6 +1,6 @@
 //! What each GraphQL/GraphQLx definition kind emits (design §7).
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use smear_compiler::graphqlx::{Def, Diagnostic, Member, Model, Resolution, TyKind, ValueKind};
 use syn::{Attribute, Path, ext::IdentExt, parse_quote};
@@ -183,7 +183,7 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
         }
         Lower::Leaf(Leaf::Set { member, .. }) => stack.push(member.as_ref()),
         Lower::Leaf(Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. }) => {
-          stack.extend(args.iter().map(Arc::as_ref));
+          stack.extend(args.iter().map(Rc::as_ref));
         }
         Lower::Leaf(_) => {}
       }
@@ -217,7 +217,7 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
         if args.first().is_some_and(|arg| mentions_packvec(arg)) {
           return true;
         }
-        stack.extend(args.iter().map(Arc::as_ref));
+        stack.extend(args.iter().map(Rc::as_ref));
       }
       Lower::Leaf(Leaf::Routed { ty, .. }) => {
         if type_has_packvec_key(ty) {
@@ -225,7 +225,7 @@ fn lower_has_packvec_key(lower: &Lower) -> bool {
         }
       }
       Lower::Leaf(Leaf::Generated { args, .. } | Leaf::ExternGeneric { args, .. }) => {
-        stack.extend(args.iter().map(Arc::as_ref));
+        stack.extend(args.iter().map(Rc::as_ref));
       }
       Lower::Leaf(_) => {}
     }

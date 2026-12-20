@@ -277,7 +277,13 @@ fn heading_followed_by_indented_code_and_entity_decoded_fence_tags_are_retagged(
     ["---", "```text", "let x = ;", "```"]
   );
   // Entity-encoded and backslash-escaped fence tags decode to `rust` under CommonMark/rustdoc.
-  for tag in ["r&#117;st", "&#x72;ust", "r\\ust", "{.rust}"] {
+  for tag in [
+    "r&#117;st",
+    "&#x72;ust",
+    "rust\\,no_run",
+    "\\{.rust\\}",
+    "{.rust}",
+  ] {
     let input = format!("```{tag}\nfn not_valid() {{\n```");
     assert_eq!(
       rustdoc(&input),

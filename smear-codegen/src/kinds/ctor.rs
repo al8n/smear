@@ -3,7 +3,7 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
-  sync::Arc,
+  rc::Rc,
 };
 
 use proc_macro2::Span;
@@ -364,23 +364,23 @@ fn schema_default_text(model: &Model, value_id: ValueId) -> String {
 /// Explicit work-stack item for iterative field-default analysis using cursor frames for
 /// collections so wide nullable literals stay O(depth) in stack space and O(1) in recipe clones.
 enum ScanTask {
-  Value(ValueId, Arc<Lower>),
+  Value(ValueId, Rc<Lower>),
   List {
     list_id: ValueId,
-    elem: Arc<Lower>,
+    elem: Rc<Lower>,
     next_idx: usize,
     len: usize,
   },
   Map {
     map_id: ValueId,
-    key: Arc<Lower>,
-    val: Arc<Lower>,
+    key: Rc<Lower>,
+    val: Rc<Lower>,
     next_idx: usize,
     len: usize,
   },
   Set {
     set_id: ValueId,
-    member: Arc<Lower>,
+    member: Rc<Lower>,
     next_idx: usize,
     len: usize,
   },
@@ -395,7 +395,7 @@ fn analyze_field_default(
   rt: &RustType,
   called_news: &mut Vec<DefId>,
 ) -> bool {
-  let root = match rt.lower_arc() {
+  let root = match rt.lower_rc() {
     Some(recipe) => recipe,
     None => opaque_recipe(rt),
   };
@@ -414,7 +414,7 @@ fn analyze_field_default(
           && let ValueKind::List(items) = env.model.value(list_id).kind()
         {
           let item_id = items[next_idx];
-          let item_recipe = Arc::clone(&elem);
+          let item_recipe = Rc::clone(&elem);
           work.push(ScanTask::List {
             list_id,
             elem,
@@ -435,8 +435,8 @@ fn analyze_field_default(
           && let ValueKind::Map(entries) = env.model.value(map_id).kind()
         {
           let (k_id, v_id) = entries[next_idx];
-          let k_recipe = Arc::clone(&key);
-          let v_recipe = Arc::clone(&val);
+          let k_recipe = Rc::clone(&key);
+          let v_recipe = Rc::clone(&val);
           work.push(ScanTask::Map {
             map_id,
             key,
@@ -458,7 +458,7 @@ fn analyze_field_default(
           && let ValueKind::Set(items) = env.model.value(set_id).kind()
         {
           let item_id = items[next_idx];
-          let item_recipe = Arc::clone(&member);
+          let item_recipe = Rc::clone(&member);
           work.push(ScanTask::Set {
             set_id,
             member,
@@ -473,20 +473,20 @@ fn analyze_field_default(
         match recipe.as_ref() {
           Lower::Option(_, inner) => {
             if !is_null_value(value.kind()) {
-              work.push(ScanTask::Value(val_id, Arc::clone(inner)));
+              work.push(ScanTask::Value(val_id, Rc::clone(inner)));
             }
           }
           Lower::Box(inner) => {
             const_ok = false;
-            work.push(ScanTask::Value(val_id, Arc::clone(inner)));
+            work.push(ScanTask::Value(val_id, Rc::clone(inner)));
           }
           Lower::Vec(_, elem) => match value.kind() {
-            ValueKind::List(items) if items.is_empty() => {}
+            ValueKind::List([]) => {}
             ValueKind::List(items) => {
               const_ok = false;
               work.push(ScanTask::List {
                 list_id: val_id,
-                elem: Arc::clone(elem),
+                elem: Rc::clone(elem),
                 next_idx: 0,
                 len: items.len(),
               });
@@ -508,7 +508,7 @@ fn analyze_field_default(
               value: val_lower,
               ..
             } => match value.kind() {
-              ValueKind::Map(entries) if entries.is_empty() => {
+              ValueKind::Map([]) => {
                 if *kind != MapKind::BTree {
                   const_ok = false;
                 }
@@ -517,8 +517,8 @@ fn analyze_field_default(
                 const_ok = false;
                 work.push(ScanTask::Map {
                   map_id: val_id,
-                  key: Arc::clone(key),
-                  val: Arc::clone(val_lower),
+                  key: Rc::clone(key),
+                  val: Rc::clone(val_lower),
                   next_idx: 0,
                   len: entries.len(),
                 });
@@ -526,7 +526,7 @@ fn analyze_field_default(
               _ => const_ok = false,
             },
             Leaf::Set { kind, member, .. } => match value.kind() {
-              ValueKind::Set(items) if items.is_empty() => {
+              ValueKind::Set([]) => {
                 if *kind != SetKind::BTree {
                   const_ok = false;
                 }
@@ -535,7 +535,7 @@ fn analyze_field_default(
                 const_ok = false;
                 work.push(ScanTask::Set {
                   set_id: val_id,
-                  member: Arc::clone(member),
+                  member: Rc::clone(member),
                   next_idx: 0,
                   len: items.len(),
                 });
@@ -558,8 +558,8 @@ fn analyze_field_default(
                   const_ok = false;
                   work.push(ScanTask::Map {
                     map_id: val_id,
-                    key: Arc::clone(key_lower),
-                    val: Arc::clone(val_lower),
+                    key: Rc::clone(key_lower),
+                    val: Rc::clone(val_lower),
                     next_idx: 0,
                     len: entries.len(),
                   });
@@ -574,7 +574,7 @@ fn analyze_field_default(
                   const_ok = false;
                   work.push(ScanTask::Set {
                     set_id: val_id,
-                    member: Arc::clone(member),
+                    member: Rc::clone(member),
                     next_idx: 0,
                     len: items.len(),
                   });
@@ -605,7 +605,7 @@ fn analyze_field_default(
                   if let [entry] = entries
                     && let Some(field_rt) = env.field_types.get(&entry.field())
                   {
-                    let sub = match field_rt.lower_arc() {
+                    let sub = match field_rt.lower_rc() {
                       Some(base_recipe) => {
                         substitute_lower(env.names, &base_recipe, *def, args, arg_tys)
                       }
@@ -646,7 +646,7 @@ fn analyze_field_default(
 fn enqueue_object(
   env: &ConstEnv<'_>,
   def_id: DefId,
-  args: &[Arc<Lower>],
+  args: &[Rc<Lower>],
   arg_tys: &[Type],
   entries: &[ObjectEntry],
   called_news: &mut Vec<DefId>,
@@ -669,7 +669,7 @@ fn enqueue_object(
         *const_ok = false;
         continue;
       };
-      let recipe = match field_rt.lower_arc() {
+      let recipe = match field_rt.lower_rc() {
         Some(base_recipe) => substitute_lower(env.names, &base_recipe, def_id, args, arg_tys),
         None => opaque_recipe(field_rt),
       };
@@ -711,13 +711,13 @@ fn enqueue_object(
       if !plan.is_const(Family::With) {
         *const_ok = false;
       }
-      let recipe = match field_rt.lower_arc() {
+      let recipe = match field_rt.lower_rc() {
         Some(base_recipe) => substitute_lower(env.names, &base_recipe, def_id, args, arg_tys),
         None => opaque_recipe(field_rt),
       };
       let unwrapped = match recipe.as_ref() {
-        Lower::Option(_, inner) => Arc::clone(inner),
-        _ => Arc::clone(&recipe),
+        Lower::Option(_, inner) => Rc::clone(inner),
+        _ => Rc::clone(&recipe),
       };
       work.push(ScanTask::Value(entry.value(), unwrapped));
     }

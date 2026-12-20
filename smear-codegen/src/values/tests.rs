@@ -616,12 +616,11 @@ fn omitted_heap_generic_field_boxes_none_and_is_not_const() {
     &waive_query_root(),
   );
   let parsed = syn::parse_file(&text).expect("valid Rust");
+  let expected_arg: syn::Type = parse_quote!(::core::option::Option<::core::primitive::i32>);
+  let expected_val: Expr = parse_quote!(::std::boxed::Box::new(::core::option::Option::None));
+  let expected: Expr = parse_quote!(super::app::I::<#expected_arg>::new(#expected_val));
   assert!(
-    compact(&text).contains(&compact_expr(parse_quote!(super::app::I::<
-      ::core::option::Option<::core::primitive::i32>,
-    >::new(
-      ::std::boxed::Box::new(::core::option::Option::None)
-    )))),
+    compact(&text).contains(&compact_expr(expected)),
     "omitted heap bare parameter must box Option::None: {text}"
   );
   let q_new = app_items(&parsed)
@@ -654,7 +653,8 @@ fn routed_btree_collections_lower_empty_literals_with_const_new() {
      input Q {\n\
        s: HashSet<String>! = set!{}\n\
        m: HashMap<String, Int>! = map!{}\n\
-     }\n",
+     }\n\
+     type Query { ok: Int }\n",
     &waive_query_root(),
   );
   let parsed = syn::parse_file(&text).expect("valid Rust");
@@ -736,31 +736,34 @@ fn cyclic_constructor_defaults_are_rejected_while_acyclic_and_broken_cycles_succ
   for (label, schema_text) in [
     (
       "direct boxed self-cycle",
-      "input Node { child: Node = { child: null } }\n",
+      "input Node { child: Node = { child: null } }\ntype Query { ok: Int }\n",
     ),
     (
       "direct list self-cycle",
-      "input Node { children: [Node!]! = [{ children: [] }] }\n",
+      "input Node { children: [Node!]! = [{ children: [] }] }\ntype Query { ok: Int }\n",
     ),
     (
       "direct map self-cycle",
-      "input Node { m: BTreeMap<String, Node!>! = map!{ \"k\" => { m: map!{} } } }\n",
+      "input Node { m: BTreeMap<String, Node!>! = map!{ \"k\" => { m: map!{} } } }\ntype Query { ok: Int }\n",
     ),
     (
       "self-cycle through @oneOf",
       "input Choice @oneOf { node: Node }\n\
-       input Node { c: Choice = { node: { c: null } } }\n",
+       input Node { c: Choice = { node: { c: null } } }\n\
+       type Query { ok: Int }\n",
     ),
     (
       "mutual two-struct cycle",
       "input A { b: B = { a: null } }\n\
-       input B { a: A = { b: null } }\n",
+       input B { a: A = { b: null } }\n\
+       type Query { ok: Int }\n",
     ),
     (
       "nested indirect cycle",
       "input A { x: B = { c: { a: null } } }\n\
        input B { c: C = null }\n\
-       input C { a: A = { x: null } }\n",
+       input C { a: A = { x: null } }\n\
+       type Query { ok: Int }\n",
     ),
   ] {
     let analysis = analyze(&[("schema.graphqlx", schema_text)]);
@@ -825,8 +828,15 @@ fn wide_deeply_typed_nullable_collections_lower_without_recipe_amplification() {
        m: BTreeMap<String, {nested_ty}>! = {map_lit}\n\
      }}\n"
   );
-  let text = generate_text(&schema, &waive_query_root());
-  syn::parse_file(&text).expect("valid Rust");
+  std::thread::Builder::new()
+    .stack_size(crate::build::STACK)
+    .spawn(move || {
+      let text = generate_text(&schema, &waive_query_root());
+      syn::parse_file(&text).expect("valid Rust");
+    })
+    .expect("the thread starts")
+    .join()
+    .expect("the checks pass");
 }
 
 struct OnlyHolder(CodegenOptions);
@@ -863,7 +873,7 @@ fn sparse_object_literals_reuse_cached_new_params() {
     }
     schema.push_str("{}");
   }
-  schema.push_str("]\n}\n");
+  schema.push_str("]\n}\ntype Query { ok: Int }\n");
 
   let analysis = analyze(&[("schema.graphqlx", &schema)]);
   assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
