@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use smear_compiler::graphqlx::{Def, DefKind, Diagnostic, MemberId, TypeExpr, TypeExprKind};
 use syn::{Attribute, ExprPath, Ident, ext::IdentExt, parse_quote};
+use tokora::diagnostic::Location;
 use vitrina_codegen::{FieldIdent, StructModel};
 
 use crate::{
@@ -129,25 +130,78 @@ pub(crate) fn check_members(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
     #[cfg(test)]
     crate::steps::tick();
     let written = model.type_expr(member);
-    let message = match tagged_object(cx, written) {
-      Some(name) if tags.insert(name) => continue,
-      Some(name) => format!(
-        "two members of the union `{}` are tagged `{name}`",
-        def.name()
+    match tagged_object(cx, written) {
+      Some(name) => distinct(
+        cx,
+        &mut tags,
+        name,
+        written.location(),
+        &format!("two members of the union `{}`", def.name()),
+        "write the union's enum, and how serde tags it, in the `union` hook",
       ),
-      None => String::from(
-        "a union tagged by `__typename` holds object types with no type parameter alone",
+      None => refuse(
+        cx,
+        written.location(),
+        String::from(
+          "a union tagged by `__typename` holds object types with no type parameter alone",
+        ),
+        "write the union's enum, and how serde tags it, in the `union` hook",
       ),
+    }
+  }
+}
+
+/// Reports each object after the first of its schema name among those the value enum of the
+/// interface `def` holds, at that object, or at the interface where the object is another tree's.
+pub(crate) fn check_implementors(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
+  let (model, tables) = (cx.model(), cx.tables());
+  let mut tags = BTreeSet::new();
+  for &(object, _) in tables.interfaces().implementors(def.id()) {
+    #[cfg(test)]
+    crate::steps::tick();
+    let held = model.def(object);
+    let at = match tables.disposition(object) {
+      Disposition::Emit(_) => held.location(),
+      _ => def.location(),
     };
-    let kind = DiagnosticKind::Unsupported;
-    cx.report(
-      Diagnostic::builder(kind.code(), written.location())
-        .severity(kind.severity())
-        .message(message)
-        .help("write the union's enum, and how serde tags it, in the `union` hook")
-        .build(),
+    distinct(
+      cx,
+      &mut tags,
+      held.name(),
+      at,
+      &format!("two implementors of the interface `{}`", def.name()),
+      "write the interface's value enum in the `interface` hook, or write none with \
+       `InterfaceOptions::with_value_enum(false)`",
     );
   }
+}
+
+/// The one rule of a tag, for both enums that have one: each variant's is its object's schema name,
+/// and serde reads two of one tag as the first of them. Adds `name` to `tags`, and reports at `at`
+/// that `two` are tagged by it when it is there already.
+fn distinct<'a>(
+  cx: &mut GenCx<'_, '_>,
+  tags: &mut BTreeSet<&'a str>,
+  name: &'a str,
+  at: Location,
+  two: &str,
+  help: &'static str,
+) {
+  if !tags.insert(name) {
+    refuse(cx, at, format!("{two} are tagged `{name}`"), help);
+  }
+}
+
+/// Reports `message` at `at`: a shape that serde's derives cannot tag.
+fn refuse(cx: &mut GenCx<'_, '_>, at: Location, message: String, help: &'static str) {
+  let kind = DiagnosticKind::Unsupported;
+  cx.report(
+    Diagnostic::builder(kind.code(), at)
+      .severity(kind.severity())
+      .message(message)
+      .help(help)
+      .build(),
+  );
 }
 
 /// Adds to `model`, the struct of `def` whose first fields are those of `members`, in order, each

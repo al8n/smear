@@ -368,6 +368,14 @@ pub(crate) enum DeriveKind {
 /// input that has a default in the schema reads a missing value as it; a field of an object does
 /// not, since there a missing value means null or not selected.
 ///
+/// A union and an interface's value enum are told by `__typename`, so each holds objects of
+/// different schema names; anything else is refused. A union is checked on its members as the schema
+/// writes them: a `union_member` hook that changes a variant's payload is not checked again, and the
+/// tag, and the map it stands in, are then the hook's to keep right.
+///
+/// A map keyed by an integer or a `bool`, inside a union or an interface, does not read back from
+/// JSON.
+///
 /// The including crate turns on serde's feature `derive`, packvec's `serde`, and vitrina's `serde_1`
 /// for a `Presence` field.
 #[derive(Clone, Debug, PartialEq, Eq)]

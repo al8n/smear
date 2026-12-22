@@ -395,3 +395,28 @@ fn a_downstreams_own_derives_get_no_names_or_bounds() {
   assert!(item(&items, "T").0.is_empty());
   assert!(part(&items, "T", "user_id").is_empty());
 }
+
+#[test]
+fn two_implementors_of_one_name_are_refused() {
+  let text = "use ^::codegen::rust\n\
+    interface Node { a: Int }\n\
+    mod geo { type Pin implements ~::Node { a: Int } }\n\
+    mod shop { use ^::codegen::rust\n\
+      type Pin implements ~::Node @rust(name: \"ShopPin\") { a: Int } }\n";
+  let options = plain();
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
+  let output = generate(&analysis, &options);
+  assert!(output.file().is_none());
+  let report = output
+    .diagnostics()
+    .iter()
+    .find(|report| report.to_string().contains("are tagged `Pin`"))
+    .unwrap_or_else(|| panic!("{:#?}", output.diagnostics()));
+  assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
+  assert!(report.primary().span().map(|span| span.start()) >= text.find("mod shop"));
+
+  let off = options.with_serde(None);
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &off);
+  let output = generate(&analysis, &off);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+}

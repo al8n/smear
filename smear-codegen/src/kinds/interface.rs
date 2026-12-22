@@ -143,6 +143,9 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
       },
     ));
   }
+  if has_value && serde::switched(cx.options()).is_some() {
+    serde::check_implementors(cx, def);
+  }
   if has_value && let Some(value) = value_enum(cx, def) {
     for item in value {
       items.push(item);
