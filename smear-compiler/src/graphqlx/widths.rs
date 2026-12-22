@@ -387,8 +387,8 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Reads a path with type arguments: an `implements` entry, a bound, a root operation, or a
-  /// directive's name.
+  /// Reads a path with type arguments: an `implements` entry, a bound, a root operation, a
+  /// directive's name, or the type a value writes before it.
   fn type_path<S: AsRef<[u8]>>(&mut self, path: &TypePath<S>) {
     self.path(path.path());
     if let Some(arguments) = path.type_generics() {
@@ -434,8 +434,8 @@ impl<'p> Widths<'p> {
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
   /// `TypeRef` argument's does, a suffixed number's suffix writes its primitive width, and a shift
-  /// operator writes `u32` for its right operand's position. A typed form has no meaning yet: it
-  /// is noted, and nothing it holds is read.
+  /// operator writes `u32` for its right operand's position. A typed form has no meaning yet, and
+  /// is noted; the type it writes and the values it holds are read all the same.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
     enum Step<'v, S> {
       Value(&'v ConstInputValue<S>),
@@ -471,7 +471,18 @@ impl<'p> Widths<'p> {
             }
           }
         }
-        ConstInputValue::TypedObject(_) | ConstInputValue::Typed(_) => self.form(*value.as_span()),
+        ConstInputValue::Typed(typed) => {
+          self.form(*value.as_span());
+          self.type_path(typed.ty());
+          stack.push(Step::Value(typed.value()));
+        }
+        ConstInputValue::TypedObject(typed) => {
+          self.form(*value.as_span());
+          self.type_path(typed.ty());
+          for field in typed.fields().iter().rev() {
+            stack.push(Step::Value(field.value()));
+          }
+        }
         ConstInputValue::Block(block) => stack.push(Step::Value(block.value())),
         ConstInputValue::Paren(paren) => stack.push(Step::Value(paren.value())),
         ConstInputValue::Expression(expr) => {

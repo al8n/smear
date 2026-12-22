@@ -92,7 +92,8 @@ pub(super) enum Class {
   Ambiguous(AmbiguousUse),
   /// A node that does not fit whatever it holds, as this says: one unresolved row.
   Unfit(Why),
-  /// A value lowering did not read: one unresolved row, and nothing said.
+  /// A value lowering reported, one it did not read or a typed form: one unresolved row, and
+  /// nothing said.
   Refused,
 }
 
@@ -222,12 +223,12 @@ impl Coercion<'_, '_, '_> {
   /// by the walk's definition: no literal is read.
   fn class_of(&self, kind: RawKind, ty: Option<TyId>) -> Class {
     // Asked before the type, so that no type that keeps a literal as written keeps the text of a
-    // value lowering refused whole. A refused node nested in a list a custom scalar keeps whole is
-    // never asked about: the list's text is kept with it, a suffixed integer of an unavailable
-    // width or an interim form among it, and lowering has reported that node. One nested in a list
-    // a `bytes` value reads is met by that reading, unasked, and `reported_by_lowering` keeps its
-    // refusal silent.
-    if matches!(kind, RawKind::Refused) {
+    // value lowering refused whole. A typed form is answered here too, and what it holds is never
+    // asked about. A reported node nested in a list a custom scalar keeps whole is never asked
+    // about: the list's text is kept with it, a suffixed integer of an unavailable width or a typed
+    // form among it. One nested in a list a `bytes` value reads is met by that reading, unasked,
+    // and `reported_by_lowering` keeps its refusal silent.
+    if kind.is_reported() {
       return Class::Refused;
     }
     let Some(ty) = ty else {

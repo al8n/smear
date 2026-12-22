@@ -4453,12 +4453,12 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Whether lowering reported `node`, so that no refusal at it says anything more: a path whose
-  /// root lowering does not know, or a value lowering refused whole. [`classify`](Self::classify)
-  /// answers the second before any reading, but a reader that reads a child directly meets it
-  /// unasked: a `bytes` list reads each of its elements as an integer, and lowering refuses a
-  /// suffixed integer of an unavailable width or an interim form inside one.
+  /// root lowering does not know, a value lowering refused whole, or a typed form.
+  /// [`classify`](Self::classify) answers the last two before any reading, but a reader that reads
+  /// a child directly meets one unasked: a `bytes` list reads each of its elements as an integer,
+  /// and lowering reports a suffixed integer of an unavailable width or a typed form inside one.
   fn reported_by_lowering(&self, node: u32) -> bool {
-    self.unknown_root(node) || matches!(self.kind(node), RawKind::Refused)
+    self.unknown_root(node) || self.kind(node).is_reported()
   }
 
   /// Whether `node` is a path whose root lowering does not know, which lowering reported.
@@ -4689,15 +4689,15 @@ impl<'p> Coercion<'_, 'p, '_> {
     !self.builder.ty_closed(ty) && (self.builder.ty_non_null(ty) || self.forced(Some(ty)).is_some())
   }
 
-  /// Whether the tree `tree` is a value lowering refused: one node, which fits every type and was
-  /// reported where it is written.
+  /// Whether the tree `tree` is a value lowering reported, as [`RawKind::is_reported`] says: it is
+  /// one row, fits every type, and was reported where it is written.
   fn refused_tree(&self, tree: u32) -> bool {
     self
       .raw
       .trees
       .get(tree as usize)
       .and_then(|tree: &RawTree| self.raw.nodes.get(tree.root as usize))
-      .is_some_and(|node: &RawNode| matches!(node.kind, RawKind::Refused))
+      .is_some_and(|node: &RawNode| node.kind.is_reported())
   }
 
   /// Whether the tree `tree`, of the type `ty`, is a whole `null` no instantiation takes.
@@ -6586,7 +6586,7 @@ impl<'p> Coercion<'_, 'p, '_> {
                 })?;
               self.octets.push(byte);
             }
-            RawKind::Refused => {
+            RawKind::Refused | RawKind::Typed(_) | RawKind::TypedObject(_) => {
               if reported.is_none() {
                 reported = Some(child);
               }
@@ -6971,8 +6971,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     let kind = self.kind(node);
     debug_assert!(
-      !matches!(kind, RawKind::Refused),
-      "no literal is read of a value lowering refused: `classify` answers it first"
+      !kind.is_reported(),
+      "no literal is read of a value lowering reported: `classify` answers it first"
     );
     let kind = if self.raw.is_block(node) {
       LiteralKind::Block
@@ -6990,7 +6990,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         RawKind::Map => LiteralKind::Map,
         RawKind::Object(_) => LiteralKind::Object,
         RawKind::Unary(_) | RawKind::Binary(_) => LiteralKind::Block,
-        RawKind::Refused => return None,
+        RawKind::Refused | RawKind::Typed(_) | RawKind::TypedObject(_) => return None,
       }
     };
     let text = self.text(node, tree);
