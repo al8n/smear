@@ -9,6 +9,7 @@ members = [
   "smear-parser",
   "smear-compiler",
   "smear-codegen",
+  "smear-codegen-cli",
   "tests/smear-codegen-fixture",
   "tests/smear-codegen-ops",
   "tests/smear-smoke",
@@ -50,6 +51,8 @@ members = [
 # `smear-codegen-fixture`, and `smear-codegen-ops`, whose items one of its trees names, depend on
 # `smear-codegen` only as a build-dependency, which Cargo resolves apart, so they add no feature
 # edge to `smear` or `smear-compiler`.
+# `smear-codegen-cli` turns on `smear-codegen`, and so `smear-compiler/graphqlx`: what
+# `smear-codegen` does above, no more.
 #
 # TWO members this arithmetic does not reach, both deliberately and for different reasons.
 #

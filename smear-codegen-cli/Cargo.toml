@@ -1,0 +1,25 @@
+[package]
+name = "smear-codegen-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "The smear-codegen command: writes what a manifest names, or checks it"
+publish = false
+
+# Its crate name is the library's, `smear_codegen`, so it is not documented beside it.
+[[bin]]
+name = "smear-codegen"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+smear-codegen = { path = "../smear-codegen" }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+serde = { workspace = true, features = ["std"] }
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+
+[lints]
+workspace = true
