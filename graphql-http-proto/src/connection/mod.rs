@@ -111,6 +111,10 @@ impl TransportState {
 /// and [`Action::OpEnded`] says when and why it ended.
 ///
 /// An answer that comes too late is ignored, and raises [`Event::Stale`]. A [`ResolveToken`] or an
+/// A request can turn the connection into a WebSocket that speaks graphql-transport-ws. It is asked
+/// about once, when the client's `connection_init` arrives, and all its operations run under that
+/// one principal.
+///
 /// [`OpId`] of another connection panics, in every build.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub struct Connection<A: App> {

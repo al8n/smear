@@ -160,10 +160,6 @@ pub struct InitPayload {
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 impl InitPayload {
   /// Wraps the parsed JSON tape of a `connection_init` message.
-  #[allow(
-    dead_code,
-    reason = "constructed by the WebSocket protocol handler, which a later task adds"
-  )]
   #[inline]
   pub(crate) const fn new(tape: Tape) -> Self {
     Self { tape }

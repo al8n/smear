@@ -35,6 +35,7 @@ use crate::{
     rest::{Standing, keeps},
     status::{Answer, Field, Outcome, Status},
   },
+  ws::{close::Code, socket::State},
 };
 
 /// Why the inbound side is at rest. One value answers whether a buffer is offered, which of the
@@ -245,8 +246,8 @@ impl<A: App> Connection<A> {
   fn begin(&mut self, id: ExchangeId, head: Arc<RequestHead>, version: h1::Version) {
     let decision = decide(
       &head,
-      Content::of(&head),
       version,
+      Content::of(&head),
       &self.options,
       self.schemas.is_none(),
     );
@@ -298,8 +299,11 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// The question that is open, taken out of its exchange.
+  /// The question that is open, taken out of its exchange or its socket.
   pub(crate) fn take_question(&mut self) -> Option<Pending> {
+    if let Some(socket) = self.phase.socket_mut() {
+      return socket.take_question();
+    }
     let exchange = self.phase.exchange_mut()?;
     match exchange.take_stage() {
       Stage::Asked { pending } => Some(pending),
@@ -312,8 +316,12 @@ impl<A: App> Connection<A> {
 
   /// Takes an answer that is not for the open question, if there is one, which stays open.
   pub(crate) fn stale_answer(&mut self, open: Option<Pending>) {
-    if let (Some(pending), Some(exchange)) = (open, self.phase.exchange_mut()) {
-      exchange.stage = Stage::Asked { pending };
+    if let Some(pending) = open {
+      if let Some(socket) = self.phase.socket_mut() {
+        socket.state = State::Authenticating { pending };
+      } else if let Some(exchange) = self.phase.exchange_mut() {
+        exchange.stage = Stage::Asked { pending };
+      }
     }
     self.events.push_back(Event::Stale {
       what: StaleKind::Ticket,
@@ -321,8 +329,12 @@ impl<A: App> Connection<A> {
   }
 
   /// Answers a request that the application did not authenticate. `close` when its credential ended
-  /// after it was first accepted.
+  /// after it was first accepted. A socket is closed, whatever the denial is.
   pub(crate) fn deny(&mut self, denial: &Denial, why: EndReason, close: bool) {
+    if self.phase.socket().is_some() {
+      self.close(Code::FORBIDDEN, why);
+      return;
+    }
     let seconds = match denial {
       Denial::Quota {
         retry_after: Some(seconds),
@@ -358,13 +370,20 @@ impl<A: App> Connection<A> {
     self.answer(&answer, why);
   }
 
-  /// Reads the request in flight under the principal the application answered.
+  /// Reads the request in flight, or runs the socket, under the principal the application answered.
   pub(crate) fn authorize(&mut self, who: Authenticated<A::Principal>) {
     // A connection without classes refuses every request at its head, and asks nothing.
     let bound = self
       .schemas
       .as_ref()
       .and_then(|schemas| bind::<A>(schemas, who).ok());
+    if self.phase.socket().is_some() {
+      match bound {
+        Some(bound) => self.accept_socket(bound),
+        None => self.close(Code::INTERNAL, EndReason::Failed),
+      }
+      return;
+    }
     let Some(bound) = bound else {
       self.deliver(Outcome::Unanswerable, &[], EndReason::Failed);
       return;
@@ -389,7 +408,7 @@ impl<A: App> Connection<A> {
   }
 
   /// How deep the JSON of a request may nest.
-  fn json_depth(&self) -> usize {
+  pub(crate) fn json_depth(&self) -> usize {
     usize::try_from(self.options.json_max_depth().get()).unwrap_or(usize::MAX)
   }
 
@@ -545,6 +564,10 @@ impl<A: App> Connection<A> {
       self.forget_exchange();
       return;
     }
+    if let Stage::Upgrading { speaks } = exchange.stage {
+      self.upgrade(speaks);
+      return;
+    }
     if !matches!(exchange.body, BodySide::Json(_)) {
       return;
     }
@@ -564,10 +587,6 @@ impl<A: App> Connection<A> {
       _ => {
         self.sound(false);
       }
-    if let Stage::Upgrading { speaks } = exchange.stage {
-      self.upgrade(speaks);
-      return;
-    }
     }
   }
 

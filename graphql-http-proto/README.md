@@ -14,6 +14,11 @@ what to write, when to wake it and when to close. Each request is a question to 
 first, which answers with a principal. Its content is read only then, and its operation runs under
 that principal.
 
+A request can also turn the connection into a WebSocket that speaks graphql-transport-ws, without
+compression. The question is then its `connection_init`. What the client sent is read before
+anything is written to it, so its `complete` stops whatever it can still stop. When the principal is
+revoked, when its credential expires and when the server shuts down, the socket closes at once.
+
 ## Principals and classes
 
 An application sorts its principals into classes. A `ClassConfig` is one class: a schema, and the

@@ -1,4 +1,5 @@
-//! The operation of a request: made ready, opened, answered with its one result, and ended.
+//! The operation of a request: made ready, opened, answered with its one result, and ended. What a
+//! WebSocket does another way is in [`crate::ws::protocol`].
 
 use bytes_1::Bytes;
 use graphql_proto::{
@@ -14,7 +15,7 @@ use crate::{
   http::{
     credential::Cause,
     decode::NotWellFormed,
-    encode::{Written, message},
+    encode::{Message, Written, message},
     exchange::{Running, Stage},
     negotiate::Media,
     status::{Answer, Body, Outcome, of_outcome},
@@ -50,7 +51,6 @@ pub(crate) enum Offer {
   },
 }
 
-impl<A: App> Connection<A> {
 /// How an operation that has not opened is dropped where one that runs ends as `why`.
 pub(crate) const fn unopened(why: EndReason) -> DropReason {
   match why {
@@ -64,6 +64,7 @@ pub(crate) const fn unopened(why: EndReason) -> DropReason {
   }
 }
 
+impl<A: App> Connection<A> {
   /// Makes the operation of `request` ready to open, or answers the request.
   ///
   /// The binding takes it as given that the operation, the principal, the request and the transport
@@ -125,10 +126,10 @@ pub(crate) const fn unopened(why: EndReason) -> DropReason {
 
   /// Whether an operation is ready to open.
   pub(crate) fn has_ready_operation(&self) -> bool {
-    matches!(
     if let Some(socket) = self.phase.socket() {
       return socket.has_ready_operation();
     }
+    matches!(
       self.phase.exchange(),
       Some(exchange) if matches!(exchange.stage, Stage::Ready { .. })
     )
@@ -136,6 +137,10 @@ pub(crate) const fn unopened(why: EndReason) -> DropReason {
 
   /// Opens the operation that is ready, if there is one and there is room for its answer.
   pub(crate) fn open_ready(&mut self, handler: &mut impl Handler<A>) {
+    if self.phase.socket().is_some() {
+      self.open_subscribed(handler);
+      return;
+    }
     if !self.tx.under_high_water() || !self.has_ready_operation() {
       return;
     }
@@ -207,6 +212,10 @@ pub(crate) const fn unopened(why: EndReason) -> DropReason {
       if let Some(why) = why {
         self.notes.push(Note { op, why });
       }
+      if self.phase.socket().is_some() {
+        self.say_output(op, output);
+        continue;
+      }
       if self.is_streaming() {
         self.stream(output);
         continue;
@@ -230,25 +239,37 @@ pub(crate) const fn unopened(why: EndReason) -> DropReason {
     let scratch = &mut self.scratch;
     self.ops.poll_output(
       &mut |op, output: Output<'_, Bytes, A::Space, RequestContext<A>>| {
+        let opened = phase.opened(op);
+        let id = opened.and_then(|opened| opened.id);
         let output = match output {
-          Output::Next(next) => Offer::Next(scratch.fill(|out| {
+          Output::Next(next) => Offer::Next(scratch.fill_in(id.map(Message::Next), |out| {
             write_response_with(out, next.response(), next.source(), |value, json| {
               next.space().write_leaf(value, json)
             })
           })),
-          Output::Failed(failed) => Offer::Failed {
-            written: scratch.fill(|out| {
-              // It is the query of a request that was decoded from UTF-8.
-              let document = phase
-                .opened(op)
-                .and_then(|opened| core::str::from_utf8(&opened.run.source).ok())
-                .unwrap_or_default();
-              write_request_error_result_with(out, failed.errors(), document, |value, json| {
-                failed.space().write_leaf(value, json)
-              })
-            }),
-            opened: failed.source_opened(),
-          },
+          Output::Failed(failed) => {
+            // A source that had opened broke an operation. One that had not is a result like any
+            // other.
+            let told = |id| {
+              if failed.source_opened() {
+                Message::Error(id)
+              } else {
+                Message::Next(id)
+              }
+            };
+            Offer::Failed {
+              written: scratch.fill_in(id.map(told), |out| {
+                // It is the query of a request that was decoded from UTF-8.
+                let document = opened
+                  .and_then(|opened| core::str::from_utf8(&opened.run.source).ok())
+                  .unwrap_or_default();
+                write_request_error_result_with(out, failed.errors(), document, |value, json| {
+                  failed.space().write_leaf(value, json)
+                })
+              }),
+              opened: failed.source_opened(),
+            }
+          }
           // The session has no output beside these three.
           _ => Offer::Complete,
         };

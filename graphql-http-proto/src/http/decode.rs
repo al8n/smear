@@ -3,7 +3,7 @@
 use std::{boxed::Box, sync::Arc, vec::Vec};
 
 use bytes_1::Bytes;
-use graphql_proto::json::{Value, read};
+use graphql_proto::json::{Members, Value, read};
 
 use crate::{
   RequestHead, UploadTable,
@@ -14,24 +14,17 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct NotWellFormed(pub(crate) &'static str);
 
-/// Reads `body` as the JSON object of a GraphQL request, nested at most `max_depth` deep.
+/// What a request says beside its variables.
+pub(crate) struct Named {
+  pub(crate) query: Bytes,
+  pub(crate) operation_name: Option<Box<str>>,
+}
+
+/// Reads the `members` of a GraphQL request, whatever carries it.
 ///
 /// `null` stands for a member that is absent, except for `query`. A member that is not known is
 /// ignored.
-pub(crate) fn json(
-  body: Vec<u8>,
-  max_depth: usize,
-  head: Arc<RequestHead>,
-) -> Result<Decoded, NotWellFormed> {
-  let text =
-    core::str::from_utf8(&body).map_err(|_| NotWellFormed("the request body is not UTF-8"))?;
-  let tape =
-    read(text, max_depth).map_err(|_| NotWellFormed("the request body is not a JSON object"))?;
-  // The tape holds all of it now.
-  drop(body);
-  let Value::Object(members) = tape.root() else {
-    return Err(NotWellFormed("the request body is not a JSON object"));
-  };
+pub(crate) fn named(members: Members<'_>) -> Result<Named, NotWellFormed> {
   let mut query = None;
   let mut operation_name: Option<Box<str>> = None;
   for (name, value) in members {
@@ -50,6 +43,31 @@ pub(crate) fn json(
   let Some(query) = query else {
     return Err(NotWellFormed("`query` is missing"));
   };
+  Ok(Named {
+    query,
+    operation_name,
+  })
+}
+
+/// Reads `body` as the JSON object of a GraphQL request, nested at most `max_depth` deep.
+pub(crate) fn json(
+  body: Vec<u8>,
+  max_depth: usize,
+  head: Arc<RequestHead>,
+) -> Result<Decoded, NotWellFormed> {
+  let text =
+    core::str::from_utf8(&body).map_err(|_| NotWellFormed("the request body is not UTF-8"))?;
+  let tape =
+    read(text, max_depth).map_err(|_| NotWellFormed("the request body is not a JSON object"))?;
+  // The tape holds all of it now.
+  drop(body);
+  let Value::Object(members) = tape.root() else {
+    return Err(NotWellFormed("the request body is not a JSON object"));
+  };
+  let Named {
+    query,
+    operation_name,
+  } = named(members)?;
   Ok(Decoded {
     query,
     operation_name,

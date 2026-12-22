@@ -14,6 +14,8 @@ pub enum LimitKind {
   ChunkFraming,
   /// The result of an operation is longer than `response_bytes_max`.
   ResponseBytes,
+  /// A WebSocket has as many operations at once as its principal's class allows.
+  Operations,
   /// The client sent its content slower than `min_request_rate` over one `rate_window`.
   RequestRate,
   /// The client read slower than `min_response_rate` over one `rate_window`.
@@ -49,6 +51,8 @@ pub enum DropReason {
   Refused,
   /// Its exchange or its connection ended first.
   Closed,
+  /// Its client completed it over its WebSocket first.
+  Completed,
 }
 
 /// One observability notice emitted by the machine and drained through `Connection::poll_event`.
