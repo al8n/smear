@@ -70,6 +70,9 @@ impl<A: App> Connection<A> {
   /// | its operation runs | the same | the same |
   /// | its mutation runs | it runs on, for `drain_timeout` at most | it runs on |
   ///
+  /// Where the answer is an event stream that has begun, no other status can be stated. The stream
+  /// ends in its place, without `complete`.
+  ///
   /// The root fields of a mutation run one after another, so one that is cut leaves half of its
   /// writes behind. A 401 would then have the client send it again, since the status says that the
   /// request was not applied (RFC 9110 §15.5.2).
@@ -89,10 +92,14 @@ impl<A: App> Connection<A> {
         let Some(expiry) = bound.expiry() else {
           return;
         };
+        if exchange.streams {
+          self.end_stream(EndReason::Expired);
+          return;
+        }
         let denial = Denial::Unauthenticated(expiry.challenge.clone());
         self.deny(&denial, EndReason::Expired, true);
       }
-      (Cause::Revoked, false) => self.deny(&Denial::Forbidden, EndReason::Revoked, true),
+      (Cause::Revoked, false) => self.forbid(),
       (Cause::Revoked, true) => {
         // A second revocation does not start the time anew.
         if exchange.drain.is_some() {
@@ -109,7 +116,16 @@ impl<A: App> Connection<A> {
 
   /// Ends a mutation that was spared at a revocation and had its time.
   pub(crate) fn drained(&mut self) {
-    self.deny(&Denial::Forbidden, EndReason::Revoked, true);
+    self.forbid();
+  }
+
+  /// Ends the request in flight, whose principal was withdrawn.
+  fn forbid(&mut self) {
+    if self.is_streaming() {
+      self.end_stream(EndReason::Revoked);
+    } else {
+      self.deny(&Denial::Forbidden, EndReason::Revoked, true);
+    }
   }
 
   /// Acts on the expiry of the principal in flight, if it has come by either clock and was not
