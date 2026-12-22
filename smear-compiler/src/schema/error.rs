@@ -1379,8 +1379,8 @@ impl core::error::Error for SchemaError {}
 ///
 /// # The one clause that is conditional, and the method that answers it
 ///
-/// Two rules' output is not linear in the document that buys it, and they are the two halves of
-/// one pass over `implements`.
+/// Three rules' output is not linear in the document that buys it: the two halves of the pass
+/// over `implements`, and omitted required input-object fields in constant values.
 ///
 /// Draft §3.6.1/§3.7.1 oblige a type to declare every interface its declared interfaces declare,
 /// transitively, and *naming each pair that is not declared* is quadratic in the schema by
@@ -1392,14 +1392,24 @@ impl core::error::Error for SchemaError {}
 /// argument, of every interface it declares — so an interface of `M` fields beside `K` types that
 /// declare it and cover none of it is `Θ(M + K)` of SDL and `M × K` distinct mismatches, and
 /// [`MAX_INTERFACE_IMPLEMENTATION_MISMATCHES`](super::MAX_INTERFACE_IMPLEMENTATION_MISMATCHES) is
-/// where that one stops. Each list has its own budget, so truncating one never deletes the other.
+/// where that one stops.
+///
+/// Draft §3.10.1 obliges every input-object literal in a constant default or directive argument to
+/// supply every required field of its input object — so an input object of `R` required fields
+/// beside `M` object literals that omit them is `Θ(R + M)` of SDL and `R × M` distinct omissions,
+/// and [`MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS`](super::MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS)
+/// is where omitted-field enumeration stops. Explicit `null` values for required fields are one
+/// per written `null` in the document, so they stay uncharged.
+///
+/// Each list has its own budget, so truncating one never deletes the others.
 ///
 /// Nothing else in draft §3 has that shape: every other refusal is one per element the document
-/// wrote. So the sentence above holds with exactly two exceptions, and neither is silent.
+/// wrote. So the sentence above holds with exactly three exceptions, and none is silent.
 /// [`SchemaErrors::is_exhaustive`] is `false` precisely when a ceiling stopped a list, and
 /// `Display` says so; on every other build — including every build of a document with fewer
-/// missing transitive declarations, and fewer interface mismatches, than those ceilings, which is
-/// every honest one — it is `true` and "every reason" is the whole claim.
+/// missing transitive declarations, fewer interface mismatches, and fewer omitted required
+/// input-object fields than those ceilings, which is every honest one — it is `true` and "every
+/// reason" is the whole claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaErrors {
   errors: Vec<SchemaError>,
@@ -1426,7 +1436,7 @@ impl SchemaErrors {
   /// Returns whether this list is *every* reason the build failed.
   ///
   /// `false` means a ceiling stopped a list before the builder ran out of reasons — see this
-  /// type's header for the two rules that have one — so repairing everything reported can still
+  /// type's header for the three rules that have one — so repairing everything reported can still
   /// leave the document refused. `true` is the ordinary answer, and it is the whole guarantee:
   /// nothing was dropped, and one repair pass over this list is one repair pass over the
   /// document's refusals.

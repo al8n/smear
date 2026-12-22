@@ -1321,15 +1321,19 @@ impl Lowering<'_, '_, '_> {
       tables.push(resolve::params(names.get(from..to).unwrap_or_default()));
     }
     let replaces = replaces_built_in(&*self.builder, def, declaration);
-    for step in [
-      Occurrences::Generics,
-      Occurrences::Implements,
-      Occurrences::UnionMembers,
-      Occurrences::AliasedType,
-      Occurrences::Constant,
-      Occurrences::Applications,
-      Occurrences::Members,
-    ] {
+    let steps: &[Occurrences] = if declaration.kind == DefKind::Alias {
+      &[Occurrences::Generics, Occurrences::AliasedType]
+    } else {
+      &[
+        Occurrences::Generics,
+        Occurrences::Implements,
+        Occurrences::UnionMembers,
+        Occurrences::Constant,
+        Occurrences::Applications,
+        Occurrences::Members,
+      ]
+    };
+    for &step in steps {
       if matches!(step, Occurrences::Constant) && declaration.kind != DefKind::Constant {
         continue;
       }

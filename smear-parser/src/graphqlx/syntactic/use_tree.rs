@@ -33,8 +33,7 @@ use smear_lexer::graphqlx::{ContextualKeyword, syntactic::SyntacticTokenKind};
 
 use super::{
   GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken, keyword_of,
-  leading_path_separator, name, path_root, peek_kind, try_name,
-  ty::{Delimiters, refuse_empty_delimited},
+  leading_path_separator, name, path_root, peek_kind, refuse_empty_delimited, try_name,
   unexpected_here,
 };
 use crate::{
@@ -432,19 +431,18 @@ where
   Ctx: ParseCtx<'inp, GraphqlxLexer<'inp, Src>, GraphQLx>,
   GraphqlxError<'inp, Src, Ctx>: From<DialectGraphqlxError<GraphqlxSlice<'inp, Src>>>,
 {
-  // `{}` is refused at its `}`, where the lossless layer reports it. A member is asked for as
-  // `group_member` asks, by a name.
-  refuse_empty_delimited(inp, Delimiters::Braces, Expectation::Name)?;
-  (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| group_member(inp))
+  let Spanned { span, data } = (|inp: &mut GraphqlxInput<'inp, '_, Src, Ctx>| group_member(inp))
     .repeated_while::<_, U1>(decide_group_member::<_, Ctx>)
-    .at_least(1)
     .delimited_by_braces()
     // `Nested`, as a selection set collects into: the container is where a deep tree's release
     // lives.
     .collect_with(Nested::empty())
     .spanned_trimmed()
-    .parse_input(inp)
-    .map(|Spanned { span, data }| (span, data))
+    .parse_input(inp)?;
+  if data.is_empty() {
+    refuse_empty_delimited(inp, span, SyntacticTokenKind::RBrace, Expectation::Name)?;
+  }
+  Ok((span, data))
 }
 
 use_parser!(

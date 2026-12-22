@@ -4120,6 +4120,422 @@ fn tokoras_own_descent_trip_lands_terminal_in_both_dialects() {
   assert_eq!(cells, 4, "the cell set collapsed");
 }
 
+/// Coercion's recursion at [`MAX_COERCION_DEPTH`](smear::proto::coerce::MAX_COERCION_DEPTH) (128)
+/// keeps a stack margin under a 2 MiB thread across every recursive coercion path.
+///
+/// # What is measured
+///
+/// For each recursive coercion shape at `MAX_COERCION_DEPTH` (128), this cell bisects (to a 4 KiB
+/// page, in child processes) the least thread stack size on which the coercion returns `Ok`. Each
+/// child parses the SDL, GraphQL document, and JSON input on a 64 MiB setup thread and runs only
+/// `coerce_variable_values` or `coerce_literal` on the probe thread, so the reading measures
+/// coercion's own native stack without parser recursion.
+///
+/// # What is asserted
+///
+/// 1. Boundary guard: every shape returns `Ok` at `MAX_COERCION_DEPTH` (128) and returns a depth
+///    refusal at `MAX_COERCION_DEPTH + 1` (129).
+/// 2. Margin guard: every shape returns at `MAX_COERCION_DEPTH` on at most `TWO_MIB * 2 / 3`
+///    (~1,365 KiB, keeping at least a 1.5x margin under a 2 MiB thread).
+#[cfg(all(feature = "proto", feature = "std", feature = "graphql", not(miri)))]
+#[test]
+fn coercion_depth_keeps_its_stack_margin() {
+  use std::{fmt::Write as _, io::Write as _};
+
+  use smear::{
+    lexer::{
+      limits::SyntacticLimits,
+      tokora::{Parse as _, Parser},
+    },
+    parser::graphql::{
+      GraphQL,
+      ast::{ExecutableDocument, Selection, TypeSystemDocument},
+      error::GraphqlErrors,
+      syntactic::{GraphqlLexer, executable_document, type_system_document},
+    },
+    proto::{
+      coerce::{
+        Build, Coerced, Input, Literal, MAX_COERCION_DEPTH, Refusal, coerce_literal,
+        coerce_variable_values,
+      },
+      get_operation,
+      json::read as read_json,
+    },
+    validator::{Schema, schema::RootOperation},
+  };
+
+  const CELL: &str = "coercion_depth_keeps_its_stack_margin";
+  const COERCE_CHILD: &str = "SMEAR_COERCION_STACK_CHILD";
+  const COERCE_PROBE: &str = "SMEAR_COERCION_STACK_PROBE";
+  const COERCE_OK: i32 = 70;
+  const COERCE_REFUSED: i32 = 71;
+  const COERCE_TWO_MIB: usize = 2 * 1024 * 1024;
+  // Keep at least a 1.5x margin under a 2 MiB thread (~1,365 KiB ceiling, >= 682 KiB headroom).
+  const MOST_COERCION_STACK: usize = COERCE_TWO_MIB * 2 / 3;
+  const PAGE: usize = 4 * 1024;
+  const SETUP_STACK: usize = 64 * 1024 * 1024;
+  const TAIL_LINES: usize = 20;
+
+  struct UnitBuild;
+
+  impl Build for UnitBuild {
+    type Value = ();
+    fn null(&mut self) {}
+    fn int(&mut self, _: i32) {}
+    fn float(&mut self, _: f64) {}
+    fn string(&mut self, _: &str) {}
+    fn boolean(&mut self, _: bool) {}
+    fn enum_value(&mut self, _: &str) {}
+    fn list(&mut self, _: Vec<()>) {}
+    fn object(&mut self, _: Vec<(&str, ())>) {}
+    fn custom_scalar(&mut self, _: &str, _: &impl Input) -> Result<(), Refusal> {
+      Ok(())
+    }
+    fn custom_scalar_literal(&mut self, _: &str, _: &impl Literal) -> Result<(), Refusal> {
+      Ok(())
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  enum Shape {
+    JsonObjects,
+    JsonDefaultChain,
+    LiteralObjects,
+    LiteralDefaultChain,
+    CustomScalarLiteral,
+  }
+
+  const SHAPES: &[(&str, Shape)] = &[
+    ("json input objects", Shape::JsonObjects),
+    ("json default chain", Shape::JsonDefaultChain),
+    ("literal input objects", Shape::LiteralObjects),
+    ("literal default chain", Shape::LiteralDefaultChain),
+    ("custom scalar literal", Shape::CustomScalarLiteral),
+  ];
+
+  fn build_schema(sdl: &str) -> Schema {
+    let doc = Parser::with_parser::<
+      GraphqlLexer<'_, str>,
+      TypeSystemDocument<&str>,
+      GraphqlErrors<&str>,
+      _,
+      GraphQL,
+    >(type_system_document)
+    .parse_str(sdl)
+    .unwrap_or_else(|e| panic!("fixture SDL does not parse: {e:?}"));
+    Schema::build(&doc).unwrap_or_else(|e| panic!("fixture SDL does not build: {e:?}"))
+  }
+
+  fn parse_query(src: &str, max_depth: usize) -> ExecutableDocument<&str> {
+    Parser::with_parser::<
+      GraphqlLexer<'_, str>,
+      ExecutableDocument<&str>,
+      GraphqlErrors<&str>,
+      _,
+      GraphQL,
+    >(executable_document)
+    .parse_str_with_state(src, SyntacticLimits::with_max_nesting_depth(max_depth))
+    .unwrap_or_else(|e| panic!("fixture query does not parse: {e:?}"))
+  }
+
+  fn default_chain_sdl(types: usize) -> String {
+    let mut sdl = String::from("type Query { f(v: T0): String }\n");
+    for i in 0..types - 1 {
+      let _ = writeln!(sdl, "input T{i} {{ next: T{} = {{}} }}", i + 1);
+    }
+    let _ = writeln!(sdl, "input T{} {{ leaf: Int = 1 }}", types - 1);
+    sdl
+  }
+
+  fn nested_json_objects(levels: usize) -> String {
+    let mut vars = String::from("{\"v\":");
+    for _ in 1..levels {
+      vars.push_str("{\"next\":");
+    }
+    vars.push_str("{\"leaf\":1}");
+    for _ in 1..levels {
+      vars.push('}');
+    }
+    vars.push('}');
+    vars
+  }
+
+  fn nested_literal_objects(levels: usize) -> String {
+    let mut src = String::from("{ f(v: ");
+    for _ in 1..levels {
+      src.push_str("{ next: ");
+    }
+    src.push_str("{ leaf: 1 }");
+    for _ in 1..levels {
+      src.push_str(" }");
+    }
+    src.push_str(") }");
+    src
+  }
+
+  fn run_shape(shape: Shape, levels: usize, probe_stack: usize) -> Result<(), String> {
+    std::thread::Builder::new()
+      .stack_size(SETUP_STACK)
+      .spawn(move || match shape {
+        Shape::JsonObjects => {
+          let schema = build_schema("input N { next: N leaf: Int } type Query { a: String }");
+          let doc = parse_query("query ($v: N) { a }", 64);
+          let op = get_operation(&doc, None).expect("one operation");
+          let vars = nested_json_objects(levels);
+          let tape = read_json(&vars, levels + 16).expect("json");
+          std::thread::scope(|scope| {
+            std::thread::Builder::new()
+              .stack_size(probe_stack)
+              .spawn_scoped(scope, || {
+                let mut build = UnitBuild;
+                coerce_variable_values(&schema, op, &tape.root(), &mut build)
+                  .map(|_| ())
+                  .map_err(|e| e.to_string())
+              })
+              .expect("spawn coercion probe")
+              .join()
+              .expect("join coercion probe")
+          })
+        }
+        Shape::JsonDefaultChain => {
+          let sdl = default_chain_sdl(levels);
+          let schema = build_schema(&sdl);
+          let doc = parse_query("query ($v: T0) { f(v: $v) }", 64);
+          let op = get_operation(&doc, None).expect("one operation");
+          let tape = read_json("{\"v\":{}}", 64).expect("json");
+          std::thread::scope(|scope| {
+            std::thread::Builder::new()
+              .stack_size(probe_stack)
+              .spawn_scoped(scope, || {
+                let mut build = UnitBuild;
+                coerce_variable_values(&schema, op, &tape.root(), &mut build)
+                  .map(|_| ())
+                  .map_err(|e| e.to_string())
+              })
+              .expect("spawn coercion probe")
+              .join()
+              .expect("join coercion probe")
+          })
+        }
+        Shape::LiteralObjects => {
+          let schema = build_schema("input N { next: N leaf: Int } type Query { f(v: N): String }");
+          let src = nested_literal_objects(levels);
+          let doc = parse_query(&src, levels + 16);
+          let op = get_operation(&doc, None).expect("one operation");
+          let Selection::Field(field) = &op.unwrap_shorthand_ref().selections()[0] else {
+            unreachable!();
+          };
+          let lit = field.arguments().expect("args").arguments()[0].value();
+          let query_id = schema.root(RootOperation::Query).expect("Query");
+          let f_def = schema
+            .field(query_id, schema.sym(b"f").expect("f"))
+            .expect("f");
+          let v_arg = schema
+            .input(f_def.args(), schema.sym(b"v").expect("v"))
+            .expect("v");
+          let empty = Coerced::<()>::new();
+          std::thread::scope(|scope| {
+            std::thread::Builder::new()
+              .stack_size(probe_stack)
+              .spawn_scoped(scope, || {
+                let mut build = UnitBuild;
+                coerce_literal(&schema, v_arg.ty(), lit, &empty, &mut build)
+                  .map_err(|e| e.to_string())
+              })
+              .expect("spawn coercion probe")
+              .join()
+              .expect("join coercion probe")
+          })
+        }
+        Shape::LiteralDefaultChain => {
+          let sdl = default_chain_sdl(levels);
+          let schema = build_schema(&sdl);
+          let doc = parse_query("{ f(v: {}) }", 64);
+          let op = get_operation(&doc, None).expect("one operation");
+          let Selection::Field(field) = &op.unwrap_shorthand_ref().selections()[0] else {
+            unreachable!();
+          };
+          let lit = field.arguments().expect("args").arguments()[0].value();
+          let query_id = schema.root(RootOperation::Query).expect("Query");
+          let f_def = schema
+            .field(query_id, schema.sym(b"f").expect("f"))
+            .expect("f");
+          let v_arg = schema
+            .input(f_def.args(), schema.sym(b"v").expect("v"))
+            .expect("v");
+          let empty = Coerced::<()>::new();
+          std::thread::scope(|scope| {
+            std::thread::Builder::new()
+              .stack_size(probe_stack)
+              .spawn_scoped(scope, || {
+                let mut build = UnitBuild;
+                coerce_literal(&schema, v_arg.ty(), lit, &empty, &mut build)
+                  .map_err(|e| e.to_string())
+              })
+              .expect("spawn coercion probe")
+              .join()
+              .expect("join coercion probe")
+          })
+        }
+        Shape::CustomScalarLiteral => {
+          let schema = build_schema("scalar JSON type Query { f(j: JSON): String }");
+          let src = format!("{{ f(j: {}1{}) }}", "[".repeat(levels), "]".repeat(levels));
+          let doc = parse_query(&src, levels + 16);
+          let op = get_operation(&doc, None).expect("one operation");
+          let Selection::Field(field) = &op.unwrap_shorthand_ref().selections()[0] else {
+            unreachable!();
+          };
+          let lit = field.arguments().expect("args").arguments()[0].value();
+          let query_id = schema.root(RootOperation::Query).expect("Query");
+          let f_def = schema
+            .field(query_id, schema.sym(b"f").expect("f"))
+            .expect("f");
+          let j_arg = schema
+            .input(f_def.args(), schema.sym(b"j").expect("j"))
+            .expect("j");
+          let empty = Coerced::<()>::new();
+          std::thread::scope(|scope| {
+            std::thread::Builder::new()
+              .stack_size(probe_stack)
+              .spawn_scoped(scope, || {
+                let mut build = UnitBuild;
+                coerce_literal(&schema, j_arg.ty(), lit, &empty, &mut build)
+                  .map_err(|e| e.to_string())
+              })
+              .expect("spawn coercion probe")
+              .join()
+              .expect("join coercion probe")
+          })
+        }
+      })
+      .expect("spawn setup thread")
+      .join()
+      .expect("join setup thread")
+  }
+
+  // THE CHILD: one coercion probe at `MAX_COERCION_DEPTH` on a thread of `stack` bytes.
+  if std::env::var_os(COERCE_CHILD).is_some() {
+    let probe = std::env::var(COERCE_PROBE).expect("parent names the coercion probe");
+    let mut words = probe.split(' ');
+    let index: usize = words
+      .next()
+      .and_then(|w| w.parse().ok())
+      .expect("probe shape index");
+    let stack: usize = words
+      .next()
+      .and_then(|w| w.parse().ok())
+      .expect("probe thread stack bytes");
+    let (_, shape) = SHAPES[index];
+    let ok = run_shape(shape, MAX_COERCION_DEPTH, stack).is_ok();
+    std::process::exit(if ok { COERCE_OK } else { COERCE_REFUSED });
+  }
+
+  // Boundary guard first: depth 128 succeeds and depth 129 is refused by depth limit.
+  for &(name, shape) in SHAPES {
+    run_shape(shape, MAX_COERCION_DEPTH, 8 * 1024 * 1024)
+      .unwrap_or_else(|e| panic!("{name}: depth {MAX_COERCION_DEPTH} must succeed: {e}"));
+    let Err(err) = run_shape(shape, MAX_COERCION_DEPTH + 1, 8 * 1024 * 1024) else {
+      panic!("{name}: depth {} must be refused", MAX_COERCION_DEPTH + 1);
+    };
+    assert!(
+      err.contains("depth"),
+      "{name}: depth {} refused with unexpected error: {err}",
+      MAX_COERCION_DEPTH + 1
+    );
+  }
+
+  let returns = |index: usize, stack: usize| -> bool {
+    let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+      .args(["--exact", CELL, "--nocapture", "--test-threads=1"])
+      .env(COERCE_CHILD, "coercion stack")
+      .env(COERCE_PROBE, format!("{index} {stack}"))
+      .output()
+      .expect("spawn child test binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match output.status.code() {
+      Some(COERCE_OK) => true,
+      _ if stderr.contains("overflowed its stack")
+        || stderr.contains("stack overflow")
+        || output.status.code() == Some(0xc000_00fd_u32.cast_signed()) =>
+      {
+        false
+      }
+      _ => {
+        let (name, _) = SHAPES[index];
+        let lines: Vec<&str> = stderr.lines().collect();
+        panic!(
+          "coercion {name}: probe at depth {MAX_COERCION_DEPTH} on {stack} bytes exited with {}, \
+           which is neither a clean return nor a stack overflow; stderr ends:\n{}",
+          output.status,
+          lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n")
+        );
+      }
+    }
+  };
+
+  let mut rows: Vec<(&str, Option<usize>)> = Vec::new();
+  for (index, &(name, _)) in SHAPES.iter().enumerate() {
+    let (mut bad, mut good) = (16usize, 2048usize); // 64 KiB .. 8 MiB in 4 KiB pages
+    assert!(
+      returns(index, good * PAGE),
+      "coercion {name}: depth {MAX_COERCION_DEPTH} must return on 8 MiB"
+    );
+    let needed = if returns(index, bad * PAGE) {
+      None
+    } else {
+      while good - bad > 1 {
+        let mid = bad + (good - bad) / 2;
+        if returns(index, mid * PAGE) {
+          good = mid;
+        } else {
+          bad = mid;
+        }
+      }
+      Some(good * PAGE)
+    };
+    rows.push((name, needed));
+  }
+
+  let build = if cfg!(debug_assertions) {
+    "debug"
+  } else {
+    "release"
+  };
+  let mut report = format!(
+    "\ncoercion stack: {}, {build}; least thread on which depth {MAX_COERCION_DEPTH} returns \
+     (margin ceiling {} KiB under 2 MiB)\n",
+    std::env::consts::ARCH,
+    MOST_COERCION_STACK / 1024
+  );
+  for &(name, needed) in &rows {
+    let summary = needed.map_or_else(
+      || "64 KiB or less".to_string(),
+      |bytes| {
+        format!(
+          "{} KiB for {MAX_COERCION_DEPTH} levels ({:.2} KiB/level, {} levels on 2 MiB)",
+          bytes / 1024,
+          bytes as f64 / 1024.0 / MAX_COERCION_DEPTH as f64,
+          COERCE_TWO_MIB * MAX_COERCION_DEPTH / bytes
+        )
+      },
+    );
+    let _ = writeln!(report, "coercion stack: {name}: {summary}");
+  }
+  let _ = std::io::stdout().lock().write_all(report.as_bytes());
+
+  for (name, needed) in rows {
+    if let Some(bytes) = needed {
+      assert!(
+        bytes <= MOST_COERCION_STACK,
+        "coercion {name}: depth {MAX_COERCION_DEPTH} needs {bytes} bytes ({} KiB), past the \
+         {MOST_COERCION_STACK} bytes ({} KiB) margin under a 2 MiB thread",
+        bytes / 1024,
+        MOST_COERCION_STACK / 1024
+      );
+    }
+  }
+}
+
 // FOUR CELLS OF THIS SUITE LIVE IN `smear-parser/src/graphql/lossless/tests.rs` — smear PR #189,
 // round 5. They drove `root_turn`, `RootStop` and `drain_unless_stopped`, which that round
 // narrowed to `pub(crate)`: this file is an integration test, so it is a separate crate and sees

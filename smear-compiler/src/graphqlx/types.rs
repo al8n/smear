@@ -20,7 +20,8 @@
 //! What each written instantiation derives through the definitions that do not grow is the
 //! `closure`, which coercion builds once its walk has ended, paying for its rebuilds from
 //! `Limits::max_value_steps`, and keeps here for the implementation check, which judges the same
-//! derived instantiations and reports them at the same written occurrences.
+//! derived instantiations and reports them at the same written occurrences. What the occurrences of
+//! type aliases make, which coercion lists before its walk, is kept here for it too.
 //!
 //! Every phase that shares these services says a `resource-limit` once for each written occurrence
 //! and kind of limit, whichever phase or path meets it there first, as `say_limit` keeps them: each
@@ -42,6 +43,7 @@ use crate::graphqlx::{
   limits::Limits,
   model::{ModelBuilder, Shape, TypeParamRef},
   options::Options,
+  positions::Expansions,
   rules::Meanings,
   source::SourceMap,
 };
@@ -199,6 +201,9 @@ pub(crate) struct Types {
   pub(crate) derived: Derived,
   /// What each written instantiation derives: built by coercion, read by the implementation check.
   pub(crate) closure: closure::Closure,
+  /// What the occurrences of type aliases make: listed by coercion, taken by the implementation
+  /// check.
+  pub(crate) expansions: Expansions,
   /// Saved instantiation and bound-checking caches for expanding zero-argument generic type
   /// aliases used as qualified enum value prefixes during coercion; `None` when the program
   /// declares no alias.
@@ -229,6 +234,7 @@ impl Types {
       substitutions: Counter::new(limits.max_substitutions()),
       bound_steps: Counter::new(limits.max_bound_steps()),
       closure: closure::Closure::default(),
+      expansions: Expansions::default(),
       bare_aliases: None,
       said: BTreeSet::new(),
       derived: Derived {

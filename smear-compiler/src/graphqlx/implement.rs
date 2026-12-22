@@ -99,6 +99,10 @@
 //! for each such argument it looks at, and one a limit stopped is `resource-limit` at each
 //! occurrence of it.
 //!
+//! What an occurrence of a type alias makes is judged at it, as a written instantiation is, once
+//! for each check: for the first instantiation it makes with an argument made required, for the
+//! first with two entries of one type, and for the first with two members.
+//!
 //! # Derived instantiations
 //!
 //! Last, each instantiation the closure coercion built derives from a written one, through the
@@ -159,9 +163,10 @@ use super::{
   id::{ApplicationId, DefId, MemberId, PackageId, PoolRange, Sym, TyId, TypeExprId, dense},
   instantiate::{binding, own_package},
   model::{
-    Applied, DefKind, ModelBuilder, Occurrence, Resolution, Shape, TypeParamRef, Written,
-    WrittenParam,
+    Applied, DefKind, ModelBuilder, NamedTy, Occurrence, Resolution, Shape, TyKind, TypeParamRef,
+    Written, WrittenParam,
   },
+  positions::{AliasUse, Derived, Expanded, Expansions},
   source::SourceMap,
   types::{Counter, Limit, Spent, Stop, Types},
 };
@@ -176,8 +181,8 @@ mod subtype;
 /// `reporter`: that no two of its `implements` entries, nor of a union's members, are one type, as
 /// written or under the type arguments of an instantiation the program writes or derives; that it
 /// implements what the interfaces it implements implement; and that an object or an interface
-/// declares their fields, with their arguments. The closure of derived instantiations is read from
-/// `types`, where coercion left it, and dropped.
+/// declares their fields, with their arguments. The closure of derived instantiations, and what the
+/// occurrences of type aliases make, are read from `types`, where coercion left them, and dropped.
 pub(crate) fn implement(
   declarations: &Declarations<'_, '_>,
   sources: &SourceMap,
@@ -193,6 +198,7 @@ pub(crate) fn implement(
   // `core`'s `@deprecated`, by its definition: a root package's own replaces it and keeps its id.
   let deprecated = binding(declarations, builder, CORE, DIRECTIVE, b"deprecated");
   let steps = Counter::new(types.limits().max_implementation_steps());
+  let expansions = core::mem::take(&mut types.expansions);
   let mut implementing = Implementing {
     builder,
     reporter,
@@ -225,8 +231,7 @@ pub(crate) fn implement(
     verdicts: BTreeMap::new(),
     latent: Vec::new(),
     made: BTreeMap::new(),
-    alias_occur: BTreeMap::new(),
-    alias_stack: Vec::new(),
+    expansions,
   };
   implementing.definitions();
   implementing.occurrences();
@@ -343,63 +348,23 @@ struct Duplicate {
   ty: TyId,
 }
 
-/// Memoized occurrence findings for a type alias expansion tree, keeping required-argument,
-/// duplicate-`implements`, and duplicate-union-member channels independent so one does not mask
-/// another.
-#[derive(Clone, Copy, Default)]
-struct AliasOccur {
-  /// First latent required-argument finding in pre-order.
-  required: Option<AliasRequired>,
-  /// First duplicate `implements` finding in pre-order.
-  entries: Option<AliasListed>,
-  /// First duplicate union-member finding in pre-order.
-  members: Option<AliasListed>,
-}
+/// The two items of a list of an instantiation an occurrence of a type alias makes that are one
+/// type there, or the stop that left their comparison unknown.
+type Met = Result<Twin, Stop>;
 
-impl AliasOccur {
-  /// Whether all independent occurrence channels already carry a finding.
-  const fn is_full(self) -> bool {
-    self.required.is_some() && self.entries.is_some() && self.members.is_some()
-  }
-
-  /// Fills any still-empty channel of `self` from `other`.
-  fn merge(&mut self, other: Self) {
-    if self.required.is_none() {
-      self.required = other.required;
-    }
-    if self.entries.is_none() {
-      self.entries = other.entries;
-    }
-    if self.members.is_none() {
-      self.members = other.members;
-    }
-  }
-}
-
-/// Latent required-argument finding inside an expanded type alias.
-#[derive(Clone, Copy)]
-enum AliasRequired {
-  /// A latent required argument on an instantiation in the tree.
-  Required(u32),
-  /// A limit stopped checking latent required arguments on `def`.
-  Stopped(DefId, Stop),
-}
-
-/// Duplicate-list finding inside an expanded type alias.
-#[derive(Clone, Copy)]
-enum AliasListed {
-  /// Duplicate `implements` entries or union members under an instantiation of `def`.
-  Meeting(DefId, Twin),
-  /// A limit stopped comparing entries or members on `def`.
-  Uncompared(DefId, Stop),
-}
-
-/// One frame of the iterative post-order alias occurrence walk.
-#[derive(Clone, Copy)]
-struct AliasOccurFrame {
-  ty: TyId,
-  next: u32,
-  acc: AliasOccur,
+/// The walks of what the occurrences of type aliases make, one for each check, so that the first
+/// failure of one hides none of another: each finds the first instantiation that fails its check,
+/// by its definition.
+struct Walks {
+  /// Of the arguments an instantiation makes required.
+  required: Derived<(DefId, Made)>,
+  /// Of two entries of one type.
+  entries: Derived<(DefId, Met)>,
+  /// Of two members of one type.
+  members: Derived<(DefId, Met)>,
+  /// Whether something an occurrence read so far makes failed, or was stopped: until then, no
+  /// occurrence has anything to report.
+  failed: bool,
 }
 
 /// What the phase keeps from one definition to the next, beside the type services, whose rebuild
@@ -474,10 +439,8 @@ struct Implementing<'p> {
   /// Each type an occurrence of a definition with latent arguments has, with what it makes
   /// required.
   made: BTreeMap<TyId, Made>,
-  /// Memoized occurrence verdicts for expanded alias `TyId` trees.
-  alias_occur: BTreeMap<TyId, AliasOccur>,
-  /// Scratch frame stack for iterative alias expansion traversal.
-  alias_stack: Vec<AliasOccurFrame>,
+  /// What the occurrences of type aliases supplied packages write make.
+  expansions: Expansions,
 }
 
 impl Implementing<'_> {
@@ -972,20 +935,35 @@ impl Implementing<'_> {
   /// definition under its arguments, every type occurrence in id order: one verdict for each type,
   /// both nullnesses sharing it, made the first time it is asked and kept.
   fn occurrences(&mut self) {
+    let mut walks = Walks {
+      required: self.expansions.walk(),
+      entries: self.expansions.walk(),
+      members: self.expansions.walk(),
+      failed: false,
+    };
     for index in 0..self.builder.type_expr_count() {
-      self.occurrence(TypeExprId::new(index));
+      self.occurrence(TypeExprId::new(index), &mut walks);
     }
   }
 
   /// Compares, when `id` is an occurrence of a listed definition whose type is that definition's,
   /// its entries and its members under that type's arguments, and reports at it: two entries, or
   /// two members, of one type, at most one report of each; or a stop, unless the occurrence is an
-  /// entry a definition's check stopped at, which reported it.
-  fn occurrence(&mut self, id: TypeExprId) {
-    let Some((written, ty, at)) = self
-      .builder
-      .occurrence(id)
-      .map(|occurrence: Occurrence<'_>| (occurrence.written, occurrence.ty, occurrence.location))
+  /// entry a definition's check stopped at, which reported it. An occurrence of a type alias is
+  /// judged so for what it makes.
+  fn occurrence(&mut self, id: TypeExprId, walks: &mut Walks) {
+    let Some((written, ty, at, args)) =
+      self
+        .builder
+        .occurrence(id)
+        .map(|occurrence: Occurrence<'_>| {
+          (
+            occurrence.written,
+            occurrence.ty,
+            occurrence.location,
+            dense(occurrence.args.len()),
+          )
+        })
     else {
       return;
     };
@@ -999,165 +977,92 @@ impl Implementing<'_> {
         }
         self.check_occurrence_ty(at, ty, def);
       }
-      Written::Alias(_) => {
-        let occur = self.alias_occur_verdict(ty);
-        if let Some(required) = occur.required {
-          match required {
-            AliasRequired::Required(index) => self.report_made_required(at, index),
-            AliasRequired::Stopped(def, stop) => {
-              let subject = format!(
-                "the arguments `{}`'s fields require under the type arguments it is instantiated \
-                 with here",
-                Excerpt(self.builder.def_name(def))
-              );
-              self.report_limit(at, &subject, stop);
-            }
-          }
-        }
-        if let Some(entry) = occur.entries {
-          match entry {
-            AliasListed::Meeting(def, Twin { earlier, later }) => {
-              self.report_meeting(at, def, List::Implements, earlier, later);
-            }
-            AliasListed::Uncompared(def, stop) => self.report_uncompared(at, def, stop),
-          }
-        }
-        if let Some(member) = occur.members {
-          match member {
-            AliasListed::Meeting(def, Twin { earlier, later }) => {
-              self.report_meeting(at, def, List::Members, earlier, later);
-            }
-            AliasListed::Uncompared(def, stop) => self.report_uncompared(at, def, stop),
-          }
-        }
+      Written::Alias(alias) => {
+        let of = AliasUse {
+          alias,
+          ty,
+          written: args,
+        };
+        self.check_expansion(id, of, at, walks);
       }
       Written::Param(_) | Written::List(_) | Written::Unresolved => {}
     }
   }
 
-  /// Checks one generic instantiation `ty` of `def` without reporting, populating required-argument
-  /// and duplicate-list channels independently for memoization across alias occurrences.
-  fn single_occur_verdict(&mut self, ty: TyId, def: DefId) -> AliasOccur {
-    let mut occur = AliasOccur::default();
-    let from = self
-      .latent
-      .partition_point(|latent: &Latent| latent.def < def);
-    let to = self
-      .latent
-      .partition_point(|latent: &Latent| latent.def <= def);
-    if from < to {
-      let made = match self.made.get(&ty).copied() {
-        Some(known) => known,
-        None => {
-          let found = self.make(ty, from, to);
-          self.made.insert(ty, found);
-          found
-        }
+  /// Judges each instantiation that `id`, the occurrence `of` of a type alias, is the first to
+  /// make, open or closed, as one an occurrence writes, and reports at it, `at` being where it is
+  /// written, the first of those it makes that fails, for each check on its own: an argument made
+  /// required, two entries of one type, and two members.
+  fn check_expansion(&mut self, id: TypeExprId, of: AliasUse, at: Location, walks: &mut Walks) {
+    for made in self.expansions.first_at(id) {
+      let Some(Expanded { def, ty, .. }) = self.expansions.get(made) else {
+        break;
       };
-      match made {
-        Made::Nothing => {}
-        Made::Required(index) => occur.required = Some(AliasRequired::Required(index)),
-        Made::Stopped(stop) => occur.required = Some(AliasRequired::Stopped(def, stop)),
+      walks.failed |= !matches!(self.made_by(ty, def), Made::Nothing);
+      if let Some(listed) = self.listed(def) {
+        walks.failed |= !matches!(
+          self.verdict(ty, def, listed),
+          Verdict::Compared(Comparison {
+            entries: None,
+            members: None
+          })
+        );
       }
     }
-    if let Some(listed) = self.listed(def) {
-      match self.verdict(ty, def, listed) {
-        Verdict::Compared(Comparison { entries, members }) => {
-          if let Some(twin) = entries {
-            occur.entries = Some(AliasListed::Meeting(def, twin));
-          }
-          if let Some(twin) = members {
-            occur.members = Some(AliasListed::Meeting(def, twin));
-          }
-        }
-        Verdict::Stopped(stop) => {
-          if listed.entries.start < listed.entries.end {
-            occur.entries = Some(AliasListed::Uncompared(def, stop));
-          } else {
-            occur.members = Some(AliasListed::Uncompared(def, stop));
-          }
-        }
-      }
+    if !walks.failed {
+      return;
     }
-    occur
-  }
-
-  /// Evaluates `ty`'s own occurrence channels and reports whether children still need traversal.
-  fn own_alias_occur(&mut self, ty: TyId) -> (AliasOccur, bool) {
-    match self.builder.ty_shape(ty) {
-      Some(Shape::Named(def)) => {
-        let own = if self.builder.type_param_count(def) > 0 {
-          self.single_occur_verdict(ty, def)
-        } else {
-          AliasOccur::default()
-        };
-        let has_children = !own.is_full() && !self.builder.ty_args(ty).is_empty();
-        (own, has_children)
-      }
-      Some(Shape::List(_)) => (AliasOccur::default(), true),
-      Some(Shape::Param(_) | Shape::Unresolved) | None => (AliasOccur::default(), false),
-    }
-  }
-
-  /// Memoized iterative post-order DAG walk combining occurrence findings under an expanded alias
-  /// type `root`, caching every visited `TyId` so shared DAGs and repeated alias uses are checked
-  /// once.
-  fn alias_occur_verdict(&mut self, root: TyId) -> AliasOccur {
-    if let Some(&cached) = self.alias_occur.get(&root) {
-      return cached;
-    }
-    let (own, has_children) = self.own_alias_occur(root);
-    if !has_children {
-      self.alias_occur.insert(root, own);
-      return own;
-    }
-    self.alias_stack.clear();
-    self.alias_stack.push(AliasOccurFrame {
-      ty: root,
-      next: 0,
-      acc: own,
+    // Each instantiation it makes was judged here, or at the occurrence before it that makes it
+    // first.
+    let model = self.builder.so_far();
+    let required = walks.required.expansion(model, of, |made: TyId| {
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+        return None;
+      };
+      let verdict = *self.made.get(&made)?;
+      (!matches!(verdict, Made::Nothing)).then_some((def, verdict))
     });
-    while let Some(frame) = self.alias_stack.last().copied() {
-      let child = if frame.acc.is_full() {
-        None
-      } else {
-        match self.builder.ty_shape(frame.ty) {
-          Some(Shape::Named(_)) => self
-            .builder
-            .ty_args(frame.ty)
-            .get(frame.next as usize)
-            .copied(),
-          Some(Shape::List(element)) => (frame.next == 0).then_some(element),
-          _ => None,
+    let entries = self.first_met(&mut walks.entries, of, List::Implements);
+    let members = self.first_met(&mut walks.members, of, List::Members);
+    if let Some((_, (def, made))) = required {
+      self.report_made(at, def, made);
+    }
+    for (list, met) in [(List::Implements, entries), (List::Members, members)] {
+      match met {
+        Some((def, Ok(Twin { earlier, later }))) => {
+          self.report_meeting(at, def, list, earlier, later);
         }
-      };
-      let Some(child) = child else {
-        self.alias_occur.insert(frame.ty, frame.acc);
-        self.alias_stack.pop();
-        continue;
-      };
-      match self.alias_occur.get(&child).copied() {
-        Some(child_occur) => {
-          if let Some(top) = self.alias_stack.last_mut() {
-            top.acc.merge(child_occur);
-            top.next = frame.next.saturating_add(1);
-          }
-        }
-        None => {
-          let (child_own, child_has_children) = self.own_alias_occur(child);
-          if !child_has_children {
-            self.alias_occur.insert(child, child_own);
-          } else {
-            self.alias_stack.push(AliasOccurFrame {
-              ty: child,
-              next: 0,
-              acc: child_own,
-            });
-          }
-        }
+        // Said once for each kind at the occurrence, whichever list's walk meets it first.
+        Some((def, Err(stop))) => self.report_uncompared(at, def, stop),
+        None => {}
       }
     }
-    self.alias_occur.get(&root).copied().unwrap_or_default()
+  }
+
+  /// The definition of the first instantiation the occurrence `of` makes two of whose items of the
+  /// list `list` are one type under its arguments, or whose comparison a limit stopped, with what
+  /// the comparison came to: read off the verdicts made where each is first made.
+  fn first_met(
+    &self,
+    walk: &mut Derived<(DefId, Met)>,
+    of: AliasUse,
+    list: List,
+  ) -> Option<(DefId, Met)> {
+    let model = self.builder.so_far();
+    let first = walk.expansion(model, of, |made: TyId| {
+      let TyKind::Named(NamedTy { def, .. }) = model.ty(made).kind() else {
+        return None;
+      };
+      let met: Met = match *self.verdicts.get(&made)? {
+        Verdict::Compared(Comparison { entries, members }) => Ok(match list {
+          List::Implements => entries?,
+          List::Members => members?,
+        }),
+        Verdict::Stopped(stop) => Err(stop),
+      };
+      Some((def, met))
+    });
+    first.map(|(_, found): (TyId, (DefId, Met))| found)
   }
 
   /// Checks `ty`, an instantiation of `def` reached at `at`, for latent required arguments and
@@ -1211,6 +1116,12 @@ impl Implementing<'_> {
         found
       }
     };
+    self.report_made(at, def, made);
+  }
+
+  /// Reports, at `at`, an occurrence of an instantiation of `def`, or of a type alias that makes
+  /// one, what `made` says the instantiation makes required, or the stop that left it unknown.
+  fn report_made(&mut self, at: Location, def: DefId, made: Made) {
     match made {
       Made::Nothing => {}
       Made::Required(index) => self.report_made_required(at, index),

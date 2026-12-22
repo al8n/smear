@@ -546,11 +546,11 @@ fn programs() -> Vec<Program> {
           (
             "a.graphqlx",
             "type Query {\n  x: Int\n}\n\
-             scalar MediaId @extern(lang: \"rust\", type: \"crate::MediaId\")\n",
+             scalar EntryId @extern(lang: \"rust\", type: \"crate::EntryId\")\n",
           ),
           (
             "b.graphqlx",
-            "extend scalar MediaId @extern(lang: \"typescript\", type: \"string\")\n",
+            "extend scalar EntryId @extern(lang: \"typescript\", type: \"string\")\n",
           ),
         ],
       ),

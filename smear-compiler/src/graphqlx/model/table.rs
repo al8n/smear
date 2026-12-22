@@ -323,7 +323,7 @@ pub(super) const UNSET_TY: TyId = TyId::new(u32::MAX);
 pub(super) struct TyRow {
   /// One of the `KIND_*` constants.
   pub(super) shape: u8,
-  /// `KIND_NAMED`, `KIND_ALIAS` and `KIND_PARAM`: the definition.
+  /// `KIND_NAMED` and `KIND_PARAM`: the definition.
   pub(super) def: DefId,
   /// `KIND_PARAM`: the parameter's index.
   pub(super) index: u32,

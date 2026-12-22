@@ -1605,7 +1605,7 @@ impl Scopes<'_> {
         ),
         help: Cow::Borrowed(
           "write the directory relative to the file the `use` item is written in, as \
-           `\"./vision\"` or `\"../shared\"`",
+           `\"./orders\"` or `\"../shared\"`",
         ),
       },
       Why::Outside => Message {

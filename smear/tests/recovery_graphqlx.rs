@@ -7261,6 +7261,141 @@ mod lossless {
     );
   }
 
+  /// The GraphQLx twin of GraphQL's `a_brace_past_the_ceiling_is_still_refused_in_both_layers`:
+  /// an opener one level past `MAX_NESTING_DEPTH` fails its lex before a parser frame is taken and
+  /// is refused as `smear::syntax::resource-limit` at the offending opener's span in both layers,
+  /// across `{`, `[`, `(` and `<`.
+  #[test]
+  fn a_brace_past_the_ceiling_is_still_refused_in_both_layers() {
+    use smear::{
+      lexer::limits::{MAX_NESTING_DEPTH, SyntacticLimits},
+      parser::graphqlx::{Syntactic, error::GraphqlxError},
+    };
+
+    const RESOURCE: &str = "smear::syntax::resource-limit";
+    let depth = MAX_NESTING_DEPTH + 1;
+
+    // Executable-shaped braces at the mixed root, matching GraphQL's witness.
+    let mixed_text = format!("{}{}", "{ f ".repeat(depth), "}".repeat(depth));
+    let mixed_at = MAX_NESTING_DEPTH * 4;
+    assert_eq!(&mixed_text[mixed_at..mixed_at + 1], "{");
+    assert_eq!(
+      syntactic_first_mixed_under(&mixed_text, MAX_NESTING_DEPTH),
+      Some((String::from(RESOURCE), mixed_at..mixed_at + 1)),
+      "mixed syntactic"
+    );
+    assert_eq!(
+      lossless_first_mixed_under(&mixed_text, MAX_NESTING_DEPTH),
+      Some(mixed_at..mixed_at + 1),
+      "mixed lossless"
+    );
+
+    // All four GraphQLx nesting openers through `Layer::type_system_document`.
+    let mod_text = format!("{}{}", "mod m { ".repeat(depth), "}".repeat(depth));
+    let mod_at = MAX_NESTING_DEPTH * 8 + 6;
+    assert_eq!(&mod_text[mod_at..mod_at + 1], "{");
+
+    let list_prefix = "type T { f: ";
+    let list_text = format!(
+      "{list_prefix}{}Int{} }}",
+      "[".repeat(MAX_NESTING_DEPTH),
+      "]".repeat(MAX_NESTING_DEPTH),
+    );
+    let list_at = list_prefix.len() + (MAX_NESTING_DEPTH - 1);
+    assert_eq!(&list_text[list_at..list_at + 1], "[");
+
+    let paren_prefix = "input I { a: T = ";
+    let paren_text = format!(
+      "{paren_prefix}{}1{} }}",
+      "U(".repeat(MAX_NESTING_DEPTH),
+      ")".repeat(MAX_NESTING_DEPTH),
+    );
+    let paren_at = paren_prefix.len() + (MAX_NESTING_DEPTH - 1) * 2 + 1;
+    assert_eq!(&paren_text[paren_at..paren_at + 1], "(");
+
+    let angle_prefix = "type T { f: ";
+    let angle_text = format!(
+      "{angle_prefix}{}Int{} }}",
+      "A<".repeat(MAX_NESTING_DEPTH),
+      ">".repeat(MAX_NESTING_DEPTH),
+    );
+    let angle_at = angle_prefix.len() + (MAX_NESTING_DEPTH - 1) * 2 + 1;
+    assert_eq!(&angle_text[angle_at..angle_at + 1], "<");
+
+    for (label, text, at) in [
+      ("`{`", mod_text.as_str(), mod_at),
+      ("`[`", list_text.as_str(), list_at),
+      ("`(`", paren_text.as_str(), paren_at),
+      ("`<`", angle_text.as_str(), angle_at),
+    ] {
+      let ours = lent(
+        &Lossless::with_limits(LosslessLimits::with_max_nesting_depth(MAX_NESTING_DEPTH)),
+        text,
+      );
+      let mut syntactic: Vec<GraphqlxError<&str>> = Vec::new();
+      let _ = Syntactic::with_limits(SyntacticLimits::with_max_nesting_depth(MAX_NESTING_DEPTH))
+        .type_system_document(text, &mut syntactic);
+      let theirs: Vec<(String, Range<usize>)> = syntactic
+        .iter()
+        .map(|error| {
+          let span = error.primary().span();
+          (
+            error.code().as_str().to_string(),
+            span.map_or(0, |s| s.start())..span.map_or(0, |s| s.end()),
+          )
+        })
+        .collect();
+      assert_eq!(
+        theirs.first(),
+        Some(&(String::from(RESOURCE), at..at + 1)),
+        "{label} syntactic: {theirs:?}"
+      );
+      assert_eq!(
+        ours.first(),
+        Some(&(String::from(RESOURCE), at..at + 1)),
+        "{label} lossless: {ours:?}"
+      );
+    }
+  }
+
+  /// Every GraphQLx token-limit trip (`LosslessLimits::max_tokens`) carries the offending token's
+  /// span in both the lent `Diagnose` error and `Parse::diagnostics()`, including a ceiling of
+  /// zero at offset 0 (whose span is the first token, not `0..0`).
+  #[test]
+  fn a_token_limit_trip_is_reported_at_the_offending_token() {
+    const RESOURCE: &str = "smear::syntax::resource-limit";
+
+    for (text, ceiling, want) in [
+      ("type T { f: Int }", 0, 0..4),
+      ("type T { f: Int }", 4, 7..8),
+      ("type T { f: Int }", 6, 9..10),
+      ("mod m { }", 3, 5..6),
+      ("type T{}", 4, 7..8),
+      ("type ? {}", 2, 5..6),
+    ] {
+      let limits = LosslessLimits::default().with_max_tokens(ceiling);
+      let shown = lent(&Lossless::with_limits(limits), text);
+      assert_eq!(
+        shown.first(),
+        Some(&(String::from(RESOURCE), want.clone())),
+        "type_system_document {text:?} under max_tokens({ceiling}): {shown:?}"
+      );
+
+      let parse = parse_document_with_limits(text, limits);
+      assert_eq!(parse.syntax().text().to_string(), text);
+      let first = parse
+        .diagnostics()
+        .iter()
+        .find(|d| d.severity() == Severity::Error)
+        .map(|d| d.span());
+      assert_eq!(
+        first,
+        Some(want),
+        "parse_document_with_limits {text:?} under max_tokens({ceiling})"
+      );
+    }
+  }
+
   /// A token a run's production is written with and cannot take where it stands is the run's first
   /// error in both layers, at that token. The lossless layer's look-ahead behind a keyword read it
   /// as the continuation of the type arguments the run reads, took the token, read on to the one

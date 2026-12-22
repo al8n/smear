@@ -1538,6 +1538,30 @@ jobs:
     - name: cargo test --release --test byte_identity -- --include-ignored
       run: cargo test -p smear --release --features rowan_0_17,validator --test byte_identity -- --include-ignored
 
+  # Compile the owned-executor benchmark twins behind `--cfg smear_perf_owned_rows` on every push
+  # and pull request so the owned rows cannot rot between `perf.yml` dispatches.
+  perf-owned-rows-build:
+    name: perf-owned-rows-build
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust
+      run: rustup update stable --no-self-update && rustup default stable
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-perf-owned-rows-build-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-perf-owned-rows-build-
+    - name: cargo build --bench wall_clock (--cfg smear_perf_owned_rows)
+      env:
+        RUSTFLAGS: -Dwarnings -C debuginfo=0 -C codegen-units=16 --cfg smear_perf_owned_rows
+      run: cargo build -p smear --features graphqlx,validator,proto,bytes_1 --bench wall_clock
+
   # ── THE VALIDATOR DIFFERENTIAL ORACLE ───────────────────────────────────────────────────────
   #
   # Runs smear's draft §5 validator against `apollo-compiler` 1.32.0 verdict by verdict
@@ -1760,15 +1784,17 @@ jobs:
         # It is this leg the decision rests on, because this is the repository's ONLY nightly
         # `cargo test --doc`. A `compile_fail,EXXXX` fence has its ERROR CODE checked only by a
         # nightly rustdoc; on stable a snippet that fails with some other code satisfies the fence
-        # and the run is green. So every coded fence in the workspace — 51 today, across
-        # `smear-lexer` (18), `smear-parser` (30), `graphql-proto` (2) and `smear-compiler` (1) — is
+        # and the run is green. So every coded fence in the workspace — 56 today, across
+        # `smear-lexer` (18), `smear-parser` (30), `graphql-proto` (7) and `smear-compiler` (1) — is
         # enforced here or nowhere, and this is the one leg that enforces all of them. There is no
         # second nightly doctest step because none is needed: the audit of al8n/smear#173 found no
         # coded fence whose item needs a feature this feature set lacks, and none whose point is
         # that a feature is OFF. The gates, by what the fence's item needs; the heap is on through
         # `std`, named here, and every item but `keyword!` needs it:
-        #   - no capability: `graphql-proto` (2); `smear-lexer`'s `keyword!` (1), the string
-        #     carriers under `string_lexer` (11)
+        #   - no capability: `graphql-proto` (2), and its five `hold` fences on `Hold` (three
+        #     `E0061`, an `E0603` and an `E0616`), whose items also need pointer-width atomics, which
+        #     this runner has; `smear-lexer`'s `keyword!` (1), the string carriers under
+        #     `string_lexer` (11)
         #   - `graphql`: `smear-lexer`'s `LosslessLexer` accessors (3); `smear-parser`'s
         #     `graphql::ast` hash-key fences (4: `OperationType` and the three `type_system`
         #     locations), `value::nesting`'s `Leaf` fences under a `cfg_attr(graphql, doc)` (5),

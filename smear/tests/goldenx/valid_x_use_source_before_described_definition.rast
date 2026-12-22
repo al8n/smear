@@ -5,15 +5,15 @@ Root@0..49
       Space@3..4 " "
       UseTree@4..15
         StringValue@4..14
-          InlineString@4..14 "\"./vision\""
+          InlineString@4..14 "\"./orders\""
         Newline@14..15 "\n"
     ObjectTypeDefinition@15..48
-      InlineString@15..26 "\"An image.\""
+      InlineString@15..26 "\"An entry.\""
       Space@26..27 " "
       Name@27..31 "type"
       Space@31..32 " "
       DefinitionName@32..38
-        Name@32..37 "Image"
+        Name@32..37 "Entry"
         Space@37..38 " "
       FieldsDefinition@38..48
         LBrace@38..39 "{"

@@ -147,8 +147,6 @@ pub struct ModelBuilder {
   /// names, in id order: what lowering knew of it that its row does not hold. No row of the model,
   /// it is dropped when the model is finished.
   non_zero: Vec<(TypeExprId, DefId)>,
-  /// Whether any type alias definition has had its aliased type recorded or been resolved to.
-  has_aliases: bool,
 }
 
 impl Default for ModelBuilder {
@@ -165,7 +163,6 @@ impl Default for ModelBuilder {
       instantiations: Vec::new(),
       marks: Vec::new(),
       non_zero: Vec::new(),
-      has_aliases: false,
     }
   }
 }
@@ -381,6 +378,9 @@ impl ModelBuilder {
       "a definition's module is appended before it"
     );
     let id = DefId::new(dense(self.model.defs.len()));
+    if kind == DefKind::Alias {
+      self.model.has_aliases = true;
+    }
     self.model.defs.push(DefRow {
       kind,
       name,
@@ -605,7 +605,7 @@ impl ModelBuilder {
       "only a type alias has an aliased type"
     );
     row.aliased = Some(ty);
-    self.has_aliases = true;
+    self.model.has_aliases = true;
   }
 
   /// Records `ty` as the type of the constant `def`.
@@ -633,7 +633,7 @@ impl ModelBuilder {
   /// Whether any type alias definition has been lowered into this builder.
   #[inline]
   pub(crate) const fn has_aliases(&self) -> bool {
-    self.has_aliases
+    self.model.has_aliases
   }
 
   /// Makes `name` in `module` a second name of `def`, as `Int` is of `i32`. Second names are added
@@ -832,7 +832,7 @@ impl ModelBuilder {
     let row = &mut self.model.type_exprs[type_expr.get() as usize];
     row.shape = KIND_ALIAS;
     row.def = def;
-    self.has_aliases = true;
+    self.model.has_aliases = true;
   }
 
   /// Resolves `type_expr` to `def`'s type parameter `index`.
