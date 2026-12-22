@@ -3855,7 +3855,7 @@ fn a_directive_that_is_not_instantiated_keeps_its_default() {
   ] {
     let text = format!("directive @d<T>({argument}) on OBJECT\ntype Query @d {{ ok: Int }}\n");
     let analysis = analyze_text(&text);
-    assert_eq!(codes(&analysis), [GENERIC_ARITY], "{text}");
+    assert_eq!(codes(&analysis), [PARAMETER_TYPED, GENERIC_ARITY], "{text}");
   }
 }
 
@@ -3967,6 +3967,23 @@ fn a_name_under_a_parameter_is_refused_where_it_is_instantiated() {
       assert_eq!(codes(&analysis).len(), 1, "{ty} = {value}");
     }
   }
+}
+
+/// The definition refuses the default for what it depends on, and what does not fit at an
+/// instantiation is said there all the same.
+#[test]
+fn a_name_under_a_parameter_with_no_default_type_is_refused_in_both_places() {
+  let text = "enum Color { RED }\ninterface Shape { x: i32 }\ntype G<V> { c: V = RED }\n\
+              type Query { a: G<Color>  b: G<Shape> }\n";
+  let analysis = analyze_text(text);
+  let schema = schema_file(&analysis);
+  assert_eq!(
+    places(&analysis),
+    [
+      (PARAMETER_TYPED, after(schema, text, "c: V = ", "RED")),
+      (INVALID_DEFAULT, after(schema, text, "b: ", "G<Shape>")),
+    ]
+  );
 }
 
 #[test]

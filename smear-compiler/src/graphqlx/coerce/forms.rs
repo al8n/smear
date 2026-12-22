@@ -585,8 +585,7 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// The type of the head `head`, as it is written, when it names a type parameter.
   fn open_type_of(&self, head: u32) -> Option<TyId> {
-    let occurrence = self.raw.heads.get(head as usize)?.occurrence;
-    let ty = self.builder.occurrence(occurrence)?.ty?;
+    let ty = self.written_head(head)?;
     (!self.builder.ty_closed(ty)).then_some(ty)
   }
 
