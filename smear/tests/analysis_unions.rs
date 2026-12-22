@@ -1,7 +1,7 @@
 //! Unions: members of any type; the three ways to write one wrong, a non-null member, a union that
 //! contains itself, and one of input and output types; what a union flattens to, and what it holds
 //! twice; where it stands; what is a subtype of it; and its values: which member one is of, what more
-//! than one takes, and what a constant's value, a default and a copy make of it.
+//! than one takes, what a constant's value, a default and a copy make of it, and its own default.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use std::fmt::Write as _;
@@ -39,6 +39,7 @@ const CONSTANT_CYCLE: &str = DiagnosticKind::ConstantCycle.code().as_str();
 const CONSTANT_VALUE: &str = DiagnosticKind::InvalidConstantValue.code().as_str();
 const INVALID_OPERAND: &str = DiagnosticKind::InvalidOperand.code().as_str();
 const MISSING_DEFAULT: &str = DiagnosticKind::MissingDefault.code().as_str();
+const PARAMETER_TYPED_DEFAULT: &str = DiagnosticKind::ParameterTypedDefault.code().as_str();
 
 /// What the programs below share: an object, an input object and a map.
 const TYPES: &str = "type Query { ok: Int }\ntype Obj { x: Int }\ninput In { n: Int }\n\
@@ -98,7 +99,15 @@ fn whole_or_limited(text: &str, free: &Analysis) {
 fn analyze_with_opts(text: &str, limits: &Limits, options: &Options) -> Analysis {
   let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
     .with_files([SourceFile::new("schema.graphqlx", text)]);
-  analyze(&root, &[], limits, options)
+  let analysis = analyze(&root, &[], limits, options);
+  assert!(
+    !analysis
+      .diagnostics()
+      .iter()
+      .any(|d: &Diagnostic| d.code() == DiagnosticKind::UnknownItem.code()),
+    "every form of the language has its meaning: {text}"
+  );
+  analysis
 }
 
 /// The root package's one file.
@@ -561,7 +570,7 @@ fn a_cycle_is_relayed_by_a_type_parameter_that_is_a_member() {
   // Through another union's type parameter.
   let relayed_self = r#"
     union Relay<T> = T
-    union Loop = Relay<Loop>
+    union Loop = Relay<Loop> = 1
     type Query { l: Loop }
   "#;
   let analysis = analyze_text(relayed_self);
@@ -2236,6 +2245,8 @@ fn a_use_looks_through_no_member() {
 fn an_order_turns_no_choice() {
   for src in [
     "scalar Json\nunion U = Json | [u8]\nconst K: U = [K]\ntype Query { ok: Int }",
+    "type A { u: U! }\nunion U = A | B = A\ntype B { x: i32! }\ntype Query { u: U! }",
+    "union Either<A, B> = A | B = A\ntype Query { a: Either<i32, string>  b: Either<id, string> }",
     "union A = u8 | string\nunion C = u8 | u16\nunion V = [C] | [f64]\nconst K: A = 1u8\n\
      input I { c: V = [K] }\ntype Query { ok: Int }",
     "union Nums = u8 | u16\nunion V = [Nums] | [f64]\nconst K: i64 = 1\nconst XS: [i64] = [K]\n\
@@ -2259,4 +2270,334 @@ fn an_order_turns_no_choice() {
     lines.reverse();
     assert_eq!(sorted(&lines.join("\n")), forward, "{src}");
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A union's own default
+// ---------------------------------------------------------------------------------------------
+
+/// The default that `name` writes of its own.
+fn own_default(model: &Model, name: &str) -> ValueId {
+  model
+    .def(definition(model, name))
+    .default()
+    .unwrap_or_else(|| panic!("`{name}` writes no default"))
+}
+
+/// Whether the type of the field `field` of `Query` has a default.
+fn has_default(model: &Model, field: &str) -> bool {
+  let owner = model.def(definition(model, "Query"));
+  let ty = owner
+    .fields()
+    .into_iter()
+    .find(|&member: &MemberId| model.member(member).name() == field)
+    .and_then(|member: MemberId| model.member(member).ty())
+    .unwrap_or_else(|| panic!("`Query` has no field `{field}`"));
+  model.ty(model.type_expr(ty).ty()).has_default()
+}
+
+/// Holds the types of the fields of `Query` in `analysis` to have a default, or none, as `expected`.
+fn have_defaults(analysis: &Analysis, expected: &[(&str, bool)]) {
+  for &(field, has) in expected {
+    assert_eq!(has_default(analysis.model(), field), has, "{field}");
+  }
+}
+
+/// A union has a default when it declares one and all that needs has one: what leads back to the
+/// union has none, by a member's name or in a block.
+#[test]
+fn a_default_that_needs_its_own_union_is_none() {
+  for (default, literal) in [("A", "A"), ("const { A {} }", "const { A {} }")] {
+    let src = format!(
+      "type A {{ next: U! }}\ntype B {{ x: i32! }}\nunion U = A | B = {default}\n\
+       type Query {{ u: U!  a: A!  b: B!  n: U }}\n"
+    );
+    let (report, schema) = only(&src, MISSING_DEFAULT);
+    assert_eq!(report.primary(), after(schema, &src, "= A | B = ", literal));
+    let help = report.help().unwrap_or_default().to_string();
+    assert!(help.contains("needs itself"), "{help}");
+    have_defaults(
+      &analyze_free(&src),
+      &[("u", false), ("a", false), ("b", true), ("n", true)],
+    );
+  }
+
+  let sound = "type A { x: i32! }\ntype B { id: id! }\nunion U = A | B = A\nunion N = A | i32\n\
+               type Query { u: U!  a: A!  b: B!  none: N! }\n";
+  let analysis = analyze_text(sound);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  assert_eq!(
+    shown(analysis.model(), own_default(analysis.model(), "U")),
+    "A@0"
+  );
+  have_defaults(
+    &analysis,
+    &[("u", true), ("a", true), ("b", false), ("none", false)],
+  );
+}
+
+/// A block, like a member's name, needs what the literal in it leaves out, whether or not anything
+/// uses the union.
+#[test]
+fn a_block_needs_what_it_holds() {
+  let src = "scalar S\ntype A { next: S! }\ntype B { x: i32! }\nunion U = A | B = const { A {} }\n\
+             type Query { ok: i32 }\n";
+  let (report, schema) = only(src, MISSING_DEFAULT);
+  assert_eq!(
+    report.primary(),
+    after(schema, src, "= A | B = ", "const { A {} }")
+  );
+}
+
+/// A union among the members gives its own default by its name.
+#[test]
+fn a_members_path_may_be_a_union() {
+  let src = "union Inner = i32 | string = 1\nunion Outer = Inner | bool = Inner\n\
+             union Bare = Inner | bool\ntype Query { o: Outer!  b: Bare! }\n";
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let model = analysis.model();
+  assert_eq!(shown(model, own_default(model, "Inner")), "i32@0(1)");
+  assert_eq!(shown(model, own_default(model, "Outer")), "Inner@0");
+  have_defaults(&analysis, &[("o", true), ("b", false)]);
+
+  // One in a list, which the member's name fills there.
+  let src = "type A { x: i32! }\nunion Inner = A\nunion Outer = [Inner] = [A]\n\
+             type Query { o: Outer! }\n";
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  assert_eq!(
+    shown(analysis.model(), own_default(analysis.model(), "Outer")),
+    "[Inner]@0([A@0])"
+  );
+  have_defaults(&analysis, &[("o", true)]);
+
+  let missing = "scalar S\ntype NoDef { s: S! }\nunion Inner = NoDef\nunion Outer = [Inner] = [NoDef]\n\
+                 type Query { o: Outer }\n";
+  let _ = only(missing, MISSING_DEFAULT);
+
+  let constant = "input A { x: i32! }\nunion Inner = A\nunion Outer = [Inner]\nconst C: Outer = [A]\n\
+                  type Query { ok: i32 }\n";
+  let _ = only(constant, CONSTANT_VALUE);
+}
+
+/// A tie, or a value of no member, is the default the union writes all the same: it is said once,
+/// and nothing that leans on the union is refused again.
+#[test]
+fn a_default_that_ties_is_a_default() {
+  for (default, code) in [("300", AMBIGUOUS), ("true", DEFAULT)] {
+    let src = format!(
+      "union U = u8 | u16 = {default}\ntype H {{ u: U! }}\ntype Query {{ h: H! = {{}}  u: U! }}\n"
+    );
+    let (report, schema) = only(&src, code);
+    assert_eq!(
+      report.primary(),
+      after(schema, &src, "u8 | u16 = ", default)
+    );
+    have_defaults(&analyze_free(&src), &[("h", true), ("u", true)]);
+  }
+}
+
+/// The name of a member that is a value of a member enum too: at the end of an item the help writes
+/// the member in a block, where its braces begin nothing, and at a field as it is.
+#[test]
+fn a_tie_at_an_items_end_is_written_in_a_block() {
+  let types = "type RED { x: i32! = 1 }\nenum Color { RED GREEN }\ntype Query { ok: i32 }\n";
+  let src = format!("{types}union U = RED | Color = RED\n");
+  let (report, _) = only(&src, AMBIGUOUS);
+  let help = report.help().unwrap_or_default().to_string();
+  assert!(help.contains("`const { RED { … } }`"), "{help}");
+  assert!(help.contains("Color::RED"), "{help}");
+
+  let src = format!("{types}union U = RED | Color\ntype T {{ u: U = RED }}\n");
+  let (report, _) = only(&src, AMBIGUOUS);
+  let help = report.help().unwrap_or_default().to_string();
+  assert!(help.contains("`RED { … }`"), "{help}");
+}
+
+/// Its tree leans on types' defaults, so an input object's literal may leave a required field out
+/// there, and in an argument it may not; a OneOf input object keeps its own rule in both.
+#[test]
+fn a_unions_default_leaves_fields_to_their_types() {
+  let types =
+    "input InA { x: i32! }\ninput InB { y: string! }\ninput Pick @oneOf { a: i32  b: string }\n";
+  let src = format!(
+    "{types}union In = InA | InB = const {{ InA {{}} }}\ntype Query {{ f(a: In!): Int }}\n"
+  );
+  let analysis = analyze_text(&src);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  assert_eq!(
+    shown(analysis.model(), own_default(analysis.model(), "In")),
+    "InA@0({})"
+  );
+  let _ = only(
+    &format!("{types}union In = InA | InB\ntype Query {{ f(a: In = InA {{}}): Int }}\n"),
+    "smear::schema::missing-required-input-object-field",
+  );
+  let _ = only(
+    &format!(
+      "{types}union U = Pick | InA = const {{ Pick {{}} }}\ntype Query {{ f(u: U): Int }}\n"
+    ),
+    DEFAULT,
+  );
+  clean(&format!(
+    "{types}union U = Pick | InA = const {{ Pick {{ a: 1 }} }}\ntype Query {{ f(u: U!): Int }}\n"
+  ));
+}
+
+// ---- Under type parameters -----------------------------------------------------------------------
+
+/// A default that says its member stands at no type parameter, and is judged at each instantiation;
+/// one that does not, where a member names a parameter, depends on it.
+#[test]
+fn a_default_that_says_its_member_is_exempt() {
+  let nothing = "type Nothing { ok: bool! = true }\n";
+  let src = format!(
+    "{nothing}union Maybe<T> = T | Nothing = const {{ Nothing {{}} }}\ntype Query {{ m: Maybe<id>! }}\n"
+  );
+  let analysis = analyze_text(&src);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  have_defaults(&analysis, &[("m", true)]);
+  for refused in [
+    format!("{nothing}union Maybe<T> = T | Nothing = 5\n"),
+    format!("{nothing}union Maybe<T> = [T] | Nothing = [1]\n"),
+    String::from("union Either<A, B> = A | B = const { A { x: 1 } }\n"),
+  ] {
+    let _ = only(
+      &format!("{refused}type Query {{ ok: i32 }}\n"),
+      PARAMETER_TYPED_DEFAULT,
+    );
+  }
+  // With default types it is judged under them, and at every other instantiation.
+  let src = format!(
+    "{nothing}union Maybe<T = i32> = T | Nothing = 5\n\
+     type Query {{ ok: Maybe<i32>  bad: Maybe<string> }}\n"
+  );
+  let (report, schema) = only(&src, DEFAULT);
+  assert_eq!(
+    report.primary(),
+    after(schema, &src, "bad: ", "Maybe<string>")
+  );
+}
+
+/// The name of a type parameter that is a member is its argument's own default, at each
+/// instantiation.
+#[test]
+fn a_unions_default_at_each_instantiation() {
+  let src = "union Either<A, B> = A | B = A\n\
+             type Query { a: Either<i32, string>  b: Either<id, string> }\n";
+  let (report, schema) = only(src, MISSING_DEFAULT);
+  assert_eq!(
+    report.primary(),
+    after(schema, src, "b: ", "Either<id, string>")
+  );
+  assert!(labels(&report).contains(&after(schema, src, "A | B = ", "A")));
+
+  let src = "union Either<A, B> = A | B = A\n\
+             type Query { a: Either<i32, string>!  b: Either<id, string>! }\n";
+  let analysis = analyze_text(src);
+  assert_eq!(codes(&analysis), [MISSING_DEFAULT]);
+  have_defaults(&analysis, &[("a", true), ("b", false)]);
+}
+
+/// An exempt default is judged where the union is instantiated, by its own default types too.
+#[test]
+fn a_default_under_the_unions_own_defaults() {
+  let src = "type Nothing { ok: bool! = true }\nunion Maybe<T = id> = T | Nothing = T\n\
+             type Query { m: Maybe<id>  n: Maybe<i32> }\n";
+  let (report, schema) = only(src, MISSING_DEFAULT);
+  assert_eq!(report.primary(), after(schema, src, "m: ", "Maybe<id>"));
+}
+
+/// Where an enum's value is expected a name is no type, whatever type parameter it is spelled as.
+#[test]
+fn a_value_may_share_a_parameters_name() {
+  let src = "enum Grade { A B C }\ntype Report<A> { grade: Grade = A  body: A }\n\
+             type Query { r: Report<string> }\n";
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let model = analysis.model();
+  assert_eq!(
+    shown(model, default_of(model, "Report", "grade")),
+    "Grade::A"
+  );
+}
+
+/// Where a closed union's value or an interface's is expected, a type parameter's name says a type
+/// that turns on the parameter, which needs a default type.
+#[test]
+fn a_parameter_says_which_member() {
+  for shape in [
+    "union Shape = Circle | Square\ntype Circle { r: i32! = 1 }\ntype Square { s: i32! = 1 }\n",
+    "interface Shape { r: i32! }\ntype Circle implements Shape { r: i32! = 1 }\n",
+  ] {
+    for (field, value) in [("Shape", "T"), ("[Shape]", "[T]")] {
+      let src = format!("{shape}type G<T> {{ s: {field} = {value} }}\ntype Query {{ ok: i32 }}\n");
+      let (report, schema) = only(&src, PARAMETER_TYPED_DEFAULT);
+      assert_eq!(labels(&report), [after(schema, &src, "type G<", "T")]);
+      clean(&format!(
+        "{shape}type G<T = Circle> {{ s: {field} = {value} }}\ntype Query {{ g: G<Circle> }}\n"
+      ));
+    }
+  }
+}
+
+/// Under an instantiation that gives the parameter a member enum with a value of the parameter's
+/// name, the name is both.
+#[test]
+fn a_name_that_is_both_ties_at_the_instantiation() {
+  let src = "enum Color { A }\nunion Either<A, B> = A | B = A\n\
+             type Query { e: Either<Color, i32>  f: Either<i32, bool> }\n";
+  let (report, schema) = only(src, DEFAULT);
+  assert_eq!(
+    report.primary(),
+    after(schema, src, "e: ", "Either<Color, i32>")
+  );
+  let help = report.help().unwrap_or_default().to_string();
+  assert!(help.contains("Color::A"), "{help}");
+}
+
+/// A literal reports its own copy that does not fit, and a path that makes the literal's type
+/// elsewhere does not report it again.
+#[test]
+fn a_literal_says_it_and_the_path_does_not() {
+  let src = "input Pair<A> { a: A }\ninput Nest<T = string> { p: Pair<T> = Pair<i32> { a: 1 } }\n\
+             union U<T = string> = Nest<T> | i32 = Nest\ninput Holder<T> { n: Nest<T> }\n\
+             type Query { f(u: U, h: Holder<string> = { n: {} }): Int }\n";
+  let (report, schema) = only(src, DEFAULT);
+  assert_eq!(report.primary(), after(schema, src, "{ n: ", "{}"));
+}
+
+/// A chain of operators of any length is a union's own default like another.
+#[cfg(feature = "std")]
+#[test]
+fn a_long_expression_is_a_unions_default() {
+  let src = format!(
+    "union NumOrStr = i64 | string = const {{ 1{} }}\ntype Query {{ v: NumOrStr! }}\n",
+    "+1".repeat(1 << 17)
+  );
+  std::thread::Builder::new()
+    .stack_size(2 * 1024 * 1024)
+    .spawn(move || {
+      let limits = Limits::new()
+        .with_max_expression_steps(4_000_000)
+        .with_max_value_steps(4_000_000);
+      let analysis = analyze_with_opts(&src, &limits, &Options::new());
+      assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+      have_defaults(&analysis, &[("v", true)]);
+    })
+    .expect("a thread of 2 MiB")
+    .join()
+    .expect("the stack holds");
+}
+
+/// A default that waits for as many choices as it has elements is read a fixed number of times.
+#[test]
+fn a_unions_default_is_read_in_line_with_its_length() {
+  linear(|n: usize| {
+    format!(
+      "union One = u8 | string\nunion Many = [One] = [{}]\ntype Query {{ m: Many! }}\n",
+      items(n, ", ", |_: usize| String::from("1"))
+    )
+  });
 }

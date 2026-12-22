@@ -611,3 +611,65 @@ fn long_names_in_the_cycle_rule_are_quoted_as_excerpts() {
     assert!(messages[0].len() < 1024, "{}", messages[0]);
   }
 }
+
+/// A union ends when one of its members does, so one each of whose members leads back requires a
+/// value of the input object that holds it: `A` and `B` hold each other through `U`, a generic one
+/// is judged by what it is given, and the help says that no member ends.
+#[test]
+fn a_union_ends_when_one_of_its_members_does() {
+  for (union, rest, fields) in [
+    ("union U = A", "", &["u"][..]),
+    ("union U = A | B", "input B { a: A! }\n", &["u", "a"][..]),
+    ("union U = V\nunion V = A", "", &["u"][..]),
+  ] {
+    let text = format!("type Query {{ ok: Int }}\ninput A {{ u: U! }}\n{rest}{union}\n");
+    let analysis = analyze_text(&text);
+    let schema = schema_file(&analysis);
+    let expected: Vec<(&str, Location)> = fields
+      .iter()
+      .map(|&name: &&str| {
+        let start = text
+          .find(&format!("{{ {name}: "))
+          .unwrap_or_else(|| panic!("`{name}` is not written"))
+          + 2;
+        let at = SimpleSpan::new(start, start + name.len());
+        (NON_NULL, Location::new(schema.get(), at))
+      })
+      .collect();
+    assert_eq!(found(&analysis), expected, "{text}");
+    for report in analysis.diagnostics().iter() {
+      let help = report.help().unwrap_or_default();
+      assert!(help.contains("no member of the union ends"), "{help}");
+    }
+  }
+  for text in [
+    "input A { u: U! }\nunion U = A | i32\n",
+    "input A { u: U! }\nunion U = A | B | string\ninput B { a: A! }\n",
+    "input A { u: U! }\nunion U = A | [A]\n",
+    "input A { u: U }\nunion U = A\n",
+    "input A { u: [U!]! }\nunion U = A\n",
+    "input A { u: U! }\nunion U = A | B\ninput B { a: A }\n",
+    "input A { u: E<A, i32>! }\nunion E<X, Y> = X | Y\n",
+  ] {
+    let text = format!("type Query {{ ok: Int }}\n{text}");
+    assert_eq!(codes(&analyze_text(&text)), Vec::<&str>::new(), "{text}");
+  }
+  for text in [
+    "input A { u: E<A, B>! }\nunion E<X, Y> = X | Y\ninput B { a: A! }\n",
+    "input W<T> { e: E<T>! }\nunion E<X> = X\ninput A { w: W<A>! }\n",
+  ] {
+    let text = format!("type Query {{ ok: Int }}\n{text}");
+    let codes = codes(&analyze_text(&text));
+    assert!(
+      !codes.is_empty() && codes.iter().all(|&code: &&str| code == NON_NULL),
+      "{text}: {codes:?}"
+    );
+  }
+  // A union that contains itself is refused as it is, and by nothing else.
+  assert_eq!(
+    codes(&analyze_text(
+      "type Query { ok: Int }\ninput A { u: U! }\nunion U = U | A\n"
+    )),
+    ["smear::graphqlx::union-cycle"]
+  );
+}

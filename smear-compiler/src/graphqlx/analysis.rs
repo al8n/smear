@@ -631,8 +631,8 @@ impl Analysis {
 ///   an extension of an input object is `one-of-on-input-object-extension`, at its path. Over every
 ///   input object of
 ///   the model, the draft's unbreakable-cycle algorithm: an ordinary input object is finite when
-///   what each field that is non-null and no list requires is, and a OneOf when one of its fields
-///   can be given a finite value; the input objects that are not are walked in id order, each field
+///   what each field that is non-null and no list requires is, and a OneOf, or a union, when one of
+///   its fields, or of its members, can be given a finite value; the input objects that are not are walked in id order, each field
 ///   in member order, and the field that closes a cycle is `circular-non-null-input-field`, or
 ///   `circular-one-of-input-field` when a nullable field of a OneOf is on it, at its name, once for
 ///   its input object. A generic input object requires what its type arguments must hold: a type

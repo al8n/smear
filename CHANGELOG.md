@@ -4,6 +4,18 @@ All notable changes to Smear are documented in this file.
 
 ## [Unreleased]
 
+- `smear-compiler`: a GraphQLx union's own default, and with it every form of the language.
+  - **`union Id = u64 | string = 0u64`** is a value of the union: `Def::default()` answers it, and
+    the walk reaches it at `Site::TypeDefault`. `= A`, a member's name, is that member's own default,
+    a union's among them, and `missing-default` where it has none. `Ty::has_default()` reads it.
+  - **In a generic union** a member's name may be a type parameter's, `union Either<A, B> = A | B = A`:
+    it is the argument's own default, at each instantiation. Where a closed union's value or an
+    interface's is expected, such a name depends on the parameter, as `parameter-typed-default` says.
+  - No form of the language is `smear::graphqlx::unknown-item` any more: only what a parser newer
+    than the analyzer makes is.
+  - **`circular-non-null-input-field` sees unions.** `input A { u: U! }` with `union U = A` has no
+    finite value, and is refused at the field. A union with a member that ends, a scalar or a list
+    among them, breaks the cycle.
 - `smear-compiler`: a GraphQLx union takes a value of one of its members, wherever its members may
   stand: an argument, an input field, a directive's argument, a constant's type and an output
   field's default.
@@ -44,7 +56,6 @@ All notable changes to Smear are documented in this file.
   - **An interface's value,** in an output field's default or an interface's own, is
     `ValueKind::Variant(VariantValue)`: `Impl` for the type's own default, `Impl { … }` or
     `Impl(…)`. `missing-default` is said of an `Impl` that has none.
-  - A union's own default is still `smear::graphqlx::unknown-item`.
 - `smear-compiler`: GraphQLx output field defaults analysis.
   - **An output field's default** (`f: Point! = { x: 1 }`), on a `type`, an `interface` and their
     extensions, is coerced against the field's type: `Member::default()` answers it. In it, at any
@@ -108,7 +119,7 @@ All notable changes to Smear are documented in this file.
     interfaces, lists and type arguments; and a union is one when each of its members is.
   - **Positions.** A union with an input object among its members is no output type, and what an
     instantiation gives a union is judged where the union stands. One with an object or an interface
-    among them is no input type. Its own default still has no meaning.
+    among them is no input type.
 - `smear-compiler`: GraphQLx type aliases analysis.
   - **Model and visitor:** `DefKind::Alias`, `Def::aliased()`, `TypeExprKind::Alias(AliasTypeExpr)`
     (`def()` and `args()`), and `Site::AliasedType`. `TypeExpr::ty()` holds the fully expanded

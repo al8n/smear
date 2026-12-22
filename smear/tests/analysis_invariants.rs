@@ -33,8 +33,8 @@ use std::{
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, ApplicationArgument, ApplicationId, Cx, DefId, Diagnostic, Diagnostics, Expr,
-    IdRange, IntegerArithmetic, Layout, Limits, MemberId, Model, Options, Origin, Package,
+    Analysis, ApplicationArgument, ApplicationId, Cx, DefId, DefKind, Diagnostic, Diagnostics,
+    Expr, IdRange, IntegerArithmetic, Layout, Limits, MemberId, Model, Options, Origin, Package,
     Packages, Resolution, SourceFile, Tier, TyId, TyKind, TypeExprId, TypeExprKind,
     UnboundedInstantiation, ValueId, ValueKind, Visitor, analyze, visit,
   },
@@ -343,6 +343,24 @@ impl Visitor for Invariants<'_> {
     }
     if let ValueKind::Variant(variant) = reached.kind() {
       self.walk(model, variant.member(), ("variant", value.get()));
+      let members = match model.ty(reached.ty()).kind() {
+        TyKind::Named(named) if model.def(named.def()).kind() == DefKind::Union => {
+          Some(model.def(named.def()).union_members().len())
+        }
+        _ => None,
+      };
+      let sound = match (variant.index(), members) {
+        (Some(index), Some(members)) => (index as usize) < members,
+        (None, None) => true,
+        _ => false,
+      };
+      if !sound {
+        self.fail(format!(
+          "value {} is at {:?} among {members:?} members",
+          value.get(),
+          variant.index()
+        ));
+      }
     }
     if let Some(typed) = reached.typed() {
       self.walk(model, model.type_expr(typed).ty(), ("typed", value.get()));
@@ -636,14 +654,16 @@ fn programs() -> Vec<Program> {
        input InA { x: i32! }\n\
        input InB { y: string! }\n\
        union Inner = i32 | string\n\
-       union Outer = Inner | bool\n\
-       union Entity = Node | Note\n\
-       union InU = InA | InB\n\
-       union Either<A, B> = A | B\n\
+       union Outer = Inner | bool = Inner(42)\n\
+       union Entity = Node | Note = const { Note { body: \"b\" } }\n\
+       union InU = InA | InB = const { InA {} }\n\
+       union Either<A, B> = A | B = A\n\
+       const OUTER: Outer = i32(7)\n\
        union Json = string | f64 | bool | [Json] | HashMap<string, Json>\n\
        interface HasEntity { e: Entity  es: [Entity] }\n\
        type Query implements HasEntity {\n  e: User\n  es: [User]\n  o: Outer!\n  \
-         eb: Either<i32, string>!\n  j: Json\n}\n",
+         eb: Either<i32, string>!\n  j: Json = [\"ok\"]\n  \
+         u: Outer! = OUTER\n  f(a: InU = InA { x: 1 }): Int\n}\n",
     ),
     one_file(
       "metadata_type_alias_in_core_package",

@@ -1,21 +1,37 @@
-//! A union's own default, before the analyzer gives it its meaning: it is an item of a kind it does
-//! not know, said once for a file and at the form, and lowering lowers nothing of it.
+//! Each form of the language that the analyzer once gave no meaning is an item like any other: none
+//! is reported as an item of a kind the analyzer does not know, which a newer parser alone makes.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, Diagnostic, Layout, Limits, Options, Package, PackageId, SourceFile, SourceId, Tier,
-    analyze,
+    Analysis, Diagnostic, Layout, Limits, Options, Package, SourceFile, Tier, analyze,
   },
-  diagnostic::{Diagnose, Location},
-  lexer::tokora::SimpleSpan,
+  diagnostic::Diagnose,
 };
-
-/// The code lowering reports an item of a kind it does not know with.
-const UNKNOWN_ITEM: &str = "smear::graphqlx::unknown-item";
 
 /// The code of a program with no query root, which none of these programs declares.
 const NO_QUERY_ROOT: &str = "smear::schema::missing-query-root-operation-type";
+
+/// A program for each form: a value of a union, by each way to write one and in each place one
+/// stands; a union's own default; a typed value; and a definition's own default.
+const FORMS: &[&str] = &[
+  "type A { a: Int }\nunion U = A\ntype T { u: U = A  v: U = null }\n",
+  "type A { a: Int }\nunion U = A\ntype T { u: U = A { a: 1 } }\n",
+  "type A { a: Int }\nunion U = A\ntype T { u: U = A({ a: 1 }) }\n",
+  "union In = Int | String\ntype T { f(a: In = 1): Int }\n",
+  "union In = Int | String\ninput Box { x: In = 1 }\n",
+  "union In = Int | String\ndirective @d(x: In) on OBJECT\ntype T @d(x: 1) { ok: Int }\n",
+  "union In = Int | String\nconst C: In = 1\n",
+  "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
+  "union U = A | B = const { A {} }\ntype A { a: Int }\ntype B { b: Int }\n",
+  "union U = [Int] | Int = 1\n",
+  "input I {\n  a: u8 = u8(1)\n  b: u8 = u8(2)\n}\n",
+  "input I { data: bytes = [u8(1)] }\n",
+  "input P { x: u8 }\ninput I { p: P = P { x: 1 } }\n",
+  "enum E { A B } = A\n",
+  "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
+  "scalar S = 0\n",
+];
 
 /// The analysis of `text` as the one file `schema.graphqlx` of the `Flat` root package `app`.
 fn analyze_text(text: &str) -> Analysis {
@@ -24,69 +40,30 @@ fn analyze_text(text: &str) -> Analysis {
   analyze(&root, &[], &Limits::new(), &Options::new())
 }
 
-/// The root package's one file, `schema.graphqlx`.
-fn schema_file(analysis: &Analysis) -> SourceId {
-  let sources = analysis.sources();
-  analysis
-    .model()
-    .package(PackageId::new(3))
-    .sources()
-    .into_iter()
-    .find(|id: &SourceId| sources.source(*id).path() == "schema.graphqlx")
-    .expect("the root package's file")
-}
-
-/// Each diagnostic's code and primary location, in the list's order, but for the missing query
-/// root.
-fn found(analysis: &Analysis) -> Vec<(&'static str, Location)> {
+/// The code of each diagnostic but the missing query root.
+fn codes(analysis: &Analysis) -> Vec<&'static str> {
   analysis
     .diagnostics()
     .iter()
-    .filter(|diagnostic: &&Diagnostic| diagnostic.code().as_str() != NO_QUERY_ROOT)
-    .map(|diagnostic: &Diagnostic| (diagnostic.code().as_str(), diagnostic.primary()))
+    .map(|diagnostic: &Diagnostic| diagnostic.code().as_str())
+    .filter(|&code: &&str| code != NO_QUERY_ROOT)
     .collect()
 }
 
-/// The default a union writes at its end is one `unknown-item` at the default, from its `=` to its
-/// value's end, and nothing else.
 #[test]
-fn a_unions_default_is_an_unknown_item_and_nothing_more() {
-  let text = "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(
-      UNKNOWN_ITEM,
-      Location::new(schema.get(), SimpleSpan::new(16, 19))
-    )]
-  );
-  assert!(!analysis.is_ok(), "a reported default is an error");
+fn no_form_is_unknown() {
+  for text in FORMS {
+    assert_eq!(codes(&analyze_text(text)), Vec::<&str>::new(), "{text:?}");
+  }
 }
 
-/// The two parser layers lower a typed form and a default alike: the same codes at the same places.
+/// The two parser layers give each form the same meaning.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn both_layers_agree() {
   use smear::{analysis::graphqlx::analyze_with, parser::graphqlx::Lossless};
 
-  for text in [
-    "input I {\n  a: u8 = u8(1)\n  b: u8 = u8(2)\n}\n",
-    "input I { data: bytes = [u8(1)] }\n",
-    "input P { x: u8 }\ninput I { p: P = P { x: 1 } }\n",
-    "input I { u: u8 = u8(1) }\n",
-    "input L { xs: [u8] = [1, u8(2), 3] }\n",
-    "type T { f: Int = u8(1) }\n",
-    "type T { f: Int = u8(1) g: Int = u8(2) }\n",
-    "scalar S = 0\n",
-    "enum E { A B } = A\n",
-    "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
-    "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
-    "extend type Missing { f: Int = u8(1) }\n",
-    "extend interface Missing { f: Int = u8(1) }\n",
-    "extend input Missing { a: u8 = u8(1) }\n",
-    "type Q { a: Int }\nschema { query: Q }\nschema @d(x: u8(1)) { query: Q }\n",
-  ] {
+  for &text in FORMS {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
       .with_files([SourceFile::new("schema.graphqlx", text)]);
@@ -97,6 +74,6 @@ fn both_layers_agree() {
       &Limits::new(),
       &Options::new(),
     );
-    assert_eq!(found(&lossless), found(&syntactic), "{text:?}");
+    assert_eq!(lossless, syntactic, "{text:?}");
   }
 }

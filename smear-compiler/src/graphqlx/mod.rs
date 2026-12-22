@@ -430,7 +430,7 @@
 //! | `smear::graphqlx`: `extern-misuse` | An `@extern` whose `lang` an earlier one of its scalar has, and one the root package writes on a GraphQL built-in it replaces |
 //! | `smear::graphqlx`: `repr-misuse` | An `@repr` on the schema with no `for`, one elsewhere that writes `for`, and one that chooses twice for a language at a position, or for a type and a language on the schema |
 //! | `smear::graphqlx`: `tier` | Below `std`, a use above the tier its package declares: a list in a `core` package, another package's definition that needs more, `@heap` in a `core` package, an extern's `tier` above its package's. What a directive definition writes, an application's type arguments, and what a definition holds that only those of a directive no operation can apply and application type arguments reach, [`is_metadata`](Def::is_metadata), are compile-time metadata and count nowhere, but under [`Options::judged_metadata`]; a definition a type outside metadata names too is judged where it is written, and while a directive an operation can apply holds one of its own type parameters in an argument's type, every such definition is judged, since an operation can fill that parameter with any of them |
-//! | `smear::schema`: `circular-non-null-input-field`, `circular-one-of-input-field` | An input object that requires a value of itself, through fields each non-null and no list, or by way of a OneOf none of whose fields can be given a finite value, a generic input object requiring what its type arguments must hold; never one a finite value satisfies, and in a program with type parameters it may miss one |
+//! | `smear::schema`: `circular-non-null-input-field`, `circular-one-of-input-field` | An input object that requires a value of itself, through fields each non-null and no list, by way of a union each of whose members leads back, or by way of a OneOf none of whose fields can be given a finite value, a generic input object requiring what its type arguments must hold; never one a finite value satisfies, and in a program with type parameters it may miss one |
 //! | `smear::graphqlx`: `alias-misuse` | An extension whose target is a type alias |
 //!
 //! # A rule a backend composes
@@ -499,6 +499,41 @@
 //! or a package's files, changes no id and no diagnostic. Ids are stable within one analysis, and
 //! not across versions of smear; across analyses a definition is known by its canonical name, which
 //! no id enters.
+//!
+//! # Lowering to GraphQL
+//!
+//! This crate analyzes GraphQLx into a [`Model`], and emits no GraphQL. The table says what a
+//! lowerer that emits it makes of each thing the language adds to GraphQL, and what the model keeps
+//! for that:
+//!
+//! | GraphQLx addition | In standard GraphQL | What [`Model`] keeps for it |
+//! |---|---|---|
+//! | A constant | Its definition is not emitted; each use is its literal | The use's copied value rows, and [`Expr::Constant`] for a backend that emits the name |
+//! | A `const { … }` expression | Its evaluated value's literal | The value, and [`Value::expr`] |
+//! | A suffixed number | The same number with no suffix | The value |
+//! | `i"…"` | The string | The value |
+//! | `char` | The type `String`; a string of one character | [`ValueKind::Char`] |
+//! | A type written before a value | Nothing: the value alone | [`Value::typed`] |
+//! | A type alias | Its expansion, wherever it is named | [`TypeExpr::ty`] |
+//! | An output field's default, or a definition's default | Nothing: standard GraphQL has neither | [`Member::default`], [`Def::default`] |
+//! | An input union | A `@oneOf` input object with one field for each flattened member; a value is `{ field: value }`, which is also the wire form | [`Def::union_members`], and each value's [`ValueKind::Variant`] |
+//! | An output union of object types | A GraphQL `union` | [`Def::union_members`] |
+//! | An output union with a scalar, enum, or list member | A wrapper object for each such member, e.g. `type UInt { value: Int! }` | [`Def::union_members`] |
+//! | An interface member of a union | The object types that implement it | [`Model::satisfies_ty`] |
+//! | A union standing on both input and output sides | Two types: the output type keeps the union's name, and the input type is the name followed by `Input` | The input and output positions the union stands in |
+//!
+//! ## Default lowered member names
+//!
+//! - A `@oneOf` field name for an input union member is its member's name in `lowerCamelCase`
+//!   (`int`, `byName`), and an output wrapper object name is the union's name followed by the
+//!   member's name (`UInt`).
+//! - A compound member is named from its parts: an instantiation by its definition's name followed
+//!   by its arguments' names (`pageUser`), a list by its element's name followed by `List`
+//!   (`pointList`), and a member written through a type alias by the alias's name.
+//! - Two lowered members sharing one name, or colliding with an existing definition name, is the
+//!   lowerer's error. Explicit member-naming syntax is left to the lowerer's own design.
+//! - Standard GraphQL has no built-in spelling for `bytes`, so `bytes` and `b"…"` follow whatever
+//!   representation the lowerer chooses for non-GraphQL scalar types.
 //!
 //! # What is not here
 //!

@@ -1028,3 +1028,6 @@ pub mod schema {
   pub const INPUT_OBJECT_DEFAULT_VALUE_CYCLE: Code =
     Code::new("smear::schema::input-object-default-value-cycle");
 }
+
+#[cfg(test)]
+mod tests;
