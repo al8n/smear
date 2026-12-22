@@ -1,22 +1,22 @@
 use tokora::SimpleSpan;
 
 use smear_compiler::schema::{bucket, hash_bytes};
-use smear_parser::graphql::ast::{
-  DescribedExecutableDefinition, ExecutableDefinition, FragmentDefinition,
-};
+use smear_parser::graphql::ast::{ExecutableDefinition, FragmentDefinition};
 
 use std::vec::Vec;
 
-use super::{Compared, Fault, NONE, Visits, byte_units, metered_eq};
+use crate::hold::{Hold, Store, TOKEN};
+
+use super::{Compared, Fault, FragmentLookup, NONE, Visits, byte_units, metered_eq};
 
 /// One accepted charge, and the fragments it was taken over.
 ///
 /// Neither [`Copy`] nor [`Clone`], and [`Table::fill`] takes it by value, so one charge admits
 /// one population and a second needs a second charge.
-pub(super) struct Paid<'a, S> {
+pub(super) struct Paid<'h, S: 'h, St: Store<'h>> {
   /// The fragments the charged walk selected, which is also what the population indexes — not a
   /// count of them, and not the slice they were selected out of. See the module.
-  fragments: Vec<&'a FragmentDefinition<S>>,
+  fragments: Vec<St::Stored<FragmentDefinition<S>>>,
   /// What hashing every one of those names costs, in [`byte_units`], saturating.
   ///
   /// Carried on the receipt rather than recomputed by [`Table::fill`] so that the number the
@@ -26,11 +26,11 @@ pub(super) struct Paid<'a, S> {
 }
 
 /// A document's named fragments, chained by the hash of their names.
-pub(super) struct Table<'a, S> {
+pub(super) struct Table<'h, S: 'h, St: Store<'h>> {
   /// The named fragments in document order, empty until [`fill`](Table::fill) has run. An index
   /// into this is a *fragment ordinal*, which is what [`Visited`](super::Visited) is a bitset
   /// over.
-  defs: Vec<&'a FragmentDefinition<S>>,
+  defs: Vec<St::Stored<FragmentDefinition<S>>>,
   /// Each definition's whole [`hash_bytes`], parallel to `defs`.
   ///
   /// The same eight bytes an entry, bought for the same thing, that [`Interner`](super::Interner)
@@ -85,7 +85,7 @@ pub(super) struct Table<'a, S> {
   hashed: u64,
 }
 
-impl<'a, S> Table<'a, S> {
+impl<'h, S: 'h, St: Store<'h>> Table<'h, S, St> {
   /// A table that has read nothing and reserved nothing.
   pub(super) const fn new() -> Self {
     Self {
@@ -104,8 +104,8 @@ impl<'a, S> Table<'a, S> {
     }
   }
 
-  /// Walks `definitions` once keeping the fragments, charges for indexing them, and answers with
-  /// the receipt that admits populating this table from what the walk kept.
+  /// Walks the document's definitions once keeping the fragments, charges for indexing them, and
+  /// answers with the receipt that admits populating this table from what the walk kept.
   ///
   /// The walk retains at most one pointer per definition, which is what
   /// [`Fragments::build`](super::Fragments::build) has already spent before it calls this — so
@@ -133,25 +133,41 @@ impl<'a, S> Table<'a, S> {
   /// itself the work being charged for, exactly as the merge engine's argument scan is charged
   /// off lengths it reads before it compares anything. Saturating, which the poison in
   /// [`Visits::take`] then turns into a refusal rather than into an accepted `u32::MAX`.
-  pub(super) fn charge(
+  pub(super) fn charge<'r, H>(
     &mut self,
-    definitions: &'a [DescribedExecutableDefinition<S>],
+    holder: &'r H,
     visits: &mut Visits,
     location: SimpleSpan,
-  ) -> Result<Paid<'a, S>, Fault<'static>>
+  ) -> Result<Paid<'h, S, St>, Fault<'static>>
   where
     S: AsRef<[u8]>,
+    H: Hold<'h, S, Store = St>,
+    'h: 'r,
   {
+    let definitions = H::project_slice(
+      holder.document(TOKEN),
+      |document| document.definitions(),
+      TOKEN,
+    );
     let mut fragments = Vec::new();
     let mut name_units = 0u32;
-    for described in definitions {
+    for described in H::each(definitions, TOKEN) {
       #[cfg(test)]
       {
         self.walked += 1;
       }
-      if let ExecutableDefinition::Fragment(fragment) = described.node() {
-        name_units = name_units.saturating_add(byte_units(fragment.name().source().as_ref().len()));
-        fragments.push(fragment);
+      if let Some(fragment) = H::project_opt(
+        described,
+        |described| match described.node() {
+          ExecutableDefinition::Fragment(fragment) => Some(fragment),
+          ExecutableDefinition::Operation(_) => None,
+        },
+        TOKEN,
+      ) {
+        name_units = name_units.saturating_add(byte_units(
+          H::get(fragment, TOKEN).name().source().as_ref().len(),
+        ));
+        fragments.push(H::store(fragment, TOKEN));
       }
     }
     visits.spend(u32::try_from(fragments.len()).unwrap_or(u32::MAX), location)?;
@@ -211,7 +227,7 @@ impl<'a, S> Table<'a, S> {
   }
 }
 
-impl<'a, S> Table<'a, S>
+impl<'h, S: 'h, St: Store<'h>> Table<'h, S, St>
 where
   S: AsRef<[u8]>,
 {
@@ -225,7 +241,11 @@ where
   /// It costs what the fragment charge bought and nothing else. The receipt is the selection, so
   /// there is no definitions slice here to sieve a second time and no second allocation to fill:
   /// the vector is moved in, and every term left is one per fragment.
-  pub(super) fn fill(&mut self, paid: Paid<'a, S>) {
+  pub(super) fn fill<'r, H>(&mut self, holder: &'r H, paid: Paid<'h, S, St>)
+  where
+    H: Hold<'h, S, Store = St>,
+    'h: 'r,
+  {
     debug_assert!(
       !self.indexed,
       "the table is being populated a second time; the second selection would replace `defs` \
@@ -266,7 +286,8 @@ where
       // chose, and the counts in front of it can be exhausted exactly by a valid document that
       // then gets the whole spelling hashed for free. `Table::charge` prices it now, in
       // `byte_units`, before this may run. al8n/smear#196.
-      let name = self.defs[ordinal].name().source().as_ref();
+      let fragment = holder.load(self.defs[ordinal], TOKEN);
+      let name = H::get(fragment, TOKEN).name().source().as_ref();
       #[cfg(test)]
       {
         self.hashed += name.len() as u64;
@@ -289,12 +310,17 @@ where
   /// one `memcmp` a matching hash and length admits — are charged in [`byte_units`] first.
   /// Without that, `k` colliding `L`-byte names cost `k` units and `k · L` bytes per lookup, and
   /// a document is free to pay for the pile-up once and walk it on every spread. al8n/smear#172.
-  pub(super) fn get(
+  pub(super) fn get<'r, H>(
     &mut self,
+    holder: &'r H,
     name: &[u8],
     visits: &mut Visits,
     location: SimpleSpan,
-  ) -> Result<Option<(u32, &'a FragmentDefinition<S>)>, Fault<'static>> {
+  ) -> FragmentLookup<H::Out<'r, FragmentDefinition<S>>>
+  where
+    H: Hold<'h, S, Store = St>,
+    'h: 'r,
+  {
     if self.heads.is_empty() {
       return Ok(None);
     }
@@ -309,18 +335,19 @@ where
         self.compares += 1;
       }
       // What that unit buys: two integers, and no read of a name a client chose the length of.
-      let fragment = self.defs[ordinal as usize];
-      let spelling = fragment.name().source().as_ref();
-      if self.hashes[ordinal as usize] == hash && spelling.len() == name.len() {
-        // Charged for the bytes the `memcmp` reads, not for the length it is over. Reaching
-        // here needs the whole stored hash **and** the length to agree, so the bytes are about
-        // to be equal and this ordinarily pays `byte_units(len)` exactly as the whole-length
-        // charge did; what it no longer does is bill a genuine hash collision for a pass that
-        // stops at its first differing byte. al8n/smear#198's twenty-third round.
-        match metered_eq(spelling, name, visits) {
-          Compared::Equal => return Ok(Some((ordinal, fragment))),
-          Compared::Differs => (),
-          Compared::Refused => return Err(visits.budget_fault(location)),
+      if self.hashes[ordinal as usize] == hash {
+        let fragment = holder.load(self.defs[ordinal as usize], TOKEN);
+        let spelling = H::get(fragment, TOKEN).name().source().as_ref();
+        if spelling.len() == name.len() {
+          // Charged for the bytes the `memcmp` reads, not for the length it is over. Reaching here
+          // needs the stored hash **and** the length to agree, so this ordinarily pays
+          // `byte_units(len)`, and a genuine hash collision is not billed past its first differing
+          // byte. al8n/smear#198.
+          match metered_eq(spelling, name, visits) {
+            Compared::Equal => return Ok(Some((ordinal, fragment))),
+            Compared::Differs => (),
+            Compared::Refused => return Err(visits.budget_fault(location)),
+          }
         }
       }
       ordinal = self.chain[ordinal as usize];

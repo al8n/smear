@@ -155,6 +155,26 @@ pub struct Schema {
   /// Aligned with [`Schema::inputs`]: each row's default's root in [`Schema::default_nodes`], or
   /// [`NO_DEFAULT`] where the input value declares none.
   pub(crate) default_of: Box<[u32]>,
+  /// Per-input-object sparse coercion tables (attention lists and inverse declaration ranks),
+  /// absent when the schema declares no input-object fields.
+  pub(crate) input_tables: Option<Box<InputObjectTables>>,
+}
+
+/// Precomputed input-object field tables kept out of line on [`Schema`] so schemas without input
+/// objects pay no allocation and [`Schema`] itself stays compact on hot execution paths.
+#[derive(Debug)]
+pub(crate) struct InputObjectTables {
+  /// Per-type range into [`Self::attention`] for input objects that have at least one required or
+  /// defaulted field; empty when no input object in the schema has one.
+  pub(crate) attention_of: Box<[Range32]>,
+  /// Concatenated positions (into [`Schema::input_fields_of`]) of each input object's required or
+  /// defaulted fields, in declaration order.
+  pub(crate) attention: Box<[u32]>,
+  /// Per-type range into [`Self::field_ranks`] for input objects.
+  pub(crate) rank_of: Box<[Range32]>,
+  /// Concatenated inverse declaration-order permutations for input-object fields: at offset
+  /// `range.start() + at`, holds the declaration-order rank of `input_fields_of(id)[at]`.
+  pub(crate) field_ranks: Box<[u32]>,
 }
 
 impl Schema {
@@ -573,6 +593,53 @@ impl Schema {
     match def.kind() {
       TypeKind::InputObject => def.fields().slice(&self.input_order),
       _ => &[],
+    }
+  }
+
+  /// Returns the positions (into [`Schema::input_fields_of`]) of an input object's fields that
+  /// need attention when absent — every field with a declared default and every non-null field
+  /// without one — in the order the document declared them.
+  ///
+  /// Empty for every kind but an input object, and for input objects whose fields are all nullable
+  /// without defaults. Allocation-free.
+  ///
+  /// # Panics
+  ///
+  /// As [`Schema::type_meta`].
+  #[inline]
+  pub fn input_field_required_or_defaulted_of(&self, id: TypeId) -> &[u32] {
+    let def = self.type_def(id);
+    match def.kind() {
+      TypeKind::InputObject => match self.input_tables.as_deref() {
+        Some(tables) => match tables.attention_of.get(id.get() as usize) {
+          Some(range) => range.slice(&tables.attention),
+          None => &[],
+        },
+        None => &[],
+      },
+      _ => &[],
+    }
+  }
+
+  /// Returns the declaration-order rank (`0..fields.len()`) of an input object's field at
+  /// position `at` in [`Schema::input_fields_of`], or `None` for any non-input-object type or an
+  /// out-of-range `at`.
+  ///
+  /// The inverse of [`Schema::input_field_order_of`], read in `O(1)` without allocation.
+  ///
+  /// # Panics
+  ///
+  /// As [`Schema::type_meta`].
+  #[inline]
+  pub fn input_field_rank(&self, id: TypeId, at: usize) -> Option<u32> {
+    let def = self.type_def(id);
+    match def.kind() {
+      TypeKind::InputObject => {
+        let tables = self.input_tables.as_deref()?;
+        let range = tables.rank_of.get(id.get() as usize)?;
+        range.slice(&tables.field_ranks).get(at).copied()
+      }
+      _ => None,
     }
   }
 
