@@ -3291,6 +3291,8 @@ where
   /// Returns whether `poll_resolve` can currently make progress without waiting on an in-flight
   /// answer or hitting `max_in_flight`, counting `extra_in_flight` undelivered abandonments still
   /// queued in `Session`.
+  ///
+  /// Reads a settled executor: see [`settle_ready`](Self::settle_ready).
   pub(crate) fn has_ready_resolve(&self, extra_in_flight: u32) -> bool {
     let (_, state) = self.split_ref();
     if !state.started || state.delivered {
@@ -3309,9 +3311,26 @@ where
 
   /// Returns whether `poll_response` (or `poll_response_with_source`) would immediately yield a
   /// finished response.
+  ///
+  /// Reads a settled executor: see [`settle_ready`](Self::settle_ready).
   pub(crate) fn has_ready_response(&self) -> bool {
     let (_, state) = self.split_ref();
     state.started && !state.delivered && state.live == 0 && !state.has_ready_slot()
+  }
+
+  /// Entries still queued, on the ready chain or withheld behind it, whether discarded or not.
+  #[cfg(all(test, feature = "std"))]
+  pub(crate) fn queued_slots(&self) -> usize {
+    let (_, state) = self.split_ref();
+    let mut queued = 0;
+    for head in [state.ready_head, state.serial_next] {
+      let mut cursor = head;
+      while cursor != NONE {
+        queued += 1;
+        cursor = state.slots[cursor as usize].next_ready;
+      }
+    }
+    queued
   }
 }
 
@@ -3322,34 +3341,21 @@ where
   V: Values,
   H: Hold<'h, S>,
 {
-  fn slot_discarded(&self, mut slot: u32) -> bool {
-    while slot != NONE {
-      if self.slots[slot as usize].discarded {
-        return true;
-      }
-      slot = self.slots[slot as usize].parent;
-    }
-    false
-  }
-
+  /// Whether a field is ready to offer, read off the head of a settled ready chain.
+  ///
+  /// A discard flags every slot beneath its root, so the head's own flag answers for its
+  /// ancestors as well.
   fn has_ready_slot(&self) -> bool {
-    let mut cursor = self.ready_head;
-    while cursor != NONE {
-      if !self.slot_discarded(cursor) {
-        return true;
-      }
-      cursor = self.slots[cursor as usize].next_ready;
-    }
-    if self.live == 0 {
-      let mut cursor = self.serial_next;
-      while cursor != NONE {
-        if !self.slots[cursor as usize].discarded {
-          return true;
-        }
-        cursor = self.slots[cursor as usize].next_ready;
-      }
-    }
-    false
+    debug_assert!(
+      self.ready_head == NONE || !self.slots[self.ready_head as usize].discarded,
+      "a readiness query read a chain whose head is discarded: some transition did not settle it"
+    );
+    debug_assert!(
+      self.serial_next == NONE || self.live != 0 || self.ready_head != NONE,
+      "a readiness query read a withheld field that is already due: some transition did not \
+       settle it"
+    );
+    self.ready_head != NONE
   }
 }
 
@@ -3360,6 +3366,21 @@ where
   V: Values,
   H: Hold<'h, S>,
 {
+  /// Pops the discarded slots at the head of the ready chain and releases the next withheld
+  /// mutation field if it is due.
+  ///
+  /// The steps `poll_resolve` and `poll_response` open with, for a caller that is about to ask
+  /// [`has_ready_resolve`](Self::has_ready_resolve) or
+  /// [`has_ready_response`](Self::has_ready_response). Those take `&self` and cannot pop, so
+  /// without this each of them would step over the same discarded slots on every call. Every slot
+  /// is popped once, so the steps here are the ones the next poll no longer takes.
+  pub(crate) fn settle_ready(&mut self) {
+    let (_, state) = self.split();
+    state.on_entry();
+    state.drain_ready();
+    state.release_serial();
+  }
+
   /// Releases every driver value and extension retained by a delivered response while preserving
   /// `phase` (so an idle streaming subscription continues accepting source events) and advancing
   /// `epoch` (so late answers for the retired execution remain stale).

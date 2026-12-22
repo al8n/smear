@@ -2790,6 +2790,16 @@ const ENTRY_PROTOCOL: &[EntryPoint] = &[
     structural: "",
   },
   // ── the crate-visible entry points a `Session` calls between polls ──────────────────────────
+  EntryPoint {
+    name: "settle_ready",
+    discharge: Discharge::OnEntry,
+    meaningful: &[Phase::Running],
+    stream: &[],
+    guards: &[],
+    structural: "Both excluded phases have nothing queued: `reset` empties the ready chain and the \
+                 withheld run, and a response is delivered only once both are empty, so outside \
+                 Running there is no slot to pop and none to release.",
+  },
   // The phase is read to be written back, so that ending one event's execution does not end the
   // stream it belongs to.
   EntryPoint {
@@ -3391,6 +3401,7 @@ fn every_public_entry_point_settles_the_previous_call() {
     "take_extensions",
     "poll_response",
     "poll_response_with_source",
+    "settle_ready",
     "retire_delivered_response",
     "retire_source_offer",
     "handle_source_stream",
@@ -3505,6 +3516,10 @@ fn every_public_entry_point_settles_the_previous_call() {
           let _ = executor.poll_response_with_source();
         },
       ),
+    );
+    after(
+      "settle_ready",
+      with_both_lends_open(|executor, _, _| executor.settle_ready()),
     );
     after(
       "retire_delivered_response",

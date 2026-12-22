@@ -461,6 +461,7 @@ where
     let mut executor = Executor::from_holder(parts.holder, parts.limits);
     let state = match executor.start(&mut space, parts.operation_name, parts.root) {
       Ok(()) => {
+        executor.settle_ready();
         if kind == OperationKind::Subscription {
           OpState::AwaitingSourceOffer
         } else {
@@ -607,6 +608,7 @@ where
       .executor
       .handle_resolved(&mut active.space, token.req(), value);
     self.drain_abandoned(op);
+    self.settle_ready(op);
   }
 
   /// Delivers a deferred field's error for `token`.
@@ -627,6 +629,7 @@ where
     };
     apply_field_error(&mut active.executor, token.req(), error);
     self.drain_abandoned(op);
+    self.settle_ready(op);
   }
 
   /// Reports the outcome of an asynchronous [`Resolve::source`] opening for `op`.
@@ -705,6 +708,7 @@ where
     if accepted.is_ok() && mem::replace(demand_queued, false) {
       self.cancel_queued_demand(op);
     }
+    self.settle_ready(op);
   }
 
   /// Reports that an open subscription's source event stream ended normally or with an error.
@@ -824,6 +828,17 @@ where
     }
   }
 
+  /// Leaves `op`'s ready chain as [`has_ready_work`](Self::has_ready_work) and
+  /// [`has_ready_output`](Self::has_ready_output) read it, with nothing discarded at its head.
+  ///
+  /// Every call that can expand, answer or discard a position ends with this. The queries take
+  /// `&self`, so a discarded slot left at the head is one they could only step over each time.
+  fn settle_ready(&mut self, op: OpId) {
+    if let SlotState::Open(active) = &mut self.ops[op.index() as usize] {
+      active.executor.settle_ready();
+    }
+  }
+
   fn finish_open_op(&mut self, op: OpId) {
     self.drain_abandoned(op);
     let released = self.slots.release(op);
@@ -932,6 +947,7 @@ where
         OpState::AwaitingSourceOpen | OpState::Completing | OpState::PendingFailed(_) => break,
       }
     }
+    self.settle_ready(op);
     lent
   }
 

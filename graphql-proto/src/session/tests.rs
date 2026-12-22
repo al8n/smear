@@ -1617,6 +1617,152 @@ fn subscription_source_end_and_failures() {
   }
 }
 
+/// Answers `big` with four objects at once, and keeps the token of every other field.
+struct KeepsTokens {
+  pending: Vec<(String, ResolveToken)>,
+}
+
+impl Resolve<'static, &'static str, TestSpace, (), Owned<&'static str>> for KeepsTokens {
+  fn field(
+    &mut self,
+    cx: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+    field: &FieldRequest<'_, 'static, &'static str, Val, Owned<&'static str>>,
+  ) -> Resolution<Val> {
+    if field.name() == "big" {
+      return Resolution::Value(Val::List((0..4).map(|_| Val::Obj(Vec::new())).collect()));
+    }
+    self.pending.push((field.name().to_string(), cx.token()));
+    Resolution::Pending
+  }
+
+  fn source(
+    &mut self,
+    _: &mut FieldCx<'_, &'static str, TestSpace, ()>,
+    _: &SourceField<'_, 'static, &'static str, Val, Owned<&'static str>>,
+  ) -> Resolution<()> {
+    panic!("no subscription in this fixture")
+  }
+}
+
+/// How many slots a readiness query of `op` could have to step over.
+fn queued_slots(session: &Session<&'static str, TestSpace, ()>, op: OpId) -> usize {
+  let super::SlotState::Open(active) = &session.ops[op.index() as usize] else {
+    panic!("the operation is open");
+  };
+  active.executor.queued_slots()
+}
+
+/// A late field error leaves nothing discarded for `has_ready_work` and `has_ready_output` to walk.
+#[test]
+fn a_discard_leaves_no_slot_for_the_readiness_queries_to_step_over() {
+  let schema = build_schema(
+    "type Query { slow: String big: [Item!] } \
+     type Item { a: String! b: String c: String } \
+     type Mutation { first: String! second: String third: String }",
+  );
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let vars_root = vars.root();
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(2));
+  let open = |session: &mut Session<&'static str, TestSpace, ()>, source, limits| {
+    let op = session.reserve(None).expect("room");
+    session
+      .open(
+        op,
+        OpRequest::new(
+          build_holder(&schema, source),
+          None,
+          &vars_root,
+          TestSpace::default(),
+          Val::Obj(Vec::new()),
+          (),
+          OperationKinds::ALL,
+          None,
+          limits,
+        ),
+      )
+      .expect("opens");
+    op
+  };
+
+  // `slow` and the first item's `a` fill the ceiling, with eleven more leaves queued.
+  let two = Limits::default().with_max_in_flight(NonZeroU32::new(2).expect("non-zero"));
+  let query = open(&mut session, "{ slow big { a b c } }", two);
+  let mut resolver = KeepsTokens {
+    pending: Vec::new(),
+  };
+  assert_eq!(session.poll_resolve(&mut resolver, 16), 3);
+  assert_eq!(queued_slots(&session, query), 11);
+  assert!(!session.has_ready_work(), "the ceiling is reached");
+
+  // The error nulls `big` whole, while `slow` keeps the operation going.
+  let (name, a) = resolver.pending.pop().expect("two are pending");
+  assert_eq!(name, "a");
+  session.handle_field_error(a, FieldError::new("boom"));
+  assert_eq!(queued_slots(&session, query), 0);
+  assert!(!session.has_ready_work());
+  assert!(!session.has_ready_output());
+  assert_eq!(session.poll_resolve(&mut resolver, 16), 0);
+
+  let (name, slow) = resolver.pending.pop().expect("one is pending");
+  assert_eq!(name, "slow");
+  session.handle_resolved(slow, Val::Str("done".to_string()));
+  assert!(session.has_ready_output());
+  assert_eq!(session.poll_output(&mut |_, _| Flow::Continue), 2);
+
+  // A mutation's withheld fields go with a nulled root.
+  let mutation = open(
+    &mut session,
+    "mutation { first second third }",
+    Limits::default(),
+  );
+  assert_eq!(session.poll_resolve(&mut resolver, 16), 1);
+  assert_eq!(queued_slots(&session, mutation), 2);
+  let (_, first) = resolver.pending.pop().expect("`first` is pending");
+  session.handle_field_error(first, FieldError::new("boom"));
+  assert_eq!(queued_slots(&session, mutation), 0);
+  assert!(!session.has_ready_work());
+  assert!(session.has_ready_output());
+}
+
+/// Settling releases the next mutation field, and the queries agree with the poll that lends it.
+#[test]
+fn a_withheld_mutation_field_is_ready_once_the_one_before_it_is_answered() {
+  let schema = build_schema("type Query { ok: String } type Mutation { a: String b: String }");
+  let vars = read_json("{}", DEFAULT_MAX_DEPTH).expect("valid JSON");
+  let mut session: Session<&'static str, TestSpace, ()> = Session::new(SessionLimits::new(1));
+  let op = session.reserve(None).expect("room");
+  session
+    .open(
+      op,
+      OpRequest::new(
+        build_holder(&schema, "mutation { a b }"),
+        None,
+        &vars.root(),
+        TestSpace::default(),
+        Val::Obj(Vec::new()),
+        (),
+        OperationKinds::MUTATION,
+        None,
+        Limits::default(),
+      ),
+    )
+    .expect("opens");
+  let mut resolver = KeepsTokens {
+    pending: Vec::new(),
+  };
+  for expected in ["a", "b"] {
+    assert!(session.has_ready_work());
+    assert!(!session.has_ready_output());
+    assert_eq!(session.poll_resolve(&mut resolver, 16), 1);
+    assert!(!session.has_ready_work());
+    let (name, token) = resolver.pending.pop().expect("one is pending");
+    assert_eq!(name, expected);
+    session.handle_resolved(token, Val::Null);
+  }
+  assert!(!session.has_ready_work());
+  assert!(session.has_ready_output());
+}
+
 #[test]
 fn field_error_extensions_and_context_reach_output() {
   let schema = build_schema("type Query { syncErr: String asyncErr: String }");
