@@ -1486,7 +1486,7 @@ impl Coercion<'_, '_, '_> {
   fn says_nothing(&self, value: ConstVal) -> bool {
     match value.kind {
       ConstValKind::Unresolved => true,
-      ConstValKind::Scalar(Scalar::Literal(_)) => !self.takes_value(value.ty),
+      ConstValKind::Scalar(Scalar::Literal(_)) => !self.takes_value(value.ty, false),
       _ => false,
     }
   }
@@ -1576,6 +1576,7 @@ impl Coercion<'_, '_, '_> {
       slot,
       out,
       paid,
+      leans,
     } = part;
     if !paid && !self.charge(1) {
       return Err(Count::Past);
@@ -1643,11 +1644,12 @@ impl Coercion<'_, '_, '_> {
           slot: None,
           out: inner,
           paid: true,
+          leans,
         }));
         Ok(())
       }
       Some(Shape::Named(def)) => {
-        let Some(base) = self.base(def, ty) else {
+        let Some(base) = self.base(def, ty, leans) else {
           return Ok(());
         };
         match (base, value.kind) {
@@ -1746,6 +1748,7 @@ impl Coercion<'_, '_, '_> {
         slot: searched.then_some(slots.saturating_add(place)),
         out: first.saturating_add(place),
         paid: true,
+        leans: part.leans,
       }));
     }
     Ok(())
@@ -1786,6 +1789,7 @@ impl Coercion<'_, '_, '_> {
             slot: None,
             out,
             paid: true,
+            leans: false,
           }));
         }
         out

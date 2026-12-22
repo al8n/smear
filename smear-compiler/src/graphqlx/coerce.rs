@@ -25,8 +25,8 @@
 //! 1. A node whose type can take no value is kept as written, a `Literal`, and nothing is said: a
 //!    type that still names a type parameter, inside a generic definition or under an application
 //!    with no complete type arguments, which only an instantiation can check, but for a `null`
-//!    none takes, as a section below says; the unresolved type, an object, an interface, a union
-//!    or a directive; `NonZero` of what is no nullable integer primitive at least one bit wide;
+//!    none takes, as a section below says; the unresolved type, an object type, an interface or a
+//!    union, but where an output field's default says otherwise, below, or a directive; `NonZero` of what is no nullable integer primitive at least one bit wide;
 //!    and a collection of another count of type arguments than its collection has, or one its own
 //!    package makes both a set and a map. The type is another rule's or phase's to refuse, and
 //!    that is asked before `null` is.
@@ -459,6 +459,7 @@ use tokora::{
 use super::{
   builtin::{ALLOC, CORE, DIRECTIVE, TYPE, spelled},
   code::{DiagnosticKind, schema},
+  collect::unknown_item,
   declare::Declarations,
   diagnostic::{DefName, Diagnostic, Excerpt, Message, Reporter},
   id::{
@@ -542,8 +543,9 @@ pub(crate) fn coerce(
   };
   // The model's built-ins answer nothing until it is finished: `core`'s declarations do.
   let meanings = Meanings::declared(declarations, builder);
-  // Every enum's values and every input object's fields, the first of each name: what an enum
-  // value's name, and an object literal's field, is looked up by.
+  // Every enum's values and every input object's fields, the first of each name, and an object
+  // type's where an object literal may be of one: what an enum value's name, and an object
+  // literal's field, is looked up by.
   let mut members: BTreeMap<(DefId, Sym), MemberId> = BTreeMap::new();
   // The input objects their own package applies `@oneOf` to, in id order.
   let mut one_of: Vec<DefId> = Vec::new();
@@ -575,7 +577,13 @@ pub(crate) fn coerce(
     {
       as_written.push(def);
     }
-    if !matches!(kind, Some(DefKind::Enum | DefKind::InputObject)) {
+    let looked_up = match kind {
+      Some(DefKind::Enum | DefKind::InputObject) => true,
+      // An object literal is of an object type in a tree that leans on types' defaults alone.
+      Some(DefKind::Object) => raw.leans,
+      _ => false,
+    };
+    if !looked_up {
       continue;
     }
     for member in builder.def_members(def) {
@@ -1084,6 +1092,10 @@ struct PartCount {
   out: u32,
   /// Whether its step was charged where it was scheduled.
   paid: bool,
+  /// Whether an object type may be asked of it, and refuses it: at a use, and in the lists, the
+  /// sets and the maps under it, whose type takes a constant only where the use's tree leans on
+  /// types' defaults. An input object's field of an object type is another rule's to refuse.
+  leans: bool,
 }
 
 /// An element or a key being searched: what is known of it.
@@ -1336,7 +1348,7 @@ enum Base {
   Bytes,
   /// This enum.
   Enum(DefId),
-  /// This input object.
+  /// This input object; or this object type, in a tree that leans on types' defaults.
   Object(DefId),
   /// A set of this element.
   Set(TyId),
@@ -1412,6 +1424,8 @@ enum Why {
   Silent,
   /// A type it takes under type arguments that cannot be built, as this says.
   Unbuilt(Stop),
+  /// An interface or a union is expected, whose values have no meaning yet.
+  NotYet,
 }
 
 /// A name that is none of an enum's values: [`Why::NoValue`]'s payload.
@@ -2030,8 +2044,8 @@ struct Coercion<'c, 'p, 'x> {
   /// definition `i`.
   primitives: &'c [(Primitive, DefId)],
   builtins: Builtins,
-  /// Every enum's values and every input object's fields, by the definition and the name, the
-  /// first of each name.
+  /// Every enum's values and every input object's fields, and every object type's where a tree leans
+  /// on types' defaults, by the definition and the name, the first of each name.
   members: BTreeMap<(DefId, Sym), MemberId>,
   /// The input objects their own package applies `core`'s `@oneOf` to, in id order.
   one_of: Vec<DefId>,
@@ -3230,8 +3244,17 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// `judged` when `ty` is not the type the default is written against: the count then judges
   /// whether the copy fits it, and whether what an absent one's count reached fits it. A default
   /// lowering refused is one row, which fits whatever the type: no count of it is read or made, and
-  /// its copy's row is charged as every copy's rows are.
+  /// its copy's row is charged as every copy's rows are. Nothing copies a default that leans on
+  /// types' defaults, an output field's.
   fn ask(&mut self, tree: u32, ty: Option<TyId>, judged: bool) -> Asked {
+    debug_assert!(
+      self
+        .raw
+        .trees
+        .get(tree as usize)
+        .is_none_or(|tree: &RawTree| !tree.leans),
+      "an output field's default is copied nowhere"
+    );
     let counted = if self.refused_tree(tree) {
       Count::Rows(1)
     } else {
@@ -3552,6 +3575,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         slot: None,
         out,
         paid: false,
+        leans: true,
       }));
     } else if let Some(root) = tree
       .and_then(|tree: u32| self.raw.trees.get(tree as usize))
@@ -3901,6 +3925,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
       }
       Class::Null => self.put(out, here, ty, None, ConstValKind::Null),
+      // The form has no meaning yet, which is no mistake of the type arguments: it is said at the
+      // value, and the copy fits.
+      Class::Unfit(Why::NotYet) => self.not_yet(here),
       Class::NotNull | Class::Unfit(_) => self.misfit(),
       Class::Expr(base) => self.count_expr(count, base, here)?,
       Class::Leaf(base) => {
@@ -3956,9 +3983,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     Ok(())
   }
 
-  /// Counts what the node of `count`, an object literal of `tree` against the input object `def`,
-  /// holds, its fields' rows of the trees starting at `first`: the fields it sets, and a read of
-  /// each default it leaves out.
+  /// Counts what the node of `count`, an object literal of `tree` against `def`, an input object, or
+  /// an object type where `tree` leans on types' defaults, holds, its fields' rows of the trees
+  /// starting at `first`: the fields it sets, and a read of each default it leaves out, but where
+  /// `tree` leans, which copies none.
   fn count_object(
     &mut self,
     count: NodeCount,
@@ -3986,6 +4014,8 @@ impl<'p> Coercion<'_, 'p, '_> {
     // Each field's type is read under the object's type arguments, as the copy reads it.
     let env = ty.map(|ty: TyId| (ty, def));
     let one_of = self.one_of.binary_search(&def).is_ok();
+    // Nothing is filled there, as where the literal is written.
+    let leans = tree.leans && !one_of;
     let mut refused = false;
     if constant {
       refused = fields.written > fields.len || (one_of && fields.written != 1);
@@ -3998,6 +4028,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       {
         refused = true;
       }
+    } else if leans {
+      if fields.written > fields.len {
+        self.misfit();
+      }
     } else if self.judged() && !self.object_fits(def, fields, env)? {
       self.misfit();
     }
@@ -4005,6 +4039,9 @@ impl<'p> Coercion<'_, 'p, '_> {
     let close = self.open_value(out, refused);
     let row = self.field_count();
     let mut merge = self.merge(def, fields);
+    if leans {
+      merge.default = merge.default_end;
+    }
     while let Some(next) = self.next(&mut merge) {
       match next {
         Next::Set(set) => {
@@ -4022,7 +4059,7 @@ impl<'p> Coercion<'_, 'p, '_> {
             forbid: Forbid::Field(GivenField {
               def,
               field: set.field,
-              non_null: expected.non_null,
+              non_null: expected.non_null && !tree.leans,
               alone,
             }),
             out: value,
@@ -5637,10 +5674,11 @@ impl<'p> Coercion<'_, 'p, '_> {
     );
   }
 
-  /// Makes `id`, the row of `making`'s node, an object literal against the input object `def`,
-  /// whose fields' rows of the trees start at `first`, and pushes its entries in the input
-  /// object's order, then the task that closes it: each field it sets, and each default it leaves
-  /// out, a copy. Where it is written, its unknown fields are reported, a OneOf input object's
+  /// Makes `id`, the row of `making`'s node, an object literal against `def`, an input object, or an
+  /// object type where the tree leans on types' defaults, whose fields' rows of the trees start at
+  /// `first`, and pushes its entries in `def`'s order, then the task that closes it: each field it
+  /// sets, and each default it leaves out, a copy. Where the tree leans on types' defaults nothing
+  /// is copied, and no field is required, but for a OneOf input object's. Where it is written, its unknown fields are reported, a OneOf input object's
   /// count of fields, and the required fields it leaves out, before any default is filled; a
   /// default is asked for as [`ask`](Self::ask) says, one left absent judged as a copy is, and once
   /// the budget, or `Limits::max_values` for a copy's values, cannot pay, the literal is reported
@@ -5664,7 +5702,13 @@ impl<'p> Coercion<'_, 'p, '_> {
       return;
     };
     let one_of = self.one_of.binary_search(&def).is_ok();
+    // A field left out there is its default, its own or its type's, and is no copy; a OneOf input
+    // object keeps its own rule.
+    let leans = tree.leans && !one_of;
     let mut merge = self.merge(def, fields);
+    if leans {
+      merge.default = merge.default_end;
+    }
     // Each field's type is read under the object's type arguments.
     let env = making.ty.map(|ty: TyId| (ty, def));
     if mode.written() {
@@ -5676,7 +5720,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         });
         self.refuse(Refused { node, why }, tree, making.ty, mode);
       }
-      if !self.required_left_out(def, fields, at, env) {
+      if !leans && !self.required_left_out(def, fields, at, env) {
         merge.default = merge.default_end;
       }
     }
@@ -5832,7 +5876,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       forbid: Forbid::Field(GivenField {
         def,
         field: set.field,
-        non_null: expected.non_null,
+        non_null: expected.non_null && !making.tree.leans,
         alone,
       }),
       ..making.child(set.node, expected.ty)
@@ -5944,9 +5988,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Reports the field whose name is written at `at`, in the source `source`, that the input
-  /// object `def` does not declare: with the nearest of `def`'s fields in the help, when one is
-  /// within reach and the analysis's budget for near misses lasts.
+  /// Reports the field whose name is written at `at`, in the source `source`, that `def`, an input
+  /// object or an object type, does not declare: with the nearest of `def`'s fields in the help,
+  /// when one is within reach and the analysis's budget for near misses lasts. GraphQL's code is an
+  /// input object's; an object type's literal stands in a field's default alone, whose code it is.
   fn unknown_field(&mut self, def: DefId, at: SimpleSpan, source: u32) {
     let builder: &ModelBuilder = &*self.builder;
     let written: &[u8] = self.raw.text(source, at);
@@ -5960,17 +6005,25 @@ impl<'p> Coercion<'_, 'p, '_> {
       .scopes
       .nearest(written, &mut candidates)
       .map(|spelled: &[u8]| format!("did you mean `{}`?", Excerpt(spelled)));
+    let (what, (code, label)) = if builder.def_kind(def) == Some(DefKind::Object) {
+      ("object", Site::Default.refusal())
+    } else {
+      (
+        "input object",
+        (
+          schema::UNDEFINED_INPUT_OBJECT_FIELD,
+          "undefined input object field",
+        ),
+      )
+    };
     let message = format!(
-      "the input object `{}` declares no field named `{}`",
+      "the {what} `{}` declares no field named `{}`",
       Excerpt(builder.def_name(def)),
       Excerpt(written)
     );
-    let mut report = Diagnostic::builder(
-      schema::UNDEFINED_INPUT_OBJECT_FIELD,
-      Location::new(source, at),
-    )
-    .message(message)
-    .primary_label("undefined input object field");
+    let mut report = Diagnostic::builder(code, Location::new(source, at))
+      .message(message)
+      .primary_label(label);
     if let Some(near) = near {
       report = report.help(near);
     }
@@ -6130,11 +6183,13 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.entries.truncate(entries);
   }
 
-  /// What the named type `ty`, of `def`, takes: `None` when it can take no value. A collection is
+  /// What the named type `ty`, of `def`, takes, in a tree that leans on types' defaults when
+  /// `leans`, where an object type takes an object literal: `None` when it can take no value. A
+  /// collection is
   /// asked first: a set of its one argument, or a map from its first to its second, the type's
   /// first argument non-null there however it is written; one of another count of arguments, or
   /// one its own package makes both, takes no value, the collection's arity being another rule's.
-  fn base(&self, def: DefId, ty: TyId) -> Option<Base> {
+  fn base(&self, def: DefId, ty: TyId, leans: bool) -> Option<Base> {
     if let Some(collection) = self.builder.def_collection(def) {
       if self.both.binary_search(&def).is_ok() {
         return None;
@@ -6178,6 +6233,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       DefKind::Enum => Some(Base::Enum(def)),
       DefKind::InputObject => Some(Base::Object(def)),
       DefKind::Scalar => Some(Base::Kept),
+      DefKind::Object if leans => Some(Base::Object(def)),
       DefKind::Object
       | DefKind::Interface
       | DefKind::Union
@@ -7484,6 +7540,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       self.report_collision(at, collision);
       return;
     }
+    if let Why::NotYet = refused.why {
+      self.not_yet(at);
+      return;
+    }
     // A `resource-limit` is said once for each place and kind of limit.
     let spent = match refused.why {
       Why::Costly(_) => Some(Spent::ValueSteps),
@@ -7734,7 +7794,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           "write plain literals outside a block, or name a constant of the scalar's type",
         )),
       ),
-      Why::ExprFailed(_) | Why::Silent | Why::Collision(_) => return,
+      Why::ExprFailed(_) | Why::Silent | Why::Collision(_) | Why::NotYet => return,
       Why::Unbuilt(stop) => {
         let Message { text, help } = self.stopped(stop, "this value takes");
         (
@@ -7771,6 +7831,14 @@ impl<'p> Coercion<'_, 'p, '_> {
       report = report.help(help);
     }
     self.reporter.report(report.build());
+  }
+
+  /// Reports the value at `at`, of a type whose values have no meaning yet, as `unknown-item`:
+  /// once a source, with every other the walk or lowering said there.
+  fn not_yet(&mut self, at: Location) {
+    if self.raw.reported_unknown.insert(at.source()) {
+      unknown_item(self.reporter, at);
+    }
   }
 
   /// Reports that telling apart what constants give the set, or the map's keys, as `held` says,

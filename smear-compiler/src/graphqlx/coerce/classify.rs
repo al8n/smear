@@ -41,11 +41,12 @@ pub(super) enum Forbid {
 /// The field an object literal gives a value for: [`Forbid::Field`]'s payload.
 #[derive(Clone, Copy)]
 pub(super) struct GivenField {
-  /// The input object.
+  /// The input object, or the object type.
   pub(super) def: DefId,
   /// The field.
   pub(super) field: MemberId,
-  /// Whether the field is non-null where the value stands.
+  /// Whether the field is non-null where the value stands, and so asked for: never in a tree that
+  /// leans on types' defaults, where no field is, and a `null` is refused by its own type.
   pub(super) non_null: bool,
   /// Whether it is the one field a literal of a OneOf input object sets.
   pub(super) alone: bool,
@@ -73,8 +74,9 @@ pub(super) enum Class {
   List(TyId),
   /// Any other node against a list of this element: a `List` row, then the same node against it.
   Lone(TyId),
-  /// An object literal against the input object `def`, its fields' rows of the trees starting at
-  /// `first`: an `Object` row, then each field it sets against the field's type.
+  /// An object literal against `def`, an input object, or an object type where the tree leans on
+  /// types' defaults, its fields' rows of the trees starting at `first`: an `Object` row, then each
+  /// field it sets against the field's type.
   Object(ObjectClass),
   /// A set literal against a set of this element: a `Set` row, then each element against it.
   Set(TyId),
@@ -96,10 +98,10 @@ pub(super) enum Class {
   Refused,
 }
 
-/// An input object a literal is made against: [`Class::Object`]'s payload.
+/// What an object literal is made against: [`Class::Object`]'s payload.
 #[derive(Clone, Copy)]
 pub(super) struct ObjectClass {
-  /// The input object.
+  /// The input object, or the object type.
   pub(super) def: DefId,
   /// The first of the trees of its fields' rows.
   pub(super) first: u32,
@@ -130,7 +132,7 @@ impl Coercion<'_, '_, '_> {
     // Asked before the type is taken apart, so that a list constant is not read as a lone value.
     if let RawKind::Path(row) = kind
       && self.constants.is_some()
-      && let Some(ty) = ty.filter(|&ty: &TyId| self.takes_value(Some(ty)))
+      && let Some(ty) = ty.filter(|&ty: &TyId| self.takes_value(Some(ty), tree.leans))
     {
       match self.lookup_constant(row, tree) {
         ConstantLookup::Found(constant) => {
@@ -145,7 +147,7 @@ impl Coercion<'_, '_, '_> {
         ConstantLookup::NotConstant => {}
       }
     }
-    match self.class_of(kind, ty) {
+    match self.class_of(kind, ty, tree.leans) {
       Class::Leaf(base) if matches!(kind, RawKind::Unary(_) | RawKind::Binary(_)) => match base {
         Base::Kept => Class::Unfit(Why::BlockForKept),
         base => Class::Expr(base),
@@ -218,9 +220,10 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// What `kind` is made against `ty`, told by the two and, for a type that names type parameters,
-  /// by the walk's definition: no literal is read.
-  fn class_of(&self, kind: RawKind, ty: Option<TyId>) -> Class {
+  /// What `kind`, of a tree that leans on types' defaults when `leans`, is made against `ty`, told
+  /// by the three and, for a type that names type parameters, by the walk's definition: no literal
+  /// is read.
+  fn class_of(&self, kind: RawKind, ty: Option<TyId>, leans: bool) -> Class {
     // Asked before the type, so that no type that keeps a literal as written keeps the text of a
     // value lowering refused whole. A refused node nested in a list a custom scalar keeps whole is
     // never asked about: the list's text is kept with it, a suffixed integer of an unavailable
@@ -253,7 +256,17 @@ impl Coercion<'_, '_, '_> {
       };
     }
     let class = match builder.ty_shape(ty) {
-      Some(Shape::Named(def)) => match (self.base(def, ty), kind) {
+      // Asked before `null` is: nothing written there has a meaning yet.
+      Some(Shape::Named(def))
+        if leans
+          && matches!(
+            builder.def_kind(def),
+            Some(DefKind::Interface | DefKind::Union)
+          ) =>
+      {
+        return Class::Unfit(Why::NotYet);
+      }
+      Some(Shape::Named(def)) => match (self.base(def, ty, leans), kind) {
         (Some(Base::Object(def)), RawKind::Object(first)) => {
           Class::Object(ObjectClass { def, first })
         }
@@ -299,12 +312,13 @@ impl Coercion<'_, '_, '_> {
     }
     matches!(
       self.builder.ty_shape(ty),
-      Some(Shape::Named(def)) if matches!(self.base(def, ty), Some(Base::Kept))
+      Some(Shape::Named(def)) if matches!(self.base(def, ty, false), Some(Base::Kept))
     )
   }
 
-  /// Whether `ty` is a closed type whose innermost non-list type can take a value.
-  pub(super) fn takes_value(&self, ty: Option<TyId>) -> bool {
+  /// Whether `ty` is a closed type whose innermost non-list type can take a value, in a tree that
+  /// leans on types' defaults when `leans`.
+  pub(super) fn takes_value(&self, ty: Option<TyId>, leans: bool) -> bool {
     let Some(mut ty) = ty else {
       return false;
     };
@@ -320,7 +334,7 @@ impl Coercion<'_, '_, '_> {
           }
           ty = element;
         }
-        Some(Shape::Named(def)) => return self.base(def, ty).is_some(),
+        Some(Shape::Named(def)) => return self.base(def, ty, leans).is_some(),
         Some(Shape::Param(_) | Shape::Unresolved) | None => return false,
       }
     }
