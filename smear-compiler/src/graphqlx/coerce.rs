@@ -463,9 +463,7 @@ use super::{
     FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawKind, RawNode, RawPath,
     RawTree, RawValues, UNREAD,
   },
-  resolve::{
-    ConstantLookup, ParamName, Position, Request, Resolved, Root, Scopes, Segment, Wanted,
-  },
+  resolve::{ParamName, Position, Request, Resolved, Root, Scopes, Segment, Wanted},
   rules::{Accepted, Meanings, accepted, accepts_application},
   set::ROOT,
   source::SourceMap,
@@ -473,12 +471,14 @@ use super::{
 };
 
 mod bigint;
+mod classify;
 mod constant;
 mod derived;
 mod expr;
 mod number;
 mod spelling;
 
+use classify::{AmbiguousUse, At, Class, Forbid, GivenField, ObjectClass};
 use constant::Constants;
 use expr::ExprState;
 use number::{Float, Scanned};
@@ -988,6 +988,8 @@ struct NodeCount {
   slot: Option<u32>,
   /// Whether its step was charged where it was scheduled.
   paid: bool,
+  /// What it may not be where it stands.
+  forbid: Forbid,
 }
 
 /// A read of a default to count: [`Counted::Fill`]'s payload.
@@ -1219,44 +1221,6 @@ struct MapTypes {
   value: TyId,
 }
 
-/// What a node is made against a type, told by the node's syntactic kind and the type, and by the
-/// walk's definition for a type that names type parameters.
-#[derive(Clone, Copy)]
-enum Class {
-  /// The type can take no value, or there is none: one `Literal` row.
-  NoValue,
-  /// `null` against a nullable type: one `Null` row.
-  Null,
-  /// `null` against a non-null type, or against a type that names type parameters where every
-  /// instantiation makes it non-null: one unresolved row.
-  NotNull,
-  /// A list against a list of this element: a `List` row, then each element against it.
-  List(TyId),
-  /// Any other node against a list of this element: a `List` row, then the same node against it.
-  Lone(TyId),
-  /// An object literal against the input object `def`, its fields' rows of the trees starting at
-  /// `first`: an `Object` row, then each field it sets against the field's type.
-  Object(ObjectClass),
-  /// A set literal against a set of this element: a `Set` row, then each element against it.
-  Set(TyId),
-  /// A map literal against a map from this key to this value: a `Map` row, then each key against
-  /// the key and each value against the value.
-  Map(MapTypes),
-  /// Any other node against a named type: one row, its kind told by what the type takes.
-  Leaf(Base),
-  /// A value lowering did not read: one unresolved row, and nothing said.
-  Refused,
-}
-
-/// An input object a literal is made against: [`Class::Object`]'s payload.
-#[derive(Clone, Copy)]
-struct ObjectClass {
-  /// The input object.
-  def: DefId,
-  /// The first of the trees of its fields' rows.
-  first: u32,
-}
-
 /// Why a node does not fit.
 #[derive(Clone, Copy)]
 enum Why {
@@ -1288,6 +1252,8 @@ enum Why {
   OneOf(OneOfCount),
   /// `null` for the one field a literal of the OneOf input object `def` writes.
   OneOfNull(DefId),
+  /// A name that is both a constant's and a value of the enum expected.
+  Collision(Collision),
   /// Another literal where the collection `expected` is expected; or, with none expected, a
   /// collection literal where no collection of its shape is.
   Collection(Option<Collection>),
@@ -1328,6 +1294,17 @@ struct OneOfCount {
   def: DefId,
   /// How many fields the literal writes.
   written: u32,
+}
+
+/// A name that is both a constant's and an enum value's: [`Why::Collision`]'s payload.
+#[derive(Clone, Copy)]
+struct Collision {
+  /// The constant.
+  constant: DefId,
+  /// The enum.
+  of: DefId,
+  /// The enum's value of the constant's name.
+  member: MemberId,
 }
 
 /// The code a node that does not fit is reported with.
@@ -1546,19 +1523,27 @@ struct Spelling {
   growths: PoolRange,
 }
 
-/// A node to make: the node, the type it is made against, the tree it is of, and how.
+/// A node to make: the node, the type it is made against, the tree it is of, how, and what it may
+/// not be where it stands.
 #[derive(Clone, Copy)]
 struct Making {
   node: u32,
   ty: Option<TyId>,
   tree: RawTree,
   mode: Mode,
+  forbid: Forbid,
 }
 
 impl Making {
-  /// `node` against `ty`, of the same tree and made the same way.
+  /// `node` against `ty`, of the same tree and made the same way, forbidden nothing its type
+  /// takes.
   fn child(self, node: u32, ty: Option<TyId>) -> Self {
-    Self { node, ty, ..self }
+    Self {
+      node,
+      ty,
+      forbid: Forbid::Nothing,
+      ..self
+    }
   }
 }
 
@@ -3070,12 +3055,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         return self.verdict(Count::Past);
       };
       let counted = match entry {
-        Counted::Node(NodeCount {
-          node,
-          ty,
-          slot,
-          paid,
-        }) => self.count_node(node, ty, slot, paid),
+        Counted::Node(node) => self.count_node(node),
         // A poisoned frame makes no copy, and a default its type is written against holds nothing
         // it judges: the read is passed over.
         Counted::Fill(FillCount { judged: false, .. }) if self.poisoned() => Ok(()),
@@ -3168,6 +3148,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         ty,
         slot: None,
         paid: false,
+        forbid: Forbid::Nothing,
       }));
     }
   }
@@ -3392,18 +3373,21 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// Counts `node` against `ty` into the default being counted on top, as [`count`](Self::count)
+  /// Counts the node `count` says into the default being counted on top, as [`count`](Self::count)
   /// says, or fails with the count's verdict; in a judged count, an element or a key of a set or a
-  /// map being searched whose identity goes in `slot`. `paid` when its step was charged where it
-  /// was scheduled.
-  fn count_node(
-    &mut self,
-    node: u32,
-    ty: Option<TyId>,
-    slot: Option<u32>,
-    paid: bool,
-  ) -> Result<(), Count> {
+  /// map being searched whose identity goes in its slot.
+  fn count_node(&mut self, count: NodeCount) -> Result<(), Count> {
+    let NodeCount {
+      node,
+      ty,
+      slot,
+      paid,
+      forbid,
+    } = count;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+      return Ok(());
+    };
+    let Some(tree) = self.counted_tree() else {
       return Ok(());
     };
     let judged = self.judged();
@@ -3415,45 +3399,29 @@ impl<'p> Coercion<'_, 'p, '_> {
     if judged && !paid && !self.charge(1) {
       return Err(Count::Past);
     }
-    if self.raw.is_block(node) && self.is_kept_scalar_ty(ty) {
-      self.add_rows(1)?;
-      if judged {
-        self.misfit();
-      }
-      return Ok(());
+    let class = self.classify(At {
+      node,
+      tree,
+      ty,
+      forbid,
+    });
+    // A constant's use is counted by its value; every other node is one row, and what it holds.
+    if let Class::Constant(constant) = class {
+      return self.count_constant_use(constant, ty, slot);
     }
-    if let RawKind::Path(row) = raw.kind
-      && self.constants.is_some()
-      && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t)))
-      && let Some(tree) = self.counted_tree()
-    {
-      match self.lookup_constant(row, tree) {
-        ConstantLookup::Found(const_def) => {
-          return self.count_constant_use(row, closed_ty, const_def, slot);
-        }
-        ConstantLookup::Ambiguous(ambig) => {
-          self.report_ambiguous_constant_once(row, ambig);
-          self.add_rows(1)?;
-          return Ok(());
-        }
-        ConstantLookup::NotConstant => {}
-      }
+    // Said before the row is added: under a type that names a parameter the count alone says it.
+    if let Class::Ambiguous(AmbiguousUse { row, constant }) = class {
+      self.report_ambiguous_constant_once(row, constant);
     }
     self.add_rows(1)?;
-    match self.classify(raw.kind, ty) {
-      // A value lowering refused is one row of its copy, and fits whatever the type.
-      Class::NoValue | Class::Null | Class::Refused => {}
-      Class::NotNull => self.misfit(),
+    match class {
+      // A value lowering refused is one row of its copy, and fits whatever the type. The last two
+      // are answered above.
+      Class::NoValue | Class::Null | Class::Refused | Class::Constant(_) | Class::Ambiguous(_) => {}
+      Class::NotNull | Class::Unfit(_) => self.misfit(),
+      Class::Expr(base) => self.count_expr(node, ty, base, slot)?,
       Class::Leaf(base) => {
-        if matches!(raw.kind, RawKind::Unary(_) | RawKind::Binary(_)) {
-          if matches!(base, Base::Kept) {
-            if judged {
-              self.misfit();
-            }
-          } else {
-            self.count_expr(node, ty, base, slot)?;
-          }
-        } else if judged {
+        if judged {
           self.judge_leaf(node, ty, base, slot)?;
         }
       }
@@ -3496,6 +3464,7 @@ impl<'p> Coercion<'_, 'p, '_> {
             ty: Some(under),
             slot: None,
             paid: false,
+            forbid: Forbid::Nothing,
           }));
         }
       }
@@ -3511,10 +3480,10 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
         // Each field's type is read under the object's type arguments, as the copy reads it.
         let env = ty.map(|ty: TyId| (ty, def));
-        let tree = self.counted_tree();
-        if judged && !self.object_fits(def, fields, env, tree)? {
+        if judged && !self.object_fits(def, fields, env)? {
           self.misfit();
         }
+        let alone = self.one_of.binary_search(&def).is_ok() && fields.written == 1;
         let mut merge = self.merge(def, fields);
         while let Some(next) = self.next(&mut merge) {
           match next {
@@ -3525,6 +3494,12 @@ impl<'p> Coercion<'_, 'p, '_> {
                 ty: expected.ty,
                 slot: None,
                 paid: true,
+                forbid: Forbid::Field(GivenField {
+                  def,
+                  field: set.field,
+                  non_null: expected.non_null,
+                  alone,
+                }),
               }));
             }
             Next::Default(DefaultedField { field, tree }) => {
@@ -3626,37 +3601,21 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// Whether the object literal of the input object `def` that sets `fields` is refused nothing
   /// where it is written, as a judged count reads it, its fields' types under `env`: no field `def`
-  /// does not declare; for a OneOf input object, one field, not `null`; and every required field
-  /// set, each passed left out a step, one that may be required read under `env`, the first that is
-  /// missing ending the walk.
+  /// does not declare; for a OneOf input object, one field; and every required field set, each
+  /// passed left out a step, one that may be required read under `env`, the first that is missing
+  /// ending the walk. A `null` where none may stand is its own node's to answer, as
+  /// [`classify`](Self::classify) says.
   fn object_fits(
     &mut self,
     def: DefId,
     fields: Fields,
     env: Option<(TyId, DefId)>,
-    tree: Option<RawTree>,
   ) -> Result<bool, Count> {
     if fields.written > fields.len {
       return Ok(false);
     }
-    if self.one_of.binary_search(&def).is_ok() {
-      if fields.written != 1 {
-        return Ok(false);
-      }
-      if let Some(first_set) = self.set_fields.get(fields.start as usize).copied() {
-        if matches!(self.kind(first_set.node), RawKind::Null) {
-          return Ok(false);
-        }
-        if self.constants.is_some()
-          && matches!(self.kind(first_set.node), RawKind::Path(_))
-          && let Some(tree) = tree
-        {
-          let expected = self.under(first_set.field, env).map_err(unbuilt_count)?;
-          if self.is_null_value(first_set.node, expected.ty, tree) {
-            return Ok(false);
-          }
-        }
-      }
+    if self.one_of.binary_search(&def).is_ok() && fields.written != 1 {
+      return Ok(false);
     }
     let Some(input) = self.input(def) else {
       return Ok(true);
@@ -3905,6 +3864,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         ty: Some(ty),
         slot,
         paid: true,
+        forbid: Forbid::Nothing,
       }));
       pushed = pushed.saturating_add(1);
       let next = self
@@ -4380,10 +4340,12 @@ impl<'p> Coercion<'_, 'p, '_> {
       .get(argument.tree as usize)
       .copied()
       .is_some_and(|tree: RawTree| {
-        matches!(self.kind(tree.root), RawKind::Null)
-          || (self.constants.is_some()
-            && ty.is_none_or(|ty: TyId| self.builder.ty_closed(ty))
-            && self.is_null_value(tree.root, ty, tree))
+        self.reads_as_null(At {
+          node: tree.root,
+          tree,
+          ty,
+          forbid: Forbid::Nothing,
+        })
       });
     let value = if required && null {
       // Required under the application's own arguments, open or not, is required under every
@@ -4445,14 +4407,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       self.builder.set_value_ty(id, ty);
     }
     self.path(id, node.kind);
-    let const_def = if self.constants.is_some()
-      && let RawKind::Path(row) = node.kind
-      && let ConstantLookup::Found(def) = self.lookup_constant(row, tree)
-    {
-      Some(def)
-    } else {
-      None
-    };
+    let const_def = self.constant_at(root, tree);
     if let Some(const_def) = const_def {
       self
         .builder
@@ -4503,6 +4458,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       ty,
       tree,
       mode,
+      forbid: Forbid::Nothing,
     }));
     while let Some(task) = self.stack.pop() {
       match task {
@@ -4535,50 +4491,26 @@ impl<'p> Coercion<'_, 'p, '_> {
       ty,
       tree,
       mode,
-      ..
+      forbid,
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
     };
-    if self.raw.is_block(node) && self.is_kept_scalar_ty(ty) {
-      let at = Location::new(tree.source, raw.span);
-      let id = self.push(at, mode, node);
-      if let Some(ty) = ty {
-        self.builder.set_value_ty(id, ty);
-      }
-      self.path(id, raw.kind);
-      self.refuse(
-        Refused {
-          node,
-          why: Why::BlockForKept,
-        },
-        tree,
-        ty,
-        mode,
-      );
+    let class = self.classify(At {
+      node,
+      tree,
+      ty,
+      forbid,
+    });
+    // A constant's use makes the rows of its value, and a node that does not fit is reported with
+    // its one row.
+    if let Class::Constant(constant) = class {
+      self.make_constant_use(making, constant);
       return;
     }
-    if let RawKind::Path(row) = raw.kind
-      && self.constants.is_some()
-      && self.takes_value(ty)
-    {
-      match self.lookup_constant(row, tree) {
-        ConstantLookup::Found(const_def) => {
-          self.make_constant_use(making, row, const_def);
-          return;
-        }
-        ConstantLookup::Ambiguous(ambig) => {
-          let at = Location::new(tree.source, raw.span);
-          let id = self.push(at, mode, node);
-          if let Some(ty) = ty {
-            self.builder.set_value_ty(id, ty);
-          }
-          self.path(id, raw.kind);
-          self.report_ambiguous_constant_once(row, ambig);
-          return;
-        }
-        ConstantLookup::NotConstant => {}
-      }
+    if let Class::Unfit(why) = class {
+      self.unfit(making, why);
+      return;
     }
     let source = tree.source;
     let at = Location::new(source, raw.span);
@@ -4586,7 +4518,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Some(ty) = ty {
       self.builder.set_value_ty(id, ty);
     }
-    match self.classify(raw.kind, ty) {
+    match class {
       Class::NoValue => {
         self.literal(id, node, tree);
         self.path(id, raw.kind);
@@ -4645,35 +4577,26 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
       }
       Class::Object(ObjectClass { def, first }) => self.object(id, making, def, first),
+      Class::Expr(base) => self.make_expr(id, making, base),
       Class::Leaf(base) => {
-        if matches!(raw.kind, RawKind::Unary(_) | RawKind::Binary(_)) {
-          if matches!(base, Base::Kept) {
-            self.refuse(
-              Refused {
-                node,
-                why: Why::BlockForKept,
-              },
-              tree,
-              ty,
-              mode,
-            );
-          } else {
-            self.make_expr(id, making, base);
-          }
-        } else {
-          self.path(id, raw.kind);
-          match self.leaf(Some(id), node, tree, base, false) {
-            Ok(ident) => {
-              if let Some(last) = self.idents.last_mut() {
-                last.ident = ident;
-              }
+        self.path(id, raw.kind);
+        match self.leaf(Some(id), node, tree, base, false) {
+          Ok(ident) => {
+            if let Some(last) = self.idents.last_mut() {
+              last.ident = ident;
             }
-            Err(refused) => self.refuse(refused, tree, ty, mode),
           }
+          Err(refused) => self.refuse(refused, tree, ty, mode),
         }
+      }
+      Class::Ambiguous(AmbiguousUse { row, constant }) => {
+        self.path(id, raw.kind);
+        self.report_ambiguous_constant_once(row, constant);
       }
       // Lowering refused it, and said why: the row stays unresolved, and holds nothing.
       Class::Refused => {}
+      // Each made its own rows above.
+      Class::Constant(_) | Class::Unfit(_) => {}
     }
   }
 
@@ -5149,6 +5072,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         ty,
         tree: default_tree,
         mode: Mode::Copied,
+        forbid: Forbid::Nothing,
       }));
     }
     if let Some(tail) = self.stack.get_mut(tasks..) {
@@ -5158,9 +5082,9 @@ impl<'p> Coercion<'_, 'p, '_> {
 
   /// The task that makes the value of `set`, a field an object literal of the input object `def`,
   /// made as `making` says, sets, and its entry, now open: the field's value against its type under
-  /// `env`; or, for `null`, one unresolved row when the field is required there, or when it is the
-  /// one field, `alone`, of a OneOf input object's literal. A type that cannot be built under `env`
-  /// makes the value one unresolved row, typed with the type the field is written with.
+  /// `env`, which may be no `null` when the field is required there, or when it is the one field,
+  /// `alone`, of a OneOf input object's literal. A type that cannot be built under `env` makes the
+  /// value one unresolved row, typed with the type the field is written with.
   fn entry_task(
     &mut self,
     making: Making,
@@ -5186,27 +5110,15 @@ impl<'p> Coercion<'_, 'p, '_> {
         });
       }
     };
-    let value = making.child(set.node, expected.ty);
-    let is_null = matches!(self.kind(set.node), RawKind::Null)
-      || (self.constants.is_some() && self.is_null_value(set.node, expected.ty, making.tree));
-    if is_null {
-      if expected.non_null && !self.raw.defaults.contains_key(&set.field) {
-        return Task::Refuse(Refusal {
-          making: value,
-          why: Why::Required(RequiredField {
-            def,
-            field: set.field,
-          }),
-        });
-      }
-      if alone {
-        return Task::Refuse(Refusal {
-          making: value,
-          why: Why::OneOfNull(def),
-        });
-      }
-    }
-    Task::Make(value)
+    Task::Make(Making {
+      forbid: Forbid::Field(GivenField {
+        def,
+        field: set.field,
+        non_null: expected.non_null,
+        alone,
+      }),
+      ..making.child(set.node, expected.ty)
+    })
   }
 
   /// What the object literal `node` sets of the input object `def`, its fields' rows of the trees
@@ -5484,10 +5396,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     // A row of a written path keeps its path, whatever it becomes.
     self.path(id, raw.kind);
-    if matches!(why, Why::OneOfNull(_) | Why::Required(_))
-      && let RawKind::Path(row) = raw.kind
-      && self.constants.is_some()
-      && let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree)
+    if matches!(
+      why,
+      Why::OneOfNull(_) | Why::Required(_) | Why::Collision(_)
+    ) && let Some(const_def) = self.constant_at(node, tree)
     {
       self
         .builder
@@ -5527,76 +5439,6 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.items.truncate(from);
     self.idents.truncate(from);
     self.entries.truncate(entries);
-  }
-
-  /// What `kind` is made against `ty`, told by the two and, for a type that names type parameters,
-  /// by the walk's definition: no literal is read.
-  fn classify(&self, kind: RawKind, ty: Option<TyId>) -> Class {
-    // Asked before the type, so that no type that keeps a literal as written keeps the text of a
-    // value lowering refused whole. A refused node nested in a list a custom scalar keeps whole is
-    // never asked about: the list's text is kept with it, a suffixed integer of an unavailable
-    // width or an interim form among it, and lowering has reported that node. One nested in a list
-    // a `bytes` value reads is met by that reading, unasked, and `reported_by_lowering` keeps its
-    // refusal silent.
-    if matches!(kind, RawKind::Refused) {
-      return Class::Refused;
-    }
-    let Some(ty) = ty else {
-      return Class::NoValue;
-    };
-    let builder: &ModelBuilder = &*self.builder;
-    if !builder.ty_closed(ty) {
-      // Only an instantiation can judge a value of a type that names type parameters, but a whole
-      // `null` fits none where every one of them makes the type non-null, as `never_null` says:
-      // written or copied, it is one unresolved row, refused where it is written.
-      //
-      // `never_null` reads the walk's definition, `self.owner`, through `forced`, so a class here
-      // is told by the kind, the type and that definition. The counts and verdicts kept by tree
-      // and type alone hold all the same under the current scoping: a type that names a
-      // definition's parameter is met only while the walk is in that definition; the check at
-      // each instantiation reads closed types alone; and no member is written with a
-      // collection's parameter, a scalar having no member.
-      let never = matches!(kind, RawKind::Null) && self.never_null(ty);
-      return if never {
-        Class::NotNull
-      } else {
-        Class::NoValue
-      };
-    }
-    let class = match builder.ty_shape(ty) {
-      Some(Shape::Named(def)) => match (self.base(def, ty), kind) {
-        (Some(Base::Object(def)), RawKind::Object(first)) => {
-          Class::Object(ObjectClass { def, first })
-        }
-        (Some(Base::Set(element)), RawKind::Set) => Class::Set(element),
-        (Some(Base::Map(types)), RawKind::Map) => Class::Map(types),
-        // An extern collection under the switch keeps any literal but a collection literal as
-        // written: `null` is told below, as for every class, and the other collection's literal
-        // falls to the next arm and stays refused. It follows the two arms that take a
-        // collection's own literal, so that those are never kept as written.
-        (Some(Base::Set(_) | Base::Map(_)), _)
-          if !matches!(kind, RawKind::Set | RawKind::Map)
-            && self.as_written.binary_search(&def).is_ok() =>
-        {
-          Class::Leaf(Base::Kept)
-        }
-        (Some(base), _) => Class::Leaf(base),
-        (None, _) => return Class::NoValue,
-      },
-      Some(Shape::List(element)) => match kind {
-        RawKind::List => Class::List(element),
-        _ => Class::Lone(element),
-      },
-      Some(Shape::Param(_) | Shape::Unresolved) | None => return Class::NoValue,
-    };
-    if matches!(kind, RawKind::Null) {
-      return if builder.ty_non_null(ty) {
-        Class::NotNull
-      } else {
-        Class::Null
-      };
-    }
-    class
   }
 
   /// What the named type `ty`, of `def`, takes: `None` when it can take no value. A collection is
@@ -5687,21 +5529,6 @@ impl<'p> Coercion<'_, 'p, '_> {
       .get(def.get() as usize)
       .filter(|&&(_, at): &&(Primitive, DefId)| at == def)
       .map(|&(primitive, _): &(Primitive, DefId)| primitive)
-  }
-
-  /// Whether `ty` is a closed custom scalar (not a collection, primitive, `string`, `id`, `bytes`,
-  /// `NonZero`, or `TypeRef`) that keeps literals as written and takes no `const { … }` block (S5).
-  pub(super) fn is_kept_scalar_ty(&self, ty: Option<TyId>) -> bool {
-    let Some(ty) = ty else {
-      return false;
-    };
-    if !self.builder.ty_closed(ty) {
-      return false;
-    }
-    matches!(
-      self.builder.ty_shape(ty),
-      Some(Shape::Named(def)) if matches!(self.base(def, ty), Some(Base::Kept))
-    )
   }
 
   /// Makes `id`, the row of `node`, of `tree`, what `base` takes of it. Answers its identity, when
@@ -7013,6 +6840,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       return;
     }
     let at = Location::new(source, raw.span);
+    if let Why::Collision(collision) = refused.why {
+      self.report_collision(at, collision);
+      return;
+    }
     // A `resource-limit` is said once for each place and kind of limit.
     let spent = match refused.why {
       Why::Costly(_) => Some(Spent::ValueSteps),
@@ -7260,7 +7091,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           "write plain literals outside a block, or name a constant of the scalar's type",
         )),
       ),
-      Why::ExprFailed(_) | Why::Silent => return,
+      Why::ExprFailed(_) | Why::Silent | Why::Collision(_) => return,
       Why::Unbuilt(stop) => {
         let Message { text, help } = self.stopped(stop, "this value takes");
         (
@@ -7286,9 +7117,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     if matches!(
       refused.why,
       Why::Byte | Why::ByteRange | Why::Required(_) | Why::OneOfNull(_)
-    ) && self.constants.is_some()
-      && let RawKind::Path(row) = raw.kind
-      && let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree)
+    ) && let Some(const_def) = self.constant_at(refused.node, tree)
     {
       let const_loc = self.builder.def_location(const_def);
       if !const_loc.is_entire() {

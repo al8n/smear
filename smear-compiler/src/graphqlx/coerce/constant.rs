@@ -52,9 +52,9 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Base, Budget, Class, Coded, Coercion, Count, CountKey, DefaultedField, EnumAlias, FloatBase,
-  Held, ID_RANGE, Ident, Identity, ListLevels, Making, MapTypes, Mode, Next, ObjectClass, Range,
-  Refused, SchemaCode, SignedConversion, Site, Why,
+  At, Base, Budget, Class, Coded, Coercion, Collision, Count, CountKey, DefaultedField, EnumAlias,
+  FloatBase, Forbid, Held, ID_RANGE, Ident, Identity, ListLevels, Making, MapTypes, Mode, Next,
+  ObjectClass, Range, Refused, SchemaCode, SignedConversion, Site, Why,
   expr::ConstExprOutcome,
   number::{self, ExactFloat},
   range_help, unbuilt_count,
@@ -402,29 +402,6 @@ impl Coercion<'_, '_, '_> {
     constants.entries[idx].ty
   }
 
-  /// Whether `ty` is a closed type whose innermost non-list type can take a value.
-  pub(super) fn takes_value(&self, ty: Option<TyId>) -> bool {
-    let Some(mut ty) = ty else {
-      return false;
-    };
-    let builder: &ModelBuilder = &*self.builder;
-    if !builder.ty_closed(ty) {
-      return false;
-    }
-    loop {
-      match builder.ty_shape(ty) {
-        Some(Shape::List(element)) => {
-          if element == ty {
-            return false;
-          }
-          ty = element;
-        }
-        Some(Shape::Named(def)) => return self.base(def, ty).is_some(),
-        Some(Shape::Param(_) | Shape::Unresolved) | None => return false,
-      }
-    }
-  }
-
   /// Silently checks whether the path at `row` of `tree` names a constant in scope (C2).
   pub(super) fn lookup_constant(&self, row: u32, tree: RawTree) -> ConstantLookup {
     if self.constants.is_none() {
@@ -449,6 +426,31 @@ impl Coercion<'_, '_, '_> {
     self
       .scopes
       .resolve_constant_silent(builder, tree.module, path.root, &segments, path.param)
+  }
+
+  /// The constant `node` of `tree` is a path to, when it is one.
+  pub(super) fn constant_at(&self, node: u32, tree: RawTree) -> Option<DefId> {
+    let RawKind::Path(row) = self.kind(node) else {
+      return None;
+    };
+    match self.lookup_constant(row, tree) {
+      ConstantLookup::Found(constant) => Some(constant),
+      ConstantLookup::Ambiguous(_) | ConstantLookup::NotConstant => None,
+    }
+  }
+
+  /// Whether the value of `constant` is evaluated, and is `null`.
+  pub(super) fn constant_is_null(&self, constant: DefId) -> bool {
+    let Some(constants) = self.constants.as_ref() else {
+      return false;
+    };
+    let Some(idx) = constants.index_of(constant) else {
+      return false;
+    };
+    matches!(
+      constants.entries[idx].state,
+      ConstState::Ready(v) if matches!(constants.vals[v as usize].kind, ConstValKind::Null)
+    )
   }
 
   /// Reports `ambiguous-glob` once for a path row that matched an ambiguous constant glob.
@@ -574,44 +576,6 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Checks whether a bare 1-segment relative path resolving to a constant collides with a value of
-  /// the enum expected by `ty` (peeling lists for lone-value coercion, C2 item 3).
-  pub(super) fn constant_enum_collision(
-    &self,
-    row: u32,
-    ty: TyId,
-  ) -> Option<(DefId, MemberId, Sym)> {
-    let path = self.raw.paths.get(row as usize).copied()?;
-    if !matches!(path.root, Root::Relative) {
-      return None;
-    }
-    let segments = self.raw.path_segments(path);
-    if segments.len() != 1 {
-      return None;
-    }
-    let written_sym = segments[0].0;
-    let builder: &ModelBuilder = &*self.builder;
-    let mut inner = ty;
-    loop {
-      match builder.ty_shape(inner) {
-        Some(Shape::List(element)) => {
-          if element == inner {
-            return None;
-          }
-          inner = element;
-        }
-        Some(Shape::Named(def)) => {
-          if builder.def_kind(def) != Some(DefKind::Enum) {
-            return None;
-          }
-          let &member = self.members.get(&(def, written_sym))?;
-          return Some((def, member, written_sym));
-        }
-        _ => return None,
-      }
-    }
-  }
-
   /// Canonical nullable type key for `ty` (strips only the outermost non-null marker).
   fn nullable_ty(&mut self, ty: TyId) -> NullableTy {
     match self.builder.ty_shape(ty) {
@@ -643,36 +607,6 @@ impl Coercion<'_, '_, '_> {
       return Err(ConstEvalStop::Values);
     }
     Ok(constants.push_val(at, ty, rows, complete, ident, kind))
-  }
-
-  /// Whether `node` in `tree` evaluates to `null` (literal `null`, `const { null }`, or a direct
-  /// or chained constant whose value is `null`, excluding `constant-enum-collision` sites where C2
-  /// governs).
-  pub(super) fn is_null_value(&self, node: u32, ty: Option<TyId>, tree: RawTree) -> bool {
-    match self.kind(node) {
-      RawKind::Null => true,
-      RawKind::Path(row) if self.constants.is_some() => {
-        if let Some(expected_ty) = ty
-          && self.constant_enum_collision(row, expected_ty).is_some()
-        {
-          return false;
-        }
-        let ConstantLookup::Found(const_def) = self.lookup_constant(row, tree) else {
-          return false;
-        };
-        let Some(constants) = self.constants.as_ref() else {
-          return false;
-        };
-        let Some(idx) = constants.index_of(const_def) else {
-          return false;
-        };
-        matches!(
-          constants.entries[idx].state,
-          ConstState::Ready(v) if matches!(constants.vals[v as usize].kind, ConstValKind::Null)
-        )
-      }
-      _ => false,
-    }
   }
 
   /// Pre-pass: builds the constant dependency graph (including omitted input-object field defaults),
@@ -793,7 +727,12 @@ impl Coercion<'_, '_, '_> {
               self.push_raw_children(node, raw, None, tree, &mut scan_stack);
             }
           }
-          Some(ty) => match self.classify(raw.kind, Some(ty)) {
+          Some(ty) => match self.classify(At {
+            node,
+            tree,
+            ty: Some(ty),
+            forbid: Forbid::Nothing,
+          }) {
             Class::Lone(element) => {
               let ListLevels { element: under, .. } = self.list_levels(element);
               if !self.is_list(under) {
@@ -874,7 +813,15 @@ impl Coercion<'_, '_, '_> {
             Class::Leaf(Base::Kept) => {
               // Custom scalar non-path literals are kept verbatim and do not evaluate inner paths.
             }
-            Class::NoValue | Class::Null | Class::NotNull | Class::Leaf(_) | Class::Refused => {}
+            Class::NoValue
+            | Class::Null
+            | Class::NotNull
+            | Class::Leaf(_)
+            | Class::Expr(_)
+            | Class::Constant(_)
+            | Class::Ambiguous(_)
+            | Class::Unfit(_)
+            | Class::Refused => {}
           },
         }
       }
@@ -1447,52 +1394,17 @@ impl Coercion<'_, '_, '_> {
           }
           let ty_key = ty.map(|t| self.nullable_ty(t));
 
-          // A `const { … }` block directly where a custom scalar is expected is always refused
-          // (S5), even if it wraps a constant reference.
-          if self.raw.is_block(node) && self.is_kept_scalar_ty(ty) {
-            let val = self.try_push_const_val(
-              at,
-              ty_key,
-              1,
-              false,
-              None,
-              ConstValKind::Unresolved,
-              charged,
-            )?;
-            results.push((val, None));
-            continue;
-          }
-
-          // Check constant reference BEFORE `classify` (so list constants aren't lone-wrapped).
-          if let RawKind::Path(row) = raw.kind
-            && let Some(closed_ty) = ty.filter(|&t| self.takes_value(Some(t)))
-          {
-            match self.lookup_constant(row, tree) {
-              ConstantLookup::Found(target_def) => {
-                let evaluated =
-                  self.eval_const_ref_to_val(at, row, target_def, closed_ty, charged)?;
-                results.push(evaluated);
-                continue;
-              }
-              ConstantLookup::Ambiguous(_) => {
-                let val = self.try_push_const_val(
-                  at,
-                  ty_key,
-                  1,
-                  false,
-                  None,
-                  ConstValKind::Unresolved,
-                  charged,
-                )?;
-                results.push((val, None));
-                continue;
-              }
-              ConstantLookup::NotConstant => {}
-            }
-          }
-
-          match self.classify(raw.kind, ty) {
-            Class::NoValue | Class::NotNull | Class::Refused => {
+          match self.classify(At {
+            node,
+            tree,
+            ty,
+            forbid: Forbid::Nothing,
+          }) {
+            Class::NoValue
+            | Class::NotNull
+            | Class::Refused
+            | Class::Unfit(_)
+            | Class::Ambiguous(_) => {
               let val = self.try_push_const_val(
                 at,
                 ty_key,
@@ -1581,23 +1493,29 @@ impl Coercion<'_, '_, '_> {
                   valid = false;
                 } else if let Some(first_set) = self.set_fields.get(fields.start as usize).copied()
                 {
-                  if matches!(self.kind(first_set.node), RawKind::Null) {
-                    valid = false;
-                  } else if matches!(self.kind(first_set.node), RawKind::Path(_)) {
+                  // A path alone needs the field's type: a constant's name is told from an enum
+                  // value's by it.
+                  let given = if matches!(self.kind(first_set.node), RawKind::Path(_)) {
                     match self.under(first_set.field, env) {
-                      Ok(expected) => {
-                        if self.is_null_value(first_set.node, expected.ty, tree) {
-                          valid = false;
-                        }
-                      }
+                      Ok(expected) => expected.ty,
                       Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
                       Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
                     }
+                  } else {
+                    None
+                  };
+                  if self.reads_as_null(At {
+                    node: first_set.node,
+                    tree,
+                    ty: given,
+                    forbid: Forbid::Nothing,
+                  }) {
+                    valid = false;
                   }
                 }
               }
               if valid {
-                match self.object_fits(def, fields, env, Some(tree)) {
+                match self.object_fits(def, fields, env) {
                   Ok(fits) => valid = fits,
                   Err(Count::Past) => return Err(ConstEvalStop::Steps),
                   Err(Count::Unbuilt(limit)) => return Err(ConstEvalStop::Built(limit)),
@@ -1679,7 +1597,26 @@ impl Coercion<'_, '_, '_> {
                 stack.push(task);
               }
             }
-            Class::Leaf(base) => {
+            Class::Constant(target) => {
+              // A constant is answered where a type is expected, and there alone.
+              let evaluated = match ty {
+                Some(ty) => self.eval_const_ref_to_val(at, target, ty, charged)?,
+                None => {
+                  let val = self.try_push_const_val(
+                    at,
+                    None,
+                    1,
+                    false,
+                    None,
+                    ConstValKind::Unresolved,
+                    charged,
+                  )?;
+                  (val, None)
+                }
+              };
+              results.push(evaluated);
+            }
+            Class::Leaf(base) | Class::Expr(base) => {
               let evaluated =
                 self.eval_leaf_to_const_val(node, tree, ty, ty_key, base, at, charged)?;
               results.push(evaluated);
@@ -2055,24 +1992,11 @@ impl Coercion<'_, '_, '_> {
   fn eval_const_ref_to_val(
     &mut self,
     at: Location,
-    row: u32,
     target_def: DefId,
     ty: TyId,
     charged: bool,
   ) -> Result<(u32, Option<Ident>), ConstEvalStop> {
     let dst_key = self.nullable_ty(ty);
-    if self.constant_enum_collision(row, ty).is_some() {
-      let v = self.try_push_const_val(
-        at,
-        Some(dst_key),
-        1,
-        false,
-        None,
-        ConstValKind::Unresolved,
-        charged,
-      )?;
-      return Ok((v, None));
-    }
     let src_val = {
       let Some(constants) = self.constants.as_ref() else {
         return Ok((0, None));
@@ -3240,22 +3164,19 @@ impl Coercion<'_, '_, '_> {
   /// Handles a constant reference during `count_node`.
   pub(super) fn count_constant_use(
     &mut self,
-    row: u32,
-    ty: TyId,
-    const_def: DefId,
+    constant: DefId,
+    ty: Option<TyId>,
     slot: Option<u32>,
   ) -> Result<(), Count> {
-    if self.constant_enum_collision(row, ty).is_some() {
-      self.add_rows(1)?;
-      self.misfit();
+    let Some(ty) = ty else {
       return Ok(());
-    }
+    };
     let root_val = {
       let Some(constants) = self.constants.as_ref() else {
         self.add_rows(1)?;
         return Ok(());
       };
-      let Some(idx) = constants.index_of(const_def) else {
+      let Some(idx) = constants.index_of(constant) else {
         self.add_rows(1)?;
         return Ok(());
       };
@@ -3294,15 +3215,16 @@ impl Coercion<'_, '_, '_> {
     Ok(())
   }
 
-  /// Handles a constant reference during `make`: checks `constant-enum-collision`, charges extra
-  /// copied rows in `Mode::Written`, emits all rows iteratively with exact `paid == copied`
-  /// accounting, and reports at most one error at the use labelled at the constant's definition.
-  pub(super) fn make_constant_use(&mut self, making: Making, row: u32, const_def: DefId) {
+  /// Handles a constant reference during `make`: charges extra copied rows in `Mode::Written`,
+  /// emits all rows iteratively with exact `paid == copied` accounting, and reports at most one
+  /// error at the use labelled at the constant's definition.
+  pub(super) fn make_constant_use(&mut self, making: Making, constant: DefId) {
     let Making {
       node,
       ty,
       tree,
       mode,
+      ..
     } = making;
     let Some(ty) = ty else {
       return;
@@ -3312,26 +3234,14 @@ impl Coercion<'_, '_, '_> {
     };
     let source = tree.source;
     let use_at = Location::new(source, raw.span);
-    let const_expr = Expr::Constant(ConstantUse::new(const_def));
+    let const_expr = Expr::Constant(ConstantUse::new(constant));
 
-    // Step 1: check `constant-enum-collision` BEFORE cyclic/unresolved state (C2).
-    if let Some((enum_def, enum_member, written_sym)) = self.constant_enum_collision(row, ty) {
-      let id = self.push(use_at, mode, node);
-      self.builder.set_value_ty(id, ty);
-      self.path(id, raw.kind);
-      self.builder.set_value_expr(id, const_expr);
-      if mode.written() {
-        self.report_constant_enum_collision(use_at, const_def, enum_def, enum_member, written_sym);
-      }
-      return;
-    }
-
-    // Step 2: check constant state.
+    // Step 1: check constant state.
     let root_val = {
       let Some(constants) = self.constants.as_ref() else {
         return;
       };
-      let Some(idx) = constants.index_of(const_def) else {
+      let Some(idx) = constants.index_of(constant) else {
         return;
       };
       match constants.entries[idx].state {
@@ -3355,7 +3265,7 @@ impl Coercion<'_, '_, '_> {
       }
     };
 
-    // Step 3: plan the copy against remaining analysis-wide budgets before expanding children.
+    // Step 2: plan the copy against remaining analysis-wide budgets before expanding children.
     let enforce_written_budget = mode.written() && source >= self.supplied;
     let row_limit = enforce_written_budget.then(|| {
       (
@@ -3384,7 +3294,7 @@ impl Coercion<'_, '_, '_> {
       }
     };
 
-    // Step 4: in `Mode::Written`, charge extra rows beyond the 1 written path node.
+    // Step 3: in `Mode::Written`, charge extra rows beyond the 1 written path node.
     if mode.written() {
       let extra = plan.total_rows.saturating_sub(1);
       if extra > 0
@@ -3402,7 +3312,7 @@ impl Coercion<'_, '_, '_> {
       self.paid = self.paid.saturating_add(u64::from(non_written));
     }
 
-    // Step 5: emit lone-value list wrappers (if any), then the constant's root and children.
+    // Step 4: emit lone-value list wrappers (if any), then the constant's root and children.
     let mut write_stack: Vec<WriteTask> = Vec::new();
     let mut current_ty = ty;
     for _ in 0..plan.list_wrappers {
@@ -3448,7 +3358,7 @@ impl Coercion<'_, '_, '_> {
                   use_at,
                   node,
                   source,
-                  const_def,
+                  constant,
                   Some(ty),
                   mode,
                   ConstMismatch::DuplicateHeld { held },
@@ -3500,7 +3410,7 @@ impl Coercion<'_, '_, '_> {
                     use_at,
                     node,
                     source,
-                    const_def,
+                    constant,
                     Some(cur_ty),
                     mode,
                     ConstMismatch::Null,
@@ -3569,7 +3479,7 @@ impl Coercion<'_, '_, '_> {
                         use_at,
                         node,
                         source,
-                        const_def,
+                        constant,
                         Some(under),
                         mode,
                         ConstMismatch::Kind,
@@ -3655,7 +3565,7 @@ impl Coercion<'_, '_, '_> {
                       use_at,
                       node,
                       source,
-                      const_def,
+                      constant,
                       Some(cur_ty),
                       mode,
                       ConstMismatch::MissingField {
@@ -3711,7 +3621,7 @@ impl Coercion<'_, '_, '_> {
                           use_at,
                           node,
                           source,
-                          const_def,
+                          constant,
                           Some(cur_ty),
                           mode,
                           mismatch,
@@ -3752,29 +3662,32 @@ impl Coercion<'_, '_, '_> {
 
   /// Reports `constant-enum-collision` at the use, labelled at both the constant definition and
   /// the colliding enum value.
-  fn report_constant_enum_collision(
-    &mut self,
-    use_at: Location,
-    const_def: DefId,
-    enum_def: DefId,
-    enum_member: MemberId,
-    written_sym: Sym,
-  ) {
+  pub(super) fn report_collision(&mut self, at: Location, collision: Collision) {
+    let Collision {
+      constant,
+      of,
+      member,
+    } = collision;
     let kind = DiagnosticKind::ConstantEnumCollision;
-    let written = Excerpt(self.builder.spelling(written_sym));
-    let const_name = Excerpt(self.builder.def_name(const_def));
-    let enum_name = Excerpt(self.builder.def_name(enum_def));
-    let mut report = Diagnostic::builder(kind.code(), use_at)
+    // The name written, the constant's in scope, is the member's.
+    let written: &[u8] = match self.builder.member_name(member) {
+      Some(sym) => self.builder.spelling(sym),
+      None => b"",
+    };
+    let written = Excerpt(written);
+    let const_name = Excerpt(self.builder.def_name(constant));
+    let enum_name = Excerpt(self.builder.def_name(of));
+    let mut report = Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
       .message(format!(
         "`{written}` names both the constant `{const_name}` and a value of the enum `{enum_name}`"
       ))
       .primary_label(kind.title());
-    let const_loc = self.builder.def_location(const_def);
+    let const_loc = self.builder.def_location(constant);
     if !const_loc.is_entire() {
       report = report.label(const_loc, "constant defined here");
     }
-    if let Some(member_loc) = self.builder.member_location(enum_member)
+    if let Some(member_loc) = self.builder.member_location(member)
       && !member_loc.is_entire()
     {
       report = report.label(member_loc, "enum value declared here");

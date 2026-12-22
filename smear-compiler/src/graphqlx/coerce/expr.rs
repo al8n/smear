@@ -534,6 +534,7 @@ impl Coercion<'_, '_, '_> {
       ty,
       tree,
       mode,
+      ..
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
@@ -573,7 +574,7 @@ impl Coercion<'_, '_, '_> {
 
   /// Handles `RawKind::Unary(_) | RawKind::Binary(_)` inside `count_node()`.
   ///
-  /// Remember `count_node` has ALREADY added `1` row for `node` before matching `Class::Leaf`.
+  /// Remember `count_node` has ALREADY added `1` row for `node` before matching `Class::Expr`.
   /// When the expression succeeds, this adds the remaining `(raw.after - node) - 1` operand rows.
   /// When it fails, no extra rows are added (matching `make_expr`'s single unresolved row).
   pub(super) fn count_expr(
