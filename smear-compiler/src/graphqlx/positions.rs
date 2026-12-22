@@ -88,13 +88,48 @@
 //!
 //! # What a fill derives
 //!
-//! [`Derived`] judges what the slots an occurrence leaves to their defaults derive, by a rule's
-//! own verdict: every named type under those slots that no occurrence of the program writes, each
-//! once, a type the occurrence or the program writes, open or closed, being judged where it is
-//! written. A fill that leaves a slot to a default the rule refuses derives nothing to judge: the
-//! default's complete type, open in its definition's parameters, or a type it holds, is a named
-//! type the rule's verdict refuses, and that mistake is the default's, reported where it is
-//! written, or where the nested occurrence or default it comes from is, and no use repeats it.
+//! [`Derived`] judges what the slots an occurrence leaves to their defaults derive, by a rule's own
+//! verdict: every named type under those slots that no occurrence of the program has as its own
+//! type, each once. A type an occurrence has, open or closed, is judged there; a type's own `!`,
+//! which no verdict reads, tells no two types apart for this. A fill that leaves a slot to a
+//! default the rule refuses derives nothing to judge: the default's complete type, open in its
+//! definition's parameters, or a type it holds, is a named type the rule's verdict refuses, and
+//! that mistake is the default's, reported where it is written, or where the nested occurrence or
+//! default it comes from is, and no use repeats it.
+//!
+//! # What an occurrence of a type alias makes
+//!
+//! An occurrence of a type alias has its expansion as its type, and answers for the types it makes.
+//! Which those are is told by who writes the outermost type of the expansion: the aliased type, or,
+//! while that is a bare type parameter, what the parameter is given, an argument the occurrence
+//! writes or else the parameter's default.
+//!
+//! - An argument of the occurrence writes it: the occurrence makes nothing. The argument is an
+//!   occurrence of its own, judged where it is written, whether the expansion keeps it or not.
+//! - An occurrence in the alias's definition writes it, whose type names no parameter: the
+//!   occurrence makes nothing, and that type is judged where the definition writes it.
+//! - An occurrence in the alias's definition writes it, whose type names a parameter: the use makes
+//!   the type. It is judged at the use, whatever other occurrence has the same type, and so is each
+//!   type it holds, in order, down to the next type an occurrence has as its own.
+//!
+//! So each type is judged by whoever writes it, and no use of an alias clears a mistake: with
+//! `input Choice<X> @oneOf { v: X }` and `scalar Ref<A, B = Choice<A>>`, `type R = Ref<Int!>` is
+//! refused at its `Ref<Int!>`, used or not, and `Mk<Int!>` of `type Mk<T> = Choice<T>` at each use.
+//! A parameter is told by the type an occurrence has, and not by its spelling: with
+//! `type Id<X> = X`, `Id<T>` is a bare `T`.
+//!
+//! A use reports the first type that fails, and nothing when the rule refuses the type it makes as
+//! the alias's definition writes it, which is reported there: `Req<Int>` of
+//! `type Req<T> = Choice<T!>` adds nothing. A default the rule refuses silences no use by itself.
+//! The expansion may discard it, and it may derive the very type the use makes and leave it to that
+//! use; one the expansion keeps is reported where it is written and at each use that leaves it out.
+//!
+//! The phases that judge an instantiation with state of their own, coercion and the implementation
+//! check, ask by the same rule, through [`Expansions`]. They judge an instantiation, and not the
+//! definition that writes an open one, so nothing silences a use. And they judge what a default
+//! fills at a closed occurrence alone, and not where the definition grows. So a slot a default
+//! fills is never taken as judged elsewhere, at any depth: a named occurrence has its type as its
+//! own only when it writes every argument, and what such a type holds is looked under all the same.
 //!
 //! # What it costs
 //!
@@ -118,15 +153,20 @@
 //! under it what does not fit lies, made in one step from that child's answer, or from its own
 //! type's way where it stops writing the way. So a report reads one kept answer: a written tree is
 //! read once, however many reports nest in it, and a path a default fills is never walked for a
-//! report. [`Derived`] expands each type the fills derive once for the walk, however many
-//! fills derive it, reading each of its arguments at most twice, and reads, for each type and
-//! count of written arguments, one kept answer for each slot its fill typed, which
-//! `Limits::max_substitutions` paid for when the instantiation phase filled them; what the program
-//! writes is one pass over the type occurrences. Whether a definition's defaults are refused is
-//! found once for the walk, at the first of its fills judged, each type of the defaults' trees
-//! expanded once with nothing passed over, and kept as the greatest index of a refused default,
-//! which every later fill compares its count of written arguments with: linear in the distinct
-//! types of the defaults. Nothing recurses, and every table is keyed by the model's ids.
+//! report. [`Derived`] expands each type the fills derive and the occurrences of type aliases make
+//! once for the walk, however many share it, reading each of its arguments at most twice, and
+//! reads, for each type and count of written arguments, one kept answer for each slot its fill
+//! typed, which `Limits::max_substitutions` paid for when the instantiation phase filled them, and
+//! for each occurrence of an alias the one answer kept for its type. Who writes an alias's
+//! outermost type is found once for each alias, whatever the counts of arguments its uses write.
+//! The types occurrences have are one pass over the type occurrences, and one sort, which compares
+//! each distinct type by what it holds. Whether a definition's defaults are refused is found once
+//! for the walk, at the first of its fills judged, and kept as the greatest index of a refused
+//! default, which every later fill compares its count of written arguments with; whether the type
+//! an alias's definition writes is refused is kept by that type. Each type of their trees is
+//! expanded once with nothing passed over: linear in the distinct types they hold. A phase lists
+//! what the occurrences of aliases make once, and walks it again for each of its checks only once
+//! something they make has failed. Nothing recurses, and every table is keyed by the model's ids.
 
 use core::ops::Range;
 use std::{

@@ -208,11 +208,11 @@
 //!   type arguments, and one whose type a type parameter's default filled, such as the value of a
 //!   map whose value type no argument gives: no occurrence writes its type, and no check reads it.
 //!
-//! Which types occurrences write is read once, before the walk: the nullable form of each closed
-//! instantiation of a generic definition that a supplied package's type occurrence has, as the
-//! check at each instantiation reads them. A literal asks at its first copy that does not fit of
-//! a default that check records, once. Whether a rebuild made a type says only whether a copy
-//! against it is judged.
+//! Which types occurrences write, and which occurrences of type aliases make, is read once, before
+//! the walk: the nullable form of each closed instantiation of a generic definition that a supplied
+//! package's type occurrence has, or makes, as the check at each instantiation reads them. A
+//! literal asks at its first copy that does not fit of a default that check records, once. Whether
+//! a rebuild made a type says only whether a copy against it is judged.
 //!
 //! A copy reports nothing: whether it fits reaches whoever asked for its outermost count. A
 //! default whose copy would hold a copy of itself is not copied, and is judged all the same, by
@@ -246,15 +246,15 @@
 //! verdict, made once for its nullable form and kept: each recorded row in turn, a step paid
 //! before it is asked, its type read under the instantiation's arguments, until one does not
 //! hold: a value whose count, judged there, does not fit, or an argument left out whose type
-//! there is non-null. Each occurrence, or application, of an instantiation whose verdict fails is
-//! reported once: a value with its site code, `invalid-default-value` or
+//! there is non-null. An occurrence of a type alias asks it of each closed instantiation it makes,
+//! and reports the first that fails. Each occurrence, or application, of an instantiation whose
+//! verdict fails is reported once: a value with its site code, `invalid-default-value` or
 //! `invalid-directive-argument-value`, labelled at the value; an argument left out
-//! `missing-required-directive-argument`, labelled at the application that leaves it out and at
-//! the argument. Each one a limit stopped is `resource-limit`. A value stays its definition's
+//! `missing-required-directive-argument`, labelled at the application that leaves it out and at the
+//! argument. Each one a limit stopped is `resource-limit`. A value stays its definition's
 //! `Literal`, and the check makes no row. A count that meets itself is judged by what it reached,
-//! as an exact one is: the cycle is reported where the count meets itself, below, and a value
-//! that does not fit is
-//! reported all the same.
+//! as an exact one is: the cycle is reported where the count meets itself, below, and a value that
+//! does not fit is reported all the same.
 //!
 //! Then the instantiations those written ones derive, through the definitions that do not grow, are
 //! checked the same way, as the `derived` module says: what a copy of a written instantiation

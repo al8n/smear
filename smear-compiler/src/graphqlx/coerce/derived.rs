@@ -12,6 +12,9 @@
 //! closure, no supplied package writes and whose definition does not grow, so each instantiation
 //! is expanded once.
 //!
+//! What an occurrence of a type alias makes is judged at it, as a written instantiation is, once
+//! for each check: each closed instantiation it makes is a root, with every argument written.
+//!
 //! An instantiation's expansion reads what a copy of it needs under its arguments: each of its
 //! definition's members' types, its `implements` entries and union members, and the complete type
 //! of each application on the definition or on one of its members, rebuilt as the check at a

@@ -99,6 +99,10 @@
 //! for each such argument it looks at, and one a limit stopped is `resource-limit` at each
 //! occurrence of it.
 //!
+//! What an occurrence of a type alias makes is judged at it, as a written instantiation is, once
+//! for each check: for the first instantiation it makes with an argument made required, for the
+//! first with two entries of one type, and for the first with two members.
+//!
 //! # Derived instantiations
 //!
 //! Last, each instantiation the closure coercion built derives from a written one, through the

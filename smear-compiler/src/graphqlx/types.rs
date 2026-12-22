@@ -20,7 +20,8 @@
 //! What each written instantiation derives through the definitions that do not grow is the
 //! `closure`, which coercion builds once its walk has ended, paying for its rebuilds from
 //! `Limits::max_value_steps`, and keeps here for the implementation check, which judges the same
-//! derived instantiations and reports them at the same written occurrences.
+//! derived instantiations and reports them at the same written occurrences. What the occurrences of
+//! type aliases make, which coercion lists before its walk, is kept here for it too.
 //!
 //! Every phase that shares these services says a `resource-limit` once for each written occurrence
 //! and kind of limit, whichever phase or path meets it there first, as `say_limit` keeps them: each

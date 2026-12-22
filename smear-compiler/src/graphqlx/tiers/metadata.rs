@@ -91,10 +91,11 @@
 //! meets: one look at each definition. Each closure reads each definition's occurrences at most
 //! once, but that `runtime` reads an executable directive's arguments' types twice: first as the
 //! directive's own, then with the rest of its occurrences, when each is a type walked already and
-//! costs one look. The work is linear in the definitions, their occurrences, the applications and
-//! the type arguments they write, the types and their arguments; nothing recurses, nothing is
-//! interned and nothing is reported. When `reached` holds nothing, `runtime` is not walked. Both
-//! are least sets, so the answer depends on no order.
+//! costs one look, and when what it writes to a type alias is followed. The work is linear in the
+//! definitions, their occurrences, the applications and the type arguments they write, the types
+//! and their arguments; nothing recurses, nothing is interned and nothing is reported. When
+//! `reached` holds nothing, `runtime` is not walked. Both are least sets, so the answer depends on
+//! no order.
 
 use std::{vec, vec::Vec};
 
