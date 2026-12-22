@@ -10,7 +10,7 @@ use syn::{Ident, ext::IdentExt};
 
 use crate::{
   CodegenOptions,
-  base::{Place, RustAttrs, is_one_of},
+  base::{Place, RustAttrs},
   safe_ident::SafeIdent,
   tree,
   walk::{Disposition, Kind},
@@ -101,7 +101,6 @@ impl Names {
     options: &CodegenOptions,
   ) -> Self {
     let model = cx.model();
-    let sources = cx.sources();
 
     let mut root_scope = Scope::new();
     root_scope.reserve_scope_marker(&options.scope());
@@ -199,7 +198,7 @@ impl Names {
             &mut variants,
           );
         }
-        Kind::InputObject if is_one_of(model, sources, def) => {
+        Kind::InputObject { one_of: true } => {
           name_variants(
             cx,
             model,
@@ -209,7 +208,7 @@ impl Names {
             &mut variants,
           );
         }
-        Kind::InputObject => {
+        Kind::InputObject { one_of: false } => {
           name_fields(
             cx,
             model,
@@ -259,9 +258,7 @@ impl Names {
         }
         let struct_fields: Option<Vec<MemberId>> = match kind {
           Kind::Object => Some(def.fields().into_iter().collect()),
-          Kind::InputObject if !is_one_of(model, sources, def) => {
-            Some(def.input_fields().into_iter().collect())
-          }
+          Kind::InputObject { one_of: false } => Some(def.input_fields().into_iter().collect()),
           _ => None,
         };
         if let Some(field_ids) = struct_fields {

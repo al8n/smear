@@ -18,8 +18,7 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::Family;
 
 use crate::{
-  DiagnosticKind, GenCx, RustType, Shape, base,
-  kinds::{ctor, is_deprecated},
+  DiagnosticKind, GenCx, RustType, Shape,
   names::methods,
   rust_type::{Leaf, Lower, MapKind, SetKind},
   tree::Heap,
@@ -1130,7 +1129,7 @@ fn dispatch_generated(
       let variant = cx.tables().variant_name(enum_ref.value()).cloned()?;
       let mut expr = expr_path(path_append_ident(enum_path, variant));
       let mut depth = 1usize;
-      if is_deprecated(model, model.member(enum_ref.value())) {
+      if cx.tables().members().is_deprecated(enum_ref.value()) {
         expr = expr_allow_deprecated(expr);
         depth += 1;
       }
@@ -1138,8 +1137,7 @@ fn dispatch_generated(
       Some(())
     }
     ValueKind::Object(entries) => {
-      let def = model.def(def_id);
-      if base::is_one_of(model, cx.sources(), def) {
+      if cx.tables().is_one_of(def_id) {
         dispatch_one_of(cx, def_id, args, entries, value_id, work)
       } else {
         dispatch_input_object(cx, owner_def, def_id, args, entries, value_id, work)
@@ -1173,12 +1171,12 @@ fn dispatch_one_of(
     .map(|arg| render.ty(arg))
     .collect::<Option<Vec<Type>>>()?;
   let variant = cx.tables().variant_name(entry.field()).cloned()?;
-  let field_rt = cx.field_type(entry.field()).cloned()?;
+  let field_rt = cx.tables().field_type(entry.field())?;
   let recipe = match field_rt.lower_rc() {
     Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
-    None => opaque_recipe(&field_rt),
+    None => opaque_recipe(field_rt),
   };
-  let deprecated = is_deprecated(cx.model(), cx.model().member(entry.field()));
+  let deprecated = cx.tables().members().is_deprecated(entry.field());
   work.push(Task::BuildOneOf {
     enum_path,
     rendered_args,
@@ -1226,15 +1224,15 @@ fn dispatch_input_object(
       by_field.insert(entry.field(), entry);
     }
     for &field_id in new_params {
-      let field_rt = cx.field_type(field_id).cloned()?;
+      let field_rt = cx.tables().field_type(field_id)?;
       let recipe = match field_rt.lower_rc() {
         Some(base_recipe) => substitute_lower(&base_recipe, def_id, args),
-        None => opaque_recipe(&field_rt),
+        None => opaque_recipe(field_rt),
       };
       let Some(entry) = by_field.get(&field_id) else {
         // CG2: a parameter written bare `T` with no entry lowers null through its instantiated
         // recipe (yielding `Option::None`, or `Box::new(Option::None)` under `@heap`).
-        if ctor::is_bare_param(model, field_id) {
+        if cx.tables().members().is_bare_param(field_id) {
           new_tasks.push(Task::LowerOmittedNull { value_id, recipe });
           continue;
         }
@@ -1251,7 +1249,8 @@ fn dispatch_input_object(
   let mut builder_ops: Vec<BuilderOp> = Vec::new();
   for &entry in entries {
     let field_id = entry.field();
-    if ctor::is_new_param(model, cx.tables().rust_attrs(), field_id) {
+    // `new`'s parameters stand in id order.
+    if new_params.binary_search(&field_id).is_ok() {
       continue;
     }
     let written = entry.name().is_some();
@@ -1262,13 +1261,13 @@ fn dispatch_input_object(
       continue;
     }
 
-    let field_rt = cx.field_type(field_id).cloned()?;
-    let field_ident = cx.tables().member_name(field_id).cloned()?;
-    let plan = cx.tables().claims().plan(field_id).cloned()?;
-    let stem = methods::field_stem(&field_ident);
+    let field_rt = cx.tables().field_type(field_id)?;
+    let field_ident = cx.tables().member_name(field_id)?;
+    let plan = cx.tables().claims().plan(field_id)?;
+    let stem = methods::field_stem(field_ident);
     let val = model.value(entry.value());
     let val_at = val.location();
-    let deprecated = is_deprecated(model, model.member(field_id));
+    let deprecated = cx.tables().members().is_deprecated(field_id);
 
     if is_null_value(val.kind()) {
       if !plan.has(Family::MaybeWith) {
@@ -1291,7 +1290,7 @@ fn dispatch_input_object(
       }
       let base_recipe = match field_rt.lower_rc() {
         Some(r) => substitute_lower(&r, def_id, args),
-        None => opaque_recipe(&field_rt),
+        None => opaque_recipe(field_rt),
       };
       let unwrapped = match base_recipe.as_ref() {
         Lower::Option(inner) => Rc::clone(inner),

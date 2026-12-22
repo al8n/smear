@@ -8,16 +8,16 @@ use std::{
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{
-  Collection, Def, DefId, MemberId, Model, ObjectEntry, SourceMap, TyKind, ValueId, ValueKind,
+  Collection, Def, DefId, MemberId, Model, ObjectEntry, TyKind, ValueId, ValueKind,
 };
 use syn::{Ident, parse_quote};
 use vitrina_codegen::{CtorModel, Family};
 
 use crate::{
-  RustType, Shape, base,
+  RustType, Shape,
   base::RustAttrs,
   facts::Facts,
-  kinds::families::Claims,
+  kinds::{families::Claims, members::Members},
   rust_type::{Leaf, Lower, MapKind, SetKind},
   values::{is_null_value, opaque_recipe, routed_literal_text, substitute_lower},
   walk::{Disposition, Kind},
@@ -62,7 +62,8 @@ pub(crate) fn is_new_param(model: &Model, rust_attrs: &RustAttrs, member_id: Mem
 /// constructor calls.
 struct ConstEnv<'a> {
   model: &'a Model,
-  sources: &'a SourceMap,
+  dispositions: &'a [Disposition],
+  members: &'a Members,
   rust_attrs: &'a RustAttrs,
   facts: &'a Facts,
   field_types: &'a BTreeMap<MemberId, RustType>,
@@ -75,7 +76,7 @@ struct ConstEnv<'a> {
 pub(crate) struct Ctors {
   const_structs: BTreeSet<DefId>,
   first_non_const: BTreeMap<DefId, MemberId>,
-  /// Ordered `new(...)` parameter `MemberId`s per definition, indexed by `DefId::get()`.
+  /// `new(...)` parameter `MemberId`s per definition, in id order, indexed by `DefId::get()`.
   new_params: Vec<Vec<MemberId>>,
   /// Tarjan SCC id per emitted struct in the eager `new` call graph (`u32::MAX` if absent).
   scc_id: Vec<u32>,
@@ -96,9 +97,9 @@ impl Ctors {
   /// across all emitted non-`@oneOf` structs without recursion (plan §1 row 21; Review Focus 3).
   pub(crate) fn build(
     model: &Model,
-    sources: &SourceMap,
     dispositions: &[Disposition],
     rust_attrs: &RustAttrs,
+    members: &Members,
     facts: &Facts,
     field_types: &BTreeMap<MemberId, RustType>,
     claims: &Claims,
@@ -113,26 +114,26 @@ impl Ctors {
 
     for def_id in model.defs() {
       let def = model.def(def_id);
-      let members: Vec<MemberId> = match dispositions.get(def_id.get() as usize).copied() {
-        Some(Disposition::Emit(Kind::Object)) => def.fields().into_iter().collect(),
-        Some(Disposition::Emit(Kind::InputObject)) if !base::is_one_of(model, sources, def) => {
-          def.input_fields().into_iter().collect()
+      let fields: Vec<MemberId> = match dispositions.get(def_id.get() as usize).copied() {
+        Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { one_of: false }))) => {
+          kind.members(def).into_iter().collect()
         }
         _ => continue,
       };
-      new_params[def_id.get() as usize] = members
+      new_params[def_id.get() as usize] = fields
         .iter()
         .copied()
         .filter(|&id| is_new_param(model, rust_attrs, id))
         .collect();
       is_const.insert(def_id);
       emitted_structs.push(def_id);
-      struct_fields.push((def_id, members));
+      struct_fields.push((def_id, fields));
     }
 
     let env = ConstEnv {
       model,
-      sources,
+      dispositions,
+      members,
       rust_attrs,
       facts,
       field_types,
@@ -151,11 +152,11 @@ impl Ctors {
     let mut eager_adj: Vec<Vec<DefId>> = vec![Vec::new(); def_count];
     let mut queue: Vec<DefId> = Vec::new();
 
-    for &(def_id, ref members) in &struct_fields {
+    for &(def_id, ref fields) in &struct_fields {
       let mut list = Vec::new();
       let mut seen_eager = BTreeSet::new();
-      for &member_id in members {
-        if is_bare_param(model, member_id) {
+      for &member_id in fields {
+        if members.is_bare_param(member_id) {
           continue;
         }
         if rust_attrs.default(member_id).is_some() {
@@ -245,7 +246,7 @@ impl Ctors {
     self.first_non_const.get(&def).copied()
   }
 
-  /// The precomputed ordered `new(...)` parameter `MemberId`s of `def`.
+  /// The precomputed `new(...)` parameter `MemberId`s of `def`, in id order.
   pub(crate) fn new_params(&self, def: DefId) -> &[MemberId] {
     self
       .new_params
@@ -591,8 +592,8 @@ fn analyze_field_default(
             Leaf::Generated { def, args } => match value.kind() {
               ValueKind::Enum(_) => {}
               ValueKind::Object(entries) => {
-                let target = env.model.def(*def);
-                if base::is_one_of(env.model, env.sources, target) {
+                let one_of = Disposition::Emit(Kind::InputObject { one_of: true });
+                if env.dispositions.get(def.get() as usize) == Some(&one_of) {
                   if let [entry] = entries
                     && let Some(field_rt) = env.field_types.get(&entry.field())
                   {
@@ -659,7 +660,7 @@ fn enqueue_object(
       let Some(entry) = by_field.get(&field_id) else {
         // Omitted bare parameters lower through the instantiated recipe: only an unboxed `Option`
         // (`Option::None`) is `const`; any outer `Box` (`@heap`) allocates and is non-`const`.
-        if !(is_bare_param(env.model, field_id) && matches!(recipe.as_ref(), Lower::Option(_))) {
+        if !(env.members.is_bare_param(field_id) && matches!(recipe.as_ref(), Lower::Option(_))) {
           *const_ok = false;
         }
         continue;
@@ -670,7 +671,8 @@ fn enqueue_object(
 
   for &entry in entries {
     let field_id = entry.field();
-    if is_new_param(env.model, env.rust_attrs, field_id) {
+    // `params` stand in id order.
+    if params.binary_search(&field_id).is_ok() {
       continue;
     }
     let written = entry.name().is_some();

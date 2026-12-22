@@ -275,11 +275,11 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
   field: Member<'_>,
 ) -> Option<FieldModel> {
   let ident = cx.tables().member_name(field.id()).cloned()?;
-  let rt = cx.field_type(field.id()).cloned()?;
-  let plan = cx.tables().claims().plan(field.id()).cloned()?;
+  let rt = cx.tables().field_type(field.id())?;
+  let plan = cx.tables().claims().plan(field.id())?;
 
   let shape = build_field_shape(rt.shape(), plan.singular());
-  let families = build_families(&rt, &plan);
+  let families = build_families(rt, plan);
 
   let mut model = FieldModel::new(FieldIdent::Named(ident), rt.ty().clone())
     .with_shape(shape)
@@ -295,11 +295,11 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
   // Design §7.3, §8.1: a bare type parameter `T` is always a parameter of `new`, never given a
   // lowered default or `Option::None`. Otherwise: `@rust(default:)` > `Member::default()` >
   // nullable `None`.
-  if !ctor::is_bare_param(cx.model(), field.id()) {
+  if !cx.tables().members().is_bare_param(field.id()) {
     if let Some(expr) = cx.tables().rust_attrs().default(field.id()) {
       model.set_default(FieldDefault::new(DefaultSource::Value(expr.clone())));
     } else if let Some(value_id) = field.default() {
-      if let Some(lowered) = values::lower(cx, owner.id(), value_id, &rt) {
+      if let Some(lowered) = values::lower(cx, owner.id(), value_id, rt) {
         // Whether `new` is `const` is `kinds::ctor`'s answer, from a second copy of the lowering's
         // rules: the two are to be merged. Until then, an answer more hopeful than the lowering is
         // refused, since the output would not compile.
@@ -311,7 +311,7 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
         let at = cx.model().value(value_id).location();
         cx.lose(at, "the Rust expression of this default");
       }
-    } else if ctor::is_option_field(&rt) {
+    } else if ctor::is_option_field(rt) {
       model.push_ctor_role(
         CtorRole::new().with_init(Init::Value(parse_quote!(::core::option::Option::None))),
       );

@@ -11,13 +11,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, SourceMap, TyId, TyKind};
+use smear_compiler::graphqlx::{Def, DefId, Diagnostic, Model, TyId, TyKind};
 use syn::{
   GenericParam, Generics as SynGenerics, Ident, Path, Type, TypeParam, TypeParamBound, parse_quote,
 };
 
 use crate::{
-  DiagnosticKind, GenCx, base,
+  DiagnosticKind, GenCx,
   facts::Facts,
   types::{Reprs, position_repr, render::Render},
   walk::{Disposition, Kind},
@@ -38,18 +38,17 @@ impl Generics {
   /// every emitted generic definition.
   pub(crate) fn build(
     model: &Model,
-    sources: &SourceMap,
     dispositions: &[Disposition],
     reprs: &Reprs,
     facts: &Facts,
   ) -> Self {
     let def_count = model.defs().len() as usize;
     let mut is_emitted_generic = vec![false; def_count];
-    let emitted_generics: Vec<(DefId, Kind, bool)> = model
+    let emitted_generics: Vec<(DefId, Kind)> = model
       .defs()
       .into_iter()
       .filter_map(|def_id| {
-        let Disposition::Emit(kind @ (Kind::Object | Kind::InputObject)) =
+        let Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. })) =
           dispositions.get(def_id.get() as usize).copied()?
         else {
           return None;
@@ -57,15 +56,14 @@ impl Generics {
         let def = model.def(def_id);
         def.type_params().next()?;
         is_emitted_generic[def_id.get() as usize] = true;
-        let is_one_of = kind == Kind::InputObject && base::is_one_of(model, sources, def);
-        Some((def_id, kind, is_one_of))
+        Some((def_id, kind))
       })
       .collect();
 
     // Precompute CG4 emitted trailing default flags once per emitted generic definition.
     let emit_flags_by_def: Vec<Vec<bool>> = emitted_generics
       .iter()
-      .map(|&(def_id, _, _)| emitted_default_flags(model, model.def(def_id)))
+      .map(|&(def_id, _)| emitted_default_flags(model, model.def(def_id)))
       .collect();
 
     // 1. Bounded parameters least fixed point in O(V + E) via reverse-dependency worklist
@@ -73,11 +71,10 @@ impl Generics {
     let mut bounded_set: BTreeSet<(DefId, u32)> = BTreeSet::new();
     let mut bounded_rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
     let mut bounded_work: Vec<(DefId, u32)> = Vec::new();
-    for (&(def_id, kind, is_one_of), emit_flags) in
-      emitted_generics.iter().zip(emit_flags_by_def.iter())
-    {
+    for (&(def_id, kind), emit_flags) in emitted_generics.iter().zip(emit_flags_by_def.iter()) {
+      let is_one_of = kind == Kind::InputObject { one_of: true };
       let def = model.def(def_id);
-      for member_id in def_members(def, kind) {
+      for member_id in kind.members(def) {
         let member = model.member(member_id);
         if position_repr(model, member).is_some() {
           continue;
@@ -132,9 +129,9 @@ impl Generics {
     let mut held_by_value: BTreeSet<(DefId, u32)> = BTreeSet::new();
     let mut held_waiters: BTreeMap<(DefId, u32), Vec<(DefId, TyId)>> = BTreeMap::new();
     let mut held_walk: Vec<(DefId, TyId)> = Vec::new();
-    for &(def_id, kind, _) in &emitted_generics {
+    for &(def_id, kind) in &emitted_generics {
       let def = model.def(def_id);
-      for member_id in def_members(def, kind) {
+      for member_id in kind.members(def) {
         let member = model.member(member_id);
         if position_repr(model, member).is_some() || crate::types::wrap::has_heap(model, member) {
           continue;
@@ -193,9 +190,9 @@ impl Generics {
     let mut btree_keyed: BTreeSet<(DefId, u32)> = BTreeSet::new();
     let mut btree_rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
     let mut btree_work: Vec<(DefId, u32)> = Vec::new();
-    for (&(def_id, kind, _), emit_flags) in emitted_generics.iter().zip(emit_flags_by_def.iter()) {
+    for (&(def_id, kind), emit_flags) in emitted_generics.iter().zip(emit_flags_by_def.iter()) {
       let def = model.def(def_id);
-      for member_id in def_members(def, kind) {
+      for member_id in kind.members(def) {
         let member = model.member(member_id);
         if position_repr(model, member).is_some() {
           continue;
@@ -272,15 +269,6 @@ impl Generics {
   pub(crate) fn btree_keyed_entries(&self) -> &BTreeSet<(DefId, u32)> {
     &self.btree_keyed
   }
-}
-
-/// Returns the fields or input fields of `def` according to `kind`.
-fn def_members(def: Def<'_>, kind: Kind) -> impl Iterator<Item = MemberId> {
-  let range = match kind {
-    Kind::InputObject => def.input_fields(),
-    _ => def.fields(),
-  };
-  range.into_iter()
 }
 
 /// Propagates parameter-slot facts backwards along reverse-dependency edges in O(V + E).

@@ -445,9 +445,7 @@ fn every_struct_of_the_goldens_has_a_field_for_each_member() {
       let def = model.def(id);
       let members = match tables.disposition(id) {
         Disposition::Emit(Kind::Object) => def.fields().into_iter().count(),
-        Disposition::Emit(Kind::InputObject)
-          if !crate::base::is_one_of(model, analysis.sources(), def) =>
-        {
+        Disposition::Emit(Kind::InputObject { one_of: false }) => {
           def.input_fields().into_iter().count()
         }
         _ => continue,

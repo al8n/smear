@@ -15,6 +15,7 @@ use crate::{
 pub(crate) mod ctor;
 pub(crate) mod enumeration;
 pub(crate) mod families;
+pub(crate) mod members;
 pub(crate) mod object;
 pub(crate) mod one_of;
 

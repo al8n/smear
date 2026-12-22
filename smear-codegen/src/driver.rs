@@ -7,8 +7,8 @@ use proc_macro2::TokenStream;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Analysis, ApplicationId, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, Packages,
-  Resolution, SourceId, SourceMap, TyKind, TypeExpr, TypeExprId, TypeExprKind,
-  UnboundedInstantiation, ValueId, ValueKind, Visitor, visit,
+  Resolution, SourceId, TyKind, TypeExpr, TypeExprId, TypeExprKind, UnboundedInstantiation,
+  ValueId, ValueKind, Visitor, visit,
 };
 use syn::{
   Ident, Type,
@@ -23,7 +23,7 @@ use crate::{
   base::{self, Lookups, RustAttrs},
   cx::Reports,
   facts::Facts,
-  kinds::{ctor::Ctors, enumeration, families::Claims, one_of},
+  kinds::{ctor::Ctors, enumeration, families::Claims, members::Members, one_of},
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
@@ -285,6 +285,8 @@ pub(crate) struct Tables {
   tree: Tree,
   /// Stage 6: the three least fixed points over generic definitions.
   generics: Generics,
+  /// What a literal asks of the members it names.
+  members: Members,
   /// Stage 7: each type parameter default's Rust type.
   param_defaults: BTreeMap<(DefId, u32), RustType>,
   /// Stage 7: each field and input field's Rust type (with Stage 8 recursion boxes applied).
@@ -369,6 +371,16 @@ impl Tables {
     &self.generics
   }
 
+  /// What a literal asks of the members it names.
+  pub(crate) const fn members(&self) -> &Members {
+    &self.members
+  }
+
+  /// Whether `def` is an emitted input object its package marks `@oneOf`.
+  pub(crate) fn is_one_of(&self, def: DefId) -> bool {
+    self.disposition(def) == Disposition::Emit(Kind::InputObject { one_of: true })
+  }
+
   /// The Rust type recorded for `def`'s type parameter `index`'s default, if any.
   pub(crate) fn param_default(&self, def: DefId, index: u32) -> Option<&RustType> {
     self.param_defaults.get(&(def, index))
@@ -404,13 +416,9 @@ impl Tables {
 /// The first thing an emitted object, input object or enum needs that no stage recorded: where, and
 /// what. Each stage reports why it records nothing, so what this answers is only told when no error
 /// was reported.
-fn missing(
-  model: &Model,
-  sources: &SourceMap,
-  tables: &Tables,
-) -> Option<(Location, &'static str)> {
+fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
   for id in model.defs() {
-    let Disposition::Emit(kind @ (Kind::Object | Kind::InputObject | Kind::Enum)) =
+    let Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. } | Kind::Enum)) =
       tables.disposition(id)
     else {
       continue;
@@ -442,13 +450,8 @@ fn missing(
         ));
       }
     }
-    let one_of = base::is_one_of(model, sources, def);
-    let members = if kind == Kind::InputObject {
-      def.input_fields()
-    } else {
-      def.fields()
-    };
-    for member in members {
+    let one_of = tables.is_one_of(id);
+    for member in kind.members(def) {
       let at = model.member(member).location();
       let named = if one_of {
         tables.variant_name(member).is_some()
@@ -555,7 +558,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     base::verify(cx, lookups);
     let rust_attrs = RustAttrs::read(cx, lookups);
     // 3. Each definition's disposition.
-    let dispositions = walk::dispositions(model, &self.holders);
+    let dispositions = walk::dispositions(model, cx.sources(), &self.holders);
     // 4. The Rust names, and every namespace's collisions.
     let names = Names::build(cx, &dispositions, &rust_attrs, self.options);
     // 5. The tree: its tier, and the paths between its items.
@@ -565,7 +568,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let facts = Facts::builtin(tree.tier());
     let reprs = Reprs::read(cx, &tree);
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
-    let generics = Generics::build(model, cx.sources(), &dispositions, &reprs, &facts);
+    let generics = Generics::build(model, &dispositions, &reprs, &facts);
+    let members = Members::build(model, &dispositions);
     let mut tables = Box::new(Tables {
       rust_attrs,
       facts,
@@ -574,6 +578,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       names,
       tree,
       generics,
+      members,
       param_defaults: BTreeMap::new(),
       field_types: BTreeMap::new(),
       identity: Identity::empty(),
@@ -588,7 +593,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let mut field_types = BTreeMap::new();
     for id in model.defs() {
       let kind = match tables.disposition(id) {
-        Disposition::Emit(kind @ (Kind::Object | Kind::InputObject)) => kind,
+        Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. })) => kind,
         _ => continue,
       };
       let def = model.def(id);
@@ -604,12 +609,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
           param_defaults.insert((id, param.index()), rust_type);
         }
       }
-      let members = if kind == Kind::InputObject {
-        def.input_fields()
-      } else {
-        def.fields()
-      };
-      for member_id in members {
+      for member_id in kind.members(def) {
         let member = model.member(member_id);
         let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
         if let Some(rust_type) = self
@@ -642,8 +642,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &mut field_types,
     );
     // Well-founded parameter usage across mutually recursive generic `@oneOf` enums.
-    let one_of_used_params =
-      one_of::compute_used_params(model, cx.sources(), &tables.dispositions, &field_types);
+    let one_of_used_params = one_of::compute_used_params(model, &tables.dispositions, &field_types);
     // 9. Enums ordered by declaration because a B-tree collection keys on them.
     let ordered_enums =
       enumeration::ordered_enums(model, &tables.dispositions, &tables.reprs, &tables.generics);
@@ -657,15 +656,15 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let claims = Claims::build(cx, &tables, self.options, &self.reports, self.generator);
     tables.claims = claims;
     tables.ctors = Ctors::build(
-      cx.model(),
-      cx.sources(),
+      model,
       &tables.dispositions,
       &tables.rust_attrs,
+      &tables.members,
       &tables.facts,
       &tables.field_types,
       &tables.claims,
     );
-    if let Some((at, what)) = missing(model, cx.sources(), &tables) {
+    if let Some((at, what)) = missing(model, &tables) {
       self.reports.lose(at, what);
     }
     self.tables = Some(tables);
@@ -717,7 +716,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         Items::new()
       }
       Disposition::Emit(Kind::Object) => generator.object(&mut cx, def),
-      Disposition::Emit(Kind::InputObject) => generator.input_object(&mut cx, def),
+      Disposition::Emit(Kind::InputObject { .. }) => generator.input_object(&mut cx, def),
       Disposition::Emit(Kind::Enum) => generator.enumeration(&mut cx, def),
       Disposition::Emit(Kind::Interface) => generator.interface(&mut cx, def),
       Disposition::Emit(Kind::Union) => generator.union(&mut cx, def),

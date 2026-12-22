@@ -63,16 +63,12 @@ impl Boxes {
     let mut adj: Adjacency = vec![None; def_count];
     for id in model.defs() {
       let kind = match dispositions.get(id.get() as usize).copied() {
-        Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject))) => kind,
+        Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. }))) => kind,
         _ => continue,
       };
       let def = model.def(id);
-      let members = if kind == Kind::InputObject {
-        def.input_fields()
-      } else {
-        def.fields()
-      };
-      let edges = members
+      let edges = kind
+        .members(def)
         .into_iter()
         .map(|member_id| {
           let targets = field_types

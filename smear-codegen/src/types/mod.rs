@@ -10,7 +10,7 @@ use syn::ext::IdentExt;
 use tokora::diagnostic::Location;
 
 use crate::{
-  DiagnosticKind, GenCx, Generator, Position, RustType, base,
+  DiagnosticKind, GenCx, Generator, Position, RustType,
   facts::Facts,
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::{Heap, Tree},
@@ -252,7 +252,7 @@ pub(crate) fn default_rust_type<G: Generator + ?Sized>(
       let expr_id = member.ty()?;
       let expr = model.type_expr(expr_id);
       let owner = model.def(member.owner());
-      let force_non_null = base::is_one_of(model, cx.sources(), owner);
+      let force_non_null = cx.tables().is_one_of(owner.id());
       let ty_id = expr.ty();
 
       if matches!(expr.kind(), TypeExprKind::Unresolved)

@@ -75,19 +75,14 @@ pub(crate) fn ordered_enums(
   // and emitted type parameter defaults (including chained defaults such as `Duo<A = Color, K = A>`
   // where `K` is B-tree-keyed) are not in `Model::instantiations`, so walk them directly.
   for def_id in model.defs() {
-    let Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject))) =
+    let Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. }))) =
       dispositions.get(def_id.get() as usize).copied()
     else {
       continue;
     };
     let def = model.def(def_id);
     let mut stack: Vec<TyId> = Vec::new();
-    let members = if kind == Kind::InputObject {
-      def.input_fields()
-    } else {
-      def.fields()
-    };
-    for member_id in members {
+    for member_id in kind.members(def) {
       let member = model.member(member_id);
       if position_repr(model, member).is_some() {
         continue;

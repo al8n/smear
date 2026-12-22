@@ -70,7 +70,7 @@ impl Identity {
     };
 
     for def_id in model.defs() {
-      let Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject))) =
+      let Some(Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. }))) =
         dispositions.get(def_id.get() as usize).copied()
       else {
         continue;
@@ -111,12 +111,7 @@ impl Identity {
         }
       }
 
-      let members = if kind == Kind::InputObject {
-        def.input_fields()
-      } else {
-        def.fields()
-      };
-      for member_id in members {
+      for member_id in kind.members(def) {
         if let Some(rt) = field_types.get(&member_id) {
           collector.walk_rust_type(rt);
         }

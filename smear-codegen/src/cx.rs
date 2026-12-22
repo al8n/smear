@@ -221,7 +221,7 @@ impl<'w, 'a> GenCx<'w, 'a> {
 
   /// The base's input object, a `@oneOf` one's included.
   pub fn default_input_object<G: Generator + ?Sized>(&mut self, g: &G, def: Def<'_>) -> Items {
-    if crate::base::is_one_of(self.model(), self.sources(), def) {
+    if self.tables.is_one_of(def.id()) {
       return crate::kinds::one_of::default_one_of(self, g, def);
     }
     crate::kinds::object::default_input_object(self, g, def)

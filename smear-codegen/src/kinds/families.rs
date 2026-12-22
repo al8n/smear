@@ -8,7 +8,7 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::{Family, MapRow, SetRow, VariantFamily, VecKey};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Role, RustType, Shape, base,
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Role, RustType, Shape,
   cx::Reports,
   driver::Tables,
   names::methods,
@@ -230,7 +230,6 @@ impl Claims {
     generator: &G,
   ) -> Self {
     let model = cx.model();
-    let sources = cx.sources();
     let mut claims = Self::empty();
 
     for def_id in model.defs() {
@@ -242,10 +241,10 @@ impl Claims {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
           claims.claim_struct(&mut gen_cx, generator, def_id, &members);
         }
-        Disposition::Emit(Kind::InputObject) => {
+        Disposition::Emit(Kind::InputObject { one_of }) => {
           let members: Vec<MemberId> = def.input_fields().into_iter().collect();
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
-          if base::is_one_of(model, sources, def) {
+          if one_of {
             claims.claim_one_of(&mut gen_cx, &members);
           } else {
             claims.claim_struct(&mut gen_cx, generator, def_id, &members);
@@ -287,7 +286,7 @@ impl Claims {
 
     for &member_id in members {
       let member = model.member(member_id);
-      let Some(rust_type) = cx.tables().field_type(member_id).cloned() else {
+      let Some(rust_type) = cx.tables().field_type(member_id) else {
         continue;
       };
       let admits_item = matches!(
@@ -308,7 +307,7 @@ impl Claims {
       } else {
         None
       };
-      let field_plan = plan(&rust_type, singular.as_ref());
+      let field_plan = plan(rust_type, singular.as_ref());
       let stem = methods::field_stem(&ident);
       let singular_str = field_plan.singular().map(|s| s.unraw().to_string());
       planned.push((member_id, stem, singular_str, field_plan));

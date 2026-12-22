@@ -4,7 +4,9 @@
 //! [`Analysis::type_ref_holders`](smear_compiler::graphqlx::Analysis::type_ref_holders), the graph
 //! `typeref-misuse` reads: the generator does not follow the types with rules of its own.
 
-use smear_compiler::graphqlx::{Def, DefId, DefKind, MemberId, Model, Origin};
+use smear_compiler::graphqlx::{Def, DefId, DefKind, IdRange, MemberId, Model, Origin, SourceMap};
+
+use crate::base;
 
 /// What design §4's table makes of one definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +47,10 @@ pub(crate) enum Kind {
   /// `Generator::object`.
   Object,
   /// `Generator::input_object`.
-  InputObject,
+  InputObject {
+    /// Whether its own package marks it `@oneOf`: it is a value enum, and no struct.
+    one_of: bool,
+  },
   /// `Generator::enumeration`.
   Enum,
   /// `Generator::interface`, a marker's included.
@@ -56,19 +61,40 @@ pub(crate) enum Kind {
   Other,
 }
 
+impl Kind {
+  /// The members a definition of this kind declares: an input object's fields, an enum's values,
+  /// and otherwise the fields.
+  pub(crate) fn members(self, def: Def<'_>) -> IdRange<MemberId> {
+    match self {
+      Self::InputObject { .. } => def.input_fields(),
+      Self::Enum => def.enum_values(),
+      Self::Object | Self::Interface | Self::Union | Self::Other => def.fields(),
+    }
+  }
+}
+
 /// Each definition's disposition, by id; `holders` are the input objects that can hold a `TypeRef`
 /// value, in id order, as `Analysis::type_ref_holders` answers them.
-pub(crate) fn dispositions(model: &Model, holders: &[(DefId, MemberId)]) -> Vec<Disposition> {
+pub(crate) fn dispositions(
+  model: &Model,
+  sources: &SourceMap,
+  holders: &[(DefId, MemberId)],
+) -> Vec<Disposition> {
   model
     .defs()
     .into_iter()
-    .map(|id| disposition(model.def(id), holders))
+    .map(|id| disposition(model, sources, model.def(id), holders))
     .collect()
 }
 
 /// What design §4's table makes of `def`, its rows read in order; `holders` are the input objects
 /// that can hold a `TypeRef` value, in id order.
-fn disposition(def: Def<'_>, holders: &[(DefId, MemberId)]) -> Disposition {
+fn disposition(
+  model: &Model,
+  sources: &SourceMap,
+  def: Def<'_>,
+  holders: &[(DefId, MemberId)],
+) -> Disposition {
   match def.origin() {
     // A definition of `core`, `alloc` or `std`, even when a supplied package extends it: a
     // position maps it.
@@ -84,7 +110,9 @@ fn disposition(def: Def<'_>, holders: &[(DefId, MemberId)]) -> Disposition {
   let kind = match def.kind() {
     DefKind::Scalar | DefKind::Directive => return Disposition::NoItem,
     DefKind::Object => Kind::Object,
-    DefKind::InputObject => Kind::InputObject,
+    DefKind::InputObject => Kind::InputObject {
+      one_of: base::is_one_of(model, sources, def),
+    },
     DefKind::Enum => Kind::Enum,
     DefKind::Interface => Kind::Interface,
     DefKind::Union => Kind::Union,

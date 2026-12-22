@@ -5,12 +5,12 @@ use std::{
   rc::Rc,
 };
 
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, Member, MemberId, Model, SourceMap};
+use smear_compiler::graphqlx::{Def, DefId, Diagnostic, Member, MemberId, Model};
 use syn::parse_quote;
 use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantModel, ViewImpl};
 
 use crate::{
-  DiagnosticKind, GenCx, Generator, Item, Items, RustType, base,
+  DiagnosticKind, GenCx, Generator, Item, Items, RustType,
   docs::rustdoc,
   kinds::{
     camel_allow_attr, check_implements, deprecated_attr, has_packvec_key, mutable_key_allow_attr,
@@ -118,7 +118,6 @@ pub(crate) fn default_one_of_field<G: Generator + ?Sized>(
 /// for every parameter, so passing a parameter through a struct counts directly.
 pub(crate) fn compute_used_params(
   model: &Model,
-  sources: &SourceMap,
   dispositions: &[Disposition],
   field_types: &BTreeMap<MemberId, RustType>,
 ) -> BTreeSet<(DefId, u32)> {
@@ -128,11 +127,8 @@ pub(crate) fn compute_used_params(
     .filter(|&def_id| {
       matches!(
         dispositions.get(def_id.get() as usize),
-        Some(Disposition::Emit(Kind::InputObject))
-      ) && {
-        let def = model.def(def_id);
-        def.type_params().next().is_some() && base::is_one_of(model, sources, def)
-      }
+        Some(Disposition::Emit(Kind::InputObject { one_of: true }))
+      ) && model.def(def_id).type_params().next().is_some()
     })
     .collect();
 
