@@ -71,12 +71,16 @@
 //! exactly what an instantiation requires, it requires less. So it can miss a cycle, and only in
 //! a program with type parameters, in two places, each a recorded gap:
 //!
-//! - An alternative that is an open input object type, a field of the OneOf such as `a: Wrap<T>`
-//!   or an argument such as the `Wrap<U>` of `Choice<Wrap<U>>`, is finite under a use's arguments
+//! - An alternative that is an open input object type, a field of the OneOf such as `a: Wrap<T>`,
+//!   an open union's among them, or an argument such as the `Wrap<U>` of `Choice<Wrap<U>>`, is finite under a use's arguments
 //!   as a substitution of them would say. It is judged with the type parameters it names taken as
 //!   finite instead, which requires no more than any substitution of them would. With
 //!   `input Hard<T> { h: T! }` and `input Choice<T> @oneOf { a: Hard<T> }`,
-//!   `input A { c: Choice<A>! }` is a cycle that is not reported.
+//!   `input A { c: Choice<A>! }` is a cycle that is not reported. A member of a generic union is
+//!   judged so too where an input object stands over the type parameter:
+//!   `input Wrap<T> { v: T! }  union U<T> = Wrap<T>  input A { u: U<A>! }`, and between two unions,
+//!   `union V<T> = T  input R<T> { v: V<T>! }  union U<T> = R<T>  input A { u: U<A>! }`, are not
+//!   reported. A union among a union's members is no gap: `union U<T> = V<T>` is of what `V<T>` is.
 //! - An input object keeps at most twice as many groups as it has type parameters, and two more,
 //!   naming at most as many slots together, so that an instantiation costs a bounded number of
 //!   steps for each argument: the monotone condition its arguments must meet can need
@@ -112,8 +116,8 @@ use super::one_of;
 /// contribution has its `has_errors()` set: a phase already refused something in it.
 ///
 /// It costs, once per walk: one look at each input object's applications, to tell a OneOf; one
-/// pass over each input object's fields and each union's members; each open input object type their complete types hold
-/// read once, its arguments once, whichever fields hold it, and a closed one passed over at once;
+/// pass over each input object's fields, and a fixed number over each union's members, with the
+/// arguments of the open unions among them; each open input object type their complete types hold read once, its arguments once, whichever fields hold it, and a closed one passed over at once;
 /// a group made at most once for each open type held, passed on once through each open type held
 /// of its input object, an input object keeping groups naming at most twice its type parameters
 /// and two more; one node for each input object and union and for each instantiation a link requires, each
@@ -334,11 +338,13 @@ struct Alternatives {
   /// of another kind than an input object, or one that did not resolve.
   leaf: bool,
   /// The indices of its type parameters its fields are typed by, bare, in order and each once:
-  /// each an alternative whose finiteness is its argument's.
+  /// each an alternative whose finiteness is its argument's. A union's are those that stand among
+  /// its members through the unions among them too.
   params: Vec<u32>,
   /// Whether one of its fields is an input object type: a closed one an alternative as it is, an
   /// open one, whose finiteness under a use's arguments only a substitution would say, with the
-  /// OneOf's type parameters taken as finite.
+  /// OneOf's type parameters taken as finite; but an open union among a union's members, whose own
+  /// members are the union's.
   fields: bool,
 }
 
@@ -353,13 +359,85 @@ fn alternatives_of(model: &Model, input: DefId) -> Alternatives {
   for ty in types {
     match model.ty(ty).kind() {
       TyKind::Param(TypeParamRef { def, index }) if def == input => alternatives.params.push(index),
-      TyKind::Named(NamedTy { def, .. }) if is_holder(model, def) => alternatives.fields = true,
+      TyKind::Named(NamedTy { def, .. }) if is_holder(model, def) => {
+        alternatives.fields = true;
+        if let Some(through) = Through::of(model, input, ty) {
+          alternatives.leaf |= through.leaf;
+          alternatives.params.extend(through.params);
+        }
+      }
       _ => alternatives.leaf = true,
     }
   }
   alternatives.params.sort_unstable();
   alternatives.params.dedup();
   alternatives
+}
+
+/// What a union among the members of a union gives it: an open type, `V<T>` in
+/// `union U<T> = V<T>`, whose arguments at the type parameters that stand among its own members are
+/// members of the union that holds it, as if they were written there, and one of those that is an
+/// open union's type is taken apart too. What else each such union is of is the same under all
+/// arguments, and is its own to say: [`Part::OneOf`] of it.
+#[derive(Default)]
+struct Through {
+  /// The unions.
+  unions: Vec<DefId>,
+  /// Whether one of those arguments is a type a finite value always satisfies, or one of which
+  /// nothing is known.
+  leaf: bool,
+  /// The indices of those that are bare type parameters of the union that holds it.
+  params: Vec<u32>,
+  /// Those that are input objects' or closed unions' types, an open one with the type parameters it
+  /// names taken as finite.
+  types: Vec<TyId>,
+}
+
+impl Through {
+  /// What `ty`, an alternative of the choice `holder` of `model`, gives it as a union: `None` for a
+  /// closed type, one that is no union's, and a field of a OneOf.
+  fn of(model: &Model, holder: DefId, ty: TyId) -> Option<Self> {
+    if !is_union(model, holder) || !is_open_union(model, ty) {
+      return None;
+    }
+    let facts = model.unions();
+    let mut through = Self::default();
+    let mut read: BTreeSet<TyId> = BTreeSet::new();
+    let mut stack: Vec<TyId> = vec![ty];
+    while let Some(ty) = stack.pop() {
+      let TyKind::Named(NamedTy { def: union, args }) = model.ty(ty).kind() else {
+        continue;
+      };
+      if !read.insert(ty) {
+        continue;
+      }
+      through.unions.push(union);
+      for (index, &argument) in args.iter().enumerate() {
+        if !facts.stands(union, dense(index)) {
+          continue;
+        }
+        match model.ty(argument).kind() {
+          TyKind::Param(TypeParamRef { def, index }) if def == holder => through.params.push(index),
+          TyKind::Named(NamedTy { def, .. }) if is_holder(model, def) => {
+            if is_open_union(model, argument) {
+              stack.push(argument);
+            } else {
+              through.types.push(argument);
+            }
+          }
+          _ => through.leaf = true,
+        }
+      }
+    }
+    Some(through)
+  }
+}
+
+/// Whether `ty`, of `model`, is a union's that names a type parameter.
+fn is_open_union(model: &Model, ty: TyId) -> bool {
+  let view = model.ty(ty);
+  !view.is_closed()
+    && matches!(view.kind(), TyKind::Named(NamedTy { def, .. }) if is_union(model, def))
 }
 
 /// An alternative of a group other than the arguments at its slots, judged without them.
@@ -1106,7 +1184,8 @@ enum Part {
   Group(u32),
   /// The OneOf's fields of an input object type: a closed one as it is, and an open one, with the
   /// OneOf's type parameters taken as finite, which requires less than any substitution of them
-  /// would.
+  /// would. A union's members but its own type parameters, whose arguments are asked beside it: an
+  /// open union among them as [`Through`] says, and one a finite value always satisfies.
   OneOf(DefId),
 }
 
@@ -1290,18 +1369,47 @@ impl Requirements<'_> {
         }
       }
       Part::OneOf(def) => {
-        for ty in alternative_types(model, def) {
-          if let TyKind::Named(NamedTy { def: inner, .. }) = model.ty(ty).kind()
-            && is_holder(model, inner)
-            && let Some(target) = self.requirement(ty)
-          {
-            self.edges.push(Edge {
-              from: node,
-              to: target,
-              passes: passes_of(model, def),
-              link: None,
-            });
+        let union = is_union(model, def);
+        let passes = passes_of(model, def);
+        let types = alternative_types(model, def);
+        let mut ends = union && types.is_empty();
+        let mut targets: Vec<u32> = Vec::new();
+        for ty in types {
+          match model.ty(ty).kind() {
+            TyKind::Named(NamedTy { def: inner, .. }) if is_holder(model, inner) => {
+              if let Some(through) = Through::of(model, def, ty) {
+                // A type parameter that does not stand is asked by nobody.
+                ends |= through.leaf
+                  || through
+                    .params
+                    .iter()
+                    .any(|&index: &u32| !model.unions().stands(def, index));
+                for inner in through.unions {
+                  targets.push(self.part(Part::OneOf(inner)));
+                }
+                for argument in through.types {
+                  targets.extend(self.requirement(argument));
+                }
+              } else {
+                targets.extend(self.requirement(ty));
+              }
+            }
+            // One that stands is asked by its argument, wherever the union is.
+            TyKind::Param(TypeParamRef { def: of, index })
+              if of == def && model.unions().stands(def, index) => {}
+            _ => ends |= union,
           }
+        }
+        for to in targets {
+          self.edges.push(Edge {
+            from: node,
+            to,
+            passes,
+            link: None,
+          });
+        }
+        if ends {
+          self.set_ready(node);
         }
       }
     }

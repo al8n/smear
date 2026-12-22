@@ -665,6 +665,41 @@ fn a_union_ends_when_one_of_its_members_does() {
       "{text}: {codes:?}"
     );
   }
+  // A union among a union's members gives it its own, whatever it is given.
+  let unions = "union V<T> = T\nunion Two<X, Y> = X | Y\nunion End<T> = T | i32\n";
+  for (union, sound) in [
+    ("union U<T> = V<T>", false),
+    ("union U<T> = W<T>\nunion W<T> = V<T>", false),
+    ("union U<T> = V<V<T>>", false),
+    ("union U<T> = Two<T, T>", false),
+    ("union U<T> = Two<T, A>", false),
+    ("union U<T> = Two<T, B>\ninput B { a: A! }", false),
+    ("union U<T> = Two<T, i32>", true),
+    ("union U<T> = Two<T, [T]>", true),
+    ("union U<T> = Two<T, B>\ninput B { x: i32! }", true),
+    ("union U<T> = End<T>", true),
+    ("union U<T> = V<T> | string", true),
+    ("union U<T> = V<[T]>", true),
+  ] {
+    let text = format!("type Query {{ ok: Int }}\ninput A {{ u: U<A>! }}\n{unions}{union}\n");
+    let codes = codes(&analyze_text(&text));
+    if sound {
+      assert_eq!(codes, Vec::<&str>::new(), "{text}");
+    } else {
+      assert!(
+        !codes.is_empty() && codes.iter().all(|&code: &&str| code == NON_NULL),
+        "{text}: {codes:?}"
+      );
+    }
+  }
+  // Through an input object that holds the union for its own type parameter.
+  assert_eq!(
+    codes(&analyze_text(
+      "type Query { ok: Int }\nunion V<T> = T\nunion U<T> = V<T>\ninput R<T> { u: U<T>! }\n\
+       input A { r: R<A>! }\n"
+    )),
+    [NON_NULL]
+  );
   // A union that contains itself is refused as it is, and by nothing else.
   assert_eq!(
     codes(&analyze_text(
