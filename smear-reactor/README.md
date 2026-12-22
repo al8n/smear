@@ -93,8 +93,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-An application that names `smear` beside this crate turns on `smear`'s `proto` and `bytes_1`
-features. The README of `graphql-http-proto` says why.
+An application that names `smear` beside this crate turns on `smear`'s feature `http`. The README of
+`graphql-http-proto` says why.
 
 ## Uploads
 

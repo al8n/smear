@@ -203,7 +203,7 @@ jobs:
         # Eight cells, one per remaining feature, and a feature added to the manifest later joins
         # them without anyone editing this file.
         cargo hack build -p smear --each-feature --features parser,alloc \
-          --exclude-features rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,analysis,default,std,bytes,bstr,hipstr,packvec \
+          --exclude-features rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,http,analysis,default,std,bytes,bstr,hipstr,packvec \
           --exclude-no-default-features --exclude-all-features
         # Pass 3b — the same lesson for `smear-compiler`, which is one crate where it was four, as
         # `ci/hack.sh` has it and for its reasons. A single-crate `--each-feature` builds each
@@ -223,7 +223,7 @@ jobs:
         # as `ci/hack.sh` has it and for its reasons. `rowan_0_17` and `lossless-coverage` are NOT
         # excluded: theirs are the rows that build the tower on its own, with only the tier it needs.
         cargo hack build --each-feature --features std --ignore-unknown-features \
-          --exclude-features default,bytes,bstr,hipstr,packvec,rowan,graphql,graphqlx,parser,validator,proto,introspection,analysis,materialized-numbers,test-support \
+          --exclude-features default,bytes,bstr,hipstr,packvec,rowan,graphql,graphqlx,parser,validator,proto,http,introspection,analysis,materialized-numbers,test-support \
           --exclude-no-default-features --exclude-all-features
 
   test:

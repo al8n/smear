@@ -116,6 +116,7 @@ import sys
 before = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines(keepends=True)
 after = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines(keepends=True)
 expected = {
+  "graphql-http-proto",
   "graphql-proto",
   "smear",
   "smear-compiler",

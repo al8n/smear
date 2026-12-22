@@ -753,8 +753,8 @@ jobs:
           cargo build -p smear --no-default-features
           --features alloc,graphql,graphqlx,parser,validator,proto,introspection,analysis,serde,materialized-numbers,test-support,bstr_1,packvec_0_1,bytes_1,hipstr_0_8
           --target thumbv7em-none-eabihf
-      # The server machine's alloc tier, which is the same claim for a crate that is not under
-      # `smear`: it embeds fulmar's protocol cores, and `fulmar/alloc` is what gives them a heap.
+      # The server machine's alloc tier, which is the same claim for the crate behind `smear`'s
+      # `http`, on its own: it embeds fulmar's protocol cores, and `fulmar/alloc` is what gives them a heap.
       # The std-leak check is the one above over `-p graphql-http-proto`: no package in the graph
       # has `std` on, and the control sees `std` when it is asked for. Each graph is captured
       # before it is searched, so a failing `cargo tree` stops the step rather than reading as
@@ -852,7 +852,7 @@ jobs:
         # tier, an empty capability or a forward to a dependency — so pass 2 already builds each of
         # them in the only combination the old single-crate run gave them.
         #
-        # `rowan_0_17`, `lossless-coverage`, `validator`, `introspection`, `proto` and
+        # `rowan_0_17`, `lossless-coverage`, `validator`, `introspection`, `proto`, `http` and
         # `analysis` are excluded because they already imply `parser`, so their pass-2 cells ARE
         # pairs; `default`, `std` and `--all-features` are excluded because the `std` tier is pass
         # 1's and pass 4's, and `--no-default-features` because `parser,alloc` is already pass 2's
@@ -864,7 +864,7 @@ jobs:
         # Eight cells, one per remaining feature, and a feature added to the manifest later joins
         # them without anyone editing this file.
         cargo hack build -p smear --each-feature --features parser,alloc \
-          --exclude-features rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,analysis,default,std,bytes,bstr,hipstr,packvec \
+          --exclude-features rowan,rowan_0_17,lossless-coverage,validator,introspection,proto,http,analysis,default,std,bytes,bstr,hipstr,packvec \
           --exclude-no-default-features --exclude-all-features
         # Pass 3b — the same lesson for `smear-compiler`, which is one crate where it was four, as
         # `ci/hack.sh` has it and for its reasons. A single-crate `--each-feature` builds each
@@ -884,7 +884,7 @@ jobs:
         # as `ci/hack.sh` has it and for its reasons. `rowan_0_17` and `lossless-coverage` are NOT
         # excluded: theirs are the rows that build the tower on its own, with only the tier it needs.
         cargo hack build --each-feature --features std --ignore-unknown-features \
-          --exclude-features default,bytes,bstr,hipstr,packvec,rowan,graphql,graphqlx,parser,validator,proto,introspection,analysis,materialized-numbers,test-support \
+          --exclude-features default,bytes,bstr,hipstr,packvec,rowan,graphql,graphqlx,parser,validator,proto,http,introspection,analysis,materialized-numbers,test-support \
           --exclude-no-default-features --exclude-all-features
         # Pass 5 — the six criterion benches, which NOTHING ELSE IN CI COMPILES.
         #

@@ -3,10 +3,9 @@
 The GraphQL server as one Sans-I/O state machine per connection: GraphQL over HTTP, SSE,
 graphql-transport-ws, multipart uploads and downloads, built over fulmar's protocol cores and
 `graphql-proto`'s executor. It owns no I/O, no clock and no randomness. This crate is not published
-(`publish = false`) until the owner decides to publish the machine, and until the `smear` facade
-mounts it, an application that names `smear` beside it turns on `smear`'s `proto` and `bytes_1`
-features: the machine turns on member features that the facade's feature fence pairs with those
-two, and without them the fence refuses the graph.
+(`publish = false`) until the owner decides to publish the machine. The `smear` facade mounts it as
+`smear::http`, behind its feature `http`. An application that names both turns that on, with the same
+tiers and capabilities on each side: the facade refuses a graph in which the two disagree.
 
 What is here so far is a `Connection` that serves GraphQL over HTTP, with JSON results and as
 server-sent events, for requests in JSON and in multipart forms. It stands for one socket: the

@@ -1,8 +1,7 @@
 [package]
 name = "graphql-http-proto"
-# Not published until the owner decides to publish the machine (Q3a, 2026-12-17). The facade task
-# that mounts it as `smear::http` lifts this together with the entry in `ci/downstream_pairs.py`'s
-# `UNMOUNTED`.
+# Not published until the owner decides to publish the machine. `smear` mounts it as `smear::http`,
+# so while this stands `smear` cannot be published either.
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -12,6 +11,8 @@ homepage.workspace = true
 license.workspace = true
 description = "The GraphQL server machine, Sans-I/O: one state machine per connection for GraphQL over HTTP, SSE, graphql-transport-ws, multipart uploads and downloads."
 readme = "README.md"
+keywords = ["graphql", "server", "sans-io", "http", "websocket"]
+categories = ["network-programming", "web-programming", "no-std"]
 
 [dependencies]
 # The members the machine uses, never the facade `smear`: the facade will mount the machine, and
@@ -73,3 +74,7 @@ required-features = ["std"]
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

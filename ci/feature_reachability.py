@@ -83,8 +83,8 @@ located is exactly how this gate would become the thing it exists to catch.
 # The fifth check: a member `smear` does not mount
 
 The first check holds every member to the umbrella, and a member that the umbrella does not mount
-has no way out of it: `smear` does not depend on `graphql-http-proto`, so it forwards none of that
-crate's features, and it may not depend on it until the crate is published. The way out is
+has no way out of it: `smear` does not depend on `smear-reactor`, so it forwards none of that crate's
+features, and it never will, because they choose a runtime. The way out is
 `UNMOUNTED` in `ci/downstream_pairs.py`, a third kind of member beside the mounted and the
 featureless, and it is checked both ways. `check` skips an unmounted member's features, and
 `check_unmounted` refuses three kinds of entry: one for a member `smear` depends on, directly or
