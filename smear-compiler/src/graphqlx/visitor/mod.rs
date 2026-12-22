@@ -10,6 +10,7 @@ mod walk;
 pub(crate) use walk::drive;
 
 use derive_more::IsVariant;
+use tokora::diagnostic::Location;
 
 use super::{
   analysis::Analysis,
