@@ -5,8 +5,8 @@ and over WebSockets. The protocols are `graphql-http-proto`'s, a state machine t
 This crate joins it to sockets, through `agnostic-net` and `agnostic-lite`. It is not published
 (`publish = false`) until the owner decides to publish it.
 
-Files are not served yet: a download is answered 500, and a resolver has no way to the octets of an
-upload.
+A request can bring files, which resolvers read as streams. Files are not served yet: a download is
+answered 500.
 
 ## An application
 
@@ -21,7 +21,7 @@ use agnostic_net::{TcpListener as _, tokio::TcpListener};
 use smear_reactor::{
   Answer, AsyncHandler, AuthInput, Authorized, BoxFuture, Bytes, ConnectionId, Denial, FieldCx,
   FieldError, FieldRequest, Options, Owned, RequestContext, Server, SourceAnswer, SourceField,
-  Ticket,
+  Ticket, Uploads,
   graphql_http_proto::{ClassConfig, SchemaSet},
   shutdown,
 };
@@ -32,8 +32,9 @@ use crate::shop::{Shop, ShopSpace, ShopValue, User, schema};
 struct Handler;
 
 impl AsyncHandler<Shop> for Handler {
-  fn begin(&self, _: &RequestContext<Shop>) -> (ShopSpace, ShopValue) {
-    (ShopSpace::new(), ShopValue::Root)
+  fn begin(&self, _: &RequestContext<Shop>, uploads: &Uploads) -> (ShopSpace, ShopValue) {
+    // Its `custom_scalar` turns the number of an upload into the file, by `uploads.get(number)`.
+    (ShopSpace::with(uploads.clone()), ShopValue::Root)
   }
 
   fn field(
@@ -95,6 +96,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 An application that names `smear` beside this crate turns on `smear`'s `proto` and `bytes_1`
 features. The README of `graphql-http-proto` says why.
 
+## Uploads
+
+`UploadHandle::attach` gives the one reader of a file, a `Stream` of its octets. They come from the
+client as fast as they are asked for. A file that nobody asks for within the machine's
+`upload_wait_spool`, a second by default, is stored in the server's own directory, and its reader
+cannot tell. So resolvers may read files in any order, or leave them. A mutation whose client is
+gone still reads the files that had come whole.
+
+The name of a file is the client's word. Never use it as a path.
+
 ## What it holds to
 
 - What a late loop finds in a socket is told to the machine before anything else, so a request that
@@ -112,21 +123,40 @@ features. The README of `graphql-http-proto` says why.
 | `with_max_connections_per_address` | 256 |
 | `with_max_refusing` | 64 |
 | `with_refusing_timeout` | 2 s |
+| `with_spool_total` | 16 GiB |
+| `with_spool_share` | 4 GiB |
+| `with_spool_dir` | the system's temporary directory |
 
 A client over the first two is answered 503, and one over the third is closed without an answer.
-`with_machine` takes the options of each connection, its timeouts and the sizes it reads.
+
+The two sizes are how much of the disk uploads may take, in total and for all principals with one
+`share_key`. `with_machine` takes the options of each connection, its timeouts and the sizes it
+reads.
 
 ## For an operator
 
 - **Addresses.** Behind a proxy every client has the proxy's address, so raise
   `max_connections_per_address` there. An IPv6 client is counted by the first 64 bits of its
   address.
-- **Descriptors.** Raise the process's limit of descriptors above `max_connections`. When the limit
-  is reached the server accepts nothing until a connection ends. It tells the application so, with
-  `ServerEvent::AcceptFailed`, and tries again every second.
+- **Descriptors.** Raise the process's limit of descriptors above twice `max_connections`: a
+  connection can have its socket and one file that it stores, and each reader of a stored file has
+  that one open while it reads. When the limit is reached the server accepts nothing until a
+  connection ends. It tells the application so, with `ServerEvent::AcceptFailed`, and tries again
+  every second.
 - **Stopping.** `ShutdownTrigger::trigger` closes the listener at once and gives what runs a grace.
   A trigger that is dropped stops nothing. A `serve` that is dropped closes the listener, and its
   connections run on to their own ends.
+- **`serve` returns once every file is let go of.** A reader in the middle of a stored file holds
+  it, so an application that keeps readers beyond their operations keeps `serve` too.
+- **The disk.** The directory is `smear-spool-<process>-<time>-<digits>`, and is gone when `serve`
+  returns. A process that is killed leaves it, with up to `spool_total` in it. Linux deletes such a
+  thing from `/tmp` where `systemd-tmpfiles` runs, macOS cleans its temporary directories by itself,
+  and Windows does so only where Storage Sense is on. Nothing here cleans up behind an earlier
+  process. A temporary directory in memory (`tmpfs`) stores uploads in memory.
+- **Who may read it.** On Unix the directory has the mode 0700 and each file 0600. Elsewhere they
+  have what `spool_dir` gives them, so choose one that is the server's own. The octets are not
+  encrypted.
+- **Without uploads** (`max_uploads` at 0 in the machine's options) there is no directory.
 - **Execution has no deadline of its own.** A resolver that never answers holds its connection, and
   its place under the limits, for as long as the client stays. Once the client has closed its side
   alone, an operation over HTTP has `abandoned_timeout`, 30 s. Once the client is gone everything
