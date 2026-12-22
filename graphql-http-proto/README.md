@@ -8,10 +8,11 @@ mounts it, an application that names `smear` beside it turns on `smear`'s `proto
 features: the machine turns on member features that the facade's feature fence pairs with those
 two, and without them the fence refuses the graph.
 
-What is here so far is a `Connection` that serves GraphQL over HTTP with JSON results. It stands for
-one socket: the driver reports octets and times to it, and it says what to write, when to wake it and
-when to close. Each request is a question to the application first, which answers with a principal.
-Its content is read only then, and its operation runs under that principal.
+What is here so far is a `Connection` that serves GraphQL over HTTP, with JSON results and as
+server-sent events. It stands for one socket: the driver reports octets and times to it, and it says
+what to write, when to wake it and when to close. Each request is a question to the application
+first, which answers with a principal. Its content is read only then, and its operation runs under
+that principal.
 
 ## Principals and classes
 

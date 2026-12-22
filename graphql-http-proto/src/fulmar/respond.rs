@@ -23,7 +23,6 @@ pub(crate) struct Fields<'a>(pub(crate) &'a [(&'a str, &'a [u8])]);
 
 /// Outbound response body framing plan.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "every body written so far is counted")]
 pub(crate) enum Plan {
   Empty,
   Counted(u64),
@@ -147,15 +146,21 @@ pub(crate) fn error_head(
   })
 }
 
-/// Queues body octets, framed as the response's plan requires.
+/// Queues the octets of `parts` as one piece of the body, framed as the response's plan requires.
 ///
 /// The octets go out between the prefix and the suffix of [`framing`], which are the bytes
 /// `send_body` writes around them. So they are copied once, into space that was never zeroed.
-pub(crate) fn body(c: &mut H1, data: &[u8], tx: &mut TxQueue) -> Result<(), RespondError> {
-  let n = u64::try_from(data.len())
-    .map_err(|_| RespondError::InvalidState("response body length overflow"))?;
+pub(crate) fn body(c: &mut H1, parts: &[&[u8]], tx: &mut TxQueue) -> Result<(), RespondError> {
+  let n = parts
+    .iter()
+    .try_fold(0_u64, |n, part| {
+      n.checked_add(u64::try_from(part.len()).ok()?)
+    })
+    .ok_or(RespondError::InvalidState("response body length overflow"))?;
   let Framing { suffix } = framing(c, n, tx)?;
-  tx.push_run_with_room(data, suffix.len());
+  for part in parts {
+    tx.push_run_with_room(part, suffix.len());
+  }
   tx.push_run(suffix);
   Ok(())
 }

@@ -8,7 +8,7 @@ use crate::{
   ResponseMedia,
   connection::transmit::TxQueue,
   fulmar::respond::{self, Fields, H1, Plan, RespondError},
-  http::{date::imf_fixdate, origin::Cors, route::Route},
+  http::{date::imf_fixdate, negotiate::Media, origin::Cors, route::Route},
 };
 
 /// A status code and its reason phrase.
@@ -61,7 +61,7 @@ pub(crate) struct Field<'a> {
 pub(crate) type FieldList<'f> = Vec<(&'f str, &'f [u8])>;
 
 /// The most fields a response states: `Date`, one of its own, the type and the length of its body,
-/// `Vary`, five of CORS and `Connection`.
+/// `Vary`, five of CORS and `Connection`. A stream has `Cache-Control` and no field of its own.
 const FIELDS_MAX: usize = 11;
 
 /// What every final response to a request states, whatever it answers. Decided once, from the
@@ -76,9 +76,17 @@ pub(crate) struct ReplyHead {
 
 /// The body of a response.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Body<'a> {
-  pub(crate) media: ResponseMedia,
-  pub(crate) octets: &'a [u8],
+pub(crate) enum Body<'a> {
+  /// All of it, whose length is stated.
+  Whole {
+    media: ResponseMedia,
+    octets: &'a [u8],
+  },
+  /// An event stream, of which the head is written here and nothing else.
+  Stream {
+    /// Whether the client knows chunks. The stream to one that does not ends with the connection.
+    chunked: bool,
+  },
 }
 
 /// One final response, beside what its [`ReplyHead`] states.
@@ -119,8 +127,14 @@ impl Answer<'_> {
 pub(crate) enum Outcome {
   /// The request is no GraphQL request.
   NotWellFormed,
-  /// The request is one, and no operation of it runs over this transport.
-  Refused,
+  /// Its document has a syntax error, or is over its limit.
+  Unparsed,
+  /// Its document is not valid, or its operation costs too much.
+  Invalid,
+  /// It names no operation that runs over this transport.
+  NoOperation,
+  /// Its variables are not of the types the operation declares.
+  BadVariables,
   /// The operation ran, whether or not it met errors.
   Result,
   /// The request is a mutation, and a GET is safe (RFC 9110 §9.2.1).
@@ -135,19 +149,37 @@ pub(crate) struct Cell {
   pub(crate) status: Status,
   pub(crate) field: Option<Field<'static>>,
   /// `None` for a response without a body.
-  pub(crate) media: Option<ResponseMedia>,
+  pub(crate) media: Option<Media>,
 }
 
-/// The status and the media type of `outcome` for a client that is answered in `media`: the mapping
-/// of graphql-http 1.23.3 (`src/handler.ts`, and `src/audits/server.ts` for variables that do not
-/// coerce).
-pub(crate) const fn of_outcome(outcome: Outcome, media: ResponseMedia) -> Cell {
+/// The status and the media type of `outcome` for a client that is answered in `media`.
+///
+/// For JSON it is the mapping of graphql-http 1.23.3 (`src/handler.ts`, and `src/audits/server.ts`
+/// for variables that do not coerce). For an event stream it is graphql-sse's (`src/handler.ts`),
+/// which streams what it finds wrong once the operation is chosen, and what validation finds only
+/// to a client that reads nothing but a stream.
+pub(crate) const fn of_outcome(outcome: Outcome, media: Media) -> Cell {
+  let json = Some(Media::Json(ResponseMedia::Json));
   let (status, field, media) = match outcome {
-    Outcome::NotWellFormed => (Status::BAD_REQUEST, None, Some(ResponseMedia::Json)),
-    Outcome::Refused => match media {
-      ResponseMedia::GraphqlResponseJson => (Status::BAD_REQUEST, None, Some(media)),
-      ResponseMedia::Json => (Status::OK, None, Some(media)),
-    },
+    Outcome::NotWellFormed => (Status::BAD_REQUEST, None, json),
+    Outcome::Unparsed | Outcome::Invalid | Outcome::NoOperation | Outcome::BadVariables => {
+      match media {
+        Media::Json(ResponseMedia::GraphqlResponseJson) => (Status::BAD_REQUEST, None, Some(media)),
+        Media::Json(ResponseMedia::Json) => (Status::OK, None, Some(media)),
+        Media::EventStream { exact } => {
+          let streams = match outcome {
+            Outcome::BadVariables => true,
+            Outcome::Invalid => exact,
+            _ => false,
+          };
+          if streams {
+            (Status::OK, None, Some(media))
+          } else {
+            (Status::BAD_REQUEST, None, json)
+          }
+        }
+      }
+    }
     Outcome::Result => (Status::OK, None, Some(media)),
     Outcome::MutationOverGet => (
       Status::METHOD_NOT_ALLOWED,
@@ -155,7 +187,7 @@ pub(crate) const fn of_outcome(outcome: Outcome, media: ResponseMedia) -> Cell {
         name: "Allow",
         value: b"POST",
       }),
-      Some(ResponseMedia::Json),
+      json,
     ),
     Outcome::Unanswerable => (Status::INTERNAL_SERVER_ERROR, None, None),
   };
@@ -201,8 +233,8 @@ pub(crate) fn write(
 ) -> Result<(), RespondError> {
   let date = imf_fixdate(unix);
   let octets: &[u8] = match answer.body {
-    Some(body) => body.octets,
-    None => &[],
+    Some(Body::Whole { octets, .. }) => octets,
+    Some(Body::Stream { .. }) | None => &[],
   };
   let length = octets.len().to_string();
   let mut fields: FieldList<'_> = Vec::with_capacity(FIELDS_MAX);
@@ -212,13 +244,30 @@ pub(crate) fn write(
   if let Some(field) = answer.field {
     fields.push((field.name, field.value));
   }
-  if let Some(body) = answer.body {
-    fields.push(("Content-Type", content_type(body.media)));
-  }
-  // RFC 9110 §8.6: a 204 states no length.
-  if answer.status != Status::NO_CONTENT {
-    fields.push(("Content-Length", length.as_bytes()));
-  }
+  let plan = match answer.body {
+    Some(Body::Whole { media, .. }) => {
+      fields.push(("Content-Type", content_type(media)));
+      fields.push(("Content-Length", length.as_bytes()));
+      Plan::Counted(u64::try_from(octets.len()).unwrap_or(u64::MAX))
+    }
+    Some(Body::Stream { chunked }) => {
+      fields.push(("Content-Type", b"text/event-stream; charset=utf-8"));
+      fields.push(("Cache-Control", b"no-cache"));
+      if chunked {
+        fields.push(("Transfer-Encoding", b"chunked"));
+        Plan::Chunked
+      } else {
+        Plan::CloseDelimited
+      }
+    }
+    None => {
+      // RFC 9110 §8.6: a 204 states no length.
+      if answer.status != Status::NO_CONTENT {
+        fields.push(("Content-Length", length.as_bytes()));
+      }
+      Plan::Empty
+    }
+  };
   if let Some(vary) = head.vary {
     fields.push(("Vary", vary.as_bytes()));
   }
@@ -228,11 +277,6 @@ pub(crate) fn write(
   if close {
     fields.push(("Connection", b"close"));
   }
-  let plan = if answer.body.is_some() {
-    Plan::Counted(u64::try_from(octets.len()).unwrap_or(u64::MAX))
-  } else {
-    Plan::Empty
-  };
   respond::head(
     h1,
     answer.status.code,
@@ -241,8 +285,8 @@ pub(crate) fn write(
     plan,
     tx,
   )?;
-  if answer.body.is_some() {
-    respond::body(h1, octets, tx)?;
+  if matches!(answer.body, Some(Body::Whole { .. })) {
+    respond::body(h1, &[octets], tx)?;
     respond::finish(h1, tx)?;
   }
   Ok(())

@@ -16,6 +16,7 @@ use crate::{
     decode::NotWellFormed,
     encode::{Written, message},
     exchange::{Running, Stage},
+    negotiate::Media,
     status::{Answer, Body, Outcome, of_outcome},
   },
   request::Decoded,
@@ -31,8 +32,22 @@ pub(crate) struct Note {
 /// What the session offered, once it is written.
 struct Offered {
   op: OpId,
-  /// `None` for an output that carries no result.
-  written: Option<Written>,
+  output: Offer,
+}
+
+/// One output of an operation, whose result is in the scratch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Offer {
+  /// A result. More may follow.
+  Next(Written),
+  /// There are no more results. The operation has ended.
+  Complete,
+  /// The operation's source failed, with these errors. The operation has ended.
+  Failed {
+    written: Written,
+    /// Whether the source had opened before it failed.
+    opened: bool,
+  },
 }
 
 impl<A: App> Connection<A> {
@@ -55,10 +70,12 @@ impl<A: App> Connection<A> {
     let Some(exchange) = &mut self.http.exchange else {
       return;
     };
-    let transport = if exchange.head.method() == "POST" {
-      Transport::PostJson
-    } else {
-      Transport::GetJson
+    let streams = matches!(exchange.media, Media::EventStream { .. });
+    let transport = match (exchange.head.method() == "POST", streams) {
+      (true, false) => Transport::PostJson,
+      (false, false) => Transport::GetJson,
+      (true, true) => Transport::PostSse,
+      (false, true) => Transport::GetSse,
     };
     let source = request.query.clone();
     // HTTP runs one operation at a time, and the one before was ended with its exchange. So there
@@ -87,9 +104,8 @@ impl<A: App> Connection<A> {
           source,
         };
       }
-      Err(PrepareRefused::Parse(errors) | PrepareRefused::Validate(errors)) => {
-        self.refuse(&errors, &source);
-      }
+      Err(PrepareRefused::Parse(errors)) => self.refuse(Outcome::Unparsed, &errors, &source),
+      Err(PrepareRefused::Validate(errors)) => self.refuse(Outcome::Invalid, &errors, &source),
       Err(PrepareRefused::NotReserved) => self.defect(),
     }
   }
@@ -126,6 +142,9 @@ impl<A: App> Connection<A> {
           bound,
           run: Running { op, kind, source },
         };
+        if matches!(exchange.media, Media::EventStream { .. }) {
+          self.open_stream();
+        }
         return;
       }
       Err(OpenRefused::Expired) => {
@@ -138,16 +157,16 @@ impl<A: App> Connection<A> {
       Err(OpenRefused::BySession(refusal)) => refusal,
     };
     match refusal {
-      OpenRefusal::Request(errors) | OpenRefusal::Variables(errors) | OpenRefusal::Cost(errors) => {
-        self.refuse(&errors, &source);
-      }
+      OpenRefusal::Request(errors) => self.refuse(Outcome::NoOperation, &errors, &source),
+      OpenRefusal::Variables(errors) => self.refuse(Outcome::BadVariables, &errors, &source),
+      OpenRefusal::Cost(errors) => self.refuse(Outcome::Invalid, &errors, &source),
       OpenRefusal::KindNotAllowed(OperationKind::Mutation) => self.deliver(
         Outcome::MutationOverGet,
         &message("Cannot perform mutations over GET"),
         EndReason::Closed,
       ),
       OpenRefusal::KindNotAllowed(OperationKind::Subscription) => self.deliver(
-        Outcome::Refused,
+        Outcome::NoOperation,
         &message("a subscription needs an event stream or a WebSocket"),
         EndReason::Closed,
       ),
@@ -159,53 +178,80 @@ impl<A: App> Connection<A> {
   /// Answers with the results that are ready, while there is room for one.
   pub(crate) fn take_outputs(&mut self) {
     while self.is_reading() && self.tx.under_high_water() {
-      let mut offered = None;
-      let scratch = &mut self.scratch;
-      self.ops.poll_output(
-        &mut |op, output: Output<'_, Bytes, A::Space, RequestContext<A>>| {
-          let written = match output {
-            Output::Next(next) => Some(scratch.fill(|out| {
-              write_response_with(out, next.response(), next.source(), |value, json| {
-                next.space().write_leaf(value, json)
-              })
-            })),
-            _ => None,
-          };
-          offered = Some(Offered { op, written });
-          Flow::Pause
-        },
-      );
-      match offered {
-        None => return,
+      let Some(Offered { op, output }) = self.next_output() else {
+        return;
+      };
+      // The session has ended an operation that has no more to offer. Its end is noted here, before
+      // it is passed on.
+      let why = match output {
+        Offer::Next(_) => None,
+        Offer::Complete => Some(EndReason::Complete),
+        Offer::Failed { .. } => Some(EndReason::Failed),
+      };
+      if let Some(why) = why {
+        self.notes.push(Note { op, why });
+      }
+      if self.is_streaming() {
+        self.stream(output);
+        continue;
+      }
+      match output {
         // One result ends the operation. Waiting for the session to say that it is complete would
         // hold the application's space for another turn.
-        Some(Offered {
-          written: Some(written),
-          ..
-        }) => self.deliver_written(written, Outcome::Result, EndReason::Complete),
-        // An operation that is ended at its one result has no other output. Offering one has ended
-        // it.
-        Some(Offered { op, written: None }) => {
-          self.notes.push(Note {
-            op,
-            why: EndReason::Failed,
-          });
-          self.defect();
+        Offer::Next(written) => {
+          self.deliver_written(written, Outcome::Result, EndReason::Complete);
         }
+        // An operation that is ended at its one result has no other output.
+        Offer::Complete | Offer::Failed { .. } => self.defect(),
       }
     }
   }
 
+  /// Takes one output from the session, if one is ready, and writes its result into the scratch.
+  fn next_output(&mut self) -> Option<Offered> {
+    let source = match &self.http.exchange.as_ref()?.stage {
+      Stage::Running { run, .. } => run.source.clone(),
+      _ => return None,
+    };
+    let document = core::str::from_utf8(&source).unwrap_or_default();
+    let mut offered = None;
+    let scratch = &mut self.scratch;
+    self.ops.poll_output(
+      &mut |op, output: Output<'_, Bytes, A::Space, RequestContext<A>>| {
+        let output = match output {
+          Output::Next(next) => Offer::Next(scratch.fill(|out| {
+            write_response_with(out, next.response(), next.source(), |value, json| {
+              next.space().write_leaf(value, json)
+            })
+          })),
+          Output::Failed(failed) => Offer::Failed {
+            written: scratch.fill(|out| {
+              write_request_error_result_with(out, failed.errors(), document, |value, json| {
+                failed.space().write_leaf(value, json)
+              })
+            }),
+            opened: failed.source_opened(),
+          },
+          // The session has no output beside these three.
+          _ => Offer::Complete,
+        };
+        offered = Some(Offered { op, output });
+        Flow::Pause
+      },
+    );
+    offered
+  }
+
   /// Answers a refused request with the session's or the binding's errors, whose places point into
   /// `source`.
-  fn refuse(&mut self, errors: &RequestErrorResult<A::Value>, source: &Bytes) {
+  fn refuse(&mut self, outcome: Outcome, errors: &RequestErrorResult<A::Value>, source: &Bytes) {
     // It is the query of a request that was decoded from UTF-8.
     let document = core::str::from_utf8(source).unwrap_or_default();
     // These errors are not the application's, so no value of its is among them.
     let written = self
       .scratch
       .fill(|out| write_request_error_result_with(out, errors, document, |_, json| json.null()));
-    self.deliver_written(written, Outcome::Refused, EndReason::Closed);
+    self.deliver_written(written, outcome, EndReason::Closed);
   }
 
   /// Answers with what [`Scratch`](crate::http::encode::Scratch) holds, where it holds a whole
@@ -232,10 +278,18 @@ impl<A: App> Connection<A> {
       return;
     };
     let cell = of_outcome(outcome, exchange.media);
+    let body = match cell.media {
+      Some(Media::Json(media)) => Some(Body::Whole { media, octets }),
+      Some(Media::EventStream { .. }) => {
+        self.stream_errors(octets, why);
+        return;
+      }
+      None => None,
+    };
     let answer = Answer {
       status: cell.status,
       field: cell.field,
-      body: cell.media.map(|media| Body { media, octets }),
+      body,
       close: false,
     };
     self.answer(&answer, why);
@@ -315,6 +369,7 @@ impl<A: App> Connection<A> {
     while let Some(action) = self.ops.poll_action() {
       match action {
         SessionAction::Abandon(token) => self.actions.push_back(Action::Abandon { token }),
+        SessionAction::SourceDemand(op) => self.demands.push_back(op),
         SessionAction::Ended(op) => {
           let reason = self.take_note(op);
           self.expects(reason.is_some());
@@ -323,20 +378,43 @@ impl<A: App> Connection<A> {
             reason: reason.unwrap_or(EndReason::Failed),
           });
         }
-        // No subscription opens, so no source is asked for an event.
+        // The session asks for nothing beside these three.
         _ => self.expects(false),
       }
     }
+    self.hand_on_demands();
+  }
+
+  /// Asks for the next event of each source that may give one: its operation still runs, and there
+  /// is room for the event's result. So a client that reads slowly holds back the source it reads.
+  fn hand_on_demands(&mut self) {
+    let running = self.running();
+    self.demands.retain(|op| running == Some(*op));
+    while self.tx.under_high_water()
+      && let Some(op) = self.demands.pop_front()
+    {
+      self.actions.push_back(Action::SourceDemand { op });
+    }
+  }
+
+  /// Forgets that the source of `op` was to be asked for an event: it has given one unasked, or it
+  /// has ended.
+  pub(crate) fn withdraw_demand(&mut self, op: OpId) {
+    self.demands.retain(|waiting| *waiting != op);
+  }
+
+  /// The operation that runs, if one does.
+  fn running(&self) -> Option<OpId> {
+    self
+      .http
+      .exchange
+      .as_ref()
+      .and_then(|exchange| exchange.running())
   }
 
   /// Raises an event for an answer to `op`, unless that operation runs.
   pub(crate) fn check_running(&mut self, op: OpId) {
-    let running = self
-      .http
-      .exchange
-      .as_ref()
-      .and_then(|exchange| exchange.running());
-    if running != Some(op) {
+    if self.running() != Some(op) {
       self.events.push_back(Event::Stale {
         what: StaleKind::Operation,
       });

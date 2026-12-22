@@ -12,10 +12,10 @@ use bytes_1::Bytes;
 use graphql_proto::session::{OpId, OperationKind};
 
 use crate::{
-  App, ExchangeId, RequestHead, ResponseMedia,
+  App, ExchangeId, RequestHead,
   binding::{BoundHandle, Pending, Prepared},
   connection::waits::Bound,
-  http::status::ReplyHead,
+  http::{negotiate::Media, status::ReplyHead},
 };
 
 /// How a request frames its content.
@@ -95,7 +95,7 @@ pub(crate) enum Stage<A: App> {
 pub(crate) struct Running {
   pub(crate) op: OpId,
   pub(crate) kind: OperationKind,
-  #[allow(dead_code, reason = "a source that fails has errors with places in it")]
+  /// The query, for the places in the errors of a source that fails.
   pub(crate) source: Bytes,
 }
 
@@ -126,12 +126,14 @@ pub(crate) struct Exchange<A: App> {
   pub(crate) outlives_expiry: bool,
   /// How long the mutation may still run, once its principal was revoked.
   pub(crate) drain: Option<Bound>,
-  /// The final response was queued.
+  /// The final response was queued, or at least its head.
   pub(crate) answered: bool,
+  /// The final response is an event stream, and has not ended.
+  pub(crate) streams: bool,
   /// What each answer to it states.
   pub(crate) reply: ReplyHead,
   /// What its result is written as.
-  pub(crate) media: ResponseMedia,
+  pub(crate) media: Media,
 }
 
 impl<A: App> Exchange<A> {
@@ -140,7 +142,7 @@ impl<A: App> Exchange<A> {
     head: Arc<RequestHead>,
     version: Version,
     reply: ReplyHead,
-    media: ResponseMedia,
+    media: Media,
   ) -> Self {
     let content = Content::of(&head);
     // An HTTP/1.0 client knows no interim response, and content that does not come needs none
@@ -161,6 +163,7 @@ impl<A: App> Exchange<A> {
       outlives_expiry: false,
       drain: None,
       answered: false,
+      streams: false,
       reply,
       media,
     }
@@ -169,6 +172,11 @@ impl<A: App> Exchange<A> {
   /// Whether some of the content has not been read.
   pub(crate) const fn has_more_to_come(&self) -> bool {
     !self.received && !matches!(self.content, Content::None)
+  }
+
+  /// Whether nothing more is said to the client of this request.
+  pub(crate) const fn is_through(&self) -> bool {
+    self.answered && !self.streams
   }
 
   /// Whether the body side takes the next item.
@@ -201,6 +209,14 @@ impl<A: App> Exchange<A> {
     match &self.stage {
       Stage::Running { run, .. } => Some(run.op),
       Stage::Asked { .. } | Stage::Reading { .. } | Stage::Ready { .. } | Stage::Answered => None,
+    }
+  }
+
+  /// Whether its operation is a mutation that has begun.
+  pub(crate) const fn is_spared(&self) -> bool {
+    match &self.stage {
+      Stage::Running { run, .. } => run.begun_mutation(),
+      Stage::Asked { .. } | Stage::Reading { .. } | Stage::Ready { .. } | Stage::Answered => false,
     }
   }
 

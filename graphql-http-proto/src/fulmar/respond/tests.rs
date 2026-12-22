@@ -274,7 +274,7 @@ fn body_writes_what_send_body_writes() {
     let (mut conn, mut tx) = open();
     let (mut reference, mut expected) = open();
     for part in parts {
-      body(&mut conn, part, &mut tx).unwrap();
+      body(&mut conn, &[part], &mut tx).unwrap();
       let mut out = [0u8; 512];
       let written = reference.send_body(part, &mut out).unwrap();
       expected.push_run(&out[..written]);
@@ -284,7 +284,7 @@ fn body_writes_what_send_body_writes() {
 
     // One octet past a counted body is refused, and nothing of it is queued.
     if matches!(plan, Plan::Counted(_)) {
-      let refused = body(&mut conn, b"x", &mut tx);
+      let refused = body(&mut conn, &[b"x"], &mut tx);
       assert!(matches!(refused, Err(RespondError::InvalidState(_))));
       assert_eq!(tx.bytes(), expected.bytes());
     }
@@ -333,7 +333,7 @@ fn body_framing_and_finish_encode_chunked_and_counted_responses() {
     &mut tx,
   )
   .unwrap();
-  body(&mut conn, b"hello", &mut tx).unwrap();
+  body(&mut conn, &[b"hello"], &mut tx).unwrap();
   finish(&mut conn, &mut tx).unwrap();
   assert_eq!(
     tx.head(),

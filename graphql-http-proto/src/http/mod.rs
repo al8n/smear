@@ -6,13 +6,14 @@ mod decide;
 mod decode;
 pub(crate) mod encode;
 mod exchange;
-mod negotiate;
+pub(crate) mod negotiate;
 pub(crate) mod op;
 mod origin;
 mod query;
 mod rest;
 mod route;
 mod status;
+mod stream;
 
 use std::{
   boxed::Box,
@@ -24,12 +25,13 @@ use ::fulmar::proto::h1;
 
 use crate::{
   App, AuthInput, Connection, Denial, EndReason, Event, ExchangeId, LimitKind, RequestHead,
-  StaleKind, TransportState,
+  ResponseMedia, StaleKind, TransportState,
   binding::{Authenticated, Pending, bind},
   fulmar::respond::{self, Fields, H1},
   http::{
     decide::decide,
     exchange::{BodySide, Content, Exchange, Stage},
+    negotiate::Media,
     rest::{Standing, keeps},
     status::{Answer, Field, Outcome, Status},
   },
@@ -241,7 +243,7 @@ impl<A: App> Connection<A> {
       &self.options,
       self.schemas.is_none(),
     );
-    let media = decision.verdict.unwrap_or_default();
+    let media = decision.verdict.unwrap_or(Media::Json(ResponseMedia::Json));
     self.http.exchange = Some(Exchange::new(id, head, version, decision.reply, media));
     match decision.verdict {
       Ok(_) => self.ask(),
@@ -496,7 +498,7 @@ impl<A: App> Connection<A> {
       return;
     };
     exchange.received = true;
-    if exchange.answered {
+    if exchange.is_through() {
       self.http.exchange = None;
       return;
     }
@@ -545,8 +547,8 @@ impl<A: App> Connection<A> {
     self.raise(TransportState::CloseAfterFlush);
   }
 
-  /// The content of the request in flight passed a limit. That happens only before its answer: what
-  /// is kept to be dropped afterwards is within every limit.
+  /// The content of the request in flight passed a limit. That happens only before its answer is
+  /// through: what is kept to be dropped afterwards is within every limit.
   fn outgrown(&mut self, refusal: &h1::Refusal) {
     let (status, limit) = match refusal {
       h1::Refusal::BodyTooLarge { .. } => (Status::CONTENT_TOO_LARGE, LimitKind::RequestBody),
@@ -557,6 +559,10 @@ impl<A: App> Connection<A> {
       }
     };
     self.events.push_back(Event::LimitHit { limit });
+    if self.is_streaming() {
+      self.end_stream(EndReason::Closed);
+      return;
+    }
     self.answer(&Answer::last(status), EndReason::Closed);
   }
 }
