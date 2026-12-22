@@ -256,7 +256,21 @@ impl Tree {
       item: scope,
       at: package_source(model, model.root_package()),
     };
-    let mut out = published(cx, &scope, 0);
+    // The scope marker's name is the options', and no hook's: it is checked as every item's tokens
+    // are before they are emitted, so that a name rustc would normalize is refused here.
+    let mut out = if let Some(unspellable) = print::unspellable(&scope.tokens) {
+      let kind = DiagnosticKind::ModelError;
+      cx.report(
+        Diagnostic::builder(kind.code(), scope.at)
+          .severity(kind.severity())
+          .message(unspellable.describe("the tokens of the scope marker"))
+          .help("the scope marker's name is `CodegenOptions::with_scope`'s")
+          .build(),
+      );
+      String::new()
+    } else {
+      published(cx, &scope, 0)
+    };
     for package in model.packages() {
       let root = model.package(package).root_module();
       if let Some(module) = built[root.get() as usize].take() {

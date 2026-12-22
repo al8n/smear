@@ -108,6 +108,28 @@ pub(crate) enum Unspellable {
 /// proc-macro2's synthetic error literal's source text.
 const ERROR_LITERAL: &str = "(/*ERROR*/)";
 
+impl Unspellable {
+  /// The report's message for tokens that hold this, `whose` naming the tokens: the one text every
+  /// source of published identifiers and tokens refuses them with.
+  pub(crate) fn describe(&self, whose: &str) -> String {
+    match self {
+      Self::InvisibleGroup => format!(
+        "{whose} hold a group with no delimiter, which a macro's `$e:expr` leaves and no source \
+         spells: build them without one"
+      ),
+      Self::ErrorLiteral => format!(
+        "{whose} hold proc-macro2's error literal `(/*ERROR*/)`, which rustc reads as an empty \
+         group and no source spells as a literal: build them without it"
+      ),
+      Self::NotNfc(identifier) => format!(
+        "{whose} hold the identifier `{}`, which is not in Unicode normalization form C: rustc \
+         hands a macro its NFC spelling, so no text publishes it as emitted: spell it in NFC",
+        identifier.escape_default()
+      ),
+    }
+  }
+}
+
 /// Whether rustc keeps the identifier `name`, without its `r#`, as it is: it normalizes an
 /// identifier to NFC when it lexes it (`nfc_normalize`, `compiler/rustc_span/src/symbol.rs` of
 /// rustc 1.100.1, called by `rustc_parse`'s lexer for an identifier, a raw identifier's name and a
