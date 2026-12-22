@@ -21,7 +21,7 @@ use crate::{
   clock::Clock,
   conn::Conn,
   revoke::Row,
-  spool::Spool,
+  spool::{self, Spool},
   wire::Wire,
 };
 
@@ -151,8 +151,10 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
       return Ok(None);
     }
     let options = self.options.spool.clone();
-    let made = R::spawn_blocking(move || Spool::create(&options, running)).await;
+    let (released, files) = mpsc::unbounded();
+    let made = R::spawn_blocking(move || Spool::create(&options, released, running)).await;
     let spool = made.map_err(Into::<io::Error>::into)??;
+    R::spawn_detach(spool::delete::<R>(files));
     Ok(Some(Arc::new(spool)))
   }
 

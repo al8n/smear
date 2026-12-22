@@ -227,6 +227,44 @@ fn a_reader_is_send() {
   check::<super::Uploads>();
 }
 
+/// A reader that outlives its operation has the last hold of its file, and can be dropped on any
+/// thread. It deletes nothing there, whether it had begun with the file or not.
+#[test]
+fn a_file_is_not_deleted_where_its_reader_is_dropped() {
+  for has_begun in [false, true] {
+    let place = Place::new();
+    let (spool, mut released) = crate::spool::tests::spool_and_released(&place, 1_000_000);
+    let mut spools = Spools::new(Some(spool), permit(), 0);
+    let (mut live, table, uploads) = begun(1);
+    let id = table.get(0).unwrap();
+    let part = id.part();
+    spools.open(part, b"share");
+    let data = Bytes::from(octets(4, 200_000));
+    spools.write(part, 0, data).unwrap();
+    work(&spools.job().unwrap(), |_, _| {});
+    live.start(id, head(&Bytes::from_static(b"a.txt")));
+    live.replay(id, spools.file(part).unwrap(), 0, 200_000);
+    let mut reader = uploads.get(0).unwrap().attach().unwrap();
+    if has_begun {
+      let mut cx = Context::from_waker(noop_waker_ref());
+      let runtime = tokio::runtime::Runtime::new().unwrap();
+      let entered = runtime.enter();
+      // It reads the first of several pieces, and that may be back at once.
+      let _ = reader.poll_next_unpin(&mut cx);
+      drop(entered);
+      drop(runtime);
+    }
+    live.discard(part);
+    spools.discard(part);
+    work(&spools.job().unwrap(), |_, _| {});
+    drop(reader);
+    assert_eq!(place.files().len(), 1);
+    let file = released.next().now_or_never().unwrap();
+    drop(file.expect("it was handed over"));
+    assert!(place.files().is_empty());
+  }
+}
+
 /// The machine ends an upload before it gives up its spool. A reader does not rest on that.
 #[test]
 fn a_spool_that_goes_ends_a_reader_that_waits() {

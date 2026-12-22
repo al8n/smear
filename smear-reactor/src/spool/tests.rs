@@ -4,7 +4,7 @@ use bytes_1::Bytes;
 use futures_channel::mpsc;
 use graphql_http_proto::{PartId, SpoolError};
 
-use super::{NAMES, Spool, SpoolOptions, Spools, make, queue::work};
+use super::{NAMES, Spool, SpoolFile, SpoolOptions, Spools, make, queue::work};
 use crate::{
   Options,
   admission::{Admission, Admitted, Permit},
@@ -13,13 +13,24 @@ use crate::{
 
 /// A spool in `place` that may have `total` octets, and as many for one share.
 pub(crate) fn spool(place: &Place, total: u64) -> Arc<Spool> {
+  // Nobody takes what readers let go of, so that is dropped where it is.
+  spool_and_released(place, total).0
+}
+
+/// The same, and what its readers let go of.
+pub(crate) fn spool_and_released(
+  place: &Place,
+  total: u64,
+) -> (Arc<Spool>, mpsc::UnboundedReceiver<Arc<SpoolFile>>) {
   let options = SpoolOptions {
     total,
     share: total,
     parent: place.path().to_owned(),
   };
   let (running, _) = mpsc::channel(0);
-  Arc::new(Spool::create(&options, running).unwrap())
+  let (released, files) = mpsc::unbounded();
+  let spool = Spool::create(&options, released, running).unwrap();
+  (Arc::new(spool), files)
 }
 
 /// A place under limits of its own.

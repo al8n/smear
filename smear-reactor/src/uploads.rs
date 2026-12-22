@@ -224,7 +224,7 @@ impl fmt::Debug for UploadReader {
   }
 }
 
-/// The rest of a file, out of the spool.
+/// The rest of a file, out of the spool. Its drop lets the file go where that may block.
 struct Replay {
   /// `None` once the last octets are being read: whoever reads those lets go of it.
   file: Option<Arc<SpoolFile>>,
@@ -239,6 +239,9 @@ impl Replay {
   fn poll(&mut self, cx: &mut Context<'_>, blocking: Blocking) -> Poll<Option<io::Result<Bytes>>> {
     if self.read.is_none() {
       let octets = self.left.min(REPLAY_READ);
+      if octets == 0 {
+        return Poll::Ready(None);
+      }
       let is_last = octets == self.left;
       // The file is deleted where its last hold is dropped, and that blocks too.
       let file = if is_last {
@@ -246,7 +249,7 @@ impl Replay {
       } else {
         self.file.clone()
       };
-      let Some(file) = file.filter(|_| octets > 0) else {
+      let Some(file) = file else {
         return Poll::Ready(None);
       };
       let at = self.at;
@@ -270,6 +273,14 @@ impl Replay {
     self.at = self.at.saturating_add(octets);
     self.left = self.left.saturating_sub(octets);
     Poll::Ready(Some(read))
+  }
+}
+
+impl Drop for Replay {
+  fn drop(&mut self) {
+    if let Some(file) = self.file.take() {
+      file.let_go();
+    }
   }
 }
 

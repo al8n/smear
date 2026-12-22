@@ -66,6 +66,16 @@ impl SpoolFile {
     }
   }
 
+  /// Lets go of this hold of the file where that may block. A reader can be dropped anywhere: on a
+  /// worker of the runtime, whose other tasks would wait for the deletion, or outside of it, where
+  /// nothing can be spawned.
+  pub(crate) fn let_go(self: Arc<Self>) {
+    // Not by a hold of the spool, which would then be let go of here.
+    let released = self.spool.released.clone();
+    // Once the runtime is gone this comes back, and is dropped here.
+    let _ = released.unbounded_send(self);
+  }
+
   /// Takes `octets` more from the ledger. Answers whether it had room.
   #[must_use]
   pub(super) fn take(&self, octets: u64) -> bool {

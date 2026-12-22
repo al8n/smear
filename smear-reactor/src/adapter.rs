@@ -13,7 +13,7 @@ use futures_channel::mpsc;
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture};
 use graphql_http_proto::{
   Action, App, AuthInput, DownloadError, Event, ExchangeId, Handler, Principal, RequestContext,
-  Splice, Ticket,
+  Splice, Ticket, UploadError,
 };
 use graphql_proto::{
   FieldRequest, Owned, SourceField,
@@ -409,8 +409,10 @@ where
         offset,
         len,
       } => {
-        if let Some(file) = self.spools.file(upload.part()) {
-          self.uploads.replay(upload, file, offset, len);
+        match self.spools.file(upload.part()) {
+          Some(file) => self.uploads.replay(upload, file, offset, len),
+          // The machine replays what was written, so there is one. A reader is not left to wait.
+          None => self.uploads.end(upload, Err(UploadError::Spool)),
         }
       }
       Action::SpoolOpen { part, principal } => {
