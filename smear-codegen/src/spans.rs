@@ -152,7 +152,7 @@ impl SpanTable {
 
     let entries = marks
       .into_iter()
-      .zip(lines.chunks_exact(2))
+      .zip(lines.as_chunks::<2>().0)
       .zip(positions)
       .map(|((mark, lines), position)| {
         let line = |found: Option<(usize, usize)>| found.map_or(1, |(line, _)| line);
