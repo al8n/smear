@@ -26,13 +26,11 @@ use graphql_http_proto::{
 use crate::{
   pieces::{self, Pieces},
   spool::SpoolFile,
+  task::Blocking,
 };
 
 /// How many octets of a spooled file are read at once.
 const REPLAY_READ: u64 = 65_536;
-
-/// Runs work that blocks, where the runtime has it done. It is called on a task of the runtime's.
-pub(crate) type Blocking = fn(Box<dyn FnOnce() + Send + 'static>);
 
 /// The uploads of one operation, by the numbers that stand for them in its variables.
 ///

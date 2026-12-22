@@ -5,14 +5,15 @@ use core::{
   panic::AssertUnwindSafe,
   task::{Context, Poll, ready},
 };
-use std::{boxed::Box, collections::HashMap, net::SocketAddr, sync::Arc, vec::Vec};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, vec::Vec};
 
 use agnostic_lite::RuntimeLite;
 use bytes_1::Bytes;
 use futures_channel::mpsc;
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture};
 use graphql_http_proto::{
-  Action, App, AuthInput, DownloadError, Event, Handler, Principal, RequestContext, Splice, Ticket,
+  Action, App, AuthInput, DownloadError, Event, ExchangeId, Handler, Principal, RequestContext,
+  Splice, Ticket,
 };
 use graphql_proto::{
   FieldRequest, Owned, SourceField,
@@ -23,9 +24,10 @@ use crate::{
   Answer, AsyncHandler, ConnectionId, ServerEvent, SourceAnswer, SourceStream,
   admission::Permit,
   conn::host::{Done, Host, SpliceError},
+  download::{DownloadRequest, Downloads, Told},
   revoke::Revocation,
   spool::{self, Spool, Spools},
-  task::Task,
+  task::{Task, blocking},
   uploads::{Head, Live, Report},
 };
 
@@ -52,6 +54,7 @@ pub(crate) struct Adapter<A: App, H, R: RuntimeLite> {
   uploads: Live,
   /// The files that nobody has asked for yet.
   spools: Spools,
+  downloads: Downloads<R>,
 }
 
 /// What a connection needs for the files of its requests.
@@ -62,6 +65,8 @@ pub(crate) struct ForFiles {
   pub(crate) place: Arc<Permit>,
   /// How many octets the reader of an upload asks for at once.
   pub(crate) credit: NonZeroU32,
+  /// How many octets of a file that is served are read at once.
+  pub(crate) copy_buffer: NonZeroU32,
 }
 
 /// One question that is out.
@@ -114,6 +119,7 @@ where
       spool,
       place,
       credit,
+      copy_buffer,
     } = files;
     let (answering, answers) = mpsc::unbounded();
     Self {
@@ -126,6 +132,7 @@ where
       asked: Vec::new(),
       ops: HashMap::new(),
       uploads: Live::new(credit, blocking::<R>),
+      downloads: Downloads::new(Arc::clone(&place), copy_buffer),
       spools: Spools::new(spool, place, connection.map_or(0, ConnectionId::number)),
     }
   }
@@ -175,6 +182,18 @@ where
     });
   }
 
+  /// Has the application open what `exchange` asks for. The request is the action's own.
+  fn open_download(&mut self, exchange: ExchangeId, request: DownloadRequest<A>) {
+    let handler = Arc::clone(&self.handler);
+    let connection = self.connection;
+    self.downloads.open(exchange, async move {
+      match connection {
+        Some(connection) => handler.open_download(connection, request).await,
+        None => Err(DownloadError::Failed),
+      }
+    });
+  }
+
   /// Whether the machine still waits for `done`. What was answered has no guard from here on.
   fn is_wanted(&mut self, done: &Done<A>) -> bool {
     match done {
@@ -196,16 +215,12 @@ where
       Done::SpoolWritten { part, .. } | Done::SpoolFailed { part, .. } => self.spools.has(*part),
       Done::Revoked { .. }
       | Done::DownloadOpened { .. }
+      | Done::Pulled { .. }
       | Done::UploadDemand { .. }
       | Done::UploadReleased { .. }
       | Done::Broken => true,
     }
   }
-}
-
-/// Runs `work` on a thread of the runtime's that may block.
-fn blocking<R: RuntimeLite>(work: Box<dyn FnOnce() + Send + 'static>) {
-  R::spawn_blocking_detach(work);
 }
 
 /// Nobody hears it once the connection is gone, and then nobody waits for it.
@@ -397,13 +412,28 @@ where
         self.spools.discard(part);
         self.write_spools();
       }
-      // Nothing is served from disk. The machine waits for this answer.
-      Action::OpenDownload { exchange, .. } => {
-        let answer = Err(DownloadError::Failed);
-        self.answer(Done::DownloadOpened { exchange, answer });
+      Action::OpenDownload {
+        exchange,
+        target,
+        method,
+        principal,
+        head,
+      } => {
+        let request = DownloadRequest {
+          target,
+          method,
+          principal,
+          head,
+        };
+        self.open_download(exchange, request);
       }
-      // The end of what is spooled, whose last write says the same, and what is said of a download
-      // that was opened, which none is.
+      Action::ReadDownload {
+        exchange,
+        offset,
+        max,
+      } => self.downloads.read(exchange, offset, max),
+      Action::CloseDownload { exchange } => self.downloads.close(exchange),
+      // The end of what is spooled, whose last write says the same.
       _ => {}
     }
   }
@@ -428,14 +458,24 @@ where
         return Poll::Ready(done);
       }
     }
-    let report = ready!(self.uploads.poll_report(cx));
-    Poll::Ready(match report {
-      Report::Demand { upload, credit } => Done::UploadDemand { upload, credit },
-      Report::Released { upload } => Done::UploadReleased { upload },
+    if let Poll::Ready(report) = self.uploads.poll_report(cx) {
+      return Poll::Ready(match report {
+        Report::Demand { upload, credit } => Done::UploadDemand { upload, credit },
+        Report::Released { upload } => Done::UploadReleased { upload },
+      });
+    }
+    let told = ready!(self.downloads.poll_answer(cx));
+    Poll::Ready(match told {
+      Told::Opened { exchange, answer } => Done::DownloadOpened { exchange, answer },
+      Told::Pulled { exchange, answer } => Done::Pulled { exchange, answer },
     })
   }
 
-  fn poll_splice(&mut self, _: &mut Context<'_>, _: Splice) -> Poll<Result<&[u8], SpliceError>> {
-    Poll::Ready(Err(SpliceError::Unsupported))
+  fn poll_splice(
+    &mut self,
+    cx: &mut Context<'_>,
+    splice: Splice,
+  ) -> Poll<Result<&[u8], SpliceError>> {
+    self.downloads.poll_splice(cx, splice)
   }
 }

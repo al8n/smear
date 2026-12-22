@@ -1,4 +1,6 @@
-//! Tasks that end with their owner.
+//! Tasks that end with their owner, and work that blocks.
+
+use std::boxed::Box;
 
 use agnostic_lite::{AsyncSpawner, JoinHandle, RuntimeLite};
 
@@ -21,4 +23,12 @@ impl<R: RuntimeLite> Drop for Task<R> {
       JoinHandle::abort(handle);
     }
   }
+}
+
+/// Runs work that blocks, where the runtime has it done. It is called on a task of the runtime's.
+pub(crate) type Blocking = fn(Box<dyn FnOnce() + Send + 'static>);
+
+/// The [`Blocking`] of `R`.
+pub(crate) fn blocking<R: RuntimeLite>(work: Box<dyn FnOnce() + Send + 'static>) {
+  R::spawn_blocking_detach(work);
 }
