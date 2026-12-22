@@ -52,9 +52,9 @@ use crate::graphqlx::{
 };
 
 use super::{
-  At, Base, Budget, Class, Coded, Coercion, Collision, Count, CountKey, DefaultedField, EnumAlias,
-  FloatBase, Forbid, Held, ID_RANGE, Ident, Identity, ListLevels, Making, MapTypes, Mode, Next,
-  ObjectClass, Range, Refused, SchemaCode, SignedConversion, Site, Why,
+  At, Base, Budget, ByteIdent, Class, Coded, Coercion, Collision, Count, CountKey, DefaultedField,
+  EnumAlias, FloatBase, Forbid, Held, ID_RANGE, Ident, Identity, ListLevels, Making, MapTypes,
+  Mode, Next, ObjectClass, Range, Refused, SchemaCode, SignedConversion, Site, Why,
   expr::ConstExprOutcome,
   number::{self, ExactFloat},
   range_help, unbuilt_count,
@@ -1875,8 +1875,8 @@ impl Coercion<'_, '_, '_> {
         self.eval_float_leaf(node, tree, single)
       }
       (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
-        match self.bytes(node, tree) {
-          Ok(bytes) => (ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))),
+        match self.read_bytes(node, tree) {
+          Ok(ByteIdent::Model(bytes)) => (ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))),
           Err(
             refused @ Refused {
               why: Why::Costly(_),
@@ -1893,7 +1893,7 @@ impl Coercion<'_, '_, '_> {
             self.report_expr_fail(fail_idx, tree, ty, Mode::Written(Site::Constant));
             return Err(ConstEvalStop::AlreadyReported);
           }
-          Err(_) => (ConstValKind::Unresolved, None),
+          Ok(ByteIdent::Scratch(_)) | Err(_) => (ConstValKind::Unresolved, None),
         }
       }
       _ => (ConstValKind::Unresolved, None),

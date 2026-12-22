@@ -29,7 +29,8 @@ use crate::graphqlx::{
 };
 
 use super::{
-  Base, Coded, Coercion, Count, FloatBase, Ident, Making, MismatchContext, Mode, Range,
+  Base, Coded, Coercion, Count, FloatBase, Ident, Making, MismatchContext, Mode, Range, Refused,
+  Why,
   bigint::{self, BigInt},
   constant::{ConstState, ConstValKind, FloatRowSrc},
   number::{self, ExactFloat},
@@ -97,26 +98,43 @@ pub(super) struct ExprState {
   u32_ty: Option<TyId>,
   /// Cached nullable `u8` `TyId` for expressions inside `bytes` lists.
   u8_ty: Option<TyId>,
-  /// Evaluation results memoized by `(root_node, target)` for non-judge evaluations.
-  cache: BTreeMap<(u32, ExprTarget), CachedExpr>,
+  /// What each expression came to at each target it was read at, by its root node and the target.
+  kept: BTreeMap<(u32, ExprTarget), KeptExpr>,
   /// Per-node results for successful cached expressions (`root..raw.after`).
   nodes: Vec<CachedNode>,
-  /// Stored failure payloads referenced by `CachedExpr::Err` and `Why::ExprFailed`.
+  /// Stored failure payloads referenced by `ExprOutcome::Failed` and `Why::ExprFailed`.
   fails: Vec<ExprFail>,
   /// Reusable little-endian magnitude buffer when materializing computed `IntRow`s.
   le_buf: Vec<u8>,
 }
 
-/// Memoized evaluation outcome for a `(root_node, target)` expression.
+/// What an expression came to at one target, kept the first time it is read.
 #[derive(Clone, Copy)]
-enum CachedExpr {
-  Ok {
-    /// Range in `ExprState::nodes` matching `root_node..raw.after` 1-to-1.
-    nodes: PoolRange,
-    /// Root value summary for constants and set/map identities.
-    root: CachedRoot,
-  },
-  Err(u32),
+struct KeptExpr {
+  /// The steps of `Limits::max_expression_steps` its reading spent, up to where it failed.
+  steps: u32,
+  /// What it came to.
+  outcome: ExprOutcome,
+}
+
+/// What reading an expression comes to.
+#[derive(Clone, Copy)]
+enum ExprOutcome {
+  /// A value, with the records of its rows in the model.
+  Made(MadeExpr),
+  /// A value a check read once the walk had ended: its identity, and no record in the model.
+  Judged(Ident),
+  /// Refused, or stopped by a limit, as this entry of [`ExprState::fails`] says.
+  Failed(u32),
+}
+
+/// An expression's value and its rows: [`ExprOutcome::Made`]'s payload.
+#[derive(Clone, Copy)]
+struct MadeExpr {
+  /// Its run of [`ExprState::nodes`], one for each of its nodes.
+  nodes: PoolRange,
+  /// Its value.
+  root: CachedRoot,
 }
 
 /// Summary of an evaluated expression's root value.
@@ -349,14 +367,6 @@ pub(super) enum ConstExprOutcome {
   LimitHit(u32),
 }
 
-/// Result of judging an expression without keeping any rows or model entries.
-pub(super) enum JudgeExprOutcome {
-  Ok(Option<Ident>),
-  Unfit,
-  ExprLimit,
-  ValueLimit,
-}
-
 impl Coercion<'_, '_, '_> {
   /// Returns a mutable reference to the lazily allocated [`ExprState`].
   fn exprs_mut(&mut self) -> &mut ExprState {
@@ -396,6 +406,12 @@ impl Coercion<'_, '_, '_> {
       .as_ref()
       .and_then(|e| e.fails.get(fail_idx as usize))
       .is_some_and(|f| matches!(f, ExprFail::Silent))
+  }
+
+  /// Whether the stored failure `fail_idx` is a limit that stopped the reading, and no refusal of
+  /// what was read.
+  fn is_expr_stop(&self, fail_idx: u32) -> bool {
+    self.is_expr_limit(fail_idx) || self.is_expr_value_limit(fail_idx)
   }
 
   /// Nullable `TyId` of `core`'s `u32` primitive, cached for shift right operands (DC18).
@@ -468,8 +484,8 @@ impl Coercion<'_, '_, '_> {
       return ConstExprOutcome::Failed;
     };
     let operand_ty = self.operand_ty_of(ty, base);
-    match self.eval_expr_cached(node, tree, target, operand_ty) {
-      CachedExpr::Ok { root, .. } => match root {
+    match self.read_expr(node, tree, target, operand_ty) {
+      ExprOutcome::Made(MadeExpr { root, .. }) => match root {
         CachedRoot::Int {
           row,
           negative,
@@ -492,13 +508,10 @@ impl Coercion<'_, '_, '_> {
           ConstExprOutcome::Value(ConstValKind::Bool(flag), Some(Ident::Bool(flag)))
         }
       },
-      CachedExpr::Err(fail_idx) => {
-        let is_limit = self
-          .exprs
-          .as_ref()
-          .and_then(|e| e.fails.get(fail_idx as usize))
-          .is_some_and(|f| matches!(f, ExprFail::ExprLimit { .. } | ExprFail::ValueLimit { .. }));
-        if is_limit {
+      // The constants are read before any check is.
+      ExprOutcome::Judged(_) => ConstExprOutcome::Failed,
+      ExprOutcome::Failed(fail_idx) => {
+        if self.is_expr_stop(fail_idx) {
           ConstExprOutcome::LimitHit(fail_idx)
         } else {
           ConstExprOutcome::Failed
@@ -509,7 +522,7 @@ impl Coercion<'_, '_, '_> {
 
   /// Evaluates an expression inside a `bytes` list element (`const { [1 + 2, 0xFF] }`) at `u8`.
   /// Returns `Ok(byte)` or `Err(fail_idx)`. Does not emit child `ValueRow`s or unused `IntRow`s;
-  /// `self.byte_strings` caches the resulting `Bytes` for the enclosing list node.
+  /// `Coercion::byte_strings` keeps the list's bytes, with the steps its elements spent.
   pub(super) fn eval_byte_list_expr(&mut self, node: u32, tree: RawTree) -> Result<u8, u32> {
     let target = ExprTarget::Int {
       signed: false,
@@ -517,17 +530,17 @@ impl Coercion<'_, '_, '_> {
       non_zero: false,
     };
     let operand_ty = self.u8_ty();
-    match self.eval_expr_uncached(node, tree, target, operand_ty, false) {
-      Ok((EvalVal::Int(val), _)) => Ok(val.to_u32().unwrap_or(0) as u8),
+    match self.eval_expr_loop(node, tree, target, operand_ty, None) {
+      Ok(EvalVal::Int(val)) => Ok(val.to_u32().unwrap_or(0) as u8),
       Ok(_) => Err(self.push_expr_fail(ExprFail::Silent)),
       Err(fail) => Err(self.push_expr_fail(fail)),
     }
   }
 
-  /// Handles `RawKind::Unary(_) | RawKind::Binary(_)` inside `make()`: evaluates (or reads from
-  /// cache), emits all operand `ValueRow`s in pre-order on success, sets `Expr::Unary`/`Binary`,
-  /// `Value::ty()`, `Value::path()`, and `Value::is_in_range()`, or reports the single diagnostic
-  /// on failure while leaving `id` as one unresolved row.
+  /// Handles `RawKind::Unary(_) | RawKind::Binary(_)` inside `make()`: reads it, emits all operand
+  /// `ValueRow`s in pre-order on success, sets `Expr::Unary`/`Binary`, `Value::ty()`,
+  /// `Value::path()`, and `Value::is_in_range()`, or reports the single diagnostic on failure while
+  /// leaving `id` as one unresolved row.
   pub(super) fn make_expr(&mut self, id: ValueId, making: Making, base: Base) {
     let Making {
       node,
@@ -556,15 +569,17 @@ impl Coercion<'_, '_, '_> {
       return;
     };
     let operand_ty = self.operand_ty_of(ty, base);
-    match self.eval_expr_cached(node, tree, target, operand_ty) {
-      CachedExpr::Ok { nodes, root } => {
+    match self.read_expr(node, tree, target, operand_ty) {
+      ExprOutcome::Made(MadeExpr { nodes, root }) => {
         self.write_expr_rows(id, node, raw.after, tree, ty, mode, nodes);
         let ident = root_ident(root);
         if let Some(last) = self.idents.last_mut() {
           last.ident = Some(ident);
         }
       }
-      CachedExpr::Err(fail_idx) => {
+      // A row is made in the walk alone, and nothing is only judged there.
+      ExprOutcome::Judged(_) => {}
+      ExprOutcome::Failed(fail_idx) => {
         if mode.written() {
           self.report_expr_fail(fail_idx, tree, ty, mode);
         }
@@ -576,7 +591,12 @@ impl Coercion<'_, '_, '_> {
   ///
   /// Remember `count_node` has ALREADY added `1` row for `node` before matching `Class::Expr`.
   /// When the expression succeeds, this adds the remaining `(raw.after - node) - 1` operand rows.
-  /// When it fails, no extra rows are added (matching `make_expr`'s single unresolved row).
+  /// When it fails, no extra rows are added (matching `make_expr`'s single unresolved row), and the
+  /// copy does not fit, but for a failure reported elsewhere, which fits.
+  ///
+  /// In a judged count, an expression not read yet at its target pays a step for each node under it
+  /// before it is read: where it is written its bytes paid for one reading, and not for one at each
+  /// type an instantiation gives it.
   pub(super) fn count_expr(
     &mut self,
     node: u32,
@@ -596,99 +616,111 @@ impl Coercion<'_, '_, '_> {
     };
     let operand_ty = self.operand_ty_of(ty, base);
 
-    // During post-walk instantiation checks (`checking_instantiations`), evaluate without keeping
-    // anything in `model` or `ExprState::cache` (§5.4). During the walk (`ask` for omitted
-    // defaults that are about to be copied), evaluate and cache so `count` and `make` share the
-    // exact result and never double-charge `max_expression_steps`.
-    if self.checking_instantiations {
-      match self.judge_expr_uncached(node, tree, target, operand_ty, slot.is_some()) {
-        JudgeExprOutcome::Ok(ident) => {
-          if let Some(slot) = slot
-            && let Some(held) = self.held.get_mut(slot as usize)
-          {
-            *held = ident;
-          }
-          let extra = raw.after.saturating_sub(node).saturating_sub(1);
-          if extra > 0 {
-            self.add_rows(extra)?;
-          }
-          Ok(())
-        }
-        JudgeExprOutcome::Unfit => {
-          self.misfit();
-          Ok(())
-        }
-        JudgeExprOutcome::ExprLimit => Err(Count::PastExpr),
-        JudgeExprOutcome::ValueLimit => Err(Count::Past),
-      }
-    } else {
-      match self.eval_expr_cached(node, tree, target, operand_ty) {
-        CachedExpr::Ok { root, .. } => {
-          if let Some(slot) = slot
-            && let Some(held) = self.held.get_mut(slot as usize)
-          {
-            *held = Some(root_ident(root));
-          }
-          let extra = raw.after.saturating_sub(node).saturating_sub(1);
-          if extra > 0 {
-            self.add_rows(extra)?;
-          }
-          Ok(())
-        }
-        CachedExpr::Err(fail_idx) => {
-          if self.is_expr_limit(fail_idx) {
-            return Err(Count::PastExpr);
-          }
-          if self.is_expr_value_limit(fail_idx) {
-            return Err(Count::Past);
-          }
-          self.misfit();
-          Ok(())
-        }
-      }
+    let under = raw.after.saturating_sub(node).saturating_sub(1);
+    if self.judged() && self.kept_expr(node, target).is_none() && !self.charge(under) {
+      return Err(Count::Past);
     }
+    let ident = match self.read_expr(node, tree, target, operand_ty) {
+      ExprOutcome::Made(MadeExpr { root, .. }) => root_ident(root),
+      ExprOutcome::Judged(ident) => ident,
+      ExprOutcome::Failed(fail_idx) => {
+        if self.is_expr_limit(fail_idx) {
+          return Err(Count::PastExpr);
+        }
+        if self.is_expr_value_limit(fail_idx) {
+          return Err(Count::Past);
+        }
+        if !self.is_expr_silent(fail_idx) {
+          self.misfit();
+        }
+        return Ok(());
+      }
+    };
+    if let Some(slot) = slot
+      && let Some(held) = self.held.get_mut(slot as usize)
+    {
+      *held = Some(ident);
+    }
+    if under > 0 {
+      self.add_rows(under)?;
+    }
+    Ok(())
   }
 
-  /// Evaluates `(node, target)` once and caches the result in `self.exprs`.
-  fn eval_expr_cached(
+  /// What the expression `node` came to at `target`, when it was read there.
+  fn kept_expr(&self, node: u32, target: ExprTarget) -> Option<KeptExpr> {
+    self.exprs.as_ref()?.kept.get(&(node, target)).copied()
+  }
+
+  /// What the expression `node` comes to at `target`: read the first time it is asked, and kept, a
+  /// limit that stopped it included. While the walk is on, its rows' records are made with it, for
+  /// the copy that follows its count; a check, which comes after the walk, makes none. A check
+  /// pays again for a kept one, the steps it cost and none of the work; anyone else reads it for
+  /// nothing.
+  fn read_expr(
     &mut self,
     node: u32,
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
-  ) -> CachedExpr {
-    if let Some(&cached) = self
-      .exprs
-      .as_ref()
-      .and_then(|e| e.cache.get(&(node, target)))
-    {
-      return cached;
+  ) -> ExprOutcome {
+    if let Some(KeptExpr { steps, outcome }) = self.kept_expr(node, target) {
+      if !self.checking_instantiations {
+        debug_assert!(
+          !matches!(outcome, ExprOutcome::Judged(_)),
+          "the walk reads no expression a check read first"
+        );
+        return outcome;
+      }
+      if let ExprOutcome::Failed(fail_idx) = outcome
+        && self.is_expr_stop(fail_idx)
+      {
+        return outcome;
+      }
+      return match self.pay_again(node, steps) {
+        Ok(()) => outcome,
+        Err(fail_idx) => ExprOutcome::Failed(fail_idx),
+      };
     }
-    let outcome = match self.eval_expr_materialize(node, tree, target, operand_ty) {
-      Ok((nodes, root)) => CachedExpr::Ok { nodes, root },
-      Err(fail) => CachedExpr::Err(self.push_expr_fail(fail)),
+    let before = self.expr_steps.left();
+    let read = if self.checking_instantiations {
+      self.eval_expr_judged(node, tree, target, operand_ty)
+    } else {
+      self.eval_expr_materialize(node, tree, target, operand_ty)
     };
-    self.exprs_mut().cache.insert((node, target), outcome);
+    let outcome = match read {
+      Ok(outcome) => outcome,
+      Err(fail) => ExprOutcome::Failed(self.push_expr_fail(fail)),
+    };
+    let steps = before.saturating_sub(self.expr_steps.left());
+    self
+      .exprs_mut()
+      .kept
+      .insert((node, target), KeptExpr { steps, outcome });
     outcome
   }
 
-  /// Evaluates an expression in judge-only mode: charges `max_expression_steps`, keeps nothing in
-  /// `model.ints`, `model.floats`, or `ExprState::cache`.
-  fn judge_expr_uncached(
-    &mut self,
-    node: u32,
-    tree: RawTree,
-    target: ExprTarget,
-    operand_ty: Option<TyId>,
-    need_ident: bool,
-  ) -> JudgeExprOutcome {
-    match self.eval_expr_uncached(node, tree, target, operand_ty, need_ident) {
-      Ok((_, ident)) => JudgeExprOutcome::Ok(ident),
-      Err(ExprFail::ExprLimit { .. }) => JudgeExprOutcome::ExprLimit,
-      Err(ExprFail::ValueLimit { .. }) => JudgeExprOutcome::ValueLimit,
-      Err(ExprFail::Silent) => JudgeExprOutcome::Ok(None),
-      Err(_) => JudgeExprOutcome::Unfit,
+  /// Charges a check the `steps` that reading `node`, an expression or a `bytes` list, once cost.
+  /// When the budget cannot pay them, the failure that says so, which is the check's and not
+  /// `node`'s: what is kept of `node` stays as it was.
+  pub(super) fn pay_again(&mut self, node: u32, steps: u32) -> Result<(), u32> {
+    if self.charge_expr_steps(u64::from(steps)) {
+      return Ok(());
     }
+    let (kind, span) = self
+      .raw
+      .nodes
+      .get(node as usize)
+      .map_or((RawKind::Null, SimpleSpan::new(0, 0)), |raw: &RawNode| {
+        (raw.kind, raw.span)
+      });
+    let (operator, _) = self.operator_span_and_str(kind, span);
+    Err(self.push_expr_fail(ExprFail::ExprLimit { operator }))
+  }
+
+  /// Whether `refused` is a limit that stopped the reading of an expression.
+  pub(super) fn is_stopped(&self, refused: Refused) -> bool {
+    matches!(refused.why, Why::ExprFailed(fail_idx) if self.is_expr_stop(fail_idx))
   }
 
   /// Evaluates `root_node..after` iteratively, materializing `IntRow`/`FloatRow`s and per-node
@@ -699,7 +731,7 @@ impl Coercion<'_, '_, '_> {
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
-  ) -> Result<(PoolRange, CachedRoot), ExprFail> {
+  ) -> Result<ExprOutcome, ExprFail> {
     let raw = self
       .raw
       .nodes
@@ -730,43 +762,40 @@ impl Coercion<'_, '_, '_> {
     let start = dense(exprs.nodes.len());
     exprs.nodes.extend(local_nodes);
     let end = dense(exprs.nodes.len());
-    Ok((PoolRange { start, end }, root_summary))
+    Ok(ExprOutcome::Made(MadeExpr {
+      nodes: PoolRange { start, end },
+      root: root_summary,
+    }))
   }
 
-  /// Evaluates `root_node..after` iteratively without storing anything in `model` or
-  /// `ExprState::cache`. When `need_ident` is true, produces a root [`Ident`] using coercion's own
-  /// scratch pool (never `model.magnitudes`).
-  fn eval_expr_uncached(
+  /// Evaluates `root_node..after` iteratively without storing anything in the model: the value's
+  /// [`Ident`], an integer's in coercion's own pool.
+  fn eval_expr_judged(
     &mut self,
     root_node: u32,
     tree: RawTree,
     target: ExprTarget,
     operand_ty: Option<TyId>,
-    need_ident: bool,
-  ) -> Result<(EvalVal, Option<Ident>), ExprFail> {
+  ) -> Result<ExprOutcome, ExprFail> {
     let root_val = self.eval_expr_loop(root_node, tree, target, operand_ty, None)?;
-    let ident = if need_ident {
-      Some(match (target, &root_val) {
-        (ExprTarget::Int { .. }, EvalVal::Int(val)) => {
-          let start = dense(self.magnitudes.len());
-          let mut buf = Vec::new();
-          val.write_le_bytes(&mut buf);
-          let len = dense(buf.len());
-          self.magnitudes.extend_from_slice(&buf);
-          Ident::Int(super::Digits {
-            negative: val.is_negative() && len != 0,
-            start,
-            len,
-          })
-        }
-        (ExprTarget::Float { single }, EvalVal::Float(v)) => float_ident(*v, single),
-        (ExprTarget::Bool, EvalVal::Bool(flag)) => Ident::Bool(*flag),
-        _ => return Ok((root_val, None)),
-      })
-    } else {
-      None
+    let ident = match (target, &root_val) {
+      (ExprTarget::Int { .. }, EvalVal::Int(val)) => {
+        let start = dense(self.magnitudes.len());
+        let mut buf = Vec::new();
+        val.write_le_bytes(&mut buf);
+        let len = dense(buf.len());
+        self.magnitudes.extend_from_slice(&buf);
+        Ident::Int(super::Digits {
+          negative: val.is_negative() && len != 0,
+          start,
+          len,
+        })
+      }
+      (ExprTarget::Float { single }, EvalVal::Float(v)) => float_ident(*v, single),
+      (ExprTarget::Bool, EvalVal::Bool(flag)) => Ident::Bool(*flag),
+      _ => return Err(ExprFail::Silent),
     };
-    Ok((root_val, ident))
+    Ok(ExprOutcome::Judged(ident))
   }
 
   /// Core iterative post-order expression evaluator (zero recursion, 2S4).
@@ -794,6 +823,7 @@ impl Coercion<'_, '_, '_> {
     let mut vals: Vec<EvalVal> = Vec::new();
 
     while let Some(frame) = frames.pop() {
+      self.types.tick();
       match frame {
         EvalFrame::Enter {
           node,

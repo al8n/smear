@@ -59,6 +59,12 @@ pub struct Analysis {
   limits: Limits,
   /// The options it was made under.
   options: Options,
+  /// The turns coercion's loops made: see `test_support::work`.
+  #[cfg(feature = "test-support")]
+  pub(crate) work: u64,
+  /// What coercion spent of its budgets: see `test_support::spent`.
+  #[cfg(feature = "test-support")]
+  pub(crate) spent: super::test_support::Spent,
 }
 
 impl Analysis {
@@ -918,14 +924,33 @@ fn finish_with<'a>(
   );
   tiers::tiers(&declarations, &mut builder);
 
-  conclude(
-    builder.finish(),
-    sources,
-    reporter,
-    limits,
-    options,
-    &mut Rules::of(options),
+  metered(
+    conclude(
+      builder.finish(),
+      sources,
+      reporter,
+      limits,
+      options,
+      &mut Rules::of(options),
+    ),
+    &types,
   )
+}
+
+/// `analysis` with what `types` counted of the work and the budgets coercion spent.
+#[cfg(feature = "test-support")]
+fn metered(analysis: Analysis, types: &Types) -> Analysis {
+  Analysis {
+    work: types.work,
+    spent: types.spent,
+    ..analysis
+  }
+}
+
+/// `analysis`: nothing is counted in a build that ships.
+#[cfg(not(feature = "test-support"))]
+fn metered(analysis: Analysis, _types: &Types) -> Analysis {
+  analysis
 }
 
 /// Ends an analysis after a terminal name-arena refusal: reports the resource diagnostic, finishes
@@ -951,6 +976,10 @@ fn refuse_name_arena(
     sources,
     limits: *limits,
     options: *options,
+    #[cfg(feature = "test-support")]
+    work: 0,
+    #[cfg(feature = "test-support")]
+    spent: super::test_support::Spent::default(),
   }
 }
 
@@ -1192,6 +1221,10 @@ fn conclude<V: Visitor + ?Sized>(
     sources,
     limits: *limits,
     options: *options,
+    #[cfg(feature = "test-support")]
+    work: 0,
+    #[cfg(feature = "test-support")]
+    spent: super::test_support::Spent::default(),
   }
 }
 

@@ -2010,3 +2010,138 @@ fn wide_rust_shift_chain_scales_with_actual_limbs() {
   let capped = analyze_wide(&src, &Limits::new().with_max_expression_steps(767), &opts);
   assert_eq!(codes(&capped), [LIMIT]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// What an instantiation judges is read once for each type, and paid for by each reading
+// ---------------------------------------------------------------------------------------------
+
+/// Holds the work an analysis of `make(n)` takes to a multiple of `n`: twice the program is no
+/// more than about twice the work.
+fn linear(make: impl Fn(usize) -> String) {
+  let n = 256;
+  let small = test_support::work(&analyze_text(&make(n)));
+  let large = test_support::work(&analyze_text(&make(2 * n)));
+  assert!(small > 0, "nothing was counted");
+  assert!(
+    large * 10 <= small * 22,
+    "{small} turns at {n}, and {large} at twice that"
+  );
+}
+
+/// `definitions`, then a query field for each of `n` scalars, whose argument is of the type
+/// `argument` gives the scalar's name.
+fn over_scalars(definitions: &str, n: usize, argument: impl Fn(&str) -> String) -> String {
+  let mut text = String::from(definitions);
+  for i in 0..n {
+    let _ = writeln!(text, "scalar S{i}");
+  }
+  text.push_str("type Query {\n");
+  for i in 0..n {
+    let _ = writeln!(text, "  f{i}(a: {}): Int", argument(&format!("S{i}")));
+  }
+  text.push_str("}\n");
+  text
+}
+
+/// `n` instantiations of a default that holds an expression of `operators` operators which fails
+/// at its first operand.
+fn failing(n: usize, operators: usize) -> String {
+  let definitions = format!(
+    "input Inner<T> {{ n: i32  t: T }}\n\
+     input Outer<T> {{ inner: Inner<T> = {{ n: const {{ false{} }} }} }}\n",
+    " + 1".repeat(operators)
+  );
+  over_scalars(&definitions, n, |scalar: &str| format!("Outer<{scalar}>"))
+}
+
+#[test]
+fn a_failing_expression_is_read_once_for_a_type() {
+  let found = analyze_text(&failing(256, 256));
+  assert_eq!(codes(&found), [DEFAULT; 256]);
+  linear(|n: usize| failing(n, n));
+}
+
+#[test]
+fn a_judged_bytes_list_is_read_once() {
+  // The list stands under a type each instantiation makes its own, so each is a reading that meets
+  // the one list again.
+  let make = |n: usize| {
+    let definitions = format!(
+      "input Inner<A, B> {{ a: A  b: B }}\n\
+       input Outer<A, B> {{ p: Inner<A, B> = {{ b: [const {{ 1 + 2 }}{}] }} }}\n",
+      " 0".repeat(n)
+    );
+    over_scalars(&definitions, n, |scalar: &str| {
+      format!("Outer<{scalar}, bytes>")
+    })
+  };
+  let found = analyze_text(&make(256));
+  assert!(clean(&found), "{:#?}", found.diagnostics());
+  linear(make);
+}
+
+#[test]
+fn each_reading_pays_an_expressions_steps_again() {
+  // `Inner<S0, u8>` to `Inner<S9, u8>` are ten types, and the default is read at each. `1 + 2`
+  // costs four steps: one, a limb of each operand, and a limb of the result.
+  let text = over_scalars(
+    "input Inner<A, B> { s: A  n: B }\n\
+     input Outer<A, B> { p: Inner<A, B> = { n: const { 1 + 2 } } }\n",
+    10,
+    |scalar: &str| format!("Outer<{scalar}, u8>"),
+  );
+  let paid = analyze_opts(
+    &text,
+    &Limits::new().with_max_expression_steps(40),
+    &Options::new(),
+  );
+  assert!(clean(&paid), "{:#?}", paid.diagnostics());
+  assert_eq!(test_support::spent(&paid).expression_steps, 40);
+
+  let short = analyze_opts(
+    &text,
+    &Limits::new().with_max_expression_steps(39),
+    &Options::new(),
+  );
+  assert_eq!(codes(&short), [LIMIT]);
+  assert_eq!(
+    reported(&short)[0].primary(),
+    at(schema_file(&short), &text, "Outer<S9, u8>", 0)
+  );
+}
+
+#[test]
+fn instantiations_that_read_a_default_alike_pay_once() {
+  // Ten instantiations that give the default one type, `u8`, are one reading.
+  let text = over_scalars(
+    "input Box<A, B> { a: A  x: B = const { 1 + 2 } }\n",
+    10,
+    |scalar: &str| format!("Box<{scalar}, u8>"),
+  );
+  let paid = analyze_opts(
+    &text,
+    &Limits::new().with_max_expression_steps(4),
+    &Options::new(),
+  );
+  assert!(clean(&paid), "{:#?}", paid.diagnostics());
+
+  let short = analyze_opts(
+    &text,
+    &Limits::new().with_max_expression_steps(3),
+    &Options::new(),
+  );
+  assert_eq!(codes(&short), [LIMIT; 10]);
+}
+
+#[test]
+fn a_long_expression_is_paid_by_the_node_in_a_check() {
+  // A value against a type that names a type parameter is kept as written, so the walk never reads
+  // the expression, and the check at `Outer<S0>` is its first reader.
+  let text = failing(1, 500);
+  let short = analyze_opts(
+    &text,
+    &Limits::new().with_max_value_steps(100),
+    &Options::new(),
+  );
+  assert_eq!(codes(&short), [LIMIT]);
+}

@@ -615,8 +615,6 @@ pub(crate) fn coerce(
     scratch: String::new(),
     octets: Vec::new(),
     byte_strings: BTreeMap::new(),
-    judge_byte_strings: BTreeMap::new(),
-    judge_expr_bytes: Vec::new(),
     char_strings: BTreeMap::new(),
     stack: Vec::new(),
     items: Vec::new(),
@@ -712,6 +710,14 @@ pub(crate) fn coerce(
     coercion.paid, coercion.copied,
     "the copies make exactly the rows they were counted to"
   );
+  #[cfg(feature = "test-support")]
+  {
+    coercion.types.spent = super::test_support::Spent {
+      value_steps: coercion.values.spent(),
+      expression_steps: coercion.expr_steps.spent(),
+      values: coercion.raw.budget.spent(),
+    };
+  }
 }
 
 /// The built-in definitions coercion keys on, each found by its name in its package's root module.
@@ -1438,12 +1444,9 @@ enum Ident {
   /// A string's cooked text, or an `id`'s.
   Text(Text),
   Bytes(Bytes),
-  /// A byte string decoded into coercion's scratch pool (`self.magnitudes`) during generic
-  /// instantiation judgment so `model.magnitudes` retains nothing for instantiation-only checks.
+  /// A byte string a check decoded once the walk had ended, a run of the phase's own pool of
+  /// magnitudes.
   ScratchBytes(ByteSpan),
-  /// A byte string decoded into `self.judge_expr_bytes` for an expression-bearing `bytes` list
-  /// during generic instantiation judgment; cleared when `held_once` finishes.
-  TransientBytes(ByteSpan),
   /// An enum value.
   Member(MemberId),
 }
@@ -1477,8 +1480,6 @@ enum KeyRef {
   Bytes(Bytes),
   /// Borrowed bytes stored in `Coercion::magnitudes`.
   ScratchBytes(ByteSpan),
-  /// Borrowed bytes stored in `Coercion::judge_expr_bytes`.
-  TransientBytes(ByteSpan),
   /// Borrowed signed magnitude stored in `Coercion::magnitudes`.
   Int(Digits),
   /// Borrowed signed magnitude stored in `ModelBuilder::int_row`.
@@ -1543,6 +1544,24 @@ impl Ord for KeySlice<'_> {
 enum DecodedBytes {
   Scratch,
   Octets,
+}
+
+/// What a `bytes` literal or list reads as, kept by its node: its type is always `bytes`.
+#[derive(Clone, Copy)]
+struct KeptBytes {
+  /// The steps of `Limits::max_expression_steps` its elements spent.
+  steps: u32,
+  /// Its bytes, or why it is none.
+  read: Result<ByteIdent, Refused>,
+}
+
+/// Where the bytes of a `bytes` value read are kept.
+#[derive(Clone, Copy)]
+enum ByteIdent {
+  /// In the model.
+  Model(Bytes),
+  /// In the phase's own pool of magnitudes: read by a check, which makes no row.
+  Scratch(ByteSpan),
 }
 
 /// An integer's magnitude once converted: its run of the phase's own magnitudes, its bit length,
@@ -1884,15 +1903,9 @@ struct Coercion<'c, 'p, 'x> {
   scratch: String,
   /// The bytes of the list being read as a `bytes` value.
   octets: Vec<u8>,
-  /// Each node read as a `bytes` value, by its index: its bytes in the model's byte pool, or why
-  /// it is none.
-  byte_strings: BTreeMap<u32, Result<Bytes, Refused>>,
-  /// Non-expression `bytes` nodes decoded once into `self.magnitudes` during generic instantiation
-  /// judgment so `model.magnitudes` retains nothing for instantiation-only checks.
-  judge_byte_strings: BTreeMap<u32, Result<ByteSpan, Refused>>,
-  /// Transient buffer for expression-bearing `bytes` list keys during generic instantiation
-  /// judgment; cleared when `held_once` finishes.
-  judge_expr_bytes: Vec<u8>,
+  /// Each node read as a `bytes` value, by its index: its bytes, or why it is none, and what its
+  /// reading spent.
+  byte_strings: BTreeMap<u32, KeptBytes>,
   /// Each string node read as a `char` under `Options::char_from_string`, by its index: the one
   /// character it decodes to, or `None` for any other length or a spelling the decoder refuses.
   char_strings: BTreeMap<u32, Option<char>>,
@@ -3104,6 +3117,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     self.met = false;
     self.open(tree, ty, judged, false);
     loop {
+      self.types.tick();
       let Some(frame) = self.frames.last().copied() else {
         return Count::Past;
       };
@@ -3637,6 +3651,16 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(tree) = self.counted_tree() else {
       return Ok(());
     };
+    // A `bytes` list is a leaf that holds nodes: in a count that is the first to read it, each is a
+    // step, as every other node is.
+    if matches!(base, Base::Bytes)
+      && let Some(raw) = self.raw.nodes.get(node as usize).copied()
+      && matches!(raw.kind, RawKind::List)
+      && !self.byte_strings.contains_key(&node)
+      && !self.charge(raw.after.saturating_sub(node).saturating_sub(1))
+    {
+      return Err(Count::Past);
+    }
     match self.leaf(node, tree, base, Keep::Nothing) {
       Ok(Read { ident, .. }) => {
         if let Some(slot) = slot
@@ -3716,6 +3740,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let set_end = fields.start.saturating_add(fields.len);
     let mut set = fields.start;
     for row in start..end {
+      self.types.tick();
       let Some(&RequiredFlag {
         field,
         may_be_required: maybe,
@@ -3728,6 +3753,7 @@ impl<'p> Coercion<'_, 'p, '_> {
           .set_field_at(set)
           .is_some_and(|kept: MemberId| kept < field)
       {
+        self.types.tick();
         set = set.saturating_add(1);
       }
       if set < set_end && self.set_field_at(set) == Some(field) {
@@ -3764,24 +3790,19 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut idents: Vec<Ident> = Vec::new();
     let mut at = start as usize;
     while let Some(&ident) = self.held.get(at) {
+      self.types.tick();
       at = at.saturating_add(step);
       let Some(ident) = ident else {
         continue;
       };
       if !self.charge(dense(self.rendered_len(ident).div_ceil(RENDERED))) {
         self.held.truncate(start as usize);
-        if start == 0 {
-          self.judge_expr_bytes.clear();
-        }
         return Err(Count::Past);
       }
       idents.push(ident);
     }
     let result = self.idents_have_duplicate_inner(&mut idents, false);
     self.held.truncate(start as usize);
-    if start == 0 {
-      self.judge_expr_bytes.clear();
-    }
     match result {
       Ok(twice) => Ok(!twice),
       Err(Stop::Steps) => Err(Count::Past),
@@ -3843,16 +3864,15 @@ impl<'p> Coercion<'_, 'p, '_> {
     let keyed: &[Keyed] = &self.keyed;
     let builder: &ModelBuilder = &*self.builder;
     let magnitudes: &[u8] = &self.magnitudes;
-    let transient: &[u8] = &self.judge_expr_bytes;
     let mut duplicates: Duplicates<KeySlice<'_>> =
       Duplicates::over(keyed.len(), |position: usize| {
-        key_slice_at(key_bytes, keyed, builder, magnitudes, transient, position)
+        key_slice_at(key_bytes, keyed, builder, magnitudes, position)
       });
     let twice = (0..keyed.len()).any(|position: usize| {
       duplicates
         .first(
           position,
-          key_slice_at(key_bytes, keyed, builder, magnitudes, transient, position),
+          key_slice_at(key_bytes, keyed, builder, magnitudes, position),
         )
         .is_some()
     });
@@ -3874,9 +3894,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       Ident::Float(_) => 8,
       Ident::Text(text) => self.builder.kept_text(text).len(),
       Ident::Bytes(bytes) => self.builder.kept_bytes(bytes).len(),
-      Ident::ScratchBytes(ByteSpan { len, .. }) | Ident::TransientBytes(ByteSpan { len, .. }) => {
-        len as usize
-      }
+      Ident::ScratchBytes(ByteSpan { len, .. }) => len as usize,
       Ident::Member(_) => 4,
     }
   }
@@ -3938,6 +3956,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut pushed: u32 = 0;
     let mut child = node.saturating_add(1);
     while child < raw.after {
+      self.types.tick();
       if judged && !self.charge(1) {
         return Err(Count::Past);
       }
@@ -4788,6 +4807,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut entries: Vec<(Ident, u32)> = Vec::new();
     let mut at = from;
     while let Some(&Identity { ident, node }) = self.idents.get(at) {
+      self.types.tick();
       at = at.saturating_add(step);
       if let Some(ident) = ident {
         entries.push((ident, node));
@@ -4834,20 +4854,19 @@ impl<'p> Coercion<'_, 'p, '_> {
       let keyed: &[Keyed] = &self.keyed;
       let builder: &ModelBuilder = &*self.builder;
       let magnitudes: &[u8] = &self.magnitudes;
-      let transient: &[u8] = &self.judge_expr_bytes;
       let mut duplicates: Duplicates<KeySlice<'_>> =
         Duplicates::over(keyed.len(), |position: usize| {
-          key_slice_at(key_bytes, keyed, builder, magnitudes, transient, position)
+          key_slice_at(key_bytes, keyed, builder, magnitudes, position)
         });
       for (d, first) in distinct_first_entry
         .iter_mut()
         .enumerate()
         .take(keyed.len())
       {
-        if let Some(earlier_d) = duplicates.first(
-          d,
-          key_slice_at(key_bytes, keyed, builder, magnitudes, transient, d),
-        ) {
+        self.types.tick();
+        if let Some(earlier_d) =
+          duplicates.first(d, key_slice_at(key_bytes, keyed, builder, magnitudes, d))
+        {
           *first = distinct_entry[earlier_d];
         }
       }
@@ -4871,14 +4890,13 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Produces a zero-copy [`KeyRef`] for `ident`, appending only small (<= 11 byte) scalars to
-  /// `self.key_bytes` and referencing `Text`, `Bytes`, `ScratchBytes`, `TransientBytes`, `Int`,
-  /// and `IntRow` payloads directly without copying.
+  /// `self.key_bytes` and referencing `Text`, `Bytes`, `ScratchBytes`, `Int`, and `IntRow` payloads
+  /// directly without copying.
   fn render_key_ref(&mut self, ident: Ident) -> KeyRef {
     match ident {
       Ident::Text(text) => KeyRef::Text(text),
       Ident::Bytes(bytes) => KeyRef::Bytes(bytes),
       Ident::ScratchBytes(span) => KeyRef::ScratchBytes(span),
-      Ident::TransientBytes(span) => KeyRef::TransientBytes(span),
       Ident::Int(digits) => KeyRef::Int(digits),
       Ident::IntRow(row) => KeyRef::IntRow(row),
       Ident::Bool(flag) => {
@@ -5240,6 +5258,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let mut child = node.saturating_add(1);
     let mut row = first;
     while child < after {
+      self.types.tick();
       if !self.charge(1) {
         self.set_fields.truncate(start);
         return None;
@@ -5713,18 +5732,13 @@ impl<'p> Coercion<'_, 'p, '_> {
         self.float(node, tree, single, keep)
       }
       (Base::Bytes, RawKind::String | RawKind::Bytes | RawKind::List) => {
-        if keep == Keep::Nothing && self.checking_instantiations {
-          return self
-            .judge_bytes(node, tree)
-            .map(|ident: Option<Ident>| Read {
-              scalar: None,
-              ident,
-            });
-        }
-        let bytes = self.bytes(node, tree)?;
+        let (scalar, ident) = match self.read_bytes(node, tree)? {
+          ByteIdent::Model(bytes) => (keep.scalar(Scalar::Bytes(bytes)), Ident::Bytes(bytes)),
+          ByteIdent::Scratch(span) => (None, Ident::ScratchBytes(span)),
+        };
         Ok(Read {
-          scalar: keep.scalar(Scalar::Bytes(bytes)),
-          ident: Some(Ident::Bytes(bytes)),
+          scalar,
+          ident: Some(ident),
         })
       }
       // Every literal a base does not take: a collection takes its own literal alone, and a
@@ -5868,94 +5882,48 @@ impl<'p> Coercion<'_, 'p, '_> {
     })
   }
 
-  /// The bytes `node`, a string, a `b"…"` literal, or a list, is as a `bytes` value, kept: a
-  /// string's cooked text's UTF-8 encoding, a `b"…"` literal's decoded bytes, or a list's elements,
-  /// each an integer from 0 to 255.
-  fn bytes(&mut self, node: u32, tree: RawTree) -> Result<Bytes, Refused> {
-    if let Some(&bytes) = self.byte_strings.get(&node) {
-      return bytes;
+  /// The bytes `node`, a string, a `b"…"` literal, or a list, is as a `bytes` value: a string's
+  /// cooked text's UTF-8 encoding, a `b"…"` literal's decoded bytes, or a list's elements, each an
+  /// integer from 0 to 255. Read the first time it is asked, and kept: in the model while the walk
+  /// is on, for the copy that follows a count, and in the phase's own pool by a check, which comes
+  /// after it and makes no row. A check pays again for a kept one the steps its elements spent, as
+  /// [`read_expr`](Self::read_expr) says of an expression.
+  fn read_bytes(&mut self, node: u32, tree: RawTree) -> Result<ByteIdent, Refused> {
+    if let Some(&KeptBytes { steps, read }) = self.byte_strings.get(&node) {
+      let stopped = read.is_err_and(|refused: Refused| self.is_stopped(refused));
+      if self.checking_instantiations && !stopped {
+        self
+          .pay_again(node, steps)
+          .map_err(|fail_idx: u32| Refused {
+            node,
+            why: Why::ExprFailed(fail_idx),
+          })?;
+      }
+      return read;
     }
-    let bytes = match self.decode_bytes_into_scratch(node, tree) {
-      Ok(DecodedBytes::Scratch) => Ok(self.builder.keep_bytes(self.scratch.as_bytes())),
-      Ok(DecodedBytes::Octets) => Ok(self.builder.keep_bytes(&self.octets)),
-      Err(err) => Err(err),
-    };
-    self.byte_strings.insert(node, bytes);
-    bytes
-  }
-
-  /// Validates a `bytes` literal or list during generic instantiation judgment without appending
-  /// anything to `model.magnitudes` (§5.4). Non-expression literals are cached once in coercion's
-  /// temporary scratch pool; expression-bearing `bytes` lists re-evaluate on every instantiation so
-  /// `max_expression_steps` is charged per instantiation while keeping zero model storage.
-  fn judge_bytes(&mut self, node: u32, tree: RawTree) -> Result<Option<Ident>, Refused> {
-    let has_expr = self.bytes_list_has_expr(node);
-    if !has_expr {
-      if let Some(&cached) = self.byte_strings.get(&node) {
-        return cached.map(|b| Some(Ident::Bytes(b)));
-      }
-      if let Some(&cached) = self.judge_byte_strings.get(&node) {
-        return cached.map(|span| Some(Ident::ScratchBytes(span)));
-      }
-      let decoded = match self.decode_bytes_into_scratch(node, tree) {
-        Ok(DecodedBytes::Scratch) => {
+    let before = self.expr_steps.left();
+    let read = match self.decode_bytes_into_scratch(node, tree) {
+      Ok(decoded) => {
+        let bytes: &[u8] = match decoded {
+          DecodedBytes::Scratch => self.scratch.as_bytes(),
+          DecodedBytes::Octets => &self.octets,
+        };
+        Ok(if self.checking_instantiations {
           let start = dense(self.magnitudes.len());
-          let bytes = self.scratch.as_bytes();
-          let len = dense(bytes.len());
           self.magnitudes.extend_from_slice(bytes);
-          Ok(ByteSpan { start, len })
-        }
-        Ok(DecodedBytes::Octets) => {
-          let start = dense(self.magnitudes.len());
-          let len = dense(self.octets.len());
-          self.magnitudes.extend_from_slice(&self.octets);
-          Ok(ByteSpan { start, len })
-        }
-        Err(err) => Err(err),
-      };
-      self.judge_byte_strings.insert(node, decoded);
-      return decoded.map(|span| Some(Ident::ScratchBytes(span)));
-    }
-    match self.decode_bytes_into_scratch(node, tree)? {
-      DecodedBytes::Scratch => {
-        let start = dense(self.judge_expr_bytes.len());
-        let bytes = self.scratch.as_bytes();
-        let len = dense(bytes.len());
-        self.judge_expr_bytes.extend_from_slice(bytes);
-        Ok(Some(Ident::TransientBytes(ByteSpan { start, len })))
+          ByteIdent::Scratch(ByteSpan {
+            start,
+            len: dense(bytes.len()),
+          })
+        } else {
+          ByteIdent::Model(self.builder.keep_bytes(bytes))
+        })
       }
-      DecodedBytes::Octets => {
-        let start = dense(self.judge_expr_bytes.len());
-        let len = dense(self.octets.len());
-        self.judge_expr_bytes.extend_from_slice(&self.octets);
-        Ok(Some(Ident::TransientBytes(ByteSpan { start, len })))
-      }
-    }
-  }
-
-  /// Whether `node` is a `RawKind::List` containing at least one `Unary` or `Binary` expression
-  /// element that must re-charge `max_expression_steps` at each generic instantiation.
-  fn bytes_list_has_expr(&self, node: u32) -> bool {
-    let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
-      return false;
+      Err(refused) => Err(refused),
     };
-    if !matches!(raw.kind, RawKind::List) {
-      return false;
-    }
-    let mut child = node.saturating_add(1);
-    while child < raw.after {
-      let Some(element) = self.raw.nodes.get(child as usize).copied() else {
-        break;
-      };
-      if matches!(element.kind, RawKind::Unary(_) | RawKind::Binary(_)) {
-        return true;
-      }
-      if element.after <= child {
-        break;
-      }
-      child = element.after;
-    }
-    false
+    let steps = before.saturating_sub(self.expr_steps.left());
+    self.byte_strings.insert(node, KeptBytes { steps, read });
+    read
   }
 
   /// Decodes `node` (a string, a `b"…"` literal, or a list of bytes) into `self.scratch` or
@@ -6005,6 +5973,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         let mut reported: Option<u32> = None;
         let mut child = node.saturating_add(1);
         while child < raw.after {
+          self.types.tick();
           let Some(element) = self.raw.nodes.get(child as usize).copied() else {
             break;
           };
@@ -7267,7 +7236,6 @@ fn key_slice_at<'k>(
   keyed: &[Keyed],
   builder: &'k ModelBuilder,
   magnitudes: &'k [u8],
-  transient: &'k [u8],
   position: usize,
 ) -> KeySlice<'k> {
   let Some(&Keyed { key }) = keyed.get(position) else {
@@ -7283,9 +7251,6 @@ fn key_slice_at<'k>(
     KeyRef::Bytes(bytes) => KeySlice::Bytes(builder.kept_bytes(bytes)),
     KeyRef::ScratchBytes(ByteSpan { start, len }) => {
       KeySlice::Bytes(run_of(magnitudes, start, len))
-    }
-    KeyRef::TransientBytes(ByteSpan { start, len }) => {
-      KeySlice::Bytes(run_of(transient, start, len))
     }
     KeyRef::Int(Digits {
       negative,
