@@ -45,7 +45,10 @@
 //!   open it. A revocation leaves no mark here, so a handle that is kept past one still prepares;
 //! - an operation that is open when its principal expires or is revoked is ended, or is left to
 //!   finish. The binding reads an expiry for whoever asks and ends nothing. `Ops::open` reads one
-//!   for itself, so that nothing begins past it.
+//!   for itself, so that nothing begins past it;
+//! - a mutation that has begun keeps its own share when its client goes, for the time it was given.
+//!   The connection keeps no ticket for it then, so a revocation names nothing, and no expiry is
+//!   asked about.
 //!
 //! **The application's**: that a principal's class is the right one for its credential, and that
 //! its `SchemaSet` holds the right schema for each class.
@@ -56,7 +59,7 @@ mod mint;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub(crate) use mint::{
   AuthRefused, Authenticated, BoundHandle, Misconfigured, OpenRefused, Ops, Pending,
-  PrepareRefused, Prepared, Transport, authenticated, bind,
+  PrepareRefused, Prepared, Term, Transport, authenticated, bind,
 };
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub use mint::{Authorized, ClassConfig, Expiry, RequestContext, SchemaSet};

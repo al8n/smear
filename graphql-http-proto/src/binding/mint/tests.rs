@@ -26,8 +26,8 @@ use smear_parser::graphql::Syntactic;
 use super::{
   AuthRefused, Authenticated, Authorized, Bound, BoundHandle, ClassConfig, Expiry, Misconfigured,
   OpenRefused, Ops, Parsed, Pending, PrepareRefused, Prepared, RequestContext, SCRATCH_ROWS_KEPT,
-  SchemaClass, SchemaSet, Ticket, TicketCounter, Transport, Validated, authenticated, bind, clip,
-  next_connection, next_number, refusal,
+  SchemaClass, SchemaSet, Term, Ticket, TicketCounter, Transport, Validated, authenticated, bind,
+  clip, next_connection, next_number, refusal,
 };
 use crate::{
   Action, App, AuthInput, Challenge, Denial, DropReason, Event, ExchangeId, Handler, Instant, Now,
@@ -635,7 +635,7 @@ fn a_span_past_the_clocks_arms_no_deadline() {
     (out_of_instants, NOW.unix + 1),
   ] {
     let bound = fx.ada_until(now, unix);
-    assert_eq!(bound.deadline(), None);
+    assert_eq!(bound.term().and_then(Term::deadline), None);
     assert!(!bound.expired(now));
     // The wall clock still tells the expiry when it comes.
     assert!(bound.expired(Now { unix, ..now }));
@@ -648,7 +648,7 @@ fn a_span_past_the_clocks_arms_no_deadline() {
 fn both_readings_of_an_expiry_agree() {
   let mut fx = Fixture::new();
   let bound = fx.ada_until(NOW, NOW.unix + 5);
-  assert_eq!(bound.deadline(), Some(later(5).mono));
+  assert_eq!(bound.term().and_then(Term::deadline), Some(later(5).mono));
   for secs in 0..8 {
     let now = later(secs);
     assert_eq!(bound.expired(now), secs >= 5);
@@ -669,7 +669,10 @@ fn both_readings_of_an_expiry_agree() {
   }
 
   let bob = fx.bound("bob", fx.operator);
-  assert_eq!((bob.expiry(), bob.deadline()), (None, None));
+  assert_eq!(
+    (bob.expiry(), bob.term().and_then(Term::deadline)),
+    (None, None)
+  );
   assert!(!bob.expired(Now {
     unix: i64::MAX,
     mono: Instant::from_duration(Duration::MAX),
@@ -686,7 +689,7 @@ fn a_wall_clock_stepped_back_holds_nobody() {
     ..later(secs)
   };
   assert!(!bound.expired(stepped(99)));
-  assert_eq!(bound.deadline(), Some(later(100).mono));
+  assert_eq!(bound.term().and_then(Term::deadline), Some(later(100).mono));
   assert!(bound.expired(stepped(100)));
 }
 

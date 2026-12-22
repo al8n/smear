@@ -262,7 +262,11 @@ pub struct Expiry {
 }
 
 /// An answer's expiry, as each clock tells it.
-struct Term {
+///
+/// It says when a credential ends, and not whose it is. So nothing runs under one, and a socket that
+/// gives its principal up can keep it.
+#[derive(Clone)]
+pub(crate) struct Term {
   expiry: Expiry,
   /// When the monotonic clock reaches the expiry. `None` where the clocks run out before it.
   deadline: Option<Instant>,
@@ -282,11 +286,19 @@ impl Term {
     Self { expiry, deadline }
   }
 
+  /// When the monotonic clock reaches the expiry, for the timer that waits for it.
+  ///
+  /// It was worked out when the answer arrived, and nothing moves it. `None` where the clocks run
+  /// out before it.
+  pub(crate) fn deadline(&self) -> Option<Instant> {
+    self.deadline
+  }
+
   /// Whether either clock has reached the expiry at `now`.
   ///
   /// The one place an expiry is compared, so that the answer, the opening of an operation and every
   /// other call agree on the second it comes in.
-  fn over(&self, now: Now) -> bool {
+  pub(crate) fn over(&self, now: Now) -> bool {
     self.expiry.unix <= now.unix || self.deadline.is_some_and(|deadline| deadline <= now.mono)
   }
 }
@@ -393,7 +405,8 @@ pub(crate) fn authenticated<P>(
   }
 }
 
-/// A principal bound to its class, for as long as its exchange or its socket lasts.
+/// A principal bound to its class, for as long as its exchange or its socket lasts, and the
+/// operations prepared under it: one that outlives both keeps its share.
 ///
 /// [`bind`] alone makes one, and a [`BoundHandle`] is the only way to it.
 struct Bound<A: App> {
@@ -467,18 +480,15 @@ impl<A: App> BoundHandle<A> {
     self.bound.term.as_ref().map(|term| &term.expiry)
   }
 
-  /// When the monotonic clock reaches the expiry, for the timer that waits for it.
-  ///
-  /// It was worked out when the answer arrived, and nothing moves it. `None` where there is no
-  /// expiry, and where the clocks run out before it.
-  pub(crate) fn deadline(&self) -> Option<Instant> {
-    self.bound.term.as_ref()?.deadline
+  /// The term of the answer this principal came with, if its credential expires.
+  pub(crate) fn term(&self) -> Option<&Term> {
+    self.bound.term.as_ref()
   }
 
   /// Whether the expiry has come, by either clock.
   ///
   /// A wall clock stepped forward ends the principal early, and one stepped back does not hold it
-  /// past its [`deadline`](Self::deadline). This only answers: an exchange that may outlive its
+  /// past [`its deadline`](Term::deadline). This only answers: an exchange that may outlive its
   /// principal's credential does not ask.
   pub(crate) fn expired(&self, now: Now) -> bool {
     self.bound.term.as_ref().is_some_and(|term| term.over(now))

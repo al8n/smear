@@ -2,7 +2,7 @@
 
 use crate::{
   App, Connection, Denial, EndReason, Event, StaleKind, Ticket,
-  binding::BoundHandle,
+  binding::{BoundHandle, Term},
   connection::waits::Bound,
   http::exchange::Stage,
   ws::{close::Code, socket::Drain},
@@ -195,22 +195,23 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// The principal whose expiry was not acted on, if the connection holds one.
-  pub(crate) fn expiring(&self) -> Option<&BoundHandle<A>> {
+  /// The term of the principal whose expiry was not acted on, if the connection holds one.
+  pub(crate) fn expiring(&self) -> Option<&Term> {
     match self.phase.socket() {
-      Some(socket) => socket.bound(),
+      Some(socket) => socket.bound()?.term(),
       None => self
         .phase
         .exchange()
         .filter(|exchange| !exchange.outlives_expiry)?
-        .bound(),
+        .bound()?
+        .term(),
     }
   }
 
   /// Acts on the expiry of that principal, if it has come by either clock. Answers whether it did.
   pub(crate) fn expire_credential(&mut self) -> bool {
     let now = self.clock.now();
-    let has_expired = self.expiring().is_some_and(|bound| bound.expired(now));
+    let has_expired = self.expiring().is_some_and(|term| term.over(now));
     if has_expired {
       self.credential_ended(Cause::Expired);
     }

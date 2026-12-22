@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
   App, EndReason, Event, Instant, LimitKind,
-  binding::BoundHandle,
+  binding::Term,
   http::{Http, Rest, credential::Cause},
   ws::{close::Code, socket::Socket},
 };
@@ -130,7 +130,7 @@ impl<A: App> Connection<A> {
         .then(|| Row::since(options.linger_timeout(), 0, End::Close)),
       Timer::Expiry => self
         .expiring()
-        .and_then(BoundHandle::deadline)
+        .and_then(Term::deadline)
         .map(|at| Row::until(at, End::Expired)),
       Timer::Drain => match self.draining()? {
         Bound::At(at) => Some(Row::until(at, End::Drained)),
