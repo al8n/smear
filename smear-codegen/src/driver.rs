@@ -31,8 +31,12 @@ use crate::{
     places::ThroughInterfaces,
   },
   kinds::{
-    ctor::Ctors, derives_serde, enumeration, families::Claims, interface::typename_trait,
-    members::Members, value_enum,
+    ctor::{Ctors, Defaultable},
+    derives_serde, enumeration,
+    families::Claims,
+    interface::typename_trait,
+    members::Members,
+    value_enum,
   },
   names::{Names, defined},
   outline::{self, Outline, package_of},
@@ -41,6 +45,7 @@ use crate::{
     self, Emitted,
     parts::{Part, PartKind, between},
   },
+  rust_type::{Leaf, Lower},
   spans::{Page, Places, SpanTable},
   tree::{self, Tree},
   types::{
@@ -378,8 +383,10 @@ pub(crate) struct Tables {
   getters: BTreeMap<DefId, Getters>,
   /// Stage 10: method plans after intra-item name claims.
   claims: Claims,
-  /// Stage 11: the constructor of each emitted struct, and each default lowered.
+  /// The constructor of each emitted struct, and each default lowered.
   ctors: Ctors,
+  /// The items that implement `Default`.
+  defaultable: Defaultable,
   /// Whether the options derive serde's traits for structs.
   derives_serde: bool,
 }
@@ -486,6 +493,11 @@ impl Tables {
     self.ordered_enums.contains(&def)
   }
 
+  /// The items that implement `Default`.
+  pub(crate) const fn defaultable(&self) -> &Defaultable {
+    &self.defaultable
+  }
+
   /// Stage 10's finalized field and variant plans after method-name claims.
   pub(crate) const fn claims(&self) -> &Claims {
     &self.claims
@@ -556,6 +568,24 @@ impl Tables {
   /// What is recorded about the Rust type `ty`, or `None` when nothing is recorded for it.
   pub(crate) fn type_info(&self, ty: &Type) -> Option<&TypeInfo> {
     self.facts.get_type(ty)
+  }
+}
+
+/// Records on each field whose type is a generated item that implements `Default`, or a `Box` of
+/// one, that it does. A type a hook wrote is no such recipe, and keeps what the hook said.
+fn mark_defaults(field_types: &mut BTreeMap<MemberId, RustType>, defaultable: &Defaultable) {
+  for rust_type in field_types.values_mut() {
+    #[cfg(test)]
+    crate::steps::tick();
+    let held = match rust_type.lower().as_ref() {
+      Lower::Box(inner) => inner.as_ref(),
+      other => other,
+    };
+    if let Lower::Leaf(Leaf::Generated { def, .. }) = held
+      && defaultable.has(*def)
+    {
+      rust_type.set_default(true);
+    }
   }
 }
 
@@ -942,6 +972,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       getters: BTreeMap::new(),
       claims: Claims::empty(),
       ctors: Ctors::empty(),
+      defaultable: Defaultable::empty(),
       derives_serde: derives_serde(&self.options.derives().structs()),
     });
     // 7. Each type parameter default and field's `RustType`, through `Generator::rust_type`.
@@ -1028,6 +1059,11 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     tables.boxes = boxes;
     tables.used_params = used_params;
     tables.ordered_enums = ordered_enums;
+    // How `new` starts each field, which items implement `Default` by that, and so which fields
+    // do: the claims read it.
+    tables.ctors = Ctors::starts(model, &tables);
+    tables.defaultable = Defaultable::read(&tables.ctors, self.options);
+    mark_defaults(&mut tables.field_types, &tables.defaultable);
     // What each trait asks of the objects that implement it, whose fields have their boxes by now.
     let mut gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);
     let getters = getters::settle(&mut gen_cx);
@@ -1035,9 +1071,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // 10. Method plans, `@rust(item:)` applicability and intra-item method-name claims.
     let claims = Claims::build(cx, &tables, self.options, &self.reports, self.generator);
     tables.claims = claims;
-    // 11. How `new` starts each field, each default lowered once, and what the lowerings say of
-    // `new`'s `const` and of its cycles.
-    tables.ctors = Ctors::starts(model, &tables);
+    // 11. Each default lowered once, and what the lowerings say of `new`'s `const` and of its
+    // cycles.
     let mut defaults = BTreeMap::new();
     for (member, value) in tables.ctors.schema_defaults() {
       let Some(rust_type) = tables.field_type(member) else {

@@ -46,6 +46,7 @@ pub struct CodegenOptions {
   span_table: bool,
   defined_at: bool,
   type_facts: Vec<TypeFacts>,
+  default_impls: bool,
 }
 
 impl CodegenOptions {
@@ -66,6 +67,7 @@ impl CodegenOptions {
       span_table: true,
       defined_at: true,
       type_facts: Vec::new(),
+      default_impls: false,
     }
   }
 
@@ -251,6 +253,20 @@ impl CodegenOptions {
   #[must_use]
   pub fn with_type_facts(mut self, facts: impl IntoIterator<Item = TypeFacts>) -> Self {
     self.type_facts = facts.into_iter().collect();
+    self
+  }
+
+  /// Whether each struct whose `new` takes no parameter implements `Default`, which calls it. Off
+  /// unless set.
+  #[inline]
+  pub const fn default_impls(&self) -> bool {
+    self.default_impls
+  }
+
+  /// The same options, writing those impls or not.
+  #[must_use]
+  pub fn with_default_impls(mut self, default_impls: bool) -> Self {
+    self.default_impls = default_impls;
     self
   }
 }

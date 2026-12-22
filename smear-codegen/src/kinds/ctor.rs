@@ -12,7 +12,7 @@ use syn::{Ident, parse_quote};
 use vitrina_codegen::CtorModel;
 
 use crate::{
-  DiagnosticKind, Shape,
+  CodegenOptions, DiagnosticKind, Shape,
   driver::Tables,
   graph,
   names::Names,
@@ -243,6 +243,40 @@ impl Ctors {
   }
 }
 
+/// Which generated items implement `Default`.
+pub(crate) struct Defaultable {
+  defs: BTreeSet<DefId>,
+}
+
+impl Defaultable {
+  /// None, before the constructors are read.
+  pub(crate) const fn empty() -> Self {
+    Self {
+      defs: BTreeSet::new(),
+    }
+  }
+
+  /// With [`CodegenOptions::default_impls`] off, none. Otherwise each emitted struct whose `new` has
+  /// no parameter.
+  pub(crate) fn read(ctors: &Ctors, options: &CodegenOptions) -> Self {
+    if !options.default_impls() {
+      return Self::empty();
+    }
+    let defs = ctors
+      .params
+      .iter()
+      .filter(|(_, params)| params.is_empty())
+      .map(|(&def, _)| def)
+      .collect();
+    Self { defs }
+  }
+
+  /// Whether the item of `def` implements `Default`.
+  pub(crate) fn has(&self, def: DefId) -> bool {
+    self.defs.contains(&def)
+  }
+}
+
 /// `smear::codegen::unlowered-value` at the literal of `call`, a call of a `new` from inside its own
 /// constructor cycle.
 fn cyclic_default(model: &Model, names: &Names, call: Call) -> Refused {
@@ -268,6 +302,8 @@ fn cyclic_default(model: &Model, names: &Names, call: Call) -> Refused {
 /// Builds the `CtorModel` named `new` of the struct `ident`, judged over `members`, the fields the
 /// item has: a hook may have dropped some of those the schema gives it.
 ///
+/// `delegated` says that the item's `impl Default` calls it.
+///
 /// Returns `(ctor, item_too_many_args)`: when the struct has `Init::Value` fields and `> 7`
 /// parameters, vitrina emits a `__vitrina_ctor_0` helper carrying its own
 /// `#[allow(clippy::too_many_arguments)]` alongside the ctor's attrs, which would trip
@@ -279,6 +315,7 @@ pub(crate) fn build_new(
   ident: &Ident,
   members: &[MemberId],
   has_init_value: bool,
+  delegated: bool,
 ) -> (CtorModel, bool) {
   let ctors = tables.ctors();
   let param_count = members
@@ -301,7 +338,8 @@ pub(crate) fn build_new(
         .push_attr(parse_quote!(#[allow(clippy::too_many_arguments)]));
     }
   }
-  if param_count == 0 {
+  // An `impl Default` that calls `new` answers the lint.
+  if param_count == 0 && !delegated {
     ctor
       .common_mut()
       .push_attr(parse_quote!(#[allow(clippy::new_without_default)]));

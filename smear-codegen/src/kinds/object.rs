@@ -4,11 +4,11 @@ use proc_macro2::Span;
 use smear_compiler::graphqlx::{Def, Member};
 use syn::{Ident, Path, Type, ext::IdentExt, parse_quote};
 use vitrina_codegen::{
-  ClearSpec, CommonOptions, Conversion, CtorRole, DefaultSource, Families, Family, FieldDefault,
-  FieldIdent, FieldModel, FieldShape, FnConversion, GetterSpec, Init, IntoSpec, ItemModel,
-  MapShape, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape, RefMutSpec, RefSpec, SetIfSpec,
-  SetShape, SetterSpec, StructModel, StructShape, TakeSpec, ToggleSpec, UpdateSpec, VecShape,
-  ViewImpl, WithIfSpec, WithSpec, WithoutSpec,
+  ClearSpec, CommonOptions, Conversion, CtorRole, DefaultMode, DefaultModel, DefaultSource,
+  Families, Family, FieldDefault, FieldIdent, FieldModel, FieldShape, FnConversion, GetterSpec,
+  Init, IntoSpec, ItemModel, MapShape, MaybeSetSpec, MaybeWithSpec, MutSpec, OptionShape,
+  RefMutSpec, RefSpec, SetIfSpec, SetShape, SetterSpec, StructModel, StructShape, TakeSpec,
+  ToggleSpec, UpdateSpec, VecShape, ViewImpl, WithIfSpec, WithSpec, WithoutSpec,
 };
 
 use crate::{
@@ -116,8 +116,21 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
       .iter()
       .any(|role| matches!(role.init(), Some(Init::Value(_))))
   });
-  let (ctor_model, item_too_many_args) =
-    ctor::build_new(cx.model(), cx.tables(), &ident, &member_ids, has_init_value);
+  // A derive of `Default` is the impl already, and two are E0119.
+  let delegated =
+    cx.tables().defaultable().has(def.id()) && !derives_default(&cx.options().derives().structs());
+  if delegated {
+    let new = Ident::new("new", Span::call_site());
+    model.set_default(DefaultModel::new().with_mode(DefaultMode::Delegate(new)));
+  }
+  let (ctor_model, item_too_many_args) = ctor::build_new(
+    cx.model(),
+    cx.tables(),
+    &ident,
+    &member_ids,
+    has_init_value,
+    delegated,
+  );
   if item_too_many_args {
     model.push_item_attr(parse_quote!(#[allow(clippy::too_many_arguments)]));
   }
@@ -128,6 +141,16 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
     items.push(item);
   }
   items
+}
+
+/// Whether `derives` hold `Default`, by the last segment of a path.
+fn derives_default(derives: &[Path]) -> bool {
+  derives.iter().any(|path| {
+    path
+      .segments
+      .last()
+      .is_some_and(|segment| segment.ident == "Default")
+  })
 }
 
 #[inline(never)]
