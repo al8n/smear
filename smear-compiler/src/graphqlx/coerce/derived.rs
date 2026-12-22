@@ -240,11 +240,12 @@ struct Declared {
 
 impl Coercion<'_, '_, '_> {
   /// Builds the closure of derived instantiations, judges what it derives, and keeps it in the type
-  /// services for the implementation check.
+  /// services for the implementation check, with what the occurrences of type aliases make.
   pub(super) fn derived(&mut self) {
     let closure = self.derive_closure();
     self.judge_derived(&closure);
     self.types.closure = closure;
+    self.types.expansions = core::mem::take(&mut self.expansions);
   }
 
   /// The closure: every root, and what each derives through the definitions that do not grow, as

@@ -29,6 +29,9 @@ const ONE_OF: &str = "smear::schema::one-of-field-not-nullable";
 const FIELD_TYPE: &str = "smear::schema::field-type-not-output-type";
 const DEPRECATED_INPUT_FIELD: &str = "smear::schema::deprecated-required-input-field";
 const INVALID_DEFAULT: &str = "smear::schema::invalid-default-value";
+const DUPLICATE_INTERFACE: &str = "smear::schema::duplicate-implements-interface";
+const DUPLICATE_MEMBER: &str = "smear::schema::duplicate-union-member";
+const UNEXPECTED_ARGUMENT: &str = "smear::schema::unexpected-required-argument";
 
 fn analyze_one(text: &str) -> Analysis {
   analyze_tier(Tier::Std, text)
@@ -1899,5 +1902,72 @@ fn a_generic_definitions_values_are_checked_where_an_alias_makes_the_type() {
       expected,
       "{program}"
     );
+  }
+}
+
+/// `D<i32>` implements one interface type twice, and `E<i32!>` makes an argument its interface does
+/// not declare required: `L<i32>` and `R<i32!>` derive the two.
+const IMPLEMENTS: &str = "interface I<T> { f: i32 }\n\
+                          interface J { g: i32 }\n\
+                          type D<T> implements I<T> & I<i32> { f: i32 }\n\
+                          type E<T> implements J { g(arg: T): i32 }\n\
+                          type L<T> { d: D<T> }\n\
+                          type R<T> { e: E<T> }\n\
+                          type Pair<A, B> { a: A b: B }\n";
+
+/// The implementation check says of an alias occurrence what it says of the type written out, each
+/// mistake once, each of its checks answered on its own: what one finds hides nothing from another.
+#[test]
+fn implementations_are_checked_where_an_alias_makes_the_type() {
+  let both: &[&str] = &[DUPLICATE_INTERFACE, UNEXPECTED_ARGUMENT];
+  let member: &[&str] = &[DUPLICATE_MEMBER];
+  for (types, alias, used, written, at, refused) in [
+    // Each check's failure is derived from an instantiation of its own.
+    (
+      "",
+      "type Both<X, Y> = Pair<L<X>, R<Y>>",
+      "Both<i32, i32!>",
+      "Pair<L<i32>, R<i32!>>",
+      "Both<i32, i32!>",
+      both,
+    ),
+    // `Own<i32>` fails the first check itself, and derives a failure of it that is not reported.
+    (
+      "type Own<T> implements I<T> & I<i32> { f: i32 d: D<T> }\n",
+      "type Both<X, Y> = Pair<Own<X>, R<Y>>",
+      "Both<i32, i32!>",
+      "Pair<Own<i32>, R<i32!>>",
+      "Both<i32, i32!>",
+      both,
+    ),
+    // An argument that fails is reported where it is written, by each check, and not again.
+    (
+      "type C<T> implements I<T> & I<i32!> { f(arg: T): i32 }\n",
+      "type Id<T> = T",
+      "Id<C<i32!>>",
+      "C<i32!>",
+      "C<i32!>",
+      both,
+    ),
+    (
+      "type User { id: ID }\nunion Either<A, B> = A | B\n",
+      "type Swap<A, B> = Pair<B, A>",
+      "Swap<Either<User, User>, User>",
+      "Pair<User, Either<User, User>>",
+      "Either<User, User>",
+      member,
+    ),
+  ] {
+    let text = format!("{IMPLEMENTS}{types}{alias}\ntype Query {{ p: {used} }}\n");
+    let expected: Vec<(&str, &str)> = refused.iter().map(|&code: &&str| (code, at)).collect();
+    assert_eq!(
+      reported(analyze_one(&text).diagnostics(), &text),
+      expected,
+      "{alias}"
+    );
+    let direct = format!("{IMPLEMENTS}{types}type Query {{ p: {written} }}\n");
+    let mut direct = codes(&analyze_one(&direct));
+    direct.sort_unstable();
+    assert_eq!(direct, refused, "{alias}");
   }
 }

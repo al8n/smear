@@ -42,6 +42,7 @@ use crate::graphqlx::{
   limits::Limits,
   model::{ModelBuilder, Shape, TypeParamRef},
   options::Options,
+  positions::Expansions,
   rules::Meanings,
   source::SourceMap,
 };
@@ -197,6 +198,9 @@ pub(crate) struct Types {
   pub(crate) derived: Derived,
   /// What each written instantiation derives: built by coercion, read by the implementation check.
   pub(crate) closure: closure::Closure,
+  /// What the occurrences of type aliases make: listed by coercion, taken by the implementation
+  /// check.
+  pub(crate) expansions: Expansions,
   /// Saved instantiation and bound-checking caches for expanding zero-argument generic type
   /// aliases used as qualified enum value prefixes during coercion; `None` when the program
   /// declares no alias.
@@ -227,6 +231,7 @@ impl Types {
       substitutions: Counter::new(limits.max_substitutions()),
       bound_steps: Counter::new(limits.max_bound_steps()),
       closure: closure::Closure::default(),
+      expansions: Expansions::default(),
       bare_aliases: None,
       said: BTreeSet::new(),
       derived: Derived {
