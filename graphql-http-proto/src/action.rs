@@ -252,6 +252,11 @@ pub enum UploadContentType {
 /// Download representation metadata returned by the application in answer to
 /// [`Action::OpenDownload`].
 ///
+/// It describes one open file, and the octets come out of that same one. So the application opens
+/// the file first, and reads its length, its time and its tag from what it opened. A file can be
+/// replaced under its name at any moment, and nobody can tell that the octets of one were sent
+/// under the tag of another.
+///
 /// Fields are public and the struct is intentionally exhaustive because applications build it
 /// directly.
 ///
