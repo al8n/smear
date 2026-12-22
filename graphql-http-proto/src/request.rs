@@ -23,10 +23,6 @@ pub struct UploadTable {
 
 impl UploadTable {
   /// Returns an empty upload table, allocating nothing.
-  #[allow(
-    dead_code,
-    reason = "constructed by request decoding and multipart uploads, which later tasks add"
-  )]
   #[inline]
   pub(crate) const fn empty() -> Self {
     Self { entries: None }
@@ -94,10 +90,6 @@ pub(crate) struct VariablesAt {
 
 impl VariablesAt {
   /// The variables of a request that came with no JSON at all.
-  #[allow(
-    dead_code,
-    reason = "constructed by request decoding, which a later task adds"
-  )]
   pub(crate) const fn none() -> Self {
     Self {
       tape: None,
@@ -107,10 +99,6 @@ impl VariablesAt {
 
   /// The value that the member names of `path` lead to from `tape`'s root, or the root itself where
   /// `path` is empty.
-  #[allow(
-    dead_code,
-    reason = "constructed by request decoding, which a later task adds"
-  )]
   pub(crate) const fn new(tape: Tape, path: &'static [&'static str]) -> Self {
     Self {
       tape: Some(tape),
@@ -138,10 +126,6 @@ impl VariablesAt {
 }
 
 /// A decoded GraphQL request ready to be parsed, validated, and opened under a bound principal.
-#[allow(
-  dead_code,
-  reason = "constructed and consumed by request decoding and the principal binding"
-)]
 pub(crate) struct Decoded {
   pub(crate) query: Bytes,
   pub(crate) operation_name: Option<Box<str>>,
@@ -153,10 +137,6 @@ pub(crate) struct Decoded {
 impl Decoded {
   /// Returns an [`Input`] view over this request's variables (`Variables::Absent` when omitted or
   /// `null`).
-  #[allow(
-    dead_code,
-    reason = "called when opening an operation in the principal binding"
-  )]
   #[inline]
   pub(crate) fn variables(&self) -> Variables<'_> {
     self.variables.view()
@@ -183,10 +163,6 @@ impl fmt::Debug for Decoded {
 /// Request variables passed to `graphql_proto::coerce::coerce_variable_values`.
 ///
 /// [`Variables::Absent`] reads as an empty JSON object (`{}`).
-#[allow(
-  dead_code,
-  reason = "passed to variable coercion when opening an operation"
-)]
 #[derive(Debug, Clone)]
 pub(crate) enum Variables<'a> {
   /// No variables object was supplied; reads as `{}`.

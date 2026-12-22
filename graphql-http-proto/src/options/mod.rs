@@ -947,17 +947,14 @@ impl Options {
     self.upload_wait_spool
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn json_max_depth(&self) -> NonZeroU32 {
     self.json_max_depth
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn document_bytes_max(&self) -> NonZeroU32 {
     self.document_bytes_max
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn response_bytes_max(&self) -> NonZeroU32 {
     self.response_bytes_max
   }
