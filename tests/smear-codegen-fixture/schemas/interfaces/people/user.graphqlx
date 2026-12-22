@@ -1,4 +1,4 @@
-use ^::interfaces::nodes::Node
+use ~::nodes::Node
 
 type User implements Node {
   id: ID!
