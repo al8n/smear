@@ -53,7 +53,8 @@ pub enum DiagnosticKind {
   GetterLeftOut,
   /// vitrina refused a model, or the tokens of an item a hook returned do not parse back as Rust
   /// items (design §3.3); or an argument of the base's own `@rust` or `@default` names another
-  /// definition in place of the type the base wrote.
+  /// definition in place of the type the base wrote; or a name, a type or a default that an emitted
+  /// definition needs is missing, and nothing reported why.
   ModelError,
 }
 

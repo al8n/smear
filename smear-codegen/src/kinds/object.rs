@@ -301,6 +301,9 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
     } else if let Some(value_id) = field.default() {
       if let Some(lowered) = values::lower(cx, owner.id(), value_id, &rt) {
         model.set_default(FieldDefault::new(DefaultSource::Value(lowered.expr)));
+      } else {
+        let at = cx.model().value(value_id).location();
+        cx.lose(at, "the Rust expression of this default");
       }
     } else if ctor::is_option_field(&rt) {
       model.push_ctor_role(

@@ -1,15 +1,14 @@
 //! The driver (design §3.5): `generate`, the precondition it checks first, and the walk that builds
 //! the tables, calls the hooks, and prints the tree.
 
-use core::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::TokenStream;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Analysis, ApplicationId, Bound, Cx, DefId, Diagnostic, Diagnostics, MemberId, Model, Packages,
-  Resolution, SourceId, TyKind, TypeExpr, TypeExprId, TypeExprKind, UnboundedInstantiation,
-  ValueId, ValueKind, Visitor, visit,
+  Resolution, SourceId, SourceMap, TyKind, TypeExpr, TypeExprId, TypeExprKind,
+  UnboundedInstantiation, ValueId, ValueKind, Visitor, visit,
 };
 use syn::{
   Ident, Type,
@@ -22,13 +21,18 @@ use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Item, ItemBody, Items, Position, RustType,
   TypeInfo,
   base::{self, Lookups, RustAttrs},
-  cx::UnresolvedSet,
+  cx::Reports,
   facts::Facts,
   kinds::{ctor::Ctors, enumeration, families::Claims, one_of},
   names::Names,
   print::{self, Emitted},
   tree::{self, Tree},
-  types::{Reprs, generics::Generics, identity::Identity, recursion::Boxes},
+  types::{
+    Reprs,
+    generics::{Generics, emitted_default_flags},
+    identity::Identity,
+    recursion::Boxes,
+  },
   waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
 };
@@ -44,9 +48,11 @@ use crate::{
 /// Then it walks the root package and every supplied dependency, composed with smear's
 /// [`UnboundedInstantiation`]: it builds the tables, calls each definition's hooks in id order, and
 /// prints the tree, each item through one printing boundary that lays an item prettyplease cannot
-/// print faithfully out from its own tokens. Each unresolved type, value or directive the walk reaches is
-/// `smear::codegen::unresolved`, where it stands, on a definition that emits no item too. The file
-/// is dropped when the walk found an error, a hook's or the rule's; a warning keeps it. Nothing in
+/// print faithfully out from its own tokens. Each unresolved type, value or directive the walk
+/// reaches is `smear::codegen::unresolved`, where it stands, on a definition that emits no item too.
+/// The file is dropped when the walk found an error, a hook's or the rule's; a warning keeps it. A
+/// name, a type or a default that an emitted definition needs and that is missing with no error
+/// reported is `smear::codegen::model-error`, so that no file leaves it out in silence. Nothing in
 /// the output depends on a hasher or on the order the caller passed the packages in.
 ///
 /// `texts` are the analysis's sources bound to the packages it was made from
@@ -105,8 +111,14 @@ pub fn generate<G: Generator + ?Sized>(
     UnboundedInstantiation::default(),
     Driver::new(generator, options, analysis, injected),
   );
-  let diagnostics = visit(analysis, Packages::Supplied, &mut walk);
+  let mut diagnostics = visit(analysis, Packages::Supplied, &mut walk);
   let (_, driver) = walk;
+  // Any error explains what is missing, and stops the file already.
+  if !diagnostics.has_errors()
+    && let Some((at, what)) = driver.reports.lost()
+  {
+    diagnostics.merge(core::iter::once(lost(at, what)).collect());
+  }
   let file = if diagnostics.has_errors() {
     None
   } else {
@@ -115,8 +127,24 @@ pub fn generate<G: Generator + ?Sized>(
   Output {
     file,
     diagnostics,
-    warnings: driver.warnings.get(),
+    warnings: driver.reports.warnings.get(),
   }
+}
+
+/// The report of `what`, which an emitted definition needs at `at`, when it is missing and nothing
+/// reported why.
+fn lost(at: Location, what: &str) -> Diagnostic {
+  let kind = DiagnosticKind::ModelError;
+  Diagnostic::builder(kind.code(), at)
+    .severity(kind.severity())
+    .message(format!(
+      "{what} is missing, and nothing reported why: no file is written without it"
+    ))
+    .help(
+      "a hook that answers `None` reports an error first; when no hook of the generator's own does \
+       that here, this is a defect of smear-codegen",
+    )
+    .build()
 }
 
 /// What [`generate`] answers: the printed file, when no error was found, and the walk's
@@ -373,6 +401,74 @@ impl Tables {
   }
 }
 
+/// The first thing an emitted object, input object or enum needs that no stage recorded: where, and
+/// what. Each stage reports why it records nothing, so what this answers is only told when no error
+/// was reported.
+fn missing(
+  model: &Model,
+  sources: &SourceMap,
+  tables: &Tables,
+) -> Option<(Location, &'static str)> {
+  for id in model.defs() {
+    let Disposition::Emit(kind @ (Kind::Object | Kind::InputObject | Kind::Enum)) =
+      tables.disposition(id)
+    else {
+      continue;
+    };
+    let def = model.def(id);
+    if tables.rust_name(id).is_none() {
+      return Some((def.location(), "the Rust name of this definition"));
+    }
+    if kind == Kind::Enum {
+      for value in def.enum_values() {
+        if tables.variant_name(value).is_none() {
+          return Some((
+            model.member(value).location(),
+            "the Rust name of this enum value",
+          ));
+        }
+      }
+      continue;
+    }
+
+    for (param, emitted) in def.type_params().zip(emitted_default_flags(model, def)) {
+      if tables.names().type_param(id, param.index()).is_none() {
+        return Some((param.location(), "the Rust name of this type parameter"));
+      }
+      if emitted && tables.param_default(id, param.index()).is_none() {
+        return Some((
+          param.location(),
+          "the Rust type of this type parameter's default",
+        ));
+      }
+    }
+    let one_of = base::is_one_of(model, sources, def);
+    let members = if kind == Kind::InputObject {
+      def.input_fields()
+    } else {
+      def.fields()
+    };
+    for member in members {
+      let at = model.member(member).location();
+      let named = if one_of {
+        tables.variant_name(member).is_some()
+      } else {
+        tables.member_name(member).is_some()
+      };
+      if !named {
+        return Some((at, "the Rust name of this field"));
+      }
+      if tables.field_type(member).is_none() {
+        return Some((at, "the Rust type of this field"));
+      }
+      if !one_of && tables.claims().plan(member).is_none() {
+        return Some((at, "the method plan of this field"));
+      }
+    }
+  }
+  None
+}
+
 /// One item a hook returned, with the definition it was returned for: `None` for `program`'s.
 struct Filed {
   owner: Option<DefId>,
@@ -395,11 +491,8 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   filed: Vec<Vec<Filed>>,
   /// The printed file, once `end` has run.
   file: Option<String>,
-  /// Each location an unresolved shape was reported at, so that the copies of one default report
-  /// it once.
-  unresolved: RefCell<UnresolvedSet>,
-  /// The warnings the walk reported, which every hook's context counts.
-  warnings: Cell<usize>,
+  /// What the run keeps beside smear's list, which every hook's context shares.
+  reports: Reports,
 }
 
 impl<'g, G: Generator + ?Sized> Driver<'g, G> {
@@ -419,8 +512,7 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       tables: None,
       filed: Vec::new(),
       file: None,
-      unresolved: RefCell::new(BTreeSet::new()),
-      warnings: Cell::new(0),
+      reports: Reports::default(),
     }
   }
 
@@ -430,7 +522,7 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       at.source(),
       at.span().map(|span| (span.start(), span.end())),
     );
-    if !self.unresolved.borrow_mut().insert(key) {
+    if !self.reports.unresolved.borrow_mut().insert(key) {
       return;
     }
     let kind = DiagnosticKind::Unresolved;
@@ -456,8 +548,7 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
 impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
   fn begin(&mut self, cx: &mut Cx<'_>) {
     let model = cx.model();
-    self.unresolved.borrow_mut().clear();
-    self.warnings.set(0);
+    self.reports = Reports::default();
     // 1. `@rust` and `@default`: the base's definitions, by identity, checked to mean what the base
     // wrote, then every application of them.
     let lookups = Lookups::find(model, self.injected, self.options);
@@ -505,14 +596,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         if param.default().is_none() {
           continue;
         }
-        let mut gen_cx = GenCx::new(
-          cx,
-          &tables,
-          self.options,
-          Some(def.module()),
-          &self.warnings,
-          &self.unresolved,
-        );
+        let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
         if let Some(rust_type) = self
           .generator
           .rust_type(&mut gen_cx, Position::TypeParamDefault { def, param })
@@ -527,14 +611,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       };
       for member_id in members {
         let member = model.member(member_id);
-        let mut gen_cx = GenCx::new(
-          cx,
-          &tables,
-          self.options,
-          Some(def.module()),
-          &self.warnings,
-          &self.unresolved,
-        );
+        let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
         if let Some(rust_type) = self
           .generator
           .rust_type(&mut gen_cx, Position::Member(member))
@@ -577,14 +654,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     tables.one_of_used_params = one_of_used_params;
     tables.ordered_enums = ordered_enums;
     // 10. Method plans, `@rust(item:)` applicability and intra-item method-name claims.
-    let claims = Claims::build(
-      cx,
-      &tables,
-      self.options,
-      &self.warnings,
-      &self.unresolved,
-      self.generator,
-    );
+    let claims = Claims::build(cx, &tables, self.options, &self.reports, self.generator);
     tables.claims = claims;
     tables.ctors = Ctors::build(
       cx.model(),
@@ -596,6 +666,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &tables.field_types,
       &tables.claims,
     );
+    if let Some((at, what)) = missing(model, cx.sources(), &tables) {
+      self.reports.lose(at, what);
+    }
     self.tables = Some(tables);
     self.filed = (0..model.modules().len()).map(|_| Vec::new()).collect();
     self.file = None;
@@ -607,14 +680,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       return;
     };
     let def = cx.model().def(id);
-    let mut cx = GenCx::new(
-      cx,
-      tables,
-      options,
-      Some(def.module()),
-      &self.warnings,
-      &self.unresolved,
-    );
+    let mut cx = GenCx::new(cx, tables, options, Some(def.module()), &self.reports);
     let mut items = match tables.disposition(id) {
       Disposition::Skip | Disposition::LeftOut(LeftOut::Metadata) => return,
       Disposition::LeftOut(LeftOut::TypeRef) => {
@@ -715,7 +781,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     };
     let model = cx.model();
     let program = generator.program(
-      &mut GenCx::new(cx, tables, options, None, &self.warnings, &self.unresolved),
+      &mut GenCx::new(cx, tables, options, None, &self.reports),
       model,
     );
 

@@ -128,7 +128,10 @@ pub trait Generator {
   }
 
   /// The Rust type at a position: design §5.1's precedence, then §5.3's wrappers, without the
-  /// recursion box, which the base adds to a marked field. `None` after a report.
+  /// recursion box, which the base adds to a marked field.
+  ///
+  /// `None` after a report: a position of an emitted definition with no type and no error reported
+  /// is `smear::codegen::model-error`, whether or not [`field`](Self::field) drops the field.
   fn rust_type(&self, cx: &mut GenCx<'_, '_>, at: Position<'_>) -> Option<RustType> {
     cx.default_rust_type(self, at)
   }

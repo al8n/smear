@@ -18,6 +18,32 @@ use crate::{
 /// Set of already-reported unresolved `(source_id, span)` keys shared across stages and hooks.
 pub(crate) type UnresolvedSet = BTreeSet<(u32, Option<(usize, usize)>)>;
 
+/// What a run keeps beside smear's list, shared by the driver and every hook's context.
+#[derive(Default)]
+pub(crate) struct Reports {
+  /// The warnings the walk reported so far, every hook's.
+  pub(crate) warnings: Cell<usize>,
+  /// Unresolved locations already reported, so that a single unresolved node is never reported
+  /// twice.
+  pub(crate) unresolved: RefCell<UnresolvedSet>,
+  /// The first thing an emitted definition needs that is missing: where, and what.
+  lost: Cell<Option<(Location, &'static str)>>,
+}
+
+impl Reports {
+  /// Records that `what`, which an emitted definition needs at `at`, is missing. The first is kept.
+  pub(crate) fn lose(&self, at: Location, what: &'static str) {
+    if self.lost.get().is_none() {
+      self.lost.set(Some((at, what)));
+    }
+  }
+
+  /// The first thing recorded as missing: where, and what.
+  pub(crate) fn lost(&self) -> Option<(Location, &'static str)> {
+    self.lost.get()
+  }
+}
+
 /// The context a hook is handed: smear's walk context, the tables the base built before the first
 /// definition was emitted, the generator's options, and the module being emitted.
 ///
@@ -30,31 +56,26 @@ pub struct GenCx<'w, 'a> {
   tables: &'w Tables,
   options: &'w CodegenOptions,
   module: Option<ModuleId>,
-  /// The warnings the walk reported so far, every hook's.
-  warnings: &'w Cell<usize>,
-  /// Unresolved locations already reported, shared with the driver so a single unresolved node is
-  /// never reported twice.
-  unresolved: &'w RefCell<UnresolvedSet>,
+  /// What the run keeps beside smear's list.
+  reports: &'w Reports,
 }
 
 impl<'w, 'a> GenCx<'w, 'a> {
-  /// The context of a hook that emits into `module`, `None` for the tree's root module, counting
-  /// its warnings into `warnings`.
+  /// The context of a hook that emits into `module`, `None` for the tree's root module, and
+  /// that keeps in `reports` what the run keeps beside smear's list.
   pub(crate) fn new(
     cx: &'w mut Cx<'a>,
     tables: &'w Tables,
     options: &'w CodegenOptions,
     module: Option<ModuleId>,
-    warnings: &'w Cell<usize>,
-    unresolved: &'w RefCell<UnresolvedSet>,
+    reports: &'w Reports,
   ) -> Self {
     Self {
       cx,
       tables,
       options,
       module,
-      warnings,
-      unresolved,
+      reports,
     }
   }
 
@@ -64,13 +85,19 @@ impl<'w, 'a> GenCx<'w, 'a> {
     self.tables
   }
 
+  /// Records that `what`, which the item being emitted needs at `at`, is missing: when nothing
+  /// reports an error, the run reports this, and writes no file.
+  pub(crate) fn lose(&self, at: Location, what: &'static str) {
+    self.reports.lose(at, what);
+  }
+
   /// Reports `smear::codegen::unresolved` at `at` unless already reported there.
   pub(crate) fn report_unresolved(&mut self, at: Location, message: &'static str) {
     let key = (
       at.source(),
       at.span().map(|span| (span.start(), span.end())),
     );
-    if !self.unresolved.borrow_mut().insert(key) {
+    if !self.reports.unresolved.borrow_mut().insert(key) {
       return;
     }
     let kind = DiagnosticKind::Unresolved;
@@ -104,7 +131,8 @@ impl<'w, 'a> GenCx<'w, 'a> {
   #[inline]
   pub fn report(&mut self, diagnostic: Diagnostic) {
     if diagnostic.severity() == Severity::Warning {
-      self.warnings.set(self.warnings.get().saturating_add(1));
+      let warnings = &self.reports.warnings;
+      warnings.set(warnings.get().saturating_add(1));
     }
     self.cx.report(diagnostic);
   }

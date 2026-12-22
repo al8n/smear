@@ -1,15 +1,16 @@
 use quote::format_ident;
 use smear_compiler::graphqlx::{
-  Analysis, Def, DiagnosticKind as SmearKind, Layout, Limits, Namespace, Options, Package,
-  SourceFile, Tier, analyze as analyze_packages, schema,
+  Analysis, Def, Diagnostic, DiagnosticKind as SmearKind, Layout, Limits, Namespace, Options,
+  Package, SourceFile, Tier, analyze as analyze_packages, schema,
 };
 use syn::parse_quote;
 use tokora::diagnostic::{Code, Diagnose, Location, Severity};
 use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, StructModel, StructShape};
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items, Output,
-  test_support::{Markers, analyze, generate, generate_with, walk},
+  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items, Output, Position, RustType,
+  test_support::{Markers, analyze, analyze_with_base, begin, generate, generate_with, walk},
+  walk::{Disposition, Kind},
 };
 
 /// The options that waive the query root a library has not.
@@ -259,6 +260,206 @@ fn an_error_anywhere_writes_no_file() {
     output.diagnostics()
   );
   assert!(output.file().is_none());
+}
+
+#[test]
+fn a_type_with_no_item_is_unsupported_where_it_is_named() {
+  // Each names, at a position, a definition the output does not hold: an input object left out for
+  // the `TypeRef` it can hold, or one of `core`'s own.
+  let phantom = "input Binding { t: TypeRef }\n\
+                 directive @tag<T> on INPUT_OBJECT\n\
+                 input Empty<T> @tag<T> { n: Int }\n";
+  let cases: [(String, &[&str]); 4] = [
+    (
+      String::from(
+        "input WithRef { t: TypeRef }\n\
+         scalar Ref<T> @extern(lang: \"rust\", type: \"::std::vec::Vec\")\n\
+         type Query { ok: Int  lost: Ref<WithRef>! }\n",
+      ),
+      &["lost: Ref<WithRef>!"],
+    ),
+    (
+      format!("{phantom}input Phantom {{ ok: Int  e: Empty<Binding> }}\n"),
+      &["e: Empty<Binding>"],
+    ),
+    (
+      String::from("type Query { t: Tier  m: __Type }\n"),
+      &["t: Tier", "m: __Type"],
+    ),
+    (
+      format!("{phantom}input Page<A = Int, T = Empty<Binding>> {{ n: Int }}\n"),
+      &["T = Empty<Binding>"],
+    ),
+  ];
+  for (text, lost) in cases {
+    let analysis = analyze(&[("schema.graphqlx", &text)]);
+    assert!(
+      analysis
+        .diagnostics()
+        .iter()
+        .all(|diagnostic| diagnostic.code() == schema::MISSING_QUERY_ROOT_OPERATION_TYPE),
+      "{text}: {:#?}",
+      analysis.diagnostics()
+    );
+    let output = generate(&analysis, &waive_query_root());
+    assert!(output.file().is_none(), "{text}");
+    let errors: Vec<_> = output
+      .diagnostics()
+      .iter()
+      .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+      .collect();
+    assert_eq!(errors.len(), lost.len(), "{text}: {errors:#?}");
+    for position in lost {
+      let start = text.find(position).expect("in the schema");
+      let within = start..start + position.len();
+      assert!(
+        errors.iter().any(|error| {
+          error.code() == DiagnosticKind::Unsupported.code()
+            && error
+              .primary()
+              .span()
+              .is_some_and(|span| within.contains(&span.start()))
+            && error.help().is_some_and(|help| help.contains("@repr("))
+        }),
+        "`{position}` in {text}: {errors:#?}"
+      );
+    }
+  }
+}
+
+/// A generator whose `rust_type` answers `None` for the field `lost`, after an error of its own when
+/// it is `loud`.
+struct Losing {
+  options: CodegenOptions,
+  loud: bool,
+}
+
+impl Generator for Losing {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.options
+  }
+
+  fn rust_type(&self, cx: &mut GenCx<'_, '_>, at: Position<'_>) -> Option<RustType> {
+    if let Position::Member(member) = &at
+      && member.name() == "lost"
+    {
+      if self.loud {
+        let kind = DiagnosticKind::UnmappedType;
+        cx.report(
+          Diagnostic::builder(kind.code(), member.location())
+            .severity(kind.severity())
+            .message("the generator's own error")
+            .build(),
+        );
+      }
+      return None;
+    }
+    cx.default_rust_type(self, at)
+  }
+}
+
+#[test]
+fn a_type_a_hook_drops_in_silence_is_a_model_error_at_the_field() {
+  let text = "type Point { x: Int  lost: Int  also: Int }\n";
+  let analysis = analyze(&[("schema.graphqlx", text)]);
+  let field = {
+    let model = analysis.model();
+    let point = model
+      .lookup(Namespace::Type, "^::app::Point")
+      .expect("`Point` is defined");
+    model
+      .def(point)
+      .fields()
+      .into_iter()
+      .map(|id| model.member(id))
+      .find(|member| member.name() == "lost")
+      .expect("the field `lost`")
+      .location()
+  };
+  for (loud, kind) in [
+    (false, DiagnosticKind::ModelError),
+    // The generator's own error explains what is missing, and stands alone.
+    (true, DiagnosticKind::UnmappedType),
+  ] {
+    let generator = Losing {
+      options: waive_query_root(),
+      loud,
+    };
+    let output = generate_with(&generator, &analysis);
+    assert!(output.file().is_none(), "loud {loud}");
+    assert_eq!(output.diagnostics().len(), 1, "{:#?}", output.diagnostics());
+    assert!(
+      reports(&output, kind.code(), field),
+      "loud {loud}: {:#?}",
+      output.diagnostics()
+    );
+  }
+}
+
+#[test]
+fn every_struct_of_the_goldens_has_a_field_for_each_member() {
+  let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+  let mut structs = 0;
+  for entry in std::fs::read_dir(directory).expect("the goldens' directory") {
+    let path = entry.expect("an entry").path();
+    if path
+      .extension()
+      .is_none_or(|extension| extension != "graphqlx")
+    {
+      continue;
+    }
+    let text = std::fs::read_to_string(&path).expect("a schema");
+    let options = waive_query_root();
+    let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &options);
+    let output = generate(&analysis, &options);
+    let file = output
+      .file()
+      .unwrap_or_else(|| panic!("{}: {:#?}", path.display(), output.diagnostics()));
+    let file = syn::parse_file(file).expect("the file parses");
+    let app: &[syn::Item] = file
+      .items
+      .iter()
+      .find_map(|item| match item {
+        syn::Item::Mod(module) if module.ident == "app" => module.content.as_ref(),
+        _ => None,
+      })
+      .map_or(&[], |(_, items)| items.as_slice());
+
+    let model = analysis.model();
+    let (tables, _) = begin(&analysis, &options);
+    for id in model.defs() {
+      let def = model.def(id);
+      let members = match tables.disposition(id) {
+        Disposition::Emit(Kind::Object) => def.fields().into_iter().count(),
+        Disposition::Emit(Kind::InputObject)
+          if !crate::base::is_one_of(model, analysis.sources(), def) =>
+        {
+          def.input_fields().into_iter().count()
+        }
+        _ => continue,
+      };
+      let name = tables.rust_name(id).expect("a Rust name");
+      let item = app
+        .iter()
+        .find_map(|item| match item {
+          syn::Item::Struct(item) if item.ident == *name => Some(item),
+          _ => None,
+        })
+        .unwrap_or_else(|| panic!("{}: no struct `{name}`", path.display()));
+      // A generic struct holds its parameters in one field more.
+      let marker = usize::from(def.type_params().next().is_some());
+      assert_eq!(
+        item.fields.len(),
+        members + marker,
+        "{}: `{name}`",
+        path.display()
+      );
+      structs += 1;
+    }
+  }
+  assert!(structs > 0, "the goldens hold structs");
 }
 
 /// A generator whose `extra_items` returns, for each scalar, a struct with a field vitrina
