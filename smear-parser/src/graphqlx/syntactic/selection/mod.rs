@@ -19,8 +19,8 @@ use super::{
   GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken,
   argument::committed_arguments,
   directive::{directives, directives_after_at},
-  keyword_of, leading_path_separator, path_after_first,
-  ty::{Delimiters, refuse_empty_delimited, try_type_generics},
+  keyword_of, leading_path_separator, path_after_first, refuse_empty_delimited,
+  ty::try_type_generics,
   unexpected_here,
 };
 use crate::{
@@ -738,19 +738,19 @@ selection_parser!(
   SelectionSet<GraphqlxSlice<'inp, Src>>,
   [GraphqlxToken<'inp, Src>: DowncastRef<ContextualKeyword>,],
   {
-    // `{}` is refused at its `}`, where the lossless layer reports it, ahead of the repetition's
-    // minimum. A selection is asked for as `selection` asks, by a name.
-    refuse_empty_delimited(inp, Delimiters::Braces, Expectation::Name)?;
-    selection
+    let Spanned { span, data } = selection
       .repeated_while::<_, U1>(decide_selection_set_tail::<Src, Ctx>)
-      .at_least(1)
       .delimited_by_braces()
       // `Nested`, by way of `Default`, exactly as the value productions collect theirs: the
       // container is where a selection set's release lives.
       .collect_with(Default::default())
       .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data }| SelectionSet::new(span, data))
+      .parse_input(inp)?;
+    let set = SelectionSet::new(span, data);
+    if set.selections().is_empty() {
+      refuse_empty_delimited(inp, span, SyntacticTokenKind::RBrace, Expectation::Name)?;
+    }
+    Ok(set)
   }
 );
 

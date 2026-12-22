@@ -76,20 +76,21 @@ definition_parser!(
   RootOperationTypesDefinition<GraphqlxSlice<'inp, Src>>,
   [contextual],
   {
-    // `{}` is refused at its `}`, where the lossless layer reports it.
-    refuse_empty_delimited(
-      inp,
-      Delimiters::Braces,
-      Expectation::Production("`query`, `mutation` or `subscription`"),
-    )?;
-    root_operation_type_definition
+    let Spanned { span, data } = root_operation_type_definition
       .repeated_while::<_, U1>(decide_brace_tail::<Src, Ctx>)
-      .at_least(1)
       .delimited_by_braces()
       .collect_with(Vec::new())
       .spanned_trimmed()
-      .parse_input(inp)
-      .map(|Spanned { span, data }| RootOperationTypesDefinition::new(span, data))
+      .parse_input(inp)?;
+    if data.is_empty() {
+      refuse_empty_delimited(
+        inp,
+        span,
+        SyntacticTokenKind::RBrace,
+        Expectation::Production("`query`, `mutation` or `subscription`"),
+      )?;
+    }
+    Ok(RootOperationTypesDefinition::new(span, data))
   }
 );
 
