@@ -1,0 +1,11 @@
+interface Node {
+  id: ID!
+  name: String
+}
+
+interface Resource implements Node {
+  id: ID!
+  name: String
+  url: String!
+  size: Int
+}

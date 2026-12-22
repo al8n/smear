@@ -177,12 +177,12 @@ fn every_planned_family_is_emitted_and_every_dropped_one_skipped() {
 
 #[test]
 fn implements_entries_go_by_kind() {
-  // Interface, marker, and `MapKey` on object/input object are each `unsupported` at the entry.
+  // A generic interface, a marker, and `MapKey` on object/input object are each `unsupported` at the entry.
   let bad = analyze(&[(
     "schema.graphqlx",
-    "interface Node { id: ID }\n\
+    "interface Node<T> { id: ID  v: T }\n\
      interface Mark @marker\n\
-     type A implements Node { id: ID }\n\
+     type A implements Node<Int> { id: ID  v: Int }\n\
      type B implements Mark { x: Int }\n\
      type C implements MapKey { x: Int }\n\
      input D implements MapKey { x: Int }\n",

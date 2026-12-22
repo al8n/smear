@@ -22,6 +22,12 @@ The crate declares no Cargo feature: every generation switch is a runtime option
 A graph that holds `smear` without its `analysis` feature beside this crate does not compile: turn
 `smear/analysis` on. A `build.rs` user is not affected, since a build-dependency is resolved apart.
 
+## Interfaces
+
+An interface is a trait whose getters lend what its fields hold, implemented by each object that lists
+it. Beside `Node` stand `NodeExt` and the enum `NodeValue`, which a field typed by the interface holds.
+Markers, generic interfaces and unions are not generated yet.
+
 ## Several trees and crates
 
 A run takes a plan, which skips definitions, leaves fields out, and holds a definition as another

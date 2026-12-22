@@ -262,7 +262,7 @@ fn generation_is_deterministic() {
 
 #[test]
 fn an_error_anywhere_writes_no_file() {
-  let analysis = analyze(&[("schema.graphqlx", "interface Node { id: ID }\n")]);
+  let analysis = analyze(&[("schema.graphqlx", "type A { id: ID }\nunion Node = A\n")]);
   let output = generate(&analysis, &waive_query_root());
   assert!(
     reports(

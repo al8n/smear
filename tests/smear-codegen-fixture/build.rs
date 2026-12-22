@@ -321,7 +321,29 @@ fn main() -> Result<(), build::Failed> {
     "plugged.rs",
   )?;
 
-  // 9. `planned`: a tree by a plan, which no build helper takes.
+  // 9. `interfaces`: an interface in one module, and objects that implement it in two others.
+  let interfaces_dir = Directory::read(
+    "interfaces",
+    "schemas/interfaces",
+    Layout::Directory,
+    Tier::Std,
+  )
+  .expect("schemas/interfaces is readable");
+  interfaces_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let interfaces_gen =
+    Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
+  let interfaces_pkg = interfaces_dir.package();
+  let interfaces_schema = Schema::new(&interfaces_gen, &interfaces_pkg, &[]);
+  build::write(
+    &interfaces_schema,
+    &Limits::new(),
+    &Options::new(),
+    "interfaces.rs",
+  )?;
+
+  // 10. `planned`: a tree by a plan, which no build helper takes.
   let planned_dir = Directory::read("planned", "schemas/planned", Layout::Flat, Tier::Std)
     .expect("schemas/planned is readable");
   planned_dir

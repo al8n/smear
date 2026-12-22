@@ -1,0 +1,12 @@
+use ^::interfaces::nodes::Node
+use ^::interfaces::nodes::Resource
+
+type Repo implements Node & Resource {
+  id: ID!
+  name: String
+  url: String!
+  size: Int
+  owner: Node
+  main: Resource
+  extra: Int! @repr(lang: "rust", type: "crate::Inline<u8>")
+}

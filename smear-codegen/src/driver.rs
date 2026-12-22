@@ -1005,13 +1005,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     tables.one_of_used_params = one_of_used_params;
     tables.ordered_enums = ordered_enums;
     // What each trait asks of the objects that implement it, whose fields have their boxes by now.
-    tables.getters = getters::settle(&mut GenCx::new(
-      cx,
-      &tables,
-      self.options,
-      None,
-      &self.reports,
-    ));
+    let mut gen_cx = GenCx::new(cx, &tables, self.options, None, &self.reports);
+    let getters = getters::settle(&mut gen_cx);
+    tables.getters = getters;
     // 10. Method plans, `@rust(item:)` applicability and intra-item method-name claims.
     let claims = Claims::build(cx, &tables, self.options, &self.reports, self.generator);
     tables.claims = claims;
@@ -1158,6 +1154,10 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
 
     let root_at = tree::package_source(model, model.root_package());
     let mut identity_emitted = Vec::with_capacity(tables.identity.items().len());
+    if tables.interfaces.any() {
+      let item = typename_trait(&GenCx::new(cx, tables, options, None, &self.reports));
+      emit(cx, tables, None, By::Owner, item, &mut identity_emitted);
+    }
     for item in tables.identity.items() {
       emit(
         cx,
@@ -1167,12 +1167,6 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         Item::syn(root_at, item.clone()),
         &mut identity_emitted,
       );
-    }
-    if tables.interfaces.any() {
-      let item = typename_trait(&GenCx::new(cx, tables, options, None, &self.reports));
-      let mut first = Vec::new();
-      emit(cx, tables, None, By::Owner, item, &mut first);
-      identity_emitted.splice(0..0, first);
     }
     let mut modules: Vec<Vec<Emitted>> = (0..model.modules().len()).map(|_| Vec::new()).collect();
     let mut root = Vec::with_capacity(program.len());

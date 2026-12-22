@@ -1,0 +1,6 @@
+use ^::interfaces::nodes::Node
+
+type User implements Node {
+  id: ID!
+  name: String!
+}

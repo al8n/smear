@@ -1,0 +1,35 @@
+"A thing with an identity."
+interface Node {
+  "Its identity."
+  id: ID!
+  name: String
+}
+
+interface Resource implements Node {
+  id: ID!
+  name: String
+  url: String!
+  "Those who watch it."
+  watchers: [User!]!
+  label: String @deprecated(reason: "read `name`")
+}
+
+"Nothing implements it."
+interface Lonely {
+  n: Int!
+}
+
+"Someone."
+type User implements Node {
+  id: ID!
+  name: String!
+}
+
+type Repo implements Node & Resource {
+  id: ID!
+  name: String
+  url: String!
+  watchers: [User!]!
+  label: String @deprecated(reason: "read `name`")
+  owner: Node
+}

@@ -314,3 +314,50 @@ fn generic_schema_repr_and_heap_extern_do_not_add_unnecessary_boxes() {
     "@extern std::vec::Vec must not be wrapped in Box"
   );
 }
+
+#[test]
+fn each_field_that_can_hold_its_owner_through_an_interface_is_boxed() {
+  let rows: &[(&str, &[(&str, &str)], &[(&str, &str)])] = &[
+    (
+      "type A implements N { id: ID!  f: N  g: N }",
+      &[("A", "f"), ("A", "g")],
+      &[],
+    ),
+    (
+      "type A implements N { id: ID!  b: B! }\ntype B { n: N! }",
+      &[("B", "n")],
+      &[("A", "b")],
+    ),
+    (
+      "type A implements N { id: ID!  b: B }\ntype B { a: A!  n: N }",
+      &[("B", "a"), ("B", "n")],
+      &[("A", "b")],
+    ),
+    (
+      "type A implements N { id: ID!  w: Wrap<N!> }\ntype Wrap<T> { v: T! }",
+      &[("A", "w")],
+      &[("Wrap", "v")],
+    ),
+    (
+      "type A implements N { id: ID!  f: [N!]! }\ntype C { n: N! }",
+      &[],
+      &[("A", "f"), ("C", "n")],
+    ),
+  ];
+  for (types, boxed, unboxed) in rows {
+    let text = format!("interface N {{ id: ID! }}\n{types}\n");
+    let analysis = analyze(&[("schema.graphqlx", &text)]);
+    let (tables, reported) = begin(&analysis, &waive_query_root());
+    assert!(reported.is_empty(), "{types}: {reported:#?}");
+    for (fields, expected) in [(boxed, true), (unboxed, false)] {
+      for (owner, name) in *fields {
+        let field = field_id(analysis.model(), &format!("^::app::{owner}"), name);
+        assert_eq!(
+          tables.boxes().boxed(field),
+          expected,
+          "{types}: {owner}.{name}"
+        );
+      }
+    }
+  }
+}

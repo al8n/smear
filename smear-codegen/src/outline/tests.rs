@@ -201,12 +201,9 @@ fn a_skipped_definition_is_silent_until_it_is_named() {
 #[test]
 fn an_interface_that_is_skipped_has_no_trait_to_implement() {
   let analysis = one("interface Node { id: ID! }\ntype Post implements Node { id: ID! }\n");
-  silent(&planned(&analysis, &["Node"], &[]));
-  assert!(
-    reports(&planned(&analysis, &[], &[]))
-      .iter()
-      .all(|(kind, ..)| *kind == DiagnosticKind::Unsupported)
-  );
+  let output = planned(&analysis, &["Node"], &[]);
+  assert!(!silent(&output).contains("trait"));
+  assert!(silent(&planned(&analysis, &[], &[])).contains("pub trait Node"));
 }
 
 #[test]

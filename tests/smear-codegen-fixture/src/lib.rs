@@ -171,3 +171,17 @@ pub mod planned {
 pub mod plugged {
   include!(concat!(env!("OUT_DIR"), "/plugged.rs"));
 }
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod interfaces {
+  include!(concat!(env!("OUT_DIR"), "/interfaces.rs"));
+}

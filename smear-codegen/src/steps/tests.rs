@@ -179,6 +179,40 @@ const ROWS: &[Row] = &[
       each(n, |i| format!("input I{i}<T> {{ v: I{}<T> }}", i + 1))
     ))
   }),
+  ("implementors of one interface", MANY, |n| {
+    one(&format!(
+      "interface N {{ id: ID! }} {}",
+      each(n, |i| format!("type T{i} implements N {{ id: ID! }}"))
+    ))
+  }),
+  ("interfaces of one object", MANY, |n| {
+    one(&format!(
+      "{} type T implements {} {{ {} }}",
+      each(n, |i| format!("interface N{i} {{ f{i}: Int }}")),
+      (0..n)
+        .map(|i| format!("N{i}"))
+        .collect::<Vec<_>>()
+        .join(" & "),
+      each(n, |i| format!("f{i}: Int"))
+    ))
+  }),
+  ("fields of one interface", MANY, |n| {
+    let fields = each(n, |i| format!("f{i}: Int"));
+    one(&format!(
+      "interface N {{ {fields} }} type T implements N {{ {fields} }}"
+    ))
+  }),
+  (
+    "fields typed by an interface, and its implementors",
+    MANY,
+    |n| {
+      one(&format!(
+        "interface N {{ id: ID! }} {} type Q {{ {} }}",
+        each(n, |i| format!("type T{i} implements N {{ id: ID!  n: N }}")),
+        each(n, |i| format!("f{i}: N"))
+      ))
+    },
+  ),
   ("generic definitions in reverse order", MANY, |n| {
     one(&format!(
       "{} type A{n}<T> {{ x: T! }} type Q {{ a: A0<Int> }}",

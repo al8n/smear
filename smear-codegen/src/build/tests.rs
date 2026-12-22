@@ -502,14 +502,14 @@ fn waived_errors_are_not_rendered_beside_a_walk_error() {
 fn a_truncated_walk_says_what_it_dropped() {
   let scratch = Scratch::new("truncated");
 
-  // The interface is unsupported in Part 1: one error, which a ceiling of 0 drops, so the failure
+  // A struct is no map key: one error, which a ceiling of 0 drops, so the failure
   // holds the block alone, and is never blank.
   let generator = Base::new(CodegenOptions::new());
   let root = package(
     "app",
     &[(
       "schema.graphqlx",
-      "interface Node { id: ID }\ntype Query { ok: Int }\n",
+      "type Thing implements MapKey { id: ID }\ntype Query { ok: Int }\n",
     )],
     &[],
   );
@@ -534,7 +534,7 @@ fn a_truncated_walk_says_what_it_dropped() {
     "app",
     &[(
       "schema.graphqlx",
-      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ninterface Node { id: ID }\ntype Query { ok: Int }\n",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ntype Thing implements MapKey { id: ID }\ntype Query { ok: Int }\n",
     )],
     &[],
   );
@@ -799,7 +799,7 @@ fn a_write_to_stdout_that_fails_is_returned() {
     "app",
     &[(
       "schema.graphqlx",
-      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ninterface Node { id: ID }\ntype Query { ok: Int }\n",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ntype Thing implements MapKey { id: ID }\ntype Query { ok: Int }\n",
     )],
     &[],
   );
@@ -1417,7 +1417,7 @@ fn a_failed_build_renders_each_diagnostic_once() {
     "app",
     &[(
       "schema.graphqlx",
-      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ninterface Node { id: ID }\ntype Query { ok: Int }\n",
+      "directive @d(r: WithRef) on FIELD\ninput WithRef { t: TypeRef }\ntype Thing implements MapKey { id: ID }\ntype Query { ok: Int }\n",
     )],
     &[],
   );

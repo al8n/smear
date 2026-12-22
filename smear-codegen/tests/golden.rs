@@ -466,3 +466,31 @@ fn defined_at() {
     );
   });
 }
+
+#[test]
+fn interfaces() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("interfaces", options, |file| {
+    let traits = |items: &[syn::Item]| -> Vec<String> {
+      items
+        .iter()
+        .filter_map(|item| match item {
+          syn::Item::Trait(item) => Some(item.ident.to_string()),
+          _ => None,
+        })
+        .collect()
+    };
+    assert_eq!(traits(&file.items), ["Typename"]);
+    assert_eq!(
+      traits(app_module(file)),
+      [
+        "Node",
+        "NodeExt",
+        "Resource",
+        "ResourceExt",
+        "Lonely",
+        "LonelyExt"
+      ]
+    );
+  });
+}

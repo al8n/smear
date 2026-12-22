@@ -31,6 +31,26 @@
 //! [`fragment`] module is the door a schema's Rust strings are parsed through, under a stated
 //! limit, which smear-codegen uses for its own and a hook uses for the schema strings it reads.
 //!
+//! # Interfaces
+//!
+//! An interface is a Rust trait whose getters lend what its fields hold, so `dyn Node` works, and each
+//! object that implements it has an impl. Beside the trait `Node` stand `NodeExt`, with what no trait
+//! object can carry, and `NodeValue`, the enum of the objects that implement it, which a field typed
+//! by the interface holds. `Typename`, once in the tree's root, answers an object's name.
+//! [`InterfaceOptions`] turns the two off, or names them otherwise.
+//!
+//! A getter that some object cannot answer from its own field is left out with a warning. Its limits:
+//!
+//! - a marker and an interface with type parameters are `smear::codegen::unsupported`;
+//! - a generic object that implements an interface leaves it without a value enum, and `TYPENAME` of
+//!   one is its definition's name;
+//! - a method that two unrelated interfaces declare is ambiguous on a trait object that extends both,
+//!   and is called by path; so are `into_value` and `TYPENAME` on an object of two interfaces, when
+//!   both `Ext` traits are in scope;
+//! - a value enum's `is_user()` hides a getter of that name;
+//! - an object's own field `typename` has an inherent getter, which hides the trait's:
+//!   `<T as Typename>::typename(&t)` is the object's name.
+//!
 //! # A run by a plan
 //!
 //! [`generate_run`] takes a [`Run`]: a generator, and a [`Plan`] of what the run decides before it

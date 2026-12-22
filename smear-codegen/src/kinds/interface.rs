@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, TypeExprId};
+use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId};
 use syn::{Attribute, Expr, Ident, Path, Type, ext::IdentExt, parse_quote};
 use vitrina_codegen::{EnumModel, ItemModel, TryUnwrapSpec, UnwrapSpec, VariantModel, ViewImpl};
 
@@ -242,12 +242,12 @@ pub(crate) fn implementations(cx: &mut GenCx<'_, '_>, def: Def<'_>, kept: &Kept)
 fn implemented(cx: &mut GenCx<'_, '_>, def: Def<'_>, kept: &Kept) -> Option<Items> {
   let (tables, id, at) = (cx.tables(), def.id(), def.location());
   let mut items = Items::new();
-  let entries: Vec<(DefId, TypeExprId)> = tables
+  let listed: Vec<DefId> = tables
     .interfaces()
     .listed(id)
-    .map(|entry| (entry.interface, entry.at))
+    .map(|entry| entry.interface)
     .collect();
-  if entries.is_empty() {
+  if listed.is_empty() {
     return Some(items);
   }
   let path = cx.path_to(id)?;
@@ -272,7 +272,7 @@ fn implemented(cx: &mut GenCx<'_, '_>, def: Def<'_>, kept: &Kept) -> Option<Item
     },
   ));
 
-  for (interface, _) in entries {
+  for interface in listed {
     let trait_ = cx.path_to(interface)?;
     let mut allow = None;
     let mut methods: Vec<TokenStream> = Vec::new();

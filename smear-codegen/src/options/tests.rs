@@ -5,7 +5,7 @@ use quote::format_ident;
 use smear_compiler::graphqlx::{Tier, schema};
 use syn::{Ident, Path, parse_quote};
 
-use super::{BaseForm, BaseNames, CodegenOptions, Derives, fill};
+use super::{BaseForm, BaseNames, CodegenOptions, Derives, InterfaceOptions, fill};
 use crate::{Base, Generator};
 
 /// `names` as paths, each parsed from its text.
@@ -257,5 +257,20 @@ fn the_bases_file_is_a_graphqlx_file() {
   }
   for path in ["codegen.graphqlx", "sub/codegen.graphqlx", "a.b.graphqlx"] {
     assert_eq!(BaseNames::new().with_file(path).file(), path);
+  }
+}
+
+#[test]
+fn a_suffix_ends_a_rust_name() {
+  let interfaces = InterfaceOptions::new()
+    .with_ext_suffix("_ext")
+    .with_value_suffix("2");
+  assert_eq!(interfaces.ext_suffix(), "_ext");
+  assert_eq!(interfaces.value_suffix(), "2");
+  for suffix in ["", "a b", "é", "-"] {
+    assert!(
+      catch_unwind(|| InterfaceOptions::new().with_ext_suffix(suffix)).is_err(),
+      "{suffix:?}"
+    );
   }
 }
