@@ -904,8 +904,9 @@ impl Options {
     self.capped_by_max_body(self.plain_body_max)
   }
 
-  /// Effective multipart body limit, at most `max_body_bytes`.
-  pub(crate) const fn upload_total_max(&self) -> u64 {
+  /// The multipart body limit in effect: the one that was set, or `max_body_bytes` where that is
+  /// lower. A driver that stores uploads makes room for this much.
+  pub const fn upload_total_max(&self) -> u64 {
     self.capped_by_max_body(self.upload_total_max)
   }
 
@@ -955,7 +956,8 @@ impl Options {
     self.map_max
   }
 
-  pub(crate) const fn max_uploads(&self) -> u16 {
+  /// The most uploads of one request in effect. At 0 no request has any.
+  pub const fn max_uploads(&self) -> u16 {
     self.max_uploads
   }
 
@@ -967,7 +969,8 @@ impl Options {
     }
   }
 
-  pub(crate) const fn upload_credit_max(&self) -> NonZeroU32 {
+  /// The most octets in effect that one upload's reader may ask for ahead.
+  pub const fn upload_credit_max(&self) -> NonZeroU32 {
     self.upload_credit_max
   }
 
