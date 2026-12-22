@@ -107,8 +107,8 @@ impl<A: App> Connection<A> {
   /// where an HTTP exchange ends with its one result.
   ///
   /// The root fields of a mutation run one after another, so one that is cut leaves half of its
-  /// writes behind. A 401 would then have the client send it again, since the status says that the
-  /// request was not applied (RFC 9110 §15.5.2).
+  /// writes behind. A 401 would then have the client send it again, since that status alone says
+  /// that the request was not applied (RFC 9110 §15.5.2). No other says how far a mutation got.
   pub(crate) fn credential_ended(&mut self, cause: Cause) {
     if self.phase.socket().is_some() {
       let why = match cause {

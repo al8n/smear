@@ -27,7 +27,7 @@ use ::fulmar::proto::h1;
 
 use crate::{
   App, AuthInput, Connection, Denial, EndReason, Event, ExchangeId, LimitKind, RequestHead,
-  ResponseMedia, StaleKind, TransportState,
+  ResponseMedia, StaleKind, TransportState, UploadError,
   binding::{Authenticated, Pending, bind},
   fulmar::respond::{self, Fields, H1},
   http::{
@@ -166,6 +166,7 @@ impl<A: App> Connection<A> {
   /// Reads all that can be read of what is buffered, and answers it, until something is missing.
   pub(crate) fn pump(&mut self) {
     while self.is_reading() && self.phase.http().is_some() {
+      self.mind_readers();
       if let Some(hold) = self.held() {
         self.stop(Rest::Held(hold));
         return;
@@ -531,7 +532,9 @@ impl<A: App> Connection<A> {
     keeps(&Standing {
       open: matches!(self.transport(), TransportState::Open)
         && matches!(h1.transport(), h1::Transport::Live),
-      persists: matches!(exchange.version, h1::Version::Http11) && !asks_to_close,
+      persists: matches!(exchange.version, h1::Version::Http11)
+        && !asks_to_close
+        && !exchange.stopped,
       ended: self.eof && self.input.len() <= tail,
       content: exchange.content,
       received: exchange.received,
@@ -545,6 +548,7 @@ impl<A: App> Connection<A> {
   /// Ends a wait for the client's content that lasted too long.
   pub(crate) fn time_out(&mut self) {
     match self.phase.exchange() {
+      Some(exchange) if exchange.runs_a_form() => self.stop_reading(UploadError::Truncated),
       Some(exchange) if !exchange.answered => {
         self.answer(&Answer::last(Status::REQUEST_TIMEOUT), EndReason::Closed);
       }
@@ -633,8 +637,10 @@ impl<A: App> Connection<A> {
 
   /// The client broke the protocol. It is told so with `status` unless its request was answered, or
   /// was cut short by the end of input.
+  ///
+  /// A mutation that has begun outlives the request, whose status says nothing of it.
   fn violated(&mut self, status: Status) {
-    self.leave(EndReason::Closed);
+    self.leave_sparing(EndReason::Closed);
     let is_owed = self
       .phase
       .http()
@@ -661,6 +667,22 @@ impl<A: App> Connection<A> {
     self.raise(TransportState::CloseAfterFlush);
   }
 
+  /// Reads no more of the request in flight, whose operation runs on. The files that did not come
+  /// whole end as `why`.
+  ///
+  /// It changes nothing when it is called again.
+  fn stop_reading(&mut self, why: UploadError) {
+    self.cut_form(why);
+    if let Some(exchange) = self.phase.exchange_mut() {
+      exchange.stopped = true;
+    }
+    // The pump would do so in the next settle. A timer of the client's content that is due in this
+    // very call would find it as it was, and stop the request a second time.
+    self.stop(Rest::Held(Hold::Body));
+    // This can be behind the question of this settle, and nothing need cause another one.
+    self.end_unwanted();
+  }
+
   /// The content of the request in flight passed a limit. That happens only before its answer is
   /// through: what is kept to be dropped afterwards is within every limit.
   fn outgrown(&mut self, refusal: &h1::Refusal) {
@@ -673,6 +695,10 @@ impl<A: App> Connection<A> {
       }
     };
     self.events.push_back(Event::LimitHit { limit });
+    if self.phase.exchange().is_some_and(Exchange::runs_a_form) {
+      self.stop_reading(UploadError::TooLarge);
+      return;
+    }
     if self.is_streaming() {
       self.end_stream(EndReason::Closed);
       return;

@@ -138,6 +138,9 @@ pub(crate) struct Exchange<A: App> {
   /// The time its operation still has, once it was given one. It says nothing any more once that
   /// operation has ended.
   pub(crate) spared: Option<Spared>,
+  /// Nothing more of the request is read, although its operation runs on: it passed a limit, or its
+  /// time.
+  pub(crate) stopped: bool,
   /// The final response was queued, or at least its head.
   pub(crate) answered: bool,
   /// The final response is an event stream, and has not ended.
@@ -174,6 +177,7 @@ impl<A: App> Exchange<A> {
       stage: Stage::Answered,
       outlives_expiry: false,
       spared: None,
+      stopped: false,
       answered: false,
       streams: false,
       reply,
@@ -194,6 +198,7 @@ impl<A: App> Exchange<A> {
   /// Whether the body side takes the next item.
   pub(crate) fn pulls(&self) -> bool {
     match &self.body {
+      _ if self.stopped => false,
       BodySide::Held => false,
       BodySide::Json(_) | BodySide::Dropped => true,
       BodySide::Form(form) => !form.waits(),
@@ -226,6 +231,12 @@ impl<A: App> Exchange<A> {
       _ => None,
     };
     Some((form, principal))
+  }
+
+  /// Whether an operation runs that came in a form. It is not ended by what becomes of the rest of
+  /// its body: that ends the files that did not come whole.
+  pub(crate) fn runs_a_form(&self) -> bool {
+    self.run().is_some() && self.form().is_some()
   }
 
   /// How many octets of its content stand in the input although h1-proto has handed them over.
