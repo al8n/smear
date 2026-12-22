@@ -113,7 +113,7 @@ fn a_generator_runs_as_a_trait_object() {
 }
 
 #[test]
-fn a_waived_non_object_union_member_reaches_a_report_not_a_panic() {
+fn a_waived_non_object_union_member_is_a_variant() {
   let analysis = analyze(&[("schema.graphqlx", "input In { a: Int }\nunion U = In\n")]);
   assert!(
     analysis
@@ -128,15 +128,15 @@ fn a_waived_non_object_union_member_reaches_a_report_not_a_panic() {
     schema::UNION_MEMBER_NOT_OBJECT,
   ]);
   let output = generate(&analysis, &options);
-  assert!(output.file().is_none());
   assert!(
-    reports(
-      &output,
-      DiagnosticKind::Unsupported.code(),
-      type_location(&analysis, "U")
-    ),
+    output.diagnostics().is_empty(),
     "{:#?}",
     output.diagnostics()
+  );
+  let file = output.file().expect("a file");
+  assert!(
+    file.contains("pub enum U") && file.contains("In(super::app::In)"),
+    "{file}"
   );
 }
 
@@ -262,7 +262,7 @@ fn generation_is_deterministic() {
 
 #[test]
 fn an_error_anywhere_writes_no_file() {
-  let analysis = analyze(&[("schema.graphqlx", "type A { id: ID }\nunion Node = A\n")]);
+  let analysis = analyze(&[("schema.graphqlx", "interface Node<T> { v: T }\n")]);
   let output = generate(&analysis, &waive_query_root());
   assert!(
     reports(

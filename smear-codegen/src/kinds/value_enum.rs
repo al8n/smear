@@ -54,16 +54,17 @@ pub(crate) fn add_families(variant: &mut VariantModel, plan: Option<&VariantPlan
   }
 }
 
-/// Reports each variant of the union `def`'s enum, among `items`, whose name an earlier one has. It
+/// Whether the variants of the union `def`'s enum, among `items`, have a name each; each whose name an
+/// earlier one has is reported. It
 /// reads the enum as the hooks left it, since one may have renamed a variant, dropped it or added it.
-pub(crate) fn check_names(cx: &mut GenCx<'_, '_>, def: Def<'_>, items: &Items) {
+pub(crate) fn check_names(cx: &mut GenCx<'_, '_>, def: Def<'_>, items: &Items) -> bool {
   let model = cx.model();
   let name = cx.rust_name(def.id());
   let Some(item) = items.iter().find_map(|item| match item.body() {
     ItemBody::Model(ItemModel::Enum(item)) if Some(item.ident()) == name => Some(item),
     _ => None,
   }) else {
-    return;
+    return true;
   };
   // The members of each name, in order: the variants of that name are theirs, in that order.
   let mut members: BTreeMap<String, Vec<TypeExprId>> = BTreeMap::new();
@@ -73,6 +74,7 @@ pub(crate) fn check_names(cx: &mut GenCx<'_, '_>, def: Def<'_>, items: &Items) {
       named.push(member);
     }
   }
+  let mut distinct = true;
   // The first variant of each name, and how many have it.
   let mut seen: BTreeMap<String, (Option<TypeExprId>, usize)> = BTreeMap::new();
   for variant in item.variants() {
@@ -112,7 +114,9 @@ pub(crate) fn check_names(cx: &mut GenCx<'_, '_>, def: Def<'_>, items: &Items) {
         .help(help)
         .build(),
     );
+    distinct = false;
   }
+  distinct
 }
 
 /// Computes the least fixed point of `(value_enum, param_index)` pairs that have a well-founded
@@ -264,6 +268,11 @@ pub(crate) fn check_params(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> bool {
              by no variant",
             def.name()
           ))
+          .help(
+            "say where the tree is, with `Plan::at` or `CodegenOptions::with_extern_packages`, so \
+             that the parameter is the non-null type itself; or hold the member through an object \
+             with no type parameter",
+          )
           .build(),
       );
       ok = false;

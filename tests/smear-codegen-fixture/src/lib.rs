@@ -185,3 +185,17 @@ pub mod plugged {
 pub mod interfaces {
   include!(concat!(env!("OUT_DIR"), "/interfaces.rs"));
 }
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod unions {
+  include!(concat!(env!("OUT_DIR"), "/unions.rs"));
+}

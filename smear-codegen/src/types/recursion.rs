@@ -16,14 +16,14 @@ use std::{
   rc::Rc,
 };
 
-use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId, Model, TypeExprId, TypeExprKind};
+use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, MemberId, TypeExprId, TypeExprKind};
 
 use crate::{
   CodegenOptions, DiagnosticKind, RustType,
   facts::Facts,
   graph,
   interfaces::Interfaces,
-  names::Names,
+  names::{Names, spelled},
   outline::Outline,
   rust_type::Lower,
   tree::{Heap, Tree},
@@ -147,33 +147,6 @@ fn refuse_open_cycles(
         .build(),
     );
   }
-}
-
-/// `ty` as the schema writes it, but for a path before a name.
-fn spelled(model: &Model, ty: TypeExprId) -> String {
-  let written = model.type_expr(ty);
-  let mut out = match written.kind() {
-    TypeExprKind::List(element) => format!("[{}]", spelled(model, element)),
-    _ => {
-      let path = written.path();
-      let last = path.and_then(|path| path.segments().last().copied());
-      last
-        .map(|name| String::from(model.name(name)))
-        .unwrap_or_default()
-    }
-  };
-  let args: Vec<String> = written
-    .written_args()
-    .iter()
-    .map(|&arg| spelled(model, arg))
-    .collect();
-  if !args.is_empty() {
-    out.push_str(&format!("<{}>", args.join(", ")));
-  }
-  if written.non_null() {
-    out.push('!');
-  }
-  out
 }
 
 /// Three-color state for iterative DFS over recursion-graph nodes.

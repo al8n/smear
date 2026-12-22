@@ -519,3 +519,25 @@ fn markers() {
     assert_eq!(count("Sealed"), 1);
   });
 }
+
+#[test]
+fn unions() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("unions", options, |file| {
+    let variants = |name: &str| -> Vec<String> {
+      let item = app_module(file).iter().find_map(|item| match item {
+        syn::Item::Enum(item) if item.ident == name => Some(item),
+        _ => None,
+      });
+      let item = item.unwrap_or_else(|| panic!("no enum `{name}`"));
+      item
+        .variants
+        .iter()
+        .map(|variant| variant.ident.to_string())
+        .collect()
+    };
+    assert_eq!(variants("SearchResult"), ["User", "Repo", "Comment"]);
+    assert_eq!(variants("Either"), ["A", "B"]);
+    assert_eq!(variants("Edge"), ["A", "PageA"]);
+  });
+}

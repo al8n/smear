@@ -55,6 +55,20 @@
 //! - an object's own field `typename` has an inherent getter, which hides the trait's:
 //!   `<T as Typename>::typename(&t)` is the object's name.
 //!
+//! # Unions
+//!
+//! A union is an enum with a newtype variant for each member, in order. A variant is named as its member
+//! is written, the alias of an import included, with the names of its type arguments after it:
+//! `PageUser` for `Page<User>`. A hook, [`Generator::union_member`], names it otherwise. Its limits:
+//!
+//! - a variant is never null, so `Either<A, B> = A | B` holds `A::NonNull`, and its parameter carries
+//!   the bound `vitrina::Nullness<Scope>`; in a tree that others name the parameter is the non-null type;
+//! - a union that passes on a parameter whose non-null form no variant holds, `C<A> = Conn<A>` where
+//!   `Conn` holds `[T!]`, is `smear::codegen::unsupported` but in a tree that others name;
+//! - so is a union that holds itself by value with no field of an object between, since no field can take
+//!   the box;
+//! - so is a member with a list among its type arguments: no variant is named after a list.
+//!
 //! # A run by a plan
 //!
 //! [`generate_run`] takes a [`Run`]: a generator, and a [`Plan`] of what the run decides before it

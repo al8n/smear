@@ -96,13 +96,11 @@ fn a_member_left_out_is_nowhere_in_its_item() {
   assert!(!file.contains("posts"), "{file}");
   assert!(!file.contains("Page"), "{file}");
 
-  let kinds: Vec<DiagnosticKind> = reports(&planned(&analysis, &[], &[]))
-    .into_iter()
-    .map(|(kind, ..)| kind)
-    .collect();
-  assert_eq!(
-    kinds,
-    [DiagnosticKind::Unsupported, DiagnosticKind::Unsupported]
+  let output = planned(&analysis, &[], &[]);
+  let file = silent(&output);
+  assert!(
+    file.contains("posts") && file.contains("pub enum Page"),
+    "{file}"
   );
 }
 

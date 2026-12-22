@@ -27,7 +27,12 @@ A graph that holds `smear` without its `analysis` feature beside this crate does
 An interface is a trait whose getters lend what its fields hold, implemented by each object that lists
 it. Beside `Node` stand `NodeExt` and the enum `NodeValue`, which a field typed by the interface holds.
 A marker is an empty trait, with an impl for each type that
-lists it. Generic interfaces and unions are not generated yet.
+lists it. Generic interfaces are not generated yet.
+
+## Unions
+
+A union is an enum with a newtype variant for each member, in order: `union SearchResult = User | Repo`
+is `enum SearchResult { User(User), Repo(Repo) }`. The variant of `Page<User>` is `PageUser`.
 
 ## Several trees and crates
 

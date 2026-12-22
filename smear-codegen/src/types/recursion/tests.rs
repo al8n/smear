@@ -343,6 +343,29 @@ fn each_field_that_can_hold_its_owner_through_an_interface_is_boxed() {
       &[],
       &[("A", "f"), ("C", "n")],
     ),
+    (
+      "union U = A | B\ntype A { u: U }\ntype B { n: Int }",
+      &[("A", "u")],
+      &[("B", "n")],
+    ),
+    (
+      "union U = A\ntype A { b: B! }\ntype B { u: U!  v: U! }",
+      &[("B", "u"), ("B", "v")],
+      &[("A", "b")],
+    ),
+    ("union E<X> = X\ntype A { e: E<A> }", &[("A", "e")], &[]),
+    ("union U = A\ntype A { us: [U!]! }", &[], &[("A", "us")]),
+    // The control of the unions that are refused: the parameter is in a box.
+    (
+      "type Opt<T> { v: T @heap }\nunion U = Opt<U>",
+      &[],
+      &[("Opt", "v")],
+    ),
+    (
+      "union U = A\ntype A implements N { id: ID!  n: N  u: U }",
+      &[("A", "n"), ("A", "u")],
+      &[],
+    ),
   ];
   for (types, boxed, unboxed) in rows {
     let text = format!("interface N {{ id: ID! }}\n{types}\n");

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use smear_compiler::graphqlx::{
-  Cx, DefId, Diagnostic, MemberId, Model, ModuleId, PackageId, PackageKind, TyKind, TypeExprId,
+  Cx, DefId, Diagnostic, MemberId, Model, ModuleId, PackageId, PackageKind, TypeExprId,
   TypeExprKind,
 };
 use syn::{Ident, ext::IdentExt};
@@ -546,22 +546,28 @@ fn name_union_members(
     }
     for &member in model.def(id).union_members() {
       let written = model.type_expr(member);
-      if let Some(name) = member_name(model, defs, member) {
-        match SafeIdent::as_written(&name) {
+      match member_name(model, defs, member) {
+        Ok(name) => match SafeIdent::as_written(&name) {
           Some(safe) => {
             out.insert(member, safe);
           }
           None => collide::no_identifier(cx, &name, "member", written.location(), HELP_ESCAPE),
+        },
+        Err(part) if matches!(model.type_expr(part).kind(), TypeExprKind::List(_)) => {
+          let kind = DiagnosticKind::Unsupported;
+          cx.report(
+            Diagnostic::builder(kind.code(), written.location())
+              .severity(kind.severity())
+              .message(format!(
+                "this release names no variant after a list, here `{}`",
+                spelled(model, part)
+              ))
+              .help("hold the list in a field of an object, and make the object the member")
+              .build(),
+          );
         }
-      } else if !matches!(model.ty(written.ty()).kind(), TyKind::Unresolved) {
-        // The mapping reports an unresolved one.
-        let kind = DiagnosticKind::Unsupported;
-        cx.report(
-          Diagnostic::builder(kind.code(), written.location())
-            .severity(kind.severity())
-            .message("this release names no variant after a list")
-            .build(),
-        );
+        // One that does not resolve, which the mapping reports.
+        Err(_) => {}
       }
     }
   }
@@ -570,32 +576,60 @@ fn name_union_members(
 
 /// The name of the variant that `member` is: the last segment of its path, then its written
 /// arguments' names, each a variant's own, and each definition's Rust name where the schema's own
-/// name is written. `None` when a part of it has no path or does not resolve.
+/// name is written. Else the part that has no name: a list, or one that does not resolve.
 fn member_name(
   model: &Model,
   defs: &BTreeMap<DefId, SafeIdent>,
   member: TypeExprId,
-) -> Option<String> {
+) -> Result<String, TypeExprId> {
   let mut name = String::new();
   let mut stack = vec![member];
-  while let Some(part) = stack.pop() {
+  while let Some(id) = stack.pop() {
     #[cfg(test)]
     crate::steps::tick();
-    let part = model.type_expr(part);
-    let written = model.name(*part.path()?.segments().last()?);
+    let part = model.type_expr(id);
+    let last = part.path().and_then(|path| path.segments().last().copied());
+    let written = model.name(last.ok_or(id)?);
     let own = match part.kind() {
       TypeExprKind::Named(named) if model.def(named.def()).name() == written => {
         defs.get(&named.def())
       }
       TypeExprKind::Named(_) | TypeExprKind::Param(_) => None,
-      _ => return None,
+      _ => return Err(id),
     };
     let own = own.map(|own| own.ident().unraw().to_string());
-    let part_name = camel(own.as_deref().unwrap_or(written))?;
+    let part_name = camel(own.as_deref().unwrap_or(written)).ok_or(id)?;
     name.push_str(&part_name.ident().unraw().to_string());
     stack.extend(part.written_args().iter().rev());
   }
-  Some(name)
+  Ok(name)
+}
+
+/// `ty` as the schema writes it, but for a path before a name.
+pub(crate) fn spelled(model: &Model, ty: TypeExprId) -> String {
+  let written = model.type_expr(ty);
+  let mut out = match written.kind() {
+    TypeExprKind::List(element) => format!("[{}]", spelled(model, element)),
+    _ => {
+      let path = written.path();
+      let last = path.and_then(|path| path.segments().last().copied());
+      last
+        .map(|name| String::from(model.name(name)))
+        .unwrap_or_default()
+    }
+  };
+  let args: Vec<String> = written
+    .written_args()
+    .iter()
+    .map(|&arg| spelled(model, arg))
+    .collect();
+  if !args.is_empty() {
+    out.push_str(&format!("<{}>", args.join(", ")));
+  }
+  if written.non_null() {
+    out.push('!');
+  }
+  out
 }
 
 /// Names every field in `ids` in snake_case (or its `@rust(name:)` escape), checking collisions in

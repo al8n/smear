@@ -1101,7 +1101,10 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       }),
     };
     if tables.disposition(id) == Disposition::Emit(Kind::Union) {
-      value_enum::check_names(&mut cx, def, &items);
+      // vitrina would refuse its methods a second time.
+      if !value_enum::check_names(&mut cx, def, &items) {
+        items = Items::new();
+      }
     }
     for item in cx.in_hook(|cx| generator.extra_items(cx, def)) {
       items.push(item);

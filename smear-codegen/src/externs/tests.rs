@@ -170,6 +170,11 @@ impl Generator for Recorder {
     cx.default_input_object(self, def)
   }
 
+  fn union(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    self.record(cx.model(), def);
+    cx.default_union(self, def)
+  }
+
   fn enumeration(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
     self.record(cx.model(), def);
     cx.default_enum(self, def)
@@ -216,6 +221,7 @@ fn no_hook_sees_a_definition_of_a_stated_package() {
       "ops",
       "input Mark { n: Int  s: Stamp }\n\
        enum Order { ASC }\n\
+       union Either<A, B> = A | B\n\
        scalar Stamp @extern(lang: \"rust\", type: \"::t::Stamp\")\n",
     ),
   ]);
@@ -559,4 +565,38 @@ fn a_presence_in_a_stated_package_asks_for_a_nullable_argument() {
     "this argument is non-null",
   );
   assert_eq!(at.span().map(|span| span.start()), app.find("Int!"));
+}
+
+#[test]
+fn a_union_of_a_stated_package_is_named_and_judged_as_an_object_is() {
+  let analysis = analyze_all(&[
+    (
+      "app",
+      "type User { a: Int }\ntype Repo { a: Int }\n\
+       type Filter { e: ^::ops::Either<User, Repo>! }\n",
+    ),
+    ("ops", "union Either<A, B> = A | B\n"),
+  ]);
+  let (tables, reported) = begin(&analysis, &stating(&[("ops", "::ops_items")]));
+  assert!(reported.is_empty(), "{reported:#?}");
+  assert_field(
+    &tables,
+    analysis.model(),
+    "e",
+    parse_quote!(::ops_items::Either<super::app::User, super::app::Repo>),
+  );
+
+  let consumer = analyze_all(&[
+    ("app", "type Filter { c: ^::shop::Any }\n"),
+    ("shop", "union Any = ^::money::Coin\n"),
+    ("money", "type Coin { n: Int }\n"),
+  ]);
+  let at = refused(
+    &generate(&consumer, &stating(&[("shop", "::shop_items")])),
+    DiagnosticKind::ModelError,
+    "`Any`, whose items other crates name at `::shop_items`, names `Coin`",
+  );
+  let model = consumer.model();
+  let member = model.def(def(model, "^::shop::Any")).union_members()[0];
+  assert_eq!(at, model.type_expr(member).location());
 }

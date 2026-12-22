@@ -381,7 +381,8 @@ pub struct DefVariant<'w, 'a> {
 }
 
 impl<'w, 'a> DefVariant<'w, 'a> {
-  /// The schema's enum value or `@oneOf` field; `None` for a variant the owner added or renamed.
+  /// The schema's enum value or `@oneOf` field; `None` for a union's variant, whose member is a type,
+  /// and for one the owner added or renamed.
   pub fn member(&self) -> Option<Member<'a>> {
     self.member.map(|member| self.schema.member(member))
   }

@@ -223,6 +223,23 @@ const ROWS: &[Row] = &[
       ))
     },
   ),
+  ("members of one union", MANY, |n| {
+    one(&format!(
+      "{} union U = {}",
+      each(n, |i| format!("type T{i} {{ a: Int }}")),
+      (0..n)
+        .map(|i| format!("T{i}"))
+        .collect::<Vec<_>>()
+        .join(" | ")
+    ))
+  }),
+  ("unions of one object, each a field of its own", MANY, |n| {
+    one(&format!(
+      "type A {{ {} }} {}",
+      each(n, |i| format!("f{i}: U{i}")),
+      each(n, |i| format!("union U{i} = A"))
+    ))
+  }),
   ("generic definitions in reverse order", MANY, |n| {
     one(&format!(
       "{} type A{n}<T> {{ x: T! }} type Q {{ a: A0<Int> }}",

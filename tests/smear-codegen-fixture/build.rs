@@ -343,7 +343,19 @@ fn main() -> Result<(), build::Failed> {
     "interfaces.rs",
   )?;
 
-  // 10. `planned`: a tree by a plan, which no build helper takes.
+  // 10. `unions`: a recursive one, a generic one, and one that reads its parameter both ways.
+  let unions_dir = Directory::read("unions", "schemas/unions", Layout::Flat, Tier::Std)
+    .expect("schemas/unions is readable");
+  unions_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let unions_gen =
+    Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
+  let unions_pkg = unions_dir.package();
+  let unions_schema = Schema::new(&unions_gen, &unions_pkg, &[]);
+  build::write(&unions_schema, &Limits::new(), &Options::new(), "unions.rs")?;
+
+  // 11. `planned`: a tree by a plan, which no build helper takes.
   let planned_dir = Directory::read("planned", "schemas/planned", Layout::Flat, Tier::Std)
     .expect("schemas/planned is readable");
   planned_dir
