@@ -1,5 +1,6 @@
 //! Outbound transmit queue of byte runs and splice points.
 
+use core::fmt;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use core::{alloc::Layout, num::NonZeroU32};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -35,7 +36,9 @@ pub struct Splice {
 }
 
 /// What remains of the head segment of the transmit queue.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// `Debug` prints the length of a byte run and never its octets, which are response bodies.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Transmit<'a> {
   /// Unsent bytes of the head byte run.
   Bytes(&'a [u8]),
@@ -44,6 +47,24 @@ pub enum Transmit<'a> {
   Splice(Splice),
   /// The transmit queue is empty.
   Empty,
+}
+
+impl Transmit<'_> {
+  /// Whether there is nothing to write.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    matches!(self, Self::Empty)
+  }
+}
+
+impl fmt::Debug for Transmit<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Bytes(bytes) => f.debug_struct("Bytes").field("len", &bytes.len()).finish(),
+      Self::Splice(splice) => f.debug_tuple("Splice").field(splice).finish(),
+      Self::Empty => f.write_str("Empty"),
+    }
+  }
 }
 
 /// Driver acknowledgement for the head segment of [`TxQueue`].
@@ -100,6 +121,16 @@ pub(crate) struct TxQueue {
   segments: VecDeque<Segment>,
   bytes: usize,
   high_water: usize,
+  /// Octets ever queued, spliced ones aside.
+  queued: u64,
+  /// Octets ever reported written, spliced ones aside.
+  written: u64,
+}
+
+/// `n` as the counters count. No target this crate builds for has a `usize` past `u64`.
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+fn octets(n: usize) -> u64 {
+  u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// Writable reservation at the tail byte run of a [`TxQueue`].
@@ -134,7 +165,7 @@ impl RunReservation<'_> {
       let written = written.min(max_written);
       let final_len = self.start.saturating_add(written);
       buf.truncate(final_len);
-      self.queue.bytes = self.queue.bytes.saturating_add(written);
+      self.queue.count_queued(written);
       if self.pushed_new && final_len == 0 {
         let _ = self.queue.segments.pop_back();
       }
@@ -168,7 +199,15 @@ impl TxQueue {
       segments: VecDeque::new(),
       bytes: 0,
       high_water: usize::try_from(high_water.get()).unwrap_or(usize::MAX),
+      queued: 0,
+      written: 0,
     }
+  }
+
+  /// Counts `n` octets that joined the queue.
+  fn count_queued(&mut self, n: usize) {
+    self.bytes = self.bytes.saturating_add(n);
+    self.queued = self.queued.saturating_add(octets(n));
   }
 
   /// Whether `add` bytes can be appended to the tail byte run without triggering an in-place shift
@@ -213,7 +252,7 @@ impl TxQueue {
         buf.extend_from_slice(chunk);
         self.segments.push_back(Segment::Bytes { buf, consumed: 0 });
       }
-      self.bytes = self.bytes.saturating_add(chunk.len());
+      self.count_queued(chunk.len());
     }
   }
 
@@ -290,6 +329,7 @@ impl TxQueue {
         buf.advance(n);
         *consumed = consumed.saturating_add(n);
         self.bytes = self.bytes.saturating_sub(n);
+        self.written = self.written.saturating_add(octets(n));
         if buf.is_empty() {
           let _ = self.segments.pop_front();
         }
@@ -312,6 +352,25 @@ impl TxQueue {
       (Some(Segment::Bytes { .. }), Advance::Splice(_))
       | (Some(Segment::Splice(_)), Advance::Bytes(_)) => Err(AdvanceError::WrongSegment),
     }
+  }
+
+  /// Drops everything queued. What was dropped never counts as written.
+  pub(crate) fn clear(&mut self) {
+    self.segments.clear();
+    self.bytes = 0;
+  }
+
+  /// Octets ever queued, spliced ones aside. What a caller has queued so far is all written once
+  /// [`written`](Self::written) reaches the value this has now.
+  #[inline]
+  pub(crate) const fn queued(&self) -> u64 {
+    self.queued
+  }
+
+  /// Octets ever reported written, spliced ones aside.
+  #[inline]
+  pub(crate) const fn written(&self) -> u64 {
+    self.written
   }
 
   /// Total queued in-memory bytes (excluding spliced payload).

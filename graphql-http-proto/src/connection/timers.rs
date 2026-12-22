@@ -167,10 +167,15 @@ impl Timers {
     *self.slot_mut(timer) = Some(at);
   }
 
-  /// Arms `timer` at `now + duration`, or leaves it disarmed if the addition would overflow
-  /// `Instant` (so an unreachable far-future deadline neither overflows nor fires early).
+  /// Arms `timer` at `now + duration`. It is left disarmed for a zero `duration`, which means no
+  /// limit, and when the addition would overflow `Instant` (so an unreachable far-future deadline
+  /// neither overflows nor fires early).
   pub(crate) fn arm_after(&mut self, timer: Timer, now: Instant, duration: Duration) {
-    *self.slot_mut(timer) = now.checked_add_duration(duration);
+    *self.slot_mut(timer) = if duration.is_zero() {
+      None
+    } else {
+      now.checked_add_duration(duration)
+    };
   }
 
   /// Disarms `timer`.

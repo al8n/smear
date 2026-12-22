@@ -111,3 +111,12 @@ fn arm_after_overflow_neither_overflows_nor_fires() {
       .is_none()
   );
 }
+
+#[test]
+fn zero_arms_nothing() {
+  let mut timers = Timers::new();
+  timers.arm(Timer::Idle, instant(1));
+  timers.arm_after(Timer::Idle, instant(0), Duration::ZERO);
+  assert_eq!(timers.deadline(Timer::Idle), None);
+  assert_eq!(timers.next(), None);
+}

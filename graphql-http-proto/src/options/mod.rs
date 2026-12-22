@@ -588,7 +588,7 @@ impl Options {
     self
   }
 
-  /// Sets the WebSocket keepalive ping interval (default 30 s; `None` disables keepalive).
+  /// Sets the WebSocket keepalive ping interval (default 30 s; `None` or zero disables keepalive).
   #[must_use]
   pub const fn with_ws_keepalive(mut self, interval: Option<Duration>) -> Self {
     self.ws_keepalive = interval;
@@ -682,35 +682,35 @@ impl Options {
     self
   }
 
-  /// Sets the `graphql-transport-ws` `connection_init` timeout (default 3 s).
+  /// Sets the `graphql-transport-ws` `connection_init` timeout (default 3 s; zero is no limit).
   #[must_use]
   pub const fn with_init_timeout(mut self, timeout: Duration) -> Self {
     self.init_timeout = timeout;
     self
   }
 
-  /// Sets the HTTP request header timeout (default 10 s).
+  /// Sets the HTTP request header timeout (default 10 s; zero is no limit).
   #[must_use]
   pub const fn with_header_timeout(mut self, timeout: Duration) -> Self {
     self.header_timeout = timeout;
     self
   }
 
-  /// Sets the HTTP keep-alive idle timeout (default 60 s).
+  /// Sets the HTTP keep-alive idle timeout (default 60 s; zero is no limit).
   #[must_use]
   pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
     self.idle_timeout = timeout;
     self
   }
 
-  /// Sets the HTTP request body idle timeout (default 30 s).
+  /// Sets the HTTP request body idle timeout (default 30 s; zero is no limit).
   #[must_use]
   pub const fn with_body_idle_timeout(mut self, timeout: Duration) -> Self {
     self.body_idle_timeout = timeout;
     self
   }
 
-  /// Sets the write-stall timeout (default 30 s).
+  /// Sets the write-stall timeout (default 30 s; zero is no limit).
   #[must_use]
   pub const fn with_write_stall_timeout(mut self, timeout: Duration) -> Self {
     self.write_stall_timeout = timeout;
@@ -731,14 +731,15 @@ impl Options {
     self
   }
 
-  /// Sets the measurement window for minimum request and response rates (default 30 s).
+  /// Sets the measurement window for minimum request and response rates (default 30 s). With zero,
+  /// no rate is measured.
   #[must_use]
   pub const fn with_rate_window(mut self, window: Duration) -> Self {
     self.rate_window = window;
     self
   }
 
-  /// Sets the SSE keepalive comment interval (default 15 s).
+  /// Sets the SSE keepalive comment interval (default 15 s; zero disables keepalive).
   #[must_use]
   pub const fn with_sse_keepalive(mut self, interval: Duration) -> Self {
     self.sse_keepalive = interval;
@@ -752,7 +753,8 @@ impl Options {
     self
   }
 
-  /// Sets the lingering-close timeout (default 5 s).
+  /// Sets the lingering-close timeout (default 5 s). Zero does not linger: the connection closes
+  /// once its last response is written.
   #[must_use]
   pub const fn with_linger_timeout(mut self, timeout: Duration) -> Self {
     self.linger_timeout = timeout;
@@ -760,6 +762,7 @@ impl Options {
   }
 
   /// Sets the drain timeout bounding begun mutations after revocation or expiry (default 30 s).
+  /// Zero ends a running mutation at once.
   #[must_use]
   pub const fn with_drain_timeout(mut self, bound: Duration) -> Self {
     self.drain_timeout = bound;
