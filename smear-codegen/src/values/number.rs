@@ -44,6 +44,11 @@ pub(crate) fn lower_int(int: IntValue<'_>, signed: bool, width: u32) -> Option<E
   }
 }
 
+/// Zero, as a literal of the integer primitive of `width` bits.
+pub(crate) fn zero(signed: bool, width: u32) -> Option<Expr> {
+  syn::parse_str(&format!("0{}{width}", if signed { "i" } else { "u" })).ok()
+}
+
 /// `int` in decimal digits, whichever width it has; `None` past 512 bits.
 pub(crate) fn decimal(int: IntValue<'_>) -> Option<String> {
   /// The most bytes read: each digit costs a pass over them.

@@ -166,6 +166,12 @@ impl Routes {
     }
   }
 
+  /// Whether the plan or the schema's `@repr(for:)` gives a position that names `def` another type than
+  /// the definition's own.
+  pub(crate) fn is_sent_elsewhere(&self, def: DefId) -> bool {
+    self.held.contains_key(&def) || self.schema.contains_key(&def)
+  }
+
   /// The route of the type the plan holds `def` as, when it was read.
   pub(crate) fn held(&self, def: DefId) -> Option<&Route> {
     match self.held.get(&def)? {

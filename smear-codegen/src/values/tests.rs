@@ -5,8 +5,8 @@ use tokora::diagnostic::Diagnose;
 use vitrina_codegen::FieldModel;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Position, RustType, Shape,
-  test_support::{analyze, analyze_with_base, generate, generate_with, walk},
+  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Plan, Position, RustType, Shape,
+  test_support::{analyze, analyze_with_base, generate, generate_with, run_with, walk},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -1232,27 +1232,236 @@ fn a_computed_number_reaches_a_constructor_as_its_digits() {
   }
 }
 
+/// Where each `unlowered-value` of `text` stands, and its help: nothing else is reported.
+fn refused(text: &str, options: &CodegenOptions) -> Vec<(usize, String)> {
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], options);
+  let output = generate(&analysis, options);
+  assert!(output.file().is_none(), "{text}");
+  let mut out = Vec::new();
+  for report in output.diagnostics().iter() {
+    assert_eq!(
+      report.code(),
+      DiagnosticKind::UnloweredValue.code(),
+      "{report:#?}"
+    );
+    let at = report.primary().span().expect("a span").start();
+    out.push((at, report.help().unwrap_or_default().to_owned()));
+  }
+  out
+}
+
+/// `text` generated under `options`, which holds each of `parts`, all without spaces and without the
+/// comma that a call laid out over lines ends with.
+fn holds(text: &str, options: &CodegenOptions, parts: &[&str]) -> String {
+  let plain = |text: &str| text.replace(' ', "").replace(",)", ")").replace(",]", "]");
+  let out = plain(&compact(&generate_text(text, options)));
+  for part in parts {
+    let part = plain(part);
+    assert!(out.contains(&part), "{text}: no `{part}` in {out}");
+  }
+  out
+}
+
+/// The schema of a shape and what leans on its types' defaults.
+const SHAPES: &str = "enum Color { RED GREEN } = RED\n\
+  type Circle implements Shape { name: String!  radius: Float! = 1.0  fill: Color! }\n";
+
 #[test]
-fn an_objects_literal_is_refused_where_new_starts_elsewhere() {
-  // `P.a` is left out of the literal, so it is 3 there: `new` starts it at 3, or else at 7.
-  let object = |start: &str| {
+fn each_type_has_its_default() {
+  let text = "enum Color { RED GREEN } = GREEN\n\
+              type Item { a: Int }\n\
+              type T {\n\
+                b: bool!  i: u8!  f: f32!  s: string!  y: bytes!  c: char!\n\
+                xs: [Int!]!  e: Color!  o: Item!\n\
+              }\n";
+  let options = waive_query_root().with_default_impls(true);
+  holds(
+    text,
+    &options,
+    &[
+      "false",
+      "0u8",
+      "0.0f32",
+      "<::packvec::Utf8Bytes>::from_static(\"\")",
+      "<::packvec::Bytes>::from_static(b\"\")",
+      "'\\0'",
+      "::std::vec::Vec::new()",
+      "super::app::Color::Green",
+      "<super::app::Item as ::core::default::Default>::default()",
+    ],
+  );
+}
+
+#[test]
+fn a_literal_leaves_fields_out() {
+  let text = format!(
+    "interface Shape {{ name: String! }}\n{SHAPES}\
+     type Settings {{\n\
+       last: Circle! = Circle {{ name: \"unit\" }}\n\
+       many: [Circle!]! = [{{ name: \"one\" }}]\n\
+       pair: Pair! = {{ left: {{ name: \"left\" }} }}\n\
+     }}\n\
+     type Pair {{ left: Circle!  right: Color! }}\n"
+  );
+  let circle = |name: &str| {
     format!(
-      "use ^::codegen::rust\n\
-       type P {{ a: Int = 3{start}  b: Int }}\n\
-       type Q {{ p: P = {{ b: 1 }} }}\n"
+      "super::app::Circle::new(<::packvec::Utf8Bytes>::from_static(\"{name}\"), \
+       super::app::Color::Red)"
     )
   };
-  let out = generate_text(&object(""), &waive_query_root());
-  assert!(
-    compact(&out).contains(&compact_expr(parse_quote!(::core::option::Option::Some(
-      super::app::P::new().with_b(1i32)
-    )))),
-    "{out}"
+  let pair = format!(
+    "super::app::Pair::new({}, super::app::Color::Red)",
+    circle("left")
+  );
+  holds(
+    &text,
+    &waive_query_root(),
+    &[&circle("unit"), &format!("vec![{}]", circle("one")), &pair],
+  );
+}
+
+#[test]
+fn a_named_default_is_the_types_own() {
+  let options = waive_query_root().with_default_impls(true);
+  for (default, expected) in [
+    (
+      "Circle",
+      "super::app::ShapeValue::Circle(<super::app::Circle as \
+       ::core::default::Default>::default())",
+    ),
+    (
+      "const { Circle { name: \"x\" } }",
+      "super::app::ShapeValue::Circle(super::app::Circle::new(\
+       <::packvec::Utf8Bytes>::from_static(\"x\"), super::app::Color::Red))",
+    ),
+  ] {
+    let text = format!("interface Shape {{ name: String! }} = {default}\n{SHAPES}");
+    holds(
+      &text,
+      &options,
+      &[expected, "Default for super::app::ShapeValue"],
+    );
+  }
+
+  // With no `impl`, the literal stands where the default is asked for.
+  let text = format!(
+    "interface Shape {{ name: String! }} = const {{ Circle {{ name: \"x\" }} }}\n{SHAPES}\
+     type P {{ shape: Shape! }}\ntype Q {{ p: P! = {{}} }}\n"
+  );
+  holds(
+    &text,
+    &waive_query_root(),
+    &["super::app::P::new(super::app::ShapeValue::Circle(super::app::Circle::new("],
+  );
+}
+
+#[test]
+fn an_objects_default_needs_its_impl() {
+  let text = "type P { n: Int! }\ntype Q { p: P! }\ntype R { q: Q! = {} }\n";
+  let at = text.find("{}").expect("the literal");
+  let off = waive_query_root();
+  let on = waive_query_root().with_default_impls(true);
+
+  let reports = refused(text, &off);
+  let [(found, help)] = reports.as_slice() else {
+    panic!("not one report: {reports:#?}");
+  };
+  assert_eq!(*found, at);
+  assert!(help.contains("with_default_impls"), "{help}");
+
+  holds(
+    text,
+    &on,
+    &["super::app::Q::new(<super::app::P as ::core::default::Default>::default())"],
   );
 
-  let text = object(" @rust(default: \"::core::option::Option::Some(7i32)\")");
-  let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &waive_query_root());
-  let output = generate(&analysis, &waive_query_root());
-  let codes: Vec<_> = output.diagnostics().iter().map(Diagnose::code).collect();
-  assert_eq!(codes, [DiagnosticKind::UnloweredValue.code()]);
+  let text = "type P<T> { xs: [T!]! }\ntype Q { p: P<Int>! }\ntype R { q: Q! = {} }\n";
+  let reports = refused(text, &on);
+  let [(found, help)] = reports.as_slice() else {
+    panic!("not one report: {reports:#?}");
+  };
+  assert_eq!(Some(*found), text.find("{}"));
+  assert!(help.contains("a default of its own"), "{help}");
+  assert!(!help.contains("with_default_impls"), "{help}");
+}
+
+#[test]
+fn a_field_left_out_is_the_schemas() {
+  let text = "use ^::codegen::rust\n\
+              type C {\n\
+                n: Int! = 5 @rust(default: \"7i32\")\n\
+                m: Int! @rust(default: \"8i32\")\n\
+                o: Int = 3\n\
+              }\n\
+              type R { c: C! = {} }\n";
+  let out = holds(
+    text,
+    &waive_query_root(),
+    &["super::app::C::new().with_n(5i32)"],
+  );
+  assert!(!out.contains(".with_m("), "{out}");
+  assert!(!out.contains(".with_o("), "{out}");
+}
+
+#[test]
+fn an_entry_for_a_member_left_out_is_refused() {
+  for (literal, written) in [
+    ("Circle { name: \"unit\" }", false),
+    ("Circle { name: \"unit\"  radius: 2.0 }", true),
+  ] {
+    let text = format!(
+      "interface Shape {{ name: String! }}\n{SHAPES}type Settings {{ last: Circle! = {literal} }}\n"
+    );
+    let analysis = analyze(&[("schema.graphqlx", &text)]);
+    let model = analysis.model();
+    let circle = model.lookup(Namespace::Type, "Circle").expect("the object");
+    let radius = model
+      .def(circle)
+      .fields()
+      .into_iter()
+      .find(|&field| model.member(field).name() == "radius")
+      .expect("the field");
+    let mut plan = Plan::new(&analysis);
+    plan.leave_out(radius);
+    let output = run_with(&Base::new(waive_query_root()), plan, &[], &analysis);
+    assert_eq!(
+      output.file().is_none(),
+      written,
+      "{:#?}",
+      output.diagnostics()
+    );
+    if written {
+      let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("not one report: {:#?}", output.diagnostics());
+      };
+      assert_eq!(report.code(), DiagnosticKind::UnloweredValue.code());
+      assert_eq!(
+        report.primary().span().map(|span| span.start()),
+        text.find("2.0")
+      );
+      assert!(report.to_string().contains("leaves `Circle.radius` out"));
+    }
+  }
+}
+
+#[test]
+fn defaults_that_name_the_next_twice_are_bounded() {
+  // Each interface's default leaves out two fields of the next, so with no `impl` to call, the
+  // expression would double at each.
+  let mut text = String::from("type R { r: C0! = {} }\n");
+  for i in 0..24 {
+    let next = i + 1;
+    text.push_str(&format!(
+      "interface I{i} {{ k: Int }} = const {{ C{i} {{}} }}\n\
+       type C{i} implements I{i} {{ k: Int  a: I{next}!  b: I{next}! }}\n"
+    ));
+  }
+  text
+    .push_str("interface I24 { k: Int } = const { C24 {} }\ntype C24 implements I24 { k: Int }\n");
+  assert_eq!(refused(&text, &waive_query_root()).len(), 1);
+  holds(
+    &text,
+    &waive_query_root().with_default_impls(true),
+    &["super::app::C0::new(<super::app::I1Value as ::core::default::Default>::default()"],
+  );
 }
