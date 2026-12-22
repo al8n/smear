@@ -215,6 +215,19 @@ impl<A: App> Exchange<A> {
     }
   }
 
+  /// The same, with the principal that its operation runs under.
+  pub(crate) fn form_and_principal(&mut self) -> Option<(&mut FormSide, Option<&A::Principal>)> {
+    let BodySide::Form(form) = &mut self.body else {
+      return None;
+    };
+    let form: &mut FormSide = form;
+    let principal = match &self.stage {
+      Stage::Running { bound, .. } => Some(bound.principal()),
+      _ => None,
+    };
+    Some((form, principal))
+  }
+
   /// How many octets of its content stand in the input although h1-proto has handed them over.
   pub(crate) fn tail(&self) -> usize {
     self.form().map_or(0, FormSide::tail)

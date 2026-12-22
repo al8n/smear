@@ -60,6 +60,8 @@ pub(super) enum End {
   Expired,
   /// What was spared when its principal or its client went had its time.
   Drained,
+  /// The readers of a file had their time to ask for it: spool it.
+  Spool,
 }
 
 /// One row of the table, for a timer that runs.
@@ -148,8 +150,10 @@ impl<A: App> Connection<A> {
         let waits = self.is_reading() && self.phase.socket().is_some_and(Socket::awaits_init);
         waits.then(|| Row::since(options.init_timeout(), 0, End::Init))
       }
-      // Nothing starts this wait yet.
-      Timer::UploadWaitSpool => None,
+      Timer::UploadWaitSpool => match exchange?.form()?.wait()? {
+        Bound::At(at) => Some(Row::until(at, End::Spool)),
+        Bound::AtOnce | Bound::Never => None,
+      },
     }
   }
 
@@ -193,6 +197,7 @@ impl<A: App> Connection<A> {
       End::Close => self.raise(TransportState::Closed),
       End::Expired => self.credential_ended(Cause::Expired),
       End::Drained => self.drained(),
+      End::Spool => self.end_wait(),
     }
   }
 

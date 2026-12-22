@@ -658,14 +658,19 @@ impl Options {
     self
   }
 
-  /// Sets the maximum spool bytes in flight (default 1 MiB).
+  /// Sets how many octets of one request the driver may hold to spool and not have written, in all
+  /// its files together (default 1 MiB). Nothing more of the request is read meanwhile.
   #[must_use]
   pub const fn with_spool_inflight_max(mut self, bytes: NonZeroU32) -> Self {
     self.spool_inflight_max = bytes;
     self
   }
 
-  /// Sets how long an upload waits for reader demand before spooling (default 1 s).
+  /// Sets how long a file waits for its reader to ask for it before it is spooled (default 1 s).
+  /// Zero spools at once what nobody has asked for.
+  ///
+  /// A length that the clock cannot reach is no bound: a resolver that waits for a later file while
+  /// nobody reads the one in front of it then waits until its client goes.
   #[must_use]
   pub const fn with_upload_wait_spool(mut self, timeout: Duration) -> Self {
     self.upload_wait_spool = timeout;
@@ -796,6 +801,8 @@ impl Options {
   /// waits for anything then is not answered with its result, whoever still reads.
   ///
   /// It counts from the end of the client's input, or from where the operation begins behind that.
+  /// It counts too from where the rest of a form is no longer read, since the client's going would
+  /// not be noticed from there on.
   /// It bounds a query and a mutation that has begun. On an event stream it bounds the mutation
   /// alone, since anything else ends there with the client's input. A download is not bounded by
   /// it, and neither is a question that the application has not answered.
@@ -953,7 +960,6 @@ impl Options {
   }
 
   /// Effective limit per uploaded file: the effective `upload_total_max` when unset.
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn bytes_per_upload(&self) -> u64 {
     match self.bytes_per_upload {
       Some(bytes) => bytes,
@@ -965,12 +971,10 @@ impl Options {
     self.upload_credit_max
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn spool_inflight_max(&self) -> NonZeroU32 {
     self.spool_inflight_max
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn upload_wait_spool(&self) -> Duration {
     self.upload_wait_spool
   }

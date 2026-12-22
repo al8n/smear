@@ -23,6 +23,8 @@ pub enum LimitKind {
   /// A multipart form has more than one part for a file of its `map`. The first is read, and the
   /// others are dropped.
   DuplicatePart,
+  /// A file is larger than `bytes_per_upload`.
+  UploadBytes,
 }
 
 /// Which kind of stale identifier or contract violation raised [`Event::Stale`].
@@ -41,6 +43,8 @@ pub enum StaleKind {
   Download,
   /// A reader's report names an upload whose request is over.
   Upload,
+  /// A driver's report names a spool that was discarded.
+  Spool,
 }
 
 /// Why a reserved or prepared operation was dropped before reaching `Handler::begin`.

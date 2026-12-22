@@ -120,7 +120,7 @@ pub(super) fn form(
       paths.push(path);
     }
     uploads.extend_from_slice(&of_the_file);
-    files.push(File::new(key, of_the_file));
+    files.push(File::new(key, part, of_the_file));
   }
   if !paths.is_empty() {
     let mapped = match request.variables() {

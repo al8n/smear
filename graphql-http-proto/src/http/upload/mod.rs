@@ -4,8 +4,9 @@
 //! with a `null` where a file belongs, and `map` says which file belongs where. Its operation opens
 //! once both are read, and the files are delivered while it runs.
 
-mod files;
+pub(crate) mod deliver;
 pub(crate) mod mapped;
+mod part;
 mod pump;
 
 use core::mem;
@@ -15,12 +16,16 @@ use ::fulmar::proto::formdata::{Event as FormEvent, FormData, FormDataError};
 
 use crate::{
   Action, App, Event, Options, UploadError,
-  connection::input::{InputBuffer, InputError},
+  connection::{
+    input::{InputBuffer, InputError},
+    waits::Bound,
+  },
   http::decode::NotWellFormed,
 };
 
-pub(crate) use files::File;
-use files::{Files, Next, is_encoded, is_named, why};
+pub(crate) use deliver::File;
+use deliver::{Files, Next};
+use part::{is_encoded, is_named, why};
 
 /// A form that is being read.
 pub(crate) struct FormSide {
@@ -35,7 +40,11 @@ pub(crate) struct FormSide {
 /// What a form was found to mean so far.
 struct Form {
   state: State,
-  files: Files,
+  /// `None` until `map` is read, and once a mutation that outlives the request has taken them.
+  files: Option<Files>,
+  /// How long the readers of the current file still have to ask for its next octets. `None` while
+  /// they are not waited for.
+  wait: Option<Bound>,
   /// The most octets of `operations`, and of `map`.
   operations_max: usize,
   map_max: usize,
@@ -70,6 +79,8 @@ enum State {
 pub(crate) struct Out<'c, A: App> {
   pub(crate) actions: &'c mut VecDeque<Action<A>>,
   pub(crate) events: &'c mut VecDeque<Event>,
+  /// Who owns what is spooled, while the operation runs for the request.
+  pub(crate) principal: Option<&'c A::Principal>,
 }
 
 /// What the request in flight does about what was read.
@@ -97,7 +108,8 @@ impl FormSide {
       tail: 0,
       form: Form {
         state: State::First,
-        files: Files::default(),
+        files: None,
+        wait: None,
         operations_max: size(options.operations_max().get()),
         map_max: size(options.map_max().get()),
       },
@@ -116,7 +128,39 @@ impl FormSide {
 
   /// Whether it takes nothing more for now.
   pub(crate) fn waits(&self) -> bool {
-    matches!(self.form.next(), Next::Wait)
+    matches!(self.form.next(), Next::Wait | Next::Full)
+  }
+
+  /// Starts the wait for the readers of the current file, for the time that `bound` says, if it
+  /// waits for them and did not before.
+  fn mind_readers(&mut self, bound: impl FnOnce() -> Bound) {
+    let form = &mut self.form;
+    let waits = matches!(form.state, State::Files { .. }) && form.next() == Next::Wait;
+    if waits {
+      form.wait.get_or_insert_with(bound);
+    } else if !form.has_waited() {
+      form.wait = None;
+    }
+  }
+
+  /// How long the readers of the current file still have, while they are waited for.
+  pub(crate) const fn wait(&self) -> Option<Bound> {
+    self.form.wait
+  }
+
+  /// The readers of the current file had their time.
+  pub(crate) const fn end_wait(&mut self) {
+    self.form.wait = Some(Bound::AtOnce);
+  }
+
+  /// Whether something will end each wait of its own: a time that runs, or a report that is owed.
+  #[cfg(feature = "assert-contracts")]
+  pub(crate) fn is_owed(&self) -> bool {
+    match self.form.next() {
+      Next::Wait => matches!(self.form.state, State::Opening { .. }) || self.form.wait.is_some(),
+      Next::Full => self.files().is_some_and(Files::is_owed),
+      Next::Discard | Next::Spool(_) | Next::Live(_) => true,
+    }
   }
 
   /// Reads one event out of its own octets, and drops from `input` what that took and no more: an
@@ -169,13 +213,15 @@ impl FormSide {
   }
 
   /// Takes the files that `map` names, before the operation is made ready.
-  pub(crate) fn expect(&mut self, files: Vec<File>) {
-    self.form.files = Files::new(files);
+  pub(crate) fn expect(&mut self, files: Files) {
+    self.form.files = Some(files);
   }
 
   /// The application was given the ids of the uploads, so it is told how each ends.
   pub(crate) fn give_ids(&mut self) {
-    self.form.files.give_ids();
+    if let Some(files) = &mut self.form.files {
+      files.give_ids();
+    }
   }
 
   /// The operation has opened, and its files are read from here on.
@@ -186,14 +232,30 @@ impl FormSide {
     self.form.state = match over {
       None => State::Files { current: None },
       Some(why) => {
-        self.form.files.end(why, out);
+        self.form.cut(why, out);
         State::Over
       }
     };
   }
 
-  pub(crate) fn files_mut(&mut self) -> &mut Files {
-    &mut self.form.files
+  /// Reads no more of the form. Its files that are not whole end as `why`.
+  fn cut<A: App>(&mut self, why: UploadError, out: &mut Out<'_, A>) {
+    self.form.cut(why, out);
+    self.form.state = State::Over;
+  }
+
+  #[cfg(feature = "assert-contracts")]
+  pub(crate) const fn files(&self) -> Option<&Files> {
+    self.form.files.as_ref()
+  }
+
+  pub(crate) const fn files_mut(&mut self) -> Option<&mut Files> {
+    self.form.files.as_mut()
+  }
+
+  /// Takes the files out, for a mutation that outlives the request.
+  fn take_files(&mut self) -> Option<Files> {
+    self.form.files.take()
   }
 
   /// Ends the form's side: drops its octets from `input`, and gives back the parser's memory.
@@ -224,13 +286,29 @@ impl Form {
       State::Opening { .. } => Next::Wait,
       State::Files {
         current: Some(file),
-      } => self.files.next(file),
+      } => {
+        let files = self.files.as_ref();
+        files.map_or(Next::Discard, |files| files.next(file, self.has_waited()))
+      }
       State::First
       | State::Operations(_)
       | State::Second { .. }
       | State::Map { .. }
       | State::Files { current: None }
       | State::Over => Next::Discard,
+    }
+  }
+
+  /// Whether the readers of the current file had their time.
+  fn has_waited(&self) -> bool {
+    self.wait == Some(Bound::AtOnce)
+  }
+
+  /// Ends the files that are not whole as `why`.
+  fn cut<A: App>(&mut self, why: UploadError, out: &mut Out<'_, A>) {
+    self.wait = None;
+    if let Some(files) = &mut self.files {
+      files.cut(why, out);
     }
   }
 
@@ -241,8 +319,8 @@ impl Form {
       State::Operations(operations) => room(operations, self.operations_max),
       State::Map { map, .. } => room(map, self.map_max),
       _ => match self.next() {
-        Next::Live(credit) => usize::try_from(credit.get()).unwrap_or(usize::MAX),
-        Next::Discard | Next::Wait => usize::MAX,
+        Next::Spool(most) | Next::Live(most) => usize::try_from(most.get()).unwrap_or(usize::MAX),
+        Next::Discard | Next::Full | Next::Wait => usize::MAX,
       },
     }
   }
@@ -306,23 +384,29 @@ impl Form {
       (State::Opening { .. }, FormEvent::End) => State::Opening {
         over: Some(UploadError::Missing),
       },
-      (State::Files { .. }, FormEvent::Part(part)) => State::Files {
-        current: self.files.begin(&part, out),
-      },
-      (State::Files { current }, FormEvent::Data(data)) => {
-        if let Some(file) = current {
-          self.files.deliver(file, data, out);
+      (State::Files { .. }, FormEvent::Part(part)) => {
+        let files = self.files.as_mut();
+        State::Files {
+          current: files.and_then(|files| files.begin(&part, out)),
         }
+      }
+      (State::Files { current }, FormEvent::Data(data)) => {
+        let waited = self.has_waited();
+        if let (Some(file), Some(files)) = (current, &mut self.files) {
+          files.deliver(file, data, waited, out);
+        }
+        self.wait = None;
         State::Files { current }
       }
       (State::Files { current }, FormEvent::PartEnd) => {
-        if let Some(file) = current {
-          self.files.finish(file, out);
+        if let (Some(file), Some(files)) = (current, &mut self.files) {
+          files.finish(file, out);
         }
+        self.wait = None;
         State::Files { current: None }
       }
       (State::Files { .. }, FormEvent::End) => {
-        self.files.end(UploadError::Missing, out);
+        self.cut(UploadError::Missing, out);
         State::Over
       }
       (state @ (State::Opening { .. } | State::Over), _) => state,
@@ -344,7 +428,7 @@ impl Form {
         };
       }
       State::Files { .. } => {
-        self.files.end(why(error), out);
+        self.cut(why(error), out);
         self.state = State::Over;
       }
       State::Over => {}
