@@ -109,6 +109,45 @@ fn mask(model: &Model, nodes: &[Node<'_>]) -> Vec<bool> {
   mask
 }
 
+/// What the runs that wrote them say of the generic items this run finds: it walks none of them.
+#[derive(Default)]
+struct Recorded {
+  defs: Vec<DefId>,
+  plain: BTreeSet<(DefId, u32)>,
+  /// Those that carry the bound of the tree that wrote them, which no argument of this one meets.
+  both: BTreeSet<(DefId, u32)>,
+  held: BTreeSet<(DefId, u32)>,
+  asks_null: BTreeMap<(DefId, u32), MemberId>,
+}
+
+impl Recorded {
+  /// Reads the items that `outline` finds.
+  fn read(outline: &Outline) -> Self {
+    let mut out = Self::default();
+    for item in outline.all_found() {
+      out.defs.push(item.id());
+      for (index, form) in (0..).zip(item.params()) {
+        #[cfg(test)]
+        crate::steps::tick();
+        let param = (item.id(), index);
+        if form.plain {
+          out.plain.insert(param);
+        }
+        if form.bounded {
+          out.both.insert(param);
+        }
+        if form.held {
+          out.held.insert(param);
+        }
+        if let Some(field) = form.asks_null {
+          out.asks_null.insert(param, field);
+        }
+      }
+    }
+    out
+  }
+}
+
 impl Generics {
   /// Stage 6: computes `bounded` as a least fixed point over the generic definitions this run
   /// writes; `held_by_value` and `asks_null` over those and the ones held elsewhere, which are read
@@ -138,9 +177,14 @@ impl Generics {
       })
       .map(|id| (id, emitted_default_flags(model, model.def(id), sizes)))
       .collect();
-    // The node of `def` as `by` reads it, by its disposition there: `None` for one with no item. Only
-    // the run reads what the plan leaves out, and an item elsewhere is read from its schema alone.
+    let recorded = Recorded::read(outline);
+    // The node of `def` as `by` reads it, by its disposition there: `None` for one with no item, and
+    // for one whose record is read instead. Only the run reads what the plan leaves out, and an item
+    // elsewhere is read from its schema alone.
     let node = |def: DefId, by: Reader| {
+      if by != Reader::Program && outline.found(def).is_some() {
+        return None;
+      }
       let (disposition, members) = match by {
         Reader::Run => (outline.disposition(def), outline.members(def)),
         Reader::Program | Reader::Shipped => (outline.in_program(def), outline.schema_members(def)),
@@ -183,13 +227,13 @@ impl Generics {
         }
       })
       .collect();
-    let (plain, both) = forms(model, rust_attrs, &shared);
+    let (plain, both) = forms(model, rust_attrs, &shared, &recorded);
 
     Self {
       bounded: bounded(model, rust_attrs, &written, &plain),
-      held_by_value: held_by_value(model, facts, &named),
+      held_by_value: held_by_value(model, facts, &named, &recorded),
       btree_keyed: btree_keyed(model, sizes, &program),
-      asks_null: asks_null(model, rust_attrs, &named),
+      asks_null: asks_null(model, rust_attrs, &named, &recorded),
       plain,
       both,
     }
@@ -271,11 +315,12 @@ fn forms(
   model: &Model,
   rust_attrs: &RustAttrs,
   nodes: &[Node<'_>],
+  recorded: &Recorded,
 ) -> (BTreeSet<(DefId, u32)>, BTreeSet<(DefId, u32)>) {
   let mut occurrences: Vec<Occurrence> = Vec::new();
   // In a member's own Rust strings `T` is the argument as it stands, and `T::NonNull` its
   // projection, which the parameter has only under its bound.
-  let mut stands: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  let mut stands: BTreeSet<(DefId, u32)> = recorded.both.clone();
   for node in nodes {
     let def = model.def(node.def);
     for &member in node.members {
@@ -323,7 +368,7 @@ fn forms(
   }
 
   // Read as `T!`: written so, or passed on, bare, where it is read so.
-  let mut found: BTreeSet<(DefId, u32)> = BTreeSet::new();
+  let mut found: BTreeSet<(DefId, u32)> = recorded.plain.union(&recorded.both).copied().collect();
   let mut rev: BTreeMap<(DefId, u32), Vec<(DefId, u32)>> = BTreeMap::new();
   for one in &occurrences {
     if one.non_null {
@@ -422,9 +467,17 @@ fn bounded(
 }
 
 /// 2. The parameters held by value, in O(V + E) via a waiter queue (design §5.3).
-fn held_by_value(model: &Model, facts: &Facts, nodes: &[Node<'_>]) -> BTreeSet<(DefId, u32)> {
-  let is_node = mask(model, nodes);
-  let mut held: BTreeSet<(DefId, u32)> = BTreeSet::new();
+fn held_by_value(
+  model: &Model,
+  facts: &Facts,
+  nodes: &[Node<'_>],
+  recorded: &Recorded,
+) -> BTreeSet<(DefId, u32)> {
+  let mut is_node = mask(model, nodes);
+  for def in &recorded.defs {
+    is_node[def.get() as usize] = true;
+  }
+  let mut held = recorded.held.clone();
   let mut waiters: BTreeMap<(DefId, u32), Vec<(Node<'_>, TyId)>> = BTreeMap::new();
   let mut walk: Vec<(Node<'_>, TyId)> = Vec::new();
   for node in nodes {
@@ -516,8 +569,12 @@ fn asks_null(
   model: &Model,
   rust_attrs: &RustAttrs,
   nodes: &[Node<'_>],
+  recorded: &Recorded,
 ) -> BTreeMap<(DefId, u32), MemberId> {
-  let is_node = mask(model, nodes);
+  let mut is_node = mask(model, nodes);
+  for def in &recorded.defs {
+    is_node[def.get() as usize] = true;
+  }
   // The parameter of `owner` that `ty` is, written bare.
   let bare = |owner: DefId, ty: TyId| {
     let ty = model.ty(ty);
@@ -527,8 +584,8 @@ fn asks_null(
     }
   };
 
-  let mut asked: BTreeMap<(DefId, u32), MemberId> = BTreeMap::new();
-  let mut worklist: Vec<(DefId, u32)> = Vec::new();
+  let mut asked = recorded.asks_null.clone();
+  let mut worklist: Vec<(DefId, u32)> = asked.keys().copied().collect();
   for node in nodes {
     for (member, ty) in node.member_types(model) {
       if let Some(member) = member

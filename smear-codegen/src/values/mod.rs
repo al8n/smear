@@ -1131,7 +1131,7 @@ fn dispatch_generated(
       results.push(ValueResult::new(expr, true, depth));
       Ok(())
     }
-    ValueKind::Object(_) if cx.place(def_id) == Place::OtherCrate => {
+    ValueKind::Object(_) if cx.place(def_id).is_elsewhere() => {
       Err(value_elsewhere(cx, def_id, value.location()))
     }
     ValueKind::Object(entries) => {

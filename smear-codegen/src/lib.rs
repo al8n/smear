@@ -82,7 +82,7 @@
 //! plan.at(parse_quote!(crate::rows));
 //! plan.leave_out(posts);
 //! plan.hold_as(author, HeldType::beside(format_ident!("AuthorRef")));
-//! let output = generate_run(Run::new(&owner).with_plan(plan), &analysis, &texts);
+//! let output = generate_run(Run::new(&owner).with_plan(plan), &analysis, &texts).into_output();
 //! ```
 //!
 //! # Plugins
@@ -176,18 +176,21 @@ pub use held::HeldType;
 pub use items::{Item, ItemBody, Items};
 pub use options::{BaseForm, BaseNames, CodegenOptions, Derives, InterfaceOptions};
 pub use outline::Place;
+pub use owners::PerDefinition;
 pub use plan::Plan;
 pub use plugin::{DefField, DefItem, DefVariant, Plugin, PluginCx};
 pub use proc_macro2;
 pub use quote;
-pub use run::{Run, generate_run};
+pub use run::{Generated, Run, generate_run};
 pub use rust_type::{Role, RoleView, RustType, Shape};
 pub use smear_compiler::graphqlx;
 pub use spans::SpanTable;
 pub use syn;
 pub use tokora::diagnostic;
 pub use vitrina_codegen;
+pub use written::{MemberState, Written, WrittenDef, WrittenMember};
 
+mod agree;
 mod base;
 mod code;
 mod cx;
@@ -206,6 +209,7 @@ mod locate;
 mod names;
 mod options;
 mod outline;
+mod owners;
 mod plan;
 mod plugin;
 mod print;
@@ -222,3 +226,4 @@ mod types;
 mod values;
 mod waivers;
 mod walk;
+mod written;

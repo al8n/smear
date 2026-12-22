@@ -10,7 +10,7 @@ use syn::{Ident, ItemEnum, Path, Visibility, ext::IdentExt, parse_quote};
 use tokora::diagnostic::Location;
 
 use crate::{
-  CodegenOptions, DiagnosticKind,
+  CodegenOptions, DiagnosticKind, WrittenDef,
   docs::attribute,
   names::Names,
   outline::{Outline, package_of},
@@ -68,6 +68,8 @@ pub(crate) struct Tree {
   items: BTreeMap<DefId, Ident>,
   /// The path to the item of each definition of a package whose items are elsewhere.
   elsewhere: BTreeMap<DefId, Path>,
+  /// Whether each item that another run of this build wrote is `Copy`.
+  copies: BTreeMap<DefId, bool>,
 }
 
 impl Tree {
@@ -91,11 +93,19 @@ impl Tree {
     let mut inferred = model.package(model.root_package()).tier();
     let mut items = BTreeMap::new();
     let mut elsewhere = BTreeMap::new();
+    let mut copies = BTreeMap::new();
     for id in model.defs() {
       match outline.disposition(id) {
         Disposition::Emit(_) => {}
         Disposition::Extern(_) => {
-          if let Some(path) = path_elsewhere(model, outline, names, id) {
+          let found = outline.found(id);
+          if let Some(copy) = found.and_then(|item| item.derives("Copy")) {
+            copies.insert(id, copy);
+          }
+          let path = found
+            .map(WrittenDef::path)
+            .or_else(|| path_elsewhere(model, outline, names, id));
+          if let Some(path) = path {
             elsewhere.insert(id, path);
           }
           continue;
@@ -113,6 +123,7 @@ impl Tree {
       modules,
       items,
       elsewhere,
+      copies,
     }
   }
 
@@ -146,6 +157,11 @@ impl Tree {
     }
     let name = self.items.get(&def)?.clone();
     self.path_in(model, from, model.def(def).module(), name)
+  }
+
+  /// Whether `def`'s item, which another run of this build wrote, is `Copy`; `None` for any other.
+  pub(crate) fn is_copy(&self, def: DefId) -> Option<bool> {
+    self.copies.get(&def).copied()
   }
 
   /// The path from the module `from` to the item `name` of `module`, as [`path_to`](Self::path_to)

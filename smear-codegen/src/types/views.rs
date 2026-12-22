@@ -281,8 +281,10 @@ fn classify_non_option(
         true,
       ),
       Leaf::Generated { def, .. } => {
-        let is_copy =
-          render.model.def(*def).kind() == DefKind::Enum && unit_enums_derive_copy(options);
+        // An enum that another run wrote is what that run made it.
+        let found = render.tree.is_copy(*def);
+        let is_copy = render.model.def(*def).kind() == DefKind::Enum
+          && found.unwrap_or_else(|| unit_enums_derive_copy(options));
         let get_view = if is_copy { by_copy() } else { by_ref() };
         (Shape::Plain, get_view, by_ref(), is_copy, false)
       }

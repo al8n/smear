@@ -12,7 +12,7 @@ use tokora::diagnostic::Location;
 use vitrina_codegen::ViewSpec;
 
 use crate::{
-  DiagnosticKind, GenCx, Generator, Place, Plan, Position, RoleView, RustType, Shape, TypeInfo,
+  DiagnosticKind, GenCx, Generator, Plan, Position, RoleView, RustType, Shape, TypeInfo,
   externs::unsteady_scalar,
   facts::{Facts, TypeKey},
   held::Spelling,
@@ -919,7 +919,7 @@ fn map_type_args(
     let arg_at = arg_expr.map_or(at, |id| model.type_expr(id).location());
     let (def, index) = (named.def(), index as u32);
     let generics = cx.tables().generics();
-    if cx.place(def) == Place::OtherCrate && generics.is_read_both_ways(def, index) {
+    if cx.place(def).is_elsewhere() && generics.is_read_both_ways(def, index) {
       report_read_both_ways(cx, model.def(def), index, arg_at);
       return None;
     }

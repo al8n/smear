@@ -73,7 +73,7 @@ use crate::{
 ///
 /// let owner = Base::new(CodegenOptions::new());
 /// let run = Run::new(&owner).with_plugins(&[&Columns]);
-/// let output = generate_run(run, &analysis, &texts);
+/// let output = generate_run(run, &analysis, &texts).into_output();
 /// let file = output.file().expect("a file");
 /// assert!(file.contains("/// The 2 columns of `Query`."));
 /// assert!(file.contains("pub struct QueryColumns;"));
@@ -217,13 +217,18 @@ impl<'w, 'a> PluginCx<'w, 'a> {
   }
 
   /// Whether what this plugin adds to an item stands on `def`'s: this run writes the item, or its
-  /// package's statement says that it has them. `false` for a definition with no item.
+  /// package's statement says that it has them, or it was written by a run of this build that had a
+  /// plugin of this name. `false` for a definition with no item.
   pub fn carries(&self, def: DefId) -> bool {
     match self.place(def) {
       Place::Here => true,
       Place::OtherCrate => {
         let package = package_of(self.model(), self.model().def(def));
         self.tables.outline().carries(package, self.name)
+      }
+      Place::OtherTree => {
+        let found = self.tables.outline().found(def);
+        found.is_some_and(|item| item.has_plugin(self.name))
       }
       Place::Nowhere => false,
     }
@@ -244,10 +249,14 @@ impl<'w, 'a> PluginCx<'w, 'a> {
            stands beside the item, or in the trait's own crate, and not here",
           compact(&path.to_token_stream().to_string())
         ),
-        format!(
-          "when those impls are there already, say so with `ExternPackage::with_plugins([\"{plugin}\"\
-           ])`"
-        ),
+        if self.place(def) == Place::OtherTree {
+          format!("give the run that writes `{item}` the plugin `{plugin}` too")
+        } else {
+          format!(
+            "when those impls are there already, say so with `ExternPackage::with_plugins([\
+             \"{plugin}\"])`"
+          )
+        },
       ),
       None => (
         format!("`{item}` has no item in this run"),
@@ -466,6 +475,37 @@ impl<'w> Layouts<'w> {
       by_def.insert(def, Layout { item, members });
     }
     Self { by_def }
+  }
+
+  /// The struct or the enum that the file holds for `def`.
+  pub(crate) fn model(&self, def: DefId) -> Option<&'w ItemModel> {
+    self.by_def.get(&def).map(|layout| layout.item)
+  }
+
+  /// The members that `def`'s item has, each with the name of its field or variant.
+  pub(crate) fn names(&self, def: DefId) -> BTreeMap<MemberId, &'w Ident> {
+    let Some(layout) = self.by_def.get(&def) else {
+      return BTreeMap::new();
+    };
+    let names: Vec<Option<&'w Ident>> = match layout.item {
+      ItemModel::Struct(item) => {
+        let fields = item.fields().iter();
+        fields
+          .map(|field| match field.ident() {
+            FieldIdent::Named(name) => Some(name),
+            FieldIdent::Index(_) => None,
+          })
+          .collect()
+      }
+      ItemModel::Enum(item) => {
+        let variants = item.variants().iter();
+        variants.map(|variant| Some(variant.ident())).collect()
+      }
+    };
+    let members = layout.members.iter().zip(names);
+    members
+      .filter_map(|(&member, name)| Some((member?, name?)))
+      .collect()
   }
 }
 

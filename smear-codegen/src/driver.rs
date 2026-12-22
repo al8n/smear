@@ -41,7 +41,6 @@ use crate::{
     self, Emitted,
     parts::{Part, PartKind, between},
   },
-  run::generate_run,
   spans::{Page, Places, SpanTable},
   tree::{self, Tree},
   types::{
@@ -53,6 +52,7 @@ use crate::{
   },
   values, waivers,
   walk::{self, Disposition, Kind, LeftOut, Refusal},
+  written::Record,
 };
 
 /// Generates the Rust source file of `analysis` with `generator`.
@@ -63,7 +63,8 @@ use crate::{
 /// `smear::codegen::analysis-not-ok` at the root package's package source, whose help names the
 /// code and says what to do.
 ///
-/// It is a run with no plan and no plugin: [`generate_run`] takes them.
+/// It is a run with no plan and no plugin: [`generate_run`](crate::generate_run)
+/// takes them.
 ///
 /// Then it walks the root package and every supplied dependency, composed with smear's
 /// [`UnboundedInstantiation`]: it builds the tables, calls each definition's hooks in id order, and
@@ -120,25 +121,28 @@ pub fn generate<G: Generator + ?Sized>(
   analysis: &Analysis,
   texts: &Bound<'_>,
 ) -> Output {
-  generate_run(Run::new(generator), analysis, texts)
+  Run::new(generator).output(analysis, texts)
 }
 
-/// [`generate_run`]: the run of `generator` by `plan` over `analysis`, with `plugins` beside it.
+/// [`generate_run`](crate::generate_run): the run of `generator` by `plan` over `analysis`, with
+/// `plugins` beside it, and what it wrote when `recorded` asks for that and there is a file.
 pub(crate) fn run<G: Generator + ?Sized>(
   generator: &G,
   plan: Option<&Plan<'_>>,
   plugins: &[&dyn Plugin],
   analysis: &Analysis,
   texts: &Bound<'_>,
-) -> Output {
+  recorded: bool,
+) -> (Output, Option<Record>) {
   let options = generator.options().as_ref();
   if let Some(refusal) = precondition(analysis, options) {
-    return Output {
+    let output = Output {
       file: None,
       spans: None,
       diagnostics: core::iter::once(refusal).collect(),
       warnings: 0,
     };
+    return (output, None);
   }
 
   let injected = base::injected(analysis.model(), analysis.sources(), texts, options);
@@ -146,8 +150,9 @@ pub(crate) fn run<G: Generator + ?Sized>(
     UnboundedInstantiation::default(),
     Driver::new(generator, options, plan, plugins, analysis, injected, texts),
   );
+  walk.1.recorded = recorded;
   let mut diagnostics = visit(analysis, Packages::Supplied, &mut walk);
-  let (_, driver) = walk;
+  let (_, mut driver) = walk;
   // Any error explains what is missing, and stops the file already.
   if !diagnostics.has_errors()
     && let Some((at, what)) = driver.reports.lost()
@@ -169,12 +174,14 @@ pub(crate) fn run<G: Generator + ?Sized>(
     }
     None => (None, None),
   };
-  Output {
+  let record = driver.record.take().filter(|_| file.is_some());
+  let output = Output {
     file,
     spans,
     diagnostics,
     warnings: driver.reports.warnings.get(),
-  }
+  };
+  (output, record)
 }
 
 /// The report of `what`, which an emitted definition needs at `at`, when it is missing and nothing
@@ -738,6 +745,10 @@ pub(crate) struct Driver<'g, G: ?Sized> {
   filed: Vec<Vec<Item>>,
   /// The printed file and its marks, once `end` has run.
   page: Option<Page>,
+  /// Whether what the run writes is asked for.
+  recorded: bool,
+  /// What the run wrote, once `end` has run, when it is asked for and no hook failed.
+  record: Option<Record>,
   /// What the run keeps beside smear's list, which every hook's context shares.
   reports: Reports,
 }
@@ -769,6 +780,8 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
       tables: None,
       filed: Vec::new(),
       page: None,
+      recorded: false,
+      record: None,
       reports: Reports::default(),
     }
   }
@@ -795,13 +808,12 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
     );
   }
 
-  /// Runs every plugin over `filed`, the layout owner's items for each definition: each plugin's
-  /// hooks for every definition, in id order, then its hook for the whole program.
-  fn run_plugins(&self, cx: &mut Cx<'_>, tables: &Tables, filed: &[Vec<Item>]) -> Added {
+  /// Runs every plugin over `layouts`, the layout owner's items: each plugin's hooks for every
+  /// definition, in id order, then its hook for the whole program.
+  fn run_plugins(&self, cx: &mut Cx<'_>, tables: &Tables, layouts: &Layouts<'_>) -> Added {
     let model = cx.model();
-    let layouts = Layouts::build(tables, filed);
     let mut added = Added {
-      by_def: vec![Vec::new(); filed.len()],
+      by_def: vec![Vec::new(); model.defs().len() as usize],
       root: Vec::new(),
     };
     for (index, plugin) in self.plugins.iter().enumerate() {
@@ -819,12 +831,12 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
           .has_module(model, def)
           .then(|| def.module());
         let items = plugin.items(
-          &mut self.plugin_cx(cx, tables, &layouts, plugin.name(), module),
+          &mut self.plugin_cx(cx, tables, layouts, plugin.name(), module),
           def,
         );
         slot.extend(items.into_iter().map(|item| (by.clone(), item)));
       }
-      let items = plugin.root_items(&mut self.plugin_cx(cx, tables, &layouts, plugin.name(), None));
+      let items = plugin.root_items(&mut self.plugin_cx(cx, tables, layouts, plugin.name(), None));
       added
         .root
         .extend(items.into_iter().map(|item| (by.clone(), item)));
@@ -1160,7 +1172,17 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let filed = core::mem::take(&mut self.filed);
     let sound = self.reports.sound();
     // Every plugin runs before an item is emitted, which takes it: they read the owner's models.
-    let added = (!self.plugins.is_empty() && sound).then(|| self.run_plugins(cx, tables, &filed));
+    let plugged = !self.plugins.is_empty();
+    let layouts = (sound && (plugged || self.recorded)).then(|| Layouts::build(tables, &filed));
+    let added = layouts
+      .as_ref()
+      .filter(|_| plugged)
+      .map(|layouts| self.run_plugins(cx, tables, layouts));
+    let record = layouts
+      .as_ref()
+      .filter(|_| self.recorded)
+      .map(|layouts| Record::read(model, tables, self.plan, self.plugins, layouts, &filed));
+    drop(layouts);
 
     let root_at = tree::package_source(model, model.root_package());
     let mut identity_emitted = Vec::with_capacity(tables.identity.items().len());
@@ -1227,6 +1249,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       root,
       places.as_ref().map(|places| places as Places<'_>),
     ));
+    self.record = record;
   }
 }
 

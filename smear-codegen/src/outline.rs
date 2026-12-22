@@ -1,7 +1,10 @@
 //! What a run decided before its first name was given: which definitions get an item, and which
 //! members each item has. Every stage reads it, and none changes it.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::{
+  collections::{BTreeMap, BTreeSet, btree_map::Entry},
+  sync::Arc,
+};
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
@@ -10,11 +13,14 @@ use smear_compiler::graphqlx::{
 use syn::Path;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, ExternPackage, Plan, Plugin,
+  CodegenOptions, DiagnosticKind, ExternPackage, MemberState, Plan, Plugin, Written, WrittenDef,
+  WrittenMember,
+  agree::{self, Finder, refusal},
   held::Spelling,
   tree,
   types::compact,
-  walk::{Disposition, LeftOut},
+  walk::{Disposition, Kind, LeftOut},
+  written::Record,
 };
 
 /// Where the item of a definition is.
@@ -25,8 +31,17 @@ pub enum Place {
   Here,
   /// Its package is stated: its item is held elsewhere, in another crate as a rule.
   OtherCrate,
+  /// Another run of this build wrote it.
+  OtherTree,
   /// It has none: the plan skips it, or its kind has none, as a scalar.
   Nowhere,
+}
+
+impl Place {
+  /// Whether this run names an item that it does not write.
+  pub(crate) const fn is_elsewhere(self) -> bool {
+    matches!(self, Self::OtherCrate | Self::OtherTree)
+  }
 }
 
 /// Where the items of a package are, and which plugins' additions they have, by the plugins' names.
@@ -55,6 +70,8 @@ pub(crate) struct Outline {
   schema: Vec<Vec<MemberId>>,
   /// The members of each item the plan leaves one out of.
   kept: BTreeMap<DefId, Vec<MemberId>>,
+  /// What the record of another run says of each item that this one finds there.
+  found: BTreeMap<DefId, Arc<Record>>,
   /// What is said of each stated package, the root included.
   stated: BTreeMap<PackageId, Statement>,
   root: PackageId,
@@ -137,11 +154,30 @@ impl Outline {
       }
     }
 
+    let mut found = BTreeMap::new();
+    for (&def, written) in plan.into_iter().flat_map(Plan::found) {
+      let kind = match program[def.get() as usize] {
+        Disposition::Emit(kind) | Disposition::Extern(kind) => Some(kind),
+        _ => None,
+      };
+      match find(model, model.def(def), kind, written) {
+        Err(report) => cx.report(*report),
+        Ok((kind, item)) => {
+          run[def.get() as usize] = Disposition::Extern(kind);
+          let members = item.members().iter();
+          let has = members.filter(|member| member.state() != MemberState::LeftOut);
+          kept.insert(def, has.map(WrittenMember::id).collect());
+          found.insert(def, Arc::clone(written.record()));
+        }
+      }
+    }
+
     let outline = Self {
       run,
       program,
       schema,
       kept,
+      found,
       stated,
       root,
       named: plan.is_some_and(Plan::is_named),
@@ -152,7 +188,37 @@ impl Outline {
         cx.report(no_module(def));
       }
     }
+    if let Some(plan) = plan.filter(|_| !outline.found.is_empty()) {
+      let finder = Finder {
+        options,
+        outline: &outline,
+        plan,
+        mapped: agree::mapped(model),
+      };
+      for (&def, record) in &outline.found {
+        finder.check(cx, record, model.def(def));
+      }
+    }
     outline
+  }
+
+  /// What the run that wrote `def`'s item says of it, when this run finds it there.
+  pub(crate) fn found(&self, def: DefId) -> Option<&WrittenDef> {
+    self.found.get(&def)?.def(def)
+  }
+
+  /// Each item that this run finds in another's tree, by id.
+  pub(crate) fn all_found(&self) -> impl Iterator<Item = &WrittenDef> {
+    let found = self.found.iter();
+    found.filter_map(|(&def, record)| record.def(def))
+  }
+
+  /// The plugins, by name, whose additions the items of `package`, a stated one, have.
+  pub(crate) fn stated_plugins(&self, package: PackageId) -> &[String] {
+    self
+      .stated
+      .get(&package)
+      .map_or(&[], |statement| &statement.plugins)
   }
 
   /// Whether this tree has a module for the module `def` stands in: smear's own packages have none,
@@ -169,10 +235,8 @@ impl Outline {
 
   /// Whether the items of `package`, a stated one, have what the plugin `plugin` adds.
   pub(crate) fn carries(&self, package: PackageId, plugin: &str) -> bool {
-    self
-      .stated
-      .get(&package)
-      .is_some_and(|statement| statement.plugins.iter().any(|name| name == plugin))
+    let plugins = self.stated_plugins(package);
+    plugins.iter().any(|name| name == plugin)
   }
 
   /// Whether an item of `package` takes its argument's non-null type for a parameter it reads only as
@@ -211,7 +275,7 @@ impl Outline {
   pub(crate) fn item_members(&self, def: DefId) -> &[MemberId] {
     match self.place(def) {
       Place::Nowhere => &[],
-      Place::Here | Place::OtherCrate => self.members(def),
+      Place::Here | Place::OtherCrate | Place::OtherTree => self.members(def),
     }
   }
 
@@ -223,11 +287,62 @@ impl Outline {
 
   /// Where `def`'s item is.
   pub(crate) fn place(&self, def: DefId) -> Place {
+    if let Some(found) = self.found(def) {
+      return match found.place() {
+        Place::OtherCrate => Place::OtherCrate,
+        _ => Place::OtherTree,
+      };
+    }
     match self.disposition(def) {
       Disposition::Emit(_) => Place::Here,
       Disposition::Extern(_) => Place::OtherCrate,
       _ => Place::Nowhere,
     }
+  }
+}
+
+/// The item of `def`, whose kind is `kind` when it has one in any run, as `written` says; or why this
+/// run cannot find it there.
+fn find<'w>(
+  model: &Model,
+  def: Def<'_>,
+  kind: Option<Kind>,
+  written: &'w Written<'_>,
+) -> Result<(Kind, &'w WrittenDef), Box<Diagnostic>> {
+  let (name, at) = (def.name(), def.location());
+  let refused = |at, message: String, help: &str| Err(Box::new(refusal(at, message, help)));
+  if !written.is_of(model) {
+    return refused(
+      tree::package_source(model, model.root_package()),
+      format!(
+        "this run's plan finds `{name}` in a run over another analysis, whose ids mean nothing here"
+      ),
+      "analyze once, and give every run that analysis",
+    );
+  }
+  if kind == Some(Kind::Interface) {
+    return refused(
+      at,
+      format!("`{name}` is an interface, and this release finds none in another run's tree"),
+      "let each run write its own, or hold it as another type",
+    );
+  }
+  if !written.record().placed {
+    return refused(
+      at,
+      format!(
+        "the run that wrote `{name}` was not told where its tree is, so this one cannot name it"
+      ),
+      "say where that tree is with `Plan::at`",
+    );
+  }
+  match (kind, written.def(def.id())) {
+    (Some(kind), Some(item)) => Ok((kind, item)),
+    _ => refused(
+      at,
+      format!("that run wrote no item for `{name}`"),
+      "find it in the run that wrote it, or let this run write it",
+    ),
   }
 }
 

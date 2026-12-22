@@ -205,11 +205,12 @@ impl<'t, G: Generator + ?Sized> Schema<'t, G> {
     analysis.sources().bind(&self.root, &self.dependencies)
   }
 
-  /// Generates `analysis`'s file with the generator and the plugins: [`generate_run`], on the
+  /// Generates `analysis`'s file with the generator and the plugins:
+  /// [`generate_run`](crate::generate_run), on the
   /// caller's thread, which needs the stack that [`generate`](crate::generate)'s docs state.
   pub fn generate(&self, analysis: &Analysis) -> Output {
     let run = Run::new(self.generator).with_plugins(&self.plugins);
-    generate_run(run, analysis, &self.bind(analysis))
+    run.output(analysis, &self.bind(analysis))
   }
 }
 

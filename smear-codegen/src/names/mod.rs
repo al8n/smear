@@ -12,7 +12,7 @@ use smear_compiler::graphqlx::{
 use syn::{Ident, ext::IdentExt};
 
 use crate::{
-  CodegenOptions, DiagnosticKind,
+  CodegenOptions, DiagnosticKind, WrittenDef,
   base::{Place, RustAttrs},
   interfaces::Interfaces,
   options::InterfaceOptions,
@@ -223,6 +223,15 @@ impl Names {
           for &value in outline.schema_members(id) {
             if let Some(safe) = variant_name(cx, model, rust_attrs, value, "enum value") {
               variants.insert(value, safe);
+            }
+          }
+          // One that another run wrote has the names that it gave them.
+          for member in outline.found(id).map_or(&[][..], WrittenDef::members) {
+            if let Some(name) = member.name() {
+              let safe = SafeIdent::from_override(model.member(member.id()).name(), name);
+              variants.insert(member.id(), safe);
+            } else {
+              variants.remove(&member.id());
             }
           }
         }

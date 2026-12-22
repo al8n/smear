@@ -29,6 +29,9 @@ use crate::{CodegenOptions, GenCx, Items, RustType};
 /// group with no delimiter, which a macro's `$e:expr` leaves and no source spells, is refused as
 /// `smear::codegen::model-error`: build its tokens without one.
 ///
+/// [`PerDefinition`](crate::PerDefinition), which makes one generator of two, forwards every hook: a
+/// new one is forwarded there too.
+///
 /// The trait has no generic method, so `&dyn Generator<Options = O>` works.
 pub trait Generator {
   /// The downstream's options. The base's defaults read their part through `AsRef`.
@@ -92,7 +95,7 @@ pub trait Generator {
   /// drops it.
   ///
   /// Rename a field with `@rust(name: …)`. A field whose model a hook renames is no longer its
-  /// member's: every plugin reads it as a field the owner added.
+  /// member's: the record of the run and every plugin read it as a field the owner added.
   ///
   /// The lowering reads `new`'s parameters from the tables, so a hook that drops a field owns the
   /// defaults elsewhere that construct this type.

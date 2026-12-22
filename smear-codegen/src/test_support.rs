@@ -228,7 +228,7 @@ pub(crate) fn run_with<'a, G: Generator + ?Sized>(
 ) -> Output {
   with_base_bound(generator, analysis, |texts| {
     let run = Run::new(generator).with_plan(plan).with_plugins(plugins);
-    crate::generate_run(run, analysis, texts)
+    crate::generate_run(run, analysis, texts).into_output()
   })
 }
 

@@ -8,7 +8,7 @@ use smear_compiler::graphqlx::{DefId, MemberId, Model, TypeExprId};
 use syn::{Item, Path, Type, parse_quote};
 
 use crate::{
-  CodegenOptions, Place, RustType, facts,
+  CodegenOptions, RustType, facts,
   names::Names,
   outline::Outline,
   rust_type::{Leaf, Lower},
@@ -210,7 +210,7 @@ impl Collector<'_> {
       Lower::Leaf(Leaf::Param { .. }) => {}
       // Its type parameters have no name in this tree, and it bounds none.
       Lower::Leaf(Leaf::Generated { def, args })
-        if !args.is_empty() && self.outline.place(*def) == Place::OtherCrate =>
+        if !args.is_empty() && self.outline.place(*def).is_elsewhere() =>
       {
         if let Some((path, args)) = self.render.applied(inner) {
           self.impls.record_path(path, args.len());

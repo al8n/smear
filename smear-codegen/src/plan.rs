@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use smear_compiler::graphqlx::{Analysis, DefId, MemberId, Model};
 use syn::Path;
 
-use crate::{HeldType, externs::rooted};
+use crate::{HeldType, Written, externs::rooted};
 
 /// What a run decides before it starts: which definitions get no item, which members an item does
 /// not have, what a position that names a definition holds, and whether others name the tree's items.
@@ -32,7 +32,7 @@ use crate::{HeldType, externs::rooted};
 /// let mut plan = Plan::new(&analysis);
 /// plan.skip(query);
 /// let base = Base::new(CodegenOptions::new());
-/// let output = generate_run(Run::new(&base).with_plan(plan), &analysis, &texts);
+/// let output = generate_run(Run::new(&base).with_plan(plan), &analysis, &texts).into_output();
 /// let file = output.file().expect("a file");
 /// assert!(file.contains("pub struct Post") && !file.contains("pub struct Query"));
 /// ```
@@ -44,6 +44,7 @@ pub struct Plan<'a> {
   skipped: BTreeSet<DefId>,
   left_out: BTreeSet<MemberId>,
   held: BTreeMap<DefId, HeldType>,
+  found: BTreeMap<DefId, Written<'a>>,
 }
 
 impl<'a> Plan<'a> {
@@ -55,6 +56,7 @@ impl<'a> Plan<'a> {
       skipped: BTreeSet::new(),
       left_out: BTreeSet::new(),
       held: BTreeMap::new(),
+      found: BTreeMap::new(),
     }
   }
 
@@ -75,7 +77,28 @@ impl<'a> Plan<'a> {
   /// `def` gets no item, and no hook is called for it. A position of the tree that names it is
   /// `smear::codegen::unsupported`, unless the plan holds it as another type.
   pub fn skip(&mut self, def: DefId) -> &mut Self {
+    self.found.remove(&def);
     self.skipped.insert(def);
+    self
+  }
+
+  /// `def`'s item is the one that `run` wrote. The run must have been told where its tree is, with
+  /// [`at`](Self::at), and both runs must give the item one shape.
+  ///
+  /// The last word on where a definition's item is stands, this one or [`skip`](Self::skip), and it
+  /// wins over what is stated of the definition's package.
+  ///
+  /// One shape is one set of members, and one Rust type for each definition that they name. Otherwise
+  /// the run is `smear::codegen::model-error`, which says where the two differ. It is one, too, when
+  /// this run's options derive a trait for structs or value enums that the item does not derive: what
+  /// holds the item could not. A trait that a hook of this run adds to one struct is not looked for,
+  /// and rustc reports one that is missing.
+  ///
+  /// An interface or a marker is not found: each tree has a trait of its own. An object that lists an
+  /// interface which this run writes is not found either, since an impl here cannot read its fields.
+  pub fn find_in(&mut self, def: DefId, run: &Written<'a>) -> &mut Self {
+    self.skipped.remove(&def);
+    self.found.insert(def, run.clone());
     self
   }
 
@@ -98,6 +121,16 @@ impl<'a> Plan<'a> {
   /// two addresses, and the plan keeps its own alive.
   pub(crate) fn is_of(&self, model: &Model) -> bool {
     core::ptr::eq(self.model, model)
+  }
+
+  /// Where the tree's root module is, printed, when the plan says.
+  pub(crate) fn root(&self) -> Option<&str> {
+    self.root.as_deref()
+  }
+
+  /// The run that wrote the item of each definition found elsewhere.
+  pub(crate) const fn found(&self) -> &BTreeMap<DefId, Written<'a>> {
+    &self.found
   }
 
   /// Whether other trees may name this tree's items.
