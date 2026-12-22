@@ -6012,6 +6012,10 @@ mod owned_support {
 /// sizes (every list and fan-out at most four elements so Miri runs every case), produce
 /// byte-identical `write_response_with` output under `Borrowed` and `Owned` at both
 /// `S = &'static str` and `S = Bytes`.
+///
+/// Three further shapes make the executor keep the two kinds of pointer the workload shapes never
+/// do: a selection set `walk` suspends on its stack, reached through named and through inline
+/// fragments, and the sub-selection sets introspection merges for a meta object.
 #[cfg(target_has_atomic = "ptr")]
 #[test]
 fn owned_and_borrowed_write_the_same_bytes() {
@@ -6574,6 +6578,30 @@ fn owned_and_borrowed_write_the_same_bytes() {
     assert_eq!(o_bytes, b_bytes, "B12 lends (Bytes) diverged");
     assert_eq!(o_bytes, b_str, "B12 lends (Bytes vs &str) diverged");
   }
+
+  // A fragment entered from inside another, each with a selection still to come: `walk` caches one
+  // suspended set, so the second entry stores the outer one on its stack and loads it back later.
+  run_query_parity!(
+    "nested fragment spreads",
+    "type Query { item: Item } type Item { a: Int b: Int x: Int }",
+    "{ item { ...A x } } fragment A on Item { ...B a } fragment B on Item { b }",
+    drive_leaves
+  );
+  run_query_parity!(
+    "nested inline fragments",
+    "type Query { item: Item } type Item { a: Int b: Int x: Int }",
+    "{ item { ... on Item { ... { b } a } x } }",
+    drive_leaves
+  );
+
+  // One response key written twice under a meta object: each element of `types` merges both
+  // sub-selection sets, which introspection stores before collecting them.
+  run_query_parity!(
+    "introspection merged sets",
+    "type Query { ok: Int }",
+    "{ __schema { types { name } types { kind } } }",
+    drive_leaves
+  );
 }
 
 /// Every lend accessor — `selection_set()`, `merged()`, `arguments()`, and `source()` including
