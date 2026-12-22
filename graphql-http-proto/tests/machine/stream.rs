@@ -363,6 +363,15 @@ fn a_quiet_stream_says_something() {
   harness.tick();
   assert_eq!(harness.take_output(), opened);
 
+  // A client that has closed its side may still read.
+  let mut harness = mutating(Options::new());
+  assert_eq!(harness.take_output(), opened);
+  harness.eof();
+  harness.advance(14_999);
+  assert_eq!(harness.take_output(), "");
+  harness.advance(1);
+  assert_eq!(harness.take_output(), "3\r\n:\n\n\r\n");
+
   let mut harness = subscribed(silent());
   harness.advance(1_000_000);
   assert_eq!(harness.take_output(), opened);
@@ -473,13 +482,22 @@ fn the_client_leaves() {
     assert_eq!(reasons(&harness), [EndReason::Cancelled]);
   }
 
-  let mut harness = mutating(Options::new());
+  let mut harness = mutating(silent());
   harness.eof();
-  harness.advance(60_000);
+  harness.advance(29_999);
   harness.answer("write", TestValue::Int(1));
   assert_stream(&harness.take_output(), false, &[K, &written(), D, LAST]);
   assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
   assert_eq!(reasons(&harness), [EndReason::Complete]);
+
+  let mut harness = mutating(silent());
+  harness.eof();
+  harness.advance(29_999);
+  assert!(harness.ended().is_empty());
+  harness.advance(1);
+  assert_stream(&harness.take_output(), false, &[K, LAST]);
+  assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
+  assert_eq!(reasons(&harness), [EndReason::Cancelled]);
 }
 
 /// Feeds a subscription to a new connection, and lets `script` run before it is known who sent it.

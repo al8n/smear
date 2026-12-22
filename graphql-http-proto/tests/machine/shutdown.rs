@@ -107,6 +107,7 @@ fn the_grace_ends_everything() {
         harness.advance(1);
         assert_eq!(harness.transport(), TransportState::Closed);
         assert_eq!(reasons(harness), [EndReason::Closed]);
+        assert!(harness.finished());
       },
       "",
     );
@@ -172,6 +173,7 @@ fn assert_over(harness: &mut Harness) {
   assert_eq!(harness.queued(), 0);
   let next = harness.call(|connection, _| connection.poll_timeout());
   assert_eq!(next, None);
+  assert!(harness.finished());
 }
 
 #[test]

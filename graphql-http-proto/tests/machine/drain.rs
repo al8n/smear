@@ -357,32 +357,106 @@ fn a_revocation_during_a_shutdown() {
 
 #[test]
 fn an_expiry_during_a_shutdown() {
-  let mut harness = mutating_until();
-  harness.shutdown(60_000);
-  harness.advance(40_000);
-  assert!(closed(&harness).is_empty());
-  answer(&mut harness);
-  assert_eq!(harness.ws_frames(), [result(), done("m"), closes(1_001)]);
+  let shut_down = |grace| {
+    let mut harness = mutating_until();
+    harness.shutdown(grace);
+    harness
+  };
+  for (at, code) in [(4_000, 1_001), (20_000, 4_403)] {
+    let mut harness = shut_down(60_000);
+    harness.advance(at);
+    assert!(closed(&harness).is_empty());
+    answer(&mut harness);
+    assert_eq!(harness.ws_frames(), [result(), done("m"), closes(code)]);
+    assert_eq!(closed(&harness), [code]);
+  }
+
+  // Its time runs from the expiry, which either clock can tell.
+  let mut by_deadline = shut_down(60_000);
+  by_deadline.advance(5_000);
+  let mut by_wall_clock = shut_down(60_000);
+  by_wall_clock.advance(1_000);
+  by_wall_clock.set_unix(1_700_000_005);
+  by_wall_clock.tick();
+  for mut harness in [by_deadline, by_wall_clock] {
+    harness.advance(29_999);
+    assert!(harness.ws_frames().is_empty());
+    assert!(harness.ended().is_empty());
+    harness.advance(1);
+    assert_eq!(harness.ws_frames(), [failed("m", CUT), closes(4_403)]);
+    assert_eq!(reasons(&harness), [EndReason::Expired]);
+  }
+
+  let mut harness = shut_down(10_000);
+  harness.advance(9_999);
+  assert_eq!(harness.transport(), TransportState::Draining);
+  harness.advance(1);
+  assert_eq!(harness.transport(), TransportState::Closed);
+  assert_eq!(reasons(&harness), [EndReason::Closed]);
+  assert!(harness.ws_frames().is_empty());
+}
+
+/// How a client leaves, and what it is told and reported with.
+struct Leaving {
+  act: fn(&mut Harness),
+  told: Vec<Frame>,
+  code: u16,
 }
 
 #[test]
-fn the_client_ends_a_drain() {
-  let draining = || {
+fn a_client_that_leaves_a_drain() {
+  let revoked = || {
     let mut harness = mutating(quiet());
     revoke(&mut harness);
     harness
   };
-  let mut left = draining();
-  left.eof();
-  assert!(left.ws_frames().is_empty());
-  assert_eq!(closed(&left), [1_006]);
-  let mut said_so = draining();
-  said_so.feed(&ws_frame(true, 8, &1_000_u16.to_be_bytes()));
-  assert_eq!(said_so.ws_frames(), [Frame::Close(1_000, String::new())]);
-  assert_eq!(closed(&said_so), [1_000]);
-  for harness in [left, said_so] {
-    assert_eq!(reasons(&harness), [EndReason::Closed]);
-    assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
+  let expired = || {
+    let mut harness = mutating_until();
+    harness.advance(5_000);
+    harness
+  };
+  let shut_down = || {
+    let mut harness = mutating(quiet());
+    harness.shutdown(60_000);
+    harness
+  };
+  // The grace gives no time of its own, so there it runs from where the client left.
+  let drains: [(fn() -> Harness, EndReason, u64); 3] = [
+    (revoked, EndReason::Revoked, 20_000),
+    (expired, EndReason::Expired, 20_000),
+    (shut_down, EndReason::Closed, 30_000),
+  ];
+  for (draining, reason, left) in drains {
+    for leaving in [
+      Leaving {
+        act: Harness::eof,
+        told: Vec::new(),
+        code: 1_006,
+      },
+      Leaving {
+        act: |harness| harness.feed(&ws_frame(true, 8, &1_000_u16.to_be_bytes())),
+        told: vec![Frame::Close(1_000, String::new())],
+        code: 1_000,
+      },
+      Leaving {
+        act: Harness::reset,
+        told: Vec::new(),
+        code: 1_006,
+      },
+    ] {
+      let mut harness = draining();
+      harness.advance(10_000);
+      (leaving.act)(&mut harness);
+      assert_eq!(harness.ws_frames(), leaving.told);
+      assert_eq!(closed(&harness), [leaving.code]);
+      harness.advance(left - 1);
+      assert!(harness.ended().is_empty(), "{reason:?}");
+      assert!(!harness.finished());
+      harness.advance(1);
+      assert_eq!(reasons(&harness), [reason]);
+      assert!(harness.finished());
+      assert!(harness.ws_frames().is_empty());
+    }
   }
 }
 
