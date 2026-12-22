@@ -1618,6 +1618,7 @@ impl Coercion<'_, '_, '_> {
   /// value; for one unresolved, and for a `null`, what it is at any type; else what was kept of a
   /// reading at that type.
   pub(super) fn kept_read(&mut self, read: ValueRead) -> Option<KeptRead> {
+    self.types.tick();
     let ValueRead { val, ty } = read;
     let value = self.const_value(val)?;
     let one = |val: Option<u32>, unfit: Option<(ConstMismatch, TyId)>| KeptRead {
