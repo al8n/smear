@@ -1070,27 +1070,17 @@ fn a_type_with_a_default_of_its_own_is_unsupported() {
 }
 
 #[test]
-fn a_constant_and_an_alias_are_unsupported_where_they_are_defined() {
-  let text = "const LIMIT: Int = 5\ntype Count = Int\ninput I { n: Count = LIMIT }\n";
+fn an_alias_is_unsupported_where_it_is_defined() {
+  let text = "type Count = Int\ninput I { n: Count = 5 }\n";
   let analysis = analyze(&[("schema.graphqlx", text)]);
   let output = generate(&analysis, &waive_query_root());
   assert!(output.file().is_none());
-  let found: Vec<_> = output
-    .diagnostics()
-    .iter()
-    .map(|report| {
-      (
-        report.code(),
-        report.primary().span().map(|span| span.start()),
-      )
-    })
-    .collect();
-  let unsupported = DiagnosticKind::Unsupported.code();
+  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!("not one report: {:#?}", output.diagnostics());
+  };
+  assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
   assert_eq!(
-    found,
-    [
-      (unsupported, text.find("LIMIT")),
-      (unsupported, text.find("Count"))
-    ]
+    report.primary().span().map(|span| span.start()),
+    text.find("Count")
   );
 }

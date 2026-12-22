@@ -75,10 +75,11 @@ pub trait Generator {
     cx.default_alias(self, def)
   }
 
-  /// Z3.
+  /// A constant's items: a function that answers its value, and a `const` item where the value's
+  /// expression is `const`.
   ///
-  /// A constant's items, once smear's model has the kind: no definition reaches this hook before
-  /// then, and having it now breaks no downstream when the kind arrives.
+  /// A constant that has no Rust expression is an error only of the hook that asks for it: one that
+  /// returns items of its own, or none, asks for none.
   fn constant(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
     cx.default_constant(self, def)
   }
@@ -209,7 +210,8 @@ pub enum Position<'a> {
   },
   /// An alias's aliased type (Z2).
   Aliased(Def<'a>),
-  /// A constant's type (Z3).
+  /// A constant's type: the one it is written with, without the outer `Option` unless its value is
+  /// `null`.
   Constant(Def<'a>),
 }
 

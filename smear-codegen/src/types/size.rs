@@ -109,9 +109,9 @@ impl Sizes {
   }
 }
 
-/// Reports each position of an emitted object, input object or union whose type is not written, and
+/// Reports each position of an emitted object, input object, union or constant whose type is not written, and
 /// answers whether there is none: each member with no `@repr(lang: "rust")` of its own, a
-/// union's members, and each type parameter's default. Each answer stays in `sizes`.
+/// union's members, a constant's type, and each type parameter's default. Each answer stays in `sizes`.
 ///
 /// So is each position of a stated package's definitions, a member that the plan leaves out
 /// included: what others read of them is read from their schema alone.
@@ -130,7 +130,7 @@ pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -
       continue;
     };
     let read = match kind {
-      Kind::Object | Kind::InputObject { .. } | Kind::Union => true,
+      Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant => true,
       Kind::Interface => def.type_params().next().is_none(),
       _ => false,
     };
@@ -143,7 +143,8 @@ pub(crate) fn positions_fit(cx: &mut Cx<'_>, outline: &Outline, sizes: &Sizes) -
       .map(|&member| model.member(member))
       .filter(|&member| position_repr(model, member).is_none())
       .filter_map(|member| member.ty())
-      .chain(def.union_members().iter().copied());
+      .chain(def.union_members().iter().copied())
+      .chain(def.constant().map(|constant| constant.ty()));
     for position in defaults.chain(members) {
       let position = model.type_expr(position);
       if let Some(excess) = sizes.excess(model, position.ty()) {

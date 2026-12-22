@@ -614,3 +614,45 @@ fn serde() {
     assert_eq!(tagged, 2);
   });
 }
+
+#[test]
+fn constants() {
+  let options = CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  case("constants", options, |file| {
+    let (mut items, mut functions) = (Vec::new(), Vec::new());
+    for item in app_module(file) {
+      match item {
+        syn::Item::Const(item) => items.push(item.ident.to_string()),
+        syn::Item::Fn(item) => functions.push(item.sig.ident.to_string()),
+        _ => {}
+      }
+    }
+    assert_eq!(
+      items,
+      [
+        "LIMIT",
+        "REGION",
+        "NONE",
+        "EMPTY",
+        "RATE",
+        "TYPE",
+        "FAVOURITE",
+        "FIRST"
+      ]
+    );
+    assert_eq!(
+      functions,
+      [
+        "limit",
+        "region",
+        "none",
+        "empty",
+        "sizes",
+        "rate",
+        "r#type",
+        "favourite",
+        "first"
+      ]
+    );
+  });
+}

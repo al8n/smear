@@ -930,9 +930,7 @@ fn dispatch_leaf(
         Ok(())
       }
       ValueKind::Int(int) => {
-        let digits = int
-          .to_i128()
-          .map(|number| number.to_string())
+        let digits = number::decimal(int)
           .or_else(|| one_number(int.text()))
           .ok_or_else(|| unlowered_value(model, value_id))?;
         results.push(ValueResult::new(
@@ -1441,8 +1439,9 @@ fn literal_text(model: &Model, value_id: ValueId) -> Option<String> {
         TyKind::Named(named) if named.def() == model.builtins().id()
       );
       let written = (!id).then(|| one_number(int.text())).flatten();
-      let digits = || int.to_i128().map(|number| number.to_string());
-      written.or_else(digits).or_else(|| one_number(int.text()))
+      written
+        .or_else(|| number::decimal(int))
+        .or_else(|| one_number(int.text()))
     }
     ValueKind::Float(float) => {
       one_number(float.text()).or_else(|| Some(format!("{:?}", float.to_f64())))

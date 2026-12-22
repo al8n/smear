@@ -69,6 +69,14 @@
 //!   the box;
 //! - so is a member with a list among its type arguments: no variant is named after a list.
 //!
+//! # Constants
+//!
+//! A constant is a function that answers its value, and a `const` item too where the value's Rust
+//! expression is `const`: `const LIMIT: Int = 10` is `LIMIT` and `limit()`. Code that calls the function
+//! stays right when the value stops being `const`, as `[]` does when it becomes `[1]`. A constant's type
+//! has an outer `Option` only when its value is `null`, so such an edit changes the type. What uses a
+//! constant in the schema holds a copy of its value.
+//!
 //! # A run by a plan
 //!
 //! [`generate_run`] takes a [`Run`]: a generator, and a [`Plan`] of what the run decides before it

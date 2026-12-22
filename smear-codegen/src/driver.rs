@@ -379,6 +379,10 @@ pub(crate) struct Tables {
   field_types: BTreeMap<MemberId, RustType>,
   /// Stage 7: the type each member of a union holds.
   union_types: BTreeMap<TypeExprId, RustType>,
+  /// Stage 7: each constant's type.
+  constant_types: BTreeMap<DefId, RustType>,
+  /// Stage 11: each constant's value, lowered at its type, or why it has no expression.
+  constants: BTreeMap<DefId, Result<values::Lowered, values::Refused>>,
   /// Root-module identity `vitrina::Nullness<Scope>` impls (design §5.4, §10.1).
   identity: Identity,
   /// Stage 8: the fields and `@oneOf` variants marked for recursion boxing.
@@ -573,6 +577,16 @@ impl Tables {
     self.union_types.get(&member)
   }
 
+  /// The Rust type of the constant `def`, or `None` after a report.
+  pub(crate) fn constant_type(&self, def: DefId) -> Option<&RustType> {
+    self.constant_types.get(&def)
+  }
+
+  /// The value of the constant `def`, lowered at its type, or why it has no expression.
+  pub(crate) fn constant(&self, def: DefId) -> Option<&Result<values::Lowered, values::Refused>> {
+    self.constants.get(&def)
+  }
+
   /// What is recorded about the Rust type `ty`, or `None` when nothing is recorded for it.
   pub(crate) fn type_info(&self, ty: &Type) -> Option<&TypeInfo> {
     self.facts.get_type(ty)
@@ -695,6 +709,16 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
     let read = match kind {
       Kind::Object | Kind::InputObject { .. } | Kind::Enum | Kind::Union => true,
       Kind::Interface => tables.interfaces().is_written(id),
+      Kind::Constant => {
+        let at = model.def(id).location();
+        if tables.names().constant(id).is_none() {
+          return Some((at, "the Rust names of this constant"));
+        }
+        if tables.constant_type(id).is_none() {
+          return Some((at, "the Rust type of this constant"));
+        }
+        false
+      }
       Kind::Other => false,
     };
     if !read {
@@ -982,6 +1006,8 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       param_defaults: BTreeMap::new(),
       field_types: BTreeMap::new(),
       union_types: BTreeMap::new(),
+      constant_types: BTreeMap::new(),
+      constants: BTreeMap::new(),
       identity: Identity::empty(),
       boxes: Boxes::empty(),
       used_params: BTreeSet::new(),
@@ -996,11 +1022,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let mut param_defaults = BTreeMap::new();
     let mut field_types = BTreeMap::new();
     let mut union_types = BTreeMap::new();
+    let mut constant_types = BTreeMap::new();
     for id in model.defs() {
       if !(tables.interfaces.has_trait(id)
         || matches!(
           tables.disposition(id),
-          Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union)
+          Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant)
         ))
       {
         continue;
@@ -1032,6 +1059,13 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
           union_types.insert(member_id, rust_type);
         }
       }
+      if def.constant().is_some() {
+        let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
+        let at = Position::Constant(def);
+        if let Some(rust_type) = gen_cx.in_hook(|cx| self.generator.rust_type(cx, at)) {
+          constant_types.insert(id, rust_type);
+        }
+      }
     }
     // Identity `vitrina::Nullness<Scope>` impls collected in Stage-7 first-reached order.
     let identity = Identity::build(
@@ -1044,6 +1078,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &param_defaults,
       &field_types,
       &union_types,
+      &constant_types,
       self.options,
     );
     // 8. Recursion boxes: iterative DFS over structs and `@oneOf` enums.
@@ -1072,6 +1107,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     tables.param_defaults = param_defaults;
     tables.field_types = field_types;
     tables.union_types = union_types;
+    tables.constant_types = constant_types;
     tables.identity = identity;
     tables.boxes = boxes;
     tables.used_params = used_params;
@@ -1106,6 +1142,16 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       defaults.insert(member, values::lower(&gen_cx, value, rust_type));
     }
     tables.ctors.settle(model, &tables.names, defaults);
+    let mut constants = BTreeMap::new();
+    for (&id, rust_type) in &tables.constant_types {
+      let def = model.def(id);
+      if let Some(constant) = def.constant() {
+        let gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
+        let lowered = values::lower(&gen_cx, constant.value(), rust_type);
+        constants.insert(id, lowered);
+      }
+    }
+    tables.constants = constants;
     if let Some((at, what)) = missing(model, &tables) {
       self.reports.lose(at, what);
     }
@@ -1185,6 +1231,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         Kind::Enum => generator.enumeration(cx, def),
         Kind::Interface => generator.interface(cx, def),
         Kind::Union => generator.union(cx, def),
+        Kind::Constant => generator.constant(cx, def),
         Kind::Other => generator.other(cx, def),
       }),
     };

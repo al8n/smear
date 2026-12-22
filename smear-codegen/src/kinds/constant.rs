@@ -1,0 +1,92 @@
+//! Constants: a function, and a `const` item where the value is one.
+
+use smear_compiler::graphqlx::{Def, Diagnostic};
+use syn::{Attribute, parse_quote};
+use tokora::diagnostic::Diagnose;
+
+use crate::{
+  GenCx, Item, Items,
+  docs::{attribute, of_definition},
+  values::Refused,
+};
+
+/// The base's constant: `pub const NAME: T`, when its expression is `const`, and the function `name`
+/// that answers it, which stands either way.
+pub(crate) fn default_constant(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+  let (tables, at) = (cx.tables(), def.location());
+  let (Some(names), Some(ty)) = (
+    tables.names().constant(def.id()),
+    tables.constant_type(def.id()),
+  ) else {
+    return Items::new();
+  };
+  let lowered = match tables.constant(def.id()) {
+    Some(Ok(lowered)) => lowered,
+    Some(Err(refused)) => {
+      cx.refuse(&for_constant(def, refused), at);
+      return Items::new();
+    }
+    None => {
+      cx.lose(at, "the Rust expression of this constant");
+      return Items::new();
+    }
+  };
+
+  let (item, function) = (names.item.ident(), names.function.ident());
+  let (ty, value) = (ty.ty(), lowered.expr());
+  let docs = |note: Option<&str>| -> Vec<Attribute> {
+    let docs = of_definition(cx, def, note);
+    docs.iter().map(|line| attribute(line)).collect()
+  };
+  let note = format!(
+    "The value of `{}`, as a function, which stays when the value stops being `const`.",
+    def.name()
+  );
+  let (own, called) = (docs(None), docs(Some(&note)));
+  if !tables.ctors().is_const_value(lowered) {
+    return Items::new().with(Item::syn(
+      at,
+      parse_quote!(#(#called)* pub fn #function() -> #ty { #value }),
+    ));
+  }
+  let Some(path) = tables
+    .tree()
+    .path_in(cx.model(), cx.module(), def.module(), item.clone())
+  else {
+    return Items::new();
+  };
+  Items::new()
+    .with(Item::syn(
+      at,
+      parse_quote!(#(#own)* pub const #item: #ty = #value;),
+    ))
+    .with(Item::syn(
+      at,
+      parse_quote!(#(#called)* pub const fn #function() -> #ty { #path }),
+    ))
+}
+
+/// `refused`, which a default says of a field, as the constant `def` says it: at the constant, whose
+/// value takes no directive.
+fn for_constant(def: Def<'_>, refused: &Refused) -> Refused {
+  let Refused::Report(report) = refused else {
+    return refused.clone();
+  };
+  Refused::report(
+    Diagnostic::builder(report.code(), def.location())
+      .severity(report.severity())
+      .message(format!(
+        "the constant `{}` is not written: {report}",
+        def.name()
+      ))
+      .label(report.primary(), "this value")
+      .help(
+        "record how a literal builds a scalar with `@rust(literal: \"…\")` beside its `@extern`, or \
+         write the constant, or nothing, in the `constant` hook",
+      )
+      .build(),
+  )
+}
+
+#[cfg(test)]
+mod tests;

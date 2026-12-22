@@ -25,8 +25,9 @@ All notable changes to Smear are documented in this file.
   every position of that type, as do the `TypeFacts` of the options; two that differ are
   `smear::codegen::fact-conflict`, and a custom scalar's literal lowers through its constructor.
   `CodegenOptions` gains three switches, off unless set: `default_impls`, `schema_defaults` and
-  `display`. A constant, a type alias and a default that a type writes for itself are
-  `smear::codegen::unsupported`, where the schema writes them.
+  `display`. A constant is a function, and a `const` item where its value is one. A type alias and
+  a default that a type writes for itself are `smear::codegen::unsupported`, where the schema
+  writes them.
 - `smear-codegen`: a `Downstream` registers definitions, scalars bound to Rust types and routes from
   Rust, as GraphQLx source that `build::Schema::with_downstreams` adds to a build.
   `smear::schema::schema-extension-without-schema` can be waived.

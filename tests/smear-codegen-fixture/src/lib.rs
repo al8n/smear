@@ -388,3 +388,17 @@ pub mod facts {
 pub mod switches {
   include!(concat!(env!("OUT_DIR"), "/switches.rs"));
 }
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod constants {
+  include!(concat!(env!("OUT_DIR"), "/constants.rs"));
+}

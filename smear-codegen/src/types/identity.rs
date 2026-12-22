@@ -48,6 +48,7 @@ impl Identity {
     param_defaults: &BTreeMap<(DefId, u32), RustType>,
     field_types: &BTreeMap<MemberId, RustType>,
     union_types: &BTreeMap<TypeExprId, RustType>,
+    constant_types: &BTreeMap<DefId, RustType>,
     options: &CodegenOptions,
   ) -> Self {
     let mut collector = Collector {
@@ -67,7 +68,9 @@ impl Identity {
     for def_id in model.defs() {
       let def = model.def(def_id);
       match outline.disposition(def_id) {
-        Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union) => {}
+        Disposition::Emit(
+          Kind::Object | Kind::InputObject { .. } | Kind::Union | Kind::Constant,
+        ) => {}
         // Its getters name the types of its fields.
         Disposition::Emit(Kind::Interface) if def.type_params().next().is_none() => {}
         _ => continue,
@@ -115,6 +118,9 @@ impl Identity {
         if let Some(rt) = field_types.get(&member_id) {
           collector.walk_lower(rt.lower());
         }
+      }
+      if let Some(rt) = constant_types.get(&def_id) {
+        collector.walk_lower(rt.lower());
       }
       for member in def.union_members() {
         if let Some(rt) = union_types.get(member) {

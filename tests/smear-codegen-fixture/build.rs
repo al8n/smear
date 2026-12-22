@@ -599,6 +599,26 @@ fn main() {
     build::write(&wire_schema, &Limits::new(), &Options::new(), "wire.rs").map(drop)
   });
 
+  // The `constants` tree.
+  let constants_dir = Directory::read("app", "schemas/constants", Layout::Flat, Tier::Std)
+    .expect("schemas/constants is readable");
+  constants_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let constants_gen =
+    Base::new(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
+  let constants_pkg = constants_dir.package();
+  let constants_schema = Schema::new(&constants_gen, &constants_pkg, &[]);
+  tree(&mut failed, "constants", || {
+    build::write(
+      &constants_schema,
+      &Limits::new(),
+      &Options::new(),
+      "constants.rs",
+    )
+    .map(drop)
+  });
+
   assert!(
     failed.is_empty(),
     "these trees failed: {}",

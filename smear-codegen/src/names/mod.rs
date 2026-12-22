@@ -101,6 +101,8 @@ pub(crate) struct Names {
   union_variants: BTreeMap<TypeExprId, SafeIdent>,
   type_params: BTreeMap<(DefId, u32), SafeIdent>,
   camel_allows: BTreeSet<DefId>,
+  /// Each constant's two names.
+  constants: BTreeMap<DefId, ConstantNames>,
   /// Each interface's extension trait.
   exts: BTreeMap<DefId, Ident>,
   /// Each interface's value enum.
@@ -109,6 +111,14 @@ pub(crate) struct Names {
   value_variants: BTreeMap<DefId, Vec<Option<Ident>>>,
   /// Each enum's parse error, when enums are read from strings.
   parse_errors: BTreeMap<DefId, Ident>,
+}
+
+/// The names of what a constant is written as.
+pub(crate) struct ConstantNames {
+  /// The `const` item's, in SCREAMING_SNAKE_CASE.
+  pub(crate) item: SafeIdent,
+  /// The function's, in snake_case.
+  pub(crate) function: SafeIdent,
 }
 
 /// The scopes that [`Names::build`] claimed names in: the root's, and each module's.
@@ -207,7 +217,8 @@ impl Names {
         Disposition::Extern(kind) => (kind, true),
         _ => continue,
       };
-      if kind == Kind::Other {
+      // A constant's names are values: see `name_constants`.
+      if matches!(kind, Kind::Constant | Kind::Other) {
         continue;
       }
       let def = model.def(id);
@@ -315,7 +326,7 @@ impl Names {
           );
         }
         // Its members' names are made of the definitions', which have theirs after this loop.
-        Kind::Union | Kind::Other => {}
+        Kind::Union | Kind::Constant | Kind::Other => {}
       }
 
       // Name type parameters as written, checking collisions against the item, fields (for
@@ -369,6 +380,7 @@ impl Names {
     }
 
     let union_variants = name_union_members(cx, outline, &defs);
+    let constants = name_constants(cx, outline, &members);
     let names = Self {
       packages,
       modules,
@@ -378,6 +390,7 @@ impl Names {
       union_variants,
       type_params,
       camel_allows,
+      constants,
       exts: BTreeMap::new(),
       values: BTreeMap::new(),
       value_variants: BTreeMap::new(),
@@ -523,6 +536,11 @@ impl Names {
     self.union_variants.get(&member).map(SafeIdent::ident)
   }
 
+  /// The names of the constant `def`'s item and function, or `None` after a report.
+  pub(crate) fn constant(&self, def: DefId) -> Option<&ConstantNames> {
+    self.constants.get(&def)
+  }
+
   /// The Rust name of `def`'s type parameter at `index`, or `None` after a report.
   #[inline]
   pub(crate) fn type_param(&self, def: DefId, index: u32) -> Option<&Ident> {
@@ -561,6 +579,86 @@ impl Names {
   pub(crate) fn camel_allow(&self, id: DefId) -> bool {
     self.camel_allows.contains(&id)
   }
+}
+
+/// Help text for two constants of one name.
+const HELP_CONSTANT: &str = "rename one of them in the schema: a constant takes no directive";
+
+/// Names the item and the function of each constant this run writes. Both are values, which Rust keeps
+/// apart from types and modules, so each module has a scope of its own for them.
+///
+/// A constant's item is a pattern wherever its name stands bare, and `new` has a parameter for a
+/// field: a field of `fields` with an item's name in its struct's module is reported.
+fn name_constants(
+  cx: &mut Cx<'_>,
+  outline: &Outline,
+  fields: &BTreeMap<MemberId, SafeIdent>,
+) -> BTreeMap<DefId, ConstantNames> {
+  let model = cx.model();
+  let mut out = BTreeMap::new();
+  let mut scopes: BTreeMap<ModuleId, Scope> = BTreeMap::new();
+  let mut items: BTreeMap<(ModuleId, String), DefId> = BTreeMap::new();
+  for id in model.defs() {
+    if outline.disposition(id) != Disposition::Emit(Kind::Constant) {
+      continue;
+    }
+    let (def, at) = (model.def(id), model.def(id).location());
+    let (Some(item), Some(function)) = (
+      SafeIdent::shouty_snake_case(def.name()),
+      SafeIdent::snake_case(def.name()),
+    ) else {
+      collide::no_identifier(cx, def.name(), "constant", at, HELP_CONSTANT);
+      continue;
+    };
+    let scope = scopes.entry(def.module()).or_default();
+    let what = || format!("the constant `{}`", def.name());
+    if scope.claim(cx, &item, what(), at, HELP_CONSTANT)
+      && scope.claim(cx, &function, what(), at, HELP_CONSTANT)
+    {
+      items.insert((def.module(), item.ident().unraw().to_string()), id);
+      out.insert(id, ConstantNames { item, function });
+    }
+  }
+  if items.is_empty() {
+    return out;
+  }
+  for id in model.defs() {
+    let Disposition::Emit(Kind::Object | Kind::InputObject { one_of: false }) =
+      outline.disposition(id)
+    else {
+      continue;
+    };
+    let def = model.def(id);
+    for &field in outline.members(id) {
+      #[cfg(test)]
+      crate::steps::tick();
+      let Some(name) = fields.get(&field) else {
+        continue;
+      };
+      let key = (def.module(), name.ident().unraw().to_string());
+      let Some(&constant) = items.get(&key) else {
+        continue;
+      };
+      let (member, constant) = (model.member(field), model.def(constant));
+      let kind = DiagnosticKind::NameCollision;
+      cx.report(
+        Diagnostic::builder(kind.code(), member.location())
+          .severity(kind.severity())
+          .message(format!(
+            "the field `{}` of `{}` is `{}` in Rust, and as a parameter of `new` that name would be \
+             the constant `{}`",
+            member.name(),
+            def.name(),
+            name.ident(),
+            constant.name()
+          ))
+          .label(constant.location(), "the constant")
+          .help("give the field another Rust name")
+          .build(),
+      );
+    }
+  }
+  out
 }
 
 /// `name`, already stripped of any `r#`, as a variant: as it is when that is UpperCamelCase, and

@@ -34,6 +34,11 @@ lists it. Generic interfaces are not generated yet.
 A union is an enum with a newtype variant for each member, in order: `union SearchResult = User | Repo`
 is `enum SearchResult { User(User), Repo(Repo) }`. The variant of `Page<User>` is `PageUser`.
 
+## Constants
+
+A constant is a function, and a `const` item too where its value can be one: `const LIMIT: Int = 10` is
+`LIMIT` and `limit()`.
+
 ## Several trees and crates
 
 A run takes a plan, which skips definitions, leaves fields out, and holds a definition as another
