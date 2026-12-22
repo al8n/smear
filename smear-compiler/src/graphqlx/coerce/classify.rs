@@ -306,7 +306,6 @@ impl Coercion<'_, '_, '_> {
       read,
       ty,
       headed,
-      trial,
       ..
     } = at;
     let Some(tree) = self.raw_tree(read) else {
