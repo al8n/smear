@@ -3,7 +3,9 @@
 
 use std::{collections::BTreeSet, fmt::Display};
 
-use smear_compiler::graphqlx::{Def, DefKind, Diagnostic, MemberId, TypeExpr, TypeExprKind};
+use smear_compiler::graphqlx::{
+  Def, DefKind, Diagnostic, MemberId, TypeExpr, TypeExprKind, union_member_key,
+};
 use syn::{Attribute, ExprPath, Ident, ext::IdentExt, parse_quote};
 use tokora::diagnostic::Location;
 use vitrina_codegen::{FieldIdent, StructModel};
@@ -11,7 +13,7 @@ use vitrina_codegen::{FieldIdent, StructModel};
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, SerdeOptions,
   kinds::ctor::Start,
-  names::{member_key, spelled},
+  names::spelled,
   rust_type::{Leaf, Lower},
   values::holds_literal_at_param,
   walk::{Disposition, Kind},
@@ -157,22 +159,24 @@ pub(crate) fn union_form(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Option<Form> {
   let mut keys = BTreeSet::new();
   for &member in def.union_members() {
     let written = model.type_expr(member);
-    if matches!(written.kind(), TypeExprKind::Param(_)) {
-      refuse(
-        cx,
-        written.location(),
-        String::from("a type parameter beside an input object has no key of its own"),
-        UNION_HELP,
-      );
-    } else if let Some(key) = member_key(model, member) {
-      distinct(
+    match union_member_key(model, member) {
+      Some(key) => distinct(
         cx,
         &mut keys,
         key,
         written.location(),
         &format!("two members of the union `{}`", def.name()),
         UNION_HELP,
-      );
+      ),
+      None => refuse(
+        cx,
+        written.location(),
+        format!(
+          "`{}` has no key of its own beside an input object",
+          spelled(model, member)
+        ),
+        UNION_HELP,
+      ),
     }
   }
   Some(Form::Keyed)

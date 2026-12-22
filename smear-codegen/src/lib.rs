@@ -69,7 +69,8 @@
 //!   the box.
 //!
 //! A list is named after its element, `IntList` for `[Int!]`. A value of a union is the variant of the
-//! member smear says it is of: `limit: Filter = 5` is `Filter::Int(5i32)`.
+//! member smear says it is of: `limit: Filter = 5` is `Filter::Int(5i32)`. One of a union whose item
+//! another crate or tree holds is `smear::codegen::unlowered-value`, as a struct's is.
 //!
 //! # Constants
 //!

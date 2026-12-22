@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use heck::ToLowerCamelCase;
 use smear_compiler::graphqlx::{
   Cx, DefId, Diagnostic, MemberId, Model, ModuleId, PackageId, PackageKind, TypeExprId,
   TypeExprKind,
@@ -754,13 +753,6 @@ fn member_name(
     stack.extend(part.written_args().iter().rev().copied().map(Some));
   }
   Ok(name)
-}
-
-/// The name of `member`, a union's, as the field of the OneOf input object that the union stands for:
-/// what the schema writes, and no Rust name, in lowerCamelCase.
-pub(crate) fn member_key(model: &Model, member: TypeExprId) -> Option<String> {
-  let name = member_name(model, &BTreeMap::new(), member).ok()?;
-  Some(name.to_lower_camel_case())
 }
 
 /// `ty` as the schema writes it, but for a path before a name.

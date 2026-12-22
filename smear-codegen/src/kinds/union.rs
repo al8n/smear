@@ -1,6 +1,6 @@
 //! Unions as value enums of newtype variants.
 
-use smear_compiler::graphqlx::{Def, TypeExpr};
+use smear_compiler::graphqlx::{Def, TypeExpr, union_member_key};
 use vitrina_codegen::{ItemModel, VariantModel};
 
 use crate::{
@@ -11,7 +11,6 @@ use crate::{
     serde,
     value_enum::{add_families, check_params, enum_model},
   },
-  names::member_key,
   types::generics::check_bounds,
 };
 
@@ -43,7 +42,7 @@ pub(crate) fn default_union<G: Generator + ?Sized>(
       packvec_key |= cx.union_type(member).is_some_and(has_packvec_key);
       let name = match form {
         Some(serde::Form::Tagged) => serde::tagged_object(cx, written).map(String::from),
-        Some(serde::Form::Keyed) => member_key(cx.model(), member),
+        Some(serde::Form::Keyed) => union_member_key(cx.model(), member),
         None => None,
       };
       if let Some(attr) = name.and_then(|name| serde::rename(&name, variant.ident())) {
