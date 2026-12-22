@@ -2,8 +2,8 @@
 
 use bytes_1::Bytes;
 use graphql_http_proto::{
-  Action, AuthInput, Authorized, Connection, Denial, EndReason, ExchangeId, Expiry, Now, Ticket,
-  UploadContentType, UploadError, UploadId,
+  Action, AuthInput, Authorized, Connection, Denial, EndReason, ExchangeId, Expiry, Now, PartId,
+  Ticket, UploadContentType, UploadError, UploadId,
 };
 use graphql_proto::session::{FieldError, OpId, ResolveToken};
 
@@ -66,6 +66,26 @@ pub enum Seen {
     upload: UploadId,
     result: Result<(), UploadError>,
   },
+  UploadReplay {
+    upload: UploadId,
+    offset: u64,
+    len: u64,
+  },
+  SpoolOpen {
+    part: PartId,
+  },
+  SpoolWrite {
+    part: PartId,
+    offset: u64,
+    data: Bytes,
+  },
+  SpoolFinish {
+    part: PartId,
+    len: u64,
+  },
+  SpoolDiscard {
+    part: PartId,
+  },
   Other,
 }
 
@@ -99,6 +119,27 @@ impl From<&Action<TestApp>> for Seen {
         data: data.clone(),
       },
       Action::UploadEnd { upload, result } => Self::UploadEnd { upload, result },
+      Action::UploadReplay {
+        upload,
+        offset,
+        len,
+      } => Self::UploadReplay {
+        upload,
+        offset,
+        len,
+      },
+      Action::SpoolOpen { part, .. } => Self::SpoolOpen { part },
+      Action::SpoolWrite {
+        part,
+        offset,
+        ref data,
+      } => Self::SpoolWrite {
+        part,
+        offset,
+        data: data.clone(),
+      },
+      Action::SpoolFinish { part, len } => Self::SpoolFinish { part, len },
+      Action::SpoolDiscard { part } => Self::SpoolDiscard { part },
       _ => Self::Other,
     }
   }

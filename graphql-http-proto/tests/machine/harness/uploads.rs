@@ -20,6 +20,8 @@ pub enum Reader {
   All,
   /// All of it, this many octets at a time.
   Each { octets: u32 },
+  /// All of it, once the upload with this number has started.
+  AfterStart { number: u32 },
   /// All of it, once it has waited for this long.
   After { ms: u64 },
   /// Up to this octet, and then it lets go.
@@ -36,12 +38,20 @@ struct Upload {
   content: Vec<u8>,
   end: Option<Result<(), UploadError>>,
   released: bool,
+  /// What was offered from its spool: the first octet, and how many.
+  replay: Option<(u64, u64)>,
   /// What its reader asked for and did not get yet.
   out: u64,
 }
 
 impl Upload {
+  /// Nothing more may be said of it.
   fn is_over(&self) -> bool {
+    self.is_done() || self.replay.is_some()
+  }
+
+  /// Its reader has nothing more to do.
+  fn is_done(&self) -> bool {
     self.end.is_some() || self.released
   }
 }
@@ -88,6 +98,18 @@ impl Uploads {
         assert!(!known.is_over(), "{upload:?} ends twice");
         known.end = Some(*result);
       }
+      Action::UploadReplay {
+        upload,
+        offset,
+        len,
+      } => {
+        let known = self.known.entry(*upload).or_default();
+        assert!(known.started, "{upload:?} is replayed before its start");
+        assert!(!known.is_over(), "{upload:?} is replayed behind its end");
+        let had = u64::try_from(known.content.len()).unwrap();
+        assert_eq!(*offset, had, "the replay of {upload:?} leaves a gap");
+        known.replay = Some((*offset, *len));
+      }
       _ => {}
     }
   }
@@ -115,13 +137,25 @@ impl Uploads {
     for field in &self.fields {
       for &(number, upload) in &field.attached.uploads {
         let known = &self.known[&upload];
-        if known.is_over() {
+        if known.is_done() {
           continue;
         }
-        let asks = |credit| (known.out == 0).then_some(Deed::Ask { upload, credit });
+        let asks = |credit| match known.replay {
+          Some(_) => Some(Deed::Replay { upload }),
+          None => (known.out == 0).then_some(Deed::Ask { upload, credit }),
+        };
         let deed = match self.reader(number) {
           Reader::All => asks(CREDIT),
           Reader::Each { octets } => asks(octets),
+          Reader::AfterStart { number } => {
+            let mut uploads = field.attached.uploads.iter();
+            let (_, awaited) = uploads.find(|(other, _)| *other == number).unwrap();
+            if self.known[awaited].started {
+              asks(CREDIT)
+            } else {
+              None
+            }
+          }
           Reader::After { ms } if now < field.at + ms => None,
           Reader::After { .. } => asks(CREDIT),
           Reader::StopsAt { octets } => {
@@ -146,7 +180,7 @@ impl Uploads {
     let index = self.fields.iter().position(|field| {
       let mut uploads = field.attached.uploads.iter();
       uploads.all(|(number, upload)| {
-        !matches!(self.reader(*number), Reader::Never) && self.known[upload].is_over()
+        !matches!(self.reader(*number), Reader::Never) && self.known[upload].is_done()
       })
     })?;
     let attached = self.fields.remove(index).attached;
@@ -165,8 +199,7 @@ impl Uploads {
       let name = String::from_utf8_lossy(name);
       texts.push(TestValue::Text(format!("{name}:{octets}")));
     }
-    let is_list = !matches!(attached.key.as_str(), "upload" | "peek");
-    let value = if is_list {
+    let value = if attached.is_list {
       TestValue::List(texts)
     } else {
       texts.remove(0)
@@ -177,8 +210,17 @@ impl Uploads {
 
 /// One thing a reader does.
 enum Deed {
-  Ask { upload: UploadId, credit: u32 },
-  LetGo { upload: UploadId },
+  Ask {
+    upload: UploadId,
+    credit: u32,
+  },
+  LetGo {
+    upload: UploadId,
+  },
+  /// Reads what its spool has for it, and lets go.
+  Replay {
+    upload: UploadId,
+  },
 }
 
 impl Harness {
@@ -211,6 +253,22 @@ impl Harness {
     self.call(|connection, now| connection.handle_upload_released(now, upload));
   }
 
+  /// The reader of `upload` reads what was offered from its spool.
+  fn read_replay(&mut self, upload: UploadId) {
+    let known = self.uploads.known.get_mut(&upload).unwrap();
+    let (offset, len) = known.replay.expect("it was offered");
+    let octets = self.spools.replayed(upload.part(), offset, len);
+    known.content.extend_from_slice(octets);
+  }
+
+  /// Every upload that a field took which was not answered yet, by the order of the fields.
+  pub fn attached(&self) -> Vec<UploadId> {
+    let fields = self.uploads.fields.iter();
+    fields
+      .flat_map(|field| field.attached.uploads.iter().map(|(_, upload)| *upload))
+      .collect()
+  }
+
   /// The octets that the reader of `upload` got.
   pub fn content(&self, upload: UploadId) -> &[u8] {
     self
@@ -220,8 +278,8 @@ impl Harness {
       .map_or(&[], |known| &known.content)
   }
 
-  /// Everything the driver was asked to do, with the pieces of an upload that follow each other
-  /// joined. How the client's octets arrived does not show in it.
+  /// Everything the driver was asked to do, with the pieces of an upload or of a spool that
+  /// follow each other joined. How the client's octets arrived does not show in it.
   pub fn folded(&self) -> Vec<Seen> {
     let mut folded: Vec<Seen> = Vec::new();
     for seen in self.actions() {
@@ -233,6 +291,17 @@ impl Harness {
         },
       ) = (folded.last_mut(), seen)
         && upload == next
+      {
+        *data = Bytes::from([&data[..], &more[..]].concat());
+      } else if let (
+        Some(Seen::SpoolWrite { part, data, .. }),
+        Seen::SpoolWrite {
+          part: next,
+          data: more,
+          ..
+        },
+      ) = (folded.last_mut(), seen)
+        && part == next
       {
         *data = Bytes::from([&data[..], &more[..]].concat());
       } else {
@@ -252,6 +321,10 @@ impl Harness {
       match deed {
         Deed::Ask { upload, credit } => self.ask(upload, credit),
         Deed::LetGo { upload } => self.let_go(upload),
+        Deed::Replay { upload } => {
+          self.read_replay(upload);
+          self.let_go(upload);
+        }
       }
       return true;
     }

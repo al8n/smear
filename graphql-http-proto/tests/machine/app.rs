@@ -234,6 +234,8 @@ pub struct Attached {
   /// Its response key.
   pub key: String,
   pub op: OpId,
+  /// It answers with one item for each upload.
+  pub is_list: bool,
   /// Each upload, and the number it has in the variables.
   pub uploads: Vec<(u32, UploadId)>,
 }
@@ -322,6 +324,7 @@ impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> f
           self.attached.push(Attached {
             key: field.path().to_string(),
             op: cx.op(),
+            is_list: matches!(name, "uploads" | "two"),
             uploads: numbers.into_iter().map(upload).collect(),
           });
         }

@@ -18,16 +18,16 @@ use crate::{
 
 const FORM: &str = "Content-Type: multipart/form-data; boundary=b";
 const GUARD: &str = "GraphQL-Require-Preflight: 1";
-const QUERY: &str = "mutation ($f: Upload!) { upload(file: $f) }";
-const MAP: &str = r#"{"0":["variables.f"]}"#;
-const END: &str = "--b--\r\n";
-const TWO: &str = concat!(
+pub const QUERY: &str = "mutation ($f: Upload!) { upload(file: $f) }";
+pub const MAP: &str = r#"{"0":["variables.f"]}"#;
+pub const END: &str = "--b--\r\n";
+pub const TWO: &str = concat!(
   r#"{"query":"mutation ($a: Upload!, $b: Upload!) { two(a: $a, b: $b) }","#,
   r#""variables":{"a":null,"b":null}}"#
 );
 
 /// The JSON text that asks for `query` with the `variables`.
-fn operations(query: &str, variables: &str) -> String {
+pub fn operations(query: &str, variables: &str) -> String {
   format!(r#"{{"query":"{query}","variables":{variables}}}"#)
 }
 
@@ -37,7 +37,7 @@ fn padded(text: &str, length: usize) -> String {
 }
 
 /// One part, whose disposition goes on with `named`, with the lines `fields`.
-fn part(named: &str, fields: &[&str], content: &str) -> String {
+pub fn part(named: &str, fields: &[&str], content: &str) -> String {
   let mut out = format!("--b\r\nContent-Disposition: form-data; {named}\r\n");
   for field in fields {
     out.push_str(field);
@@ -47,7 +47,7 @@ fn part(named: &str, fields: &[&str], content: &str) -> String {
 }
 
 /// The body with these first two parts and then `files`.
-fn body(operations: &str, map: &str, files: &str) -> String {
+pub fn body(operations: &str, map: &str, files: &str) -> String {
   part("name=\"operations\"", &[], operations) + &part("name=\"map\"", &[], map) + files + END
 }
 
@@ -66,26 +66,26 @@ fn upload_of(files: &str) -> String {
 }
 
 /// A POST of `body`, with `fields` beside those of every form.
-fn post_with(body: &str, fields: &[&str]) -> String {
+pub fn post_with(body: &str, fields: &[&str]) -> String {
   let length = format!("Content-Length: {}", body.len());
   let mut all = vec![FORM, GUARD, &length];
   all.extend(fields);
   request("POST /graphql", &all) + body
 }
 
-fn post(body: &str) -> String {
+pub fn post(body: &str) -> String {
   post_with(body, &[])
 }
 
 /// The operator answers every question that is open.
-fn answer_all(harness: &mut Harness) {
+pub fn answer_all(harness: &mut Harness) {
   while harness.questions() > 0 {
     harness.authenticate(who(Class::Operator));
   }
 }
 
 /// Feeds `input` to a new connection, as the operator, whose readers `script` sets.
-fn sent(options: Options, input: &str, script: impl FnOnce(&mut Harness)) -> Harness {
+pub fn sent(options: Options, input: &str, script: impl FnOnce(&mut Harness)) -> Harness {
   let mut harness = Harness::new(options);
   script(&mut harness);
   harness.feed(input.as_bytes());
@@ -119,7 +119,7 @@ fn of_uploads(harness: &Harness) -> Vec<Seen> {
 }
 
 /// How each upload ended that did, in order.
-fn ends(harness: &Harness) -> Vec<Result<(), UploadError>> {
+pub fn ends(harness: &Harness) -> Vec<Result<(), UploadError>> {
   let seen = harness.actions().iter();
   seen
     .filter_map(|seen| match seen {
@@ -129,7 +129,7 @@ fn ends(harness: &Harness) -> Vec<Result<(), UploadError>> {
     .collect()
 }
 
-fn starts(harness: &Harness) -> Vec<UploadId> {
+pub fn starts(harness: &Harness) -> Vec<UploadId> {
   let seen = harness.actions().iter();
   seen
     .filter_map(|seen| match seen {
@@ -139,12 +139,12 @@ fn starts(harness: &Harness) -> Vec<UploadId> {
     .collect()
 }
 
-fn reasons(harness: &Harness) -> Vec<EndReason> {
+pub fn reasons(harness: &Harness) -> Vec<EndReason> {
   harness.ended().iter().map(|(_, reason)| *reason).collect()
 }
 
 /// The answer whose one field is `value`.
-fn uploaded(value: &str) -> String {
+pub fn uploaded(value: &str) -> String {
   json(
     "200 OK",
     J,
@@ -153,12 +153,16 @@ fn uploaded(value: &str) -> String {
 }
 
 /// The answer whose one field failed with `error`.
-fn failed(error: UploadError) -> String {
+pub fn failed(error: UploadError) -> String {
+  json("200 OK", J, &failure(error))
+}
+
+/// The result of [`QUERY`] whose one field failed with `error`.
+pub fn failure(error: UploadError) -> String {
   let column = QUERY.find("upload").unwrap() + 1;
   let place = format!(r#""locations":[{{"line":1,"column":{column}}}],"path":["upload"]"#);
   let error = format!(r#"{{"message":"{error}",{place}}}"#);
-  let body = format!(r#"{{"errors":[{error}],"data":{{"upload":null}}}}"#);
-  json("200 OK", J, &body)
+  format!(r#"{{"errors":[{error}],"data":{{"upload":null}}}}"#)
 }
 
 /// Nothing began, and nothing was said of any upload.
@@ -222,7 +226,6 @@ fn a_file_for_two_paths_starts_twice() {
   let map = r#"{"0":["variables.a","variables.b"]}"#;
   let input = post(&body(TWO, map, &a_txt()));
   let mut harness = sent(Options::new(), &input, |harness| {
-    // The two go on at one pace.
     harness.reader(1, Reader::Each { octets: 2 });
   });
   let starts = starts(&harness);
@@ -327,11 +330,15 @@ fn a_form_over_its_limits() {
 }
 
 /// A POST of a form whose body comes in `chunks`, without the last one.
-fn chunked(chunks: &[&str]) -> String {
-  let mut out = request(
-    "POST /graphql",
-    &[FORM, GUARD, "Transfer-Encoding: chunked"],
-  );
+pub fn chunked(chunks: &[&str]) -> String {
+  chunked_with(chunks, &[])
+}
+
+/// The same, with `fields` beside those of every form.
+pub fn chunked_with(chunks: &[&str], fields: &[&str]) -> String {
+  let mut all = vec![FORM, GUARD, "Transfer-Encoding: chunked"];
+  all.extend(fields);
+  let mut out = request("POST /graphql", &all);
   for chunk in chunks {
     out += &format!("{:x}\r\n{chunk}\r\n", chunk.len());
   }
@@ -720,12 +727,11 @@ fn an_upload_never_read() {
 }
 
 #[test]
-fn a_reader_that_waits_holds_its_file() {
+fn a_late_reader_gets_its_file() {
   let input = post(&upload_of(&a_txt()));
   let mut harness = sent(Options::new(), &input, |harness| {
     harness.reader(0, Reader::After { ms: 60_000 });
   });
-  // Longer than a client has for its content: this side is what is waited for.
   harness.advance(59_999);
   assert_eq!(harness.take_output(), "");
   harness.advance(1);

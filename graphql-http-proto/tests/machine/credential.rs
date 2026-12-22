@@ -3,12 +3,12 @@
 use core::time::Duration;
 
 use graphql_http_proto::{
-  Challenge, DropReason, EndReason, Event, Expiry, Options, StaleKind, TransportState,
+  Challenge, DropReason, EndReason, Event, Expiry, Options, StaleKind, TransportState, UploadError,
 };
 
 use crate::{
   app::{Class, TestValue},
-  downloads,
+  downloads, forms,
   harness::{Ack, DownloadScript, Harness, Reads, Who, check, who, who_until},
   reply::{
     CLOSE, G, NO_BODY, SLOW, VARY, VARY_DOWNLOAD, asks_for, hello, json, post, post_head,
@@ -568,4 +568,27 @@ fn an_earlier_response_goes_with_it() {
   harness.tick();
   assert_eq!(harness.transport(), TransportState::Closed);
   assert!(harness.output().is_empty());
+}
+
+#[test]
+fn a_revoked_upload() {
+  let content = "x".repeat(100_000);
+  let file = forms::part("name=\"0\"", &[], &content);
+  let request = forms::operations(forms::QUERY, r#"{"f":null}"#);
+  let input = forms::post(&forms::body(&request, forms::MAP, &file));
+  let (first, rest) = input.split_at(input.find("xxx").unwrap());
+  let mut harness = Harness::new(Options::new());
+  harness.feed(first.as_bytes());
+  harness.authenticate(who(Class::Operator));
+  revoke(&mut harness);
+  assert_eq!(harness.raised(REVOKED), 1);
+  // As slow as a client may be, and not slower.
+  for second in rest.as_bytes().chunks(1_024).take(30) {
+    assert!(harness.ended().is_empty());
+    harness.feed(second);
+    harness.advance(1_000);
+  }
+  assert_eq!(forms::ends(&harness), [Err(UploadError::Truncated)]);
+  assert_eq!(reasons(&harness), [EndReason::Revoked]);
+  assert_eq!(harness.take_output(), forbidden());
 }

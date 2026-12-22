@@ -8,6 +8,7 @@ mod downloads;
 mod ends;
 mod socket;
 mod source;
+mod spools;
 mod uploads;
 
 use std::{collections::VecDeque, sync::Arc};
@@ -17,13 +18,13 @@ use graphql_http_proto::{
 };
 use graphql_proto::session::OpId;
 
-pub use ack::Ack;
-use ack::Rng;
+pub use ack::{Ack, Rng};
 pub use answers::{Seen, Who, who, who_until};
 use clock::{TestClock, millis};
 pub use downloads::{DownloadScript, Reads};
 pub use socket::{Frame, closes, done, failed, next, subscribe, tick, ws_frame, ws_text};
 pub use source::ticks;
+pub use spools::SpoolMode;
 pub use uploads::Reader;
 
 use crate::app::{Classes, TestApp, TestHandler};
@@ -53,6 +54,7 @@ pub struct Harness {
   demanded: VecDeque<OpId>,
   downloads: downloads::Downloads,
   uploads: uploads::Uploads,
+  spools: spools::Spools,
   handler: TestHandler,
 }
 
@@ -87,6 +89,7 @@ impl Harness {
       demanded: VecDeque::new(),
       downloads: downloads::Downloads::default(),
       uploads: uploads::Uploads::default(),
+      spools: spools::Spools::default(),
       handler: TestHandler::default(),
     };
     harness.assert_invariants();
@@ -114,6 +117,7 @@ impl Harness {
       self.seen.push(seen);
       self.downloads.take(&action);
       self.uploads.take(&action);
+      self.spools.take(&action);
       if let Action::Authenticate {
         input: input @ AuthInput::WsInit { .. },
         ..
@@ -144,7 +148,8 @@ impl Harness {
         polls += 1;
         assert!(polls < 10_000, "a poll never does what it is wanted for");
       }
-      if self.serve_source() || self.serve_download() || self.serve_upload() {
+      // Whatever became of the client, the application and the disk go on.
+      if self.serve_source() || self.serve_download() || self.serve_upload() || self.serve_spool() {
         continue;
       }
       if matches!(
