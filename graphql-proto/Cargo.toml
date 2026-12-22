@@ -99,10 +99,13 @@ zmij = { version = "1", default-features = false, optional = true }
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 
 [dev-dependencies]
-# The unit tests build a `Schema` from SDL, which is `smear-compiler/graphql`. A dev-dependency
-# rather than a feature: it must not reach a consumer's graph, and cargo unifies it only into
-# targets that need dev-dependencies, so `cargo tree -p graphql-proto` is unaffected.
+# The unit tests build a `Schema` from SDL, which is `smear-compiler/graphql`, and parse
+# `ExecutableDocument<Bytes>` for the owned executor's parity tests, which is
+# `smear-parser/bytes_1`. Dev-dependencies rather than features: neither reaches a consumer's
+# graph, and cargo unifies them only into targets that need dev-dependencies, so
+# `cargo tree -p graphql-proto` is unaffected.
 smear-compiler = { workspace = true, features = ["graphql"] }
+smear-parser = { workspace = true, features = ["graphql", "bytes_1"] }
 
 # `hold`'s controls: an owned holder's source text kept by each first-class backing, two of them
 # short enough to stay inside their own handle, where a move of the handle would move the bytes.
