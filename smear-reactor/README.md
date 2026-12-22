@@ -136,7 +136,8 @@ server.serve_tls(listener, Arc::new(config), stopped).await?;
 - Use `builder_with_provider`. `ServerConfig::builder` panics where both providers are compiled in
   and none is installed.
 - Offer `http/1.1` by ALPN, or nothing. A configuration that offers `h2` is refused.
-- Leave `max_early_data_size` at 0. Early data is not read here.
+- Leave `max_early_data_size` at 0. Early data is not read here, and a configuration that accepts it
+  is refused.
 - The handshake counts as the wait for the first request, and `idle_timeout` bounds it.
 - Under TLS a client's progress is seen by the record, 16,384 octets. With the defaults a client has
   to take two records in each window of 30 s, about 1,093 octets a second. A `rate_window` or a

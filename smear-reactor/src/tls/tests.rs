@@ -329,3 +329,12 @@ fn h2_is_refused() {
   let refused = check(&config).unwrap_err();
   assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
 }
+
+#[test]
+fn early_data_is_refused() {
+  let (mut config, _) = configs();
+  assert_eq!(config.max_early_data_size, 0);
+  config.max_early_data_size = 1;
+  let refused = check(&config).unwrap_err();
+  assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+}

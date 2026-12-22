@@ -60,11 +60,14 @@ fn compiled_in() -> CryptoProvider {
   rustls::crypto::ring::default_provider()
 }
 
-/// Refuses a configuration by which a client could choose a protocol that is not spoken here.
+/// Refuses a configuration by which a client could choose a protocol that is not spoken here, or
+/// send a request that is not read.
 ///
 /// # Errors
 ///
-/// [`InvalidInput`](io::ErrorKind::InvalidInput) where it offers `h2`.
+/// [`InvalidInput`](io::ErrorKind::InvalidInput) where it offers `h2`, and where it accepts early
+/// data: that comes by a way of its own, which nothing here reads, and a request in it would be
+/// lost without a word.
 pub(crate) fn check(config: &ServerConfig) -> io::Result<()> {
   if config
     .alpn_protocols
@@ -72,6 +75,10 @@ pub(crate) fn check(config: &ServerConfig) -> io::Result<()> {
     .any(|protocol| protocol == b"h2")
   {
     let error = "the TLS configuration offers `h2`, and this server speaks HTTP/1.1";
+    return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+  }
+  if config.max_early_data_size != 0 {
+    let error = "the TLS configuration accepts early data, which this server does not read";
     return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
   }
   Ok(())
