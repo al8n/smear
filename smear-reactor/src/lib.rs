@@ -20,8 +20,18 @@
   )
 )]
 
+// The loop needs a runtime to run on. Its one caller is the server, and until that is here the loop
+// is built for its tests alone.
+#[cfg(all(test, feature = "tokio"))]
+mod clock;
+#[cfg(all(test, feature = "tokio"))]
+mod conn;
 mod options;
 mod shutdown;
+#[cfg(all(test, feature = "tokio"))]
+mod tests;
+#[cfg(all(test, feature = "tokio"))]
+mod wire;
 
 pub use options::{Options, OptionsError, Resolved};
 pub use shutdown::{Shutdown, ShutdownTrigger, shutdown};
