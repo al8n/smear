@@ -1,22 +1,138 @@
 # smear-reactor
 
-The async driver for smear's GraphQL server machine, `graphql-http-proto`, over tokio or smol
-through `agnostic-net` and `agnostic-lite`. The machine does no I/O: it says what it wants, octets,
-a deadline or an action, and is told what happened. This crate joins it to a socket. It is not
-published (`publish = false`) until the owner decides to publish it.
+A GraphQL server over tokio or smol: queries and mutations over HTTP, subscriptions as event streams
+and over WebSockets. The protocols are `graphql-http-proto`'s, a state machine that does no I/O.
+This crate joins it to sockets, through `agnostic-net` and `agnostic-lite`. It is not published
+(`publish = false`) until the owner decides to publish it.
 
-What is here so far is the options, the signal that stops a server, and the loop of one connection,
-which no server calls yet.
+Files are not served yet: a download is answered 500, and a resolver has no way to the octets of an
+upload.
 
-## The loop
+## An application
 
-- The socket is served before anything else in a pass. The machine judges its deadlines at the time
-  of each call, so what a late loop finds in the socket is told first.
-- One poll resolves at most 128 fields, whatever an operation asks for.
-- An octet counts as written once it was flushed.
-- The socket closes when the transport is over, and the task ends when the machine is finished. A
-  mutation that has begun runs to its result although its client is gone, for a bounded time.
-- Who a request runs as is the application's answer. The driver carries it and builds none.
+An application implements `AsyncHandler`: who is asking, and what each field is. An answer is there
+at once or comes later, from a future of its own. `App` names its types, and `SchemaSet` holds its
+schema for each class of principal.
+
+```rust,ignore
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use agnostic_net::{TcpListener as _, tokio::TcpListener};
+use smear_reactor::{
+  Answer, AsyncHandler, AuthInput, Authorized, BoxFuture, Bytes, ConnectionId, Denial, FieldCx,
+  FieldError, FieldRequest, Options, Owned, RequestContext, Server, SourceAnswer, SourceField,
+  Ticket,
+  graphql_http_proto::{ClassConfig, SchemaSet},
+  shutdown,
+};
+
+// The application's own: its `App`, with its values, their space and its principal.
+use crate::shop::{Shop, ShopSpace, ShopValue, User, schema};
+
+struct Handler;
+
+impl AsyncHandler<Shop> for Handler {
+  fn begin(&self, _: &RequestContext<Shop>) -> (ShopSpace, ShopValue) {
+    (ShopSpace::new(), ShopValue::Root)
+  }
+
+  fn field(
+    &self,
+    cx: &mut FieldCx<'_, Bytes, ShopSpace, RequestContext<Shop>>,
+    field: &FieldRequest<'_, 'static, Bytes, ShopValue, Owned<Bytes>>,
+  ) -> Answer<ShopValue> {
+    let user = cx.context().principal().clone();
+    match field.name() {
+      "name" => Answer::Now(Ok(ShopValue::Text(user.name))),
+      "orders" => Answer::Later(Box::pin(async move { user.orders().await })),
+      _ => Answer::Now(Err(FieldError::new("unknown field"))),
+    }
+  }
+
+  fn source(
+    &self,
+    _: &mut FieldCx<'_, Bytes, ShopSpace, RequestContext<Shop>>,
+    _: &SourceField<'_, 'static, Bytes, ShopValue, Owned<Bytes>>,
+  ) -> SourceAnswer<ShopValue> {
+    SourceAnswer::Now(Err(FieldError::new("there are no subscriptions")))
+  }
+
+  fn authenticate(
+    &self,
+    _: ConnectionId,
+    _: Ticket,
+    _: SocketAddr,
+    input: AuthInput,
+  ) -> BoxFuture<'static, Result<Authorized<User>, Denial>> {
+    Box::pin(async move {
+      let principal = User::of(input).await.ok_or(Denial::Forbidden)?;
+      Ok(Authorized {
+        principal,
+        expires: None,
+      })
+    })
+  }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+  let mut schemas = SchemaSet::new();
+  User::set_class(schemas.insert(ClassConfig::new(Arc::new(schema()))));
+
+  let listener = TcpListener::bind("127.0.0.1:8080").await?;
+  let (trigger, stopped) = shutdown();
+  tokio::spawn(async move {
+    if tokio::signal::ctrl_c().await.is_ok() {
+      trigger.trigger(Duration::from_secs(10));
+    }
+  });
+  let server = Server::new(Options::new().resolve()?, Arc::new(schemas), Handler);
+  server.serve(listener, stopped).await?;
+  Ok(())
+}
+```
+
+An application that names `smear` beside this crate turns on `smear`'s `proto` and `bytes_1`
+features. The README of `graphql-http-proto` says why.
+
+## What it holds to
+
+- What a late loop finds in a socket is told to the machine before anything else, so a request that
+  came in time is not cut off.
+- One poll of a connection resolves at most 128 fields, whatever an operation asks for.
+- Whatever a connection started ends with it: its tasks, and its place under the limits.
+- A panic of the application costs one field, one stream or one connection, and never the server.
+- Who a request runs as is the application's answer. This crate carries it and builds none.
+
+## Limits
+
+| Option | Default |
+|---|---|
+| `with_max_connections` | 10,000 |
+| `with_max_connections_per_address` | 256 |
+| `with_max_refusing` | 64 |
+| `with_refusing_timeout` | 2 s |
+
+A client over the first two is answered 503, and one over the third is closed without an answer.
+`with_machine` takes the options of each connection, its timeouts and the sizes it reads.
+
+## For an operator
+
+- **Addresses.** Behind a proxy every client has the proxy's address, so raise
+  `max_connections_per_address` there. An IPv6 client is counted by the first 64 bits of its
+  address.
+- **Descriptors.** Raise the process's limit of descriptors above `max_connections`. When the limit
+  is reached the server accepts nothing until a connection ends. It tells the application so, with
+  `ServerEvent::AcceptFailed`, and tries again every second.
+- **Stopping.** `ShutdownTrigger::trigger` closes the listener at once and gives what runs a grace.
+  A trigger that is dropped stops nothing. A `serve` that is dropped closes the listener, and its
+  connections run on to their own ends.
+- **Execution has no deadline of its own.** A resolver that never answers holds its connection, and
+  its place under the limits, for as long as the client stays. Once the client has closed its side
+  alone, an operation over HTTP has `abandoned_timeout`, 30 s. Once the client is gone everything
+  ends but a mutation that has begun, which has `drain_timeout`, 30 s. A time longer than the clock
+  can count is no limit at all. Nothing bounds `authenticate`, whatever the client does: put a time
+  of your own around what it awaits.
 
 ## Features
 
