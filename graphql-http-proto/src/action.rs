@@ -33,6 +33,9 @@ pub enum EndReason {
   Expired,
   /// The transport failed and `handle_reset` tore down the connection.
   Reset,
+  /// The operation ran, and its result was not delivered: it is longer than `response_bytes_max`,
+  /// or it cannot be written.
+  Failed,
 }
 
 /// Failure terminating a multipart upload reader.

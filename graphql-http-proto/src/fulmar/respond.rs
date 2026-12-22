@@ -23,7 +23,7 @@ pub(crate) struct Fields<'a>(pub(crate) &'a [(&'a str, &'a [u8])]);
 
 /// Outbound response body framing plan.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "no response has a body yet")]
+#[allow(dead_code, reason = "every body written so far is counted")]
 pub(crate) enum Plan {
   Empty,
   Counted(u64),
@@ -104,7 +104,6 @@ fn encode_into_tx<T>(
 }
 
 /// Queues a 1xx interim response via `send_interim` (empty reason: `HTTP/1.1 100 \r\n\r\n`).
-#[allow(dead_code, reason = "nothing answers `Expect: 100-continue` yet")]
 pub(crate) fn interim(
   c: &mut H1,
   code: u16,
@@ -152,7 +151,6 @@ pub(crate) fn error_head(
 ///
 /// The octets go out between the prefix and the suffix of [`framing`], which are the bytes
 /// `send_body` writes around them. So they are copied once, into space that was never zeroed.
-#[allow(dead_code, reason = "no response has a body yet")]
 pub(crate) fn body(c: &mut H1, data: &[u8], tx: &mut TxQueue) -> Result<(), RespondError> {
   let n = u64::try_from(data.len())
     .map_err(|_| RespondError::InvalidState("response body length overflow"))?;
@@ -171,7 +169,6 @@ pub(crate) fn framing(c: &mut H1, n: u64, tx: &mut TxQueue) -> Result<Framing, R
 }
 
 /// Ends the response body via `finish_body` with no trailers.
-#[allow(dead_code, reason = "no response has a body yet")]
 pub(crate) fn finish(c: &mut H1, tx: &mut TxQueue) -> Result<(), RespondError> {
   encode_into_tx(tx, INITIAL_FINISH_CAP, |out| {
     c.finish_body(NO_TRAILERS, out).map(|written| (written, ()))

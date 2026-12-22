@@ -1,10 +1,11 @@
-//! What a final response states, and the one place that writes one without a body.
+//! What a final response states, and the one place that writes one.
 
-use std::vec::Vec;
+use std::{string::ToString, vec::Vec};
 
 use ::fulmar::proto::h1::SuggestedStatus;
 
 use crate::{
+  ResponseMedia,
   connection::transmit::TxQueue,
   fulmar::respond::{self, Fields, H1, Plan, RespondError},
   http::{date::imf_fixdate, origin::Cors, route::Route},
@@ -18,16 +19,20 @@ pub(crate) struct Status {
 }
 
 impl Status {
+  pub(crate) const OK: Self = Self::new(200, "OK");
   pub(crate) const NO_CONTENT: Self = Self::new(204, "No Content");
   pub(crate) const BAD_REQUEST: Self = Self::new(400, "Bad Request");
+  pub(crate) const UNAUTHORIZED: Self = Self::new(401, "Unauthorized");
   pub(crate) const FORBIDDEN: Self = Self::new(403, "Forbidden");
   pub(crate) const NOT_FOUND: Self = Self::new(404, "Not Found");
   pub(crate) const METHOD_NOT_ALLOWED: Self = Self::new(405, "Method Not Allowed");
   pub(crate) const NOT_ACCEPTABLE: Self = Self::new(406, "Not Acceptable");
+  pub(crate) const REQUEST_TIMEOUT: Self = Self::new(408, "Request Timeout");
   pub(crate) const CONTENT_TOO_LARGE: Self = Self::new(413, "Content Too Large");
   pub(crate) const UNSUPPORTED_MEDIA_TYPE: Self = Self::new(415, "Unsupported Media Type");
   pub(crate) const EXPECTATION_FAILED: Self = Self::new(417, "Expectation Failed");
-  pub(crate) const NOT_IMPLEMENTED: Self = Self::new(501, "Not Implemented");
+  pub(crate) const TOO_MANY_REQUESTS: Self = Self::new(429, "Too Many Requests");
+  pub(crate) const INTERNAL_SERVER_ERROR: Self = Self::new(500, "Internal Server Error");
   pub(crate) const SERVICE_UNAVAILABLE: Self = Self::new(503, "Service Unavailable");
 
   const fn new(code: u16, reason: &'static str) -> Self {
@@ -47,30 +52,125 @@ impl From<SuggestedStatus> for Status {
 
 /// One field of a response.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Field {
+pub(crate) struct Field<'a> {
   pub(crate) name: &'static str,
-  pub(crate) value: &'static str,
+  pub(crate) value: &'a [u8],
 }
 
 /// The fields of a response head, in written order.
 pub(crate) type FieldList<'f> = Vec<(&'f str, &'f [u8])>;
 
-/// The most fields a response states: `Date`, one of its own, its framing, `Vary`, five of CORS and
-/// `Connection`.
-const FIELDS_MAX: usize = 10;
+/// The most fields a response states: `Date`, one of its own, the type and the length of its body,
+/// `Vary`, five of CORS and `Connection`.
+const FIELDS_MAX: usize = 11;
 
-/// A final response without a body.
+/// What every final response to a request states, whatever it answers. Decided once, from the
+/// request's head.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Reply<'h> {
-  pub(crate) status: Status,
-  /// The field this answer states for itself, as a 405 states `Allow`.
-  pub(crate) field: Option<Field>,
+pub(crate) struct ReplyHead {
   /// See [`vary`]. `None` for a request that named no route.
   pub(crate) vary: Option<&'static str>,
   /// What the response tells the browser of an allowed origin.
-  pub(crate) cors: Option<Cors<'h>>,
+  pub(crate) cors: Option<Cors>,
+}
+
+/// The body of a response.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Body<'a> {
+  pub(crate) media: ResponseMedia,
+  pub(crate) octets: &'a [u8],
+}
+
+/// One final response, beside what its [`ReplyHead`] states.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Answer<'a> {
+  pub(crate) status: Status,
+  /// The field this answer states for itself, as a 405 states `Allow`.
+  pub(crate) field: Option<Field<'a>>,
+  pub(crate) body: Option<Body<'a>>,
   /// No request can follow this answer.
   pub(crate) close: bool,
+}
+
+impl Answer<'_> {
+  /// A response with a status and nothing else.
+  pub(crate) const fn bare(status: Status) -> Self {
+    Self {
+      status,
+      field: None,
+      body: None,
+      close: false,
+    }
+  }
+
+  /// The same, and no request can follow it.
+  pub(crate) const fn last(status: Status) -> Self {
+    Self {
+      status,
+      field: None,
+      body: None,
+      close: true,
+    }
+  }
+}
+
+/// What became of a request that was read whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Outcome {
+  /// The request is no GraphQL request.
+  NotWellFormed,
+  /// The request is one, and no operation of it runs over this transport.
+  Refused,
+  /// The operation ran, whether or not it met errors.
+  Result,
+  /// The request is a mutation, and a GET is safe (RFC 9110 §9.2.1).
+  MutationOverGet,
+  /// The server cannot answer: its result is too long or cannot be written, or it is misconfigured.
+  Unanswerable,
+}
+
+/// The status of an outcome, and what its body is written as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Cell {
+  pub(crate) status: Status,
+  pub(crate) field: Option<Field<'static>>,
+  /// `None` for a response without a body.
+  pub(crate) media: Option<ResponseMedia>,
+}
+
+/// The status and the media type of `outcome` for a client that is answered in `media`: the mapping
+/// of graphql-http 1.23.3 (`src/handler.ts`, and `src/audits/server.ts` for variables that do not
+/// coerce).
+pub(crate) const fn of_outcome(outcome: Outcome, media: ResponseMedia) -> Cell {
+  let (status, field, media) = match outcome {
+    Outcome::NotWellFormed => (Status::BAD_REQUEST, None, Some(ResponseMedia::Json)),
+    Outcome::Refused => match media {
+      ResponseMedia::GraphqlResponseJson => (Status::BAD_REQUEST, None, Some(media)),
+      ResponseMedia::Json => (Status::OK, None, Some(media)),
+    },
+    Outcome::Result => (Status::OK, None, Some(media)),
+    Outcome::MutationOverGet => (
+      Status::METHOD_NOT_ALLOWED,
+      Some(Field {
+        name: "Allow",
+        value: b"POST",
+      }),
+      Some(ResponseMedia::Json),
+    ),
+    Outcome::Unanswerable => (Status::INTERNAL_SERVER_ERROR, None, None),
+  };
+  Cell {
+    status,
+    field,
+    media,
+  }
+}
+
+const fn content_type(media: ResponseMedia) -> &'static [u8] {
+  match media {
+    ResponseMedia::Json => b"application/json; charset=utf-8",
+    ResponseMedia::GraphqlResponseJson => b"application/graphql-response+json; charset=utf-8",
+  }
 }
 
 /// What the response of a route depends on (RFC 9110 §12.5.5). A cache that holds a response for
@@ -85,48 +185,67 @@ pub(crate) const fn vary(route: Route, preflight: bool) -> &'static str {
   }
 }
 
-/// Writes `reply` as the final response of the exchange in flight, which states `close` when the
+/// Writes `answer` as the final response of the exchange in flight, which states `close` when the
 /// connection carries no request after it.
 ///
-/// Every final response states its fields in this order: `Date`; the reply's own field;
+/// Every final response states its fields in this order: `Date`; the answer's own field;
 /// `Content-Type` and `Cache-Control`, when it has a body; its framing; `Vary`; the
 /// `Access-Control-*` fields; `Connection`.
 pub(crate) fn write(
   h1: &mut H1,
-  reply: &Reply<'_>,
+  head: &ReplyHead,
+  answer: &Answer<'_>,
   close: bool,
   unix: i64,
   tx: &mut TxQueue,
 ) -> Result<(), RespondError> {
   let date = imf_fixdate(unix);
+  let octets: &[u8] = match answer.body {
+    Some(body) => body.octets,
+    None => &[],
+  };
+  let length = octets.len().to_string();
   let mut fields: FieldList<'_> = Vec::with_capacity(FIELDS_MAX);
   if let Some(date) = &date {
     fields.push(("Date", date.as_slice()));
   }
-  if let Some(field) = &reply.field {
-    fields.push((field.name, field.value.as_bytes()));
+  if let Some(field) = answer.field {
+    fields.push((field.name, field.value));
+  }
+  if let Some(body) = answer.body {
+    fields.push(("Content-Type", content_type(body.media)));
   }
   // RFC 9110 §8.6: a 204 states no length.
-  if reply.status != Status::NO_CONTENT {
-    fields.push(("Content-Length", b"0"));
+  if answer.status != Status::NO_CONTENT {
+    fields.push(("Content-Length", length.as_bytes()));
   }
-  if let Some(vary) = reply.vary {
+  if let Some(vary) = head.vary {
     fields.push(("Vary", vary.as_bytes()));
   }
-  if let Some(cors) = &reply.cors {
+  if let Some(cors) = &head.cors {
     cors.write(&mut fields);
   }
   if close {
     fields.push(("Connection", b"close"));
   }
+  let plan = if answer.body.is_some() {
+    Plan::Counted(u64::try_from(octets.len()).unwrap_or(u64::MAX))
+  } else {
+    Plan::Empty
+  };
   respond::head(
     h1,
-    reply.status.code,
-    reply.status.reason.as_bytes(),
+    answer.status.code,
+    answer.status.reason.as_bytes(),
     &Fields(&fields),
-    Plan::Empty,
+    plan,
     tx,
-  )
+  )?;
+  if answer.body.is_some() {
+    respond::body(h1, octets, tx)?;
+    respond::finish(h1, tx)?;
+  }
+  Ok(())
 }
 
 /// Answers a request that could not be read. h1-proto adds `Connection: close`, and refuses one
@@ -151,3 +270,6 @@ pub(crate) fn write_violation(
     tx,
   )
 }
+
+#[cfg(all(test, feature = "std"))]
+mod tests;

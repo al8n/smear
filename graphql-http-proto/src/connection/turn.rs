@@ -57,8 +57,12 @@ impl<A: App> Connection<A> {
   }
 
   /// Moves everything that can move, then sets the timers by where that left the connection.
-  fn settle(&mut self) {
+  ///
+  /// [`turn`](Self::turn) calls it, and [`poll_resolve`](Self::poll_resolve) once more after its
+  /// own work. Nothing else does.
+  pub(super) fn settle(&mut self) {
     self.pump();
+    self.forward();
     self.keep_timers();
   }
 

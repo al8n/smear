@@ -5,15 +5,16 @@
 //! timers. What the connection reads and answers is [`crate::http`]'s.
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, vec::Vec};
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-use graphql_proto::session::SessionLimits;
+use graphql_proto::session::{FieldError, OpId, ResolveToken, SessionLimits, SourceEnd};
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use crate::{
-  Action, App, Event, Instant, Now, Options, SchemaSet, StaleKind,
-  binding::Ops,
+  Action, App, Authorized, Denial, EndReason, Event, Handler, Instant, Now, Options, SchemaSet,
+  StaleKind, Ticket,
+  binding::{AuthRefused, Ops, authenticated},
   connection::{
     input::InputBuffer,
     timers::{Clock, Timers},
@@ -21,7 +22,7 @@ use crate::{
     turn::Faults,
   },
   fulmar::{build::Protos, respond::RespondError},
-  http::{Http, Rest},
+  http::{Http, Rest, encode::Scratch, op::Note},
 };
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
@@ -83,7 +84,8 @@ impl TransportState {
 /// The driver owns the socket and the clock. It reports what happened through the `handle_*`
 /// calls, and after each of them it does what the connection then asks for:
 ///
-/// 1. take every [`poll_action`](Self::poll_action) and [`poll_event`](Self::poll_event);
+/// 1. call [`poll_resolve`](Self::poll_resolve) while [`wants_poll`](Self::wants_poll) says so, and
+///    take every [`poll_action`](Self::poll_action) and [`poll_event`](Self::poll_event);
 /// 2. write what [`transmit`](Self::transmit) lends, and report it with
 ///    [`handle_transmitted`](Self::handle_transmitted) or [`handle_spliced`](Self::handle_spliced);
 /// 3. follow [`transport`](Self::transport);
@@ -95,8 +97,15 @@ impl TransportState {
 /// is refused, changes nothing and raises [`Event::Stale`] with [`StaleKind::Contract`]. With the
 /// `assert-contracts` feature it panics instead.
 ///
-/// So far the connection answers what a request's head alone decides. A request it would run is
-/// answered `501 Not Implemented`.
+/// # What it asks of the application
+///
+/// Each request is a question first: [`Action::Authenticate`] asks who sent it, and none of its
+/// content is read before [`handle_authenticated`](Self::handle_authenticated) answers. Its
+/// operation then runs under that principal, through the [`Handler`] that `poll_resolve` is given,
+/// and [`Action::OpEnded`] says when and why it ended.
+///
+/// An answer that comes too late is ignored, and raises [`Event::Stale`]. A [`ResolveToken`] or an
+/// [`OpId`] of another connection panics, in every build.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub struct Connection<A: App> {
   pub(crate) options: Arc<Options>,
@@ -115,10 +124,13 @@ pub struct Connection<A: App> {
   pub(crate) tx: TxQueue,
   timers: Timers,
   level: TransportState,
-  pub(crate) http: Http,
-  #[allow(dead_code, reason = "read once a request is handed to the application")]
-  ops: Ops<A>,
-  actions: VecDeque<Action<A>>,
+  pub(crate) http: Http<A>,
+  pub(crate) ops: Ops<A>,
+  /// Why each operation ended whose end the session has not said yet. Empty between two calls.
+  pub(crate) notes: Vec<Note>,
+  /// Where a result is written before any of it is queued.
+  pub(crate) scratch: Scratch,
+  pub(crate) actions: VecDeque<Action<A>>,
   pub(crate) events: VecDeque<Event>,
   #[cfg(feature = "assert-contracts")]
   pub(crate) records: invariants::Records,
@@ -154,6 +166,8 @@ impl<A: App> Connection<A> {
       http: Http::new(protos.h1()),
       protos,
       ops,
+      notes: Vec::new(),
+      scratch: Scratch::new(options.response_bytes_max()),
       actions: VecDeque::new(),
       events: VecDeque::new(),
       #[cfg(feature = "assert-contracts")]
@@ -236,6 +250,100 @@ impl<A: App> Connection<A> {
     self.turn(now, |_| {});
   }
 
+  /// Takes the application's answer to [`Action::Authenticate`]: who sent the request, or why it is
+  /// refused.
+  ///
+  /// `ticket` is the one the action carried. An answer to a question that is not open, whether it
+  /// was answered or its exchange has ended, changes nothing and raises [`Event::Stale`] with
+  /// [`StaleKind::Ticket`].
+  pub fn handle_authenticated(
+    &mut self,
+    now: Now,
+    ticket: Ticket,
+    answer: Result<Authorized<A::Principal>, Denial>,
+  ) {
+    self.turn(now, |connection| {
+      let now = connection.clock.now();
+      let Some(pending) = connection.take_question() else {
+        connection.stale_answer(None);
+        return;
+      };
+      match authenticated(pending, ticket, answer, now) {
+        Ok(who) => connection.authorize(who),
+        Err(AuthRefused::Denied(denial)) => connection.deny(&denial, EndReason::Closed, false),
+        Err(AuthRefused::Stale(pending)) => connection.stale_answer(Some(pending)),
+      }
+    });
+  }
+
+  /// Runs what is ready: opens an operation whose request was read, lends `handler` at most
+  /// `budget` fields to resolve, and queues the results that are complete.
+  ///
+  /// Returns how many fields it lent. When that is `budget` there may be more.
+  pub fn poll_resolve<H: Handler<A>>(&mut self, now: Now, handler: &mut H, budget: usize) -> usize {
+    self.turn(now, |_| {});
+    let mut lent = 0;
+    if self.is_reading() {
+      self.open_ready(handler);
+      lent = self.ops.poll_resolve(handler, budget);
+      self.take_outputs();
+    }
+    self.settle();
+    lent
+  }
+
+  /// Whether [`poll_resolve`](Self::poll_resolve) has something to do. While it has not, only a
+  /// `handle_*` call can change that.
+  pub fn wants_poll(&self) -> bool {
+    let answers = self.has_ready_operation() || self.ops.has_ready_output();
+    self.is_reading() && (self.ops.has_ready_work() || (self.tx.under_high_water() && answers))
+  }
+
+  /// Takes the value of a field that the handler deferred.
+  pub fn handle_resolved(&mut self, now: Now, token: ResolveToken, value: A::Value) {
+    self.turn(now, |connection| {
+      connection.check_running(token.op());
+      connection.ops.handle_resolved(token, value);
+    });
+  }
+
+  /// Takes the error of a field that the handler deferred.
+  pub fn handle_field_error(&mut self, now: Now, token: ResolveToken, error: FieldError<A::Value>) {
+    self.turn(now, |connection| {
+      connection.check_running(token.op());
+      connection.ops.handle_field_error(token, error);
+    });
+  }
+
+  /// Takes the outcome of opening a subscription's source that the handler deferred.
+  pub fn handle_source_opened(
+    &mut self,
+    now: Now,
+    op: OpId,
+    result: Result<(), FieldError<A::Value>>,
+  ) {
+    self.turn(now, |connection| {
+      connection.check_running(op);
+      connection.ops.handle_source_opened(op, result);
+    });
+  }
+
+  /// Takes one event of a subscription's source.
+  pub fn handle_source_event(&mut self, now: Now, op: OpId, value: A::Value) {
+    self.turn(now, |connection| {
+      connection.check_running(op);
+      connection.ops.handle_source_event(op, value);
+    });
+  }
+
+  /// Takes the end of a subscription's source.
+  pub fn handle_source_ended(&mut self, now: Now, op: OpId, end: SourceEnd<A::Value>) {
+    self.turn(now, |connection| {
+      connection.check_running(op);
+      connection.ops.handle_source_ended(op, end);
+    });
+  }
+
   /// What to write next.
   pub fn transmit(&self) -> Transmit<'_> {
     self.tx.head()
@@ -266,6 +374,11 @@ impl<A: App> Connection<A> {
     self.level
   }
 
+  /// Whether the connection still reads requests and answers them.
+  pub(crate) fn is_reading(&self) -> bool {
+    matches!(self.level, TransportState::Open | TransportState::Draining)
+  }
+
   /// Moves the level forward to `level`. One that is not further leaves it where it is.
   pub(crate) fn raise(&mut self, level: TransportState) {
     if level.rank() > self.level.rank() {
@@ -275,8 +388,9 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// Ends the connection and writes nothing more.
+  /// Ends the connection and writes nothing more. An operation that runs ends with it.
   pub(crate) fn cut(&mut self) {
+    self.leave(EndReason::Closed);
     self.tx.clear();
     self.input.clear();
     self.http.end();
