@@ -331,8 +331,8 @@ fn action_variants_and_supporting_enums_behave_as_specified() {
     },
     Action::UploadStart {
       upload,
-      filename: Some(Box::from(&b"a.txt"[..])),
-      content_type: UploadContentType::Readable(Box::from(&b"text/plain"[..])),
+      filename: Some(Bytes::from_static(b"a.txt")),
+      content_type: UploadContentType::Readable(Bytes::from_static(b"text/plain")),
     },
     Action::UploadData {
       upload,
@@ -411,7 +411,7 @@ fn action_variants_and_supporting_enums_behave_as_specified() {
   assert_ne!(DownloadMethod::Get, DownloadMethod::Head);
   assert_ne!(
     UploadContentType::Absent,
-    UploadContentType::Unreadable(Box::from(&b"jpeg"[..]))
+    UploadContentType::Unreadable(Bytes::from_static(b"jpeg"))
   );
   for reason in [
     EndReason::Complete,

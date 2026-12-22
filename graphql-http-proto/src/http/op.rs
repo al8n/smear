@@ -20,6 +20,7 @@ use crate::{
     exchange::{Running, Stage},
     negotiate::Media,
     status::{Answer, Body, Outcome, of_outcome},
+    upload::Out,
   },
   request::Decoded,
 };
@@ -158,12 +159,27 @@ impl<A: App> Connection<A> {
     };
     let op = prepared.op();
     let now = self.clock.now();
-    let refusal = match self.ops.open(now, prepared, handler, &mut self.events) {
+    let opened = self.ops.open(now, prepared, handler, &mut self.events);
+    // Every other answer comes after `Handler::begin`, which gives the application the uploads.
+    let has_begun = !matches!(
+      opened,
+      Err(OpenRefused::Expired | OpenRefused::BySession(OpenRefusal::NotReserved))
+    );
+    if let (true, Some(form)) = (has_begun, exchange.form_mut()) {
+      form.give_ids();
+    }
+    let refusal = match opened {
       Ok(kind) => {
         exchange.stage = Stage::Running {
           bound,
           run: Running { op, kind, source },
         };
+        if let Some(form) = exchange.form_mut() {
+          form.open(&mut Out {
+            actions: &mut self.actions,
+            events: &mut self.events,
+          });
+        }
         if matches!(exchange.asks.media(), Media::EventStream { .. }) {
           self.open_stream();
         }
@@ -367,7 +383,11 @@ impl<A: App> Connection<A> {
   ///
   /// A download reports here that its exchange is done, whether it ended or was cut, since its head
   /// went out long before.
+  ///
+  /// The uploads of a form end here too. Its side stays, and what it has not read of the body: the
+  /// answer asks for that, and then [`drop_content`](Self::drop_content) ends it.
   pub(crate) fn leave(&mut self, why: EndReason) {
+    self.end_uploads();
     let Some(exchange) = self.phase.exchange_mut() else {
       return;
     };
@@ -414,6 +434,7 @@ impl<A: App> Connection<A> {
       self.leave(why);
       return;
     };
+    self.end_uploads();
     // The time it was given stands, though its client is gone before that is over.
     self.outlive(std::vec![op], given.unwrap_or(fresh));
   }

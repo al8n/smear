@@ -5,7 +5,7 @@
 //! timers. What the connection reads and answers is [`crate::http`]'s.
 
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-use core::time::Duration;
+use core::{num::NonZeroU32, time::Duration};
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use std::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
@@ -17,7 +17,7 @@ use graphql_proto::session::{FieldError, OpId, ResolveToken, SessionLimits, Sour
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use crate::{
   Action, App, Authorized, Denial, DownloadError, EndReason, Event, ExchangeId, Handler, Instant,
-  Now, Options, Representation, SchemaSet, StaleKind, Ticket,
+  Now, Options, Representation, SchemaSet, StaleKind, Ticket, UploadId,
   binding::{AuthRefused, Ops, authenticated},
   connection::{
     input::InputBuffer,
@@ -123,6 +123,12 @@ impl TransportState {
 /// A request can turn the connection into a WebSocket that speaks graphql-transport-ws. It is asked
 /// about once, when the client's `connection_init` arrives, and all its operations run under that
 /// one principal.
+///
+/// A request can come as a multipart form with files. Its operation starts before they have come,
+/// and each `null` that the form maps is an [`UploadId`]. [`Action::UploadStart`],
+/// [`Action::UploadData`] and [`Action::UploadEnd`] say what comes of one, as far as its reader
+/// asks with [`handle_upload_demand`](Self::handle_upload_demand). A file waits for its reader, and
+/// what stands behind it in the form waits too.
 ///
 /// Under the [`Options`]' download prefix it serves files: [`Action::OpenDownload`] asks for one
 /// once its request is authenticated, and [`Action::ReadDownload`] for its octets.
@@ -461,6 +467,28 @@ impl<A: App> Connection<A> {
       connection.withdraw_demand(op);
       connection.ops.handle_source_ended(op, end);
     });
+  }
+
+  /// Takes the demand of the reader of `upload` for `credit` more octets.
+  ///
+  /// Demands add up, to at most `upload_credit_max`. The octets come in [`Action::UploadData`] as
+  /// they arrive, and at most 73 more than were asked for: that many can look like the end of a
+  /// file until the octet behind them comes. A file that two readers have goes on at the pace of
+  /// the one that asks for less.
+  ///
+  /// A demand can come before the file does. After the end of the upload it changes nothing, and
+  /// once the request is over it raises [`Event::Stale`] with [`StaleKind::Upload`].
+  pub fn handle_upload_demand(&mut self, now: Now, upload: UploadId, credit: NonZeroU32) {
+    self.turn(now, |connection| connection.upload_demanded(upload, credit));
+  }
+
+  /// Reports that the reader of `upload` lets go of it: nothing more is said of it, its end
+  /// included. A file that nobody reads any more is dropped as it comes.
+  ///
+  /// After the end of the upload it changes nothing, and once the request is over it raises
+  /// [`Event::Stale`] with [`StaleKind::Upload`].
+  pub fn handle_upload_released(&mut self, now: Now, upload: UploadId) {
+    self.turn(now, |connection| connection.upload_released(upload));
   }
 
   /// Takes the answer to [`Action::OpenDownload`]: what the application opened for `exchange`, or

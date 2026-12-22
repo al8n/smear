@@ -20,6 +20,9 @@ pub enum LimitKind {
   RequestRate,
   /// The client read slower than `min_response_rate` over one `rate_window`.
   ResponseRate,
+  /// A multipart form has more than one part for a file of its `map`. The first is read, and the
+  /// others are dropped.
+  DuplicatePart,
 }
 
 /// Which kind of stale identifier or contract violation raised [`Event::Stale`].
@@ -36,6 +39,8 @@ pub enum StaleKind {
   Operation,
   /// An answer names a download that is over.
   Download,
+  /// A reader's report names an upload whose request is over.
+  Upload,
 }
 
 /// Why a reserved or prepared operation was dropped before reaching `Handler::begin`.

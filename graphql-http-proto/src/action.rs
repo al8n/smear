@@ -233,16 +233,20 @@ impl fmt::Debug for AuthInput {
   }
 }
 
-/// The `Content-Type` header state of a multipart upload part, preserving raw bytes as sent.
+/// What the part of an upload states as its `Content-Type`, untrusted.
+///
+/// Cloning is cheap: the clones share one buffer.
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum UploadContentType {
   /// The part carried no `Content-Type` header.
   Absent,
-  /// The part carried a syntactically valid `Content-Type` header value.
-  Readable(Box<[u8]>),
-  /// The part carried a `Content-Type` header value that failed media-type parsing.
-  Unreadable(Box<[u8]>),
+  /// The part stated a media type (RFC 2045 §5.1). It is spelled again: `type/subtype`, and then
+  /// `; name=value` for each parameter, whose value stands as it was sent. Comments and white space
+  /// between those are gone.
+  Readable(Bytes),
+  /// The part stated something that is no media type. These are the octets as sent.
+  Unreadable(Bytes),
 }
 
 /// Download representation metadata returned by the application in answer to
@@ -315,13 +319,14 @@ pub enum Action<A: App> {
   /// [`Action::UploadReplay`], or [`Action::UploadEnd`].
   ///
   /// Emitted once per [`UploadId`] whose part head was read; omitted for an upload whose part
-  /// never arrived.
+  /// never arrived, or whose operation was refused.
   UploadStart {
     /// The upload value receiving its part metadata.
     upload: UploadId,
-    /// Decoded `filename` parameter from `Content-Disposition`, if present (untrusted).
-    filename: Option<Box<[u8]>>,
-    /// The part's `Content-Type` header state.
+    /// Decoded `filename`, if present (untrusted). One buffer for each part: the uploads of a part
+    /// that is mapped to several paths share it.
+    filename: Option<Bytes>,
+    /// What the part states as its `Content-Type`.
     content_type: UploadContentType,
   },
   /// Deliver live upload bytes within the reader's granted credit.
