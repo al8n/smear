@@ -51,8 +51,8 @@ pub fn conclude<V: Visitor + ?Sized>(model: Model, limits: &Limits, rules: &mut 
 /// test reads.
 pub const RULES: &[(&str, &[Code])] = Rules::TABLE;
 
-/// How many members, type occurrences, values and applications `model` holds: the lengths of the
-/// four tables whose ids the public model answers no whole range of, for the tests that check a
+/// How many members, type occurrences, values, applications and types `model` holds: the lengths of
+/// the five tables whose ids the public model answers no whole range of, for the tests that check a
 /// walk reaches every row of each.
 pub fn counts(model: &Model) -> Counts {
   model.counts()

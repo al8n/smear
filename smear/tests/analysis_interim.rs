@@ -1,9 +1,9 @@
-//! A typed form, a field's default, a definition's, and a union member that is a list or written
-//! with `!`, before the analyzer gives each its meaning: lowering reports each as an item of a
-//! kind it does not know, once for a file and at the form. A value form it lowers as one refused
-//! node, of which coercion says nothing, and a default or such a member it lowers not at all. A
-//! typed form is one node whatever it holds. A custom scalar keeps a list with one inside it whole,
-//! and the list's refused node is never read.
+//! A typed form, a definition's default, and a union member that is a list or written with `!`,
+//! before the analyzer gives each its meaning: lowering reports each as an item of a kind it does
+//! not know, once for a file and at the form. A value form it lowers as one refused node, of which
+//! coercion says nothing, and a default or such a member it lowers not at all. A typed form is one
+//! node whatever it holds. A custom scalar keeps a list with one inside it whole, and the list's
+//! refused node is never read.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
@@ -161,31 +161,6 @@ fn a_typed_form_in_a_list_keeps_the_count() {
   }
 }
 
-/// A field's default is one `unknown-item` at the default, from its `=` to its value's end, and
-/// nothing else, and a second one in the file adds no report.
-#[test]
-fn a_fields_default_is_an_unknown_item_and_nothing_more() {
-  for text in [
-    "type T { f: Int = 1 }\n",
-    "type T { f: Int = 1 g: Int = 2 }\n",
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(16, 19))
-      )],
-      "{text:?}"
-    );
-    assert!(
-      !analysis.is_ok(),
-      "{text:?}: a reported default is an error"
-    );
-  }
-}
-
 /// The default a scalar, an enum, an interface or a union writes at its end is one `unknown-item`
 /// at the default, from its `=` to its value's end, and nothing else.
 #[test]
@@ -252,8 +227,8 @@ fn a_list_or_non_null_union_member_is_an_unknown_item() {
 #[test]
 fn a_form_lowering_never_reaches_is_still_reported() {
   for (text, at) in [
-    ("extend type Missing { f: Int = 1 }\n", (29, 32)),
-    ("extend interface Missing { f: Int = 1 }\n", (34, 37)),
+    ("extend type Missing { f: Int = u8(1) }\n", (31, 36)),
+    ("extend interface Missing { f: Int = u8(1) }\n", (36, 41)),
     ("extend union Missing = [A]\n", (23, 26)),
     ("extend input Missing { a: u8 = u8(1) }\n", (31, 36)),
     (
@@ -290,8 +265,8 @@ fn both_layers_agree() {
     "input P { x: u8 }\ninput I { p: P = P { x: 1 } }\n",
     "input I { u: u8 = u8(1) }\n",
     "input L { xs: [u8] = [1, u8(2), 3] }\n",
-    "type T { f: Int = 1 }\n",
-    "type T { f: Int = 1 g: Int = 2 }\n",
+    "type T { f: Int = u8(1) }\n",
+    "type T { f: Int = u8(1) g: Int = u8(2) }\n",
     "scalar S = 0\n",
     "enum E { A B } = A\n",
     "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
@@ -299,8 +274,8 @@ fn both_layers_agree() {
     "union U = [A] | B\ntype A { a: Int }\ntype B { b: Int }\n",
     "union U = A! | B\ntype A { a: Int }\ntype B { b: Int }\n",
     "union U = [A] | B!\ntype A { a: Int }\ntype B { b: Int }\n",
-    "extend type Missing { f: Int = 1 }\n",
-    "extend interface Missing { f: Int = 1 }\n",
+    "extend type Missing { f: Int = u8(1) }\n",
+    "extend interface Missing { f: Int = u8(1) }\n",
     "extend union Missing = [A]\n",
     "extend input Missing { a: u8 = u8(1) }\n",
     "type Q { a: Int }\nschema { query: Q }\nschema @d(x: u8(1)) { query: Q }\n",

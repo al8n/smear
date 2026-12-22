@@ -446,6 +446,7 @@ fn must_reach(analysis: &Analysis, packages: Packages) -> Reach {
     type_exprs,
     values,
     applications,
+    ..
   } = test_support::counts(model);
 
   let entered: Vec<bool> = model
@@ -672,6 +673,7 @@ fn census(analysis: &Analysis, what: &str) {
         type_exprs,
         values,
         applications,
+        ..
       } = test_support::counts(model);
       for (wanted, count, kind) in [
         (&expected.packages, model.packages().len(), "package"),
