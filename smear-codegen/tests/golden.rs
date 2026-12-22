@@ -52,8 +52,28 @@ fn case(name: &str, options: CodegenOptions, check: impl FnOnce(&syn::File)) {
 
   let parsed = syn::parse_file(file).expect("the output parses");
   check(&parsed);
+  laid_out_over_lines(name, file);
   if let Err(report) = golden::check(&cases().join(format!("{name}.rs")), file) {
     panic!("{report}");
+  }
+}
+
+/// The most characters a line of a golden may hold. The widest is one type with nowhere to break.
+const WIDEST: usize = 300;
+
+/// Asserts that no item of `file`, the output of the case `name`, is written on one long line: a
+/// line that begins an `impl` closes no braces but empty ones, and none passes [`WIDEST`].
+fn laid_out_over_lines(name: &str, file: &str) {
+  for (number, line) in (1..).zip(file.lines()) {
+    let width = line.chars().count();
+    assert!(
+      width <= WIDEST,
+      "line {number} of the case `{name}` holds {width} characters: {line}"
+    );
+    assert!(
+      !line.trim_start().starts_with("impl") || !line.replace("{}", "").contains('}'),
+      "line {number} of the case `{name}` holds a whole `impl`: {line}"
+    );
   }
 }
 
