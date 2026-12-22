@@ -28,6 +28,9 @@ A run takes a plan, which skips definitions, leaves fields out, and holds a defi
 Rust type. A package whose Rust items another crate holds is stated in the options, and its items are
 then named at their path and not written.
 
+Plugins run beside the one generator that decides the layout: each reads the items the file holds,
+and adds items of its own.
+
 ## Absent, null and a value
 
 A nullable input field is an `Option`, which holds an absent field and a written null alike. With

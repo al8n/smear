@@ -2,12 +2,13 @@
 //! it takes at most about twice the steps. A shape found to grow faster is a new row.
 
 use smear_compiler::graphqlx::{
-  Analysis, Layout, Limits, Options, Package, SourceFile, Tier, analyze as analyze_packages, schema,
+  Analysis, Def, Layout, Limits, Options, Package, SourceFile, Tier, analyze as analyze_packages,
+  schema,
 };
 use tokora::diagnostic::Diagnose;
 
 use crate::{
-  Base, CodegenOptions, DiagnosticKind, Output, Plan,
+  Base, CodegenOptions, DiagnosticKind, Items, Output, Plan, Plugin, PluginCx,
   steps::counted,
   test_support::{analyze, analyze_with_base, generate, run_with, stating},
   types::size::MAX_TYPES,
@@ -291,6 +292,32 @@ fn a_plan_takes_steps_by_what_it_leaves_out() {
     }
     let base = Base::new(stating(&[]));
     let (output, steps) = counted(|| run_with(&base, plan, &[], &analysis));
+    assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+    steps
+  });
+}
+
+#[test]
+fn a_plugin_takes_steps_by_the_fields_it_reads() {
+  /// Reads each field of each object.
+  struct Reads;
+  impl Plugin for Reads {
+    fn name(&self) -> &str {
+      "reads"
+    }
+    fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+      if let Some(item) = cx.item(def.id()) {
+        assert!(item.fields().all(|field| field.member().is_some()));
+      }
+      Items::new()
+    }
+  }
+  at_most_twice(|n| {
+    let analysis = one(&each(n, |i| {
+      format!("type T{i} {{ a: Int  b: Int  c: Int  d: Int }}")
+    }));
+    let base = Base::new(stating(&[]));
+    let (output, steps) = counted(|| run_with(&base, Plan::new(&analysis), &[&Reads], &analysis));
     assert!(output.file().is_some(), "{:#?}", output.diagnostics());
     steps
   });

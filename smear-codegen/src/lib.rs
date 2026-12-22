@@ -47,6 +47,14 @@
 //! let output = generate_run(Run::new(&owner).with_plan(plan), &analysis, &texts);
 //! ```
 //!
+//! # Plugins
+//!
+//! A run has one layout owner, its [`Generator`]. Any number of [`Plugin`]s run beside it, and only
+//! add: each reads the struct or the enum that the file holds for every definition, with its final
+//! types, and returns items of its own. [`Plugin`]'s docs hold an example. A name that two of them
+//! give is `smear::codegen::name-collision` at the definition, and each report about a plugin's item
+//! names the plugin.
+//!
 //! # Items in another crate
 //!
 //! [`CodegenOptions::with_extern_packages`] states the packages whose items one crate holds for

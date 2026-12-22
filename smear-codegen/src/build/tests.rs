@@ -4,9 +4,10 @@ use std::{
 };
 
 use smear_compiler::graphqlx::{
-  Diagnostic, Layout, Limits, Model, Namespace, Options, Package, SourceFile, SourceId, Tier,
-  schema,
+  Def, DefKind, Diagnostic, Layout, Limits, Model, Namespace, Options, Package, SourceFile,
+  SourceId, Tier, schema,
 };
+use syn::parse_quote;
 use tokora::{
   SimpleSpan,
   diagnostic::{Code, Location, Severity},
@@ -14,7 +15,7 @@ use tokora::{
 
 use super::*;
 use crate::{
-  Base, BaseForm, BaseNames, CodegenOptions, DiagnosticKind,
+  Base, BaseForm, BaseNames, CodegenOptions, DiagnosticKind, Item, Items, PluginCx,
   base::{Place, RustAttrs},
   test_support::begin,
 };
@@ -1431,4 +1432,41 @@ fn a_failed_build_renders_each_diagnostic_once() {
   let errors = text.matches("\nerror[").count() + usize::from(text.starts_with("error["));
   assert!(warnings > 0 && errors > 0, "{text}");
   assert_eq!(rendered, warnings + errors, "{text}");
+}
+
+#[test]
+fn the_build_runs_its_plugins() {
+  /// Adds a unit struct beside each object.
+  struct Columns;
+  impl Plugin for Columns {
+    fn name(&self) -> &str {
+      "columns"
+    }
+    fn items(&self, _cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+      if def.kind() != DefKind::Object {
+        return Items::new();
+      }
+      let name = quote::format_ident!("{}Columns", def.name());
+      Items::new().with(Item::syn(def.location(), parse_quote!(pub struct #name;)))
+    }
+  }
+  let scratch = Scratch::new("plugins");
+  let generator = Base::new(CodegenOptions::new());
+  let root = package(
+    "app",
+    &[("schema.graphqlx", "type Query { a: Int }\n")],
+    &[],
+  );
+  let schema = Schema::new(&generator, &root, &[]).with_plugins(&[&Columns]);
+  assert_eq!(schema.plugins().len(), 1);
+  let path = write_into(
+    &scratch.0,
+    &schema,
+    &Limits::new(),
+    &Options::new(),
+    "app.rs",
+  )
+  .expect("the build");
+  let file = fs::read_to_string(path).expect("the file");
+  assert!(file.contains("pub struct QueryColumns;"), "{file}");
 }

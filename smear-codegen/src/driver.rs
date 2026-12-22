@@ -26,7 +26,7 @@ use crate::{
   docs, externs,
   facts::Facts,
   kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
-  names::Names,
+  names::{Names, defined},
   outline::{self, Outline, package_of},
   plugin::{Added, By, Layouts},
   print::{
@@ -1047,9 +1047,9 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let program = GenCx::new(cx, tables, options, None, &self.reports)
       .in_hook(|cx| generator.program(cx, model));
     let filed = core::mem::take(&mut self.filed);
+    let sound = self.reports.sound();
     // Every plugin runs before an item is emitted, which takes it: they read the owner's models.
-    let added = (!self.plugins.is_empty() && self.reports.sound())
-      .then(|| self.run_plugins(cx, tables, &filed));
+    let added = (!self.plugins.is_empty() && sound).then(|| self.run_plugins(cx, tables, &filed));
 
     let root_at = tree::package_source(model, model.root_package());
     let mut identity_emitted = Vec::with_capacity(tables.identity.items().len());
@@ -1068,6 +1068,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     for item in program {
       emit(cx, tables, None, By::Owner, item, &mut root);
     }
+    let plugged = added.is_some();
     let (mut added, last) = added.map_or_else(Default::default, |added| {
       (added.by_def.into_iter(), added.root)
     });
@@ -1086,6 +1087,13 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     }
     for (by, item) in last {
       emit(cx, tables, None, by, item, &mut root);
+    }
+    if plugged {
+      defined::check(cx, tables, &options.scope(), &modules, &root);
+    }
+    // After an error of a hook, what would add the item did not run.
+    if sound && let Some(plan) = self.plan {
+      defined::check_held(cx, tables, plan, &modules);
     }
 
     let places =

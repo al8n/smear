@@ -1,13 +1,95 @@
 use std::{env, fs, path::Path, thread};
 
 use smear_codegen::{
-  Base, BaseForm, CodegenOptions, Derives, ExternPackage, GenCx, Generator, HeldType, Item, Items,
-  Plan, Plugin, Run, TypeInfo,
+  Base, BaseForm, CodegenOptions, Derives, ExternPackage, GenCx, Generator, HeldType, Item,
+  ItemBody, Items, Plan, Plugin, PluginCx, Position, Run, RustType, TypeInfo,
   build::{self, Directory, Schema},
   generate_run,
   graphqlx::{Def, DefId, Layout, Limits, MemberId, Namespace, Options, Tier, schema},
+  quote::{format_ident, quote},
   syn::parse_quote,
+  vitrina_codegen::{FieldIdent, FieldModel, ItemModel},
 };
+
+/// The layout owner of the `plugged` tree: a `score` is an `i64`, and each object has a field more.
+struct Plugged(CodegenOptions);
+
+impl Generator for Plugged {
+  type Options = CodegenOptions;
+
+  fn options(&self) -> &CodegenOptions {
+    &self.0
+  }
+
+  fn object(&self, cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
+    let mut items = cx.default_object(self, def);
+    for item in items.iter_mut() {
+      if let ItemBody::Model(ItemModel::Struct(model)) = item.body_mut() {
+        model.push_field(FieldModel::new(
+          FieldIdent::Named(parse_quote!(extra)),
+          parse_quote!(::core::primitive::u8),
+        ));
+      }
+    }
+    items
+  }
+
+  fn rust_type(&self, cx: &mut GenCx<'_, '_>, at: Position<'_>) -> Option<RustType> {
+    let score = matches!(&at, Position::Member(member) if member.name() == "score");
+    let mut ty = cx.default_rust_type(self, at)?;
+    if score {
+      ty.set_ty(parse_quote!(::core::primitive::i64));
+    }
+    Some(ty)
+  }
+}
+
+/// Adds a struct of columns beside each object, and a method that takes the object apart.
+struct Columns;
+
+impl Plugin for Columns {
+  fn name(&self) -> &str {
+    "columns"
+  }
+
+  fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    let (Some(item), Some(row)) = (cx.item(def.id()), cx.path_to(def.id())) else {
+      return Items::new();
+    };
+    let (mut consts, mut names, mut types) = (Vec::new(), Vec::new(), Vec::new());
+    for field in item.fields() {
+      let FieldIdent::Named(name) = field.model().ident() else {
+        continue;
+      };
+      let ty = field.model().ty();
+      if let Some(member) = field.member() {
+        let column = member.name();
+        let constant = format_ident!("{}", column.to_uppercase());
+        consts.push(quote! {
+          pub const #constant: crate::Column<#row, #ty> = crate::Column::new(#column);
+        });
+      }
+      names.push(name);
+      types.push(ty);
+    }
+    let columns = format_ident!("{}Columns", item.ident());
+    [
+      parse_quote!(pub struct #columns;),
+      parse_quote!(impl #columns { #(#consts)* }),
+      parse_quote! {
+        impl #row {
+          pub fn into_row(self) -> (#(#types,)*) {
+            (#(self.#names,)*)
+          }
+        }
+      },
+    ]
+    .into_iter()
+    .fold(Items::new(), |items, added| {
+      items.with(Item::syn(def.location(), added))
+    })
+  }
+}
 
 /// Says where the items of `ops` are, which a third crate holds, and adds nothing.
 struct Bridge([ExternPackage; 1]);
@@ -222,7 +304,24 @@ fn main() -> Result<(), build::Failed> {
     "borrowed.rs",
   )?;
 
-  // 8. `planned`: a tree by a plan, which no build helper takes.
+  // 8. `plugged`: a tree that a plugin adds to, beside a generator that changes its layout.
+  let plugged_dir = Directory::read("plugged", "schemas/plugged", Layout::Flat, Tier::Std)
+    .expect("schemas/plugged is readable");
+  plugged_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let plugged_gen =
+    Plugged(CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]));
+  let plugged_pkg = plugged_dir.package();
+  let plugged_schema = Schema::new(&plugged_gen, &plugged_pkg, &[]).with_plugins(&[&Columns]);
+  build::write(
+    &plugged_schema,
+    &Limits::new(),
+    &Options::new(),
+    "plugged.rs",
+  )?;
+
+  // 9. `planned`: a tree by a plan, which no build helper takes.
   let planned_dir = Directory::read("planned", "schemas/planned", Layout::Flat, Tier::Std)
     .expect("schemas/planned is readable");
   planned_dir

@@ -20,6 +20,28 @@ pub fn next_counter() -> i32 {
   })
 }
 
+/// A column of the row `Row`, of the type `Ty`: what the plugin of the `plugged` tree adds one of for
+/// each field.
+pub struct Column<Row, Ty> {
+  name: &'static str,
+  of: core::marker::PhantomData<fn() -> (Row, Ty)>,
+}
+
+impl<Row, Ty> Column<Row, Ty> {
+  /// The column `name`.
+  pub const fn new(name: &'static str) -> Self {
+    Self {
+      name,
+      of: core::marker::PhantomData,
+    }
+  }
+
+  /// The column's name.
+  pub const fn name(&self) -> &'static str {
+    self.name
+  }
+}
+
 /// A wrapper that holds its argument inline, which the `routes` tree's `Wrapper` is routed to.
 #[derive(Debug, Clone)]
 pub struct Inline<T>(pub T);
@@ -134,4 +156,18 @@ pub mod borrowed {
 )]
 pub mod planned {
   include!(concat!(env!("OUT_DIR"), "/planned.rs"));
+}
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod plugged {
+  include!(concat!(env!("OUT_DIR"), "/plugged.rs"));
 }

@@ -11,7 +11,7 @@ use tokora::diagnostic::Diagnose;
 
 use crate::{
   CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Output,
-  test_support::{Markers, analyze, begin, generate, generate_with},
+  test_support::{Markers, analyze, analyze_all, begin, generate, generate_with},
 };
 
 /// The options that waive the query root a library has not.
@@ -534,5 +534,61 @@ fn a_scope_marker_not_in_nfc_is_refused_at_the_root_package() {
       if raw { "r#caf\u{e9}" } else { "caf\u{e9}" },
       "raw {raw}"
     );
+  }
+}
+
+#[test]
+fn def_at_reads_back_each_path() {
+  let analysis = analyze_all(&[
+    (
+      "app",
+      "type User { n: Int }\nmod a { mod b { type User { n: Int } } }\n",
+    ),
+    (
+      "geo",
+      "type Point { n: Int }\nmod a { type Point { n: Int } }\n",
+    ),
+  ]);
+  let model = analysis.model();
+  let (tables, _) = begin(&analysis, &waive_query_root());
+  let tree = tables.tree();
+  let index = tree.index(model);
+
+  let modules: Vec<_> = model
+    .modules()
+    .into_iter()
+    .filter(|&module| tree.module_name(module).is_some())
+    .map(Some)
+    .chain([None])
+    .collect();
+  let mut read = 0;
+  for def in model.defs() {
+    let Some(name) = tables.rust_name(def) else {
+      continue;
+    };
+    for &from in &modules {
+      let path = tree.path_to(model, from, def).expect("a path");
+      assert_eq!(index.def_at(model, from, &path), Some(def), "{path:?}");
+      read += 1;
+    }
+    let own = Some(model.def(def).module());
+    assert_eq!(index.def_at(model, own, &parse_quote!(#name)), Some(def));
+    assert_eq!(
+      index.def_at(model, own, &parse_quote!(#name<u8>)),
+      Some(def)
+    );
+    assert_eq!(index.def_at(model, None, &parse_quote!(#name)), None);
+  }
+  assert_eq!(read, 4 * modules.len());
+
+  let app = Some(model.package(model.root_package()).root_module());
+  for path in [
+    parse_quote!(crate::app::User),
+    parse_quote!(::app::User),
+    parse_quote!(super::super::app::User),
+    parse_quote!(super::app),
+    parse_quote!(User::User),
+  ] {
+    assert_eq!(index.def_at(model, app, &path), None, "{path:?}");
   }
 }

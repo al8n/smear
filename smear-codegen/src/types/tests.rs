@@ -757,7 +757,10 @@ fn the_schema_and_the_plan_may_not_map_a_definition_to_two_types() {
               type Query { a: Author }\n";
   let (_, output) = run_holding(
     text,
-    vec![("^::app::Author", HeldType::beside(parse_quote!(AuthorRef)))],
+    vec![(
+      "^::app::Author",
+      HeldType::new(parse_quote!(crate::AuthorRef)),
+    )],
   );
   assert!(output.file().is_none());
   let [(kind, at, _)] = placed(&output)[..] else {
@@ -865,7 +868,7 @@ fn what_the_plan_knows_of_a_type_follows_it() {
 
 #[test]
 fn a_held_type_takes_no_literal_and_closes_no_cycle() {
-  let held = || vec![("^::app::Key", HeldType::beside(parse_quote!(KeyRef)))];
+  let held = || vec![("^::app::Key", HeldType::new(parse_quote!(crate::KeyRef)))];
   let text = "input Key { id: Int }\ninput Filter { key: Key = { id: 1 } }\n";
   let (_, output) = run_holding(text, held());
   let [(kind, at, _)] = placed(&output)[..] else {

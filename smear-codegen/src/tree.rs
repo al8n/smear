@@ -8,7 +8,7 @@ use quote::ToTokens;
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Model, ModuleId, PackageId, Tier};
 use syn::{
   AttrStyle, Attribute, Expr, ExprLit, Ident, ItemEnum, Lit, Meta, MetaNameValue, Path, Visibility,
-  parse_quote,
+  ext::IdentExt, parse_quote,
 };
 use tokora::diagnostic::Location;
 
@@ -170,6 +170,22 @@ impl Tree {
     Some(path(segments))
   }
 
+  /// The tree's modules and items by name.
+  pub(crate) fn index(&self, model: &Model) -> Index {
+    let modules = model.modules().into_iter().filter_map(|module| {
+      let name = self.module_name(module)?.unraw().to_string();
+      let parent = model.module(module).parent();
+      Some(((parent, name), Named::Module(module)))
+    });
+    let items = self.items.iter().map(|(&def, name)| {
+      let module = Some(model.def(def).module());
+      ((module, name.unraw().to_string()), Named::Item(def))
+    });
+    Index {
+      entries: modules.chain(items).collect(),
+    }
+  }
+
   /// Assembles and prints the tree (design §10.1). Its root module holds the scope marker; then the
   /// identity impls, of which this release writes none; then each package's module that is written,
   /// in package order; then the `program` items. `modules` holds each module's items by id, in the
@@ -199,20 +215,7 @@ impl Tree {
     let model = cx.model();
     let count = model.modules().len() as usize;
 
-    // A module comes before every module below it in id order, so walking the ids backwards
-    // reaches each module after all of those.
-    let mut written = vec![false; count];
-    for module in model.modules().into_iter().rev() {
-      let index = module.get() as usize;
-      if modules.get(index).is_some_and(|items| !items.is_empty()) {
-        written[index] = true;
-      }
-      if written[index]
-        && let Some(parent) = model.module(module).parent()
-      {
-        written[parent.get() as usize] = true;
-      }
-    }
+    let written = written(model, &modules);
 
     // Each written module's text, built after every module below it, at its depth.
     let mut built: Vec<Option<Page>> = (0..count).map(|_| None).collect();
@@ -294,6 +297,64 @@ impl Tree {
       add(cx, &mut out, item, 0, places);
     }
     out
+  }
+}
+
+/// Whether each module is written, by its id, where `modules` hold the items of each: it holds an
+/// item, or a module below it does.
+pub(crate) fn written(model: &Model, modules: &[Vec<Emitted>]) -> Vec<bool> {
+  let mut written: Vec<bool> = modules.iter().map(|items| !items.is_empty()).collect();
+  // A module comes before every module below it in id order, so walking the ids backwards reaches
+  // each module after all of those.
+  for module in model.modules().into_iter().rev() {
+    if written[module.get() as usize]
+      && let Some(parent) = model.module(module).parent()
+    {
+      written[parent.get() as usize] = true;
+    }
+  }
+  written
+}
+
+/// The tree's modules and items by the module they stand in and their name, `r#` taken off.
+pub(crate) struct Index {
+  entries: BTreeMap<(Option<ModuleId>, String), Named>,
+}
+
+/// What a name of the tree is.
+#[derive(Clone, Copy)]
+enum Named {
+  Module(ModuleId),
+  Item(DefId),
+}
+
+impl Index {
+  /// The definition whose item `path` names from the module `from`, `None` for the root: the inverse
+  /// of [`Tree::path_to`] for this tree's items, for any path that climbs with `self` and `super` or
+  /// starts at a name. The last segment's arguments are not read. `None` for a path that starts with
+  /// `crate` or `::`, that climbs past the root, or that names no definition's item.
+  pub(crate) fn def_at(&self, model: &Model, from: Option<ModuleId>, path: &Path) -> Option<DefId> {
+    if path.leading_colon.is_some() {
+      return None;
+    }
+    let mut at = from;
+    let mut segments = path.segments.iter().peekable();
+    segments.next_if(|segment| segment.ident == "self");
+    while segments
+      .next_if(|segment| segment.ident == "super")
+      .is_some()
+    {
+      at = model.module(at?).parent();
+    }
+    // `crate`, and a `self` or `super` after a name, are no name of the tree's.
+    while let Some(segment) = segments.next() {
+      let name = segment.ident.unraw().to_string();
+      match *self.entries.get(&(at, name))? {
+        Named::Module(module) => at = Some(module),
+        Named::Item(def) => return segments.next().is_none().then_some(def),
+      }
+    }
+    None
   }
 }
 
