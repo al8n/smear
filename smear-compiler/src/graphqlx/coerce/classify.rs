@@ -10,7 +10,7 @@ use crate::graphqlx::{
   id::{DefId, MemberId, TyId},
   model::{DefKind, ModelBuilder, Shape},
   raw::{RawKind, RawTree},
-  resolve::{AmbiguousConstant, ConstantLookup, Root},
+  resolve::{AmbiguousConstant, ConstantLookup},
 };
 
 use super::{Base, Coercion, Collision, MapTypes, RequiredField, Why};
@@ -297,18 +297,13 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// The value of the enum `ty` expects, its lists taken off, that the bare name at `row`, which
-  /// names `constant`, names too: which of the two is meant, it does not say.
+  /// The value of the enum `ty` expects, its lists taken off, that shares its name with
+  /// `constant`, as the path at `row` names it: its last segment, whatever root and segments stand
+  /// before it, since a constant used against an enum may share its name with none of the enum's
+  /// values. A name `use … as` gives is the one written, and so the one compared.
   fn collision(&self, row: u32, ty: TyId, constant: DefId) -> Option<Collision> {
     let path = self.raw.paths.get(row as usize).copied()?;
-    if !matches!(path.root, Root::Relative) {
-      return None;
-    }
-    let segments = self.raw.path_segments(path);
-    if segments.len() != 1 {
-      return None;
-    }
-    let name = segments[0].0;
+    let &(name, _) = self.raw.path_segments(path).last()?;
     let builder: &ModelBuilder = &*self.builder;
     let mut inner = ty;
     loop {

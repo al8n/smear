@@ -425,7 +425,7 @@ fn constant_enum_collision_rules() {
                 collide_other: Color = GREEN\n\
                 collide_list: [Color] = RED\n\
                 ok_enum: Color = Color::RED\n\
-                ok_qualified: Color = ~::RED\n\
+                collide_rooted: Color = ~::RED\n\
                 ok_renamed: Color = MY_RED\n\
               }\n";
   let analysis = analyze_text(text);
@@ -440,6 +440,7 @@ fn constant_enum_collision_rules() {
       (CONST_ENUM_COLLISION, at(schema, text, "RED", 5)),
       (CONST_ENUM_COLLISION, at(schema, text, "GREEN", 2)),
       (CONST_ENUM_COLLISION, at(schema, text, "RED", 6)),
+      (CONST_ENUM_COLLISION, at(schema, text, "~::RED", 1)),
     ]
   );
   // Check labels point to constant definition and enum value, and help offers both fixes.
@@ -451,7 +452,7 @@ fn constant_enum_collision_rules() {
 
   let model = analysis.model();
   let color_def = lookup_def(model, "^::app::Color");
-  for field in ["ok_enum", "ok_qualified", "ok_renamed"] {
+  for field in ["ok_enum", "ok_renamed"] {
     let val = model.value(default_of(model, "I", field));
     let ValueKind::Enum(ev) = val.kind() else {
       panic!("expected Enum value on `I.{field}`, got {:?}", val.kind());
@@ -468,6 +469,20 @@ fn constant_enum_collision_rules() {
      input I { c: Color = RED }\n",
   );
   assert_eq!(codes(&renamed_into), [CONST_ENUM_COLLISION]);
+}
+
+#[test]
+fn a_collision_is_told_by_the_last_segment() {
+  let text = "mod m { const RED: i32 = 1 }\n\
+              enum Color { RED }\n\
+              input I { a: Color = m::RED  b: Color = Color::RED }\n\
+              type Query { ok: Int }\n";
+  let analysis = analyze_text(text);
+  assert_eq!(codes(&analysis), [CONST_ENUM_COLLISION]);
+  assert_eq!(
+    reported(&analysis)[0].primary(),
+    at(schema_file(&analysis), text, "m::RED", 0)
+  );
 }
 
 #[test]

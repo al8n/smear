@@ -11,7 +11,7 @@ All notable changes to Smear are documented in this file.
     type positions, match value positions by exact value (with `Options::rounded_float_constants`
     opting into rounding float constants while keeping integers exact), copy structural aggregates
     while sharing integer magnitude storage, and detect dependency cycles (including through omitted
-    input-object defaults) and bare-name enum collisions.
+    input-object defaults) and names shared with an enum's value.
   - **Constant expressions and prefixed strings:** `const { … }` blocks with precedence-resolved
     unary (`-`, `!`) and binary (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`) operators
     (`Expr::Unary(UnaryExpr)`, `Expr::Binary(BinaryExpr)`, `UnaryOp`, `BinaryOp`,

@@ -187,9 +187,10 @@ pub enum DiagnosticKind {
   /// least constant, labelled where each next member is named or filled. Every constant in the
   /// group has no value, and uses of it are unresolved without further diagnostics.
   ConstantCycle,
-  /// A bare constant name used where the expected type is an enum that declares a value of that
-  /// name. Reported at the use, labelled at the constant and at the enum's value; write
-  /// `Enum::VALUE` for the enum value, or rename the constant with `use … as`.
+  /// A constant used where the expected type is an enum that declares a value of the constant's
+  /// name, however the use is written: `RED`, `~::RED` or `m::RED`. Reported at the use, labelled
+  /// at the constant and at the enum's value; write `Enum::VALUE` for the enum value, or rename the
+  /// constant with `use … as`.
   ConstantEnumCollision,
   /// A constant expression's computed value overflows its expected type: at an operator under
   /// [`IntegerArithmetic::EveryStep`](crate::graphqlx::IntegerArithmetic::EveryStep) or
