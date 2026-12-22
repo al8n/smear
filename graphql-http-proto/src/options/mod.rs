@@ -532,6 +532,9 @@ impl Options {
   }
 
   /// Sets the transmit queue high-water mark in bytes (default 256 KiB).
+  ///
+  /// No further result is queued while more than this is. The last one can pass the mark by its own
+  /// length, which [`with_response_bytes_max`](Self::with_response_bytes_max) limits.
   #[must_use]
   pub const fn with_transmit_high_water(mut self, bytes: NonZeroU32) -> Self {
     self.transmit_high_water = bytes;
@@ -692,6 +695,11 @@ impl Options {
   }
 
   /// Sets the maximum serialised response length in bytes (default 16 MiB).
+  ///
+  /// A result is queued whole. So what one connection can hold unwritten is
+  /// [`with_transmit_high_water`](Self::with_transmit_high_water) and one whole result, and a client
+  /// that reads nothing holds it for [`with_write_stall_timeout`](Self::with_write_stall_timeout).
+  /// How many connections a server can take depends on that.
   #[must_use]
   pub const fn with_response_bytes_max(mut self, bytes: NonZeroU32) -> Self {
     self.response_bytes_max = bytes;
