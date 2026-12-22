@@ -1,0 +1,80 @@
+name: Oracles
+
+# ── THE PROTOCOLS' OWN CLIENTS AGAINST `smear-reactor` ──────────────────────────────────────
+#
+# graphql-http's server audits and the clients of graphql-ws and graphql-sse, run over real sockets
+# against `smear-reactor/examples/audit_server.rs`. Their versions are pinned by
+# `smear-reactor/oracles/package-lock.json`.
+#
+# One job, so that the server is built once, and a step for each script. Every step runs where an
+# earlier one failed, so that one run reports them all. `run.sh` fails a script that printed no
+# number of cases, so a step that ran nothing does not pass.
+
+on:
+  push:
+    # The same list as `.github/workflows/ci.yml`: `ci/check_workflow_triggers.sh` requires every
+    # workflow with a push filter to carry the one list, and that file says why.
+    branches:
+      - main
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'docs/**.md'
+      - '**.txt'
+  pull_request:
+    paths:
+      - 'graphql-proto/**'
+      - 'graphql-http-proto/**'
+      - 'smear-reactor/**'
+      - '.github/workflows/oracles.yml'
+  workflow_dispatch:
+
+concurrency:
+  # As in `.github/workflows/ci.yml`: one run per ref, except that every push to an integration
+  # branch keeps its own.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  oracles:
+    name: oracles
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-oracles-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-oracles-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: graphql-http's server audits
+        if: success() || failure()
+        run: bash smear-reactor/oracles/run.sh http-audit
+      - name: graphql-ws's client
+        if: success() || failure()
+        run: bash smear-reactor/oracles/run.sh ws-client
+      - name: graphql-sse's client
+        if: success() || failure()
+        run: bash smear-reactor/oracles/run.sh sse-client
+      - name: A shutdown while a mutation runs
+        if: success() || failure()
+        run: bash smear-reactor/oracles/run.sh shutdown
