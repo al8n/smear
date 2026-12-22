@@ -13,9 +13,10 @@ use bytes_1::Bytes;
 use graphql_http_proto::SpoolError;
 
 use super::Spool;
-use crate::pieces;
+use crate::{admission::Permit, pieces};
 
-/// One part's file, by its path. Its drop deletes the file, and gives back what was taken for it.
+/// One part's file, by its path. Its drop deletes the file, gives back what was taken for it, and
+/// then lets go of its connection's place.
 ///
 /// It holds no descriptor. A client can send many files in the order in which nobody reads them,
 /// and then send slowly: kept open, they would be as many descriptors for as long as it likes, and
@@ -37,12 +38,21 @@ pub(crate) struct SpoolFile {
   is_made: AtomicBool,
   /// Nothing more is written of it, and that was told.
   has_failed: AtomicBool,
+  /// The place of its connection under the limits. What a connection leaves behind on a slow disk
+  /// is still its client's, whichever job or reader holds it.
+  _place: Arc<Permit>,
   /// Behind the rest: the directory goes with the last of these.
   spool: Arc<Spool>,
 }
 
 impl SpoolFile {
-  pub(super) fn new(spool: Arc<Spool>, key: Box<[u8]>, path: PathBuf, first: u64) -> Self {
+  pub(super) fn new(
+    spool: Arc<Spool>,
+    place: Arc<Permit>,
+    key: Box<[u8]>,
+    path: PathBuf,
+    first: u64,
+  ) -> Self {
     Self {
       key,
       path,
@@ -51,6 +61,7 @@ impl SpoolFile {
       written: AtomicU64::new(0),
       is_made: AtomicBool::new(false),
       has_failed: AtomicBool::new(false),
+      _place: place,
       spool,
     }
   }

@@ -31,6 +31,8 @@ pub(crate) use file::SpoolFile;
 use ledger::Ledger;
 pub(crate) use queue::{Queue, work};
 
+use crate::admission::Permit;
+
 /// How many names are tried for the directory.
 const NAMES: usize = 8;
 
@@ -119,6 +121,8 @@ fn name() -> String {
 pub(crate) struct Spools {
   /// `None` where no request may have an upload.
   spool: Option<Arc<Spool>>,
+  /// The connection's place under the limits, which each file holds too.
+  place: Arc<Permit>,
   /// The connection's number, for the names of its files.
   connection: u64,
   parts: HashMap<PartId, Part>,
@@ -133,9 +137,10 @@ struct Part {
 }
 
 impl Spools {
-  pub(crate) fn new(spool: Option<Arc<Spool>>, connection: u64) -> Self {
+  pub(crate) fn new(spool: Option<Arc<Spool>>, place: Arc<Permit>, connection: u64) -> Self {
     Self {
       spool,
+      place,
       connection,
       parts: HashMap::new(),
       queue: Arc::default(),
@@ -165,7 +170,13 @@ impl Spools {
         let name = format!("{}-{exchange}-{file}", self.connection);
         let path = spool.directory.join(name);
         let key = core::mem::take(&mut kept.key);
-        let file = SpoolFile::new(Arc::clone(spool), key, path, offset);
+        let file = SpoolFile::new(
+          Arc::clone(spool),
+          Arc::clone(&self.place),
+          key,
+          path,
+          offset,
+        );
         &*kept.file.insert(Arc::new(file))
       }
     };

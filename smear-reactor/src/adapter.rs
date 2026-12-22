@@ -21,6 +21,7 @@ use graphql_proto::{
 
 use crate::{
   Answer, AsyncHandler, ConnectionId, ServerEvent, SourceAnswer, SourceStream,
+  admission::Permit,
   conn::host::{Done, Host, SpliceError},
   revoke::Revocation,
   spool::{self, Spool, Spools},
@@ -51,6 +52,16 @@ pub(crate) struct Adapter<A: App, H, R: RuntimeLite> {
   uploads: Live,
   /// The files that nobody has asked for yet.
   spools: Spools,
+}
+
+/// What a connection needs for the files of its requests.
+pub(crate) struct ForFiles {
+  /// Where uploads are stored. `None` where no request may have one.
+  pub(crate) spool: Option<Arc<Spool>>,
+  /// The connection's place under the limits, which each stored file holds.
+  pub(crate) place: Arc<Permit>,
+  /// How many octets the reader of an upload asks for at once.
+  pub(crate) credit: NonZeroU32,
 }
 
 /// One question that is out.
@@ -91,16 +102,19 @@ where
   H: AsyncHandler<A>,
   R: RuntimeLite,
 {
-  /// The half of `connection`, which can be revoked by `revocations`. Its uploads go to `spool`,
-  /// and each of their readers asks for `credit` octets at once.
+  /// The half of `connection`, which can be revoked by `revocations`.
   pub(crate) fn new(
     handler: Arc<H>,
     connection: Option<ConnectionId>,
     peer: SocketAddr,
     revocations: mpsc::UnboundedReceiver<Revocation>,
-    spool: Option<Arc<Spool>>,
-    credit: NonZeroU32,
+    files: ForFiles,
   ) -> Self {
+    let ForFiles {
+      spool,
+      place,
+      credit,
+    } = files;
     let (answering, answers) = mpsc::unbounded();
     Self {
       handler,
@@ -112,7 +126,7 @@ where
       asked: Vec::new(),
       ops: HashMap::new(),
       uploads: Live::new(credit, blocking::<R>),
-      spools: Spools::new(spool, connection.map_or(0, ConnectionId::number)),
+      spools: Spools::new(spool, place, connection.map_or(0, ConnectionId::number)),
     }
   }
 

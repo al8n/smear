@@ -114,6 +114,10 @@ impl fmt::Debug for UploadHandle {
 /// They come as the client sends them, as fast as they are asked for. Files that nobody asks for in
 /// time are stored and come from there, which does not show. Dropping this lets the file go.
 ///
+/// One that is moved to a task of the application's own can outlive its operation. For as long as
+/// it is in the middle of a stored file it holds that file, its connection's place under the
+/// limits, and the return of [`Server::serve`](crate::Server::serve).
+///
 /// Poll it on a task of the server's runtime.
 pub struct UploadReader {
   slot: Arc<Slot>,
@@ -400,6 +404,13 @@ impl Slot {
     });
   }
 
+  /// Ends the upload as `error` if nothing has. A replay stands.
+  fn end_open(&self, error: UploadError) {
+    self.change(|state| {
+      state.end.get_or_insert(End::Failed(error));
+    });
+  }
+
   /// Keeps nothing from here on.
   fn close(&self) {
     let mut state = lock(&self.state);
@@ -512,11 +523,15 @@ impl Live {
   /// done, and nobody else does: an application may keep the handle of a file that it never reads.
   pub(crate) fn discard(&mut self, part: PartId) {
     self.slots.retain(|upload, slot| {
-      let goes = upload.part() == part;
-      if goes && !lock(&slot.shared.passes).holds(*upload) {
+      if upload.part() != part {
+        return true;
+      }
+      if lock(&slot.shared.passes).holds(*upload) {
+        slot.end_open(UploadError::Truncated);
+      } else {
         slot.end(End::Failed(UploadError::Truncated));
       }
-      !goes
+      false
     });
   }
 

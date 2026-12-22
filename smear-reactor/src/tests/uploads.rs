@@ -425,3 +425,55 @@ async fn a_directory_that_cannot_be_made() {
   assert!(site.returned().await.is_err());
   assert_eq!(client.text(), "");
 }
+
+/// Lets every task run that can, while the clock stands still.
+async fn settle() {
+  for _ in 0..100 {
+    tokio::task::yield_now().await;
+  }
+}
+
+/// What a client leaves on a disk that is stuck is still its own: it has no other place until that
+/// is done.
+#[test]
+fn a_stuck_disk_holds_the_place() {
+  let runtime = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .start_paused(true)
+    .max_blocking_threads(1)
+    .build()
+    .unwrap();
+  runtime.block_on(async {
+    let place = Place::new();
+    let options = Options::new()
+      .with_max_connections_per_address(core::num::NonZeroU32::MIN)
+      .with_spool_dir(place.path().to_owned());
+    let site = Site::open(options);
+    pass(1).await;
+    // The one thread that may block does nothing else until this is dropped.
+    let (disk, stuck) = std::sync::mpsc::channel::<()>();
+    let thread = tokio::task::spawn_blocking(move || stuck.recv().is_err());
+
+    let client = site.enter();
+    let request = form(&two("query", FIELDS), BOTH_MAP, &[&octets(1, 100_000)]);
+    client.pipe().send_octets(&request[..50_000]);
+    settle().await;
+    client.pipe().reset();
+    settle().await;
+    assert_eq!(site.closed(), 1);
+    let refused = site.enter();
+    refused.send(&post("{ hello }"));
+    settle().await;
+    let text = refused.text();
+    assert!(text.starts_with("HTTP/1.1 503 "), "{text}");
+
+    drop(disk);
+    assert!(thread.await.unwrap());
+    pass(1).await;
+    assert_empty(&place);
+    let served = site.enter();
+    served.send(&post("{ hello }"));
+    pass(5).await;
+    assert_answered(&served, r#"{"data":{"hello":"world"}}"#);
+  });
+}

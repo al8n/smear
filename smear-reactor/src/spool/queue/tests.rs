@@ -10,7 +10,7 @@ use super::{Queue, work};
 use crate::{
   spool::{
     Spool, SpoolFile,
-    tests::{parts, spool},
+    tests::{parts, permit, spool},
   },
   tests::forms::Place,
 };
@@ -21,7 +21,7 @@ fn files(spool: &Arc<Spool>, count: usize) -> Vec<(PartId, Arc<SpoolFile>)> {
   let file = |part: PartId| {
     let path = spool.directory().join(part.file().to_string());
     let key = Box::from(&b"share"[..]);
-    let file = SpoolFile::new(Arc::clone(spool), key, path, 0);
+    let file = SpoolFile::new(Arc::clone(spool), permit(), key, path, 0);
     (part, Arc::new(file))
   };
   parts.map(file).collect()

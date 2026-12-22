@@ -98,7 +98,8 @@ pub enum ServerEvent<'a> {
   /// served, after its last event.
   ///
   /// Its client can have gone before: a mutation that has begun runs on for a time of its own, and
-  /// the connection lasts as long.
+  /// the connection lasts as long. Its place under the limits is free by now, unless a file that it
+  /// stored is still being written, read or deleted.
   Closed {
     /// The connection.
     connection: ConnectionId,

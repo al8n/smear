@@ -1,11 +1,15 @@
-use std::{io, path::PathBuf, sync::Arc};
+use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc};
 
 use bytes_1::Bytes;
 use futures_channel::mpsc;
 use graphql_http_proto::{PartId, SpoolError};
 
 use super::{NAMES, Spool, SpoolOptions, Spools, make, queue::work};
-use crate::tests::forms::{Place, uploads};
+use crate::{
+  Options,
+  admission::{Admission, Admitted, Permit},
+  tests::forms::{Place, uploads},
+};
 
 /// A spool in `place` that may have `total` octets, and as many for one share.
 pub(crate) fn spool(place: &Place, total: u64) -> Arc<Spool> {
@@ -16,6 +20,16 @@ pub(crate) fn spool(place: &Place, total: u64) -> Arc<Spool> {
   };
   let (running, _) = mpsc::channel(0);
   Arc::new(Spool::create(&options, running).unwrap())
+}
+
+/// A place under limits of its own.
+pub(crate) fn permit() -> Arc<Permit> {
+  let options = Options::new().resolve().unwrap();
+  let admission = Arc::new(Admission::new(&options));
+  match admission.admit(Ipv4Addr::LOCALHOST.into()) {
+    Admitted::Serve(permit) => Arc::new(permit),
+    Admitted::Refuse(_) | Admitted::Close => panic!("it is the first"),
+  }
 }
 
 /// The parts of a request with `count` files.
@@ -53,7 +67,8 @@ fn two_connections_one_share() {
   let [part, other] = parts(2)[..] else {
     panic!("two were asked for");
   };
-  let mut connections = [0, 1].map(|number| Spools::new(Some(Arc::clone(&spool)), number));
+  let mut connections =
+    [0, 1].map(|number| Spools::new(Some(Arc::clone(&spool)), permit(), number));
   for spools in &mut connections {
     spools.open(part, b"share");
     told.push(spools.write(part, 0, Bytes::from_static(b"sixsix")));
@@ -86,7 +101,7 @@ fn the_directory_goes_with_the_last_file() {
   let spool = spool(&place, 10);
   assert_eq!(place.directories(), [spool.directory().to_owned()]);
   let part = parts(1)[0];
-  let mut spools = Spools::new(Some(Arc::clone(&spool)), 0);
+  let mut spools = Spools::new(Some(Arc::clone(&spool)), permit(), 0);
   spools.open(part, b"share");
   spools.write(part, 0, Bytes::from_static(b"six")).unwrap();
   work(&spools.job().unwrap(), |_, _| {});

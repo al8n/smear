@@ -11,7 +11,7 @@ use graphql_http_proto::{UploadContentType, UploadError, UploadId, UploadTable};
 
 use super::{Head, Live, Report, Uploads};
 use crate::{
-  spool::{Spools, work},
+  spool::{Spools, tests::permit, work},
   tests::forms::{Place, octets, uploads},
 };
 
@@ -148,7 +148,11 @@ async fn a_replay_is_let_go_of_once() {
   let all = octets(3, 200_000);
   for (reads, is_short) in [(4, false), (1, false), (1, true)] {
     let place = Place::new();
-    let mut spools = Spools::new(Some(crate::spool::tests::spool(&place, 1_000_000)), 0);
+    let mut spools = Spools::new(
+      Some(crate::spool::tests::spool(&place, 1_000_000)),
+      permit(),
+      0,
+    );
     let (mut live, table, uploads) = begun(1);
     let id = table.get(0).unwrap();
     let part = id.part();
@@ -196,7 +200,7 @@ async fn a_replay_is_let_go_of_once() {
 fn a_kept_handle_keeps_no_file() {
   let place = Place::new();
   let spool = crate::spool::tests::spool(&place, 100);
-  let mut spools = Spools::new(Some(Arc::clone(&spool)), 0);
+  let mut spools = Spools::new(Some(Arc::clone(&spool)), permit(), 0);
   let (mut live, table, uploads) = begun(1);
   let id = table.get(0).unwrap();
   let part = id.part();
@@ -221,4 +225,15 @@ fn a_reader_is_send() {
   fn check<T: Send + 'static>() {}
   check::<super::UploadReader>();
   check::<super::Uploads>();
+}
+
+/// The machine ends an upload before it gives up its spool. A reader does not rest on that.
+#[test]
+fn a_spool_that_goes_ends_a_reader_that_waits() {
+  let (mut live, table, uploads) = begun(1);
+  let mut reader = uploads.get(0).unwrap().attach().unwrap();
+  assert!(reader.next().now_or_never().is_none());
+  live.discard(table.get(0).unwrap().part());
+  let next = reader.next().now_or_never();
+  assert_eq!(next, Some(Some(Err(UploadError::Truncated))));
 }

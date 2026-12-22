@@ -9,7 +9,7 @@ use graphql_http_proto::SpoolError;
 
 use super::{SpoolFile, why};
 use crate::{
-  spool::tests::spool,
+  spool::tests::{permit, spool},
   tests::forms::{Place, octets},
 };
 
@@ -17,7 +17,7 @@ use crate::{
 fn file(place: &Place, first: u64) -> SpoolFile {
   let spool = spool(place, 1_000_000);
   let path = spool.directory().join("0-0-0");
-  SpoolFile::new(spool, Box::from(&b"share"[..]), path, first)
+  SpoolFile::new(spool, permit(), Box::from(&b"share"[..]), path, first)
 }
 
 fn read(file: &SpoolFile, at: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -104,7 +104,7 @@ fn the_drop_deletes_and_gives_back() {
   let place = Place::new();
   let spool = spool(&place, 10);
   let path = spool.directory().join("0-0-0");
-  let file = SpoolFile::new(Arc::clone(&spool), Box::from(&b"a"[..]), path, 0);
+  let file = SpoolFile::new(Arc::clone(&spool), permit(), Box::from(&b"a"[..]), path, 0);
   assert!(file.take(6));
   assert!(!file.take(5));
   file.write(0, &[Bytes::from_static(b"octets")]).unwrap();

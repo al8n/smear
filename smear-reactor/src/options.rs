@@ -71,7 +71,8 @@ impl Options {
   }
 
   /// Sets how many connections are served at once (default 10,000). One holds its place until its
-  /// last mutation has ended, which can be after its client has gone.
+  /// last mutation has ended and the last file that it stored is deleted, and either can be after
+  /// its client has gone.
   #[must_use]
   pub const fn with_max_connections(mut self, max: NonZeroU32) -> Self {
     self.max_connections = max;

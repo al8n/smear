@@ -16,7 +16,7 @@ use graphql_http_proto::{App, Connection, SchemaSet};
 
 use crate::{
   AsyncHandler, ConnectionId, Resolved, Revoker, ServerEvent, Shutdown,
-  adapter::Adapter,
+  adapter::{Adapter, ForFiles},
   admission::{Admission, Admitted, Permit},
   clock::Clock,
   conn::Conn,
@@ -106,6 +106,9 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
   /// At the shutdown the listener is closed at once, and what runs may finish within the grace. If
   /// the future of this is dropped, the listener is closed too, and the connections run on to their
   /// own ends.
+  ///
+  /// An [`UploadReader`](crate::UploadReader) that the application has moved to a task of its own
+  /// holds the return too, for as long as it is in the middle of a stored file.
   ///
   /// # Errors
   ///
@@ -220,6 +223,12 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Accepting<A, H> {
     self.next = connection.next();
     let (row, revocations) = self.server.revoker.enter(connection);
     let handler = Arc::clone(&self.server.handler);
+    let permit = Arc::new(permit);
+    let files = ForFiles {
+      spool: self.spool.clone(),
+      place: Arc::clone(&permit),
+      credit: self.server.options.machine.upload_credit_max(),
+    };
     let holds = Holds {
       _row: Some(row),
       _permit: permit,
@@ -233,20 +242,20 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Accepting<A, H> {
     let clock = Clock::<S::Runtime>::new();
     let options = Arc::clone(&self.server.options.machine);
     let machine = Connection::new(options, Arc::clone(&self.server.schemas), clock.now());
-    let host = Adapter::<A, H, S::Runtime>::new(
-      handler,
-      Some(connection),
-      peer,
-      revocations,
-      self.spool.clone(),
-      self.server.options.machine.upload_credit_max(),
-    );
+    let host =
+      Adapter::<A, H, S::Runtime>::new(handler, Some(connection), peer, revocations, files);
     let conn = Conn::new(machine, host, stream, clock, self.shutdown.clone());
     <S::Runtime as RuntimeLite>::spawn_detach(conn.serve(holds));
   }
 
   /// Answers 503 by the same loop. Its machine asks nobody, and its adapter tells nobody.
   fn refuse<S: Accepts>(&self, stream: S::Stream, peer: SocketAddr, permit: Permit) {
+    let permit = Arc::new(permit);
+    let files = ForFiles {
+      spool: None,
+      place: Arc::clone(&permit),
+      credit: self.server.options.refusing.upload_credit_max(),
+    };
     let holds = Holds::<A, H> {
       _row: None,
       _permit: permit,
@@ -258,22 +267,23 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Accepting<A, H> {
     let machine = Connection::refusing(options, clock.now());
     let handler = Arc::clone(&self.server.handler);
     let (_, revocations) = mpsc::unbounded();
-    let credit = self.server.options.refusing.upload_credit_max();
-    let host = Adapter::<A, H, S::Runtime>::new(handler, None, peer, revocations, None, credit);
+    let host = Adapter::<A, H, S::Runtime>::new(handler, None, peer, revocations, files);
     let conn = Conn::new(machine, host, stream, clock, self.shutdown.clone());
     <S::Runtime as RuntimeLite>::spawn_detach(conn.serve(holds));
   }
 }
 
-/// What a connection has of the server's until its task ends, however that is. A mutation can
-/// outlive its client, and keeps the connection's place under the limits for as long: a client
-/// that starts one, leaves and comes again would otherwise have any number of them.
+/// What a connection has of the server's until its task ends, however that is.
+///
+/// Its place under the limits is free when the task has ended and none of its files is left. A
+/// mutation can outlive its client, and work on a slow disk can outlive the task: a client that
+/// starts either, leaves and comes again would otherwise have any number of them.
 ///
 /// The fields are dropped in this order: who is told that the connection has ended finds its place
-/// free, and the server returns once all of them were told.
+/// free, unless it left files, and the server returns once all of them were told.
 struct Holds<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> {
   _row: Option<Row>,
-  _permit: Permit,
+  _permit: Arc<Permit>,
   _closed: Option<Closed<A, H>>,
   _running: mpsc::Sender<Infallible>,
 }
