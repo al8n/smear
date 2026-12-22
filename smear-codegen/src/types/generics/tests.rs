@@ -9,8 +9,7 @@ use crate::{
   Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Plan, Role, RoleView, Shape,
   kinds::enumeration::ORDERED_DOC,
   test_support::{
-    analyze, analyze_all, analyze_with_base, begin, begin_run, generate, generate_with, run_with,
-    stating,
+    analyze, analyze_all, analyze_with_base, begin, generate, generate_with, run_with, stating,
   },
 };
 use vitrina_codegen::ViewSpec;
