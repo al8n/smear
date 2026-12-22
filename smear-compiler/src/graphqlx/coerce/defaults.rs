@@ -338,7 +338,7 @@ pub(super) struct Defaults {
   answering: Vec<Answering>,
   /// What they need that is still to be asked.
   pending: Sink,
-  /// The fields of generic definitions that name a type parameter, one run for each
+  /// The fields of generic definitions that each instantiation asks about, one run for each
   /// definition read.
   open_fields: Vec<MemberId>,
   /// Each such run, by its definition.
@@ -705,16 +705,20 @@ impl Coercion<'_, '_, '_> {
         .is_some_and(|&tree: &u32| self.open_head_in(tree))
   }
 
-  /// The fields of `def` that name a type parameter, a run of [`Defaults::open_fields`]:
-  /// found once.
+  /// The fields of `def` that each of its instantiations asks about, a run of
+  /// [`Defaults::open_fields`], found once: those that name a type parameter, but an input field
+  /// with a default of its own, which needs nothing under any type arguments and costs a type no
+  /// step.
   fn open_fields(&mut self, def: DefId) -> PoolRange {
     if let Some(&run) = self.defaults.open.get(&def) {
       return run;
     }
+    let input = self.builder.def_kind(def) == Some(DefKind::InputObject);
     let start = dense(self.defaults.open_fields.len());
     for field in self.builder.def_members(def) {
       self.types.tick();
-      if self.names_param(field) {
+      let own = input && self.raw.defaults.contains_key(&field);
+      if !own && self.names_param(field) {
         self.defaults.open_fields.push(field);
       }
     }
