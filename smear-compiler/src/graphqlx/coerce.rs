@@ -331,7 +331,16 @@
 //! every count on the way, and is never added up further. An exact count's rows are added with
 //! overflow checked, so it is exact whatever the limit; a default whose count is exact reaches no
 //! default twice on one chain. Counting uses explicit stacks, a frame for each default being
-//! counted.
+//! counted. A read of what is not counted yet is put back under the frame it opens, and made when
+//! that frame closes, so that one place alone uses a kept count.
+//!
+//! A constant is counted the same way, before the walk, in a frame of its own, and so is its value
+//! where it is read at another type than its own, as the `constant` module says. While constants
+//! are evaluated each frame makes its value besides, and three things differ. A stop ends the
+//! nearest constant's frame and those above it, and no more. A poisoned count goes on with every
+//! read it has left, so that what a constant is found to need does not turn on the order of the
+//! fields. And a default met while it is counted, with a constant's frame between, is no copy of
+//! itself: it is a need of that constant's, and poisons nothing.
 //!
 //! Who asks for a count does what it says, once it has paid for reading a count made already:
 //! exact, the count is charged, all of it or none, as steps of `Limits::max_value_steps` and as
@@ -369,32 +378,35 @@
 //! A written row is a written literal, which `Limits::max_source_bytes` bounds. What no literal
 //! writes is a step of `Limits::max_value_steps`: each list a written lone value stands for; each
 //! row of a copy, its whole count charged before its first row; each read of a count while
-//! counting, and each count made already that is asked for again; each default asked for that
-//! needs itself; each required argument, and each required field of an object literal, found
-//! left out; each node of a judged count; each field an object literal writes, one its input
-//! object does not declare included, the first time a count reads the literal against that input
-//! object; each identity of a set's element or a map's key a judged count renders to search them
-//! for one held twice, a step for each 64 bytes of it or part, once for each literal and the type
-//! its identities are read against; each node a rebuild of a member's type under type
-//! arguments looks at, its root included, once for each type and instantiation; each argument or
-//! field that may be required left out where the type arguments are complete; each pair of a
-//! closed instantiation checked, written, applied or derived, and a row recorded under its
-//! definition; and, building the closure of derived instantiations, each node a rebuild of a
+//! counting, and each count made already that is asked for again; each default asked for that needs
+//! itself; each required argument, and each required field of an object literal, found left out;
+//! each constant; each level of list a lone value stands for in a constant's value, or in a default
+//! it leaves out; each part of a constant's value, the first time it is read at another type, a
+//! level of list there among them; each row but the first of a written use of a constant; each node
+//! of a judged count, those of an expression or a `bytes` list among them the first time it is
+//! read; each field an object literal writes, one its input object does not declare included, the
+//! first time a count reads the literal against that input object; each identity of a set's element
+//! or a map's key a judged count renders to search them for one held twice, a step for each 64
+//! bytes of it or part, once for each literal and the type its identities are read against, and
+//! each distinct one a constant's use gives a written set or map; each node a rebuild of a member's
+//! type under type arguments looks at, its root included, once for each type and instantiation;
+//! each argument or field that may be required left out where the type arguments are complete; each
+//! pair of a closed instantiation checked, written, applied or derived, and a row recorded under
+//! its definition; and, building the closure of derived instantiations, each node a rebuild of a
 //! position under an instantiation's arguments looks at, once for each type and instantiation, and
-//! each generic named type or list a walk of the closure puts on its stack. So
-//! is the one reading that is more than linear: a decimal integer of more than 38
-//! significant digits, the most `u128` arithmetic reads whatever they spell, is converted nine
-//! digits at a time over a vector of limbs, and that is charged first, an upper bound of its limb
-//! updates; one the budget cannot pay for is `resource-limit` where it is written, and
-//! unresolved. A shorter one is read in `u128` arithmetic, and a hexadecimal, octal or binary one
-//! in one pass, each for nothing. Past it a lone value is unresolved, and
-//! `resource-limit` where it is written; an application is `resource-limit` once, at its path, its
-//! written arguments still coerced, a copy made whole or not at all, and the rest of its
-//! directive's list not read; and an object literal likewise, once, at the literal, its written
-//! fields still coerced and no more of its defaults read. The built-in library's own values are
-//! charged nothing, and neither is a copy made for an application it writes, whose count reads
-//! nothing and is never stopped at the budget; a copy of one of its defaults made for an
-//! application a supplied package writes is charged.
+//! each generic named type or list a walk of the closure puts on its stack. So is the one reading
+//! that is more than linear: a decimal integer of more than 38 significant digits, the most `u128`
+//! arithmetic reads whatever they spell, is converted nine digits at a time over a vector of limbs,
+//! and that is charged first, an upper bound of its limb updates; one the budget cannot pay for is
+//! `resource-limit` where it is written, and unresolved. A shorter one is read in `u128`
+//! arithmetic, and a hexadecimal, octal or binary one in one pass, each for nothing. Past it a lone
+//! value is unresolved, and `resource-limit` where it is written; an application is
+//! `resource-limit` once, at its path, its written arguments still coerced, a copy made whole or
+//! not at all, and the rest of its directive's list not read; and an object literal likewise, once,
+//! at the literal, its written fields still coerced and no more of its defaults read. The built-in
+//! library's own values are charged nothing, and neither is a copy made for an application it
+//! writes, whose count reads nothing and is never stopped at the budget; a copy of one of its
+//! defaults made for an application a supplied package writes is charged.
 //!
 //! `Limits::max_values` bounds the rows themselves, one budget over the whole analysis. Lowering
 //! charged each literal a supplied package writes to it before any of its value was read, and a

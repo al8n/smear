@@ -512,6 +512,16 @@ impl Limits {
   /// (d × 3322 / 32000 + 2)` steps for `d` digits, its chunks of nine digits times the 32-bit limbs
   /// of its value.
   ///
+  /// A constant is a step, whatever its value writes: its written values are not steps. So is each
+  /// default its value leaves out, each required field it is found to leave out, and each level of
+  /// list a lone value stands for, in its value and in a default it leaves out; and each part of
+  /// its value the first time it is read at another type than its own. What its value leaves out is
+  /// paid twice, once for its value and once for its own rows. A use of it pays for the rows it
+  /// makes beyond the one that is written, and a set or a map for the text of the constants it
+  /// names, a step for each 64 bytes of each distinct one. A constant this bound stops has no
+  /// value: it is `resource-limit` where its own rows meet the bound, or else at its name, and a
+  /// use of it is unresolved with nothing more said.
+  ///
   /// Nothing else takes a step, and [`max_source_bytes`](Self::max_source_bytes) bounds the rest of
   /// the work on what is written: a hexadecimal, octal or binary integer converts in one pass, and
   /// a decimal literal read as a float takes time linear in its length, the parser reading at most
