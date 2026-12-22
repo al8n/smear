@@ -9,8 +9,7 @@ use crate::{
   Base, CodegenOptions, DiagnosticKind, GenCx, Generator, Items, Plan, Role, RoleView, Shape,
   kinds::enumeration::ORDERED_DOC,
   test_support::{
-    analyze, analyze_all, analyze_with_base, begin, begin_run, generate, generate_with, run_with,
-    stating,
+    analyze, analyze_all, analyze_with_base, begin, generate, generate_with, run_with, stating,
   },
 };
 use vitrina_codegen::ViewSpec;
@@ -859,63 +858,67 @@ enum Form {
   Both,
 }
 
+/// A definition, and how it reads each of some parameters: a definition's name, the parameter's
+/// index and its form.
+struct Row(&'static str, &'static [(&'static str, u32, Form)]);
+
 #[test]
 fn what_a_definition_reads() {
   use Form::{AsItStands, Both, Plain};
 
-  let rows: &[(&str, &[(&str, u32, Form)])] = &[
-    ("input X<T> { a: T! }", &[("X", 0, Plain)]),
-    ("input X<T> { a: [T!] }", &[("X", 0, Plain)]),
-    ("input X<T> @oneOf { a: T  b: Int }", &[("X", 0, Plain)]),
-    ("input X<T> { a: Equal<T> }", &[("X", 0, Plain)]),
-    ("input X<T> { a: Slot<T!> }", &[("X", 0, Plain)]),
-    (
+  let rows = &[
+    Row("input X<T> { a: T! }", &[("X", 0, Plain)]),
+    Row("input X<T> { a: [T!] }", &[("X", 0, Plain)]),
+    Row("input X<T> @oneOf { a: T  b: Int }", &[("X", 0, Plain)]),
+    Row("input X<T> { a: Equal<T> }", &[("X", 0, Plain)]),
+    Row("input X<T> { a: Slot<T!> }", &[("X", 0, Plain)]),
+    Row(
       "input X<T> where T: MapKey { m: HashMap<T, Int>! }",
       &[("X", 0, Plain)],
     ),
-    (
+    Row(
       "input X<T> @rust(presence: true) { eq: T  all: [T!] }",
       &[("X", 0, Plain)],
     ),
-    ("input X<T> { a: T }", &[("X", 0, AsItStands)]),
-    ("input X<T> { a: [T]! }", &[("X", 0, AsItStands)]),
-    ("input X<T> { a: Slot<T> }", &[("X", 0, AsItStands)]),
-    ("input X<T> { a: Equal<[T]> }", &[("X", 0, AsItStands)]),
-    (
+    Row("input X<T> { a: T }", &[("X", 0, AsItStands)]),
+    Row("input X<T> { a: [T]! }", &[("X", 0, AsItStands)]),
+    Row("input X<T> { a: Slot<T> }", &[("X", 0, AsItStands)]),
+    Row("input X<T> { a: Equal<[T]> }", &[("X", 0, AsItStands)]),
+    Row(
       "input X<T> { m: HashMap<String, T>! }",
       &[("X", 0, AsItStands)],
     ),
-    ("input X<T> { n: Int }", &[("X", 0, AsItStands)]),
-    ("input X<T> { a: T!  b: T }", &[("X", 0, Both)]),
-    ("input X<T> { a: Equal<T>  b: T }", &[("X", 0, Both)]),
-    ("input X<T> { a: Unread<T>  b: T! }", &[("X", 0, Both)]),
-    ("input X<T> { a: Pair<T> }", &[("X", 0, Both)]),
-    ("input X<T> { a: Pair<T!> }", &[("X", 0, Both)]),
-    (
+    Row("input X<T> { n: Int }", &[("X", 0, AsItStands)]),
+    Row("input X<T> { a: T!  b: T }", &[("X", 0, Both)]),
+    Row("input X<T> { a: Equal<T>  b: T }", &[("X", 0, Both)]),
+    Row("input X<T> { a: Unread<T>  b: T! }", &[("X", 0, Both)]),
+    Row("input X<T> { a: Pair<T> }", &[("X", 0, Both)]),
+    Row("input X<T> { a: Pair<T!> }", &[("X", 0, Both)]),
+    Row(
       "input X<T> { a: T!  n: Int @repr(lang: \"rust\", type: \"::std::vec::Vec<T::NonNull>\") }",
       &[("X", 0, Both)],
     ),
-    (
+    Row(
       "input X<T> { a: T!  n: Int @repr(lang: \"rust\", type: \"::std::vec::Vec<T>\") }",
       &[("X", 0, Both)],
     ),
-    (
+    Row(
       "input X<T> { a: [T!]! @rust(default: \"::std::vec::Vec::<T::NonNull>::new()\") }",
       &[("X", 0, Both)],
     ),
-    (
+    Row(
       "input X<T> { n: Int @repr(lang: \"rust\", type: \"::std::vec::Vec<T>\") }",
       &[("X", 0, AsItStands)],
     ),
-    (
+    Row(
       "input X<T> { b: Y<T>  v: T! }\ninput Y<T> { a: X<T> }",
       &[("X", 0, Plain), ("Y", 0, Plain)],
     ),
-    (
+    Row(
       "input X<A, B = A> { a: A!  b: B! }",
       &[("X", 0, Plain), ("X", 1, Plain)],
     ),
-    (
+    Row(
       "input X<A, B = A> { a: A!  b: B }",
       &[("X", 0, Both), ("X", 1, AsItStands)],
     ),
@@ -933,7 +936,7 @@ fn what_a_definition_reads() {
       &[("X", 0, AsItStands)],
     ),
   ];
-  for (definition, expected) in rows {
+  for Row(definition, expected) in rows {
     let analysis = analyze_all(&[(
       "app",
       &format!(
@@ -1139,7 +1142,7 @@ fn a_generic_extern_item_has_its_identity_impl() {
   let analysis = analyze_all(&[
     (
       "app",
-      "type Page<T> { first: T! }\ntype Use { p: Page<^::ops::Equal<String>> }\n",
+      "input Page<T> { first: T! }\ninput Use { p: Page<^::ops::Equal<String>> }\n",
     ),
     ("ops", OPS),
   ]);

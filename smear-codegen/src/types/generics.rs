@@ -183,7 +183,7 @@ impl Generics {
         }
       })
       .collect();
-    let (plain, both) = forms(model, rust_attrs, &shared);
+    let Forms { plain, both } = forms(model, rust_attrs, &shared);
 
     Self {
       bounded: bounded(model, rust_attrs, &written, &plain),
@@ -262,16 +262,19 @@ struct Occurrence {
   non_null: bool,
 }
 
-/// How the definitions of `nodes` read their parameters: those they read only as `T!`, and those
-/// they read both as `T!` and as they stand.
+/// Parameters by how their definitions read them, as [`forms`] finds them.
+struct Forms {
+  /// Read only as `T!`.
+  plain: BTreeSet<(DefId, u32)>,
+  /// Read both as `T!` and as they stand.
+  both: BTreeSet<(DefId, u32)>,
+}
+
+/// How the definitions of `nodes` read their parameters.
 ///
 /// Two least fixed points, the second over the first: in one pass, two definitions that name each
 /// other would have two answers.
-fn forms(
-  model: &Model,
-  rust_attrs: &RustAttrs,
-  nodes: &[Node<'_>],
-) -> (BTreeSet<(DefId, u32)>, BTreeSet<(DefId, u32)>) {
+fn forms(model: &Model, rust_attrs: &RustAttrs, nodes: &[Node<'_>]) -> Forms {
   let mut occurrences: Vec<Occurrence> = Vec::new();
   // In a member's own Rust strings `T` is the argument as it stands, and `T::NonNull` its
   // projection, which the parameter has only under its bound.
@@ -350,9 +353,10 @@ fn forms(
   let mut worklist: Vec<(DefId, u32)> = stands.iter().copied().collect();
   propagate_param_facts(&mut stands, &mut worklist, &rev);
 
-  let both = found.intersection(&stands).copied().collect();
-  let plain = found.difference(&stands).copied().collect();
-  (plain, both)
+  Forms {
+    both: found.intersection(&stands).copied().collect(),
+    plain: found.difference(&stands).copied().collect(),
+  }
 }
 
 /// The type parameters of `def` that `tokens` name: each whose name is an identifier of theirs, raw
@@ -478,7 +482,7 @@ fn held_by_value(model: &Model, facts: &Facts, nodes: &[Node<'_>]) -> BTreeSet<(
 }
 
 /// 3. The B-tree-keyed parameters, in O(V + E) via a reverse-dependency worklist (design §7.4,
-/// CG6).
+///    CG6).
 ///
 /// It walks positions that no run writes, such as a member's that every plan leaves out: a type
 /// past the ceiling is passed over.
@@ -510,8 +514,8 @@ fn btree_keyed(model: &Model, sizes: &Sizes, nodes: &[Node<'_>]) -> BTreeSet<(De
 }
 
 /// 4. The parameters that need a nullable argument, each with the field that asks for one, in
-/// O(V + E) via a reverse-dependency worklist. A schema with no such field costs one look at each
-/// member.
+///    O(V + E) via a reverse-dependency worklist. A schema with no such field costs one look at each
+///    member.
 fn asks_null(
   model: &Model,
   rust_attrs: &RustAttrs,
