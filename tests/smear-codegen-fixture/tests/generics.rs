@@ -4,12 +4,13 @@ use packvec::Utf8Bytes;
 use smear_codegen_fixture::generic::{
   self,
   generic::{
-    Choice, ChoiceInput, Color, ConstSetHolder, CycleBrokenA, CycleBrokenB, DefaultOnlyColor, Doc,
-    DuoDefault, HeapHolder, Index, OrderHolder, Outer, Page, ParamShadow, PickRouted,
-    ProjectedDefault, Q, Query, Range, RankedDefault, RoutedKey, RoutedKeyHolder, ScopeWrap, Shelf,
-    Tree, User, Wrap,
+    Choice, ChoiceInput, Color, Comparison, ConstSetHolder, CycleBrokenA, CycleBrokenB,
+    DefaultOnlyColor, Doc, DuoDefault, Filter, HeapHolder, Index, OrderHolder, Outer, Page,
+    ParamShadow, PickRouted, ProjectedDefault, Q, Query, Range, RankedDefault, RoutedKey,
+    RoutedKeyHolder, ScopeWrap, Shelf, Tree, User, Wrap,
   },
 };
+use vitrina::Presence;
 
 fn field_types(q: &Query) -> (&User, &Option<User>, &User, &User) {
   (q.a().first(), q.a().maybe(), q.b().first(), q.b().maybe())
@@ -218,4 +219,18 @@ fn omitted_heap_generic_routed_one_of_chained_defaults_const_btree_and_hoist_ord
   assert!(broken_a.b().is_none());
   let broken_b = CycleBrokenB::new();
   assert!(broken_b.a().expect("CycleBrokenB::a").b().is_none());
+}
+
+#[test]
+fn a_presence_of_a_parameter_holds_its_non_null_form() {
+  let count = Comparison::<Option<i32>>::new().with_eq(7);
+  assert_eq!(count.eq(), Presence::Value(&7));
+  assert_eq!(count.any(), Presence::Absent);
+  let count = count.with_any(vec![1, 2]).maybe_with_eq(Presence::Null);
+  assert_eq!(count.eq(), Presence::Null);
+  assert_eq!(count.any(), Presence::Value(&[1, 2][..]));
+
+  let filter = Filter::new().with_count(count);
+  let count = filter.count().expect("the filter's `count`");
+  assert!(count.eq().is_null());
 }

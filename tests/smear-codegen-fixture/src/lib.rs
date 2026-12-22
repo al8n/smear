@@ -93,3 +93,17 @@ pub mod generic {
 pub mod routes {
   include!(concat!(env!("OUT_DIR"), "/routes.rs"));
 }
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod patch {
+  include!(concat!(env!("OUT_DIR"), "/patch.rs"));
+}

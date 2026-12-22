@@ -244,6 +244,15 @@ input CycleBrokenB {
   a: CycleBrokenA = { b: null }
 }
 
+input Comparison<T> @rust(presence: true) {
+  eq: T
+  any: [T!]
+}
+
+input Filter {
+  count: Comparison<Int>
+}
+
 type Query {
   a: Page<User>!
   b: Page<User!>!

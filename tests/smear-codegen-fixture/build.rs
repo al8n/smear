@@ -1,7 +1,8 @@
 use smear_codegen::{
-  Base, BaseForm, CodegenOptions,
+  Base, BaseForm, CodegenOptions, Derives,
   build::{self, Directory, Schema},
   graphqlx::{Layout, Limits, Options, Tier, schema},
+  syn::parse_quote,
 };
 
 fn main() -> Result<(), build::Failed> {
@@ -81,6 +82,27 @@ fn main() -> Result<(), build::Failed> {
   let routes_pkg = routes_dir.package();
   let routes_schema = Schema::new(&routes_gen, &routes_pkg, &[]);
   build::write(&routes_schema, &Limits::new(), &Options::new(), "routes.rs")?;
+
+  // 6. `patch`: an input object whose fields tell absent from null, read and written by serde.
+  let patch_dir = Directory::read("patch", "schemas/patch", Layout::Flat, Tier::Std)
+    .expect("schemas/patch is readable");
+  patch_dir
+    .rerun_if_changed()
+    .expect("cargo reads rerun-if-changed lines");
+  let patch_derives = Derives::new().with_structs([
+    parse_quote!(Debug),
+    parse_quote!(Clone),
+    parse_quote!(PartialEq),
+    parse_quote!(::serde::Serialize),
+    parse_quote!(::serde::Deserialize),
+  ]);
+  let patch_opts = CodegenOptions::new()
+    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
+    .with_derives(patch_derives);
+  let patch_gen = Base::new(patch_opts);
+  let patch_pkg = patch_dir.package();
+  let patch_schema = Schema::new(&patch_gen, &patch_pkg, &[]);
+  build::write(&patch_schema, &Limits::new(), &Options::new(), "patch.rs")?;
 
   Ok(())
 }
