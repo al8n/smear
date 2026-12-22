@@ -1,16 +1,21 @@
 //! What an application writes, and what the server tells it.
 
-use std::{io, net::SocketAddr};
+use std::{boxed::Box, io, net::SocketAddr};
 
 use bytes_1::Bytes;
-use futures_util::{future::BoxFuture, stream::BoxStream};
-use graphql_http_proto::{App, AuthInput, Authorized, Denial, Event, RequestContext, Ticket};
+use futures_util::{
+  future::{BoxFuture, ready},
+  stream::BoxStream,
+};
+use graphql_http_proto::{
+  App, AuthInput, Authorized, Denial, DownloadError, Event, RequestContext, Ticket,
+};
 use graphql_proto::{
   FieldRequest, Owned, SourceField,
   session::{FieldCx, FieldError},
 };
 
-use crate::Uploads;
+use crate::{Download, DownloadRequest, Uploads};
 
 /// One connection of a server.
 ///
@@ -74,6 +79,18 @@ pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
     peer: SocketAddr,
     input: AuthInput,
   ) -> BoxFuture<'static, Result<Authorized<A::Principal>, Denial>>;
+
+  /// Opens a download. It is asked only under the machine's `download_prefix`, and by default there
+  /// is nothing to download.
+  ///
+  /// Nothing bounds the answer, as with [`authenticate`](Self::authenticate).
+  fn open_download(
+    &self,
+    _connection: ConnectionId,
+    _request: DownloadRequest<A>,
+  ) -> BoxFuture<'static, Result<Download, DownloadError>> {
+    Box::pin(ready(Err(DownloadError::NotFound)))
+  }
 
   /// Something worth a log line or a counter. Does nothing by default.
   ///

@@ -5,6 +5,7 @@ use core::{
   task::{Context, Poll},
 };
 
+use bytes_1::Bytes;
 use graphql_http_proto::{
   Action, App, Authorized, Connection, Denial, DownloadError, Event, ExchangeId, Handler, Now,
   PartId, Representation, Splice, SpoolError, Ticket, UploadId,
@@ -73,6 +74,11 @@ pub(crate) enum Done<A: App> {
     exchange: ExchangeId,
     answer: Result<Representation, DownloadError>,
   },
+  /// The application has read more of a download. No octet is its end.
+  Pulled {
+    exchange: ExchangeId,
+    answer: Result<Bytes, DownloadError>,
+  },
   /// These many octets more of a file are stored, and can be read.
   SpoolWritten { part: PartId, octets: u64 },
   /// A file could not be stored.
@@ -106,6 +112,13 @@ pub(crate) fn answer<A: App>(machine: &mut Connection<A>, now: Now, done: Done<A
     Done::SourceEnded { op, end } => machine.handle_source_ended(now, op, end),
     Done::DownloadOpened { exchange, answer } => {
       machine.handle_download_opened(now, exchange, answer);
+    }
+    Done::Pulled {
+      exchange,
+      answer: Ok(octets),
+    } if !octets.is_empty() => machine.handle_download_data(now, exchange, octets),
+    Done::Pulled { exchange, answer } => {
+      machine.handle_download_ended(now, exchange, answer.map(|_| ()));
     }
     Done::SpoolWritten { part, octets } => machine.handle_spool_written(now, part, octets),
     Done::SpoolFailed { part, error } => machine.handle_spool_failed(now, part, error),
