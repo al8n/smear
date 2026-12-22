@@ -97,10 +97,20 @@ impl Drain {
 pub(crate) struct SocketOp<A: App> {
   /// The client's own id for it.
   pub(super) id: Box<str>,
+  /// Its client has completed it, and hears nothing more of it. The id may name another by now.
+  pub(super) silent: bool,
   pub(super) stage: SocketStage<A>,
 }
 
 impl<A: App> SocketOp<A> {
+  pub(super) const fn new(id: Box<str>, stage: SocketStage<A>) -> Self {
+    Self {
+      id,
+      silent: false,
+      stage,
+    }
+  }
+
   /// Whether it is a mutation that has begun.
   pub(super) const fn is_begun_mutation(&self) -> bool {
     match &self.stage {
@@ -245,7 +255,7 @@ impl<A: App> Socket<A> {
   }
 
   pub(crate) fn opened(&self, op: OpId) -> Option<Opened<'_>> {
-    let SocketOp { id, stage } = self.ops.get(&op)?;
+    let SocketOp { id, stage, .. } = self.ops.get(&op)?;
     match stage {
       SocketStage::Running(run) => Some(Opened { id: Some(id), run }),
       SocketStage::Ready { .. } => None,

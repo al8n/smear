@@ -150,7 +150,7 @@ impl<A: App> Connection<A> {
       Ok(prepared) => {
         socket.ready.push_back(op);
         let stage = SocketStage::Ready { prepared, source };
-        socket.ops.insert(op, SocketOp { id, stage });
+        socket.ops.insert(op, SocketOp::new(id, stage));
       }
       Err(PrepareRefused::Parse(errors) | PrepareRefused::Validate(errors)) => {
         self.refuse_op(Message::Error(&id), &errors, &source);
@@ -173,20 +173,43 @@ impl<A: App> Connection<A> {
   }
 
   /// Ends the operation that the client calls `id`, if one does. It hears nothing more of it.
+  ///
+  /// | the operation | then |
+  /// |---|---|
+  /// | has not opened | it is dropped |
+  /// | is a mutation, which has begun | it runs on, silently, and its id is free at once |
+  /// | runs, and is no mutation | it is cancelled |
   fn complete(&mut self, id: &str) {
     let Some(op) = self.ops.op_by_key(id.as_bytes()) else {
       return;
     };
-    let had_opened = self.end_op(op, EndReason::Cancelled, DropReason::Completed);
+    // The session says whether it has opened. A cancel of one that has not would change nothing,
+    // and it would open when its turn came.
+    let dropped = self
+      .ops
+      .drop_unopened(op, DropReason::Completed, &mut self.events);
     let Some(socket) = self.phase.socket_mut() else {
       return;
     };
+    if !dropped
+      && let Some(record) = socket.ops.get_mut(&op)
+      && record.is_begun_mutation()
+    {
+      record.silent = true;
+      let freed = self.ops.release_key(op);
+      self.expects(freed);
+      return;
+    }
     socket.ready.retain(|ready| *ready != op);
     let ran = socket
       .ops
       .remove(&op)
       .is_some_and(|record| matches!(record.stage, SocketStage::Running(_)));
-    self.expects(had_opened == ran);
+    self.expects(ran != dropped);
+    if !dropped {
+      let had_opened = self.end_op(op, EndReason::Cancelled, DropReason::Completed);
+      self.expects(had_opened);
+    }
   }
 
   /// Opens the operations that are ready, in the order they came, while there is room for what a
@@ -202,6 +225,7 @@ impl<A: App> Connection<A> {
       let Some(SocketOp {
         id,
         stage: SocketStage::Ready { prepared, source },
+        ..
       }) = socket.ops.remove(&op)
       else {
         self.expects(false);
@@ -211,7 +235,7 @@ impl<A: App> Connection<A> {
       match self.ops.open(now, prepared, handler, &mut self.events) {
         Ok(kind) => {
           let stage = SocketStage::Running(Running { op, kind, source });
-          socket.ops.insert(op, SocketOp { id, stage });
+          socket.ops.insert(op, SocketOp::new(id, stage));
         }
         Err(OpenRefused::Expired) => self.credential_ended(Cause::Expired),
         Err(OpenRefused::BySession(refusal)) => match refusal {
@@ -259,28 +283,42 @@ impl<A: App> Connection<A> {
   /// Says what the scratch holds as the last of the operation `id`, with a `complete` behind it
   /// where it `completes`, or why it holds nothing whole.
   fn say_last(&mut self, id: &str, written: Written, completes: bool) {
-    let text = match written {
-      Written::Whole => {
-        let mut text = self.scratch.take();
-        let mut complete = completes.then(|| encode::complete(id));
-        self.say(&mut text, complete.as_deref_mut());
-        self.scratch.put_back(text);
-        return;
-      }
+    if let Some(text) = self.shortfall(written) {
+      self.say(&mut encode::error(id, text), None);
+      return;
+    }
+    let mut text = self.scratch.take();
+    let mut complete = completes.then(|| encode::complete(id));
+    self.say(&mut text, complete.as_deref_mut());
+    self.scratch.put_back(text);
+  }
+
+  /// What is said in the place of a result that is not whole, whose limit is reported here.
+  fn shortfall(&mut self, written: Written) -> Option<&'static str> {
+    match written {
+      Written::Whole => None,
       Written::TooLarge => {
         self.events.push_back(Event::LimitHit {
           limit: LimitKind::ResponseBytes,
         });
-        RESPONSE_TOO_LARGE
+        Some(RESPONSE_TOO_LARGE)
       }
-      Written::Unwritable => RESPONSE_UNWRITABLE,
-    };
-    self.say(&mut encode::error(id, text), None);
+      Written::Unwritable => Some(RESPONSE_UNWRITABLE),
+    }
   }
 
-  /// Says one output of the operation `op`, whose message is in the scratch.
+  /// Says one output of the operation `op`, whose message is in the scratch. One whose client has
+  /// completed it ends as any other does, and nothing of it is said.
   pub(crate) fn say_output(&mut self, op: OpId, output: Offer) {
+    let silent = self
+      .phase
+      .socket()
+      .and_then(|socket| socket.ops.get(&op))
+      .is_some_and(|record| record.silent);
     if output == Offer::Next(Written::Whole) {
+      if silent {
+        return;
+      }
       let mut text = self.scratch.take();
       self.say(&mut text, None);
       self.scratch.put_back(text);
@@ -295,6 +333,14 @@ impl<A: App> Connection<A> {
     let Some(record) = record else {
       return;
     };
+    if silent {
+      if let Offer::Next(written) = output {
+        let had_opened = self.end_op(op, EndReason::Failed, DropReason::Closed);
+        self.expects(had_opened);
+        self.shortfall(written);
+      }
+      return;
+    }
     let id = &*record.id;
     match output {
       Offer::Next(written) => {

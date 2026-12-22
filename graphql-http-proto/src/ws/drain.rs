@@ -84,13 +84,17 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// Ends a drain that had its time. Each mutation that still runs is told that it is cut, where
-  /// there is room for it. The Close waits for none: the client may not be reading.
+  /// Ends a drain that had its time. A client that still listens is told of each mutation that is
+  /// cut, where there is room for it. The Close waits for no room: the client may not be reading.
   pub(crate) fn end_drain(&mut self) {
     let Some(socket) = self.phase.socket() else {
       return;
     };
-    let told: Vec<Box<str>> = socket.mutations().map(|record| record.id.clone()).collect();
+    let told: Vec<Box<str>> = socket
+      .mutations()
+      .filter(|record| !record.silent)
+      .map(|record| record.id.clone())
+      .collect();
     for id in told {
       if !self.tx.under_high_water() {
         break;

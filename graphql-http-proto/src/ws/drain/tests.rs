@@ -40,10 +40,7 @@ fn running(kind: OperationKind) -> Socket<MockApp> {
     source: Bytes::new(),
   };
   let mut socket = socket();
-  let record = SocketOp {
-    id: "1".into(),
-    stage: SocketStage::Running(run),
-  };
+  let record = SocketOp::new("1".into(), SocketStage::Running(run));
   socket.ops.insert(op, record);
   socket
 }

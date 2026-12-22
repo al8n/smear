@@ -3,7 +3,8 @@
 use core::{num::NonZeroU32, time::Duration};
 
 use graphql_http_proto::{
-  Challenge, DropReason, EndReason, Event, Expiry, Options, StaleKind, Transmit, TransportState,
+  Challenge, DropReason, EndReason, Event, Expiry, LimitKind, Options, StaleKind, Transmit,
+  TransportState,
 };
 
 use crate::{
@@ -405,4 +406,82 @@ fn the_ticket_still_names_it() {
   assert_eq!(harness.raised(STALE_TICKET), 1);
   assert_eq!(harness.events().len(), events + 1);
   assert!(harness.ws_frames().is_empty());
+}
+
+#[test]
+fn a_completed_mutation_runs_on() {
+  let mut harness = mutating(quiet());
+  harness.complete("m");
+  assert!(harness.ended().is_empty());
+  answer(&mut harness);
+  assert!(harness.ws_frames().is_empty());
+  assert_eq!(reasons(&harness), [EndReason::Complete]);
+
+  let nineteen = NonZeroU32::new(19).unwrap();
+  let mut harness = mutating(quiet().with_response_bytes_max(nineteen));
+  harness.complete("m");
+  answer(&mut harness);
+  assert!(harness.ws_frames().is_empty());
+  assert_eq!(reasons(&harness), [EndReason::Failed]);
+  let hit = Event::LimitHit {
+    limit: LimitKind::ResponseBytes,
+  };
+  assert_eq!(harness.raised(hit), 1);
+}
+
+#[test]
+fn its_id_is_free_at_once() {
+  let again = || {
+    let mut harness = mutating(quiet());
+    harness.complete("m");
+    harness.subscribe("m", WRITE);
+    assert_eq!(harness.begun(), 2);
+    harness
+  };
+  let mut harness = again();
+  answer(&mut harness);
+  assert!(harness.ws_frames().is_empty());
+  answer(&mut harness);
+  assert_eq!(harness.ws_frames(), [result(), done("m")]);
+  assert_eq!(harness.transport(), TransportState::Open);
+
+  // The id names the second one now.
+  let mut harness = again();
+  harness.complete("m");
+  answer(&mut harness);
+  answer(&mut harness);
+  assert!(harness.ws_frames().is_empty());
+  assert_eq!(reasons(&harness), [EndReason::Complete; 2]);
+  assert_eq!(harness.transport(), TransportState::Open);
+}
+
+#[test]
+fn a_silent_mutation_holds_the_drain() {
+  let silent = || {
+    let mut harness = mutating(quiet());
+    harness.complete("m");
+    revoke(&mut harness);
+    assert!(closed(&harness).is_empty());
+    harness
+  };
+  let mut harness = silent();
+  answer(&mut harness);
+  assert_eq!(harness.ws_frames(), [closes(4_403)]);
+  assert_eq!(reasons(&harness), [EndReason::Complete]);
+
+  let mut harness = silent();
+  harness.advance(30_000);
+  assert_eq!(harness.ws_frames(), [closes(4_403)]);
+  assert_eq!(reasons(&harness), [EndReason::Revoked]);
+}
+
+#[test]
+fn a_mutation_is_completed_while_it_drains() {
+  let mut harness = mutating(quiet());
+  revoke(&mut harness);
+  harness.complete("m");
+  harness.subscribe("m", WRITE);
+  assert_eq!(dropped(&harness, DropReason::Draining), 1);
+  answer(&mut harness);
+  assert_eq!(harness.ws_frames(), [closes(4_403)]);
 }
