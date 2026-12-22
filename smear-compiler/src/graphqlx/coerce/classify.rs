@@ -319,7 +319,7 @@ impl Coercion<'_, '_, '_> {
     if written.is_some_and(|written: TyId| !self.builder.ty_closed(written)) {
       debug_assert!(
         self.is_env_open(read),
-        "a type that names a type parameter is read where the environment does too"
+        "a type that names a type parameter is read where nothing says what that is"
       );
       return Class::NoValue;
     }

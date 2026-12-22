@@ -164,11 +164,9 @@ impl Coercion<'_, '_, '_> {
     if self.builder.ty_closed(ty) {
       return Ok(Some(ty));
     }
+    // A directive's default where its type arguments are not complete is read under none: the head is
+    // as it is written.
     let (Some(env), Some(owner)) = (read.env.0, self.tree_owner(read.tree)) else {
-      debug_assert!(
-        false,
-        "a tree with an open head is read under an instantiation of its owner"
-      );
       return Ok(Some(ty));
     };
     if env == self.own_type(owner) {
@@ -177,16 +175,17 @@ impl Coercion<'_, '_, '_> {
     Ok(Some(self.rebuilt(ty, env, owner)?.unwrap_or(ty)))
   }
 
-  /// Whether what `read`'s heads are read under still names a type parameter.
+  /// Whether what `read`'s heads are read under leaves a type parameter as it is: it names one
+  /// itself, or there is none, as where a directive's type arguments are not complete.
   pub(super) fn is_env_open(&self, read: TreeRead) -> bool {
     read
       .env
       .0
-      .is_some_and(|env: TyId| !self.builder.ty_closed(env))
+      .is_none_or(|env: TyId| !self.builder.ty_closed(env))
   }
 
   /// Whether a head at `node`, or under it, is not known where `read` reads it: it names a type
-  /// parameter, and so does what it is read under.
+  /// parameter, and what it is read under does not say what that is.
   pub(super) fn is_open_under(&self, node: u32, read: TreeRead) -> bool {
     self.is_env_open(read) && self.open_head_under(node)
   }

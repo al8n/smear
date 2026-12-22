@@ -2943,6 +2943,23 @@ fn a_plain_string_is_read_once() {
 }
 
 #[test]
+fn a_directive_that_is_not_instantiated_keeps_its_default() {
+  for argument in [
+    "a: i32 = T(1)",
+    "a: bytes = [T(1)]",
+    "a: i32 = const { T(1) + 1 }",
+  ] {
+    let text = format!("directive @d<T>({argument}) on OBJECT\ntype Query @d {{ ok: Int }}\n");
+    let analysis = analyze_text(&text);
+    let codes: Vec<&'static str> = codes(&analysis)
+      .into_iter()
+      .filter(|&code: &&'static str| code != "smear::graphqlx::parameter-typed-default")
+      .collect();
+    assert_eq!(codes, [GENERIC_ARITY], "{text}");
+  }
+}
+
+#[test]
 fn a_list_around_a_lone_value_has_no_head() {
   for (ty, lists) in [("[u8]", 1), ("[[u8]]", 2)] {
     let text =
