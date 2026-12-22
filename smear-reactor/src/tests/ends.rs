@@ -4,10 +4,10 @@ use graphql_http_proto::{EndReason, Options};
 
 use super::{
   TWO,
-  app::TestValue,
   pipe::{Flush, Pipe},
   post, post_with,
   rig::Rig,
+  schema::TestValue,
 };
 
 /// A connection with an answer that its client has no room for, and an operation that runs.

@@ -9,10 +9,7 @@ use super::{Conn, End, Half, host::SpliceError, is_quiet};
 use crate::{
   clock::Clock,
   shutdown,
-  tests::{
-    app::{Script, schemas},
-    pipe::Near,
-  },
+  tests::{app::Script, pipe::Near, schema::schemas},
 };
 
 #[test]

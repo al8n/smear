@@ -16,8 +16,9 @@ use graphql_http_proto::{Connection, Event, Options, StaleKind};
 use tokio::time::timeout;
 
 use super::{
-  app::{Desk, Script, TestApp, schemas},
+  app::{Desk, Script},
   pipe::{Near, Pipe},
+  schema::{TestApp, schemas},
 };
 use crate::{ShutdownTrigger, clock::Clock, conn::Conn, shutdown};
 

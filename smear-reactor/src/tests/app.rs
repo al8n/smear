@@ -1,191 +1,22 @@
-//! The application the loop's tests serve, and the script it follows.
+//! The host the loop's tests give it, and the script it follows.
 
-use core::{
-  fmt,
-  num::NonZeroU32,
-  task::{Context, Poll, Waker},
-};
+use core::task::{Context, Poll, Waker};
 use std::{
   collections::VecDeque,
-  sync::{Arc, Mutex, MutexGuard, OnceLock},
+  sync::{Arc, Mutex, MutexGuard},
 };
 
 use bytes_1::Bytes;
 use graphql_http_proto::{
-  Action, App, Authorized, ClassConfig, EndReason, Event, ExchangeId, Handler, Principal,
-  RequestContext, SchemaClass, SchemaSet, Splice, Ticket, WriteLeaf,
+  Action, Authorized, EndReason, Event, ExchangeId, Handler, RequestContext, Splice, Ticket,
 };
 use graphql_proto::{
-  ArgumentSourceRef, FieldRequest, Leaf, Limits, Owned, SourceField,
-  coerce::{Build, Input, Literal, Refusal},
-  json::{Error, Json},
-  session::{FieldCx, OpId, Resolution, Resolve, ResolveToken, SourceEnd, Space},
+  Owned, SourceField,
+  session::{FieldCx, OpId, Resolution, Resolve, ResolveToken, SourceEnd},
 };
-use smear_compiler::schema::Schema;
-use smear_parser::graphql::{Syntactic, ast::InputValue};
 
+use super::schema::{Field, Member, TestApp, TestSpace, TestValue, user};
 use crate::conn::host::{Done, Host, SpliceError};
-
-const SDL: &str = "type Query { hello: String slow: String users(n: Int!): [User] } \
-                   type Mutation { write(v: Int): Int } \
-                   type Subscription { ticks: Int } \
-                   type User { id: Int }";
-
-/// Enough for a hundred thousand users.
-const MANY: NonZeroU32 = NonZeroU32::new(10_000_000).unwrap();
-
-pub(crate) enum TestApp {}
-
-impl App for TestApp {
-  type Value = TestValue;
-  type Space = TestSpace;
-  type Principal = Member;
-  type Peer = ();
-}
-
-struct Classes {
-  set: Arc<SchemaSet>,
-  member: SchemaClass,
-}
-
-fn classes() -> &'static Classes {
-  static CLASSES: OnceLock<Classes> = OnceLock::new();
-  CLASSES.get_or_init(|| {
-    let parsed = Syntactic::new().type_system_document(SDL, &mut ()).unwrap();
-    let schema = Arc::new(Schema::build(parsed.document()).unwrap());
-    let limits = Limits::new()
-      .with_max_response_slots(MANY)
-      .with_max_response_metadata(MANY)
-      .with_max_selection_visits(MANY);
-    let mut set = SchemaSet::new();
-    let member = set.insert(ClassConfig::new(schema).with_limits(limits));
-    Classes {
-      set: Arc::new(set),
-      member,
-    }
-  })
-}
-
-/// The classes every connection of the tests shares.
-pub(crate) fn schemas() -> Arc<SchemaSet> {
-  Arc::clone(&classes().set)
-}
-
-#[derive(Clone)]
-pub(crate) struct Member;
-
-impl Principal for Member {
-  fn class(&self) -> SchemaClass {
-    classes().member
-  }
-
-  fn share_key(&self) -> &[u8] {
-    b"member"
-  }
-}
-
-#[derive(Clone, PartialEq, Debug)]
-pub(crate) enum TestValue {
-  Null,
-  Int(i32),
-  Text(String),
-  /// A list of so many users.
-  Users(i32),
-  User(i32),
-}
-
-pub(crate) struct TestSpace;
-
-impl Build for TestSpace {
-  type Value = TestValue;
-
-  fn null(&mut self) -> TestValue {
-    TestValue::Null
-  }
-
-  fn int(&mut self, v: i32) -> TestValue {
-    TestValue::Int(v)
-  }
-
-  fn float(&mut self, _: f64) -> TestValue {
-    TestValue::Null
-  }
-
-  fn string(&mut self, v: &str) -> TestValue {
-    TestValue::Text(v.to_owned())
-  }
-
-  fn boolean(&mut self, _: bool) -> TestValue {
-    TestValue::Null
-  }
-
-  fn enum_value(&mut self, _: &str) -> TestValue {
-    TestValue::Null
-  }
-
-  fn list(&mut self, _: Vec<TestValue>) -> TestValue {
-    TestValue::Null
-  }
-
-  fn object(&mut self, _: Vec<(&str, TestValue)>) -> TestValue {
-    TestValue::Null
-  }
-
-  fn custom_scalar(&mut self, _: &str, _: &impl Input) -> Result<TestValue, Refusal> {
-    Err(Refusal::new("unsupported"))
-  }
-
-  fn custom_scalar_literal(&mut self, _: &str, _: &impl Literal) -> Result<TestValue, Refusal> {
-    Err(Refusal::new("unsupported"))
-  }
-}
-
-impl Space for TestSpace {
-  fn is_null(&self, value: &TestValue) -> bool {
-    *value == TestValue::Null
-  }
-
-  fn as_bool(&self, _: &TestValue) -> Option<bool> {
-    None
-  }
-
-  fn as_str<'a>(&'a self, value: &'a TestValue) -> Option<&'a str> {
-    match value {
-      TestValue::Text(text) => Some(text),
-      _ => None,
-    }
-  }
-
-  fn list_len(&self, value: &TestValue) -> Option<usize> {
-    match value {
-      TestValue::Users(n) => usize::try_from(*n).ok(),
-      _ => None,
-    }
-  }
-
-  fn list_item(&mut self, _: &TestValue, index: usize) -> TestValue {
-    TestValue::User(i32::try_from(index).unwrap())
-  }
-
-  fn type_name<'a>(&'a self, _: &'a TestValue) -> Option<&'a str> {
-    None
-  }
-
-  fn coerce_leaf(&mut self, value: TestValue, _: Leaf<'_>) -> Option<TestValue> {
-    Some(value)
-  }
-}
-
-impl WriteLeaf for TestSpace {
-  fn write_leaf<W: fmt::Write>(&self, value: &TestValue, json: &mut Json<W>) -> Result<(), Error> {
-    match value {
-      TestValue::Null => json.null(),
-      TestValue::Int(n) => json.int_leaf(i64::from(*n)),
-      TestValue::Text(text) => json.string(text),
-      value => panic!("{value:?} is no leaf"),
-    }
-  }
-}
 
 /// What the application was asked, and what it answers.
 pub(crate) struct Desk {
@@ -227,7 +58,7 @@ impl Desk {
     self.push(Done::Authenticated {
       ticket,
       answer: Ok(Authorized {
-        principal: Member,
+        principal: Member::named("member"),
         expires: None,
       }),
     });
@@ -319,32 +150,12 @@ impl Script {
 type Cx<'c> = FieldCx<'c, Bytes, TestSpace, RequestContext<TestApp>>;
 
 impl Resolve<'static, Bytes, TestSpace, RequestContext<TestApp>, Owned<Bytes>> for Script {
-  fn field(
-    &mut self,
-    cx: &mut Cx<'_>,
-    field: &FieldRequest<'_, 'static, Bytes, TestValue, Owned<Bytes>>,
-  ) -> Resolution<TestValue> {
+  fn field(&mut self, cx: &mut Cx<'_>, field: &Field<'_>) -> Resolution<TestValue> {
     let mut desk = self.desk();
     desk.fields += 1;
     match field.name() {
       "hello" => Resolution::Value(TestValue::Text("world".to_owned())),
-      "users" => {
-        let argument = field.arguments().get(0).unwrap();
-        let ArgumentSourceRef::Literal(literal) = argument.source() else {
-          panic!("`n` is written out");
-        };
-        let InputValue::Int(n) = &*literal else {
-          panic!("`n` is an integer");
-        };
-        let n = core::str::from_utf8(n.source()).unwrap();
-        Resolution::Value(TestValue::Users(n.parse().unwrap()))
-      }
-      "id" => {
-        let TestValue::User(id) = field.parent_value() else {
-          panic!("a user has an id");
-        };
-        Resolution::Value(TestValue::Int(*id))
-      }
+      "users" | "id" => Resolution::Value(user(field)),
       "ticks" => Resolution::Value(field.parent_value().clone()),
       _ => {
         desk.waiting.push((field.path().to_string(), cx.token()));

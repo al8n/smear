@@ -11,7 +11,7 @@ use graphql_http_proto::{Connection, Instant, Now, Options, TransportState};
 use super::{Alarm, Sleeper, keep};
 use crate::{
   clock::Clock,
-  tests::app::{TestApp, schemas},
+  tests::schema::{TestApp, schemas},
 };
 
 fn at(ms: u64) -> Now {
@@ -66,6 +66,9 @@ async fn nothing_sleeps_for_what_no_clock_can_say() {
   let never = Instant::from_duration(Duration::MAX);
   for wait in [Some(never), None] {
     assert!(sleeper.poll_until(&mut cx, wait).is_pending());
-    assert!(sleeper.sleep.is_none());
   }
+  // Nor is what it waited for before forgotten, or waited for from anew.
+  tokio::time::advance(Duration::from_millis(5)).await;
+  assert!(sleeper.poll_until(&mut cx, None).is_pending());
+  assert!(sleeper.poll_until(&mut cx, Some(at(5).mono)).is_ready());
 }

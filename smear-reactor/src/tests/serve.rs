@@ -11,11 +11,12 @@ use tokio::{
 
 use super::{
   MANY_USERS, TWO,
-  app::{Script, TestValue, schemas},
+  app::Script,
   pass_by,
   pipe::Flush,
   post, post_with,
   rig::{Rig, RigOf},
+  schema::{TestApp, TestValue, schemas},
 };
 use crate::{
   clock::Clock,
@@ -60,7 +61,7 @@ async fn a_socket_is_served() {
     let wire = agnostic_net::tokio::TcpStream::from(socket);
     let (script, _) = Script::new();
     Conn::new(machine, script, wire, clock, shutdown)
-      .serve()
+      .serve(())
       .await;
   };
   let (text, ()) = tokio::join!(client, server);
@@ -306,7 +307,7 @@ fn the_connection_is_send() {
   fn send<T: Send>(_: T) {}
   // For every application, and not for the one of the tests alone.
   fn check<A: App, H: Host<A> + Send, W: Wire, R: RuntimeLite>(conn: Conn<A, H, W, R>) {
-    send(conn.serve());
+    send(conn.serve(()));
   }
-  let _ = check::<super::app::TestApp, Script, super::pipe::Near<1>, TokioRuntime>;
+  let _ = check::<TestApp, Script, super::pipe::Near<1>, TokioRuntime>;
 }

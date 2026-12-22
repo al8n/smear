@@ -73,7 +73,11 @@ pub(crate) struct Pipe {
 impl Pipe {
   /// The client sends `octets`.
   pub(crate) fn send(&mut self, octets: &str) {
-    self.sent.extend(octets.bytes());
+    self.send_octets(octets.as_bytes());
+  }
+
+  pub(crate) fn send_octets(&mut self, octets: &[u8]) {
+    self.sent.extend(octets);
     self.wake();
   }
 
@@ -91,6 +95,12 @@ impl Pipe {
   /// All that the client received, as text.
   pub(crate) fn text(&self) -> String {
     String::from_utf8(self.received.clone()).unwrap()
+  }
+
+  /// The client is gone.
+  pub(crate) fn reset(&mut self) {
+    self.read_fails = true;
+    self.wake();
   }
 
   /// Something about the socket has changed.
