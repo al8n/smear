@@ -53,6 +53,13 @@ fn a_backwards_clock_is_clamped() {
     ClockObservation::Unreasonable
   );
   assert_eq!(clock.mono(), instant(21));
+
+  // A fault in each clock is reported by the one call that shows both.
+  assert_eq!(
+    clock.observe(now(20, 253_402_300_800)),
+    ClockObservation::BackwardsAndUnreasonable
+  );
+  assert_eq!(clock.mono(), instant(21));
 }
 
 #[test]

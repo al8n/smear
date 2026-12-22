@@ -3,7 +3,7 @@
 use core::time::Duration;
 
 use crate::{
-  http::date::imf_fixdate,
+  http::date::has_imf_fixdate,
   time::{Instant, Now},
 };
 
@@ -245,6 +245,8 @@ pub(crate) enum ClockObservation {
   Backwards,
   /// Wall-clock `unix` is outside the 1900–9999 range of `IMF-fixdate`.
   Unreasonable,
+  /// Both [`Backwards`](Self::Backwards) and [`Unreasonable`](Self::Unreasonable).
+  BackwardsAndUnreasonable,
 }
 
 /// Connection clock that clamps rewound monotonic readings and flags unreasonable wall-clock
@@ -266,19 +268,20 @@ impl Clock {
     }
   }
 
-  /// Observes `now`: clamps a rewound monotonic reading to the last instant and reports
-  /// [`ClockObservation::Backwards`]; otherwise advances `mono` and reports
-  /// [`ClockObservation::Unreasonable`] when `now.unix` cannot format as `IMF-fixdate`.
+  /// Observes `now`: takes its wall-clock seconds, and its monotonic reading unless that went
+  /// backwards. The two clocks are judged apart, so one call can report a fault in each.
   pub(crate) fn observe(&mut self, now: Now) -> ClockObservation {
+    let backwards = now.mono < self.mono;
+    if !backwards {
+      self.mono = now.mono;
+    }
     self.unix = now.unix;
-    if now.mono < self.mono {
-      return ClockObservation::Backwards;
+    match (backwards, has_imf_fixdate(now.unix)) {
+      (false, true) => ClockObservation::Forward,
+      (true, true) => ClockObservation::Backwards,
+      (false, false) => ClockObservation::Unreasonable,
+      (true, false) => ClockObservation::BackwardsAndUnreasonable,
     }
-    self.mono = now.mono;
-    if imf_fixdate(now.unix).is_none() {
-      return ClockObservation::Unreasonable;
-    }
-    ClockObservation::Forward
   }
 
   /// The current clamped monotonic instant paired with the latest wall-clock seconds.

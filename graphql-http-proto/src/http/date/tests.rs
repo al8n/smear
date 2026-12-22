@@ -1,4 +1,4 @@
-use super::imf_fixdate;
+use super::{has_imf_fixdate, imf_fixdate};
 
 #[test]
 fn imf_fixdate_formats_valid_instants_and_refuses_out_of_range() {
@@ -22,4 +22,23 @@ fn imf_fixdate_formats_valid_instants_and_refuses_out_of_range() {
   assert_eq!(imf_fixdate(253_402_300_800), None);
   assert_eq!(imf_fixdate(i64::MIN), None);
   assert_eq!(imf_fixdate(i64::MAX), None);
+}
+
+#[test]
+fn the_range_check_agrees_with_the_formatter() {
+  for unix in [
+    i64::MIN,
+    -2_208_988_801,
+    -2_208_988_800,
+    0,
+    253_402_300_799,
+    253_402_300_800,
+    i64::MAX,
+  ] {
+    assert_eq!(
+      has_imf_fixdate(unix),
+      imf_fixdate(unix).is_some(),
+      "at {unix}"
+    );
+  }
 }
