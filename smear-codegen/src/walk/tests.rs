@@ -162,7 +162,9 @@ fn what_can_hold_a_typeref_is_smears_reach() {
      input Wrapped { w: Wrap<Binding> }\n\
      directive @tag<T> on INPUT_OBJECT\n\
      input Empty<T> @tag<T> { n: Int }\n\
-     input Phantom { e: Empty<Binding> }\n",
+     input Phantom { e: Empty<Binding> }\n\
+     union Either = Binding | Filter\n\
+     input Chosen { e: Either }\n",
   )]);
   let reported: Vec<_> = analysis
     .diagnostics()
@@ -176,7 +178,7 @@ fn what_can_hold_a_typeref_is_smears_reach() {
     let def = type_def(model, &format!("^::app::{name}"));
     tables.disposition(def.id()) == Disposition::LeftOut(LeftOut::TypeRef)
   };
-  for name in ["Binding", "Listed", "Mapped", "Wrapped"] {
+  for name in ["Binding", "Listed", "Mapped", "Wrapped", "Either", "Chosen"] {
     assert!(left_out(name), "`{name}` can hold a `TypeRef`");
   }
   for name in ["Filter", "Outer", "Phantom", "Wrap", "Empty"] {

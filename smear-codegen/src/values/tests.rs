@@ -1204,3 +1204,55 @@ fn a_literal_says_which_of_the_three() {
     assert!(new_is_const(items, "P"));
   }
 }
+
+#[test]
+fn a_computed_number_reaches_a_constructor_as_its_digits() {
+  let out = generate_text(
+    "use ^::codegen::rust\n\
+     schema @repr(for: id, lang: \"rust\", type: \"String\") { query: Query }\n\
+     type Query { ok: Int }\ninput I { d: ID! = 0x10 }\n",
+    &waive_query_root(),
+  );
+  assert!(out.contains("\"16\""), "{out}");
+  // The text of a computed value is its expression, and a constant's copy has the constant's.
+  for (text, one) in [
+    ("5", true),
+    ("-128", true),
+    ("0x1F", true),
+    ("1_000u32", true),
+    ("1.5e-3", true),
+    ("1 << 10", false),
+    ("1<<10", false),
+    ("1-2", false),
+    ("-KB", false),
+    ("const { 1 }", false),
+    ("(1)", false),
+  ] {
+    assert_eq!(super::one_number(text).is_some(), one, "{text}");
+  }
+}
+
+#[test]
+fn an_objects_literal_is_refused_where_new_starts_elsewhere() {
+  // `P.a` is left out of the literal, so it is 3 there: `new` starts it at 3, or else at 7.
+  let object = |start: &str| {
+    format!(
+      "use ^::codegen::rust\n\
+       type P {{ a: Int = 3{start}  b: Int }}\n\
+       type Q {{ p: P = {{ b: 1 }} }}\n"
+    )
+  };
+  let out = generate_text(&object(""), &waive_query_root());
+  assert!(
+    compact(&out).contains(&compact_expr(parse_quote!(::core::option::Option::Some(
+      super::app::P::new().with_b(1i32)
+    )))),
+    "{out}"
+  );
+
+  let text = object(" @rust(default: \"::core::option::Option::Some(7i32)\")");
+  let analysis = analyze_with_base(&[("schema.graphqlx", &text)], &waive_query_root());
+  let output = generate(&analysis, &waive_query_root());
+  let codes: Vec<_> = output.diagnostics().iter().map(Diagnose::code).collect();
+  assert_eq!(codes, [DiagnosticKind::UnloweredValue.code()]);
+}

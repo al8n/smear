@@ -1,6 +1,6 @@
 //! What the generator makes of each definition: design §4's table, read once for the whole model.
 //!
-//! Which input objects can hold a `TypeRef` value is smear's answer,
+//! Which input objects and unions can hold a `TypeRef` value is smear's answer,
 //! [`Analysis::type_ref_holders`](smear_compiler::graphqlx::Analysis::type_ref_holders), the graph
 //! `typeref-misuse` reads: the generator does not follow the types with rules of its own.
 
@@ -81,8 +81,8 @@ impl Kind {
   }
 }
 
-/// Each definition's disposition, by id; `holders` are the input objects that can hold a `TypeRef`
-/// value, in id order, as `Analysis::type_ref_holders` answers them.
+/// Each definition's disposition, by id; `holders` are the input objects and unions that can hold a
+/// `TypeRef` value, in id order, as `Analysis::type_ref_holders` answers them.
 pub(crate) fn dispositions(
   model: &Model,
   sources: &SourceMap,
@@ -95,7 +95,7 @@ pub(crate) fn dispositions(
     .collect()
 }
 
-/// What design §4's table makes of `def`, its rows read in order; `holders` are the input objects
+/// What design §4's table makes of `def`, its rows read in order; `holders` are the input objects and unions
 /// that can hold a `TypeRef` value, in id order.
 fn disposition(
   model: &Model,

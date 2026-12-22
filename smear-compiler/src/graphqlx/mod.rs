@@ -50,7 +50,7 @@
 //! assert_eq!(file.and_then(|id| texts.text(id)), Some("type Query { ok: Int }"));
 //! ```
 //!
-//! [`Analysis::type_ref_holders`] answers the input objects a value of which can hold a `TypeRef`,
+//! [`Analysis::type_ref_holders`] answers the input objects and unions that can hold a `TypeRef`,
 //! which `typeref-misuse` keeps out of every value a field's argument takes: what a backend that
 //! has no value for a `TypeRef` leaves out.
 //!

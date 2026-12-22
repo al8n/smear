@@ -608,6 +608,19 @@ fn name_union_members(
               .build(),
           );
         }
+        Err(part) if matches!(model.type_expr(part).kind(), TypeExprKind::Alias(_)) => {
+          let kind = DiagnosticKind::Unsupported;
+          cx.report(
+            Diagnostic::builder(kind.code(), written.location())
+              .severity(kind.severity())
+              .message(format!(
+                "this release names no variant after a type alias, here `{}`",
+                spelled(model, part)
+              ))
+              .help("write the type that the alias stands for")
+              .build(),
+          );
+        }
         // One that does not resolve, which the mapping reports.
         Err(_) => {}
       }
@@ -618,7 +631,8 @@ fn name_union_members(
 
 /// The name of the variant that `member` is: the last segment of its path, then its written
 /// arguments' names, each a variant's own, and each definition's Rust name where the schema's own
-/// name is written. Else the part that has no name: a list, or one that does not resolve.
+/// name is written. Else the part that has no name: a list, a type alias, or one that
+/// does not resolve.
 fn member_name(
   model: &Model,
   defs: &BTreeMap<DefId, SafeIdent>,

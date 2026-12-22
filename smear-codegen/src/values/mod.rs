@@ -6,13 +6,16 @@
 //! call themselves. The lowering reports nothing: a value with no expression is
 //! [`Refused`], and the hook that asks for the default reports it.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  rc::Rc,
+};
 
 use proc_macro2::Span;
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  Collection, DefId, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId, TyKind, ValueId,
-  ValueKind,
+  Collection, DefId, DefKind, Diagnostic, LiteralKind, MemberId, Model, ObjectEntry, TyId, TyKind,
+  ValueId, ValueKind,
 };
 use smear_lexer::decode_string_value_to_string;
 use syn::{
@@ -929,7 +932,9 @@ fn dispatch_leaf(
       ValueKind::Int(int) => {
         let digits = int
           .to_i128()
-          .map_or_else(|| int.text().to_owned(), |n| n.to_string());
+          .map(|number| number.to_string())
+          .or_else(|| one_number(int.text()))
+          .ok_or_else(|| unlowered_value(model, value_id))?;
         results.push(ValueResult::new(
           parse_quote!(<::packvec::Utf8Bytes>::from_static(#digits)),
           true,
@@ -1235,6 +1240,21 @@ fn dispatch_input_object(
     .collect::<Option<Vec<Type>>>()
     .ok_or(Refused::Missing)?;
 
+  // A literal of an object type, in a field's default, holds what it writes and no copy of what it
+  // leaves out, which is at the schema's default. `new` starts there but where `@rust(default:)` or a
+  // parameter stands.
+  if model.def(def_id).kind() == DefKind::Object {
+    let written: BTreeSet<MemberId> = entries.iter().map(|entry| entry.field()).collect();
+    let lost = |&field: &MemberId| {
+      model.member(field).default().is_some()
+        && !written.contains(&field)
+        && !matches!(cx.tables().ctors().start(field), Some(Start::Schema(_)))
+    };
+    if cx.tables().outline().members(def_id).iter().any(lost) {
+      return Err(unlowered_value(model, value_id));
+    }
+  }
+
   let new_params = cx.tables().ctors().params(def_id);
   let mut new_tasks: Vec<Task> = Vec::with_capacity(new_params.len());
   if !new_params.is_empty() {
@@ -1420,10 +1440,13 @@ fn literal_text(model: &Model, value_id: ValueId) -> Option<String> {
         model.ty(value.ty()).kind(),
         TyKind::Named(named) if named.def() == model.builtins().id()
       );
-      let digits = id.then(|| int.to_i128()).flatten();
-      Some(digits.map_or_else(|| int.text().to_owned(), |number| number.to_string()))
+      let written = (!id).then(|| one_number(int.text())).flatten();
+      let digits = || int.to_i128().map(|number| number.to_string());
+      written.or_else(digits).or_else(|| one_number(int.text()))
     }
-    ValueKind::Float(float) => Some(float.text().to_owned()),
+    ValueKind::Float(float) => {
+      one_number(float.text()).or_else(|| Some(format!("{:?}", float.to_f64())))
+    }
     ValueKind::Enum(enum_ref) => Some(model.member(enum_ref.value()).name().to_owned()),
     ValueKind::Literal(literal) => match literal.kind() {
       LiteralKind::String => {
@@ -1444,6 +1467,20 @@ fn literal_text(model: &Model, value_id: ValueId) -> Option<String> {
     },
     _ => None,
   }
+}
+
+/// `text`, how a number is written, when it is one number. That of a number that operators computed is
+/// their expression, `1 << 10`, which no constructor reads.
+fn one_number(text: &str) -> Option<String> {
+  let digits = text.strip_prefix('-').unwrap_or(text);
+  let mut last = None;
+  let alone = digits.starts_with(|first: char| first.is_ascii_digit())
+    && digits.chars().all(|char| {
+      let exponent = matches!(char, '+' | '-') && matches!(last, Some('e' | 'E'));
+      last = Some(char);
+      exponent || char.is_ascii_alphanumeric() || matches!(char, '_' | '.')
+    });
+  alone.then(|| text.to_owned())
 }
 
 /// Direct AST constructors avoiding `parse_quote!` reparsing of arbitrarily large child expressions.
@@ -1631,6 +1668,7 @@ pub(crate) fn holds_literal_at_param(model: &Model, value: ValueId) -> bool {
       ValueKind::List(held) | ValueKind::Set(held) => stack.extend(held.iter().copied()),
       ValueKind::Map(held) => stack.extend(held.iter().flat_map(|&(key, held)| [key, held])),
       ValueKind::Object(held) => stack.extend(held.iter().map(|entry| entry.value())),
+      ValueKind::Variant(held) => stack.extend(held.value()),
       _ => {}
     }
   }

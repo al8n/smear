@@ -323,7 +323,7 @@ fn a_parameter_with_no_entry_takes_none() {
 fn a_filled_entry_under_a_rust_default_is_applied() {
   let text = generate_text(
     "use ^::codegen::rust\n\
-     input I<T> { l: [T] = [1] @rust(default: \"::core::option::Option::None\") }\n\
+     input I<T = Int> { l: [T] = [1] @rust(default: \"::core::option::Option::None\") }\n\
      input Q { i: I<Int> = {} }\n",
     &waive_query_root(),
   );
@@ -346,21 +346,25 @@ fn the_second_population_lowers_null_and_refuses_the_rest() {
   );
 
   // `l: [T] = [1]` is `unlowered-value`, with help naming ONLY `@rust(default: …)`.
-  for default in ["[1]", "[]"] {
-    let schema = format!("input I<T> {{ l: [T] = {default} }}\n");
-    let analysis = analyze(&[("schema.graphqlx", &schema)]);
-    let output = generate(&analysis, &waive_query_root());
-    assert!(output.file().is_none(), "default `{default}` must fail");
-    let unlowered: Vec<_> = output
-      .diagnostics()
-      .iter()
-      .filter(|d| d.code() == DiagnosticKind::UnloweredValue.code())
-      .collect();
-    assert_eq!(unlowered.len(), 1, "{:#?}", output.diagnostics());
-    let help = unlowered[0].help().expect("help");
-    assert!(help.contains("@rust(default:"), "{help}");
-    assert!(!help.contains("@rust(literal:"), "{help}");
-  }
+  let analysis = analyze(&[("schema.graphqlx", "input I<T = Int> { l: [T] = [1] }\n")]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(output.file().is_none());
+  let unlowered: Vec<_> = output
+    .diagnostics()
+    .iter()
+    .filter(|d| d.code() == DiagnosticKind::UnloweredValue.code())
+    .collect();
+  assert_eq!(unlowered.len(), 1, "{:#?}", output.diagnostics());
+  let help = unlowered[0].help().expect("help");
+  assert!(help.contains("@rust(default:"), "{help}");
+  assert!(!help.contains("@rust(literal:"), "{help}");
+
+  // `[]` is an empty list whatever `T` is.
+  let empty = generate_text("input I<T> { l: [T] = [] }\n", &waive_query_root());
+  assert!(
+    compact(&empty).contains(&compact_expr(parse_quote!(::std::vec::Vec::new()))),
+    "{empty}"
+  );
 }
 
 #[test]
@@ -431,7 +435,7 @@ fn opaque_nullable_default_records_its_inner_identity_impl() {
 #[test]
 fn bare_t_multiline_fence_default_is_encoded_safely_in_new_doc() {
   let text = generate_text(
-    "input Boxed<T> {\n\
+    "input Boxed<T = String> {\n\
        x: T = \"\"\"\n\
        ```rust\n\
        compile_error!(\"boom\");\n\

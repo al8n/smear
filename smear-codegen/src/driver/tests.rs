@@ -70,18 +70,6 @@ fn an_unwaived_error_is_analysis_not_ok_and_writes_nothing() {
   assert!(help.contains("smear::schema::undefined-type"), "{help}");
   assert!(help.contains("correct the schema"), "{help}");
   assert!(!help.contains("CodegenOptions::with_waived"), "{help}");
-
-  // A code of the class, not waived: the help names the waiver.
-  let analysis = analyze(&[(
-    "schema.graphqlx",
-    "type Query { ok: Int }\ninput In { a: Int }\nunion U = In\n",
-  )]);
-  let help = refused(&analysis, &generate(&analysis, &CodegenOptions::new()));
-  assert!(
-    help.contains("smear::schema::union-member-not-object"),
-    "{help}"
-  );
-  assert!(help.contains("CodegenOptions::with_waived"), "{help}");
 }
 
 #[test]
@@ -113,21 +101,9 @@ fn a_generator_runs_as_a_trait_object() {
 }
 
 #[test]
-fn a_waived_non_object_union_member_is_a_variant() {
+fn a_union_member_of_any_kind_is_a_variant() {
   let analysis = analyze(&[("schema.graphqlx", "input In { a: Int }\nunion U = In\n")]);
-  assert!(
-    analysis
-      .diagnostics()
-      .iter()
-      .any(|diagnostic| diagnostic.code() == schema::UNION_MEMBER_NOT_OBJECT),
-    "{:#?}",
-    analysis.diagnostics()
-  );
-  let options = CodegenOptions::new().with_waived([
-    schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
-    schema::UNION_MEMBER_NOT_OBJECT,
-  ]);
-  let output = generate(&analysis, &options);
+  let output = generate(&analysis, &waive_query_root());
   assert!(
     output.diagnostics().is_empty(),
     "{:#?}",
@@ -1061,4 +1037,60 @@ fn runs_whose_options_were_made_apart_read_one_base() {
       .unwrap_or_else(|| panic!("no file: {:#?}", apart.diagnostics()));
     assert!(file.contains("about: "), "{file}");
   }
+}
+
+#[test]
+fn a_type_with_a_default_of_its_own_is_unsupported() {
+  // Each kind that writes one, a scalar among them, which has no item.
+  for (text, default) in [
+    ("enum Color { RED } = RED\n", "RED\n"),
+    (
+      "scalar Money @extern(lang: \"rust\", type: \"u64\") = 7\n",
+      "7\n",
+    ),
+    ("type A { a: Int }\nunion U = A = A\n", "A\n"),
+    (
+      "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
+      "A\ntype",
+    ),
+  ] {
+    let analysis = analyze(&[("schema.graphqlx", text)]);
+    let output = generate(&analysis, &waive_query_root());
+    assert!(output.file().is_none(), "{text}");
+    let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+      panic!("{text}: not one report: {:#?}", output.diagnostics());
+    };
+    assert_eq!(report.code(), DiagnosticKind::Unsupported.code(), "{text}");
+    assert_eq!(
+      report.primary().span().map(|span| span.start()),
+      text.rfind(default),
+      "{text}"
+    );
+  }
+}
+
+#[test]
+fn a_constant_and_an_alias_are_unsupported_where_they_are_defined() {
+  let text = "const LIMIT: Int = 5\ntype Count = Int\ninput I { n: Count = LIMIT }\n";
+  let analysis = analyze(&[("schema.graphqlx", text)]);
+  let output = generate(&analysis, &waive_query_root());
+  assert!(output.file().is_none());
+  let found: Vec<_> = output
+    .diagnostics()
+    .iter()
+    .map(|report| {
+      (
+        report.code(),
+        report.primary().span().map(|span| span.start()),
+      )
+    })
+    .collect();
+  let unsupported = DiagnosticKind::Unsupported.code();
+  assert_eq!(
+    found,
+    [
+      (unsupported, text.find("LIMIT")),
+      (unsupported, text.find("Count"))
+    ]
+  );
 }

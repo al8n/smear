@@ -49,9 +49,6 @@ pub(crate) const WAIVABLE: &[Code] = &[
   // Keeps everything: no content is refused. A library analyzed as the root package has no query
   // root. Pinned by `a_library_without_a_query_root_generates_once_the_code_is_waived`.
   schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
-  // Keeps the union and its members, a member that is no object type included. Pinned by
-  // `a_waived_non_object_union_member_is_a_variant`.
-  schema::UNION_MEMBER_NOT_OBJECT,
   // Keeps the extension and everything it gives the schema, a route included: a library has no
   // schema to extend, and a downstream's route is an `extend schema`. Pinned by
   // `a_library_takes_a_route`.
