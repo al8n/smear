@@ -68,7 +68,7 @@
 //! [`CodegenOptions::with_defined_at`](crate::CodegenOptions::with_defined_at) turns that off.
 //!
 //! Beside the file, `<file_name>.spans.json` is written: the file's
-//! [`SpanTable`](crate::SpanTable), which says for each item, field, variant and method its lines,
+//! [`SpanTable`], which says for each item, field, variant and method its lines,
 //! its bytes and the schema position it came from, and names the file it is of by length and hash.
 //! [`CodegenOptions::with_span_table`](crate::CodegenOptions::with_span_table) turns it off; none is
 //! then written, and one that is there is left.
