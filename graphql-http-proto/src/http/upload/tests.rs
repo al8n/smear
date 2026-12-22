@@ -47,7 +47,8 @@ fn two_forms_use_one_scratch() {
     principal: None,
   });
   assert!(matches!(finished.step, Step::Refused(_)));
-  assert_eq!(finished.scratch.unwrap().as_ptr(), place);
+  let scratch = finished.scratch.unwrap();
+  assert_eq!(scratch.as_ptr(), place);
 }
 
 #[test]

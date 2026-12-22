@@ -368,7 +368,7 @@ impl Input for MappedInput<'_> {
       View::Json {
         value: Value::Array(elements),
         children,
-      } => Some(Children::new(elements.clone(), self.mapped, *children)),
+      } => Some(Children::new(elements.clone(), self.mapped, children)),
       _ => None,
     }
   }
@@ -383,7 +383,7 @@ impl Input for MappedInput<'_> {
       View::Json {
         value: Value::Object(members),
         children,
-      } => Some(Children::new(members.clone(), self.mapped, *children).map(reborrow)),
+      } => Some(Children::new(members.clone(), self.mapped, children).map(reborrow)),
       _ => None,
     }
   }
