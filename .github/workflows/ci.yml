@@ -917,13 +917,12 @@ jobs:
           --bench apollo_comparison --bench validator_comparison
 
     # The Windows and the macOS workflow are switched off, and the reactor is what differs between
-    # platforms. `--tests` because its loop has no caller outside its tests yet, and with it both
-    # are read.
+    # platforms.
     - name: Check the reactor for the other platforms
       run: |
         rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
         for target in x86_64-pc-windows-msvc aarch64-apple-darwin; do
-          cargo check -p smear-reactor --tests --no-default-features --features tokio,smol \
+          cargo check -p smear-reactor --no-default-features --features tokio,smol \
             --target "$target"
         done
 

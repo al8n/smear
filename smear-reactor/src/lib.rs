@@ -20,18 +20,31 @@
   )
 )]
 
-// The loop needs a runtime to run on. Its one caller is the server, and until that is here the loop
-// is built for its tests alone.
-#[cfg(all(test, feature = "tokio"))]
+mod adapter;
+mod admission;
 mod clock;
-#[cfg(all(test, feature = "tokio"))]
 mod conn;
+mod handler;
 mod options;
+mod revoke;
+mod server;
 mod shutdown;
+mod task;
 #[cfg(all(test, feature = "tokio"))]
 mod tests;
-#[cfg(all(test, feature = "tokio"))]
 mod wire;
 
+pub use bytes_1::Bytes;
+pub use futures_util::{future::BoxFuture, stream::BoxStream};
+pub use graphql_http_proto::{
+  self, App, AuthInput, Authorized, Denial, Event, RequestContext, Ticket,
+};
+pub use graphql_proto::{
+  self, FieldRequest, Owned, SourceField,
+  session::{FieldCx, FieldError},
+};
+pub use handler::{Answer, AsyncHandler, ConnectionId, ServerEvent, SourceAnswer, SourceStream};
 pub use options::{Options, OptionsError, Resolved};
+pub use revoke::Revoker;
+pub use server::Server;
 pub use shutdown::{Shutdown, ShutdownTrigger, shutdown};

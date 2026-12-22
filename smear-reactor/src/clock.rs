@@ -44,5 +44,5 @@ fn unix(time: SystemTime) -> i64 {
   }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 mod tests;
