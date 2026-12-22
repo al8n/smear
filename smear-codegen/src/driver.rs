@@ -937,7 +937,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       routes.seen_by(Reader::Run),
       self.options.interfaces(),
     );
-    names.derive(cx, scopes, &interfaces, self.options.interfaces());
+    names.derive(cx, scopes, &outline, &interfaces, self.options);
     // Before anything walks a type: a type past the ceiling was reported, and no table is built.
     let sizes = Sizes::default();
     if !size::positions_fit(cx, &outline, &sizes) {

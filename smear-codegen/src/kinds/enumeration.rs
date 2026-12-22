@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use smear_compiler::graphqlx::{Def, DefId, Member, Model, TyId, TyKind};
 use syn::parse_quote;
-use vitrina_codegen::{AsStrSpec, CommonOptions, EnumModel, ItemModel, VariantModel, ViewImpl};
+use vitrina_codegen::{
+  AsStrSpec, CommonOptions, EnumModel, FromStrSpec, ItemModel, VariantModel, ViewImpl,
+};
 
 use crate::{
   GenCx, Generator, Item, Items,
@@ -214,6 +216,13 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
 
   if cx.tables().names().camel_allow(def.id()) {
     model.push_item_attr(camel_allow_attr());
+  }
+  if cx.options().display() {
+    model.set_display(true);
+    // With no name for its error, which was reported, an enum is not read from a string.
+    if let Some(error) = cx.tables().names().parse_error(def.id()) {
+      model.set_parse(FromStrSpec::new().with_error(error.clone()));
+    }
   }
 
   for &value_id in cx.tables().outline().members(def.id()) {

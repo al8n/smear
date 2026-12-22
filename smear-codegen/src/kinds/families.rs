@@ -449,6 +449,12 @@ impl Claims {
       String::from("as_str"),
       (None, String::from("the enum's `as_str`")),
     );
+    if cx.options().display() {
+      claimed.insert(
+        String::from("try_from_str"),
+        (None, String::from("the enum's `try_from_str`")),
+      );
+    }
 
     for &member_id in members {
       let Some(ident) = cx.tables().variant_name(member_id).cloned() else {

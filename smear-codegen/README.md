@@ -109,6 +109,16 @@ The table names the file it is of by length and hash, over the bytes on the disk
 that is checked in must keep its `\n` line ends: a checkout that turns them into `\r\n` makes
 another file, which the table is not of. `*.rs text eol=lf` in `.gitattributes` holds them.
 
+## Switches
+
+Each is a runtime option of `CodegenOptions`, off unless set.
+
+| Switch | What it adds | What it does not |
+|---|---|---|
+| `default_impls` | `impl Default`, which calls `new`, for each struct whose `new` takes no parameter; fields of such a struct gain `clear_x`, `without_x` and `take_x` | no `Default` for an enum, and none where the derives hold it already |
+| `schema_defaults` | `default_<field>()` for each default, and `DEFAULT_<FIELD>` when the value is `const`; `new` calls them | no constant for `@rust(default:)`, and nothing for a field written as a bare `T` |
+| `display` | on each enum, `Display`, `FromStr`, `TryFrom<&str>` and `try_from_str` over the schema's value names, with `Parse<Enum>Error` | no trimming, no other case; nothing on a union's or a `@oneOf`'s enum |
+
 ## Including generated code
 
 Include the generated file inside a module of its own with the allows below:

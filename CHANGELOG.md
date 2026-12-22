@@ -20,10 +20,12 @@ All notable changes to Smear are documented in this file.
   `build::write_runs` writes several trees of one analysis: a run gives back what it wrote, and a
   later one finds items there. Each item made for a definition ends its docs with where the schema
   defines it, and the build helper writes a span table, `<file_name>.spans.json`, beside the file:
-  the lines, bytes and schema position of each item, field, variant and method. `@rust`'s `view`, `via`, `copy`,
-  `literal` and `collection` record facts of a scalar's Rust type, which hold at every position of
-  that type, as do the `TypeFacts` of the options; two that differ are
+  the lines, bytes and schema position of each item, field, variant and method. `@rust`'s `view`,
+  `via`, `copy`, `literal` and `collection` record facts of a scalar's Rust type, which hold at
+  every position of that type, as do the `TypeFacts` of the options; two that differ are
   `smear::codegen::fact-conflict`, and a custom scalar's literal lowers through its constructor.
+  `CodegenOptions` gains three switches, off unless set: `default_impls`, `schema_defaults` and
+  `display`.
 - `smear-compiler`: GraphQLx typed number literals and `char` analysis.
   - **Suffixed number literals:** suffixed integers (`1u8`, `-128i8`, `0xFF_u8`, `1u7`, …) and
     suffixed floats (`1.5f32`, `1f64`, `0x1p3f32`, …) match their exact type (or `NonZero` of it)

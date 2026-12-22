@@ -161,6 +161,16 @@
 //! one type are `smear::codegen::fact-conflict`: give each scalar a Rust type of its own, a
 //! newtype, where they differ.
 //!
+//! # Switches
+//!
+//! Each is a runtime option of [`CodegenOptions`], off unless set.
+//!
+//! | Switch | What it adds | What it does not |
+//! |---|---|---|
+//! | `default_impls` | `impl Default`, which calls `new`, for each struct whose `new` takes no parameter; fields of such a struct gain `clear_x`, `without_x` and `take_x` | no `Default` for an enum, and none where the derives hold it already |
+//! | `schema_defaults` | `default_<field>()` for each default, and `DEFAULT_<FIELD>` when the value is `const`; `new` calls them | no constant for `@rust(default:)`, and nothing for a field written as a bare `T` |
+//! | `display` | on each enum, `Display`, `FromStr`, `TryFrom<&str>` and `try_from_str` over the schema's value names, with `Parse<Enum>Error` | no trimming, no other case; nothing on a union's or a `@oneOf`'s enum |
+//!
 //! # Absent, null and a value
 //!
 //! A nullable input field is an `Option`, which holds an absent field and a written null alike. With

@@ -15,7 +15,6 @@ use crate::{
   CodegenOptions, DiagnosticKind, WrittenDef,
   base::{Place, RustAttrs},
   interfaces::Interfaces,
-  options::InterfaceOptions,
   outline::Outline,
   safe_ident::SafeIdent,
   tree,
@@ -108,6 +107,8 @@ pub(crate) struct Names {
   values: BTreeMap<DefId, Ident>,
   /// The variants of each value enum, in the implementors' order.
   value_variants: BTreeMap<DefId, Vec<Option<Ident>>>,
+  /// Each enum's parse error, when enums are read from strings.
+  parse_errors: BTreeMap<DefId, Ident>,
 }
 
 /// The scopes that [`Names::build`] claimed names in: the root's, and each module's.
@@ -115,6 +116,9 @@ pub(crate) struct Scopes {
   root: Scope,
   modules: BTreeMap<ModuleId, Scope>,
 }
+
+/// Help text for a collision of the name of an enum's parse error.
+const HELP_PARSE_ERROR: &str = "set a distinct Rust name for the enum with `@rust(name: \"…\")`";
 
 /// Help text for a collision of a name made from an interface's.
 const HELP_DERIVED: &str = "set a distinct Rust name for the interface with `@rust(name: \"…\")`, \
@@ -377,6 +381,7 @@ impl Names {
       exts: BTreeMap::new(),
       values: BTreeMap::new(),
       value_variants: BTreeMap::new(),
+      parse_errors: BTreeMap::new(),
     };
     let scopes = Scopes {
       root: root_scope,
@@ -385,16 +390,19 @@ impl Names {
     (names, scopes)
   }
 
-  /// Names what each interface has beside its trait. Every definition has its own name by then, and
-  /// keeps it. A name is claimed only when its item is written.
+  /// Names what is made of a definition's name: what each interface has beside its trait, and each
+  /// enum's parse error. Every definition has its own name by then, and keeps it. A name is claimed
+  /// only when its item is written.
   pub(crate) fn derive(
     &mut self,
     cx: &mut Cx<'_>,
     mut scopes: Scopes,
+    outline: &Outline,
     interfaces: &Interfaces,
-    options: &InterfaceOptions,
+    options: &CodegenOptions,
   ) {
     let model = cx.model();
+    let suffixes = options.interfaces();
     if interfaces.any()
       && let Some(typename) = SafeIdent::as_written(TYPENAME)
     {
@@ -419,16 +427,16 @@ impl Names {
           .claim(cx, &safe, what, def.location(), HELP_DERIVED)
           .then(|| safe.into_ident())
       };
-      let ext = options
+      let ext = suffixes
         .ext_trait()
-        .then(|| claim(cx, options.ext_suffix(), "extension trait"));
+        .then(|| claim(cx, suffixes.ext_suffix(), "extension trait"));
       if let Some(ext) = ext.flatten() {
         self.exts.insert(id, ext);
       }
       if !interfaces.has_value(id) {
         continue;
       }
-      if let Some(value) = claim(cx, options.value_suffix(), "value enum") {
+      if let Some(value) = claim(cx, suffixes.value_suffix(), "value enum") {
         self.values.insert(id, value);
       }
       let mut variants = Scope::new();
@@ -447,6 +455,31 @@ impl Names {
         .collect();
       self.value_variants.insert(id, named);
     }
+    if !options.display() {
+      return;
+    }
+    for id in model.defs() {
+      if outline.disposition(id) != Disposition::Emit(Kind::Enum) {
+        continue;
+      }
+      let Some(name) = self.def(id).map(|name| name.unraw().to_string()) else {
+        continue;
+      };
+      let Some(safe) = SafeIdent::as_written(&format!("Parse{name}Error")) else {
+        continue;
+      };
+      let def = model.def(id);
+      let scope = scopes.modules.entry(def.module()).or_default();
+      let what = format!("the parse error of `{}`", def.name());
+      if scope.claim(cx, &safe, what, def.location(), HELP_PARSE_ERROR) {
+        self.parse_errors.insert(id, safe.into_ident());
+      }
+    }
+  }
+
+  /// The name of the parse error of the enum `def`, or `None` when it has none.
+  pub(crate) fn parse_error(&self, def: DefId) -> Option<&Ident> {
+    self.parse_errors.get(&def)
   }
 
   /// The Rust name of the interface `def`'s extension trait, or `None` when it has none.

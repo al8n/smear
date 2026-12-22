@@ -48,6 +48,7 @@ pub struct CodegenOptions {
   type_facts: Vec<TypeFacts>,
   default_impls: bool,
   schema_defaults: bool,
+  display: bool,
 }
 
 impl CodegenOptions {
@@ -70,6 +71,7 @@ impl CodegenOptions {
       type_facts: Vec::new(),
       default_impls: false,
       schema_defaults: false,
+      display: false,
     }
   }
 
@@ -283,6 +285,20 @@ impl CodegenOptions {
   #[must_use]
   pub fn with_schema_defaults(mut self, schema_defaults: bool) -> Self {
     self.schema_defaults = schema_defaults;
+    self
+  }
+
+  /// Whether each enum implements `Display`, `FromStr` and `TryFrom<&str>` over the schema's value
+  /// names, and has `try_from_str`. Off unless set.
+  #[inline]
+  pub const fn display(&self) -> bool {
+    self.display
+  }
+
+  /// The same options, writing those or not.
+  #[must_use]
+  pub fn with_display(mut self, display: bool) -> Self {
+    self.display = display;
     self
   }
 }
