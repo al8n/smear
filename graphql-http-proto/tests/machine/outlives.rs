@@ -3,13 +3,13 @@
 use core::{num::NonZeroU32, time::Duration};
 
 use graphql_http_proto::{
-  DropReason, EndReason, Event, LimitKind, Options, StaleKind, TransportState,
+  Challenge, DropReason, EndReason, Event, Expiry, LimitKind, Options, StaleKind, TransportState,
 };
 
 use crate::{
   app::{Class, TestValue},
   downloads,
-  harness::{Ack, Frame, Harness, closes, subscribe, who, ws_frame, ws_text},
+  harness::{Ack, Frame, Harness, closes, subscribe, who, who_until, ws_frame, ws_text},
   reply::{CLOSE, G, JSON, NO_BODY, VARY, asks_for, post, post_hello, reply, request, statuses},
 };
 
@@ -480,6 +480,25 @@ fn a_revocation_behind_the_end() {
   revoke(&mut harness);
   assert_eq!(harness.take_output(), forbidden());
   assert_over(&harness, &[EndReason::Revoked]);
+}
+
+#[test]
+fn an_expiry_behind_the_end() {
+  let expiry = Expiry {
+    unix: 1_700_000_005,
+    challenge: Challenge::new(b"Bearer").unwrap(),
+  };
+  let mut harness = Harness::new(Options::new());
+  harness.feed(post(&asks_for(READ)).as_bytes());
+  harness.authenticate(who_until(Class::Operator, Some(expiry)));
+  harness.eof();
+  harness.advance(4_999);
+  assert!(harness.output().is_empty());
+  harness.advance(1);
+  let fields = ["WWW-Authenticate: Bearer", NO_BODY, VARY, CLOSE];
+  let expired = reply("401 Unauthorized", &fields, "");
+  assert_eq!(harness.take_output(), expired);
+  assert_over(&harness, &[EndReason::Expired]);
 }
 
 #[test]
