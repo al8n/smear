@@ -45,7 +45,8 @@ const SUBSCRIPTIONS_PER_SOCKET: NonZeroU32 = NonZeroU32::MIN.saturating_add(31);
 /// How many rows of the validator's working memory a connection keeps between two documents.
 ///
 /// An ordinary document needs fewer. A small one that spreads its fragments over and over can need
-/// megabytes, which would otherwise stay with the connection until it closes.
+/// megabytes, which would otherwise stay with the connection until it closes. The widest
+/// row is 64 bytes on a 64-bit target, so what is kept is at most about 512 KiB.
 const SCRATCH_ROWS_KEPT: usize = 8_192;
 
 /// How many schema sets this process has numbered.
@@ -331,6 +332,16 @@ impl TicketCounter {
 #[must_use = "an answer is redeemed against the pending ticket it names, and against nothing else"]
 pub(crate) struct Pending {
   ticket: Ticket,
+}
+
+impl Pending {
+  /// The ticket of this question, which a revocation that overtakes its answer names it by.
+  ///
+  /// It is never what [`authenticated`] is given beside this question: that is the ticket the
+  /// answer carries, and this one would redeem any answer.
+  pub(crate) fn ticket(&self) -> Ticket {
+    self.ticket
+  }
 }
 
 /// A principal the application answered for one ticket, with the term of that answer.
@@ -741,6 +752,8 @@ impl<A: App> Ops<A> {
 
   /// Asks the application who sent `input`: queues the action under a new ticket, and returns the
   /// pending question that the answer to that ticket redeems.
+  ///
+  /// A connection for which the process had no number left asks a question no answer can redeem.
   pub(crate) fn authenticate(
     &mut self,
     input: AuthInput,

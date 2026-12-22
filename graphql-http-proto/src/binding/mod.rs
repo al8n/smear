@@ -69,7 +69,7 @@ pub use mint::{Authorized, ClassConfig, Expiry, RequestContext, SchemaSet};
 /// place in that connection's count, so no two connections of a process mint equal tickets, and an
 /// answer handed to the wrong connection redeems nothing there. Its fields are private and there is
 /// no public constructor, `Default`, `From`, or `serde` implementation.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Ticket {
   /// The connection's number: which of the process's counters gave it, and at what count.
   #[allow(dead_code, reason = "minted by the principal binding's ticket counter")]
