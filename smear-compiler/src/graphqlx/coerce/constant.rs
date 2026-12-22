@@ -1436,6 +1436,367 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
+  // ---- A value at another type ------------------------------------------------------------------
+
+  /// What `read` comes to, when it is known: at the value's own type but for the outer `!`, the
+  /// value; for one unresolved, and for a `null`, what it is at any type; else what was kept of a
+  /// reading at that type.
+  pub(super) fn kept_read(&mut self, read: ValueRead) -> Option<KeptRead> {
+    let ValueRead { val, ty } = read;
+    let value = self.const_value(val)?;
+    let one = |val: Option<u32>, unfit: Option<(ConstMismatch, TyId)>| KeptRead {
+      count: Count::Rows(value.rows),
+      val,
+      levels: 0,
+      unfit,
+    };
+    if self.says_nothing(value) {
+      return Some(one(None, None));
+    }
+    match value.kind {
+      ConstValKind::Null if self.builder.ty_non_null(ty) => {
+        Some(one(None, Some((ConstMismatch::Null, ty))))
+      }
+      ConstValKind::Null => Some(one(Some(val), None)),
+      _ => {
+        let at = self.nullable_ty(ty);
+        if self.is_of(value, at) {
+          return Some(one(Some(val), None));
+        }
+        self
+          .constants
+          .as_ref()?
+          .reads
+          .get(&ReadKey { val, ty: at })
+          .copied()
+      }
+    }
+  }
+
+  /// Whether a use of `value` is one unresolved row at any type, with nothing said: it is
+  /// unresolved, or a literal kept as it is written where no value is taken, whose type is another
+  /// rule's to refuse.
+  fn says_nothing(&self, value: ConstVal) -> bool {
+    match value.kind {
+      ConstValKind::Unresolved => true,
+      ConstValKind::Scalar(Scalar::Literal(_)) => !self.takes_value(value.ty),
+      _ => false,
+    }
+  }
+
+  /// Whether `value` is of the type `ty`, but for the outer `!`.
+  fn is_of(&mut self, value: ConstVal, ty: NullableTy) -> bool {
+    value
+      .ty
+      .is_some_and(|own: TyId| self.nullable_ty(own) == ty)
+  }
+
+  /// Opens `read`, a value at another type, to be made in `out`.
+  pub(super) fn open_read(&mut self, read: ValueRead, out: u32) {
+    let key = self.read_key(read);
+    if let Some(constants) = self.constants.as_mut() {
+      constants.reads.insert(
+        key,
+        KeptRead {
+          count: Count::Counting,
+          val: Some(out),
+          levels: 0,
+          unfit: None,
+        },
+      );
+    }
+  }
+
+  /// Keeps what the frame of `read` came to: its value's rows, or `count` when it was stopped.
+  pub(super) fn keep_read(&mut self, read: ValueRead, count: Count) {
+    let key = self.read_key(read);
+    let Some(constants) = self.constants.as_mut() else {
+      return;
+    };
+    let Some(kept) = constants.reads.get_mut(&key) else {
+      return;
+    };
+    match count {
+      Count::Past | Count::PastExpr | Count::Unbuilt(_) => {
+        kept.count = count;
+        kept.val = None;
+        kept.unfit = None;
+      }
+      Count::Rows(_) | Count::Poisoned | Count::Counting => {
+        if let Some(val) = kept.val
+          && let Some(value) = constants.vals.get(val as usize)
+        {
+          kept.count = Count::Rows(value.rows);
+        }
+      }
+    }
+  }
+
+  /// What `read` is kept by.
+  fn read_key(&mut self, read: ValueRead) -> ReadKey {
+    let ValueRead { val, ty } = read;
+    ReadKey {
+      val,
+      ty: self.nullable_ty(ty),
+    }
+  }
+
+  /// The reading on top of the count, to change what is kept of it.
+  fn reading(&mut self) -> Option<&mut KeptRead> {
+    let FrameKey::Value(read) = self.frames.last()?.key else {
+      return None;
+    };
+    let key = self.read_key(read);
+    self.constants.as_mut()?.reads.get_mut(&key)
+  }
+
+  /// Notes that a part of the value read on top does not fit `ty`, as `mismatch` says: the first is
+  /// kept.
+  pub(super) fn unfit_read(&mut self, mismatch: ConstMismatch, ty: TyId) {
+    if let Some(kept) = self.reading()
+      && kept.unfit.is_none()
+    {
+      kept.unfit = Some((mismatch, ty));
+    }
+  }
+
+  /// Reads `part`, a part of a constant's value, against a type: makes its value there, and
+  /// schedules its own parts, or fails with the reading's verdict.
+  pub(super) fn count_part(&mut self, part: PartCount) -> Result<(), Count> {
+    let PartCount {
+      val,
+      ty,
+      slot,
+      out,
+      paid,
+    } = part;
+    if !paid && !self.charge(1) {
+      return Err(Count::Past);
+    }
+    let Some(value) = self.const_value(val) else {
+      return Ok(());
+    };
+    self.put(
+      Some(out),
+      value.at,
+      Some(ty),
+      None,
+      ConstValKind::Unresolved,
+    );
+    if self.says_nothing(value) {
+      return Ok(());
+    }
+    if let ConstValKind::Null = value.kind {
+      if self.builder.ty_non_null(ty) {
+        self.unfit_read(ConstMismatch::Null, ty);
+      } else {
+        self.put(Some(out), value.at, Some(ty), None, ConstValKind::Null);
+      }
+      return Ok(());
+    }
+    let own = self.nullable_ty(ty);
+    if self.is_of(value, own) {
+      self.share(Some(out), value.at, ty, Some(value));
+      self.hold(
+        slot,
+        HeldSlot {
+          ident: value.ident,
+          given: true,
+          open: false,
+        },
+      );
+      return Ok(());
+    }
+    match self.builder.ty_shape(ty) {
+      Some(Shape::List(element)) => {
+        if let ConstValKind::List(items) = value.kind {
+          return self.count_parts(part, items, element, element, Held::List);
+        }
+        let ListLevels {
+          depth,
+          element: under,
+        } = self.list_levels(element);
+        if self.is_list(under) {
+          // A list type whose element was not interned before it, which interning never makes.
+          self.unfit_read(ConstMismatch::Kind, under);
+          return Ok(());
+        }
+        let levels = depth.saturating_add(1);
+        let root = self
+          .frames
+          .last()
+          .is_some_and(|frame: &Frame| frame.out == Some(out));
+        if root && let Some(kept) = self.reading() {
+          kept.levels = levels;
+        }
+        let inner = self.make_levels(out, value.at, ty, levels)?;
+        self.counting.push(Counted::Part(PartCount {
+          val,
+          ty: under,
+          slot: None,
+          out: inner,
+          paid: true,
+        }));
+        Ok(())
+      }
+      Some(Shape::Named(def)) => {
+        let Some(base) = self.base(def, ty) else {
+          return Ok(());
+        };
+        match (base, value.kind) {
+          (Base::Set(element), ConstValKind::Set(items)) => {
+            self.count_parts(part, items, element, element, Held::Set)
+          }
+          (Base::Map(types), ConstValKind::Map(items)) => {
+            self.count_parts(part, items, types.key, types.value, Held::Map)
+          }
+          (Base::Object(expected), ConstValKind::Object { def, fields }) if def == expected => {
+            self.count_fields(part, def, fields)
+          }
+          (_, ConstValKind::Scalar(scalar)) => {
+            let materialize = !self.checking_instantiations;
+            match self.coerce_const_scalar(scalar, def, base, materialize) {
+              Ok((scalar, ident)) => {
+                self.put(
+                  Some(out),
+                  value.at,
+                  Some(ty),
+                  ident,
+                  ConstValKind::Scalar(scalar),
+                );
+                self.hold(
+                  slot,
+                  HeldSlot {
+                    ident,
+                    given: true,
+                    open: false,
+                  },
+                );
+              }
+              Err(mismatch) => self.unfit_read(mismatch, ty),
+            }
+            Ok(())
+          }
+          (_, kind) => {
+            self.unfit_read(shape_mismatch(base, kind), ty);
+            Ok(())
+          }
+        }
+      }
+      Some(Shape::Param(_) | Shape::Unresolved) | None => Ok(()),
+    }
+  }
+
+  /// Schedules the parts `items` of `part`, a list's, a set's or a map's as `held` says, those at
+  /// even places against `even` and those at odd places against `odd`, paid all at once before one
+  /// is looked at; and a set's elements, or a map's keys, to be searched for one held twice.
+  fn count_parts(
+    &mut self,
+    part: PartCount,
+    items: PoolRange,
+    even: TyId,
+    odd: TyId,
+    held: Held,
+  ) -> Result<(), Count> {
+    let len = items.end.saturating_sub(items.start);
+    if !self.charge(len) {
+      return Err(Count::Past);
+    }
+    let first = self.value_count();
+    for _ in 0..len {
+      self.types.tick();
+      self.reserve();
+    }
+    let range = PoolRange {
+      start: first,
+      end: first.saturating_add(len),
+    };
+    let kind = match held {
+      Held::List => ConstValKind::List(range),
+      Held::Set => ConstValKind::Set(range),
+      Held::Map => ConstValKind::Map(range),
+    };
+    let close = self.open_value(Some(part.out), false);
+    self.give_children(close, kind);
+    let slots = dense(self.held.len());
+    let searched = !matches!(held, Held::List);
+    if searched {
+      self.counting.push(Counted::Held(HeldCount {
+        start: slots,
+        held,
+        key: None,
+      }));
+      self
+        .held
+        .resize(self.held.len() + len as usize, HeldSlot::default());
+    }
+    // The last is pushed first, so that the first is read first, and the first that does not fit is
+    // the first in order.
+    for place in (0..len).rev() {
+      self.counting.push(Counted::Part(PartCount {
+        val: items.start.saturating_add(place),
+        ty: if place % 2 == 1 { odd } else { even },
+        slot: searched.then_some(slots.saturating_add(place)),
+        out: first.saturating_add(place),
+        paid: true,
+      }));
+    }
+    Ok(())
+  }
+
+  /// Schedules the fields `fields` of `part`, a value of the input object `def`, each against its
+  /// type under the arguments the object is read at, unless one that is required there is left out:
+  /// it is then one unresolved value. A field that is absent stays absent.
+  fn count_fields(&mut self, part: PartCount, def: DefId, fields: PoolRange) -> Result<(), Count> {
+    let env = Some((part.ty, def));
+    let mut left = self.left_out_by(def, GivenRun::Value(fields));
+    if let Some(field) = self.next_left_out(&mut left, env).map_err(unbuilt_count)? {
+      self.unfit_read(ConstMismatch::MissingField { def, field }, part.ty);
+      return Ok(());
+    }
+    if !self.charge(fields.end.saturating_sub(fields.start)) {
+      return Err(Count::Past);
+    }
+    let close = self.open_value(Some(part.out), false);
+    let start = self.field_count();
+    let parts = self.counting.len();
+    for place in fields.start..fields.end {
+      self.types.tick();
+      let Some(held) = self.const_field(place) else {
+        break;
+      };
+      let ty = self.under(held.field, env).map_err(unbuilt_count)?.ty;
+      let value = held.val.map(|val: u32| {
+        let out = self.reserve();
+        let at = self
+          .const_value(val)
+          .map_or(Location::entire(0), |value: ConstVal| value.at);
+        self.put(Some(out), at, ty, None, ConstValKind::Unresolved);
+        if let Some(ty) = ty {
+          self.counting.push(Counted::Part(PartCount {
+            val,
+            ty,
+            slot: None,
+            out,
+            paid: true,
+          }));
+        }
+        out
+      });
+      self.push_field(ConstField { val: value, ..held });
+    }
+    // The first is read first, for the first that does not fit.
+    if let Some(parts) = self.counting.get_mut(parts..) {
+      parts.reverse();
+    }
+    let fields = PoolRange {
+      start,
+      end: self.field_count(),
+    };
+    self.give_children(close, ConstValKind::Object { def, fields });
+    Ok(())
+  }
+
   /// Canonical nullable type key for `ty` (strips only the outermost non-null marker).
   fn nullable_ty(&mut self, ty: TyId) -> NullableTy {
     match self.builder.ty_shape(ty) {
@@ -1445,599 +1806,44 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Evaluates a reference to an already-evaluated constant `target_def` against `ty`, sharing
-  /// immutable same-type subtrees in O(1) and caching cross-type coercions while charging the
-  /// analysis-wide `max_value_steps` and `max_values` budgets.
-  fn eval_const_ref_to_val(
-    &mut self,
-    at: Location,
-    target_def: DefId,
-    ty: TyId,
-    charged: bool,
-  ) -> Result<(u32, Option<Ident>), ConstEvalStop> {
-    let dst_key = self.nullable_ty(ty);
-    let src_val = {
-      let Some(constants) = self.constants.as_ref() else {
-        return Ok((0, None));
-      };
-      let Some(idx) = constants.index_of(target_def) else {
-        return Ok((0, None));
-      };
-      match constants.entries[idx].state {
-        ConstState::Ready(v) => v,
-        ConstState::LimitExceeded => return Err(ConstEvalStop::AlreadyReported),
-        ConstState::Pending | ConstState::Cyclic => {
-          let v = self.try_push_const_val(
-            at,
-            Some(dst_key),
-            1,
-            false,
-            None,
-            ConstValKind::Unresolved,
-            charged,
-          )?;
-          return Ok((v, None));
-        }
-      }
-    };
-    let src_cval = self.constants.as_ref().expect("constants").vals[src_val as usize];
-    if matches!(src_cval.kind, ConstValKind::Unresolved) {
-      let v = self.try_push_const_val(
-        at,
-        Some(dst_key),
-        1,
-        false,
-        None,
-        ConstValKind::Unresolved,
-        charged,
-      )?;
-      return Ok((v, None));
-    }
-
-    // Handle `Null` before `constants.coerced` so a non-null rejection (`i32` null -> `i64!`)
-    // never poisons the nullable coercion cache entry `(src_val, i64)`.
-    if matches!(src_cval.kind, ConstValKind::Null) {
-      let (kind, complete) = if self.builder.ty_non_null(ty) {
-        (ConstValKind::Unresolved, false)
-      } else {
-        (ConstValKind::Null, true)
-      };
-      let v = self.try_push_const_val(at, Some(dst_key), 1, complete, None, kind, charged)?;
-      return Ok((v, None));
-    }
-
-    // O(1) immutable sharing when the constant's canonical nullable type already matches `ty`.
-    if src_cval.ty == Some(dst_key) {
-      let v = self.try_push_const_val(
-        at,
-        Some(dst_key),
-        src_cval.rows,
-        src_cval.complete,
-        src_cval.ident,
-        src_cval.kind,
-        charged,
-      )?;
-      return Ok((v, src_cval.ident));
-    }
-
-    // O(1) cache lookup for repeated cross-type coercions of the same constant subtree.
-    if let Some(&(cached_idx, cached_ident)) = self
-      .constants
-      .as_ref()
-      .and_then(|c| c.coerced.get(&(src_val, dst_key)))
-    {
-      let cached = self.constants.as_ref().expect("constants").vals[cached_idx as usize];
-      let v = self.try_push_const_val(
-        at,
-        Some(dst_key),
-        cached.rows,
-        cached.complete,
-        cached.ident,
-        cached.kind,
-        charged,
-      )?;
-      return Ok((v, cached_ident));
-    }
-
-    // Coerce `src_val` against `ty` iteratively into `Constants::vals`, sharing matching child
-    // subtrees in O(1) and charging the analysis-wide budgets on every coerced node.
-    enum CoerceTask {
-      Val {
-        src: u32,
-        ty: TyId,
-        use_at: Option<Location>,
-      },
-      WrapList {
-        at: Location,
-        ty: NullableTy,
-      },
-      CloseItems {
-        at: Location,
-        ty: NullableTy,
-        held: Held,
-        from: usize,
-      },
-      CloseObject {
-        at: Location,
-        ty: NullableTy,
-        def: DefId,
-        from: usize,
-        entries: usize,
-      },
-    }
-
-    let mut stack: Vec<CoerceTask> = vec![CoerceTask::Val {
-      src: src_val,
-      ty,
-      use_at: Some(at),
-    }];
-    let mut results: Vec<(u32, Option<Ident>)> = Vec::new();
-    let mut obj_entries: Vec<(MemberId, Option<Location>)> = Vec::new();
-
-    while let Some(task) = stack.pop() {
-      match task {
-        CoerceTask::WrapList { at, ty } => {
-          let Some((inner, _)) = results.pop() else {
-            continue;
-          };
-          let (inner_rows, inner_complete) = {
-            let constants = self.constants.as_ref().expect("constants");
-            let c = constants.vals[inner as usize];
-            (c.rows, c.complete)
-          };
-          let start = {
-            let constants = self.constants.as_mut().expect("constants");
-            let start = dense(constants.items.len());
-            constants.items.push(inner);
-            start
-          };
-          let v = self.try_push_const_val(
-            at,
-            Some(ty),
-            inner_rows.saturating_add(1),
-            inner_complete,
-            None,
-            ConstValKind::List { start, len: 1 },
-            charged,
-          )?;
-          results.push((v, None));
-        }
-        CoerceTask::CloseItems { at, ty, held, from } => {
-          let duplicate = if matches!(held, Held::Set | Held::Map) {
-            let step = match held {
-              Held::Map => 2,
-              Held::List | Held::Set => 1,
-            };
-            let idents: Vec<Option<Ident>> = results[from..].iter().map(|&(_, id)| id).collect();
-            self
-              .check_idents_duplicate(&idents, step, charged)
-              .map_err(|stop| match stop {
-                Stop::Steps => ConstEvalStop::Steps,
-                Stop::Built(limit) => ConstEvalStop::Built(limit),
-              })?
-          } else {
-            false
-          };
-          let v = if duplicate {
-            self.try_push_const_val(
-              at,
-              Some(ty),
-              1,
-              false,
-              None,
-              ConstValKind::Unresolved,
-              charged,
-            )?
-          } else {
-            let mut total_rows: u32 = 1;
-            let mut complete = true;
-            {
-              let constants = self.constants.as_ref().expect("constants");
-              for &(item, _) in &results[from..] {
-                let c = constants.vals[item as usize];
-                total_rows = total_rows.saturating_add(c.rows);
-                complete &= c.complete;
-              }
-            }
-            let kind = match held {
-              Held::List => {
-                let constants = self.constants.as_mut().expect("constants");
-                let start = dense(constants.items.len());
-                let len = dense(results.len().saturating_sub(from));
-                for &(item, _) in &results[from..] {
-                  constants.items.push(item);
-                }
-                ConstValKind::List { start, len }
-              }
-              Held::Set => {
-                let constants = self.constants.as_mut().expect("constants");
-                let start = dense(constants.items.len());
-                let len = dense(results.len().saturating_sub(from));
-                for &(item, _) in &results[from..] {
-                  constants.items.push(item);
-                }
-                ConstValKind::Set { start, len }
-              }
-              Held::Map => {
-                let constants = self.constants.as_mut().expect("constants");
-                let start = dense(constants.pairs.len());
-                let mut slice = &results[from..];
-                let mut count: u32 = 0;
-                while let [(k, _), (val_i, _), rest @ ..] = slice {
-                  constants.pairs.push((*k, *val_i));
-                  count = count.saturating_add(1);
-                  slice = rest;
-                }
-                ConstValKind::Map { start, len: count }
-              }
-            };
-            self.try_push_const_val(at, Some(ty), total_rows, complete, None, kind, charged)?
-          };
-          results.truncate(from);
-          results.push((v, None));
-        }
-        CoerceTask::CloseObject {
-          at,
-          ty,
-          def,
-          from,
-          entries,
-        } => {
-          let mut total_rows: u32 = 1;
-          let mut complete = true;
-          let (start, count) = {
-            let constants = self.constants.as_mut().expect("constants");
-            let start = dense(constants.fields.len());
-            let open = &obj_entries[entries..];
-            let made = &results[from..];
-            let count = open.len().min(made.len());
-            for (&(field, name), &(val_idx, _)) in open.iter().zip(made.iter()).take(count) {
-              let c = constants.vals[val_idx as usize];
-              total_rows = total_rows.saturating_add(c.rows);
-              complete &= c.complete;
-              constants.fields.push(ConstField {
-                field,
-                name,
-                val: val_idx,
-              });
-            }
-            (start, count)
-          };
-          let v = self.try_push_const_val(
-            at,
-            Some(ty),
-            total_rows,
-            complete,
-            None,
-            ConstValKind::Object {
-              def,
-              start,
-              len: dense(count),
-            },
-            charged,
-          )?;
-          results.truncate(from);
-          obj_entries.truncate(entries);
-          results.push((v, None));
-        }
-        CoerceTask::Val { src, ty, use_at } => {
-          let cur_cval = self.constants.as_ref().expect("constants").vals[src as usize];
-          let out_at = use_at.unwrap_or(cur_cval.at);
-          let cur_key = self.nullable_ty(ty);
-          if charged && !self.charge(1) {
-            return Err(ConstEvalStop::Steps);
-          }
-          // Share matching child subtrees in O(1) without duplicating their elements.
-          if use_at.is_none()
-            && cur_cval.ty == Some(cur_key)
-            && !(matches!(cur_cval.kind, ConstValKind::Null) && self.builder.ty_non_null(ty))
-          {
-            results.push((src, cur_cval.ident));
-            continue;
-          }
-          match cur_cval.kind {
-            ConstValKind::Unresolved => {
-              let v = self.try_push_const_val(
-                out_at,
-                Some(cur_key),
-                1,
-                false,
-                None,
-                ConstValKind::Unresolved,
-                charged,
-              )?;
-              results.push((v, None));
-            }
-            ConstValKind::Null => {
-              let (kind, complete) = if self.builder.ty_non_null(ty) {
-                (ConstValKind::Unresolved, false)
-              } else {
-                (ConstValKind::Null, true)
-              };
-              let v =
-                self.try_push_const_val(out_at, Some(cur_key), 1, complete, None, kind, charged)?;
-              results.push((v, None));
-            }
-            _ => match self.builder.ty_shape(ty) {
-              Some(Shape::List(element)) => match cur_cval.kind {
-                ConstValKind::List { start, len } => {
-                  let from = results.len();
-                  stack.push(CoerceTask::CloseItems {
-                    at: out_at,
-                    ty: cur_key,
-                    held: Held::List,
-                    from,
-                  });
-                  let items: Vec<u32> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.items[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  for item in items.into_iter().rev() {
-                    stack.push(CoerceTask::Val {
-                      src: item,
-                      ty: element,
-                      use_at: None,
-                    });
-                  }
-                }
-                _ => {
-                  stack.push(CoerceTask::WrapList {
-                    at: out_at,
-                    ty: cur_key,
-                  });
-                  stack.push(CoerceTask::Val {
-                    src,
-                    ty: element,
-                    use_at: Some(out_at),
-                  });
-                }
-              },
-              Some(Shape::Named(def)) => match (self.base(def, ty), cur_cval.kind) {
-                (Some(Base::Set(element)), ConstValKind::Set { start, len }) => {
-                  let from = results.len();
-                  stack.push(CoerceTask::CloseItems {
-                    at: out_at,
-                    ty: cur_key,
-                    held: Held::Set,
-                    from,
-                  });
-                  let items: Vec<u32> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.items[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  for item in items.into_iter().rev() {
-                    stack.push(CoerceTask::Val {
-                      src: item,
-                      ty: element,
-                      use_at: None,
-                    });
-                  }
-                }
-                (Some(Base::Map(types)), ConstValKind::Map { start, len }) => {
-                  let from = results.len();
-                  stack.push(CoerceTask::CloseItems {
-                    at: out_at,
-                    ty: cur_key,
-                    held: Held::Map,
-                    from,
-                  });
-                  let pairs: Vec<(u32, u32)> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.pairs[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  for (k, v) in pairs.into_iter().rev() {
-                    stack.push(CoerceTask::Val {
-                      src: v,
-                      ty: types.value,
-                      use_at: None,
-                    });
-                    stack.push(CoerceTask::Val {
-                      src: k,
-                      ty: types.key,
-                      use_at: None,
-                    });
-                  }
-                }
-                (
-                  Some(Base::Object(expected_def)),
-                  ConstValKind::Object {
-                    def: src_def,
-                    start,
-                    len,
-                  },
-                ) if src_def == expected_def => {
-                  let fields: Vec<ConstField> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.fields[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  let env = Some((ty, expected_def));
-                  match self.const_object_missing_required(expected_def, &fields, env) {
-                    Ok(Some(_)) => {
-                      let v = self.try_push_const_val(
-                        out_at,
-                        Some(cur_key),
-                        1,
-                        false,
-                        None,
-                        ConstValKind::Unresolved,
-                        charged,
-                      )?;
-                      results.push((v, None));
-                      continue;
-                    }
-                    Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
-                    Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
-                    Ok(None) => {}
-                  }
-                  let from = results.len();
-                  let entries_base = obj_entries.len();
-                  let mut child_tasks: Vec<CoerceTask> = Vec::with_capacity(fields.len());
-                  let mut ok = true;
-                  for f in &fields {
-                    let expected = match self.under(f.field, env) {
-                      Ok(expected) => expected,
-                      Err(Stop::Steps) => return Err(ConstEvalStop::Steps),
-                      Err(Stop::Built(limit)) => return Err(ConstEvalStop::Built(limit)),
-                    };
-                    let Some(field_ty) = expected.ty else {
-                      ok = false;
-                      break;
-                    };
-                    obj_entries.push((f.field, f.name));
-                    child_tasks.push(CoerceTask::Val {
-                      src: f.val,
-                      ty: field_ty,
-                      use_at: None,
-                    });
-                  }
-                  if !ok {
-                    obj_entries.truncate(entries_base);
-                    let v = self.try_push_const_val(
-                      out_at,
-                      Some(cur_key),
-                      1,
-                      false,
-                      None,
-                      ConstValKind::Unresolved,
-                      charged,
-                    )?;
-                    results.push((v, None));
-                    continue;
-                  }
-                  stack.push(CoerceTask::CloseObject {
-                    at: out_at,
-                    ty: cur_key,
-                    def: expected_def,
-                    from,
-                    entries: entries_base,
-                  });
-                  for child in child_tasks.into_iter().rev() {
-                    stack.push(child);
-                  }
-                }
-                (Some(base), _) => {
-                  match self.coerce_const_scalar(cur_cval.kind, ty, def, base, true) {
-                    Ok((new_kind, ident)) => {
-                      let v = self.try_push_const_val(
-                        out_at,
-                        Some(cur_key),
-                        1,
-                        true,
-                        ident,
-                        new_kind,
-                        charged,
-                      )?;
-                      results.push((v, ident));
-                    }
-                    Err(_) => {
-                      let v = self.try_push_const_val(
-                        out_at,
-                        Some(cur_key),
-                        1,
-                        false,
-                        None,
-                        ConstValKind::Unresolved,
-                        charged,
-                      )?;
-                      results.push((v, None));
-                    }
-                  }
-                }
-                (None, _) => {
-                  let v = self.try_push_const_val(
-                    out_at,
-                    Some(cur_key),
-                    1,
-                    false,
-                    None,
-                    ConstValKind::Unresolved,
-                    charged,
-                  )?;
-                  results.push((v, None));
-                }
-              },
-              _ => {
-                let v = self.try_push_const_val(
-                  out_at,
-                  Some(cur_key),
-                  1,
-                  false,
-                  None,
-                  ConstValKind::Unresolved,
-                  charged,
-                )?;
-                results.push((v, None));
-              }
-            },
-          }
-        }
-      }
-    }
-
-    let out = match results.pop() {
-      Some(pair) => pair,
-      None => {
-        let v = self.try_push_const_val(
-          at,
-          Some(dst_key),
-          1,
-          false,
-          None,
-          ConstValKind::Unresolved,
-          charged,
-        )?;
-        (v, None)
-      }
-    };
-    if let Some(constants) = self.constants.as_mut() {
-      constants.coerced.insert((src_val, dst_key), out);
-    }
-    Ok(out)
-  }
-
-  /// Checks whether a scalar [`ConstValKind`] fits `base` (at `expected_ty` of `expected_def`),
-  /// returning the resulting [`ConstValKind`] and its [`Ident`], or a [`ConstMismatch`].
-  /// When `materialize` is `false` (used during planning and generic judgment), allocates zero
-  /// entries in `model.magnitudes` and `model.floats`.
+  /// What `kind`, a scalar of a constant's value, is where `base`, of the definition
+  /// `expected_def`, is expected, of another type than its own, with its identity; or why it does
+  /// not fit. When `materialize` is `false`, in a check that comes after the walk, no row is made of
+  /// it, and nothing is kept in the model.
   fn coerce_const_scalar(
     &mut self,
-    kind: ConstValKind,
-    expected_ty: TyId,
+    kind: Scalar,
     expected_def: DefId,
     base: Base,
     materialize: bool,
-  ) -> Result<(ConstValKind, Option<Ident>), ConstMismatch> {
+  ) -> Result<(Scalar, Option<Ident>), ConstMismatch> {
     match (base, kind) {
-      (Base::Bool, ConstValKind::Bool(flag)) => {
-        Ok((ConstValKind::Bool(flag), Some(Ident::Bool(flag))))
-      }
-      (Base::Char, ConstValKind::Char(ch)) => Ok((ConstValKind::Char(ch), Some(Ident::Char(ch)))),
-      (Base::Char, ConstValKind::String(text)) if self.types.options().char_from_string() => {
+      (Base::Bool, Scalar::Bool(flag)) => Ok((Scalar::Bool(flag), Some(Ident::Bool(flag)))),
+      (Base::Char, Scalar::Char(ch)) => Ok((Scalar::Char(ch), Some(Ident::Char(ch)))),
+      (Base::Char, Scalar::String(text)) if self.types.options().char_from_string() => {
         let mut chars = self.builder.kept_text(text).chars();
         match (chars.next(), chars.next()) {
-          (Some(ch), None) => Ok((ConstValKind::Char(ch), Some(Ident::Char(ch)))),
+          (Some(ch), None) => Ok((Scalar::Char(ch), Some(Ident::Char(ch)))),
           _ => Err(ConstMismatch::Kind),
         }
       }
-      (Base::String | Base::Id, ConstValKind::String(text)) => {
-        Ok((ConstValKind::String(text), Some(Ident::Text(text))))
+      (Base::String | Base::Id, Scalar::String(text)) => {
+        Ok((Scalar::String(text), Some(Ident::Text(text))))
       }
-      (Base::Bytes, ConstValKind::Bytes(bytes)) => {
-        Ok((ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))))
-      }
-      (Base::Bytes, ConstValKind::String(text)) => {
+      (Base::Bytes, Scalar::Bytes(bytes)) => Ok((Scalar::Bytes(bytes), Some(Ident::Bytes(bytes)))),
+      (Base::Bytes, Scalar::String(text)) => {
         if materialize {
           let bytes = self.cached_string_bytes(text);
-          Ok((ConstValKind::Bytes(bytes), Some(Ident::Bytes(bytes))))
+          Ok((Scalar::Bytes(bytes), Some(Ident::Bytes(bytes))))
         } else {
           // A string's UTF-8 bytes are canonically identical to `Ident::Text(text)`, so planning
           // and generic judgment need not append anything to `model.magnitudes`.
-          Ok((ConstValKind::String(text), Some(Ident::Text(text))))
+          Ok((Scalar::String(text), Some(Ident::Text(text))))
         }
       }
       (
         Base::Int(range),
-        ConstValKind::Int {
+        Scalar::Int {
           row,
           negative,
           bits,
@@ -2051,7 +1857,7 @@ impl Coercion<'_, '_, '_> {
           return Err(ConstMismatch::Range(range));
         }
         Ok((
-          ConstValKind::Int {
+          Scalar::Int {
             row,
             negative,
             bits,
@@ -2062,7 +1868,7 @@ impl Coercion<'_, '_, '_> {
       }
       (
         Base::Id,
-        ConstValKind::Int {
+        Scalar::Int {
           row,
           negative,
           bits,
@@ -2073,7 +1879,7 @@ impl Coercion<'_, '_, '_> {
           return Err(ConstMismatch::Range(ID_RANGE));
         }
         Ok((
-          ConstValKind::Int {
+          Scalar::Int {
             row,
             negative,
             bits,
@@ -2084,7 +1890,7 @@ impl Coercion<'_, '_, '_> {
       }
       (
         Base::Float(FloatBase { single }),
-        ConstValKind::Int {
+        Scalar::Int {
           row: int_row,
           negative,
           ..
@@ -2111,7 +1917,7 @@ impl Coercion<'_, '_, '_> {
               (value + 0.0).to_bits()
             };
             Ok((
-              ConstValKind::Float {
+              Scalar::Float {
                 row: float_row,
                 value,
                 single,
@@ -2129,7 +1935,7 @@ impl Coercion<'_, '_, '_> {
       }
       (
         Base::Float(FloatBase { single: dst_single }),
-        ConstValKind::Float {
+        Scalar::Float {
           row,
           value,
           single: src_single,
@@ -2142,7 +1948,7 @@ impl Coercion<'_, '_, '_> {
             (value + 0.0).to_bits()
           };
           return Ok((
-            ConstValKind::Float {
+            Scalar::Float {
               row,
               value,
               single: dst_single,
@@ -2157,7 +1963,7 @@ impl Coercion<'_, '_, '_> {
         }
         if f64::from(narrow) == value {
           return Ok((
-            ConstValKind::Float {
+            Scalar::Float {
               row,
               value,
               single: true,
@@ -2176,7 +1982,7 @@ impl Coercion<'_, '_, '_> {
             0
           };
           return Ok((
-            ConstValKind::Float {
+            Scalar::Float {
               row: rounded_row,
               value: rounded,
               single: true,
@@ -2186,25 +1992,18 @@ impl Coercion<'_, '_, '_> {
         }
         Err(ConstMismatch::InexactFloat { value })
       }
-      (Base::Enum(expected), ConstValKind::Enum { def, member }) if def == expected => Ok((
-        ConstValKind::Enum { def, member },
-        Some(Ident::Member(member)),
-      )),
-      (base @ (Base::Kept | Base::Set(_) | Base::Map(_)), ConstValKind::Literal { ty, row })
-        if matches!(base, Base::Kept) || self.as_written.binary_search(&expected_def).is_ok() =>
+      (Base::Enum(expected), Scalar::Enum { def, member }) if def == expected => {
+        Ok((Scalar::Enum { def, member }, Some(Ident::Member(member))))
+      }
+      // An extern collection kept as written holds a literal, as its own constant does; one of
+      // another type is another literal.
+      (Base::Set(_) | Base::Map(_), Scalar::Literal(_))
+        if self.as_written.binary_search(&expected_def).is_ok() =>
       {
-        let expected_canonical = self.nullable(expected_ty, expected_def);
-        if ty == expected_canonical {
-          Ok((ConstValKind::Literal { ty, row }, None))
-        } else {
-          Err(ConstMismatch::Kind)
-        }
+        Err(ConstMismatch::Kind)
       }
       (Base::Set(_), _) => Err(ConstMismatch::Collection(Some(Collection::Set))),
       (Base::Map(_), _) => Err(ConstMismatch::Collection(Some(Collection::Map))),
-      (_, ConstValKind::Set { .. } | ConstValKind::Map { .. }) => {
-        Err(ConstMismatch::Collection(None))
-      }
       _ => Err(ConstMismatch::Kind),
     }
   }
@@ -2250,368 +2049,13 @@ impl Coercion<'_, '_, '_> {
     row
   }
 
-  /// Checks whether any required field of `def` (under `env`) is omitted from `fields`.
-  fn const_object_missing_required(
-    &mut self,
-    def: DefId,
-    fields: &[ConstField],
-    env: Option<(TyId, DefId)>,
-  ) -> Result<Option<MemberId>, Stop> {
-    let Some(input) = self.input(def) else {
-      return Ok(None);
-    };
-    let start = input.required.start as usize;
-    let end = input.required.end as usize;
-    let mut set_cursor = 0usize;
-    for at in start..end {
-      let Some(req) = self.required.get(at).copied() else {
-        break;
-      };
-      while set_cursor < fields.len() && fields[set_cursor].field < req.field {
-        set_cursor = set_cursor.saturating_add(1);
-      }
-      if set_cursor < fields.len() && fields[set_cursor].field == req.field {
-        continue;
-      }
-      if req.may_be_required {
-        let expected = self.under(req.field, env)?;
-        if !expected.non_null {
-          continue;
-        }
-      }
-      return Ok(Some(req.field));
-    }
-    Ok(None)
-  }
+  // ---- The rows of a use ------------------------------------------------------------------------
 
-  /// Iteratively computes the exact row count, lone-value list wrapper depth, fit verdict, and
-  /// root identity for copying `root_val` against `ty`, enforcing `row_limit` and charging
-  /// `max_value_steps` during cross-type traversals when `pay_steps` is true.
-  fn plan_const_copy(
-    &mut self,
-    root_val: u32,
-    ty: TyId,
-    row_limit: Option<(u32, u32)>,
-    pay_steps: bool,
-    judged: bool,
-  ) -> Result<CopyPlan, PlanStop> {
-    let check_limit = |total: u32| -> Result<(), PlanStop> {
-      if let Some((steps_lim, vals_lim)) = row_limit {
-        if total > steps_lim {
-          return Err(PlanStop::Budget(Budget::Steps));
-        }
-        if total > vals_lim {
-          return Err(PlanStop::Budget(Budget::Values));
-        }
-      }
-      Ok(())
-    };
-
-    // O(1) fast path: when `root_val` was already evaluated completely at the exact same canonical
-    // nullable type (and is not `Null`, whose outermost non-nullness may differ), its row count,
-    // fit verdict, and root identity are already known without traversing its subtree.
-    let dst_key = self.nullable_ty(ty);
-    let root_cval = self.constants.as_ref().expect("constants").vals[root_val as usize];
-    if root_cval.ty == Some(dst_key)
-      && root_cval.complete
-      && !matches!(root_cval.kind, ConstValKind::Null)
-    {
-      check_limit(root_cval.rows)?;
-      return Ok(CopyPlan {
-        total_rows: root_cval.rows,
-        list_wrappers: 0,
-        fits: true,
-        root_ident: root_cval.ident,
-      });
-    }
-
-    // Determine lone-value list wrapper depth around the constant's root row.
-    let root_kind = root_cval.kind;
-    let (list_wrappers, inner_ty) = match root_kind {
-      ConstValKind::Null | ConstValKind::Unresolved | ConstValKind::List { .. } => (0u32, ty),
-      _ => match self.builder.ty_shape(ty) {
-        Some(Shape::List(element)) => {
-          let ListLevels {
-            depth,
-            element: under,
-          } = self.list_levels(element);
-          if self.is_list(under) {
-            let total = depth.saturating_add(2);
-            check_limit(total)?;
-            return Ok(CopyPlan {
-              total_rows: total,
-              list_wrappers: depth.saturating_add(1),
-              fits: false,
-              root_ident: None,
-            });
-          }
-          (depth.saturating_add(1), under)
-        }
-        _ => (0u32, ty),
-      },
-    };
-
-    enum PlanTask {
-      Val {
-        val_idx: u32,
-        ty: TyId,
-        slot: Option<usize>,
-        root: bool,
-      },
-      CheckUnique {
-        held: Held,
-        from: usize,
-      },
-    }
-
-    let mut total_rows: u32 = list_wrappers;
-    check_limit(total_rows)?;
-    let mut fits = true;
-    let mut root_ident: Option<Ident> = None;
-    let mut held_idents: Vec<Option<Ident>> = Vec::new();
-    let mut stack: Vec<PlanTask> = vec![PlanTask::Val {
-      val_idx: root_val,
-      ty: inner_ty,
-      slot: None,
-      root: true,
-    }];
-
-    while let Some(task) = stack.pop() {
-      match task {
-        PlanTask::CheckUnique { held, from } => {
-          let slice = &held_idents[from..];
-          if judged
-            && self
-              .idents_have_duplicate(slice, held, pay_steps)
-              .map_err(|stop| match stop {
-                Stop::Steps => PlanStop::Budget(Budget::Steps),
-                Stop::Built(limit) => PlanStop::Built(limit),
-              })?
-          {
-            fits = false;
-          }
-          held_idents.truncate(from);
-        }
-        PlanTask::Val {
-          val_idx,
-          ty,
-          slot,
-          root,
-        } => {
-          if pay_steps && !self.charge(1) {
-            return Err(PlanStop::Budget(Budget::Steps));
-          }
-          let cur_cval = self.constants.as_ref().expect("constants").vals[val_idx as usize];
-          let cur_key = self.nullable_ty(ty);
-          // O(1) child subtree shortcut when a nested child already matches its target type.
-          if cur_cval.ty == Some(cur_key)
-            && cur_cval.complete
-            && !matches!(cur_cval.kind, ConstValKind::Null)
-          {
-            total_rows = total_rows
-              .checked_add(cur_cval.rows)
-              .ok_or(PlanStop::Budget(Budget::Steps))?;
-            check_limit(total_rows)?;
-            if root && list_wrappers == 0 {
-              root_ident = cur_cval.ident;
-            }
-            if let Some(slot) = slot
-              && let Some(entry) = held_idents.get_mut(slot)
-            {
-              *entry = cur_cval.ident;
-            }
-            continue;
-          }
-          total_rows = total_rows
-            .checked_add(1)
-            .ok_or(PlanStop::Budget(Budget::Steps))?;
-          check_limit(total_rows)?;
-          let kind = cur_cval.kind;
-          match kind {
-            ConstValKind::Unresolved => {}
-            ConstValKind::Null => {
-              if self.builder.ty_non_null(ty) {
-                fits = false;
-              }
-            }
-            _ => match self.builder.ty_shape(ty) {
-              Some(Shape::List(element)) => match kind {
-                ConstValKind::List { start, len } => {
-                  check_limit(total_rows.saturating_add(len))?;
-                  let items: Vec<u32> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.items[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  for item in items.into_iter().rev() {
-                    stack.push(PlanTask::Val {
-                      val_idx: item,
-                      ty: element,
-                      slot: None,
-                      root: false,
-                    });
-                  }
-                }
-                _ => {
-                  // Non-root element lone-value list coercion (e.g. `const XS: [i32]` at `[[i32]]`).
-                  let ListLevels {
-                    depth,
-                    element: under,
-                  } = self.list_levels(element);
-                  total_rows = total_rows
-                    .checked_add(depth)
-                    .ok_or(PlanStop::Budget(Budget::Steps))?;
-                  check_limit(total_rows)?;
-                  if self.is_list(under) {
-                    total_rows = total_rows
-                      .checked_add(1)
-                      .ok_or(PlanStop::Budget(Budget::Steps))?;
-                    check_limit(total_rows)?;
-                    fits = false;
-                  } else {
-                    stack.push(PlanTask::Val {
-                      val_idx,
-                      ty: under,
-                      slot: None,
-                      root: false,
-                    });
-                  }
-                }
-              },
-              Some(Shape::Named(def)) => match (self.base(def, ty), kind) {
-                (Some(Base::Set(element)), ConstValKind::Set { start, len }) => {
-                  check_limit(total_rows.saturating_add(len))?;
-                  let items: Vec<u32> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.items[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  let from = held_idents.len();
-                  if judged {
-                    held_idents.resize(from.saturating_add(items.len()), None);
-                    stack.push(PlanTask::CheckUnique {
-                      held: Held::Set,
-                      from,
-                    });
-                  }
-                  for (i, item) in items.into_iter().enumerate().rev() {
-                    stack.push(PlanTask::Val {
-                      val_idx: item,
-                      ty: element,
-                      slot: judged.then_some(from.saturating_add(i)),
-                      root: false,
-                    });
-                  }
-                }
-                (Some(Base::Map(types)), ConstValKind::Map { start, len }) => {
-                  check_limit(total_rows.saturating_add(len.saturating_mul(2)))?;
-                  let pairs: Vec<(u32, u32)> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.pairs[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  let from = held_idents.len();
-                  if judged {
-                    held_idents.resize(from.saturating_add(pairs.len()), None);
-                    stack.push(PlanTask::CheckUnique {
-                      held: Held::Map,
-                      from,
-                    });
-                  }
-                  for (i, (k, v)) in pairs.into_iter().enumerate().rev() {
-                    stack.push(PlanTask::Val {
-                      val_idx: v,
-                      ty: types.value,
-                      slot: None,
-                      root: false,
-                    });
-                    stack.push(PlanTask::Val {
-                      val_idx: k,
-                      ty: types.key,
-                      slot: judged.then_some(from.saturating_add(i)),
-                      root: false,
-                    });
-                  }
-                }
-                (
-                  Some(Base::Object(expected_def)),
-                  ConstValKind::Object {
-                    def: src_def,
-                    start,
-                    len,
-                  },
-                ) if src_def == expected_def => {
-                  check_limit(total_rows.saturating_add(len))?;
-                  let fields: Vec<ConstField> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.fields[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  let env = Some((ty, expected_def));
-                  if judged
-                    && self
-                      .const_object_missing_required(expected_def, &fields, env)
-                      .map_err(|stop| match stop {
-                        Stop::Steps => PlanStop::Budget(Budget::Steps),
-                        Stop::Built(limit) => PlanStop::Built(limit),
-                      })?
-                      .is_some()
-                  {
-                    fits = false;
-                  }
-                  let mut planned_fields: Vec<(u32, TyId)> = Vec::with_capacity(fields.len());
-                  for f in &fields {
-                    let expected = self.under(f.field, env).map_err(|stop| match stop {
-                      Stop::Steps => PlanStop::Budget(Budget::Steps),
-                      Stop::Built(limit) => PlanStop::Built(limit),
-                    })?;
-                    if let Some(field_ty) = expected.ty {
-                      planned_fields.push((f.val, field_ty));
-                    } else {
-                      total_rows = total_rows
-                        .checked_add(1)
-                        .ok_or(PlanStop::Budget(Budget::Steps))?;
-                      check_limit(total_rows)?;
-                    }
-                  }
-                  for (val_idx, field_ty) in planned_fields.into_iter().rev() {
-                    stack.push(PlanTask::Val {
-                      val_idx,
-                      ty: field_ty,
-                      slot: None,
-                      root: false,
-                    });
-                  }
-                }
-                (Some(base), _) => match self.coerce_const_scalar(kind, ty, def, base, false) {
-                  Ok((_, ident)) => {
-                    if root && list_wrappers == 0 {
-                      root_ident = ident;
-                    }
-                    if let Some(slot) = slot
-                      && let Some(entry) = held_idents.get_mut(slot)
-                    {
-                      *entry = ident;
-                    }
-                  }
-                  Err(_) => fits = false,
-                },
-                (None, _) => {}
-              },
-              _ => {}
-            },
-          }
-        }
-      }
-    }
-
-    Ok(CopyPlan {
-      total_rows,
-      list_wrappers,
-      fits,
-      root_ident,
-    })
-  }
-
-  /// Handles a constant reference during `make`: charges extra copied rows in `Mode::Written`,
-  /// emits all rows iteratively with exact `paid == copied` accounting, and reports at most one
-  /// error at the use labelled at the constant's definition.
+  /// Makes the rows of a use of `constant`, which `making`'s node names: those of its value at the
+  /// type expected there, as the count kept them. Where it is written, the rows but the one the
+  /// name is are charged, all or none, as steps and as values, and what does not fit is reported
+  /// once, labelled at the constant. A constant with no value is one unresolved row, and nothing
+  /// more is said: its cycle, or its limit, is reported at it.
   pub(super) fn make_constant_use(&mut self, making: Making, constant: DefId) {
     let Making {
       node,
@@ -2626,431 +2070,273 @@ impl Coercion<'_, '_, '_> {
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
     };
-    let source = tree.source;
-    let use_at = Location::new(source, raw.span);
-    let const_expr = Expr::Constant(ConstantUse::new(constant));
-
-    // Step 1: check constant state.
-    let root_val = {
-      let Some(constants) = self.constants.as_ref() else {
-        return;
-      };
-      let Some(idx) = constants.index_of(constant) else {
-        return;
-      };
-      match constants.entries[idx].state {
-        ConstState::Ready(v) => {
-          if matches!(constants.vals[v as usize].kind, ConstValKind::Unresolved) {
-            let id = self.push(use_at, mode, node);
-            self.builder.set_value_ty(id, ty);
-            self.path(id, raw.kind);
-            self.builder.set_value_expr(id, const_expr);
-            return;
-          }
-          v
-        }
-        ConstState::Pending | ConstState::Cyclic | ConstState::LimitExceeded => {
-          let id = self.push(use_at, mode, node);
-          self.builder.set_value_ty(id, ty);
-          self.path(id, raw.kind);
-          self.builder.set_value_expr(id, const_expr);
-          return;
-        }
-      }
+    let at = Location::new(tree.source, raw.span);
+    let ready = self
+      .constant_of(constant)
+      .filter(|entry: &ConstEntry| matches!(entry.state, ConstState::Ready));
+    let Some(ConstEntry { val, .. }) = ready else {
+      self.unresolved_use(making, constant, at);
+      return;
     };
-
-    // Step 2: plan the copy against remaining analysis-wide budgets before expanding children.
-    let enforce_written_budget = mode.written() && source >= self.supplied;
-    let row_limit = enforce_written_budget.then(|| {
-      (
-        self.values.left().saturating_add(1),
-        self.raw.budget.left().saturating_add(1),
-      )
-    });
-    let plan = match self.plan_const_copy(root_val, ty, row_limit, enforce_written_budget, false) {
-      Ok(plan) => plan,
-      Err(stop) => {
-        let id = self.push(use_at, mode, node);
-        self.builder.set_value_ty(id, ty);
-        self.path(id, raw.kind);
-        self.builder.set_value_expr(id, const_expr);
+    let read = ValueRead { val, ty };
+    let mut kept = self.kept_read(read);
+    if kept.is_none() {
+      debug_assert!(
+        mode.written(),
+        "a copy makes what its count read: the constant's value was read at its type"
+      );
+      self.count(FrameKey::Value(read), true);
+      kept = self.kept_read(read);
+    }
+    let Some(KeptRead {
+      count,
+      val,
+      levels,
+      unfit,
+    }) = kept
+    else {
+      self.unresolved_use(making, constant, at);
+      return;
+    };
+    let rows = match count {
+      Count::Rows(rows) if rows != u32::MAX => rows,
+      // As many rows as cannot be told are more than any budget pays for.
+      Count::Rows(_) | Count::Past | Count::PastExpr | Count::Poisoned | Count::Counting => {
+        self.unresolved_use(making, constant, at);
         if mode.written() {
-          match stop {
-            PlanStop::Budget(budget) => self.report_const_copy_limit(use_at, budget),
-            PlanStop::Built(limit) => {
-              let stop = Stop::Built(limit);
-              let msg = self.stopped(stop, "this constant's value takes");
-              self.limit(use_at, stop, msg);
-            }
-          }
+          self.report_const_copy_limit(at, Budget::Steps);
+        }
+        return;
+      }
+      Count::Unbuilt(limit) => {
+        self.unresolved_use(making, constant, at);
+        if mode.written() {
+          let stop = Stop::Built(limit);
+          let message = self.stopped(stop, "this constant's value takes");
+          self.limit(at, stop, message);
         }
         return;
       }
     };
-
-    // Step 3: in `Mode::Written`, charge extra rows beyond the 1 written path node.
     if mode.written() {
-      let extra = plan.total_rows.saturating_sub(1);
-      if extra > 0
-        && source >= self.supplied
-        && let Err(budget) = self.charge_rows(extra)
-      {
-        let id = self.push(use_at, mode, node);
-        self.builder.set_value_ty(id, ty);
-        self.path(id, raw.kind);
-        self.builder.set_value_expr(id, const_expr);
-        self.report_const_copy_limit(use_at, budget);
+      if let Err(budget) = self.charge_rows(rows.saturating_sub(1)) {
+        self.unresolved_use(making, constant, at);
+        self.report_const_copy_limit(at, budget);
         return;
       }
-      let non_written = extra.saturating_sub(plan.list_wrappers);
-      self.paid = self.paid.saturating_add(u64::from(non_written));
-    }
-
-    // Step 4: emit lone-value list wrappers (if any), then the constant's root and children.
-    let mut write_stack: Vec<WriteTask> = Vec::new();
-    let mut current_ty = ty;
-    for _ in 0..plan.list_wrappers {
-      let wrapper_id = self.push(use_at, mode, node);
-      self.builder.set_value_ty(wrapper_id, current_ty);
-      let from = self.items.len();
-      write_stack.push(WriteTask::CloseItems {
-        value: wrapper_id,
-        from,
-        held: Held::List,
-        check_unique: false,
-      });
-      if let Some(Shape::List(element)) = self.builder.ty_shape(current_ty) {
-        current_ty = element;
+      if let Some((mismatch, ty)) = unfit {
+        self.report_const_mismatch(at, node, tree.source, constant, Some(ty), mode, mismatch);
       }
     }
+    let Some(val) = val else {
+      self.unresolved_use(making, constant, at);
+      return;
+    };
+    if mode.written() {
+      // Its levels of list and its root are written rows, at the use; the rest are copied.
+      let copied = rows.saturating_sub(1).saturating_sub(levels);
+      self.paid = self.paid.saturating_add(u64::from(copied));
+    }
+    self.stack.push(Task::Value(WriteValue {
+      val,
+      ty: Some(ty),
+      node,
+      at_use: Some(AtUse {
+        constant,
+        levels,
+        mode,
+        at,
+      }),
+    }));
+  }
 
-    let mut reported_error = false;
-    write_stack.push(WriteTask::Val {
-      val_idx: root_val,
-      ty: current_ty,
-      root: true,
-    });
+  /// Makes the one unresolved row of a use of `constant`, at `at`, which `making`'s node names.
+  fn unresolved_use(&mut self, making: Making, constant: DefId, at: Location) {
+    let id = self.push(at, making.mode, making.node);
+    if let Some(ty) = making.ty {
+      self.builder.set_value_ty(id, ty);
+    }
+    self.name_use(id, making.node, constant);
+  }
 
-    while let Some(task) = write_stack.pop() {
-      match task {
-        WriteTask::CloseItems {
-          value,
-          from,
-          held,
-          check_unique,
-        } => {
-          if check_unique && mode.written() && !reported_error {
-            let slice_idents: Vec<Option<Ident>> = self.idents[from..]
-              .iter()
-              .step_by(if matches!(held, Held::Map) { 2 } else { 1 })
-              .map(|id: &Identity| id.ident)
-              .collect();
-            match self.idents_have_duplicate(&slice_idents, held, source >= self.supplied) {
-              Ok(true) => {
-                reported_error = true;
-                self.report_const_mismatch(
-                  use_at,
-                  node,
-                  source,
-                  constant,
-                  Some(ty),
-                  mode,
-                  ConstMismatch::DuplicateHeld { held },
-                );
-              }
-              Ok(false) => {}
-              Err(Stop::Steps) => {
-                reported_error = true;
-                self.report_const_copy_limit(use_at, Budget::Steps);
-              }
-              Err(stop @ Stop::Built(_)) => {
-                reported_error = true;
-                let msg = self.stopped(stop, "this constant's value takes");
-                self.limit(use_at, stop, msg);
-              }
-            }
-          }
-          self.close(value, from, held, None);
-        }
-        WriteTask::CloseObject {
-          object,
-          from,
-          entries,
-        } => {
-          self.close_object(object, from, entries);
-        }
-        WriteTask::Val {
-          val_idx,
-          ty: cur_ty,
-          root,
-        } => {
-          let cval = self.constants.as_ref().expect("constants").vals[val_idx as usize];
-          let row_mode = if root { mode } else { Mode::Copied };
-          let row_at = if root { use_at } else { cval.at };
-          let id = self.push(row_at, row_mode, node);
-          self.builder.set_value_ty(id, cur_ty);
-          if root {
-            self.path(id, raw.kind);
-            self.builder.set_value_expr(id, const_expr);
-          }
+  /// Gives `id`, a row of a use of `constant`, the path `node` writes and the constant it names.
+  fn name_use(&mut self, id: ValueId, node: u32, constant: DefId) {
+    self.path(id, self.kind(node));
+    self
+      .builder
+      .set_value_expr(id, Expr::Constant(ConstantUse::new(constant)));
+  }
 
-          match cval.kind {
-            ConstValKind::Unresolved => {}
-            ConstValKind::Null => {
-              if self.builder.ty_non_null(cur_ty) {
-                if mode.written() && !reported_error {
-                  reported_error = true;
-                  self.report_const_mismatch(
-                    use_at,
-                    node,
-                    source,
-                    constant,
-                    Some(cur_ty),
-                    mode,
-                    ConstMismatch::Null,
-                  );
-                }
-              } else {
-                self.builder.set_null(id);
-              }
-            }
-            _ => match self.builder.ty_shape(cur_ty) {
-              Some(Shape::List(element)) => match cval.kind {
-                ConstValKind::List { start, len } => {
-                  let from = self.items.len();
-                  write_stack.push(WriteTask::CloseItems {
-                    value: id,
-                    from,
-                    held: Held::List,
-                    check_unique: false,
-                  });
-                  let items: Vec<u32> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.items[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  for item in items.into_iter().rev() {
-                    write_stack.push(WriteTask::Val {
-                      val_idx: item,
-                      ty: element,
-                      root: false,
-                    });
-                  }
-                }
-                _ => {
-                  // Non-root lone-value list wrappers matching `plan_const_copy`'s `list_levels`.
-                  let ListLevels {
-                    depth,
-                    element: under,
-                  } = self.list_levels(element);
-                  let from = self.items.len();
-                  write_stack.push(WriteTask::CloseItems {
-                    value: id,
-                    from,
-                    held: Held::List,
-                    check_unique: false,
-                  });
-                  let mut wrap_ty = element;
-                  for _ in 0..depth {
-                    let w_id = self.push(row_at, Mode::Copied, node);
-                    self.builder.set_value_ty(w_id, wrap_ty);
-                    let w_from = self.items.len();
-                    write_stack.push(WriteTask::CloseItems {
-                      value: w_id,
-                      from: w_from,
-                      held: Held::List,
-                      check_unique: false,
-                    });
-                    if let Some(Shape::List(next_elem)) = self.builder.ty_shape(wrap_ty) {
-                      wrap_ty = next_elem;
-                    }
-                  }
-                  if self.is_list(under) {
-                    let leaf_id = self.push(row_at, Mode::Copied, node);
-                    self.builder.set_value_ty(leaf_id, under);
-                    if mode.written() && !reported_error {
-                      reported_error = true;
-                      self.report_const_mismatch(
-                        use_at,
-                        node,
-                        source,
-                        constant,
-                        Some(under),
-                        mode,
-                        ConstMismatch::Kind,
-                      );
-                    }
-                  } else {
-                    write_stack.push(WriteTask::Val {
-                      val_idx,
-                      ty: under,
-                      root: false,
-                    });
-                  }
-                }
-              },
-              Some(Shape::Named(def)) => match (self.base(def, cur_ty), cval.kind) {
-                (Some(Base::Set(element)), ConstValKind::Set { start, len }) => {
-                  let from = self.items.len();
-                  let check_unique = !(cval.complete && cval.ty == Some(self.nullable_ty(cur_ty)));
-                  write_stack.push(WriteTask::CloseItems {
-                    value: id,
-                    from,
-                    held: Held::Set,
-                    check_unique,
-                  });
-                  let items: Vec<u32> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.items[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  for item in items.into_iter().rev() {
-                    write_stack.push(WriteTask::Val {
-                      val_idx: item,
-                      ty: element,
-                      root: false,
-                    });
-                  }
-                }
-                (Some(Base::Map(types)), ConstValKind::Map { start, len }) => {
-                  let from = self.items.len();
-                  let check_unique = !(cval.complete && cval.ty == Some(self.nullable_ty(cur_ty)));
-                  write_stack.push(WriteTask::CloseItems {
-                    value: id,
-                    from,
-                    held: Held::Map,
-                    check_unique,
-                  });
-                  let pairs: Vec<(u32, u32)> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.pairs[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  for (k, v) in pairs.into_iter().rev() {
-                    write_stack.push(WriteTask::Val {
-                      val_idx: v,
-                      ty: types.value,
-                      root: false,
-                    });
-                    write_stack.push(WriteTask::Val {
-                      val_idx: k,
-                      ty: types.key,
-                      root: false,
-                    });
-                  }
-                }
-                (
-                  Some(Base::Object(expected_def)),
-                  ConstValKind::Object {
-                    def: src_def,
-                    start,
-                    len,
-                  },
-                ) if src_def == expected_def => {
-                  let fields: Vec<ConstField> = {
-                    let c = self.constants.as_ref().expect("constants");
-                    c.fields[start as usize..start as usize + len as usize].to_vec()
-                  };
-                  let env = Some((cur_ty, expected_def));
-                  if mode.written()
-                    && !reported_error
-                    && let Ok(Some(missing)) =
-                      self.const_object_missing_required(expected_def, &fields, env)
-                  {
-                    reported_error = true;
-                    self.report_const_mismatch(
-                      use_at,
-                      node,
-                      source,
-                      constant,
-                      Some(cur_ty),
-                      mode,
-                      ConstMismatch::MissingField {
-                        def: expected_def,
-                        field: missing,
-                      },
-                    );
-                  }
-                  let from = self.items.len();
-                  let entries = self.entries.len();
-                  write_stack.push(WriteTask::CloseObject {
-                    object: id,
-                    from,
-                    entries,
-                  });
-                  let mut pending_fields: Vec<WriteTask> = Vec::with_capacity(fields.len());
-                  for f in &fields {
-                    self.entries.push(ObjectEntry {
-                      field: f.field,
-                      name: f.name,
-                      value: ValueId::new(0),
-                    });
-                    let field_ty = self.under(f.field, env).ok().and_then(|e| e.ty);
-                    if let Some(field_ty) = field_ty {
-                      pending_fields.push(WriteTask::Val {
-                        val_idx: f.val,
-                        ty: field_ty,
-                        root: false,
-                      });
-                    } else {
-                      // Matches `plan_const_copy`'s fallback 1 unresolved row.
-                      let child_at =
-                        self.constants.as_ref().expect("constants").vals[f.val as usize].at;
-                      let _ = self.push(child_at, Mode::Copied, node);
-                    }
-                  }
-                  for child in pending_fields.into_iter().rev() {
-                    write_stack.push(child);
-                  }
-                }
-                (Some(base), _) => {
-                  match self.coerce_const_scalar(cval.kind, cur_ty, def, base, true) {
-                    Ok((coerced, ident)) => {
-                      self.give_const_scalar(id, coerced);
-                      if let Some(last) = self.idents.last_mut() {
-                        last.ident = ident;
-                      }
-                    }
-                    Err(mismatch) => {
-                      if mode.written() && !reported_error {
-                        reported_error = true;
-                        self.report_const_mismatch(
-                          use_at,
-                          node,
-                          source,
-                          constant,
-                          Some(cur_ty),
-                          mode,
-                          mismatch,
-                        );
-                      }
-                    }
-                  }
-                }
-                (None, _) => {}
-              },
-              _ => {}
-            },
-          }
-        }
+  /// Writes the row of `write`'s value, and schedules what it holds: at a use, the levels of list
+  /// and the constant's root, in the use's mode; the rest copied, located where the constant, or
+  /// the default, writes it. It decides nothing: the count did.
+  pub(super) fn write_value(&mut self, write: WriteValue) {
+    let WriteValue {
+      val,
+      ty,
+      node,
+      at_use,
+    } = write;
+    let Some(value) = self.const_value(val) else {
+      return;
+    };
+    let (at, mode) = at_use.map_or((value.at, Mode::Copied), |used: AtUse| (used.at, used.mode));
+    let id = self.push(at, mode, node);
+    if let Some(ty) = ty {
+      self.builder.set_value_ty(id, ty);
+    }
+    if let Some(last) = self.idents.last_mut() {
+      last.ident = value.ident;
+    }
+    if let Some(AtUse {
+      constant,
+      levels: 0,
+      ..
+    }) = at_use
+    {
+      self.name_use(id, node, constant);
+    }
+    match value.kind {
+      ConstValKind::Unresolved => {}
+      ConstValKind::Null => self.builder.set_null(id),
+      ConstValKind::Scalar(scalar) => self.give(id, scalar),
+      ConstValKind::List(items) => {
+        // Under a level is the next, or the root: at the use still, one level less.
+        let under = at_use
+          .filter(|used: &AtUse| used.levels > 0)
+          .map(|used: AtUse| AtUse {
+            levels: used.levels.saturating_sub(1),
+            ..used
+          });
+        let element = under.and(ty).and_then(|ty: TyId| self.element(ty));
+        self.write_items(id, node, items, Held::List, under, element);
       }
+      ConstValKind::Set(items) => self.write_items(id, node, items, Held::Set, None, None),
+      ConstValKind::Map(items) => self.write_items(id, node, items, Held::Map, None, None),
+      ConstValKind::Object { fields, .. } => self.write_fields(id, node, fields),
     }
   }
 
-  /// Writes a scalar [`ConstValKind`] onto `ModelBuilder` value row `id`, reusing leaf rows.
-  fn give_const_scalar(&mut self, id: ValueId, kind: ConstValKind) {
-    match kind {
-      ConstValKind::Bool(flag) => self.builder.set_bool(id, flag),
-      ConstValKind::Char(ch) => self.builder.set_char(id, ch),
-      ConstValKind::Int { row, .. } => self.builder.give_int(id, row),
-      ConstValKind::Float { row, .. } => self.builder.give_float(id, row),
-      ConstValKind::String(text) => self.builder.give_string(id, text),
-      ConstValKind::Bytes(bytes) => self.builder.give_bytes(id, bytes),
-      ConstValKind::Enum { def, member } => self.builder.set_enum(id, def, member),
-      ConstValKind::Literal { row, .. } => self.builder.give_literal(id, row),
-      ConstValKind::Null => self.builder.set_null(id),
-      ConstValKind::Unresolved
-      | ConstValKind::List { .. }
-      | ConstValKind::Set { .. }
-      | ConstValKind::Map { .. }
-      | ConstValKind::Object { .. } => {}
+  /// Schedules the closing of `id`, a list, a set or a map as `held` says, and over it the writing
+  /// of the values `items` it holds, the first first: one under a level of list at the use with the
+  /// type `element`, as `under` says, and any other with its own.
+  fn write_items(
+    &mut self,
+    id: ValueId,
+    node: u32,
+    items: PoolRange,
+    held: Held,
+    under: Option<AtUse>,
+    element: Option<TyId>,
+  ) {
+    self.stack.push(Task::Close(CloseTask {
+      value: id,
+      from: self.items.len(),
+      held,
+      check: None,
+    }));
+    for val in (items.start..items.end).rev() {
+      let own = self.const_value(val).and_then(|value: ConstVal| value.ty);
+      self.stack.push(Task::Value(WriteValue {
+        val,
+        ty: if under.is_some() { element } else { own },
+        node,
+        at_use: under,
+      }));
+    }
+  }
+
+  /// Schedules the closing of `id`, an input object, and over it the writing of the fields `fields`
+  /// it holds, the first first, each with its entry opened; one that is absent has none.
+  fn write_fields(&mut self, id: ValueId, node: u32, fields: PoolRange) {
+    self.stack.push(Task::CloseObject(CloseObjectTask {
+      object: id,
+      from: self.items.len(),
+      entries: self.entries.len(),
+    }));
+    let tasks = self.stack.len();
+    for place in fields.start..fields.end {
+      let Some(ConstField {
+        field,
+        name,
+        val: Some(val),
+      }) = self.const_field(place)
+      else {
+        continue;
+      };
+      self
+        .entries
+        .push(ObjectEntry::new(field, name, ValueId::new(0)));
+      let ty = self.const_value(val).and_then(|value: ConstVal| value.ty);
+      self.stack.push(Task::Value(WriteValue {
+        val,
+        ty,
+        node,
+        at_use: None,
+      }));
+    }
+    if let Some(tasks) = self.stack.get_mut(tasks..) {
+      tasks.reverse();
+    }
+  }
+
+  /// Asserts that the rows made of the constant `def`'s value, `id` the first, are its value: by
+  /// kind, type and fields. An operator's operands are rows, and are not compared.
+  #[cfg(debug_assertions)]
+  fn assert_made(&self, def: DefId, id: ValueId) {
+    let Some(root) = self.constant_of(def).map(|entry: ConstEntry| entry.val) else {
+      return;
+    };
+    let model: &Model = self.builder.so_far();
+    let mut left: Vec<(u32, ValueId)> = vec![(root, id)];
+    while let Some((val, id)) = left.pop() {
+      let Some(value) = self.const_value(val) else {
+        continue;
+      };
+      let row = model.value(id);
+      debug_assert!(
+        value.ty.is_none_or(|ty: TyId| row.ty() == ty),
+        "a constant's value and its row are of one type"
+      );
+      let same = match (value.kind, row.kind()) {
+        (ConstValKind::Unresolved, ValueKind::Unresolved)
+        | (ConstValKind::Null, ValueKind::Null) => true,
+        (ConstValKind::Scalar(scalar), kind) => same_scalar(scalar, kind),
+        (ConstValKind::List(items), ValueKind::List(rows))
+        | (ConstValKind::Set(items), ValueKind::Set(rows)) => {
+          left.extend((items.start..items.end).zip(rows.iter().copied()));
+          items.end.saturating_sub(items.start) as usize == rows.len()
+        }
+        (ConstValKind::Map(items), ValueKind::Map(rows)) => {
+          let rows: Vec<ValueId> = rows
+            .iter()
+            .flat_map(|&(key, value): &(ValueId, ValueId)| [key, value])
+            .collect();
+          left.extend((items.start..items.end).zip(rows.iter().copied()));
+          items.end.saturating_sub(items.start) as usize == rows.len()
+        }
+        (ConstValKind::Object { fields, .. }, ValueKind::Object(rows)) => {
+          let held: Vec<(MemberId, u32)> = (fields.start..fields.end)
+            .filter_map(|place: u32| {
+              let held = self.const_field(place)?;
+              Some((held.field, held.val?))
+            })
+            .collect();
+          left.extend(
+            held
+              .iter()
+              .zip(rows)
+              .map(|(&(_, val), row): (&(MemberId, u32), &ObjectEntry)| (val, row.value())),
+          );
+          held.len() == rows.len()
+            && held
+              .iter()
+              .zip(rows)
+              .all(|(&(field, _), row): (&(MemberId, u32), &ObjectEntry)| field == row.field())
+        }
+        _ => false,
+      };
+      debug_assert!(same, "a constant's value and its row are one");
     }
   }
 
