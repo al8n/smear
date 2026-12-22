@@ -22,10 +22,11 @@ use crate::graphqlx::{
   },
   options::IntegerArithmetic,
   raw::{
-    FloatSpelling, FloatSuffixKind, IntSpelling, RawBinary, RawKind, RawNode, RawTree, RawUnary,
+    FloatSpelling, FloatSuffixKind, HeadName, IntSpelling, RawBinary, RawHead, RawKind, RawNode,
+    RawTree, RawUnary,
   },
   resolve::{ConstantLookup, Root},
-  types::Spent,
+  types::{Spent, Stop},
 };
 
 use super::{
@@ -36,6 +37,7 @@ use super::{
   number::{self, ExactFloat},
   range_help,
   reading::TreeRead,
+  unbuilt_count,
 };
 
 /// Mandatory help for a left shift that overflows under `FinalValue` or `EveryStep` (§5.3, 2S8).
@@ -194,6 +196,26 @@ enum InvalidOperandReason {
     const_def: DefId,
     expected_ty: Option<TyId>,
   },
+  /// The type written before the operand, `written`, is not the one the operator computes at.
+  Ascription {
+    written: TyId,
+    expected_ty: Option<TyId>,
+  },
+  /// The head of this row, written before the operand, names no type.
+  Head(u32),
+}
+
+/// What a head written before an operand, or before a `bytes` list's element, is.
+#[derive(Clone, Copy)]
+pub(super) enum OperandHead {
+  /// This type.
+  Type(TyId),
+  /// The name of a constant or of a module.
+  NoType,
+  /// Nothing, or a type that did not resolve: said elsewhere.
+  Said,
+  /// A type that cannot be built here.
+  Stopped(Stop),
 }
 
 /// Why a literal operand overflowed its type.
@@ -240,6 +262,8 @@ enum OpOverflowKind {
 enum ExprFail {
   /// Already reported (lowering refusal, cyclic/failed constant, ambiguous glob, resolver error).
   Silent,
+  /// The type written before the operand `node` cannot be built, as `stop` says.
+  Head { node: u32, stop: Stop },
   /// `Limits::max_expression_steps` exhausted at `operator`.
   ExprLimit { operator: SimpleSpan },
   /// `Limits::max_value_steps` exhausted converting a long decimal integer literal.
@@ -386,10 +410,50 @@ impl Coercion<'_, '_, '_> {
       .is_some_and(|f| matches!(f, ExprFail::Silent))
   }
 
+  /// What stopped the type written before an operand, when the stored failure `fail_idx` is that.
+  pub(super) fn expr_stop(&self, fail_idx: u32) -> Option<Stop> {
+    match self.exprs.as_ref()?.fails.get(fail_idx as usize)? {
+      &ExprFail::Head { stop, .. } => Some(stop),
+      _ => None,
+    }
+  }
+
   /// Whether the stored failure `fail_idx` is a limit that stopped the reading, and no refusal of
   /// what was read.
   fn is_expr_stop(&self, fail_idx: u32) -> bool {
-    self.is_expr_limit(fail_idx) || self.is_expr_value_limit(fail_idx)
+    self.is_expr_limit(fail_idx)
+      || self.is_expr_value_limit(fail_idx)
+      || self.expr_stop(fail_idx).is_some()
+  }
+
+  /// What the head `head`, written before an operand that `read` reads, is.
+  pub(super) fn operand_head(&mut self, head: u32, read: TreeRead) -> OperandHead {
+    let names = self
+      .raw
+      .heads
+      .get(head as usize)
+      .map(|head: &RawHead| head.names);
+    match names {
+      Some(HeadName::Type) => {}
+      Some(HeadName::Constant | HeadName::Module) => return OperandHead::NoType,
+      Some(HeadName::Nothing) | None => return OperandHead::Said,
+    }
+    match self.head_ty(head, read) {
+      Err(stop) => OperandHead::Stopped(stop),
+      Ok(Some(ty)) if !matches!(self.builder.ty_shape(ty), Some(Shape::Unresolved)) => {
+        OperandHead::Type(ty)
+      }
+      Ok(_) => OperandHead::Said,
+    }
+  }
+
+  /// Whether `ty` is `core`'s `u8`, in either nullness.
+  pub(super) fn is_u8(&self, ty: TyId) -> bool {
+    matches!(
+      self.builder.ty_shape(ty),
+      Some(Shape::Named(def))
+        if self.primitive(def) == Some(Primitive::Int(IntPrimitive::new(false, 8)))
+    )
   }
 
   /// Nullable `TyId` of `core`'s `u32` primitive, cached for shift right operands (DC18).
@@ -595,6 +659,9 @@ impl Coercion<'_, '_, '_> {
         if self.is_expr_value_limit(fail_idx) {
           return Err(Count::Past);
         }
+        if let Some(stop) = self.expr_stop(fail_idx) {
+          return Err(unbuilt_count(stop));
+        }
         if !self.is_expr_silent(fail_idx) {
           self.misfit();
         }
@@ -609,8 +676,10 @@ impl Coercion<'_, '_, '_> {
         open,
       },
     );
-    if under > 0 {
-      self.add_rows(under)?;
+    // A typed operand is the row of what it holds.
+    let rows = under.saturating_sub(self.typed_within(node, raw.after));
+    if rows > 0 {
+      self.add_rows(rows)?;
     }
     Ok(())
   }
@@ -893,6 +962,32 @@ impl Coercion<'_, '_, '_> {
                 target: target.inner(),
                 operand_ty,
                 role: PositionRole::Inner,
+              });
+            }
+            RawKind::Typed(head) => {
+              let refused = |reason: InvalidOperandReason| ExprFail::InvalidOperand {
+                operand: node,
+                reason,
+              };
+              match self.operand_head(head, read) {
+                OperandHead::Type(written) => {
+                  if !operand_ty.is_some_and(|expected: TyId| self.same_type(written, expected)) {
+                    return Err(refused(InvalidOperandReason::Ascription {
+                      written,
+                      expected_ty: operand_ty,
+                    }));
+                  }
+                }
+                OperandHead::NoType => return Err(refused(InvalidOperandReason::Head(head))),
+                OperandHead::Said => return Err(ExprFail::Silent),
+                OperandHead::Stopped(stop) => return Err(ExprFail::Head { node, stop }),
+              }
+              // What it holds is held to the type on its own, whatever computes with it.
+              frames.push(EvalFrame::Enter {
+                node: node.saturating_add(1),
+                target: target.inner(),
+                operand_ty,
+                role: PositionRole::Root,
               });
             }
             _ => {
@@ -1414,7 +1509,7 @@ impl Coercion<'_, '_, '_> {
     judge: bool,
   ) -> Result<(EvalVal, CachedNode), ExprFail> {
     let source = tree.source;
-    if raw.kind.is_reported() {
+    if matches!(raw.kind, RawKind::Refused) {
       return Err(ExprFail::Silent);
     }
     if let RawKind::Path(row) = raw.kind {
@@ -1896,8 +1991,9 @@ impl Coercion<'_, '_, '_> {
   /// in one flat pre-order pass (zero recursion, 2S4).
   ///
   /// The root row `root_id` has already been pushed by `make()`. Every node `root_node + offset`
-  /// receives `ValueId::new(root_id.get() + offset)` directly because `lower.rs` emits every
-  /// expression subtree in strict pre-order with no gaps.
+  /// receives `ValueId::new(root_id.get() + offset)`, less the typed operands written before it,
+  /// because `lower.rs` emits every expression subtree in strict pre-order with no gaps. A typed
+  /// operand has no row: what it holds stands where the operand does, and has its type.
   #[allow(
     clippy::too_many_arguments,
     reason = "row emission needs root id, raw range, tree, expected type, mode, and cached pool range"
@@ -1916,6 +2012,24 @@ impl Coercion<'_, '_, '_> {
     let source = tree.source;
     let written = mode.written();
     let base_id = root_id.get();
+    // How many typed operands stand before each node, when there is one: a typed operand's place is
+    // then that of the node inside it.
+    let mut before: Vec<u32> = Vec::new();
+    if self.typed_within(root_node, after) > 0 {
+      let mut typed: u32 = 0;
+      for node in root_node..after {
+        before.push(typed);
+        if matches!(self.kind(node), RawKind::Typed(_)) {
+          typed = typed.saturating_add(1);
+        }
+      }
+    }
+    let row_at = |offset: u32| {
+      let typed = before.get(offset as usize).copied().unwrap_or(0);
+      ValueId::new(base_id.saturating_add(offset.saturating_sub(typed)))
+    };
+    // The outermost typed operand around the next node.
+    let mut form: Option<(SimpleSpan, u32)> = None;
 
     // Pass 1: push all operand `ValueRow`s in pre-order (root was pushed by `make()`).
     for offset in 1..count {
@@ -1925,12 +2039,24 @@ impl Coercion<'_, '_, '_> {
         .nodes
         .get(node as usize)
         .map_or(SimpleSpan::new(0, 0), |n| n.span);
+      if let RawKind::Typed(head) = self.kind(node) {
+        form = form.or(Some((span, head)));
+        continue;
+      }
+      let form = form.take();
+      let span = form.map_or(span, |(span, _): (SimpleSpan, u32)| span);
       let pushed = self
         .builder
         .push_value(Location::new(source, span), written);
+      if written
+        && let Some((_, head)) = form
+        && let Some(&RawHead { occurrence, .. }) = self.raw.heads.get(head as usize)
+      {
+        self.builder.set_value_typed(pushed, occurrence);
+      }
       debug_assert_eq!(
-        pushed.get(),
-        base_id.saturating_add(offset),
+        pushed,
+        row_at(offset),
         "expression operand rows are appended contiguously after the root row"
       );
       if !written {
@@ -1941,7 +2067,10 @@ impl Coercion<'_, '_, '_> {
     // Pass 2: populate value, type, path, expression link, and `out_of_range` for every row.
     for offset in 0..count {
       let node = root_node.saturating_add(offset);
-      let val_id = ValueId::new(base_id.saturating_add(offset));
+      if matches!(self.kind(node), RawKind::Typed(_)) {
+        continue;
+      }
+      let val_id = row_at(offset);
       let cached = self
         .exprs
         .as_ref()
@@ -1973,7 +2102,7 @@ impl Coercion<'_, '_, '_> {
         match raw_kind {
           RawKind::Unary(u_idx) => {
             if let Some(unary) = self.raw.unaries.get(u_idx as usize).copied() {
-              let operand = ValueId::new(base_id.saturating_add(offset).saturating_add(1));
+              let operand = row_at(offset.saturating_add(1));
               self.builder.set_value_expr(
                 val_id,
                 Expr::Unary(UnaryExpr::new(
@@ -1992,9 +2121,8 @@ impl Coercion<'_, '_, '_> {
                 .nodes
                 .get(left_node as usize)
                 .map_or(after, |n| n.after);
-              let left = ValueId::new(base_id.saturating_add(left_node.saturating_sub(root_node)));
-              let right =
-                ValueId::new(base_id.saturating_add(right_node.saturating_sub(root_node)));
+              let left = row_at(left_node.saturating_sub(root_node));
+              let right = row_at(right_node.saturating_sub(root_node));
               self.builder.set_value_expr(
                 val_id,
                 Expr::Binary(BinaryExpr::new(
@@ -2039,6 +2167,13 @@ impl Coercion<'_, '_, '_> {
     let source = tree.source;
     match fail {
       ExprFail::Silent => {}
+      &ExprFail::Head { node, stop } => {
+        let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
+          return;
+        };
+        let message = self.stopped(stop, "this operand takes");
+        self.limit(Location::new(source, raw.span), stop, message);
+      }
       ExprFail::ExprLimit { operator } => {
         let at = Location::new(source, *operator);
         let max = self.expr_steps.max();
@@ -2161,6 +2296,28 @@ impl Coercion<'_, '_, '_> {
               None,
             )
           }
+          InvalidOperandReason::Ascription {
+            written,
+            expected_ty,
+          } => {
+            let written = self.expected_name(Some(written));
+            let expected = self.expected_name(expected_ty.or(ty));
+            (
+              format!(
+                "the operand `{literal}` is of the type `{written}`, and `{expected}` is computed"
+              ),
+              Some(String::from(
+                "a type written before a value says what the value is, and converts nothing",
+              )),
+            )
+          }
+          InvalidOperandReason::Head(head) => (
+            format!(
+              "`{}` names no type, and the operand `{literal}` writes it before a value",
+              Excerpt(self.head_text(head, tree))
+            ),
+            Some(self.head_help(head, tree, ty).into_owned()),
+          ),
           InvalidOperandReason::WrongKind { expected_ty } => {
             let expected_ty = expected_ty.or(ty);
             let expected = self.expected_name(expected_ty);

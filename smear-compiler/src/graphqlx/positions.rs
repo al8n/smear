@@ -1695,6 +1695,18 @@ pub(crate) struct AliasUse {
   pub(crate) written: u32,
 }
 
+/// A type that a value names by a bare path, with a default for each type parameter: written there,
+/// though no occurrence of the table is.
+#[derive(Clone, Copy)]
+pub(crate) struct PathType {
+  /// Where the path is written.
+  pub(crate) at: Location,
+  /// The type's definition, a generic one.
+  pub(crate) def: DefId,
+  /// The type, closed and nullable.
+  pub(crate) ty: TyId,
+}
+
 impl<V: Copy> Derived<V> {
   /// The first failure, by `judge`, the rule's own verdict on one type, among what the slots
   /// `written` and after of `ty`, of `model`, derive: an occurrence of `ty` that writes `written`

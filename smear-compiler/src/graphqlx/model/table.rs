@@ -104,6 +104,8 @@ pub(super) const VALUE_UNRESOLVED: u8 = 12;
 pub(super) const VALUE_BYTES: u8 = 13;
 /// `ValueKind::Char`: `payload` is the character's Unicode scalar value (`u32::from(ch)`).
 pub(super) const VALUE_CHAR: u8 = 14;
+/// `ValueKind::Variant`: `payload` indexes the model's variant table.
+pub(super) const VALUE_VARIANT: u8 = 15;
 
 // Every row type below derives `PartialEq` and none derives `Eq`: a `Model` is compared whole,
 // by its derive, and it holds floats.
@@ -370,6 +372,8 @@ pub(super) struct ValueRow {
   pub(super) path: Option<PathRow>,
   /// Its expression in the model's expression table, or [`NO_EXPR`] for a literal.
   pub(super) expr: u32,
+  /// The type written before it, `Url("…")`'s `Url`, for a value the author wrote with one.
+  pub(super) typed: Option<TypeExprId>,
 }
 
 /// Sentinel for a value row with no [`Expr`](super::Expr).

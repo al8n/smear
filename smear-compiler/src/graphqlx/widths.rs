@@ -472,12 +472,10 @@ impl<'p> Widths<'p> {
           }
         }
         ConstInputValue::Typed(typed) => {
-          self.form(*value.as_span());
           self.type_path(typed.ty());
           stack.push(Step::Value(typed.value()));
         }
         ConstInputValue::TypedObject(typed) => {
-          self.form(*value.as_span());
           self.type_path(typed.ty());
           for field in typed.fields().iter().rev() {
             stack.push(Step::Value(field.value()));

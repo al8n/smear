@@ -166,13 +166,15 @@ mod bounds;
 /// `reporter`: each definition's built-in meaning, then its defaults, checked where they are
 /// written, then every occurrence's type, then every application's count of type arguments, then
 /// the bounds of every written instantiation, then every application's complete type arguments,
-/// then its directive's bounds at each application.
+/// then its directive's bounds at each application. `leans` when a value of the program leans on
+/// types' defaults, where a bare path may be a type with its defaults filled.
 pub(crate) fn instantiate(
   declarations: &Declarations<'_, '_>,
   sources: &SourceMap,
   types: &mut Types,
   builder: &mut ModelBuilder,
   reporter: &mut Reporter,
+  leans: bool,
 ) {
   meaning(declarations, sources, builder);
   let Defaults { least, roots } = defaults(builder, reporter);
@@ -207,6 +209,7 @@ pub(crate) fn instantiate(
     key: Vec::new(),
     library: false,
     in_default: false,
+    silent: false,
   };
   typing.trees();
   if typing.has_aliases {
@@ -217,8 +220,9 @@ pub(crate) fn instantiate(
   typing.bounds(&mut judging);
   typing.complete_applications();
   typing.application_bounds(&mut judging);
-  if typing.has_aliases {
+  if typing.has_aliases || leans {
     typing.types.bare_aliases = Some(BareAliases {
+      has_aliases: typing.has_aliases,
       least: typing.least,
       cyclic: typing.cyclic,
       table: typing.table,
@@ -229,11 +233,13 @@ pub(crate) fn instantiate(
   }
 }
 
-/// Reusable instantiation and bound-checking caches transferred from instantiation to coercion
-/// when the program declares at least one type alias, so zero-argument enum-prefix aliases (both
-/// zero-parameter and fully defaulted generic aliases) share the same fill table, pooled slots,
-/// bound verdicts and resource budgets without double charging.
+/// The instantiation and bound-checking caches transferred from instantiation to coercion when the
+/// program declares a type alias, or a value of it leans on types' defaults, so that a definition
+/// named with no type argument, by a qualified enum value's prefix or by a path that stands for an
+/// interface's value, shares the same fill table, pooled slots, bound verdicts and resource budgets
+/// without double charging.
 pub(crate) struct BareAliases {
+  has_aliases: bool,
   least: Vec<u32>,
   cyclic: BTreeSet<DefId>,
   table: BTreeMap<Box<[u32]>, Result<TyId, Failure>>,
@@ -242,19 +248,38 @@ pub(crate) struct BareAliases {
   judging: bounds::Judging,
 }
 
-/// Expands a type alias `alias` used with zero written arguments at `at` (as the prefix of a
-/// qualified enum value) through the normal default-filling, cycle-checking, bound-checking and
-/// resource-accounting machinery. Returns `None` when expansion failed or produced the unresolved
-/// type (after reporting any new error at `at`).
-pub(crate) fn expand_bare_alias(
+/// How a definition named with no type argument is instantiated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Door {
+  /// What stops it is reported where it is named, and its bounds are judged there.
+  Reporting,
+  /// Nothing is reported, no bound is judged, and no limit is taken as said. What could not be
+  /// built stays in the fill table, where one that reports says it.
+  Silent,
+}
+
+/// Instantiates `def`, a type alias or a named type, named with no type argument at `at`, through
+/// the normal default-filling, cycle-checking, bound-checking and resource-accounting machinery, as
+/// `door` says: its type, nullable but for an alias's own `!`. `None` when it could not be built or
+/// is the unresolved type, or a named type's bounds do not hold.
+#[allow(
+  clippy::too_many_arguments,
+  reason = "each is a store the phases share, beside the definition, its place and the door"
+)]
+pub(crate) fn instantiate_bare(
   bare: &mut BareAliases,
   sources: &SourceMap,
   types: &mut Types,
   builder: &mut ModelBuilder,
   reporter: &mut Reporter,
-  alias: DefId,
+  def: DefId,
   at: Location,
+  door: Door,
 ) -> Option<TyId> {
+  let alias = builder.def_kind(def) == Some(DefKind::Alias);
+  if !alias && builder.type_param_count(def) == 0 {
+    return Some(builder.intern_named(def, &[], false));
+  }
   let supplied = sources.package_sources(ROOT).start();
   let mut typing = Typing {
     builder,
@@ -262,7 +287,7 @@ pub(crate) fn expand_bare_alias(
     types,
     least: core::mem::take(&mut bare.least),
     roots: Vec::new(),
-    has_aliases: true,
+    has_aliases: bare.has_aliases,
     cyclic: core::mem::take(&mut bare.cyclic),
     supplied,
     table: core::mem::take(&mut bare.table),
@@ -275,16 +300,24 @@ pub(crate) fn expand_bare_alias(
     key: Vec::new(),
     library: at.source() < supplied,
     in_default: false,
+    silent: door == Door::Silent,
   };
-  typing.push(Of::BareAlias(alias, at), None);
+  typing.push(Of::Bare(def, at), None);
   typing.walk();
-  let expanded = typing.values.pop().flatten();
+  let made = typing.values.pop().flatten();
   let unresolved = typing.types.derived.interned_unresolved();
-  let resolved = expanded.filter(|ty: &TyId| Some(*ty) != unresolved);
-  if resolved.is_some() && !typing.builder.def_bounds(alias).is_empty() {
-    let key = [alias.get()];
-    if let Some(&range) = typing.alias_slot_cache.get(key.as_slice()) {
-      typing.judge_alias_range(&mut bare.judging, None, alias, range, at);
+  let mut resolved = made.filter(|ty: &TyId| Some(*ty) != unresolved);
+  if let Some(ty) = resolved
+    && !typing.silent
+    && !typing.builder.def_bounds(def).is_empty()
+  {
+    if alias {
+      let key = [def.get()];
+      if let Some(&range) = typing.alias_slot_cache.get(key.as_slice()) {
+        typing.judge_alias_range(&mut bare.judging, None, def, range, at);
+      }
+    } else if !typing.judge_bare(&mut bare.judging, ty, def, at) {
+      resolved = None;
     }
   }
   bare.least = typing.least;
@@ -876,9 +909,9 @@ enum Of {
   /// A directive application, typed as an occurrence of its directive would be: its written type
   /// arguments, typed before it, are its first slots.
   Application(ApplicationId),
-  /// A zero-written-argument type alias occurrence expanded on demand for a qualified enum value
-  /// prefix at `Location`.
-  BareAlias(DefId, Location),
+  /// A type alias or a named type that a value names with no type argument at `Location`, and that
+  /// is no occurrence.
+  Bare(DefId, Location),
 }
 
 /// An occurrence being typed, or an application.
@@ -992,6 +1025,8 @@ struct Typing<'p> {
   library: bool,
   /// Whether the tree being typed is a type parameter's default.
   in_default: bool,
+  /// Whether nothing is reported of what is typed, and no limit is taken as said.
+  silent: bool,
 }
 
 impl Typing<'_> {
@@ -1125,9 +1160,13 @@ impl Typing<'_> {
     let application = match of {
       Of::Occurrence(id) => return self.seen(id),
       Of::Application(application) => application,
-      Of::BareAlias(def, location) => {
+      Of::Bare(def, location) => {
         return Some(Seen {
-          written: Written::Alias(def),
+          written: if self.builder.def_kind(def) == Some(DefKind::Alias) {
+            Written::Alias(def)
+          } else {
+            Written::Named(def)
+          },
           args: 0,
           non_null: false,
           location,
@@ -1221,7 +1260,7 @@ impl Typing<'_> {
           Some(primitive) => self.alias(visit, seen, def, primitive),
           None => self.named(visit, seen, def),
         },
-        Of::Application(_) | Of::BareAlias(..) => self.named(visit, seen, def),
+        Of::Application(_) | Of::Bare(..) => self.named(visit, seen, def),
       },
       Written::Alias(def) => self.type_alias(visit, seen, def),
     }
@@ -1846,7 +1885,7 @@ impl Typing<'_> {
       match visit.of {
         Of::Occurrence(id) => self.builder.set_type_expr_ty(id, ty),
         Of::Application(application) => self.builder.set_application_ty(application, ty),
-        Of::BareAlias(..) => {}
+        Of::Bare(..) => {}
       }
     }
     self.values.truncate(visit.start as usize);
@@ -1931,6 +1970,9 @@ impl Typing<'_> {
   /// Reports a count of type arguments, written as `seen` says, that `def`, with `count` type
   /// parameters of which every one from `least` on has a default, does not take.
   fn report_count(&mut self, seen: Seen, def: DefId, count: u32, least: u32) {
+    if self.silent {
+      return;
+    }
     let message = counted(
       sigil(seen),
       self.builder.def_name(def),
@@ -2026,6 +2068,9 @@ impl Typing<'_> {
   /// default, `generic-arity`, with a label at the default of the slot its order had reached; an
   /// unusable alias expansion, silent because the aliased type reported it where it is written.
   fn report_failure(&mut self, seen: Seen, def: DefId, failure: Failure) {
+    if self.silent {
+      return;
+    }
     let cycle = match failure.reason {
       Reason::Limit(limit) => return self.report_limit(seen, limit),
       Reason::Cycle => true,
@@ -2082,7 +2127,7 @@ impl Typing<'_> {
   /// occurrence's, or an application's, which names its directive. Once for each place and limit,
   /// as every phase says a `resource-limit`.
   fn report_limit(&mut self, seen: Seen, limit: Limit) {
-    if !self.types.say_limit(seen.location, Spent::Built(limit)) {
+    if self.silent || !self.types.say_limit(seen.location, Spent::Built(limit)) {
       return;
     }
     let limits = self.types.limits();

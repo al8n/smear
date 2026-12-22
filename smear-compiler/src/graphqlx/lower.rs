@@ -372,6 +372,8 @@ struct Head {
   source: u32,
   names: HeadName,
   owner: Option<HeadOwner>,
+  /// The row of its path, for a name that is no type.
+  path: Option<u32>,
   /// Whether it names a type parameter, itself or in a type nested in it.
   open: bool,
 }
@@ -2447,14 +2449,8 @@ impl Lowering<'_, '_, '_> {
         }
         ConstInputValue::Null(_) => RawKind::Null,
         ConstInputValue::Char(ch) => RawKind::Char(ch.value().value()),
-        // The analyzer gives a typed form no meaning yet: it is reported once for the source, at
-        // the form. What it writes is read all the same.
-        ConstInputValue::Typed(typed) => {
-          self.unknown(source, raw_span);
-          RawKind::Typed(self.head(site, typed.ty())?)
-        }
+        ConstInputValue::Typed(typed) => RawKind::Typed(self.head(site, typed.ty())?),
         ConstInputValue::TypedObject(typed) => {
-          self.unknown(source, raw_span);
           let head = self.head(site, typed.ty())?;
           let first = self.object_fields(typed.fields());
           RawKind::TypedObject(self.values.push_typed_object(head, first))
@@ -2596,6 +2592,21 @@ impl Lowering<'_, '_, '_> {
       params: site.params,
     };
     let (resolved, names) = self.scopes.resolve_head(&*self.builder, &request, path);
+    // What a name that is no type is refused for is coercion's to say, by its path.
+    let named = if matches!(names, HeadName::Type) {
+      None
+    } else {
+      let start = resolve::root(path, site.source);
+      let param = match (start, path.segments().first()) {
+        (resolve::Root::Relative, Some(first)) => {
+          resolve::param(site.params, first.source().as_ref())
+        }
+        _ => None,
+      };
+      let spans = path.segments().iter().map(|name: &Name<S>| *name.as_span());
+      let segments = self.segments.iter().copied().zip(spans);
+      Some(self.values.push_path(Some(root), start, param, segments))
+    };
     // Nothing else says anything of a root of a kind lowering does not know.
     if matches!(resolve::root(path, site.source), resolve::Root::Unknown(_)) {
       self.unknown(site.source.get(), *path.span());
@@ -2670,6 +2681,7 @@ impl Lowering<'_, '_, '_> {
         part: site.contribution,
         application: site.application,
       }),
+      path: named,
       open,
     });
     Some(head)
@@ -2739,6 +2751,8 @@ impl Lowering<'_, '_, '_> {
       heads.push(RawHead {
         occurrence: id(head.ty),
         names: head.names,
+        path: head.path,
+        said: false,
         owner: head.owner,
       });
     }

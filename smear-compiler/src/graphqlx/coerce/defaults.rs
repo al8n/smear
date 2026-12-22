@@ -49,7 +49,7 @@ use crate::graphqlx::{
 
 use super::{
   Coercion, Fields, Frame, FrameKey, ListLevels, MapTypes, ObjEnv, SetField,
-  classify::{At, Class, Forbid, ObjectClass},
+  classify::{Ascribed, At, Class, Forbid, ObjectClass, Under, Variant},
   reading::Reading,
 };
 
@@ -83,13 +83,22 @@ enum Answer {
   Unmet,
 }
 
-/// A thing a need needs, with the field it is needed for, when it is for one.
+/// What a need is needed for: a link of a chain in the help of a report.
+#[derive(Clone, Copy)]
+enum Link {
+  /// This field.
+  Field(MemberId),
+  /// This definition: its own default, or the default of its type, which a bare path names.
+  Def(DefId),
+}
+
+/// A thing a need needs, with what it is needed for, when a chain names that.
 #[derive(Clone, Copy)]
 struct Needed {
   /// What is needed.
   need: Need,
-  /// The field.
-  field: Option<MemberId>,
+  /// What it is needed for.
+  link: Option<Link>,
 }
 
 /// What reading the needs of one says at once.
@@ -124,29 +133,55 @@ enum FieldNeed {
   Need(Need),
 }
 
-/// The first field an object literal leaves out that has no default.
+/// A default that a value leans on and that there is none of: of the first field an object literal
+/// leaves out that has none, or of a type that a bare path names.
 #[derive(Clone, Copy)]
 pub(super) struct Missing {
-  /// The field.
-  field: MemberId,
+  /// The literal's definition, or the type's.
+  def: DefId,
+  /// The field: `None` for a type a path names.
+  field: Option<MemberId>,
   /// What it needs, that is not met; `None` for a field with no type.
   need: Option<Need>,
+}
+
+impl Missing {
+  /// The first link of a chain that leads on from it.
+  fn link(self) -> Link {
+    self.field.map_or(Link::Def(self.def), Link::Field)
+  }
 }
 
 /// A [`Missing`] that a count met.
 #[derive(Clone, Copy)]
 struct CountedMissing {
-  /// The object literal.
+  /// The object literal, or the path.
   node: u32,
-  /// Its definition.
-  def: DefId,
-  /// What it leaves out.
+  /// What it leans on.
   missing: Missing,
 }
 
-/// A written object literal that leaves something out, to be judged when the walk ends.
+/// A written value that leans on a default, to be judged when the walk ends.
 #[derive(Clone, Copy)]
-pub(super) struct Leaning {
+pub(super) enum Leaning {
+  /// An object literal that leaves something out.
+  Object(LeaningObject),
+  /// A path that names a type for its own default.
+  Own(LeaningPath),
+}
+
+/// A path that names a type for its own default: [`Leaning::Own`]'s payload.
+#[derive(Clone, Copy)]
+pub(super) struct LeaningPath {
+  /// The path.
+  pub(super) node: u32,
+  /// The type, non-null.
+  pub(super) member: TyId,
+}
+
+/// An object literal that leaves something out: [`Leaning::Object`]'s payload.
+#[derive(Clone, Copy)]
+pub(super) struct LeaningObject {
   /// The literal.
   pub(super) node: u32,
   /// The definition it is made against.
@@ -227,8 +262,8 @@ struct UsedAt {
 struct Reached {
   /// The need.
   need: Need,
-  /// The field it is needed for.
-  field: Option<MemberId>,
+  /// What it is needed for.
+  link: Option<Link>,
   /// Where what needs it is among those reached.
   from: Option<usize>,
 }
@@ -237,8 +272,8 @@ struct Reached {
 struct Found {
   /// The need it looked for.
   need: Need,
-  /// The fields on the way to it, the one left out first.
-  links: Vec<MemberId>,
+  /// What is on the way to it, the default missing first.
+  links: Vec<Link>,
 }
 
 /// What coercion keeps of defaults.
@@ -257,9 +292,9 @@ pub(super) struct Defaults {
   open: BTreeMap<DefId, PoolRange>,
   /// The output field each default that leans on types' defaults is written for, by its tree.
   owners: BTreeMap<u32, MemberId>,
-  /// The written literals that leave something out, in the walk's order.
+  /// The written values that lean on a default, in the walk's order.
   leaning: Vec<Leaning>,
-  /// The first literal of each count that leaves out a field with no default.
+  /// The first value of each count that leans on a default there is none of.
   missing: BTreeMap<Reading, CountedMissing>,
 }
 
@@ -343,7 +378,7 @@ impl Coercion<'_, '_, '_> {
         };
         sink.give(Needed {
           need: Need::Closed(def),
-          field: None,
+          link: None,
         });
         let PoolRange { start, end } = self.open_fields(def);
         for at in start..end {
@@ -399,7 +434,7 @@ impl Coercion<'_, '_, '_> {
     if let Some(need) = need {
       sink.give(Needed {
         need,
-        field: Some(field),
+        link: Some(Link::Field(field)),
       });
     }
     Ok(known)
@@ -510,6 +545,10 @@ impl Coercion<'_, '_, '_> {
     if !builder.def_grows(def) || builder.type_param_count(def) == 0 {
       return false;
     }
+    debug_assert!(
+      self.written_whole,
+      "every type that is written is known before a definition that grows is asked about"
+    );
     let nullable = if builder.ty_non_null(ty) {
       self
         .nullables
@@ -586,37 +625,47 @@ impl Coercion<'_, '_, '_> {
         ty,
         forbid: Forbid::Nothing,
       }) {
-        Class::Object(ObjectClass { def, first }) => {
-          let fields = if paid {
-            self.fields_of(node, def, first)
-          } else {
-            self.fields_unpaid(node, def, first)
+        Class::Object(object) => {
+          if let Known::Unmet = self.object_needs(node, object, ty, key, sink, &mut stack)? {
+            return Ok(Known::Unmet);
           }
-          .ok_or(Stop::Steps)?;
-          // A OneOf input object's field left out is absent.
-          if self.one_of.binary_search(&def).is_err() {
-            let mut omitted = self.omitted(def, fields);
-            while let Some(field) = self.next_omitted(&mut omitted)? {
-              if !sink.look() {
+        }
+        Class::Variant(Variant { member, under }) => {
+          let held = self.builder.intern_nullness(member, true);
+          match under {
+            Under::Own => {
+              let def = match self.builder.ty_shape(member) {
+                Some(Shape::Named(def)) => def,
+                _ => return Ok(Known::Unmet),
+              };
+              let (need, known) = match self.given(held) {
+                Given::Met => continue,
+                Given::Unmet => (Need::Ty(held), Known::Unmet),
+                Given::Ask(need) => (need, Known::Nothing),
+              };
+              sink.give(Needed {
+                need,
+                link: Some(Link::Def(def)),
+              });
+              if let Known::Unmet = known {
                 return Ok(Known::Unmet);
               }
-              if let Known::Unmet = self.give_field(def, ty, field, sink)? {
+            }
+            Under::Value(inner) => stack.push(Against {
+              node: inner,
+              ty: Some(held),
+            }),
+            Under::Fields(object) => {
+              if let Known::Unmet =
+                self.object_needs(node, object, Some(held), key, sink, &mut stack)?
+              {
                 return Ok(Known::Unmet);
               }
             }
           }
-          let env = ty.map(|ty: TyId| ObjEnv { ty, def });
-          for at in fields.start..fields.start.saturating_add(fields.len) {
-            self.types.tick();
-            let Some(set) = self.set_fields.get(at as usize).copied() else {
-              break;
-            };
-            stack.push(Against {
-              node: set.node,
-              ty: self.under(set.field, env)?.ty,
-            });
-          }
         }
+        Class::Ascribed(Ascribed { inner, .. }) => stack.push(Against { node: inner, ty }),
+        Class::Stopped(stop) => return Err(stop),
         Class::List(element) | Class::Set(element) => {
           let types = MapTypes {
             key: element,
@@ -644,6 +693,50 @@ impl Coercion<'_, '_, '_> {
         | Class::Refused
         | Class::Unfit(_) => {}
       }
+    }
+    Ok(Known::Nothing)
+  }
+
+  /// Gives `sink` what the object literal `node` of the default `key`, made against `object` and of
+  /// the type `ty`, needs: each field it leaves out; and pushes each it writes on `stack`.
+  fn object_needs(
+    &mut self,
+    node: u32,
+    object: ObjectClass,
+    ty: Option<TyId>,
+    key: Reading,
+    sink: &mut Sink,
+    stack: &mut Vec<Against>,
+  ) -> Result<Known, Stop> {
+    let ObjectClass { def, first } = object;
+    let fields = if self.owned_reading(key.tree()) == Some(key) {
+      self.fields_unpaid(node, def, first)
+    } else {
+      self.fields_of(node, def, first)
+    }
+    .ok_or(Stop::Steps)?;
+    // A OneOf input object's field left out is absent.
+    if self.one_of.binary_search(&def).is_err() {
+      let mut omitted = self.omitted(def, fields);
+      while let Some(field) = self.next_omitted(&mut omitted)? {
+        if !sink.look() {
+          return Ok(Known::Unmet);
+        }
+        if let Known::Unmet = self.give_field(def, ty, field, sink)? {
+          return Ok(Known::Unmet);
+        }
+      }
+    }
+    let env = ty.map(|ty: TyId| ObjEnv { ty, def });
+    for at in fields.start..fields.start.saturating_add(fields.len) {
+      self.types.tick();
+      let Some(set) = self.set_fields.get(at as usize).copied() else {
+        break;
+      };
+      stack.push(Against {
+        node: set.node,
+        ty: self.under(set.field, env)?.ty,
+      });
     }
     Ok(Known::Nothing)
   }
@@ -764,18 +857,45 @@ impl Coercion<'_, '_, '_> {
           Some(need)
         }
       };
-      return Ok(Some(Missing { field, need }));
+      return Ok(Some(Missing {
+        def,
+        field: Some(field),
+        need,
+      }));
     }
     Ok(None)
   }
 
-  /// Keeps beside the default counted on top that `missing` is left out by its literal `node`, of
-  /// `def`: the first literal of the default is kept.
-  pub(super) fn count_missing(&mut self, node: u32, def: DefId, missing: Missing) {
+  /// What `member`, a non-null object type that a bare path names for its own default, needs, when
+  /// it has none.
+  pub(super) fn missing_own(&mut self, member: TyId) -> Result<Option<Missing>, Stop> {
+    let need = match self.given(member) {
+      Given::Met => return Ok(None),
+      Given::Unmet => Need::Ty(member),
+      Given::Ask(need) => {
+        if self.has_default(need)? {
+          return Ok(None);
+        }
+        need
+      }
+    };
+    let Some(Shape::Named(def)) = self.builder.ty_shape(member) else {
+      return Ok(None);
+    };
+    Ok(Some(Missing {
+      def,
+      field: None,
+      need: Some(need),
+    }))
+  }
+
+  /// Keeps beside the default counted on top that its node `node` leans on `missing`: the first
+  /// node of the default is kept.
+  pub(super) fn count_missing(&mut self, node: u32, missing: Missing) {
     let Some(FrameKey::Default(key)) = self.frames.last().map(|frame: &Frame| frame.key) else {
       return;
     };
-    let counted = CountedMissing { node, def, missing };
+    let counted = CountedMissing { node, missing };
     let kept = self.defaults.missing.entry(key).or_insert(counted);
     if node < kept.node {
       *kept = counted;
@@ -801,9 +921,17 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Queues `leaning`, a written literal, when it leaves out a field of its definition.
+  /// Queues `leaning`, a written value: an object literal only when it leaves out a field of its
+  /// definition.
   pub(super) fn lean(&mut self, leaning: Leaning) {
-    let Fields { start, len, .. } = leaning.fields;
+    let LeaningObject { def, fields, .. } = match leaning {
+      Leaning::Object(object) => object,
+      Leaning::Own(_) => {
+        self.defaults.leaning.push(leaning);
+        return;
+      }
+    };
+    let Fields { start, len, .. } = fields;
     let run: &[SetField] = self
       .set_fields
       .get(start as usize..start.saturating_add(len) as usize)
@@ -812,21 +940,18 @@ impl Coercion<'_, '_, '_> {
     let set = run
       .chunk_by(|a: &SetField, b: &SetField| a.field == b.field)
       .count();
-    if dense(set) < self.builder.def_members(leaning.def).len() {
+    if dense(set) < self.builder.def_members(def).len() {
       self.defaults.leaning.push(leaning);
     }
   }
 
-  /// Judges each written literal queued: one that leaves out a field with no default is
-  /// `missing-default`, once, at the literal, labelled at the first such field.
+  /// Judges each written value queued: a literal that leaves out a field with no default, and a
+  /// path that names a type with none, are `missing-default`, once each, there, the literal's
+  /// labelled at the first such field.
   pub(super) fn judge_leaning(&mut self) {
-    for Leaning {
-      node,
-      def,
-      ty,
-      fields,
-    } in core::mem::take(&mut self.defaults.leaning)
-    {
+    for leaning in core::mem::take(&mut self.defaults.leaning) {
+      let (Leaning::Object(LeaningObject { node, .. }) | Leaning::Own(LeaningPath { node, .. })) =
+        leaning;
       // Each tree's nodes follow the tree's before it.
       let after = self
         .raw
@@ -842,13 +967,16 @@ impl Coercion<'_, '_, '_> {
         continue;
       };
       let at = Location::new(tree.source, raw.span);
-      match self.first_missing(def, ty, fields) {
+      let missing = match leaning {
+        Leaning::Object(LeaningObject {
+          def, ty, fields, ..
+        }) => self.first_missing(def, ty, fields),
+        Leaning::Own(LeaningPath { member, .. }) => self.missing_own(member),
+      };
+      match missing {
         Ok(None) => {}
         Ok(Some(missing)) => {
-          let message = format!(
-            "this literal leaves out {}",
-            self.left_out_text(def, missing)
-          );
+          let message = format!("this value {}", self.missing_text(missing));
           if let Some(reading) = self.owned_reading(dense(index)) {
             self.report_missing(at, message, reading, missing, None);
           }
@@ -919,16 +1047,19 @@ impl Coercion<'_, '_, '_> {
     self.limit(at, stop, message);
   }
 
-  /// What a report says of `missing`, a field of `def` left out.
-  fn left_out_text(&self, def: DefId, missing: Missing) -> String {
-    let name: &[u8] = match self.builder.member_name(missing.field) {
+  /// What a report says a value does that leans on `missing`.
+  fn missing_text(&self, missing: Missing) -> String {
+    let of = Excerpt(self.builder.def_name(missing.def));
+    let Some(field) = missing.field else {
+      return format!("is the default of `{of}`, which has none");
+    };
+    let name: &[u8] = match self.builder.member_name(field) {
       Some(sym) => self.builder.spelling(sym),
       None => b"",
     };
     format!(
-      "`{}` of `{}`, which has no default",
-      Excerpt(name),
-      Excerpt(self.builder.def_name(def))
+      "leaves out `{}` of `{of}`, which has no default",
+      Excerpt(name)
     )
   }
 
@@ -942,7 +1073,7 @@ impl Coercion<'_, '_, '_> {
     key: Reading,
     derives: Option<Location>,
   ) -> bool {
-    let Some(&CountedMissing { def, missing, .. }) = self.defaults.missing.get(&key) else {
+    let Some(&CountedMissing { missing, .. }) = self.defaults.missing.get(&key) else {
       return false;
     };
     let Some(RawTree { root, source, .. }) = self.raw_tree(key.read()) else {
@@ -952,9 +1083,9 @@ impl Coercion<'_, '_, '_> {
       return false;
     };
     let message = format!(
-      "{said} under which `{}`, a value it holds, leaves out {}",
+      "{said} under which `{}`, a value it holds, {}",
       Excerpt(self.raw.text(source, root.span)),
-      self.left_out_text(def, missing)
+      self.missing_text(missing)
     );
     self.report_missing(at, message, key, missing, Some(UsedAt { derives }));
     true
@@ -983,7 +1114,9 @@ impl Coercion<'_, '_, '_> {
       }
       report = report.label(self.root_location(key.tree()), "this value");
     }
-    if let Some(declared) = self.builder.member_location(missing.field)
+    if let Some(declared) = missing
+      .field
+      .and_then(|field: MemberId| self.builder.member_location(field))
       && !declared.is_entire()
     {
       report = report.label(declared, "this field has no default");
@@ -1002,7 +1135,7 @@ impl Coercion<'_, '_, '_> {
       return format!(
         "this default needs itself: {}; write the field, or give one of them a default that does \
          not lead back",
-        self.chain(owner, &links)
+        self.chain(Link::Field(owner), &links)
       );
     }
     let growing = self.search(missing, |coercion: &Self, need: Need| {
@@ -1012,11 +1145,15 @@ impl Coercion<'_, '_, '_> {
       return format!(
         "the type arguments of the growing definition `{}` nest without end, so an instantiation of \
          it that no type writes is not read, and has no default: write that type somewhere, or \
-         write the field",
+         write the value",
         Excerpt(self.builder.def_name(def))
       );
     }
-    String::from("write the field in this literal, or give the field or its type a default")
+    String::from(if missing.field.is_some() {
+      "write the field in this literal, or give the field or its type a default"
+    } else {
+      "write the fields that have no default, as `Impl { … }` does, or give each of them one"
+    })
   }
 
   /// The definition that grows whose instantiation `need` is, when that is one that is not read.
@@ -1037,7 +1174,7 @@ impl Coercion<'_, '_, '_> {
     let need = missing.need?;
     let mut reached: Vec<Reached> = vec![Reached {
       need,
-      field: Some(missing.field),
+      link: Some(missing.link()),
       from: None,
     }];
     let mut seen: BTreeSet<Need> = BTreeSet::from([need]);
@@ -1057,11 +1194,11 @@ impl Coercion<'_, '_, '_> {
         sink.needs.clear();
         // Whatever it knows at once, and wherever a limit once stopped it, what it gave stands.
         let _ = self.needs(need, &mut sink);
-        for &Needed { need, field } in &sink.needs {
+        for &Needed { need, link } in &sink.needs {
           if seen.insert(need) {
             reached.push(Reached {
               need,
-              field,
+              link,
               from: Some(at),
             });
           }
@@ -1070,29 +1207,37 @@ impl Coercion<'_, '_, '_> {
       at = at.saturating_add(1);
     }
     self.metered = metered;
-    let mut links: Vec<MemberId> = Vec::new();
+    let mut links: Vec<Link> = Vec::new();
     let mut from = found;
-    while let Some(link) = from.and_then(|at: usize| reached.get(at)) {
-      links.extend(link.field);
-      from = link.from;
+    while let Some(way) = from.and_then(|at: usize| reached.get(at)) {
+      links.extend(way.link);
+      from = way.from;
     }
     links.reverse();
     let &Reached { need, .. } = reached.get(found?)?;
     Some(Found { need, links })
   }
 
-  /// `owner`, then `links`, as a chain of fields: the first [`MAX_LINKS`] of them, and the last.
-  fn chain(&self, owner: MemberId, links: &[MemberId]) -> String {
-    let mut chain = format!("`{}`", self.field_text(owner));
+  /// `owner`, then `links`, as a chain: the first [`MAX_LINKS`] of them, and the last.
+  fn chain(&self, owner: Link, links: &[Link]) -> String {
+    let mut chain = format!("`{}`", self.link_text(owner));
     for &link in links.iter().take(MAX_LINKS) {
-      chain.push_str(&format!(" -> `{}`", self.field_text(link)));
+      chain.push_str(&format!(" -> `{}`", self.link_text(link)));
     }
     if links.len() > MAX_LINKS
       && let Some(&last) = links.last()
     {
-      chain.push_str(&format!(" -> … -> `{}`", self.field_text(last)));
+      chain.push_str(&format!(" -> … -> `{}`", self.link_text(last)));
     }
     chain
+  }
+
+  /// What a chain writes of `link`.
+  fn link_text(&self, link: Link) -> String {
+    match link {
+      Link::Field(field) => self.field_text(field),
+      Link::Def(def) => format!("{}", Excerpt(self.builder.def_name(def))),
+    }
   }
 
   /// `field` with its definition's name before it.

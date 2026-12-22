@@ -1075,7 +1075,10 @@ impl Coercion<'_, '_, '_> {
       | Class::Constant(_)
       | Class::Ambiguous(_)
       | Class::Unfit(_)
-      | Class::Refused => false,
+      | Class::Refused
+      | Class::Ascribed(_)
+      | Class::Variant(_)
+      | Class::Stopped(_) => false,
     }
   }
 
@@ -1653,6 +1656,11 @@ impl Coercion<'_, '_, '_> {
           return Ok(());
         };
         match (base, value.kind) {
+          // No constant is of an interface: it leans on nothing.
+          (Base::Interface(_), _) => {
+            self.unfit_read(ConstMismatch::Kind, ty);
+            Ok(())
+          }
           (Base::Set(element), ConstValKind::Set(items)) => {
             self.count_parts(part, items, element, element, Held::Set)
           }
@@ -2079,10 +2087,7 @@ impl Coercion<'_, '_, '_> {
     let (Some(ty), Some(tree)) = (ty, self.raw_tree(read)) else {
       return;
     };
-    let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
-      return;
-    };
-    let at = Location::new(tree.source, raw.span);
+    let at = self.form_at(making, tree);
     let ready = self
       .constant_of(constant)
       .filter(|entry: &ConstEntry| matches!(entry.state, ConstState::Ready));
@@ -2158,6 +2163,7 @@ impl Coercion<'_, '_, '_> {
         levels,
         mode,
         at,
+        typed: self.form_type(making, false),
       }),
     }));
   }
@@ -2167,6 +2173,9 @@ impl Coercion<'_, '_, '_> {
     let id = self.push(at, making.mode, making.node);
     if let Some(ty) = making.ty {
       self.builder.set_value_ty(id, ty);
+    }
+    if let Some(typed) = self.form_type(making, false) {
+      self.builder.set_value_typed(id, typed);
     }
     self.name_use(id, making.node, constant);
   }
@@ -2197,6 +2206,9 @@ impl Coercion<'_, '_, '_> {
     if let Some(ty) = ty {
       self.builder.set_value_ty(id, ty);
     }
+    if let Some(typed) = at_use.and_then(|used: AtUse| used.typed) {
+      self.builder.set_value_typed(id, typed);
+    }
     if let Some(last) = self.idents.last_mut() {
       last.ident = value.ident;
     }
@@ -2218,6 +2230,7 @@ impl Coercion<'_, '_, '_> {
           .filter(|used: &AtUse| used.levels > 0)
           .map(|used: AtUse| AtUse {
             levels: used.levels.saturating_sub(1),
+            typed: None,
             ..used
           });
         let element = under.and(ty).and_then(|ty: TyId| self.element(ty));

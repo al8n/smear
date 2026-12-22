@@ -256,6 +256,26 @@ impl Typing<'_> {
     }
   }
 
+  /// Whether the bounds of `ty`, `def` named at `location` with no type argument, by no occurrence,
+  /// hold: reported there when one does not, or a limit stops the judging.
+  pub(super) fn judge_bare(
+    &mut self,
+    judging: &mut Judging,
+    ty: TyId,
+    def: DefId,
+    location: Location,
+  ) -> bool {
+    match self.verdict(judging, ty, def, location) {
+      Verdict::Holds => return true,
+      Verdict::Fails(bound) => {
+        let argument = self.bound_arg_ty(ty, def, bound);
+        self.report_unsatisfied(location, None, "", argument, def, bound);
+      }
+      Verdict::Stopped(stop) => self.report_unjudged(location, stop),
+    }
+    false
+  }
+
   /// The type argument of `ty`, an instantiation of `def`, for the parameter bounded by `def`'s
   /// bound at `bound`.
   fn bound_arg_ty(&self, ty: TyId, def: DefId, bound: u32) -> Option<TyId> {

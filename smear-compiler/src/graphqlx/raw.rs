@@ -78,12 +78,10 @@ pub(crate) enum RawKind {
   Binary(u32),
   /// A typed value, `T(v)`: its head's row of the table's heads. Its one child is the node directly
   /// after it.
-  // Coercion gives a typed form no meaning yet, so nothing reads which head this is.
-  Typed(#[allow(dead_code)] u32),
+  Typed(u32),
   /// A typed object, `T { … }`: its row of the table's typed objects. Its children are its fields'
   /// values, in written order.
-  // As for `Typed`.
-  TypedObject(#[allow(dead_code)] u32),
+  TypedObject(u32),
   /// A value lowering did not read: one with its literals past `Limits::max_values`, as the one
   /// node of its tree, where the whole value is written; or a suffixed integer whose width the
   /// package may not have, reported as `undefined-type`. Coercion makes it one unresolved row, and
@@ -99,13 +97,6 @@ impl RawKind {
       Self::Float(FloatSpelling { suffix, .. }) => suffix.is_some(),
       _ => false,
     }
-  }
-
-  /// Whether lowering reported this node, so that coercion makes it one unresolved row and says
-  /// nothing of it: a value lowering did not read, or a typed form, which lowering reads and
-  /// reports as an item of a kind it does not know. A typed form's children are never asked about.
-  pub(crate) const fn is_reported(self) -> bool {
-    matches!(self, Self::Refused | Self::Typed(_) | Self::TypedObject(_))
   }
 }
 
@@ -213,9 +204,12 @@ pub(crate) struct RawHead {
   /// Its occurrence, in the block at the end of the table of occurrences.
   pub(crate) occurrence: TypeExprId,
   /// What its name is.
-  // Only coercion can say what a head that names no type is refused for, and it reads none yet.
-  #[allow(dead_code)]
   pub(crate) names: HeadName,
+  /// The row of its path among the paths, for a name that is no type: what the resolver reports it
+  /// by, each segment with where it is written.
+  pub(crate) path: Option<u32>,
+  /// Whether it was said that it names nothing.
+  pub(crate) said: bool,
   /// The definition whose type parameters are in scope where it is written: `None` for one the
   /// schema's applications write.
   pub(crate) owner: Option<HeadOwner>,
@@ -248,8 +242,6 @@ pub(crate) enum HeadName {
 }
 
 /// A typed object: [`RawKind::TypedObject`]'s row.
-// Coercion gives a typed form no meaning yet, so nothing reads one.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) struct RawTypedObject {
   /// Its head's row of the table's heads.
@@ -317,6 +309,8 @@ pub(crate) struct RawValues<'p> {
   pub(crate) heads: Vec<RawHead>,
   /// Every typed object, indexed by [`RawKind::TypedObject`].
   pub(crate) typed_objects: Vec<RawTypedObject>,
+  /// How many of the heads name nothing.
+  pub(crate) nameless: u32,
   /// The first row of the block of heads: every occurrence from it on is a head's or nested in one.
   pub(crate) heads_from: TypeExprId,
   /// The heads that have an owner, by row, sorted by the owner's definition and contribution once
@@ -364,6 +358,7 @@ impl<'p> RawValues<'p> {
       binaries: Vec::new(),
       heads: Vec::new(),
       typed_objects: Vec::new(),
+      nameless: 0,
       heads_from: TypeExprId::new(0),
       by_owner: Vec::new(),
       open_heads: Vec::new(),
@@ -506,6 +501,12 @@ impl<'p> RawValues<'p> {
       .filter(|(_, head): &(u32, &RawHead)| head.owner.is_some())
       .map(|(row, _): (u32, &RawHead)| row)
       .collect();
+    self.nameless = dense(
+      heads
+        .iter()
+        .filter(|head: &&RawHead| matches!(head.names, HeadName::Nothing))
+        .count(),
+    );
     // A stable sort: one contribution's heads keep the order they are written in.
     by_owner.sort_by_key(|&row: &u32| place_of(&heads, row));
     self.heads = heads;

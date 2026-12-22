@@ -487,16 +487,16 @@ use super::{
   id::{
     ApplicationId, DefId, MemberId, PoolRange, SourceId, Sym, TyId, TypeExprId, ValueId, dense,
   },
-  instantiate::{applies, binding, own_package},
+  instantiate::{Door, applies, binding, own_package},
   model::{
-    Applied, Bytes, Collection, ConstantUse, DefKind, Expr, IntPrimitive, LiteralKind,
+    Applied, Bytes, Collection, ConstantUse, DefKind, Expr, IntPrimitive, Keys, LiteralKind,
     ModelBuilder, NamedTy, ObjectEntry, Primitive, Resolution, Shape, Text, TyKind, TypeParamRef,
     Written,
   },
-  positions::{AliasUse, Derived, Expanded, Expansions},
+  positions::{AliasUse, Derived, Expanded, Expansions, PathType},
   raw::{
-    FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawKind, RawNode, RawPath,
-    RawTree, RawValues, UNREAD,
+    FloatSpelling, FloatSuffixKind, IntSpelling, Radix, RawArgument, RawHead, RawKind, RawNode,
+    RawPath, RawTree, RawValues, UNREAD,
   },
   resolve::{ParamName, Position, Request, Resolved, Root, Scopes, Segment, Wanted},
   rules::{Accepted, Meanings, accepted, accepts_application},
@@ -511,14 +511,18 @@ mod constant;
 mod defaults;
 mod derived;
 mod expr;
+mod forms;
 mod number;
 mod reading;
 mod spelling;
 
-use classify::{AmbiguousUse, At, Class, Forbid, GivenField, ObjectClass};
+use classify::{
+  AmbiguousUse, Ascribed, At, Class, Forbid, GivenField, ObjectClass, Under, Variant,
+};
 use constant::{ConstField, ConstMismatch, ConstValKind, Constants, KeptRead, ReadAt};
-use defaults::{Defaults, Leaning};
-use expr::ExprState;
+use defaults::{Defaults, Leaning, LeaningObject, LeaningPath};
+use expr::{ExprState, OperandHead};
+use forms::PathNames;
 use number::{Float, Scanned};
 use reading::{Reading, TreeEnv, TreeRead};
 use spelling::Growth;
@@ -536,6 +540,10 @@ const RENDERED: usize = 64;
 const FORCED_HELP: &str = "a set's element and a map's key are non-null however they are \
                            written: write the argument, give it a default, or do not pass the \
                            key or element to it";
+
+/// What a value of an interface may be.
+const INTERFACE_HELP: &str = "a value of an interface is an object type that implements it: \
+                              `Impl` for the type's own default, `Impl { … }`, or `Impl(…)`";
 
 /// Makes the model's values of `raw`, the values lowering read, in `builder`, whose declarations
 /// are `declarations`, whose scopes are `scopes` and whose sources `sources` numbers, with the type
@@ -563,6 +571,13 @@ pub(crate) fn coerce(
     id: binding(declarations, builder, ALLOC, TYPE, b"id"),
     bytes: binding(declarations, builder, ALLOC, TYPE, b"bytes"),
     type_ref: binding(declarations, builder, CORE, TYPE, b"TypeRef"),
+  };
+  // What satisfaction is keyed on, as instantiation keys it.
+  let keys = Keys {
+    map_key: binding(declarations, builder, CORE, TYPE, b"MapKey"),
+    non_zero: builtins.non_zero,
+    string: builtins.string,
+    id: builtins.id,
   };
   let one_of_directive = binding(declarations, builder, CORE, DIRECTIVE, b"oneOf");
   let set_directive = binding(declarations, builder, CORE, DIRECTIVE, b"set");
@@ -709,6 +724,13 @@ pub(crate) fn coerce(
     bare_aliases: None,
     constants: None,
     own_types: BTreeMap::new(),
+    keys,
+    implementing: BTreeMap::new(),
+    path_names: BTreeMap::new(),
+    path_types: Vec::new(),
+    kept_written: Vec::new(),
+    candidates: Vec::new(),
+    written_whole: false,
     defaults: Defaults::default(),
     limits_said: 0,
     exprs: None,
@@ -756,6 +778,8 @@ pub(crate) fn coerce(
   }
   coercion.checking_instantiations = true;
   coercion.metered = true;
+  coercion.sweep_nameless();
+  coercion.end_written();
   coercion.judge_leaning();
   coercion.instantiations();
   coercion.derived();
@@ -1400,6 +1424,9 @@ enum Base {
   Enum(DefId),
   /// This input object; or this object type, in a tree that leans on types' defaults.
   Object(DefId),
+  /// This interface, in a tree that leans on types' defaults: an object type that implements it.
+  /// `classify` answers every node against one itself, so no leaf is read against it.
+  Interface(DefId),
   /// A set of this element.
   Set(TyId),
   /// A map from this key to this value.
@@ -1474,8 +1501,15 @@ enum Why {
   Silent,
   /// A type it takes under type arguments that cannot be built, as this says.
   Unbuilt(Stop),
-  /// An interface or a union is expected, whose values have no meaning yet.
+  /// A union is expected, whose values have no meaning yet.
   NotYet,
+  /// The type written before the value, this one, is not the one expected, and does not stand for
+  /// it.
+  Ascription(TyId),
+  /// The head of this row names a constant or a module, and no type.
+  Head(u32),
+  /// The head of this row names nothing.
+  Nameless(u32),
 }
 
 /// A name that is none of an enum's values: [`Why::NoValue`]'s payload.
@@ -1862,6 +1896,17 @@ struct Making {
   read: TreeRead,
   mode: Mode,
   forbid: Forbid,
+  /// The typed form the node is the value of, which gives its row a place and a type.
+  form: Option<TypedForm>,
+}
+
+/// A typed form that has no row of its own: the outermost of those around a value.
+#[derive(Clone, Copy)]
+struct TypedForm {
+  /// Its node.
+  node: u32,
+  /// Its head.
+  head: u32,
 }
 
 impl Making {
@@ -1872,6 +1917,7 @@ impl Making {
       node,
       ty,
       forbid: Forbid::Nothing,
+      form: None,
       ..self
     }
   }
@@ -1899,8 +1945,21 @@ enum Task {
   /// Give the input object `object` its entries: the open entries from `entries` on, each with
   /// its value, the rows made since `from` among the open values' rows, in the same order.
   CloseObject(CloseObjectTask),
+  /// Give an interface's value what it holds, the row made since it opened.
+  CloseVariant(CloseVariantTask),
   /// Write a value of a constant: its row, and what it holds.
   Value(WriteValue),
+}
+
+/// An interface's value to give what it holds: [`Task::CloseVariant`]'s payload.
+#[derive(Clone, Copy)]
+struct CloseVariantTask {
+  /// The value.
+  value: ValueId,
+  /// The object type it is of, nullable.
+  member: TyId,
+  /// The first of the open values' rows made since it opened.
+  from: usize,
 }
 
 /// A value of a constant to write: [`Task::Value`]'s payload.
@@ -1926,8 +1985,10 @@ struct AtUse {
   levels: u32,
   /// How the use's rows are made.
   mode: Mode,
-  /// Where the use is written.
+  /// Where the use is written, the typed form around it included.
   at: Location,
+  /// The type written before it, which its outermost row takes.
+  typed: Option<TypeExprId>,
 }
 
 /// A node refused, and why: [`Task::Refuse`]'s payload.
@@ -2283,6 +2344,24 @@ struct Coercion<'c, 'p, 'x> {
   /// Each definition's type with its own type parameters for its arguments, for those whose values
   /// write a head that names one.
   own_types: BTreeMap<DefId, TyId>,
+  /// What satisfaction is keyed on.
+  keys: Keys,
+  /// Whether each object type asked about implements an interface, by the two, both nullable, or
+  /// what stopped the answer.
+  implementing: BTreeMap<(TyId, TyId), Result<bool, Stop>>,
+  /// What each path read as a type where an interface's value is expected names, by its row.
+  path_names: BTreeMap<u32, PathNames>,
+  /// Each generic type such a path makes, with its place, in the order the paths were first read.
+  path_types: Vec<PathType>,
+  /// The nodes kept as they were written in trees that lean on types' defaults, until the walk
+  /// ends.
+  kept_written: Vec<u32>,
+  /// The generic types that the paths under those nodes could name, each once, but for those an
+  /// occurrence or a path read by then writes.
+  candidates: Vec<PathType>,
+  /// Whether [`Coercion::written`] holds every type that is written: nothing asks it of a
+  /// definition that grows before, and nothing is added to it after.
+  written_whole: bool,
   /// What is known of types' defaults, and of the literals that lean on them.
   defaults: Defaults,
   /// How many times a `resource-limit` was asked for, said or said there before: what tells whether
@@ -3905,7 +3984,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let NodeCount {
       node,
       ty,
-      slot: _,
+      slot,
       paid,
       forbid,
       out,
@@ -3968,8 +4047,10 @@ impl<'p> Coercion<'_, 'p, '_> {
     if let Class::Ambiguous(AmbiguousUse { row, constant }) = class {
       self.report_ambiguous_constant_once(row, constant);
     }
-    self.add_rows(1)?;
-    self.put(out, here, ty, None, ConstValKind::Unresolved);
+    self.add_rows(class.rows_here())?;
+    if !matches!(class, Class::Ascribed(_)) {
+      self.put(out, here, ty, None, ConstValKind::Unresolved);
+    }
     match class {
       // A value lowering refused is one row of its copy, and fits whatever the type. A constant's
       // use is answered above.
@@ -3991,6 +4072,20 @@ impl<'p> Coercion<'_, 'p, '_> {
       // The form has no meaning yet, which is no mistake of the type arguments: it is said at the
       // value, and the copy fits.
       Class::Unfit(Why::NotYet) => self.not_yet(here),
+      // The resolver says that the head names nothing, where it is written, and nothing else does.
+      Class::Unfit(Why::Nameless(_)) => {}
+      Class::Stopped(stop) => return Err(unbuilt_count(stop)),
+      Class::Ascribed(Ascribed { inner, forbid }) => {
+        // A node of its own, and its step.
+        self.counting.push(Counted::Node(NodeCount {
+          paid: !self.pays(),
+          forbid,
+          slot,
+          out,
+          ..NodeCount::of(inner, ty)
+        }));
+      }
+      Class::Variant(variant) => self.count_variant(count, tree, variant)?,
       Class::NotNull | Class::Unfit(_) => self.misfit(),
       Class::Expr(base) => self.count_expr(count, base, here)?,
       Class::Leaf(base) => {
@@ -4041,6 +4136,42 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       Class::Object(ObjectClass { def, first }) => {
         self.count_object(count, def, first, tree)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Counts what stands under the node of `count`, one of `tree`'s, a value of an interface as
+  /// `variant` says: the type's own default is asked for, and is kept as missing when it has none.
+  fn count_variant(
+    &mut self,
+    count: NodeCount,
+    tree: RawTree,
+    variant: Variant,
+  ) -> Result<(), Count> {
+    debug_assert!(
+      count.out.is_none(),
+      "a constant's value leans on no type's default, and holds no value of an interface"
+    );
+    let Variant { member, under } = variant;
+    let held = self.builder.intern_nullness(member, true);
+    match under {
+      Under::Own => {
+        if let Some(missing) = self.missing_own(held).map_err(unbuilt_count)? {
+          self.misfit();
+          self.count_missing(count.node, missing);
+        }
+      }
+      Under::Value(inner) => self.counting.push(Counted::Node(NodeCount {
+        paid: !self.pays(),
+        ..NodeCount::of(inner, Some(held))
+      })),
+      Under::Fields(ObjectClass { def, first }) => {
+        let object = NodeCount {
+          ty: Some(held),
+          ..count
+        };
+        self.count_object(object, def, first, tree)?;
       }
     }
     Ok(())
@@ -4100,7 +4231,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         && let Some(missing) = self.first_missing(def, ty, fields).map_err(unbuilt_count)?
       {
         self.misfit();
-        self.count_missing(node, def, missing);
+        self.count_missing(node, missing);
       }
     } else if self.judged() && !self.object_fits(def, fields, env)? {
       self.misfit();
@@ -4273,6 +4404,10 @@ impl<'p> Coercion<'_, 'p, '_> {
         ..
       }) => return Err(Count::Past),
       Err(Refused {
+        why: Why::Unbuilt(stop),
+        ..
+      }) => return Err(unbuilt_count(stop)),
+      Err(Refused {
         why: Why::Silent, ..
       }) => {}
       Err(Refused {
@@ -4284,6 +4419,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         }
         if self.is_expr_value_limit(fail_idx) {
           return Err(Count::Past);
+        }
+        if let Some(stop) = self.expr_stop(fail_idx) {
+          return Err(unbuilt_count(stop));
         }
         if !self.is_expr_silent(fail_idx) {
           self.misfit();
@@ -4569,12 +4707,12 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// Whether lowering reported `node`, so that no refusal at it says anything more: a path whose
-  /// root lowering does not know, a value lowering refused whole, or a typed form.
-  /// [`classify`](Self::classify) answers the last two before any reading, but a reader that reads
-  /// a child directly meets one unasked: a `bytes` list reads each of its elements as an integer,
-  /// and lowering reports a suffixed integer of an unavailable width or a typed form inside one.
+  /// root lowering does not know, or a value lowering refused whole. [`classify`](Self::classify)
+  /// answers the second before any reading, but a reader that reads a child directly meets one
+  /// unasked: a `bytes` list reads each of its elements as an integer, and lowering reports a
+  /// suffixed integer of an unavailable width inside one.
   fn reported_by_lowering(&self, node: u32) -> bool {
-    self.unknown_root(node) || self.kind(node).is_reported()
+    self.unknown_root(node) || matches!(self.kind(node), RawKind::Refused)
   }
 
   /// Whether `node` is a path whose root lowering does not know, which lowering reported.
@@ -4809,15 +4947,15 @@ impl<'p> Coercion<'_, 'p, '_> {
     !self.builder.ty_closed(ty) && (self.builder.ty_non_null(ty) || self.forced(Some(ty)).is_some())
   }
 
-  /// Whether the tree `tree` is a value lowering reported, as [`RawKind::is_reported`] says: it is
-  /// one row, fits every type, and was reported where it is written.
+  /// Whether the tree `tree` is a value lowering refused: one node, which fits every type and was
+  /// reported where it is written.
   fn refused_tree(&self, tree: u32) -> bool {
     self
       .raw
       .trees
       .get(tree as usize)
       .and_then(|tree: &RawTree| self.raw.nodes.get(tree.root as usize))
-      .is_some_and(|node: &RawNode| node.kind.is_reported())
+      .is_some_and(|node: &RawNode| matches!(node.kind, RawKind::Refused))
   }
 
   /// Whether the tree `tree`, of the type `ty`, is a whole `null` no instantiation takes.
@@ -5266,6 +5404,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       read: reading.read(),
       mode,
       forbid: Forbid::Nothing,
+      form: None,
     }));
     while let Some(task) = self.stack.pop() {
       match task {
@@ -5282,6 +5421,16 @@ impl<'p> Coercion<'_, 'p, '_> {
           from,
           entries,
         }) => self.close_object(object, from, entries),
+        Task::CloseVariant(CloseVariantTask {
+          value,
+          member,
+          from,
+        }) => {
+          let held = self.items.get(from).copied();
+          self.builder.set_variant(value, member, None, held);
+          self.items.truncate(from);
+          self.idents.truncate(from);
+        }
         Task::Value(write) => self.write_value(write),
       }
     }
@@ -5300,6 +5449,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       read,
       mode,
       forbid,
+      form,
     } = making;
     let Some(raw) = self.raw.nodes.get(node as usize).copied() else {
       return;
@@ -5323,14 +5473,48 @@ impl<'p> Coercion<'_, 'p, '_> {
       self.unfit(making, why);
       return;
     }
-    let source = tree.source;
-    let at = Location::new(source, raw.span);
-    let id = self.push(at, mode, node);
-    if let Some(ty) = ty {
-      self.builder.set_value_ty(id, ty);
+    if let Class::Stopped(stop) = class {
+      self.unfit(making, Why::Unbuilt(stop));
+      return;
     }
+    #[cfg(debug_assertions)]
+    let (before, limits) = (self.builder.value_count(), self.limits_said);
+    if let Class::Ascribed(Ascribed { inner, forbid }) = class {
+      // The outer of two forms gives the row its place and its type.
+      let form = form.or_else(|| self.head_of(node).map(|head: u32| TypedForm { node, head }));
+      self.stack.push(Task::Make(Making {
+        node: inner,
+        forbid,
+        form,
+        ..making
+      }));
+      return;
+    }
+    if let Class::Variant(variant) = class {
+      self.make_variant(making, tree, variant);
+      #[cfg(debug_assertions)]
+      debug_assert!(
+        self.limits_said != limits
+          || self.builder.value_count().saturating_sub(before) == class.rows_here(),
+        "a value of an interface makes the rows its class says"
+      );
+      return;
+    }
+    // One kept as it is written keeps the type written before it with it.
+    let at = self.form_at(making, tree);
+    let id = self.push_formed(making, tree, !matches!(class, Class::NoValue));
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+      self.builder.value_count().saturating_sub(before),
+      class.rows_here(),
+      "a node makes the rows its class says"
+    );
     match class {
       Class::NoValue => {
+        // A path it writes may be read as a type once an instantiation gives it one.
+        if tree.leans {
+          self.kept_written.push(node);
+        }
         self.literal(id, node, tree);
         self.path(id, raw.kind);
       }
@@ -5410,8 +5594,140 @@ impl<'p> Coercion<'_, 'p, '_> {
       // Lowering refused it, and said why: the row stays unresolved, and holds nothing.
       Class::Refused => {}
       // Each made its own rows above.
-      Class::Constant(_) | Class::Unfit(_) => {}
+      Class::Constant(_)
+      | Class::Unfit(_)
+      | Class::Stopped(_)
+      | Class::Ascribed(_)
+      | Class::Variant(_) => {}
     }
+  }
+
+  /// Where the row of `making`'s node, one of `tree`'s, stands: at the outermost typed form around
+  /// it, whole, or at the node.
+  fn form_at(&self, making: Making, tree: RawTree) -> Location {
+    let node = making.form.map_or(making.node, |form: TypedForm| form.node);
+    let span = self
+      .raw
+      .nodes
+      .get(node as usize)
+      .map_or(SimpleSpan::new(0, 0), |raw: &RawNode| raw.span);
+    Location::new(tree.source, span)
+  }
+
+  /// The type that the author wrote before the value of `making`'s node: the outermost typed form's
+  /// around it, or, when `own`, the one the node writes itself. `None` in a copy.
+  fn form_type(&self, making: Making, own: bool) -> Option<TypeExprId> {
+    if !making.mode.written() {
+      return None;
+    }
+    let own = if own { self.head_of(making.node) } else { None };
+    let head = making.form.map(|form: TypedForm| form.head).or(own)?;
+    self
+      .raw
+      .heads
+      .get(head as usize)
+      .map(|head: &RawHead| head.occurrence)
+  }
+
+  /// Appends the row of `making`'s node, one of `tree`'s, with its type, where the typed form
+  /// around it stands, and with the type the author wrote before it, as
+  /// [`form_type`](Self::form_type) says: its id.
+  fn push_formed(&mut self, making: Making, tree: RawTree, own: bool) -> ValueId {
+    let at = self.form_at(making, tree);
+    let id = self.push(at, making.mode, making.node);
+    if let Some(ty) = making.ty {
+      self.builder.set_value_ty(id, ty);
+    }
+    if let Some(typed) = self.form_type(making, own) {
+      self.builder.set_value_typed(id, typed);
+    }
+    id
+  }
+
+  /// Makes the row of `making`'s node, one of `tree`'s, a value of an interface as `variant` says,
+  /// and pushes what stands under it. The typed form around it gives its row a type, and then the
+  /// type the node writes is what it holds'.
+  ///
+  /// `Impl { … }` is two rows, of which the author wrote one: the second is a step and a value.
+  /// When it cannot be paid the first stands alone, unresolved. `Impl` alone needs the type's
+  /// default, which is asked when the walk has ended.
+  fn make_variant(&mut self, making: Making, tree: RawTree, variant: Variant) {
+    let Variant { member, under } = variant;
+    let Making { node, mode, .. } = making;
+    let id = self.push_formed(making, tree, true);
+    let held = self.builder.intern_nullness(member, true);
+    let from = self.items.len();
+    let close = Task::CloseVariant(CloseVariantTask {
+      value: id,
+      member,
+      from,
+    });
+    let form = making
+      .form
+      .and_then(|_: TypedForm| self.head_of(node))
+      .map(|head: u32| TypedForm { node, head });
+    match under {
+      Under::Own => {
+        self.path(id, self.kind(node));
+        self.builder.set_variant(id, member, None, None);
+        if mode.written() {
+          self.lean(Leaning::Own(LeaningPath { node, member: held }));
+        }
+      }
+      Under::Value(inner) => {
+        self.stack.push(close);
+        self.stack.push(Task::Make(Making {
+          node: inner,
+          ty: Some(held),
+          forbid: Forbid::Nothing,
+          form,
+          ..making
+        }));
+      }
+      Under::Fields(ObjectClass { def, first }) => {
+        if mode.written()
+          && let Err(budget) = self.charge_rows(1)
+        {
+          let at = self.form_at(making, tree);
+          self.variant_limit(at, budget);
+          return;
+        }
+        self.stack.push(close);
+        let object = Making {
+          ty: Some(held),
+          forbid: Forbid::Nothing,
+          form,
+          ..making
+        };
+        let value = self.push_formed(object, tree, false);
+        self.object(value, object, def, first);
+      }
+    }
+  }
+
+  /// Reports, at `at`, that a value of an interface written with its type before it cannot be given
+  /// the value it holds within `budget`: once for each place, as every `resource-limit`.
+  fn variant_limit(&mut self, at: Location, budget: Budget) {
+    let (limit, max, what) = match budget {
+      Budget::Steps => (
+        "max_value_steps",
+        self.values.max(),
+        "the steps the analysis may take to complete values",
+      ),
+      Budget::Values => (
+        "max_values",
+        self.raw.budget.max(),
+        "the values the analysis may read and make",
+      ),
+    };
+    let message = Message {
+      text: format!(
+        "the object that stands for an interface here is one value more, and passes \
+         `Limits::{limit}`, {max}, {what}"
+      ),
+      help: Cow::Owned(format!("raise the limit with `Limits::with_{limit}`")),
+    };
+    self.report_limit(at, budget.spent(), message);
   }
 
   /// Pushes the task that closes `id`, the row of `making`'s node, a list, a set or a map as `held`
@@ -5819,12 +6135,12 @@ impl<'p> Coercion<'_, 'p, '_> {
       if leans {
         // Whether each field it leaves out has a default is asked when the walk has ended.
         if let Some(ty) = making.ty {
-          self.lean(Leaning {
+          self.lean(Leaning::Object(LeaningObject {
             node,
             def,
             ty,
             fields,
-          });
+          }));
         }
       } else if !self.required_left_out(def, fields, at, env) {
         merge.default = merge.default_end;
@@ -5943,6 +6259,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         read: reading.read(),
         mode: Mode::Copied,
         forbid: Forbid::Nothing,
+        form: None,
       }));
     }
     if let Some(tail) = self.stack.get_mut(tasks..) {
@@ -6243,10 +6560,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     let Some(tree) = self.raw_tree(read) else {
       return;
     };
-    let id = self.push(Location::new(tree.source, raw.span), mode, node);
-    if let Some(ty) = ty {
-      self.builder.set_value_ty(id, ty);
-    }
+    let id = self.push_formed(making, tree, true);
     // A row of a written path keeps its path, whatever it becomes.
     self.path(id, raw.kind);
     if matches!(
@@ -6345,6 +6659,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       DefKind::InputObject => Some(Base::Object(def)),
       DefKind::Scalar => Some(Base::Kept),
       DefKind::Object if leans => Some(Base::Object(def)),
+      DefKind::Interface if leans => Some(Base::Interface(def)),
       DefKind::Object
       | DefKind::Interface
       | DefKind::Union
@@ -6721,13 +7036,21 @@ impl<'p> Coercion<'_, 'p, '_> {
         // constant): reading continues past it so any later invalid element is still refused
         // aloud; with none, the list stays unresolved without a duplicate diagnostic.
         let mut reported: Option<u32> = None;
-        let mut child = node.saturating_add(1);
-        while child < raw.after {
+        let mut next = node.saturating_add(1);
+        while next < raw.after {
+          let child = next;
           self.types.tick();
           let Some(element) = self.raw.nodes.get(child as usize).copied() else {
             break;
           };
-          match element.kind {
+          let after = element.after;
+          // An element with its type before it is read as what it holds, at `u8` alone.
+          let place = child;
+          let (child, kind) = match self.byte_within(child, read)? {
+            Some(held) => (held, self.kind(held)),
+            None => (child, RawKind::Refused),
+          };
+          match kind {
             RawKind::Int(IntSpelling { radix, suffix_len }) => {
               if suffix_len > 0
                 && self.int_suffix(child, source, suffix_len) != Some(IntPrimitive::new(false, 8))
@@ -6761,7 +7084,7 @@ impl<'p> Coercion<'_, 'p, '_> {
                 })?;
               self.octets.push(byte);
             }
-            RawKind::Refused | RawKind::Typed(_) | RawKind::TypedObject(_) => {
+            RawKind::Refused => {
               if reported.is_none() {
                 reported = Some(child);
               }
@@ -6773,10 +7096,10 @@ impl<'p> Coercion<'_, 'p, '_> {
               });
             }
           }
-          if element.after <= child {
+          if after <= place {
             break;
           }
-          child = element.after;
+          next = after;
         }
         match reported {
           Some(child) => Err(Refused {
@@ -6788,6 +7111,39 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       _ => Err(refused(Why::Kind)),
     }
+  }
+
+  /// The node inside the typed values at `node`, an element of a `bytes` list as `read` reads it,
+  /// each of whose types is `u8`: `node` itself when it is none, and `None` when what is wrong with
+  /// one of them was said, or will be, elsewhere.
+  fn byte_within(&mut self, node: u32, read: TreeRead) -> Result<Option<u32>, Refused> {
+    let mut node = node;
+    while let RawKind::Typed(head) = self.kind(node) {
+      match self.operand_head(head, read) {
+        OperandHead::Type(written) if self.is_u8(written) => {}
+        OperandHead::Type(written) => {
+          return Err(Refused {
+            node,
+            why: Why::Ascription(written),
+          });
+        }
+        OperandHead::NoType => {
+          return Err(Refused {
+            node,
+            why: Why::Head(head),
+          });
+        }
+        OperandHead::Said => return Ok(None),
+        OperandHead::Stopped(stop) => {
+          return Err(Refused {
+            node,
+            why: Why::Unbuilt(stop),
+          });
+        }
+      }
+      node = node.saturating_add(1);
+    }
+    Ok(Some(node))
   }
 
   /// The byte `node`, an integer of `radix`, is: `u8`'s range.
@@ -6876,25 +7232,11 @@ impl<'p> Coercion<'_, 'p, '_> {
       }
       _ => Location::entire(tree.source),
     };
-    if self.bare_aliases.is_none() {
-      self.bare_aliases = self.types.bare_aliases.take();
-    }
-    let result = match self.bare_aliases.as_mut() {
-      Some(bare) => match crate::graphqlx::instantiate::expand_bare_alias(
-        bare,
-        self.sources,
-        self.types,
-        self.builder,
-        self.reporter,
-        alias,
-        prefix_at,
-      ) {
-        Some(ty) => match self.builder.ty_shape(ty) {
-          Some(Shape::Named(target)) => EnumAlias::Enum(target),
-          Some(Shape::Unresolved) | None => EnumAlias::Unresolved,
-          Some(Shape::List(_) | Shape::Param(_)) => EnumAlias::Other,
-        },
-        None => EnumAlias::Unresolved,
+    let result = match self.bare_type(alias, prefix_at, Door::Reporting) {
+      Some(ty) => match self.builder.ty_shape(ty) {
+        Some(Shape::Named(target)) => EnumAlias::Enum(target),
+        Some(Shape::Unresolved) | None => EnumAlias::Unresolved,
+        Some(Shape::List(_) | Shape::Param(_)) => EnumAlias::Other,
       },
       None => EnumAlias::Unresolved,
     };
@@ -7146,13 +7488,18 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
     let kind = self.kind(node);
     debug_assert!(
-      !kind.is_reported(),
-      "no literal is read of a value lowering reported: `classify` answers it first"
+      !matches!(kind, RawKind::Refused),
+      "no literal is read of a value lowering refused: `classify` answers it first"
     );
     let kind = if self.raw.is_block(node) {
       LiteralKind::Block
     } else {
-      match kind {
+      // A typed form kept as it is written is a literal of the kind of what it holds.
+      let mut held = node;
+      while matches!(self.kind(held), RawKind::Typed(_)) {
+        held = held.saturating_add(1);
+      }
+      match self.kind(held) {
         RawKind::Null => LiteralKind::Null,
         RawKind::Boolean(_) => LiteralKind::Boolean,
         RawKind::Char(_) => LiteralKind::Char,
@@ -7163,9 +7510,9 @@ impl<'p> Coercion<'_, 'p, '_> {
         RawKind::List => LiteralKind::List,
         RawKind::Set => LiteralKind::Set,
         RawKind::Map => LiteralKind::Map,
-        RawKind::Object(_) => LiteralKind::Object,
+        RawKind::Object(_) | RawKind::TypedObject(_) => LiteralKind::Object,
         RawKind::Unary(_) | RawKind::Binary(_) => LiteralKind::Block,
-        RawKind::Refused | RawKind::Typed(_) | RawKind::TypedObject(_) => return None,
+        RawKind::Refused | RawKind::Typed(_) => return None,
       }
     };
     let text = self.text(node, tree);
@@ -7663,6 +8010,10 @@ impl<'p> Coercion<'_, 'p, '_> {
       self.not_yet(at);
       return;
     }
+    if let Why::Nameless(head) = refused.why {
+      self.report_nameless(head, tree, ty);
+      return;
+    }
     // A `resource-limit` is said once for each place and kind of limit.
     let spent = match refused.why {
       Why::Costly(_) => Some(Spent::ValueSteps),
@@ -7721,6 +8072,16 @@ impl<'p> Coercion<'_, 'p, '_> {
               .map(|spelled: &[u8]| format!("did you mean the constant `{}`?", Excerpt(spelled)))
           } else {
             None
+          };
+          let help = if ty.is_some_and(|ty: TyId| {
+            matches!(
+              self.builder.ty_shape(ty),
+              Some(Shape::Named(def)) if self.builder.def_kind(def) == Some(DefKind::Interface)
+            )
+          }) {
+            Some(String::from(INTERFACE_HELP))
+          } else {
+            help
           };
           (
             Coded::Site,
@@ -7913,7 +8274,45 @@ impl<'p> Coercion<'_, 'p, '_> {
           "write plain literals outside a block, or name a constant of the scalar's type",
         )),
       ),
-      Why::ExprFailed(_) | Why::Silent | Why::Collision(_) | Why::NotYet => return,
+      Why::Ascription(written) => {
+        let written = self.expected_name(Some(written));
+        let interface = ty.is_some_and(|ty: TyId| {
+          matches!(
+            self.builder.ty_shape(ty),
+            Some(Shape::Named(def)) if self.builder.def_kind(def) == Some(DefKind::Interface)
+          )
+        });
+        let expected = self.expected_name(ty);
+        if interface {
+          (
+            Coded::Site,
+            format!(
+              "`{literal}` is of the type `{written}`, which is no object type that implements `{expected}`"
+            ),
+            Some(String::from(INTERFACE_HELP)),
+          )
+        } else {
+          (
+            Coded::Site,
+            format!("`{literal}` is of the type `{written}`, and `{expected}` is expected"),
+            Some(String::from(
+              "a type written before a value says what the value is, and converts nothing: write \
+               the type expected, or leave it out",
+            )),
+          )
+        }
+      }
+      Why::Head(head) => (
+        Coded::Site,
+        format!(
+          "`{}` names no type, and `{literal}` writes it before a value",
+          Excerpt(self.head_text(head, tree))
+        ),
+        Some(self.head_help(head, tree, ty).into_owned()),
+      ),
+      Why::ExprFailed(_) | Why::Silent | Why::Collision(_) | Why::NotYet | Why::Nameless(_) => {
+        return;
+      }
       Why::Unbuilt(stop) => {
         let Message { text, help } = self.stopped(stop, "this value takes");
         (

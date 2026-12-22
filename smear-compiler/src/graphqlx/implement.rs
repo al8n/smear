@@ -166,7 +166,7 @@ use super::{
     Applied, DefKind, ModelBuilder, NamedTy, Occurrence, Resolution, Shape, TyKind, TypeParamRef,
     Written, WrittenParam,
   },
-  positions::{AliasUse, Derived, Expanded, Expansions},
+  positions::{AliasUse, Derived, Expanded, Expansions, PathType},
   source::SourceMap,
   types::{Counter, Limit, Spent, Stop, Types},
 };
@@ -199,6 +199,7 @@ pub(crate) fn implement(
   let deprecated = binding(declarations, builder, CORE, DIRECTIVE, b"deprecated");
   let steps = Counter::new(types.limits().max_implementation_steps());
   let expansions = core::mem::take(&mut types.expansions);
+  let path_types = core::mem::take(&mut types.path_types);
   let mut implementing = Implementing {
     builder,
     reporter,
@@ -232,6 +233,7 @@ pub(crate) fn implement(
     latent: Vec::new(),
     made: BTreeMap::new(),
     expansions,
+    path_types,
   };
   implementing.definitions();
   implementing.occurrences();
@@ -441,6 +443,8 @@ struct Implementing<'p> {
   made: BTreeMap<TyId, Made>,
   /// What the occurrences of type aliases supplied packages write make.
   expansions: Expansions,
+  /// The generic types bare paths write, each with its place, as coercion read them.
+  path_types: Vec<PathType>,
 }
 
 impl Implementing<'_> {
@@ -933,7 +937,8 @@ impl Implementing<'_> {
 
   /// Compares the entries and members of every instantiation the program writes of a listed
   /// definition under its arguments, every type occurrence in id order: one verdict for each type,
-  /// both nullnesses sharing it, made the first time it is asked and kept.
+  /// both nullnesses sharing it, made the first time it is asked and kept. The types that bare
+  /// paths write follow, each at its path.
   fn occurrences(&mut self) {
     let mut walks = Walks {
       required: self.expansions.walk(),
@@ -943,6 +948,11 @@ impl Implementing<'_> {
     };
     for index in 0..self.builder.type_expr_count() {
       self.occurrence(TypeExprId::new(index), &mut walks);
+    }
+    for index in 0..self.path_types.len() {
+      if let Some(&PathType { at, def, ty }) = self.path_types.get(index) {
+        self.check_occurrence_ty(at, ty, def);
+      }
     }
   }
 

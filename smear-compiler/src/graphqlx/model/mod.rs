@@ -45,7 +45,7 @@ pub use ty::{
 };
 pub use value::{
   BinaryExpr, BinaryOp, ConstantUse, EnumValueRef, Expr, FloatValue, IntValue, Literal,
-  LiteralKind, ObjectEntry, UnaryExpr, UnaryOp, Value, ValueKind,
+  LiteralKind, ObjectEntry, UnaryExpr, UnaryOp, Value, ValueKind, VariantValue,
 };
 
 use super::{
@@ -129,6 +129,8 @@ pub struct Model {
   value_items: Vec<ValueId>,
   map_entries: Vec<(ValueId, ValueId)>,
   object_entries: Vec<ObjectEntry>,
+  /// Every value of an interface or of a union, indexed by the `payload` of its row.
+  variants: Vec<VariantValue>,
   ints: Vec<IntRow>,
   floats: Vec<FloatRow>,
   literals: Vec<LiteralRow>,
@@ -203,6 +205,7 @@ impl Model {
       value_items: Vec::new(),
       map_entries: Vec::new(),
       object_entries: Vec::new(),
+      variants: Vec::new(),
       ints: Vec::new(),
       floats: Vec::new(),
       literals: Vec::new(),

@@ -855,7 +855,7 @@ impl Scopes<'_> {
   /// Resolves the path `root` and `segments` spell as [`resolve`](Self::resolve) does, in silence:
   /// nothing is reported, and no near miss is looked for. What `request` wants alone is answered: a
   /// module where a type is wanted is `Resolved::Unresolved`.
-  fn resolve_segments_silent(
+  pub(crate) fn resolve_segments_silent(
     &self,
     names: &ModelBuilder,
     request: &Request<'_>,
@@ -946,20 +946,29 @@ impl Scopes<'_> {
           reason: failure.why.reason(),
         };
         if *failed != Some(this) {
-          self.report(
-            names,
-            reporter,
-            request.module,
-            request.position,
-            request.params,
-            &failure,
-          );
+          self.report(names, reporter, request, &failure, None);
           if failed.is_none() {
             *failed = Some(this);
           }
         }
         Resolved::Unresolved
       }
+    }
+  }
+
+  /// Reports why the path `root` and `segments` spell, which names nothing where `request` says,
+  /// does not resolve, as [`resolve`](Self::resolve) does, with `note` after the help.
+  pub(crate) fn report_unresolved(
+    &self,
+    names: &ModelBuilder,
+    reporter: &mut Reporter,
+    request: &Request<'_>,
+    root: Root,
+    segments: &[Segment<'_>],
+    note: &str,
+  ) {
+    if let Err(failure) = self.walk(names, request, root, segments) {
+      self.report(names, reporter, request, &failure, Some(note));
     }
   }
 
@@ -1450,19 +1459,23 @@ impl Scopes<'_> {
     Some(self.primitives[at].1)
   }
 
-  /// Reports `failure`, a path written in `module` at `position`, where `params` are the generic
-  /// parameters in scope, as [`params`] tables them, that does not resolve: with the nearest name
-  /// visible there, of the namespace wanted, in its help, when one is within reach and the budget
-  /// lasts.
+  /// Reports `failure`, a path written where `request` says that does not resolve: with the nearest
+  /// name visible there, of the namespace wanted, in its help, when one is within reach and the
+  /// budget lasts, and `note` after the help.
   fn report(
     &self,
     names: &ModelBuilder,
     reporter: &mut Reporter,
-    module: ModuleId,
-    position: Position,
-    params: &[ParamName<'_>],
+    request: &Request<'_>,
     failure: &Failure<'_>,
+    note: Option<&str>,
   ) {
+    let &Request {
+      module,
+      position,
+      params,
+      ..
+    } = request;
     let (code, title): (Code, &'static str) = match failure.why {
       Why::TooLong(_) | Why::TooDeep(_) => titled(DiagnosticKind::ResourceLimit),
       Why::Unknown => titled(DiagnosticKind::UnknownItem),
@@ -1481,6 +1494,10 @@ impl Scopes<'_> {
     } = self.explain(names, module, position, failure);
     let help = match self.suggest(names, module, failure, params) {
       Some(suggestion) => Cow::Owned(format!("did you mean {suggestion}? {help}")),
+      None => help,
+    };
+    let help = match note {
+      Some(note) => Cow::Owned(format!("{help}; {note}")),
       None => help,
     };
     let mut builder = Diagnostic::builder(code, failure.at)

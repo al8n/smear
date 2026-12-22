@@ -17,7 +17,8 @@ use std::vec::Vec;
 
 use crate::graphqlx::{
   id::{DefId, TyId, TypeExprId},
-  raw::{RawHead, RawNode, RawTree},
+  model::Shape,
+  raw::{RawHead, RawKind, RawNode, RawTree, RawTypedObject},
   types::Stop,
 };
 
@@ -177,12 +178,30 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Whether what `read`'s heads are read under still names a type parameter.
-  #[cfg(debug_assertions)]
   pub(super) fn is_env_open(&self, read: TreeRead) -> bool {
     read
       .env
       .0
       .is_some_and(|env: TyId| !self.builder.ty_closed(env))
+  }
+
+  /// Whether a head at `node`, or under it, is not known where `read` reads it: it names a type
+  /// parameter, and so does what it is read under.
+  pub(super) fn is_open_under(&self, node: u32, read: TreeRead) -> bool {
+    self.is_env_open(read) && self.open_head_under(node)
+  }
+
+  /// The head of `node`, for a typed form.
+  pub(super) fn head_of(&self, node: u32) -> Option<u32> {
+    match self.kind(node) {
+      RawKind::Typed(head) => Some(head),
+      RawKind::TypedObject(row) => self
+        .raw
+        .typed_objects
+        .get(row as usize)
+        .map(|typed: &RawTypedObject| typed.head),
+      _ => None,
+    }
   }
 
   /// What `read`'s heads are read under, for what is kept of `node` alone: none when no head under
@@ -198,6 +217,20 @@ impl Coercion<'_, '_, '_> {
   /// The tree that `read` reads.
   pub(super) fn raw_tree(&self, read: TreeRead) -> Option<RawTree> {
     self.raw.trees.get(read.tree as usize).copied()
+  }
+
+  /// Whether `a` and `b` are one type but for the outer `!`.
+  pub(super) fn same_type(&self, a: TyId, b: TyId) -> bool {
+    if a == b {
+      return true;
+    }
+    match (self.builder.ty_shape(a), self.builder.ty_shape(b)) {
+      (Some(Shape::Named(one)), Some(Shape::Named(other))) => {
+        one == other && self.builder.ty_args(a) == self.builder.ty_args(b)
+      }
+      (Some(Shape::List(one)), Some(Shape::List(other))) => one == other,
+      _ => false,
+    }
   }
 
   /// `def`'s type with its own type parameters for its arguments, nullable: made once, and no

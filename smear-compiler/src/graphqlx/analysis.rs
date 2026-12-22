@@ -906,6 +906,7 @@ fn finish_with<'a>(
     &mut types,
     &mut builder,
     &mut reporter,
+    raw.leans,
   );
   // The model's built-ins answer nothing until it is finished: `core`'s declarations do.
   let meanings = Meanings::declared(&declarations, &builder);
@@ -933,9 +934,9 @@ fn finish_with<'a>(
       implement::implement(&declarations, &sources, types, builder, reporter);
     },
   );
-  // After the last phase that reads or names an occurrence of a type a value writes, and before the
-  // model is read as a finished one.
-  drop(builder.take_occurrences(heads_from));
+  // After the last phase that reads or names an occurrence of a type a value writes by its place,
+  // and before the model is read as a finished one.
+  builder.settle_heads(heads_from);
   tiers::tiers(&declarations, &mut builder);
 
   metered(
