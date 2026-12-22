@@ -10,9 +10,9 @@ use std::{collections::BTreeMap, fmt::Write as _};
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, Cx, Diagnostic, DiagnosticKind, Layout, Limits, MemberId, Model, Namespace, Options,
-    Package, PackageId, Packages, Site, SourceFile, SourceId, Tier, TyId, TyKind, TypeExprId,
-    ValueId, ValueKind, Visitor, analyze, test_support, visit,
+    Analysis, Cx, DefKind, Diagnostic, DiagnosticKind, Layout, Limits, MemberId, Model, Namespace,
+    Options, Package, PackageId, Packages, Site, SourceFile, SourceId, Tier, TyId, TyKind,
+    TypeExprId, ValueId, ValueKind, Visitor, analyze, test_support, visit,
   },
   diagnostic::{Diagnose, Location, Severity},
   lexer::tokora::SimpleSpan,
@@ -2940,12 +2940,13 @@ fn a_copy_has_no_head() {
     let def = model
       .lookup(Namespace::Type, &format!("^::app::{name}"))
       .expect("a type");
-    model
-      .def(def)
-      .members()
-      .into_iter()
-      .next()
-      .expect("a member")
+    let definition = model.def(def);
+    let fields = if definition.kind() == DefKind::InputObject {
+      definition.input_fields()
+    } else {
+      definition.fields()
+    };
+    fields.into_iter().next().expect("a field")
   };
   let own = model.member(of("P")).default().expect("`P.u`'s default");
   assert!(model.value(own).typed().is_some());

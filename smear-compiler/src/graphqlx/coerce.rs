@@ -6245,7 +6245,7 @@ impl<'p> Coercion<'_, 'p, '_> {
     while let Some(next) = self.next(&mut merge) {
       let (field, default) = match next {
         Next::Set(set) => {
-          let task = self.entry_task(making, tree, set, alone, env);
+          let task = self.entry_task(making, tree, def, set, alone, env);
           self.stack.push(task);
           continue;
         }
@@ -6347,15 +6347,16 @@ impl<'p> Coercion<'_, 'p, '_> {
     }
   }
 
-  /// The task that makes the value of `set`, a field an object literal of `tree`, made as `making`
-  /// says, sets, and its entry, now open: the field's value against its type under `env`, which may
-  /// be no `null` when the field is required there, or when it is the one field, `alone`, of a
-  /// OneOf input object's literal. A type that cannot be built under `env` makes the value one
-  /// unresolved row, typed with the type the field is written with.
+  /// The task that makes the value of `set`, a field an object literal of `tree`, made against
+  /// `def` as `making` says, sets, and its entry, now open: the field's value against its type under
+  /// `env`, which may be no `null` when the field is required there, or when it is the one field,
+  /// `alone`, of a OneOf input object's literal. A type that cannot be built under `env` makes the
+  /// value one unresolved row, typed with the type the field is written with.
   fn entry_task(
     &mut self,
     making: Making,
     tree: RawTree,
+    def: DefId,
     set: SetField,
     alone: bool,
     env: Option<ObjEnv>,
