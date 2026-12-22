@@ -190,7 +190,7 @@ pub enum Position<'a> {
   /// A field, an input field, or an argument (for a downstream; the base asks for no argument).
   /// The only position where `@repr` and `@heap` may be written.
   Member(Member<'a>),
-  /// A union member (Part 3).
+  /// A union's member.
   UnionMember {
     /// The union.
     union: Def<'a>,

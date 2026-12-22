@@ -2,7 +2,7 @@
 //!
 //! 1. **bounded** (`T: ::vitrina::Nullness<…Scope>`): parameters whose non-null projection `T::NonNull`
 //!    the item reads directly or passes to another bounded parameter;
-//! 2. **held by value**: parameters a generic struct or `@oneOf` enum holds without indirection,
+//! 2. **held by value**: parameters a generic struct or value enum holds without indirection,
 //!    which Stage 8's recursion graph follows through generic instantiations;
 //! 3. **B-tree-keyed**: parameters that reach a `BTreeMap` key or `BTreeSet` member, which Stage 9
 //!    uses to derive `PartialOrd`/`Ord` on enums passed through them;
@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
-use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TyId, TyKind};
+use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TyId, TyKind, TypeExprId};
 use syn::{
   Attribute, GenericParam, Generics as SynGenerics, Ident, Path, Type, TypeParam, TypeParamBound,
   ext::IdentExt, parse_quote,
@@ -55,9 +55,12 @@ pub(crate) struct Generics {
 #[derive(Clone, Copy)]
 struct Node<'n> {
   def: DefId,
-  one_of: bool,
+  /// Whether its item is a value enum, whose variants hold no null: a `@oneOf`'s or a union's.
+  value_enum: bool,
   /// The members it reads: its item's, or the schema's.
   members: &'n [MemberId],
+  /// A union's members, which are types.
+  union: &'n [TypeExprId],
   /// Which parameters' defaults its item emits.
   emitted: &'n [bool],
   /// What its positions hold in place of an item, as whoever wrote it saw it.
@@ -65,17 +68,24 @@ struct Node<'n> {
 }
 
 impl Node<'_> {
-  /// The type each member is mapped by, with the member: none for one with an `@repr` of its own.
-  fn member_types(&self, model: &Model) -> impl Iterator<Item = (MemberId, TyId)> {
-    self.members.iter().filter_map(move |&id| {
+  /// The type each member is mapped by, with the member, which a union's has none of: none for one
+  /// with an `@repr` of its own.
+  fn member_types(&self, model: &Model) -> impl Iterator<Item = (Option<MemberId>, TyId)> {
+    let members = self.members.iter().filter_map(move |&id| {
       #[cfg(test)]
       crate::steps::tick();
       let member = model.member(id);
       if position_repr(model, member).is_some() {
         return None;
       }
-      Some((id, model.type_expr(member.ty()?).ty()))
-    })
+      Some((Some(id), model.type_expr(member.ty()?).ty()))
+    });
+    let union = self.union.iter().map(move |&member| {
+      #[cfg(test)]
+      crate::steps::tick();
+      (None, model.type_expr(member).ty())
+    });
+    members.chain(union)
   }
 
   /// The type of each default its item emits, with its parameter's index. An emitted default is
@@ -111,11 +121,12 @@ impl Generics {
     facts: &Facts,
     sizes: &Sizes,
   ) -> Self {
-    // Whether a generic struct or value enum is a `@oneOf`, by its disposition.
-    let one_of = |disposition: Disposition| match disposition {
+    // Whether a generic struct or value enum is a value enum, by its disposition.
+    let value_enum = |disposition: Disposition| match disposition {
       Disposition::Emit(Kind::Object) | Disposition::Extern(Kind::Object) => Some(false),
       Disposition::Emit(Kind::InputObject { one_of })
       | Disposition::Extern(Kind::InputObject { one_of }) => Some(one_of),
+      Disposition::Emit(Kind::Union) | Disposition::Extern(Kind::Union) => Some(true),
       _ => None,
     };
     // The defaults each generic definition's item emits.
@@ -123,7 +134,7 @@ impl Generics {
       .defs()
       .into_iter()
       .filter(|&id| {
-        one_of(outline.in_program(id)).is_some() && model.def(id).type_params().next().is_some()
+        value_enum(outline.in_program(id)).is_some() && model.def(id).type_params().next().is_some()
       })
       .map(|id| (id, emitted_default_flags(model, model.def(id), sizes)))
       .collect();
@@ -137,8 +148,9 @@ impl Generics {
       let elsewhere = matches!(disposition, Disposition::Extern(_));
       Some(Node {
         def,
-        one_of: one_of(disposition)?,
+        value_enum: value_enum(disposition)?,
         members,
+        union: model.def(def).union_members(),
         emitted: &emitted[&def],
         routes: routes.seen_by(if elsewhere { Reader::Shipped } else { by }),
       })
@@ -235,6 +247,11 @@ impl Generics {
   }
 }
 
+/// Whether a `Presence` stands around `member`, a field: a union's member has none.
+fn presence(rust_attrs: &RustAttrs, member: Option<MemberId>) -> bool {
+  member.is_some_and(|member| rust_attrs.presence(member))
+}
+
 /// One type parameter written somewhere in a definition's positions.
 struct Occurrence {
   param: (DefId, u32),
@@ -276,7 +293,7 @@ fn forms(
     // is the whole type of either is read as `T!`.
     let members = node
       .member_types(model)
-      .map(|(member, ty)| (ty, None, node.one_of || rust_attrs.presence(member)));
+      .map(|(member, ty)| (ty, None, node.value_enum || presence(rust_attrs, member)));
     let defaults = node
       .default_types(model)
       .map(|(index, ty)| (ty, Some((node.def, index)), false));
@@ -375,7 +392,7 @@ fn bounded(
     // A `Presence` holds the null itself, so a bare `T` inside one is read as `T!`.
     let members = node
       .member_types(model)
-      .map(|(member, ty)| (ty, node.one_of || rust_attrs.presence(member)));
+      .map(|(member, ty)| (ty, node.value_enum || presence(rust_attrs, member)));
     // Any `P!` or bounded occurrence in an emitted default also bounds `P`.
     let defaults = node
       .default_types(model)
@@ -414,7 +431,9 @@ fn held_by_value(model: &Model, facts: &Facts, nodes: &[Node<'_>]) -> BTreeSet<(
     walk.extend(
       node
         .member_types(model)
-        .filter(|&(member, _)| !crate::types::wrap::has_heap(model, model.member(member)))
+        .filter(|&(member, _)| {
+          member.is_none_or(|member| !crate::types::wrap::has_heap(model, model.member(member)))
+        })
         .map(|(_, ty)| (*node, ty)),
     );
   }
@@ -512,7 +531,8 @@ fn asks_null(
   let mut worklist: Vec<(DefId, u32)> = Vec::new();
   for node in nodes {
     for (member, ty) in node.member_types(model) {
-      if rust_attrs.presence(member)
+      if let Some(member) = member
+        && rust_attrs.presence(member)
         && let Some(index) = bare(node.def, ty)
         && let Entry::Vacant(entry) = asked.entry((node.def, index))
       {

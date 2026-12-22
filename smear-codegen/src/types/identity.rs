@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use quote::quote;
-use smear_compiler::graphqlx::{DefId, MemberId, Model};
+use smear_compiler::graphqlx::{DefId, MemberId, Model, TypeExprId};
 use syn::{Item, Path, Type, parse_quote};
 
 use crate::{
@@ -47,6 +47,7 @@ impl Identity {
     generics: &Generics,
     param_defaults: &BTreeMap<(DefId, u32), RustType>,
     field_types: &BTreeMap<MemberId, RustType>,
+    union_types: &BTreeMap<TypeExprId, RustType>,
     options: &CodegenOptions,
   ) -> Self {
     let mut collector = Collector {
@@ -66,7 +67,7 @@ impl Identity {
     for def_id in model.defs() {
       let def = model.def(def_id);
       match outline.disposition(def_id) {
-        Disposition::Emit(Kind::Object | Kind::InputObject { .. }) => {}
+        Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union) => {}
         // Its getters name the types of its fields.
         Disposition::Emit(Kind::Interface) if def.type_params().next().is_none() => {}
         _ => continue,
@@ -112,6 +113,11 @@ impl Identity {
         #[cfg(test)]
         crate::steps::tick();
         if let Some(rt) = field_types.get(&member_id) {
+          collector.walk_lower(rt.lower());
+        }
+      }
+      for member in def.union_members() {
+        if let Some(rt) = union_types.get(member) {
           collector.walk_lower(rt.lower());
         }
       }

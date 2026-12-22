@@ -357,6 +357,8 @@ pub(crate) struct Tables {
   param_defaults: BTreeMap<(DefId, u32), RustType>,
   /// Stage 7: each field and input field's Rust type (with Stage 8 recursion boxes applied).
   field_types: BTreeMap<MemberId, RustType>,
+  /// Stage 7: the type each member of a union holds.
+  union_types: BTreeMap<TypeExprId, RustType>,
   /// Root-module identity `vitrina::Nullness<Scope>` impls (design §5.4, §10.1).
   identity: Identity,
   /// Stage 8: the fields and `@oneOf` variants marked for recursion boxing.
@@ -449,6 +451,11 @@ impl Tables {
     if kind == PartKind::Method {
       return self.claims.method_at(def, name);
     }
+    if kind == PartKind::Variant
+      && let Some(&member) = self.by_name.get(&def).and_then(|by| by.union.get(name))
+    {
+      return Some(model.type_expr(member).location());
+    }
     let member = self.member_named(def, kind, name)?;
     Some(model.member(member).location())
   }
@@ -534,6 +541,11 @@ impl Tables {
     self.field_types.get(&member)
   }
 
+  /// The Rust type that the variant of `member`, a union's, holds, or `None` after a report.
+  pub(crate) fn union_type(&self, member: TypeExprId) -> Option<&RustType> {
+    self.union_types.get(&member)
+  }
+
   /// What is recorded about the Rust type `ty`, or `None` when nothing is recorded for it.
   pub(crate) fn type_info(&self, ty: &Type) -> Option<&TypeInfo> {
     self.facts.get_type(ty)
@@ -545,6 +557,8 @@ impl Tables {
 struct ByName {
   fields: BTreeMap<String, MemberId>,
   variants: BTreeMap<String, MemberId>,
+  /// A union's members.
+  union: BTreeMap<String, TypeExprId>,
 }
 
 /// The members each definition's item has, by the Rust names `names` records for them, the first of a
@@ -563,6 +577,14 @@ fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<
       if let Some(name) = names.variant(member) {
         by_name
           .variants
+          .entry(name.unraw().to_string())
+          .or_insert(member);
+      }
+    }
+    for &member in model.def(id).union_members() {
+      if let Some(name) = names.union_variant(member) {
+        by_name
+          .union
           .entry(name.unraw().to_string())
           .or_insert(member);
       }
@@ -617,7 +639,7 @@ pub(crate) fn is_own(item: &syn::Item, name: &Ident) -> bool {
   }
 }
 
-/// The first thing an emitted object, input object or enum needs that no stage recorded: where, and
+/// The first thing an emitted object, input object, union or enum needs that no stage recorded: where, and
 /// what. Each stage reports why it records nothing, so what this answers is only told when no error
 /// was reported.
 fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
@@ -626,9 +648,9 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
       continue;
     };
     let read = match kind {
-      Kind::Object | Kind::InputObject { .. } | Kind::Enum => true,
+      Kind::Object | Kind::InputObject { .. } | Kind::Enum | Kind::Union => true,
       Kind::Interface => tables.interfaces().is_written(id),
-      Kind::Union | Kind::Other => false,
+      Kind::Other => false,
     };
     if !read {
       continue;
@@ -679,6 +701,15 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
       }
       if !one_of && kind != Kind::Interface && tables.claims().plan(member).is_none() {
         return Some((at, "the method plan of this field"));
+      }
+    }
+    for &member in def.union_members() {
+      let at = model.type_expr(member).location();
+      if tables.names().union_variant(member).is_none() {
+        return Some((at, "the Rust name of this member"));
+      }
+      if tables.union_type(member).is_none() {
+        return Some((at, "the Rust type of this member"));
       }
     }
   }
@@ -883,6 +914,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       members,
       param_defaults: BTreeMap::new(),
       field_types: BTreeMap::new(),
+      union_types: BTreeMap::new(),
       identity: Identity::empty(),
       boxes: Boxes::empty(),
       one_of_used_params: BTreeSet::new(),
@@ -895,11 +927,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     // 7. Each type parameter default and field's `RustType`, through `Generator::rust_type`.
     let mut param_defaults = BTreeMap::new();
     let mut field_types = BTreeMap::new();
+    let mut union_types = BTreeMap::new();
     for id in model.defs() {
       if !(tables.interfaces.has_trait(id)
         || matches!(
           tables.disposition(id),
-          Disposition::Emit(Kind::Object | Kind::InputObject { .. })
+          Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union)
         ))
       {
         continue;
@@ -923,6 +956,14 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
           field_types.insert(member_id, rust_type);
         }
       }
+      for &member_id in def.union_members() {
+        let member = model.type_expr(member_id);
+        let mut gen_cx = GenCx::new(cx, &tables, self.options, Some(def.module()), &self.reports);
+        let at = Position::UnionMember { union: def, member };
+        if let Some(rust_type) = gen_cx.in_hook(|cx| self.generator.rust_type(cx, at)) {
+          union_types.insert(member_id, rust_type);
+        }
+      }
     }
     // Identity `vitrina::Nullness<Scope>` impls collected in Stage-7 first-reached order.
     let identity = Identity::build(
@@ -934,6 +975,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       &tables.generics,
       &param_defaults,
       &field_types,
+      &union_types,
       self.options,
     );
     // 8. Recursion boxes: iterative DFS over structs and `@oneOf` enums.
@@ -959,6 +1001,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     );
     tables.param_defaults = param_defaults;
     tables.field_types = field_types;
+    tables.union_types = union_types;
     tables.identity = identity;
     tables.boxes = boxes;
     tables.one_of_used_params = one_of_used_params;

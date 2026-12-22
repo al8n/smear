@@ -5,11 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use smear_compiler::graphqlx::{Cx, DefId, MemberId, Model, ModuleId, PackageId, PackageKind};
+use smear_compiler::graphqlx::{
+  Cx, DefId, Diagnostic, MemberId, Model, ModuleId, PackageId, PackageKind, TyKind, TypeExprId,
+  TypeExprKind,
+};
 use syn::{Ident, ext::IdentExt};
 
 use crate::{
-  CodegenOptions,
+  CodegenOptions, DiagnosticKind,
   base::{Place, RustAttrs},
   interfaces::Interfaces,
   options::InterfaceOptions,
@@ -95,6 +98,8 @@ pub(crate) struct Names {
   defs: BTreeMap<DefId, SafeIdent>,
   members: BTreeMap<MemberId, SafeIdent>,
   variants: BTreeMap<MemberId, SafeIdent>,
+  /// The variant that each member of a union is.
+  union_variants: BTreeMap<TypeExprId, SafeIdent>,
   type_params: BTreeMap<(DefId, u32), SafeIdent>,
   camel_allows: BTreeSet<DefId>,
   /// Each interface's extension trait.
@@ -296,6 +301,7 @@ impl Names {
             &mut members,
           );
         }
+        // Its members' names are made of the definitions', which have theirs after this loop.
         Kind::Union | Kind::Other => {}
       }
 
@@ -349,12 +355,14 @@ impl Names {
       }
     }
 
+    let union_variants = name_union_members(cx, outline, &defs);
     let names = Self {
       packages,
       modules,
       defs,
       members,
       variants,
+      union_variants,
       type_params,
       camel_allows,
       exts: BTreeMap::new(),
@@ -420,11 +428,7 @@ impl Names {
         .iter()
         .map(|&(object, entry)| {
           let name = self.def(object)?.unraw().to_string();
-          let safe = if is_camel_case(&name) {
-            SafeIdent::as_written(&name)
-          } else {
-            SafeIdent::upper_camel_case(&name)
-          }?;
+          let safe = camel(&name)?;
           let what = format!("the variant `{name}`");
           let at = model.type_expr(entry).location();
           variants
@@ -470,6 +474,13 @@ impl Names {
     self.variants.get(&id).map(SafeIdent::ident)
   }
 
+  /// The Rust name of the variant that `member` of a union is, before a hook's, or `None` after a
+  /// report. Two members of one union may have one name.
+  #[inline]
+  pub(crate) fn union_variant(&self, member: TypeExprId) -> Option<&Ident> {
+    self.union_variants.get(&member).map(SafeIdent::ident)
+  }
+
   /// The Rust name of `def`'s type parameter at `index`, or `None` after a report.
   #[inline]
   pub(crate) fn type_param(&self, def: DefId, index: u32) -> Option<&Ident> {
@@ -508,6 +519,83 @@ impl Names {
   pub(crate) fn camel_allow(&self, id: DefId) -> bool {
     self.camel_allows.contains(&id)
   }
+}
+
+/// `name`, already stripped of any `r#`, as a variant: as it is when that is UpperCamelCase, and
+/// else converted.
+fn camel(name: &str) -> Option<SafeIdent> {
+  if is_camel_case(name) {
+    SafeIdent::as_written(name)
+  } else {
+    SafeIdent::upper_camel_case(name)
+  }
+}
+
+/// Names each member of the unions this run writes, as the schema writes it, where `defs` are the
+/// definitions' names. It reports no collision: a hook may rename a variant.
+fn name_union_members(
+  cx: &mut Cx<'_>,
+  outline: &Outline,
+  defs: &BTreeMap<DefId, SafeIdent>,
+) -> BTreeMap<TypeExprId, SafeIdent> {
+  let model = cx.model();
+  let mut out = BTreeMap::new();
+  for id in model.defs() {
+    if outline.disposition(id) != Disposition::Emit(Kind::Union) {
+      continue;
+    }
+    for &member in model.def(id).union_members() {
+      let written = model.type_expr(member);
+      if let Some(name) = member_name(model, defs, member) {
+        match SafeIdent::as_written(&name) {
+          Some(safe) => {
+            out.insert(member, safe);
+          }
+          None => collide::no_identifier(cx, &name, "member", written.location(), HELP_ESCAPE),
+        }
+      } else if !matches!(model.ty(written.ty()).kind(), TyKind::Unresolved) {
+        // The mapping reports an unresolved one.
+        let kind = DiagnosticKind::Unsupported;
+        cx.report(
+          Diagnostic::builder(kind.code(), written.location())
+            .severity(kind.severity())
+            .message("this release names no variant after a list")
+            .build(),
+        );
+      }
+    }
+  }
+  out
+}
+
+/// The name of the variant that `member` is: the last segment of its path, then its written
+/// arguments' names, each a variant's own, and each definition's Rust name where the schema's own
+/// name is written. `None` when a part of it has no path or does not resolve.
+fn member_name(
+  model: &Model,
+  defs: &BTreeMap<DefId, SafeIdent>,
+  member: TypeExprId,
+) -> Option<String> {
+  let mut name = String::new();
+  let mut stack = vec![member];
+  while let Some(part) = stack.pop() {
+    #[cfg(test)]
+    crate::steps::tick();
+    let part = model.type_expr(part);
+    let written = model.name(*part.path()?.segments().last()?);
+    let own = match part.kind() {
+      TypeExprKind::Named(named) if model.def(named.def()).name() == written => {
+        defs.get(&named.def())
+      }
+      TypeExprKind::Named(_) | TypeExprKind::Param(_) => None,
+      _ => return None,
+    };
+    let own = own.map(|own| own.ident().unraw().to_string());
+    let part_name = camel(own.as_deref().unwrap_or(written))?;
+    name.push_str(&part_name.ident().unraw().to_string());
+    stack.extend(part.written_args().iter().rev());
+  }
+  Some(name)
 }
 
 /// Names every field in `ids` in snake_case (or its `@rust(name:)` escape), checking collisions in

@@ -44,10 +44,11 @@ use crate::{
 ///    One that a consumer may key a B-tree map or set on derives `PartialOrd` and `Ord`: the
 ///    consumer's tree cannot add them. With this generator, key a B-tree on it in the package, or
 ///    add the two to [`Derives::unit_enums`](crate::Derives::unit_enums).
-/// 5. It has what the structs that hold it derive: `Debug` and `Clone` at least.
-/// 6. It holds a parameter inline only where the definition does: not where the schema has it in a
+/// 5. A union is an enum with a newtype variant for each member, in order.
+/// 6. It has what the structs that hold it derive: `Debug` and `Clone` at least.
+/// 7. It holds a parameter inline only where the definition does: not where the schema has it in a
 ///    list, a set or a map, or under `@heap`.
-/// 7. A scalar of the package is written in the consumer's file as its `@extern` says. So its Rust
+/// 8. A scalar of the package is written in the consumer's file as its `@extern` says. So its Rust
 ///    type is spelled from outside, `::jiff::Timestamp`, and the consumer's crate can name it.
 ///    `crate::…` is refused: there it would be the consumer's crate. So is a path that starts with
 ///    `self` or `super`, or that is one name the base does not know.
@@ -156,10 +157,10 @@ pub(crate) fn check_items(cx: &mut Cx<'_>, outline: &Outline, routes: &Routes) {
     };
     // An item elsewhere was written from its schema, and by none of this run's routes.
     let (members, reader) = match outline.disposition(id) {
-      Disposition::Extern(Kind::Object | Kind::InputObject { .. }) => {
+      Disposition::Extern(Kind::Object | Kind::InputObject { .. } | Kind::Union) => {
         (outline.schema_members(id), Reader::Shipped)
       }
-      Disposition::Emit(Kind::Object | Kind::InputObject { .. }) => {
+      Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union) => {
         (outline.members(id), Reader::Run)
       }
       _ => continue,
@@ -169,7 +170,8 @@ pub(crate) fn check_items(cx: &mut Cx<'_>, outline: &Outline, routes: &Routes) {
       .iter()
       .map(|&member| model.member(member))
       .filter(|&member| position_repr(model, member).is_none())
-      .filter_map(|member| member.ty());
+      .filter_map(|member| member.ty())
+      .chain(def.union_members().iter().copied());
     let defaults = def.type_params().filter_map(|param| param.default());
     for position in members.chain(defaults) {
       let position = model.type_expr(position);

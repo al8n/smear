@@ -87,7 +87,8 @@ pub(crate) fn ordered_enums(
   // and emitted type parameter defaults (including chained defaults such as `Duo<A = Color, K = A>`
   // where `K` is B-tree-keyed) are not in `Model::instantiations`, so walk them directly.
   for def_id in model.defs() {
-    let Disposition::Emit(Kind::Object | Kind::InputObject { .. }) = outline.in_program(def_id)
+    let Disposition::Emit(Kind::Object | Kind::InputObject { .. } | Kind::Union) =
+      outline.in_program(def_id)
     else {
       continue;
     };
@@ -104,6 +105,8 @@ pub(crate) fn ordered_enums(
         stack.push(model.type_expr(expr_id).ty());
       }
     }
+    let union = def.union_members().iter();
+    stack.extend(union.map(|&member| model.type_expr(member).ty()));
     let params: Vec<_> = def.type_params().collect();
     let emit_flags = emitted_default_flags(model, def, sizes);
     // CG4 guarantees emitted parameter defaults only reference strictly earlier parameters, so one
