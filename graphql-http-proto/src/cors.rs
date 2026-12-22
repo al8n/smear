@@ -441,32 +441,26 @@ impl CorsPolicy {
     self
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn allowed_origins(&self) -> &AllowedOrigins {
     &self.allowed_origins
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn allow_credentials(&self) -> bool {
     self.allow_credentials
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn allowed_headers(&self) -> &[HeaderName] {
     &self.allowed_headers
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn expose_graphql(&self) -> &[HeaderName] {
     &self.expose_graphql
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) fn expose_downloads(&self) -> &[HeaderName] {
     &self.expose_downloads
   }
 
-  #[allow(dead_code, reason = "nothing reads this yet")]
   pub(crate) const fn max_age(&self) -> Duration {
     self.max_age
   }

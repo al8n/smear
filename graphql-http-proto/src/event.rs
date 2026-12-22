@@ -7,7 +7,10 @@ use crate::ExchangeId;
 /// Variants are added as each subsystem enforces its limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum LimitKind {}
+pub enum LimitKind {
+  /// The content of a request is larger than its route takes.
+  RequestBody,
+}
 
 /// Which kind of stale identifier or contract violation raised [`Event::Stale`].
 ///

@@ -30,6 +30,9 @@ fn event_and_sub_enums_carry_expected_variants_and_traits() {
       status: 200,
     },
     Event::WsClosed { code: 4403 },
+    Event::LimitHit {
+      limit: LimitKind::RequestBody,
+    },
     Event::Stale {
       what: StaleKind::Contract,
     },

@@ -1,0 +1,153 @@
+//! What a final response states, and the one place that writes one without a body.
+
+use std::vec::Vec;
+
+use ::fulmar::proto::h1::SuggestedStatus;
+
+use crate::{
+  connection::transmit::TxQueue,
+  fulmar::respond::{self, Fields, H1, Plan, RespondError},
+  http::{date::imf_fixdate, origin::Cors, route::Route},
+};
+
+/// A status code and its reason phrase.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Status {
+  code: u16,
+  reason: &'static str,
+}
+
+impl Status {
+  pub(crate) const NO_CONTENT: Self = Self::new(204, "No Content");
+  pub(crate) const BAD_REQUEST: Self = Self::new(400, "Bad Request");
+  pub(crate) const FORBIDDEN: Self = Self::new(403, "Forbidden");
+  pub(crate) const NOT_FOUND: Self = Self::new(404, "Not Found");
+  pub(crate) const METHOD_NOT_ALLOWED: Self = Self::new(405, "Method Not Allowed");
+  pub(crate) const NOT_ACCEPTABLE: Self = Self::new(406, "Not Acceptable");
+  pub(crate) const CONTENT_TOO_LARGE: Self = Self::new(413, "Content Too Large");
+  pub(crate) const UNSUPPORTED_MEDIA_TYPE: Self = Self::new(415, "Unsupported Media Type");
+  pub(crate) const EXPECTATION_FAILED: Self = Self::new(417, "Expectation Failed");
+  pub(crate) const NOT_IMPLEMENTED: Self = Self::new(501, "Not Implemented");
+  pub(crate) const SERVICE_UNAVAILABLE: Self = Self::new(503, "Service Unavailable");
+
+  const fn new(code: u16, reason: &'static str) -> Self {
+    Self { code, reason }
+  }
+
+  pub(crate) const fn code(self) -> u16 {
+    self.code
+  }
+}
+
+impl From<SuggestedStatus> for Status {
+  fn from(suggested: SuggestedStatus) -> Self {
+    Self::new(suggested.code(), suggested.reason())
+  }
+}
+
+/// One field of a response.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Field {
+  pub(crate) name: &'static str,
+  pub(crate) value: &'static str,
+}
+
+/// The fields of a response head, in written order.
+pub(crate) type FieldList<'f> = Vec<(&'f str, &'f [u8])>;
+
+/// The most fields a response states: `Date`, one of its own, its framing, `Vary`, five of CORS and
+/// `Connection`.
+const FIELDS_MAX: usize = 10;
+
+/// A final response without a body.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Reply<'h> {
+  pub(crate) status: Status,
+  /// The field this answer states for itself, as a 405 states `Allow`.
+  pub(crate) field: Option<Field>,
+  /// See [`vary`]. `None` for a request that named no route.
+  pub(crate) vary: Option<&'static str>,
+  /// What the response tells the browser of an allowed origin.
+  pub(crate) cors: Option<Cors<'h>>,
+  /// No request can follow this answer.
+  pub(crate) close: bool,
+}
+
+/// What the response of a route depends on (RFC 9110 §12.5.5). A cache that holds a response for
+/// one origin must not give it to another, and that is as true of an error as of a result.
+pub(crate) const fn vary(route: Route, preflight: bool) -> &'static str {
+  if preflight {
+    return "Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
+  }
+  match route {
+    Route::Graphql => "Origin, Accept",
+    Route::Download => "Origin",
+  }
+}
+
+/// Writes `reply` as the final response of the exchange in flight, which states `close` when the
+/// connection carries no request after it.
+///
+/// Every final response states its fields in this order: `Date`; the reply's own field;
+/// `Content-Type` and `Cache-Control`, when it has a body; its framing; `Vary`; the
+/// `Access-Control-*` fields; `Connection`.
+pub(crate) fn write(
+  h1: &mut H1,
+  reply: &Reply<'_>,
+  close: bool,
+  unix: i64,
+  tx: &mut TxQueue,
+) -> Result<(), RespondError> {
+  let date = imf_fixdate(unix);
+  let mut fields: FieldList<'_> = Vec::with_capacity(FIELDS_MAX);
+  if let Some(date) = &date {
+    fields.push(("Date", date.as_slice()));
+  }
+  if let Some(field) = &reply.field {
+    fields.push((field.name, field.value.as_bytes()));
+  }
+  // RFC 9110 §8.6: a 204 states no length.
+  if reply.status != Status::NO_CONTENT {
+    fields.push(("Content-Length", b"0"));
+  }
+  if let Some(vary) = reply.vary {
+    fields.push(("Vary", vary.as_bytes()));
+  }
+  if let Some(cors) = &reply.cors {
+    cors.write(&mut fields);
+  }
+  if close {
+    fields.push(("Connection", b"close"));
+  }
+  respond::head(
+    h1,
+    reply.status.code,
+    reply.status.reason.as_bytes(),
+    &Fields(&fields),
+    Plan::Empty,
+    tx,
+  )
+}
+
+/// Answers a request that could not be read. h1-proto adds `Connection: close`, and refuses one
+/// that is stated here.
+pub(crate) fn write_violation(
+  h1: &mut H1,
+  status: Status,
+  unix: i64,
+  tx: &mut TxQueue,
+) -> Result<(), RespondError> {
+  let date = imf_fixdate(unix);
+  let mut fields: FieldList<'_> = Vec::with_capacity(FIELDS_MAX);
+  if let Some(date) = &date {
+    fields.push(("Date", date.as_slice()));
+  }
+  fields.push(("Content-Length", b"0"));
+  respond::error_head(
+    h1,
+    status.code,
+    status.reason.as_bytes(),
+    &Fields(&fields),
+    tx,
+  )
+}

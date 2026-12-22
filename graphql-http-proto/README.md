@@ -8,9 +8,11 @@ mounts it, an application that names `smear` beside it turns on `smear`'s `proto
 features: the machine turns on member features that the facade's feature fence pairs with those
 two, and without them the fence refuses the graph.
 
-What is here so far is the foundation the machine is built on: the monotonic `Instant` and the
-`Now` that every event carries, the identities of an upload's parts, `RequestHead` (a request head
-that outlives the buffer it was read from), and the principal binding.
+What is here so far is the connection and what a request's head decides alone. A `Connection` stands
+for one socket: the driver reports octets and times to it, and it says what to write, when to wake
+it and when to close. It answers the route, CORS, the method, the content type, the negotiation and a
+request it has to refuse. A request it would run is answered `501 Not Implemented` until its content
+is read and its operation executed.
 
 ## Principals and classes
 
