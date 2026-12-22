@@ -54,7 +54,11 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
     ],
   ),
   ("defaults.rs", include_str!("../defaults.rs"), &[]),
-  ("reading.rs", include_str!("../reading.rs"), &["head_of"]),
+  (
+    "reading.rs",
+    include_str!("../reading.rs"),
+    &["path_argument", "head_of"],
+  ),
   (
     "forms.rs",
     include_str!("../forms.rs"),
@@ -65,7 +69,14 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
   (
     "generic_defaults.rs",
     include_str!("../generic_defaults.rs"),
-    &["standing", "cell", "closed_head", "names_object"],
+    &[
+      "stand",
+      "cell",
+      "union_cell",
+      "plain_cell",
+      "closed_head",
+      "names_object",
+    ],
   ),
   ("derived.rs", include_str!("../derived.rs"), &[]),
   ("number.rs", include_str!("../number.rs"), &[]),

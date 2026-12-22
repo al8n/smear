@@ -8,7 +8,10 @@
 //! `parameter-typed-default`.
 //!
 //! A default is exempt when no literal of it stands at a type parameter, `xs: [[T]] = [null]`:
-//! [`Standing`] tells that from its written type and its syntax alone. One made of empty lists,
+//! [`Standing`] tells that from its written type and its syntax alone, and, where a union is
+//! expected, from its members as they are written: a value that says its member, by the type written
+//! before it or by the member's own name, stands at none, and any other does when a member names a
+//! type parameter, since which member it is of then turns on it. One made of empty lists,
 //! sets and maps is exempt too, and is coerced where it is written, being the same value under
 //! every instantiation. Every other is kept as written. An exempt default is still judged at each
 //! instantiation.
@@ -41,7 +44,12 @@ use crate::graphqlx::{
   types::{Spent, Stop},
 };
 
-use super::{Base, Coercion, Count, FrameKey, MapTypes, Site, reading::Reading};
+use super::{
+  Base, Coercion, Count, FrameKey, MapTypes, Site,
+  classify::Stand,
+  forms::NamedType,
+  reading::{Reading, TreeRead},
+};
 
 /// Where a default stands, whose type, or a head of which, names a type parameter.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +69,9 @@ enum Cell {
   Clear,
   /// At a type parameter, or not read into.
   AtParameter,
+  /// It is the bare name of a type parameter where a union's value or an interface's is expected:
+  /// which type it is turns on the parameter.
+  Names,
   /// What it holds says: a list, a set or a map, whose children at even places are read against the
   /// first type and those at odd places against the second.
   Under(MapTypes),
@@ -220,14 +231,24 @@ impl Coercion<'_, '_, '_> {
     if known.is_some() {
       return known;
     }
-    let standing = self.standing(written);
     let metered = core::mem::replace(&mut self.metered, true);
-    let under = match standing {
-      Standing::AtParameter => self.under_defaults(written, owner),
-      Standing::Empties | Standing::Exempt => UnderDefaults::Nothing,
+    let known = match self.standing(written) {
+      Ok(standing @ Standing::AtParameter) => Known {
+        standing,
+        under: self.under_defaults(written, owner),
+      },
+      Ok(standing @ (Standing::Empties | Standing::Exempt)) => Known {
+        standing,
+        under: UnderDefaults::Nothing,
+      },
+      // Where it stands could not be told: the definition reports the limit, and the default is
+      // kept as it is written.
+      Err(stop) => Known {
+        standing: Standing::AtParameter,
+        under: UnderDefaults::Stopped(stop),
+      },
     };
     self.metered = metered;
-    let known = Known { standing, under };
     if let Some(row) = self.generic_defaults.list.get_mut(row) {
       row.known = Some(known);
     }
@@ -299,7 +320,8 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// The type parameters of `owner` that have no default type and that `reading` still names, in
-  /// its type or in a head, by index. Each type looked at is a step.
+  /// its type, in a head or by a path that stands for a type's own default, by index. Each type
+  /// looked at is a step.
   fn missing_types(&mut self, reading: Reading, owner: DefId) -> Result<BTreeSet<u32>, Stop> {
     let mut stack: Vec<TyId> = Vec::new();
     stack.extend(reading.ty());
@@ -309,6 +331,11 @@ impl Coercion<'_, '_, '_> {
       {
         stack.push(ty);
       }
+    }
+    let mut paths: Vec<u32> = Vec::new();
+    self.stand(reading, Some(&mut paths))?;
+    for node in paths {
+      stack.extend(self.path_argument(node, reading.read()));
     }
     let mut seen: BTreeSet<TyId> = BTreeSet::new();
     let mut missing: BTreeSet<u32> = BTreeSet::new();
@@ -342,18 +369,30 @@ impl Coercion<'_, '_, '_> {
 
   /// Where the default `written` stands, read as it is written.
   ///
-  /// It reads each node against a type that may still be open, which `classify` keeps as written,
-  /// and it alone does. It reports nothing and keeps nothing by a path, so it may be asked before
-  /// the walk reaches the default.
-  fn standing(&self, written: Reading) -> Standing {
+  /// It reports nothing, so it may be asked before the walk reaches the default. A limit that keeps
+  /// it from telling is told to whoever asks.
+  fn standing(&mut self, written: Reading) -> Result<Standing, Stop> {
     // A form whose head names a type parameter is not read into, wherever it stands. In a tree that
     // holds none, a head's type is its occurrence's.
     if self.open_head_in(written.tree()) {
-      return Standing::AtParameter;
+      return Ok(Standing::AtParameter);
     }
-    let (Some(tree), Some(ty)) = (self.raw_tree(written.read()), written.ty()) else {
-      return Standing::Exempt;
+    self.stand(written, None)
+  }
+
+  /// Where the default `read` stands, no head of it naming a type parameter: it ends at the first
+  /// node that stands at one, unless the paths that are the name of one where a type may stand are
+  /// asked for, `names`, which then hold each.
+  ///
+  /// It reads each node against a type that may still be open, which `classify` keeps as written,
+  /// and it alone does.
+  fn stand(&mut self, read: Reading, mut names: Option<&mut Vec<u32>>) -> Result<Standing, Stop> {
+    let (Some(tree), Some(ty)) = (self.raw_tree(read.read()), read.ty()) else {
+      return Ok(Standing::Exempt);
     };
+    // Under a closed type a path alone can name a type parameter.
+    let paths = tree.leans && self.names_parameter_in(read.tree());
+    let mut at_parameter = false;
     let mut empties = true;
     let mut stack: Vec<(u32, TyId)> = vec![(tree.root, ty)];
     while let Some((node, ty)) = stack.pop() {
@@ -361,8 +400,21 @@ impl Coercion<'_, '_, '_> {
         continue;
       };
       empties = empties && !self.raw.in_block(node);
-      match self.cell(node, ty, tree) {
-        Cell::AtParameter => return Standing::AtParameter,
+      let cell = if !paths && self.builder.ty_closed(ty) {
+        Cell::Clear
+      } else {
+        self.cell(node, ty, read.read(), tree)?
+      };
+      match cell {
+        Cell::AtParameter | Cell::Names => {
+          let Some(names) = names.as_deref_mut() else {
+            return Ok(Standing::AtParameter);
+          };
+          at_parameter = true;
+          if let Cell::Names = cell {
+            names.push(node);
+          }
+        }
         Cell::Clear => empties = false,
         Cell::Lone(element) => stack.push((node, element)),
         Cell::Under(types) => {
@@ -385,20 +437,91 @@ impl Coercion<'_, '_, '_> {
         }
       }
     }
-    if empties {
+    Ok(if at_parameter {
+      Standing::AtParameter
+    } else if empties {
       Standing::Empties
     } else {
       Standing::Exempt
-    }
+    })
   }
 
-  /// Where `node`, one of `tree`'s, stands against `ty`, no head of `tree` naming a type parameter.
-  fn cell(&self, node: u32, ty: TyId, tree: RawTree) -> Cell {
+  /// Where `node`, one of `tree`'s, as `read` reads it, stands against `ty`, no head at it naming a
+  /// type parameter. A closed type is read into for a path alone, through lists, sets and maps.
+  fn cell(&mut self, node: u32, ty: TyId, read: TreeRead, tree: RawTree) -> Result<Cell, Stop> {
     let kind = self.kind(node);
     // Lowering refused it, and it fits whatever the type.
-    if self.builder.ty_closed(ty) || matches!(kind, RawKind::Refused) {
-      return Cell::Clear;
+    if matches!(kind, RawKind::Refused) {
+      return Ok(Cell::Clear);
     }
+    if let Some(Shape::Named(def)) = self.builder.ty_shape(ty) {
+      match self.builder.def_kind(def) {
+        Some(DefKind::Union) => return self.union_cell(node, ty, read, tree),
+        Some(DefKind::Interface) if self.path_argument(node, read).is_some() => {
+          return Ok(Cell::Names);
+        }
+        _ => {}
+      }
+    }
+    Ok(self.plain_cell(node, ty, tree))
+  }
+
+  /// Where `node`, one of `tree`'s, as `read` reads it, stands against `ty`, a union: `null` stands
+  /// at no type parameter, and neither does what says its member, a type written before it or the
+  /// name of a member as the union writes them, a type parameter that is one among them. Anything
+  /// else does when a member names one. Under a closed union the name of a type parameter does too.
+  fn union_cell(
+    &mut self,
+    node: u32,
+    ty: TyId,
+    read: TreeRead,
+    tree: RawTree,
+  ) -> Result<Cell, Stop> {
+    let kind = self.kind(node);
+    if matches!(kind, RawKind::Null) {
+      return Ok(Cell::Clear);
+    }
+    let closed = self.builder.ty_closed(ty);
+    let argument = self.path_argument(node, read);
+    if closed {
+      return Ok(if argument.is_some() {
+        Cell::Names
+      } else {
+        Cell::Clear
+      });
+    }
+    if self.closed_head(node).is_some() {
+      return Ok(Cell::Clear);
+    }
+    let named = match (argument, kind) {
+      (Some(argument), _) => Some(argument),
+      (None, RawKind::Path(row)) if tree.leans => self
+        .silent_type(row, tree)?
+        .map(|named: NamedType| named.ty),
+      _ => None,
+    };
+    if let Some(named) = named
+      && !matches!(self.stands_in(named, ty)?, Stand::Nowhere)
+    {
+      return Ok(Cell::Clear);
+    }
+    if argument.is_some() {
+      return Ok(Cell::Names);
+    }
+    let union = self.builder.intern_nullness(ty, false);
+    let flat = self.flat(union)?;
+    Ok(if self.types.flat_open(flat) {
+      Cell::AtParameter
+    } else {
+      Cell::Clear
+    })
+  }
+
+  /// Where `node`, one of `tree`'s, stands against `ty`, no union's type and no interface's whose
+  /// value is the name of a type parameter, no head at it naming one: a closed type is clear of
+  /// every one, but for what a list, a set or a map of it holds.
+  fn plain_cell(&self, node: u32, ty: TyId, tree: RawTree) -> Cell {
+    let kind = self.kind(node);
     let both = |element: TyId| {
       Cell::Under(MapTypes {
         key: element,
@@ -429,10 +552,17 @@ impl Coercion<'_, '_, '_> {
     if null {
       return Cell::Clear;
     }
-    let head = self.closed_head(node);
-    let clear = match self.plain_base(def, ty, tree.leans) {
+    let base = self.plain_base(def, ty, tree.leans);
+    match base {
       Some(Base::Set(element)) if matches!(kind, RawKind::Set) => return both(element),
       Some(Base::Map(types)) if matches!(kind, RawKind::Map) => return Cell::Under(types),
+      _ => {}
+    }
+    if self.builder.ty_closed(ty) {
+      return Cell::Clear;
+    }
+    let head = self.closed_head(node);
+    let clear = match base {
       // It is written with a type of its own, which each instantiation compares.
       Some(Base::Set(_) | Base::Map(_)) => head.is_some(),
       // A custom scalar keeps whatever is written.
