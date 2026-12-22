@@ -315,59 +315,67 @@ fn generic_schema_repr_and_heap_extern_do_not_add_unnecessary_boxes() {
   );
 }
 
+/// Types, and of their fields the ones that are boxed and the ones that are not, each a type's name
+/// and a field's.
+struct Row(
+  &'static str,
+  &'static [(&'static str, &'static str)],
+  &'static [(&'static str, &'static str)],
+);
+
 #[test]
 fn each_field_that_can_hold_its_owner_through_an_interface_is_boxed() {
-  let rows: &[(&str, &[(&str, &str)], &[(&str, &str)])] = &[
-    (
+  let rows = &[
+    Row(
       "type A implements N { id: ID!  f: N  g: N }",
       &[("A", "f"), ("A", "g")],
       &[],
     ),
-    (
+    Row(
       "type A implements N { id: ID!  b: B! }\ntype B { n: N! }",
       &[("B", "n")],
       &[("A", "b")],
     ),
-    (
+    Row(
       "type A implements N { id: ID!  b: B }\ntype B { a: A!  n: N }",
       &[("B", "a"), ("B", "n")],
       &[("A", "b")],
     ),
-    (
+    Row(
       "type A implements N { id: ID!  w: Wrap<N!> }\ntype Wrap<T> { v: T! }",
       &[("A", "w")],
       &[("Wrap", "v")],
     ),
-    (
+    Row(
       "type A implements N { id: ID!  f: [N!]! }\ntype C { n: N! }",
       &[],
       &[("A", "f"), ("C", "n")],
     ),
-    (
+    Row(
       "union U = A | B\ntype A { u: U }\ntype B { n: Int }",
       &[("A", "u")],
       &[("B", "n")],
     ),
-    (
+    Row(
       "union U = A\ntype A { b: B! }\ntype B { u: U!  v: U! }",
       &[("B", "u"), ("B", "v")],
       &[("A", "b")],
     ),
-    ("union E<X> = X\ntype A { e: E<A> }", &[("A", "e")], &[]),
-    ("union U = A\ntype A { us: [U!]! }", &[], &[("A", "us")]),
+    Row("union E<X> = X\ntype A { e: E<A> }", &[("A", "e")], &[]),
+    Row("union U = A\ntype A { us: [U!]! }", &[], &[("A", "us")]),
     // The control of the unions that are refused: the parameter is in a box.
-    (
+    Row(
       "type Opt<T> { v: T @heap }\nunion U = Opt<U>",
       &[],
       &[("Opt", "v")],
     ),
-    (
+    Row(
       "union U = A\ntype A implements N { id: ID!  n: N  u: U }",
       &[("A", "n"), ("A", "u")],
       &[],
     ),
   ];
-  for (types, boxed, unboxed) in rows {
+  for Row(types, boxed, unboxed) in rows {
     let text = format!("interface N {{ id: ID! }}\n{types}\n");
     let analysis = analyze(&[("schema.graphqlx", &text)]);
     let (tables, reported) = begin(&analysis, &waive_query_root());

@@ -41,7 +41,7 @@ use crate::{
     self, Emitted,
     parts::{Part, PartKind, between},
   },
-  spans::{Page, Places, SpanTable},
+  spans::{Page, SpanTable},
   tree::{self, Tree},
   types::{
     Reader, Routes,
@@ -165,7 +165,14 @@ pub(crate) fn run<G: Generator + ?Sized>(
     driver.page
   };
   let (file, spans) = match page {
-    Some(page) => {
+    Some(mut page) => {
+      let tables = driver.tables.as_deref();
+      if let Some(tables) = tables.filter(|_| options.span_table()) {
+        let model = analysis.model();
+        let through = ThroughInterfaces::new(model, tables);
+        page
+          .mark(&|emitted: &Emitted, part: &Part| place_of(model, tables, &through, emitted, part));
+      }
       let (file, marks) = page.into_parts();
       let spans = options
         .span_table()
@@ -1233,21 +1240,13 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       defined::check_held(cx, tables, plan, &modules);
     }
 
-    let through = options
-      .span_table()
-      .then(|| ThroughInterfaces::new(model, tables));
-    let places = through.as_ref().map(|through| {
-      move |emitted: &Emitted, part: &Part| -> Location {
-        place_of(model, tables, through, emitted, part)
-      }
-    });
     self.page = Some(tables.tree().assemble(
       cx,
       options,
       identity_emitted,
       modules,
       root,
-      places.as_ref().map(|places| places as Places<'_>),
+      options.span_table(),
     ));
     self.record = record;
   }
