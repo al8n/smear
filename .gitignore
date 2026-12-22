@@ -35,3 +35,5 @@
 # package-lock.json). The goldens it writes are committed and CI never runs node, so the
 # installed tree is a local by-product. Root-anchored for the same reason as /docs/ above.
 /ci/introspection-parity/node_modules/
+# The same for the clients that the reactor's audit server is run against.
+/smear-reactor/oracles/node_modules/
