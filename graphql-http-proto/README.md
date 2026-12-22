@@ -31,6 +31,9 @@ broke, a 403 once the time of a revocation is over and a 500 once the time of a 
 each follow a mutation that ran, in part or whole. Only a result says that it was applied.
 `Action::OpEnded` tells the application how it ended.
 
+The JSON answer to a GET states `Cache-Control: no-store`. A cache in front of the server cannot see
+whom a cookie names, and would give one client's result to the next.
+
 A request can bring files, as a multipart form with the parts `operations` and `map` in front. It
 needs one of the fields that a page cannot make a browser send. Its operation starts once `map` is
 read, and each file is handed to its reader as it comes, and as fast as the reader asks. What nobody

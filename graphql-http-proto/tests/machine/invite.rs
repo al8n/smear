@@ -5,7 +5,9 @@ use graphql_http_proto::{Challenge, Denial, Options, TransportState};
 use crate::{
   app::{Class, TestValue},
   harness::{Ack, Harness, check, who},
-  reply::{CLOSE, G, J, NO_BODY, SLOW, VARY, asks_for, hello, post_head, reply, request, statuses},
+  reply::{
+    CLOSE, G, GET_J, NO_BODY, SLOW, VARY, asks_for, hello, post_head, reply, request, statuses,
+  },
 };
 
 const EXPECT: &str = "Expect: 100-continue";
@@ -69,7 +71,7 @@ fn a_get_is_not_invited() {
       harness.answer("slow", TestValue::Text("done".to_owned()));
       assert_eq!(harness.transport(), TransportState::Lingering);
     },
-    &reply("200 OK", &[J, &length, VARY, CLOSE], body),
+    &reply("200 OK", &[GET_J, &length, VARY, CLOSE], body),
   );
 }
 

@@ -11,7 +11,8 @@ use crate::{
   forms,
   harness::{Ack, Harness, Seen, assert_output, check, every_split, ticks, who, who_until},
   reply::{
-    CLOSE, G, J, JSON, VARY, asks_for, hello, one_error, post_hello, reply, request, statuses,
+    CLOSE, G, GET_J, J, JSON, VARY, asks_for, hello, one_error, post_hello, reply, request,
+    statuses,
   },
 };
 
@@ -170,7 +171,7 @@ fn a_query_and_a_mutation_stream_one_result() {
 fn assert_no_mutation(output: &str) {
   let body = r#"{"errors":[{"message":"Cannot perform mutations over GET"}]}"#;
   let length = format!("Content-Length: {}", body.len());
-  let fields = ["Allow: POST", J, &length, VARY];
+  let fields = ["Allow: POST", GET_J, &length, VARY];
   assert_eq!(output, reply("405 Method Not Allowed", &fields, body));
 }
 
