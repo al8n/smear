@@ -16,6 +16,7 @@ use crate::{
   App, Connection, EndReason, Instant, RequestHead, Ticket,
   binding::{BoundHandle, Pending, Prepared, Term},
   connection::{
+    outlive::Spared,
     phase::{Opened, Phase},
     waits::Bound,
   },
@@ -90,8 +91,12 @@ impl Drain {
     self.ticket
   }
 
-  pub(crate) const fn bound(&self) -> Option<Bound> {
-    self.bound
+  /// The time its mutations have. `None` where the grace of a shutdown is what says that.
+  pub(crate) fn spared(&self) -> Option<Spared> {
+    self.bound.map(|until| Spared {
+      until,
+      why: self.why,
+    })
   }
 }
 

@@ -1,10 +1,14 @@
 //! How a socket ends. [`Connection::close`] is the only way this side closes one.
 
+use std::vec::Vec;
+
 use ::fulmar::proto::websocket::{connection::Closed, frame::CloseCode};
 
 use crate::{
-  App, Connection, EndReason, Event, TransportState, connection::phase::Phase, http::op::unopened,
-  ws::socket::SocketStage,
+  App, Connection, EndReason, Event, TransportState,
+  connection::phase::Phase,
+  http::op::unopened,
+  ws::socket::{Drain, SocketStage},
 };
 
 /// The longest reason a Close can carry: a control frame has 125 octets, and the code takes two.
@@ -47,7 +51,7 @@ fn cut_reason(reason: &str) -> &str {
 
 impl<A: App> Connection<A> {
   /// Closes the socket with `code`, if the connection is one that is not closing yet. What still
-  /// runs on it ends as `why`.
+  /// runs on it ends as `why`, but for a mutation that has begun.
   pub(crate) fn close(&mut self, code: Code, why: EndReason) {
     self.close_with(code.number, code.reason, why);
   }
@@ -74,20 +78,30 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// Ends all that runs on the socket as `why`, and reports `number`, the first code it closed
-  /// with. Answers whether there was a socket that had not ended.
+  /// Ends what runs on the socket as `why`, and reports `number`, the first code it closed with.
+  /// A mutation that has begun outlives the socket. Answers whether there was a socket that had not
+  /// ended.
   pub(crate) fn end_socket(&mut self, number: u16, why: EndReason) -> bool {
+    let fresh = self.spare(why);
     let Some(socket) = self.phase.socket_mut() else {
       return false;
     };
+    // The time a drain gave them stands, though their client is gone before that is over.
+    let spared = socket.drain().and_then(Drain::spared).unwrap_or(fresh);
     let Some(ops) = socket.begin_closing() else {
       return false;
     };
+    let mut outliving = Vec::new();
     for (op, record) in ops {
+      if record.is_begun_mutation() {
+        outliving.push(op);
+        continue;
+      }
       let had_opened = self.end_op(op, why, unopened(why));
       self.expects(had_opened == matches!(record.stage, SocketStage::Running(_)));
     }
     self.events.push_back(Event::WsClosed { code: number });
+    self.outlive(outliving, spared);
     true
   }
 

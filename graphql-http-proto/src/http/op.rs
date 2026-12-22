@@ -9,9 +9,10 @@ use graphql_proto::{
 };
 
 use crate::{
-  Action, App, Connection, DropReason, EndReason, Event, Handler, LimitKind, RequestContext,
-  StaleKind, WriteLeaf,
+  Action, App, Connection, Denial, DropReason, EndReason, Event, Handler, LimitKind,
+  RequestContext, StaleKind, WriteLeaf,
   binding::{OpenRefused, PrepareRefused, Transport},
+  connection::waits::Bound,
   http::{
     credential::Cause,
     decode::NotWellFormed,
@@ -198,7 +199,7 @@ impl<A: App> Connection<A> {
 
   /// Answers with the results that are ready, while there is room for one.
   pub(crate) fn take_outputs(&mut self) {
-    while self.is_reading() && self.tx.under_high_water() {
+    while self.takes_outputs() {
       let Some(Offered { op, output }) = self.next_output() else {
         return;
       };
@@ -211,6 +212,12 @@ impl<A: App> Connection<A> {
       };
       if let Some(why) = why {
         self.notes.push(Note { op, why });
+      }
+      if self.outlives(op) {
+        if why.is_some() {
+          self.forget_outliving(op);
+        }
+        continue;
       }
       if self.phase.socket().is_some() {
         self.say_output(op, output);
@@ -235,6 +242,7 @@ impl<A: App> Connection<A> {
   /// Takes one output from the session, if one is ready, and writes its result into the scratch.
   fn next_output(&mut self) -> Option<Offered> {
     let phase = &self.phase;
+    let outliving = self.outliving.as_ref();
     let mut offered = None;
     let scratch = &mut self.scratch;
     self.ops.poll_output(
@@ -242,6 +250,10 @@ impl<A: App> Connection<A> {
         let opened = phase.opened(op);
         let id = opened.and_then(|opened| opened.id);
         let output = match output {
+          // Nobody reads this one, so it is not written, and no limit is hit over it.
+          Output::Next(_) if outliving.is_some_and(|outliving| outliving.has(op)) => {
+            Offer::Next(Written::Whole)
+          }
           Output::Next(next) => Offer::Next(scratch.fill_in(id.map(Message::Next), |out| {
             write_response_with(out, next.response(), next.source(), |value, json| {
               next.space().write_leaf(value, json)
@@ -349,8 +361,9 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// Leaves the stage of the exchange in flight, and is the only way out of one. Its operation ends
-  /// as `why`, its question is closed, what it downloads is released, and its principal goes.
+  /// Leaves the stage of the exchange in flight. Its operation ends as `why`, its question is
+  /// closed, what it downloads is released, and its principal goes. No other place does any of
+  /// that, and [`leave_sparing`](Self::leave_sparing) is the only other way out of a stage.
   ///
   /// A download reports here that its exchange is done, whether it ended or was cut, since its head
   /// went out long before.
@@ -384,6 +397,58 @@ impl<A: App> Connection<A> {
         }
       }
       Stage::Upgrading { .. } | Stage::Asked { .. } | Stage::Reading { .. } | Stage::Answered => {}
+    }
+  }
+
+  /// Leaves the stage of an exchange whose client is gone: a mutation that has begun outlives it,
+  /// and anything else ends as `why`, as [`leave`](Self::leave) has it.
+  pub(crate) fn leave_sparing(&mut self, why: EndReason) {
+    let fresh = self.spare(why);
+    let mutation = self.phase.exchange_mut().and_then(|exchange| {
+      let op = exchange.mutation()?;
+      // The exchange's share of the principal goes with its stage.
+      exchange.take_stage();
+      Some((op, exchange.spared))
+    });
+    let Some((op, given)) = mutation else {
+      self.leave(why);
+      return;
+    };
+    // The time it was given stands, though its client is gone before that is over.
+    self.outlive(std::vec![op], given.unwrap_or(fresh));
+  }
+
+  /// Gives the operation of the request in flight its time, if it has none yet. Only a revocation
+  /// changes what it ends as, and nothing changes when.
+  ///
+  /// Having a time spares nothing. Whether the end of its credential does is
+  /// [`credential_ended`](Self::credential_ended)'s to say.
+  pub(crate) fn spare_exchange(&mut self, why: EndReason) {
+    let fresh = self.spare(why);
+    let Some(exchange) = self.phase.exchange_mut() else {
+      return;
+    };
+    if let Some(spared) = &mut exchange.spared {
+      if why == EndReason::Revoked {
+        spared.why = why;
+      }
+      return;
+    }
+    exchange.spared = Some(fresh);
+    if fresh.until == Bound::AtOnce {
+      self.end_request(why);
+    }
+  }
+
+  /// Ends the request in flight, whose operation may not run on. A client whose principal was
+  /// withdrawn is told so. Any other is told that nobody knows how far the operation got.
+  pub(crate) fn end_request(&mut self, why: EndReason) {
+    if self.is_streaming() {
+      self.end_stream(why);
+    } else if why == EndReason::Revoked {
+      self.deny(&Denial::Forbidden, why, true);
+    } else {
+      self.deliver(Outcome::Unanswerable, &[], why);
     }
   }
 
@@ -453,7 +518,7 @@ impl<A: App> Connection<A> {
 
   /// Raises an event for an answer to `op`, unless that operation runs.
   pub(crate) fn check_running(&mut self, op: OpId) {
-    if self.phase.opened(op).is_none() {
+    if self.phase.opened(op).is_none() && !self.outlives(op) {
       self.events.push_back(Event::Stale {
         what: StaleKind::Operation,
       });

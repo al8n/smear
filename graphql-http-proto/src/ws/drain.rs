@@ -5,7 +5,7 @@
 //! mutation that has begun runs to its result, and its result is written out before the Close is
 //! queued.
 
-use std::{boxed::Box, vec::Vec};
+use core::mem;
 
 use crate::{
   App, Connection, EndReason, TransportState,
@@ -87,19 +87,24 @@ impl<A: App> Connection<A> {
   /// Ends a drain that had its time. A client that still listens is told of each mutation that is
   /// cut, where there is room for it. The Close waits for no room: the client may not be reading.
   pub(crate) fn end_drain(&mut self) {
-    let Some(socket) = self.phase.socket() else {
+    let Some(socket) = self.phase.socket_mut() else {
       return;
     };
-    let told: Vec<Box<str>> = socket
-      .mutations()
-      .filter(|record| !record.silent)
-      .map(|record| record.id.clone())
-      .collect();
-    for id in told {
+    let Some(&Drain { why, .. }) = socket.drain() else {
+      return;
+    };
+    // Every other operation ended when the drain began. These end before the socket does, which
+    // would spare them past their time.
+    let cut = mem::take(&mut socket.ops);
+    for op in cut.keys() {
+      let had_opened = self.end_op(*op, why, unopened(why));
+      self.expects(had_opened);
+    }
+    for record in cut.into_values().filter(|record| !record.silent) {
       if !self.tx.under_high_water() {
         break;
       }
-      self.say(&mut encode::error(&id, CUT), None);
+      self.say(&mut encode::error(&record.id, CUT), None);
     }
     self.close_drained();
   }

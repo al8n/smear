@@ -14,7 +14,7 @@ use graphql_proto::session::{OpId, OperationKind};
 use crate::{
   App, ExchangeId, RequestHead,
   binding::{BoundHandle, Pending, Prepared},
-  connection::waits::Bound,
+  connection::outlive::Spared,
   http::{decide::Asks, download::Download, status::ReplyHead},
 };
 
@@ -108,8 +108,8 @@ pub(crate) struct Running {
 }
 
 impl Running {
-  /// Whether this is a mutation, which is spared when its principal's credential ends: it has
-  /// begun, so ending it would leave half of its writes behind.
+  /// Whether this is a mutation, which is spared when its principal's credential ends and when its
+  /// client goes: it has begun, so ending it would leave half of its writes behind.
   pub(crate) const fn begun_mutation(&self) -> bool {
     matches!(self.kind, OperationKind::Mutation)
   }
@@ -133,8 +133,9 @@ pub(crate) struct Exchange<A: App> {
   /// Nobody asks any more whether the principal's credential has expired: it has, and its mutation
   /// runs on, or it is for a download, which an expiry does not end.
   pub(crate) outlives_expiry: bool,
-  /// How long the mutation may still run, once its principal was revoked.
-  pub(crate) drain: Option<Bound>,
+  /// The time its operation still has, once it was given one. It says nothing any more once that
+  /// operation has ended.
+  pub(crate) spared: Option<Spared>,
   /// The final response was queued, or at least its head.
   pub(crate) answered: bool,
   /// The final response is an event stream, and has not ended.
@@ -170,7 +171,7 @@ impl<A: App> Exchange<A> {
       body: BodySide::Held,
       stage: Stage::Answered,
       outlives_expiry: false,
-      drain: None,
+      spared: None,
       answered: false,
       streams: false,
       reply,
@@ -226,12 +227,10 @@ impl<A: App> Exchange<A> {
     }
   }
 
-  /// Whether its operation is a mutation that has begun.
-  pub(crate) const fn is_spared(&self) -> bool {
-    match self.run() {
-      Some(run) => run.begun_mutation(),
-      None => false,
-    }
+  /// Its operation, if that is a mutation that has begun.
+  pub(crate) fn mutation(&self) -> Option<OpId> {
+    let run = self.run().filter(|run| run.begun_mutation())?;
+    Some(run.op)
   }
 
   /// The principal the request runs under, while the exchange holds it.

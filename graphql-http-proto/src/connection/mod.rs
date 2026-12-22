@@ -21,6 +21,7 @@ use crate::{
   binding::{AuthRefused, Ops, authenticated},
   connection::{
     input::InputBuffer,
+    outlive::Outliving,
     phase::Phase,
     timers::{Clock, Timers},
     transmit::{Advance, TxQueue},
@@ -41,6 +42,8 @@ pub(crate) mod input;
 ))]
 mod invariants;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub(crate) mod outlive;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub(crate) mod phase;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub(crate) mod timers;
@@ -53,6 +56,9 @@ pub(crate) mod waits;
 pub use transmit::{Splice, Transmit};
 
 /// The transport's close level, polled by the driver after every call.
+///
+/// It speaks of the transport alone. A mutation can still run when that is over: the connection's
+/// `is_finished` says when nothing does.
 ///
 /// It only moves forward, in the order the variants stand in. [`Closed`](Self::Closed) and
 /// [`Abort`](Self::Abort) are two ends of one rank.
@@ -67,7 +73,7 @@ pub enum TransportState {
   Lingering,
   /// Write out the transmit queue, then close the transport cleanly.
   CloseAfterFlush,
-  /// The connection is finished; close the transport without writing further bytes.
+  /// The transport is over. Close it without writing further octets.
   Closed,
   /// A close-delimited body ended mid-stream; drop the transport abortively (TCP reset, and under
   /// TLS without `close_notify`) so the client does not read a truncated body as complete.
@@ -100,7 +106,8 @@ impl TransportState {
 /// 3. follow [`transport`](Self::transport);
 /// 4. read into [`read_buffer`](Self::read_buffer) when it lends one, and report it with
 ///    [`handle_read`](Self::handle_read), or with [`handle_eof`](Self::handle_eof) at the end;
-/// 5. call [`handle_timeout`](Self::handle_timeout) when [`poll_timeout`](Self::poll_timeout) says.
+/// 5. call [`handle_timeout`](Self::handle_timeout) when [`poll_timeout`](Self::poll_timeout) says;
+/// 6. drop the connection once [`is_finished`](Self::is_finished) says so.
 ///
 /// A report that cannot be true, such as more octets than were lent, is a defect of the driver. It
 /// is refused, changes nothing and raises [`Event::Stale`] with [`StaleKind::Contract`]. With the
@@ -122,6 +129,14 @@ impl TransportState {
 ///
 /// An answer that comes too late is ignored, and raises [`Event::Stale`]. A [`ResolveToken`] or an
 /// [`OpId`] of another connection panics, in every build.
+///
+/// # When the transport is over first
+///
+/// At [`TransportState::Closed`] and [`TransportState::Abort`], and once everything is written at
+/// [`TransportState::CloseAfterFlush`], the driver closes its socket at once. A mutation that has
+/// begun can still run then, and [`is_finished`](Self::is_finished) is false for as long. Until it
+/// is true the driver goes on with everything but the transport: steps 1 and 5, the application's
+/// answers, [`handle_revoke`](Self::handle_revoke) and [`shutdown`](Self::shutdown).
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 pub struct Connection<A: App> {
   pub(crate) options: Arc<Options>,
@@ -142,6 +157,8 @@ pub struct Connection<A: App> {
   /// When a shutdown ends whatever still runs.
   closes_at: Option<Instant>,
   pub(crate) phase: Phase<A>,
+  /// The mutations whose client is gone. What they were part of has ended.
+  pub(crate) outliving: Option<Outliving>,
   pub(crate) ops: Ops<A>,
   /// Why each operation ended whose end the session has not said yet. Empty between two calls.
   pub(crate) notes: Vec<Note>,
@@ -184,6 +201,7 @@ impl<A: App> Connection<A> {
       level: TransportState::Open,
       closes_at: None,
       phase: Phase::Http(Http::new(protos.h1())),
+      outliving: None,
       protos,
       ops,
       notes: Vec::new(),
@@ -331,7 +349,8 @@ impl<A: App> Connection<A> {
   /// the mutations that have begun on it are finished, and everything else on it ends.
   ///
   /// `grace` after `now` the connection is closed whatever still runs, and with a zero `grace` at
-  /// once. A second call may bring that nearer and never puts it off.
+  /// once. A mutation that outlives its client ends then too. A second call may bring that nearer
+  /// and never puts it off.
   pub fn shutdown(&mut self, now: Now, grace: Duration) {
     self.turn(now, |connection| {
       connection.raise(TransportState::Draining);
@@ -340,7 +359,7 @@ impl<A: App> Connection<A> {
       }
       connection.drain(Code::GOING_AWAY, EndReason::Closed);
       match Bound::after(grace, connection.clock.mono()) {
-        Bound::AtOnce => connection.cut(),
+        Bound::AtOnce => connection.stop(),
         Bound::At(at) => {
           let nearest = connection.closes_at.map_or(at, |earlier| earlier.min(at));
           connection.closes_at = Some(nearest);
@@ -350,10 +369,12 @@ impl<A: App> Connection<A> {
     });
   }
 
-  /// Reports that the transport failed. Everything that runs ends, and nothing more is written.
+  /// Reports that the transport failed. Nothing more is read or written, and what runs ends, but
+  /// for a mutation that has begun: it outlives its client, as [`is_finished`](Self::is_finished)
+  /// says.
   ///
-  /// It is the last call that reports something. What the driver still has to do comes from
-  /// [`poll_action`](Self::poll_action).
+  /// It is the last report of the transport. The application's answers and the time are reported
+  /// for as long as something runs.
   pub fn handle_reset(&mut self, now: Now) {
     self.turn(now, |connection| connection.cut_as(EndReason::Reset));
   }
@@ -364,12 +385,11 @@ impl<A: App> Connection<A> {
   /// Returns how many fields it lent. When that is `budget` there may be more.
   pub fn poll_resolve<H: Handler<A>>(&mut self, now: Now, handler: &mut H, budget: usize) -> usize {
     self.turn(now, |_| {});
-    let mut lent = 0;
     if self.is_reading() {
       self.open_ready(handler);
-      lent = self.ops.poll_resolve(handler, budget);
-      self.take_outputs();
     }
+    let lent = self.ops.poll_resolve(handler, budget);
+    self.take_outputs();
     self.settle();
     lent
   }
@@ -378,7 +398,12 @@ impl<A: App> Connection<A> {
   /// `handle_*` call can change that.
   pub fn wants_poll(&self) -> bool {
     let answers = self.has_ready_operation() || self.ops.has_ready_output();
-    self.is_reading() && (self.ops.has_ready_work() || (self.tx.under_high_water() && answers))
+    self.ops.has_ready_work() || (self.takes_outputs() && answers)
+  }
+
+  /// Whether an output can be taken: there is room for what it says, or nobody hears of it.
+  pub(crate) fn takes_outputs(&self) -> bool {
+    self.outliving.is_some() || (self.is_reading() && self.tx.under_high_water())
   }
 
   /// Takes the value of a field that the handler deferred.
@@ -497,10 +522,11 @@ impl<A: App> Connection<A> {
 
   /// What to do with the transport.
   ///
-  /// The connection is finished at [`Closed`](TransportState::Closed) and
+  /// The transport is over at [`Closed`](TransportState::Closed) and
   /// [`Abort`](TransportState::Abort), and at
   /// [`CloseAfterFlush`](TransportState::CloseAfterFlush) once [`transmit`](Self::transmit) is
-  /// empty.
+  /// empty. The connection can still have something to do then: see
+  /// [`is_finished`](Self::is_finished).
   pub fn transport(&self) -> TransportState {
     self.level
   }
@@ -510,8 +536,28 @@ impl<A: App> Connection<A> {
     matches!(self.level, TransportState::Open | TransportState::Draining)
   }
 
+  /// Whether the connection is over: its transport is, and nothing runs any more. A driver keeps
+  /// the connection until then, and takes what [`poll_action`](Self::poll_action) and
+  /// [`poll_event`](Self::poll_event) still hold before it drops it.
+  ///
+  /// The transport can be over first. A mutation that has begun runs to its result although its
+  /// client is gone: its root fields run one after another, and one that is cut leaves half of its
+  /// writes behind. It has `drain_timeout` for that, or what is left of a shutdown's grace.
+  ///
+  /// No event says that a mutation outlives its client. A driver sees it here: the
+  /// [`transport`](Self::transport) is over, and this is still false. The mutation's
+  /// [`Action::OpEnded`] then says how it ended, in the words of one whose client is there.
+  ///
+  /// Dropped earlier, a connection ends what runs where it stands, and says nothing of it. A driver
+  /// that cannot wait calls [`shutdown`](Self::shutdown) with a zero `grace` first, and every
+  /// operation ends in that call.
+  #[must_use]
+  pub fn is_finished(&self) -> bool {
+    self.is_closed() && self.outliving.is_none()
+  }
+
   /// Whether nothing more is read or written.
-  pub(crate) fn is_finished(&self) -> bool {
+  fn is_closed(&self) -> bool {
     match self.level {
       TransportState::Closed | TransportState::Abort => true,
       TransportState::CloseAfterFlush => self.tx.is_empty(),
@@ -533,12 +579,21 @@ impl<A: App> Connection<A> {
     }
   }
 
-  /// Ends the connection and writes nothing more. An operation that runs ends with it.
+  /// Ends the transport and writes nothing more. An operation that runs ends with it, but for a
+  /// mutation that has begun.
   pub(crate) fn cut(&mut self) {
     self.cut_as(EndReason::Closed);
   }
 
-  /// Cuts the connection, whose operations end as `why`.
+  /// Ends the transport, and with it everything that runs. A shutdown alone calls this, when its
+  /// grace is over: what is spared past that would end with the process.
+  fn stop(&mut self) {
+    self.cut();
+    self.end_outliving(EndReason::Closed);
+  }
+
+  /// Cuts the connection. A mutation that has begun outlives it, and anything else that runs ends
+  /// as `why`.
   ///
   /// A client can tell from the framing that its response was cut, unless the response ends with
   /// the connection. Then the transport itself has to say so, by a reset.
@@ -548,10 +603,11 @@ impl<A: App> Connection<A> {
       .phase
       .http()
       .is_some_and(|http| http.would_pass_for_whole(written));
-    self.leave(why);
+    self.leave_sparing(why);
     self.cut_socket(why);
     self.tx.clear();
-    self.input.clear();
+    // Nothing is read again, and a mutation can keep the connection for a while. So its octets go.
+    self.input = InputBuffer::new(self.options.input_buffer_max());
     self.end_http();
     self.raise(if passes_for_whole {
       TransportState::Abort

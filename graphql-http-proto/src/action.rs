@@ -21,7 +21,7 @@ use crate::{App, ExchangeId, PartId, RequestHead, Ticket, UploadId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EndReason {
-  /// The operation completed normally.
+  /// The operation completed normally, whether or not its client was still there to hear it.
   Complete,
   /// The client cancelled the operation.
   Cancelled,

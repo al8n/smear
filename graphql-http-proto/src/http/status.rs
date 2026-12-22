@@ -158,7 +158,8 @@ pub(crate) enum Outcome {
   Result,
   /// The request is a mutation, and a GET is safe (RFC 9110 §9.2.1).
   MutationOverGet,
-  /// The server cannot answer: its result is too long or cannot be written, or it is misconfigured.
+  /// The server cannot answer: its result is too long or cannot be written, its operation had its
+  /// time, or it is misconfigured.
   Unanswerable,
 }
 

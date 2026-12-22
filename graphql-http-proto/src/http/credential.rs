@@ -3,7 +3,6 @@
 use crate::{
   App, Connection, Denial, EndReason, Event, StaleKind, Ticket,
   binding::{BoundHandle, Term},
-  connection::waits::Bound,
   http::exchange::Stage,
   ws::{close::Code, socket::Drain},
 };
@@ -149,49 +148,8 @@ impl<A: App> Connection<A> {
         let denial = Denial::Unauthenticated(expiry.challenge.clone());
         self.deny(&denial, EndReason::Expired, true);
       }
-      (Cause::Revoked, false) => self.forbid(),
-      (Cause::Revoked, true) => {
-        // A second revocation does not start the time anew.
-        if exchange.drain.is_some() {
-          return;
-        }
-        let drain = Bound::after(self.options.drain_timeout(), self.clock.mono());
-        exchange.drain = Some(drain);
-        if drain == Bound::AtOnce {
-          self.drained();
-        }
-      }
-    }
-  }
-
-  /// How long the mutations that were spared may still run, if any was.
-  pub(crate) fn draining(&self) -> Option<Bound> {
-    match self.phase.socket() {
-      Some(socket) => socket.drain()?.bound(),
-      None => {
-        let exchange = self.phase.exchange();
-        exchange
-          .filter(|exchange| exchange.bound().is_some())?
-          .drain
-      }
-    }
-  }
-
-  /// Ends what was spared when the principal went, and had its time.
-  pub(crate) fn drained(&mut self) {
-    if self.phase.socket().is_some() {
-      self.end_drain();
-    } else {
-      self.forbid();
-    }
-  }
-
-  /// Ends the request in flight, whose principal was withdrawn.
-  fn forbid(&mut self) {
-    if self.is_streaming() {
-      self.end_stream(EndReason::Revoked);
-    } else {
-      self.deny(&Denial::Forbidden, EndReason::Revoked, true);
+      (Cause::Revoked, false) => self.end_request(EndReason::Revoked),
+      (Cause::Revoked, true) => self.spare_exchange(EndReason::Revoked),
     }
   }
 

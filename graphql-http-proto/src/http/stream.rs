@@ -205,7 +205,7 @@ impl<A: App> Connection<A> {
     let runs_on = self
       .phase
       .exchange()
-      .is_none_or(|exchange| !exchange.streams || exchange.is_spared());
+      .is_none_or(|exchange| !exchange.streams || exchange.mutation().is_some());
     if runs_on {
       return;
     }

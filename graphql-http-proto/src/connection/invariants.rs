@@ -1,9 +1,9 @@
 //! What must be true of a connection after every call, checked under `assert-contracts`.
 
-use super::{Connection, TransportState};
+use super::{Connection, TransportState, outlive::Outliving};
 use crate::{
   App,
-  http::{Hold, Http, Rest},
+  http::{Hold, Http, Rest, exchange::Stage},
   ws::socket::Socket,
 };
 
@@ -80,6 +80,7 @@ impl<A: App> Connection<A> {
     if let Some(socket) = self.phase.socket() {
       self.assert_socket(socket);
     }
+    self.assert_operations();
     let most = u64::from(self.options.transmit_high_water().get())
       .saturating_add(INVITATION)
       .saturating_add(LAST_CHUNK)
@@ -120,8 +121,37 @@ impl<A: App> Connection<A> {
     );
   }
 
-  /// Checks that a socket has read what it could, holds no more than it may of what it could not,
-  /// and has a record of each operation the session has.
+  /// Checks that each operation the session has stands in one record, and that a connection that is
+  /// finished has nothing left.
+  fn assert_operations(&self) {
+    let of_the_exchange = self.phase.exchange().is_some_and(|exchange| {
+      matches!(exchange.stage, Stage::Ready { .. } | Stage::Running { .. })
+    });
+    let of_the_socket = self.phase.socket().map_or(0, Socket::operations);
+    let outliving = self.outliving.as_ref().map_or(0, Outliving::count);
+    let records = usize::from(of_the_exchange)
+      .saturating_add(of_the_socket)
+      .saturating_add(outliving);
+    assert!(
+      u32::try_from(records) == Ok(self.ops.live()),
+      "the connection's records and the session's operations differ"
+    );
+    assert!(
+      outliving == 0 || outliving == records,
+      "something runs beside what outlives its client"
+    );
+    assert!(
+      !self.is_finished() || records == 0,
+      "a connection that is finished still has an operation"
+    );
+    assert!(
+      !self.is_finished() || self.poll_timeout().is_none(),
+      "a connection that is finished still waits for something"
+    );
+  }
+
+  /// Checks that a socket has read what it could, and holds no more than it may of what it could
+  /// not.
   fn assert_socket(&self, socket: &Socket<A>) {
     let unread = socket.unread();
     let has_room = self.is_reading() && self.tx.under_high_water();
@@ -142,10 +172,6 @@ impl<A: App> Connection<A> {
     assert!(
       held <= most,
       "{held} octets of messages wait, more than one slice and one message"
-    );
-    assert!(
-      u32::try_from(socket.operations()) == Ok(self.ops.live()),
-      "the socket's records and the session's operations differ"
     );
     let now = self.clock.mono();
     assert!(

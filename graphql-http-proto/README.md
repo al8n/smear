@@ -21,6 +21,9 @@ has begun runs on, and its client hears nothing more of it. When the principal i
 credential expires and when the server shuts down, the socket closes. A mutation that has begun is
 finished first, for a bounded time, and nothing else is.
 
+A mutation that has begun also runs on when its client goes, over HTTP and over a WebSocket alike,
+for a bounded time. The transport does not wait for it. Everything else ends with its client.
+
 Under a path prefix of its own it serves files, whole or one range of one, with the preconditions of
 RFC 9110. The application opens each target under the principal that asked for it. The octets come
 through the machine piece by piece, or the driver puts them into the transport itself. A client can

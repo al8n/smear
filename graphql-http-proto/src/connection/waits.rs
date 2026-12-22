@@ -39,8 +39,10 @@ impl Bound {
 /// What the connection does when a timer runs out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum End {
-  /// The time is up: write nothing more, and close.
+  /// The time is up: write nothing more, and close. A mutation that has begun outlives it.
   Cut,
+  /// The grace of a shutdown is over: do the same, and end everything that runs.
+  Stop,
   /// The client had its time for the content of a request: answer that, or cut a connection that
   /// has answered already.
   TimeOut,
@@ -56,7 +58,7 @@ pub(super) enum End {
   Close,
   /// The principal's credential has expired.
   Expired,
-  /// The mutations that were spared when the principal went had their time.
+  /// What was spared when its principal or its client went had its time.
   Drained,
 }
 
@@ -132,17 +134,15 @@ impl<A: App> Connection<A> {
         .expiring()
         .and_then(Term::deadline)
         .map(|at| Row::until(at, End::Expired)),
-      Timer::Drain => match self.draining()? {
+      Timer::Drain => match self.spared()?.until {
         Bound::At(at) => Some(Row::until(at, End::Drained)),
         Bound::AtOnce | Bound::Never => None,
       },
       Timer::ShutdownGrace => self
         .closes_at
         .filter(|_| !self.is_finished())
-        .map(|at| Row::until(at, End::Cut)),
-      // Written to a client that has closed its socket it would draw a reset, which would cut the
-      // one thing that still runs then, a mutation.
-      Timer::SseKeepalive => (self.is_streaming() && !self.eof && self.tx.is_empty())
+        .map(|at| Row::until(at, End::Stop)),
+      Timer::SseKeepalive => (self.is_streaming() && self.tx.is_empty())
         .then(|| Row::since(options.sse_keepalive(), self.tx.queued(), End::KeepAlive)),
       Timer::Init => {
         let waits = self.is_reading() && self.phase.socket().is_some_and(Socket::awaits_init);
@@ -170,6 +170,7 @@ impl<A: App> Connection<A> {
     };
     match row.end {
       End::Cut => self.cut(),
+      End::Stop => self.stop(),
       End::TimeOut => self.time_out(),
       End::RequestWindow => {
         if self.lags(timer, self.read, self.options.min_request_rate()) {
