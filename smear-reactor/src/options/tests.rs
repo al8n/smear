@@ -1,4 +1,8 @@
-use core::{num::NonZeroU32, time::Duration};
+use core::{
+  num::{NonZeroU32, NonZeroU64},
+  time::Duration,
+};
+use std::path::PathBuf;
 
 use super::{Options, OptionsError, nz};
 
@@ -48,6 +52,26 @@ fn a_refused_client_has_the_refusing_timeout() {
     .with_write_stall_timeout(second)
     .with_rate_window(second);
   assert_eq!(*resolved.refusing, refusing);
+}
+
+#[test]
+fn the_shares_are_checked() {
+  let some = |octets| NonZeroU64::new(octets).unwrap();
+  let machine = graphql_http_proto::Options::new().with_upload_total_max(100);
+  let options = Options::new().with_machine(machine);
+  let above = options.clone().with_spool_total(some(199));
+  let above = above.with_spool_share(some(200)).resolve();
+  assert_eq!(above, Err(OptionsError::ShareAboveTotal));
+  let below = options.clone().with_spool_share(some(99)).resolve();
+  assert_eq!(below, Err(OptionsError::ShareBelowRequest));
+  let place = PathBuf::from("here");
+  let fits = options
+    .with_spool_total(some(200))
+    .with_spool_share(some(100))
+    .with_spool_dir(place.clone());
+  let spool = fits.resolve().unwrap().spool;
+  assert_eq!((spool.total, spool.share), (200, 100));
+  assert_eq!(spool.parent, place);
 }
 
 #[test]

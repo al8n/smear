@@ -1,16 +1,29 @@
 //! What a server is configured with: [`Options`], and [`Resolved`], which is that once checked.
 
-use core::{fmt, num::NonZeroU32, time::Duration};
-use std::sync::Arc;
+use core::{
+  fmt,
+  num::{NonZeroU32, NonZeroU64},
+  time::Duration,
+};
+use std::{env, path::PathBuf, sync::Arc};
+
+use crate::spool::SpoolOptions;
 
 const fn nz(value: u32) -> NonZeroU32 {
   NonZeroU32::MIN.saturating_add(value.saturating_sub(1))
+}
+
+/// `value`, or 1 where that is 0.
+const fn nz64(value: u64) -> NonZeroU64 {
+  NonZeroU64::MIN.saturating_add(value.saturating_sub(1))
 }
 
 const DEFAULT_MAX_CONNECTIONS: NonZeroU32 = nz(10_000);
 const DEFAULT_MAX_CONNECTIONS_PER_ADDRESS: NonZeroU32 = nz(256);
 const DEFAULT_MAX_REFUSING: NonZeroU32 = nz(64);
 const DEFAULT_REFUSING_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_SPOOL_TOTAL: NonZeroU64 = nz64(17_179_869_184);
+const DEFAULT_SPOOL_SHARE: NonZeroU64 = nz64(4_294_967_296);
 
 /// The options of a server.
 ///
@@ -24,6 +37,9 @@ pub struct Options {
   max_connections_per_address: NonZeroU32,
   max_refusing: NonZeroU32,
   refusing_timeout: Duration,
+  spool_total: NonZeroU64,
+  spool_share: NonZeroU64,
+  spool_dir: PathBuf,
 }
 
 impl Default for Options {
@@ -41,6 +57,9 @@ impl Options {
       max_connections_per_address: DEFAULT_MAX_CONNECTIONS_PER_ADDRESS,
       max_refusing: DEFAULT_MAX_REFUSING,
       refusing_timeout: DEFAULT_REFUSING_TIMEOUT,
+      spool_total: DEFAULT_SPOOL_TOTAL,
+      spool_share: DEFAULT_SPOOL_SHARE,
+      spool_dir: env::temp_dir(),
     }
   }
 
@@ -86,6 +105,31 @@ impl Options {
     self
   }
 
+  /// Sets how many octets of uploads may be on disk at once, of every client (default 16 GiB).
+  #[must_use]
+  pub const fn with_spool_total(mut self, octets: NonZeroU64) -> Self {
+    self.spool_total = octets;
+    self
+  }
+
+  /// Sets how many of them may be of principals with one
+  /// [`share_key`](graphql_http_proto::Principal::share_key) (default 4 GiB). It may not be above
+  /// the total, nor below what one request may bring, the machine's `upload_total_max`.
+  #[must_use]
+  pub const fn with_spool_share(mut self, octets: NonZeroU64) -> Self {
+    self.spool_share = octets;
+    self
+  }
+
+  /// Sets where a server makes its own directory for uploads (default the system's temporary
+  /// directory). Whoever else may write there may not be able to rename what is not theirs, as in
+  /// `/tmp`.
+  #[must_use]
+  pub fn with_spool_dir(mut self, directory: PathBuf) -> Self {
+    self.spool_dir = directory;
+    self
+  }
+
   /// Checks the options together.
   ///
   /// # Errors
@@ -98,9 +142,18 @@ impl Options {
       max_connections_per_address,
       max_refusing,
       refusing_timeout,
+      spool_total,
+      spool_share,
+      spool_dir,
     } = self;
     if refusing_timeout.is_zero() {
       return Err(OptionsError::NoRefusingTimeout);
+    }
+    if spool_share > spool_total {
+      return Err(OptionsError::ShareAboveTotal);
+    }
+    if spool_share.get() < machine.upload_total_max() {
+      return Err(OptionsError::ShareBelowRequest);
     }
     // A connection that is refused runs the whole table of timers. It waits for its first octet on
     // the idle timer and lingers behind its 503, and only the window of the minimum rate ends a
@@ -118,6 +171,11 @@ impl Options {
       max_connections,
       max_connections_per_address,
       max_refusing,
+      spool: SpoolOptions {
+        total: spool_total.get(),
+        share: spool_share.get(),
+        parent: spool_dir,
+      },
     })
   }
 }
@@ -132,6 +190,7 @@ pub struct Resolved {
   pub(crate) max_connections: NonZeroU32,
   pub(crate) max_connections_per_address: NonZeroU32,
   pub(crate) max_refusing: NonZeroU32,
+  pub(crate) spool: SpoolOptions,
 }
 
 /// Why [`Options`] were refused.
@@ -141,12 +200,19 @@ pub enum OptionsError {
   /// `refusing_timeout` is zero, which the machine reads as no limit: a refused client would hold
   /// its place for ever.
   NoRefusingTimeout,
+  /// `spool_share` is above `spool_total`, so one principal could take all of it.
+  ShareAboveTotal,
+  /// `spool_share` is below the machine's `upload_total_max`: a request that is allowed could never
+  /// be stored.
+  ShareBelowRequest,
 }
 
 impl fmt::Display for OptionsError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(match self {
       Self::NoRefusingTimeout => "`refusing_timeout` is zero, and a refused client needs a limit",
+      Self::ShareAboveTotal => "`spool_share` is above `spool_total`",
+      Self::ShareBelowRequest => "`spool_share` is below the `upload_total_max` of one request",
     })
   }
 }
