@@ -21,7 +21,7 @@ use graphql_proto::{
 };
 
 use crate::{
-  Answer, AsyncHandler, ConnectionId, ServerEvent, SourceAnswer, SourceStream,
+  Answer, AsyncHandler, AuthRequest, ConnectionId, ServerEvent, SourceAnswer, SourceStream,
   admission::Permit,
   conn::host::{Done, Host, SpliceError},
   download::{DownloadRequest, Downloads, Told},
@@ -166,9 +166,14 @@ where
     };
     let handler = Arc::clone(&self.handler);
     let answering = self.answering.clone();
-    let peer = self.peer;
+    let request = AuthRequest {
+      connection,
+      ticket,
+      peer: self.peer,
+      input,
+    };
     let task = Task::spawn(async move {
-      let asked = async move { handler.authenticate(connection, ticket, peer, input).await };
+      let asked = async move { handler.authenticate(request).await };
       let done = match AssertUnwindSafe(asked).catch_unwind().await {
         Ok(answer) => Done::Authenticated { ticket, answer },
         // Nobody has said that this client may not be here, so it is not told so.

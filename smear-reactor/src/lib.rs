@@ -41,6 +41,7 @@ pub mod tls;
 mod uploads;
 mod wire;
 
+pub use agnostic_net;
 pub use bytes_1::Bytes;
 pub use download::{Download, DownloadRequest, DownloadSource, PullSource};
 pub use futures_util::{future::BoxFuture, stream::BoxStream};
@@ -52,9 +53,11 @@ pub use graphql_proto::{
   self, FieldRequest, Owned, SourceField,
   session::{FieldCx, FieldError},
 };
-pub use handler::{Answer, AsyncHandler, ConnectionId, ServerEvent, SourceAnswer, SourceStream};
+pub use handler::{
+  Answer, AsyncHandler, AuthRequest, ConnectionId, ServerEvent, SourceAnswer, SourceStream,
+};
 pub use options::{Options, OptionsError, Resolved};
 pub use revoke::Revoker;
 pub use server::Server;
 pub use shutdown::{Shutdown, ShutdownTrigger, shutdown};
-pub use uploads::{UploadHandle, UploadReader, Uploads};
+pub use uploads::{UploadHandle, UploadMetadata, UploadReader, Uploads};

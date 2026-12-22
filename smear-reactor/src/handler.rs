@@ -38,10 +38,35 @@ impl ConnectionId {
   }
 }
 
+/// Who is asking, on which connection, and what they show for it.
+///
+/// The server alone makes one. More may come, such as what TLS knows of the client.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct AuthRequest {
+  /// The connection. It and `ticket` are what [`Revoker::revoke`](crate::Revoker::revoke) takes.
+  pub connection: ConnectionId,
+  /// The question. One is current on a connection at a time, so an application that revokes keeps
+  /// the last one of each.
+  pub ticket: Ticket,
+  /// The client's address, or that of a proxy in front of the server.
+  pub peer: SocketAddr,
+  /// What the request says of who sent it.
+  pub input: AuthInput,
+}
+
 /// The application: who is asking, and what each field is.
 ///
 /// One value serves every connection. Each future is `'static`, so it holds what it needs, as a
 /// clone of an `Arc`.
+///
+/// # Panics
+///
+/// None ends the server. One in [`field`](Self::field) or [`source`](Self::source), or in what they
+/// answer, is an "internal error" of that field or stream. What the machine calls in the middle of
+/// its own work has no such answer: [`begin`](Self::begin), and the methods of the application's
+/// [`App`] types, such as its space. A panic there ends the connection, with every operation on it,
+/// and so does one in [`event`](Self::event) for a notice of a connection.
 pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
   /// An operation begins: returns the space its values live in, and the value its root fields are
   /// resolved from. See [`Handler::begin`](graphql_http_proto::Handler::begin).
@@ -50,9 +75,15 @@ pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
   /// upload scalar is given into the file.
   ///
   /// One whose principal has expired or was revoked by then never gets here.
+  ///
+  /// It has no error to return, and a panic here ends the connection, a mutation that has begun on
+  /// it included. Leave what can fail to the fields.
   fn begin(&self, cx: &RequestContext<A>, uploads: &Uploads) -> (A::Space, A::Value);
 
   /// One field.
+  ///
+  /// A panic here is an "internal error" of the field, as one in an [`Answer::Later`] is. What it
+  /// had done to the operation's space by then stays.
   fn field(
     &self,
     cx: &mut FieldCx<'_, Bytes, A::Space, RequestContext<A>>,
@@ -60,30 +91,29 @@ pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
   ) -> Answer<A::Value>;
 
   /// A subscription's source: a stream, pulled one item at a time.
+  ///
+  /// A panic here is an "internal error" of the subscription, and it ends.
   fn source(
     &self,
     cx: &mut FieldCx<'_, Bytes, A::Space, RequestContext<A>>,
     field: &SourceField<'_, 'static, Bytes, A::Value, Owned<Bytes>>,
   ) -> SourceAnswer<A::Value>;
 
-  /// Who is asking. `connection` and `ticket` are what [`Revoker::revoke`](crate::Revoker::revoke)
-  /// takes. One ticket is current on a connection at a time, so an application that revokes keeps
-  /// the last one of each.
+  /// Who is asking.
   ///
   /// Nothing bounds the answer: a client that has closed its side still waits for it, and holds its
-  /// place under the limits. Put a time of your own around what this awaits.
+  /// place under the limits. Put a time of your own around what this awaits. A panic is no answer,
+  /// and resets the connection.
   fn authenticate(
     &self,
-    connection: ConnectionId,
-    ticket: Ticket,
-    peer: SocketAddr,
-    input: AuthInput,
+    request: AuthRequest,
   ) -> BoxFuture<'static, Result<Authorized<A::Principal>, Denial>>;
 
   /// Opens a download. It is asked only under the machine's `download_prefix`, and by default there
   /// is nothing to download.
   ///
-  /// Nothing bounds the answer, as with [`authenticate`](Self::authenticate).
+  /// Nothing bounds the answer, as with [`authenticate`](Self::authenticate). A panic is
+  /// [`DownloadError::Failed`].
   fn open_download(
     &self,
     _connection: ConnectionId,
@@ -95,8 +125,8 @@ pub trait AsyncHandler<A: App<Peer = SocketAddr>>: Send + Sync + 'static {
   /// Something worth a log line or a counter. Does nothing by default.
   ///
   /// It is called where the thing happened, on a connection's task or on the one that accepts, so
-  /// it returns soon. A panic in it for a [`ServerEvent::Connection`] ends that connection, as one
-  /// in [`field`](Self::field) does. A panic for anything else is caught.
+  /// it returns soon. A panic in it for a [`ServerEvent::Connection`] ends that connection. A panic
+  /// for anything else is caught.
   fn event(&self, _event: ServerEvent<'_>) {}
 }
 
@@ -117,6 +147,9 @@ pub enum ServerEvent<'a> {
   /// Its client can have gone before: a mutation that has begun runs on for a time of its own, and
   /// the connection lasts as long. Its place under the limits is free by now, unless a file that it
   /// stored is still being written, read or deleted.
+  ///
+  /// It can be told from a drop: while a panic unwinds the connection's task, or while the runtime
+  /// stops. So wait for no lock here that the code which panicked may hold.
   Closed {
     /// The connection.
     connection: ConnectionId,

@@ -93,9 +93,9 @@ fn metadata_is_the_machines_own_text() {
   assert!(reports(&mut live).is_empty());
   let name = Bytes::from(b"a.txt".to_vec());
   live.start(id, head(&name));
-  let (got, content_type) = reader.metadata().now_or_never().unwrap().unwrap();
-  assert_eq!(got.unwrap().as_ptr(), name.as_ptr());
-  assert_eq!(*content_type, UploadContentType::Absent);
+  let got = reader.metadata().now_or_never().unwrap().unwrap();
+  assert_eq!(got.filename.unwrap().as_ptr(), name.as_ptr());
+  assert_eq!(*got.content_type, UploadContentType::Absent);
 }
 
 #[test]
