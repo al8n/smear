@@ -6,6 +6,8 @@
 //! would wait for ever. So what nobody asks for is spooled, and replayed to each reader once all of
 //! the file is on disk.
 
+#[cfg(all(test, feature = "std"))]
+use core::cell::Cell;
 use core::num::{NonZeroU32, NonZeroU64};
 use std::{boxed::Box, vec::Vec};
 
@@ -33,6 +35,9 @@ pub(crate) struct Files {
   files: Vec<File>,
   /// The application was given the ids of the uploads. Until then nobody waits for one.
   given: bool,
+  /// How many readers ask for octets of a file that has not come. A file that waits needs this in
+  /// every call into the connection, and to count it there would walk every upload of the form.
+  asked_ahead: usize,
   /// Octets that the driver was given to spool and has not reported written, of every file.
   unwritten: u64,
   /// The most of those.
@@ -55,6 +60,11 @@ pub(crate) struct File {
   spool: Spool,
   /// One for each of its paths, in order.
   uploads: Vec<Upload>,
+  /// How many of those a reader still holds.
+  held: usize,
+  /// How many uploads were looked at to count what is asked for.
+  #[cfg(all(test, feature = "std"))]
+  looked_at: Cell<usize>,
 }
 
 struct Upload {
@@ -75,6 +85,18 @@ enum Reading {
   Released,
   /// Its reader was told that nothing more comes.
   Ended,
+}
+
+impl Reading {
+  /// Whether its reader has asked for octets and did not get them yet.
+  const fn is_asked_for(self) -> bool {
+    matches!(self, Self::Open { credit } if credit > 0)
+  }
+
+  /// Whether its reader still holds it, and was not told that nothing more comes.
+  const fn is_held(self) -> bool {
+    matches!(self, Self::Open { .. } | Self::Replaying)
+  }
 }
 
 /// The spool of one file.
@@ -135,20 +157,29 @@ impl File {
       whole: false,
       octets: 0,
       spool: Spool::None,
+      held: uploads.len(),
       uploads: uploads.into_iter().map(open).collect(),
+      #[cfg(all(test, feature = "std"))]
+      looked_at: Cell::new(0),
     }
   }
 
-  /// Whether a reader may still get octets of it.
-  fn is_open(&self) -> bool {
-    let mut uploads = self.uploads.iter();
-    uploads.any(|upload| matches!(upload.reading, Reading::Open { .. }))
+  /// Whether a reader still holds an upload of it. While its part comes, such a reader may get
+  /// octets of it.
+  const fn is_held(&self) -> bool {
+    self.held > 0
   }
 
-  /// Whether a reader has asked for octets of it and did not get them yet.
-  fn is_asked_for(&self) -> bool {
-    let mut uploads = self.uploads.iter();
-    uploads.any(|upload| matches!(upload.reading, Reading::Open { credit } if credit > 0))
+  /// How many of its readers ask for octets and did not get them yet.
+  fn asked_for(&self) -> usize {
+    #[cfg(all(test, feature = "std"))]
+    self
+      .looked_at
+      .set(self.looked_at.get() + self.uploads.len());
+    let uploads = self.uploads.iter();
+    uploads
+      .filter(|upload| upload.reading.is_asked_for())
+      .count()
   }
 
   /// Ends each upload whose reader may still get octets.
@@ -156,6 +187,7 @@ impl File {
     for upload in &mut self.uploads {
       if matches!(upload.reading, Reading::Open { .. }) {
         upload.reading = Reading::Ended;
+        self.held = self.held.saturating_sub(1);
         out.actions.push_back(Action::UploadEnd {
           upload: upload.id,
           result,
@@ -171,6 +203,7 @@ impl Files {
       exchange,
       files,
       given: false,
+      asked_ahead: 0,
       unwritten: 0,
       unwritten_max: u64::from(options.spool_inflight_max().get()),
       octets_max: options.bytes_per_upload(),
@@ -200,7 +233,7 @@ impl Files {
   /// The driver may have only so many octets to spool that it has not written, so what is to be
   /// spooled can have to wait for its report.
   pub(super) fn next(&self, index: usize, waited: bool) -> Next {
-    let Some(file) = self.files.get(index).filter(|file| file.is_open()) else {
+    let Some(file) = self.files.get(index).filter(|file| file.is_held()) else {
       return Next::Discard;
     };
     let is_spooled = matches!(file.spool, Spool::Kept { .. });
@@ -217,8 +250,7 @@ impl Files {
     if let Some(credit) = credit {
       return Next::Live(credit);
     }
-    let mut later = self.files.iter().filter(|file| !file.came);
-    if waited || later.any(File::is_asked_for) {
+    if waited || self.asked_ahead > 0 {
       return self.spooled();
     }
     Next::Wait
@@ -243,6 +275,7 @@ impl Files {
       return None;
     }
     file.came = true;
+    self.asked_ahead = self.asked_ahead.saturating_sub(file.asked_for());
     // Made once for the part, however many uploads it is.
     let filename = filename(part);
     let content_type = content_type(part);
@@ -383,6 +416,9 @@ impl Files {
   /// Ends the uploads of the file at `index` as `why`, and lets it go.
   fn fail<A: App>(&mut self, index: usize, why: UploadError, out: &mut Out<'_, A>) {
     if let Some(file) = self.files.get_mut(index) {
+      if !file.came {
+        self.asked_ahead = self.asked_ahead.saturating_sub(file.asked_for());
+      }
       file.end(Err(why), out);
     }
     self.let_go(index, out);
@@ -429,11 +465,15 @@ impl Files {
 
   /// Takes the demand of a reader for `credit` more octets, of which it may have `most` out.
   pub(super) fn demand(&mut self, upload: UploadId, credit: NonZeroU32, most: NonZeroU32) -> Found {
-    let Some((_, upload)) = self.find(upload) else {
+    let Some((index, upload)) = self.find(upload) else {
       return Found::Nothing;
     };
     if let Reading::Open { credit: has } = &mut upload.reading {
+      let asks_anew = *has == 0;
       *has = has.saturating_add(credit.get()).min(most.get());
+      if asks_anew && self.is_ahead(index) {
+        self.asked_ahead = self.asked_ahead.saturating_add(1);
+      }
     }
     Found::It
   }
@@ -443,17 +483,27 @@ impl Files {
     let Some((index, upload)) = self.find(upload) else {
       return Found::Nothing;
     };
-    if matches!(upload.reading, Reading::Open { .. } | Reading::Replaying) {
-      upload.reading = Reading::Released;
-      let is_held = self.files.get(index).is_some_and(|file| {
-        let mut uploads = file.uploads.iter();
-        uploads.any(|upload| matches!(upload.reading, Reading::Open { .. } | Reading::Replaying))
-      });
-      if !is_held {
-        self.let_go(index, out);
-      }
+    let reading = upload.reading;
+    if !reading.is_held() {
+      return Found::It;
+    }
+    upload.reading = Reading::Released;
+    if reading.is_asked_for() && self.is_ahead(index) {
+      self.asked_ahead = self.asked_ahead.saturating_sub(1);
+    }
+    let is_held = self.files.get_mut(index).is_some_and(|file| {
+      file.held = file.held.saturating_sub(1);
+      file.is_held()
+    });
+    if !is_held {
+      self.let_go(index, out);
     }
     Found::It
+  }
+
+  /// Whether the part of the file at `index` has not come.
+  fn is_ahead(&self, index: usize) -> bool {
+    self.files.get(index).is_some_and(|file| !file.came)
   }
 
   fn find(&mut self, upload: UploadId) -> Option<(usize, &mut Upload)> {
@@ -519,7 +569,7 @@ impl Files {
     self
       .files
       .iter()
-      .all(|file| file.whole || (!file.is_open() && !matches!(file.spool, Spool::Kept { .. })))
+      .all(|file| file.whole || (!file.is_held() && !matches!(file.spool, Spool::Kept { .. })))
   }
 
   /// Checks what bounds the memory that a form can ask for.
@@ -551,6 +601,22 @@ impl Files {
       "the octets that are not written are {kept}, and were counted as {}",
       self.unwritten
     );
+    let ahead = self.files.iter().filter(|file| !file.came);
+    let ahead = ahead.map(File::asked_for).fold(0, usize::saturating_add);
+    assert!(
+      ahead == self.asked_ahead,
+      "{ahead} readers ask for a file that has not come, and were counted as {}",
+      self.asked_ahead
+    );
+    for file in &self.files {
+      let uploads = file.uploads.iter();
+      let held = uploads.filter(|upload| upload.reading.is_held()).count();
+      assert!(
+        held == file.held,
+        "{held} readers hold a file, and were counted as {}",
+        file.held
+      );
+    }
   }
 }
 

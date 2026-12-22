@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use graphql_http_proto::{Options, TransportState};
+use graphql_http_proto::{Event, Options, TransportState};
 
 use crate::{
   harness::{Ack, Harness, assert_output, check},
@@ -156,6 +156,24 @@ fn a_write_that_stalls_closes() {
   harness.advance(29_999);
   harness.ack(1);
   closes_after(&mut harness, 30_000, TransportState::Open);
+}
+
+#[test]
+fn a_write_that_ends_behind_a_cut_is_no_mistake() {
+  let mut harness = Harness::new(Options::new());
+  harness.set_ack(Ack::Hold);
+  harness.feed(request("GET /nope", &[]).as_bytes());
+  // The driver has written this and waits for its flush. What it reads meanwhile is told first, and
+  // that call finds the write's time over.
+  let under_way = harness.queued();
+  harness.sleep(30_000);
+  harness.feed(HALF);
+  assert_eq!(harness.transport(), TransportState::Closed);
+  harness.call(|connection, now| connection.handle_transmitted(now, under_way));
+  harness.tick();
+  let mut events = harness.events().iter();
+  assert!(!events.any(|event| matches!(event, Event::Stale { .. })));
+  assert!(harness.finished());
 }
 
 #[test]

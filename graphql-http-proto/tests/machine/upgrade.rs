@@ -8,7 +8,7 @@ use crate::{
   app::{Class, TestValue},
   harness::{Ack, Harness, Seen, assert_output, every_split, who, ws_text},
   reply::{
-    CLOSE, J, NO_BODY, OFFER, SLOW, SWITCHED, VARY, answers, is_admitted, not_found, reply,
+    CLOSE, GET_J, NO_BODY, OFFER, SLOW, SWITCHED, VARY, answers, is_admitted, not_found, reply,
     request, statuses, upgrade, upgrade_with,
   },
 };
@@ -226,7 +226,7 @@ fn an_upgrade_behind_a_shutdown_is_not_read() {
   harness.answer("slow", TestValue::Null);
   let body = r#"{"data":{"slow":null}}"#;
   let length = format!("Content-Length: {}", body.len());
-  let last = reply("200 OK", &[J, &length, VARY, CLOSE], body);
+  let last = reply("200 OK", &[GET_J, &length, VARY, CLOSE], body);
   assert_output(&harness, &last, "the answer to the request before it");
   assert_eq!(harness.transport(), TransportState::CloseAfterFlush);
 

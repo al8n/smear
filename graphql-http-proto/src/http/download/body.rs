@@ -87,6 +87,7 @@ impl<A: App> Connection<A> {
       let head = Head {
         status,
         own: &own,
+        cache_control: None,
         content_type,
         length,
         plan,

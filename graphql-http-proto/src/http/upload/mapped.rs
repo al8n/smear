@@ -1,6 +1,8 @@
 //! A form's variables, with an upload in the place of each `null` that its `map` names.
 
-use core::{iter::once, ops::Range};
+#[cfg(all(test, feature = "std"))]
+use core::cell::Cell;
+use core::{cmp::Ordering, iter::once, ops::Range};
 use std::vec::Vec;
 
 use graphql_proto::{
@@ -24,6 +26,9 @@ pub(crate) struct Mapped {
   /// How many members and elements the walk stepped over.
   #[cfg(all(test, feature = "std"))]
   stepped: usize,
+  /// How many octets of the paths it looked at, each as often as it did.
+  #[cfg(all(test, feature = "std"))]
+  looked_at: usize,
 }
 
 /// A child of a container that a path goes through.
@@ -46,13 +51,44 @@ enum Leads {
 struct Path<'p> {
   rest: &'p str,
   opaque: u32,
+  /// What of it names a child of the container that it was taken into last.
+  segment: &'p str,
+  #[cfg(all(test, feature = "std"))]
+  looked_at: Cell<usize>,
 }
 
 impl<'p> Path<'p> {
-  /// The segment that begins at `offset`.
-  fn segment(&self, offset: usize) -> &'p str {
+  const fn new(rest: &'p str, opaque: u32) -> Self {
+    Self {
+      rest,
+      opaque,
+      segment: "",
+      #[cfg(all(test, feature = "std"))]
+      looked_at: Cell::new(0),
+    }
+  }
+
+  /// Takes it into a container whose children are named by the segments at `offset`.
+  ///
+  /// The end of a segment is looked for here and nowhere else. One request can bring a segment as
+  /// long as `map` and an object of a hundred thousand members, each of which is compared with it.
+  fn go_to(&mut self, offset: usize) {
     let rest = self.rest.get(offset..).unwrap_or_default();
-    rest.split_once('.').map_or(rest, |(segment, _)| segment)
+    self.segment = rest.split_once('.').map_or(rest, |(segment, _)| segment);
+    #[cfg(all(test, feature = "std"))]
+    self.look_at(self.segment.len());
+  }
+
+  /// How its segment stands to `name`. That reads no more of it than `name` is long.
+  fn compare(&self, name: &str) -> Ordering {
+    #[cfg(all(test, feature = "std"))]
+    self.look_at(self.segment.len().min(name.len()));
+    self.segment.cmp(name)
+  }
+
+  #[cfg(all(test, feature = "std"))]
+  fn look_at(&self, octets: usize) {
+    self.looked_at.set(self.looked_at.get() + octets);
   }
 }
 
@@ -91,8 +127,8 @@ impl<'v> Walk<'_, 'v> {
   /// The paths of `frame` that go on to the member `name`.
   fn towards(&self, frame: &Frame<'v>, name: &str) -> Range<usize> {
     let paths = self.paths_of(frame);
-    let before = paths.partition_point(|path| path.segment(frame.offset) < name);
-    let behind = paths.partition_point(|path| path.segment(frame.offset) <= name);
+    let before = paths.partition_point(|path| path.compare(name).is_lt());
+    let behind = paths.partition_point(|path| path.compare(name).is_le());
     let start = frame.paths.start;
     start.saturating_add(before)..start.saturating_add(behind)
   }
@@ -100,6 +136,9 @@ impl<'v> Walk<'_, 'v> {
   /// Walks one container whole, so that its mapped children stand together. `None` when a path
   /// leads nowhere.
   fn enter(&mut self, frame: Frame<'v>) -> Option<()> {
+    for path in self.paths.get_mut(frame.paths.clone()).unwrap_or_default() {
+      path.go_to(frame.offset);
+    }
     let first = self.mapped.children.len();
     match &frame.value {
       Value::Object(members) => {
@@ -135,9 +174,9 @@ impl<'v> Walk<'_, 'v> {
     let mut indices = Vec::new();
     let mut from = 0_usize;
     while let Some(path) = paths.get(from) {
-      let segment = path.segment(frame.offset);
+      let segment = path.segment;
       let rest = paths.get(from..).unwrap_or_default();
-      let alike = rest.partition_point(|path| path.segment(frame.offset) == segment);
+      let alike = rest.partition_point(|path| path.compare(segment).is_eq());
       let start = frame.paths.start.saturating_add(from);
       indices.push((index_of(segment)?, start..start.saturating_add(alike)));
       from = from.saturating_add(alike);
@@ -156,7 +195,7 @@ impl<'v> Walk<'_, 'v> {
   ) -> Option<()> {
     // The shortest of them stands first, so if one ends here, it is this one.
     let path = self.paths.get(found.start)?;
-    let end = offset.saturating_add(path.segment(offset).len());
+    let end = offset.saturating_add(path.segment.len());
     let leads = if end == path.rest.len() {
       if found.len() != 1 || !matches!(value, Value::Null) {
         return None;
@@ -195,14 +234,14 @@ impl Mapped {
   /// than `null`, or names a place that another has named.
   ///
   /// Each member and element is stepped over at most once, whatever the paths are. A walk for each
-  /// path would let one request ask for as many steps as its paths times its members.
+  /// path would let one request ask for as many steps as its paths times its members. A step
+  /// compares the member's name with a few of the paths, and costs that name there, however long
+  /// they are.
   pub(crate) fn resolve(variables: Value<'_>, paths: &[&str]) -> Option<Self> {
     let mut sorted = Vec::with_capacity(paths.len());
     for (opaque, path) in paths.iter().enumerate() {
-      sorted.push(Path {
-        rest: path.strip_prefix(ROOT)?,
-        opaque: u32::try_from(opaque).ok()?,
-      });
+      let rest = path.strip_prefix(ROOT)?;
+      sorted.push(Path::new(rest, u32::try_from(opaque).ok()?));
     }
     // By segment, and not as plain text: a `-` sorts in front of a `.`.
     sorted.sort_unstable_by(|a, b| a.rest.split('.').cmp(b.rest.split('.')));
@@ -216,6 +255,8 @@ impl Mapped {
         children: Vec::new(),
         #[cfg(all(test, feature = "std"))]
         stepped: 0,
+        #[cfg(all(test, feature = "std"))]
+        looked_at: 0,
       },
     };
     walk.waiting.push(Frame {
@@ -226,6 +267,10 @@ impl Mapped {
     });
     while let Some(frame) = walk.waiting.pop() {
       walk.enter(frame)?;
+    }
+    #[cfg(all(test, feature = "std"))]
+    {
+      walk.mapped.looked_at = walk.paths.iter().map(|path| path.looked_at.get()).sum();
     }
     (walk.placed == all).then_some(walk.mapped)
   }

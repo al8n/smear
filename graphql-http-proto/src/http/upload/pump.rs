@@ -105,15 +105,24 @@ impl<A: App> Connection<A> {
   /// Every response that is over comes through here, since a form has octets in the input that
   /// nobody else may take. Whether the connection stays is asked before this: those octets are
   /// still to come.
-  pub(in crate::http) fn drop_content(&mut self) {
+  ///
+  /// Answers whether the exchange is still there. It is not where its form's octets were missing,
+  /// over which the connection is cut.
+  pub(in crate::http) fn drop_content(&mut self) -> bool {
     let Some(exchange) = self.phase.exchange_mut() else {
-      return;
+      return false;
     };
-    if let BodySide::Form(form) = mem::replace(&mut exchange.body, BodySide::Dropped) {
-      let scratch = form.end(&mut self.input);
-      if scratch.is_some() {
-        self.form_scratch = scratch;
+    let BodySide::Form(form) = mem::replace(&mut exchange.body, BodySide::Dropped) else {
+      return true;
+    };
+    match form.end(&mut self.input) {
+      Ok(scratch) => {
+        if scratch.is_some() {
+          self.form_scratch = scratch;
+        }
+        true
       }
+      Err(_) => self.sound(false),
     }
   }
 

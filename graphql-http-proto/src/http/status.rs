@@ -73,9 +73,9 @@ impl Field<'_> {
 /// The fields of a response head, in written order.
 pub(crate) type FieldList<'f> = Vec<(&'f str, &'f [u8])>;
 
-/// The most fields a response states beside its own: `Date`, `Upgrade`, the type and the framing of
-/// its body, `Vary`, five of CORS and `Connection`.
-const FIELDS_MAX: usize = 11;
+/// The most fields a response states beside its own: `Date`, `Upgrade`, `Cache-Control`, the type
+/// and the framing of its body, `Vary`, five of CORS and `Connection`.
+const FIELDS_MAX: usize = 12;
 
 /// What every final response to a request states, whatever it answers. Decided once, from the
 /// request's head.
@@ -92,6 +92,8 @@ pub(crate) struct ReplyHead {
 pub(crate) struct Body<'a> {
   pub(crate) media: ResponseMedia,
   pub(crate) octets: &'a [u8],
+  /// It answers a GET.
+  pub(crate) of_get: bool,
 }
 
 /// What the head of a final response states beside what its [`ReplyHead`] does. Its body, if it has
@@ -102,6 +104,8 @@ pub(crate) struct Head<'a> {
   /// The fields this response states for itself, in written order. A `Vary` among them is joined to
   /// the machine's own.
   pub(crate) own: &'a [Field<'a>],
+  /// What a cache may do with it, where the machine says so.
+  pub(crate) cache_control: Option<&'a [u8]>,
   pub(crate) content_type: Option<&'a [u8]>,
   /// The length to state, if one is.
   pub(crate) length: Option<u64>,
@@ -252,6 +256,12 @@ pub(crate) fn write(
   let head = Head {
     status: answer.status,
     own: answer.field.as_slice(),
+    // A shared cache may store the answer to a GET and give it to the next client. It leaves alone
+    // what was asked for with `Authorization` (RFC 9111 §3.5), but a cookie names a client too.
+    cache_control: match answer.body {
+      Some(body) if body.of_get => Some(b"no-store"),
+      _ => None,
+    },
     content_type: answer.body.map(|body| content_type(body.media)),
     // RFC 9110 §8.6: a 204 states no length.
     length: (answer.status != Status::NO_CONTENT).then_some(length),
@@ -273,7 +283,8 @@ pub(crate) fn write(
 /// after it. Every final response has its head from here.
 ///
 /// The fields stand in this order: `Date`; the response's own, and `Upgrade` behind those of a 426;
-/// `Content-Type`; its framing; `Vary`; the `Access-Control-*` fields; `Connection`.
+/// `Cache-Control`; `Content-Type`; its framing; `Vary`; the `Access-Control-*` fields;
+/// `Connection`.
 pub(crate) fn write_head(
   h1: &mut H1,
   reply: &ReplyHead,
@@ -299,6 +310,9 @@ pub(crate) fn write_head(
   let upgrades = head.status == Status::UPGRADE_REQUIRED;
   if upgrades {
     fields.push(("Upgrade", b"websocket"));
+  }
+  if let Some(cache_control) = head.cache_control {
+    fields.push(("Cache-Control", cache_control));
   }
   if let Some(content_type) = head.content_type {
     fields.push(("Content-Type", content_type));
