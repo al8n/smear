@@ -8,11 +8,15 @@ use std::boxed::Box;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use ::fulmar::proto::http_semantics::grammar::validate_field_value;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use bytes_1::Bytes;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use graphql_proto::{
   json::{Error as JsonError, Json},
-  session::Space,
+  session::{Resolve, Space},
 };
 
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+use crate::RequestContext;
 use crate::SchemaClass;
 
 /// An authenticated principal bound to an HTTP exchange or a WebSocket connection.
@@ -55,6 +59,25 @@ pub trait App: 'static {
   type Principal: Principal + Clone + Send + Sync;
   /// Transport-level peer identity attached by the driver beside authentication inputs.
   type Peer: Clone + Send;
+}
+
+/// What the application does for each operation: it says where the operation's values live, and it
+/// resolves the operation's fields.
+///
+/// The resolver is the supertrait, [`Resolve`]. It runs under a [`RequestContext`], which only the
+/// machine makes, out of the answer that authenticated the operation's own request. So the
+/// principal a resolver reads there is never another request's.
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+pub trait Handler<A: App>:
+  Resolve<'static, Bytes, A::Space, RequestContext<A>, graphql_proto::Owned<Bytes>>
+{
+  /// Begins one operation: returns the space its values live in, and draft §6's *initial value*,
+  /// which its root fields are resolved from.
+  ///
+  /// It is called once for each operation, before the operation is selected and its variables are
+  /// coerced. An operation that is refused after this call resolves nothing, and what the call
+  /// returned is dropped.
+  fn begin(&mut self, cx: &RequestContext<A>) -> (A::Space, A::Value);
 }
 
 /// Error returned by [`Challenge::new`] when a `WWW-Authenticate` challenge value is empty or

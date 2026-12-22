@@ -35,6 +35,12 @@ fn event_and_sub_enums_carry_expected_variants_and_traits() {
     },
     Event::ClockWentBackwards,
     Event::ClockUnreasonable,
+    Event::OpDropped {
+      reason: DropReason::Revoked,
+    },
+    Event::OpDropped {
+      reason: DropReason::Expired,
+    },
     Event::Revoked {
       reason: "token_revoked",
     },

@@ -34,6 +34,11 @@ extern crate std;
 
 mod action;
 mod app;
+#[allow(
+  dead_code,
+  unused_imports,
+  reason = "the connection calls this module's crate-private half, and a later task adds it"
+)]
 mod binding;
 mod event;
 mod fulmar;
@@ -61,7 +66,13 @@ pub use app::Principal;
   docsrs,
   doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
 )]
-pub use app::{App, Challenge, Denial, InvalidChallenge, WriteLeaf};
+pub use app::{App, Challenge, Denial, Handler, InvalidChallenge, WriteLeaf};
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))
+)]
+pub use binding::{Authorized, ClassConfig, Expiry, RequestContext, SchemaSet};
 pub use binding::{SchemaClass, Ticket};
 pub use event::{DropReason, Event, LimitKind, StaleKind};
 pub use ids::{ExchangeId, PartId, UploadId};

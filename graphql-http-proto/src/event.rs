@@ -24,7 +24,12 @@ pub enum StaleKind {
 /// Variants are added as each subsystem drops unopened operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum DropReason {}
+pub enum DropReason {
+  /// The principal it would have run under was revoked.
+  Revoked,
+  /// The credential of the principal it would have run under expired.
+  Expired,
+}
 
 /// One observability notice emitted by the machine and drained through `Connection::poll_event`.
 ///

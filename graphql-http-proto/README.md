@@ -9,8 +9,16 @@ features: the machine turns on member features that the facade's feature fence p
 two, and without them the fence refuses the graph.
 
 What is here so far is the foundation the machine is built on: the monotonic `Instant` and the
-`Now` that every event carries, the identities of an upload's parts, and `RequestHead`, a request
-head that outlives the buffer it was read from.
+`Now` that every event carries, the identities of an upload's parts, `RequestHead` (a request head
+that outlives the buffer it was read from), and the principal binding.
+
+## Principals and classes
+
+An application sorts its principals into classes. A `ClassConfig` is one class: a schema, and the
+budgets its operations are validated, estimated and executed within. A `SchemaSet` holds the
+classes, and a principal names its own through `Principal::class`. Each operation runs under the
+principal the application answered for that operation's own request, against that principal's class,
+and its resolvers read both the principal and the request's head from a `RequestContext`.
 
 ## fulmar
 
