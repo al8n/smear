@@ -69,6 +69,7 @@ pub struct ExternPackage {
   package: String,
   /// A path, printed.
   path: String,
+  plugins: Vec<String>,
 }
 
 impl ExternPackage {
@@ -83,6 +84,7 @@ impl ExternPackage {
     Self {
       package: package.into(),
       path: rooted(&path, "the path of a package's items"),
+      plugins: Vec::new(),
     }
   }
 
@@ -95,6 +97,19 @@ impl ExternPackage {
   /// Where the items of its root module are.
   pub fn path(&self) -> Path {
     reparse(&self.path)
+  }
+
+  /// The same package, whose items have already what the plugins named `plugins` add, whichever
+  /// crate holds those impls. [`PluginCx::carries`](crate::PluginCx::carries) answers it.
+  #[must_use]
+  pub fn with_plugins(mut self, plugins: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.plugins = plugins.into_iter().map(Into::into).collect();
+    self
+  }
+
+  /// The plugins, by name, whose additions the package's items have already.
+  pub fn plugins(&self) -> impl Iterator<Item = &str> {
+    self.plugins.iter().map(String::as_str)
   }
 }
 

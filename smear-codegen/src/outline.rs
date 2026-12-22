@@ -1,17 +1,16 @@
 //! What a run decided before its first name was given: which definitions get an item, and which
 //! members each item has. Every stage reads it, and none changes it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Cx, Def, DefId, Diagnostic, Member, MemberId, MemberKind, Model, PackageId, PackageKind,
 };
 use syn::Path;
-use tokora::diagnostic::Location;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, Plan,
+  CodegenOptions, DiagnosticKind, ExternPackage, Plan, Plugin,
   held::Spelling,
   tree,
   types::compact,
@@ -30,6 +29,22 @@ pub enum Place {
   Nowhere,
 }
 
+/// Where the items of a package are, and which plugins' additions they have, by the plugins' names.
+struct Statement {
+  path: Path,
+  plugins: Vec<String>,
+}
+
+impl Statement {
+  /// What `one` says.
+  fn new(one: &ExternPackage) -> Self {
+    Self {
+      path: one.path(),
+      plugins: one.plugins().map(String::from).collect(),
+    }
+  }
+}
+
 /// What a run decided, complete before the first name is given.
 pub(crate) struct Outline {
   /// Each definition's disposition in this run, by id.
@@ -40,25 +55,26 @@ pub(crate) struct Outline {
   schema: Vec<Vec<MemberId>>,
   /// The members of each item the plan leaves one out of.
   kept: BTreeMap<DefId, Vec<MemberId>>,
-  /// Where the items of each stated package are, the root's included.
-  stated: BTreeMap<PackageId, Path>,
+  /// What is said of each stated package, the root included.
+  stated: BTreeMap<PackageId, Statement>,
   root: PackageId,
   /// Whether the plan says where this tree is.
   named: bool,
 }
 
 impl Outline {
-  /// Settles what `options` and `plan` say over `program`, each definition's disposition with
-  /// neither, and reports what they may not say. The plan was made from the model `cx` reads.
+  /// Settles what `options`, `plugins` and `plan` say over `program`, each definition's disposition
+  /// with none of them, and reports what they may not say. The plan was made from the model `cx` reads.
   pub(crate) fn settle(
     cx: &mut Cx<'_>,
     mut program: Vec<Disposition>,
     plan: Option<&Plan<'_>>,
     options: &CodegenOptions,
+    plugins: &[&dyn Plugin],
   ) -> Self {
     let model = cx.model();
     let root = model.root_package();
-    let stated = read_statements(cx, options);
+    let stated = read_statements(cx, options, plugins);
     for id in model.defs() {
       let package = package_of(model, model.def(id));
       let slot = &mut program[id.get() as usize];
@@ -145,9 +161,17 @@ impl Outline {
     model.package(package).kind() != PackageKind::BuiltIn && !self.is_elsewhere(package)
   }
 
-  /// Where the items of `package` are, when the options state it: others name them.
+  /// Where the items of `package` are, when it is stated: others name them.
   pub(crate) fn stated(&self, package: PackageId) -> Option<&Path> {
-    self.stated.get(&package)
+    self.stated.get(&package).map(|statement| &statement.path)
+  }
+
+  /// Whether the items of `package`, a stated one, have what the plugin `plugin` adds.
+  pub(crate) fn carries(&self, package: PackageId, plugin: &str) -> bool {
+    self
+      .stated
+      .get(&package)
+      .is_some_and(|statement| statement.plugins.iter().any(|name| name == plugin))
   }
 
   /// Whether an item of `package` takes its argument's non-null type for a parameter it reads only as
@@ -211,29 +235,40 @@ pub(crate) fn package_of(model: &Model, def: Def<'_>) -> PackageId {
   model.module(def.module()).package()
 }
 
-/// Where the options say the items of each package are, reporting what they may not say.
-fn read_statements(cx: &mut Cx<'_>, options: &CodegenOptions) -> BTreeMap<PackageId, Path> {
+/// What the options and then the plugins say of each package, reporting what they may not say.
+///
+/// The options' path wins over a plugin's: only the consumer knows what its manifest calls the
+/// crate. The plugins' names are joined: only who ships the items knows what they carry.
+fn read_statements(
+  cx: &mut Cx<'_>,
+  options: &CodegenOptions,
+  plugins: &[&dyn Plugin],
+) -> BTreeMap<PackageId, Statement> {
   let model = cx.model();
-  let mut stated = BTreeMap::new();
-  let mut refuse = |at: Location, message: String, help: &'static str| {
+  let supplied = |name: &str| {
+    model.packages().into_iter().find(|&package| {
+      let package = model.package(package);
+      package.name() == name && package.kind() != PackageKind::BuiltIn
+    })
+  };
+  let shown = |path: &Path| compact(&path.to_token_stream().to_string());
+  let mut refuse = |package: PackageId, message: String, help: &'static str| {
     let kind = DiagnosticKind::ModelError;
     cx.report(
-      Diagnostic::builder(kind.code(), at)
+      Diagnostic::builder(kind.code(), tree::package_source(model, package))
         .severity(kind.severity())
         .message(message)
         .help(help)
         .build(),
     );
   };
+
+  let mut stated: BTreeMap<PackageId, Statement> = BTreeMap::new();
   for one in options.extern_packages() {
     let name = one.package();
-    let found = model.packages().into_iter().find(|&package| {
-      let package = model.package(package);
-      package.name() == name && package.kind() != PackageKind::BuiltIn
-    });
-    let Some(package) = found else {
+    let Some(package) = supplied(name) else {
       refuse(
-        tree::package_source(model, model.root_package()),
+        model.root_package(),
         format!(
           "the options say where the items of the package `{name}` are, and this program has no such \
            package"
@@ -242,19 +277,56 @@ fn read_statements(cx: &mut Cx<'_>, options: &CodegenOptions) -> BTreeMap<Packag
       );
       continue;
     };
-    let path = one.path();
-    match stated.get(&package) {
-      Some(earlier) if *earlier != path => refuse(
-        tree::package_source(model, package),
+    let one = Statement::new(one);
+    match stated.entry(package) {
+      Entry::Vacant(slot) => {
+        slot.insert(one);
+      }
+      Entry::Occupied(slot) if slot.get().path != one.path => refuse(
+        package,
         format!(
           "the options say that the items of the package `{name}` are at `{}`, and at `{}`",
-          compact(&earlier.to_token_stream().to_string()),
-          compact(&path.to_token_stream().to_string())
+          shown(&slot.get().path),
+          shown(&one.path)
         ),
         "state each package once",
       ),
-      _ => {
-        stated.insert(package, path);
+      Entry::Occupied(mut slot) => slot.get_mut().plugins.extend(one.plugins),
+    }
+  }
+
+  // The plugin whose path each package took that the options do not state.
+  let mut said_by: BTreeMap<PackageId, &str> = BTreeMap::new();
+  for plugin in plugins {
+    for one in plugin.extern_packages() {
+      // A program that has no such package does not use it.
+      let Some(package) = supplied(one.package()) else {
+        continue;
+      };
+      let name = one.package();
+      let one = Statement::new(one);
+      match stated.entry(package) {
+        Entry::Vacant(slot) => {
+          slot.insert(one);
+          said_by.insert(package, plugin.name());
+        }
+        Entry::Occupied(mut slot) => {
+          if let Some(first) = said_by.get(&package)
+            && slot.get().path != one.path
+          {
+            refuse(
+              package,
+              format!(
+                "the plugins `{first}` and `{}` say that the items of `{name}` are at `{}` and at `{}`",
+                plugin.name(),
+                shown(&slot.get().path),
+                shown(&one.path)
+              ),
+              "say which with `CodegenOptions::with_extern_packages`",
+            );
+          }
+          slot.get_mut().plugins.extend(one.plugins);
+        }
       }
     }
   }

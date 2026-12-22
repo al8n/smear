@@ -748,10 +748,13 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
           .outline()
           .has_module(model, def)
           .then(|| def.module());
-        let items = plugin.items(&mut self.plugin_cx(cx, tables, &layouts, module), def);
+        let items = plugin.items(
+          &mut self.plugin_cx(cx, tables, &layouts, plugin.name(), module),
+          def,
+        );
         slot.extend(items.into_iter().map(|item| (by.clone(), item)));
       }
-      let items = plugin.root_items(&mut self.plugin_cx(cx, tables, &layouts, None));
+      let items = plugin.root_items(&mut self.plugin_cx(cx, tables, &layouts, plugin.name(), None));
       added
         .root
         .extend(items.into_iter().map(|item| (by.clone(), item)));
@@ -759,16 +762,17 @@ impl<'g, G: Generator + ?Sized> Driver<'g, G> {
     added
   }
 
-  /// The context of a plugin's hook whose items go in `module`, `None` for the tree's root.
+  /// The context of a hook of the plugin `name` whose items go in `module`, `None` for the tree's root.
   fn plugin_cx<'w, 'a>(
     &'w self,
     cx: &'w mut Cx<'a>,
     tables: &'w Tables,
     layouts: &'w Layouts<'w>,
+    name: &'w str,
     module: Option<ModuleId>,
   ) -> PluginCx<'w, 'a> {
     let cx = GenCx::new(cx, tables, self.options, module, &self.reports);
-    PluginCx::new(cx, tables, self.options, layouts)
+    PluginCx::new(cx, tables, self.options, layouts, name)
   }
 
   /// The tables `begin` built.
@@ -795,7 +799,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let rust_attrs = RustAttrs::read(cx, lookups);
     // 3. What the run decided: every later stage reads it, the names first.
     let program = walk::dispositions(model, cx.sources(), &self.holders);
-    let outline = Outline::settle(cx, program, self.plan, self.options);
+    let outline = Outline::settle(cx, program, self.plan, self.options, self.plugins);
     // 4. The Rust names, and every namespace's collisions.
     let names = Names::build(cx, &outline, &rust_attrs, self.options);
     // 5. The tree: its tier, and the paths between its items.

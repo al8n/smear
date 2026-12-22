@@ -2,12 +2,25 @@ use std::{env, fs, path::Path, thread};
 
 use smear_codegen::{
   Base, BaseForm, CodegenOptions, Derives, ExternPackage, GenCx, Generator, HeldType, Item, Items,
-  Plan, Run, TypeInfo,
+  Plan, Plugin, Run, TypeInfo,
   build::{self, Directory, Schema},
   generate_run,
   graphqlx::{Def, DefId, Layout, Limits, MemberId, Namespace, Options, Tier, schema},
   syn::parse_quote,
 };
+
+/// Says where the items of `ops` are, which a third crate holds, and adds nothing.
+struct Bridge([ExternPackage; 1]);
+
+impl Plugin for Bridge {
+  fn name(&self) -> &str {
+    "bridge"
+  }
+
+  fn extern_packages(&self) -> &[ExternPackage] {
+    &self.0
+  }
+}
 
 /// The generator of the `planned` tree, which adds what the plan holds an `Author` as.
 struct Planned(CodegenOptions);
@@ -174,7 +187,7 @@ fn main() -> Result<(), build::Failed> {
   build::write(&patch_schema, &Limits::new(), &Options::new(), "patch.rs")?;
 
   // 7. `borrowed`: a tree that names the items `smear-codegen-ops` holds, at arguments that are
-  // foreign to both crates.
+  // foreign to both crates. A plugin states the package, and the options say nothing of it.
   let borrowed_dir = Directory::read("borrowed", "schemas/borrowed", Layout::Flat, Tier::Std)
     .expect("schemas/borrowed is readable")
     .with_dependencies(["ops"]);
@@ -191,16 +204,17 @@ fn main() -> Result<(), build::Failed> {
   ops_dir
     .rerun_if_changed()
     .expect("cargo reads rerun-if-changed lines");
-  let borrowed_opts = CodegenOptions::new()
-    .with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE])
-    .with_extern_packages([ExternPackage::new(
-      "ops",
-      parse_quote!(::smear_codegen_ops::schema::ops),
-    )]);
+  let borrowed_opts =
+    CodegenOptions::new().with_waived([schema::MISSING_QUERY_ROOT_OPERATION_TYPE]);
+  let bridge = Bridge([ExternPackage::new(
+    "ops",
+    parse_quote!(::smear_codegen_ops::schema::ops),
+  )]);
   let borrowed_gen = Base::new(borrowed_opts);
   let borrowed_pkg = borrowed_dir.package();
   let ops_pkgs = [ops_dir.package()];
-  let borrowed_schema = Schema::new(&borrowed_gen, &borrowed_pkg, &ops_pkgs);
+  let borrowed_schema =
+    Schema::new(&borrowed_gen, &borrowed_pkg, &ops_pkgs).with_plugins(&[&bridge]);
   build::write(
     &borrowed_schema,
     &Limits::new(),

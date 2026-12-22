@@ -10,8 +10,8 @@ use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, StructModel, StructShap
 
 use super::{Plugin, PluginCx};
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Item, Items, Output, Plan, Position, RustType,
-  Shape,
+  CodegenOptions, DiagnosticKind, ExternPackage, GenCx, Generator, Item, Items, Output, Plan,
+  Position, RustType, Shape,
   test_support::{analyze_all, run_with, stating},
 };
 
@@ -682,7 +682,7 @@ fn a_refused_item_names_its_plugin() {
       .diagnostics()
       .iter()
       .filter(|report| report.primary() == at)
-      .filter_map(Diagnose::help)
+      .filter_map(|report| report.help())
       .collect();
     assert_eq!(helps.len(), 1, "{index}: {:#?}", output.diagnostics());
     assert!(helps[0].contains("a hook returned the item"), "{index}");
@@ -720,4 +720,160 @@ fn one_value_is_the_owner_and_a_plugin() {
   let analysis = one("type A { n: Int }\n");
   let output = run_with(&both, Plan::new(&analysis), &[&both], &analysis);
   assert_eq!(structs(&output, true), ["A", "ABoth"]);
+}
+
+/// A plugin that states packages, and answers `carries` and `require` for `Equal`.
+struct Codec {
+  name: &'static str,
+  packages: Vec<ExternPackage>,
+  requires: bool,
+  seen: Mutex<Vec<String>>,
+}
+
+impl Codec {
+  fn new(name: &'static str, packages: impl IntoIterator<Item = ExternPackage>) -> Self {
+    Self {
+      name,
+      packages: packages.into_iter().collect(),
+      requires: false,
+      seen: Mutex::new(Vec::new()),
+    }
+  }
+}
+
+impl Plugin for Codec {
+  fn name(&self) -> &str {
+    self.name
+  }
+
+  fn items(&self, cx: &mut PluginCx<'_, '_>, def: Def<'_>) -> Items {
+    if ["Equal", "A", "Skipped"].contains(&def.name()) {
+      let path = cx.path_to(def.id()).map(|path| path.to_token_stream());
+      let path = path.map_or(String::from("-"), |path| path.to_string().replace(' ', ""));
+      let line = format!("{} {path} {}", def.name(), cx.carries(def.id()));
+      self.seen.lock().expect("no hook panicked").push(line);
+      if self.requires {
+        assert_eq!(cx.require(def.id(), def.location()), cx.carries(def.id()));
+      }
+    }
+    Items::new()
+  }
+
+  fn extern_packages(&self) -> &[ExternPackage] {
+    &self.packages
+  }
+}
+
+const OPS: (&str, &str) = ("ops", "input Equal { n: Int }\n");
+
+fn ops(path: syn::Path) -> ExternPackage {
+  ExternPackage::new("ops", path)
+}
+
+#[test]
+fn it_asks_whether_its_items_are_there() {
+  let analysis = analyze_all(&[("app", "type A { n: Int }\ntype Skipped { n: Int }\n"), OPS]);
+  let skipped = def(analysis.model(), "Skipped");
+  for (name, expected) in [("codec", true), ("rows", false)] {
+    let statement = ops(parse_quote!(::ops_items)).with_plugins(["codec"]);
+    let owner = Owner {
+      options: stating(&[]).with_extern_packages([statement]),
+      ..Owner::new()
+    };
+    let plugin = Codec {
+      requires: true,
+      ..Codec::new(name, [])
+    };
+    let mut plan = Plan::new(&analysis);
+    plan.skip(skipped);
+    let output = run_with(&owner, plan, &[&plugin], &analysis);
+    assert_eq!(
+      *plugin.seen.lock().expect("no hook panicked"),
+      [
+        String::from("A super::app::A true"),
+        String::from("Skipped - false"),
+        format!("Equal ::ops_items::Equal {expected}"),
+      ]
+    );
+
+    let messages: Vec<String> = output
+      .diagnostics()
+      .iter()
+      .map(|report| {
+        assert_eq!(report.code(), DiagnosticKind::Unsupported.code());
+        report.to_string()
+      })
+      .collect();
+    let mut wanted = vec!["`Skipped` has no item in this run"];
+    if !expected {
+      wanted
+        .push("the plugin `rows` adds nothing to `Equal`, whose item is at `::ops_items::Equal`");
+    }
+    assert_eq!(messages.len(), wanted.len(), "{messages:#?}");
+    for (message, wanted) in messages.iter().zip(wanted) {
+      assert!(message.contains(wanted), "{message}");
+    }
+  }
+}
+
+#[test]
+fn a_plugins_package_yields_to_the_options() {
+  let analysis = analyze_all(&[("app", "type A { n: Int }\n"), OPS]);
+  let shipped = || ops(parse_quote!(::ops)).with_plugins(["codec"]);
+  let equal = |options: &[(&str, &str)], plugins: &[&Codec]| {
+    let owner = Owner {
+      options: stating(options),
+      ..Owner::new()
+    };
+    let list: Vec<&dyn Plugin> = plugins
+      .iter()
+      .map(|&plugin| plugin as &dyn Plugin)
+      .collect();
+    let output = run(&owner, &list, &analysis);
+    let seen = plugins[0].seen.lock().expect("no hook panicked").pop();
+    (output, seen.unwrap_or_default())
+  };
+
+  // The plugin's own path; the options' over it; and one path said twice, with the names of both.
+  let (output, seen) = equal(&[], &[&Codec::new("codec", [shipped()])]);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+  assert_eq!(seen, "Equal ::ops::Equal true");
+  let (_, seen) = equal(
+    &[("ops", "::renamed")],
+    &[&Codec::new("codec", [shipped()])],
+  );
+  assert_eq!(seen, "Equal ::renamed::Equal true");
+  let (_, seen) = equal(
+    &[],
+    &[
+      &Codec::new("codec", [ops(parse_quote!(::ops))]),
+      &Codec::new("rows", [shipped()]),
+    ],
+  );
+  assert_eq!(seen, "Equal ::ops::Equal true");
+
+  // A package this program does not have is not used.
+  let absent = ExternPackage::new("opz", parse_quote!(::opz));
+  let (output, _) = equal(&[], &[&Codec::new("codec", [absent])]);
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+
+  // Two paths, and nobody to choose.
+  let (output, _) = equal(
+    &[],
+    &[
+      &Codec::new("codec", [shipped()]),
+      &Codec::new("rows", [ops(parse_quote!(::other))]),
+    ],
+  );
+  assert!(output.file().is_none());
+  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!("not one report: {:#?}", output.diagnostics());
+  };
+  assert_eq!(report.code(), DiagnosticKind::ModelError.code());
+  assert!(
+    report.to_string().contains(
+      "the plugins `codec` and `rows` say that the items of `ops` are at `::ops` and at `::other`"
+    ),
+    "{report}"
+  );
 }

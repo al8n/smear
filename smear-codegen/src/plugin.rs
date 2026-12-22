@@ -2,15 +2,17 @@
 
 use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
+use quote::ToTokens;
 use smear_compiler::graphqlx::{
   Def, DefId, Diagnostic, Member, MemberId, Model, ModuleId, SourceMap,
 };
 use syn::{Ident, Path, Type, ext::IdentExt};
+use tokora::diagnostic::Location;
 use vitrina_codegen::{FieldIdent, FieldModel, ItemModel, VariantModel};
 
 use crate::{
-  CodegenOptions, GenCx, Item, ItemBody, Items, Place, RustType, TypeInfo, driver::Tables,
-  print::parts::PartKind,
+  CodegenOptions, DiagnosticKind, ExternPackage, GenCx, Item, ItemBody, Items, Place, RustType,
+  TypeInfo, driver::Tables, outline::package_of, print::parts::PartKind, types::compact,
 };
 
 /// A generator of items beside the layout owner's: it adds items, and changes none.
@@ -97,6 +99,13 @@ pub trait Plugin: Sync {
     let _ = cx;
     Items::new()
   }
+
+  /// The packages whose items some crate holds already, and where. The crate that holds them need
+  /// not be the plugin's. Where the run's options state such a package too, the path is theirs, and
+  /// the plugins whose additions the items have are those of both statements.
+  fn extern_packages(&self) -> &[ExternPackage] {
+    &[]
+  }
 }
 
 /// What a plugin's hook is handed: the schema, the run's tables, and the items the file holds.
@@ -109,21 +118,26 @@ pub struct PluginCx<'w, 'a> {
   tables: &'w Tables,
   options: &'w CodegenOptions,
   layouts: &'w Layouts<'w>,
+  /// The plugin's name.
+  name: &'w str,
 }
 
 impl<'w, 'a> PluginCx<'w, 'a> {
-  /// The context over `cx`, a hook's, whose tables and options are `tables` and `options`.
+  /// The context of the plugin `name` over `cx`, a hook's, whose tables and options are `tables` and
+  /// `options`.
   pub(crate) const fn new(
     cx: GenCx<'w, 'a>,
     tables: &'w Tables,
     options: &'w CodegenOptions,
     layouts: &'w Layouts<'w>,
+    name: &'w str,
   ) -> Self {
     Self {
       cx,
       tables,
       options,
       layouts,
+      name,
     }
   }
 
@@ -200,6 +214,55 @@ impl<'w, 'a> PluginCx<'w, 'a> {
       def,
       layout: layouts.by_def.get(&def)?,
     })
+  }
+
+  /// Whether what this plugin adds to an item stands on `def`'s: this run writes the item, or its
+  /// package's statement says that it has them. `false` for a definition with no item.
+  pub fn carries(&self, def: DefId) -> bool {
+    match self.place(def) {
+      Place::Here => true,
+      Place::OtherCrate => {
+        let package = package_of(self.model(), self.model().def(def));
+        self.tables.outline().carries(package, self.name)
+      }
+      Place::Nowhere => false,
+    }
+  }
+
+  /// The same as [`carries`](Self::carries), and `smear::codegen::unsupported` at `at` when it is
+  /// `false`: for a plugin whose item for one definition names what it adds to another.
+  pub fn require(&mut self, def: DefId, at: Location) -> bool {
+    if self.carries(def) {
+      return true;
+    }
+    let item = self.model().def(def).name();
+    let plugin = self.name;
+    let (message, help) = match self.path_to(def) {
+      Some(path) => (
+        format!(
+          "the plugin `{plugin}` adds nothing to `{item}`, whose item is at `{}`: an impl for it \
+           stands beside the item, or in the trait's own crate, and not here",
+          compact(&path.to_token_stream().to_string())
+        ),
+        format!(
+          "when those impls are there already, say so with `ExternPackage::with_plugins([\"{plugin}\"\
+           ])`"
+        ),
+      ),
+      None => (
+        format!("`{item}` has no item in this run"),
+        String::from("the run's plan skips it, or a definition of its kind has none"),
+      ),
+    };
+    let kind = DiagnosticKind::Unsupported;
+    self.report(
+      Diagnostic::builder(kind.code(), at)
+        .severity(kind.severity())
+        .message(message)
+        .help(help)
+        .build(),
+    );
+    false
   }
 
   /// Reports `diagnostic` into the run's list. An error anywhere means no file is written.
