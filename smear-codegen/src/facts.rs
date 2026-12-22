@@ -873,9 +873,9 @@ impl Facts {
     }
     for (key, (_, info)) in told {
       // One the base records already is equal to the base's.
-      if !self.entries.contains_key(&key) {
-        enter(ledger, &key, info, Origin::Plan);
-        self.entries.insert(key, info.clone());
+      if let std::collections::btree_map::Entry::Vacant(entry) = self.entries.entry(key) {
+        enter(ledger, entry.key(), info, Origin::Plan);
+        entry.insert(info.clone());
       }
     }
   }
