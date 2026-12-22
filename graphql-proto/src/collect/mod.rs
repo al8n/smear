@@ -40,18 +40,21 @@ use tokora::{SimpleSpan, span::AsSpan};
 
 use smear_compiler::schema::{Schema, TypeId, bucket, hash_bytes, is_name, is_name_tail};
 use smear_parser::graphql::ast::{
-  Directive, Directives, ExecutableDocument, Field, FragmentDefinition, InputValue, Selection,
-  SelectionSet,
+  Directive, Directives, Field, FragmentDefinition, InputValue, Selection, SelectionSet,
 };
 
 use super::{
   Values,
   error::{ConditionFault, Raw},
+  hold::{Hold, Store, TOKEN},
   response::FlatRun,
 };
 
 use groups::{Appending, Groups};
 use table::Table;
+
+/// Result of looking up a named fragment in the document's fragment table.
+type FragmentLookup<T> = Result<Option<(u32, T)>, Fault<'static>>;
 
 /// The fragment index's storage, and the receipt that is the only way to reserve it.
 ///
@@ -651,24 +654,24 @@ struct Fit {
 ///
 /// It degrades gracefully too: a bucket count clamped below the fragment count lengthens chains,
 /// where open addressing would have had nowhere to put the entry.
-pub(super) struct Fragments<'a, S> {
-  document: &'a ExecutableDocument<S>,
+pub(super) struct Fragments<'h, S, St: Store<'h>> {
   /// The index itself, and the three vectors this type cannot reach. See [`table`].
-  table: Table<'a, S>,
+  table: Table<'h, S, St>,
 }
 
-impl<'a, S> Fragments<'a, S>
-where
-  S: AsRef<[u8]>,
-{
-  /// An index over `document`'s named fragments, which does not read `document` yet.
-  pub(super) const fn new(document: &'a ExecutableDocument<S>) -> Self {
+impl<'h, S: 'h, St: Store<'h>> Fragments<'h, S, St> {
+  /// An index over a document's named fragments, which does not read the document yet.
+  pub(super) const fn new() -> Self {
     Self {
-      document,
       table: Table::new(),
     }
   }
+}
 
+impl<'h, S: 'h, St: Store<'h>> Fragments<'h, S, St>
+where
+  S: AsRef<[u8]>,
+{
   /// Runs the indexing pass once per executor, and charges it once per **operation**.
   ///
   /// Two charges rather than one, because the second quantity is not known until something has
@@ -728,15 +731,21 @@ where
   /// The once-per-operation ledger is [`Visits::fragments_charged`], and it is there rather than
   /// here for the reason that field gives: a new operation is a new [`Visits`], so nothing has to
   /// remember to re-arm it.
-  fn build(&mut self, visits: &mut Visits, location: SimpleSpan) -> Result<(), Fault<'static>> {
+  fn build<'r, H>(
+    &mut self,
+    holder: &'r H,
+    visits: &mut Visits,
+    location: SimpleSpan,
+  ) -> Result<(), Fault<'static>>
+  where
+    H: Hold<'h, S, Store = St>,
+    'h: 'r,
+  {
     if !visits.owes_fragment_pass() {
       return Ok(());
     }
-    let definitions = self.document.definitions();
-    visits.spend(
-      u32::try_from(definitions.len()).unwrap_or(u32::MAX),
-      location,
-    )?;
+    let definitions_len = H::get(holder.document(TOKEN), TOKEN).definitions().len();
+    visits.spend(u32::try_from(definitions_len).unwrap_or(u32::MAX), location)?;
     if self.table.is_indexed() {
       // The second and third charges, in the amounts the pass would cost if it ran now, and in the
       // order it would take them. The table holds exactly the fragments the counting pass would
@@ -753,8 +762,8 @@ where
     // Select, charge, populate — in that order, and in no other order this crate can be written to
     // take: the receipt `charge` returns on acceptance is the only argument `fill` has, and it is
     // the selection, so there is no second walk for `fill` to make.
-    let paid = self.table.charge(definitions, visits, location)?;
-    self.table.fill(paid);
+    let paid = self.table.charge(holder, visits, location)?;
+    self.table.fill(holder, paid);
     visits.fragment_pass_charged();
     Ok(())
   }
@@ -768,13 +777,18 @@ where
   /// `Ok(None)` is an undefined spread, which draft 5.5.2.1 makes a validation failure — so it is
   /// unreachable for a validated document, and skipping is the only behaviour that cannot invent a
   /// field.
-  fn get(
+  fn get<'r, H>(
     &mut self,
+    holder: &'r H,
     name: &[u8],
     visits: &mut Visits,
     location: SimpleSpan,
-  ) -> Result<Option<(u32, &'a FragmentDefinition<S>)>, Fault<'static>> {
-    self.table.get(name, visits, location)
+  ) -> FragmentLookup<H::Out<'r, FragmentDefinition<S>>>
+  where
+    H: Hold<'h, S, Store = St>,
+    'h: 'r,
+  {
+    self.table.get(holder, name, visits, location)
   }
 
   /// Entries this executor's fragment lookups have compared. See [`Table`]'s field.
@@ -874,6 +888,12 @@ pub(super) struct Group {
   /// So the span is stored once, here, at the moment the group is created, and both paths read this
   /// field. There is no longer an equivalence to establish: there is one value.
   pub(super) first: SimpleSpan,
+  /// Whether the selection that created this group wrote an alias.
+  ///
+  /// When `false`, the response key stored in [`Interner`] at `key` is the first selection's
+  /// document field name verbatim, so the commit pass can read it directly without loading the
+  /// field AST node again.
+  pub(super) aliased: bool,
 }
 
 /// The response keys and type names a response refers to, held once as bytes.
@@ -1250,6 +1270,13 @@ impl Interner {
     &self.spans
   }
 
+  /// The interned name at `id`.
+  #[inline]
+  pub(super) fn get(&self, id: u32) -> &str {
+    let FlatRun { start, len } = self.spans[id as usize];
+    &self.names[start as usize..(start + len) as usize]
+  }
+
   pub(super) fn clear(&mut self) {
     self.names.clear();
     self.spans.clear();
@@ -1306,9 +1333,9 @@ impl Interner {
 /// and out with a single `take` and a new member cannot be forgotten at one of the two call sites.
 ///
 /// Cleared, never shrunk: capacity is what makes a steady-state response allocate nothing.
-pub(super) struct Scratch<'a, S> {
+pub(super) struct Scratch<'h, S, St: Store<'h>> {
   /// Every selection that survived, with its group, sorted by group at the end.
-  pub(super) fields: std::vec::Vec<Grouped<'a, S>>,
+  pub(super) fields: std::vec::Vec<Grouped<'h, S, St>>,
   /// One entry per distinct response key, in the order the keys were first seen.
   ///
   /// Private, and reached through [`groups`](Scratch::groups) and [`walking`](Scratch::walking),
@@ -1327,24 +1354,24 @@ pub(super) struct Scratch<'a, S> {
   /// Draft §6.3's `visitedFragments`.
   visited: Visited,
   /// The descent, as heap rather than as native frames. See [`walk`].
-  stack: std::vec::Vec<Descent<'a, S>>,
+  stack: std::vec::Vec<Descent<'h, S, St>>,
 }
 
 /// One selection that survived collection, and the group its response key landed in.
-pub(super) struct Grouped<'a, S> {
+pub(super) struct Grouped<'h, S: 'h, St: Store<'h>> {
   /// The group, an index into [`Scratch`]'s group list.
   pub(super) group: u32,
   /// The selection.
-  pub(super) field: &'a Field<S>,
+  pub(super) field: St::Stored<Field<S>>,
 }
 
 /// One frame of [`walk`]'s descent: a selection set, and where in it to resume.
 ///
 /// The index is where the recursion this replaced would have resumed — the next sibling after a
 /// spread or an inline fragment the walk entered — which is what keeps the order pre-order.
-struct Descent<'a, S> {
+struct Descent<'h, S: 'h, St: Store<'h>> {
   /// The selection set being walked.
-  set: &'a SelectionSet<S>,
+  set: St::Stored<SelectionSet<S>>,
   /// The index of the next selection in it to examine.
   next: usize,
 }
@@ -1385,15 +1412,15 @@ pub(super) struct VisitedCapacity {
 /// One struct rather than five more parameters, and the restriction is the point: [`walk`] never
 /// holds a [`Scratch`], so it has no way to reach the group vector other than the [`Appending`] in
 /// here — which cannot enumerate. See [`groups`].
-struct Walking<'s, 'a, S> {
-  fields: &'s mut std::vec::Vec<Grouped<'a, S>>,
+struct Walking<'s, 'h, S, St: Store<'h>> {
+  fields: &'s mut std::vec::Vec<Grouped<'h, S, St>>,
   groups: Appending<'s>,
   keys: &'s mut std::vec::Vec<u32>,
   visited: &'s mut Visited,
-  stack: &'s mut std::vec::Vec<Descent<'a, S>>,
+  stack: &'s mut std::vec::Vec<Descent<'h, S, St>>,
 }
 
-impl<'a, S> Scratch<'a, S> {
+impl<'h, S: 'h, St: Store<'h>> Scratch<'h, S, St> {
   /// The groups the last collection produced, for the commit that reads them.
   #[inline]
   pub(super) fn groups(&self) -> &[Group] {
@@ -1430,7 +1457,7 @@ impl<'a, S> Scratch<'a, S> {
 
   /// The walk's view of the scratch.
   #[inline]
-  fn walking(&mut self) -> Walking<'_, 'a, S> {
+  fn walking(&mut self) -> Walking<'_, 'h, S, St> {
     Walking {
       fields: &mut self.fields,
       groups: self.groups.appending(),
@@ -1441,7 +1468,7 @@ impl<'a, S> Scratch<'a, S> {
   }
 }
 
-impl<S> Default for Scratch<'_, S> {
+impl<'h, S: 'h, St: Store<'h>> Default for Scratch<'h, S, St> {
   /// Scratch that allocates nothing, which is also the placeholder [`core::mem::take`] leaves
   /// behind while the real one is being written to.
   ///
@@ -1459,6 +1486,132 @@ impl<S> Default for Scratch<'_, S> {
   }
 }
 
+#[inline]
+fn reset_scratch<'h, S: 'h, St: Store<'h>>(scratch: &mut Scratch<'h, S, St>) {
+  // Before `groups` is emptied, because `groups` is the list of what to unmark.
+  for group in scratch.groups.as_slice() {
+    scratch.keys[group.key as usize] = NONE;
+  }
+  scratch.fields.clear();
+  scratch.groups.clear();
+  scratch.visited.clear();
+}
+
+#[inline]
+fn finalize_groups<'h, S: 'h, St: Store<'h>>(scratch: &mut Scratch<'h, S, St>) {
+  scratch.stack.clear();
+  if scratch.fields.len() == scratch.groups.as_slice().len() {
+    for (index, group) in scratch.groups.iter_mut().enumerate() {
+      group.start = index as u32;
+      group.len = 1;
+    }
+  } else {
+    if !scratch.fields.is_sorted_by_key(|grouped| grouped.group) {
+      // Stable, so document order inside a group survives; by group, so every group is contiguous.
+      scratch.fields.sort_by_key(|grouped| grouped.group);
+    }
+    let mut cursor = 0usize;
+    for (index, group) in scratch.groups.iter_mut().enumerate() {
+      let start = cursor;
+      while cursor < scratch.fields.len() && scratch.fields[cursor].group as usize == index {
+        cursor += 1;
+      }
+      group.start = start as u32;
+      group.len = (cursor - start) as u32;
+    }
+  }
+}
+
+/// Draft §6.3 `CollectFields`, over a single already-loaded selection set.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_set<'r, 'h, S, V, H>(
+  holder: &'r H,
+  schema: &'r Schema,
+  fragments: &mut Fragments<'h, S, H::Store>,
+  object_type: TypeId,
+  set: H::Out<'r, SelectionSet<S>>,
+  ctx: &mut V,
+  interner: &mut Interner,
+  scratch: &mut Scratch<'h, S, H::Store>,
+  visits: &mut Visits,
+  metadata: Allowance,
+) -> Result<(), Fault<'r>>
+where
+  S: AsRef<[u8]> + 'h,
+  V: Values,
+  H: Hold<'h, S>,
+  'h: 'r,
+{
+  reset_scratch(scratch);
+  let walked = walk(
+    holder,
+    schema,
+    fragments,
+    object_type,
+    set,
+    ctx,
+    interner,
+    scratch.walking(),
+    visits,
+    metadata,
+  );
+  if let Err(fault) = walked {
+    scratch.stack.clear();
+    return Err(fault);
+  }
+  finalize_groups(scratch);
+  Ok(())
+}
+
+/// Draft §6.3 `CollectFields`, directly over the sub-selection sets of a merged field group.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_merged<'r, 'h, S, V, H>(
+  holder: &'r H,
+  schema: &'r Schema,
+  fragments: &mut Fragments<'h, S, H::Store>,
+  object_type: TypeId,
+  merged: &[<H::Store as Store<'h>>::Stored<Field<S>>],
+  ctx: &mut V,
+  interner: &mut Interner,
+  scratch: &mut Scratch<'h, S, H::Store>,
+  visits: &mut Visits,
+  metadata: Allowance,
+) -> Result<(), Fault<'r>>
+where
+  S: AsRef<[u8]> + 'h,
+  V: Values,
+  H: Hold<'h, S>,
+  'h: 'r,
+{
+  reset_scratch(scratch);
+  for &field in merged {
+    let field_out = holder.load(field, TOKEN);
+    let Some(set_out) = H::project_opt(field_out, |field| field.selection_set(), TOKEN) else {
+      continue;
+    };
+    let walked = walk(
+      holder,
+      schema,
+      fragments,
+      object_type,
+      set_out,
+      ctx,
+      interner,
+      scratch.walking(),
+      visits,
+      metadata,
+    );
+    if let Err(fault) = walked {
+      scratch.stack.clear();
+      return Err(fault);
+    }
+  }
+  finalize_groups(scratch);
+  Ok(())
+}
+
 /// Draft §6.3 `CollectFields`, over the concatenation of several selection sets.
 ///
 /// Several rather than one because draft §6.4's `MergeSelectionSets` hands the sub-selections of
@@ -1467,35 +1620,35 @@ impl<S> Default for Scratch<'_, S> {
 ///
 /// The [`Fault`] is a `@skip`/`@include` condition that could not be read. Nothing was collected
 /// when one is returned, so the caller raises it at the object whose selection set this was.
+#[inline]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn collect_fields<'a, S, V>(
-  schema: &Schema,
-  fragments: &mut Fragments<'a, S>,
+pub(super) fn collect_fields<'r, 'h, S, V, H>(
+  holder: &'r H,
+  schema: &'r Schema,
+  fragments: &mut Fragments<'h, S, H::Store>,
   object_type: TypeId,
-  sets: &[&'a SelectionSet<S>],
+  sets: &[<H::Store as Store<'h>>::Stored<SelectionSet<S>>],
   ctx: &mut V,
   interner: &mut Interner,
-  scratch: &mut Scratch<'a, S>,
+  scratch: &mut Scratch<'h, S, H::Store>,
   visits: &mut Visits,
   metadata: Allowance,
-) -> Result<(), Fault<'a>>
+) -> Result<(), Fault<'r>>
 where
-  S: AsRef<[u8]>,
+  S: AsRef<[u8]> + 'h,
   V: Values,
+  H: Hold<'h, S>,
+  'h: 'r,
 {
-  // Before `groups` is emptied, because `groups` is the list of what to unmark.
-  for group in scratch.groups.as_slice() {
-    scratch.keys[group.key as usize] = NONE;
-  }
-  scratch.fields.clear();
-  scratch.groups.clear();
-  scratch.visited.clear();
-  for set in sets {
+  reset_scratch(scratch);
+  for &set in sets {
+    let set_out = holder.load(set, TOKEN);
     let walked = walk(
+      holder,
       schema,
       fragments,
       object_type,
-      set,
+      set_out,
       ctx,
       interner,
       scratch.walking(),
@@ -1510,18 +1663,7 @@ where
       return Err(fault);
     }
   }
-  scratch.stack.clear();
-  // Stable, so document order inside a group survives; by group, so every group is contiguous.
-  scratch.fields.sort_by_key(|grouped| grouped.group);
-  let mut cursor = 0usize;
-  for (index, group) in scratch.groups.iter_mut().enumerate() {
-    let start = cursor;
-    while cursor < scratch.fields.len() && scratch.fields[cursor].group as usize == index {
-      cursor += 1;
-    }
-    group.start = start as u32;
-    group.len = (cursor - start) as u32;
-  }
+  finalize_groups(scratch);
   Ok(())
 }
 
@@ -1568,21 +1710,25 @@ where
 /// document order within a key — so this has to be pre-order depth-first, entering a fragment
 /// where its spread sits and resuming at the *next sibling* afterwards. That is why a [`Descent`]
 /// frame holds an index beside the set: the index is where the recursion would have resumed.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn walk<'a, S, V>(
-  schema: &Schema,
-  fragments: &mut Fragments<'a, S>,
+fn walk<'r, 'h, S, V, H>(
+  holder: &'r H,
+  schema: &'r Schema,
+  fragments: &mut Fragments<'h, S, H::Store>,
   object_type: TypeId,
-  set: &'a SelectionSet<S>,
+  mut set_out: H::Out<'r, SelectionSet<S>>,
   ctx: &mut V,
   interner: &mut Interner,
-  scratch: Walking<'_, 'a, S>,
+  scratch: Walking<'_, 'h, S, H::Store>,
   visits: &mut Visits,
   metadata: Allowance,
-) -> Result<(), Fault<'a>>
+) -> Result<(), Fault<'r>>
 where
-  S: AsRef<[u8]>,
+  S: AsRef<[u8]> + 'h,
   V: Values,
+  H: Hold<'h, S>,
+  'h: 'r,
 {
   let Walking {
     fields,
@@ -1592,30 +1738,44 @@ where
     stack,
   } = scratch;
   stack.clear();
-  stack.push(Descent { set, next: 0 });
+  // One-slot top-of-stack cache kept at `'r`: single-level fragment spreads and inline fragments
+  // resume their enclosing selection set without round-tripping through `H::store` / `holder.load`
+  // or `stack`. Deeper chains spill the cached frame onto `stack` in exact LIFO pre-order.
+  let mut parent: Option<(H::Out<'r, SelectionSet<S>>, usize)> = None;
+  let mut next = 0usize;
 
-  while let Some(&mut Descent { set, ref mut next }) = stack.last_mut() {
-    let selections = set.selections();
-    let Some(selection) = selections.get(*next) else {
-      stack.pop();
-      continue;
-    };
-    *next += 1;
+  'frame: loop {
+    let set_span = *H::get(set_out, TOKEN).as_span();
+    let selections = H::project_slice(set_out, |set| set.selections(), TOKEN);
+    let len = H::get(selections, TOKEN).len();
 
-    // Charged here, before the arms, so that *every* selection examined costs the same whether or
-    // not it survives. Charging what is appended instead — which is what the metadata ceiling
-    // does — leaves a document made of fragments that collect nothing walking for free, and that
-    // document is as cheap to write as one that collects everything.
-    visits.spend(1, *set.as_span())?;
+    while next < len {
+      let index = next;
+      next += 1;
 
-    match selection {
-      Selection::Field(field) => {
+      // Charged here, before the arms, so that *every* selection examined costs the same whether or
+      // not it survives. Charging what is appended instead — which is what the metadata ceiling
+      // does — leaves a document made of fragments that collect nothing walking for free, and that
+      // document is as cheap to write as one that collects everything.
+      visits.spend(1, set_span)?;
+
+      let selection = H::project(selections, move |selections| &selections[index], TOKEN);
+
+      if let Some(field_out) = H::project_opt(
+        selection,
+        |selection| match selection {
+          Selection::Field(field) => Some(field),
+          Selection::FragmentSpread(_) | Selection::InlineFragment(_) => None,
+        },
+        TOKEN,
+      ) {
+        let field = H::get(field_out, TOKEN);
         if !included(field.directives(), ctx, visits, *field.span())? {
           continue;
         }
-        let spelling = match field.alias() {
-          Some(alias) => alias.name().source().as_ref(),
-          None => field.name().source().as_ref(),
+        let (aliased, spelling) = match field.alias() {
+          Some(alias) => (true, alias.name().source().as_ref()),
+          None => (false, field.name().source().as_ref()),
         };
         // Draft §7.1.2 makes the response key this spelling verbatim, so a spelling that is not a
         // name is a key no response can carry. Raised rather than substituted, and raised rather
@@ -1663,6 +1823,7 @@ where
               start: 0,
               len: 0,
               first: *field.span(),
+              aliased,
             });
             keys[key as usize] = index;
             index
@@ -1687,40 +1848,19 @@ where
         // on its later duplicate while the commit path reports the first, and reading the stored
         // span is what makes the two the same value rather than two computations that agree.
         metadata.admits(fields.len(), groups.first(group))?;
-        fields.push(Grouped { group, field });
-      }
-      Selection::FragmentSpread(spread) => {
-        if !included(spread.directives(), ctx, visits, *spread.span())? {
-          continue;
-        }
-        // Indexed here rather than at construction, and charged. A document whose fragments are
-        // never spread never reaches this line and never pays for them.
-        fragments.build(visits, *spread.span())?;
-        let found = fragments.get(spread.name().source().as_ref(), visits, *spread.span())?;
-        let Some((ordinal, fragment)) = found else {
-          // Draft 5.5.2.1 makes an undefined spread a validation failure, so this is unreachable
-          // for a validated document. Skipping is the only behaviour that cannot invent a field.
-          continue;
-        };
-        if visited.visited(ordinal) {
-          continue;
-        }
-        let condition = fragment.type_condition().name().source().as_ref();
-        // The probe below hashes the *document's* spelling, and the residual that cleared
-        // `Schema::sym` cleared the wrong half of it: the table is the schema's, so a client
-        // cannot lengthen the run it walks — and a client does choose every byte of the key, so it
-        // can lengthen the *hash*. A one-unit charge over a spelling with no ceiling is a ledger
-        // over the number of probes and not over probing. See `Visits::take_bytes`.
-        visits.spend_bytes(condition.len(), *spread.span())?;
-        if !applies(schema, condition, object_type) {
-          continue;
-        }
-        stack.push(Descent {
-          set: fragment.selection_set(),
-          next: 0,
+        fields.push(Grouped {
+          group,
+          field: H::store(field_out, TOKEN),
         });
-      }
-      Selection::InlineFragment(inline) => {
+      } else if let Some(inline_out) = H::project_opt(
+        selection,
+        |selection| match selection {
+          Selection::InlineFragment(inline) => Some(inline),
+          Selection::Field(_) | Selection::FragmentSpread(_) => None,
+        },
+        TOKEN,
+      ) {
+        let inline = H::get(inline_out, TOKEN);
         if !included(inline.directives(), ctx, visits, *inline.span())? {
           continue;
         }
@@ -1733,11 +1873,74 @@ where
             continue;
           }
         }
-        stack.push(Descent {
-          set: inline.selection_set(),
-          next: 0,
-        });
+        if next < len
+          && let Some((prev_set, prev_next)) = parent.replace((set_out, next))
+        {
+          stack.push(Descent {
+            set: H::store(prev_set, TOKEN),
+            next: prev_next,
+          });
+        }
+        set_out = H::project(inline_out, |inline| inline.selection_set(), TOKEN);
+        next = 0;
+        continue 'frame;
+      } else if let Selection::FragmentSpread(spread) = H::get(selection, TOKEN) {
+        if !included(spread.directives(), ctx, visits, *spread.span())? {
+          continue;
+        }
+        // Indexed here rather than at construction, and charged. A document whose fragments are
+        // never spread never reaches this line and never pays for them.
+        fragments.build(holder, visits, *spread.span())?;
+        let found = fragments.get(
+          holder,
+          spread.name().source().as_ref(),
+          visits,
+          *spread.span(),
+        )?;
+        let Some((ordinal, fragment)) = found else {
+          // Draft 5.5.2.1 makes an undefined spread a validation failure, so this is unreachable
+          // for a validated document. Skipping is the only behaviour that cannot invent a field.
+          continue;
+        };
+        if visited.visited(ordinal) {
+          continue;
+        }
+        let condition = H::get(fragment, TOKEN)
+          .type_condition()
+          .name()
+          .source()
+          .as_ref();
+        // The probe below hashes the *document's* spelling, and the residual that cleared
+        // `Schema::sym` cleared the wrong half of it: the table is the schema's, so a client
+        // cannot lengthen the run it walks — and a client does choose every byte of the key, so it
+        // can lengthen the *hash*. A one-unit charge over a spelling with no ceiling is a ledger
+        // over the number of probes and not over probing. See `Visits::take_bytes`.
+        visits.spend_bytes(condition.len(), *spread.span())?;
+        if !applies(schema, condition, object_type) {
+          continue;
+        }
+        if next < len
+          && let Some((prev_set, prev_next)) = parent.replace((set_out, next))
+        {
+          stack.push(Descent {
+            set: H::store(prev_set, TOKEN),
+            next: prev_next,
+          });
+        }
+        set_out = H::project(fragment, |fragment| fragment.selection_set(), TOKEN);
+        next = 0;
+        continue 'frame;
       }
+    }
+
+    if let Some((saved_set, saved_next)) = parent.take() {
+      set_out = saved_set;
+      next = saved_next;
+    } else if let Some(Descent { set, next: saved }) = stack.pop() {
+      set_out = holder.load(set, TOKEN);
+      next = saved;
+    } else {
+      break;
     }
   }
   Ok(())

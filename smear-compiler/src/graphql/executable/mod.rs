@@ -394,9 +394,9 @@
 //!   depend on the order the operations were written in.
 //! - **"Not the caller's population" is an answer about size, and half an answer.** The other half
 //!   is how many times a caller can reach it. Three scans over schema-sized groups — 5.4.3's
-//!   argument list, 5.6.4's input-field list, and 5.5.2.3's possible-object bitset — are reached
-//!   once per position a request writes, so each is a product with one caller-controlled factor and
-//!   each is charged in its own dimension: entries, entries, words.
+//!   argument list, 5.6.4's input-field attention list, and 5.5.2.3's possible-object bitset — are
+//!   reached once per position a request writes, so each is a product with one caller-controlled
+//!   factor and each is charged in its own dimension: entries, entries, words.
 //! - **A charge lives where the work happens, not where a caller remembered to put it.** Four
 //!   rounds sharpened *what* is charged; this one is about *where*. A charge separated from its
 //!   work by a **call boundary** depends on the caller naming the right subject — `report_name`

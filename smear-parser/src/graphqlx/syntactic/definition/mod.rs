@@ -19,8 +19,8 @@ use tokora::{
 use super::{
   GraphqlxError, GraphqlxInput, GraphqlxLexer, GraphqlxSlice, GraphqlxToken,
   generic::{at_where, definition_name, extension_name, try_where_clause_before, type_path},
-  keyword_of,
-  ty::{Delimiters, refuse_empty_delimited, ty},
+  keyword_of, refuse_empty_delimited, refuse_empty_document,
+  ty::ty,
   unexpected_here,
   value::schema_default_value,
 };

@@ -414,7 +414,7 @@ fn two_files_of_one_directory_share_its_names() {
 
 #[test]
 fn a_type_named_as_a_child_module_of_its_module_collides() {
-  let text = "mod media {\n  scalar M\n}\nscalar media\ndirective @media on FIELD\n\
+  let text = "mod store {\n  scalar M\n}\nscalar store\ndirective @store on FIELD\n\
               mod a {\n  mod b {}\n}\nscalar b\n";
   let root = package("app", Layout::Flat, &[("schema.graphqlx", text)]);
   let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
@@ -425,8 +425,8 @@ fn a_type_named_as_a_child_module_of_its_module_collides() {
     found(&analysis),
     [(
       DiagnosticKind::ModuleTypeCollision.code().as_str(),
-      named(schema, text, "scalar ", "media", 0),
-      Some(named(schema, text, "mod ", "media", 0)),
+      named(schema, text, "scalar ", "store", 0),
+      Some(named(schema, text, "mod ", "store", 0)),
     )]
   );
   let diagnostic = reported(&analysis)[0];
@@ -441,8 +441,8 @@ fn a_type_named_as_a_child_module_of_its_module_collides() {
     "app",
     Layout::Directory,
     &[
-      ("media/x.graphqlx", "scalar X\n"),
-      ("schema.graphqlx", "scalar media\n"),
+      ("store/x.graphqlx", "scalar X\n"),
+      ("schema.graphqlx", "scalar store\n"),
     ],
   );
   let analysis = analyze(&root, &[], &Limits::new(), &Options::new());
@@ -451,7 +451,7 @@ fn a_type_named_as_a_child_module_of_its_module_collides() {
     found(&analysis),
     [(
       DiagnosticKind::ModuleTypeCollision.code().as_str(),
-      named(schema, "scalar media\n", "scalar ", "media", 0),
+      named(schema, "scalar store\n", "scalar ", "store", 0),
       Some(package_source(&analysis, 3)),
     )]
   );

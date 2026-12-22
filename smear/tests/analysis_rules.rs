@@ -45,6 +45,9 @@ const INTROSPECTION: &str = "smear::schema::introspection-type-extension";
 /// The code for an enum that declares a type parameter.
 const GENERIC_ENUM: &str = "smear::graphqlx::generic-enum";
 
+/// The code for a type alias used where an alias may not stand (e.g. an extension's target).
+const ALIAS_MISUSE: &str = "smear::graphqlx::alias-misuse";
+
 /// The code for a marker used as a marker may not be.
 const MARKER_MISUSE: &str = "smear::graphqlx::marker-misuse";
 
@@ -86,6 +89,7 @@ const ARGUMENT_TYPE_NOT_INPUT_TYPE: &str = "smear::schema::argument-type-not-inp
 const INPUT_FIELD_TYPE_NOT_INPUT_TYPE: &str = "smear::schema::input-field-type-not-input-type";
 const DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE: &str =
   "smear::schema::directive-argument-type-not-input-type";
+const CONSTANT_TYPE_NOT_INPUT_TYPE: &str = "smear::graphqlx::constant-type-not-input-type";
 
 /// GraphQL's code for an `implements` entry that names what is no interface.
 const IMPLEMENTS_NON_INTERFACE: &str = "smear::schema::implements-non-interface";
@@ -93,8 +97,11 @@ const IMPLEMENTS_NON_INTERFACE: &str = "smear::schema::implements-non-interface"
 /// GraphQL's code for an interface that implements itself.
 const SELF_IMPLEMENTING_INTERFACE: &str = "smear::schema::self-implementing-interface";
 
-/// GraphQL's code for a union member that is no object type.
-const UNION_MEMBER_NOT_OBJECT: &str = "smear::schema::union-member-not-object";
+/// The codes of a union's non-null member, of a union that contains itself, and of one of input and
+/// output types.
+const UNION_MEMBER_NON_NULL: &str = "smear::graphqlx::union-member-non-null";
+const UNION_CYCLE: &str = "smear::graphqlx::union-cycle";
+const MIXED_UNION: &str = "smear::graphqlx::mixed-union";
 
 /// GraphQL's codes for a required argument and a required input field that are deprecated.
 const DEPRECATED_REQUIRED_ARGUMENT: &str = "smear::schema::deprecated-required-argument";
@@ -3017,6 +3024,10 @@ const FIXTURES: &[(Code, Fixture)] = &[
     a_directives_argument_typed_by_an_object,
   ),
   (
+    Code::new(CONSTANT_TYPE_NOT_INPUT_TYPE),
+    a_constant_typed_by_an_object,
+  ),
+  (
     Code::new(IMPLEMENTS_NON_INTERFACE),
     an_object_implementing_an_object,
   ),
@@ -3024,7 +3035,9 @@ const FIXTURES: &[(Code, Fixture)] = &[
     Code::new(SELF_IMPLEMENTING_INTERFACE),
     an_interface_implementing_itself,
   ),
-  (Code::new(UNION_MEMBER_NOT_OBJECT), a_union_of_an_interface),
+  (Code::new(UNION_MEMBER_NON_NULL), a_non_null_union_member),
+  (Code::new(UNION_CYCLE), a_cyclic_union),
+  (Code::new(MIXED_UNION), a_mixed_union),
   (
     Code::new(DEPRECATED_REQUIRED_ARGUMENT),
     a_deprecated_required_argument,
@@ -3086,6 +3099,7 @@ const FIXTURES: &[(Code, Fixture)] = &[
     Code::new(CIRCULAR_ONE_OF),
     a_one_of_whose_one_field_leads_back,
   ),
+  (Code::new(ALIAS_MISUSE), an_extension_of_a_type_alias),
 ];
 
 /// A root package that defines its schema twice.
@@ -3250,6 +3264,11 @@ fn an_argument_typed_by_an_object() -> Analysis {
   analyze_one("type Query { ok(a: Query): Int }")
 }
 
+/// A constant typed by an object.
+fn a_constant_typed_by_an_object() -> Analysis {
+  analyze_one("type Query { ok: Int } const C: Query = 1")
+}
+
 /// An input field typed by an object.
 fn an_input_field_typed_by_an_object() -> Analysis {
   analyze_one("type Query { ok: Int } input In { a: Query }")
@@ -3270,9 +3289,19 @@ fn an_interface_implementing_itself() -> Analysis {
   analyze_one("type Query { ok: Int } interface I implements I { a: Int }")
 }
 
-/// A union whose member is an interface.
-fn a_union_of_an_interface() -> Analysis {
-  analyze_one("type Query { ok: Int } interface I { a: Int } union U = I")
+/// A union with a non-null member.
+fn a_non_null_union_member() -> Analysis {
+  analyze_one("type Query { ok: Int } union U = Int!")
+}
+
+/// A union containing itself.
+fn a_cyclic_union() -> Analysis {
+  analyze_one("type Query { ok: Int } union U = U")
+}
+
+/// A union mixing output and input types.
+fn a_mixed_union() -> Analysis {
+  analyze_one("type Query { ok: Int } type A { a: Int } input B { b: Int } union U = A | B")
 }
 
 /// A required argument that is deprecated.
@@ -3381,6 +3410,13 @@ fn two_input_objects_that_require_each_other() -> Analysis {
 fn a_one_of_whose_one_field_leads_back() -> Analysis {
   analyze_one(
     "type Query { ok: Int } input First @oneOf { second: Second } input Second { first: First! }",
+  )
+}
+
+/// A root package that extends a type alias.
+fn an_extension_of_a_type_alias() -> Analysis {
+  analyze_one(
+    "type Query { ok: Int } type User { id: ID } type UserAlias = User extend type UserAlias { extra: Int }",
   )
 }
 

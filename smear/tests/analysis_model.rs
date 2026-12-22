@@ -9,14 +9,15 @@
 
 use smear::{
   analysis::graphqlx::{
-    Application, ApplicationArgument, ApplicationId, Builtins, CanonicalName, Collection,
-    Contribution, Contributions, Def, DefId, DefKind, Description, DirectiveLocation, EnumValueRef,
-    Extern, Externs, FloatValue, IntPrimitive, IntValue, IntegerProvider, Layout, Limits, Literal,
-    LiteralKind, Member, MemberId, MemberKind, Model, Module, ModuleId, ModuleKind, NamedTy,
-    NamedTypeExpr, Namespace, ObjectEntry, Options, Origin, Package, PackageId, PackageInfo,
-    PackageKind, Path, PathRoot, Primitive, Resolution, Root, RootOperation, Schema, SourceId, Sym,
-    Tier, Ty, TyId, TyKind, TypeBound, TypeExpr, TypeExprId, TypeExprKind, TypeParam, TypeParamRef,
-    TypeParams, Value, ValueId, ValueKind, analyze, test_support::ModelBuilder,
+    AliasTypeExpr, Application, ApplicationArgument, ApplicationId, Builtins, CanonicalName,
+    Collection, Contribution, Contributions, Def, DefId, DefKind, Description, DirectiveLocation,
+    EnumValueRef, Extern, Externs, FloatValue, IntPrimitive, IntValue, IntegerProvider, Layout,
+    Limits, Literal, LiteralKind, Member, MemberId, MemberKind, Model, Module, ModuleId,
+    ModuleKind, NamedTy, NamedTypeExpr, Namespace, ObjectEntry, Options, Origin, Package,
+    PackageId, PackageInfo, PackageKind, Path, PathRoot, Primitive, Resolution, Root,
+    RootOperation, Schema, SourceId, Sym, Tier, Ty, TyId, TyKind, TypeBound, TypeExpr, TypeExprId,
+    TypeExprKind, TypeParam, TypeParamRef, TypeParams, Value, ValueId, ValueKind, analyze,
+    test_support::ModelBuilder,
   },
   diagnostic::Location,
   lexer::tokora::SimpleSpan,
@@ -25,7 +26,7 @@ use smear::{
 // Sources: each package's package source, then its files.
 const CORE_SOURCE: u32 = 0;
 const CORE_LIB: u32 = 1;
-const APP_MEDIA: u32 = 5;
+const APP_STORE: u32 = 5;
 const APP_SCHEMA: u32 = 6;
 const GEO_POINT: u32 = 8;
 
@@ -41,8 +42,8 @@ const CORE_ROOT: ModuleId = ModuleId::new(0);
 const ALLOC_ROOT: ModuleId = ModuleId::new(1);
 const STD_ROOT: ModuleId = ModuleId::new(2);
 const APP_ROOT: ModuleId = ModuleId::new(3);
-const MEDIA: ModuleId = ModuleId::new(4);
-const VISION: ModuleId = ModuleId::new(5);
+const STORE: ModuleId = ModuleId::new(4);
+const ORDERS: ModuleId = ModuleId::new(5);
 const GEO_ROOT: ModuleId = ModuleId::new(6);
 
 // Definitions.
@@ -58,7 +59,7 @@ const FILTER: DefId = DefId::new(8);
 const PAGE: DefId = DefId::new(9);
 const SEARCH: DefId = DefId::new(10);
 const CACHE: DefId = DefId::new(11);
-const PHOTO: DefId = DefId::new(12);
+const ORDER: DefId = DefId::new(12);
 const TAGS: DefId = DefId::new(13);
 const POINT: DefId = DefId::new(14);
 
@@ -264,7 +265,7 @@ fn application(
 /// The packages are `core`, `alloc`, `std`, the root `app` and its dependency `geo`. `core` holds a
 /// materialised `i32`, `string`, `@deprecated`, the marker `MapKey` and a meta-type. `app` holds,
 /// in its root module, an interface, an object with an extension, an enum, an input object, a
-/// generic object, a union and a directive, and in `app::media` two scalars; `app::media::vision`
+/// generic object, a union and a directive, and in `app::store` two scalars; `app::store::orders`
 /// is an inline module with nothing in it. `geo` holds an object whose two field types did not
 /// resolve. The schema has a written root, a presumed root, a description and an application whose
 /// argument is a list of one value of every kind.
@@ -325,19 +326,19 @@ fn fixture() -> Model {
     Some(APP_ROOT)
   );
   assert_eq!(
-    b.push_module(APP, Some(APP_ROOT), Some("media"), ModuleKind::Directory),
-    Some(MEDIA)
+    b.push_module(APP, Some(APP_ROOT), Some("store"), ModuleKind::Directory),
+    Some(STORE)
   );
   assert_eq!(
-    b.push_module(APP, Some(MEDIA), Some("vision"), ModuleKind::Inline),
-    Some(VISION)
+    b.push_module(APP, Some(STORE), Some("orders"), ModuleKind::Inline),
+    Some(ORDERS)
   );
   assert_eq!(
     b.push_module(GEO, None, None, ModuleKind::Root),
     Some(GEO_ROOT)
   );
-  b.set_module_declaration(VISION, at(APP_MEDIA, 100, 106), at(APP_MEDIA, 90, 140));
-  b.set_module_description(VISION, "Vision.", at(APP_MEDIA, 90, 99));
+  b.set_module_declaration(ORDERS, at(APP_STORE, 100, 106), at(APP_STORE, 90, 140));
+  b.set_module_description(ORDERS, "Vision.", at(APP_STORE, 90, 99));
 
   // Definitions, by module, then source, then position: `core`'s materialised `i32` first.
   let whole_core = Location::entire(CORE_SOURCE);
@@ -439,18 +440,18 @@ fn fixture() -> Model {
       CACHE,
     ),
     (
-      MEDIA,
+      STORE,
       DefKind::Scalar,
-      "Photo",
-      at(APP_MEDIA, 10, 15),
+      "Order",
+      at(APP_STORE, 10, 15),
       Origin::User,
-      PHOTO,
+      ORDER,
     ),
     (
-      MEDIA,
+      STORE,
       DefKind::Scalar,
       "Tags",
-      at(APP_MEDIA, 30, 34),
+      at(APP_STORE, 30, 34),
       Origin::User,
       TAGS,
     ),
@@ -493,8 +494,8 @@ fn fixture() -> Model {
     (PAGE, at(APP_SCHEMA, 600, 604), at(APP_SCHEMA, 595, 655)),
     (SEARCH, at(APP_SCHEMA, 700, 706), at(APP_SCHEMA, 695, 730)),
     (CACHE, at(APP_SCHEMA, 800, 805), at(APP_SCHEMA, 795, 860)),
-    (PHOTO, at(APP_MEDIA, 10, 15), at(APP_MEDIA, 3, 25)),
-    (TAGS, at(APP_MEDIA, 30, 34), at(APP_MEDIA, 26, 40)),
+    (ORDER, at(APP_STORE, 10, 15), at(APP_STORE, 3, 25)),
+    (TAGS, at(APP_STORE, 30, 34), at(APP_STORE, 26, 40)),
     (POINT, at(GEO_POINT, 10, 15), at(GEO_POINT, 5, 60)),
   ] {
     assert_eq!(b.push_contribution(owner, location, extent), 0);
@@ -508,10 +509,10 @@ fn fixture() -> Model {
   b.set_intrinsic(I32, Primitive::signed(32));
   b.set_marker(MAP_KEY);
   b.set_collection(TAGS, Collection::Set);
-  b.set_def_tier(PHOTO, Tier::Alloc);
+  b.set_def_tier(ORDER, Tier::Alloc);
   b.set_metadata(FILTER);
   b.set_grows(PAGE);
-  b.push_extern(PHOTO, "rust", "image::Photo", Tier::Std);
+  b.push_extern(ORDER, "rust", "store::Order", Tier::Std);
   b.set_def_description(QUERY, "The root.", at(APP_SCHEMA, 200, 210));
   b.push_directive_location(DEPRECATED, DirectiveLocation::FieldDefinition);
   b.push_directive_location(DEPRECATED, DirectiveLocation::EnumValue);
@@ -1250,7 +1251,7 @@ fn modules_answer_their_package_path_parent_children_kind_location_description_a
   assert_eq!(
     ids(model.modules()),
     vec![
-      CORE_ROOT, ALLOC_ROOT, STD_ROOT, APP_ROOT, MEDIA, VISION, GEO_ROOT
+      CORE_ROOT, ALLOC_ROOT, STD_ROOT, APP_ROOT, STORE, ORDERS, GEO_ROOT
     ]
   );
 
@@ -1259,7 +1260,7 @@ fn modules_answer_their_package_path_parent_children_kind_location_description_a
   assert_eq!(root.package(), APP);
   assert!(root.path().is_empty());
   assert_eq!(root.parent(), None);
-  assert_eq!(root.children(), &[MEDIA]);
+  assert_eq!(root.children(), &[STORE]);
   assert_eq!(root.kind(), ModuleKind::Root);
   assert_eq!(root.location(), None);
   assert_eq!(root.description(), None);
@@ -1268,35 +1269,35 @@ fn modules_answer_their_package_path_parent_children_kind_location_description_a
     vec![NODE, QUERY, COLOR, FILTER, PAGE, SEARCH, CACHE]
   );
 
-  let media = model.module(MEDIA);
-  let path: Vec<&str> = media
+  let store = model.module(STORE);
+  let path: Vec<&str> = store
     .path()
     .iter()
     .map(|segment: &Sym| model.name(*segment))
     .collect::<Vec<&str>>();
-  assert_eq!(path, vec!["media"]);
-  assert_eq!(media.parent(), Some(APP_ROOT));
-  assert_eq!(media.children(), &[VISION]);
-  assert_eq!(media.kind(), ModuleKind::Directory);
-  assert_eq!(ids(media.defs()), vec![PHOTO, TAGS]);
+  assert_eq!(path, vec!["store"]);
+  assert_eq!(store.parent(), Some(APP_ROOT));
+  assert_eq!(store.children(), &[ORDERS]);
+  assert_eq!(store.kind(), ModuleKind::Directory);
+  assert_eq!(ids(store.defs()), vec![ORDER, TAGS]);
 
-  let vision = model.module(VISION);
-  let path: Vec<&str> = vision
+  let orders = model.module(ORDERS);
+  let path: Vec<&str> = orders
     .path()
     .iter()
     .map(|segment: &Sym| model.name(*segment))
     .collect::<Vec<&str>>();
-  assert_eq!(path, vec!["media", "vision"]);
-  assert_eq!(vision.parent(), Some(MEDIA));
-  assert!(vision.children().is_empty());
-  assert_eq!(vision.kind(), ModuleKind::Inline);
-  assert_eq!(vision.location(), Some(at(APP_MEDIA, 100, 106)));
-  assert_eq!(vision.extent(), Some(at(APP_MEDIA, 90, 140)));
-  assert_eq!(media.extent(), None);
-  let description = vision.description().expect("the inline `mod` is described");
+  assert_eq!(path, vec!["store", "orders"]);
+  assert_eq!(orders.parent(), Some(STORE));
+  assert!(orders.children().is_empty());
+  assert_eq!(orders.kind(), ModuleKind::Inline);
+  assert_eq!(orders.location(), Some(at(APP_STORE, 100, 106)));
+  assert_eq!(orders.extent(), Some(at(APP_STORE, 90, 140)));
+  assert_eq!(store.extent(), None);
+  let description = orders.description().expect("the inline `mod` is described");
   assert_eq!(description.text(), "Vision.");
-  assert_eq!(description.location(), at(APP_MEDIA, 90, 99));
-  assert!(vision.defs().is_empty());
+  assert_eq!(description.location(), at(APP_STORE, 90, 99));
+  assert!(orders.defs().is_empty());
 
   assert_eq!(
     ids(model.module(CORE_ROOT).defs()),
@@ -1495,14 +1496,14 @@ fn a_definition_answers_every_accessor() {
   assert_eq!(model.def(TYPE_META).origin(), Origin::Compat);
   assert_eq!(model.def(TAGS).collection(), Some(Collection::Set));
 
-  let photo = model.def(PHOTO);
-  assert_eq!(photo.tier(), Tier::Alloc);
-  let mut externs: Externs<'_> = photo.externs();
+  let order = model.def(ORDER);
+  assert_eq!(order.tier(), Tier::Alloc);
+  let mut externs: Externs<'_> = order.externs();
   assert_eq!(externs.len(), 1);
-  let item: Extern<'_> = externs.next().expect("`Photo` has an `@extern`");
+  let item: Extern<'_> = externs.next().expect("`Order` has an `@extern`");
   assert!(externs.next().is_none());
   assert_eq!(item.lang(), "rust");
-  assert_eq!(item.r#type(), "image::Photo");
+  assert_eq!(item.r#type(), "store::Order");
   assert_eq!(item.tier(), Tier::Std);
   assert_eq!(model.def(POINT).applications(), &[POINT_MISSING]);
 }
@@ -2180,8 +2181,8 @@ fn every_definition_has_a_canonical_name_that_lookup_reads_back() {
     (PAGE, "^::app::Page"),
     (SEARCH, "^::app::Search"),
     (CACHE, "@^::app::cache"),
-    (PHOTO, "^::app::media::Photo"),
-    (TAGS, "^::app::media::Tags"),
+    (ORDER, "^::app::store::Order"),
+    (TAGS, "^::app::store::Tags"),
     (POINT, "^::geo::Point"),
   ];
   assert_eq!(names.len(), model.defs().len() as usize);
@@ -2233,11 +2234,11 @@ fn lookup_reads_a_second_name_and_finds_nothing_for_what_names_nothing() {
     "^::app",
     "^::app::",
     "^::app::::Query",
-    "^::app::media",
+    "^::app::store",
     "^::app::Missing",
     "^::nope::Query",
-    "^::app::media::Query",
-    "^::app::vision::Photo",
+    "^::app::store::Query",
+    "^::app::orders::Order",
   ] {
     assert_eq!(model.lookup(Namespace::Type, name), None, "{name}");
   }
@@ -2329,8 +2330,8 @@ fn module_by_path_finds_every_module_by_its_dependency_path() {
     (ALLOC_ROOT, "^::alloc"),
     (STD_ROOT, "^::std"),
     (APP_ROOT, "^::app"),
-    (MEDIA, "^::app::media"),
-    (VISION, "^::app::media::vision"),
+    (STORE, "^::app::store"),
+    (ORDERS, "^::app::store::orders"),
     (GEO_ROOT, "^::geo"),
   ] {
     assert_eq!(model.module_by_path(path), Some(module), "{path}");
@@ -2343,12 +2344,12 @@ fn module_by_path_finds_every_module_by_its_dependency_path() {
   for path in [
     "",
     "app",
-    "~::media",
+    "~::store",
     "^::",
     "^::nope",
     "^::app::",
-    "^::app::vision",
-    "^::app::media::vision::deeper",
+    "^::app::orders",
+    "^::app::store::orders::deeper",
     "^::app::Query",
   ] {
     assert_eq!(model.module_by_path(path), None, "{path}");
@@ -2383,6 +2384,7 @@ const _: () = {
   let _ = assert_send_sync::<FloatValue<'static>>;
   let _ = assert_send_sync::<Literal<'static>>;
   let _ = assert_send_sync::<NamedTypeExpr<'static>>;
+  let _ = assert_send_sync::<AliasTypeExpr<'static>>;
   let _ = assert_send_sync::<NamedTy<'static>>;
   let _ = assert_send_sync::<TypeParamRef>;
   let _ = assert_send_sync::<EnumValueRef>;

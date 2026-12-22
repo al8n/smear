@@ -24,12 +24,7 @@
 //! Every walk here is written once, generic over a document's slice type, and nested types,
 //! values and `use` groups are walked with explicit stacks.
 //!
-//! The pass reads every item the walk keeps, whether or not lowering reaches it later, so it is
-//! also where a form with no meaning yet is found: a definition's or a field's default, a union
-//! member that is a list or written with `!`, and a typed form or a block among the values. The
-//! first of an item's, by where it starts, is what
-//! [`Widths::interim`] answers, so that the walk reports it where it is written whether or not the
-//! item's extension finds its target, or its schema definition gives the schema anything.
+//! The pass reads every item the walk keeps, whether or not lowering reaches it later.
 
 use std::{
   collections::{BTreeMap, btree_map::Entry},
@@ -39,10 +34,10 @@ use std::{
 
 use smear_lexer::graphqlx::FloatSuffix;
 use smear_parser::graphqlx::ast::{
-  ConstDirectives, ConstInputValue, DefinitionName, FieldDefinition, ImplementInterfaces,
-  InputValueDefinition, Name, Path, Type, TypeDefinition, TypeExtension, TypePath,
-  TypeSystemDefinition, TypeSystemExtension, UseDefinition, UsePrefix, UseTree, UseTreeKind,
-  WhereClause,
+  BinaryOperatorKind, ConstDefinition, ConstDirectives, ConstInputValue, DefinitionName,
+  FieldDefinition, ImplementInterfaces, InputValueDefinition, Name, Path, Type, TypeDefinition,
+  TypeExtension, TypePath, TypeSystemDefinition, TypeSystemExtension, UseDefinition, UsePrefix,
+  UseTree, UseTreeKind, WhereClause,
 };
 use tokora::{SimpleSpan, diagnostic::Location, span::AsSpan};
 
@@ -75,8 +70,6 @@ pub(crate) struct Widths<'p> {
   fresh: Vec<(Primitive, Location)>,
   /// How many nodes of a kind it does not know the pass met.
   unknown: u32,
-  /// The form with no meaning yet that starts first among those of the item being read.
-  interim: Option<SimpleSpan>,
 }
 
 impl<'p> Widths<'p> {
@@ -88,7 +81,6 @@ impl<'p> Widths<'p> {
       written: BTreeMap::new(),
       fresh: Vec::new(),
       unknown: 0,
-      interim: None,
     }
   }
 
@@ -130,23 +122,6 @@ impl<'p> Widths<'p> {
     self.unknown
   }
 
-  /// Where the form with no meaning yet that starts first in the item read last is written, if it
-  /// holds one; the next item is read from none.
-  pub(crate) fn interim(&mut self) -> Option<SimpleSpan> {
-    self.interim.take()
-  }
-
-  /// Notes a form with no meaning yet written at `span`, kept where it starts before every other
-  /// the item holds.
-  fn form(&mut self, span: SimpleSpan) {
-    if self
-      .interim
-      .is_none_or(|first: SimpleSpan| span.start() < first.start())
-    {
-      self.interim = Some(span);
-    }
-  }
-
   /// Every primitive written, keyed by its place among `core`'s materialised definitions, and how
   /// many nodes of an unknown kind the pass met.
   pub(crate) fn finish(self) -> WidthsFound {
@@ -167,7 +142,7 @@ impl<'p> Widths<'p> {
           self.directives(scalar.directives());
           self.clause(scalar.where_clause());
           if let Some(default) = scalar.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Object(object) => {
@@ -188,7 +163,7 @@ impl<'p> Widths<'p> {
             self.fields(fields.target().field_definitions());
           }
           if let Some(default) = interface.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Union(union) => {
@@ -198,11 +173,11 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.union_member(member);
+              self.ty(member);
             }
           }
           if let Some(default) = union.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::Enum(enumeration) => {
@@ -215,7 +190,7 @@ impl<'p> Widths<'p> {
             }
           }
           if let Some(default) = enumeration.default_value() {
-            self.form(*default.span());
+            self.value(default.value());
           }
         }
         TypeDefinition::InputObject(input) => {
@@ -227,8 +202,11 @@ impl<'p> Widths<'p> {
             self.input_values(fields.target().input_value_definitions());
           }
         }
-        // An alias has no meaning yet, and the pass reads nothing of it.
-        TypeDefinition::Alias(_) => {}
+        TypeDefinition::Alias(alias) => {
+          self.name(alias.name());
+          self.ty(alias.ty());
+          self.clause(alias.where_clause());
+        }
         // `TypeDefinition` is `#[non_exhaustive]`: a kind this pass does not know may write a
         // width it cannot see. It is counted, and the walk refuses the count in a debug build.
         _ => self.unknown = self.unknown.saturating_add(1),
@@ -287,7 +265,7 @@ impl<'p> Widths<'p> {
           if let Some(members) = union.member_types() {
             self.clause(members.where_clause());
             for member in members.target().members() {
-              self.union_member(member);
+              self.ty(member);
             }
           }
         }
@@ -323,6 +301,12 @@ impl<'p> Widths<'p> {
         }
       }
     }
+  }
+
+  /// Reads a constant definition: its type and its value.
+  pub(crate) fn constant<S: AsRef<[u8]>>(&mut self, constant: &ConstDefinition<S>) {
+    self.ty(constant.ty());
+    self.value(constant.value().value());
   }
 
   /// Reads a `use` item: the last name of every path it binds an item by.
@@ -378,32 +362,14 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Reads a path with type arguments: an `implements` entry, a bound, a root operation, or a
-  /// directive's name.
+  /// Reads a path with type arguments: an `implements` entry, a bound, a root operation, a
+  /// directive's name, or the type a value writes before it.
   fn type_path<S: AsRef<[u8]>>(&mut self, path: &TypePath<S>) {
     self.path(path.path());
     if let Some(arguments) = path.type_generics() {
       for argument in arguments.params() {
         self.ty(argument);
       }
-    }
-  }
-
-  /// Reads a union member that is a path written with no `!`, as a path with type arguments. A
-  /// list member, or a member written with `!`, has no meaning yet: it is noted, and nothing of it
-  /// is read.
-  fn union_member<S: AsRef<[u8]>>(&mut self, member: &Type<S>) {
-    if let Type::Path(path) = member
-      && !path.required()
-    {
-      self.path(path.path());
-      if let Some(arguments) = path.type_generics() {
-        for argument in arguments.params() {
-          self.ty(argument);
-        }
-      }
-    } else {
-      self.form(*member.span());
     }
   }
 
@@ -424,12 +390,23 @@ impl<'p> Widths<'p> {
   }
 
   /// Reads a constant value and every value it holds: an enum value's path may name a type, as a
-  /// `TypeRef` argument's does, and a suffixed number's suffix writes its primitive width. A typed
-  /// form and a block have no meaning yet: each is noted, and nothing a form or a block holds is
-  /// read.
+  /// `TypeRef` argument's does, a suffixed number's suffix writes its primitive width, and a shift
+  /// operator writes `u32` for its right operand's position. The type a typed form writes is
+  /// read with what it holds.
   fn value<S: AsRef<[u8]>>(&mut self, value: &ConstInputValue<S>) {
-    let mut stack: Vec<&ConstInputValue<S>> = vec![value];
-    while let Some(value) = stack.pop() {
+    enum Step<'v, S> {
+      Value(&'v ConstInputValue<S>),
+      Shift(SimpleSpan),
+    }
+    let mut stack: Vec<Step<'_, S>> = vec![Step::Value(value)];
+    while let Some(step) = stack.pop() {
+      let value = match step {
+        Step::Value(value) => value,
+        Step::Shift(span) => {
+          self.record(Primitive::Int(IntPrimitive::new(false, 32)), span);
+          continue;
+        }
+      };
       match value {
         ConstInputValue::Int(int) => {
           if let Some(suffix) = int.source().suffix() {
@@ -444,37 +421,54 @@ impl<'p> Widths<'p> {
             match suffix {
               FloatSuffix::F32 => self.record(Primitive::F32, *value.as_span()),
               FloatSuffix::F64 => self.record(Primitive::F64, *value.as_span()),
-              _ => {
-                self.unknown = self.unknown.saturating_add(1);
-                self.form(*value.as_span());
-              }
+              _ => self.unknown = self.unknown.saturating_add(1),
             }
           }
         }
-        ConstInputValue::TypedObject(_)
-        | ConstInputValue::Typed(_)
-        | ConstInputValue::Block(_)
-        | ConstInputValue::Paren(_)
-        | ConstInputValue::Bytes(_)
-        | ConstInputValue::Id(_)
-        | ConstInputValue::Expression(_) => self.form(*value.as_span()),
+        ConstInputValue::Typed(typed) => {
+          self.type_path(typed.ty());
+          stack.push(Step::Value(typed.value()));
+        }
+        ConstInputValue::TypedObject(typed) => {
+          self.type_path(typed.ty());
+          for field in typed.fields().iter().rev() {
+            stack.push(Step::Value(field.value()));
+          }
+        }
+        ConstInputValue::Block(block) => stack.push(Step::Value(block.value())),
+        ConstInputValue::Paren(paren) => stack.push(Step::Value(paren.value())),
+        ConstInputValue::Expression(expr) => {
+          for (ops, operand) in expr.operators().iter().zip(expr.operands().iter()).rev() {
+            stack.push(Step::Value(operand));
+            if let Some(binary) = ops.binary()
+              && matches!(
+                binary.kind(),
+                BinaryOperatorKind::Shl | BinaryOperatorKind::Shr
+              )
+            {
+              stack.push(Step::Shift(*binary.span()));
+            }
+          }
+        }
         ConstInputValue::Enum(path) => self.path(path.source()),
-        ConstInputValue::List(list) => stack.extend(list.values().iter().rev()),
-        ConstInputValue::Set(set) => stack.extend(set.values().iter().rev()),
+        ConstInputValue::List(list) => stack.extend(list.values().iter().rev().map(Step::Value)),
+        ConstInputValue::Set(set) => stack.extend(set.values().iter().rev().map(Step::Value)),
         ConstInputValue::Map(map) => {
           for entry in map.entries().iter().rev() {
-            stack.push(entry.value());
-            stack.push(entry.key());
+            stack.push(Step::Value(entry.value()));
+            stack.push(Step::Value(entry.key()));
           }
         }
         ConstInputValue::Object(object) => {
           for field in object.fields().iter().rev() {
-            stack.push(field.value());
+            stack.push(Step::Value(field.value()));
           }
         }
         ConstInputValue::Boolean(_)
         | ConstInputValue::Char(_)
         | ConstInputValue::String(_)
+        | ConstInputValue::Bytes(_)
+        | ConstInputValue::Id(_)
         | ConstInputValue::Null(_) => {}
       }
     }
@@ -526,8 +520,7 @@ impl<'p> Widths<'p> {
     }
   }
 
-  /// Reads fields: each one's arguments, type and directives. A field's default has no meaning
-  /// yet: it is noted, and nothing of it is read.
+  /// Reads fields: each one's arguments, type, default and directives.
   fn fields<S: AsRef<[u8]>>(&mut self, fields: &[FieldDefinition<S>]) {
     for field in fields {
       if let Some(arguments) = field.arguments_definition() {
@@ -535,7 +528,7 @@ impl<'p> Widths<'p> {
       }
       self.ty(field.ty());
       if let Some(default) = field.default_value() {
-        self.form(*default.span());
+        self.value(default.value());
       }
       self.directives(field.directives());
     }

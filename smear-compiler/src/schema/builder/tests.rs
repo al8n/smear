@@ -1306,6 +1306,94 @@ fn a_wide_default_formats_as_its_shape() {
   );
 }
 
+/// `Schema::input_field_required_or_defaulted_of` and `Schema::input_field_rank` match declaration
+/// order even when symbol order differs, stay empty for schemas without input objects or without
+/// required/defaulted fields, and return empty/`None` for non-input types and out-of-range slots.
+#[test]
+fn input_attention_and_ranks_match_declaration_order() {
+  // Schema without input objects allocates neither input-object side table.
+  let no_inputs = Schema::build(&parse("type Query { ok: Int }")).expect("no-input schema");
+  let (q0, _) = no_inputs.type_by_name(b"Query").expect("Query");
+  assert!(
+    no_inputs
+      .input_field_required_or_defaulted_of(q0)
+      .is_empty()
+  );
+  assert!(no_inputs.input_field_rank(q0, 0).is_none());
+  assert!(no_inputs.input_tables.is_none());
+
+  // Schema whose input object has only nullable fields without defaults allocates ranks only.
+  let opt_only = Schema::build(&parse(
+    "type Seed { c: Int b: Int a: Int }
+     type Query { ok: Int }
+     input Opt { a: Int b: String c: Boolean }",
+  ))
+  .expect("opt-only schema");
+  let (opt_id, _) = opt_only.type_by_name(b"Opt").expect("Opt");
+  let (q1, _) = opt_only.type_by_name(b"Query").expect("Query");
+  assert!(
+    opt_only
+      .input_field_required_or_defaulted_of(opt_id)
+      .is_empty()
+  );
+  let opt_tables = opt_only.input_tables.as_deref().expect("opt has ranks");
+  assert!(opt_tables.attention_of.is_empty());
+  assert!(opt_tables.attention.is_empty());
+  assert!(opt_only.input_field_rank(q1, 0).is_none());
+  assert!(opt_only.input_field_rank(opt_id, 3).is_none());
+  for (decl_rank, &at_u32) in opt_only.input_field_order_of(opt_id).iter().enumerate() {
+    assert_eq!(
+      opt_only.input_field_rank(opt_id, at_u32 as usize),
+      Some(decl_rank as u32)
+    );
+  }
+
+  // `Seed` interns the field names in reverse of `Mixed`'s declaration order so `at != rank`.
+  let mixed_schema = Schema::build(&parse(
+    "type Seed { c_req_def: Int b_def: Int y_opt: Int a_req: Int m_def_null: Int z_opt: Int }
+     type Query { ok: Int }
+     input Mixed {
+       z_opt: Int
+       m_def_null: Int = null
+       a_req: Int!
+       y_opt: String
+       b_def: String = \"hi\"
+       c_req_def: Int! = 7
+     }",
+  ))
+  .expect("mixed schema");
+  let (mixed_id, _) = mixed_schema.type_by_name(b"Mixed").expect("Mixed");
+  let (q2, _) = mixed_schema.type_by_name(b"Query").expect("Query");
+  assert!(
+    mixed_schema
+      .input_field_required_or_defaulted_of(q2)
+      .is_empty()
+  );
+  assert!(mixed_schema.input_field_rank(q2, 0).is_none());
+
+  let fields = mixed_schema.input_fields_of(mixed_id);
+  let attn_names: Vec<&str> = mixed_schema
+    .input_field_required_or_defaulted_of(mixed_id)
+    .iter()
+    .map(|&at| mixed_schema.name(fields[at as usize].name()))
+    .collect();
+  assert_eq!(attn_names, ["m_def_null", "a_req", "b_def", "c_req_def"]);
+
+  let order = mixed_schema.input_field_order_of(mixed_id);
+  assert_eq!(order.len(), 6);
+  for (decl_rank, &at_u32) in order.iter().enumerate() {
+    assert_eq!(
+      mixed_schema.input_field_rank(mixed_id, at_u32 as usize),
+      Some(decl_rank as u32)
+    );
+  }
+  assert!(
+    mixed_schema
+      .input_field_rank(mixed_id, fields.len())
+      .is_none()
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // aggregate table row limits
 // ---------------------------------------------------------------------------------------------
@@ -2100,4 +2188,414 @@ fn raw_list_refusal_stops_ingest_immediately_for_enclosing_definition_and_extens
     .finish()
     .expect_err("over-limit directive arguments must refuse");
   assert_eq!(err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
+}
+
+/// The #333 witness at a reduced budget: omitted required input-object field diagnostics stop at
+/// the budget, mark `SchemaErrors` non-exhaustive, and preserve declaration order.
+#[test]
+fn omitted_input_fields_stop_at_reduced_budget_and_mark_truncated() {
+  use core::fmt::Write as _;
+
+  assert_eq!(
+    crate::schema::MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS,
+    16_384
+  );
+  assert_eq!(
+    OmittedInputFields::default().ceiling(),
+    MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS
+  );
+  let clamped = OmittedInputFields {
+    limit: core::num::NonZeroUsize::new(usize::MAX),
+    ..OmittedInputFields::default()
+  };
+  assert_eq!(clamped.ceiling(), MAX_MISSING_REQUIRED_INPUT_OBJECT_FIELDS);
+
+  let mut sdl = String::from("input Big {\n");
+  for i in 0..16 {
+    let _ = writeln!(sdl, "  f{i}: Int!");
+  }
+  sdl.push_str("}\ntype Query { f(xs: [Big!]! = [");
+  for i in 0..16 {
+    if i > 0 {
+      sdl.push_str(", ");
+    }
+    sdl.push_str("{}");
+  }
+  sdl.push_str("]): Int }\n");
+
+  let doc = parse(&sdl);
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(10);
+  builder.document(&doc);
+
+  let errors = builder
+    .finish()
+    .expect_err("omitted required input fields must refuse");
+  assert!(!errors.is_exhaustive());
+  assert_eq!(errors.len(), 10);
+  assert!(
+    errors
+      .to_string()
+      .contains("a ceiling stopped the list; more remain")
+  );
+  for (i, error) in errors.iter().enumerate() {
+    assert_eq!(
+      error.kind(),
+      SchemaErrorKind::MissingRequiredInputObjectField
+    );
+    assert_eq!(error.owner(), Some("Big"));
+    assert_eq!(error.subject(), std::format!("f{i}"));
+  }
+}
+
+/// Reaching the omitted-field ceiling exactly stays exhaustive — even when followed by complete
+/// object literals — and exceeding it by one marks the error list truncated.
+#[test]
+fn omitted_input_fields_at_exact_budget_stay_exhaustive() {
+  let at_budget = parse(
+    "input In { a: Int!, b: Int!, c: Int! }
+     type Query { f(xs: [In!]! = [{}, {}, { a: 1, b: 2, c: 3 }]): Int }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(6);
+  builder.document(&at_budget);
+  let exact = builder.finish().expect_err("six omissions must refuse");
+  assert!(exact.is_exhaustive());
+  assert_eq!(exact.len(), 6);
+
+  let over_budget = parse(
+    "input In { a: Int!, b: Int!, c: Int! }
+     type Query { f(xs: [In!]! = [{}, {}, {}]): Int }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(6);
+  builder.document(&over_budget);
+  let truncated = builder.finish().expect_err("nine omissions must refuse");
+  assert!(!truncated.is_exhaustive());
+  assert_eq!(truncated.len(), 6);
+}
+
+/// A small schema under the shipped ceiling keeps every omitted-field diagnostic as before and
+/// stays exhaustive.
+#[test]
+fn small_schema_keeps_all_omitted_input_field_diagnostics() {
+  let doc = parse(
+    "input Pair { a: Int!, b: Int!, opt: Int }
+     type Query { f(xs: [Pair!]! = [{}, { a: 1 }, {}]): Int }",
+  );
+  let errors = Schema::build(&doc).expect_err("omitted fields must refuse");
+  assert!(errors.is_exhaustive());
+  let subjects: Vec<&str> = errors
+    .iter()
+    .map(|error| {
+      assert_eq!(
+        error.kind(),
+        SchemaErrorKind::MissingRequiredInputObjectField
+      );
+      assert_eq!(error.owner(), Some("Pair"));
+      error.subject()
+    })
+    .collect();
+  assert_eq!(subjects, std::vec!["a", "b", "b", "a", "b"]);
+}
+
+/// Explicit `null` values for required fields stay uncharged, written-field checks keep running
+/// after omitted-field truncation, and interface budgets remain independent.
+#[test]
+fn explicit_null_and_other_diagnostics_survive_omitted_field_truncation() {
+  let doc = parse(
+    "input In { a: Int!, b: Int!, c: Int! }
+     interface I { req: Int }
+     type Impl implements I { other: Int }
+     type Query { f(xs: [In!]! = [{}, { a: null, ghost: 1 }, {}]): Int }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(2);
+  builder.document(&doc);
+
+  let errors = builder
+    .finish()
+    .expect_err("omissions, explicit null, undefined field, and missing interface field");
+  assert!(!errors.is_exhaustive());
+
+  let summary: Vec<(SchemaErrorKind, Option<&str>, &str)> = errors
+    .iter()
+    .map(|e| (e.kind(), e.owner(), e.subject()))
+    .collect();
+  assert_eq!(
+    summary,
+    std::vec![
+      (
+        SchemaErrorKind::MissingRequiredInputObjectField,
+        Some("In"),
+        "a",
+      ),
+      (
+        SchemaErrorKind::MissingRequiredInputObjectField,
+        Some("In"),
+        "b",
+      ),
+      (
+        SchemaErrorKind::MissingRequiredInputObjectField,
+        Some("In"),
+        "a",
+      ),
+      (
+        SchemaErrorKind::UndefinedInputObjectField,
+        Some("In"),
+        "ghost",
+      ),
+      (SchemaErrorKind::MissingInterfaceField, Some("Impl"), "req"),
+    ]
+  );
+}
+
+/// The omitted-field budget is build-wide across field argument defaults, input-field defaults,
+/// directive argument defaults, and applied directive arguments.
+#[test]
+fn omitted_input_field_budget_spans_all_constant_value_callers() {
+  let doc = parse(
+    "input In { a: Int!, b: Int! }
+     directive @d(x: In = {}) on FIELD_DEFINITION
+     input Holder { y: In = {} }
+     type Query { f(z: In = {}): Int @d(x: {}) }",
+  );
+  let mut builder = SchemaBuilder::new();
+  builder.omitted_input_fields.limit = core::num::NonZeroUsize::new(6);
+  builder.document(&doc);
+
+  let errors = builder
+    .finish()
+    .expect_err("eight omissions across four callers must truncate at six");
+  assert!(!errors.is_exhaustive());
+  assert_eq!(errors.len(), 6);
+  assert!(
+    errors
+      .iter()
+      .all(|e| e.kind() == SchemaErrorKind::MissingRequiredInputObjectField)
+  );
+}
+
+/// Duplicate required input-field declarations are deduplicated by name in
+/// `collect_required_input_fields`, keeping the first required position so 65,536 duplicate
+/// `x: Int!` declarations against 65,536 `{ x: 1 }` literals run in linear work while still
+/// reporting every duplicate declaration.
+#[test]
+fn duplicate_required_input_fields_deduplicate_without_quadratic_close_scan() {
+  // Narrow path (<= NARROW_LIST): duplicate required declarations collapse to the first required
+  // position while `DuplicateInputFieldName` still fires for each duplicate.
+  let narrow = parse(
+    "input Narrow { opt: Int, x: Int!, y: Int!, x: Int!, x: Int! }
+     type Query { f(v: [Narrow!]! = [{ x: 1, y: 2 }, {}]): Int }",
+  );
+  let mut narrow_builder = SchemaBuilder::new();
+  narrow_builder.document(&narrow);
+  narrow_builder.inject_built_ins();
+  narrow_builder.resolve_type_refs();
+  narrow_builder.collect_required_input_fields();
+  let narrow_idx = narrow_builder
+    .types
+    .iter()
+    .position(|ty| narrow_builder.text(ty.name.sym) == "Narrow")
+    .expect("Narrow input type");
+  assert_eq!(
+    narrow_builder.types[narrow_idx].required_input_fields,
+    std::vec![1, 2]
+  );
+
+  let narrow_errors = Schema::build(&narrow).expect_err("duplicates and omissions must refuse");
+  assert!(narrow_errors.is_exhaustive());
+  let duplicate_count = narrow_errors
+    .iter()
+    .filter(|e| e.kind() == SchemaErrorKind::DuplicateInputFieldName && e.subject() == "x")
+    .count();
+  assert_eq!(duplicate_count, 2);
+  let missing_subjects: Vec<&str> = narrow_errors
+    .iter()
+    .filter(|e| e.kind() == SchemaErrorKind::MissingRequiredInputObjectField)
+    .map(SchemaError::subject)
+    .collect();
+  assert_eq!(missing_subjects, std::vec!["x", "y"]);
+
+  // Wide path (> NARROW_LIST): 65,536 duplicate `x: Int!` declarations against 65,536 `{ x: 1 }`
+  // literals (fewer under Miri, still past `NARROW_LIST` to exercise the wide stamp table).
+  let count: usize = if cfg!(miri) { NARROW_LIST + 8 } else { 65_536 };
+  let mut sdl = String::with_capacity(count * 16 + 128);
+  sdl.push_str("input Dup {\n");
+  for _ in 0..count {
+    sdl.push_str("  x: Int!\n");
+  }
+  sdl.push_str("}\ntype Query { f(xs: [Dup!]! = [");
+  for i in 0..count {
+    if i > 0 {
+      sdl.push_str(", ");
+    }
+    sdl.push_str("{ x: 1 }");
+  }
+  sdl.push_str("]): Int }\n");
+
+  let doc = parse(&sdl);
+  let mut builder = SchemaBuilder::new();
+  builder.document(&doc);
+  let errors = builder
+    .finish()
+    .expect_err("duplicate required input field declarations must refuse");
+  assert!(errors.is_exhaustive());
+  assert_eq!(errors.len(), count - 1);
+  assert!(
+    errors
+      .iter()
+      .all(|e| e.kind() == SchemaErrorKind::DuplicateInputFieldName && e.subject() == "x")
+  );
+}
+
+/// `InputObjectTables` (`field_ranks`, `attention`, and their per-type `Range32` offsets) enforce
+/// the builder's aggregate row limits at exact acceptance and one-row-past `TooManyNames` refusal,
+/// including pre-validation refusal and `extend input` merging.
+#[test]
+fn input_object_tables_accept_at_limit_and_refuse_one_row_past() {
+  const SDL: &str = "
+    type Query { ok(a: FilterA, b: FilterB): Int }
+    input FilterA { opt1: Int, req1: Int! }
+    input FilterB { opt2: String, def1: Int = 1, req2: ID! }
+  ";
+  let doc = parse(SDL);
+
+  let build = |limits: TableLimits| {
+    let mut builder = SchemaBuilder::new();
+    builder.document(&doc);
+    builder.finish_within(limits)
+  };
+
+  // Total input-object fields: 2 (FilterA) + 3 (FilterB) = 5.
+  // Total attention entries (non-null or defaulted): 1 (req1) + 2 (def1, req2) = 3.
+  let schema = build(TableLimits {
+    input_field_ranks: 5,
+    input_attention: 3,
+    ..TableLimits::DEFAULT
+  })
+  .expect("schema at exact input_field_ranks and input_attention limits must build");
+  let tables = schema
+    .input_tables
+    .as_ref()
+    .expect("schema with input objects builds InputObjectTables");
+  assert_eq!(tables.field_ranks.len(), 5);
+  assert_eq!(tables.attention.len(), 3);
+  let (a_id, _) = schema.type_by_name(b"FilterA").expect("FilterA");
+  let (b_id, _) = schema.type_by_name(b"FilterB").expect("FilterB");
+  assert_eq!(tables.rank_of[a_id.get() as usize], Range32::new(0, 2));
+  assert_eq!(tables.rank_of[b_id.get() as usize], Range32::new(2, 5));
+  assert_eq!(tables.attention_of[a_id.get() as usize], Range32::new(0, 1));
+  assert_eq!(tables.attention_of[b_id.get() as usize], Range32::new(1, 3));
+
+  for (label, limits) in [
+    (
+      "input_field_ranks one short",
+      TableLimits {
+        input_field_ranks: 4,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "input_attention one short",
+      TableLimits {
+        input_attention: 2,
+        ..TableLimits::DEFAULT
+      },
+    ),
+  ] {
+    let err = build(limits).expect_err("one row past limit must refuse");
+    assert_eq!(
+      err.kinds(),
+      std::vec![SchemaErrorKind::TooManyNames],
+      "{label}: expected TooManyNames, got {err}"
+    );
+  }
+
+  // Optional fields without defaults do not count toward `input_attention`: a schema with 3
+  // optional input fields builds with `input_attention: 0` while refusing at `input_field_ranks: 2`.
+  let optional_only = parse("type Query { ok: Int }\ninput Opts { a: Int, b: String, c: ID }");
+  let mut opt_ok = SchemaBuilder::new();
+  opt_ok.document(&optional_only);
+  let opt_schema = opt_ok
+    .finish_within(TableLimits {
+      input_field_ranks: 3,
+      input_attention: 0,
+      ..TableLimits::DEFAULT
+    })
+    .expect("optional-only input object has zero attention entries");
+  assert!(
+    opt_schema
+      .input_tables
+      .as_ref()
+      .expect("ranks table built")
+      .attention
+      .is_empty()
+  );
+
+  // Pre-validation refusal: over-limit `input_field_ranks` or `input_attention` refuses before
+  // `validate()` runs (suppressing `CircularNonNullInputField`), whereas exact limits let
+  // `validate()` report the cycle.
+  let cyclic = parse("type Query { ok: Int }\ninput Loop { a: Loop!, b: Int = 1, c: Int }");
+  let mut at_limit = SchemaBuilder::new();
+  at_limit.document(&cyclic);
+  let cycle_err = at_limit
+    .finish_within(TableLimits {
+      input_field_ranks: 3,
+      input_attention: 2,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("cyclic input fails validation");
+  assert!(cycle_err.contains_kind(SchemaErrorKind::CircularNonNullInputField));
+  assert!(!cycle_err.contains_kind(SchemaErrorKind::TooManyNames));
+
+  for (label, limits) in [
+    (
+      "pre-validate input_field_ranks",
+      TableLimits {
+        input_field_ranks: 2,
+        ..TableLimits::DEFAULT
+      },
+    ),
+    (
+      "pre-validate input_attention",
+      TableLimits {
+        input_attention: 1,
+        ..TableLimits::DEFAULT
+      },
+    ),
+  ] {
+    let mut builder = SchemaBuilder::new();
+    builder.document(&cyclic);
+    let err = builder
+      .finish_within(limits)
+      .expect_err("over-limit input tables must refuse before validate");
+    assert_eq!(
+      err.kinds(),
+      std::vec![SchemaErrorKind::TooManyNames],
+      "{label}: expected TooManyNames, got {err}"
+    );
+  }
+
+  // `extend input` refuses before merging past `input_field_ranks`.
+  let ext_input = parse("type Query { ok: Int }\ninput In { a: Int }\nextend input In { b: Int }");
+  let mut ext_ok = SchemaBuilder::new();
+  ext_ok.document(&ext_input);
+  assert!(
+    ext_ok
+      .finish_within(TableLimits {
+        input_field_ranks: 2,
+        ..TableLimits::DEFAULT
+      })
+      .is_ok()
+  );
+  let mut ext_over = SchemaBuilder::new();
+  ext_over.document(&ext_input);
+  let ext_err = ext_over
+    .finish_within(TableLimits {
+      input_field_ranks: 1,
+      ..TableLimits::DEFAULT
+    })
+    .expect_err("extend input past input_field_ranks must refuse");
+  assert_eq!(ext_err.kinds(), std::vec![SchemaErrorKind::TooManyNames]);
 }

@@ -67,10 +67,10 @@
 //! | Declaration | Every module and every definition, numbered, the built-in library's and the primitives the program writes included; a GraphQL built-in the root package's root module defines again, replaced; each module's names | `smear::schema`: `duplicate-type-name`, `duplicate-directive-definition`, `reserved-type-name`, `reserved-directive-name`, `redefined-built-in-type`; `smear::graphqlx`: `module-type-collision` |
 //! | Name resolution | Every module's scope, its `use` items resolved to a fixpoint; and each path, resolved where it stands for the phases after it | `smear::schema`: `undefined-type`, `undefined-directive`, `undefined-extension-target`, `undefined-implements-interface`, `undefined-union-member`, `undefined-root-operation-type`; `smear::graphqlx`: `unknown-package`, `unresolved-path`, `ambiguous-glob`, `url-unsupported`, `file-path-use`, `use-resolution-changed`, `use-declaration-collision`, `use-name-collision`, `shadowed-primitive`, `unknown-item`, `resource-limit` |
 //! | Lowering | What each definition holds beyond its identity: its contributions, its type parameters and bounds, a directive's locations, and its members; every type occurrence and application, its path resolved where it is written; every value, as written (including suffixed integer widths); and the schema's contributions and roots | `smear::schema`: `extension-kind-mismatch`, `undefined-extension-target`, `undefined-directive-argument`, `undefined-type`, `duplicate-root-operation-type`; `smear::graphqlx`: `generic-arity`, `invalid-bound`, `unresolved-path`, `unknown-item`, `resource-limit` |
-//! | Instantiation | Each definition's built-in meaning and its defaults; every occurrence's type, each type interned once; each application's complete type arguments; the bounds of every instantiation the program writes; and, last, which generic definitions grow | `smear::graphqlx`: `generic-arity`, `generic-default`, `unsatisfied-bound`, `resource-limit` |
-//! | Coercion | Every value, by the type expected where it stands, an argument or a field left out filled from its default; and a generic definition's values, at each closed instantiation of it a supplied package writes, and at each one such an instantiation derives through the definitions that do not grow | `smear::schema`: `invalid-default-value`, `invalid-directive-argument-value`, `missing-required-directive-argument`, `undefined-input-object-field`, `missing-required-input-object-field`, `input-object-default-value-cycle`; `smear::graphqlx`: `width-overflow`, `nonzero-zero`, `collection-literal`, `resource-limit` |
+//! | Instantiation | Each definition's built-in meaning, its defaults, and type alias cycles; every occurrence's type (expanding type aliases transparently), each type interned once; each application's complete type arguments; the bounds of every instantiation the program writes; and, last, which generic definitions grow, and what each union is | `smear::graphqlx`: `alias-cycle`, `generic-arity`, `generic-default`, `invalid-bound`, `unsatisfied-bound`, `resource-limit` |
+//! | Coercion | Every value, by the type expected where it stands, including output fields' defaults and definitions' own, a value written with its type before it, constants, constant expressions in `const { … }` blocks, prefixed `b"…"` and `i"…"` strings, the member of a union each value of it is of, and filling omitted arguments or fields from their defaults; and a generic definition's values, at each closed instantiation of it a supplied package writes, and at each one such an instantiation derives through the definitions that do not grow; and, once the implementation check has made the last of them, which types have a default | `smear::schema`: `invalid-default-value`, `invalid-directive-argument-value`, `missing-required-directive-argument`, `undefined-input-object-field`, `missing-required-input-object-field`, `input-object-default-value-cycle`; `smear::graphqlx`: `width-overflow`, `nonzero-zero`, `collection-literal`, `invalid-constant-value`, `constant-cycle`, `constant-enum-collision`, `arithmetic-overflow`, `division-by-zero`, `shift-out-of-range`, `invalid-operand`, `missing-default`, `ambiguous-union-value`, `parameter-typed-default`, `resource-limit` |
 //! | Binding | Each scalar's host types, from the `@extern`s its own package writes on it | none |
-//! | Implementation | What each definition says it is: its `implements` entries, transitively, with the fields and arguments each interface asks for, and a union's members; and each written instantiation's entries and members, and the arguments it makes required, and each derived one's, as coercion does | `smear::schema`: `duplicate-implements-interface`, `duplicate-union-member`, `missing-transitive-interface`, `missing-interface-field`, `invalid-interface-field-type`, `interface-field-not-deprecated`, `missing-interface-field-argument`, `invalid-interface-field-argument-type`, `unexpected-required-argument`; `smear::graphqlx`: `resource-limit` |
+//! | Implementation | What each definition says it is: its `implements` entries, transitively, with the fields and arguments each interface asks for, and a union's members, flattened; and each written instantiation's entries and members, and the arguments it makes required, and each derived one's, as coercion does | `smear::schema`: `duplicate-implements-interface`, `duplicate-union-member`, `missing-transitive-interface`, `missing-interface-field`, `invalid-interface-field-type`, `interface-field-not-deprecated`, `missing-interface-field-argument`, `invalid-interface-field-argument-type`, `unexpected-required-argument`; `smear::graphqlx`: `resource-limit` |
 //! | Tiers | The definitions only compile-time metadata reaches, marked; and the tier every definition and every type requires | none |
 //!
 //! # The model
@@ -90,48 +90,60 @@
 //! and the primitives the program writes included: its kind, name, module, location, origin and
 //! description; its contributions, its own and then its extensions', each a [`Contribution`] with
 //! its location, its extent and what it wrote; its type parameters with their defaults, and its
-//! bounds; its `implements` entries, union members and applications; a directive definition's
-//! locations and whether it is repeatable; its members, by kind; what the language makes of it, an
-//! intrinsic primitive, or a marker or a collection when its own package says so; a scalar's host
-//! types, each `@extern` its own package writes on it whose values fit, an [`Extern`], a built-in
-//! having none; its [`tier`](Def::tier), the least of `core`, `alloc` and `std` that holds what
-//! its members, its union members and its host types need, a built-in's being its package's and a
-//! directive's `core`; whether it is compile-time metadata, which only the types of a
-//! directive no operation can apply and applications' type arguments reach,
+//! bounds; its `implements` entries, union members, aliased type ([`Def::aliased`]), own default
+//! ([`Def::default`]), constant declaration ([`Def::constant`]) and applications; a directive
+//! definition's locations and whether it is repeatable; its members, by kind; what the language
+//! makes of it, an intrinsic primitive, or a marker or a collection when its own package says so; a
+//! scalar's host types, each `@extern` its own package writes on it whose values fit, an
+//! [`Extern`], a built-in having none; its [`tier`](Def::tier), the least of `core`, `alloc` and
+//! `std` that holds what its members, its union members and its host types need, a built-in's being
+//! its package's and a directive's `core`; whether it is compile-time metadata, which only the
+//! types of a directive no operation can apply and applications' type arguments reach,
 //! [`is_metadata`](Def::is_metadata); and whether it grows, one of its type parameters reaching
 //! itself with a type argument that wraps what it was given, [`grows`](Def::grows), read off the
-//! graph [`UnboundedInstantiation`] builds. A definition, a contribution and a member each answer
-//! `has_errors()`: whether a phase or a rule reported an error in it, a syntax error aside.
-//! GraphQL's introspection meta-types are definitions of [`Origin::Compat`], which a code
-//! generator skips.
+//! graph [`UnboundedInstantiation`] builds, over the types that values write as well. A definition,
+//! a contribution and a member each answer `has_errors()`: whether a phase or a rule reported an
+//! error in it, a syntax error aside. GraphQL's introspection meta-types are definitions of
+//! [`Origin::Compat`], which a code generator skips.
 //!
 //! [`Model::member`] answers each field, argument, input field and enum value, a [`Member`]: its
 //! kind, name, owner, parent, location, extent and description, its type, its default, a field's
 //! arguments, and its applications.
 //!
 //! [`Model::type_expr`] answers each written type occurrence, a [`TypeExpr`]: what it resolved to,
-//! a [`TypeExprKind`], its path and its arguments as written, whether it is written non-null, its
+//! a [`TypeExprKind`] (including [`TypeExprKind::Alias`] for a type alias occurrence, carrying an
+//! [`AliasTypeExpr`]), its path and its arguments as written, whether it is written non-null, its
 //! location, and its type. [`Model::ty`] answers each type, a [`Ty`], interned once, so `==` on
 //! [`TyId`] is type equality: a [`TyKind`], the complete instantiation with defaults filled and
-//! substituted and an alias such as `NonZeroU32` expanded, with its nullness, its tier and whether
-//! it is closed. [`Model::instantiations`] lists the closed instantiations of a generic definition
-//! that the program's occurrences resolve to, and [`Model::satisfies`] and [`Model::satisfies_ty`]
-//! answer what a type satisfies, read off what it declares, and for `core`'s `MapKey` off what it
-//! is.
+//! substituted and every type alias (including `NonZeroU32` and user-defined aliases) expanded,
+//! with its nullness, its tier, whether it is closed, and whether it has a default,
+//! [`has_default`](Ty::has_default). [`Model::instantiations`] lists the closed instantiations
+//! of a generic definition that the program's occurrences resolve to (including through type
+//! aliases), and [`Model::satisfies`] and [`Model::satisfies_ty`] answer what a type satisfies,
+//! read off what it declares, and for `core`'s `MapKey` off what it is.
 //!
 //! [`Model::value`] answers each value, a [`Value`], coerced to the type expected where it stands,
-//! each nested value one of its own: a [`ValueKind`], with its location, its type, the path a
-//! value written as a path writes, and whether the author wrote it or a default filled it. Suffixed
-//! numbers match their exact type (or `NonZero` of it) without widening and keep their suffix in
-//! [`IntValue::text`] and [`FloatValue::text`]; `char` takes a `char` literal (`ValueKind::Char`)
-//! or, under [`Options::char_from_string`], a one-character string. An input object's fields are
-//! found by name, a set's elements and a map's entries are each coerced against their collection's
-//! types, a `TypeRef` value is the definition its path names, and a value of a custom scalar that
-//! is no collection but `null`, of a type that still names a type parameter, or of a type that can
-//! take none is kept as written, a [`ValueKind::Literal`], and, under
-//! [`Options::extern_collections_as_written`], so is an extern collection's literal that is not its
-//! own, but a whole `null` at a type that still names a type parameter and that no instantiation
-//! takes, which is refused and [`ValueKind::Unresolved`].
+//! each nested value one of its own: a [`ValueKind`], with its location, its type, the path a value
+//! written as a path writes, its provenance or operator tree ([`Value::expr`]: [`Expr::Constant`],
+//! [`Expr::Unary`] or [`Expr::Binary`]), whether its value lies in its type's range
+//! ([`Value::is_in_range`], which may be `false` only on an intermediate operand under
+//! [`IntegerArithmetic::FinalValue`]), and whether the author wrote it or a default filled it.
+//! Suffixed numbers match their exact type (or `NonZero` of it) without widening and keep their
+//! suffix in [`IntValue::text`] and [`FloatValue::text`]; `char` takes a `char` literal
+//! (`ValueKind::Char`) or, under [`Options::char_from_string`], a one-character string; inside a
+//! `const { … }` block, `b"…"` and `b"""…"""` produce `bytes` (`ValueKind::Bytes`) and `i"…"` and
+//! `i"""…"""` produce `id` (`ValueKind::String`), and float constant expressions follow IEEE 754
+//! arithmetic for `f32` and `f64`. An input object's fields are found by name, an output field's
+//! default may be a literal of an object type, which holds the fields it writes and no copy of the
+//! others, an interface's there is a [`VariantValue`], a value written with its type before it,
+//! `Url("…")`, answers that type, [`Value::typed`], a set's elements and a map's entries are each
+//! coerced against their collection's types, a `TypeRef` value is the definition its path names,
+//! and a value of a custom scalar that is no collection but `null` (outside a `const { … }` block),
+//! of a type that still names a type parameter (including a `const { … }` block kept as
+//! [`LiteralKind::Block`]), or of a type that can take none is kept as written, a
+//! [`ValueKind::Literal`], and, under [`Options::extern_collections_as_written`], so is an extern
+//! collection's literal that is not its own, but a whole `null` at a type that still names a type
+//! parameter and that no instantiation takes, which is refused and [`ValueKind::Unresolved`].
 //!
 //! [`Model::application`] answers each directive application, an [`Application`]: its directive,
 //! its type arguments and its path as written, its location, and its arguments in its directive's
@@ -167,7 +179,8 @@
 //!   holds at every instantiation the program writes;
 //! - every application's arguments are its directive's, in its order, each at most once, every
 //!   required one present, each value coerced to its argument's type under the application's type
-//!   arguments, or kept as written while that type still names a type parameter;
+//!   arguments, or kept as written while that type still names a type parameter, unless it is made
+//!   of empty lists, sets and maps alone;
 //! - every definition's [`tier`](Def::tier) is at most its package's, GraphQL's meta-types and,
 //!   but under [`Options::judged_metadata`], the definitions only compile-time metadata reaches,
 //!   [`is_metadata`](Def::is_metadata), aside;
@@ -331,8 +344,9 @@
 //! | [`max_instantiations`](Limits::max_instantiations) | 2^16 | The distinct instantiations of generic definitions the analysis interns | No instantiation a supplied package needs |
 //! | [`max_substitutions`](Limits::max_substitutions) | 2^20 | The steps of filling the type arguments a use leaves out, the first time each definition's set of written arguments is filled: one for each argument left out, and one for each node of a default the filling walks | No type argument a supplied package leaves out is filled |
 //! | [`max_bound_steps`](Limits::max_bound_steps) | 2^20 | The steps of judging bounds: one for each bound taken under an instantiation's arguments, each node a rebuild of a bound's interface type looks at, each `implements` entry or type parameter's bound looked at, and each pair of types or argument compared | No bound is taken: each written instantiation of a definition with a bound is reported, a `HashMap` among them, and so is each application of a directive with one whose type arguments are complete |
-//! | [`max_value_steps`](Limits::max_value_steps) | 2^20 | The steps of completing values beyond what is written: counting and copying a default for what an application or an object literal leaves out, making the lists a lone written value stands for, finding an argument or field left out that is or may be required, rebuilding an argument's or field's type under type arguments, checking a generic definition's values, and the arguments its applications leave out, at each closed instantiation of it, written or derived, reading what each written instantiation derives, and converting a decimal integer of more than 38 significant digits to an integer | Nothing a supplied package leaves out is filled from a default or found missing, a bare `@deprecated`'s reason among them; no list is made for a lone value it writes; no type is rebuilt, and no generic definition checked at an instantiation, for its values; nothing a written instantiation derives is read, for coercion or for the implementation check; and no decimal integer of more than 38 significant digits is converted to an integer, though one is still read where a float is expected |
-//! | [`max_values`](Limits::max_values) | 2^20 | The values read and made: each literal a value writes, the value's own included, each list a value stands for, and each value of a copy of a default. The model holds at most this many plus the built-in library's own, plus one unresolved value for each written default or argument refused past it | No value a supplied package writes is read, each one unresolved, and nothing a supplied package leaves out is filled from a default |
+//! | [`max_value_steps`](Limits::max_value_steps) | 2^20 | The steps of completing values beyond what is written: counting and copying a default for what an application or an object literal leaves out, making the lists a lone written value stands for, flattening a union a value is of, trying its members, one step for each and for each child of the value read against one, and making a value for each member it is of, finding an argument or field left out that is or may be required, rebuilding an argument's or field's type under type arguments, checking a generic definition's values, and the arguments its applications leave out, at each closed instantiation of it, written or derived, reading what each written instantiation derives, and converting a decimal integer of more than 38 significant digits to an integer | Nothing a supplied package leaves out is filled from a default or found missing, a bare `@deprecated`'s reason among them; no list is made for a lone value it writes; no type is rebuilt, and no generic definition checked at an instantiation, for its values; nothing a written instantiation derives is read, for coercion or for the implementation check; and no decimal integer of more than 38 significant digits is converted to an integer, though one is still read where a float is expected |
+//! | [`max_values`](Limits::max_values) | 2^20 | The values read and made: each literal a value writes, the value's own included, each operand of a constant expression, each list a value stands for, each value of a union over what it holds, and each value of a copy of a default or constant. The model holds at most this many plus the built-in library's own, plus one unresolved value for each written default or argument refused past it | No value a supplied package writes is read, each one unresolved, and nothing a supplied package leaves out is filled from a default |
+//! | [`max_expression_steps`](Limits::max_expression_steps) | 2^20 | The steps of evaluating constant expressions, charged by operand and result limb count before computing and before keeping each result, so both work and stored computed magnitude memory stay bounded by it | No operator evaluates |
 //! | [`max_implementation_steps`](Limits::max_implementation_steps) | 2^20 | The steps of checking implementations, and of comparing entries and members under an instantiation's arguments: one for each `implements` entry, field, argument, bound or union member looked at, each node a rebuild under type arguments looks at, and each pair of types compared | Each check that would take a step stops and is reported, a definition's at the entry it was checking |
 //! | [`max_source_bytes`](Limits::max_source_bytes) | 2^26, 64 MiB | The bytes of the supplied files' texts, together; not their paths | No byte of a supplied text is parsed |
 //! | [`max_diagnostics`](Limits::max_diagnostics) | 16 384 | The diagnostics one analysis keeps, the least of them | None is kept, and every error is still counted |
@@ -343,17 +357,32 @@
 //!
 //! # Options
 //!
-//! [`Options`] holds the switches that relax or tighten what the language accepts, each off by
-//! default, so [`Options::new`] is the language as this documentation describes it. A switch
-//! changes which programs are accepted, and never what a program accepted both ways means: one
-//! that relaxes accepts more, to the same model, and one that tightens refuses more. The switches
-//! are the analysis's, not a package's: one setting holds for every package analyzed together, and
+//! [`Options`] holds the switches that relax, tighten, or choose what the language accepts, so
+//! [`Options::new`] is the language as this documentation describes it. A switch changes which
+//! programs are accepted, and never what a program accepted both ways means: one that relaxes
+//! accepts more, to the same model; one that tightens refuses more; and
+//! [`integer_arithmetic`](Options::integer_arithmetic) chooses between three overflow rules that
+//! always produce the same value wherever any two of them accept an expression. The switches are
+//! the analysis's, not a package's: one setting holds for every package analyzed together, and
 //! [`Analysis::options`] answers what an analysis ran under.
 //!
-//! | Switch | Kind | What it does when on |
+//! | Switch | Kind | What it does |
 //! |---|---|---|
-//! | [`extern_collections_as_written`](Options::extern_collections_as_written) | relaxes | An extern collection, a set or a map its own package binds with `@extern`, keeps a literal that is neither `set!{…}`, `map!{…}` nor `null` as written, as an extern scalar keeps its value |
-//! | [`judged_metadata`](Options::judged_metadata) | tightens | The tier rule judges compile-time metadata too: the types a directive definition writes, every application's type arguments, left-out ones included, and the definitions [`is_metadata`](Def::is_metadata) marks; `@heap` on a directive's argument is judged, and no value is |
+//! | [`char_from_string`](Options::char_from_string) | relaxes | When on, a one-character string literal coerces where `char` itself is expected |
+//! | [`extern_collections_as_written`](Options::extern_collections_as_written) | relaxes | When on, an extern collection, a set or a map its own package binds with `@extern`, keeps a literal that is neither `set!{…}`, `map!{…}` nor `null` as written, as an extern scalar keeps its value |
+//! | [`rounded_float_constants`](Options::rounded_float_constants) | relaxes | When on, a float constant whose value does not fit a narrower float type exactly rounds to that type instead of being refused; integer constants still require exact conversion |
+//! | [`integer_operands_in_floats`](Options::integer_operands_in_floats) | relaxes | When on, an unsuffixed integer literal or integer constant may stand as an operand in a float constant expression when its value converts to the float type exactly |
+//! | [`integer_arithmetic`](Options::integer_arithmetic) | chooses | Selects [`IntegerArithmetic::FinalValue`] (default: exact intermediates, final value and left shifts must fit), [`IntegerArithmetic::EveryStep`] (every step and left shift must fit), or [`IntegerArithmetic::Rust`] (every step must fit, left shift discards shifted-out bits like Rust's `checked_shl`) |
+//! | [`judged_metadata`](Options::judged_metadata) | tightens | When on, the tier rule judges compile-time metadata too: the types a directive definition writes, every application's type arguments, left-out ones included, and the definitions [`is_metadata`](Def::is_metadata) marks; `@heap` on a directive's argument is judged, and no value is |
+//!
+//! Under the default [`IntegerArithmetic::FinalValue`], a left shift's own result must fit the
+//! target type so that changing `integer_arithmetic` never changes the value of an accepted
+//! expression. Two common bit-mask idioms are therefore refused at `<<` and written as shown:
+//!
+//! | Refused under `FinalValue` | Written |
+//! |---|---|
+//! | `(1 << 31) - 1` at `i32`, `(1 << 63) - 1` at `i64`, `(1 << 7) - 1` at `i8` | `!(-1 << 31)`, or the literal `0x7FFF_FFFF` |
+//! | `!0 << 4` at `u32` | `!0xF` |
 //!
 //! # Rules
 //!
@@ -383,10 +412,12 @@
 //! | `smear::schema`: `reserved-field-name`, `reserved-argument-name`, `reserved-enum-value-name`, `reserved-input-field-name`, `reserved-directive-argument-name` | A member whose name begins with `__` |
 //! | `smear::schema`: `duplicate-field-name`, `duplicate-argument-name`, `duplicate-enum-value`, `duplicate-input-field-name`, `duplicate-directive-argument-name` | A member with the name of an earlier one of its list, a definition's own members and its extensions' being one list and each field's arguments another |
 //! | `smear::schema`: `empty-fields-definition`, `empty-union-members`, `empty-enum-values`, `empty-input-fields` | An object, an interface that is no marker, a union, an enum or an input object with no member, its extensions' counted |
-//! | `smear::schema`: `field-type-not-output-type`, `argument-type-not-input-type`, `input-field-type-not-input-type`, `directive-argument-type-not-input-type` | A member typed by a definition of a kind its position does not take, a collection's arguments there included; and an instantiation, or an application, that gives a type parameter such a type where the parameter stands |
+//! | `smear::schema`: `field-type-not-output-type`, `argument-type-not-input-type`, `input-field-type-not-input-type`, `directive-argument-type-not-input-type`; `smear::graphqlx`: `constant-type-not-input-type` | A member or constant typed by a definition of a kind its position does not take, a collection's arguments and a union's members there included; and an instantiation, or an application, that gives a type parameter such a type where the parameter stands |
 //! | `smear::schema`: `implements-non-interface` | An `implements` entry of an object or an interface that names what is no interface |
 //! | `smear::schema`: `self-implementing-interface` | An interface on a cycle of `implements` entries |
-//! | `smear::schema`: `union-member-not-object` | A union member that names a definition that is no object type; a member that is a type parameter is not judged, nor is what an instantiation gives it |
+//! | `smear::graphqlx`: `union-member-non-null` | A non-null member of a union, and an instantiation that makes one non-null |
+//! | `smear::graphqlx`: `union-cycle` | A union that contains itself, directly, through other unions or through a type parameter that is a member of one |
+//! | `smear::graphqlx`: `mixed-union` | A union with a member that no input position takes and one that no output position takes, those that name a type parameter aside |
 //! | `smear::schema`: `deprecated-required-argument`, `deprecated-required-input-field` | A required argument or input field that applies `@deprecated`, and an instantiation that makes such a member required |
 //! | `smear::schema`: `one-of-field-not-nullable` | A field of a OneOf input object written non-null, and an instantiation that makes one non-null |
 //! | `smear::schema`: `one-of-field-has-default` | A field of a OneOf input object with a default |
@@ -403,16 +434,17 @@
 //! | `smear::graphqlx`: `extern-misuse` | An `@extern` whose `lang` an earlier one of its scalar has, and one the root package writes on a GraphQL built-in it replaces |
 //! | `smear::graphqlx`: `repr-misuse` | An `@repr` on the schema with no `for`, one elsewhere that writes `for`, and one that chooses twice for a language at a position, or for a type and a language on the schema |
 //! | `smear::graphqlx`: `tier` | Below `std`, a use above the tier its package declares: a list in a `core` package, another package's definition that needs more, `@heap` in a `core` package, an extern's `tier` above its package's. What a directive definition writes, an application's type arguments, and what a definition holds that only those of a directive no operation can apply and application type arguments reach, [`is_metadata`](Def::is_metadata), are compile-time metadata and count nowhere, but under [`Options::judged_metadata`]; a definition a type outside metadata names too is judged where it is written, and while a directive an operation can apply holds one of its own type parameters in an argument's type, every such definition is judged, since an operation can fill that parameter with any of them |
-//! | `smear::schema`: `circular-non-null-input-field`, `circular-one-of-input-field` | An input object that requires a value of itself, through fields each non-null and no list, or by way of a OneOf none of whose fields can be given a finite value, a generic input object requiring what its type arguments must hold; never one a finite value satisfies, and in a program with type parameters it may miss one |
+//! | `smear::schema`: `circular-non-null-input-field`, `circular-one-of-input-field` | An input object that requires a value of itself, through fields each non-null and no list, by way of a union each of whose members leads back, or by way of a OneOf none of whose fields can be given a finite value, a generic input object requiring what its type arguments must hold; never one a finite value satisfies, and in a program with type parameters it may miss one |
+//! | `smear::graphqlx`: `alias-misuse` | An extension whose target is a type alias |
 //!
 //! # A rule a backend composes
 //!
 //! [`UnboundedInstantiation`] refuses a generic definition that reaches itself with a type argument
 //! that grows, which a backend that makes one copy per instantiation could never finish.
-//! [`analyze`] never runs it, so [`Analysis::is_ok`] means what it meant. A backend composes it into
-//! its own [`visit`], and its verdict is the conjunction of the two. The analysis builds the rule's
-//! graph once itself, after instantiation, and [`Def::grows`] answers which definitions it finds
-//! to grow.
+//! [`analyze`] never runs it, so [`Analysis::is_ok`] means what it meant. A backend composes it
+//! into its own [`visit`], and its verdict is the conjunction of the two. The analysis builds the
+//! rule's graph once itself, after instantiation, over the types that values write as well, and
+//! [`Def::grows`] answers which definitions it finds to grow.
 //!
 //! # Sources and rendering
 //!
@@ -471,6 +503,41 @@
 //! or a package's files, changes no id and no diagnostic. Ids are stable within one analysis, and
 //! not across versions of smear; across analyses a definition is known by its canonical name, which
 //! no id enters.
+//!
+//! # Lowering to GraphQL
+//!
+//! This crate analyzes GraphQLx into a [`Model`], and emits no GraphQL. The table says what a
+//! lowerer that emits it makes of each thing the language adds to GraphQL, and what the model keeps
+//! for that:
+//!
+//! | GraphQLx addition | In standard GraphQL | What [`Model`] keeps for it |
+//! |---|---|---|
+//! | A constant | Its definition is not emitted; each use is its literal | The use's copied value rows, and [`Expr::Constant`] for a backend that emits the name |
+//! | A `const { … }` expression | Its evaluated value's literal | The value, and [`Value::expr`] |
+//! | A suffixed number | The same number with no suffix | The value |
+//! | `i"…"` | The string | The value |
+//! | `char` | The type `String`; a string of one character | [`ValueKind::Char`] |
+//! | A type written before a value | Nothing: the value alone | [`Value::typed`] |
+//! | A type alias | Its expansion, wherever it is named | [`TypeExpr::ty`] |
+//! | An output field's default, or a definition's default | Nothing: standard GraphQL has neither | [`Member::default`], [`Def::default`] |
+//! | An input union | A `@oneOf` input object with one field for each flattened member; a value is `{ field: value }`, which is also the wire form | [`Def::union_members`], and each value's [`ValueKind::Variant`] |
+//! | An output union of object types | A GraphQL `union` | [`Def::union_members`] |
+//! | An output union with a scalar, enum, or list member | A wrapper object for each such member, e.g. `type UInt { value: Int! }` | [`Def::union_members`] |
+//! | An interface member of a union | The object types that implement it | [`Model::satisfies_ty`] |
+//! | A union standing on both input and output sides | Two types: the output type keeps the union's name, and the input type is the name followed by `Input` | The input and output positions the union stands in |
+//!
+//! ## Default lowered member names
+//!
+//! - A `@oneOf` field name for an input union member is its member's name in `lowerCamelCase`
+//!   (`int`, `byName`), and an output wrapper object name is the union's name followed by the
+//!   member's name (`UInt`).
+//! - A compound member is named from its parts: an instantiation by its definition's name followed
+//!   by its arguments' names (`pageUser`), a list by its element's name followed by `List`
+//!   (`pointList`), and a member written through a type alias by the alias's name.
+//! - Two lowered members sharing one name, or colliding with an existing definition name, is the
+//!   lowerer's error. Explicit member-naming syntax is left to the lowerer's own design.
+//! - Standard GraphQL has no built-in spelling for `bytes`, so `bytes` and `b"…"` follow whatever
+//!   representation the lowerer chooses for non-GraphQL scalar types.
 //!
 //! # What is not here
 //!
@@ -540,14 +607,15 @@ pub use id::{
 };
 pub use limits::Limits;
 pub use model::{
-  Application, ApplicationArgument, Builtins, CanonicalName, Collection, Contribution,
-  Contributions, Def, DefKind, Description, DirectiveLocation, EnumValueRef, Extern, Externs,
-  FloatValue, IntPrimitive, IntValue, Literal, LiteralKind, Member, MemberKind, Model, Module,
-  ModuleKind, NamedTy, NamedTypeExpr, Namespace, ObjectEntry, Origin, PackageInfo, PackageKind,
-  Path, PathRoot, Primitive, Resolution, Root, RootOperation, Schema, Ty, TyKind, TypeBound,
-  TypeExpr, TypeExprKind, TypeParam, TypeParamRef, TypeParams, Value, ValueKind,
+  AliasTypeExpr, Application, ApplicationArgument, BinaryExpr, BinaryOp, Builtins, CanonicalName,
+  Collection, Constant, ConstantUse, Contribution, Contributions, Def, DefKind, Description,
+  DirectiveLocation, EnumValueRef, Expr, Extern, Externs, FloatValue, IntPrimitive, IntValue,
+  Literal, LiteralKind, Member, MemberKind, Model, Module, ModuleKind, NamedTy, NamedTypeExpr,
+  Namespace, ObjectEntry, Origin, PackageInfo, PackageKind, Path, PathRoot, Primitive, Resolution,
+  Root, RootOperation, Schema, Ty, TyKind, TypeBound, TypeExpr, TypeExprKind, TypeParam,
+  TypeParamRef, TypeParams, UnaryExpr, UnaryOp, Value, ValueKind, VariantValue,
 };
-pub use options::Options;
+pub use options::{IntegerArithmetic, Options};
 pub use package::{IntegerProvider, Layout, Package, SourceFile, Tier};
 pub use rules::UnboundedInstantiation;
 pub use source::{Bound, Source, SourceMap};

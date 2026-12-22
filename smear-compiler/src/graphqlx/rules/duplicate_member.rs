@@ -85,7 +85,7 @@ impl Visitor for DuplicateMember {
       DefKind::InputObject => (definition.input_fields(), List::InputFields),
       DefKind::Enum => (definition.enum_values(), List::EnumValues),
       DefKind::Directive => (definition.arguments(), List::DirectiveArguments),
-      DefKind::Scalar | DefKind::Union => return,
+      DefKind::Scalar | DefKind::Union | DefKind::Constant | DefKind::Alias => return,
     };
     let Some(mut seen) = scan(model, members) else {
       return;

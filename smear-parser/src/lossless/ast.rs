@@ -59,7 +59,11 @@ pub fn token_any<L: rowan_0_17::Language>(
     .children_with_tokens()
     .filter_map(|child| child.into_token())
     // Compared raw, for `is_kind`'s reason: a token kind outside the space is not one asked for.
-    .find(|t| kinds.iter().any(|kind| t.green().kind() == L::kind_to_raw(*kind)))
+    .find(|t| {
+      kinds
+        .iter()
+        .any(|kind| t.green().kind() == L::kind_to_raw(*kind))
+    })
 }
 
 /// Every direct token child of `parent` with the given kind, in document order.

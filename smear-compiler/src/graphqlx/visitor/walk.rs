@@ -9,7 +9,7 @@ use crate::graphqlx::{
   diagnostic::Reporter,
   id::{ApplicationId, DefId, MemberId, ModuleId, PackageId, TypeExprId, ValueId, dense},
   model::{
-    Application, Contribution, Def, Member, Model, Root, RootOperation, Schema, TypeExpr,
+    Application, Contribution, Def, Expr, Member, Model, Root, RootOperation, Schema, TypeExpr,
     TypeExprKind, ValueKind,
   },
   source::SourceMap,
@@ -62,7 +62,7 @@ impl<'a> Walk<'a> {
     }
     Self {
       model,
-      cx: Cx::new(model, sources, reporter),
+      cx: Cx::new(model, sources, packages, reporter),
       covered,
       ends,
       types: Vec::new(),
@@ -215,6 +215,21 @@ impl<'a> Walk<'a> {
         }
       }
     }
+    if let Some(aliased) = def.aliased()
+      && let Some(own) = def.contributions().next()
+      && self.writes(&own, home)
+    {
+      self.cx.contribution = Some(own);
+      self.walk_types(visitor, aliased, Site::AliasedType);
+    }
+    if let Some(constant) = def.constant()
+      && let Some(own) = def.contributions().next()
+      && self.writes(&own, home)
+    {
+      self.cx.contribution = Some(own);
+      self.walk_types(visitor, constant.ty(), Site::ConstantType);
+      self.walk_values(visitor, constant.value(), Site::ConstantValue);
+    }
     for part in def.contributions() {
       if self.writes(&part, home) {
         self.cx.contribution = Some(part);
@@ -230,6 +245,13 @@ impl<'a> Walk<'a> {
           self.walk_member(visitor, member);
         }
       }
+    }
+    if let Some(default) = def.default()
+      && let Some(own) = def.contributions().next()
+      && self.writes(&own, home)
+    {
+      self.cx.contribution = Some(own);
+      self.walk_values(visitor, default, Site::TypeDefault);
     }
     self.cx.contribution = None;
 
@@ -304,15 +326,21 @@ impl<'a> Walk<'a> {
     self.cx.site = None;
   }
 
-  /// The value `root` and every value nested in it, in pre-order: a value, then each list or set
-  /// element, each map entry's key and then its value, or each object field's value.
+  /// The value `root` and every value nested in it, in pre-order: a value, then the type the author
+  /// wrote before it, at [`Site::ValueType`], then each list or set element, each map entry's key
+  /// and then its value, each object field's value, or what an interface's value holds.
   fn walk_values<V: Visitor + ?Sized>(&mut self, visitor: &mut V, root: ValueId, site: Site) {
     let model: &'a Model = self.model;
     self.cx.site = Some(site);
     self.values.push(root);
     while let Some(id) = self.values.pop() {
       visitor.value(&mut self.cx, id);
-      match model.value(id).kind() {
+      let value = model.value(id);
+      if let Some(typed) = value.typed() {
+        self.walk_types(visitor, typed, Site::ValueType);
+        self.cx.site = Some(site);
+      }
+      match value.kind() {
         ValueKind::List(items) | ValueKind::Set(items) => {
           self.values.extend(items.iter().rev().copied());
         }
@@ -327,7 +355,18 @@ impl<'a> Walk<'a> {
             self.values.push(entry.value());
           }
         }
+        ValueKind::Variant(variant) => self.values.extend(variant.value()),
         _ => {}
+      }
+      if let Some(expr) = value.expr() {
+        match expr {
+          Expr::Constant(_) => {}
+          Expr::Unary(unary) => self.values.push(unary.operand()),
+          Expr::Binary(binary) => {
+            self.values.push(binary.right());
+            self.values.push(binary.left());
+          }
+        }
       }
     }
     self.cx.site = None;

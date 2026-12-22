@@ -50,17 +50,19 @@
 //! it on to nothing.
 //!
 //! The rule reads the public model, the public `Application::ty` among it: an application's
-//! complete type, its directive's instantiation. Through `positions::Derived` it reads one
-//! crate-private accessor, `Model::type_exprs`: every type occurrence of the model, whose types
-//! are what the program writes.
+//! complete type, its directive's instantiation. Through `positions::Derived` it reads two
+//! crate-private accessors: `Model::type_exprs`, every type occurrence of the model, whose types
+//! are what the program writes, and `Model::type_param_default`, the default of a type alias's
+//! parameter, which says who writes what the alias's occurrences expand to.
 
 use std::{collections::BTreeMap, format};
 
 use tokora::diagnostic::{Code, Location};
 
 use crate::graphqlx::{
-  ApplicationId, Collection, Contribution, Cx, DefId, Diagnostic, MemberId, MemberKind, Model,
-  NamedTy, NamedTypeExpr, Resolution, TyId, TyKind, TypeExprId, TypeExprKind, Visitor,
+  AliasTypeExpr, ApplicationId, Collection, Contribution, Cx, DefId, Diagnostic, MemberId,
+  MemberKind, Model, NamedTy, NamedTypeExpr, Resolution, TyId, TyKind, TypeExprId, TypeExprKind,
+  Visitor,
   code::schema,
   diagnostic::Excerpt,
   id::dense,
@@ -181,7 +183,7 @@ impl Visitor for DeprecatedRequired {
     let Some(ty) = written.ty() else {
       return;
     };
-    if !model.type_expr(ty).non_null() {
+    if !model.ty(model.type_expr(ty).ty()).non_null() {
       return;
     }
     let deprecated = model.builtins().deprecated();
@@ -248,15 +250,46 @@ impl Visitor for DeprecatedRequired {
     if let Some(report) = self.forced(model, cx.def(), occurrence.location()) {
       cx.report(report);
     }
-    let TypeExprKind::Named(NamedTypeExpr { args: written, .. }) = occurrence.kind() else {
-      return;
-    };
     let complete = occurrence.ty();
-    let Some(found) = self.judge(model, complete, dense(written.len())) else {
-      return;
-    };
-    if let Some(report) = self.report(model, found, complete, written, occurrence.location()) {
-      cx.report(report);
+    match occurrence.kind() {
+      TypeExprKind::Named(NamedTypeExpr { args: written, .. }) => {
+        let Some(found) = self.judge(model, complete, dense(written.len())) else {
+          return;
+        };
+        if let Some(report) =
+          self.report(model, found, complete, Some(written), occurrence.location())
+        {
+          cx.report(report);
+        }
+      }
+      TypeExprKind::Alias(AliasTypeExpr {
+        def: alias,
+        args: written,
+      }) => {
+        let Self {
+          positions,
+          verdicts,
+          derived,
+          ..
+        } = self;
+        let Some((expanded, own)) =
+          derived.alias_verdict(model, alias, complete, written, |next: TyId| {
+            verdict(model, positions, verdicts, next)
+          })
+        else {
+          return;
+        };
+        if let Some(report) = self.report(
+          model,
+          Found::Own(own),
+          expanded,
+          None,
+          occurrence.location(),
+        ) {
+          cx.report(report);
+        }
+      }
+      TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
     }
   }
 
@@ -279,7 +312,13 @@ impl Visitor for DeprecatedRequired {
     let Some(found) = self.judge(model, complete, dense(written.len())) else {
       return;
     };
-    if let Some(report) = self.report(model, found, complete, written, applied.path_location()) {
+    if let Some(report) = self.report(
+      model,
+      found,
+      complete,
+      Some(written),
+      applied.path_location(),
+    ) {
       cx.report(report);
     }
   }
@@ -320,7 +359,7 @@ impl DeprecatedRequired {
     model: &Model,
     found: Found,
     ty: TyId,
-    written: &[TypeExprId],
+    written: Option<&[TypeExprId]>,
     whole: Location,
   ) -> Option<Diagnostic> {
     let (Own { slot, place }, derived) = match found {
@@ -393,6 +432,7 @@ impl DeprecatedRequired {
             at: witness,
             member: Some(member),
             deprecated,
+            union_member: _,
           }) if witness == at => Some((place, member, deprecated)),
           _ => None,
         })?;

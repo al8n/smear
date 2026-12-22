@@ -1,25 +1,37 @@
-//! A typed form, a `const { … }` block, a field's default, a definition's, and a union member
-//! that is a list or written with `!`, before the analyzer gives each its meaning: lowering
-//! reports each as an item of a kind it does not know, once for a file and at the form. A value
-//! form it lowers as one refused node, of which coercion says nothing, and a default or such a
-//! member it lowers not at all. A typed form and a block are each one node whatever they hold. A
-//! custom scalar keeps a list with one inside it whole, and the list's refused node is never read.
+//! Each form of the language that the analyzer once gave no meaning is an item like any other: none
+//! is reported as an item of a kind the analyzer does not know, which a newer parser alone makes.
 #![cfg(all(any(feature = "std", feature = "alloc"), feature = "analysis"))]
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, Diagnostic, Layout, Limits, Options, Package, PackageId, SourceFile, SourceId, Tier,
-    analyze,
+    Analysis, Diagnostic, Layout, Limits, Options, Package, SourceFile, Tier, analyze,
   },
-  diagnostic::{Diagnose, Location},
-  lexer::tokora::SimpleSpan,
+  diagnostic::Diagnose,
 };
-
-/// The code lowering reports an item of a kind it does not know with.
-const UNKNOWN_ITEM: &str = "smear::graphqlx::unknown-item";
 
 /// The code of a program with no query root, which none of these programs declares.
 const NO_QUERY_ROOT: &str = "smear::schema::missing-query-root-operation-type";
+
+/// A program for each form: a value of a union, by each way to write one and in each place one
+/// stands; a union's own default; a typed value; and a definition's own default.
+const FORMS: &[&str] = &[
+  "type A { a: Int }\nunion U = A\ntype T { u: U = A  v: U = null }\n",
+  "type A { a: Int }\nunion U = A\ntype T { u: U = A { a: 1 } }\n",
+  "type A { a: Int }\nunion U = A\ntype T { u: U = A({ a: 1 }) }\n",
+  "union In = Int | String\ntype T { f(a: In = 1): Int }\n",
+  "union In = Int | String\ninput Box { x: In = 1 }\n",
+  "union In = Int | String\ndirective @d(x: In) on OBJECT\ntype T @d(x: 1) { ok: Int }\n",
+  "union In = Int | String\nconst C: In = 1\n",
+  "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
+  "union U = A | B = const { A {} }\ntype A { a: Int }\ntype B { b: Int }\n",
+  "union U = [Int] | Int = 1\n",
+  "input I {\n  a: u8 = u8(1)\n  b: u8 = u8(2)\n}\n",
+  "input I { data: bytes = [u8(1)] }\n",
+  "input P { x: u8 }\ninput I { p: P = P { x: 1 } }\n",
+  "enum E { A B } = A\n",
+  "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
+  "scalar S = 0\n",
+];
 
 /// The analysis of `text` as the one file `schema.graphqlx` of the `Flat` root package `app`.
 fn analyze_text(text: &str) -> Analysis {
@@ -28,393 +40,30 @@ fn analyze_text(text: &str) -> Analysis {
   analyze(&root, &[], &Limits::new(), &Options::new())
 }
 
-/// The root package's one file, `schema.graphqlx`.
-fn schema_file(analysis: &Analysis) -> SourceId {
-  let sources = analysis.sources();
-  analysis
-    .model()
-    .package(PackageId::new(3))
-    .sources()
-    .into_iter()
-    .find(|id: &SourceId| sources.source(*id).path() == "schema.graphqlx")
-    .expect("the root package's file")
-}
-
-/// Where `literal`, written right after the first `before`, is in `text`, the file `source`.
-fn after(source: SourceId, text: &str, before: &str, literal: &str) -> Location {
-  let written = format!("{before}{literal}");
-  let start = text
-    .find(written.as_str())
-    .unwrap_or_else(|| panic!("`{written}` is not written"))
-    + before.len();
-  Location::new(source.get(), SimpleSpan::new(start, start + literal.len()))
-}
-
-/// Each diagnostic's code and primary location, in the list's order, but for the missing query
-/// root.
-fn found(analysis: &Analysis) -> Vec<(&'static str, Location)> {
+/// The code of each diagnostic but the missing query root.
+fn codes(analysis: &Analysis) -> Vec<&'static str> {
   analysis
     .diagnostics()
     .iter()
-    .filter(|diagnostic: &&Diagnostic| diagnostic.code().as_str() != NO_QUERY_ROOT)
-    .map(|diagnostic: &Diagnostic| (diagnostic.code().as_str(), diagnostic.primary()))
+    .map(|diagnostic: &Diagnostic| diagnostic.code().as_str())
+    .filter(|&code: &&str| code != NO_QUERY_ROOT)
     .collect()
 }
 
-/// Two interim value forms in one file are one report, at the first, and the second reaches no
-/// coercion that could report it.
 #[test]
-fn the_report_is_once_for_a_file() {
-  let text = "input I {\n  a: u8 = u8(1)\n  b: u8 = const { 2 }\n}\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "a: u8 = ", "u8(1)"))]
-  );
-}
-
-/// An interim form inside a `bytes` list is reported once, by lowering. The list's reading meets
-/// the refused element without asking what it is, and says nothing of it, where the default is
-/// written and where an instantiation judges it: the value is left unresolved, and no
-/// `invalid-default-value` joins the report. An element that is no byte keeps its report.
-#[test]
-fn a_typed_form_in_bytes_is_reported_once() {
-  for (text, before) in [
-    ("input I { data: bytes = [u8(1)] }\n", "data: bytes = ["),
-    (
-      "type Query {\n  f(b: Box<bytes>): Int\n}\ninput Box<T> {\n  v: T = [u8(1)]\n}\n",
-      "v: T = [",
-    ),
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(UNKNOWN_ITEM, after(schema, text, before, "u8(1)"))],
-      "{text:?}"
-    );
-  }
-
-  let text = "input I { data: bytes = [u8(1), \"a\"] }\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [
-      (UNKNOWN_ITEM, after(schema, text, "[", "u8(1)")),
-      (
-        "smear::schema::invalid-default-value",
-        after(schema, text, "u8(1), ", "\"a\"")
-      ),
-    ]
-  );
-}
-
-/// A typed object is one `unknown-item` at the whole form, and nothing else: neither its type, a
-/// declared input object, nor its fields are read, so no `invalid-default-value` follows it.
-#[test]
-fn a_typed_object_is_an_unknown_item_and_nothing_more() {
-  let text = "input P { x: u8 }\ninput I { p: P = P { x: 1 } }\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "p: P = ", "P { x: 1 }"))]
-  );
-  assert!(!analysis.is_ok(), "a reported form is an error");
-}
-
-/// A typed value is one `unknown-item` at the whole form, and nothing else.
-#[test]
-fn a_typed_value_is_an_unknown_item_and_nothing_more() {
-  let text = "input I { u: u8 = u8(1) }\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "u: u8 = ", "u8(1)"))]
-  );
-  assert!(!analysis.is_ok(), "a reported form is an error");
-}
-
-/// A typed form in a list is one node, whatever it holds, so the count lowering charged holds and
-/// nothing panics. A custom scalar keeps the list whole, and its refused node is never read.
-#[test]
-fn a_typed_form_in_a_list_keeps_the_count() {
-  for text in [
-    "input L { xs: [u8] = [1, u8(2), 3] }\n",
-    "scalar Json\ninput J { s: Json = [1, u8([2, 3]), 4] }\n",
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    let form = if text.contains("u8([2, 3])") {
-      "u8([2, 3])"
-    } else {
-      "u8(2)"
-    };
-    assert_eq!(
-      found(&analysis),
-      [(UNKNOWN_ITEM, after(schema, text, "1, ", form))],
-      "{text:?}"
-    );
+fn no_form_is_unknown() {
+  for text in FORMS {
+    assert_eq!(codes(&analyze_text(text)), Vec::<&str>::new(), "{text:?}");
   }
 }
 
-/// A typed form and a block in one file are one report, at the first.
-#[test]
-fn a_typed_form_and_a_block_are_one_report() {
-  let text = "input I {\n  a: u8 = u8(1)\n  b: u8 = const { 1 + 2 }\n}\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "a: u8 = ", "u8(1)"))]
-  );
-}
-
-/// A block is one `unknown-item` at the whole block, whatever its expression holds, an operator or
-/// none, and nothing else: lowering enters no block, so nothing it holds is read.
-#[test]
-fn a_block_is_an_unknown_item_and_nothing_more() {
-  for (text, block) in [
-    ("input I { n: u8 = const { 1 } }\n", "const { 1 }"),
-    ("input I { n: u8 = const { 1 + 2 } }\n", "const { 1 + 2 }"),
-    ("input I { n: u8 = const { -1 } }\n", "const { -1 }"),
-    (
-      "input I { b: bytes = const { b\"x\" } }\n",
-      "const { b\"x\" }",
-    ),
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(UNKNOWN_ITEM, after(schema, text, " = ", block))],
-      "{text:?}"
-    );
-    assert!(!analysis.is_ok(), "{text:?}: a reported block is an error");
-  }
-}
-
-/// A block in a list is one node, whatever its expression holds, so the count lowering charged
-/// holds.
-#[test]
-fn a_block_in_a_list_keeps_the_count() {
-  let text = "input L { xs: [u8] = [1, const { 2 * 3 }, 3] }\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(UNKNOWN_ITEM, after(schema, text, "1, ", "const { 2 * 3 }"))]
-  );
-}
-
-/// A block and a typed form in one file are one report, at the first.
-#[test]
-fn a_block_and_a_typed_form_are_one_report() {
-  let text = "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = u8(1)\n}\n";
-  let analysis = analyze_text(text);
-  let schema = schema_file(&analysis);
-  assert_eq!(
-    found(&analysis),
-    [(
-      UNKNOWN_ITEM,
-      after(schema, text, "a: u8 = ", "const { 1 + 2 }")
-    )]
-  );
-}
-
-/// A field's default is one `unknown-item` at the default, from its `=` to its value's end, and
-/// nothing else, and a second one in the file adds no report.
-#[test]
-fn a_fields_default_is_an_unknown_item_and_nothing_more() {
-  for text in [
-    "type T { f: Int = 1 }\n",
-    "type T { f: Int = 1 g: Int = 2 }\n",
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(16, 19))
-      )],
-      "{text:?}"
-    );
-    assert!(
-      !analysis.is_ok(),
-      "{text:?}: a reported default is an error"
-    );
-  }
-}
-
-/// The default a scalar, an enum, an interface or a union writes at its end is one `unknown-item`
-/// at the default, from its `=` to its value's end, and nothing else.
-#[test]
-fn a_definitions_default_is_an_unknown_item_and_nothing_more() {
-  for (text, at) in [
-    ("scalar S = 0\n", (9, 12)),
-    ("enum E { A B } = A\n", (15, 18)),
-    (
-      "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
-      (23, 26),
-    ),
-    (
-      "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
-      (16, 19),
-    ),
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
-      )],
-      "{text:?}"
-    );
-    assert!(
-      !analysis.is_ok(),
-      "{text:?}: a reported default is an error"
-    );
-  }
-}
-
-/// A union member that is a list, or that is written with `!`, is one `unknown-item` at the member,
-/// and the first of several is the file's one report. A path member beside it is lowered as one is
-/// today.
-#[test]
-fn a_list_or_non_null_union_member_is_an_unknown_item() {
-  const TYPES: &str = "type A { a: Int }\ntype B { b: Int }\n";
-  for (members, at) in [
-    ("union U = [A] | B\n", (10, 13)),
-    ("union U = A! | B\n", (10, 12)),
-    ("union U = [A] | B!\n", (10, 13)),
-  ] {
-    let text = format!("{members}{TYPES}");
-    let analysis = analyze_text(&text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
-      )],
-      "{text:?}"
-    );
-    assert!(!analysis.is_ok(), "{text:?}: a reported member is an error");
-  }
-}
-
-/// A constant and a type alias are one `unknown-item` each, at the item, from the collect walk,
-/// which declares nothing of either. The walk finds every other form with no meaning yet too, so a
-/// file holding one and then a constant has its one report at the form, the first: a field's
-/// default, or a typed form.
-#[test]
-fn a_constant_or_an_alias_is_an_unknown_item() {
-  for (text, at) in [
-    ("const KB: u32 = 1024\n", (0, 20)),
-    ("\"doc\" const X: i32 = 1\n", (0, 22)),
-    ("mod m { const X: i32 = 1 }\n", (8, 24)),
-    ("type Ids = [id!]\n", (0, 16)),
-    ("type T { f: Int = 1 }\nconst X: i32 = 1\n", (16, 19)),
-    ("input I { n: u8 = u8(1) }\nconst X: i32 = 1\n", (18, 23)),
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    assert_eq!(
-      found(&analysis),
-      [(
-        UNKNOWN_ITEM,
-        Location::new(schema.get(), SimpleSpan::new(at.0, at.1))
-      )],
-      "{text:?}"
-    );
-    assert!(!analysis.is_ok(), "{text:?}: a reported item is an error");
-  }
-}
-
-/// A form with no meaning yet that lowering never reaches is reported all the same, once, where
-/// it is written: inside an extension whose type is not found, beside the extension's own refusal,
-/// and inside a schema definition that gives the schema nothing, a second one. The collect walk
-/// reports it, from what the width pass found as it read the item.
-#[test]
-fn a_form_lowering_never_reaches_is_still_reported() {
-  for (text, at) in [
-    ("extend type Missing { f: Int = 1 }\n", (29, 32)),
-    ("extend interface Missing { f: Int = 1 }\n", (34, 37)),
-    ("extend union Missing = [A]\n", (23, 26)),
-    ("extend input Missing { a: u8 = u8(1) }\n", (31, 36)),
-    (
-      "extend type Missing { f(a: u8 = const { 1 }): Int }\n",
-      (32, 43),
-    ),
-    (
-      "type Q { a: Int }\nschema { query: Q }\nschema @d(x: u8(1)) { query: Q }\n",
-      (51, 56),
-    ),
-  ] {
-    let analysis = analyze_text(text);
-    let schema = schema_file(&analysis);
-    let unknown: Vec<Location> = found(&analysis)
-      .into_iter()
-      .filter(|(code, _)| *code == UNKNOWN_ITEM)
-      .map(|(_, location)| location)
-      .collect();
-    assert_eq!(
-      unknown,
-      [Location::new(schema.get(), SimpleSpan::new(at.0, at.1))],
-      "{text}"
-    );
-    assert!(!analysis.is_ok(), "{text}");
-  }
-}
-
-/// The two parser layers lower a typed form, a block, a default, a list or non-null union member,
-/// a constant and a type alias alike: the same codes at the same places.
+/// The two parser layers give each form the same meaning.
 #[cfg(all(feature = "rowan_0_17", feature = "std"))]
 #[test]
 fn both_layers_agree() {
   use smear::{analysis::graphqlx::analyze_with, parser::graphqlx::Lossless};
 
-  for text in [
-    "input I {\n  a: u8 = u8(1)\n  b: u8 = const { 2 }\n}\n",
-    "input I { data: bytes = [u8(1)] }\n",
-    "input P { x: u8 }\ninput I { p: P = P { x: 1 } }\n",
-    "input I { u: u8 = u8(1) }\n",
-    "input L { xs: [u8] = [1, u8(2), 3] }\n",
-    "input I {\n  a: u8 = u8(1)\n  b: u8 = const { 1 + 2 }\n}\n",
-    "input I { n: u8 = const { 1 } }\n",
-    "input I { n: u8 = const { 1 + 2 } }\n",
-    "input I { n: u8 = const { -1 } }\n",
-    "input I { b: bytes = const { b\"x\" } }\n",
-    "input L { xs: [u8] = [1, const { 2 * 3 }, 3] }\n",
-    "input I {\n  a: u8 = const { 1 + 2 }\n  b: u8 = u8(1)\n}\n",
-    "type T { f: Int = 1 }\n",
-    "type T { f: Int = 1 g: Int = 2 }\n",
-    "scalar S = 0\n",
-    "enum E { A B } = A\n",
-    "interface I { a: Int } = A\ntype A implements I { a: Int }\n",
-    "union U = A | B = A\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = [A] | B\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = A! | B\ntype A { a: Int }\ntype B { b: Int }\n",
-    "union U = [A] | B!\ntype A { a: Int }\ntype B { b: Int }\n",
-    "const KB: u32 = 1024\n",
-    "\"doc\" const X: i32 = 1\n",
-    "mod m { const X: i32 = 1 }\n",
-    "type Ids = [id!]\n",
-    "type T { f: Int = 1 }\nconst X: i32 = 1\n",
-    "input I { n: u8 = u8(1) }\nconst X: i32 = 1\n",
-    "extend type Missing { f: Int = 1 }\n",
-    "extend interface Missing { f: Int = 1 }\n",
-    "extend union Missing = [A]\n",
-    "extend input Missing { a: u8 = u8(1) }\n",
-    "extend type Missing { f(a: u8 = const { 1 }): Int }\n",
-    "type Q { a: Int }\nschema { query: Q }\nschema @d(x: u8(1)) { query: Q }\n",
-  ] {
+  for &text in FORMS {
     let syntactic = analyze_text(text);
     let root: Package<&str> = Package::new("app", Layout::Flat, Tier::Std)
       .with_files([SourceFile::new("schema.graphqlx", text)]);
@@ -425,6 +74,6 @@ fn both_layers_agree() {
       &Limits::new(),
       &Options::new(),
     );
-    assert_eq!(found(&lossless), found(&syntactic), "{text:?}");
+    assert_eq!(lossless, syntactic, "{text:?}");
   }
 }

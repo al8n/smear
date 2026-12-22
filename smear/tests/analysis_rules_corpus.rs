@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use smear::{
   analysis::graphqlx::{
-    Analysis, ApplicationId, Contribution, Cx, DefId, DefKind, Diagnostic, Layout, Limits,
+    Analysis, ApplicationId, Contribution, Cx, DefId, DefKind, Diagnostic, Expr, Layout, Limits,
     MemberId, Model, ModuleId, Namespace, ObjectEntry, Options, Origin, Package, PackageId,
     PackageKind, Packages, SourceFile, SourceId, Tier, TyKind, TypeExprId, ValueId, ValueKind,
     Visitor, analyze,
@@ -446,6 +446,7 @@ fn must_reach(analysis: &Analysis, packages: Packages) -> Reach {
     type_exprs,
     values,
     applications,
+    ..
   } = test_support::counts(model);
 
   let entered: Vec<bool> = model
@@ -518,6 +519,9 @@ fn owners(model: &Model, count: u32) -> Vec<Location> {
   let mut owner: Vec<Option<Location>> = vec![None; count as usize];
   for def in model.defs() {
     let definition = model.def(def);
+    if let Some(constant) = definition.constant() {
+      own(model, &mut owner, constant.value(), definition.location());
+    }
     for &application in definition.applications() {
       own_arguments(model, &mut owner, application);
     }
@@ -532,6 +536,9 @@ fn owners(model: &Model, count: u32) -> Vec<Location> {
       for argument in model.member(member).arguments() {
         own_member(model, &mut owner, argument);
       }
+    }
+    if let Some(default) = definition.default() {
+      own(model, &mut owner, default, definition.location());
     }
   }
   for &application in model.schema().applications() {
@@ -574,7 +581,8 @@ fn own(model: &Model, owner: &mut [Option<Location>], root: ValueId, at: Locatio
       .unwrap_or_else(|| panic!("value {} is past the model's values", id.get()));
     assert!(slot.is_none(), "value {} has two owners", id.get());
     *slot = Some(at);
-    match model.value(id).kind() {
+    let value = model.value(id);
+    match value.kind() {
       ValueKind::List(items) | ValueKind::Set(items) => stack.extend(items.iter().copied()),
       ValueKind::Map(entries) => {
         for &(key, item) in entries {
@@ -585,7 +593,23 @@ fn own(model: &Model, owner: &mut [Option<Location>], root: ValueId, at: Locatio
       ValueKind::Object(entries) => {
         stack.extend(entries.iter().map(|entry: &ObjectEntry| entry.value()));
       }
+      ValueKind::Variant(variant) => {
+        if let Some(inner) = variant.value() {
+          stack.push(inner);
+        }
+      }
       _ => {}
+    }
+    if let Some(expr) = value.expr() {
+      match expr {
+        Expr::Constant(_) => {}
+        Expr::Unary(unary) => stack.push(unary.operand()),
+        Expr::Binary(binary) => {
+          stack.push(binary.left());
+          stack.push(binary.right());
+        }
+        _ => {}
+      }
     }
   }
 }
@@ -657,6 +681,7 @@ fn census(analysis: &Analysis, what: &str) {
         type_exprs,
         values,
         applications,
+        ..
       } = test_support::counts(model);
       for (wanted, count, kind) in [
         (&expected.packages, model.packages().len(), "package"),
@@ -771,7 +796,8 @@ fn three_packages() -> [Package<&'static str>; 3] {
        missing: Nowhere<Int>\n}\n\
        enum Color {\n  RED\n  GREEN\n}\n\
        input Filter {\n  color: Color = RED\n  tags: [String] = [\"a\", \"b\"]\n}\n\
-       union Either = Query | ^::geo::Point\n",
+       union Either = Query | ^::geo::Point = ^::geo::Point\n\
+       union Count = u64 | string = 0u64\n",
     )],
   )
   .with_dependencies(["astro", "geo"]);
