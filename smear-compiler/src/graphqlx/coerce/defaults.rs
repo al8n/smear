@@ -68,7 +68,8 @@ const MAX_LINKS: usize = 16;
 /// What a default leans on.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Need {
-  /// The default of this closed type, an instantiation of a generic definition or an interface.
+  /// The default of this closed type, an instantiation of a generic definition, an interface or a
+  /// union.
   Ty(TyId),
   /// The defaults of the fields of this definition that name no type parameter, by their types or
   /// in a head of their own defaults: one answer for every instantiation of it, and the whole
@@ -471,8 +472,11 @@ impl Coercion<'_, '_, '_> {
         let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {
           return Ok(Known::Unmet);
         };
-        if self.builder.def_kind(def) == Some(DefKind::Interface) {
-          return self.interface_needs(def, ty, sink);
+        if matches!(
+          self.builder.def_kind(def),
+          Some(DefKind::Interface | DefKind::Union)
+        ) {
+          return self.declared_needs(def, ty, sink);
         }
         sink.give(Needed {
           need: Need::Closed(def),
@@ -516,9 +520,9 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Gives `sink` what `ty`, a non-null type of the interface `def`, needs: what its own default
-  /// does, read under the type's arguments, a step for a generic one.
-  fn interface_needs(&mut self, def: DefId, ty: TyId, sink: &mut Sink) -> Result<Known, Stop> {
+  /// Gives `sink` what `ty`, a non-null type of `def`, an interface or a union, needs: what the
+  /// default it declares does, read under the type's arguments, a step for a generic one.
+  fn declared_needs(&mut self, def: DefId, ty: TyId, sink: &mut Sink) -> Result<Known, Stop> {
     let Some(&tree) = self.raw.def_defaults.get(&def) else {
       return Ok(Known::Unmet);
     };
@@ -606,8 +610,8 @@ impl Coercion<'_, '_, '_> {
 
   /// What `ty` says of its default at once: `null` for a nullable type, an empty one for a
   /// collection, and what the fields say for an object type and an input object. An enum and a
-  /// custom scalar have one when they declare it, an interface when what it declares has what it
-  /// needs, and a union's has no meaning yet.
+  /// custom scalar have one when they declare it, and an interface and a union when what they
+  /// declare has what it needs. A union that contains itself has none, and is refused as it is.
   fn given(&self, ty: TyId) -> Given {
     let builder: &ModelBuilder = &*self.builder;
     if !builder.ty_closed(ty) {
@@ -656,14 +660,17 @@ impl Coercion<'_, '_, '_> {
         )
       }
       DefKind::Enum => met(self.raw.def_defaults.contains_key(&def)),
-      DefKind::Interface => {
-        if self.raw.def_defaults.contains_key(&def) && !self.derived_growing(ty, def) {
+      DefKind::Interface | DefKind::Union => {
+        if self.raw.def_defaults.contains_key(&def)
+          && !self.derived_growing(ty, def)
+          && builder.so_far().unions().cycle(def).is_none()
+        {
           Given::Ask(Need::Ty(ty))
         } else {
           Given::Unmet
         }
       }
-      DefKind::Union | DefKind::Directive | DefKind::Constant | DefKind::Alias => Given::Unmet,
+      DefKind::Directive | DefKind::Constant | DefKind::Alias => Given::Unmet,
     }
   }
 
@@ -693,7 +700,8 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Whether `field` is another at each instantiation of its definition: the type it is written
-  /// with names a type parameter, or a head of its own default does.
+  /// with names a type parameter, or a head of its own default does, or a path that may name a
+  /// type.
   fn names_param(&self, field: MemberId) -> bool {
     self
       .member_type(field)
@@ -702,7 +710,7 @@ impl Coercion<'_, '_, '_> {
         .raw
         .defaults
         .get(&field)
-        .is_some_and(|&tree: &u32| self.open_head_in(tree))
+        .is_some_and(|&tree: &u32| self.names_parameter_in(tree))
   }
 
   /// The fields of `def` that name a type parameter, a run of [`Defaults::open_fields`]:
@@ -1132,7 +1140,8 @@ impl Coercion<'_, '_, '_> {
           }) => self.first_missing(def, ty, fields),
           Leaning::Own(LeaningPath { member, .. }) => self.missing_own(member),
         };
-        // Each choice it waits for is made, and kept: a level of what it needs is known more.
+        // It ends: each choice it waits for is made and kept, one a limit stopped too, and is not
+        // waited for again, and the default holds so many nodes and no more.
         match left {
           Ok(Leaves::Wait) => self.make_awaited(),
           left => break left,
@@ -1184,7 +1193,9 @@ impl Coercion<'_, '_, '_> {
     }
   }
 
-  /// Whether `need` is met, each choice of a union's member it turns on made as it is met.
+  /// Whether `need` is met, each choice of a union's member it turns on made as it is met. It ends:
+  /// a choice that is waited for is made and kept, one a limit stopped too, and is not waited for
+  /// again, and what a need reads holds so many nodes and no more.
   fn answered(&mut self, need: Need) -> Result<bool, Stop> {
     loop {
       let told = self.has_default(need);

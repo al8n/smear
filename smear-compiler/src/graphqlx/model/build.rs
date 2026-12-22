@@ -659,15 +659,15 @@ impl ModelBuilder {
     row.constant_value = Some(value);
   }
 
-  /// Records `value` as `def`'s own default, a scalar's, an enum's or an interface's.
+  /// Records `value` as `def`'s own default, a scalar's, an enum's, an interface's or a union's.
   pub(crate) fn set_def_default(&mut self, def: DefId, value: ValueId) {
     if let Some(row) = self.model.defs.get_mut(def.get() as usize) {
       debug_assert!(
         matches!(
           row.kind,
-          DefKind::Scalar | DefKind::Enum | DefKind::Interface
+          DefKind::Scalar | DefKind::Enum | DefKind::Interface | DefKind::Union
         ),
-        "only a scalar, an enum or an interface has a default of its own"
+        "only a scalar, an enum, an interface or a union has a default of its own"
       );
       row.default = Some(value);
     }

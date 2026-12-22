@@ -147,8 +147,8 @@ fn a_cycle_is_closed_by_one_member_of_its_group() {
   }
 }
 
-/// What a union refuses whatever its arguments counts every type it holds; what it refuses as
-/// written counts its closed members alone, and none a type that names a parameter holds.
+/// What a union refuses whatever its arguments counts every type it holds; what a member of it
+/// refuses as written counts closed types alone, and none a type that names a parameter holds.
 #[test]
 fn a_union_refuses_what_its_members_do() {
   let text = format!(
@@ -172,25 +172,26 @@ fn a_union_refuses_what_its_members_do() {
     no_input: true,
     no_output: true,
   };
-  for (name, refuses, written) in [
-    ("Out", output, output),
-    ("Lists", input, input),
-    ("Open", both, input),
-    ("Pair", none, none),
-    ("Given", output, output),
-    ("Wrap", none, none),
-    ("Wrapped", output, none),
-    ("Loop", none, none),
-    ("Obj", none, none),
+  for (name, refuses) in [
+    ("Out", output),
+    ("Lists", input),
+    ("Open", both),
+    ("Pair", none),
+    ("Given", output),
+    ("Wrap", none),
+    ("Wrapped", output),
+    ("Loop", none),
+    ("Obj", none),
   ] {
     let union = def(model, name);
     assert_eq!(facts.refuses(union), refuses, "{name}");
-    assert_eq!(facts.written_sides(union), written, "{name}");
   }
   let open = def(model, "Open");
   assert_eq!(facts.member_sides(open, 0), none);
   assert_eq!(facts.member_sides(open, 1), input);
   assert_eq!(facts.member_sides(open, 2), none);
+  assert_eq!(facts.member_sides(def(model, "Given"), 0), output);
+  assert_eq!(facts.member_sides(def(model, "Wrapped"), 0), none);
 }
 
 /// A member another package adds counts for nothing.

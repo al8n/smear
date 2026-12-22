@@ -368,7 +368,7 @@ impl Coercion<'_, '_, '_> {
       && !matches!(kind, RawKind::Refused)
     {
       if tree.leans && self.is_interface(ty) {
-        return self.at_interface(kind, ty, tree, trial);
+        return self.at_interface(at, kind, ty, tree);
       }
       if self.is_union(ty) {
         return self.at_union(at, kind, ty, tree);
@@ -501,19 +501,42 @@ impl Coercion<'_, '_, '_> {
   /// In a `trial` the path is asked in silence. What names no type that stands for the interface is
   /// then no value of it, whatever else is wrong with it: the next member is tried, and what is
   /// wrong is said where the value is made.
+  ///
+  /// The bare name of a type parameter is the argument given for it: the parameter's own
+  /// instantiation makes that type, so nothing is listed.
   fn at_interface(
     &mut self,
+    at: At,
     kind: RawKind,
     ty: TyId,
     tree: RawTree,
-    trial: bool,
   ) -> Result<Class, Stop> {
+    let At {
+      node, read, trial, ..
+    } = at;
     let row = match kind {
       RawKind::Null if self.builder.ty_non_null(ty) => return Ok(Class::NotNull),
       RawKind::Null => return Ok(Class::Null),
       RawKind::Path(row) => row,
       _ => return Ok(Class::Unfit(Why::Kind)),
     };
+    if let Some(argument) = self.path_argument(node, read) {
+      if !self.builder.ty_closed(argument) {
+        return Ok(Class::NoValue);
+      }
+      return Ok(match self.stands_for(argument, ty)? {
+        Some(ObjectType { member, .. }) => Class::Variant(Variant {
+          way: Way {
+            last: None,
+            steps: 0,
+            implements: Some(member),
+          },
+          member,
+          under: Under::Own,
+        }),
+        None => Class::Unfit(Why::Kind),
+      });
+    }
     let named = if trial {
       match self.silent_type(row, tree)? {
         Some(named) => named,
@@ -556,7 +579,7 @@ impl Coercion<'_, '_, '_> {
       RawKind::Null if self.builder.ty_non_null(ty) => return Ok(Class::NotNull),
       RawKind::Null => return Ok(Class::Null),
       RawKind::Path(row) if tree.leans => {
-        if let Some(class) = self.member_named(row, ty, tree, at.trial)? {
+        if let Some(class) = self.member_named(at, row, ty, tree)? {
           return Ok(class);
         }
       }
@@ -570,17 +593,24 @@ impl Coercion<'_, '_, '_> {
   /// `None` when it names none. It may be an enum's value instead, so it is asked in silence, and
   /// read as a type aloud once it is known to be one, but in a `trial`, which says nothing. The
   /// bare name of both a member and a value of a member enum is a tie.
+  ///
+  /// The bare name of a type parameter is the argument given for it, whose instantiation makes it.
   fn member_named(
     &mut self,
+    at: At,
     row: u32,
     ty: TyId,
     tree: RawTree,
-    trial: bool,
   ) -> Result<Option<Class>, Stop> {
-    let Some(named) = self.silent_type(row, tree)? else {
+    let argument = self.path_argument(at.node, at.read);
+    let named = match argument {
+      Some(argument) if !self.builder.ty_closed(argument) => return Ok(Some(Class::NoValue)),
+      Some(_) => None,
+      None => self.silent_type(row, tree)?,
+    };
+    let Some(written) = argument.or(named.map(|named: NamedType| named.ty)) else {
       return Ok(None);
     };
-    let NamedType { ty: written, .. } = named;
     let StandAt { way, member } = match self.stands_in(written, ty)? {
       Stand::Nowhere => return Ok(None),
       Stand::Tie(first) => {
@@ -612,7 +642,9 @@ impl Coercion<'_, '_, '_> {
         name,
       }))));
     }
-    if !trial {
+    if let Some(named) = named
+      && !at.trial
+    {
       match self.path_type(row, tree, Wanting::Member) {
         PathNames::Refused => return Ok(Some(Class::Refused)),
         PathNames::Stopped(stop) => return Err(stop),
@@ -629,8 +661,9 @@ impl Coercion<'_, '_, '_> {
   /// What `node`, as `read` reads it, becomes against the union `ty` by the member chosen for it:
   /// what it waits for, while none is.
   fn chosen(&mut self, node: u32, ty: TyId, read: TreeRead) -> Class {
-    // A head under it that is not known yet may say the member: it is chosen at each instantiation.
-    if self.is_open_under(node, read) {
+    // A head under it, or a name, that is not known yet may say the member: it is chosen at each
+    // instantiation.
+    if self.is_unknown_under(node, read) {
       return Class::NoValue;
     }
     let key = self.choice_key(node, ty, read);

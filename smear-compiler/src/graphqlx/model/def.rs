@@ -504,7 +504,7 @@ impl<'a> Def<'a> {
     })
   }
 
-  /// Its own default, which a scalar, an enum or an interface writes at its end: `RED` of
+  /// Its own default, which a scalar, an enum, an interface or a union writes at its end: `RED` of
   /// `enum Color { RED } = RED`. `None` for one that writes none, and for a definition of any other
   /// kind. It is what an output field of the type holds when nothing writes one, as
   /// [`Ty::has_default`](crate::graphqlx::Ty::has_default) says; nothing fills what a caller leaves

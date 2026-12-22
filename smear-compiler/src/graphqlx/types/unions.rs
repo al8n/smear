@@ -100,8 +100,6 @@ struct Row {
   closes: Option<Closing>,
   /// What its flattened members refuse, whatever its arguments.
   refuses: Sides,
-  /// What those of them that name no type parameter refuse.
-  written: Sides,
 }
 
 /// What a union does with one of its type parameters.
@@ -217,17 +215,6 @@ impl UnionFacts {
       .map_or(Sides::default(), |row: &Row| row.refuses)
   }
 
-  /// What the flattened members of `def` that name no type parameter refuse.
-  #[allow(
-    dead_code,
-    reason = "read where a union's own default is judged, which none has a meaning for yet"
-  )]
-  pub(crate) fn written_sides(&self, def: DefId) -> Sides {
-    self
-      .row(def)
-      .map_or(Sides::default(), |row: &Row| row.written)
-  }
-
   /// What the member at this place of `def` refuses, among what names no type parameter.
   pub(crate) fn member_sides(&self, def: DefId, index: u32) -> Sides {
     let Some(row) = self.row(def) else {
@@ -305,6 +292,8 @@ pub(crate) struct Flat {
   interfaces: PoolRange,
   /// Whether it has a member, and none of them is a union.
   whole: bool,
+  /// Whether one of its members names a type parameter.
+  open: bool,
 }
 
 /// Where a type stands in a flattened union.
@@ -432,6 +421,9 @@ impl Flats {
       && !own
         .iter()
         .any(|member: &FlatMember| kind(member) == Some(DefKind::Union));
+    let open = own
+      .iter()
+      .any(|member: &FlatMember| !builder.ty_closed(member.ty));
     let interfaces = self.interfaces.len();
     self.interfaces.extend(
       own
@@ -467,6 +459,7 @@ impl Flats {
       places: run(places, self.places.len()),
       interfaces: run(interfaces, self.interfaces.len()),
       whole,
+      open,
     }
   }
 
@@ -562,6 +555,12 @@ impl Types {
   /// on a cycle, or empty.
   pub(crate) const fn flat_whole(&self, flat: Flat) -> bool {
     flat.whole
+  }
+
+  /// Whether one of the members of `flat` names a type parameter: which member a value is of may
+  /// turn on what is given for it.
+  pub(crate) const fn flat_open(&self, flat: Flat) -> bool {
+    flat.open
   }
 
   /// The first enum among the members of `flat` that has a value named `name`, and that value: the
@@ -929,7 +928,6 @@ impl<'a> Build<'a> {
         cycle: None,
         closes: None,
         refuses: Sides::default(),
-        written: Sides::default(),
       });
     }
   }
@@ -1173,7 +1171,8 @@ impl<'a> Build<'a> {
     None
   }
 
-  /// What the flattened members of each union refuse, and what each of its own members does.
+  /// What the flattened members of each union refuse, and what each of its own members does as
+  /// written.
   ///
   /// Whatever its arguments, a union refuses what it holds: each object, interface and input object
   /// its members lead to, open or closed, through lists, collections, unions and the arguments a
@@ -1285,14 +1284,8 @@ impl<'a> Build<'a> {
           .unwrap_or_default()
       })
       .collect();
-    for (row, (refuses, written)) in self
-      .facts
-      .rows
-      .iter_mut()
-      .zip(refuses.into_iter().zip(written))
-    {
+    for (row, refuses) in self.facts.rows.iter_mut().zip(refuses) {
       row.refuses = refuses;
-      row.written = written;
     }
   }
 

@@ -320,6 +320,12 @@ pub(crate) struct RawValues<'p> {
   /// The nodes whose head names a type parameter, itself or in an argument, ascending: under them
   /// alone a tree reads differently at each instantiation of its owner.
   pub(crate) open_heads: Vec<u32>,
+  /// The nodes, in trees that lean on types' defaults, that are the bare name of a type parameter
+  /// of their tree's owner, ascending. Where a union's value or an interface's is expected such a
+  /// path names that parameter's argument, so a tree that holds one reads differently at each
+  /// instantiation too; anywhere else it may be an enum's value. Apart from `open_heads`: a path has
+  /// no occurrence to rebuild, and it may be no type at all.
+  pub(crate) open_paths: Vec<u32>,
   /// Block metadata for nodes inside a `const { … }` block, sorted by node index. Empty (zero
   /// allocations) for programs that write no block.
   pub(crate) block_meta: Vec<(u32, BlockNodeMeta)>,
@@ -362,6 +368,7 @@ impl<'p> RawValues<'p> {
       heads_from: TypeExprId::new(0),
       by_owner: Vec::new(),
       open_heads: Vec::new(),
+      open_paths: Vec::new(),
       block_meta: Vec::new(),
       trees: Vec::new(),
       leans: false,
@@ -458,6 +465,18 @@ impl<'p> RawValues<'p> {
   ) -> u32 {
     let root = self.push_node(RawKind::Refused, span);
     self.push_tree(root, source, module, owner, leans)
+  }
+
+  /// Whether `kind` is a path of one segment and no root whose name is a generic parameter's in
+  /// scope.
+  pub(crate) fn names_parameter(&self, kind: RawKind) -> bool {
+    let RawKind::Path(row) = kind else {
+      return false;
+    };
+    self
+      .paths
+      .get(row as usize)
+      .is_some_and(|path: &RawPath| path.param.is_some() && self.path_segments(*path).len() == 1)
   }
 
   /// The text written at `span` in the source `source`: none for a span that does not fit its

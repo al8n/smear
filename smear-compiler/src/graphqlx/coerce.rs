@@ -821,7 +821,7 @@ pub(crate) fn coerce(
       }
     }
     coercion.refusing = false;
-    coercion.definition_default(def);
+    coercion.own_default(def);
   }
   coercion.owner = None;
   let count = coercion.builder.schema_applications().len();
@@ -1092,6 +1092,8 @@ enum MismatchContext {
   Collection(Collection),
   /// A value of more than one member of a union: no suffix, but what a report's help says too.
   Tie(Tie),
+  /// The name of a member of a union that is also a value of an enum among them.
+  NameTie(NameTie),
 }
 
 /// The first suffixed number mismatch, or the first tie among a union's members, that a judged
@@ -2573,7 +2575,7 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// The value of `def`'s own default, when it writes one, against `def`'s own type, non-null. One
   /// a GraphQL built-in that the root package replaces writes is refused: its default is the
   /// language's.
-  fn definition_default(&mut self, def: DefId) {
+  fn own_default(&mut self, def: DefId) {
     let Some(&tree) = self.raw.def_defaults.get(&def) else {
       return;
     };
@@ -4370,6 +4372,15 @@ impl<'p> Coercion<'_, 'p, '_> {
         self.misfit();
         self.record_tie(node, tree, tie);
       }
+      Class::Unfit(Why::NameTie(tie)) => {
+        self.misfit();
+        self.record_mismatch(SuffixedMismatch {
+          node,
+          source: tree.source,
+          expected: Some(tie.union),
+          context: MismatchContext::NameTie(tie),
+        });
+      }
       // The resolver says that the head names nothing, where it is written, and nothing else does.
       Class::Unfit(Why::Nameless(_)) => {}
       Class::Stopped(stop) => return Err(unbuilt_count(stop)),
@@ -5960,7 +5971,7 @@ impl<'p> Coercion<'_, 'p, '_> {
         // never read again.
         if tree.leans
           && (ty.is_some_and(|ty: TyId| !self.builder.ty_closed(ty))
-            || self.is_open_under(node, read))
+            || self.is_unknown_under(node, read))
         {
           self.paths.kept.push(node);
         }
@@ -8279,7 +8290,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       MismatchContext::Value => "typed literals do not widen or convert",
       MismatchContext::Collection(Collection::Set) => "a set is written `set!{ … }`",
       MismatchContext::Collection(Collection::Map) => "a map is written `map!{ key => value }`",
-      MismatchContext::Byte | MismatchContext::Tie(_) => "",
+      MismatchContext::Byte | MismatchContext::Tie(_) | MismatchContext::NameTie(_) => "",
     };
     if actual_name == expected {
       format!(
@@ -8295,9 +8306,13 @@ impl<'p> Coercion<'_, 'p, '_> {
   /// more than one member of a union, if any.
   fn suffixed_mismatch_help(&mut self, key: Reading) -> Option<String> {
     let mismatch = *self.mismatches.get(&key)?;
-    if let MismatchContext::Tie(tie) = mismatch.context {
-      let tree = self.tree_of(mismatch.node)?;
-      return Some(self.tied_help(mismatch.node, tree, tie));
+    match mismatch.context {
+      MismatchContext::Tie(tie) => {
+        let tree = self.tree_of(mismatch.node)?;
+        return Some(self.tied_help(mismatch.node, tree, tie));
+      }
+      MismatchContext::NameTie(tie) => return Some(self.name_tie_help(mismatch.node, tie)),
+      MismatchContext::Value | MismatchContext::Byte | MismatchContext::Collection(_) => {}
     }
     let raw = self.raw.nodes.get(mismatch.node as usize).copied()?;
     let actual = self.literal_suffix(mismatch.node, mismatch.source)?;

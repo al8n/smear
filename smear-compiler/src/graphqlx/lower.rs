@@ -57,10 +57,8 @@
 //! written, and no argument of the built-in library is counted.
 //!
 //! A kind of definition this lowering does not know, which only a parser newer than the analyzer
-//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. So is the
-//! default a union writes at its end, which the analyzer gives no meaning yet: the report stands at
-//! the default, from its `=`, and is the file's one `unknown-item` with every other. The collect
-//! walk has reported every such form already, where it met the first of a file's, so lowering's
+//! makes, is reported as `unknown-item`, once per file, and nothing of it is lowered. The collect
+//! walk has reported every such item already, where it met the first of a file's, so lowering's
 //! report is made only where the walk made none.
 //!
 //! # The occurrences
@@ -1037,7 +1035,6 @@ impl Lowering<'_, '_, '_> {
         }
         TypeDefinition::Union(union) => {
           self.type_params(at, union.name());
-          self.union_default(at, union.default_value());
         }
         TypeDefinition::Enum(enumeration) => {
           self.type_params(at, enumeration.name());
@@ -1234,14 +1231,6 @@ impl Lowering<'_, '_, '_> {
       self
         .builder
         .push_type_param(at.def, sym, Location::new(at.source, *written.as_span()));
-    }
-  }
-
-  /// The default at the end of the union definition `at` writes, if it has one: it has no meaning
-  /// yet, so it is reported where it is written, from its `=`, and nothing of it is lowered.
-  fn union_default<S>(&mut self, at: Writer, default: Option<&DefaultInputValue<S>>) {
-    if let Some(default) = default {
-      self.unknown(at.source, *default.span());
     }
   }
 
@@ -1661,6 +1650,7 @@ impl Lowering<'_, '_, '_> {
               shape.clause = members.where_clause();
               shape.union_members = members.target().members();
             }
+            shape.default = union.default_value();
             Some(shape)
           }
           TypeDefinition::Enum(enumeration) => {
@@ -2474,6 +2464,10 @@ impl Lowering<'_, '_, '_> {
       let at = self.values.push_node(kind, span);
       if open {
         self.values.open_heads.push(at);
+      }
+      // One that may name a type, for that type's own default.
+      if leans && self.values.names_parameter(kind) {
+        self.values.open_paths.push(at);
       }
       if ctx.in_block {
         self.values.push_block_meta(

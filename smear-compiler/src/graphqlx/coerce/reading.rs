@@ -10,8 +10,13 @@
 //! instantiation of another definition gives a tree nothing: a default is read under its own
 //! definition's instantiation, whatever literal leaves it out.
 //!
-//! A tree in which no head names a type parameter has no environment, and what is kept of a node
-//! under which none stands is kept without one: a string is read once, whatever the instantiation.
+//! So may a path that stands alone for a type's own default, `= T`, name a type parameter, where a
+//! union's value or an interface's is expected: it is then the argument that the instantiation gives
+//! the parameter, and it is read under the same environment.
+//!
+//! A tree in which no head and no such path names a type parameter has no environment, and what is
+//! kept of a node under which none stands is kept without one: a string is read once, whatever the
+//! instantiation.
 
 use std::vec::Vec;
 
@@ -25,7 +30,7 @@ use crate::graphqlx::{
 use super::Coercion;
 
 /// The instantiation of its owner that a tree's heads are read under, in its nullable form: none
-/// for a tree in which no head names a type parameter. The owner's own type, its parameters for its
+/// for a tree in which no head, and no path that may name a type, names a type parameter. The owner's own type, its parameters for its
 /// arguments, reads each head as it is written.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct TreeEnv(Option<TyId>);
@@ -82,7 +87,7 @@ impl Coercion<'_, '_, '_> {
   pub(super) fn written_reading(&mut self, tree: u32, ty: Option<TyId>) -> Reading {
     // The owner's own type is a type of the model from then on: it is made for a tree that needs
     // it alone.
-    let of = if self.open_head_in(tree) {
+    let of = if self.names_parameter_in(tree) {
       self
         .tree_owner(tree)
         .map(|owner: DefId| self.own_type(owner))
@@ -193,6 +198,26 @@ impl Coercion<'_, '_, '_> {
     self.is_env_open(read) && self.open_head_under(node)
   }
 
+  /// Whether a head at `node`, or under it, or a path that may name a type, is not known where
+  /// `read` reads it.
+  pub(super) fn is_unknown_under(&self, node: u32, read: TreeRead) -> bool {
+    self.is_env_open(read) && self.names_parameter_under(node)
+  }
+
+  /// The type that `node` names where a type is wanted, when it is the bare name of a type
+  /// parameter of its tree's owner: the argument that what `read`'s tree is read under gives the
+  /// parameter, nullable, or the parameter itself where it is read as it is written. `None` for any
+  /// other node.
+  pub(super) fn path_argument(&mut self, node: u32, read: TreeRead) -> Option<TyId> {
+    self.raw.open_paths.binary_search(&node).ok()?;
+    let RawKind::Path(row) = self.kind(node) else {
+      return None;
+    };
+    let index = self.raw.paths.get(row as usize)?.param?;
+    let argument = *self.builder.ty_args(read.env.0?).get(index as usize)?;
+    Some(self.builder.intern_nullness(argument, false))
+  }
+
   /// The head of `node`, for a typed form.
   pub(super) fn head_of(&self, node: u32) -> Option<u32> {
     match self.kind(node) {
@@ -207,9 +232,9 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// What `read`'s heads are read under, for what is kept of `node` alone: none when no head under
-  /// it names a type parameter.
+  /// it, and no path that may name a type, names a type parameter.
   pub(super) fn env_at(&self, node: u32, read: TreeRead) -> TreeEnv {
-    if read.env.0.is_some() && self.open_head_under(node) {
+    if read.env.0.is_some() && self.names_parameter_under(node) {
       read.env
     } else {
       TreeEnv(None)
@@ -261,12 +286,13 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// What the heads of the tree `tree` are read under where its owner is instantiated as `of`:
-  /// `of`'s nullable form, when one of them names a type parameter and `of` is a type of the owner.
+  /// `of`'s nullable form, when one of them, or a path that may name a type, names a type parameter
+  /// and `of` is a type of the owner.
   fn tree_env(&mut self, tree: u32, of: Option<TyId>) -> TreeEnv {
     let (Some(of), Some(owner)) = (of, self.tree_owner(tree)) else {
       return TreeEnv(None);
     };
-    if !self.open_head_in(tree) || !self.is_named(of, owner) {
+    if !self.names_parameter_in(tree) || !self.is_named(of, owner) {
       return TreeEnv(None);
     }
     TreeEnv(Some(self.nullable(of, owner)))
@@ -285,6 +311,22 @@ impl Coercion<'_, '_, '_> {
         .trees
         .get(tree as usize)
         .is_some_and(|tree: &RawTree| self.open_head_under(tree.root))
+  }
+
+  /// Whether a head of the tree `tree`, or a path of it that may name a type, names a type
+  /// parameter: the tree reads differently at each instantiation of its owner.
+  pub(super) fn names_parameter_in(&self, tree: u32) -> bool {
+    !(self.raw.open_heads.is_empty() && self.raw.open_paths.is_empty())
+      && self
+        .raw
+        .trees
+        .get(tree as usize)
+        .is_some_and(|tree: &RawTree| self.names_parameter_under(tree.root))
+  }
+
+  /// Whether a head at `node`, or under it, or a path that may name a type, names a type parameter.
+  fn names_parameter_under(&self, node: u32) -> bool {
+    self.open_head_under(node) || self.one_under(&self.raw.open_paths, node)
   }
 
   /// The nodes of the tree `tree` whose heads name a type parameter, in order.
@@ -315,13 +357,17 @@ impl Coercion<'_, '_, '_> {
 
   /// Whether a head at `node`, or under it, names a type parameter.
   fn open_head_under(&self, node: u32) -> bool {
-    let heads: &[u32] = &self.raw.open_heads;
+    self.one_under(&self.raw.open_heads, node)
+  }
+
+  /// Whether one of `nodes`, ascending, is `node` or lies under it.
+  fn one_under(&self, nodes: &[u32], node: u32) -> bool {
     let after = self
       .raw
       .nodes
       .get(node as usize)
       .map_or(node, |raw: &RawNode| raw.after);
-    let first = heads.partition_point(|&head: &u32| head < node);
-    heads.get(first).is_some_and(|&head: &u32| head < after)
+    let first = nodes.partition_point(|&held: &u32| held < node);
+    nodes.get(first).is_some_and(|&held: &u32| held < after)
   }
 }

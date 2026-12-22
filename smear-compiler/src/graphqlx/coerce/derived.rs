@@ -415,7 +415,7 @@ impl Coercion<'_, '_, '_> {
       }
       let mut index: usize = 0;
       while let Some(&made) = self.paths.types.get(index) {
-        self.check_instantiation_verdict(made.def, made.ty);
+        self.path_verdict(made.def, made.ty);
         if index >= listed
           && let Err(stop) = self.expand_late(&mut building, made)
         {
@@ -1265,7 +1265,7 @@ impl Coercion<'_, '_, '_> {
     let mut index: usize = 0;
     while let Some(&PathType { def, ty, .. }) = self.paths.types.get(index) {
       index = index.saturating_add(1);
-      self.check_instantiation_verdict(def, ty);
+      self.path_verdict(def, ty);
     }
     self.paths.settled = true;
     let Blames { blamed, confirmed } = self.judge_occurrences(closure);
@@ -1463,6 +1463,14 @@ impl Coercion<'_, '_, '_> {
     };
     self.checked.insert(ty, verdict);
     verdict
+  }
+
+  /// Judges `ty`, an instantiation of `def` that a bare path makes, as one that is derived is: a
+  /// path may name an input object, and a literal of it, read in the walk, reports its own copy that
+  /// does not fit, since what paths write is known only when the walk has ended.
+  fn path_verdict(&mut self, def: DefId, ty: TyId) {
+    let nullable = self.nullable(ty, def);
+    self.derived_verdict(def, nullable);
   }
 
   /// Whether `unfit` is a value whose count, as it is read there, a report owns already.

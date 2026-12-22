@@ -454,10 +454,19 @@ impl Coercion<'_, '_, '_> {
   }
 
   /// Makes each choice that the question about defaults just asked met and that was not made.
-  /// Asked outside a count alone.
+  /// Asked outside a count alone. Each is kept from then on, whatever it comes to: whoever asks the
+  /// question again until it waits for none goes on for that alone.
   pub(super) fn make_awaited(&mut self) {
     for key in core::mem::take(&mut self.choices.awaited) {
+      debug_assert!(
+        !self.choices.kept.contains_key(&key),
+        "a choice that was made is awaited by nobody"
+      );
       self.count(FrameKey::Choice(key), false);
+      debug_assert!(
+        self.choices.kept.contains_key(&key),
+        "the frame of a choice keeps what it comes to, or the limit that stopped it"
+      );
     }
   }
 
@@ -1217,18 +1226,30 @@ impl Coercion<'_, '_, '_> {
       of,
       name,
     } = tie;
-    let member = self.expected_name(Some(member));
-    let of = Excerpt(self.builder.def_name(of));
-    let name = Excerpt(self.builder.spelling(name));
     let message = format!(
-      "`{name}` names the member `{member}` of `{}`, and a value of its member enum `{of}`",
-      self.expected_name(Some(union))
+      "`{}` names the member `{}` of `{}`, and a value of its member enum `{}`",
+      Excerpt(self.builder.spelling(name)),
+      self.expected_name(Some(member)),
+      self.expected_name(Some(union)),
+      Excerpt(self.builder.def_name(of))
     );
-    let help = format!(
-      "write `{of}::{name}` for the enum's value, or {} for a value of `{member}`",
-      self.typed_text(node, &format!("{member} {{ … }}"))
-    );
+    let help = self.name_tie_help(node, tie);
     self.ambiguous(at, message, help);
+  }
+
+  /// How to say which `node`, the bare name `tie` says, is meant for: the member, or the enum's
+  /// value.
+  pub(super) fn name_tie_help(&self, node: u32, tie: NameTie) -> String {
+    let NameTie {
+      member, of, name, ..
+    } = tie;
+    let member = self.expected_name(Some(member));
+    format!(
+      "write `{}::{}` for the enum's value, or {} for a value of `{member}`",
+      Excerpt(self.builder.def_name(of)),
+      Excerpt(self.builder.spelling(name)),
+      self.typed_text(node, &format!("{member} {{ … }}"))
+    )
   }
 
   /// Reports `ambiguous-union-value` at `at`, saying `message` and `help`.
