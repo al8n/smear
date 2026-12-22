@@ -12,7 +12,10 @@ use vitrina_codegen::{
 use crate::{
   GenCx, Generator, Item, Items,
   docs::{of_definition, rustdoc},
-  kinds::{camel_allow_attr, check_implements, deprecated_attr, merge_derives, serde},
+  kinds::{
+    camel_allow_attr, check_implements, default_impl, deprecated_attr, merge_derives,
+    object::derives_default, serde,
+  },
   options::DeriveKind,
   outline::Outline,
   types::{
@@ -241,7 +244,15 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
     }
   }
 
-  Items::new().with(Item::model(def.location(), ItemModel::Enum(model)))
+  let derived = derives_default(model.derives());
+  let mut items = Items::new().with(Item::model(def.location(), ItemModel::Enum(model)));
+  if !derived
+    && let Some(path) = cx.path_to(def.id())
+    && let Some(item) = default_impl(cx, def, &path)
+  {
+    items.push(item);
+  }
+  items
 }
 
 /// The base's `Generator::enum_value` implementation (design §7.4, §7.10).

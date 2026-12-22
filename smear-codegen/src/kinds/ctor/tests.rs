@@ -1,10 +1,11 @@
 use quote::ToTokens;
 use smear_compiler::graphqlx::{Def, Member, schema};
 use syn::{FnArg, ImplItem, ImplItemFn, Item, Meta, parse_quote};
+use tokora::diagnostic::Diagnose;
 use vitrina_codegen::FieldModel;
 
 use crate::{
-  Base, CodegenOptions, Derives, GenCx, Generator, Position, RustType, Shape,
+  Base, CodegenOptions, Derives, DiagnosticKind, GenCx, Generator, Position, RustType, Shape,
   kinds::ctor::ORDER_HAZARD_DOC,
   test_support::{analyze_with_base, generate_with},
 };
@@ -461,7 +462,7 @@ fn a_struct_that_starts_by_itself_has_a_default() {
   let base = Base::new(options.clone());
   for (text, expected) in [
     ("type T { a: Int  b: String }\n", &["T"][..]),
-    ("type T { a: Int! }\n", &[]),
+    ("type T { a: ID! }\n", &[]),
     ("input I { a: Int! = 1 }\n", &["I"]),
     (
       "use ^::codegen::rust\ninput I { a: Int! @rust(default: \"1i32\") }\n",
@@ -469,17 +470,128 @@ fn a_struct_that_starts_by_itself_has_a_default() {
     ),
     ("type P<T> { a: T }\n", &[]),
     ("type P<T> { a: [T!]  b: Int }\n", &["P"]),
-    ("input I { a: J! }\ninput J { b: Int }\n", &["J"]),
+    ("input I { a: J! }\ninput J { b: Int }\n", &["I", "J"]),
   ] {
     let file = generate_parsed_with(&base, text);
     assert_eq!(defaulted(app_items(&file)), expected, "{text}");
   }
 
   // The table is read before the hooks, so a dropped parameter makes no impl.
-  let file = generate_parsed_with(&DropsA(options), "type T { a: Int!  b: Int }\n");
+  let file = generate_parsed_with(&DropsA(options), "type T { a: ID!  b: Int }\n");
   assert!(defaulted(app_items(&file)).is_empty());
 
   // With the switch off there is none.
   let file = generate_parsed("type T { a: Int }\n");
   assert!(defaulted(app_items(&file)).is_empty());
+}
+
+/// A schema, each type of it that implements `Default`, and what the file holds of their values.
+type DefaultRow<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+
+#[test]
+fn the_schemas_default_is_rusts() {
+  let base = Base::new(waive_query_root().with_default_impls(true));
+  let timed = "use ^::codegen::rust\n\
+               scalar Duration @extern(lang: \"rust\", type: \"crate::Duration\") \
+               @rust(literal: \"crate::seconds\") = 30\n\
+               type T { d: Duration! }\n";
+  let own = "use ^::codegen::rust\n\
+             type T { n: Int! @rust(default: \"7i32\")  id: ID! @rust(default: \"crate::id()\") }\n";
+  let rows: &[DefaultRow<'_>] = &[
+    (
+      "enum Color { RED GREEN } = GREEN\n",
+      &["Color"],
+      &["fndefault()->Self{super::app::Color::Green}"],
+    ),
+    ("enum Color { RED GREEN }\n", &[], &[]),
+    (
+      "enum Color { RED GREEN } = GREEN\ntype T { n: Int!  s: String!  c: Color! }\n",
+      &["Color", "T"],
+      &["0i32", "from_static(\"\")"],
+    ),
+    (
+      "enum Color { RED GREEN }\ntype T { n: Int!  c: Color! }\n",
+      &[],
+      &[],
+    ),
+    ("type T { id: ID! }\n", &[], &[]),
+    (timed, &["T"], &["crate::seconds(\"30\")"]),
+    // Nothing asks for a default that Rust cannot state when the struct has none whatever it is.
+    (
+      "scalar D @extern(lang: \"rust\", type: \"crate::D\") = 30\ntype T { d: D!  id: ID! }\n",
+      &[],
+      &[],
+    ),
+    // A type that stands in for the schema's has no default that anyone wrote.
+    (
+      "enum Color { RED GREEN } = GREEN\n\
+       type T { c: Color! @repr(lang: \"rust\", type: \"crate::Rgb\") }\n",
+      &["Color"],
+      &[],
+    ),
+    (
+      "schema @repr(for: P, lang: \"rust\", type: \"crate::P\") { query: Root }\n\
+       type Root { ok: Int }\ntype P { n: Int! }\ntype Q { p: P! }\n",
+      &["Root", "P"],
+      &["0i32"],
+    ),
+    (
+      "schema @repr(for: string, lang: \"rust\", type: \"crate::Text\") { query: Root }\n\
+       type Root { ok: Int }\ntype T { s: string! }\n",
+      &["Root"],
+      &[],
+    ),
+    (
+      "schema @repr(for: string, lang: \"rust\", type: \"String\") { query: Root }\n\
+       type Root { ok: Int }\ntype T { s: string! }\n",
+      &["Root", "T"],
+      &["::std::string::String::from(\"\")"],
+    ),
+    (
+      "type User { p: Profile! }\ntype Profile { u: User! }\n",
+      &[],
+      &[],
+    ),
+    ("type P<T> { xs: [T!]! }\ntype Q { p: P<Int>! }\n", &[], &[]),
+    ("type P<T> { xs: [T!]  n: Int! }\n", &[], &[]),
+    (own, &["T"], &["7i32", "crate::id()"]),
+  ];
+  for (text, names, parts) in rows {
+    let file = generate_parsed_with(&base, text);
+    let written = file.to_token_stream().to_string().replace(' ', "");
+    assert_eq!(defaulted(app_items(&file)), *names, "{text}");
+    for part in *parts {
+      assert!(written.contains(part), "{text}: no `{part}` in {written}");
+    }
+  }
+}
+
+#[test]
+fn a_scalars_default_that_rust_cannot_state_is_told_once() {
+  let options = waive_query_root().with_default_impls(true);
+  let text = "scalar D @extern(lang: \"rust\", type: \"crate::D\") = 30\n\
+              type T { d: D!  e: D! }\ntype U { d: D! }\n";
+  let analysis = analyze_with_base(&[("schema.graphqlx", text)], &options);
+  let output = generate_with(&Base::new(options), &analysis);
+  assert!(output.file().is_none());
+  let [report] = output.diagnostics().iter().collect::<Vec<_>>()[..] else {
+    panic!("not one report: {:#?}", output.diagnostics());
+  };
+  assert_eq!(report.code(), DiagnosticKind::UnloweredValue.code());
+  assert_eq!(
+    report.primary().span().map(|span| span.start()),
+    text.find("30")
+  );
+}
+
+#[test]
+fn a_types_default_takes_no_parameter_away() {
+  let text = "enum Color { RED GREEN } = RED\n\
+              type Circle { name: String!  radius: Float! = 1.0  fill: Color! }\n";
+  for switch in [false, true] {
+    let options = waive_query_root().with_default_impls(switch);
+    let file = generate_parsed_with(&Base::new(options), text);
+    let new = find_new(app_items(&file), "Circle");
+    assert_eq!(param_names(new), ["name", "fill"], "{switch}");
+  }
 }

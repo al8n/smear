@@ -264,8 +264,11 @@ impl CodegenOptions {
     self
   }
 
-  /// Whether each struct whose `new` takes no parameter implements `Default`, which calls it. Off
-  /// unless set.
+  /// Whether each generated type that has a default in the schema implements `Default`, with that
+  /// default: a struct each of whose fields has one, its own or its type's, an enum, and an
+  /// interface's value enum, whose definitions write one. Off unless set.
+  ///
+  /// With it off, a type's default shows where a value of the schema leans on it, and nowhere else.
   #[inline]
   pub const fn default_impls(&self) -> bool {
     self.default_impls

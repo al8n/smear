@@ -13,8 +13,8 @@ use crate::{
   docs::{attribute, of_definition, rustdoc},
   interfaces::getters::{Getter, answer, read},
   kinds::{
-    camel_allow_attr, check_implements, deprecated_attr, is_deprecated, needs_snake_allow, serde,
-    snake_allow_attr, value_enum::add_families,
+    camel_allow_attr, check_implements, default_impl, deprecated_attr, is_deprecated,
+    needs_snake_allow, object::derives_default, serde, snake_allow_attr, value_enum::add_families,
   },
   names::{TYPENAME, is_camel_case},
   options::DeriveKind,
@@ -148,6 +148,12 @@ pub(crate) fn default_interface(cx: &mut GenCx<'_, '_>, def: Def<'_>) -> Items {
   }
   if has_value && let Some(value) = value_enum(cx, def) {
     for item in value {
+      items.push(item);
+    }
+    if !derives_default(&cx.options().derives_of(DeriveKind::ValueEnum))
+      && let Some(path) = cx.value_path(id)
+      && let Some(item) = default_impl(cx, def, &path)
+    {
       items.push(item);
     }
   }

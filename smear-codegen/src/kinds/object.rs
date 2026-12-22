@@ -27,6 +27,7 @@ use crate::{
   names::methods,
   options::DeriveKind,
   types::views::record,
+  values,
 };
 
 /// The base's `Generator::object` implementation (design §7.1).
@@ -127,12 +128,19 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
       .iter()
       .any(|role| matches!(role.init(), Some(Init::Value(_))))
   });
-  // A derive of `Default` is the impl already, and two are E0119.
-  let delegated = cx.tables().defaultable().has(def.id())
-    && !derives_default(&cx.options().derives_of(DeriveKind::Struct));
-  if delegated {
-    let new = Ident::new("new", Span::call_site());
-    model.set_default(DefaultModel::new().with_mode(DefaultMode::Delegate(new)));
+  let own_default = has_own_default(cx, def);
+  let ctors = cx.tables().ctors();
+  let delegated = own_default
+    && !member_ids
+      .iter()
+      .any(|&member| ctors.start(member) == Some(Start::Param));
+  if own_default {
+    let mode = if delegated {
+      DefaultMode::Delegate(Ident::new("new", Span::call_site()))
+    } else {
+      DefaultMode::Fields
+    };
+    model.set_default(DefaultModel::new().with_mode(mode));
   }
   let (ctor_model, item_too_many_args) = ctor::build_new(
     cx.model(),
@@ -154,8 +162,15 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
   items
 }
 
+/// Whether the struct of `def` gets an `impl Default` of the schema's. A derive of `Default` is one
+/// already, and two are E0119.
+fn has_own_default(cx: &GenCx<'_, '_>, def: Def<'_>) -> bool {
+  cx.tables().defaultable().has(def.id())
+    && !derives_default(&cx.options().derives_of(DeriveKind::Struct))
+}
+
 /// Whether `derives` hold `Default`, by the last segment of a path.
-fn derives_default(derives: &[Path]) -> bool {
+pub(crate) fn derives_default(derives: &[Path]) -> bool {
   derives.iter().any(|path| {
     path
       .segments
@@ -441,7 +456,23 @@ pub(crate) fn default_field<G: Generator + ?Sized>(
 
   let ctors = cx.tables().ctors();
   match ctors.start(field.id()) {
-    None | Some(Start::Param) => {}
+    None => {}
+    // It stays a parameter: what its type is worth is `Default`'s to say, and not `new`'s.
+    Some(Start::Param) => {
+      if has_own_default(cx, owner)
+        && let Some(ty) = field.ty()
+      {
+        let ty = cx.model().type_expr(ty).ty();
+        match values::type_default(cx, ty, rt, field.location()) {
+          Ok(lowered) => {
+            let source = DefaultSource::Value(lowered.expr().clone());
+            model.set_default(FieldDefault::new(source));
+            model.push_ctor_role(CtorRole::new().with_arg(true));
+          }
+          Err(refused) => cx.refuse(&refused, field.location()),
+        }
+      }
+    }
     Some(Start::Empty) => {
       model.push_ctor_role(
         CtorRole::new().with_init(Init::Value(parse_quote!(::core::option::Option::None))),
