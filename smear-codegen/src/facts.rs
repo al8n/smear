@@ -78,15 +78,6 @@ impl TypeInfo {
     self
   }
 
-  /// The same facts, of a type that views as `view` says, whose function is a `const fn` when
-  /// `is_const` is.
-  #[must_use]
-  pub fn with_view(mut self, view: PinnedView, is_const: bool) -> Self {
-    self.view = Some(view);
-    self.view_const = is_const;
-    self
-  }
-
   /// The type's recorded view, the view type with the function that makes it from the type, or
   /// `None` when it views as `&T`.
   #[inline]

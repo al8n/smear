@@ -260,11 +260,11 @@ fn a_shipped_item_names_only_items_that_are_held() {
   );
   let money = ("money", "input Amount<T> { v: T! }\n");
   let consumer = analyze_all(&[("app", "input Filter { c: ^::shop::Cart }\n"), shop, money]);
-  let held = "`Cart` is held by another crate, at `::shop_items`, and names `Amount`";
+  let named = "`Cart`, whose items other crates name at `::shop_items`, names `Amount`";
   let at = refused(
     &generate(&consumer, &stating(&[("shop", "::shop_items")])),
     DiagnosticKind::ModelError,
-    held,
+    named,
   );
   let model = consumer.model();
   let written = model
@@ -277,7 +277,7 @@ fn a_shipped_item_names_only_items_that_are_held() {
   refused(
     &generate(&root, &stating(&[("shop", "::shop_items")])),
     DiagnosticKind::ModelError,
-    "`Cart` is written for other crates to name, and names `Amount` of the package `money`",
+    named,
   );
 
   let both = stating(&[("shop", "::shop_items"), ("money", "::money_items")]);

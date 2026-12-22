@@ -61,6 +61,8 @@ use crate::{
 ///   The path is the one by which the crate that includes the tree names the items.
 /// - A field added to a definition, which reads as it stands a parameter that was read only as
 ///   `T!`, is a breaking change.
+/// - Where the root's own schema maps a definition with `@repr(for:)`, the item holds the mapped type,
+///   and a consumer, which reads the package's text alone, cannot see it. Ship no such directive.
 /// - A crate that names its own items by its own name needs `extern crate self as ops;`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternPackage {
@@ -138,17 +140,16 @@ pub(crate) fn check_items(cx: &mut Cx<'_>, outline: &Outline, routes: &Routes) {
       continue;
     };
     // An item elsewhere was written from its schema, and by none of this run's routes.
-    let (members, seen, written) = match outline.disposition(id) {
-      Disposition::Extern(Kind::Object | Kind::InputObject { .. }) => (
-        outline.schema_members(id),
-        routes.seen_by(Reader::Shipped),
-        false,
-      ),
+    let (members, reader) = match outline.disposition(id) {
+      Disposition::Extern(Kind::Object | Kind::InputObject { .. }) => {
+        (outline.schema_members(id), Reader::Shipped)
+      }
       Disposition::Emit(Kind::Object | Kind::InputObject { .. }) => {
-        (outline.members(id), routes.seen_by(Reader::Run), true)
+        (outline.members(id), Reader::Run)
       }
       _ => continue,
     };
+    let seen = routes.seen_by(reader);
     let members = members
       .iter()
       .map(|&member| model.member(member))
@@ -184,33 +185,21 @@ pub(crate) fn check_items(cx: &mut Cx<'_>, outline: &Outline, routes: &Routes) {
         {
           continue;
         }
-        let (name, item) = (def.name(), target.name());
-        let theirs = model.package(theirs).name();
-        let (message, help) = if written {
-          (
-            format!(
-              "`{name}` is written for other crates to name, and names `{item}` of the package \
-               `{theirs}`, which this run writes and no crate is stated to hold: a consumer would \
-               have to write a second `{item}`"
-            ),
-            format!("ship `{theirs}` from a crate of its own and state it"),
-          )
-        } else {
-          (
-            format!(
-              "`{name}` is held by another crate, at `{}`, and names `{item}`, whose item this run \
-               writes: the two would mean two types",
-              compact(&path.to_token_stream().to_string())
-            ),
-            format!("state the package `{theirs}` too"),
-          )
-        };
         let kind = DiagnosticKind::ModelError;
         cx.report(
           Diagnostic::builder(kind.code(), position.location())
             .severity(kind.severity())
-            .message(message)
-            .help(help)
+            .message(format!(
+              "`{}`, whose items other crates name at `{}`, names `{item}`, whose item this run \
+               writes: a tree that names both would have two types `{item}`",
+              def.name(),
+              compact(&path.to_token_stream().to_string()),
+              item = target.name()
+            ))
+            .help(format!(
+              "ship `{}` from a crate of its own, and state it too",
+              model.package(theirs).name()
+            ))
             .build(),
         );
       }
@@ -251,32 +240,14 @@ pub(crate) fn unsteady_scalar(
        it is read from another module"
     )
   };
-  let rest: Vec<&str> = segments
-    .iter()
-    .map(String::as_str)
-    .skip_while(|segment| ["crate", "self", "super"].contains(segment))
-    .collect();
-  let rest = rest.join("::");
-  let holder = path
-    .segments
-    .first()
-    .map(|first| first.ident.to_string())
-    .unwrap_or_default();
-  let steady = if outside {
-    format!(
-      "write the path from outside, `::{holder}::{rest}`, with `extern crate self as {holder};` in \
-       the crate that holds it"
-    )
-  } else {
-    format!("write the path from the crate, `crate::{rest}`")
-  };
   let kind = DiagnosticKind::InvalidRustType;
   Some(
     Diagnostic::builder(kind.code(), at)
       .severity(kind.severity())
       .message(message)
       .help(format!(
-        "{steady}, or map it here with `@repr(for: {}, lang: \"rust\", type: \"…\")`",
+        "write the path as `::<crate>::…`, with `extern crate self as <crate>;` in the crate that \
+         holds it, or map it here with `@repr(for: {}, lang: \"rust\", type: \"…\")`",
         def.name()
       ))
       .build(),
