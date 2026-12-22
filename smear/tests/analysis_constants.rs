@@ -46,8 +46,75 @@ const MODULE_COLLISION: &str = DiagnosticKind::ModuleTypeCollision.code().as_str
 const SHADOWED_PRIMITIVE: &str = DiagnosticKind::ShadowedPrimitive.code().as_str();
 const LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
 
+/// The analysis of `text` under the default limits. A short program is held to
+/// [`whole_or_limited`] as it is analyzed, but not under Miri, where each analysis is slow.
 fn analyze_text(text: &str) -> Analysis {
+  let free = analyze_free(text);
+  if text.len() <= 2048 && !cfg!(miri) {
+    whole_or_limited(text, &free, 64);
+  }
+  free
+}
+
+fn analyze_free(text: &str) -> Analysis {
   analyze_with_opts(text, &Limits::new(), &Options::new())
+}
+
+/// The bounds each program is swept over: how each is set, with what `spent` says of it.
+type Bound = (fn(Limits, u32) -> Limits, fn(test_support::Spent) -> u32);
+
+/// What `Limits` calls a budget of steps or of values, each with what an analysis spent of it.
+const BOUNDS: [Bound; 3] = [
+  (
+    |limits: Limits, most: u32| limits.with_max_value_steps(most),
+    |spent: test_support::Spent| spent.value_steps,
+  ),
+  (
+    |limits: Limits, most: u32| limits.with_max_expression_steps(most),
+    |spent: test_support::Spent| spent.expression_steps,
+  ),
+  (
+    |limits: Limits, most: u32| limits.with_max_values(most),
+    |spent: test_support::Spent| spent.values,
+  ),
+];
+
+/// Each code `analysis` reports, with where.
+fn places(analysis: &Analysis) -> Vec<(&'static str, Location)> {
+  reported(analysis)
+    .into_iter()
+    .map(|d: &Diagnostic| (d.code().as_str(), d.primary()))
+    .collect()
+}
+
+/// Holds `text`, whose analysis under the default limits is `free`, to be whole or to say a limit
+/// at each bound, `first` below it and then doubling, and where the free one stopped spending: the
+/// same reports and the same model, or `resource-limit`.
+fn whole_or_limited(text: &str, free: &Analysis, first: u32) {
+  let expected = places(free);
+  let spent = test_support::spent(free);
+  for (set, spent_of) in BOUNDS {
+    let most = spent_of(spent);
+    let mut bounds: Vec<u32> = (0..=first).collect();
+    let mut bound = first.max(1);
+    while bound < most.saturating_mul(2) {
+      bound *= 2;
+      bounds.push(bound);
+    }
+    bounds.extend([most.saturating_sub(1), most]);
+    for bound in bounds {
+      let run = analyze_with_opts(text, &set(Limits::new(), bound), &Options::new());
+      let found = places(&run);
+      if found
+        .iter()
+        .any(|&(code, _): &(&'static str, Location)| code == LIMIT)
+      {
+        continue;
+      }
+      assert_eq!(found, expected, "at {bound} of {spent:?}: {text}");
+      assert_eq!(run.model(), free.model(), "at {bound} of {spent:?}: {text}");
+    }
+  }
 }
 
 fn analyze_with_opts(text: &str, limits: &Limits, options: &Options) -> Analysis {
@@ -1027,17 +1094,15 @@ fn nested_defaults_preserved_in_constant_copy_and_recursive_default_stops() {
     assert_eq!(read_int_i128(m, cx), Some(7), "{name}.child.x");
   }
 
-  // Purely recursive default terminates cleanly via active-fill cycle guard rather than looping.
+  // A default that needs a copy of itself is reported, and its field is absent.
   let rec = "\
     input Loop { next: Loop = {} }\n\
     const C: Loop = {}\n\
     type Query { ok: Int }\n";
   let r = analyze_text(rec);
-  let found = codes(&r);
-  assert!(
-    found.contains(&DEFAULT_CYCLE) || found.contains(&CONST_CYCLE),
-    "expected cycle diagnostic, got {found:?}"
-  );
+  assert_eq!(codes(&r), [DEFAULT_CYCLE]);
+  let m = r.model();
+  assert!(object_field_value(m, const_value(m, "C"), "next").is_none());
 }
 
 #[test]
@@ -1561,4 +1626,494 @@ fn a_set_that_cannot_pay_is_a_limit_at_the_set() {
     reported(&analysis)[0].primary(),
     at(schema_file(&analysis), &text, &set, 0)
   );
+}
+
+/// Holds the work an analysis of `make(n)` takes to a multiple of `n`: twice the program is no
+/// more than about twice the work.
+fn linear(make: impl Fn(usize) -> String) {
+  let n = 256;
+  let small = test_support::work(&analyze_free(&make(n)));
+  let large = test_support::work(&analyze_free(&make(2 * n)));
+  assert!(small > 0, "nothing was counted");
+  assert!(
+    large * 10 <= small * 22,
+    "{small} turns at {n}, and {large} at twice that"
+  );
+}
+
+/// `parts` joined, and the same reversed: one program with its definitions, or its fields, in both
+/// orders.
+fn both_orders(parts: &[&str], separator: &str) -> [String; 2] {
+  let mut reversed: Vec<&str> = parts.to_vec();
+  reversed.reverse();
+  [parts.join(separator), reversed.join(separator)]
+}
+
+/// The codes of `analysis`, each once, in order.
+fn code_set(analysis: &Analysis) -> Vec<&'static str> {
+  let mut found = codes(analysis);
+  found.sort_unstable();
+  found.dedup();
+  found
+}
+
+/// Each secondary label of `diagnostic`, its text and where it is.
+fn labels_of(diagnostic: &Diagnostic) -> Vec<(String, Location)> {
+  (0..diagnostic.labels())
+    .filter_map(|index: usize| diagnostic.label(index))
+    .map(|label| (label.text().to_string(), label.location()))
+    .collect()
+}
+
+const PAIR: &str = "input N { l: N  r: N }\ntype Query { ok: Int }\n";
+
+// ---------------------------------------------------------------------------------------------
+// Which constants are on a cycle, and how one is reported
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_constant_beside_a_cycle_is_not_on_it() {
+  let text = "const A: Int = B\nconst B: Int = C\nconst C: Int = B\ntype Query { ok: Int }\n";
+  let found = analyze_text(text);
+  assert_eq!(codes(&found), [CONST_CYCLE]);
+  assert_eq!(
+    reported(&found)[0].primary(),
+    at(schema_file(&found), text, "B", 1)
+  );
+}
+
+#[test]
+fn a_done_constant_may_be_open() {
+  let text = format!(
+    "const A: N = {{ l: B  r: C }}\nconst B: N = {{ l: A }}\nconst C: N = {{ l: B }}\n\
+     input U {{ c: N = C }}\n{PAIR}"
+  );
+  let found = analyze_text(&text);
+  assert_eq!(codes(&found), [CONST_CYCLE]);
+  assert_eq!(
+    reported(&found)[0].primary(),
+    at(schema_file(&found), &text, "A", 0)
+  );
+  let model = found.model();
+  assert!(matches!(
+    model.value(default_of(model, "U", "c")).kind(),
+    ValueKind::Unresolved
+  ));
+}
+
+#[test]
+fn the_least_of_a_component_is_named() {
+  let text =
+    format!("const A: N = {{ l: C }}\nconst B: N = {{ l: C }}\nconst C: N = {{ l: B }}\n{PAIR}");
+  let found = analyze_text(&text);
+  assert_eq!(codes(&found), [CONST_CYCLE]);
+  assert_eq!(
+    reported(&found)[0].primary(),
+    at(schema_file(&found), &text, "B", 0)
+  );
+}
+
+#[test]
+fn each_label_is_a_step_of_the_cycle() {
+  let beside = "const A: Int = B\nconst B: Int = C\nconst C: Int = B\ntype Query { ok: Int }\n";
+  let open = format!(
+    "const A: N = {{ l: B  r: C }}\nconst B: N = {{ l: A }}\nconst C: N = {{ l: B }}\n{PAIR}"
+  );
+  let least =
+    format!("const A: N = {{ l: C }}\nconst B: N = {{ l: C }}\nconst C: N = {{ l: B }}\n{PAIR}");
+  // The names read on the way, each with which of its occurrences the read is.
+  for (text, way) in [
+    (beside, [("C", 0), ("B", 2)]),
+    (open.as_str(), [("B", 0), ("A", 1)]),
+    (least.as_str(), [("C", 1), ("B", 1)]),
+  ] {
+    let found = analyze_text(text);
+    let source = schema_file(&found);
+    let expected: Vec<(String, Location)> = way
+      .iter()
+      .map(|&(name, occurrence): &(&str, usize)| {
+        (
+          format!("references `{name}` here"),
+          at(source, text, name, occurrence),
+        )
+      })
+      .collect();
+    assert_eq!(labels_of(reported(&found)[0]), expected, "{text}");
+  }
+}
+
+#[test]
+fn a_constant_asked_only_for_null_is_a_need() {
+  let sets =
+    both_orders(&["const A: I = { f: B }", "const B: Int = A"], "\n").map(|constants: String| {
+      code_set(&analyze_text(&format!(
+        "type Obj {{ x: Int }}\ninput I {{ f: Obj! }}\n{constants}\ntype Query {{ ok: Int }}\n"
+      )))
+    });
+  assert_eq!(sets[0], sets[1]);
+  assert!(sets[0].contains(&CONST_CYCLE), "{sets:?}");
+}
+
+#[test]
+fn a_collision_asked_for_null_is_no_cycle() {
+  let found = code_set(&analyze_text(
+    "enum Color { RED }\n\
+     input I { c: Color! }\n\
+     const RED: I = { c: RED }\n\
+     type Query { ok: Int }\n",
+  ));
+  assert!(found.contains(&CONST_ENUM_COLLISION), "{found:?}");
+  assert!(!found.contains(&CONST_CYCLE), "{found:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cycles of defaults a constant leaves out
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn each_cycle_a_constant_leaves_out_is_reported() {
+  let text = "input A { a: A = {} }\n\
+              input B { b: B = {} }\n\
+              input P { a: A = {}  b: B = {} }\n\
+              const K: P = {}\n\
+              type Query { ok: Int }\n";
+  let found = analyze_text(text);
+  let source = schema_file(&found);
+  assert_eq!(
+    places(&found),
+    [
+      (DEFAULT_CYCLE, at(source, text, "a", 0)),
+      (DEFAULT_CYCLE, at(source, text, "b", 0)),
+    ]
+  );
+}
+
+#[test]
+fn of_two_cycles_under_one_default_one_is_reported() {
+  let found = analyze_text(
+    "input A { a: A = {} }\n\
+     input B { b: B = {} }\n\
+     input Z { a: A = {}  b: B = {} }\n\
+     input P { z: Z = {} }\n\
+     const K: P = {}\n\
+     type Query { ok: Int }\n",
+  );
+  assert_eq!(codes(&found), [DEFAULT_CYCLE]);
+}
+
+#[test]
+fn a_constant_named_on_the_way_hides_no_cycle() {
+  for fields in both_orders(&["a: A = {}", "k: P = C2"], "  ") {
+    let found = analyze_text(&format!(
+      "input B {{ b: B = {{}} }}\n\
+       input P {{ b: B = {{}} }}\n\
+       input A {{ {fields} }}\n\
+       const C1: A = {{ k: null }}\n\
+       const C2: P = {{}}\n\
+       type Query {{ ok: Int }}\n"
+    ));
+    assert_eq!(codes(&found), [DEFAULT_CYCLE, DEFAULT_CYCLE], "{fields}");
+  }
+}
+
+#[test]
+fn a_default_dropped_as_it_closes_is_counted_again() {
+  let mut sets: Vec<Vec<&'static str>> = Vec::new();
+  for p in both_orders(&["q: Q = {}", "k: R"], "  ") {
+    for r in both_orders(&["p: P = { k: C2 }", "c: R"], "  ") {
+      let found = analyze_text(&format!(
+        "input P {{ {p} }}\n\
+         input Q {{ r: R = {{ c: C1 }} }}\n\
+         input R {{ {r} }}\n\
+         const C0: P = {{}}\n\
+         const C1: R = C2\n\
+         const C2: R = {{}}\n\
+         input U {{ p: P = C0 }}\n\
+         type Query {{ ok: Int }}\n"
+      ));
+      let model = found.model();
+      for value in [const_value(model, "C0"), default_of(model, "U", "p")] {
+        assert!(
+          object_field_value(model, value, "q").is_none(),
+          "P {{ {p} }}, R {{ {r} }}"
+        );
+      }
+      sets.push(code_set(&found));
+    }
+  }
+  assert!(
+    sets[0].contains(&CONST_CYCLE) && sets[0].contains(&DEFAULT_CYCLE),
+    "{sets:?}"
+  );
+  assert!(
+    sets.iter().all(|set: &Vec<&'static str>| *set == sets[0]),
+    "{sets:?}"
+  );
+}
+
+#[test]
+fn a_poisoned_default_reads_on() {
+  for fields in both_orders(&["a: N = {}", "k: Int = K"], "  ") {
+    let found = analyze_text(&format!(
+      "input N {{ {fields} }}\nconst K: N = {{ k: 1 }}\ntype Query {{ ok: Int }}\n"
+    ));
+    let found = codes(&found);
+    assert!(found.contains(&CONST_CYCLE), "{fields}: {found:?}");
+    assert_eq!(
+      found
+        .iter()
+        .filter(|&&code: &&&str| code == DEFAULT_CYCLE)
+        .count(),
+      1,
+      "{fields}: {found:?}"
+    );
+  }
+}
+
+#[test]
+fn a_cycle_of_defaults_met_across_a_constant() {
+  for constants in both_orders(&["const J: A = {}", "const K: B = {}"], "\n") {
+    let text = format!(
+      "input A {{ x: B = K  y: B = {{}} }}\n\
+       input B {{ z: A = {{}} }}\n\
+       {constants}\n\
+       type Query {{ ok: Int }}\n"
+    );
+    let found = analyze_text(&text);
+    let place = at(schema_file(&found), &text, "K: B", 0);
+    let cycle = reported(&found)
+      .into_iter()
+      .find(|d: &&Diagnostic| d.code().as_str() == CONST_CYCLE)
+      .unwrap_or_else(|| panic!("no constant-cycle: {:#?}", found.diagnostics()));
+    assert_eq!(cycle.primary().source(), place.source());
+    assert_eq!(
+      cycle.primary().span().map(|span: SimpleSpan| span.start()),
+      place.span().map(|span: SimpleSpan| span.start()),
+      "{text}"
+    );
+    assert_eq!(
+      codes(&found)
+        .iter()
+        .filter(|&&code: &&&str| code == DEFAULT_CYCLE)
+        .count(),
+      1,
+      "{text}"
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a constant's value is, and what a use of it makes
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_required_field_is_judged_at_every_budget() {
+  let text = "input Box<T> { x: T }\n\
+              const E: Box<i32> = {}\n\
+              input I { b: Box<i32!> = E }\n\
+              type Query { ok: Int }\n";
+  for steps in 0..=40 {
+    let found = analyze_with_opts(
+      text,
+      &Limits::new().with_max_value_steps(steps),
+      &Options::new(),
+    );
+    assert!(!clean(&found), "clean at {steps}");
+  }
+  assert_eq!(codes(&analyze_text(text)), [MISSING_FIELD]);
+}
+
+#[test]
+fn a_constant_keeps_what_its_cyclic_default_left() {
+  let found = analyze_text(
+    "input Loop { next: Loop = {}  x: Int = 7 }\n\
+     const A: Loop = {}\n\
+     const B: Loop = A\n\
+     type Query { ok: Int }\n",
+  );
+  assert_eq!(codes(&found), [DEFAULT_CYCLE]);
+  let model = found.model();
+  for name in ["A", "B"] {
+    let value = const_value(model, name);
+    let x = object_field_value(model, value, "x").unwrap_or_else(|| panic!("{name} holds no x"));
+    assert_eq!(read_int_i128(model, x), Some(7), "{name}.x");
+    assert!(object_field_value(model, value, "next").is_none(), "{name}");
+  }
+}
+
+#[test]
+fn a_null_constant_is_known_before_it_is_forbidden() {
+  for constants in both_orders(
+    &["const BAD: Req = { x: NIL }", "const NIL: Int = null"],
+    "\n",
+  ) {
+    let found = analyze_text(&format!(
+      "input Req {{ x: Int! }}\n{constants}\nconst C: Req = BAD\ntype Query {{ ok: Int }}\n"
+    ));
+    assert_eq!(codes(&found), [MISSING_FIELD], "{constants}");
+    let model = found.model();
+    for name in ["BAD", "C"] {
+      let x = object_field_value(model, const_value(model, name), "x")
+        .unwrap_or_else(|| panic!("{name} holds no x"));
+      assert!(
+        matches!(model.value(x).kind(), ValueKind::Unresolved),
+        "{name}: {constants}"
+      );
+    }
+  }
+}
+
+#[test]
+fn a_constants_root_has_the_type_of_its_place() {
+  let found = analyze_text(
+    "const A: Int = 1\n\
+     const B: Int! = A\n\
+     const C: [Int]! = [1]\n\
+     input I { x: Int = B  y: [Int] = C }\n\
+     type Query { ok: Int }\n",
+  );
+  assert!(clean(&found), "{:#?}", found.diagnostics());
+}
+
+#[test]
+fn a_type_that_grows_stops_one_constant() {
+  let found = analyze_text(
+    "input Nest<T> { v: T  n: Nest<[T]> = {} }\n\
+     const A: Nest<i32> = {}\n\
+     const K: Int = 1\n\
+     input U { k: Int = K }\n\
+     type Query { ok: Int }\n",
+  );
+  assert_eq!(code_set(&found), [LIMIT]);
+  let model = found.model();
+  assert_eq!(read_int_i128(model, default_of(model, "U", "k")), Some(1));
+}
+
+#[test]
+fn a_constants_written_nodes_are_free() {
+  let items: Vec<String> = (1..=100).map(|i: u32| i.to_string()).collect();
+  let list = format!(
+    "const L: [Int] = [{}]\ntype Query {{ ok: Int }}\n",
+    items.join(", ")
+  );
+  let used = format!("{list}input I {{ xs: [Int] = L }}\n");
+  for (text, enough) in [(&list, 1), (&used, 101)] {
+    let at_steps = |steps: u32| {
+      analyze_with_opts(
+        text,
+        &Limits::new().with_max_value_steps(steps),
+        &Options::new(),
+      )
+    };
+    let paid = at_steps(enough);
+    assert!(clean(&paid), "at {enough}: {:#?}", paid.diagnostics());
+    assert_eq!(codes(&at_steps(enough - 1)), [LIMIT], "below {enough}");
+  }
+}
+
+#[test]
+fn an_error_is_the_definitions() {
+  let text = "input Req<T> { x: Int!  y: T }\n\
+              const BAD: Req<i32> = {}\n\
+              input I { a: Req<i32> = BAD  b: Req<i64> = BAD }\n\
+              type Query { ok: Int }\n";
+  let found = analyze_text(text);
+  assert_eq!(codes(&found), [MISSING_FIELD]);
+  assert_eq!(
+    reported(&found)[0].primary(),
+    at(schema_file(&found), text, "{}", 0)
+  );
+}
+
+#[test]
+fn the_first_misfit_is_named() {
+  for (items, code) in [("0, 300", ZERO), ("300, 0", WIDTH)] {
+    let found = analyze_text(&format!(
+      "const L: [i32] = [{items}]\ninput I {{ a: [NonZeroU8] = L }}\ntype Query {{ ok: Int }}\n"
+    ));
+    assert_eq!(codes(&found), [code], "[{items}]");
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What is done is held to what is written and paid
+// ---------------------------------------------------------------------------------------------
+
+/// `count` items `item` gives, joined by spaces.
+fn items(count: usize, item: impl Fn(usize) -> String) -> String {
+  (0..count).map(item).collect::<Vec<String>>().join("  ")
+}
+
+#[test]
+fn a_value_is_judged_once_however_often_it_is_used() {
+  linear(|n: usize| {
+    format!(
+      "input W<T> {{ {} }}\nconst C: W<i32> = {{}}\ninput I {{ {} }}\ntype Query {{ ok: Int }}\n",
+      items(n, |i: usize| format!("f{i}: T")),
+      items(n, |i: usize| format!("g{i}: W<i64> = C")),
+    )
+  });
+  linear(|n: usize| {
+    let directives: String = (0..n)
+      .map(|i: usize| format!("directive @d{i}(xs: [i64] = L) on OBJECT\n"))
+      .collect();
+    format!(
+      "const L: [i32] = [{}]\n{directives}type Query {{ ok: Int }}\n",
+      items(n, |i: usize| i.to_string()),
+    )
+  });
+}
+
+#[test]
+fn frames_are_not_walked_at_each_meeting() {
+  // Each of the `n` defaults leaves the `n` out, so the reads are as many as `n` squared, each
+  // paid: the work is held to what is paid.
+  let measure = |n: usize| {
+    let found = analyze_free(&format!(
+      "input N {{ {} }}\nconst C: N = {{}}\ntype Query {{ ok: Int }}\n",
+      items(n, |i: usize| format!("f{i}: N = {{}}")),
+    ));
+    let spent = test_support::spent(&found);
+    (
+      test_support::work(&found),
+      u64::from(spent.value_steps) + u64::from(spent.values),
+    )
+  };
+  let (small, small_paid) = measure(128);
+  let (large, large_paid) = measure(256);
+  assert!(
+    large * small_paid * 10 <= small * large_paid * 11,
+    "{small} turns for {small_paid} paid, and {large} for {large_paid}"
+  );
+}
+
+#[test]
+fn a_stop_drops_nothing_that_was_done() {
+  let make = |n: usize| {
+    let constants: String = (0..n)
+      .map(|i: usize| format!("const K{i}: Trip = {{}}\n"))
+      .collect();
+    format!(
+      "input Nest<T> {{ v: T  n: Nest<[T]> = {{}} }}\n\
+       input Trip {{ n: Nest<i32> = {{}}  d: [[Trip]] = [R, {}] }}\n\
+       const R: [Trip] = [{}]\n\
+       {constants}type Query {{ ok: Int }}\n",
+      vec!["[]"; n].join(", "),
+      items(n, |i: usize| format!("K{i}")),
+    )
+  };
+  let text = make(16);
+  let found = analyze_free(&text);
+  let place = at(schema_file(&found), &text, "R: [Trip]", 0);
+  assert!(
+    reported(&found).iter().any(|d: &&Diagnostic| {
+      d.code().as_str() == CONST_CYCLE
+        && d.primary().span().map(|span: SimpleSpan| span.start())
+          == place.span().map(|span: SimpleSpan| span.start())
+    }),
+    "{:#?}",
+    found.diagnostics()
+  );
+  assert!(codes(&found).contains(&LIMIT));
+  linear(make);
 }

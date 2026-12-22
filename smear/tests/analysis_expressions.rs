@@ -36,8 +36,75 @@ const COLLECTION: &str = DiagnosticKind::CollectionLiteral.code().as_str();
 const AMBIGUOUS_GLOB: &str = DiagnosticKind::AmbiguousGlob.code().as_str();
 const LIMIT: &str = DiagnosticKind::ResourceLimit.code().as_str();
 
+/// The analysis of `text` under the default limits. A short program is held to
+/// [`whole_or_limited`] as it is analyzed, but not under Miri, where each analysis is slow.
 fn analyze_text(text: &str) -> Analysis {
+  let free = analyze_free(text);
+  if text.len() <= 2048 && !cfg!(miri) {
+    whole_or_limited(text, &free, 64);
+  }
+  free
+}
+
+fn analyze_free(text: &str) -> Analysis {
   analyze_opts(text, &Limits::new(), &Options::new())
+}
+
+/// The bounds each program is swept over: how each is set, with what `spent` says of it.
+type Bound = (fn(Limits, u32) -> Limits, fn(test_support::Spent) -> u32);
+
+/// What `Limits` calls a budget of steps or of values, each with what an analysis spent of it.
+const BOUNDS: [Bound; 3] = [
+  (
+    |limits: Limits, most: u32| limits.with_max_value_steps(most),
+    |spent: test_support::Spent| spent.value_steps,
+  ),
+  (
+    |limits: Limits, most: u32| limits.with_max_expression_steps(most),
+    |spent: test_support::Spent| spent.expression_steps,
+  ),
+  (
+    |limits: Limits, most: u32| limits.with_max_values(most),
+    |spent: test_support::Spent| spent.values,
+  ),
+];
+
+/// Each code `analysis` reports, with where.
+fn places(analysis: &Analysis) -> Vec<(&'static str, Location)> {
+  reported(analysis)
+    .into_iter()
+    .map(|d: &Diagnostic| (d.code().as_str(), d.primary()))
+    .collect()
+}
+
+/// Holds `text`, whose analysis under the default limits is `free`, to be whole or to say a limit
+/// at each bound, `first` below it and then doubling, and where the free one stopped spending: the
+/// same reports and the same model, or `resource-limit`.
+fn whole_or_limited(text: &str, free: &Analysis, first: u32) {
+  let expected = places(free);
+  let spent = test_support::spent(free);
+  for (set, spent_of) in BOUNDS {
+    let most = spent_of(spent);
+    let mut bounds: Vec<u32> = (0..=first).collect();
+    let mut bound = first.max(1);
+    while bound < most.saturating_mul(2) {
+      bound *= 2;
+      bounds.push(bound);
+    }
+    bounds.extend([most.saturating_sub(1), most]);
+    for bound in bounds {
+      let run = analyze_opts(text, &set(Limits::new(), bound), &Options::new());
+      let found = places(&run);
+      if found
+        .iter()
+        .any(|&(code, _): &(&'static str, Location)| code == LIMIT)
+      {
+        continue;
+      }
+      assert_eq!(found, expected, "at {bound} of {spent:?}: {text}");
+      assert_eq!(run.model(), free.model(), "at {bound} of {spent:?}: {text}");
+    }
+  }
 }
 
 fn analyze_opts(text: &str, limits: &Limits, options: &Options) -> Analysis {
@@ -2019,8 +2086,8 @@ fn wide_rust_shift_chain_scales_with_actual_limbs() {
 /// more than about twice the work.
 fn linear(make: impl Fn(usize) -> String) {
   let n = 256;
-  let small = test_support::work(&analyze_text(&make(n)));
-  let large = test_support::work(&analyze_text(&make(2 * n)));
+  let small = test_support::work(&analyze_free(&make(n)));
+  let large = test_support::work(&analyze_free(&make(2 * n)));
   assert!(small > 0, "nothing was counted");
   assert!(
     large * 10 <= small * 22,
@@ -2144,4 +2211,58 @@ fn a_long_expression_is_paid_by_the_node_in_a_check() {
     &Options::new(),
   );
   assert_eq!(codes(&short), [LIMIT]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "analyzes a long program many times")]
+fn a_long_program_is_whole_or_says_a_limit() {
+  let text = format!(
+    "const X: i32 = const {{ 0{} }}\ntype Query {{ ok: Int }}\n",
+    " + 1 - 1".repeat(1 << 16)
+  );
+  let free = analyze_free(&text);
+  whole_or_limited(&text, &free, 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A cycle through what the evaluator reads in one go
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_cycle_through_an_operand() {
+  let own = "const K: Int = const { K + 1 }\ntype Query { ok: Int }\n";
+  assert_eq!(codes(&analyze_text(own)), [CONST_CYCLE]);
+
+  let two = "const A: Int = const { B + 1 }\n\
+             const B: Int = const { A + 1 }\n\
+             type Query { ok: Int }\n";
+  let found = analyze_text(two);
+  assert_eq!(codes(&found), [CONST_CYCLE]);
+  assert_eq!(
+    reported(&found)[0].primary(),
+    at(schema_file(&found), two, "A", 0)
+  );
+}
+
+#[test]
+fn a_cycle_through_a_bytes_list() {
+  let text = "const A: bytes = [B]\nconst B: u8 = A\ntype Query { ok: Int }\n";
+  let found = analyze_text(text);
+  assert_eq!(codes(&found), [CONST_CYCLE]);
+  assert_eq!(
+    reported(&found)[0].primary(),
+    at(schema_file(&found), text, "A", 0)
+  );
+}
+
+#[test]
+fn a_cycle_the_evaluator_never_reaches() {
+  let text = "const K: Int = X\nconst X: Int = const { 1 / 0 + K }\ntype Query { ok: Int }\n";
+  let found = analyze_text(text);
+  let place = at(schema_file(&found), text, "K", 0);
+  assert!(
+    places(&found).contains(&(CONST_CYCLE, place)),
+    "{:#?}",
+    found.diagnostics()
+  );
 }

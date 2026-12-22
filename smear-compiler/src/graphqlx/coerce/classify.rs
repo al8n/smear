@@ -359,3 +359,6 @@ impl Coercion<'_, '_, '_> {
     }
   }
 }
+
+#[cfg(test)]
+mod tests;
