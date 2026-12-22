@@ -22,6 +22,7 @@ const DEFAULT_MAX_CONNECTIONS: NonZeroU32 = nz(10_000);
 const DEFAULT_MAX_CONNECTIONS_PER_ADDRESS: NonZeroU32 = nz(256);
 const DEFAULT_MAX_REFUSING: NonZeroU32 = nz(64);
 const DEFAULT_REFUSING_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_SPLICE_COPY_BUFFER: NonZeroU32 = nz(65_536);
 const DEFAULT_SPOOL_TOTAL: NonZeroU64 = nz64(17_179_869_184);
 const DEFAULT_SPOOL_SHARE: NonZeroU64 = nz64(4_294_967_296);
 
@@ -40,6 +41,7 @@ pub struct Options {
   spool_total: NonZeroU64,
   spool_share: NonZeroU64,
   spool_dir: PathBuf,
+  splice_copy_buffer: NonZeroU32,
 }
 
 impl Default for Options {
@@ -60,6 +62,7 @@ impl Options {
       spool_total: DEFAULT_SPOOL_TOTAL,
       spool_share: DEFAULT_SPOOL_SHARE,
       spool_dir: env::temp_dir(),
+      splice_copy_buffer: DEFAULT_SPLICE_COPY_BUFFER,
     }
   }
 
@@ -131,6 +134,14 @@ impl Options {
     self
   }
 
+  /// Sets how many octets of a file that is served are read at once, and so are in memory for it
+  /// (default 65,536).
+  #[must_use]
+  pub const fn with_splice_copy_buffer(mut self, octets: NonZeroU32) -> Self {
+    self.splice_copy_buffer = octets;
+    self
+  }
+
   /// Checks the options together.
   ///
   /// # Errors
@@ -146,6 +157,7 @@ impl Options {
       spool_total,
       spool_share,
       spool_dir,
+      splice_copy_buffer,
     } = self;
     if refusing_timeout.is_zero() {
       return Err(OptionsError::NoRefusingTimeout);
@@ -177,6 +189,7 @@ impl Options {
         share: spool_share.get(),
         parent: spool_dir,
       },
+      splice_copy_buffer,
     })
   }
 }
@@ -192,6 +205,7 @@ pub struct Resolved {
   pub(crate) max_connections_per_address: NonZeroU32,
   pub(crate) max_refusing: NonZeroU32,
   pub(crate) spool: SpoolOptions,
+  pub(crate) splice_copy_buffer: NonZeroU32,
 }
 
 /// Why [`Options`] were refused.
