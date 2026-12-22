@@ -218,6 +218,7 @@ fn spelled(model: &Model, ty: TyId) -> String {
     TyKind::Param(param) => format!("${}", param.index()),
     TyKind::List(element) => format!("[{}]", spelled(model, element)),
     TyKind::Unresolved => String::from("?"),
+    other => panic!("a kind of type this spells no name for: {other:?}"),
   };
   if ty.non_null() {
     text.push('!');
