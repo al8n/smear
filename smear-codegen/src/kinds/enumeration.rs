@@ -13,7 +13,7 @@ use crate::{
   kinds::{camel_allow_attr, check_implements, deprecated_attr, merge_derives},
   outline::Outline,
   types::{
-    Reprs,
+    Seen,
     generics::{Generics, emitted_default_flags},
     position_repr,
     size::Sizes,
@@ -34,7 +34,7 @@ pub(crate) const ORDERED_DOC: &str =
 pub(crate) fn ordered_enums(
   model: &Model,
   outline: &Outline,
-  reprs: &Reprs,
+  routes: Seen<'_>,
   generics: &Generics,
   sizes: &Sizes,
 ) -> BTreeSet<DefId> {
@@ -51,7 +51,7 @@ pub(crate) fn ordered_enums(
   // Direct closed instantiations of every B-tree collection (built-in or routed via `@extern` /
   // schema `@repr(for:)`).
   for collection_id in model.defs() {
-    if !reprs.is_btree(collection_id) {
+    if !routes.is_btree(collection_id) {
       continue;
     }
     for &ty_id in model.instantiations(collection_id) {
@@ -69,7 +69,7 @@ pub(crate) fn ordered_enums(
   // (CG6). A routed definition's instantiations belong to its routed Rust type, handled above if
   // that route is itself a B-tree collection.
   for &(def_id, param_idx) in generics.btree_keyed_entries() {
-    if reprs.is_routed(def_id) {
+    if routes.is_routed(def_id) {
       continue;
     }
     for &ty_id in model.instantiations(def_id) {
@@ -147,9 +147,9 @@ pub(crate) fn ordered_enums(
         TyKind::List(elem) => stack.push(elem),
         TyKind::Named(named) => {
           let target = named.def();
-          if reprs.is_routed(target) {
-            if reprs.is_generic_routed(target) {
-              if reprs.is_btree(target)
+          if routes.is_routed(target) {
+            if routes.is_generic_routed(target) {
+              if routes.is_btree(target)
                 && let Some(&key_ty) = named.args().first()
               {
                 mark_if_enum(key_ty);
@@ -158,7 +158,7 @@ pub(crate) fn ordered_enums(
             }
             continue;
           }
-          if reprs.is_btree(target)
+          if routes.is_btree(target)
             && let Some(&key_ty) = named.args().first()
           {
             mark_if_enum(key_ty);

@@ -3,7 +3,7 @@ use smear_compiler::graphqlx::{Def, Namespace, schema};
 use syn::{ImplItem, Item, ItemEnum, ItemImpl, Meta, parse_quote};
 
 use crate::{
-  CodegenOptions, Derives, GenCx, Generator, Items, Plan,
+  CodegenOptions, Derives, GenCx, Generator, HeldType, Items, Plan,
   kinds::enumeration::ORDERED_DOC,
   test_support::{analyze, begin_run, generate_with},
 };
@@ -425,7 +425,9 @@ fn an_enum_is_ordered_for_every_run_of_the_program() {
   let mut left_out = Plan::new(&analysis);
   let by = model.def(def("Palette")).fields().into_iter().next();
   left_out.leave_out(by.expect("`Palette.by`"));
-  for plan in [Plan::new(&analysis), skipped, left_out] {
+  let mut held = Plan::new(&analysis);
+  held.hold_as(def("Palette"), HeldType::new(parse_quote!(crate::P)));
+  for plan in [Plan::new(&analysis), skipped, left_out, held] {
     let (tables, reported) = begin_run(&analysis, &waive_query_root(), &plan);
     assert!(reported.is_empty(), "{reported:#?}");
     assert!(tables.ordered_enum(def("Color")));

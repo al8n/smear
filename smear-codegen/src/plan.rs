@@ -1,11 +1,13 @@
 //! What a run is told before it starts, by whoever starts it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use smear_compiler::graphqlx::{Analysis, DefId, MemberId, Model};
 
-/// What a run decides before it starts: which definitions get no item, and which members an item
-/// does not have.
+use crate::HeldType;
+
+/// What a run decides before it starts: which definitions get no item, which members an item does
+/// not have, and what a position that names a definition holds.
 ///
 /// Its ids are one analysis's: that of the analysis the plan is made from, and the run is made over
 /// that very analysis. A clone of it is another analysis here.
@@ -38,6 +40,7 @@ pub struct Plan<'a> {
   model: &'a Model,
   skipped: BTreeSet<DefId>,
   left_out: BTreeSet<MemberId>,
+  held: BTreeMap<DefId, HeldType>,
 }
 
 impl<'a> Plan<'a> {
@@ -47,11 +50,12 @@ impl<'a> Plan<'a> {
       model: analysis.model(),
       skipped: BTreeSet::new(),
       left_out: BTreeSet::new(),
+      held: BTreeMap::new(),
     }
   }
 
   /// `def` gets no item, and no hook is called for it. A position of the tree that names it is
-  /// `smear::codegen::unsupported`.
+  /// `smear::codegen::unsupported`, unless the plan holds it as another type.
   pub fn skip(&mut self, def: DefId) -> &mut Self {
     self.skipped.insert(def);
     self
@@ -65,6 +69,13 @@ impl<'a> Plan<'a> {
     self
   }
 
+  /// A position that names `def` holds `ty`, and not `def`'s item. The last word on what a
+  /// definition is held as stands.
+  pub fn hold_as(&mut self, def: DefId, ty: HeldType) -> &mut Self {
+    self.held.insert(def, ty);
+    self
+  }
+
   /// Whether the plan was made from the analysis that holds `model`. Two models that are alive have
   /// two addresses, and the plan keeps its own alive.
   pub(crate) fn is_of(&self, model: &Model) -> bool {
@@ -74,6 +85,11 @@ impl<'a> Plan<'a> {
   /// The definitions that get no item.
   pub(crate) const fn skipped(&self) -> &BTreeSet<DefId> {
     &self.skipped
+  }
+
+  /// What each definition is held as.
+  pub(crate) const fn held(&self) -> &BTreeMap<DefId, HeldType> {
+    &self.held
   }
 
   /// The members left out of their items.

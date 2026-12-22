@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
+use quote::ToTokens;
 use smear_compiler::graphqlx::{
   ApplicationId, Cx, Def, DefId, DefKind, Diagnostic, Member, Model, NamedTy, Namespace, Origin,
   Primitive, Resolution, TyId, TyKind, TypeExprId, TypeExprKind, ValueKind,
@@ -10,8 +11,10 @@ use syn::ext::IdentExt;
 use tokora::diagnostic::Location;
 
 use crate::{
-  DiagnosticKind, GenCx, Generator, Position, RustType,
-  facts::Facts,
+  DiagnosticKind, GenCx, Generator, Plan, Position, RustType, TypeInfo,
+  facts::{Facts, TypeKey},
+  held::Spelling,
+  outline::Outline,
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::{Heap, Tree},
   walk::{Disposition, LeftOut},
@@ -26,9 +29,10 @@ pub(crate) mod size;
 pub(crate) mod views;
 pub(crate) mod wrap;
 
-use route::{Route, Target};
+use route::Route;
 
-/// Result of reading a schema `@repr(for:)` or scalar `@extern(lang: "rust")` string.
+/// Result of reading a schema `@repr(for:)` or scalar `@extern(lang: "rust")` string, or a type the
+/// plan holds a definition as.
 #[derive(Clone, Debug)]
 enum ParsedRoute {
   /// Read and validated.
@@ -37,9 +41,13 @@ enum ParsedRoute {
   Invalid,
 }
 
-/// Pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes, plus the four
-/// built-in collection `DefId`s found once by canonical name.
-pub(crate) struct Reprs {
+/// What a position that names a definition holds in place of its item: the types the plan holds
+/// definitions as, the schema's `@repr(for:)` and the scalars' `@extern(lang: "rust")`, each read
+/// once; plus the four built-in collection `DefId`s found once by canonical name.
+///
+/// A [`Reader`] asks it, since not everyone may see each of the three.
+pub(crate) struct Routes {
+  held: BTreeMap<DefId, ParsedRoute>,
   schema: BTreeMap<DefId, ParsedRoute>,
   externs: BTreeMap<DefId, ParsedRoute>,
   btree_map: Option<DefId>,
@@ -48,14 +56,41 @@ pub(crate) struct Reprs {
   hash_set: Option<DefId>,
 }
 
-impl Reprs {
-  /// Reads and validates every schema `@repr(for:, lang: "rust", type:)` and every user scalar's
-  /// `@extern(lang: "rust", type:)` once, spelled for `tree`'s tier, before Stage 7.
-  pub(crate) fn read(cx: &mut Cx<'_>, tree: &Tree) -> Self {
+/// Who asks what a position that names a definition holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reader {
+  /// The run, which reads all of it.
+  Run,
+  /// The whole program, for what no one run decides: all but the plan's.
+  Program,
+}
+
+/// [`Routes`] as one [`Reader`] sees them.
+#[derive(Clone, Copy)]
+pub(crate) struct Seen<'r> {
+  routes: &'r Routes,
+  by: Reader,
+}
+
+/// A schema's `@repr(for:)` as it is written: its string, and where that stands.
+type Written<'m> = BTreeMap<DefId, (&'m str, Location)>;
+
+impl Routes {
+  /// Reads and validates every schema `@repr(for:, lang: "rust", type:)`, every user scalar's
+  /// `@extern(lang: "rust", type:)` and every type `plan` holds a definition as, once, spelled for
+  /// `tree`'s tier, before Stage 7. What the plan knows of those types joins `facts`.
+  pub(crate) fn read(
+    cx: &mut Cx<'_>,
+    tree: &Tree,
+    outline: &Outline,
+    plan: Option<&Plan<'_>>,
+    facts: &mut Facts,
+  ) -> Self {
     let model = cx.model();
     let repr_dir = model.builtins().repr();
 
     let mut schema = BTreeMap::new();
+    let mut written = Written::new();
     for &app_id in model.schema().applications() {
       let app = model.application(app_id);
       if app.directive() != Resolution::Resolved(repr_dir) {
@@ -80,8 +115,11 @@ impl Reprs {
       }
       if let (Some(def_id), Some((text, at))) = (target, ty_str) {
         schema.insert(def_id, read_route(cx, model.def(def_id), text, at, tree));
+        written.insert(def_id, (text, at));
       }
     }
+
+    let held = read_held(cx, tree, outline, plan, (&schema, &written), facts);
 
     let mut externs = BTreeMap::new();
     for id in model.defs() {
@@ -100,6 +138,7 @@ impl Reprs {
     }
 
     Self {
+      held,
       schema,
       externs,
       btree_map: model.lookup(Namespace::Type, "^::alloc::BTreeMap"),
@@ -109,48 +148,68 @@ impl Reprs {
     }
   }
 
-  /// The route that maps `def`, if any: the schema's `@repr(for:)`, else its scalar's `@extern`.
-  fn route(&self, def: DefId) -> Option<&ParsedRoute> {
-    self.schema.get(&def).or_else(|| self.externs.get(&def))
+  /// The routes as `by` sees them.
+  pub(crate) const fn seen_by(&self, by: Reader) -> Seen<'_> {
+    Seen { routes: self, by }
+  }
+}
+
+impl<'r> Seen<'r> {
+  /// The route that maps `def`, if any: the plan's, else the schema's `@repr(for:)`, else its
+  /// scalar's `@extern`, each when the reader sees it.
+  fn route(self, def: DefId) -> Option<&'r ParsedRoute> {
+    let Routes {
+      held,
+      schema,
+      externs,
+      ..
+    } = self.routes;
+    let held = match self.by {
+      Reader::Run => held.get(&def),
+      Reader::Program => None,
+    };
+    held
+      .or_else(|| schema.get(&def))
+      .or_else(|| externs.get(&def))
   }
 
   /// The route that maps `def`, when its string was read.
-  fn valid(&self, def: DefId) -> Option<&Route> {
+  fn valid(self, def: DefId) -> Option<&'r Route> {
     match self.route(def)? {
       ParsedRoute::Ok(route) => Some(route),
       ParsedRoute::Invalid => None,
     }
   }
 
-  /// Whether `def` has any schema `@repr(for:)` or scalar `@extern(lang: "rust")` route (valid or
-  /// invalid), meaning references to `def` do not resolve to `def`'s generated item.
-  pub(crate) fn is_routed(&self, def: DefId) -> bool {
+  /// Whether `def` has any route (valid or invalid), meaning references to `def` do not resolve to
+  /// `def`'s generated item.
+  pub(crate) fn is_routed(self, def: DefId) -> bool {
     self.route(def).is_some()
   }
 
-  /// Whether `def` is mapped to a generic Rust path by `@repr(for:)` or `@extern`.
-  pub(crate) fn is_generic_routed(&self, def: DefId) -> bool {
-    self.valid(def).and_then(Route::path).is_some()
+  /// Whether `def` is mapped to a generic Rust path.
+  pub(crate) fn is_generic_routed(self, def: DefId) -> bool {
+    self.valid(def).is_some_and(Route::takes_args)
   }
 
   /// Whether `def` is one of the four built-in collections (`BTreeMap`, `BTreeSet`, `HashMap`,
   /// `HashSet`).
-  pub(crate) fn is_builtin_collection(&self, def: DefId) -> bool {
+  pub(crate) fn is_builtin_collection(self, def: DefId) -> bool {
     let target = Some(def);
-    target == self.btree_map
-      || target == self.btree_set
-      || target == self.hash_map
-      || target == self.hash_set
+    target == self.routes.btree_map
+      || target == self.routes.btree_set
+      || target == self.routes.hash_map
+      || target == self.routes.hash_set
   }
 
   /// The effective standard map storage (`BTree` or `Hash`) backing `def`: its route's, or the
   /// built-in collection's own when none maps it.
-  fn effective_map_kind(&self, def: DefId) -> Option<MapKind> {
+  fn effective_map_kind(self, def: DefId) -> Option<MapKind> {
     if self.is_routed(def) {
       self.valid(def).and_then(Route::map_kind)
-    } else if Some(def) == self.btree_map {
+    } else if Some(def) == self.routes.btree_map {
       Some(MapKind::BTree)
-    } else if Some(def) == self.hash_map {
+    } else if Some(def) == self.routes.hash_map {
       Some(MapKind::Hash)
     } else {
       None
@@ -159,12 +218,12 @@ impl Reprs {
 
   /// The effective standard set storage (`BTree` or `Hash`) backing `def`, as
   /// [`effective_map_kind`](Self::effective_map_kind) answers a map's.
-  fn effective_set_kind(&self, def: DefId) -> Option<SetKind> {
+  fn effective_set_kind(self, def: DefId) -> Option<SetKind> {
     if self.is_routed(def) {
       self.valid(def).and_then(Route::set_kind)
-    } else if Some(def) == self.btree_set {
+    } else if Some(def) == self.routes.btree_set {
       Some(SetKind::BTree)
-    } else if Some(def) == self.hash_set {
+    } else if Some(def) == self.routes.hash_set {
       Some(SetKind::Hash)
     } else {
       None
@@ -173,14 +232,14 @@ impl Reprs {
 
   /// Whether `def` is effectively backed by a `BTreeMap` or `BTreeSet`: a route's, or the built-in
   /// `^::alloc::BTreeMap` or `^::alloc::BTreeSet` when none maps it.
-  pub(crate) fn is_btree(&self, def: DefId) -> bool {
+  pub(crate) fn is_btree(self, def: DefId) -> bool {
     self.effective_map_kind(def) == Some(MapKind::BTree)
       || self.effective_set_kind(def) == Some(SetKind::BTree)
   }
 
   /// Whether a generic route on `def` holds its type arguments by value in the recursion graph:
   /// what the path holds, whichever directive wrote it, and never a schema collection's.
-  pub(crate) fn holds_args_by_value(&self, model: &Model, facts: &Facts, def: DefId) -> bool {
+  pub(crate) fn holds_args_by_value(self, model: &Model, facts: &Facts, def: DefId) -> bool {
     model.def(def).collection().is_none()
       && self.valid(def).is_some_and(|route| route.holds_args(facts))
   }
@@ -196,6 +255,110 @@ fn read_route(cx: &mut Cx<'_>, def: Def<'_>, text: &str, at: Location, tree: &Tr
       ParsedRoute::Invalid
     }
   }
+}
+
+/// Reads what `plan` holds each definition as, reporting what refuses it: a type the tree cannot
+/// spell, or another than the one the schema's `@repr(for:)` maps the definition to, whose routes and
+/// strings are given. What the plan knows of a type joins `facts`.
+fn read_held(
+  cx: &mut Cx<'_>,
+  tree: &Tree,
+  outline: &Outline,
+  plan: Option<&Plan<'_>>,
+  (schema, written): (&BTreeMap<DefId, ParsedRoute>, &Written<'_>),
+  facts: &mut Facts,
+) -> BTreeMap<DefId, ParsedRoute> {
+  let model = cx.model();
+  let mut held = BTreeMap::new();
+  // The first definition that is held as each type the plan says something of.
+  let mut told: BTreeMap<TypeKey, (DefId, &TypeInfo)> = BTreeMap::new();
+  for (&id, ty) in plan.into_iter().flat_map(Plan::held) {
+    let def = model.def(id);
+    let (parsed, text) = match ty.spelling() {
+      Spelling::Beside(name) => {
+        // The outline reported it.
+        if !outline.has_module(model, def) {
+          continue;
+        }
+        let generic = def.type_params().next().is_some();
+        let route = Route::beside(id, name.clone(), generic, ty.info().cloned());
+        (ParsedRoute::Ok(Rc::new(route)), name.to_string())
+      }
+      Spelling::Type(spelled) => {
+        let text = spelled.to_token_stream().to_string();
+        let parsed = read_route(cx, def, &text, def.location(), tree);
+        (parsed, compact(&text))
+      }
+    };
+    if let ParsedRoute::Ok(route) = &parsed {
+      if let Some(ParsedRoute::Ok(theirs)) = schema.get(&id)
+        && let Some(&(theirs_text, at)) = written.get(&id)
+        && !theirs.same_type(route)
+      {
+        let name = def.name();
+        let kind = DiagnosticKind::ModelError;
+        cx.report(
+          Diagnostic::builder(kind.code(), at)
+            .severity(kind.severity())
+            .message(format!(
+              "the schema maps `{name}` to `{theirs_text}`, and this run's plan holds it as `{text}`"
+            ))
+            .help(format!(
+              "remove the directive, or take `{name}` out of what the plan holds"
+            ))
+            .build(),
+        );
+      }
+      if let Some(info) = ty.info()
+        && let Some(key) = route.fact_key()
+      {
+        let earlier = told.get(key).copied();
+        if let Some((earlier, known)) = earlier {
+          if known != info {
+            cx.report(fact_conflict(def, Some(model.def(earlier)), &text));
+          }
+        } else if route.info(facts).is_some_and(|known| known != info) {
+          cx.report(fact_conflict(def, None, &text));
+        } else {
+          told.insert(key.clone(), (id, info));
+        }
+      }
+    }
+    held.insert(id, parsed);
+  }
+  for (key, (_, info)) in told {
+    facts.insert(key, info.clone());
+  }
+  held
+}
+
+/// The report of facts that differ for the type `text`, which the plan holds `def` as: from those
+/// it gives with `earlier`, or, with none, from the base's own.
+fn fact_conflict(def: Def<'_>, earlier: Option<Def<'_>>, text: &str) -> Diagnostic {
+  let kind = DiagnosticKind::FactConflict;
+  let report = Diagnostic::builder(kind.code(), def.location()).severity(kind.severity());
+  match earlier {
+    Some(earlier) => report
+      .message(format!(
+        "`{}` and `{}` are both held as `{text}`, and the plan knows two different things of it",
+        earlier.name(),
+        def.name()
+      ))
+      .label(earlier.location(), "held as it too")
+      .help("give the type the same `TypeInfo` wherever the plan holds it"),
+    None => report
+      .message(format!(
+        "`{}` is held as `{text}`, and the plan knows other things of it than the base",
+        def.name()
+      ))
+      .help("hold it with no `TypeInfo`: the base knows this type"),
+  }
+  .build()
+}
+
+/// The printed Rust `text`, with no space around a `::`, as a message shows it.
+pub(crate) fn compact(text: &str) -> String {
+  text.replace(" ::", "::").replace(":: ", "::")
 }
 
 /// Finds the argument location of the `type` argument on an `@extern` or `@repr` application.
@@ -439,7 +602,7 @@ fn map_heap(cx: &mut GenCx<'_, '_>, lower: Lower, at: Location) -> Option<Lower>
 }
 
 /// Maps a named type (`NamedTy`) by design §5.1's four-step precedence:
-/// 1. schema `@repr(for:)`;
+/// 1. schema `@repr(for:)`, or the type the run's plan holds the definition as;
 /// 2. scalar `@extern(lang: "rust")`;
 /// 3. design §5.2's built-in table;
 /// 4. the generated item.
@@ -452,10 +615,11 @@ fn map_named(
   let model = cx.model();
   let def_id = named.def();
   let def = model.def(def_id);
-  let reprs = cx.tables().reprs();
+  let routes = cx.tables().routes();
 
-  // Steps 1 and 2: the schema's `@repr(for:)`, then the scalar's `@extern(lang: "rust")`.
-  if let Some(route) = reprs.route(def_id) {
+  // Steps 1 and 2: the plan's or the schema's `@repr(for:)`, then the scalar's
+  // `@extern(lang: "rust")`.
+  if let Some(route) = routes.seen_by(Reader::Run).route(def_id) {
     return apply_route(cx, route, def_id, named, at, expr_id);
   }
 
@@ -476,16 +640,16 @@ fn map_named(
   if def_id == builtins.non_zero() {
     return map_non_zero(cx, named, at, expr_id);
   }
-  if Some(def_id) == reprs.btree_map {
+  if Some(def_id) == routes.btree_map {
     return map_builtin_map(cx, Heap::BTreeMap, MapKind::BTree, named, at, expr_id);
   }
-  if Some(def_id) == reprs.hash_map {
+  if Some(def_id) == routes.hash_map {
     return map_builtin_map(cx, Heap::HashMap, MapKind::Hash, named, at, expr_id);
   }
-  if Some(def_id) == reprs.btree_set {
+  if Some(def_id) == routes.btree_set {
     return map_builtin_set(cx, Heap::BTreeSet, SetKind::BTree, named, at, expr_id);
   }
-  if Some(def_id) == reprs.hash_set {
+  if Some(def_id) == routes.hash_set {
     return map_builtin_set(cx, Heap::HashSet, SetKind::Hash, named, at, expr_id);
   }
   if def_id == builtins.type_ref() || def_id == builtins.map_key() || def.is_metadata() {
@@ -538,7 +702,7 @@ fn map_named(
   }
 }
 
-/// Applies a schema `@repr(for:)` or scalar `@extern(lang: "rust")` route.
+/// Applies a route.
 fn apply_route(
   cx: &mut GenCx<'_, '_>,
   route: &ParsedRoute,
@@ -553,15 +717,15 @@ fn apply_route(
   if !check_tier(cx, route, at) {
     return None;
   }
-  match route.target() {
-    Target::Type(_) => Some(Leaf::Routed(Rc::clone(route))),
-    Target::Path(_) => Some(Leaf::ExternGeneric {
-      def: def_id,
-      route: Rc::clone(route),
-      collection: cx.model().def(def_id).collection(),
-      args: map_type_args(cx, named, at, expr_id)?,
-    }),
+  if !route.takes_args() {
+    return Some(Leaf::Routed(Rc::clone(route)));
   }
+  Some(Leaf::ExternGeneric {
+    def: def_id,
+    route: Rc::clone(route),
+    collection: cx.model().def(def_id).collection(),
+    args: map_type_args(cx, named, at, expr_id)?,
+  })
 }
 
 /// Checks that each argument of `named`, an occurrence of a generated item, is nullable where the
@@ -874,7 +1038,8 @@ fn report_no_item(cx: &mut GenCx<'_, '_>, def: Def<'_>, at: Location) {
     _ => "this release does not generate it",
   };
   let help = if disposition == Disposition::LeftOut(LeftOut::Planned) {
-    "leave this position out in the plan too, or map it with `@repr(lang: \"rust\", type: \"…\")`"
+    "hold it as another type in the plan, or map this position with `@repr(lang: \"rust\", type: \
+     \"…\")`"
   } else {
     "map this position with `@repr(lang: \"rust\", type: \"…\")`"
   };

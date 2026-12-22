@@ -1,6 +1,7 @@
 //! A route: the Rust type a schema names in a string, `@repr`'s at a position or on the schema, and
-//! `@extern`'s on a scalar. Its tokens and what they mean are read once, together, where the string
-//! is written, and everything that asks about the type asks the [`Route`].
+//! `@extern`'s on a scalar; or the one a run's plan holds a definition as. Its tokens and what they
+//! mean are read once, together, where the string is written, and everything that asks about the type
+//! asks the [`Route`].
 //!
 //! Every string crosses [`crate::fragment::parse`], under its limit and its check for a bare
 //! keyword of Rust 2024.
@@ -17,9 +18,9 @@
 //!    absolutely, as the tree's tier spells it, so that no item of the output captures it.
 //! 3. Any other path stays as written, for rustc to judge.
 
-use smear_compiler::graphqlx::Diagnostic;
+use smear_compiler::graphqlx::{DefId, Diagnostic};
 use syn::{
-  Path, Type, TypePath,
+  Ident, Path, Type, TypePath,
   ext::IdentExt,
   visit_mut::{self, VisitMut},
 };
@@ -47,6 +48,8 @@ pub(crate) struct Route {
   /// The outer path's canonical key, with its count of type arguments; `None` when the type is no
   /// path, has no type argument, or is a type parameter's.
   path_key: Option<TypeKey>,
+  /// What the plan knows of a type beside its definition, which no key names at every position.
+  own: Option<TypeInfo>,
 }
 
 /// The Rust type of a [`Route`], as the output writes it.
@@ -60,6 +63,13 @@ pub(crate) enum Target {
   Type(Type),
   /// A bare path, for a definition with type parameters.
   Path(Path),
+  /// An item of the definition's own module, which each module spells by a path of its own.
+  Beside {
+    def: DefId,
+    name: Ident,
+    /// Whether the definition has type parameters, whose arguments the item takes.
+    generic: bool,
+  },
 }
 
 impl Route {
@@ -108,6 +118,7 @@ impl Route {
           facts::outer_canonical_path(&ty)
         },
         target: Target::Type(ty),
+        own: None,
       });
     };
 
@@ -142,7 +153,20 @@ impl Route {
       key: None,
       path_key: (!open).then(|| facts::canonical_path(&path, arity)),
       target: Target::Path(path),
+      own: None,
     })
+  }
+
+  /// The item `name` in the module of `def`, with what is known of it.
+  pub(crate) fn beside(def: DefId, name: Ident, generic: bool, own: Option<TypeInfo>) -> Self {
+    Self {
+      target: Target::Beside { def, name, generic },
+      open: false,
+      missing: None,
+      key: None,
+      path_key: None,
+      own,
+    }
   }
 
   /// A hook's own type, as the hook wrote it.
@@ -153,6 +177,7 @@ impl Route {
       missing: None,
       key: Some(facts::canonical(ty)),
       path_key: facts::outer_canonical_path(ty),
+      own: None,
     }
   }
 
@@ -162,11 +187,32 @@ impl Route {
     &self.target
   }
 
+  /// Whether a generic definition's type arguments are written after the route.
+  pub(crate) const fn takes_args(&self) -> bool {
+    matches!(
+      self.target,
+      Target::Path(_) | Target::Beside { generic: true, .. }
+    )
+  }
+
+  /// The key that what is known of the type is recorded under.
+  pub(crate) fn fact_key(&self) -> Option<&TypeKey> {
+    self.key.as_ref().or(self.path_key.as_ref())
+  }
+
+  /// Whether both name one type, at every position.
+  pub(crate) fn same_type(&self, other: &Self) -> bool {
+    match self.fact_key() {
+      Some(key) => other.fact_key() == Some(key),
+      None => self.target == other.target,
+    }
+  }
+
   /// The bare path, when the route is a generic definition's.
   pub(crate) const fn path(&self) -> Option<&Path> {
     match &self.target {
       Target::Path(path) => Some(path),
-      Target::Type(_) => None,
+      Target::Type(_) | Target::Beside { .. } => None,
     }
   }
 
@@ -189,10 +235,15 @@ impl Route {
     self.missing
   }
 
-  /// What is recorded about the type: by its whole key, and otherwise by its outer path's.
-  pub(crate) fn info<'f>(&self, facts: &'f Facts) -> Option<&'f TypeInfo> {
+  /// What is known of the type: what the plan says of one beside its definition, and otherwise what is
+  /// recorded, by its whole key, and otherwise by its outer path's.
+  pub(crate) fn info<'f>(&'f self, facts: &'f Facts) -> Option<&'f TypeInfo> {
     let by = |key: &Option<TypeKey>| key.as_ref().and_then(|key| facts.get(key));
-    by(&self.key).or_else(|| by(&self.path_key))
+    self
+      .own
+      .as_ref()
+      .or_else(|| by(&self.key))
+      .or_else(|| by(&self.path_key))
   }
 
   /// The fixed-width primitive the type is, if it is one.
@@ -215,7 +266,7 @@ impl Route {
   /// Whether a bare path holds its arguments inline, as far as the base knows: false for `Vec`,
   /// `Box`, the four std collections and a recorded collection, true for any other.
   pub(crate) fn holds_args(&self, facts: &Facts) -> bool {
-    self.path().is_some()
+    self.takes_args()
       && self
         .path_key
         .as_ref()

@@ -15,7 +15,7 @@ use crate::{
   names::Names,
   rust_type::{FloatWidth, Leaf, Lower, MapKind, SetKind},
   tree::{Heap, Tree},
-  types::route::Target,
+  types::route::{Route, Target},
 };
 
 /// Writes a recipe's Rust type as one module spells it. It is the only speller of a type the base
@@ -78,6 +78,11 @@ impl Render<'_> {
       }
       Leaf::Routed(route) => match route.target() {
         Target::Type(ty) => ty.clone(),
+        Target::Beside { .. } => Type::Path(TypePath {
+          attrs: Vec::new(),
+          qself: None,
+          path: self.routed(route)?,
+        }),
         Target::Path(_) => return None,
       },
       // A path and its arguments, one of whose names is missing.
@@ -118,10 +123,24 @@ impl Render<'_> {
         args.iter().map(Rc::as_ref).collect(),
       ),
       Lower::Leaf(Leaf::ExternGeneric { route, args, .. }) => {
-        (route.path()?.clone(), args.iter().map(Rc::as_ref).collect())
+        (self.routed(route)?, args.iter().map(Rc::as_ref).collect())
       }
       Lower::Leaf(_) => return None,
     })
+  }
+
+  /// The path `route` names, with no arguments; `None` for a whole type.
+  fn routed(&self, route: &Route) -> Option<Path> {
+    match route.target() {
+      Target::Type(_) => None,
+      Target::Path(path) => Some(path.clone()),
+      Target::Beside { def, name, .. } => {
+        let module = self.model.def(*def).module();
+        self
+          .tree
+          .path_in(self.model, self.from, module, name.clone())
+      }
+    }
   }
 }
 

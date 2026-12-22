@@ -30,7 +30,7 @@ use crate::{
   run::generate_run,
   tree::{self, Tree},
   types::{
-    Reprs,
+    Reader, Routes,
     generics::{Generics, emitted_default_flags},
     identity::Identity,
     recursion::Boxes,
@@ -294,8 +294,8 @@ pub(crate) struct Tables {
   rust_attrs: RustAttrs,
   /// Stage 2: the facts recorded about Rust types.
   facts: Facts,
-  /// Pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes.
-  reprs: Reprs,
+  /// What a position that names a definition holds in place of its item.
+  routes: Routes,
   /// Stage 3: what the run decided before the first name.
   outline: Outline,
   /// Stage 4: the Rust names.
@@ -348,9 +348,9 @@ impl Tables {
     &self.boxes
   }
 
-  /// Pre-parsed `@repr(for:)` and `@extern(lang: "rust")` routes.
-  pub(crate) const fn reprs(&self) -> &Reprs {
-    &self.reprs
+  /// What a position that names a definition holds in place of its item.
+  pub(crate) const fn routes(&self) -> &Routes {
+    &self.routes
   }
 
   /// `def`'s disposition.
@@ -614,10 +614,10 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let names = Names::build(cx, &outline, &rust_attrs, self.options);
     // 5. The tree: its tier, and the paths between its items.
     let tree = Tree::build(model, &outline, &names, self.options);
-    // 2. The facts recorded about Rust types (using the tree's tier for std alternatives) and the
-    // pre-parsed schema `@repr(for:)` and scalar `@extern(lang: "rust")` routes.
-    let facts = Facts::builtin(tree.tier());
-    let reprs = Reprs::read(cx, &tree);
+    // 2. The facts recorded about Rust types (using the tree's tier for std alternatives), and what
+    // a position that names a definition holds: the plan's types bring facts of their own.
+    let mut facts = Facts::builtin(tree.tier());
+    let routes = Routes::read(cx, &tree, &outline, self.plan, &mut facts);
     // Before anything walks a type: a type past the ceiling was reported, and no table is built.
     let sizes = Sizes::default();
     if !size::positions_fit(cx, &outline, &sizes) {
@@ -625,12 +625,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       return;
     }
     // 6. Bounded, held-by-value and B-tree-keyed type parameters across generic definitions.
-    let generics = Generics::build(model, &outline, &rust_attrs, &reprs, &facts, &sizes);
+    let generics = Generics::build(model, &outline, &rust_attrs, &routes, &facts, &sizes);
     let members = Members::build(model, &outline, &rust_attrs);
     let mut tables = Box::new(Tables {
       rust_attrs,
       facts,
-      reprs,
+      routes,
       outline,
       names,
       tree,
@@ -707,7 +707,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     let ordered_enums = enumeration::ordered_enums(
       model,
       &tables.outline,
-      &tables.reprs,
+      tables.routes.seen_by(Reader::Program),
       &tables.generics,
       &tables.sizes,
     );

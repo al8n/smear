@@ -577,7 +577,7 @@ impl Default for Derives {
 /// If the text does not parse back: a value built from tokens no source spells, such as a keyword
 /// that `Ident::new` made. Or if it names `gen`, a keyword of Rust 2024 that syn reads as an
 /// identifier, written bare. `what` names the value in the message.
-fn printed<T: Parse + ToTokens + Names>(value: &T, what: &str) -> String {
+pub(crate) fn printed<T: Parse + ToTokens + Names>(value: &T, what: &str) -> String {
   let text = value.to_token_stream().to_string();
   assert!(
     syn::parse_str::<T>(&text).is_ok(),

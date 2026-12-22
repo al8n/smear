@@ -22,7 +22,7 @@ use crate::{
   base::RustAttrs,
   facts::Facts,
   outline::Outline,
-  types::{Reprs, position_repr, render::Render, size::Sizes},
+  types::{Reader, Routes, Seen, position_repr, render::Render, size::Sizes},
   walk::{Disposition, Kind},
 };
 
@@ -91,7 +91,7 @@ impl Generics {
     model: &Model,
     outline: &Outline,
     rust_attrs: &RustAttrs,
-    reprs: &Reprs,
+    routes: &Routes,
     facts: &Facts,
     sizes: &Sizes,
   ) -> Self {
@@ -132,12 +132,13 @@ impl Generics {
       })
       .collect();
     let is_written = mask(model, &written);
+    let run = routes.seen_by(Reader::Run);
 
     Self {
-      bounded: bounded(model, rust_attrs, reprs, &written, &is_written),
-      held_by_value: held_by_value(model, reprs, facts, &written, &is_written),
-      btree_keyed: btree_keyed(model, reprs, sizes, &program),
-      asks_null: asks_null(model, rust_attrs, reprs, &written, &is_written),
+      bounded: bounded(model, rust_attrs, run, &written, &is_written),
+      held_by_value: held_by_value(model, run, facts, &written, &is_written),
+      btree_keyed: btree_keyed(model, routes.seen_by(Reader::Program), sizes, &program),
+      asks_null: asks_null(model, rust_attrs, run, &written, &is_written),
     }
   }
 
@@ -183,7 +184,7 @@ impl Generics {
 fn bounded(
   model: &Model,
   rust_attrs: &RustAttrs,
-  reprs: &Reprs,
+  routes: Seen<'_>,
   written: &[Node<'_>],
   is_written: &[bool],
 ) -> BTreeMap<DefId, Vec<u32>> {
@@ -200,7 +201,7 @@ fn bounded(
     for (ty, forced) in members.chain(defaults) {
       seed_bounded(
         model,
-        reprs,
+        routes,
         is_written,
         node.def,
         ty,
@@ -223,7 +224,7 @@ fn bounded(
 /// 2. The parameters held by value, in O(V + E) via a waiter queue (design §5.3).
 fn held_by_value(
   model: &Model,
-  reprs: &Reprs,
+  routes: Seen<'_>,
   facts: &Facts,
   nodes: &[Node<'_>],
   is_node: &[bool],
@@ -253,13 +254,13 @@ fn held_by_value(
       }
       TyKind::Named(named) => {
         let target = named.def();
-        if reprs.is_routed(target) {
-          if reprs.holds_args_by_value(model, facts, target) {
+        if routes.is_routed(target) {
+          if routes.holds_args_by_value(model, facts, target) {
             walk.extend(named.args().iter().map(|&arg| (owner, arg)));
           }
           continue;
         }
-        if reprs.is_builtin_collection(target) || !is_node[target.get() as usize] {
+        if routes.is_builtin_collection(target) || !is_node[target.get() as usize] {
           continue;
         }
         for (idx, &arg) in named.args().iter().enumerate() {
@@ -285,7 +286,7 @@ fn held_by_value(
 /// past the ceiling is passed over.
 fn btree_keyed(
   model: &Model,
-  reprs: &Reprs,
+  routes: Seen<'_>,
   sizes: &Sizes,
   nodes: &[Node<'_>],
 ) -> BTreeSet<(DefId, u32)> {
@@ -300,7 +301,7 @@ fn btree_keyed(
       if sizes.fits(model, ty) {
         seed_btree_keyed(
           model,
-          reprs,
+          routes,
           &is_node,
           node.def,
           ty,
@@ -321,7 +322,7 @@ fn btree_keyed(
 fn asks_null(
   model: &Model,
   rust_attrs: &RustAttrs,
-  reprs: &Reprs,
+  routes: Seen<'_>,
   nodes: &[Node<'_>],
   is_node: &[bool],
 ) -> BTreeMap<(DefId, u32), MemberId> {
@@ -365,8 +366,8 @@ fn asks_null(
         TyKind::List(element) => stack.push(element),
         TyKind::Named(named) => {
           let target = named.def();
-          if reprs.is_routed(target) {
-            if reprs.is_generic_routed(target) {
+          if routes.is_routed(target) {
+            if routes.is_generic_routed(target) {
               stack.extend(named.args().iter().copied());
             }
             continue;
@@ -420,7 +421,7 @@ fn propagate_param_facts(
 }
 
 /// Seeds direct Rule 1 `bounded` facts and records Rule 2 reverse-dependency edges in one pass
-/// (design §5.4). Replaced generic definitions (`reprs.is_routed`) never pass their own schema
+/// (design §5.4). Replaced generic definitions (`routes.is_routed`) never pass their own schema
 /// bounds to callers; their mapped type arguments are still traversed.
 #[allow(
   clippy::too_many_arguments,
@@ -428,7 +429,7 @@ fn propagate_param_facts(
 )]
 fn seed_bounded(
   model: &Model,
-  reprs: &Reprs,
+  routes: Seen<'_>,
   is_node: &[bool],
   owner: DefId,
   root_ty: TyId,
@@ -454,8 +455,8 @@ fn seed_bounded(
       TyKind::List(elem) => stack.push((elem, false)),
       TyKind::Named(named) => {
         let target = named.def();
-        if reprs.is_routed(target) {
-          if reprs.is_generic_routed(target) {
+        if routes.is_routed(target) {
+          if routes.is_generic_routed(target) {
             for &arg_ty_id in named.args() {
               stack.push((arg_ty_id, false));
             }
@@ -485,15 +486,15 @@ fn seed_bounded(
 }
 
 /// Seeds direct B-tree key facts and records reverse-dependency edges in one pass (design §7.4,
-/// CG6). Replaced generic definitions (`reprs.is_routed`) are judged by their effective storage
-/// (`reprs.is_btree`), never by their replaced schema body.
+/// CG6). Replaced generic definitions (`routes.is_routed`) are judged by their effective storage
+/// (`routes.is_btree`), never by their replaced schema body.
 #[allow(
   clippy::too_many_arguments,
   reason = "single-pass worklist seeder passes the read-only model/tables alongside three outputs"
 )]
 fn seed_btree_keyed(
   model: &Model,
-  reprs: &Reprs,
+  routes: Seen<'_>,
   is_node: &[bool],
   owner: DefId,
   root_ty: TyId,
@@ -509,9 +510,9 @@ fn seed_btree_keyed(
       TyKind::List(elem) => stack.push(elem),
       TyKind::Named(named) => {
         let target = named.def();
-        if reprs.is_routed(target) {
-          if reprs.is_generic_routed(target) {
-            if reprs.is_btree(target)
+        if routes.is_routed(target) {
+          if routes.is_generic_routed(target) {
+            if routes.is_btree(target)
               && let Some(&first_arg) = named.args().first()
               && let TyKind::Param(param) = model.ty(first_arg).kind()
               && param.def() == owner
@@ -527,7 +528,7 @@ fn seed_btree_keyed(
           }
           continue;
         }
-        if reprs.is_btree(target)
+        if routes.is_btree(target)
           && let Some(&first_arg) = named.args().first()
           && let TyKind::Param(param) = model.ty(first_arg).kind()
           && param.def() == owner

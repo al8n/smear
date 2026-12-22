@@ -3,10 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Member, MemberId, MemberKind, Model};
+use smear_compiler::graphqlx::{
+  Cx, Def, DefId, Diagnostic, Member, MemberId, MemberKind, Model, PackageKind,
+};
 
 use crate::{
-  DiagnosticKind, Plan, tree,
+  DiagnosticKind, Plan,
+  held::Spelling,
+  tree,
   walk::{Disposition, LeftOut},
 };
 
@@ -91,12 +95,25 @@ impl Outline {
       }
     }
 
-    Self {
+    let outline = Self {
       run,
       program,
       schema,
       kept,
+    };
+    for (&id, held) in plan.into_iter().flat_map(Plan::held) {
+      let def = model.def(id);
+      if matches!(held.spelling(), Spelling::Beside(_)) && !outline.has_module(model, def) {
+        cx.report(no_module(def));
+      }
     }
+    outline
+  }
+
+  /// Whether this tree has a module for the module `def` stands in: smear's own packages have none.
+  pub(crate) fn has_module(&self, model: &Model, def: Def<'_>) -> bool {
+    let package = model.module(def.module()).package();
+    model.package(package).kind() != PackageKind::BuiltIn
   }
 
   /// `def`'s disposition in this run.
@@ -144,6 +161,19 @@ pub(crate) fn foreign_plan(model: &Model) -> Diagnostic {
   .message("this run's plan was made from another analysis, whose ids mean nothing here")
   .help("analyze once, and give every run that analysis")
   .build()
+}
+
+/// The report of a plan that holds `def` beside its item, in a module this tree does not have.
+fn no_module(def: Def<'_>) -> Diagnostic {
+  let kind = DiagnosticKind::ModelError;
+  let name = def.name();
+  Diagnostic::builder(kind.code(), def.location())
+    .severity(kind.severity())
+    .message(format!(
+      "this run's plan holds `{name}` as a type beside it, and this tree has no module for `{name}`"
+    ))
+    .help("hold it as a type with a path of its own, with `HeldType::new`")
+    .build()
 }
 
 /// The report of a plan that leaves `member` out, which a request or a value may name.

@@ -128,8 +128,21 @@ impl Tree {
   /// module path, even into `from` itself. `None` when `def` has no Rust item, or a name on the way
   /// cannot be written.
   pub(crate) fn path_to(&self, model: &Model, from: Option<ModuleId>, def: DefId) -> Option<Path> {
-    let mut down = vec![self.items.get(&def)?.clone()];
-    let mut module = Some(model.def(def).module());
+    let name = self.items.get(&def)?.clone();
+    self.path_in(model, from, model.def(def).module(), name)
+  }
+
+  /// The path from the module `from` to the item `name` of `module`, as [`path_to`](Self::path_to)
+  /// spells one, whether or not the module holds it.
+  pub(crate) fn path_in(
+    &self,
+    model: &Model,
+    from: Option<ModuleId>,
+    module: ModuleId,
+    name: Ident,
+  ) -> Option<Path> {
+    let mut down = vec![name];
+    let mut module = Some(module);
     while let Some(at) = module {
       down.push(self.module_name(at)?.clone());
       module = model.module(at).parent();

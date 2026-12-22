@@ -1,14 +1,16 @@
 use quote::ToTokens;
 use smear_compiler::graphqlx::{
-  DefId, IntegerProvider, Layout, Limits, MemberId, Model, Namespace, Options, Package, SourceFile,
-  Tier, analyze as analyze_packages, schema,
+  Analysis, DefId, IntegerProvider, Layout, Limits, MemberId, Model, Namespace, Options, Package,
+  SourceFile, Tier, analyze as analyze_packages, schema,
 };
 use syn::{ImplItem, Item, Type, parse_quote};
-use tokora::diagnostic::Diagnose;
+use tokora::diagnostic::{Diagnose, Location};
+use vitrina_codegen::ViewSpec;
 
 use crate::{
-  CodegenOptions, DiagnosticKind, GenCx, Generator, Position, RustType, Shape,
-  test_support::{analyze, analyze_with_base, begin, generate, generate_with},
+  Base, CodegenOptions, DiagnosticKind, GenCx, Generator, HeldType, Output, Plan, Position, Role,
+  RustType, Shape, TypeInfo,
+  test_support::{analyze, analyze_with_base, begin, begin_run, generate, generate_with, run_with},
 };
 
 fn waive_query_root() -> CodegenOptions {
@@ -653,4 +655,237 @@ fn a_presence_stands_outside_everything_but_null() {
     &[0],
     "`T` is read as `T!`"
   );
+}
+
+/// The run of the base over `text` whose plan holds each definition of `app` that `held` names as
+/// the type beside it, with the analysis.
+fn run_holding(text: &str, held: Vec<(&str, HeldType)>) -> (Analysis, Output) {
+  let analysis = analyze(&[("schema.graphqlx", text)]);
+  let mut plan = Plan::new(&analysis);
+  for (name, ty) in held {
+    plan.hold_as(def_id(analysis.model(), name), ty);
+  }
+  let output = run_with(&Base::new(waive_query_root()), plan, &analysis);
+  (analysis, output)
+}
+
+/// The code and the place of each of `output`'s reports, and whether it has a label.
+fn placed(output: &Output) -> Vec<(DiagnosticKind, Location, bool)> {
+  output
+    .diagnostics()
+    .iter()
+    .map(|report| {
+      let kind = DiagnosticKind::ALL
+        .iter()
+        .copied()
+        .find(|kind| kind.code() == report.code())
+        .expect("a code of the family");
+      (
+        kind,
+        report.primary(),
+        report.labels().iter().next().is_some(),
+      )
+    })
+    .collect()
+}
+
+#[test]
+fn a_position_holds_what_the_first_of_these_says() {
+  let analysis = analyze(&[(
+    "schema.graphqlx",
+    "type Author { id: ID! }\n\
+     type Pair<T> { x: T }\n\
+     scalar Stamp @extern(lang: \"rust\", type: \"crate::Stamp\")\n\
+     type Post {\n\
+       a: Author!\n\
+       b: Author\n\
+       c: [Author!]!\n\
+       d: Pair<Author>\n\
+       e: Author! @repr(lang: \"rust\", type: \"crate::Own\")\n\
+       s: Stamp!\n\
+     }\n\
+     mod m { type Inner { f: ^::app::Author! } }\n",
+  )]);
+  let model = analysis.model();
+  let rows: [(&str, &str, Type); 7] = [
+    ("^::app::Post", "a", parse_quote!(super::app::AuthorRef)),
+    (
+      "^::app::Post",
+      "b",
+      parse_quote!(::core::option::Option<super::app::AuthorRef>),
+    ),
+    (
+      "^::app::Post",
+      "c",
+      parse_quote!(::std::vec::Vec<super::app::AuthorRef>),
+    ),
+    (
+      "^::app::Post",
+      "d",
+      parse_quote!(
+        ::core::option::Option<super::app::Pair<::core::option::Option<super::app::AuthorRef>>>
+      ),
+    ),
+    ("^::app::Post", "e", parse_quote!(crate::Own)),
+    ("^::app::Post", "s", parse_quote!(::t::Time)),
+    (
+      "^::app::m::Inner",
+      "f",
+      parse_quote!(super::super::app::AuthorRef),
+    ),
+  ];
+  for skipped in [false, true] {
+    let author = def_id(model, "^::app::Author");
+    let mut plan = Plan::new(&analysis);
+    plan
+      .hold_as(author, HeldType::beside(parse_quote!(AuthorRef)))
+      .hold_as(
+        def_id(model, "^::app::Stamp"),
+        HeldType::new(parse_quote!(::t::Time)),
+      );
+    if skipped {
+      plan.skip(author);
+    }
+    let (tables, reported) = begin_run(&analysis, &waive_query_root(), &plan);
+    assert!(reported.is_empty(), "{reported:#?}");
+    for (owner, name, expected) in &rows {
+      assert_field_ty(&tables, model, owner, name, expected.clone());
+    }
+  }
+}
+
+#[test]
+fn the_schema_and_the_plan_may_not_map_a_definition_to_two_types() {
+  let text = "schema @repr(for: Author, lang: \"rust\", type: \"crate::Id\") { query: Query }\n\
+              type Author { id: ID! }\n\
+              type Query { a: Author }\n";
+  let (_, output) = run_holding(
+    text,
+    vec![("^::app::Author", HeldType::beside(parse_quote!(AuthorRef)))],
+  );
+  assert!(output.file().is_none());
+  let [(kind, at, _)] = placed(&output)[..] else {
+    panic!("not one report: {:#?}", output.diagnostics());
+  };
+  assert_eq!(kind, DiagnosticKind::ModelError);
+  assert_eq!(
+    at.span().map(|span| span.start()),
+    text.find("type: \"crate::Id\"")
+  );
+
+  let (_, output) = run_holding(
+    text,
+    vec![("^::app::Author", HeldType::new(parse_quote!(crate::Id)))],
+  );
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+}
+
+#[test]
+fn a_type_that_cannot_be_held_is_refused() {
+  let text = "type Author { id: ID! }\ntype Post { author: Author  name: String }\n";
+  for (name, held, expected) in [
+    (
+      "^::app::Author",
+      HeldType::new(parse_quote!(Option<u8>)),
+      DiagnosticKind::InvalidRustType,
+    ),
+    (
+      "^::alloc::string",
+      HeldType::beside(parse_quote!(Text)),
+      DiagnosticKind::ModelError,
+    ),
+  ] {
+    let (analysis, output) = run_holding(text, vec![(name, held)]);
+    let model = analysis.model();
+    assert_eq!(
+      placed(&output),
+      [(expected, model.def(def_id(model, name)).location(), false)],
+      "{:#?}",
+      output.diagnostics()
+    );
+  }
+}
+
+#[test]
+fn what_the_plan_knows_of_a_type_follows_it() {
+  let text = "type Author { id: ID! }\ntype Tag { id: ID! }\ntype Post { a: Author!  t: Tag! }\n";
+  let copy = || TypeInfo::new().with_copy(true);
+  let time = || HeldType::new(parse_quote!(::t::Time));
+  let beside = || HeldType::beside(parse_quote!(AuthorRef));
+
+  for (held, copied) in [
+    (beside(), false),
+    (beside().with_info(copy()), true),
+    (time(), false),
+    (time().with_info(copy()), true),
+  ] {
+    let analysis = analyze(&[("schema.graphqlx", text)]);
+    let model = analysis.model();
+    let mut plan = Plan::new(&analysis);
+    plan.hold_as(def_id(model, "^::app::Author"), held);
+    let (tables, reported) = begin_run(&analysis, &waive_query_root(), &plan);
+    assert!(reported.is_empty(), "{reported:#?}");
+    let ty = tables
+      .field_type(field_id(model, "^::app::Post", "a"))
+      .expect("a type");
+    assert_eq!(ty.is_copy(), copied);
+    assert_eq!(
+      matches!(ty.view(Role::Get).spec(), ViewSpec::ByCopy),
+      copied
+    );
+  }
+
+  let (analysis, output) = run_holding(
+    text,
+    vec![
+      ("^::app::Author", time().with_info(copy())),
+      ("^::app::Tag", time().with_info(TypeInfo::new())),
+    ],
+  );
+  let model = analysis.model();
+  let at = |name: &str| model.def(def_id(model, name)).location();
+  assert_eq!(
+    placed(&output),
+    [(DiagnosticKind::FactConflict, at("^::app::Tag"), true)]
+  );
+
+  let (analysis, output) = run_holding(
+    text,
+    vec![(
+      "^::app::Author",
+      HeldType::new(parse_quote!(String)).with_info(copy()),
+    )],
+  );
+  let model = analysis.model();
+  assert_eq!(
+    placed(&output),
+    [(
+      DiagnosticKind::FactConflict,
+      model.def(def_id(model, "^::app::Author")).location(),
+      false
+    )]
+  );
+}
+
+#[test]
+fn a_held_type_takes_no_literal_and_closes_no_cycle() {
+  let held = || vec![("^::app::Key", HeldType::beside(parse_quote!(KeyRef)))];
+  let text = "input Key { id: Int }\ninput Filter { key: Key = { id: 1 } }\n";
+  let (_, output) = run_holding(text, held());
+  let [(kind, at, _)] = placed(&output)[..] else {
+    panic!("not one report: {:#?}", output.diagnostics());
+  };
+  assert_eq!(kind, DiagnosticKind::UnloweredValue);
+  assert_eq!(at.span().map(|span| span.start()), text.find("{ id: 1 }"));
+
+  let (_, output) = run_holding(
+    "input Key { id: Int }\ninput Filter { key: Key = null }\n",
+    held(),
+  );
+  assert!(output.file().is_some(), "{:#?}", output.diagnostics());
+
+  let cycle = "type Key { post: Post! }\ntype Post { key: Key! }\n";
+  let (_, output) = run_holding(cycle, held());
+  let file = output.file().expect("a file");
+  assert!(!file.contains("Box<"), "{file}");
 }

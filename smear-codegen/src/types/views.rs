@@ -144,8 +144,8 @@ fn deref_view(render: &Render<'_>, facts: &Facts, ty: &Type, lower: &Lower) -> O
   }
 }
 
-/// What is recorded about the type `ty` of `leaf`, when a route chose it.
-fn leaf_info<'f>(facts: &'f Facts, ty: &Type, leaf: &Leaf) -> Option<&'f TypeInfo> {
+/// What is known of the type `ty` of `leaf`, when a route chose it.
+fn leaf_info<'f>(facts: &'f Facts, ty: &Type, leaf: &'f Leaf) -> Option<&'f TypeInfo> {
   match leaf {
     // An open generic carrying a type parameter (e.g. `Holder<u8>` passing param `u8` to `Vec`)
     // must never match a concrete fact entry such as `Vec<primitive::u8>`.

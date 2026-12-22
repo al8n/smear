@@ -41,7 +41,52 @@ pub struct TypeInfo {
   field_attrs: Vec<Attribute>,
 }
 
+impl Default for TypeInfo {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 impl TypeInfo {
+  /// A type that views as `&T`, and is neither `Copy` nor `Default`.
+  pub const fn new() -> Self {
+    Self {
+      view: None,
+      view_const: false,
+      view_derefs: false,
+      copy: false,
+      default: false,
+      literal: None,
+      literal_const: false,
+      collection: None,
+      field_attrs: Vec::new(),
+    }
+  }
+
+  /// The same facts, of a type that is `Copy` or not.
+  #[must_use]
+  pub const fn with_copy(mut self, copy: bool) -> Self {
+    self.copy = copy;
+    self
+  }
+
+  /// The same facts, of a type that implements `Default` or not.
+  #[must_use]
+  pub const fn with_default(mut self, default: bool) -> Self {
+    self.default = default;
+    self
+  }
+
+  /// The same facts, of a type that views as `view` says, whose function is a `const fn` when
+  /// `is_const` is.
+  #[must_use]
+  pub fn with_view(mut self, view: PinnedView, is_const: bool) -> Self {
+    self.view = Some(view);
+    self.view_const = is_const;
+    self
+  }
+
   /// The type's recorded view, the view type with the function that makes it from the type, or
   /// `None` when it views as `&T`.
   #[inline]
@@ -102,17 +147,7 @@ impl TypeInfo {
 
   /// A `Copy` type with the given `Default` fact and no pinned view.
   fn copy_type(default: bool) -> Self {
-    Self {
-      view: None,
-      view_const: false,
-      view_derefs: false,
-      copy: true,
-      default,
-      literal: None,
-      literal_const: false,
-      collection: None,
-      field_attrs: Vec::new(),
-    }
+    Self::new().with_copy(true).with_default(default)
   }
 }
 
@@ -741,6 +776,11 @@ impl Facts {
   /// Looks up a fact directly by canonical [`TypeKey`].
   pub(crate) fn get(&self, key: &TypeKey) -> Option<&TypeInfo> {
     self.entries.get(key)
+  }
+
+  /// Records `info` for the type `key`.
+  pub(crate) fn insert(&mut self, key: TypeKey, info: TypeInfo) {
+    self.entries.insert(key, info);
   }
 
   /// Looks up what is recorded about `ty`: first by its exact canonical key, then by its outer
