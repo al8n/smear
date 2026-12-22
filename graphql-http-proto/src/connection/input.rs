@@ -196,7 +196,7 @@ impl InputBuffer {
     self.buf.resize(next, 0);
   }
 
-  #[cfg(test)]
+  #[cfg(all(test, feature = "std"))]
   pub(crate) fn capacity(&self) -> usize {
     self.buf.capacity()
   }
