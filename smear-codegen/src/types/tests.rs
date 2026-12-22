@@ -700,7 +700,7 @@ fn a_position_holds_what_the_first_of_these_says() {
        e: Author! @repr(lang: \"rust\", type: \"crate::Own\")\n\
        s: Stamp!\n\
      }\n\
-     mod m { type Inner { f: ^::app::Author! } }\n",
+     mod m { type Inner { f: ~::Author! } }\n",
   )]);
   let model = analysis.model();
   let rows: [(&str, &str, Type); 7] = [
