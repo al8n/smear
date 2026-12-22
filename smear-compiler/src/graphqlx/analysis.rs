@@ -573,9 +573,9 @@ impl Analysis {
 ///   `empty-input-fields`, at its name. A field whose type's base, under its lists, is an input
 ///   object, or a union with one among its flattened members, under lists and collections, is
 ///   `field-type-not-output-type`, and an argument, an input field or a directive's argument whose
-///   base is an object, an interface or a union is `argument-type-not-input-type`,
-///   `input-field-type-not-input-type` or `directive-argument-type-not-input-type`, at the base: a
-///   union of input types too, since no value is a union's yet. A base that is a collection is
+///   base is an object, an interface or a union with one of them among its flattened members, under
+///   lists and collections, is `argument-type-not-input-type`, `input-field-type-not-input-type` or
+///   `directive-argument-type-not-input-type`, at the base. A base that is a collection is
 ///   judged by its complete type's arguments, through the collections and lists they hold, and one
 ///   that is a union by those a value of it holds, and the same code is at the deepest occurrence
 ///   that writes the way to the one of the wrong kind, with a label at the default that fills a

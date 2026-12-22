@@ -88,8 +88,7 @@
 //!   written;
 //! - a union when each of its flattened members does, whatever its arguments, and each argument a
 //!   value of it holds: what `UnionFacts` answers of the union, and then its arguments, in order.
-//!   One that contains itself is never flattened, and does not fail for a member. No union fits an
-//!   input position yet, whatever its members, but to who asks what a member is;
+//!   One that contains itself is never flattened, and does not fail for a member;
 //! - any other type by its definition's kind: an input object is no output type, an object and an
 //!   interface are no input types, and a scalar that is no collection, an enum and a
 //!   directive are of every class, whatever their arguments.
@@ -1351,11 +1350,6 @@ pub(crate) struct Fits {
   /// Each written occurrence and class answered, with where under it what does not fit lies;
   /// `None` when it fits.
   answered: BTreeMap<(TypeExprId, Class), Option<Misfit>>,
-  /// Whether a union of input types stands in an input position. A value of a union has no meaning
-  /// yet, so no position that takes one takes a union: `false`, but where what is asked is what a
-  /// member of a union is, and not where the union stands. It is set before the first type is
-  /// asked about, and never after: an answer is kept by its type and class alone.
-  unions_take_values: bool,
   /// The types still to judge, each with whether its children were pushed above it.
   stack: Vec<Visit>,
   /// The occurrences whose answers wait for their child's, outermost first, each with what the step
@@ -1382,15 +1376,6 @@ struct Waiting {
 }
 
 impl Fits {
-  /// One that asks what the members of a union are: a union of input types is an input type to it,
-  /// though no input position takes one yet.
-  pub(crate) fn of_members() -> Self {
-    Self {
-      unions_take_values: true,
-      ..Self::default()
-    }
-  }
-
   /// Whether `ty`, of `model`, fits `class`.
   pub(crate) fn fits(&mut self, model: &Model, ty: TyId, class: Class) -> bool {
     self.way(model, ty, class).is_none()
@@ -1603,7 +1588,7 @@ impl Fits {
         }
         TyKind::Named(NamedTy { def, args }) if model.def(def).kind() == DefKind::Union => {
           let facts = model.unions();
-          let way = if facts.cycle(def).is_some() {
+          if facts.cycle(def).is_some() {
             // It is never flattened, and is refused where it closes its cycle.
             None
           } else if facts.refuses(def).refuses(class) {
@@ -1637,9 +1622,7 @@ impl Fits {
                   through: Through::Union,
                 })
               })
-          };
-          let taken = class == Class::Output || self.unions_take_values;
-          way.or_else(|| (!taken).then(|| itself(def)))
+          }
         }
         TyKind::Named(NamedTy { def, .. }) => leaf(def, model.def(def).kind(), class),
         TyKind::Param(_) | TyKind::Unresolved => None,

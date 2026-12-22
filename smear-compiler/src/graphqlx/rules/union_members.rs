@@ -128,7 +128,7 @@ impl Visitor for UnionMembers {
     } else {
       Positions::default()
     };
-    self.fits = Fits::of_members();
+    self.fits = Fits::default();
     self.verdicts = BTreeMap::new();
     self.derived = Derived::default();
   }

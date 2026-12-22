@@ -321,8 +321,8 @@ pub enum DiagnosticKind {
   /// A type alias used where an alias may not stand: as the target of an `extend` item. Reported
   /// at the target, with a help naming the definition the alias expands to.
   AliasMisuse,
-  /// A constant's declared type is not an input type: under its lists, it names an object, an
-  /// interface or a union, or a collection holding one. Reported at the type occurrence that names
+  /// A constant's declared type is not an input type: under its lists, it names an object or an
+  /// interface, or a collection or a union holding one. Reported at the type occurrence that names
   /// the non-input type.
   ConstantTypeNotInputType,
   /// A union with a member that is non-null. A union's member is a type of any kind, and nullable:
@@ -830,18 +830,18 @@ pub mod schema {
   pub const FIELD_TYPE_NOT_OUTPUT_TYPE: Code =
     Code::new("smear::schema::field-type-not-output-type");
 
-  /// A field's argument's type, under its lists, is an object, an interface or a union:
-  /// the schema builder's `ArgumentTypeNotInputType`.
+  /// A field's argument's type, under its lists, is an object, an interface or a union that holds
+  /// one: the schema builder's `ArgumentTypeNotInputType`.
   pub const ARGUMENT_TYPE_NOT_INPUT_TYPE: Code =
     Code::new("smear::schema::argument-type-not-input-type");
 
-  /// An input field's type, under its lists, is an object, an interface or a union:
+  /// An input field's type, under its lists, is an object, an interface or a union that holds one:
   /// the schema builder's `InputFieldTypeNotInputType`.
   pub const INPUT_FIELD_TYPE_NOT_INPUT_TYPE: Code =
     Code::new("smear::schema::input-field-type-not-input-type");
 
   /// A directive definition's argument's type, under its lists, is an object, an interface or a
-  /// union: the schema builder's `DirectiveArgumentTypeNotInputType`.
+  /// union that holds one: the schema builder's `DirectiveArgumentTypeNotInputType`.
   pub const DIRECTIVE_ARGUMENT_TYPE_NOT_INPUT_TYPE: Code =
     Code::new("smear::schema::directive-argument-type-not-input-type");
 

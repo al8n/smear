@@ -3,8 +3,8 @@
 //! one more position, an input type.
 //!
 //! GraphQL refuses a field whose type is an input object, and an argument, a directive's argument
-//! or an input field whose type is an object, an interface or a union: a field's type is an output
-//! type and the others' an input type. What is judged is the base of the member's type, the named
+//! or an input field whose type is an object or an interface: a field's type is an output type and
+//! the others' an input type. What is judged is the base of the member's type, the named
 //! type under its lists and its `!`. It is reported there, at the named type and not at the list
 //! around it, under the code the same rule has in GraphQL: the schema builder's
 //! `field-type-not-output-type`, `argument-type-not-input-type`,
@@ -16,8 +16,8 @@
 //! stand where it stands and are judged here, its complete type's, through every collection and
 //! list it holds: `HashMap<string, User>` is no input type. A union stands where each of its
 //! flattened members does, and each of its arguments a value of it holds: a union with an input
-//! object among its members is no output type, and no union is an input type yet, whatever its
-//! members. One of a kind the position does not take is reported at the deepest occurrence that
+//! object among its members is no output type, and one with an object or an interface among them no
+//! input type. One of a kind the position does not take is reported at the deepest occurrence that
 //! writes the way to it; one in a slot the occurrence leaves to its default, at the occurrence,
 //! with a label at the default. A type parameter is a type of every position, and so is a path that
 //! names nothing, which name resolution refused. A marker is an interface: one as an argument's
