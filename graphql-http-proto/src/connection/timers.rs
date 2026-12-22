@@ -7,10 +7,27 @@ use crate::{
   time::{Instant, Now},
 };
 
-/// Named deadlines owned by the connection state machine.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[allow(dead_code, reason = "armed and handled by Connection in PR 8b–12")]
-pub(crate) enum Timer {
+/// Declares [`Timer`] and its list of variants together, so that no timer can be left out of the
+/// walks over `Timer::ALL`.
+macro_rules! timers {
+  ($($timer:ident),+ $(,)?) => {
+    /// Named deadlines owned by the connection state machine, declared in firing order.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    #[allow(dead_code, reason = "armed and handled by Connection in PR 8b–12")]
+    pub(crate) enum Timer {
+      $($timer),+
+    }
+
+    #[allow(dead_code, reason = "used by Timers, owned by Connection in PR 8b")]
+    impl Timer {
+      const COUNT: usize = [$(Self::$timer),+].len();
+
+      const ALL: [Self; Self::COUNT] = [$(Self::$timer),+];
+    }
+  };
+}
+
+timers! {
   Header,
   Idle,
   BodyIdle,
@@ -24,27 +41,6 @@ pub(crate) enum Timer {
   Expiry,
   Drain,
   ShutdownGrace,
-}
-
-#[allow(dead_code, reason = "used by Timers, owned by Connection in PR 8b")]
-impl Timer {
-  const COUNT: usize = 13;
-
-  const ALL: [Self; Self::COUNT] = [
-    Self::Header,
-    Self::Idle,
-    Self::BodyIdle,
-    Self::RequestRate,
-    Self::WriteStall,
-    Self::ResponseRate,
-    Self::Linger,
-    Self::Init,
-    Self::SseKeepalive,
-    Self::UploadWaitSpool,
-    Self::Expiry,
-    Self::Drain,
-    Self::ShutdownGrace,
-  ];
 }
 
 /// Fixed-capacity set of due timers yielded by [`Timers::fire_due`] in deterministic order.
