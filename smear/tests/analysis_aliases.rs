@@ -1817,6 +1817,39 @@ fn a_generic_definitions_values_are_checked_where_an_alias_makes_the_type() {
       "type R = Bad<bool>\ntype Query { f(x: R): i32 g(x: R!): i32 }\n",
       &["Bad<bool>"],
     ),
+    // However many of its own arguments the occurrence that writes it leaves to a default.
+    (
+      "input Cell<T> { c: T }\n\
+       input Part<A, B = i32> { n: A = 1 }\n\
+       type Out<X> = Cell<X>\n\
+       type Query { f(x: Out<Part<bool>>): i32 }\n",
+      &["Part<bool>"],
+    ),
+    (
+      "input Pair<A, B> { a: A b: B }\n\
+       input Part<A, B = i32> { n: A = 1 }\n\
+       type With<T> = Pair<T, Part<bool>>\n\
+       type Query { f(x: With<i32>): i32 g(x: With<i32>): i32 }\n",
+      &["Part<bool>"],
+    ),
+    // Another occurrence of an alias makes it, or makes what derives it, and reports it alone.
+    (
+      "input Cell<T> { c: T }\n\
+       input Wrap<T> { w: T }\n\
+       type Out<X> = Cell<X>\n\
+       type Mk<T> = Wrap<Bad<T>>\n\
+       type Query { f(x: Out<Mk<bool>>): i32 }\n",
+      &["Mk<bool>"],
+    ),
+    (
+      "input Cell<T> { c: T }\n\
+       input Wrap<T> { w: T }\n\
+       input Hold<T> { b: Bad<T> }\n\
+       type Out<X> = Cell<X>\n\
+       type Mk<T> = Wrap<Hold<T>>\n\
+       type Query { f(x: Out<Mk<bool>>): i32 }\n",
+      &["Mk<bool>"],
+    ),
     // The occurrence makes it, or makes what derives it.
     (
       "input Pair<A, B> { a: A b: B }\n\
@@ -1955,6 +1988,14 @@ fn implementations_are_checked_where_an_alias_makes_the_type() {
       "Swap<Either<User, User>, User>",
       "Pair<User, Either<User, User>>",
       "Either<User, User>",
+      member,
+    ),
+    (
+      "type User { id: ID }\nunion Either<A, B = A> = A | B\n",
+      "type Swap<A, B> = Pair<B, A>",
+      "Swap<Either<User>, User>",
+      "Pair<User, Either<User>>",
+      "Either<User>",
       member,
     ),
   ] {

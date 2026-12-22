@@ -127,9 +127,10 @@
 //! The phases that judge an instantiation with state of their own, coercion and the implementation
 //! check, ask by the same rule, through [`Expansions`]. They judge an instantiation, and not the
 //! definition that writes an open one, so nothing silences a use. And they judge what a default
-//! fills at a closed occurrence alone, and not where the definition grows. So a slot a default
-//! fills is never taken as judged elsewhere, at any depth: a named occurrence has its type as its
-//! own only when it writes every argument, and what such a type holds is looked under all the same.
+//! fills at a closed occurrence alone, and not where the definition grows, so a named occurrence
+//! can leave what its type holds to nobody. Its type is judged there, however many arguments it
+//! writes, and what that holds is looked under at the use all the same. A type another occurrence
+//! of an alias makes is left whole to that one, which looks under it by this rule.
 //!
 //! # What it costs
 //!
@@ -159,14 +160,15 @@
 //! typed, which `Limits::max_substitutions` paid for when the instantiation phase filled them, and
 //! for each occurrence of an alias the one answer kept for its type. Who writes an alias's
 //! outermost type is found once for each alias, whatever the counts of arguments its uses write.
-//! The types occurrences have are one pass over the type occurrences, and one sort, which compares
-//! each distinct type by what it holds. Whether a definition's defaults are refused is found once
-//! for the walk, at the first of its fills judged, and kept as the greatest index of a refused
-//! default, which every later fill compares its count of written arguments with; whether the type
-//! an alias's definition writes is refused is kept by that type. Each type of their trees is
-//! expanded once with nothing passed over: linear in the distinct types they hold. A phase lists
-//! what the occurrences of aliases make once, and walks it again for each of its checks only once
-//! something they make has failed. Nothing recurses, and every table is keyed by the model's ids.
+//! The types occurrences have are one pass over the type occurrences, and one sort of each of two
+//! lists, which compares each distinct type by what it holds. Whether a definition's defaults are
+//! refused is found once for the walk, at the first of its fills judged, and kept as the greatest
+//! index of a refused default, which every later fill compares its count of written arguments with;
+//! whether the type an alias's definition writes is refused is kept by that type. Each type of
+//! their trees is expanded once with nothing passed over: linear in the distinct types they hold. A
+//! phase lists what the occurrences of aliases make once, and walks it again for each of its checks
+//! only once something they make has failed. Nothing recurses, and every table is keyed by the
+//! model's ids.
 
 use core::ops::Range;
 use std::{
@@ -1527,10 +1529,11 @@ enum Look {
   /// At the type an occurrence of a type alias makes: judged, whatever other occurrence has it.
   /// What it holds is then looked under as `Fill`, by a rule, or as `Held`, by a phase.
   Expansion,
-  /// Under what a type an occurrence makes holds, for a phase: a type an occurrence has as its own
-  /// is judged there, and what it holds is looked under all the same. A phase judges what a default
-  /// fills at a closed occurrence alone, and not where the definition grows, so an occurrence can
-  /// leave such a type, at any depth of its own, to nobody.
+  /// Under what a type an occurrence makes holds, for a phase. A type another occurrence of a type
+  /// alias makes is passed over with what it holds, being judged there. A type a named occurrence
+  /// has as its own is judged there too, and what it holds is looked under all the same: a phase
+  /// judges what a default fills at a closed occurrence alone, and not where the definition grows,
+  /// so a named occurrence can leave such a type, at any depth of its own, to nobody.
   Held,
 }
 
@@ -1651,9 +1654,8 @@ pub(crate) struct Derived<V> {
   /// Each definition a fill of which was judged, with the greatest index of its type parameters
   /// whose default the rule refuses, or `None` when it refuses none.
   refused: BTreeMap<DefId, Option<u32>>,
-  /// The types occurrences have as their own, which the walk passes over, as [`written_types`]
-  /// lists them: read the first time one is asked about.
-  written: Option<Vec<TyId>>,
+  /// The types occurrences have as their own: read the first time one is asked about.
+  owned: Option<Owned>,
   /// The types being looked under, each with the index of the next of its arguments to read.
   stack: Vec<TyCursor>,
 }
@@ -1665,18 +1667,18 @@ impl<V> Default for Derived<V> {
       origins: Origins::default(),
       under: BTreeMap::new(),
       refused: BTreeMap::new(),
-      written: None,
+      owned: None,
       stack: Vec::new(),
     }
   }
 }
 
 impl<V> Derived<V> {
-  /// A walk whose occurrences' own types are those `written` lists, as [`written_types`] sorts
-  /// them: one of a phase's checks, over [`Expansions`]' list.
-  fn over(written: Vec<TyId>) -> Self {
+  /// A walk over occurrences whose own types are `owned`: one of a phase's checks, over
+  /// [`Expansions`]'.
+  fn over(owned: Owned) -> Self {
     Self {
-      written: Some(written),
+      owned: Some(owned),
       ..Self::default()
     }
   }
@@ -1759,9 +1761,10 @@ impl<V: Copy> Derived<V> {
 
   /// The first failure, by `judge`, among the types the occurrence `of` of a type alias, of
   /// `model`, makes, for a phase: its type, then each type that holds, in order and at any depth,
-  /// that no occurrence has as its own. `None` when none fails, and when the occurrence makes
-  /// nothing, as [`alias_verdict`](Self::alias_verdict) says. What the alias's definition writes
-  /// silences nothing here: a phase judges an instantiation, and a definition's is open.
+  /// that no named occurrence has as its own, down to the next type an occurrence of an alias
+  /// makes. `None` when none fails, and when the occurrence makes nothing, as
+  /// [`alias_verdict`](Self::alias_verdict) says. What the alias's definition writes silences
+  /// nothing here: a phase judges an instantiation, and a definition's is open.
   pub(crate) fn expansion(
     &mut self,
     model: &Model,
@@ -1883,10 +1886,11 @@ impl<V: Copy> Derived<V> {
 
   /// What `ty`, of `model`, answers before what it holds is read, when it can, looked under by
   /// `look`: nothing for a type parameter, the unresolved type and a named type with no argument,
-  /// and, under a fill, for a type an occurrence has as its own, a list among them, which is judged
-  /// there; itself, with `judge`'s verdict, for a named type of a definition that has type
-  /// parameters that `judge` refuses, unless a phase's look finds that an occurrence has it. `None`
-  /// when what it holds is to read.
+  /// and for a type, a list among them, left whole to the occurrence that has it as its own,
+  /// whichever that is under a fill, and one of a type alias alone by a phase's look; itself, with
+  /// `judge`'s verdict, for a named type of a definition that has type parameters that `judge`
+  /// refuses, unless a phase's look finds that a named occurrence has it. `None` when what it holds
+  /// is to read.
   fn settle(
     &mut self,
     model: &Model,
@@ -1894,15 +1898,18 @@ impl<V: Copy> Derived<V> {
     look: Look,
     judge: &mut impl FnMut(TyId) -> Option<V>,
   ) -> Option<Option<Failure<V>>> {
+    // Whose a type is, is asked only where another type holds it.
+    let held = matches!(look, Look::Fill | Look::Held);
     match model.ty(ty).kind() {
       TyKind::Named(NamedTy { def, args }) => {
-        let own = matches!(look, Look::Fill | Look::Held) && self.writes(model, ty);
-        if own && look == Look::Fill {
+        let made = held && self.owned(model).makes(model, ty);
+        let named = held && !made && self.owned(model).names(model, ty);
+        if made || (named && look == Look::Fill) {
           return Some(None);
         }
         // Their count alone: a parameter reads its name, which a model still being written does not
         // answer.
-        if !own
+        if !named
           && model.def(def).type_params().len() != 0
           && let Some(verdict) = judge(ty)
         {
@@ -1910,20 +1917,15 @@ impl<V: Copy> Derived<V> {
         }
         if args.is_empty() { Some(None) } else { None }
       }
-      TyKind::List(_) => (look == Look::Fill && self.writes(model, ty)).then_some(None),
+      TyKind::List(_) => (held && self.owned(model).makes(model, ty)).then_some(None),
       TyKind::Param(_) | TyKind::Unresolved => Some(None),
     }
   }
 
-  /// Whether an occurrence of `model` has `ty` as its own type, whatever the `!` of either: the
-  /// types occurrences have are read the first time it is asked.
-  fn writes(&mut self, model: &Model, ty: TyId) -> bool {
-    let wanted = parts(model, ty);
-    self
-      .written
-      .get_or_insert_with(|| written_types(model, 0, true))
-      .binary_search_by_key(&wanted, |written: &TyId| parts(model, *written))
-      .is_ok()
+  /// The types the occurrences of `model` have as their own, read the first time they are asked
+  /// about.
+  fn owned(&mut self, model: &Model) -> &Owned {
+    self.owned.get_or_insert_with(|| Owned::of(model, 0))
   }
 }
 
@@ -1936,43 +1938,72 @@ fn held_at(model: &Model, ty: TyId, index: u32) -> Option<TyId> {
   }
 }
 
-/// The types the occurrences of `model` written from source `from` on have as their own, sorted by
-/// [`parts`] and each once, whatever its own `!`: each named occurrence's, when it has an argument,
-/// and, unless `filled`, only when the occurrence writes them all; and each type an occurrence of a
-/// type alias makes, a list among them. One that does not make its type has the type of another
-/// occurrence, an argument of its own or one the alias's definition writes, and only that one can
-/// list it.
-fn written_types(model: &Model, from: u32, filled: bool) -> Vec<TyId> {
-  let mut written: Vec<TyId> = Vec::new();
-  let mut origins = Origins::default();
-  for id in model.type_exprs() {
-    let occurrence = model.type_expr(id);
-    if occurrence.location().source() < from {
-      continue;
-    }
-    let ty = occurrence.ty();
-    let own = match occurrence.kind() {
-      TypeExprKind::Named(NamedTypeExpr { args: given, .. }) => match model.ty(ty).kind() {
-        TyKind::Named(NamedTy { args, .. }) => {
-          !args.is_empty() && (filled || given.len() == args.len())
-        }
-        TyKind::List(_) | TyKind::Param(_) | TyKind::Unresolved => false,
-      },
-      TypeExprKind::Alias(AliasTypeExpr { def, args: given }) => {
-        origins.made(model, def, dense(given.len())).is_some()
+/// The types the occurrences of a program have as their own, whatever the `!` of each: two lists,
+/// each sorted by [`parts`], each type once.
+#[derive(Clone, Default)]
+struct Owned {
+  /// Each named occurrence's, when it has an argument, however many of them the occurrence writes.
+  named: Vec<TyId>,
+  /// Each type an occurrence of a type alias makes, a list among them. An occurrence that does not
+  /// make its type has that of another, an argument of its own or one the alias's definition
+  /// writes, and only that other can list it.
+  made: Vec<TyId>,
+}
+
+impl Owned {
+  /// Those of the occurrences of `model` written from source `from` on.
+  fn of(model: &Model, from: u32) -> Self {
+    let mut owned = Self::default();
+    let mut origins = Origins::default();
+    for id in model.type_exprs() {
+      let occurrence = model.type_expr(id);
+      if occurrence.location().source() < from {
+        continue;
       }
-      TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => false,
-    };
-    if own {
-      written.push(ty);
+      let ty = occurrence.ty();
+      match occurrence.kind() {
+        TypeExprKind::Named(_) => {
+          if let TyKind::Named(NamedTy { args, .. }) = model.ty(ty).kind()
+            && !args.is_empty()
+          {
+            owned.named.push(ty);
+          }
+        }
+        TypeExprKind::Alias(AliasTypeExpr { def, args }) => {
+          if origins.made(model, def, dense(args.len())).is_some() {
+            owned.made.push(ty);
+          }
+        }
+        TypeExprKind::List(_) | TypeExprKind::Param(_) | TypeExprKind::Unresolved => {}
+      }
     }
+    for types in [&mut owned.named, &mut owned.made] {
+      // By id first: a type many occurrences have is then compared by what it holds once.
+      types.sort_unstable();
+      types.dedup();
+      types.sort_unstable_by_key(|ty: &TyId| parts(model, *ty));
+      types.dedup_by_key(|ty: &mut TyId| parts(model, *ty));
+    }
+    owned
   }
-  // By id first: a type many occurrences have is then compared by what it holds once.
-  written.sort_unstable();
-  written.dedup();
-  written.sort_unstable_by_key(|ty: &TyId| parts(model, *ty));
-  written.dedup_by_key(|ty: &mut TyId| parts(model, *ty));
-  written
+
+  /// Whether a named occurrence has `ty`, of `model`, as its own type.
+  fn names(&self, model: &Model, ty: TyId) -> bool {
+    listed(model, &self.named, ty)
+  }
+
+  /// Whether an occurrence of a type alias makes `ty`, of `model`.
+  fn makes(&self, model: &Model, ty: TyId) -> bool {
+    listed(model, &self.made, ty)
+  }
+}
+
+/// Whether `types`, one of [`Owned`]'s lists, holds `ty`, of `model`, whatever the `!` of either.
+fn listed(model: &Model, types: &[TyId], ty: TyId) -> bool {
+  let wanted = parts(model, ty);
+  types
+    .binary_search_by_key(&wanted, |own: &TyId| parts(model, *own))
+    .is_ok()
 }
 
 /// What tells `ty`, of `model`, from another type, but for its own `!`: a named type's definition
@@ -2007,7 +2038,7 @@ pub(crate) struct Expanded {
 #[derive(Default)]
 pub(crate) struct Expansions {
   /// The types occurrences have as their own, which a check's walk leaves to them.
-  written: Vec<TyId>,
+  owned: Owned,
   /// Each instantiation, by its occurrence.
   list: Vec<Expanded>,
 }
@@ -2022,7 +2053,7 @@ impl Expansions {
       return Self::default();
     }
     let mut made = Self {
-      written: written_types(model, from, false),
+      owned: Owned::of(model, from),
       list: Vec::new(),
     };
     let mut walk: Derived<()> = made.walk();
@@ -2077,7 +2108,7 @@ impl Expansions {
 
   /// A walk for one check.
   pub(crate) fn walk<V>(&self) -> Derived<V> {
-    Derived::over(self.written.clone())
+    Derived::over(self.owned.clone())
   }
 }
 
