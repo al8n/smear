@@ -794,7 +794,7 @@ fn the_context_lends_its_own_requests_head_and_uploads() {
   let prepared = fx.prepare_as(op, &ada, tagged, Transport::PostJson);
   fx.open(prepared.unwrap()).unwrap();
   assert_eq!(fx.handler.tags, [b"tagged"]);
-  assert_eq!(fx.handler.uploads, [uploads.clone()]);
+  assert_eq!(fx.handler.uploads, core::slice::from_ref(&uploads));
 
   let context = RequestContext {
     bound: ada,
