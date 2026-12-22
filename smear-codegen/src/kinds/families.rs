@@ -218,13 +218,16 @@ fn family_const(rust_type: &RustType, family: Family, is_copy: bool, is_option: 
 pub(crate) struct Claims {
   fields: BTreeMap<MemberId, FieldPlan>,
   variants: BTreeMap<MemberId, VariantPlan>,
-  /// For each definition, the member each method name was given to.
-  methods: BTreeMap<DefId, BTreeMap<String, MemberId>>,
+  /// For each definition, where in the schema what each method name was given to stands. An
+  /// interface's are its value enum's.
+  methods: BTreeMap<DefId, BTreeMap<String, Location>>,
+  /// The variants of each interface's value enum, in the implementors' order.
+  values: BTreeMap<DefId, Vec<VariantPlan>>,
 }
 
-/// The method names one item has given away, each with the member it was given to, `None` for a
-/// method of the item itself, and what a report calls the claim.
-type Claimed = BTreeMap<String, (Option<MemberId>, String)>;
+/// The method names one item has given away, each with where what it was given to stands, `None` for
+/// a method of the item itself, and what a report calls the claim.
+type Claimed = BTreeMap<String, (Option<Location>, String)>;
 
 impl Claims {
   /// An empty table, before Stage 10 runs.
@@ -233,6 +236,7 @@ impl Claims {
       fields: BTreeMap::new(),
       variants: BTreeMap::new(),
       methods: BTreeMap::new(),
+      values: BTreeMap::new(),
     }
   }
 
@@ -269,6 +273,10 @@ impl Claims {
           let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
           claims.claim_unit_enum(&mut gen_cx, def_id, members);
         }
+        Disposition::Emit(Kind::Interface) if tables.interfaces().has_value(def_id) => {
+          let mut gen_cx = GenCx::new(cx, tables, options, Some(def.module()), reports);
+          claims.claim_value(&mut gen_cx, def_id);
+        }
         _ => {}
       }
     }
@@ -286,17 +294,22 @@ impl Claims {
     self.variants.get(&member)
   }
 
-  /// The member whose claim holds the method `name` of `def`'s item, or `None` when no member's
-  /// does.
-  pub(crate) fn method_member(&self, def: DefId, name: &str) -> Option<MemberId> {
+  /// Where what the method `name` of `def`'s item was given to stands, or `None` when it is the item's
+  /// own.
+  pub(crate) fn method_at(&self, def: DefId, name: &str) -> Option<Location> {
     self.methods.get(&def)?.get(name).copied()
   }
 
-  /// Records what `claimed`, `def`'s, gave to members.
+  /// The variants of the interface `def`'s value enum, in the implementors' order.
+  pub(crate) fn value_variants(&self, def: DefId) -> &[VariantPlan] {
+    self.values.get(&def).map_or(&[], Vec::as_slice)
+  }
+
+  /// Records what `claimed`, `def`'s, gave to parts of the schema.
   fn record(&mut self, def: DefId, claimed: Claimed) {
     let methods = claimed
       .into_iter()
-      .filter_map(|(name, (member, _))| Some((name, member?)))
+      .filter_map(|(name, (at, _))| Some((name, at?)))
       .collect();
     self.methods.insert(def, methods);
   }
@@ -364,7 +377,7 @@ impl Claims {
         report_method_dropped(cx, member.location(), &name, winner);
       } else {
         let claim = format!("the getter of field `{}`", member.name());
-        claimed.insert(name, (Some(*member_id), claim));
+        claimed.insert(name, (Some(member.location()), claim));
       }
     }
 
@@ -386,7 +399,7 @@ impl Claims {
           report_method_dropped(cx, member.location(), &name, winner);
         } else {
           let claim = format!("`{name}` of field `{}`", member.name());
-          claimed.insert(name, (Some(*member_id), claim));
+          claimed.insert(name, (Some(member.location()), claim));
         }
       }
     }
@@ -423,19 +436,17 @@ impl Claims {
         report_method_dropped(cx, member.location(), &name, winner);
       } else {
         let claim = format!("the predicate of variant `{}`", member.name());
-        claimed.insert(name, (Some(member_id), claim));
+        claimed.insert(name, (Some(member.location()), claim));
       }
       self.variants.insert(member_id, plan);
     }
     self.record(def_id, claimed);
   }
 
-  /// Claims method names for a `@oneOf` value enum (`is_` predicates, then `unwrap` and
-  /// `try_unwrap` variant by variant).
+  /// Claims method names for a `@oneOf` value enum.
   fn claim_one_of(&mut self, cx: &mut GenCx<'_, '_>, def_id: DefId, members: &[MemberId]) {
     let model = cx.model();
-    let mut planned: Vec<(MemberId, String, VariantPlan)> = Vec::with_capacity(members.len());
-
+    let mut variants = Vec::with_capacity(members.len());
     for &member_id in members {
       if let Some(item_at) = cx.tables().rust_attrs().item_location(member_id) {
         report_item_misuse(cx, item_at);
@@ -443,67 +454,102 @@ impl Claims {
       let Some(ident) = cx.tables().variant_name(member_id).cloned() else {
         continue;
       };
-      let stem = methods::variant_stem(&ident);
-      planned.push((
-        member_id,
-        stem,
-        VariantPlan {
-          unwrap: true,
-          try_unwrap: true,
-          skipped: Vec::new(),
-        },
-      ));
+      let member = model.member(member_id);
+      variants.push((member_id, (member.location(), member.name(), ident)));
     }
+    let (ids, variants): (Vec<MemberId>, Vec<_>) = variants.into_iter().unzip();
+    let plans = self.claim_variants(cx, def_id, &variants);
+    self.variants.extend(ids.into_iter().zip(plans));
+  }
 
+  /// Claims method names for the value enum of the interface `def_id`, whose variants stand at the
+  /// implementors' entries.
+  fn claim_value(&mut self, cx: &mut GenCx<'_, '_>, def_id: DefId) {
+    let (model, tables) = (cx.model(), cx.tables());
+    let variants: Option<Vec<_>> = tables
+      .interfaces()
+      .implementors(def_id)
+      .iter()
+      .zip(tables.names().value_variants(def_id))
+      .map(|(&(object, entry), ident)| {
+        let at = model.type_expr(entry).location();
+        Some((at, model.def(object).name(), ident.clone()?))
+      })
+      .collect();
+    // One with no name was reported.
+    if let Some(variants) = variants {
+      let plans = self.claim_variants(cx, def_id, &variants);
+      self.values.insert(def_id, plans);
+    }
+  }
+
+  /// Claims the method names of `def_id`'s value enum: the `is_` predicates of `variants`, then
+  /// `unwrap` and `try_unwrap` variant by variant. Each variant is where it stands in the schema, its
+  /// name there, and its Rust name.
+  fn claim_variants(
+    &mut self,
+    cx: &mut GenCx<'_, '_>,
+    def_id: DefId,
+    variants: &[(Location, &str, Ident)],
+  ) -> Vec<VariantPlan> {
+    let mut plans = vec![
+      VariantPlan {
+        unwrap: true,
+        try_unwrap: true,
+        skipped: Vec::new(),
+      };
+      variants.len()
+    ];
     let mut claimed = Claimed::new();
 
-    // Phase 2: `is_` predicates in variant order.
-    for (member_id, stem, variant_plan) in &mut planned {
-      let name = methods::variant_is_name(stem);
-      let member = model.member(*member_id);
+    // `is_` predicates in variant order.
+    for ((at, variant, ident), plan) in variants.iter().zip(&mut plans) {
+      let name = methods::variant_is_name(&methods::variant_stem(ident));
       if let Some((_, winner)) = claimed.get(&name) {
-        variant_plan.drop_family(VariantFamily::Is);
-        report_method_dropped(cx, member.location(), &name, winner);
+        plan.drop_family(VariantFamily::Is);
+        report_method_dropped(cx, *at, &name, winner);
       } else {
-        let claim = format!("the predicate of variant `{}`", member.name());
-        claimed.insert(name, (Some(*member_id), claim));
+        let claim = format!("the predicate of variant `{variant}`");
+        claimed.insert(name, (Some(*at), claim));
       }
     }
 
-    // Phase 3: `unwrap` and `try_unwrap` variant by variant.
-    for (member_id, stem, variant_plan) in &mut planned {
-      let member = model.member(*member_id);
+    // `unwrap` and `try_unwrap` variant by variant.
+    for ((at, variant, ident), plan) in variants.iter().zip(&mut plans) {
+      let stem = methods::variant_stem(ident);
       for (family, triple) in [
-        (VariantFamily::Unwrap, methods::variant_unwrap_names(stem)),
+        (VariantFamily::Unwrap, methods::variant_unwrap_names(&stem)),
         (
           VariantFamily::TryUnwrap,
-          methods::variant_try_unwrap_names(stem),
+          methods::variant_try_unwrap_names(&stem),
         ),
       ] {
         if let Some((conflict_name, winner)) = triple
           .iter()
           .find_map(|name| claimed.get(name).map(|(_, winner)| (name, winner.clone())))
         {
-          variant_plan.drop_family(family);
-          report_method_dropped(cx, member.location(), conflict_name, &winner);
+          plan.drop_family(family);
+          report_method_dropped(cx, *at, conflict_name, &winner);
         } else {
           for name in triple {
-            let claim = format!("`{name}` of variant `{}`", member.name());
-            claimed.insert(name, (Some(*member_id), claim));
+            let claim = format!("`{name}` of variant `{variant}`");
+            claimed.insert(name, (Some(*at), claim));
           }
         }
       }
     }
-
-    for (member_id, _, variant_plan) in planned {
-      self.variants.insert(member_id, variant_plan);
-    }
     self.record(def_id, claimed);
+    plans
   }
 }
 
 /// Reports `smear::codegen::method-dropped` (warning) at `at`.
-fn report_method_dropped(cx: &mut GenCx<'_, '_>, at: Location, name: &str, winner: &str) {
+pub(crate) fn report_method_dropped(
+  cx: &mut GenCx<'_, '_>,
+  at: Location,
+  name: &str,
+  winner: &str,
+) {
   let kind = DiagnosticKind::MethodDropped;
   cx.report(
     Diagnostic::builder(kind.code(), at)

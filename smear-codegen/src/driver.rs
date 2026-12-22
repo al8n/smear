@@ -25,8 +25,14 @@ use crate::{
   cx::Reports,
   docs, externs,
   facts::Facts,
-  interfaces::Interfaces,
-  kinds::{ctor::Ctors, derives_serde, enumeration, families::Claims, members::Members, one_of},
+  interfaces::{
+    Interfaces,
+    getters::{self, Getter},
+  },
+  kinds::{
+    ctor::Ctors, derives_serde, enumeration, families::Claims, interface::typename_trait,
+    members::Members, one_of,
+  },
   names::{Names, defined},
   outline::{self, Outline, package_of},
   plugin::{Added, By, Layouts},
@@ -358,6 +364,8 @@ pub(crate) struct Tables {
   one_of_used_params: BTreeSet<(DefId, u32)>,
   /// Stage 9: emitted enums that a B-tree collection keys on, which derive `PartialOrd` and `Ord`.
   ordered_enums: BTreeSet<DefId>,
+  /// The getters that the trait of each interface declares.
+  getters: BTreeMap<DefId, Vec<Getter>>,
   /// Stage 10: method plans after intra-item name claims.
   claims: Claims,
   /// Stage 11: the constructor of each emitted struct, and each default lowered.
@@ -396,6 +404,11 @@ impl Tables {
     &self.interfaces
   }
 
+  /// The getters that the trait of the interface `def` declares, in the order of its fields.
+  pub(crate) fn getters(&self, def: DefId) -> &[Getter] {
+    self.getters.get(&def).map_or(&[], Vec::as_slice)
+  }
+
   /// `def`'s disposition.
   pub(crate) fn disposition(&self, def: DefId) -> Disposition {
     self.outline.disposition(def)
@@ -431,18 +444,19 @@ impl Tables {
     kind: PartKind,
     name: &str,
   ) -> Option<Location> {
+    if kind == PartKind::Method {
+      return self.claims.method_at(def, name);
+    }
     let member = self.member_named(def, kind, name)?;
     Some(model.member(member).location())
   }
 
-  /// The member that the part `name`, of kind `kind`, of `def`'s own item is, as
-  /// [`member_of`](Self::member_of) finds it.
+  /// The member that the field or the variant `name` of `def`'s own item is.
   pub(crate) fn member_named(&self, def: DefId, kind: PartKind, name: &str) -> Option<MemberId> {
     match kind {
-      PartKind::Item => None,
+      PartKind::Item | PartKind::Method => None,
       PartKind::Field => self.by_name.get(&def)?.fields.get(name).copied(),
       PartKind::Variant => self.by_name.get(&def)?.variants.get(name).copied(),
-      PartKind::Method => self.claims.method_member(def, name),
     }
   }
 
@@ -559,6 +573,9 @@ fn members_by_name(model: &Model, names: &Names, outline: &Outline) -> BTreeMap<
 /// Where in the schema `part` of `emitted` came from: its member's position, when the item is its
 /// definition's own and the part is a member's, and otherwise the item's.
 fn place_of(model: &Model, tables: &Tables, emitted: &Emitted, part: &Part) -> Location {
+  if let Some(at) = place_through_interface(model, tables, emitted, part) {
+    return at;
+  }
   emitted
     .def
     .filter(|&def| {
@@ -568,6 +585,55 @@ fn place_of(model: &Model, tables: &Tables, emitted: &Emitted, part: &Part) -> L
     })
     .and_then(|def| tables.member_of(model, def, part.kind, &part.name))
     .unwrap_or(emitted.at)
+}
+
+/// Where in the schema `part` came from when `emitted` is written for an interface: a method of its
+/// trait, at the interface's field; one of an impl of the trait, at the object's field it reads, or,
+/// for the value enum, at the interface's; and a variant or a method of the value enum, at the entry
+/// of the object it is for.
+fn place_through_interface(
+  model: &Model,
+  tables: &Tables,
+  emitted: &Emitted,
+  part: &Part,
+) -> Option<Location> {
+  let def = emitted.def?;
+  let interfaces = tables.interfaces();
+  // The interface's field whose getter the method is, or the object's that answers it.
+  let read = |interface: DefId, object: Option<DefId>| {
+    let mut getters = tables.getters(interface).iter();
+    let field = getters.find(|getter| getter.method == part.name)?.field;
+    let read = match object {
+      Some(object) => getters::storage(model, tables, object, field)?,
+      None => field,
+    };
+    Some(model.member(read).location())
+  };
+  let value = tables.names().value(def);
+  match (&emitted.item, part.kind) {
+    (syn::Item::Trait(item), PartKind::Method) if tables.rust_name(def) == Some(&item.ident) => {
+      read(def, None)
+    }
+    (syn::Item::Impl(item), PartKind::Method) if let Some((trait_, _)) = &item.trait_ => {
+      let from = Some(model.def(def).module());
+      let own = interfaces.has_trait(def).then_some(def);
+      let listed = interfaces.listed(def).map(|entry| entry.interface);
+      let interface = own.into_iter().chain(listed).find(|&interface| {
+        tables.tree().path_to(model, from, interface).as_ref() == Some(trait_)
+      })?;
+      read(interface, own.is_none().then_some(def))
+    }
+    (syn::Item::Enum(item), PartKind::Variant) if value == Some(&item.ident) => {
+      let mut variants = item.variants.iter();
+      let index = variants.position(|variant| variant.ident.unraw() == part.name)?;
+      let &(_, entry) = interfaces.implementors(def).get(index)?;
+      Some(model.type_expr(entry).location())
+    }
+    (item, PartKind::Method) if value.is_some_and(|name| is_own(item, name)) => {
+      tables.claims().method_at(def, &part.name)
+    }
+    _ => None,
+  }
 }
 
 /// Whether `item` is the item of the definition whose Rust name is `name`: a struct or an enum of
@@ -597,11 +663,17 @@ fn is_own(item: &syn::Item, name: &Ident) -> bool {
 /// was reported.
 fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
   for id in model.defs() {
-    let Disposition::Emit(kind @ (Kind::Object | Kind::InputObject { .. } | Kind::Enum)) =
-      tables.disposition(id)
-    else {
+    let Disposition::Emit(kind) = tables.disposition(id) else {
       continue;
     };
+    let read = match kind {
+      Kind::Object | Kind::InputObject { .. } | Kind::Enum => true,
+      Kind::Interface => tables.interfaces().has_trait(id),
+      Kind::Union | Kind::Other => false,
+    };
+    if !read {
+      continue;
+    }
     let def = model.def(id);
     if tables.rust_name(id).is_none() {
       return Some((def.location(), "the Rust name of this definition"));
@@ -646,7 +718,7 @@ fn missing(model: &Model, tables: &Tables) -> Option<(Location, &'static str)> {
       if tables.field_type(member).is_none() {
         return Some((at, "the Rust type of this field"));
       }
-      if !one_of && tables.claims().plan(member).is_none() {
+      if !one_of && kind != Kind::Interface && tables.claims().plan(member).is_none() {
         return Some((at, "the method plan of this field"));
       }
     }
@@ -856,6 +928,7 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
       boxes: Boxes::empty(),
       one_of_used_params: BTreeSet::new(),
       ordered_enums: BTreeSet::new(),
+      getters: BTreeMap::new(),
       claims: Claims::empty(),
       ctors: Ctors::empty(),
       derives_serde: derives_serde(&self.options.derives().structs()),
@@ -931,6 +1004,14 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
     tables.boxes = boxes;
     tables.one_of_used_params = one_of_used_params;
     tables.ordered_enums = ordered_enums;
+    // What each trait asks of the objects that implement it, whose fields have their boxes by now.
+    tables.getters = getters::settle(&mut GenCx::new(
+      cx,
+      &tables,
+      self.options,
+      None,
+      &self.reports,
+    ));
     // 10. Method plans, `@rust(item:)` applicability and intra-item method-name claims.
     let claims = Claims::build(cx, &tables, self.options, &self.reports, self.generator);
     tables.claims = claims;
@@ -1086,6 +1167,12 @@ impl<G: Generator + ?Sized> Visitor for Driver<'_, G> {
         Item::syn(root_at, item.clone()),
         &mut identity_emitted,
       );
+    }
+    if tables.interfaces.any() {
+      let item = typename_trait(&GenCx::new(cx, tables, options, None, &self.reports));
+      let mut first = Vec::new();
+      emit(cx, tables, None, By::Owner, item, &mut first);
+      identity_emitted.splice(0..0, first);
     }
     let mut modules: Vec<Vec<Emitted>> = (0..model.modules().len()).map(|_| Vec::new()).collect();
     let mut root = Vec::with_capacity(program.len());

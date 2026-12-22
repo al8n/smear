@@ -15,10 +15,10 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use proc_macro2::{Span, TokenStream, TokenTree};
-use quote::ToTokens;
+use quote::{ToTokens, quote};
 use smear_compiler::graphqlx::{Def, DefId, Diagnostic, MemberId, Model, TyId, TyKind};
 use syn::{
-  GenericParam, Generics as SynGenerics, Ident, Path, Type, TypeParam, TypeParamBound,
+  Attribute, GenericParam, Generics as SynGenerics, Ident, Path, Type, TypeParam, TypeParamBound,
   ext::IdentExt, parse_quote,
 };
 
@@ -27,6 +27,8 @@ use crate::{
   base::RustAttrs,
   facts::Facts,
   fragment::LIMIT,
+  kinds::camel_allow_attr,
+  names::{Names, is_camel_case},
   outline::{Outline, package_of},
   types::{Reader, Routes, Seen, position_repr, render::Render, size::Sizes},
   walk::{Disposition, Kind},
@@ -799,6 +801,65 @@ pub(crate) fn check_bounds(cx: &mut GenCx<'_, '_>, def: Def<'_>) {
         );
       }
     }
+  }
+}
+
+/// The type parameters of a definition's item, as an impl for it writes them.
+pub(crate) struct ImplParams {
+  /// Each with its bound.
+  declared: Vec<TokenStream>,
+  names: Vec<Ident>,
+  camel_allow: bool,
+}
+
+/// `def`'s, where `nullness` is the trait that bounds one; `None` when one has no name, which was
+/// reported.
+pub(crate) fn impl_params(
+  names: &Names,
+  generics: &Generics,
+  def: Def<'_>,
+  nullness: &Path,
+) -> Option<ImplParams> {
+  let mut params = ImplParams {
+    declared: Vec::new(),
+    names: Vec::new(),
+    camel_allow: false,
+  };
+  for param in def.type_params() {
+    let ident = names.type_param(def.id(), param.index())?.clone();
+    params.camel_allow |= !is_camel_case(&ident.unraw().to_string());
+    params
+      .declared
+      .push(if generics.is_bounded(def.id(), param.index()) {
+        quote!(#ident: #nullness)
+      } else {
+        quote!(#ident)
+      });
+    params.names.push(ident);
+  }
+  Some(params)
+}
+
+impl ImplParams {
+  /// `<T: …, U>`, or nothing for no parameter.
+  pub(crate) fn declared(&self) -> Option<TokenStream> {
+    let declared = &self.declared;
+    (!declared.is_empty()).then(|| quote!(<#(#declared),*>))
+  }
+
+  /// `path` applied to them.
+  pub(crate) fn applied(&self, path: &Path) -> TokenStream {
+    let names = &self.names;
+    if names.is_empty() {
+      quote!(#path)
+    } else {
+      quote!(#path<#(#names),*>)
+    }
+  }
+
+  /// `#[allow(non_camel_case_types)]`, when a name asks for it.
+  pub(crate) fn camel_allow(&self) -> Option<Attribute> {
+    self.camel_allow.then(camel_allow_attr)
   }
 }
 

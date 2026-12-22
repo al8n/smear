@@ -6,14 +6,12 @@ use std::collections::BTreeMap;
 use proc_macro2::{Literal, Span};
 use quote::ToTokens;
 use smear_compiler::graphqlx::{Cx, DefId, Diagnostic, Model, ModuleId, PackageId, Tier};
-use syn::{
-  AttrStyle, Attribute, Expr, ExprLit, Ident, ItemEnum, Lit, Meta, MetaNameValue, Path, Visibility,
-  ext::IdentExt, parse_quote,
-};
+use syn::{Ident, ItemEnum, Path, Visibility, ext::IdentExt, parse_quote};
 use tokora::diagnostic::Location;
 
 use crate::{
   CodegenOptions, DiagnosticKind,
+  docs::attribute,
   names::Names,
   outline::{Outline, package_of},
   plugin::By,
@@ -511,36 +509,13 @@ fn scope_item(options: &CodegenOptions) -> ItemEnum {
     String::from("this crate, or in the crate that defines `MyType`."),
   ];
   ItemEnum {
-    attrs: docs.iter().map(|line| doc(line)).collect(),
+    attrs: docs.iter().map(|line| attribute(line)).collect(),
     vis: Visibility::Public(Default::default()),
     enum_token: Default::default(),
     ident: scope,
     generics: syn::Generics::default(),
     brace_token: Default::default(),
     variants: syn::punctuated::Punctuated::new(),
-  }
-}
-
-/// `#[doc = " line"]`, which prints as `/// line`, its literal escaped as rustc hands that doc
-/// comment to a procedural macro ([`print::lexer::doc_literal`]); an empty line prints as `///`.
-fn doc(line: &str) -> Attribute {
-  let text = if line.is_empty() {
-    String::new()
-  } else {
-    format!(" {line}")
-  };
-  Attribute {
-    pound_token: Default::default(),
-    style: AttrStyle::Outer,
-    bracket_token: Default::default(),
-    meta: Meta::NameValue(MetaNameValue {
-      path: Path::from(Ident::new("doc", Span::call_site())),
-      eq_token: Default::default(),
-      value: Expr::Lit(ExprLit {
-        attrs: Vec::new(),
-        lit: Lit::new(print::lexer::doc_literal(&text)),
-      }),
-    }),
   }
 }
 

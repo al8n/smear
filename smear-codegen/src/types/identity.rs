@@ -5,16 +5,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
 use smear_compiler::graphqlx::{DefId, MemberId, Model};
-use syn::{GenericArgument, Ident, Item, Path, PathArguments, Type, ext::IdentExt, parse_quote};
+use syn::{GenericArgument, Ident, Item, Path, PathArguments, Type, parse_quote};
 
 use crate::{
   CodegenOptions, Place, RustType,
   facts::{self, TypeKey, canonical, canonical_path},
-  names::{Names, is_camel_case},
+  names::Names,
   outline::Outline,
   rust_type::{Leaf, Lower},
   tree::Tree,
-  types::{generics::Generics, render::Render, size::Sizes},
+  types::{
+    generics::{Generics, impl_params},
+    render::Render,
+    size::Sizes,
+  },
   walk::{Disposition, Kind},
 };
 
@@ -363,44 +367,16 @@ fn emit_generated(
   scope: &Path,
 ) -> Option<Item> {
   let path = tree.path_to(model, None, def_id)?;
-  let def = model.def(def_id);
-  let mut param_idents: Vec<Ident> = Vec::new();
-  let mut param_decls: Vec<proc_macro2::TokenStream> = Vec::new();
-  let mut needs_camel_allow = false;
-
-  for param in def.type_params() {
-    let ident = names.type_param(def_id, param.index())?.clone();
-    if !is_camel_case(&ident.unraw().to_string()) {
-      needs_camel_allow = true;
+  let nullness: Path = parse_quote!(#vitrina::Nullness<#scope>);
+  let params = impl_params(names, generics, model.def(def_id), &nullness)?;
+  let (camel, open) = (params.camel_allow(), params.declared());
+  let applied = params.applied(&path);
+  Some(parse_quote! {
+    #camel
+    impl #open #nullness for #applied {
+      type NonNull = Self;
     }
-    if generics.is_bounded(def_id, param.index()) {
-      param_decls.push(quote::quote!(#ident: #vitrina::Nullness<#scope>));
-    } else {
-      param_decls.push(quote::quote!(#ident));
-    }
-    param_idents.push(ident);
-  }
-
-  if param_idents.is_empty() {
-    Some(parse_quote! {
-      impl #vitrina::Nullness<#scope> for #path {
-        type NonNull = Self;
-      }
-    })
-  } else if needs_camel_allow {
-    Some(parse_quote! {
-      #[allow(non_camel_case_types)]
-      impl<#(#param_decls),*> #vitrina::Nullness<#scope> for #path<#(#param_idents),*> {
-        type NonNull = Self;
-      }
-    })
-  } else {
-    Some(parse_quote! {
-      impl<#(#param_decls),*> #vitrina::Nullness<#scope> for #path<#(#param_idents),*> {
-        type NonNull = Self;
-      }
-    })
-  }
+  })
 }
 
 #[cfg(test)]

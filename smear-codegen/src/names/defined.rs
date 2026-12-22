@@ -15,6 +15,7 @@ use crate::{
   driver::Tables,
   facts,
   held::Spelling,
+  names::TYPENAME,
   plugin::By,
   print::Emitted,
   tree::{self, Index},
@@ -104,8 +105,8 @@ fn under_cfg(attributes: &[Attribute]) -> bool {
 enum Holder<'e> {
   /// A module of the tree.
   Module(ModuleId),
-  /// The tree's scope marker.
-  Scope,
+  /// An item of the base's in the tree's root, by what a report calls it.
+  Root(&'static str),
   /// An item a hook returned.
   Item(&'e Emitted),
 }
@@ -121,7 +122,7 @@ impl Holder<'_> {
           .unwrap_or_else(|| tree::package_source(model, module.package()));
         (format!("the module `{}`", module_name(model, id)), Some(at))
       }
-      Self::Scope => (String::from("the tree's scope marker"), None),
+      Self::Root(what) => (String::from(what), None),
       Self::Item(emitted) => {
         let whose = match &emitted.by {
           By::Owner => String::from("the generator's item"),
@@ -188,9 +189,15 @@ pub(crate) fn check(
       claims.names.insert(key, Holder::Module(module));
     }
   }
-  claims
-    .names
-    .insert((None, Space::Type, unraw(scope)), Holder::Scope);
+  let marker = (unraw(scope), Holder::Root("the tree's scope marker"));
+  let typename = (
+    String::from(TYPENAME),
+    Holder::Root("the tree's trait `Typename`"),
+  );
+  let typename = tables.interfaces().any().then_some(typename);
+  for (name, holder) in [marker].into_iter().chain(typename) {
+    claims.names.insert((None, Space::Type, name), holder);
+  }
 
   let items = |owner: bool| {
     let modules = model

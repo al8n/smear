@@ -15,29 +15,53 @@
 
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
+use proc_macro2::Span;
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use smear_compiler::graphqlx::{Analysis, Bound, Def, DefId, PackageKind, SourceId};
+use syn::{AttrStyle, Attribute, Expr, ExprLit, Ident, Lit, Meta, MetaNameValue, Path};
 use tokora::diagnostic::Location;
 
-use crate::{GenCx, kinds::enumeration::ORDERED_DOC, locate};
+use crate::{GenCx, locate, print};
 
-/// The docs of the item the base makes for `def`: its description as rustdoc lines; for an enum
-/// ordered by declaration, that it is; and last where the schema defines it, when the run records
+/// The docs of an item the base makes for `def`: its description as rustdoc lines; `note`, a line on
+/// this item; and last where the schema defines it, when the run records
 /// that. A blank line stands between each two.
-pub(crate) fn of_definition(cx: &GenCx<'_, '_>, def: Def<'_>) -> Vec<String> {
+pub(crate) fn of_definition(cx: &GenCx<'_, '_>, def: Def<'_>, note: Option<&str>) -> Vec<String> {
   let tables = cx.tables();
   let mut docs = def
     .description()
     .map(|description| rustdoc(description.text()))
     .unwrap_or_default();
-  let ordered = tables.ordered_enum(def.id()).then_some(ORDERED_DOC);
-  for line in ordered.into_iter().chain(tables.defined_at(def.id())) {
+  for line in note.into_iter().chain(tables.defined_at(def.id())) {
     if !docs.is_empty() {
       docs.push(String::new());
     }
     docs.push(line.to_owned());
   }
   docs
+}
+
+/// `#[doc = " line"]`, which prints as `/// line`, its literal escaped as rustc hands that doc
+/// comment to a procedural macro ([`print::lexer::doc_literal`]); an empty line prints as `///`.
+pub(crate) fn attribute(line: &str) -> Attribute {
+  let text = if line.is_empty() {
+    String::new()
+  } else {
+    format!(" {line}")
+  };
+  Attribute {
+    pound_token: Default::default(),
+    style: AttrStyle::Outer,
+    bracket_token: Default::default(),
+    meta: Meta::NameValue(MetaNameValue {
+      path: Path::from(Ident::new("doc", Span::call_site())),
+      eq_token: Default::default(),
+      value: Expr::Lit(ExprLit {
+        attrs: Vec::new(),
+        lit: Lit::new(print::lexer::doc_literal(&text)),
+      }),
+    }),
+  }
 }
 
 /// The line that says where each definition of a supplied package is defined, for each whose text

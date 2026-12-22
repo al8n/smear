@@ -48,7 +48,7 @@ pub(crate) fn default_one_of<G: Generator + ?Sized>(
     model.set_generics(generics);
   }
 
-  model.set_docs(of_definition(cx, def));
+  model.set_docs(of_definition(cx, def, None));
   if cx.tables().names().camel_allow(def.id()) {
     model.push_item_attr(camel_allow_attr());
   }

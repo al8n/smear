@@ -17,8 +17,9 @@ use crate::{
   kinds::{
     camel_allow_attr, check_implements,
     ctor::{self, Start},
-    deprecated_attr, has_packvec_key, mutable_key_allow_attr, needs_snake_allow,
-    presence_serde_attr, snake_allow_attr,
+    deprecated_attr, has_packvec_key,
+    interface::{Kept, implementations},
+    mutable_key_allow_attr, needs_snake_allow, presence_serde_attr, snake_allow_attr,
   },
   names::methods,
 };
@@ -61,12 +62,13 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
     model.set_generics(generics);
   }
 
-  model.set_docs(of_definition(cx, def));
+  model.set_docs(of_definition(cx, def, None));
   if cx.tables().names().camel_allow(def.id()) {
     model.push_item_attr(camel_allow_attr());
   }
 
   let mut member_ids = Vec::new();
+  let mut kept = Kept::new();
   let mut need_snake_allow = false;
   let mut need_mutable_key_allow = false;
   for &member_id in cx.tables().outline().members(def.id()) {
@@ -88,6 +90,9 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
       }
       if cx.field_type(member_id).is_some_and(has_packvec_key) {
         need_mutable_key_allow = true;
+      }
+      if let FieldIdent::Named(name) = field.ident() {
+        kept.insert(member_id, (name.clone(), field.ty().clone()));
       }
       model.push_field(field);
       member_ids.push(member_id);
@@ -117,7 +122,11 @@ fn build_struct<G: Generator + ?Sized>(cx: &mut GenCx<'_, '_>, g: &G, def: Def<'
   }
   model.push_ctor(ctor_model);
 
-  Items::new().with(Item::model(def.location(), ItemModel::Struct(model)))
+  let mut items = Items::new().with(Item::model(def.location(), ItemModel::Struct(model)));
+  for item in implementations(cx, def, &kept) {
+    items.push(item);
+  }
+  items
 }
 
 #[inline(never)]

@@ -191,5 +191,7 @@ fn listed<'a>(model: &'a Model, def: Def<'a>) -> impl Iterator<Item = Entry> + '
   })
 }
 
+pub(crate) mod getters;
+
 #[cfg(test)]
 mod tests;

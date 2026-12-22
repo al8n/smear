@@ -205,7 +205,7 @@ pub(crate) fn default_enum<G: Generator + ?Sized>(
     .with_vis(parse_quote!(pub))
     .with_crate_path(cx.options().vitrina())
     .with_derives(derives)
-    .with_docs(of_definition(cx, def))
+    .with_docs(of_definition(cx, def, ordered.then_some(ORDERED_DOC)))
     .with_as_str(AsStrSpec::new().with_common(CommonOptions::new().with_constness(true)))
     .with_view_impl(view_impl);
 
