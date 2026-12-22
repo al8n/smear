@@ -2445,6 +2445,50 @@ fn a_unions_default_leaves_fields_to_their_types() {
   ));
 }
 
+/// The one field of a OneOf input object that a union's default writes is no `null`: neither one of
+/// a typed form nor a constant's.
+#[test]
+fn a_unions_default_gives_a_oneof_no_null() {
+  let types = "union U = i32 | string\ninput Pick @oneOf { v: U }\nconst N: U = null\n\
+               type Query { f(o: Outer): i32 }\n";
+  for (value, sound) in [("1", true), ("U(null)", false), ("N", false)] {
+    let src = format!("{types}union Outer = Pick | bool = const {{ Pick {{ v: {value} }} }}\n");
+    if sound {
+      clean(&src);
+    } else {
+      let _ = only(&src, DEFAULT);
+    }
+  }
+}
+
+/// A typed form in a union's default may name a union among the members: the value is of it, what
+/// the form leaves out is needed, and two of its members that take the form tie.
+#[test]
+fn a_typed_form_in_a_unions_default_names_a_union() {
+  let src = "input A { x: i32! }\nunion Inner = A | string\n\
+             union Outer = Inner | bool = const { Inner { x: 1 } }\n\
+             type Query { f(o: Outer!): i32  o: Int }\n";
+  let analysis = analyze_text(src);
+  assert!(analysis.is_ok(), "{:#?}", analysis.diagnostics());
+  let model = analysis.model();
+  let ValueKind::Variant(outer) = model.value(own_default(model, "Outer")).kind() else {
+    panic!("no value of a union");
+  };
+  assert_eq!(outer.index(), Some(0));
+  let ValueKind::Variant(inner) = model.value(outer.value().expect("what it holds")).kind() else {
+    panic!("no value of the inner union");
+  };
+  assert_eq!(inner.index(), Some(0));
+
+  let missing = "scalar S\ntype NoDef { s: S! }\nunion Inner = NoDef | string\n\
+                 union Outer = Inner | bool = const { Inner {} }\ntype Query { o: Outer }\n";
+  let _ = only(missing, MISSING_DEFAULT);
+  let tie = "input A { x: i32 }\ninput B { y: i32 }\nunion Inner = A | B\n\
+             union Outer = Inner | bool = const { Inner { x: 1 } }\n\
+             type Query { f(o: Outer): i32 }\n";
+  let _ = only(tie, AMBIGUOUS);
+}
+
 // ---- Under type parameters -----------------------------------------------------------------------
 
 /// A default that says its member stands at no type parameter, and is judged at each instantiation;
