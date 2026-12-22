@@ -243,7 +243,7 @@ impl Coercion<'_, '_, '_> {
       RawKind::Typed(head) => Some(Form { head, fields: None }),
       RawKind::TypedObject(row) => {
         let typed = self.raw.typed_objects.get(row as usize).copied();
-        typed.map(|RawTypedObject { head, fields }: RawTypedObject| Form {
+        typed.map(|RawTypedObject { head, fields, .. }: RawTypedObject| Form {
           head,
           fields: Some(fields),
         })
@@ -323,7 +323,7 @@ impl Coercion<'_, '_, '_> {
     if written.is_some_and(|written: TyId| !self.builder.ty_closed(written)) {
       debug_assert!(
         self.is_env_open(read),
-        "a type that names a type parameter is read where the environment does too"
+        "a type that names a type parameter is read where nothing says what that is"
       );
       return Class::NoValue;
     }
@@ -390,6 +390,21 @@ impl Coercion<'_, '_, '_> {
       RawKind::Path(row) => row,
       _ => return Class::Unfit(Why::Kind),
     };
+    // Under a bare type parameter the name may be right for another type argument, so one that is no
+    // object type that implements this one is refused as a value that does not fit is, and nothing
+    // is said at the name.
+    if self.paths.is_bare(row) {
+      let named = match self.silent_type(row, tree) {
+        Ok(Some(named)) => named,
+        Ok(None) => return Class::Unfit(Why::Kind),
+        Err(stop) => return Class::Stopped(stop),
+      };
+      match self.stands_for(named.ty, ty) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Class::Unfit(Why::Kind),
+        Err(stop) => return Class::Stopped(stop),
+      }
+    }
     let named = match self.path_type(row, tree) {
       PathNames::Type(named) => named,
       PathNames::Other => return Class::Unfit(Why::Kind),
