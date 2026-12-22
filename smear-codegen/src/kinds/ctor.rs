@@ -271,7 +271,7 @@ impl Defaultable {
   }
 
   /// With [`CodegenOptions::default_impls`](crate::CodegenOptions::default_impls) off, none.
-  /// Otherwise a least fixed point over what this run writes: an enum and an interface's value enum
+  /// Otherwise a least fixed point over what this run writes: an enum, an interface's value enum and a union
   /// whose definition writes a default, and a struct each of whose fields starts without the
   /// caller, or has a type with a default that Rust can write. A generic struct is here when `new`
   /// takes no parameter, since a type that names a type parameter has no default.
@@ -291,6 +291,12 @@ impl Defaultable {
       let def = model.def(id);
       match tables.disposition(id) {
         Disposition::Emit(Kind::Enum) if def.default().is_some() => {
+          out.defs.insert(id);
+        }
+        // A generic union's is the default of whatever its argument is, which no one `impl` says.
+        Disposition::Emit(Kind::Union)
+          if def.default().is_some() && def.type_params().next().is_none() =>
+        {
           out.defs.insert(id);
         }
         Disposition::Emit(Kind::Interface)
@@ -385,7 +391,7 @@ fn asks(cx: &GenCx<'_, '_>, member: MemberId) -> Asks {
     {
       Asks::Struct(of)
     }
-    (Lower::Leaf(Leaf::Generated { def, .. }), DefKind::Enum)
+    (Lower::Leaf(Leaf::Generated { def, .. }), DefKind::Enum | DefKind::Union)
     | (Lower::Leaf(Leaf::Interface { def, .. }), DefKind::Interface)
       if *def == of =>
     {

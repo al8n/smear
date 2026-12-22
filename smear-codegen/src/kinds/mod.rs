@@ -114,7 +114,7 @@ pub(crate) fn deprecated_attr(model: &Model, member: Member<'_>) -> Option<Attri
   None
 }
 
-/// `impl Default` for the item at `path`, which `def` writes a default for, an enum or an interface:
+/// `impl Default` for the item at `path`, which `def` writes a default for, an enum, an interface or a union:
 /// its value. `None` when the item has none, and after a report.
 pub(crate) fn default_impl(cx: &mut GenCx<'_, '_>, def: Def<'_>, path: &Path) -> Option<Item> {
   if !cx.tables().defaultable().has(def.id()) {

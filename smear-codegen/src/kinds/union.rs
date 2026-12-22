@@ -6,9 +6,12 @@ use vitrina_codegen::{ItemModel, VariantModel};
 use crate::{
   GenCx, Generator, Item, Items,
   kinds::{
-    check_implements, has_packvec_key, mutable_key_allow_attr, serde,
+    check_implements, default_impl, has_packvec_key, mutable_key_allow_attr,
+    object::derives_default,
+    serde,
     value_enum::{add_families, check_params, enum_model},
   },
+  names::member_key,
   types::generics::check_bounds,
 };
 
@@ -29,9 +32,8 @@ pub(crate) fn default_union<G: Generator + ?Sized>(
   }
 
   let mut model = enum_model(cx, def, ident);
-  let tagged = serde::switched(cx.options()).is_some();
-  if tagged {
-    serde::check_members(cx, def);
+  let form = serde::union_form(cx, def);
+  if form == Some(serde::Form::Tagged) {
     model.push_item_attr(serde::tag());
   }
   let mut packvec_key = false;
@@ -39,10 +41,12 @@ pub(crate) fn default_union<G: Generator + ?Sized>(
     let written = cx.model().type_expr(member);
     if let Some(mut variant) = g.union_member(cx, def, written) {
       packvec_key |= cx.union_type(member).is_some_and(has_packvec_key);
-      if tagged
-        && let Some(object) = serde::tagged_object(cx, written)
-        && let Some(attr) = serde::rename(object, variant.ident())
-      {
+      let name = match form {
+        Some(serde::Form::Tagged) => serde::tagged_object(cx, written).map(String::from),
+        Some(serde::Form::Keyed) => member_key(cx.model(), member),
+        None => None,
+      };
+      if let Some(attr) = name.and_then(|name| serde::rename(&name, variant.ident())) {
         variant.push_attr(attr);
       }
       model.push_variant(variant);
@@ -51,7 +55,15 @@ pub(crate) fn default_union<G: Generator + ?Sized>(
   if packvec_key {
     model.push_item_attr(mutable_key_allow_attr());
   }
-  Items::new().with(Item::model(def.location(), ItemModel::Enum(model)))
+  let derived = derives_default(model.derives());
+  let mut items = Items::new().with(Item::model(def.location(), ItemModel::Enum(model)));
+  if !derived
+    && let Some(path) = cx.path_to(def.id())
+    && let Some(item) = default_impl(cx, def, &path)
+  {
+    items.push(item);
+  }
+  items
 }
 
 /// The base's `Generator::union_member`. It has no docs: vitrina copies a variant's onto its methods,

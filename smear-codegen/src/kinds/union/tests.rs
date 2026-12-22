@@ -280,6 +280,23 @@ fn a_member_is_named_as_it_is_written() {
     ("", "Int", "Int(::core::primitive::i32)"),
     ("", "i32", "I32(::core::primitive::i32)"),
     (
+      "",
+      "[Int!]",
+      "IntList(::std::vec::Vec<::core::primitive::i32>)",
+    ),
+    (
+      "",
+      "[[Int]]",
+      "IntListList(::std::vec::Vec<::core::option::Option<::std::vec::Vec<\
+       ::core::option::Option<::core::primitive::i32>>>>)",
+    ),
+    (
+      page,
+      "Page<[User]>",
+      "PageUserList(super::app::Page<::core::option::Option<::std::vec::Vec<\
+       ::core::option::Option<super::app::User>>>>)",
+    ),
+    (
       "interface Node { a: Int }\ntype A implements Node { a: Int }\n",
       "Node",
       "Node(super::app::NodeValue)",
@@ -305,11 +322,6 @@ fn a_member_is_named_as_it_is_written() {
   let text = "scalar Money\nunion U = Money\n";
   let (at, ..) = refused(&run(text), DiagnosticKind::UnmappedType);
   assert_eq!(at, text.rfind("Money"));
-
-  let text = format!("{page}union U = Page<[User]>\n");
-  let (at, message, ..) = refused(&run(&text), DiagnosticKind::Unsupported);
-  assert_eq!(at, text.find("Page<[User]>"));
-  assert!(message.contains("`[User]`"), "{message}");
 }
 
 /// The base, but for what a function makes of each member, by its place, and for a variant that the
@@ -498,5 +510,31 @@ fn each_variant_stands_where_its_member_is_written() {
       .unwrap_or_else(|| panic!("no `{name}`"));
     let at = entry.place.as_ref().map(|place| place.start);
     assert_eq!(at, text.rfind(name), "{name}");
+  }
+}
+
+#[test]
+fn a_union_has_its_schemas_default() {
+  let two = "type A { a: Int }\ntype B { x: Int! }\n";
+  for (union, expected) in [
+    (
+      "union U = A | B = A\n",
+      Some("super::app::U::A(<super::app::Aas::core::default::Default>::default())"),
+    ),
+    (
+      "union U = A | B = const { B { x: 1 } }\n",
+      Some("super::app::U::B(super::app::B::new(1i32))"),
+    ),
+    ("union U = A | B\n", None),
+    ("union U<A, B> = A | B = A\n", None),
+  ] {
+    let options = options().with_default_impls(true);
+    let output = generate(&one(&format!("{two}{union}")), &options);
+    let file = silent(&output);
+    let found = file.contains("impl::core::default::Defaultforsuper::app::U{");
+    assert_eq!(found, expected.is_some(), "{union}: {file}");
+    if let Some(expected) = expected {
+      assert!(file.contains(expected), "{union}: {file}");
+    }
   }
 }

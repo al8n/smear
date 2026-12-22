@@ -52,7 +52,7 @@ pub(crate) fn fixed_default(cx: &GenCx<'_, '_>, ty: TyId, at: &RustType) -> Opti
   type_default(cx, ty, at, Location::entire(0)).ok()
 }
 
-/// The default `value` that `def` writes, an enum or an interface, as an expression of the item this
+/// The default `value` that `def` writes, an enum, an interface or a union, as an expression of the item this
 /// run writes for it.
 pub(crate) fn own_default(
   cx: &GenCx<'_, '_>,
@@ -204,6 +204,7 @@ pub(super) fn dispatch(
           }
           default_call(cx, &recipe)?
         }
+        DefKind::Union if cx.tables().defaultable().has(*def) => default_call(cx, &recipe)?,
         _ => {
           work.push(written(*def)?);
           return Ok(());
