@@ -695,6 +695,16 @@ impl<'r, S: 'static> Merged<'r, S> {
 /// [`handle_resolved`](super::Executor::handle_resolved) or
 /// [`handle_field_error`](super::Executor::handle_field_error). Borrowed from the executor, so it
 /// must be consumed — or its [`id`](FieldRequest::id) kept — before the next call in.
+///
+/// # Calling an accessor by path
+///
+/// `location`, `arguments`, `selection_set` and `merged` are each defined once per holder under one
+/// name: for a borrowed executor's request and, on targets with pointer-width atomics, for an owned
+/// one's. A method call, `request.arguments()`, takes the one for the request's holder. Where both
+/// exist, a path with no generic arguments, `FieldRequest::arguments(&request)`, leaves the holder
+/// open and is ambiguous. A turbofish settles it: `FieldRequest::<_, _>::arguments(&request)` takes
+/// the default, borrowed holder, and `FieldRequest::<_, _, Owned<_>>::arguments(&request)` names
+/// the owned one.
 pub struct FieldRequest<'r, 'h, S, V, H = Borrowed<'h, S>>
 where
   H: Hold<'h, S> + 'r,
@@ -947,6 +957,15 @@ where
 /// declared name and an alias is nowhere in this type. That matches [`FieldRequest::name`], and for
 /// the same reason: the alias is a response key, and a resolver is not being asked about a
 /// response.
+///
+/// # Calling an accessor by path
+///
+/// As on [`FieldRequest`], `location`, `arguments` and `merged` are each defined once per holder
+/// under one name. A method call, `source_field.arguments()`, takes the one for its holder. Where
+/// both holders exist, a path with no generic arguments, `SourceField::arguments(&source_field)`,
+/// is ambiguous. A turbofish settles it: `SourceField::<_, _>::arguments(&source_field)` takes the
+/// default, borrowed holder, and `SourceField::<_, _, Owned<_>>::arguments(&source_field)` names
+/// the owned one.
 pub struct SourceField<'r, 'h, S, V, H = Borrowed<'h, S>>
 where
   H: Hold<'h, S> + 'r,
