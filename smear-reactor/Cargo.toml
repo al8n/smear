@@ -48,6 +48,11 @@ smear-parser = { workspace = true, features = ["std", "graphql"] }
 smol = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 
+# The server that the clients of `oracles/` are run against.
+[[example]]
+name = "audit_server"
+required-features = ["tokio"]
+
 [[test]]
 name = "descriptors"
 required-features = ["tokio"]
