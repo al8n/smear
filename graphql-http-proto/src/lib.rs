@@ -55,6 +55,8 @@ mod options;
 mod request;
 mod time;
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
+mod upload_passes;
+#[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 mod ws;
 
 pub use crate::connection::{Splice, Transmit, TransportState};
@@ -68,6 +70,7 @@ pub use crate::{
   cors::{AllowedOrigins, CorsError, CorsPolicy, HeaderName, HeaderNameError, Origin, OriginError},
   fulmar::RequestHead,
   options::{Options, ResponseMedia, RoutePath, RoutePathError},
+  upload_passes::UploadPasses,
 };
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 #[cfg_attr(
