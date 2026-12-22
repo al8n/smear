@@ -98,8 +98,25 @@ fn the_feed_slice_reads_at_most_the_input_buffer() {
   let opts = Options::new().with_ws_feed_chunk(NonZeroU32::new(131_072).unwrap());
   assert_eq!(opts.ws_feed_chunk().get(), 65_536);
 
-  let smaller = opts.with_input_buffer_max(NonZeroU32::new(8_192).unwrap());
-  assert_eq!(smaller.ws_feed_chunk().get(), 8_192);
+  let smaller = opts.with_input_buffer_max(NonZeroU32::new(32_768).unwrap());
+  assert_eq!(smaller.ws_feed_chunk().get(), 32_768);
+}
+
+#[test]
+fn the_input_buffer_holds_at_least_the_largest_request_head() {
+  for (set, read) in [
+    (1, 16_384),
+    (8_192, 16_384),
+    (16_383, 16_384),
+    (16_384, 16_384),
+    (16_385, 16_385),
+  ] {
+    let opts = Options::new()
+      .with_input_buffer_max(NonZeroU32::new(set).unwrap())
+      .with_ws_feed_chunk(NonZeroU32::MAX);
+    assert_eq!(opts.input_buffer_max().get(), read, "set to {set}");
+    assert_eq!(opts.ws_feed_chunk().get(), read, "set to {set}");
+  }
 }
 
 #[test]

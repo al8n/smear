@@ -1,33 +1,14 @@
-//! Bounded connection input buffer with lazy, amortized compaction (§5.5, gate 26).
+//! Bounded connection input buffer: one owned allocation, compacted in place.
 
-use core::{alloc::Layout, num::NonZeroU32};
+use core::num::NonZeroU32;
+use std::vec::Vec;
 
-use bytes_1::{Buf, BytesMut};
+/// The first allocation, made at the first read. It holds the largest request head `h1-proto`
+/// reads, so a connection that only ever sends small requests never grows past it.
+const INITIAL_ALLOC_CAP: usize = 16_384;
 
-/// Initial allocation ceiling for a newly used input buffer (64 KiB, matching the default
-/// `input_buffer_max`, while avoiding an eager multi-megabyte allocation if a caller configures a
-/// much larger ceiling).
-#[allow(
-  dead_code,
-  reason = "used by InputBuffer, owned by Connection in PR 8b"
-)]
-const INITIAL_ALLOC_CAP: usize = 65_536;
-
-/// Upper bound on any single heap buffer allocation so neither `with_capacity` nor `Vec`'s 2x
-/// amortized growth can ever exceed `isize::MAX` and panic with capacity overflow.
-#[allow(
-  dead_code,
-  reason = "used by InputBuffer, owned by Connection in PR 8b"
-)]
-const MAX_ALLOC_BYTES: usize = (isize::MAX as usize) >> 1;
-
-#[allow(
-  dead_code,
-  reason = "used by InputBuffer, owned by Connection in PR 8b"
-)]
-fn layout_fits(len: usize) -> bool {
-  len <= MAX_ALLOC_BYTES && Layout::array::<u8>(len).is_ok()
-}
+/// The largest layout a byte allocation can have.
+const MAX_ALLOC_BYTES: usize = isize::MAX as usize;
 
 /// An error from an out-of-bounds read commit or consumption on [`InputBuffer`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,92 +20,82 @@ pub(crate) enum InputError {
   ConsumeOverflow,
 }
 
-/// Bounded input buffer (`<= input_buffer_max`) whose consumptions advance lazily via
-/// [`Buf::advance`] without moving the unread backlog on every call (gate 26, §5.5).
+/// Bounded input buffer whose consumptions move a cursor and never the unread backlog.
 ///
-/// Initialized spare tail space in `buf[filled..]` is retained across short reads, repeated
-/// `read_buffer` polls, and consumptions so spare capacity is never repeatedly zeroed. When tail
-/// space runs out at full capacity, reclamation is amortized: `read_buffer` reclaims in place via
-/// `BytesMut::reserve` (available in all `bytes 1.x` releases) once at least half the buffer has
-/// been consumed (`consumed >= filled`), and otherwise defers refilling until more backlog is
-/// consumed or [`compact`](Self::compact) is called explicitly.
+/// The unread bytes are `buf[start..start + filled]`. Everything behind them is spare space that
+/// is already initialised, so it is offered again without being zeroed again. When the spare space
+/// runs out, [`read_buffer`](Self::read_buffer) makes more in one of two ways:
+///
+/// - **compaction** moves the backlog to the front, in place, when at least as many bytes were
+///   consumed as remain, or when the caller is starved;
+/// - **growth** at least doubles the allocation, up to `max`, and zeroes only what it adds.
+///
+/// Both are paid for by the bytes that went before them, so reading costs amortised constant time
+/// per byte.
 #[allow(dead_code, reason = "owned by Connection in PR 8b")]
 pub(crate) struct InputBuffer {
-  /// Backing storage: `buf[..filled]` holds unread valid bytes; `buf[filled..]` holds already
-  /// initialized spare tail bytes.
-  buf: BytesMut,
-  /// Unread valid bytes at the front of `buf` (`filled <= buf.len()`).
+  /// Backing storage. Its length is the initialised capacity, at most `max`.
+  buf: Vec<u8>,
+  /// Offset of the first unread byte. `start + filled <= buf.len()`, and 0 while `filled` is 0.
+  start: usize,
+  /// Number of unread bytes.
   filled: usize,
   /// Bytes exposed by the most recent [`read_buffer`](Self::read_buffer) call and not yet
   /// committed or invalidated.
   offered: usize,
-  /// Prefix bytes dropped via [`Buf::advance`] since the last allocation or reclamation.
-  /// Invariant: `consumed + buf.len() == alloc_cap <= max <= MAX_ALLOC_BYTES`.
-  consumed: usize,
-  /// Capacity of the current backing allocation (`0` before the first read, `<= max`).
-  alloc_cap: usize,
-  /// Effective maximum unread bytes (`min(input_buffer_max, MAX_ALLOC_BYTES)`).
+  /// Maximum capacity, and so the maximum number of unread bytes.
   max: usize,
 }
 
 #[allow(dead_code, reason = "driven by Connection in PR 8b")]
 impl InputBuffer {
-  /// Creates an empty input buffer bounded at `max` bytes (capped to a representable layout).
+  /// Creates an empty input buffer bounded at `max` bytes. Nothing is allocated until the first
+  /// read.
   pub(crate) fn new(max: NonZeroU32) -> Self {
-    let max = usize::try_from(max.get())
-      .unwrap_or(MAX_ALLOC_BYTES)
-      .min(MAX_ALLOC_BYTES);
     Self {
-      buf: BytesMut::new(),
+      buf: Vec::new(),
+      start: 0,
       filled: 0,
       offered: 0,
-      consumed: 0,
-      alloc_cap: 0,
-      max,
+      max: usize::try_from(max.get())
+        .unwrap_or(MAX_ALLOC_BYTES)
+        .min(MAX_ALLOC_BYTES),
     }
   }
 
-  /// Returns a writable slice for the driver to read into, or `None` when the buffer is full or
-  /// defers refilling until enough consumed prefix is reclaimable in amortized O(1) time.
+  /// Returns a writable slice for the driver to read into.
   ///
-  /// Retains already-initialized spare space across short reads and repeated polls without
-  /// re-zeroing it, and keeps capacity bounded at or below `input_buffer_max` (gate 26, §5.5).
-  pub(crate) fn read_buffer(&mut self) -> Option<&mut [u8]> {
-    let free = self.max.saturating_sub(self.filled);
-    if free == 0 {
-      self.offered = 0;
+  /// `starved` says that no buffered byte can be consumed until more arrive, as when the buffer
+  /// ends inside a request head.
+  ///
+  /// - **Starved:** `None` only when `max` bytes are buffered, so the pending unit can never fit.
+  /// - **Not starved:** `None` also while a buffer at its full capacity has consumed less than it
+  ///   still holds. The caller can make progress on what it has, and compacting now would move the
+  ///   whole backlog for a few bytes of space.
+  pub(crate) fn read_buffer(&mut self, starved: bool) -> Option<&mut [u8]> {
+    self.offered = 0;
+    if self.filled >= self.max {
       return None;
     }
-
-    let mut tail_spare = self.buf.len().saturating_sub(self.filled);
-    if tail_spare == 0 {
-      if !self.reclaim_or_grow() {
-        self.offered = 0;
-        return None;
-      }
-      tail_spare = self.buf.len().saturating_sub(self.filled);
-    }
-
-    let offer = free.min(tail_spare);
-    if offer == 0 {
-      self.offered = 0;
+    if self.unread_end() >= self.buf.len() && !self.make_room(starved) {
       return None;
     }
-    let end = self.filled.checked_add(offer)?;
-    self.offered = offer;
-    self.buf.get_mut(self.filled..end)
+    let end = self.unread_end();
+    let spare = self.buf.get_mut(end..)?;
+    self.offered = spare.len();
+    Some(spare)
   }
 
   /// Commits `n` newly read bytes from the slice most recently returned by
-  /// [`read_buffer`](Self::read_buffer), retaining the remaining initialized spare tail.
+  /// [`read_buffer`](Self::read_buffer).
   pub(crate) fn commit_read(&mut self, n: usize) -> Result<(), InputError> {
     if n > self.offered {
       return Err(InputError::ReadOverflow);
     }
-    let Some(new_filled) = self.filled.checked_add(n) else {
+    let Some(filled) = self.filled.checked_add(n) else {
       return Err(InputError::ReadOverflow);
     };
-    self.filled = new_filled;
+    self.filled = filled;
     self.offered = 0;
     Ok(())
   }
@@ -132,44 +103,23 @@ impl InputBuffer {
   /// Unread bytes currently held in the buffer.
   #[inline]
   pub(crate) fn buffered(&self) -> &[u8] {
-    self.buf.get(..self.filled).unwrap_or(&[])
+    self.buf.get(self.start..self.unread_end()).unwrap_or(&[])
   }
 
-  /// Drops `n` consumed bytes from the front lazily with [`Buf::advance`] (gate 26), retaining
-  /// initialized spare tail space.
+  /// Drops `n` consumed bytes from the front by moving the cursor. An emptied buffer starts over
+  /// at its front, which costs nothing.
   pub(crate) fn consume(&mut self, n: usize) -> Result<(), InputError> {
-    let Some(new_filled) = self.filled.checked_sub(n) else {
+    let Some(filled) = self.filled.checked_sub(n) else {
       return Err(InputError::ConsumeOverflow);
     };
-    self.buf.advance(n);
-    self.filled = new_filled;
-    self.consumed = self.consumed.saturating_add(n);
+    self.filled = filled;
+    self.start = if filled == 0 {
+      0
+    } else {
+      self.start.saturating_add(n)
+    };
     self.offered = 0;
     Ok(())
-  }
-
-  /// Explicitly compacts consumed prefix space when a caller cannot make progress on the current
-  /// buffered bytes and `read_buffer` deferred reclamation while `0 < consumed < filled`.
-  ///
-  /// Preserves the configured `input_buffer_max` capacity ceiling and never panics on layout
-  /// overflow.
-  pub(crate) fn compact(&mut self) {
-    self.offered = 0;
-    if self.consumed == 0 || self.alloc_cap == 0 {
-      return;
-    }
-    if self.consumed >= self.filled {
-      let _ = self.reclaim_in_place();
-      return;
-    }
-    if !layout_fits(self.alloc_cap) {
-      return;
-    }
-    let mut next = BytesMut::with_capacity(self.alloc_cap);
-    next.extend_from_slice(self.buffered());
-    next.resize(self.alloc_cap, 0);
-    self.buf = next;
-    self.consumed = 0;
   }
 
   /// Number of unread bytes currently buffered.
@@ -184,89 +134,59 @@ impl InputBuffer {
     self.filled == 0
   }
 
-  /// Maximum unread bytes permitted (`input_buffer_max`, capped to a representable layout).
+  /// Maximum number of unread bytes.
   #[inline]
   pub(crate) const fn max(&self) -> usize {
     self.max
   }
 
-  /// Drops all unread bytes while keeping the allocation and initialized spare tail for reuse.
+  /// Drops all unread bytes while keeping the allocation for reuse.
   pub(crate) fn clear(&mut self) {
-    self.offered = 0;
-    self.buf.advance(self.filled);
-    self.consumed = self.consumed.saturating_add(self.filled);
+    self.start = 0;
     self.filled = 0;
+    self.offered = 0;
   }
 
-  /// Attempts amortized reclamation or bounded growth when tail spare space has reached zero.
-  /// Returns `true` when writable tail space was made available.
-  fn reclaim_or_grow(&mut self) -> bool {
-    // First read: allocate up to `min(max, INITIAL_ALLOC_CAP)` and zero it once.
-    if self.alloc_cap == 0 {
-      let cap = self.max.min(INITIAL_ALLOC_CAP);
-      if cap == 0 || !layout_fits(cap) {
-        return false;
-      }
-      let mut buf = BytesMut::with_capacity(cap);
-      buf.resize(cap, 0);
-      self.buf = buf;
-      self.alloc_cap = cap;
-      self.consumed = 0;
+  /// Offset just past the last unread byte.
+  #[inline]
+  const fn unread_end(&self) -> usize {
+    self.start.saturating_add(self.filled)
+  }
+
+  /// Makes spare space behind the unread bytes, or returns `false` to defer.
+  fn make_room(&mut self, starved: bool) -> bool {
+    // With `start >= filled` the bytes moved are covered by bytes already consumed.
+    if self.start > 0 && self.start >= self.filled {
+      self.compact();
       return true;
     }
-
-    // Amortized in-place reclaim: when at least half of the current allocation has been consumed
-    // (`consumed >= filled`, including `filled == 0`), `BytesMut::reserve(consumed)` shifts the
-    // unread prefix back to offset 0 in place without allocating on every `bytes 1.x` release.
-    if self.consumed > 0 && self.consumed >= self.filled {
-      return self.reclaim_in_place();
-    }
-
-    // Custom `max > INITIAL_ALLOC_CAP`: grow geometrically up to `max` (capped at
-    // `MAX_ALLOC_BYTES` so layout arithmetic never overflows).
-    if self.alloc_cap < self.max {
-      let next_cap = self
-        .alloc_cap
-        .saturating_mul(2)
-        .max(self.filled.saturating_add(1))
-        .min(self.max);
-      if next_cap <= self.alloc_cap || !layout_fits(next_cap) {
-        return false;
-      }
-      let mut next = BytesMut::with_capacity(next_cap);
-      next.extend_from_slice(self.buffered());
-      next.resize(next_cap, 0);
-      self.buf = next;
-      self.alloc_cap = next_cap;
-      self.consumed = 0;
+    if self.buf.len() < self.max {
+      self.grow();
       return true;
     }
-
-    // At full `max` capacity with `0 < consumed < filled`: defer refilling so small consumptions
-    // cannot trigger O(n) backlog copies on every byte.
+    // A starved unit is consumed whole once it is complete, so its own bytes cover this move.
+    if starved && self.start > 0 {
+      self.compact();
+      return true;
+    }
     false
   }
 
-  fn reclaim_in_place(&mut self) -> bool {
-    let reclaim = self.consumed;
-    if reclaim == 0 || reclaim < self.filled || !layout_fits(self.alloc_cap) {
-      return false;
-    }
-    let rem = self.buf.capacity().saturating_sub(self.filled);
-    let Some(additional) = rem.checked_add(reclaim) else {
-      return false;
-    };
-    if !self.filled.checked_add(additional).is_some_and(layout_fits) {
-      return false;
-    }
-    self.buf.truncate(self.filled);
-    // `additional > rem` forces `BytesMut::reserve` into its in-place reclaim path, where
-    // `rem + off >= additional` and `off >= self.filled` shift the unread prefix back to offset 0
-    // without allocating on every `bytes 1.x` release.
-    self.buf.reserve(additional);
-    self.buf.resize(self.alloc_cap, 0);
-    self.consumed = 0;
-    true
+  /// Moves the unread bytes to the front of the allocation.
+  fn compact(&mut self) {
+    let end = self.unread_end().min(self.buf.len());
+    let start = self.start.min(end);
+    self.buf.copy_within(start..end, 0);
+    self.start = 0;
+  }
+
+  /// Doubles the allocation, within `INITIAL_ALLOC_CAP` and `max`.
+  fn grow(&mut self) {
+    let len = self.buf.len();
+    let next = len.saturating_mul(2).max(INITIAL_ALLOC_CAP).min(self.max);
+    // `reserve_exact`, since the growth `resize` would do by itself may pass `max`.
+    self.buf.reserve_exact(next.saturating_sub(len));
+    self.buf.resize(next, 0);
   }
 
   #[cfg(test)]

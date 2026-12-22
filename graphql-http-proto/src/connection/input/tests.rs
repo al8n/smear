@@ -2,147 +2,241 @@ use core::num::NonZeroU32;
 
 use super::{InputBuffer, InputError};
 
-fn write_bytes(input: &mut InputBuffer, data: &[u8]) {
-  let mut offset = 0;
-  while offset < data.len() {
-    let dst = input.read_buffer().expect("expected spare input space");
-    let take = dst.len().min(data.len() - offset);
-    dst[..take].copy_from_slice(&data[offset..offset + take]);
-    input.commit_read(take).unwrap();
-    offset += take;
-  }
+fn buffer(max: u32) -> InputBuffer {
+  InputBuffer::new(NonZeroU32::new(max).unwrap())
 }
 
-#[test]
-fn compaction_is_lazy() {
-  let max = NonZeroU32::new(65_536).unwrap();
-  let mut input = InputBuffer::new(max);
+/// The byte at `position` of the test stream.
+fn stream_byte(position: usize) -> u8 {
+  (position % 251) as u8
+}
 
-  let payload: Vec<u8> = (0..2_048u32).map(|i| (i % 251) as u8).collect();
-  write_bytes(&mut input, &payload);
+/// Drives an [`InputBuffer`] with a known byte stream, checks every byte that comes out, and counts
+/// the unread bytes that `read_buffer` moved, whether by compaction or by reallocation.
+struct Stream {
+  input: InputBuffer,
+  written: usize,
+  read: usize,
+  moved: usize,
+}
 
-  let start_ptr = input.buffered().as_ptr() as usize;
-  let mut moves = 0usize;
-  let mut expected_ptr = start_ptr;
-
-  // 1 000 small consumptions must advance lazily without moving the backlog (gate 26).
-  for (i, &expected_byte) in payload.iter().enumerate().skip(1).take(1_000) {
-    input.consume(1).unwrap();
-    let ptr = input.buffered().as_ptr() as usize;
-    if ptr != expected_ptr + 1 {
-      moves += 1;
+impl Stream {
+  fn new(max: u32) -> Self {
+    Self {
+      input: buffer(max),
+      written: 0,
+      read: 0,
+      moved: 0,
     }
-    expected_ptr = ptr;
-    assert_eq!(input.len(), 2_048 - i);
-    assert_eq!(input.buffered()[0], expected_byte);
   }
+
+  /// Offers the buffer to a socket holding `available` bytes. Returns how many it took, or `None`
+  /// when the buffer offered no space.
+  fn fill(&mut self, starved: bool, available: usize) -> Option<usize> {
+    let before = self.input.buffered().as_ptr() as usize;
+    let written = self.written;
+    let take = self.input.read_buffer(starved).map(|spare| {
+      assert!(!spare.is_empty(), "an offer must hold at least one byte");
+      let take = spare.len().min(available);
+      for (i, slot) in spare.iter_mut().take(take).enumerate() {
+        *slot = stream_byte(written + i);
+      }
+      take
+    });
+    if self.input.buffered().as_ptr() as usize != before {
+      self.moved += self.input.len();
+    }
+    assert!(
+      self.input.capacity() <= self.input.max(),
+      "capacity {} exceeded the maximum {}",
+      self.input.capacity(),
+      self.input.max()
+    );
+    if let Some(take) = take {
+      self.input.commit_read(take).unwrap();
+      self.written += take;
+    }
+    take
+  }
+
+  /// Fills until `n` more bytes are buffered.
+  fn fill_all(&mut self, n: usize) {
+    let mut left = n;
+    while left > 0 {
+      left -= self.fill(true, left).expect("expected spare input space");
+    }
+  }
+
+  fn consume(&mut self, n: usize) {
+    for (i, &byte) in self.input.buffered()[..n].iter().enumerate() {
+      assert_eq!(byte, stream_byte(self.read + i), "at offset {i}");
+    }
+    self.input.consume(n).unwrap();
+    self.read += n;
+    assert_eq!(self.input.len(), self.written - self.read);
+  }
+}
+
+#[test]
+fn a_starved_buffer_with_room_always_offers_it() {
+  // One burst holds request A, 7 000 bytes, and the first 9 384 bytes of request B, whose head is
+  // 12 000 bytes. Once A is consumed, only more of B can release anything.
+  let mut stream = Stream::new(16_384);
+  stream.fill_all(16_384);
+  stream.consume(7_000);
+
   assert_eq!(
-    moves, 0,
-    "1 000 small consumptions moved the backlog {moves} times instead of advancing lazily"
+    stream.fill(false, 1),
+    None,
+    "a caller with bytes to work on is deferred at full capacity"
   );
+  assert_eq!(stream.fill(true, 2_616), Some(2_616));
+  assert_eq!(stream.input.len(), 12_000);
+  stream.consume(12_000);
+  assert!(stream.input.is_empty());
+}
 
-  // Even after exhausting the tail of the 64 KiB allocation, reclaiming space moves at most once
-  // per reserve and keeps capacity within `input_buffer_max`.
-  let remaining_to_end = 65_536 - 2_048;
-  let filler = vec![0xABu8; remaining_to_end];
-  write_bytes(&mut input, &filler);
-  assert_eq!(input.len(), 64_536);
+#[test]
+fn a_full_buffer_offers_nothing() {
+  let mut stream = Stream::new(16_384);
+  stream.fill_all(16_384);
+  assert_eq!(stream.fill(true, 1), None);
+  assert_eq!(stream.fill(false, 1), None);
 
-  // Consume enough to free half the buffer, then request spare space: one in-place reclamation.
-  input.consume(40_000).unwrap();
-  let before_reclaim = input.buffered().as_ptr() as usize;
-  let spare = input.read_buffer().expect("space must be reclaimable");
-  assert!(!spare.is_empty());
+  stream.consume(1);
+  assert_eq!(stream.fill(true, 2), Some(1));
+  assert_eq!(stream.fill(true, 1), None);
+}
+
+#[test]
+fn small_consumptions_move_no_more_than_they_consume() {
+  let mut stream = Stream::new(65_536);
+  stream.fill_all(65_536);
+  stream.moved = 0;
+
+  let consumed = 200_000;
+  let mut refills = 0;
+  for _ in 0..consumed {
+    stream.consume(1);
+    if stream.fill(false, usize::MAX).is_some() {
+      refills += 1;
+    }
+  }
+  assert!(refills > 0, "the buffer never reopened");
   assert!(
-    input.capacity() <= 65_536,
-    "capacity {} exceeded input_buffer_max",
-    input.capacity()
+    stream.moved <= consumed,
+    "{consumed} one-byte consumptions moved {} bytes",
+    stream.moved
   );
-  // Backlog was reclaimed back toward the start of the buffer in a single move.
-  assert!(input.buffered().as_ptr() as usize <= before_reclaim);
 }
 
 #[test]
-fn full_buffer_refill_defers_until_amortized_reclaim() {
-  let max = NonZeroU32::new(128).unwrap();
-  let mut input = InputBuffer::new(max);
+fn a_starved_unit_read_one_byte_at_a_time_is_moved_once() {
+  let mut stream = Stream::new(16_384);
+  stream.fill_all(16_384);
+  stream.consume(7_000);
+  stream.moved = 0;
 
-  let data: Vec<u8> = (0..128u8).collect();
-  write_bytes(&mut input, &data);
-  assert_eq!(input.len(), 128);
-  assert!(input.read_buffer().is_none());
-
-  // Consuming 1 byte from a full buffer must NOT copy the 127-byte backlog on every byte;
-  // `read_buffer` defers refilling until at least half the buffer is reclaimable.
-  input.consume(1).unwrap();
-  let ptr_after_one = input.buffered().as_ptr();
-  assert!(input.read_buffer().is_none());
-  assert_eq!(input.buffered().as_ptr(), ptr_after_one);
-
-  // Explicit `compact()` makes those bytes available when a caller cannot make progress without
-  // more bytes, while keeping capacity within `input_buffer_max`.
-  input.compact();
-  let spare = input.read_buffer().expect("explicit compact frees 1 byte");
-  assert_eq!(spare.len(), 1);
-  spare[0] = 0xEE;
-  input.commit_read(1).unwrap();
-  assert_eq!(input.len(), 128);
-  assert!(input.capacity() <= 128);
-  assert_eq!(&input.buffered()[..127], &data[1..]);
-  assert_eq!(input.buffered()[127], 0xEE);
-
-  // Consuming half the buffer (64 bytes) lets `read_buffer` reclaim in place automatically.
-  input.consume(64).unwrap();
-  let spare = input
-    .read_buffer()
-    .expect("half-consumed buffer reclaims in place");
-  assert_eq!(spare.len(), 64);
-  assert!(input.capacity() <= 128);
+  for _ in 0..7_000 {
+    assert_eq!(stream.fill(true, 1), Some(1));
+  }
+  assert_eq!(stream.fill(true, 1), None, "the buffer is full");
+  assert_eq!(stream.moved, 9_384);
+  stream.consume(16_384);
 }
 
 #[test]
-fn short_reads_and_repeated_polls_keep_initialized_spare_space() {
-  let mut input = InputBuffer::new(NonZeroU32::new(64).unwrap());
+fn the_first_read_allocates_little() {
+  let mut stream = Stream::new(1_048_576);
+  assert_eq!(stream.input.capacity(), 0);
+  stream.fill_all(300);
+  assert_eq!(stream.input.capacity(), 16_384);
 
-  // Plant a non-zero marker in the unconsumed spare tail beyond the committed byte.
-  let first = input.read_buffer().unwrap();
+  let mut small = Stream::new(100);
+  assert_eq!(small.fill(true, usize::MAX), Some(100));
+  assert_eq!(small.input.capacity(), 100);
+}
+
+#[test]
+fn a_mixed_run_grows_to_the_maximum_and_no_further() {
+  const MAX: usize = 200_000;
+  let mut stream = Stream::new(200_000);
+  let mut state = 0x2545_F491_u32;
+  let mut next = |bound: usize| {
+    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    (state >> 8) as usize % bound
+  };
+  let mut full = 0;
+
+  for step in 0..4_096_usize {
+    // 128 steps that mostly read, then 128 that mostly consume.
+    let (read, consume) = if (step / 128).is_multiple_of(2) {
+      (8_192, 2_048)
+    } else {
+      (2_048, 8_192)
+    };
+    let starved = step.is_multiple_of(3);
+    let room = stream.input.len() < MAX;
+    let took = stream.fill(starved, next(read) + 1);
+    if starved {
+      assert_eq!(took.is_some(), room, "at step {step}");
+    }
+    if stream.input.len() == MAX {
+      full += 1;
+      assert_eq!(stream.fill(true, 1), None);
+    }
+    let n = next(consume).min(stream.input.len());
+    stream.consume(n);
+  }
+
+  assert!(full > 0, "the run never filled the buffer");
+  assert_eq!(stream.input.capacity(), MAX);
+}
+
+#[test]
+fn spare_space_is_offered_again_without_zeroing() {
+  let mut input = buffer(64);
+  let first = input.read_buffer(false).unwrap();
   assert_eq!(first.len(), 64);
-  first[0] = b'A';
-  first[1] = 0xA5;
-  first[2] = 0x5A;
-  // Repeated poll without committing must not re-zero the spare tail.
-  let polled = input.read_buffer().unwrap();
-  assert_eq!(polled[1], 0xA5);
-  assert_eq!(polled[2], 0x5A);
+  first[..3].copy_from_slice(&[b'A', 0xA5, 0x5A]);
+  assert_eq!(input.read_buffer(false).unwrap()[..3], [b'A', 0xA5, 0x5A]);
 
-  // Committing 1 byte and consuming 1 byte must leave the remaining spare tail untouched.
   input.commit_read(1).unwrap();
   assert_eq!(input.buffered(), b"A");
-  input.consume(1).unwrap();
+  assert_eq!(input.read_buffer(false).unwrap()[..2], [0xA5, 0x5A]);
 
-  let next = input.read_buffer().unwrap();
-  assert_eq!(next.len(), 63);
-  assert_eq!(
-    next[0], 0xA5,
-    "short read/consume must not re-zero already initialized spare space"
-  );
-  assert_eq!(next[1], 0x5A);
+  // An emptied buffer offers all of its space from the front.
+  input.consume(1).unwrap();
+  let next = input.read_buffer(false).unwrap();
+  assert_eq!(next.len(), 64);
+  assert_eq!(next[1..3], [0xA5, 0x5A]);
+}
+
+#[test]
+fn clear_drops_the_backlog_and_keeps_the_allocation() {
+  let mut stream = Stream::new(16_384);
+  stream.fill_all(16_384);
+  stream.consume(1);
+  stream.input.clear();
+  assert!(stream.input.is_empty());
+  assert_eq!(stream.input.capacity(), 16_384);
+  assert_eq!(stream.input.read_buffer(false).unwrap().len(), 16_384);
 }
 
 #[test]
 fn out_of_bounds_commit_and_consume_are_refused() {
-  let mut input = InputBuffer::new(NonZeroU32::new(32).unwrap());
+  let mut input = buffer(32);
   assert_eq!(input.commit_read(1), Err(InputError::ReadOverflow));
   assert_eq!(input.consume(1), Err(InputError::ConsumeOverflow));
 
-  let offered = input.read_buffer().unwrap().len();
+  let offered = input.read_buffer(false).unwrap().len();
   assert_eq!(
     input.commit_read(offered + 1),
     Err(InputError::ReadOverflow)
   );
   assert_eq!(input.len(), 0);
 
-  let buf = input.read_buffer().unwrap();
+  let buf = input.read_buffer(false).unwrap();
   buf[..4].copy_from_slice(b"ping");
   input.commit_read(4).unwrap();
   // Calling `commit_read` again without a new `read_buffer()` offer is refused.

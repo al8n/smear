@@ -3,7 +3,7 @@
 use core::{fmt, num::NonZeroU32, time::Duration};
 use std::{string::String, vec::Vec};
 
-use ::fulmar::proto::http_semantics::grammar::is_valid_path_and_query;
+use ::fulmar::proto::{h1, http_semantics::grammar::is_valid_path_and_query};
 
 use crate::cors::{CorsPolicy, HeaderName, Origin};
 
@@ -49,6 +49,11 @@ const DEFAULT_DISCARD_MAX: u64 = 1_048_576;
 const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SPLICE_CHUNK_MAX: NonZeroU32 = nz(4_194_304);
+
+/// The smallest input buffer that is honoured. A request head is consumed whole, so a buffer below
+/// the largest head `h1-proto` reads would never let some legal requests finish.
+const MIN_INPUT_BUFFER_MAX: NonZeroU32 = nz(16_384);
+const _: () = assert!(MIN_INPUT_BUFFER_MAX.get() as usize >= h1::MAX_HEAD_BYTES);
 
 /// Default non-simple header names satisfying the CSRF check (§10.7, plan §1 row 14).
 const DEFAULT_CSRF_HEADERS: &[&str] = &[
@@ -516,6 +521,8 @@ impl Options {
   }
 
   /// Sets the maximum input buffer size in bytes (default 64 KiB).
+  ///
+  /// A value below 16 KiB is read as 16 KiB, the largest request head the server accepts.
   #[must_use]
   pub const fn with_input_buffer_max(mut self, bytes: NonZeroU32) -> Self {
     self.input_buffer_max = bytes;
@@ -529,8 +536,8 @@ impl Options {
     self
   }
 
-  /// Sets the WebSocket feed slice size in bytes (default 16 KiB, capped at `input_buffer_max`,
-  /// O13).
+  /// Sets the WebSocket feed slice size in bytes (default 16 KiB). A value above the maximum input
+  /// buffer size is read as that size.
   #[must_use]
   pub const fn with_ws_feed_chunk(mut self, bytes: NonZeroU32) -> Self {
     self.ws_feed_chunk = bytes;
@@ -818,9 +825,14 @@ impl Options {
     self.download_prefix.as_ref()
   }
 
+  /// Effective input buffer maximum, at least [`MIN_INPUT_BUFFER_MAX`].
   #[allow(dead_code, reason = "read by the connection buffer, which H2a/H2b add")]
   pub(crate) const fn input_buffer_max(&self) -> NonZeroU32 {
-    self.input_buffer_max
+    if self.input_buffer_max.get() < MIN_INPUT_BUFFER_MAX.get() {
+      MIN_INPUT_BUFFER_MAX
+    } else {
+      self.input_buffer_max
+    }
   }
 
   #[allow(dead_code, reason = "read by the transmit queue, which H2a/H2b add")]
@@ -828,13 +840,14 @@ impl Options {
     self.transmit_high_water
   }
 
-  /// Effective WebSocket feed slice, clamped to `input_buffer_max` (§16.2, O13).
+  /// Effective WebSocket feed slice, at most the effective input buffer maximum.
   #[allow(dead_code, reason = "read by the WebSocket feed, which PR 10 adds")]
   pub(crate) const fn ws_feed_chunk(&self) -> NonZeroU32 {
-    if self.ws_feed_chunk.get() < self.input_buffer_max.get() {
+    let max = self.input_buffer_max();
+    if self.ws_feed_chunk.get() < max.get() {
       self.ws_feed_chunk
     } else {
-      self.input_buffer_max
+      max
     }
   }
 
