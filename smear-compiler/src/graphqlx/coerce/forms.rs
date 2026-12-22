@@ -53,6 +53,8 @@ pub(super) enum PathNames {
   Other,
   /// Nothing, or a type that cannot be built: what stops it was said at the path.
   Refused,
+  /// A type that a limit kept from being built, which nobody said: asked in silence.
+  Stopped(Stop),
 }
 
 /// A type a path names: [`PathNames::Type`]'s payload.
@@ -205,10 +207,12 @@ impl<'p> Coercion<'_, 'p, '_> {
     } else {
       Door::Reporting
     };
-    let Some(ty) = self.bare_type(def, at, door) else {
-      return PathNames::Refused;
-    };
-    PathNames::Type(NamedType { def, ty })
+    match self.bare_type(def, at, door) {
+      Ok(Some(ty)) => PathNames::Type(NamedType { def, ty }),
+      Err(stop) if settled => PathNames::Stopped(stop),
+      // Said at the path.
+      Ok(None) | Err(_) => PathNames::Refused,
+    }
   }
 
   /// Lists what the path at `row` of `tree` makes, which names `named` and stands for a value of an
@@ -282,13 +286,21 @@ impl<'p> Coercion<'_, 'p, '_> {
   }
 
   /// `def`, a type alias or a named type, named at `at` with no type argument: its type, as `door`
-  /// says.
-  pub(super) fn bare_type(&mut self, def: DefId, at: Location, door: Door) -> Option<TyId> {
+  /// says, or the limit that kept it from being built.
+  pub(super) fn bare_type(
+    &mut self,
+    def: DefId,
+    at: Location,
+    door: Door,
+  ) -> Result<Option<TyId>, Stop> {
     if self.bare_aliases.is_none() {
       self.bare_aliases = self.types.bare_aliases.take();
     }
+    let Some(bare) = self.bare_aliases.as_mut() else {
+      return Ok(None);
+    };
     instantiate_bare(
-      self.bare_aliases.as_mut()?,
+      bare,
       self.sources,
       self.types,
       self.builder,
@@ -376,7 +388,7 @@ impl<'p> Coercion<'_, 'p, '_> {
       _ => return,
     };
     let at = self.path_at(path, tree);
-    let Some(ty) = self.bare_type(names, at, Door::Silent) else {
+    let Ok(Some(ty)) = self.bare_type(names, at, Door::Silent) else {
       return;
     };
     let Some(Shape::Named(def)) = self.builder.ty_shape(ty) else {

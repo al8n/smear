@@ -156,7 +156,7 @@ use super::{
   },
   set::ROOT,
   source::SourceMap,
-  types::{Limit, Spent, Types},
+  types::{Limit, Spent, Stop, Types},
 };
 
 mod bounds;
@@ -253,15 +253,16 @@ pub(crate) struct BareAliases {
 pub(crate) enum Door {
   /// What stops it is reported where it is named, and its bounds are judged there.
   Reporting,
-  /// Nothing is reported, no bound is judged, and no limit is taken as said. What could not be
-  /// built stays in the fill table, where one that reports says it.
+  /// Nothing is reported, no bound is judged, and no limit is taken as said: the asker hears of
+  /// one. What could not be built stays in the fill table, where one that reports says it.
   Silent,
 }
 
 /// Instantiates `def`, a type alias or a named type, named with no type argument at `at`, through
 /// the normal default-filling, cycle-checking, bound-checking and resource-accounting machinery, as
 /// `door` says: its type, nullable but for an alias's own `!`. `None` when it could not be built or
-/// is the unresolved type, or a named type's bounds do not hold.
+/// is the unresolved type, or a named type's bounds do not hold; `Err` when it is a limit that kept
+/// it from being built, which the silent door says to its asker alone.
 #[allow(
   clippy::too_many_arguments,
   reason = "each is a store the phases share, beside the definition, its place and the door"
@@ -275,10 +276,10 @@ pub(crate) fn instantiate_bare(
   def: DefId,
   at: Location,
   door: Door,
-) -> Option<TyId> {
+) -> Result<Option<TyId>, Stop> {
   let alias = builder.def_kind(def) == Some(DefKind::Alias);
   if !alias && builder.type_param_count(def) == 0 {
-    return Some(builder.intern_named(def, &[], false));
+    return Ok(Some(builder.intern_named(def, &[], false)));
   }
   let supplied = sources.package_sources(ROOT).start();
   let mut typing = Typing {
@@ -325,7 +326,16 @@ pub(crate) fn instantiate_bare(
   bare.table = typing.table;
   bare.alias_slots = typing.alias_slots;
   bare.alias_slot_cache = typing.alias_slot_cache;
-  resolved
+  // The fill table keeps why, by the key of a definition named with no type argument.
+  if resolved.is_none()
+    && let Some(&Err(Failure {
+      reason: Reason::Limit(limit),
+      ..
+    })) = bare.table.get([def.get()].as_slice())
+  {
+    return Err(Stop::Built(limit));
+  }
+  Ok(resolved)
 }
 
 /// Gives each definition its built-in meaning: an interface its own package applies `core`'s
