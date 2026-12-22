@@ -1,7 +1,7 @@
 //! Files, from the application to the client's socket.
 
 use core::num::NonZeroU32;
-use std::{fs, net::SocketAddr, sync::Arc};
+use std::{fs, sync::Arc};
 
 use graphql_http_proto::{Body, Options, RequestContext, RoutePath};
 
@@ -13,8 +13,8 @@ use super::{
   site::{Client, Site, pass, settle},
 };
 use crate::{
-  Answer, AsyncHandler, AuthInput, Authorized, BoxFuture, Bytes, ConnectionId, Denial, FieldCx,
-  Owned, SourceAnswer, SourceField, Ticket, Uploads,
+  Answer, AsyncHandler, AuthRequest, Authorized, BoxFuture, Bytes, Denial, FieldCx, Owned,
+  SourceAnswer, SourceField, Uploads,
 };
 
 fn options() -> Options {
@@ -285,12 +285,9 @@ impl AsyncHandler<TestApp> for Plain {
 
   fn authenticate(
     &self,
-    connection: ConnectionId,
-    ticket: Ticket,
-    peer: SocketAddr,
-    input: AuthInput,
+    request: AuthRequest,
   ) -> BoxFuture<'static, Result<Authorized<Member>, Denial>> {
-    self.0.authenticate(connection, ticket, peer, input)
+    self.0.authenticate(request)
   }
 }
 

@@ -13,8 +13,8 @@ fn fresh() -> Connection<MockApp> {
   Connection::new(Arc::new(Options::new()), Arc::new(SchemaSet::new()), NOW)
 }
 
-/// The connection refused one report, and is otherwise as a fresh one.
-fn assert_only_stale(connection: &mut Connection<MockApp>) {
+/// The connection refused one report of octets, and was cut over it.
+fn assert_cut(connection: &mut Connection<MockApp>) {
   assert_eq!(
     connection.poll_event(),
     Some(Event::Stale {
@@ -22,10 +22,11 @@ fn assert_only_stale(connection: &mut Connection<MockApp>) {
     })
   );
   assert_eq!(connection.poll_event(), None);
-  assert_eq!(connection.transport(), TransportState::Open);
+  assert_eq!(connection.transport(), TransportState::Closed);
   assert_eq!(connection.transmit(), Transmit::Empty);
-  assert_eq!(connection.poll_timeout(), fresh().poll_timeout());
-  assert!(connection.read_buffer().is_some());
+  assert_eq!(connection.poll_timeout(), None);
+  assert!(connection.read_buffer().is_none());
+  assert!(connection.is_finished());
 }
 
 #[test]
@@ -42,7 +43,7 @@ fn the_connection_is_send() {
 fn a_drivers_mistake_is_not_taken_from_a_splice() {
   let mut connection = fresh();
   connection.handle_spliced(NOW, 1);
-  assert_only_stale(&mut connection);
+  assert_cut(&mut connection);
 }
 
 #[test]
@@ -54,7 +55,20 @@ fn a_drivers_mistake_is_not_taken_from_a_read() {
   let mut connection = fresh();
   let offered = connection.read_buffer().unwrap().len();
   connection.handle_read(NOW, offered + 1);
-  assert_only_stale(&mut connection);
+  assert_cut(&mut connection);
+}
+
+#[test]
+#[cfg_attr(
+  feature = "assert-contracts",
+  should_panic(expected = "the driver reported what the connection never offered")
+)]
+fn a_call_takes_the_buffer_back() {
+  let mut connection = fresh();
+  connection.read_buffer().unwrap()[..3].copy_from_slice(b"GET");
+  connection.handle_timeout(NOW);
+  connection.handle_read(NOW, 3);
+  assert_cut(&mut connection);
 }
 
 #[test]
@@ -65,7 +79,18 @@ fn a_drivers_mistake_is_not_taken_from_a_read() {
 fn a_drivers_mistake_is_not_taken_from_a_write() {
   let mut connection = fresh();
   connection.handle_transmitted(NOW, 1);
-  assert_only_stale(&mut connection);
+  assert_cut(&mut connection);
+}
+
+#[test]
+fn octets_that_cross_a_cut_are_no_mistake() {
+  let mut connection = fresh();
+  connection.handle_reset(NOW);
+  connection.handle_read(NOW, 1);
+  connection.handle_transmitted(NOW, 1);
+  connection.handle_spliced(NOW, 1);
+  assert_eq!(connection.poll_event(), None);
+  assert!(connection.is_finished());
 }
 
 #[test]

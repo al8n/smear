@@ -110,6 +110,23 @@ fn a_complete_names_an_id() {
 }
 
 #[test]
+fn an_id_has_at_most_256_octets() {
+  // An `é` is two octets.
+  for (id, is_read) in [
+    ("x".repeat(256), true),
+    ("x".repeat(257), false),
+    ("é".repeat(128), true),
+    ("é".repeat(129), false),
+  ] {
+    let subscribe = format!(r#"{{"id":"{id}","type":"subscribe","payload":{{"query":"a"}}}}"#);
+    let complete = format!(r#"{{"id":"{id}","type":"complete"}}"#);
+    let octets = id.len();
+    assert_eq!(kind(&subscribe), is_read.then_some("subscribe"), "{octets}");
+    assert_eq!(kind(&complete), is_read.then_some("complete"), "{octets}");
+  }
+}
+
+#[test]
 fn anything_else_is_invalid() {
   for text in [
     "",

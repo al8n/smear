@@ -21,7 +21,7 @@ use crate::{
   clock::Clock,
   conn::Conn,
   revoke::Row,
-  spool::Spool,
+  spool::{self, Spool},
   wire::Wire,
 };
 
@@ -107,6 +107,9 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
   /// the future of this is dropped, the listener is closed too, and the connections run on to their
   /// own ends.
   ///
+  /// `shutdown` fires once. One that has been awaited to its end before, or a clone of that, stops
+  /// nothing.
+  ///
   /// An [`UploadReader`](crate::UploadReader) that the application has moved to a task of its own
   /// holds the return too, for as long as it is in the middle of a stored file.
   ///
@@ -126,8 +129,8 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
   /// # Errors
   ///
   /// Those of [`serve`](Self::serve), and [`InvalidInput`](io::ErrorKind::InvalidInput) for a
-  /// configuration that offers `h2`, or whose `max_early_data_size` is not 0: early data is not
-  /// read here, and a request in it would be lost. Nobody is accepted then.
+  /// configuration that offers any protocol but `http/1.1`, or whose `max_early_data_size` is not
+  /// 0: early data is not read here, and a request in it would be lost. Nobody is accepted then.
   #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
   #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
   pub async fn serve_tls<L: TcpListener>(
@@ -151,8 +154,10 @@ impl<A: App<Peer = SocketAddr>, H: AsyncHandler<A>> Server<A, H> {
       return Ok(None);
     }
     let options = self.options.spool.clone();
-    let made = R::spawn_blocking(move || Spool::create(&options, running)).await;
+    let (released, files) = mpsc::unbounded();
+    let made = R::spawn_blocking(move || Spool::create(&options, released, running)).await;
     let spool = made.map_err(Into::<io::Error>::into)??;
+    R::spawn_detach(spool::delete::<R>(files));
     Ok(Some(Arc::new(spool)))
   }
 

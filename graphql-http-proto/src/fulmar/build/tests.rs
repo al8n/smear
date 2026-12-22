@@ -154,5 +154,6 @@ fn the_scratch_comes_back() {
   assert_eq!(scratch.len(), 8_192);
   let place = scratch.as_ptr();
   let parser = protos.form(FORM, scratch).unwrap();
-  assert_eq!(parser.into_scratch().as_ptr(), place);
+  let scratch = parser.into_scratch();
+  assert_eq!(scratch.as_ptr(), place);
 }

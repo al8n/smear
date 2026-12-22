@@ -5,7 +5,6 @@ use std::{
   collections::HashMap,
   fs::File,
   io,
-  net::SocketAddr,
   path::PathBuf,
   sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -14,15 +13,15 @@ use futures_channel::oneshot;
 use futures_util::{
   StreamExt as _,
   future::{pending, ready},
-  stream::{iter, unfold},
+  stream::{iter, once, unfold},
 };
 
 use super::{
   reactor::{
-    Answer, AsyncHandler, AuthInput, Authorized, Body, BoxFuture, Bytes, ConnectionId, Denial,
-    Download, DownloadError, DownloadRequest, DownloadSource, Event, FieldCx, FieldError, Owned,
-    PullSource, Representation, RequestContext, Revoker, ServerEvent, SourceAnswer, SourceField,
-    Ticket, UploadError, UploadHandle, UploadReader, Uploads,
+    Answer, AsyncHandler, AuthInput, AuthRequest, Authorized, Body, BoxFuture, Bytes, ConnectionId,
+    Denial, Download, DownloadError, DownloadRequest, DownloadSource, Event, FieldCx, FieldError,
+    Owned, PullSource, Representation, RequestContext, Revoker, ServerEvent, SourceAnswer,
+    SourceField, Ticket, UploadError, UploadHandle, UploadReader, Uploads,
     graphql_proto::{Extensions, Limits},
   },
   schema::{Field, Member, TestApp, TestSpace, TestValue, upload, user},
@@ -66,6 +65,7 @@ pub(crate) struct Book {
   pub(crate) auth: Auth,
   /// The kinds of notice at which the application panics.
   pub(crate) panics_at: Option<fn(&Told) -> bool>,
+  pub(crate) panics_at_begin: bool,
   /// How many operations began.
   pub(crate) begun: usize,
   pub(crate) asked: Vec<Asked>,
@@ -273,7 +273,7 @@ impl Office {
   }
 
   async fn note_name(&self, number: u32, reader: &mut UploadReader) -> Result<(), UploadError> {
-    let (name, _) = reader.metadata().await?;
+    let name = reader.metadata().await?.filename;
     let name = name.map(|name| String::from_utf8(name.to_vec()).unwrap());
     self.book().files.entry(number).or_default().name = name;
     Ok(())
@@ -313,6 +313,9 @@ type Cx<'c> = FieldCx<'c, Bytes, TestSpace, RequestContext<TestApp>>;
 impl AsyncHandler<TestApp> for Office {
   fn begin(&self, _: &RequestContext<TestApp>, uploads: &Uploads) -> (TestSpace, TestValue) {
     self.book().begun += 1;
+    if self.book().panics_at_begin {
+      panic!("a beginning that panics");
+    }
     let space = TestSpace {
       uploads: uploads.clone(),
     };
@@ -331,7 +334,7 @@ impl AsyncHandler<TestApp> for Office {
       "users" | "id" => user(field),
       "whoami" => TestValue::Text(cx.context().principal().name.clone()),
       "pair" => TestValue::User(0),
-      "ticks" | "breaks" => field.parent_value().clone(),
+      "ticks" | "breaks" | "pends" => field.parent_value().clone(),
       "upload" => {
         let number = upload(field);
         let handle = cx.space().uploads.get(number).unwrap();
@@ -356,6 +359,12 @@ impl AsyncHandler<TestApp> for Office {
     match field.name() {
       "shut" => SourceAnswer::Now(Err(error("shut"))),
       "late" => SourceAnswer::Later(Box::pin(async { Err(error("late")) })),
+      "bursts" => panic!("a source that panics in the call"),
+      // One event, when the row says so.
+      "pends" => {
+        let held = self.held("pends".to_owned());
+        SourceAnswer::Now(Ok(Box::pin(once(async { Ok(held.await) }))))
+      }
       "breaks" => {
         let items = [
           Ok(TestValue::Int(1)),
@@ -377,11 +386,14 @@ impl AsyncHandler<TestApp> for Office {
 
   fn authenticate(
     &self,
-    connection: ConnectionId,
-    ticket: Ticket,
-    _: SocketAddr,
-    input: AuthInput,
+    request: AuthRequest,
   ) -> BoxFuture<'static, Result<Authorized<Member>, Denial>> {
+    let AuthRequest {
+      connection,
+      ticket,
+      input,
+      ..
+    } = request;
     let (AuthInput::Http { credential, .. } | AuthInput::WsInit { credential, .. }) = input;
     let credential = credential.map_or_else(String::new, |octets| {
       String::from_utf8(octets.into_vec()).unwrap()
@@ -451,10 +463,7 @@ impl AsyncHandler<TestApp> for Office {
         body: opens.body,
         seekable: true,
       };
-      Ok(Download {
-        representation,
-        source,
-      })
+      Ok(Download::new(representation, source))
     })
   }
 

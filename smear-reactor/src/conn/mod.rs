@@ -29,7 +29,7 @@ use crate::{
   wire::Wire,
 };
 
-/// How many fields one poll of the task resolves at most.
+/// How many fields one pass resolves at most. One that resolves as many is the last of its poll.
 const BUDGET: usize = 128;
 
 /// How many answers one pass takes at most.

@@ -124,6 +124,16 @@ pub struct UploadReader {
   reading: Reading,
 }
 
+/// What the part of a file says of itself. All of it is the client's word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct UploadMetadata<'r> {
+  /// The file's name, if it has one. Never use it as a path.
+  pub filename: Option<&'r [u8]>,
+  /// Its content type.
+  pub content_type: &'r UploadContentType,
+}
+
 /// How far a reader is.
 enum Reading {
   /// It has what the slot has.
@@ -135,8 +145,7 @@ enum Reading {
 }
 
 impl UploadReader {
-  /// The file's name and its content type, once its part has begun. Both are the client's word:
-  /// never use the name as a path.
+  /// What the file's part says of itself, once it has begun.
   ///
   /// It asks for no octet. Where another file stands in front of this one and nobody reads that,
   /// it is stored first, after the machine's `upload_wait_spool`.
@@ -144,13 +153,16 @@ impl UploadReader {
   /// # Errors
   ///
   /// Why the file has ended, if its part never began.
-  pub async fn metadata(&mut self) -> Result<(Option<&[u8]>, &UploadContentType), UploadError> {
+  pub async fn metadata(&mut self) -> Result<UploadMetadata<'_>, UploadError> {
     if self.head.is_none() {
       let slot = &self.slot;
       self.head = Some(poll_fn(|cx| slot.poll_head(cx)).await?);
     }
     match &self.head {
-      Some(head) => Ok((head.filename.as_deref(), &head.content_type)),
+      Some(head) => Ok(UploadMetadata {
+        filename: head.filename.as_deref(),
+        content_type: &head.content_type,
+      }),
       None => Err(UploadError::Missing),
     }
   }
@@ -212,7 +224,7 @@ impl fmt::Debug for UploadReader {
   }
 }
 
-/// The rest of a file, out of the spool.
+/// The rest of a file, out of the spool. Its drop lets the file go where that may block.
 struct Replay {
   /// `None` once the last octets are being read: whoever reads those lets go of it.
   file: Option<Arc<SpoolFile>>,
@@ -227,6 +239,9 @@ impl Replay {
   fn poll(&mut self, cx: &mut Context<'_>, blocking: Blocking) -> Poll<Option<io::Result<Bytes>>> {
     if self.read.is_none() {
       let octets = self.left.min(REPLAY_READ);
+      if octets == 0 {
+        return Poll::Ready(None);
+      }
       let is_last = octets == self.left;
       // The file is deleted where its last hold is dropped, and that blocks too.
       let file = if is_last {
@@ -234,7 +249,7 @@ impl Replay {
       } else {
         self.file.clone()
       };
-      let Some(file) = file.filter(|_| octets > 0) else {
+      let Some(file) = file else {
         return Poll::Ready(None);
       };
       let at = self.at;
@@ -258,6 +273,14 @@ impl Replay {
     self.at = self.at.saturating_add(octets);
     self.left = self.left.saturating_sub(octets);
     Poll::Ready(Some(read))
+  }
+}
+
+impl Drop for Replay {
+  fn drop(&mut self) {
+    if let Some(file) = self.file.take() {
+      file.let_go();
+    }
   }
 }
 

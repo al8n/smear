@@ -15,13 +15,12 @@ at once or comes later, from a future of its own. `App` names its types, and `Sc
 schema for each class of principal.
 
 ```rust,ignore
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use agnostic_net::{TcpListener as _, tokio::TcpListener};
 use smear_reactor::{
-  Answer, AsyncHandler, AuthInput, Authorized, BoxFuture, Bytes, ConnectionId, Denial, FieldCx,
-  FieldError, FieldRequest, Options, Owned, RequestContext, Server, SourceAnswer, SourceField,
-  Ticket, Uploads,
+  Answer, AsyncHandler, AuthRequest, Authorized, BoxFuture, Bytes, Denial, FieldCx, FieldError,
+  FieldRequest, Options, Owned, RequestContext, Server, SourceAnswer, SourceField, Uploads,
+  agnostic_net::{TcpListener as _, tokio::TcpListener},
   graphql_http_proto::{ClassConfig, SchemaSet},
   shutdown,
 };
@@ -60,13 +59,10 @@ impl AsyncHandler<Shop> for Handler {
 
   fn authenticate(
     &self,
-    _: ConnectionId,
-    _: Ticket,
-    _: SocketAddr,
-    input: AuthInput,
+    request: AuthRequest,
   ) -> BoxFuture<'static, Result<Authorized<User>, Denial>> {
     Box::pin(async move {
-      let principal = User::of(input).await.ok_or(Denial::Forbidden)?;
+      let principal = User::of(request.input).await.ok_or(Denial::Forbidden)?;
       Ok(Authorized {
         principal,
         expires: None,
@@ -135,7 +131,7 @@ server.serve_tls(listener, Arc::new(config), stopped).await?;
 
 - Use `builder_with_provider`. `ServerConfig::builder` panics where both providers are compiled in
   and none is installed.
-- Offer `http/1.1` by ALPN, or nothing. A configuration that offers `h2` is refused.
+- Offer `http/1.1` by ALPN, or nothing. A configuration that offers anything else is refused.
 - Leave `max_early_data_size` at 0. Early data is not read here, and a configuration that accepts it
   is refused.
 - The handshake counts as the wait for the first request, and `idle_timeout` bounds it.
@@ -143,14 +139,19 @@ server.serve_tls(listener, Arc::new(config), stopped).await?;
   to take two records in each window of 30 s, about 1,093 octets a second. A `rate_window` or a
   `write_stall_timeout` that is shorter than a record takes at `min_response_rate` cuts honest
   clients.
+- At its end a connection waits for at most 5 s for a client that does not take the alert, and holds
+  its place for that long. Over TCP alone there is nothing to wait for.
 
 ## What it holds to
 
 - What a late loop finds in a socket is told to the machine before anything else, so a request that
   came in time is not cut off.
-- One poll of a connection resolves at most 128 fields, whatever an operation asks for.
+- One pass of a connection's loop resolves at most 128 fields, whatever an operation asks for. One
+  poll makes at most 16 passes, and ends behind a pass that resolved as many.
 - Whatever a connection started ends with it: its tasks, and its place under the limits.
-- A panic of the application costs one field, one stream or one connection, and never the server.
+- A panic of the application never costs the server. In a field, in a subscription's source or in
+  what they answer it costs that field or stream. In `begin`, in the application's own `App` types
+  and in `event` for a connection it costs the connection, with a mutation that has begun on it.
 - Who a request runs as is the application's answer. This crate carries it and builds none.
 
 ## Limits
@@ -177,11 +178,11 @@ reads.
 - **Addresses.** Behind a proxy every client has the proxy's address, so raise
   `max_connections_per_address` there. An IPv6 client is counted by the first 64 bits of its
   address.
-- **Descriptors.** Raise the process's limit of descriptors above twice `max_connections`: a
-  connection can have its socket and one file that it stores, and each reader of a stored file has
-  that one open while it reads. When the limit is reached the server accepts nothing until a
-  connection ends. It tells the application so, with `ServerEvent::AcceptFailed`, and tries again
-  every second.
+- **Descriptors.** Raise the process's limit of descriptors above twice `max_connections`, by what
+  the application itself opens: a connection can have its socket and one file, which it stores or
+  serves. Each reader of a stored file has that one open while it reads, and `max_refusing` more
+  sockets are answered 503. When the limit is reached the server accepts nothing until a connection
+  ends. It tells the application so, with `ServerEvent::AcceptFailed`, and tries again every second.
 - **Stopping.** `ShutdownTrigger::trigger` closes the listener at once and gives what runs a grace.
   A trigger that is dropped stops nothing. A `serve` that is dropped closes the listener, and its
   connections run on to their own ends.

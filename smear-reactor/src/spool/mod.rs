@@ -23,8 +23,10 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
+use agnostic_lite::RuntimeLite;
 use bytes_1::Bytes;
 use futures_channel::mpsc;
+use futures_util::StreamExt as _;
 use graphql_http_proto::{PartId, SpoolError};
 
 pub(crate) use file::SpoolFile;
@@ -41,6 +43,8 @@ const NAMES: usize = 8;
 pub(crate) struct Spool {
   directory: PathBuf,
   ledger: Ledger,
+  /// Takes the files that readers let go of, to [`delete`].
+  released: mpsc::UnboundedSender<Arc<SpoolFile>>,
   /// Never sent on. `serve` waits until every one of these is gone.
   _running: mpsc::Sender<Infallible>,
 }
@@ -55,17 +59,20 @@ pub(crate) struct SpoolOptions {
 }
 
 impl Spool {
-  /// Makes the directory, which nobody else may enter, under a name that nothing had.
+  /// Makes the directory, which nobody else may enter, under a name that nothing had. What readers
+  /// let go of is sent to `released`.
   ///
   /// It blocks.
   pub(crate) fn create(
     options: &SpoolOptions,
+    released: mpsc::UnboundedSender<Arc<SpoolFile>>,
     running: mpsc::Sender<Infallible>,
   ) -> io::Result<Self> {
     let directory = make(|| options.parent.join(name()))?;
     Ok(Self {
       directory,
       ledger: Ledger::new(options.total, options.share),
+      released,
       _running: running,
     })
   }
@@ -85,6 +92,14 @@ impl Drop for Spool {
   fn drop(&mut self) {
     // Every file in it had an owner, which has deleted it. What else is there is not the server's.
     let _ = fs::remove_dir(&self.directory);
+  }
+}
+
+/// Drops each file of `released` on a thread that may block, which deletes it if nobody else holds
+/// it. It ends with the spool, whose files are the only ones.
+pub(crate) async fn delete<R: RuntimeLite>(mut released: mpsc::UnboundedReceiver<Arc<SpoolFile>>) {
+  while let Some(file) = released.next().await {
+    R::spawn_blocking_detach(move || drop(file));
   }
 }
 

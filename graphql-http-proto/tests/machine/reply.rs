@@ -17,6 +17,8 @@ pub const J: &str = "Content-Type: application/json; charset=utf-8";
 pub const G: &str = "Content-Type: application/graphql-response+json; charset=utf-8";
 /// What asks for a reply in the second.
 pub const ACCEPT_G: &str = "Accept: application/graphql-response+json";
+/// [`J`] in the reply to a GET, which no cache may keep.
+pub const GET_J: &str = "Cache-Control: no-store\r\nContent-Type: application/json; charset=utf-8";
 /// A request for `{ slow }`, which waits for its value.
 pub const SLOW: &str = "GET /graphql?query=%7B%20slow%20%7D";
 pub const ACCEPT: &str =

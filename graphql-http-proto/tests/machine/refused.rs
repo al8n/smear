@@ -6,8 +6,8 @@ use crate::{
   app::Class,
   harness::{Harness, assert_output, who},
   reply::{
-    CLOSE, G, J, NO_BODY, SLOW, VARY, asks_for, hello, post, post_head, post_hello, reply, request,
-    statuses,
+    CLOSE, G, GET_J, NO_BODY, SLOW, VARY, asks_for, hello, post, post_head, post_hello, reply,
+    request, statuses,
   },
 };
 
@@ -47,7 +47,7 @@ fn a_refused_request_leaves_the_connection_usable() {
     harness.authenticate(who(class));
     expected.push(status);
     assert_eq!(statuses(&harness), expected, "{request}");
-    let media = if status == 405 { J } else { G };
+    let media = if status == 405 { GET_J } else { G };
     assert!(harness.take_output().contains(media), "{request}");
 
     harness.feed(post_hello().as_bytes());

@@ -264,6 +264,20 @@ async fn a_source_that_fails() {
 #[tokio::test(start_paused = true)]
 async fn a_source_that_fails_at_once_is_told_at_once() {
   let site = Site::with(Options::new());
+  let client = socket(&site).await;
+  // The first poll that lends fields stops at its budget. The second lends the rest, and the source
+  // is opened behind it, when nothing else is ready any more.
+  let long = subscribe("1", "{ users(n: 200) { id } slow }");
+  let shut = subscribe("2", "subscription { shut }");
+  client.pipe().send_octets(&[long, shut].concat());
+  pass(5).await;
+  assert!(site.office.is_waiting("slow"));
+  let text = client.text();
+  assert!(text.contains(r#""id":"2","type":"error""#), "{text}");
+}
+
+/// A client whose WebSocket is acknowledged.
+async fn socket(site: &Site) -> Client {
   let client = site.enter();
   client.send(
     "GET /graphql HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -276,20 +290,14 @@ async fn a_source_that_fails_at_once_is_told_at_once() {
     .send_octets(&message(r#"{"type":"connection_init"}"#));
   pass(5).await;
   assert!(client.text().contains("connection_ack"));
-  // The first poll that lends fields stops at its budget. The second lends the rest, and the source
-  // is opened behind it, when nothing else is ready any more.
-  let subscribe = |id: &str, query: &str| {
-    message(&format!(
-      r#"{{"id":"{id}","type":"subscribe","payload":{{"query":"{query}"}}}}"#
-    ))
-  };
-  let long = subscribe("1", "{ users(n: 200) { id } slow }");
-  let shut = subscribe("2", "subscription { shut }");
-  client.pipe().send_octets(&[long, shut].concat());
-  pass(5).await;
-  assert!(site.office.is_waiting("slow"));
-  let text = client.text();
-  assert!(text.contains(r#""id":"2","type":"error""#), "{text}");
+  client
+}
+
+/// The message that asks for `query` as the operation `id`.
+fn subscribe(id: &str, query: &str) -> Vec<u8> {
+  message(&format!(
+    r#"{{"id":"{id}","type":"subscribe","payload":{{"query":"{query}"}}}}"#
+  ))
 }
 
 /// A masked text frame of the client's, of less than 65,536 octets.
@@ -312,17 +320,47 @@ fn message(text: &str) -> Vec<u8> {
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_costs_a_field() {
-  let site = Site::with(Options::new());
-  let client = site.enter();
-  client.send(&post("{ panics hello }"));
-  pass(5_000).await;
-  let text = client.text();
-  assert!(text.contains("internal error"), "{text}");
-  assert!(
-    text.contains(r#""data":{"panics":null,"hello":"world"}"#),
-    "{text}"
-  );
-  assert!(!text.contains("secret"), "{text}");
+  // In what it answers, and in the call.
+  for name in ["panics", "explodes"] {
+    let site = Site::with(Options::new());
+    let client = site.enter();
+    client.send(&post(&format!("{{ {name} hello }}")));
+    pass(5_000).await;
+    let text = client.text();
+    assert!(text.contains("internal error"), "{text}");
+    let data = format!(r#""data":{{"{name}":null,"hello":"world"}}"#);
+    assert!(text.contains(&data), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+  }
+}
+
+/// What else runs on a socket goes on when a resolver panics before it returns.
+#[tokio::test(start_paused = true)]
+async fn a_panic_in_the_call_costs_no_other_operation() {
+  for query in ["{ explodes }", "subscription { bursts }"] {
+    let site = Site::with(Options::new());
+    let client = socket(&site).await;
+    let stream = subscribe("s", "subscription { pends }");
+    let mutation = subscribe("m", "mutation { write(v: 1) }");
+    client.pipe().send_octets(&[stream, mutation].concat());
+    pass(5).await;
+    assert!(site.office.is_waiting("write"));
+    client.pipe().send_octets(&subscribe("q", query));
+    pass(5).await;
+    let text = client.text();
+    assert!(text.contains(r#""id":"q""#), "{text}");
+    assert!(text.contains("internal error"), "{text}");
+    assert!(site.office.book().dropped.is_empty());
+
+    site.office.answer("pends", TestValue::Int(5));
+    site.office.answer("write", TestValue::Int(1));
+    pass(5).await;
+    let text = client.text();
+    assert!(text.contains(r#"{"data":{"pends":5}}"#), "{text}");
+    assert!(text.contains(r#"{"data":{"write":1}}"#), "{text}");
+    assert!(text.contains(r#"{"id":"s","type":"complete"}"#), "{text}");
+    assert_eq!(site.closed(), 0);
+  }
 }
 
 /// Another client is served.
@@ -349,17 +387,19 @@ async fn a_panic_in_authentication_resets() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_panic_in_the_call_costs_the_connection() {
+async fn a_panic_without_an_answer_costs_the_connection() {
   let in_an_event: fn(&Told) -> bool = |told| matches!(told, Told::Notice(..));
-  for (query, panics_at) in [("{ explodes }", None), ("{ hello }", Some(in_an_event))] {
+  for panics_at in [None, Some(in_an_event)] {
     let one = NonZeroU32::MIN;
     let site = Site::open(crate::Options::new().with_max_connections(one));
+    site.office.book().panics_at_begin = panics_at.is_none();
     site.office.book().panics_at = panics_at;
     let client = site.enter();
-    client.send(&post(query));
+    client.send(&post("{ hello }"));
     pass(5).await;
     assert!(client.is_dropped());
     assert_eq!(site.closed(), 1);
+    site.office.book().panics_at_begin = false;
     site.office.book().panics_at = None;
     assert_serves(&site).await;
   }

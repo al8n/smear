@@ -13,7 +13,7 @@ use crate::{
     Http,
     encode::{RESPONSE_TOO_LARGE, RESPONSE_UNWRITABLE, Written, message},
     op::Offer,
-    status::{self, Field, Head, Status},
+    status::{self, Head, Status},
   },
 };
 
@@ -81,10 +81,8 @@ impl<A: App> Connection<A> {
       };
       let head = Head {
         status: Status::OK,
-        own: &[Field {
-          name: "Cache-Control",
-          value: b"no-cache",
-        }],
+        own: &[],
+        cache_control: Some(b"no-cache"),
         content_type: Some(b"text/event-stream; charset=utf-8"),
         length: None,
         // An HTTP/1.0 client knows no chunks (RFC 9112 §6.1).

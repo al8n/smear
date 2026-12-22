@@ -24,7 +24,8 @@ use crate::{
 };
 use copy::SpliceCopy;
 
-/// What a client asks to download.
+/// What a client asks to download. The server alone makes one, and more may come.
+#[non_exhaustive]
 pub struct DownloadRequest<A: App> {
   /// The path and the query behind the machine's `download_prefix`, as the client sent them.
   /// Decode it by segment, and refuse `..`, `%2F` and `%00`, before it goes near a file system.
@@ -38,6 +39,7 @@ pub struct DownloadRequest<A: App> {
 }
 
 /// An opened download: what it is, and where its octets come from.
+#[non_exhaustive]
 pub struct Download {
   /// What its response says of it.
   pub representation: Representation,
@@ -46,7 +48,18 @@ pub struct Download {
   pub source: DownloadSource,
 }
 
+impl Download {
+  /// `representation`, with its octets from `source`.
+  pub const fn new(representation: Representation, source: DownloadSource) -> Self {
+    Self {
+      representation,
+      source,
+    }
+  }
+}
+
 /// Where the octets of a download come from.
+#[non_exhaustive]
 pub enum DownloadSource {
   /// From the application, for [`Body::Pull`].
   Pull(Box<dyn PullSource>),

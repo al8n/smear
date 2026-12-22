@@ -262,11 +262,12 @@ impl FormSide {
   ///
   /// h1-proto has counted those octets. Left where they are, they would be read as what follows the
   /// body, and what a client put into a file would be its next request.
-  fn end(self, input: &mut InputBuffer) -> Option<Box<[u8]>> {
-    if input.consume(self.tail).is_err() {
-      input.clear();
-    }
-    self.parser.map(FormData::into_scratch)
+  ///
+  /// It drops none where `input` holds fewer than it counts. Nobody can say then whose they are, so
+  /// the connection may read nothing behind it.
+  fn end(self, input: &mut InputBuffer) -> Result<Option<Box<[u8]>>, InputError> {
+    input.consume(self.tail)?;
+    Ok(self.parser.map(FormData::into_scratch))
   }
 }
 

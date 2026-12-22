@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 
 use ::fulmar::proto::h1::Item;
 
-use super::{File, Files, Found, Next, Reading, Spool};
+use super::{File, Files, Found, Next, Spool};
 use crate::{
   Action, ExchangeId, Options, PartId, UploadId, app::tests::MockApp, fulmar::respond::H1,
   http::upload::Out,
@@ -28,6 +28,12 @@ fn files(count: u16, options: &Options) -> Files {
   let mut files = Files::new(exchange, (0..count).map(file).collect(), options);
   files.give_ids();
   files
+}
+
+/// The reader of `upload` asks for `credit` octets, and for none beside them.
+fn demand(files: &mut Files, upload: UploadId, credit: u32) {
+  let credit = NonZeroU32::new(credit).unwrap();
+  files.demand(upload, credit, credit);
 }
 
 /// What the files asked of the driver while `script` ran.
@@ -68,22 +74,24 @@ fn the_first_row_that_matches_wins() {
     };
     let mut files = files(2, &options);
     files.files[0].came = true;
-    files.files[0].uploads[0].reading = if case.is_over {
-      Reading::Released
-    } else {
-      Reading::Open {
-        credit: if case.has_credit { 5 } else { 0 },
-      }
-    };
+    let [current, later] = [0, 1].map(|index: usize| UploadId::new(files.files[index].part, 0));
+    if case.has_credit {
+      demand(&mut files, current, 5);
+    }
+    if case.is_later_asked_for {
+      demand(&mut files, later, 1);
+    }
+    if case.is_over {
+      asked(|out| {
+        files.release(current, out);
+      });
+    }
     if case.is_spooled {
       files.files[0].spool = Spool::Kept {
         from: 0,
         given: 0,
         written: 0,
       };
-    }
-    if case.is_later_asked_for {
-      files.files[1].uploads[0].reading = Reading::Open { credit: 1 };
     }
     files.unwritten = if case.has_room { most - 7 } else { most };
     let spooled = NonZeroU64::new(7)
@@ -108,14 +116,45 @@ fn a_file_with_two_paths_is_spooled_until_nobody_reads_it() {
   let part = files.files[0].part;
   let ids = vec![UploadId::new(part, 0), UploadId::new(part, 1)];
   files.files[0] = File::new("k", part, ids);
-  let demand = NonZeroU32::new(9).unwrap();
-  files.demand(UploadId::new(part, 0), demand, demand);
+  demand(&mut files, UploadId::new(part, 0), 9);
   assert!(matches!(files.next(0, false), Next::Spool(_)));
   asked(|out| {
     files.release(UploadId::new(part, 0), out);
     files.release(UploadId::new(part, 1), out);
   });
   assert_eq!(files.next(0, false), Next::Discard);
+}
+
+#[test]
+fn a_file_waits_again_once_nobody_asks_for_a_later_one() {
+  let mut files = files(3, &Options::new());
+  files.files[0].came = true;
+  let later = [1, 2].map(|index: usize| UploadId::new(files.files[index].part, 0));
+  for upload in [later[0], later[0], later[1]] {
+    demand(&mut files, upload, 1);
+  }
+  for upload in later {
+    assert!(matches!(files.next(0, false), Next::Spool(_)));
+    asked(|out| {
+      files.release(upload, out);
+    });
+  }
+  assert_eq!(files.next(0, false), Next::Wait);
+}
+
+#[test]
+fn a_file_that_waits_looks_at_no_later_upload() {
+  let mut files = files(2, &Options::new());
+  let part = files.files[1].part;
+  let ids = (0..4_000).map(|path| UploadId::new(part, path)).collect();
+  files.files[1] = File::new("k", part, ids);
+  files.files[0].came = true;
+  // A client that sends one octet at a time has it ask as often.
+  for _ in 0..1_000 {
+    assert_eq!(files.next(0, false), Next::Wait);
+  }
+  let looked_at = files.files.iter().map(|file| file.looked_at.get());
+  assert_eq!(looked_at.sum::<usize>(), 0);
 }
 
 /// Two files, of which the first was read to its end into a spool that nothing was reported of, and
