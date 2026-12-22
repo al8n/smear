@@ -346,7 +346,11 @@ impl<A: App> Connection<A> {
     };
     let cell = of_outcome(outcome, exchange.asks.media());
     let body = match cell.media {
-      Some(Media::Json(media)) => Some(Body { media, octets }),
+      Some(Media::Json(media)) => Some(Body {
+        media,
+        octets,
+        of_get: exchange.head.method() == "GET",
+      }),
       Some(Media::EventStream { .. }) => {
         self.stream_errors(octets, why);
         return;

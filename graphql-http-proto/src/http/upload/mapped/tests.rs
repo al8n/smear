@@ -129,6 +129,26 @@ fn the_walk_is_one_pass() {
 }
 
 #[test]
+fn a_long_segment_is_not_read_for_each_member() {
+  for size in [1_000, 2_000, 4_000] {
+    // The only path names the last member, whose name is long, beside many that are short.
+    let long = "x".repeat(3 * size);
+    let members: Vec<String> = (0..size).map(|i| format!("\"k{i}\":0,")).collect();
+    let text = format!("{{{}\"{long}\":null}}", members.concat());
+    let path = format!("variables.{long}");
+    let tape = tape(&text);
+    let mapped = Mapped::resolve(tape.root(), &[&path]).unwrap();
+    assert_eq!(mapped.stepped, size + 1);
+    let form = text.len() + path.len();
+    let looked_at = mapped.looked_at;
+    assert!(
+      looked_at <= 2 * form,
+      "{looked_at} octets for a form of {form}"
+    );
+  }
+}
+
+#[test]
 fn a_long_path_does_not_recurse() {
   let path = format!("variables{}", ".a".repeat(30_000));
   assert_eq!(resolved(r#"{"a":{"a":null}}"#, &[&path]), None);

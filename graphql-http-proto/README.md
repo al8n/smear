@@ -15,20 +15,26 @@ close. Each request is a question to the application first, which answers with a
 content is read only then, and its operation runs under that principal.
 
 A request can also turn the connection into a WebSocket that speaks graphql-transport-ws, without
-compression. The question is then its `connection_init`. What the client sent is read before
+compression. The question is then its `connection_init`. A client's id for an operation has at most
+256 octets, and a longer one closes the socket with 4400. What the client sent is read before
 anything is written to it, so its `complete` stops whatever it can still stop. Only a mutation that
 has begun runs on, and its client hears nothing more of it. When the principal is revoked, when its
 credential expires and when the server shuts down, the socket closes. A mutation that has begun is
 finished first, for a bounded time, and nothing else is.
 
 A mutation that has begun also runs on when its client goes, over HTTP and over a WebSocket alike,
-for a bounded time. The transport does not wait for it. Files that had come whole can still be read
-then. Everything else ends with its client.
+for a bounded time. It has begun once `Connection::poll_resolve` has opened it. One that is read
+together with its client's Close, or whose client goes before that call, never starts. The transport
+does not wait for one that runs on. Files that had come whole can still be read then. Everything else
+ends with its client.
 
 A status says why an exchange ended. It never says how far a mutation got: a 400 behind a body that
 broke, a 403 once the time of a revocation is over and a 500 once the time of a client is over can
 each follow a mutation that ran, in part or whole. Only a result says that it was applied.
 `Action::OpEnded` tells the application how it ended.
+
+The JSON answer to a GET states `Cache-Control: no-store`. A cache in front of the server cannot see
+whom a cookie names, and would give one client's result to the next.
 
 A request can bring files, as a multipart form with the parts `operations` and `map` in front. It
 needs one of the fields that a page cannot make a browser send. Its operation starts once `map` is

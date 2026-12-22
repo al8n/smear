@@ -9,7 +9,7 @@ use crate::{
   app::{Class, TestValue},
   harness::{Ack, Harness, Seen, assert_output, check, every_split, who},
   reply::{
-    CLOSE, G, J, NO_BODY, SLOW, VARY, asks_for, hello, json, not_found, post, post_head,
+    CLOSE, G, GET_J, NO_BODY, SLOW, VARY, asks_for, hello, json, not_found, post, post_head,
     post_hello, reply, request, statuses,
   },
 };
@@ -111,7 +111,7 @@ fn a_half_close_behind_a_gets_content_serves_what_follows() {
     Options::new,
     |harness| script(harness, &(slow.clone() + &request("GET /nope", &[]))),
     &[
-      json("200 OK", J, SLOW_BODY),
+      json("200 OK", GET_J, SLOW_BODY),
       reply("404 Not Found", &[NO_BODY, CLOSE], ""),
     ]
     .concat(),
@@ -119,7 +119,7 @@ fn a_half_close_behind_a_gets_content_serves_what_follows() {
   check(
     Options::new,
     |harness| script(harness, &slow),
-    &slow_and_closed(J),
+    &slow_and_closed(GET_J),
   );
 }
 
@@ -177,7 +177,7 @@ fn a_late_answer_is_stale() {
   let token = harness.waiting("slow");
   harness.call(|connection, now| connection.handle_resolved(now, token, done()));
   harness.tick();
-  assert_eq!(harness.take_output(), json("200 OK", J, SLOW_BODY));
+  assert_eq!(harness.take_output(), json("200 OK", GET_J, SLOW_BODY));
 
   let (op, reason) = harness.ended()[0];
   assert_eq!((op, reason), (token.op(), EndReason::Complete));

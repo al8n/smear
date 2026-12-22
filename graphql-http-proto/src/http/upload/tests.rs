@@ -1,5 +1,5 @@
 use core::time::Duration;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use ::fulmar::proto::h1::Item;
 
@@ -8,10 +8,14 @@ use super::{
   deliver::{File, Files, Next},
 };
 use crate::{
-  Instant, Options, PartId, UploadId,
+  Connection, Instant, Now, Options, PartId, SchemaSet, TransportState, UploadId,
   app::tests::MockApp,
-  connection::{input::InputBuffer, waits::Bound},
+  connection::{
+    input::{InputBuffer, InputError},
+    waits::Bound,
+  },
   fulmar::{build::Protos, respond::H1},
+  http::exchange::BodySide,
 };
 
 const FORM: &[u8] = b"multipart/form-data; boundary=b";
@@ -35,7 +39,7 @@ fn two_forms_use_one_scratch() {
 
   // The first ends before its body does.
   let (form, mut input) = handed_over(&protos, scratch, b"--b\r\nCont");
-  let scratch = form.end(&mut input).unwrap();
+  let scratch = form.end(&mut input).unwrap().unwrap();
   assert_eq!(scratch.as_ptr(), place);
 
   // The second is read to its end.
@@ -47,7 +51,8 @@ fn two_forms_use_one_scratch() {
     principal: None,
   });
   assert!(matches!(finished.step, Step::Refused(_)));
-  assert_eq!(finished.scratch.unwrap().as_ptr(), place);
+  let scratch = finished.scratch.unwrap();
+  assert_eq!(scratch.as_ptr(), place);
 }
 
 #[test]
@@ -57,8 +62,43 @@ fn the_end_takes_its_octets_and_no_other() {
   let (mut form, mut input) = handed_over(&protos, protos.form_scratch(), body);
   // The last three are the next request's.
   form.hand_over(body.len() - 3);
-  form.end(&mut input);
+  form.end(&mut input).unwrap();
   assert_eq!(input.buffered(), b"ont");
+}
+
+#[test]
+fn an_end_that_misses_octets_takes_none() {
+  let protos = Protos::new(&Options::new());
+  let body = b"--b\r\nCont";
+  let (mut form, mut input) = handed_over(&protos, protos.form_scratch(), body);
+  form.hand_over(body.len() + 1);
+  let refused = form.end(&mut input).err();
+  assert_eq!(refused, Some(InputError::ConsumeOverflow));
+  assert_eq!(input.buffered(), body);
+}
+
+#[test]
+#[cfg_attr(
+  feature = "assert-contracts",
+  should_panic(expected = "the connection broke a rule of its own")
+)]
+fn a_form_that_misses_octets_cuts_the_connection() {
+  let now = Now {
+    mono: Instant::from_duration(Duration::ZERO),
+    unix: 1_700_000_000,
+  };
+  let head = "POST /graphql HTTP/1.1\r\nHost: x\r\nGraphQL-Require-Preflight: 1\r\n\
+              Content-Type: multipart/form-data; boundary=b\r\nContent-Length: 9\r\n\r\n";
+  let schemas = Arc::new(SchemaSet::new());
+  let mut connection: Connection<MockApp> = Connection::new(Arc::new(Options::new()), schemas, now);
+  connection.read_buffer().unwrap()[..head.len()].copy_from_slice(head.as_bytes());
+  connection.handle_read(now, head.len());
+  // The form counts one octet as its own, and the input holds none.
+  let protos = Protos::new(&Options::new());
+  let (form, _) = handed_over(&protos, protos.form_scratch(), b"-");
+  connection.phase.exchange_mut().unwrap().body = BodySide::Form(Box::new(form));
+  assert!(!connection.drop_content());
+  assert_eq!(connection.transport(), TransportState::Closed);
 }
 
 /// A form that is at the first octet of its one file, which nobody has asked for.

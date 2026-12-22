@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use graphql_http_proto::{Action, Body, DownloadMethod, Options, TransportState};
+use graphql_http_proto::{Action, Body, DownloadMethod, Event, Options, TransportState};
 
 use crate::{
   app::Class,
@@ -218,6 +218,18 @@ fn a_splice_at_the_end_of_a_grace() {
   assert_eq!(harness.transport(), TransportState::Draining);
   harness.advance(1);
   is_cut(&harness);
+}
+
+#[test]
+fn a_piece_that_is_sent_behind_a_cut_is_no_mistake() {
+  let mut harness = begun(&[], long(1_000));
+  let ticket = harness.last_ticket();
+  harness.revoke(ticket, "withdrawn");
+  is_cut(&harness);
+  harness.report_spliced(500);
+  is_cut(&harness);
+  let mut events = harness.events().iter();
+  assert!(!events.any(|event| matches!(event, Event::Stale { .. })));
 }
 
 #[test]

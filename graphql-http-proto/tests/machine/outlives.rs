@@ -158,6 +158,24 @@ fn what_has_not_begun_does_not() {
 }
 
 #[test]
+fn nor_has_one_that_comes_with_its_clients_close() {
+  let close = ws_frame(true, 8, &1_000_u16.to_be_bytes());
+  let mut harness = Harness::acked(quiet());
+  harness.feed(&[ws_text(&subscribe("m", WRITE)), close.clone()].concat());
+  assert_eq!(harness.begun(), 0);
+  assert_over(&harness, &[]);
+
+  // Read before the Close is, it is opened.
+  let mut harness = Harness::acked(quiet());
+  harness.subscribe("m", WRITE);
+  harness.feed(&close);
+  assert_eq!(harness.begun(), 1);
+  assert!(!harness.finished());
+  answer(&mut harness, "write");
+  assert_over(&harness, &[EndReason::Complete]);
+}
+
+#[test]
 fn a_download_does_not() {
   let input = request("GET /files/a", &[]);
   let script = [Ok(downloads::file_of(1_000_000))];
