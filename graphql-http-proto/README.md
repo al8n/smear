@@ -15,7 +15,8 @@ close. Each request is a question to the application first, which answers with a
 content is read only then, and its operation runs under that principal.
 
 A request can also turn the connection into a WebSocket that speaks graphql-transport-ws, without
-compression. The question is then its `connection_init`. What the client sent is read before
+compression. The question is then its `connection_init`. A client's id for an operation has at most
+256 octets, and a longer one closes the socket with 4400. What the client sent is read before
 anything is written to it, so its `complete` stops whatever it can still stop. Only a mutation that
 has begun runs on, and its client hears nothing more of it. When the principal is revoked, when its
 credential expires and when the server shuts down, the socket closes. A mutation that has begun is

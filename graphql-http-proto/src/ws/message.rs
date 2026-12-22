@@ -10,6 +10,12 @@ use crate::{
   request::{Decoded, VariablesAt},
 };
 
+/// The longest `id` of an operation, in octets.
+///
+/// It is kept for as long as the operation lives and stands in each of its messages, and no limit on
+/// a result counts it there. graphql-ws sets none. Its clients send a UUID or a counter.
+const ID_MAX: usize = 256;
+
 /// One message of the client's.
 pub(super) enum ClientMessage {
   Init(InitPayload),
@@ -17,7 +23,7 @@ pub(super) enum ClientMessage {
   Ping(Tape),
   Pong,
   Subscribe {
-    /// The client's id for the operation, which is not empty.
+    /// The client's id for the operation, which is not empty and at most [`ID_MAX`] octets long.
     id: Box<str>,
     request: Decoded,
   },
@@ -96,10 +102,10 @@ fn may_carry(message: &Members<'_>) -> bool {
   )
 }
 
-/// The `id`, which is a string that is not empty.
+/// The `id`, which is a string that is not empty and at most [`ID_MAX`] octets long.
 fn id(message: &Members<'_>) -> Result<Box<str>, Invalid> {
   match member(message, "id") {
-    Some(Value::String(id)) if !id.is_empty() => Ok(Box::from(id)),
+    Some(Value::String(id)) if (1..=ID_MAX).contains(&id.len()) => Ok(Box::from(id)),
     _ => Err(Invalid),
   }
 }

@@ -248,6 +248,18 @@ fn messages_that_are_invalid_are_4400() {
   assert_eq!(harness.ws_frames(), [closes(4_400)]);
 }
 
+#[test]
+fn an_id_that_is_too_long_is_4400() {
+  let longest = "x".repeat(256);
+  let mut harness = acked();
+  harness.subscribe(&longest, "{ hello }");
+  let hello = next(&longest, r#"{"data":{"hello":"world"}}"#);
+  assert_eq!(harness.ws_frames(), [hello, done(&longest)]);
+  harness.subscribe(&"x".repeat(257), "{ hello }");
+  assert_eq!(harness.ws_frames(), [closes(4_400)]);
+  assert_eq!(harness.begun(), 1);
+}
+
 /// Checks that `frame` says errors of the operation `1`, as a `next` or as an `error`.
 fn assert_errors(frame: &Frame, as_next: bool) {
   let begins = if as_next {
@@ -350,7 +362,7 @@ fn an_id_names_one_operation() {
 #[test]
 fn a_long_id_is_cut() {
   let long = "a".repeat(200);
-  let split = "a".repeat(107) + "é" + &long;
+  let split = "a".repeat(107) + "é" + &long[..100];
   for (id, kept) in [(long, 123), (split, 122)] {
     let mut harness = acked();
     harness.subscribe(&id, TICKS);
