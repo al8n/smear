@@ -189,6 +189,34 @@ pub mod legacy {
   clippy::pedantic,
   clippy::nursery
 )]
+pub mod registered {
+  include!(concat!(env!("OUT_DIR"), "/registered.rs"));
+}
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
+pub mod registered_graphql {
+  include!(concat!(env!("OUT_DIR"), "/registered_graphql.rs"));
+}
+
+#[allow(
+  dead_code,
+  missing_docs,
+  unused_qualifications,
+  clippy::style,
+  clippy::complexity,
+  clippy::perf,
+  clippy::pedantic,
+  clippy::nursery
+)]
 pub mod names {
   include!(concat!(env!("OUT_DIR"), "/names.rs"));
 }

@@ -46,6 +46,27 @@ earlier one the items that both would write alike.
 Plugins run beside the one generator that decides the layout: each reads the items the file holds,
 and adds items of its own.
 
+## Registering from Rust
+
+A library that builds on the generator brings its scalars and routes without a line in any schema:
+
+```rust,ignore
+let options = CodegenOptions::new();
+let query = Downstream::new("query", &options)
+  .with_scalar(Scalar::new("Money", "rust_decimal::Decimal", Tier::Alloc).with_literal("query::money"))
+  .with_route("^::alloc::string", "String");
+let generator = Base::new(options);
+let downstreams = [&query];
+let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+```
+
+A schema then writes `use ^::query::Money`, or `^::query::Money`, and every `string` of the program
+is a Rust `String`. What is registered is GraphQLx source, so a mistake in it has a file, a line and a
+column. In the File form, which is GraphQL's, the definitions join the root package.
+
+A library has no `Query` type, so it waives two codes: `missing-query-root-operation-type`, and, for
+a route, which is an `extend schema`, `schema-extension-without-schema`.
+
 ## What a schema says about a Rust type
 
 `@rust` on a scalar says what the generator should know about the Rust type its `@extern` names:

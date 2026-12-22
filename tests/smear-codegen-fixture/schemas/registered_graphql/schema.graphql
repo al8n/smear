@@ -1,0 +1,5 @@
+input Line {
+  price: Money! = "5"
+  unit: Unit! = PAIR
+  name: String! = "item"
+}

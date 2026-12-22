@@ -26,6 +26,9 @@ All notable changes to Smear are documented in this file.
   `smear::codegen::fact-conflict`, and a custom scalar's literal lowers through its constructor.
   `CodegenOptions` gains three switches, off unless set: `default_impls`, `schema_defaults` and
   `display`.
+- `smear-codegen`: a `Downstream` registers definitions, scalars bound to Rust types and routes from
+  Rust, as GraphQLx source that `build::Schema::with_downstreams` adds to a build.
+  `smear::schema::schema-extension-without-schema` can be waived.
 - `smear-codegen-cli`: the `smear-codegen` command (`publish = false`). `generate` writes what the
   manifest `smear-codegen.toml` names, and `check` fails when a file is not what would be written.
   `smear-codegen` gains `build::prepare`, which generates and writes nothing, and makes

@@ -1,7 +1,7 @@
 use smear_codegen::{
-  Base, BaseForm, CodegenOptions, Derives, ExternPackage, GenCx, Generator, HeldType, Item,
-  ItemBody, Items, MemberState, PerDefinition, Plan, Plugin, PluginCx, Position, Run, RustType,
-  TypeInfo, Written,
+  Base, BaseForm, CodegenOptions, Derives, Downstream, ExternPackage, GenCx, Generator, HeldType,
+  Item, ItemBody, Items, MemberState, PerDefinition, Plan, Plugin, PluginCx, Position, Run,
+  RustType, Scalar, TypeInfo, Written,
   build::{self, Directory, Runs, Schema},
   graphqlx::{Def, DefId, Layout, Limits, MemberId, Namespace, Options, Tier, schema},
   quote::{format_ident, quote},
@@ -481,6 +481,47 @@ fn main() -> Result<(), build::Failed> {
     &Options::new(),
     "switches.rs",
   )?;
+
+  // The `registered` trees: what a downstream registers from Rust, over a GraphQLx root and over a
+  // GraphQL one. Each root is a library, whose schema the route extends with none to extend.
+  for (dir, form, text, file) in [
+    (
+      "schemas/registered",
+      BaseForm::Package,
+      "string",
+      "registered.rs",
+    ),
+    (
+      "schemas/registered_graphql",
+      BaseForm::File,
+      "String",
+      "registered_graphql.rs",
+    ),
+  ] {
+    let registered_dir = Directory::read("registered", dir, Layout::Flat, Tier::Std)
+      .expect("the registered schema is readable");
+    registered_dir
+      .rerun_if_changed()
+      .expect("cargo reads rerun-if-changed lines");
+    let options = CodegenOptions::new().with_base_form(form).with_waived([
+      schema::MISSING_QUERY_ROOT_OPERATION_TYPE,
+      schema::SCHEMA_EXTENSION_WITHOUT_SCHEMA,
+    ]);
+    let shop = Downstream::new("shop", &options)
+      .with_definitions("enum Unit { EACH PAIR }")
+      .with_scalar(
+        Scalar::new("Money", "crate::facts_types::Cents", Tier::Core)
+          .with_copy()
+          .with_const_literal("crate::facts_types::cents"),
+      )
+      .with_route(text, "::std::string::String");
+    let registered_gen = Base::new(options);
+    let registered_pkg = registered_dir.package();
+    let downstreams = [&shop];
+    let registered_schema =
+      Schema::new(&registered_gen, &registered_pkg, &[]).with_downstreams(&downstreams);
+    build::write(&registered_schema, &Limits::new(), &Options::new(), file)?;
+  }
 
   Ok(())
 }

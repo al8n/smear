@@ -148,6 +148,24 @@
 //!   includes the tree (or in the crate that defines the type):
 //!   `impl vitrina::Nullness<schema::Scope> for MyType { type NonNull = Self; }`.
 //!
+//! # Registering from Rust
+//!
+//! A [`Downstream`] brings scalars and routes to every schema with no line in it:
+//!
+//! ```rust,ignore
+//! let options = CodegenOptions::new();
+//! let query = Downstream::new("query", &options)
+//!   .with_scalar(Scalar::new("Money", "rust_decimal::Decimal", Tier::Alloc))
+//!   .with_route("^::alloc::string", "String");
+//! let generator = Base::new(options);
+//! let downstreams = [&query];
+//! let schema = Schema::new(&generator, &root, &[]).with_downstreams(&downstreams);
+//! ```
+//!
+//! What is registered is GraphQLx source, which the analysis reads as it reads any file. A library,
+//! with no `Query` type, waives `missing-query-root-operation-type`, and, for a route,
+//! `schema-extension-without-schema`.
+//!
 //! # What a schema says about a Rust type
 //!
 //! `@rust` on a scalar with an `@extern` says how its Rust type views (`view` and `via`, or
