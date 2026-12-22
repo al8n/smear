@@ -3,7 +3,11 @@
 use super::{Connection, TransportState, outlive::Outliving};
 use crate::{
   App,
-  http::{Hold, Http, Rest, exchange::Stage},
+  http::{
+    Hold, Http, Rest,
+    exchange::{Exchange, Stage},
+    upload::FormSide,
+  },
   ws::socket::Socket,
 };
 
@@ -150,6 +154,18 @@ impl<A: App> Connection<A> {
       u32::try_from(records) == Ok(self.ops.live()),
       "the connection's records and the session's operations differ"
     );
+    let in_flight = self.phase.exchange().and_then(Exchange::form);
+    if let Some(files) = in_flight.and_then(FormSide::files) {
+      files.assert_bounds();
+    }
+    if let Some(files) = self.outliving.as_ref().and_then(Outliving::files) {
+      files.assert_bounds();
+      assert!(outliving == 1, "files go along with one operation");
+      assert!(
+        files.are_whole(),
+        "a file that did not come whole outlives its client"
+      );
+    }
     assert!(
       outliving == 0 || outliving == records,
       "something runs beside what outlives its client"
@@ -212,6 +228,12 @@ impl<A: App> Connection<A> {
       ),
     }
     // What can still come is a report of what is written, a step of the application's, or a poll.
+    if let Some(form) = exchange.and_then(Exchange::form) {
+      assert!(
+        form.is_owed(),
+        "a form waits, and neither a time nor a report will end that"
+      );
+    }
     let owed = !self.tx.is_empty()
       || self.wants_poll()
       || exchange.is_some_and(|exchange| exchange.waits_for_the_application());

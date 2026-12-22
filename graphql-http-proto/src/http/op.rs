@@ -178,6 +178,7 @@ impl<A: App> Connection<A> {
           form.open(&mut Out {
             actions: &mut self.actions,
             events: &mut self.events,
+            principal: None,
           });
         }
         if matches!(exchange.asks.media(), Media::EventStream { .. }) {
@@ -434,9 +435,10 @@ impl<A: App> Connection<A> {
       self.leave(why);
       return;
     };
-    self.end_uploads();
+    // What came whole can still be read by the mutation, and what did not never will be.
+    let files = self.take_files();
     // The time it was given stands, though its client is gone before that is over.
-    self.outlive(std::vec![op], given.unwrap_or(fresh));
+    self.outlive(std::vec![op], given.unwrap_or(fresh), files);
   }
 
   /// Gives the operation of the request in flight its time, if it has none yet. Only a revocation

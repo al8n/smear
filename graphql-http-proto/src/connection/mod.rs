@@ -17,7 +17,7 @@ use graphql_proto::session::{FieldError, OpId, ResolveToken, SessionLimits, Sour
 #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
 use crate::{
   Action, App, Authorized, Denial, DownloadError, EndReason, Event, ExchangeId, Handler, Instant,
-  Now, Options, Representation, SchemaSet, StaleKind, Ticket, UploadId,
+  Now, Options, PartId, Representation, SchemaSet, SpoolError, StaleKind, Ticket, UploadId,
   binding::{AuthRefused, Ops, authenticated},
   connection::{
     input::InputBuffer,
@@ -127,8 +127,16 @@ impl TransportState {
 /// A request can come as a multipart form with files. Its operation starts before they have come,
 /// and each `null` that the form maps is an [`UploadId`]. [`Action::UploadStart`],
 /// [`Action::UploadData`] and [`Action::UploadEnd`] say what comes of one, as far as its reader
-/// asks with [`handle_upload_demand`](Self::handle_upload_demand). A file waits for its reader, and
-/// what stands behind it in the form waits too.
+/// asks with [`handle_upload_demand`](Self::handle_upload_demand).
+///
+/// The files come one behind the other, and resolvers can read them in any order. So a file that
+/// nobody asks for within `upload_wait_spool`, or that several readers have, goes to a spool of the
+/// driver's ([`Action::SpoolOpen`]), and [`Action::UploadReplay`] serves it from there. A body that
+/// goes wrong once its operation runs fails the files that had not come whole, and no other.
+///
+/// A status says why an exchange ended, and never how far a mutation got. Only a result says that
+/// it was applied. A 400, a 403 or a 500 can each follow one that ran, in part or whole, and
+/// [`Action::OpEnded`] says how that ended.
 ///
 /// Under the [`Options`]' download prefix it serves files: [`Action::OpenDownload`] asks for one
 /// once its request is authenticated, and [`Action::ReadDownload`] for its octets.
@@ -473,8 +481,8 @@ impl<A: App> Connection<A> {
   ///
   /// Demands add up, to at most `upload_credit_max`. The octets come in [`Action::UploadData`] as
   /// they arrive, and at most 73 more than were asked for: that many can look like the end of a
-  /// file until the octet behind them comes. A file that two readers have goes on at the pace of
-  /// the one that asks for less.
+  /// file until the octet behind them comes. A file that is spooled takes no account of demands,
+  /// and is replayed whole.
   ///
   /// A demand can come before the file does. After the end of the upload it changes nothing, and
   /// once the request is over it raises [`Event::Stale`] with [`StaleKind::Upload`].
@@ -483,12 +491,31 @@ impl<A: App> Connection<A> {
   }
 
   /// Reports that the reader of `upload` lets go of it: nothing more is said of it, its end
-  /// included. A file that nobody reads any more is dropped as it comes.
+  /// included. A file that nobody reads any more is dropped as it comes, and its spool is
+  /// discarded. So a reader that was given an [`Action::UploadReplay`] reports this when it is
+  /// done.
   ///
   /// After the end of the upload it changes nothing, and once the request is over it raises
   /// [`Event::Stale`] with [`StaleKind::Upload`].
   pub fn handle_upload_released(&mut self, now: Now, upload: UploadId) {
     self.turn(now, |connection| connection.upload_released(upload));
+  }
+
+  /// Reports that `n` more octets of what [`Action::SpoolWrite`] gave for `part` are written.
+  ///
+  /// The file is replayed to its readers once all of it is, so nothing may be reported that could
+  /// still be lost to them. More octets than were given are a mistake of the driver's. A report for
+  /// a spool that was discarded changes nothing, and raises [`Event::Stale`] with
+  /// [`StaleKind::Spool`].
+  pub fn handle_spool_written(&mut self, now: Now, part: PartId, n: u64) {
+    self.turn(now, |connection| connection.spool_written(part, n));
+  }
+
+  /// Reports that `part` could not be spooled, and why.
+  ///
+  /// Its readers are told, and its spool is discarded. The operation runs on.
+  pub fn handle_spool_failed(&mut self, now: Now, part: PartId, error: SpoolError) {
+    self.turn(now, |connection| connection.spool_lost(part, error));
   }
 
   /// Takes the answer to [`Action::OpenDownload`]: what the application opened for `exchange`, or
@@ -580,8 +607,8 @@ impl<A: App> Connection<A> {
   ///
   /// The transport can be over first. A mutation that has begun runs to its result although its
   /// client is gone: its root fields run one after another, and one that is cut leaves half of its
-  /// writes behind. It has `drain_timeout` for that, or what is left of a time it had been given or
-  /// of a shutdown's grace.
+  /// writes behind. It can still read the files that had come whole. It has `drain_timeout` for
+  /// that, or what is left of a time it had been given or of a shutdown's grace.
   ///
   /// No event says that a mutation outlives its client. A driver sees it here: the
   /// [`transport`](Self::transport) is over, and this is still false. The mutation's

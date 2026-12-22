@@ -9,10 +9,10 @@ features: the machine turns on member features that the facade's feature fence p
 two, and without them the fence refuses the graph.
 
 What is here so far is a `Connection` that serves GraphQL over HTTP, with JSON results and as
-server-sent events. It stands for one socket: the driver reports octets and times to it, and it says
-what to write, when to wake it and when to close. Each request is a question to the application
-first, which answers with a principal. Its content is read only then, and its operation runs under
-that principal.
+server-sent events, for requests in JSON and in multipart forms. It stands for one socket: the
+driver reports octets and times to it, and it says what to write, when to wake it and when to
+close. Each request is a question to the application first, which answers with a principal. Its
+content is read only then, and its operation runs under that principal.
 
 A request can also turn the connection into a WebSocket that speaks graphql-transport-ws, without
 compression. The question is then its `connection_init`. What the client sent is read before
@@ -22,11 +22,19 @@ credential expires and when the server shuts down, the socket closes. A mutation
 finished first, for a bounded time, and nothing else is.
 
 A mutation that has begun also runs on when its client goes, over HTTP and over a WebSocket alike,
-for a bounded time. The transport does not wait for it. Everything else ends with its client.
+for a bounded time. The transport does not wait for it. Files that had come whole can still be read
+then. Everything else ends with its client.
+
+A status says why an exchange ended. It never says how far a mutation got: a 400 behind a body that
+broke, a 403 once the time of a revocation is over and a 500 once the time of a client is over can
+each follow a mutation that ran, in part or whole. Only a result says that it was applied.
+`Action::OpEnded` tells the application how it ended.
 
 A request can bring files, as a multipart form with the parts `operations` and `map` in front. It
 needs one of the fields that a page cannot make a browser send. Its operation starts once `map` is
-read, and each file is handed to its reader as it comes, and as fast as the reader asks.
+read, and each file is handed to its reader as it comes, and as fast as the reader asks. What nobody
+asks for in time, and a file that has more than one reader, goes to a spool of the driver's and is
+replayed from there. So a resolver may read the files in any order, or leave them.
 
 Under a path prefix of its own it serves files, whole or one range of one, with the preconditions of
 RFC 9110. The application opens each target under the principal that asked for it. The octets come

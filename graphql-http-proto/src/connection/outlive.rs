@@ -10,7 +10,10 @@ use std::vec::Vec;
 use graphql_proto::session::OpId;
 
 use crate::{
-  App, Connection, EndReason, connection::waits::Bound, http::op::unopened, ws::socket::Drain,
+  App, Connection, EndReason,
+  connection::waits::Bound,
+  http::{op::unopened, upload::deliver::Files},
+  ws::socket::Drain,
 };
 
 /// The time an operation still has once it is spared, and what it ends as when that is over.
@@ -25,11 +28,23 @@ pub(crate) struct Spared {
 pub(crate) struct Outliving {
   ops: Vec<OpId>,
   spared: Spared,
+  /// The files of the form that its one operation came in. Those that had come whole can still be
+  /// read, and a report about any of them can still be on its way.
+  files: Option<Files>,
 }
 
 impl Outliving {
   pub(crate) fn has(&self, op: OpId) -> bool {
     self.ops.contains(&op)
+  }
+
+  pub(crate) const fn files_mut(&mut self) -> Option<&mut Files> {
+    self.files.as_mut()
+  }
+
+  #[cfg(feature = "assert-contracts")]
+  pub(super) const fn files(&self) -> Option<&Files> {
+    self.files.as_ref()
   }
 
   #[cfg(feature = "assert-contracts")]
@@ -76,12 +91,18 @@ impl<A: App> Connection<A> {
   ///
   /// With no operation it does nothing: what outlives already keeps its record and its time. It is
   /// never given one while something outlives.
-  pub(crate) fn outlive(&mut self, ops: Vec<OpId>, spared: Spared) {
+  ///
+  /// `files` are those of the form that an operation came in, and so come with exactly one. Files
+  /// that it cannot keep are ended here, or their spools would never be given up.
+  pub(crate) fn outlive(&mut self, ops: Vec<OpId>, spared: Spared, files: Option<Files>) {
+    self.expects(files.is_none() || ops.len() == 1);
     if ops.is_empty() {
+      self.end_files(files);
       return;
     }
     self.expects(self.outliving.is_none());
-    self.outliving = Some(Outliving { ops, spared });
+    let before = self.outliving.replace(Outliving { ops, spared, files });
+    self.end_files(before.and_then(|before| before.files));
     if spared.until == Bound::AtOnce {
       self.end_outliving(spared.why);
     }
@@ -96,14 +117,16 @@ impl<A: App> Connection<A> {
   }
 
   /// Forgets `op`, which has ended by itself or is about to be ended. Nothing else takes an
-  /// operation out of what outlives its client.
+  /// operation out of what outlives its client, so the files of the last one end here, before it is
+  /// reported.
   pub(crate) fn forget_outliving(&mut self, op: OpId) {
     let Some(outliving) = &mut self.outliving else {
       return;
     };
     outliving.ops.retain(|other| *other != op);
     if outliving.ops.is_empty() {
-      self.outliving = None;
+      let files = self.outliving.take().and_then(|outliving| outliving.files);
+      self.end_files(files);
     }
   }
 

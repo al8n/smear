@@ -101,7 +101,7 @@ impl<A: App> Connection<A> {
       self.expects(had_opened == matches!(record.stage, SocketStage::Running(_)));
     }
     self.events.push_back(Event::WsClosed { code: number });
-    self.outlive(outliving, spared);
+    self.outlive(outliving, spared, None);
     true
   }
 
