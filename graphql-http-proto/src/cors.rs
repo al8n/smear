@@ -273,7 +273,8 @@ pub enum AllowedOrigins {
     /// Serialised origins admitted by this policy.
     #[cfg_attr(feature = "serde", serde(default))]
     origins: Vec<Origin>,
-    /// Whether the literal `null` origin is admitted.
+    /// Whether the literal `null` origin is admitted. Any page can send it, from a sandboxed frame
+    /// for one, so it cannot combine with credentials.
     #[cfg_attr(feature = "serde", serde(default))]
     null: bool,
   },
@@ -296,6 +297,8 @@ impl Default for AllowedOrigins {
 pub enum CorsError {
   /// [`AllowedOrigins::Any`] cannot combine with `allow_credentials: true`.
   AnyWithCredentials,
+  /// An [`AllowedOrigins::List`] that admits `null` cannot combine with `allow_credentials: true`.
+  NullWithCredentials,
 }
 
 impl fmt::Display for CorsError {
@@ -303,6 +306,9 @@ impl fmt::Display for CorsError {
     match self {
       Self::AnyWithCredentials => {
         f.write_str("`AllowedOrigins::Any` cannot be combined with `allow_credentials: true`")
+      }
+      Self::NullWithCredentials => {
+        f.write_str("the `null` origin cannot be combined with `allow_credentials: true`")
       }
     }
   }
@@ -335,10 +341,11 @@ const fn default_max_age() -> Duration {
   DEFAULT_MAX_AGE
 }
 
-/// HTTP CORS configuration (§10.7).
+/// HTTP CORS configuration.
 ///
-/// [`AllowedOrigins::Any`] cannot combine with `allow_credentials: true`, enforced both by
-/// [`CorsPolicy::new`] and at `serde` deserialisation.
+/// Neither [`AllowedOrigins::Any`] nor the `null` origin can combine with
+/// `allow_credentials: true`, since either would let any page read a credentialed response.
+/// [`CorsPolicy::new`] enforces it, and `serde` deserialisation goes through it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CorsPolicy {
   allowed_origins: AllowedOrigins,
@@ -355,11 +362,15 @@ impl CorsPolicy {
   ///
   /// # Errors
   ///
-  /// Returns [`CorsError::AnyWithCredentials`] when `allowed_origins` is [`AllowedOrigins::Any`]
-  /// and `allow_credentials` is `true` (gate 12, §10.7).
+  /// When `allow_credentials` is `true`, returns [`CorsError::AnyWithCredentials`] for
+  /// [`AllowedOrigins::Any`] and [`CorsError::NullWithCredentials`] for a list that admits `null`.
   pub fn new(allowed_origins: AllowedOrigins, allow_credentials: bool) -> Result<Self, CorsError> {
-    if matches!(allowed_origins, AllowedOrigins::Any) && allow_credentials {
-      return Err(CorsError::AnyWithCredentials);
+    if allow_credentials {
+      match &allowed_origins {
+        AllowedOrigins::Any => return Err(CorsError::AnyWithCredentials),
+        AllowedOrigins::List { null: true, .. } => return Err(CorsError::NullWithCredentials),
+        AllowedOrigins::List { null: false, .. } => {}
+      }
     }
     Ok(Self {
       allowed_origins,

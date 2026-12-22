@@ -24,6 +24,21 @@ fn any_with_credentials_is_refused() {
 }
 
 #[test]
+fn null_with_credentials_is_refused() {
+  let listing_null = || AllowedOrigins::List {
+    origins: vec![Origin::new("https://app.example").unwrap()],
+    null: true,
+  };
+  assert_eq!(
+    CorsPolicy::new(listing_null(), true),
+    Err(CorsError::NullWithCredentials)
+  );
+
+  let policy = CorsPolicy::new(listing_null(), false).unwrap();
+  assert_eq!(policy.allowed_origins(), &listing_null());
+}
+
+#[test]
 fn cors_defaults_match_the_ruled_table() {
   let policy = CorsPolicy::default();
   assert_eq!(

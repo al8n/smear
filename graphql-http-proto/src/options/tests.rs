@@ -431,6 +431,21 @@ mod serde_tests {
       from_json::<Options>(r#"{"cors":{"allowed_origins":"Any","allow_credentials":true}}"#)
         .is_err()
     );
+    assert!(
+      from_json::<Options>(
+        r#"{"cors":{"allowed_origins":{"List":{"null":true}},"allow_credentials":true}}"#
+      )
+      .is_err()
+    );
+    let null: Options =
+      from_json(r#"{"cors":{"allowed_origins":{"List":{"null":true}}}}"#).unwrap();
+    assert_eq!(
+      null.cors().allowed_origins(),
+      &AllowedOrigins::List {
+        origins: Vec::new(),
+        null: true,
+      }
+    );
     assert!(from_json::<Options>(r#"{"ws_allowed_origins":["not-an-origin"]}"#).is_err());
     assert!(from_json::<Options>(r#"{"csrf_headers":["Bad Header"]}"#).is_err());
     assert!(from_json::<Options>(r#"{"cors":{"unknown_field":1}}"#).is_err());
