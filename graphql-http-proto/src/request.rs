@@ -85,7 +85,6 @@ impl fmt::Debug for UploadTable {
   dead_code,
   reason = "constructed and consumed by request decoding and the principal binding"
 )]
-#[derive(Debug)]
 pub(crate) struct Decoded {
   pub(crate) query: Bytes,
   pub(crate) operation_name: Option<Box<str>>,
@@ -106,6 +105,20 @@ impl Decoded {
       Some(tape) => Variables::Json(tape.root()),
       None => Variables::Absent,
     }
+  }
+}
+
+/// Prints the query's length and whether variables were supplied, and the text of neither: a literal
+/// or a variable may carry a password or a token.
+impl fmt::Debug for Decoded {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Decoded")
+      .field("query_len", &self.query.len())
+      .field("operation_name", &self.operation_name)
+      .field("has_variables", &self.variables.is_some())
+      .field("head", &self.head)
+      .field("uploads", &self.uploads)
+      .finish_non_exhaustive()
   }
 }
 

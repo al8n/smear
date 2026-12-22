@@ -225,3 +225,24 @@ fn the_upload_table_maps_opaque_indexes() {
   assert_eq!(decoded.uploads.get(2), Some(u2));
   assert_eq!(decoded.operation_name.as_deref(), Some("Hello"));
 }
+
+#[test]
+fn a_decoded_requests_debug_prints_neither_its_variables_nor_its_query() {
+  let (_, head) = sample_exchange_and_head();
+  let decoded = Decoded {
+    query: Bytes::from_static(b"mutation Enter { login(user: \"ada\", password: \"swordfish\") }"),
+    operation_name: Some("Enter".into()),
+    variables: Some(read(r#"{"token":"hunter2"}"#, DEFAULT_MAX_DEPTH).unwrap()),
+    head,
+    uploads: UploadTable::empty(),
+  };
+  let rendered = format!("{decoded:?}");
+  for secret in ["hunter2", "token", "swordfish", "login"] {
+    assert!(!rendered.contains(secret), "{rendered}");
+  }
+  assert!(
+    rendered.contains(r#"operation_name: Some("Enter")"#),
+    "{rendered}"
+  );
+  assert!(rendered.contains("has_variables: true"), "{rendered}");
+}
